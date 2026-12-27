@@ -686,10 +686,11 @@ impl SourceRead {
             }
             let out = &mut self.out[self.si];
             let lines = feed.into_iter().filter(|(_, text)| !render::breaks_line(text));
+            let (bundle, feed): (Arc<str>, Arc<str>) = (spec.id.as_str().into(), m.feed.as_str().into());
             out.extend(lines.map(|(_, text)| Source {
-                bundle: spec.id.clone(),
-                feed: m.feed.clone(),
-                text,
+                bundle: bundle.clone(),
+                feed: feed.clone(),
+                text: text.into(),
             }));
             self.mi += 1;
         }
@@ -1279,7 +1280,7 @@ struct Written {
     path: String,
     kind: &'static str,
     target: String,
-    lines: Vec<String>,
+    lines: Vec<Arc<str>>,
     title: String,
     extra: serde_json::Value,
     input_blake3: Option<String>,
@@ -1319,7 +1320,7 @@ async fn write_lists(
         let (title, lines) = (l.title, l.lines);
         let (added, removed_n, b3, stat) =
             tokio::task::spawn_blocking(move || -> Result<(usize, usize, String, Option<VerifiedFull>)> {
-                let previous: HashSet<String> = std::fs::read_to_string(&path)
+                let mut previous: HashSet<String> = std::fs::read_to_string(&path)
                     .map(|t| {
                         t.lines()
                             .filter(|x| !x.starts_with('!'))
@@ -1327,11 +1328,11 @@ async fn write_lists(
                             .collect()
                     })
                     .unwrap_or_default();
-                let text = render::text(&title, at, &lines);
-                let now_set: HashSet<&String> = lines.iter().collect();
-                let added = lines.iter().filter(|x| !previous.contains(*x)).count();
-                let removed_n = previous.iter().filter(|x| !now_set.contains(x)).count();
-                let bytes = text.into_bytes();
+                // A list has no line twice.
+                let added = lines.iter().filter(|x| !previous.remove(&***x)).count();
+                let removed_n = previous.len();
+                drop(previous);
+                let bytes = render::text(&title, at, &lines).into_bytes();
                 let gz = {
                     use std::io::Write;
                     let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());

@@ -23,6 +23,7 @@
 //!   counts [`ORACLE_WORK`]), so a list job is a bounded step at a time.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
 
 use picket_rules::browser::{
     AllowConversion, CancelKey, allow_conversion, exactly_cancels, redirect_rule_to_redirect,
@@ -34,12 +35,13 @@ pub const STEP_WORK: usize = 20_000;
 /// What one DNS-oracle call counts as (it may read storage).
 pub const ORACLE_WORK: usize = 10;
 
-/// One `browser` rule as a list reads it.
+/// One `browser` rule as a list reads it. A profile can have a million: the names are shared
+/// between a feed's rules, and a rule's text between the lists and sets that hold it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Source {
-    pub bundle: String,
-    pub feed: String,
-    pub text: String,
+    pub bundle: Arc<str>,
+    pub feed: Arc<str>,
+    pub text: Arc<str>,
 }
 
 /// A browser-list warning (bundles.md §8 "Browser list warnings").
@@ -71,7 +73,7 @@ fn warn(warnings: &mut Vec<ListWarning>, more: &mut u64, w: impl FnOnce() -> Lis
 /// What a bundle list holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BundleList {
-    pub lines: Vec<String>,
+    pub lines: Vec<Arc<str>>,
     /// `$redirect` rules an allow bundle dropped.
     pub dropped: u64,
     /// The first [`MAX_WARNINGS`].
@@ -163,7 +165,8 @@ const SHOWN: usize = 5;
 /// the first `SHOWN + 1` sources to have one, in order. That sample holds the first [`SHOWN`] rules
 /// of the key from sources other than any one source: a rule of a later source has [`SHOWN`]
 /// rules of other sources before it. So a warning names what the plain scan names, and no key's
-/// rules are read whole.
+/// rules are read whole. Only the keys of cancellers are filed ([`WarnIndex::want`]), which few
+/// rules are.
 #[derive(Default)]
 struct WarnIndex {
     /// Source names by number.
@@ -173,8 +176,14 @@ struct WarnIndex {
 }
 
 impl WarnIndex {
-    /// Files rule `j` of `source` under `keys` (its [`BrowserRule::cancelled_by`]).
-    fn add(&mut self, keys: Vec<CancelKey>, j: usize, source: &str) {
+    /// Rules with `key` are filed from now on.
+    fn want(&mut self, key: CancelKey) {
+        self.by_key.entry(key).or_default();
+    }
+
+    /// Files rule `j` of `source` under those of `keys` (its [`BrowserRule::cancelled_by`]) that
+    /// are wanted.
+    fn add(&mut self, keys: &[CancelKey], j: usize, source: &str) {
         let s = match self.sources.get(source) {
             Some(&s) => s,
             None => {
@@ -184,7 +193,9 @@ impl WarnIndex {
             }
         };
         for key in keys {
-            let sample = self.by_key.entry(key).or_default();
+            let Some(sample) = self.by_key.get_mut(key) else {
+                continue;
+            };
             let keep = match sample.iter().filter(|e| e.1 == s).count() {
                 // A source new to the key: kept while it is one of the first `SHOWN + 1`.
                 0 => {
@@ -231,9 +242,11 @@ pub struct BundleListBuild {
     sources: Vec<Source>,
     stage: u8,
     at: usize,
-    seen: HashSet<String>,
-    /// Kept rules: the rule and its source.
-    kept: Vec<(BrowserRule, usize)>,
+    seen: HashSet<Arc<str>>,
+    /// The source of each kept rule, whose text is the line of the same place.
+    kept: Vec<usize>,
+    /// The kept rules that may cancel others.
+    cancellers: Vec<usize>,
     /// Kept rules by feed.
     index: WarnIndex,
     out: BundleList,
@@ -248,6 +261,7 @@ impl BundleListBuild {
             at: 0,
             seen: HashSet::new(),
             kept: Vec::new(),
+            cancellers: Vec::new(),
             index: WarnIndex::default(),
             out: BundleList::default(),
         }
@@ -265,11 +279,12 @@ impl BundleListBuild {
                         // cancel their own).
                         self.stage = if self.allow { 3 } else { 1 };
                         self.at = 0;
+                        self.seen = HashSet::new();
                         continue;
                     };
                     let text = if self.allow {
                         match allow_conversion(&parse_browser(&s.text)) {
-                            AllowConversion::Written(t) | AllowConversion::Unchanged(t) => t,
+                            AllowConversion::Written(t) | AllowConversion::Unchanged(t) => t.into(),
                             AllowConversion::Dropped => {
                                 self.out.dropped += 1;
                                 self.at += 1;
@@ -281,41 +296,50 @@ impl BundleListBuild {
                         s.text.clone()
                     };
                     if self.seen.insert(text.clone()) {
-                        self.kept.push((parse_browser(&text), self.at));
+                        if !self.allow
+                            && let Some(key) = parse_browser(&text).cancel_key()
+                        {
+                            self.index.want(key);
+                            self.cancellers.push(self.kept.len());
+                        }
+                        self.kept.push(self.at);
                         self.out.lines.push(text);
                     }
                     self.at += 1;
                     done += 1;
                 }
                 1 => {
-                    let Some((r, si)) = self.kept.get(self.at) else {
+                    let Some(si) = self.kept.get(self.at) else {
                         self.stage = 2;
                         self.at = 0;
                         continue;
                     };
-                    self.index.add(r.cancelled_by(), self.at, &self.sources[*si].feed);
+                    let keys = parse_browser(&self.out.lines[self.at]).cancelled_by();
+                    self.index.add(&keys, self.at, &self.sources[*si].feed);
                     self.at += 1;
                     done += 1;
                 }
                 2 => {
-                    let Some((c, si)) = self.kept.get(self.at) else {
+                    let Some(&i) = self.cancellers.get(self.at) else {
                         self.stage = 3;
                         continue;
                     };
-                    let hit = self.index.first_others(c, &self.sources[*si].feed);
+                    let src = &self.sources[self.kept[i]];
+                    let hit = self
+                        .index
+                        .first_others(&parse_browser(&self.out.lines[i]), &src.feed);
                     done += 1 + hit.len();
                     if !hit.is_empty() {
-                        let src = &self.sources[*si];
                         warn(&mut self.out.warnings, &mut self.out.more_warnings, || {
                             ListWarning {
                                 kind: "between_feeds",
-                                rule: src.text.clone(),
-                                bundle: src.bundle.clone(),
-                                feed: src.feed.clone(),
+                                rule: src.text.to_string(),
+                                bundle: src.bundle.to_string(),
+                                feed: src.feed.to_string(),
                                 detail: hit
                                     .iter()
                                     .map(|j| {
-                                        let s = &self.sources[self.kept[*j].1];
+                                        let s = &self.sources[self.kept[*j]];
                                         format!("{} ({})", s.text, s.feed)
                                     })
                                     .collect(),
@@ -358,8 +382,8 @@ impl DnsOracle for NoDns {
 /// Both profile lists and what building them found.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProfileLists {
-    pub full: Vec<String>,
-    pub pruned: Vec<String>,
+    pub full: Vec<Arc<str>>,
+    pub pruned: Vec<Arc<str>>,
     /// Blocks left out because an allow cancels them exactly.
     pub cancelled: u64,
     /// Rules dropped in the allow conversion.
@@ -450,12 +474,12 @@ pub fn profile_lists(allow: &[Source], block: &[Source], dns: &mut dyn DnsOracle
 /// Where a [`ProfileListBuild`] stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PStage {
-    /// The allow bundles' rules as exceptions, deduplicated.
+    /// The allow bundles' rules as exceptions, deduplicated, and their keys.
     Allows,
     /// The block bundles' rules, a rule two bundles share under the first.
     Blocks,
-    /// The allows' keys, then each block checked against them (an allow cancelling it exactly
-    /// leaves it out) and filed by bundle.
+    /// Each block checked against the allows' keys (an allow cancelling it exactly leaves it out)
+    /// and filed by bundle.
     Index,
     /// One block bundle's exception cancelling another's (warnings).
     BetweenBundles,
@@ -487,17 +511,19 @@ pub struct ProfileListBuild {
     mode: ProfileBuildMode,
     stage: PStage,
     at: usize,
-    seen: HashSet<String>,
-    /// Kept allows: the rule as written (an exception), its source and its text.
-    allows: Vec<(BrowserRule, usize, String)>,
-    /// Kept blocks: the rule and its source.
-    blocks: Vec<(BrowserRule, usize)>,
+    seen: HashSet<Arc<str>>,
+    /// Kept allows: the source and the text as written (an exception).
+    allows: Vec<(usize, Arc<str>)>,
+    /// Kept blocks: the source.
+    blocks: Vec<usize>,
+    /// The kept blocks that may cancel others.
+    cancellers: Vec<usize>,
     /// The keys of what the allows cancel exactly.
     allow_keys: HashSet<CancelKey>,
     /// Blocks by bundle.
     index: WarnIndex,
     cancelled: Vec<bool>,
-    pruned_seen: HashSet<String>,
+    pruned_seen: HashSet<Arc<str>>,
     out: ProfileLists,
 }
 
@@ -516,6 +542,7 @@ impl ProfileListBuild {
             seen: HashSet::new(),
             allows: Vec::new(),
             blocks: Vec::new(),
+            cancellers: Vec::new(),
             allow_keys: HashSet::new(),
             index: WarnIndex::default(),
             cancelled: Vec::new(),
@@ -529,7 +556,7 @@ impl ProfileListBuild {
         self.at = 0;
     }
 
-    fn keep_pruned(&mut self, line: String) {
+    fn keep_pruned(&mut self, line: Arc<str>) {
         // A `$redirect-rule` written as `$redirect` may equal a rule already kept: each line once.
         if self.pruned_seen.insert(line.clone()) {
             self.out.pruned.push(line);
@@ -548,8 +575,12 @@ impl ProfileListBuild {
                     };
                     match allow_conversion(&parse_browser(&s.text)) {
                         AllowConversion::Written(t) | AllowConversion::Unchanged(t) => {
+                            let t: Arc<str> = t.into();
                             if self.seen.insert(t.clone()) {
-                                self.allows.push((parse_browser(&t), self.at, t));
+                                if !self.block_src.is_empty() {
+                                    self.allow_keys.extend(parse_browser(&t).cancel_key());
+                                }
+                                self.allows.push((self.at, t));
                             }
                         }
                         AllowConversion::Dropped => self.out.dropped += 1,
@@ -559,52 +590,56 @@ impl ProfileListBuild {
                 }
                 PStage::Blocks => {
                     let Some(s) = self.block_src.get(self.at) else {
-                        self.cancelled = vec![false; self.blocks.len()];
+                        self.seen = HashSet::new();
                         self.next(PStage::Index);
                         continue;
                     };
                     if self.seen.insert(s.text.clone()) {
-                        self.blocks.push((parse_browser(&s.text), self.at));
+                        if let Some(key) = parse_browser(&s.text).cancel_key() {
+                            self.index.want(key);
+                            self.cancellers.push(self.blocks.len());
+                        }
+                        self.blocks.push(self.at);
                     }
                     self.at += 1;
                     done += 1;
                 }
                 PStage::Index => {
                     let j = self.at;
-                    let na = self.allows.len();
-                    if let Some((r, _, _)) = self.allows.get(j) {
-                        self.allow_keys.extend(r.cancel_key());
-                    } else if let Some((r, si)) = self.blocks.get(j - na) {
-                        let keys = r.cancelled_by();
-                        self.cancelled[j - na] = keys.iter().any(|k| self.allow_keys.contains(k));
-                        self.index.add(keys, j - na, &self.block_src[*si].bundle);
-                    } else {
+                    let Some(si) = self.blocks.get(j) else {
+                        self.allow_keys = HashSet::new();
                         self.next(PStage::BetweenBundles);
                         continue;
-                    }
+                    };
+                    let src = &self.block_src[*si];
+                    let keys = parse_browser(&src.text).cancelled_by();
+                    self.cancelled
+                        .push(keys.iter().any(|k| self.allow_keys.contains(k)));
+                    self.index.add(&keys, j, &src.bundle);
                     self.at += 1;
                     done += 1;
                 }
                 PStage::BetweenBundles => {
                     // Between block bundles (an exception applies to every list in the browser).
-                    let Some((c, si)) = self.blocks.get(self.at) else {
+                    let Some(&i) = self.cancellers.get(self.at) else {
+                        self.index = WarnIndex::default();
                         self.next(PStage::Defeated);
                         continue;
                     };
-                    let hit = self.index.first_others(c, &self.block_src[*si].bundle);
+                    let src = &self.block_src[self.blocks[i]];
+                    let hit = self.index.first_others(&parse_browser(&src.text), &src.bundle);
                     done += 1 + hit.len();
                     if !hit.is_empty() {
-                        let src = &self.block_src[*si];
                         warn(&mut self.out.warnings, &mut self.out.more_warnings, || {
                             ListWarning {
                                 kind: "between_bundles",
-                                rule: src.text.clone(),
-                                bundle: src.bundle.clone(),
-                                feed: src.feed.clone(),
+                                rule: src.text.to_string(),
+                                bundle: src.bundle.to_string(),
+                                feed: src.feed.to_string(),
                                 detail: hit
                                     .iter()
                                     .map(|k| {
-                                        let s = &self.block_src[self.blocks[*k].1];
+                                        let s = &self.block_src[self.blocks[*k]];
                                         format!("{} ({})", s.text, s.bundle)
                                     })
                                     .collect(),
@@ -615,11 +650,11 @@ impl ProfileListBuild {
                 }
                 PStage::Defeated => {
                     // Allows that DNS defeats (condition 1 on the host or every $domain= name).
-                    let Some((rule, si, _)) = self.allows.get(self.at) else {
+                    let Some((si, text)) = self.allows.get(self.at) else {
                         self.next(PStage::WriteAllows);
                         continue;
                     };
-                    let names = defeat_names(rule);
+                    let names = defeat_names(&parse_browser(text));
                     done += 1 + names.len() * ORACLE_WORK;
                     if !names.is_empty() {
                         let by: Vec<Option<String>> = names.iter().map(|n| dns.name_blocked(n)).collect();
@@ -628,9 +663,9 @@ impl ProfileListBuild {
                             warn(&mut self.out.warnings, &mut self.out.more_warnings, || {
                                 ListWarning {
                                     kind: "allow_defeated",
-                                    rule: src.text.clone(),
-                                    bundle: src.bundle.clone(),
-                                    feed: src.feed.clone(),
+                                    rule: src.text.to_string(),
+                                    bundle: src.bundle.to_string(),
+                                    feed: src.feed.to_string(),
                                     detail: by
                                         .into_iter()
                                         .flatten()
@@ -644,11 +679,12 @@ impl ProfileListBuild {
                     self.at += 1;
                 }
                 PStage::WriteAllows => {
-                    let Some((rule, _, text)) = self.allows.get(self.at) else {
+                    let Some((_, text)) = self.allows.get(self.at) else {
                         self.next(PStage::WriteBlocks);
                         continue;
                     };
-                    let (text, names, p) = (text.clone(), names_of(rule), prunable(rule));
+                    let (text, rule) = (text.clone(), parse_browser(text));
+                    let (names, p) = (names_of(&rule), prunable(&rule));
                     if self.mode == ProfileBuildMode::Both {
                         self.out.full.push(text.clone());
                     }
@@ -674,7 +710,7 @@ impl ProfileListBuild {
                 }
                 PStage::WriteBlocks => {
                     let i = self.at;
-                    let Some((rule, si)) = self.blocks.get(i) else {
+                    let Some(si) = self.blocks.get(i) else {
                         self.next(PStage::Done);
                         continue;
                     };
@@ -685,7 +721,8 @@ impl ProfileListBuild {
                         continue;
                     }
                     let text = self.block_src[*si].text.clone();
-                    let (names, p) = (names_of(rule), prunable(rule));
+                    let rule = parse_browser(&text);
+                    let (names, p) = (names_of(&rule), prunable(&rule));
                     if self.mode == ProfileBuildMode::Both {
                         self.out.full.push(text.clone());
                     }
@@ -698,7 +735,7 @@ impl ProfileListBuild {
                                 self.keep_pruned(text);
                             } else if let Some(r) = redirect {
                                 // The blockers are left out; the redirect fires on its own.
-                                self.keep_pruned(r);
+                                self.keep_pruned(r.into());
                             } else {
                                 self.out.dns_blocked += 1;
                             }
@@ -746,7 +783,7 @@ pub fn breaks_line(rule: &str) -> bool {
 }
 
 /// The whole list text.
-pub fn text(title: &str, at: jiff::Timestamp, lines: &[String]) -> String {
+pub fn text(title: &str, at: jiff::Timestamp, lines: &[Arc<str>]) -> String {
     let mut s = header(title, at);
     for l in lines {
         // Such rules aren't read into a list; guard anyway.
@@ -808,7 +845,7 @@ mod tests {
                 assert!(out.lines.is_empty(), "{rule}");
                 assert_eq!(out.dropped, 1, "{rule}");
             } else {
-                assert_eq!(out.lines, vec![want.to_string()], "{rule}");
+                assert_eq!(out.lines, vec![want.into()], "{rule}");
             }
             n += 1;
         }
@@ -861,9 +898,9 @@ mod tests {
     /// A browser's regular expressions take U+2028 and U+2029 as the end of a line.
     #[test]
     fn a_line_with_a_line_break_isnt_written() {
-        let line = |c: char| format!("a.example##.ad{c}!#if false");
+        let line = |c: char| Arc::from(format!("a.example##.ad{c}!#if false"));
         let lines = ['\n', '\r', '\u{2028}', '\u{2029}'].map(line);
-        let lines = [&lines[..], &["b.example##.ad".to_string()]].concat();
+        let lines = [&lines[..], &["b.example##.ad".into()]].concat();
         let t = text("T", jiff::Timestamp::UNIX_EPOCH, &lines);
         assert!(t.ends_with("hours\nb.example##.ad\n"), "{t}");
     }
@@ -907,30 +944,30 @@ mod tests {
         };
         let out = profile_lists(&allow, &block, &mut dns);
         // The allow's exception is written; the block it cancels exactly isn't.
-        assert!(out.full.contains(&"@@||good.example/ads.js".to_string()));
-        assert!(!out.full.contains(&"||good.example/ads.js".to_string()));
+        assert!(out.full.contains(&"@@||good.example/ads.js".into()));
+        assert!(!out.full.contains(&"||good.example/ads.js".into()));
         assert_eq!(out.cancelled, 1);
         assert_eq!(out.dropped, 1, "an allow's $redirect is dropped");
         // Pruned: DNS-blocked host rules go, $redirect stays, $redirect-rule becomes $redirect,
         // $popup stays, $domain= and cosmetic rules on blocked names go, others stay.
         let p = &out.pruned;
-        assert!(!p.contains(&"||tracker.example/pixel.gif".to_string()));
-        assert!(p.contains(&"||tracker.example^$redirect=noopjs".to_string()));
+        assert!(!p.contains(&"||tracker.example/pixel.gif".into()));
+        assert!(p.contains(&"||tracker.example^$redirect=noopjs".into()));
         assert!(
-            p.contains(&"||tracker.example^$redirect=noopjs".to_string())
+            p.contains(&"||tracker.example^$redirect=noopjs".into())
                 && !p.iter().any(|l| l.contains("redirect-rule"))
         );
-        assert!(p.contains(&"||tracker.example^$popup".to_string()));
-        assert!(!p.contains(&"*$script,domain=tracker.example".to_string()));
-        assert!(!p.contains(&"tracker.example##.banner".to_string()));
-        assert!(p.contains(&"other.example##.banner".to_string()));
-        assert!(p.contains(&"##.generic".to_string()));
+        assert!(p.contains(&"||tracker.example^$popup".into()));
+        assert!(!p.contains(&"*$script,domain=tracker.example".into()));
+        assert!(!p.contains(&"tracker.example##.banner".into()));
+        assert!(p.contains(&"other.example##.banner".into()));
+        assert!(p.contains(&"##.generic".into()));
         // The full list keeps them all, the $redirect-rule as written.
         assert!(
             out.full
-                .contains(&"||tracker.example^$redirect-rule=noopjs".to_string())
+                .contains(&"||tracker.example^$redirect-rule=noopjs".into())
         );
-        assert!(out.full.contains(&"tracker.example##.banner".to_string()));
+        assert!(out.full.contains(&"tracker.example##.banner".into()));
         assert!(out.dns_blocked >= 3);
         // Between bundles: `other`'s exception cancels block-common's rule.
         assert!(
@@ -954,7 +991,7 @@ mod tests {
             exact_only: vec![],
         };
         let out = profile_lists(&[], &block, &mut dns);
-        assert_eq!(out.pruned, vec!["||tracker.example^$redirect=noopjs".to_string()]);
+        assert_eq!(out.pruned, vec!["||tracker.example^$redirect=noopjs".into()]);
         assert_eq!(out.full.len(), 2);
     }
 
@@ -982,7 +1019,7 @@ mod tests {
             let out = profile_lists(&allow, &block, &mut dns);
             assert_eq!(out.cancelled, 1, "{allowed}");
             assert_eq!(
-                out.pruned,
+                out.pruned.iter().map(|l| &**l).collect::<Vec<_>>(),
                 [
                     format!("@@||good.example/ads.js$script,{allowed}"),
                     rule(other),
@@ -1070,9 +1107,9 @@ mod tests {
             .into_iter()
             .map(|(i, hit)| ListWarning {
                 kind: "between_feeds",
-                rule: kept[i].text.clone(),
-                bundle: kept[i].bundle.clone(),
-                feed: kept[i].feed.clone(),
+                rule: kept[i].text.to_string(),
+                bundle: kept[i].bundle.to_string(),
+                feed: kept[i].feed.to_string(),
                 detail: hit
                     .iter()
                     .take(5)
@@ -1091,15 +1128,17 @@ mod tests {
     }
 
     /// A profile's full list, cancelled count and warnings as the plain scan gives them.
-    fn profile_by_plain_scan(allow: &[Source], block: &[Source]) -> (Vec<String>, u64, Vec<ListWarning>) {
+    fn profile_by_plain_scan(allow: &[Source], block: &[Source]) -> (Vec<Arc<str>>, u64, Vec<ListWarning>) {
         let mut seen = HashSet::new();
         let mut allows = Vec::new();
         for s in allow {
             if let AllowConversion::Written(t) | AllowConversion::Unchanged(t) =
                 allow_conversion(&parse_browser(&s.text))
-                && seen.insert(t.clone())
             {
-                allows.push(t);
+                let t: Arc<str> = t.into();
+                if seen.insert(t.clone()) {
+                    allows.push(t);
+                }
             }
         }
         let blocks: Vec<&Source> = block.iter().filter(|s| seen.insert(s.text.clone())).collect();
@@ -1119,9 +1158,9 @@ mod tests {
             .into_iter()
             .map(|(i, hit)| ListWarning {
                 kind: "between_bundles",
-                rule: blocks[i].text.clone(),
-                bundle: blocks[i].bundle.clone(),
-                feed: blocks[i].feed.clone(),
+                rule: blocks[i].text.to_string(),
+                bundle: blocks[i].bundle.to_string(),
+                feed: blocks[i].feed.to_string(),
                 detail: hit
                     .iter()
                     .take(5)
@@ -1283,9 +1322,36 @@ mod tests {
         }
     }
 
+    /// A list with a million rules must fit in memory: a rule is filed only under a key that some
+    /// exception has, and its text isn't copied.
+    #[test]
+    fn only_what_a_canceller_asks_for_is_filed() {
+        let mut rules: Vec<Source> = (0..100)
+            .map(|i| src("b1", "f1", &format!("||n{i}.example/x.js")))
+            .collect();
+        rules.push(src("b2", "f2", "@@||n7.example/x.js"));
+        let mut b = BundleListBuild::new(false, rules.clone());
+        while b.stage < 2 {
+            b.step(1);
+        }
+        assert_eq!(b.index.by_key.len(), 1);
+        assert!(Arc::ptr_eq(&b.out.lines[7], &rules[7].text));
+        let mut p = ProfileListBuild::new(Vec::new(), rules.clone());
+        while p.stage != PStage::BetweenBundles {
+            p.step(&mut NoDns, 1);
+        }
+        assert_eq!(p.index.by_key.len(), 1);
+        while !p.step(&mut NoDns, 1) {}
+        let p = p.finish();
+        assert_eq!(p.warnings.len(), 1);
+        for list in [&p.full, &p.pruned] {
+            assert!(Arc::ptr_eq(&list[7], &rules[7].text));
+        }
+    }
+
     /// An exception whose key has thousands of rules, in its own feed or bundle and in others,
     /// costs a step no more than any rule: every step of the warning passes moves past at least
-    /// two rules, however large the key's group.
+    /// two exceptions, however large the key's group.
     #[test]
     fn a_large_group_does_not_hold_a_step() {
         let work = 2 * (1 + SHOWN);
@@ -1295,7 +1361,9 @@ mod tests {
                 src(s, s, &format!("||a.example^$script,domain={}", spell(i)))
             })
             .collect();
-        rules.extend((0..50).map(|i| src("s1", "s1", &format!("@@||a.example^$domain={},script", spell(i)))));
+        rules.extend(
+            (0..1_000).map(|i| src("s1", "s1", &format!("@@||a.example^$domain={},script", spell(i)))),
+        );
         let mut b = BundleListBuild::new(false, rules.clone());
         let mut checked = 0;
         loop {
