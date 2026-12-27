@@ -3142,6 +3142,38 @@ impl Bypass {
         }
     }
 
+    /// Notes what the IP allows among `allows` may open on their devices' new addresses, in one write for
+    /// each device. [`Self::grant_new_sources`] then finds it noted; what this couldn't note, it notes itself.
+    async fn note_expansions(&self, edge: &Edge, allows: &[StoredAllow]) {
+        if !edge.fw.needed() || !edge.fw.helper_grant_ready() {
+            return;
+        }
+        let (now, snap) = (self.now(), edge.neighbours.snapshot());
+        let mut opening: HashMap<&str, Vec<(IpAddr, IpAddr)>> = HashMap::new();
+        for a in allows.iter().filter(|a| a.kind == AllowKind::Ip && !a.over(now)) {
+            let mac = crate::neighbours::parse_mac(&a.device);
+            let Some(current) = mac.and_then(|m| snap.by_mac.get(&m)) else {
+                continue;
+            };
+            let ExpandEligibility::Allowed(ip) = expand_ip_allow_eligibility(&a.target, &edge.dns.interfaces)
+            else {
+                continue;
+            };
+            let current: Vec<IpAddr> = current.iter().copied().collect();
+            let added = Self::expand_candidates(edge, a, &current, ip);
+            if added.is_empty() {
+                continue;
+            }
+            let pairs = added.iter().map(|x| (x.to_canonical(), ip));
+            opening.entry(&a.device).or_default().extend(pairs);
+        }
+        for (device, pairs) in opening {
+            if let Err(e) = note_opening(edge, device, pairs, true).await {
+                tracing::debug!("{device}: {e}");
+            }
+        }
+    }
+
     /// Grants the IP allow `n` (to `ip`) on its device's `current` addresses it doesn't list yet,
     /// and awaits the helper's acks. `None`: nothing to grant.
     #[expect(
@@ -3763,12 +3795,14 @@ impl Bypass {
             // any allow that still fails records its fresh epoch below.
             *self.deferred_helper_epoch() = None;
         }
+        let mut allows = edge.allows.list();
+        allows.retain(|a| only.is_none_or(|d| d == a.device));
+        if scope != Scope::All {
+            self.note_expansions(edge, &allows).await;
+        }
         let mut acc = RecheckAcc::default();
         let mut completed_full_scan = true;
-        for a in edge.allows.list() {
-            if only.is_some_and(|d| d != a.device) {
-                continue;
-            }
+        for a in allows {
             if !self.recheck_single_allow(edge, scope, a, &mut acc).await {
                 completed_full_scan = false;
                 break;
@@ -9242,6 +9276,63 @@ pub(crate) mod tests {
             [(src_b, dst_b)],
             "the allow lists it"
         );
+    }
+
+    /// A device's new address opens for all of its IP allows after a single write.
+    #[tokio::test]
+    async fn a_new_address_is_noted_for_all_of_a_devices_allows_at_once() {
+        let dev = "aa:bb:cc:dd:ee:77";
+        let mac = crate::neighbours::parse_mac(dev).unwrap();
+        let (src, src_new): (IpAddr, IpAddr) =
+            ("192.168.1.10".parse().unwrap(), "192.168.1.20".parse().unwrap());
+        let dsts: Vec<IpAddr> = (131..135)
+            .map(|n| format!("93.184.216.{n}").parse().unwrap())
+            .collect();
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, _rt) = build_offline_test_edge_with_fw_tuning(
+            &cfg,
+            crate::firewall::FwTuning {
+                allow_ack: Duration::from_secs(30),
+                ..crate::firewall::FwTuning::default()
+            },
+        );
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
+            .expect("manual backend available");
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        edge.neighbours.replace_on(&on_br0(&[(src, mac), (src_new, mac)]));
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        for dst in &dsts {
+            edge.allows
+                .upsert(test_ip_allow(&format!("a-{dst}"), dev, src, *dst, now, 1800))
+                .unwrap();
+            seed_initial_grants(&edge, &mut backend, dev, src, &[(*dst, 1800)]).await;
+        }
+        let want: std::collections::HashSet<_> = dsts.iter().map(|d| (src_new, *d)).collect();
+        let (b, e) = (Arc::clone(&bypass), Arc::clone(&edge));
+        let recheck = tokio::spawn(async move { b.recheck_device(&e, dev).await });
+        // Each write puts a new file in its place.
+        let file =
+            || std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(edge.layout.allows_json()).unwrap());
+        let mut noted = None;
+        for _ in &dsts {
+            let op = tokio::time::timeout(Duration::from_secs(10), backend.recv())
+                .await
+                .expect("the new address opens")
+                .unwrap();
+            assert!(op.is_ensure() && want.contains(&(src_new, op.key().dst)));
+            assert_eq!(
+                closing_after_restart(&edge)
+                    .into_iter()
+                    .collect::<std::collections::HashSet<_>>(),
+                want
+            );
+            assert_eq!(*noted.get_or_insert_with(file), file(), "a single write");
+            op.ack_ok();
+        }
+        recheck.await.unwrap();
+        assert!(closing_after_restart(&edge).is_empty(), "the allows list it");
     }
 
     /// What `allows.json` says must still be closed.
