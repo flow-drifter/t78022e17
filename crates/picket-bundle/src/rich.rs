@@ -150,6 +150,8 @@ pub struct RichBuilder {
     /// Reclaimed slots, reused lowest first.
     free_rules: BTreeSet<u32>,
     free_sets: BTreeSet<u32>,
+    /// Keeps nothing ([`Self::discarding`]).
+    discards: bool,
 }
 
 /// Heap bytes owned exclusively by one materialized [`RichRule`] (excluding shared entity tries
@@ -296,6 +298,14 @@ impl RichBuilder {
         RichBuilder::default()
     }
 
+    /// A builder that keeps no rules and gives every set the index 0, for a bundle without a `rich.json`.
+    pub fn discarding() -> Self {
+        Self {
+            discards: true,
+            ..Self::default()
+        }
+    }
+
     /// A builder seeded with the previous head's `rich.json`, for every other build (incremental,
     /// or a per-shard compaction): every rule and set keeps its index, so the `rich_idx` of keys
     /// and runs the build doesn't touch stays valid against the new segment. Empty slots (from
@@ -421,6 +431,9 @@ impl RichBuilder {
 
     /// Interns a set of rules (order doesn't matter: rewrites are ordered by their `order`).
     pub fn set(&mut self, rules: &[RichRule]) -> u32 {
+        if self.discards {
+            return 0;
+        }
         let mut ids: Vec<u32> = rules.iter().map(|r| self.rule(r)).collect();
         ids.sort_unstable();
         ids.dedup();

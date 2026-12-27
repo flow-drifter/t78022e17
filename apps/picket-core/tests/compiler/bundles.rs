@@ -4302,6 +4302,38 @@ async fn rules_on_public_suffixes_are_kept_up_to_a_limit_for_each_feed() {
     assert_eq!(a.details["at_least"], false);
 }
 
+/// Nothing reads the conditions of a reference bundle's rules as the edge would hold them: its build
+/// keeps none, so a list of them takes no memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reference_bundle_keeps_no_sets_of_conditions() {
+    let c = core().await;
+    manual_feed(&c, "rc", json!({})).await;
+    save(
+        &c,
+        "rc",
+        "||a.example^$denyallow=x.a.example\n||b.example^$denyallow=y.b.example\n",
+    )
+    .await;
+    for (bundle, purpose) in [("rc1", "reference"), ("rc2", "block")] {
+        put_entity(
+            &c,
+            "bundles",
+            bundle,
+            json!({"id": bundle, "name": bundle, "purpose": purpose, "feeds": [{"feed": "rc"}]}),
+        )
+        .await;
+        build(&c, bundle).await;
+    }
+    let values = |bundle: &str| -> Vec<_> {
+        let rows = c.state.keys.head_rows(bundle).unwrap();
+        rows.into_iter().map(|r| r.2).collect()
+    };
+    let (reference, block) = (values("rc1"), values("rc2"));
+    assert_eq!((reference.len(), block.len()), (2, 2));
+    assert_ne!(block[0], block[1], "each rule has a set of its own");
+    assert_eq!(reference[0], reference[1], "no sets");
+}
+
 /// #1345: the rules of a feed that cancel rules of other feeds raise one warning per (bundle,
 /// feed) with the counts and a preview, most cancelled first, the full list behind it paginated;
 /// its summary follows the rules while open; a hand resolve holds until a cancelling rule it

@@ -963,6 +963,8 @@ impl BuildJob {
         // the exact orders follow in the order phase.
         let last_digest = state_digest(&row);
         let rich = match (&prev, mode) {
+            // Nothing reads the conditions of its rules from the key set.
+            _ if !spec.has_edge_bundle() => RichBuilder::discarding(),
             (Some(p), Mode::Full | Mode::Incremental) => {
                 RichBuilder::from_previous(&p.rich_bytes).map_err(|e| anyhow!("previous rich.json: {e}"))?
             }
