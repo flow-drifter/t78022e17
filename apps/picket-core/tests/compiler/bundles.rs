@@ -1914,7 +1914,8 @@ async fn a_save_can_review_the_broad_blocks_it_makes_effective() {
         &c,
         "rb",
         "||net^\n|org^\n||co.uk^\n||www.co.uk^\n||city.kawasaki.jp^\n||any.kawasaki.jp^\n||github.io^\n\
-         ||*^$dnstype=AAAA\n||biz^\n||biz^$badfilter\n||sch.uk^\n",
+         ||*^$dnstype=AAAA\n||biz^\n||biz^$badfilter\n||sch.uk^\n\
+         ||*.*^\n||*.*^$badfilter\n",
     )
     .await;
     save(&c, "rc", "8.0.0.0/8\n192.0.2.0/24\n").await;
