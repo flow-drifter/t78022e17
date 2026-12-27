@@ -42,6 +42,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use anyhow::{Context, Result, anyhow, bail};
 use picket_bundle::alloc::{Cost, KeyLive, RangeLive};
 use picket_bundle::checksum::SetChecksum;
+use picket_bundle::compile::CompiledPattern;
 use picket_bundle::delta::DeltaInput;
 use picket_bundle::hash::KeyHash;
 use picket_bundle::head::{
@@ -109,6 +110,8 @@ pub struct PatternOutcome {
     pub digest: String,
     pub classes: Vec<IpPatternClass>,
     pub count: usize,
+    /// Those that no lookup finds, for whatever limit, though nothing in their feed cancels them.
+    pub(super) left_out: LeftOut,
 }
 
 /// Where assembly stands.
@@ -506,12 +509,28 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
                     })
                     .collect();
                 let mappings = crate::util::sat_i64(view.host_mappings(c)?);
-                let over = LeftOut::of(&compiled.rows, &compiled.admission.over_budget);
-                let past: Vec<usize> = compiled.admission.past_limits.iter().map(|p| p.0).collect();
-                let past = (
-                    LeftOut::of(&compiled.rows, &past),
-                    Advice::of(&compiled.admission),
+                let adm = &compiled.admission;
+                let past: Vec<usize> = adm.past_limits.iter().map(|p| p.0).collect();
+                // Rules past the number of patterns are why the alert is critical, so it is about their feed.
+                let is_past_count = |p: &&(usize, WorkLimit)| p.1 == WorkLimit::Count;
+                let past_count: Vec<usize> = adm
+                    .past_limits
+                    .iter()
+                    .filter(is_past_count)
+                    .map(|p| p.0)
+                    .collect();
+                // Not those that a rule of their own feed cancels, which the admission lists too.
+                let is_lost = |p: &&CompiledPattern| {
+                    use PatternAdmit::{OverBudget, PastLimit, TooLarge};
+                    matches!(p.admit, OverBudget | PastLimit | TooLarge)
+                };
+                let lost: Vec<usize> = compiled.patterns.iter().filter(is_lost).map(|p| p.rule).collect();
+                let left_out = (
+                    LeftOut::of(&compiled.rows, &adm.over_budget, &[]),
+                    LeftOut::of(&compiled.rows, &past, &past_count),
+                    LeftOut::of(&compiled.rows, &lost, &[]),
                 );
+                let advice = Advice::of(adm);
                 let large: Vec<String> = compiled
                     .admission
                     .too_large
@@ -526,8 +545,8 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
                     counts,
                     bad,
                     mappings,
-                    over,
-                    past,
+                    left_out,
+                    advice,
                     (compiled.admission.too_large.len(), large),
                 ))
             })();
@@ -547,7 +566,7 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
             .await?;
         ctx.findings.major_sites = found.unwrap_or_default();
     }
-    let (inputs, classes, counts, bad, mappings, over, (past, advice), large) = res?;
+    let (inputs, classes, counts, bad, mappings, (over, past, left_out), advice, large) = res?;
     let count = inputs.len();
     ctx.counts.badfiltered += counts.badfiltered;
     ctx.counts.entity_refused += counts.entity_refused;
@@ -638,35 +657,43 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
         digest,
         classes,
         count,
+        left_out,
     });
     Ok(())
 }
 
 /// The patterns that a build leaves out for one reason.
-#[derive(Default)]
-struct LeftOut {
-    count: usize,
-    /// The first few.
-    sample: Vec<String>,
+#[derive(Clone, Debug, Default)]
+pub(super) struct LeftOut {
+    pub count: usize,
+    /// The first few of that feed.
+    pub sample: Vec<String>,
     /// The feed that has most of them, how many, and how many patterns it has in all.
     most: Option<(String, usize, usize)>,
 }
 
 impl LeftOut {
-    /// `ids`: their places in `rows`, the bundle's patterns.
-    fn of(rows: &[Row], ids: &[usize]) -> LeftOut {
-        let left_out = || ids.iter().filter_map(|i| rows.get(*i));
+    /// `ids`: their places in `rows`, the bundle's patterns. The feed is the one with most of those in
+    /// `first`, when there are any.
+    fn of(rows: &[Row], ids: &[usize], first: &[usize]) -> LeftOut {
+        let first = if first.is_empty() { ids } else { first };
         let mut feeds: BTreeMap<&str, usize> = BTreeMap::new();
-        for r in left_out() {
+        for r in first.iter().filter_map(|i| rows.get(*i)) {
             *feeds.entry(&r.feed).or_default() += 1;
         }
-        let most = feeds.into_iter().max_by_key(|(_, n)| *n).map(|(feed, n)| {
+        let most = feeds.into_iter().max_by_key(|(_, n)| *n).map(|(feed, _)| {
+            let n = ids
+                .iter()
+                .filter(|i| rows.get(**i).is_some_and(|r| r.feed == feed));
             let own = |r: &&Row| r.feed == feed && (!r.rule.is_badfilter() || r.rule.is_rewrite());
-            (feed.to_string(), n, rows.iter().filter(own).count())
+            (feed.to_string(), n.count(), rows.iter().filter(own).count())
         });
         LeftOut {
             count: ids.len(),
-            sample: left_out()
+            sample: first
+                .iter()
+                .filter_map(|i| rows.get(*i))
+                .filter(|r| most.as_ref().is_some_and(|m| m.0 == r.feed))
                 .take(5)
                 .map(|r| crate::util::sanitize_for_message(&r.order.key, 1024))
                 .collect(),
@@ -675,7 +702,7 @@ impl LeftOut {
     }
 
     /// For the end of an alert's title.
-    fn whose(&self) -> String {
+    pub fn whose(&self) -> String {
         self.most.as_ref().map_or(String::new(), |(feed, n, all)| {
             format!(", {n} of the {all} of feed {feed}")
         })

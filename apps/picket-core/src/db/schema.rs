@@ -227,7 +227,7 @@ pub struct Schema {
 /// `observed_run`, `replayed_at`); a feed counts the entries no replay could check
 /// (`feed_state.unreprocessed_*`).
 /// Version 87: `bundle_versions.compiler` and `left_out` say how a version read its feeds' rules
-/// and how many exceptions it couldn't apply.
+/// and how many of them it couldn't apply.
 /// Version 89: `bundle_cancellers.scan_cut` tells which rules an incomplete scan didn't check in full.
 /// Version 90: a name with conditions is in a segment's section of other rules, not among the plain names.
 /// Version 91: `bundle_cancellers.unsupported` tells a block bundle's exceptions that no block can carry
@@ -1320,8 +1320,8 @@ CREATE TABLE bundle_versions (
     -- compiler: the compiler version that read the feeds' rules (compiler::spec). Another may read
     -- the same rows otherwise, so replay takes only versions of its own.
     compiler INTEGER NOT NULL,
-    -- left_out: the exceptions a block bundle's version couldn't apply (docs/decisions/0310), so it
-    -- blocks more than its feeds alone would; such a version excludes no name from lookups.
+    -- left_out: the exceptions and other rules a version couldn't apply (docs/decisions/0310), so it
+    -- blocks more or less than its feeds alone would; it can't become a lookup exclusion.
     left_out INTEGER NOT NULL DEFAULT 0,
     -- last_used_at: when retention last saw the version in use (current, pinned, or active or
     -- previous on an edge), at first when it was published.

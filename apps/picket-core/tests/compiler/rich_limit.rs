@@ -335,6 +335,12 @@ async fn combinations_of_conditions_take_room() {
         .find(|a| a.dedupe_key.ends_with(":too_many_conditions"))
         .unwrap();
     assert_eq!(alert.details["count"], compiled.past_rich.len());
+    // It can't be a lookup exclusion.
+    let count = |db: &rusqlite::Connection| {
+        let sql = "SELECT left_out FROM bundle_versions WHERE bundle_id = 'rb'";
+        Ok::<i64, anyhow::Error>(db.query_row(sql, [], |r| r.get(0))?)
+    };
+    assert!(c.state.db.read(count).await.unwrap() > 0);
 }
 
 /// What a bundle leaves out is found once for its feeds as they are, for its build and for every question about a

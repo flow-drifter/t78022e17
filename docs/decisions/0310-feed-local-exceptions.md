@@ -191,7 +191,10 @@ that its feeds don't block. One with more exceptions than the scan takes (20,000
 So does one with an exception pattern that no block can carry and that may match an address, if its feed blocks
 a range of the same family (IPv4 or IPv6) with a lower priority, whatever the range, and the clients and
 query types of the two.
-A build that would make an exclusion one is refused. The refusal names the first few exceptions. No
+A bundle that leaves out other rules for one of its limits (on patterns, rules with conditions or
+`$denyallow` entities) can't be a lookup exclusion either: names that its feeds block could then be sent to
+the lookup provider.
+A build that would make an exclusion one is refused. The refusal names the first few of what is left out. No
 feed's changes reach the bundle until a build passes again.
 
 Core's own scope checks read a block bundle as its **published version**, its definition and feed
