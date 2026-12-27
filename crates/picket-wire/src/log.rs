@@ -9,6 +9,7 @@ use picket_api::logs::{Decision, MatchKind};
 
 use crate::answer::AnswerFacts;
 use crate::name::WireName;
+use crate::types::rtype;
 
 /// The most entries in `answers` and in `targets`.
 pub const PREVIEW_MAX: usize = 4;
@@ -84,12 +85,28 @@ impl Preview {
     }
 }
 
+/// Whether an answer without an error, to a query of type `qtype`, led the client nowhere, as when its
+/// upstream blocks the name: `0.0.0.0` or `::` and no other address (`addrs`, HTTPS/SVCB hints included)
+/// or target. An HTTPS or SVCB answer without any counts as well: the A and AAAA answers beside it tell.
+/// The one rule for what raises `category_answered`, on the edge and core.
+pub fn leads_nowhere(qtype: u16, addrs: impl IntoIterator<Item = IpAddr>, has_target: bool) -> bool {
+    let mut addrs = addrs.into_iter().peekable();
+    if has_target {
+        return false;
+    }
+    if addrs.peek().is_none() {
+        return matches!(qtype, rtype::HTTPS | rtype::SVCB);
+    }
+    addrs.all(picket_api::is_unspecified)
+}
+
 /// A real answer whose name a lookup provider's Block could concern: what the edge sends
 /// `check` records for (a profile's `checks.answers`, decision record 0042) and what core checks
 /// against Blocks (core.md §7 `category_answered`), the one rule for both.
 /// [`picket_api::logs::real_answer`] (`reason` the record's `(step, kind)`), for a name that
 /// isn't a private-range reverse name ([`crate::reverse::is_private_reverse`]): their PTR
-/// answers come from the LAN, never from a name a provider blocks.
+/// answers come from the LAN, never from a name a provider blocks. An answer that
+/// [`leads_nowhere`] is none; the caller, which has its values, leaves it out.
 pub fn checked_answer(
     decision: Decision,
     reason: Option<(u8, MatchKind)>,
@@ -105,6 +122,22 @@ pub fn checked_answer(
 mod tests {
     use super::*;
     use crate::answer::{AddrSource, AnswerAddr};
+
+    /// An answer leads nowhere with only `0.0.0.0` and `::`, mapped or not, or for HTTPS and SVCB with
+    /// nothing at all. One address or target is enough.
+    #[test]
+    fn answers_of_a_blocking_upstream_lead_nowhere() {
+        let nowhere = |qtype, addrs: &[&str], target| {
+            leads_nowhere(qtype, addrs.iter().map(|a| a.parse().unwrap()), target)
+        };
+        assert!(nowhere(rtype::A, &["0.0.0.0"], false));
+        assert!(nowhere(rtype::AAAA, &["::", "::ffff:0.0.0.0"], false));
+        assert!(nowhere(rtype::HTTPS, &[], false) && nowhere(rtype::SVCB, &[], false));
+        assert!(!nowhere(rtype::A, &["0.0.0.0", "192.0.2.1"], false));
+        assert!(!nowhere(rtype::A, &["127.0.0.1"], false));
+        assert!(!nowhere(rtype::A, &[], false) && !nowhere(rtype::TXT, &[], false));
+        assert!(!nowhere(rtype::HTTPS, &["192.0.2.1"], false) && !nowhere(rtype::HTTPS, &[], true));
+    }
 
     /// The checked-answer rule: a managed name the edge answered, a forward zone's name and a
     /// private-range reverse name are left out; a public reverse name is checked.

@@ -100,7 +100,9 @@ record of their own that carries only what the checks use.
   block (`picket_wire::log::checked_answer`, the rule for `q` and `check` records alike): not a
   managed name the edge answered itself (step 0 `local`) or a forward zone's (step 0 `forward`),
   which Picket never filters, nor a private-range reverse name,
-  whose PTR answers come from the LAN.
+  whose PTR answers come from the LAN. Nor is one that leads nowhere (`picket_wire::log::leads_nowhere`):
+  only `0.0.0.0` or `::`, as an upstream answers for a name it blocks, or an HTTPS or SVCB answer
+  without an address or a target.
 - **Evidence**: a `category_answered` alert for a recorded answer gets an evidence rule. Its details
   say `evidence_retained`, true only when such a profile has `query_log: all` (`query_log: blocked_and_problems` keeps
   only some real answers: rewrites, answers whose sync lookup failed or whose on-disk lookup was
