@@ -96,6 +96,20 @@ fn keep_owner(fd: &impl AsFd, dir: &OwnedFd, name: &str) -> io::Result<()> {
     if crate::users::is_root() { kept } else { Ok(()) }
 }
 
+/// Runs synchronous work (writes, fsync, waiting for a lock held during one) without stalling the
+/// runtime's other tasks: on a multi-thread runtime the scheduler moves them off this worker
+/// meanwhile. The caller waits for it, so unlike with a detached job nothing overtakes it and no
+/// cancelled task leaves it running.
+pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
+    let multi = tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    if multi {
+        tokio::task::block_in_place(f)
+    } else {
+        f()
+    }
+}
+
 /// Options for [`atomic_write_at`]. Without an `owner`, a file that is replaced keeps the one it has.
 #[derive(Clone, Copy, Debug)]
 pub struct WriteOpts {

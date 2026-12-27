@@ -55,7 +55,7 @@ use tokio_rustls::TlsAcceptor;
 use crate::conditions::Source;
 use crate::controller::client::ControllerClient;
 use crate::edge::Edge;
-use crate::fsutil::{self, WriteOpts};
+use crate::fsutil::{self, WriteOpts, blocking};
 
 mod former;
 pub mod remove;
@@ -406,14 +406,18 @@ impl ClientCertVerifier for ApCertVerifier {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        self.certs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .report_name(&hex_lower(&sha256(end_entity)))
-            .map(|_| ClientCertVerified::assertion())
-            .ok_or(rustls::Error::InvalidCertificate(
-                CertificateError::ApplicationVerificationFailure,
-            ))
+        let fingerprint = hex_lower(&sha256(end_entity));
+        // A write of the store holds the lock while it syncs.
+        blocking(|| {
+            self.certs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .report_name(&fingerprint)
+        })
+        .map(|_| ClientCertVerified::assertion())
+        .ok_or(rustls::Error::InvalidCertificate(
+            CertificateError::ApplicationVerificationFailure,
+        ))
     }
 
     fn verify_tls12_signature(
@@ -656,10 +660,13 @@ pub(crate) fn sanitize_and_pin_report(raw: &[u8], report_name: &str) -> Result<V
 
 impl ReceiverState {
     fn report_name(&self, fingerprint: &str) -> Option<String> {
-        self.certs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .report_name(fingerprint)
+        // As in the handshake.
+        blocking(|| {
+            self.certs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .report_name(fingerprint)
+        })
     }
 
     /// `fingerprint` is that of the certificate the client proved to hold. It is looked up again
@@ -719,7 +726,7 @@ impl ReceiverState {
             return reply(StatusCode::BAD_REQUEST, "");
         };
         let dest = self.reports_dir.join(format!("{report_name}.json"));
-        if let Err(e) = fsutil::atomic_write(&dest, &pinned, WriteOpts::mode(0o644)) {
+        if let Err(e) = blocking(|| fsutil::atomic_write(&dest, &pinned, WriteOpts::mode(0o644))) {
             tracing::warn!(error = %crate::diag::cap(e), "failed storing AP guard report");
             return reply(StatusCode::INTERNAL_SERVER_ERROR, "");
         }
@@ -1218,7 +1225,7 @@ async fn ensure_verified_host_key(
         key_lines
     };
 
-    upsert_known_host_alias(known_hosts, &target.mac, alias, &lines_to_pin)?;
+    blocking(|| upsert_known_host_alias(known_hosts, &target.mac, alias, &lines_to_pin))?;
     Ok(())
 }
 
@@ -1408,7 +1415,7 @@ async fn run_ssh_command(
     stdin_bytes: &[u8],
 ) -> Result<()> {
     validate_ssh_user(&auth.user, "SSH username")?;
-    let askpass = auth.password.as_deref().map(TempAskpass::create).transpose()?;
+    let askpass = blocking(|| auth.password.as_deref().map(TempAskpass::create).transpose())?;
     let mut cmd = tokio::process::Command::new("ssh");
     cmd.kill_on_drop(true);
     cmd.args([
@@ -1638,12 +1645,13 @@ async fn fetch_verified_guard_binary(
         Ok(())
     };
 
-    if let (Ok(m), Ok(s), Ok(b)) = (
-        fsutil::read_bounded(&manifest_path, picket_release::MAX_MANIFEST),
-        fsutil::read_bounded(&sig_path, picket_release::MAX_SIGNATURE),
-        fsutil::read_bounded(&bin_path, picket_release::MAX_BINARY),
-    ) && verify_triplet(&m, &s, &b).is_ok()
-    {
+    let cached = blocking(|| {
+        let m = fsutil::read_bounded(&manifest_path, picket_release::MAX_MANIFEST).ok()?;
+        let s = fsutil::read_bounded(&sig_path, picket_release::MAX_SIGNATURE).ok()?;
+        let b = fsutil::read_bounded(&bin_path, picket_release::MAX_BINARY).ok()?;
+        verify_triplet(&m, &s, &b).is_ok().then_some(b)
+    });
+    if let Some(b) = cached {
         return Ok(b);
     }
 
@@ -1674,10 +1682,13 @@ async fn fetch_verified_guard_binary(
     verify_triplet(&manifest_bytes, &sig_bytes, &bin_bytes)?;
 
     tokio::fs::create_dir_all(&cache_dir).await?;
-    fsutil::atomic_write(&manifest_path, &manifest_bytes, WriteOpts::mode(0o600))?;
-    fsutil::atomic_write(&sig_path, &sig_bytes, WriteOpts::mode(0o600))?;
-    fsutil::atomic_write(&bin_path, &bin_bytes, WriteOpts::mode(0o600))?;
-    prune_old_cached_binaries(&base_dir.join("bin"), &offer.manifest_blake3);
+    blocking(|| -> std::io::Result<()> {
+        fsutil::atomic_write(&manifest_path, &manifest_bytes, WriteOpts::mode(0o600))?;
+        fsutil::atomic_write(&sig_path, &sig_bytes, WriteOpts::mode(0o600))?;
+        fsutil::atomic_write(&bin_path, &bin_bytes, WriteOpts::mode(0o600))?;
+        prune_old_cached_binaries(&base_dir.join("bin"), &offer.manifest_blake3);
+        Ok(())
+    })?;
     Ok(bin_bytes.to_vec())
 }
 
@@ -1785,9 +1796,12 @@ async fn start_receiver(
     report_url: String,
 ) -> Result<ActiveReceiver> {
     tokio::fs::create_dir_all(rep_dir).await?;
-    let certs = Arc::new(Mutex::new(CertStore::load(base_dir.join(CERTS_FILE))?));
-    let identity =
-        load_or_create_listener_tls(base_dir, report_host(&report_url).as_deref(), Arc::clone(&certs))?;
+    let (certs, identity) = blocking(|| -> Result<_> {
+        let certs = Arc::new(Mutex::new(CertStore::load(base_dir.join(CERTS_FILE))?));
+        let host = report_host(&report_url);
+        let identity = load_or_create_listener_tls(base_dir, host.as_deref(), Arc::clone(&certs))?;
+        Ok((certs, identity))
+    })?;
     let pin_sha256 = identity.pin_sha256.clone();
 
     let listener = TcpListener::bind(listen)
@@ -1891,7 +1905,7 @@ pub async fn run(edge: Arc<Edge>, cfg: ApGuardConfig) -> Result<()> {
                             {
                                 deploy_state.last_listen = Some(listen);
                                 deploy_state.last_report_url = Some(report_url);
-                                if let Err(e) = deploy_state.save(&state_path) {
+                                if let Err(e) = blocking(|| deploy_state.save(&state_path)) {
                                     tracing::warn!(
                                         error = %crate::diag::cap_chain(&e),
                                         "saving AP guard listener state failed"
@@ -2033,7 +2047,7 @@ fn compute_retry_backoff(prev_failures: u32) -> (u32, Instant) {
 async fn prune_former_targets(ctx: &mut ReconcileCtx<'_>, targets: &[ApGuardTarget]) {
     let active_macs: BTreeSet<&str> = targets.iter().map(|t| t.mac.as_str()).collect();
     // Written before anything is dropped, so no failure or restart in between loses an AP.
-    if let Err(e) = former::mark(ctx, targets) {
+    if let Err(e) = blocking(|| former::mark(ctx, targets)) {
         tracing::warn!(error = %crate::diag::cap_chain(&e), "recording former AP guard targets failed");
         return;
     }
@@ -2049,13 +2063,13 @@ async fn prune_former_targets(ctx: &mut ReconcileCtx<'_>, targets: &[ApGuardTarg
         .map(String::as_str)
         .chain(active_macs.iter().copied())
         .collect();
-    prune_known_hosts(ctx.known_hosts, &known);
-    if let Err(e) = ctx
-        .certs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .retain_macs(&active_macs)
-    {
+    blocking(|| prune_known_hosts(ctx.known_hosts, &known));
+    if let Err(e) = blocking(|| {
+        ctx.certs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain_macs(&active_macs)
+    }) {
         tracing::warn!(error = %crate::diag::cap_chain(&e), "revoking removed AP guard certificates failed");
     }
     let had_stale = ctx
@@ -2227,11 +2241,12 @@ async fn execute_ap_deploy(
     let alias = host_key_alias(&target.mac, target.device_id.as_deref());
     let live_dev = verify_live_authority_and_device(ctx.edge, target).await?;
     ensure_verified_host_key(ctx.edge, target, &live_dev, ctx.known_hosts, &alias).await?;
-    let cert = ctx
-        .certs
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .ensure(&target.mac, target.device_id.as_deref(), report_name)?;
+    let cert = blocking(|| {
+        ctx.certs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .ensure(&target.mac, target.device_id.as_deref(), report_name)
+    })?;
     let cfg_json = render_ap_guard_config(ctx.report_url, report_name, ctx.pin_sha256);
     let cfg_bytes = serde_json::to_vec_pretty(&cfg_json)?;
     deploy_ap_over_ssh(
@@ -2277,7 +2292,7 @@ async fn record_ap_deploy_outcome(
                     former: None,
                 },
             );
-            if let Err(e) = ctx.deploy_state.save(ctx.state_path) {
+            if let Err(e) = blocking(|| ctx.deploy_state.save(ctx.state_path)) {
                 tracing::warn!(error = %crate::diag::cap_chain(&e), "saving AP guard deploy state failed");
             }
             let mac = target.mac.clone();
@@ -2980,6 +2995,7 @@ mod tests {
         pin: [u8; 32],
         certs: Arc<Mutex<CertStore>>,
         server: tokio::task::JoinHandle<()>,
+        state: Arc<ReceiverState>,
     }
 
     impl Drop for Receiver {
@@ -3026,7 +3042,8 @@ mod tests {
             Self {
                 addr: listener.local_addr().unwrap(),
                 pin: picket_unifi::client::parse_pin_sha256(&id.pin_sha256).unwrap(),
-                server: tokio::spawn(serve_receiver(listener, id.tls, state)),
+                server: tokio::spawn(serve_receiver(listener, id.tls, Arc::clone(&state))),
+                state,
                 dir,
                 certs,
             }
@@ -3103,6 +3120,26 @@ mod tests {
         })
     }
 
+    /// One with a single worker, where a task that keeps its thread holds up every other.
+    fn one_worker() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Runs `test` on a current-thread runtime, and on the worker of a multi-thread one.
+    pub(super) fn on_both_runtimes<F: Future<Output = ()> + Send + 'static>(test: fn() -> F) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(test());
+        let rt = one_worker();
+        rt.block_on(rt.spawn(test())).unwrap();
+    }
+
     /// Reports over `tls`; the reply's status line, or nothing if the connection just ends.
     async fn report(mut tls: TlsClient) -> String {
         let body = report_body().to_string();
@@ -3128,8 +3165,12 @@ mod tests {
         String::from_utf8(got).unwrap().trim().to_owned()
     }
 
-    #[tokio::test]
-    async fn a_report_is_stored_under_the_name_its_certificate_belongs_to() {
+    #[test]
+    fn a_report_is_stored_under_the_name_its_certificate_belongs_to() {
+        on_both_runtimes(stores_reports);
+    }
+
+    async fn stores_reports() {
         let r = Receiver::start().await;
         for mac in [AP1, AP2] {
             let cert = r.cert(mac);
@@ -3170,8 +3211,12 @@ mod tests {
         assert_eq!(report(r.connect(&cfg).await).await, "HTTP/1.1 200 OK");
     }
 
-    #[tokio::test]
-    async fn a_revoked_certificate_stops_working_at_once_on_open_and_resumed_connections() {
+    #[test]
+    fn a_revoked_certificate_stops_working_at_once_on_open_and_resumed_connections() {
+        on_both_runtimes(revokes_a_certificate);
+    }
+
+    async fn revokes_a_certificate() {
         const REFUSED: &str = "HTTP/1.1 401 Unauthorized";
         let r = Receiver::start().await;
         let cert = r.cert(AP1);
@@ -3214,6 +3259,47 @@ mod tests {
         assert_eq!(report(r.connect(&other).await).await, "HTTP/1.1 200 OK");
         r.certs.lock().unwrap().restore(AP1, cert).unwrap();
         assert_eq!(report(r.connect(&anew).await).await, "HTTP/1.1 200 OK");
+    }
+
+    /// A write of the certificates holds their lock while it syncs.
+    #[test]
+    fn waiting_for_the_certificates_holds_up_no_other_task() {
+        type Lookup = Box<dyn FnOnce() -> bool + Send>;
+        let rt = one_worker();
+        let r = rt.block_on(Receiver::start());
+        let cert = CertificateDer::from_pem_slice(r.cert(AP1).certificate_pem.as_bytes()).unwrap();
+        let fingerprint = r.cert(AP1).fingerprint;
+        let verifier = ApCertVerifier {
+            certs: Arc::clone(&r.certs),
+            algs: rustls::crypto::aws_lc_rs::default_provider().signature_verification_algorithms,
+        };
+        let state = Arc::clone(&r.state);
+        let lookups: [(&str, Lookup); 2] = [
+            (
+                "handshake",
+                Box::new(move || {
+                    let now = UnixTime::since_unix_epoch(Duration::ZERO);
+                    verifier.verify_client_cert(&cert, &[], now).is_ok()
+                }),
+            ),
+            (
+                "report",
+                Box::new(move || state.report_name(&fingerprint).is_some()),
+            ),
+        ];
+        for (what, found) in lookups {
+            let held = r.certs.lock().unwrap();
+            let (done, other) = std::sync::mpsc::channel();
+            let lookup = rt.spawn(async move {
+                // Queued on this only worker, which the lookup then keeps or gives away.
+                tokio::spawn(async move { done.send(()).unwrap() });
+                found()
+            });
+            let went_on = other.recv_timeout(Duration::from_secs(30)).is_ok();
+            drop(held);
+            assert!(went_on, "{what}");
+            assert!(rt.block_on(lookup).unwrap(), "{what}");
+        }
     }
 
     #[tokio::test]

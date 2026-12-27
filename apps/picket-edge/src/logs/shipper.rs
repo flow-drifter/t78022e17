@@ -35,6 +35,8 @@ use tokio::time::Instant;
 use picket_api::edge_config::LoggingConfig;
 use picket_api::time::Timestamp;
 
+use crate::fsutil::blocking;
+
 use super::spool::{self, Head, Limits, Line, LineKind, SegContent, SegKey, Spool, SpoolEnv};
 use super::{Answer, Class, Delivery, DropCounters, DropReason, Entry, HeaderGen, ProducerRx};
 
@@ -117,18 +119,6 @@ impl LogControl {
     pub fn core_reachable(&self) {
         self.retry_now.store(true, Ordering::Relaxed);
         self.wake.notify_one();
-    }
-}
-
-/// Runs synchronous spool work (gzip, writes, fsync, deletes) without stalling the runtime's
-/// other tasks: on a multi-thread runtime the scheduler moves them off this worker meanwhile.
-fn blocking<R>(f: impl FnOnce() -> R) -> R {
-    let multi = tokio::runtime::Handle::try_current()
-        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-    if multi {
-        tokio::task::block_in_place(f)
-    } else {
-        f()
     }
 }
 
