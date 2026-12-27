@@ -267,8 +267,9 @@ def run_tool(tool, directory, root):
 
 
 def npm_install(root):
+    # Up to four installs of a few seconds share the job's 10 minutes with the other checks.
     subprocess.run(["npm", "ci", "--prefix", root, "--ignore-scripts", "--prefer-offline",
-                    "--no-audit", "--no-fund"], check=True, env=report.public_env())
+                    "--no-audit", "--no-fund"], check=True, env=report.public_env(), timeout=60)
 
 
 def compare_usage(result, scope, baseline):
@@ -278,7 +279,7 @@ def compare_usage(result, scope, baseline):
             try:
                 npm_install(baseline / directory)
                 npm_install(Path(directory))
-            except (OSError, subprocess.CalledProcessError):
+            except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
                 result.errors.add(f"{directory} install")
                 continue
         for tool in tools:

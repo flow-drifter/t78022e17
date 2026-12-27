@@ -56,7 +56,7 @@ jobs:
           # Pre-install the pinned Rust toolchain sequentially before parallel `cargo metadata` calls.
           cargo --version
           for root in tools/dependency-health ui browser-extension; do
-            npm ci --prefix "$root" --ignore-scripts --prefer-offline --no-audit --no-fund
+            (cd "$root" && "$GITHUB_WORKSPACE/scripts/npm-ci.sh")
           done
 
       - name: Report local inventory

@@ -90,8 +90,8 @@ jobs:
       - name: Install Knip
         if: needs.metadata.outputs.scope != 'rust'
         continue-on-error: true
-        working-directory: head
-        run: npm ci --prefix tools/dependency-health --ignore-scripts --prefer-offline --no-audit --no-fund
+        working-directory: head/tools/dependency-health
+        run: ../../scripts/npm-ci.sh
       - name: Compare unused dependencies and ESLint plugins
         id: scan
         working-directory: head
