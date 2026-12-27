@@ -10,7 +10,7 @@ use std::time::Duration;
 use arc_swap::ArcSwapOption;
 use rusqlite::ErrorCode;
 
-use crate::error::CoreError;
+use crate::error::{CoreError, ExitError};
 use crate::state::{AppState, SharedState};
 use crate::store::StoreError;
 
@@ -135,9 +135,26 @@ pub(crate) fn spawn_watch(state: SharedState) {
     });
 }
 
+/// The bytes a running core's check writes.
+const CHECKED: usize = 4096;
+/// Those tried after a start failed: SQLite takes 32 KiB for each database's WAL index as it opens it.
+const NEEDED_TO_START: usize = 128 * 1024;
+
+/// `e`, a failed start's error, with the reason core can't write to `dir` if it can't: SQLite says only
+/// "disk I/O error". Not where another core has the directory (exit 75), or its files forbid a start (78).
+pub fn name_start_failure(dir: &Path, mut e: ExitError) -> ExitError {
+    if e.code == 1
+        && let Err(why) = write_file(dir, NEEDED_TO_START)
+        && let Some(f) = WriteFault::of_io(&why)
+    {
+        e.message = format!("{}\n{}", e.message, f.message());
+    }
+    e
+}
+
 async fn write(s: &AppState) -> anyhow::Result<()> {
     let dir = s.data_dir.clone();
-    tokio::task::spawn_blocking(move || write_file(&dir)).await??;
+    tokio::task::spawn_blocking(move || write_file(&dir, CHECKED)).await??;
     s.db.write(|c| {
         let tx = c.transaction()?;
         let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -148,10 +165,10 @@ async fn write(s: &AppState) -> anyhow::Result<()> {
 }
 
 /// One name for every check: what a stopped core left of it is written over and removed.
-fn write_file(dir: &Path) -> io::Result<()> {
+fn write_file(dir: &Path, bytes: usize) -> io::Result<()> {
     let path = dir.join(".write-test");
     let mut f = std::fs::File::create(&path)?;
-    let written = f.write_all(&[0; 4096]).and_then(|()| f.sync_all());
+    let written = f.write_all(&vec![0; bytes]).and_then(|()| f.sync_all());
     written.and(std::fs::remove_file(&path))
 }
 
@@ -165,9 +182,29 @@ mod tests {
         let left = d.path().join(".write-test");
         std::fs::write(&left, "left").unwrap();
         for _ in 0..2 {
-            write_file(d.path()).unwrap();
+            write_file(d.path(), CHECKED).unwrap();
             assert!(!left.exists());
         }
+    }
+
+    #[test]
+    fn a_failed_start_names_the_disks_fault() {
+        let d = tempfile::tempdir().unwrap();
+        let named = |e: &ExitError| {
+            let named = name_start_failure(d.path(), e.clone());
+            assert_eq!(named.code, e.code);
+            named.message
+        };
+        let failed = ExitError::failed("cannot open core.db: disk I/O error");
+        assert_eq!(named(&failed), failed.message, "the disk takes the file");
+        // A write to it ends as on a full disk.
+        let full = || std::os::unix::fs::symlink("/dev/full", d.path().join(".write-test")).unwrap();
+        full();
+        let want = format!("{}\n{}", failed.message, WriteFault::Full.message());
+        assert_eq!(named(&failed), want);
+        full();
+        let refused = ExitError::config("no marker");
+        assert_eq!(named(&refused), refused.message);
     }
 
     #[test]
