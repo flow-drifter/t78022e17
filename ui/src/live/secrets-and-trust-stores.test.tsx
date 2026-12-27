@@ -361,12 +361,14 @@ describe("Controller impact warnings, gateway delivery details, and trust store 
     const labelInput = await screen.findByLabelText<HTMLInputElement>("Display name");
     fireEvent.change(labelInput, { target: { value: "UniFi Renamed" } });
     expect(screen.queryByText(/controller/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/the key of another service/i)).not.toBeInTheDocument();
 
     // Entering a new value surfaces incomplete controller usage warning + Retry while keeping the draft.
     const rotateInput = screen.getByLabelText<HTMLInputElement>("Rotate secret value");
     fireEvent.change(rotateInput, { target: { value: "rotated-secret" } });
     expect(await screen.findByText("Could not check UniFi controller usage")).toBeInTheDocument();
     expect(rotateInput.value).toBe("rotated-secret");
+    expect(screen.getByText(/the key of another service/i)).toBeInTheDocument();
 
     // Retry recovers both controllers and shows shared-dependency generation renewal warning.
     failControllers = false;

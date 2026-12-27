@@ -763,6 +763,7 @@ fn apply_kind<H: Handler>(
     }
 
     let mut warnings = warnings_for(&after, kind, &id, now);
+    warnings.extend(validate::moved_secrets(&before, &after, kind, &id));
     warnings.extend(cx.notes.into_iter().map(|n| Issue {
         severity: Severity::Warning,
         entity: kind.as_str().into(),

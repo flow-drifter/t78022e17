@@ -207,6 +207,12 @@ config itself carries references, never values.
   held config (see Holds) may name a secret the model no longer references, for example after a
   provider moves to another secret. Its edge keeps getting that value until the hold ends. A
   secret that is deleted is gone, also for a held edge.
+- A value goes by its name to whatever address the edge runs with, and the address and the value are
+  two saves. Under one name, the old service can receive the new key, or the new service the old one;
+  under a new name, the old address keeps the old value until the new config runs. The administrator
+  decides which secret goes where, so Core refuses nothing. It warns (`secret_moved_along`) when a save
+  moves a lookup provider (its module or its URL's origin) or a proxy (its protocol, address or TLS
+  server name) and keeps a secret's name. The Secrets page says the same while a new value is typed.
 - A seal that fails is that edge's alone. More than 256 secrets, or an envelope over 1 MiB,
   holds it as `too_large`. A key that core can't encrypt to holds it as `cannot_seal`. Either
   way the edge keeps its policy and envelope, and every other edge is rendered as usual. Validation

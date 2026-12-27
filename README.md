@@ -239,6 +239,10 @@ replaced but never read back.
   the edge's own key (`identity/secrets.key`, made at first start).
 - **Rotation.** The Secrets page shows a new value as in use on an edge only once that edge
   reports using it.
+- **Another service.** Store its key as a new secret and choose that one: a value goes to whatever
+  address its provider or proxy has at the time, so under the old name the old service can receive
+  the new key, or the new service the old one. When a lookup provider or proxy moves to another
+  address with a secret, Core saves that and says so in a warning.
 - **The edge's key.** `picket-edge secrets-key rotate` makes a new key, and is also the way out of
   an unreadable one. If the key is lost, the edge makes a new one, and core seals the secrets to
   it as soon as the edge reports it.

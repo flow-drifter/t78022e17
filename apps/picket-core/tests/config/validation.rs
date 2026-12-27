@@ -2962,3 +2962,76 @@ fn a_feed_that_covers_subdomains_joins_what_lets_through_only_when_accepted() {
     c.save(EntityKind::Feed, &list("wide", "subdomains"), accept)
         .unwrap();
 }
+
+/// A lookup provider or a proxy that moves to another address with a secret is saved, and the answer
+/// says that the secret goes along.
+#[test]
+fn a_secret_that_moves_along_is_a_warning() {
+    // The secrets that the save's warnings name.
+    fn moved(out: Result<store::Outcome, CoreError>, field: &str) -> Vec<String> {
+        let warnings = out.unwrap().warnings.into_iter();
+        let moved = warnings.filter(|w| w.code == "secret_moved_along").inspect(|w| {
+            assert_eq!((w.severity, w.field.as_deref()), (Severity::Warning, Some(field)));
+        });
+        moved
+            .map(|w| w.message.split('"').nth(1).unwrap().to_owned())
+            .collect()
+    }
+    let mut c = Cfg::new();
+
+    let lookup = |url: &str, secret: &str| {
+        json!({"id": "lp", "name": "LP", "module": "http_json", "config": {"url": url,
+            "headers": {"X-Key": format!("${{secret:{secret}}}")}, "verdict": {"path": "$.risk", "block_if": ">= 7"}}})
+    };
+    let kind = EntityKind::LookupProvider;
+    let first = c.create(kind, lookup("https://a.example/{domain}", "k1"));
+    assert!(moved(first, "config.url").is_empty());
+    for (url, secret, along) in [
+        ("https://A.example:443/v2/{domain}?x=1", "k1", vec![]), // the same address
+        ("https://a.example:8443/{domain}", "k1", vec!["k1"]),
+        ("https://b.example/{domain}", "k1", vec!["k1"]),
+        ("https://c.example/{domain}", "k2", vec![]),
+        ("https://${secret:t1}.c.example/{domain}", "k3", vec![]),
+        ("https://${secret:t1}.d.example/{domain}", "k3", vec!["k3", "t1"]),
+        ("https://${secret:t2}.d.example/{domain}", "k3", vec!["k3"]),
+        ("https://t2.d.example/{domain}", "k3", vec!["k3"]),
+    ] {
+        assert_eq!(
+            moved(c.update(kind, "lp", lookup(url, secret)), "config.url"),
+            along,
+            "{url}"
+        );
+    }
+
+    let proxy = |protocol: &str, address: &str, tls_name: Option<&str>, secrets: Option<(&str, &str)>| {
+        let mut p = json!({"id": "px", "name": "PX", "protocol": protocol, "address": address});
+        if let Some(name) = tls_name {
+            p["tls_server_name"] = json!(name);
+        }
+        if let Some((user, password)) = secrets {
+            p["authentication"] = json!({"username_secret": format!("${{secret:{user}}}"),
+                "password_secret": format!("${{secret:{password}}}")});
+        }
+        p
+    };
+    let kind = EntityKind::Proxy;
+    let both = Some(("u1", "p1"));
+    c.ok(kind, proxy("https", "192.0.2.1:3128", None, both));
+    for (body, along) in [
+        (proxy("https", "192.0.2.1:3128", None, Some(("u1", "p2"))), vec![]),
+        (proxy("https", "192.0.2.2:3128", None, both), vec!["u1"]),
+        (
+            proxy("https", "192.0.2.2:3128", Some("px.example"), both),
+            vec!["u1", "p1"],
+        ),
+        (proxy("http", "192.0.2.2:3128", None, both), vec!["u1", "p1"]),
+        (proxy("http", "192.0.2.3:3128", None, Some(("u2", "p2"))), vec![]),
+        (proxy("http", "192.0.2.4:3128", None, None), vec![]),
+    ] {
+        assert_eq!(
+            moved(c.update(kind, "px", body.clone()), "address"),
+            along,
+            "{body}"
+        );
+    }
+}

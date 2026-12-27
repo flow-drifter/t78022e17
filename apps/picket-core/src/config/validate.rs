@@ -483,6 +483,50 @@ pub fn change_errors(before: &Model, after: &Model, now: Timestamp) -> Vec<Issue
     errors
 }
 
+/// The secrets that a saved lookup provider or proxy took along to another address. Their values go
+/// there once the edges run the change: right for the same service, not for another one.
+pub fn moved_secrets(before: &Model, after: &Model, kind: EntityKind, id: &str) -> Vec<Issue> {
+    // A secret in the host counts by its name.
+    let origin = |p: &LookupProviderDef| {
+        let url = p.config.get("url")?.as_str()?.replace("{domain}", "x");
+        let url = url.replace("${secret:", "secret_").replace('}', "");
+        Some(url::Url::parse(&url).ok()?.origin())
+    };
+    let used = |p: &ProxyDef| -> Vec<String> {
+        let fields = p.authentication.iter().flat_map(ProxyAuth::secret_fields);
+        fields.map(|(_, name)| name.clone()).collect()
+    };
+    let (field, old, mut names) = match kind {
+        EntityKind::LookupProvider => match (before.lookup_providers.get(id), after.lookup_providers.get(id))
+        {
+            (Some(old), Some(new)) if (&old.module, origin(old)) != (&new.module, origin(new)) => {
+                ("config.url", old.secret_refs(), new.secret_refs())
+            }
+            _ => return Vec::new(),
+        },
+        EntityKind::Proxy => match (before.proxies.get(id), after.proxies.get(id)) {
+            (Some(old), Some(new))
+                if (old.protocol, old.address, &old.tls_server_name)
+                    != (new.protocol, new.address, &new.tls_server_name) =>
+            {
+                ("address", used(old), used(new))
+            }
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    names.retain(|name| old.contains(name));
+    names.dedup();
+    let mut o = Out(Vec::new());
+    for name in names {
+        let message = format!(
+            "Secret {name:?} goes along with this change. If this is now another service, store its key as a new secret and choose that one."
+        );
+        o.warn(kind.as_str(), id, Some(field), "secret_moved_along", message);
+    }
+    o.0
+}
+
 fn validate_edges<'a>(m: &Model, edges: impl IntoIterator<Item = &'a str>, now: Timestamp) -> Vec<Issue> {
     let mut o = Out(Vec::new());
     count_rules(m, &mut o);
