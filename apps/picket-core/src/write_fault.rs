@@ -207,6 +207,48 @@ mod tests {
         assert_eq!(named(&refused), refused.message);
     }
 
+    /// The log says once that a fault began, or became another one, and once that it ended, however many
+    /// checks and refused saves there were.
+    #[test]
+    fn a_fault_is_logged_when_it_changes() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        struct Out(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl io::Write for Out {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let to = Arc::clone(&log);
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || Out(Arc::clone(&to)))
+            .finish();
+        let current = Current::default();
+        let full = Some(WriteFault::Full);
+        let read_only = Some(WriteFault::ReadOnly);
+        tracing::subscriber::with_default(subscriber, || {
+            for now in [None, full, full, read_only, read_only, None, None, full] {
+                current.set(now);
+                assert_eq!(current.get(), now);
+            }
+        });
+        let log = String::from_utf8(log.lock().unwrap().clone()).unwrap();
+        let said: Vec<_> = log
+            .lines()
+            .map(|l| match l {
+                l if l.contains(WriteFault::Full.message()) => "full",
+                l if l.contains(WriteFault::ReadOnly.message()) => "read-only",
+                l if l.contains("can write to its data directory again") => "again",
+                l => l,
+            })
+            .collect();
+        assert_eq!(said, ["full", "read-only", "again", "full"]);
+    }
+
     #[test]
     fn each_cause_is_told_from_the_error() {
         let sqlite = |code| {
