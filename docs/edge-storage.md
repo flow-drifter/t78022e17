@@ -115,6 +115,8 @@ after it last reads the socket.
   across locations and runs: when the edge starts before the SSD mounts, a segment written to
   `data_dir` still sorts after the SSD's older backlog. One small write reserves 1,024 segment
   numbers, so the file is written to the eMMC about once per 1 GiB spooled.
+  If the file is missing or damaged, new segments may be sent before the SSD's older ones; none is lost.
+  The edge doesn't list the SSD for the number at a start, because a drive that hangs would hold DNS up.
 - **`unifi-state.json`**: `<data_dir>/unifi-state.json` (mode `0640`) records the UniFi controller
   NAT rules tracked or released by this edge so `picket-edge cleanup-unifi` works even without an
   SSD. Saves skip writing when the on-disk bytes and permissions already match and remove the file
