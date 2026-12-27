@@ -831,6 +831,92 @@ async fn a_broken_top_level_domain_is_one_alert() {
     assert_eq!(alerts, "dnssec_bogus:jp=3");
 }
 
+/// Broken zones below one domain keep alerts of their own, and share the domain's part of the kind. An alert
+/// keeps a bounded number of the validator's answers, however they change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_domains_broken_zones_share_its_part_and_keep_few_answers() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let s = Setup::new(None).await;
+    let r = ui(&s.c, Method::PUT, "/settings")
+        .json(&json!({"dnssec": {"max_per_minute": 10_000}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200, "{}", r.text().await.unwrap());
+    let t = now();
+    let mut w = Arc::into_inner(World::standard()).unwrap();
+    for zone in ["z1.other.test.", "z2.other.test."] {
+        w.zones.push(Zone {
+            apex: name(zone),
+            key: Some(Key::generate()),
+            published: None,
+            ds_key: None,
+            window: (t - 86_400, t + 30 * 86_400),
+            data_window: None,
+            records: vec![],
+        });
+    }
+    let w = Arc::new(w);
+    s.c.state.dnssec.set_trust_anchors(w.anchors());
+    // Every reply about the keys is a new one.
+    let count = AtomicU32::new(0);
+    let changing: Rewrite = Arc::new(move |_, t, m| {
+        if matches!(t, RecordType::DNSKEY | RecordType::DS) {
+            let id = count.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+            let text = Record::from_rdata(name("."), 0, RData::A(A(Ipv4Addr::from(id))));
+            m.additionals.push(text);
+            m.answers.iter_mut().for_each(|r| r.ttl = 0);
+        }
+    });
+    s.c.state
+        .dnssec
+        .set_resolver(Arc::new(Changed(ZoneResolver(w.clone()), changing)));
+    let forged = |qname: &str| {
+        let mut m = w.answer_message(&name("www.test."), RecordType::A);
+        m.queries = vec![Query::query(name(qname), RecordType::A)];
+        let address = RData::A(A(Ipv4Addr::new(203, 0, 113, 9)));
+        m.answers = w.answer_message(&name("www.test."), RecordType::A).answers;
+        m.answers.retain(|r| r.record_type() == RecordType::RRSIG);
+        for r in &mut m.answers {
+            r.name = name(qname);
+            if let RData::DNSSEC(hickory_proto::dnssec::rdata::DNSSECRData::RRSIG(g)) = &r.data {
+                let mut input = g.input().clone();
+                input.signer_name = name(qname).base_name();
+                input.num_labels = name(qname).num_labels();
+                let sig = hickory_proto::dnssec::rdata::RRSIG::from_sig(input, g.sig().to_vec());
+                r.data = RData::DNSSEC(hickory_proto::dnssec::rdata::DNSSECRData::RRSIG(sig));
+            }
+        }
+        m.answers.insert(0, Record::from_rdata(name(qname), 300, address));
+        m
+    };
+    let mut names: Vec<String> = (0..14).map(|i| format!("n{i}.z1.other.test")).collect();
+    names.push("n.z2.other.test".into());
+    let lines = names.iter().flat_map(|n| {
+        let wire = forged(&format!("{n}.")).to_vec().unwrap();
+        s.logged(n, "A", wire, s.c.state.clock.now())
+    });
+    s.post(lines.collect()).await;
+    s.run().await;
+    let alerts: String = s
+        .sql(
+            "SELECT group_concat(dedupe_key || '=' || quota_group || '=' || count, ' ')
+             FROM (SELECT * FROM alerts WHERE kind = 'dnssec_bogus' ORDER BY dedupe_key)",
+        )
+        .await;
+    assert_eq!(
+        alerts,
+        "dnssec_bogus:z1.other.test=other.test=14 dnssec_bogus:z2.other.test=other.test=1"
+    );
+    let kept: i64 = s
+        .sql(
+            "SELECT count(*) FROM alert_evidence_answers e JOIN alerts a ON a.id = e.alert_id
+             WHERE a.dedupe_key = 'dnssec_bogus:z1.other.test' AND source = 'validator'",
+        )
+        .await;
+    assert_eq!(kept, 32);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upstream_servfail_is_a_candidate_never_retried() {
     let s = Setup::new(None).await;

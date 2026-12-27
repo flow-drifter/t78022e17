@@ -80,7 +80,9 @@ unsigned answer from a validating upstream is Insecure, never a failure; the cro
   the outcome is Bogus or Indeterminate though the answer validated when received; the alert
   carries the validator's proof error and the chain answers it used, so an operator can tell.
   Historical chain data is not kept anywhere.
-  An alert names a zone only when that zone holds the
+  An alert keeps up to 32 of the validator's chain answers, the first ones, as far as the shared evidence budget has
+  room. So later ones may be missing though its latest proof error is about them, also when it is raised again after
+  a long time. It names a zone only when that zone holds the
   failing record. What an unverified signature names is not enough for another zone, and mostly not for a public
   suffix (com, github.io): the alert is then about the name.
   Records that came without their signature (#2632: upstreams sometimes leave one out) are asked for up to

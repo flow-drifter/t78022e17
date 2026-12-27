@@ -1486,8 +1486,15 @@ fn raise_bogus_with(
             .unwrap_or_default()
     );
     // The alert's `edge` (core.md §9 record) while one edge's records raised it, none once
-    // several did; keyed on the zone, so it takes no per-edge share.
-    let spec = RaiseSpec::new("dnssec_bogus", Severity::Critical, key, title, details).seen_on_edges(&edges);
+    // several did; keyed on the zone, so it takes no per-edge share. The zones of one domain, any number,
+    // share one.
+    let domain = match zone.as_str() {
+        "." => ".".to_string(),
+        z => crate::psl::grouping_key(z),
+    };
+    let spec = RaiseSpec::new("dnssec_bogus", Severity::Critical, key, title, details)
+        .quota(domain)
+        .seen_on_edges(&edges);
     // The evidence rule (records under the zone) goes in with the raise (core.md §9).
     let rule = crate::logs::evidence::EvidenceRule {
         domain: zone.clone(),
@@ -1499,8 +1506,13 @@ fn raise_bogus_with(
     )
 }
 
-/// Keeps the validator's DNSKEY and DS answers as the alert's evidence (source `validator`),
-/// each charged to the shared evidence budget (core.md §9 `alerts.evidence_total_mib`).
+/// The most DNSKEY and DS answers an alert keeps as evidence: those of two verdicts
+/// ([`validator::MAX_CHAIN_EVIDENCE`]). A zone's operator can change them with each query, and later ones
+/// repeat what the first show.
+const MAX_CHAIN_COPIES: i64 = 32;
+
+/// Keeps the validator's DNSKEY and DS answers as the alert's evidence (source `validator`), at most
+/// [`MAX_CHAIN_COPIES`], each charged to the shared evidence budget (`alerts.evidence_total_mib`).
 fn add_chain_evidence_in(
     cap: &crate::logs::evidence::Capture,
     tx: &rusqlite::Transaction<'_>,
@@ -1515,6 +1527,14 @@ fn add_chain_evidence_in(
         return Ok(());
     };
     for a in &v.chain {
+        let kept: i64 = tx.query_row(
+            "SELECT count(*) FROM alert_evidence_answers WHERE alert_id = ?1 AND source = 'validator'",
+            [id],
+            |r| r.get(0),
+        )?;
+        if kept >= MAX_CHAIN_COPIES {
+            break;
+        }
         let aid = format!(
             "{}:{}:{}",
             a.qtype.to_ascii_lowercase(),
