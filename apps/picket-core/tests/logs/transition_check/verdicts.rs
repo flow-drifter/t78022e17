@@ -326,7 +326,7 @@ async fn truncated_cname_rewrite_ignores_upstream_answer_wire_and_matches_cname_
 /// - `Unknown` verdicts (both live/logged and from a verdict set) block under `fail_mode = closed`
 ///   when `calls_live` is true, and do NOT block on cache-only qtypes (`!calls_live`).
 /// - A cached logged verdict strictly newer than the endpoint's verdict-set entry (preserved in
-///   RAM by `activate_set_base`) conflicting with the set is classified `Indeterminate` instead of
+///   RAM by `drop_superseded`) conflicting with the set is classified `Indeterminate` instead of
 ///   raising a false alert, while an older/equal cached verdict yields to the verdict set.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fail_closed_unknown_and_newer_ram_verdict_vs_verdict_set() {
@@ -497,7 +497,7 @@ async fn fail_closed_unknown_and_newer_ram_verdict_vs_verdict_set() {
     );
     q_ram_block["lookups"] = lookup_item("block", true, newer_at);
 
-    // 6. Older cached Clean does NOT survive `activate_set_base` against newer verdict-set Block,
+    // 6. Older cached Clean does NOT survive `drop_superseded` against newer verdict-set Block,
     //    so allowing it IS caught as a real transition_false_allow.
     let mut q_stale_clean = q_with(
         &s,

@@ -42,7 +42,10 @@ impl BundleManager {
             let active = edge.active();
             let waiting = should_wait_for_disk(edge, &before);
             let source = Arc::clone(edge);
-            let res = tokio::task::spawn_blocking(move || policy(&source, true)).await?;
+            let ssd = edge.storage.ssd.as_ref().filter(|_| edge.storage.ssd_passing());
+            let paths: Vec<_> = ssd.iter().map(|s| s.root.as_path()).collect();
+            let read = move |_: &crate::ssd_jobs::Turn| policy(&source, true);
+            let res = edge.storage.on_disk(&paths, (), read).await?;
             let (err, retry) = match res {
                 // Activation wakes listener reconciliation asynchronously, so the binds can
                 // trail the policy for a moment. The digest and the mask must both describe
@@ -419,6 +422,7 @@ impl Trial {
     pub(crate) async fn wait(&self, edge: &Edge) -> Result<()> {
         loop {
             let trial = self.clone();
+            // semgrep-ok: reads state.json, on internal storage
             if tokio::task::spawn_blocking(move || trial.confirmed()).await?? {
                 edge.state.confirm_trial_async(&edge.layout).await?;
                 edge.bundles.set_trial(false);

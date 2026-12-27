@@ -7,7 +7,7 @@
 //! - A head that extends the active one's chain (same base) applies only the new deltas, and
 //!   activates as a delta: the lookup client drops the RAM-tier entries those deltas supersede
 //!   ([`picket_lookup::LookupClient::activate_set_delta_by_name`]). A new base activates with
-//!   [`picket_lookup::LookupClient::activate_set_base`], every RAM entry checked against the new
+//!   [`picket_lookup::LookupClient::drop_superseded`], every RAM entry checked against the new
 //!   set off the hot path (in a blocking thread).
 //! - A page that fails its checksum is a miss; the file is deleted and fetched again
 //!   (`page_file_refetched {provider}`).
@@ -557,29 +557,35 @@ impl SetAdapter {
 }
 
 /// Attaches `active` to `client`: a delta drops the RAM entries it supersedes, a new base checks
-/// every RAM entry against the set (page reads, in a blocking thread).
+/// every RAM entry against the set (page reads). False when the SSD doesn't answer: the set isn't
+/// swapped in then, not later either.
 pub async fn attach(
+    storage: &Arc<crate::storage::Storage>,
     client: Arc<picket_lookup::LookupClient>,
     active: &ActiveSet,
     change: SetChange,
     pages: Arc<FilePages>,
-) {
+) -> bool {
     let adapter: Arc<dyn picket_lookup::VerdictSet> = active.adapter.clone();
     match change {
         SetChange::Delta(changed) => {
             let _ = client.activate_set_delta_by_name(adapter, changed);
         }
         SetChange::Base => {
-            let set = Arc::clone(&active.set);
-            #[expect(clippy::let_underscore_must_use, reason = "best-effort background task")]
-            let _ = tokio::task::spawn_blocking(move || {
-                client.activate_set_base(adapter, |name| {
-                    set.lookup(name, &*pages).ok().flatten().map(|r| r.obtained_at)
-                })
-            })
-            .await;
+            let (set, of, reader) = (Arc::clone(&active.set), Arc::clone(&client), Arc::clone(&pages));
+            let check = move |_: &Turn| {
+                of.drop_superseded(|name| set.lookup(name, &*reader).ok().flatten().map(|r| r.obtained_at))
+            };
+            let file = pages.get(active.set.base_id()).map(|f| f.path);
+            let paths: Vec<_> = file.iter().map(std::path::PathBuf::as_path).collect();
+            if let Err(e) = storage.on_disk(&paths, (), check).await {
+                tracing::warn!("attaching a verdict set: {}", crate::diag::cap(e));
+                return false;
+            }
+            client.set_verdict_set(Some(adapter));
         }
     }
+    true
 }
 
 #[cfg(test)]

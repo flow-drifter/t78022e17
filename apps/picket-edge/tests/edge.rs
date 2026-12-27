@@ -1742,7 +1742,7 @@ async fn bundle_cache_write_failures_keep_verified_bytes_but_stop_moves() {
     let root = d.data.join("bundles");
     std::fs::create_dir_all(&root).unwrap();
     std::fs::write(root.join("b"), b"obstruction").unwrap();
-    edge.storage.recount();
+    edge.storage.recount(edge.storage.ssd_passing());
     let before = edge.storage.disk.get(Loc::DataDir);
     for key in [&head, &blob] {
         let fetched = store::fetch_bytes(&edge, &[], Some(&root), Tree::Hot, "b", &id, key, 1024)
@@ -1760,13 +1760,13 @@ async fn bundle_cache_write_failures_keep_verified_bytes_but_stop_moves() {
     std::fs::remove_file(root.join("b")).unwrap();
     std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
     std::fs::write(&dest, vec![0; 65536]).unwrap();
-    edge.storage.recount();
+    edge.storage.recount(edge.storage.ssd_passing());
     store::place(&edge, &[], &dest, &id, &head, 1024, true)
         .await
         .unwrap();
     assert_eq!(std::fs::read(dest).unwrap(), bytes);
     let charged = edge.storage.disk.get(Loc::DataDir);
-    edge.storage.recount();
+    edge.storage.recount(edge.storage.ssd_passing());
     assert_eq!(charged, edge.storage.disk.get(Loc::DataDir));
 }
 

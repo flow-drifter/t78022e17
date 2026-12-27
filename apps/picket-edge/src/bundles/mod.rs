@@ -105,7 +105,7 @@ use picket_bundle::matcher::{Bundle, Cold, ColdPart};
 use picket_bundle::overrides::OverridesPart;
 use picket_bundle::reader::{ColdShard, HotShard, IpShard};
 use picket_bundle::rich::{EntityCache, RichSegment};
-use picket_bundle::verdict::VerdictSet;
+use picket_bundle::verdict::{VerdictHead, VerdictSet};
 
 use crate::dns::filter::ActiveBundles;
 use crate::dns::runtime::DnsRuntime;
@@ -292,9 +292,6 @@ enum SwapAttempt {
     Clear,
 }
 
-/// A blocking write or sweep keeps the activation lock even if its caller
-/// is cancelled. Otherwise the detached job could overwrite a newer record
-/// or remove files that the next activation just installed.
 struct LockedEdge<'a> {
     edge: &'a Edge,
     guard: Arc<tokio::sync::OwnedMutexGuard<()>>,
@@ -309,18 +306,17 @@ impl std::ops::Deref for LockedEdge<'_> {
 }
 
 impl LockedEdge<'_> {
-    async fn blocking<T: Send + 'static>(
+    /// [`Storage::on_disk`] for a write or a sweep, which keeps the activation lock even if its caller
+    /// is cancelled: the detached job could otherwise overwrite a newer record or remove files that the
+    /// next activation just installed. Only work that is given up lets go of it, with the caller's
+    /// error. That goes on nowhere but on an SSD that takes nothing new until it has ended.
+    async fn on_disk<T: Send + 'static>(
         &self,
-        job: impl FnOnce(&BundleManager, &Storage) -> T + Send + 'static,
-    ) -> Result<T, tokio::task::JoinError> {
-        let guard = Arc::clone(&self.guard);
-        let mgr = Arc::clone(&self.bundles);
-        let storage = Arc::clone(&self.storage);
-        tokio::task::spawn_blocking(move || {
-            let _guard = guard;
-            job(&mgr, &storage)
-        })
-        .await
+        paths: &[&Path],
+        job: impl FnOnce(&Turn) -> std::io::Result<T> + Send + 'static,
+    ) -> std::io::Result<T> {
+        let held = Arc::clone(&self.guard);
+        self.storage.on_disk(paths, held, job).await.flatten()
     }
 }
 
@@ -2220,34 +2216,38 @@ impl BundleManager {
         if self.in_trial() {
             return;
         }
-        let first = edge.active().config.is_none();
-        if let Err(e) = edge
-            .blocking(move |mgr, storage| {
-                let Some(dir) = storage.bundles_root() else {
-                    // The files weren't written either: all are checked once there is a place.
-                    mgr.record_unsaved.store(true, Relaxed);
-                    return;
-                };
-                let mut r = mgr.record();
-                // The SSD may have passed its first check since this activation began, its record unread.
-                // The stored config's heads are in it, which a start needs until the first one is stored.
-                if first && let Some(there) = Record::load(&dir) {
-                    merge_configs(&mut r, there);
-                    mgr.lock_record().configs.clone_from(&r.configs);
-                }
-                let saved = r.save(&dir);
-                // A later step that saves it makes an earlier failure good.
-                mgr.record_unsaved.store(saved.is_err(), Relaxed);
-                if let Err(e) = saved {
-                    tracing::warn!("writing {}/active.json: {}", dir.display(), crate::diag::cap(e));
-                    storage.recheck();
-                }
-            })
-            .await
-        {
-            tracing::warn!("writing activation record: {e}");
+        let Some(dir) = edge.storage.bundles_root() else {
+            // The files weren't written either: all are checked once there is a place.
             self.record_unsaved.store(true, Relaxed);
-            edge.storage.recheck();
+            return;
+        };
+        let first = edge.active().config.is_none();
+        let (mut r, at) = (self.record(), dir.clone());
+        let save = move |_: &Turn| {
+            // The SSD may have passed its first check since this activation began, its record unread.
+            // The stored config's heads are in it, which a start needs until the first one is stored.
+            if first && let Some(there) = Record::load(&at) {
+                merge_configs(&mut r, there);
+            }
+            let saved = r.save(&at);
+            Ok((r.configs, saved))
+        };
+        let done = edge.on_disk(&[&dir], save).await;
+        let saved = done.and_then(|(configs, saved)| {
+            // Also when it couldn't be saved: the next save may be the one that replaces the SSD's.
+            self.lock_record().configs = configs;
+            saved
+        });
+        match saved {
+            Ok(()) => {
+                // A later step that saves it makes an earlier failure good.
+                self.record_unsaved.store(false, Relaxed);
+            }
+            Err(e) => {
+                tracing::warn!("writing {}/active.json: {}", dir.display(), crate::diag::cap(e));
+                self.record_unsaved.store(true, Relaxed);
+                edge.storage.recheck();
+            }
         }
     }
 
@@ -3283,6 +3283,7 @@ impl BundleManager {
         };
         // A config that can't be built leaves the active one running (edge.md §13).
         let c2 = Arc::clone(&cfg.policy);
+        // semgrep-ok: computes only
         let rt = match tokio::task::spawn_blocking(move || DnsRuntime::build(c2)).await {
             Ok(Ok(rt)) => rt,
             Ok(Err(reason)) => {
@@ -5324,6 +5325,7 @@ impl BundleManager {
             return;
         }
         let policy = Arc::clone(&running.policy);
+        // semgrep-ok: computes only
         let built = tokio::task::spawn_blocking(move || DnsRuntime::transitional(&policy, &allows)).await;
         let why = match built {
             Ok(Ok(rt)) => {
@@ -6760,8 +6762,8 @@ impl BundleManager {
         let mut change = Some(x.change);
         if let Some(client) = edge.dns.lookups.get(&x.provider)
             && let Some(c) = change.take()
+            && verdicts::attach(&edge.storage, client, &x.active, c, Arc::clone(&self.pages)).await
         {
-            verdicts::attach(client, &x.active, c, Arc::clone(&self.pages)).await;
             self.attached
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -6814,7 +6816,11 @@ impl BundleManager {
                 continue;
             };
             let change = changes.remove(&id).unwrap_or(verdicts::SetChange::Base);
-            verdicts::attach(client, active, change, Arc::clone(&self.pages)).await;
+            if !verdicts::attach(&edge.storage, client, active, change, Arc::clone(&self.pages)).await {
+                // Not loaded then, so that the follower loads and attaches it whole.
+                self.drop_sets(edge, &[id]);
+                continue;
+            }
             self.attached
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -7082,12 +7088,8 @@ impl BundleManager {
         }
         let ended = match self.place_files(edge, &root).await {
             Ok(()) => {
-                let dir = root.clone();
-                let settled = edge.blocking(move |mgr, storage| mgr.settle(storage, &dir)).await;
-                settled
-                    .map_err(std::io::Error::other)
-                    .flatten()
-                    .map_err(|e| StepError::retry("store", crate::diag::cap(e)))
+                let settled = self.settle(edge, &root).await;
+                settled.map_err(|e| StepError::retry("store", crate::diag::cap(e)))
             }
             Err(e) => Err(e),
         };
@@ -7131,35 +7133,58 @@ impl BundleManager {
     /// The files are at `root`: saves the record there (merged with the one it holds, so stored
     /// configs' maps survive), and on the SSD ends the copy on internal storage, its record first,
     /// which a start would take for the newer one.
-    fn settle(&self, storage: &Storage, root: &Path) -> std::io::Result<()> {
-        let copy = storage.data.bundles_dir();
-        // The SSD can fail while files are placed or this job is queued.
-        if root != copy && !storage.ssd_passing() {
-            return Err(std::io::Error::other("the SSD failed meanwhile"));
-        }
-        let mut r = self.record();
-        if let Some(there) = Record::load(root) {
-            merge_configs(&mut r, there);
-        }
-        save_if_changed(&r, root)?;
-        *self.lock_record() = r;
-        if root != copy {
-            // It may have failed while the record was written.
-            if storage.bundles_target().as_deref() != Some(root) {
-                return Err(std::io::Error::other("the SSD failed meanwhile"));
+    async fn settle(&self, edge: &LockedEdge<'_>, root: &Path) -> std::io::Result<()> {
+        let storage = &edge.storage;
+        let (mut r, at) = (self.record(), root.to_path_buf());
+        let save = move |_: &Turn| {
+            if let Some(there) = Record::load(&at) {
+                merge_configs(&mut r, there);
             }
+            save_if_changed(&r, &at).map(|()| r)
+        };
+        let saved = edge.on_disk(&[root], save).await?;
+        *self.lock_record() = saved;
+        let copy = storage.data.bundles_dir();
+        if root != copy {
+            // It may have failed since the record was written, and again while the copy's went.
+            let passes = || match storage.bundles_target() {
+                Some(target) if target == root => Ok(()),
+                _ => Err(std::io::Error::other("the SSD failed meanwhile")),
+            };
+            passes()?;
             let gone = |r: std::io::Result<()>| match r {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
                 r => r,
             };
-            gone(std::fs::remove_file(copy.join("active.json")))?;
+            let old = copy.join("active.json");
+            let end = move |_: &Turn| gone(std::fs::remove_file(old)); // NOSONAR: in a blocking thread
+            edge.on_disk(&[&copy], end).await?;
+            passes()?;
             storage.bundles_back_on_ssd();
             self.pages.moved(&copy, root);
-            gone(std::fs::remove_dir_all(&copy))?;
-            storage.recount();
+            let old = copy.clone();
+            let clear = move |_: &Turn| gone(std::fs::remove_dir_all(old)); // NOSONAR: in a blocking thread
+            edge.on_disk(&[&copy], clear).await?;
+            self.recount(edge).await;
         }
         self.placed_lock().complete = true;
         Ok(())
+    }
+
+    /// Recounts Picket's files after some were deleted. One that isn't done stays for the next time.
+    async fn recount(&self, edge: &LockedEdge<'_>) {
+        let storage = &edge.storage;
+        let ssd = storage.ssd.as_ref().filter(|_| storage.ssd_passing());
+        let mut roots = vec![storage.data.root.as_path()];
+        roots.extend(ssd.map(|s| s.root.as_path()));
+        let (me, with_ssd) = (Arc::clone(storage), ssd.is_some());
+        let count = move |_: &Turn| {
+            me.recount(with_ssd);
+            Ok(())
+        };
+        if let Err(e) = edge.on_disk(&roots, count).await {
+            tracing::warn!("counting the files on disk: {}", crate::diag::cap(e));
+        }
     }
 
     fn retry_lock(&self) -> std::sync::MutexGuard<'_, Option<PlacementRetry>> {
@@ -7381,14 +7406,10 @@ impl BundleManager {
         if self.in_trial() {
             return;
         }
-        let ab = edge.active().bundles.clone();
-        let stored = self.stored_config(edge);
-        if let Err(e) = edge
-            .blocking(move |mgr, storage| mgr.gc_files(&ab, stored.as_ref(), storage))
-            .await
-        {
-            tracing::warn!("collecting unused bundle files: {e}");
+        if let Err(e) = self.gc_files(edge).await {
+            tracing::warn!("collecting unused bundle files: {}", crate::diag::cap(e));
         }
+        self.recount(edge).await;
     }
 
     /// The clean-up an activation left until `state.json` names the config it made live: the
@@ -7414,11 +7435,16 @@ impl BundleManager {
         self.lock_record().maps_for(first).cloned()
     }
 
-    /// Deletes the files that neither the record, the running bundles and sets (`ab`) nor the
-    /// config a restart runs (`stored`) need.
-    fn gc_files(&self, ab: &ActiveBundles, stored: Option<&ConfigMaps>, storage: &Storage) {
+    /// Deletes the files that neither the record, the running bundles and sets nor the config a restart
+    /// runs need. Each storage is swept on its own: a sweep that is given up may still delete a file
+    /// later, and only an SSD that hangs takes no new ones until then.
+    async fn gc_files(&self, edge: &LockedEdge<'_>) -> std::io::Result<()> {
         // It may delete a file a later head names again: placed files are checked again.
         self.placed_lock().files.clear();
+        let storage = &edge.storage;
+        let stored = self.stored_config(edge);
+        // The bundles are let go before the disk is asked: they can be the last to hold a replaced list.
+        let ab = edge.active().bundles.clone();
         let r = self.lock_record().clone();
         let mut in_use: HashSet<String> = HashSet::new();
         let mut kept: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -7447,91 +7473,65 @@ impl BundleManager {
             in_use.insert(s.set.base_id().to_owned());
             in_use.insert(s.set.index_id().to_owned());
         }
-        // Both possible write roots are already among the readable roots.
-        let hot_roots = store::read_roots(storage);
-        let cold_root = storage.bundles_root();
-        let vroot = storage.verdict_root().map(|root| root.join("verdicts"));
-        let mut keep_hot: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut keep_cold: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut keep_heads: HashMap<String, HashSet<String>> = HashMap::new();
-        for (bundle, heads) in &kept {
-            for hid in heads {
-                keep_heads.entry(bundle.clone()).or_default().insert(hid.clone());
-                // A head's files: from the parsed head when held, else from its file on disk.
-                let parsed = match self.cached_head(hid) {
-                    Some(x) => Some(x.head.clone()),
-                    None => hot_roots.iter().find_map(|root| {
-                        crate::fsutil::read_nofollow_bounded(
-                            &store::head_path(root, bundle, hid),
-                            store::MAX_HEAD,
-                        )
-                        .ok()
-                        .and_then(|b| Head::from_bytes(&b).ok())
-                    }),
-                };
-                let Some(head) = parsed else {
-                    // Can't tell what it uses: keep this bundle's files.
-                    keep_hot.entry(bundle.clone()).or_default().insert("*".into());
-                    keep_cold.entry(bundle.clone()).or_default().insert("*".into());
-                    continue;
-                };
-                let (ids, cids) = head_files(bundle, &head, &hot_roots, cold_root.as_slice());
-                keep_hot.entry(bundle.clone()).or_default().extend(ids);
-                keep_cold.entry(bundle.clone()).or_default().extend(cids);
-            }
-        }
-        let mut keep_vheads: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut keep_vblobs: HashMap<String, HashSet<String>> = HashMap::new();
-        if let Some(vr) = &vroot {
-            let recorded = r.sets.iter().flat_map(|(p, s)| {
-                std::iter::once(&s.active)
-                    .chain(s.previous.iter())
-                    .map(move |h| (p, h))
-            });
-            for (p, hid) in recorded.chain(stored.iter().flat_map(|c| &c.verdict_sets)) {
-                keep_vheads.entry(p.clone()).or_default().insert(hid.clone());
-                let parsed =
-                    crate::fsutil::read_nofollow_bounded(&store::head_path(vr, p, hid), store::MAX_HEAD)
-                        .ok()
-                        .and_then(|b| picket_bundle::verdict::VerdictHead::from_bytes(&b).ok());
-                match parsed {
-                    Some(h) => {
-                        let e = keep_vblobs.entry(p.clone()).or_default();
-                        e.insert(h.base.clone());
-                        e.insert(h.manifest.base_idx.blake3.clone());
-                        e.extend(h.deltas.iter().map(|d| d.blake3.clone()));
-                    }
-                    None => {
-                        keep_vblobs.entry(p.clone()).or_default().insert("*".into());
-                    }
-                }
-            }
-        }
+        drop(ab);
         // A set a snapshot or a read still holds keeps its page file, a replaced or dropped one's
         // too (#153 §3.6): it is collected once the last holder lets go.
-        for (p, b) in self.held_set_files() {
-            in_use.insert(b.to_string());
-            keep_vblobs
-                .entry(p.to_string())
-                .or_default()
-                .insert(b.to_string());
-        }
+        let held_sets = self.held_set_files();
+        in_use.extend(held_sets.iter().map(|(_, b)| b.to_string()));
         // Unregistered before any file goes: a query still holding a bundle that was replaced
         // would otherwise find its page file gone and ask for it to be fetched again. A read of
         // an unregistered file fails as "not held", which asks for nothing.
         self.pages.retain(&|id| in_use.contains(id));
+        // Both possible write roots are already among the readable roots.
+        let hot_roots = store::read_roots(storage);
+        let cold_root = storage.bundles_root();
+        let vroot = storage.verdict_root().map(|root| root.join("verdicts"));
+        let me = Arc::clone(&edge.bundles);
+        let (roots, cold, sets) = (hot_roots.clone(), cold_root.clone(), vroot.clone());
+        let read = move |_: &Turn| {
+            let mut keep = Keep {
+                in_use,
+                ..Keep::default()
+            };
+            keep.bundles(&kept, &me, &roots, cold.as_slice());
+            if let Some(vr) = &sets {
+                let recorded = r.sets.iter().flat_map(|(p, s)| {
+                    std::iter::once(&s.active)
+                        .chain(s.previous.iter())
+                        .map(move |h| (p, h))
+                });
+                keep.sets(recorded.chain(stored.iter().flat_map(|c| &c.verdict_sets)), vr);
+            }
+            for (p, b) in held_sets {
+                let blobs = keep.set_blobs.entry(p.to_string()).or_default();
+                blobs.insert(b.to_string());
+            }
+            Ok(Arc::new(keep))
+        };
+        let paths: Vec<&Path> = hot_roots.iter().chain(&vroot).map(PathBuf::as_path).collect();
+        let keep = edge.on_disk(&paths, read).await?;
         for root in &hot_roots {
-            Self::sweep_files(root, "heads", &keep_heads, true, &in_use);
-            Self::sweep_files(root, "blobs", &keep_hot, false, &in_use);
+            let (at, keep, cold) = (root.clone(), Arc::clone(&keep), cold_root.as_ref() == Some(root));
+            let sweep = move |turn: &Turn| {
+                Self::sweep_files(&at, "heads", &keep.heads, true, &keep.in_use, turn);
+                Self::sweep_files(&at, "blobs", &keep.hot, false, &keep.in_use, turn);
+                if cold {
+                    Self::sweep_files(&at, "cold", &keep.cold, false, &keep.in_use, turn);
+                }
+                Ok(())
+            };
+            edge.on_disk(&[root], sweep).await?;
         }
-        if let Some(c) = &cold_root {
-            Self::sweep_files(c, "cold", &keep_cold, false, &in_use);
+        if let Some(v) = vroot {
+            let at = v.clone();
+            let sweep = move |turn: &Turn| {
+                Self::sweep_files(&at, "heads", &keep.set_heads, true, &keep.in_use, turn);
+                Self::sweep_files(&at, "blobs", &keep.set_blobs, false, &keep.in_use, turn);
+                Ok(())
+            };
+            edge.on_disk(&[&v], sweep).await?;
         }
-        if let Some(v) = &vroot {
-            Self::sweep_files(v, "heads", &keep_vheads, true, &in_use);
-            Self::sweep_files(v, "blobs", &keep_vblobs, false, &in_use);
-        }
-        storage.recount();
+        Ok(())
     }
 
     /// Deletes the files under `root` that `keep` (by bundle or provider) and `in_use` don't name.
@@ -7543,9 +7543,14 @@ impl BundleManager {
         keep: &HashMap<String, HashSet<String>>,
         heads: bool,
         in_use: &HashSet<String>,
+        turn: &Turn,
     ) {
         let Ok(rd) = std::fs::read_dir(root) else { return };
         for e in rd.flatten() {
+            if turn.given_up() {
+                return;
+            }
+            turn.progress();
             let Some(scope) = e.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
@@ -7567,6 +7572,10 @@ impl BundleManager {
                 continue;
             };
             for f in files.flatten() {
+                if turn.given_up() {
+                    return;
+                }
+                turn.progress();
                 let Some(name) = f.file_name().to_str().map(str::to_owned) else {
                     continue;
                 };
@@ -7907,6 +7916,66 @@ impl BundleManager {
     }
 }
 
+/// The files a clean-up leaves, by bundle or provider. `*`: all of it, as what it uses can't be told.
+#[derive(Default)]
+struct Keep {
+    heads: HashMap<String, HashSet<String>>,
+    hot: HashMap<String, HashSet<String>>,
+    cold: HashMap<String, HashSet<String>>,
+    set_heads: HashMap<String, HashSet<String>>,
+    set_blobs: HashMap<String, HashSet<String>>,
+    /// Whatever it belongs to.
+    in_use: HashSet<String>,
+}
+
+impl Keep {
+    /// The files of the heads `kept`, from those `parsed` has already, else from the disk.
+    fn bundles(
+        &mut self,
+        kept: &BTreeMap<String, Vec<String>>,
+        parsed: &BundleManager,
+        hot_roots: &[PathBuf],
+        cold_root: &[PathBuf],
+    ) {
+        for (bundle, id) in kept.iter().flat_map(|(b, ids)| ids.iter().map(move |id| (b, id))) {
+            self.heads.entry(bundle.clone()).or_default().insert(id.clone());
+            let read = |root: &PathBuf| {
+                let path = store::head_path(root, bundle, id);
+                let bytes = crate::fsutil::read_nofollow_bounded(&path, store::MAX_HEAD).ok()?;
+                Head::from_bytes(&bytes).ok()
+            };
+            let head = parsed.cached_head(id).map(|h| h.head.clone());
+            let all = || vec!["*".to_owned()];
+            let (hot, cold) = head.or_else(|| hot_roots.iter().find_map(read)).map_or_else(
+                || (all(), all()),
+                |h| head_files(bundle, &h, hot_roots, cold_root),
+            );
+            self.hot.entry(bundle.clone()).or_default().extend(hot);
+            self.cold.entry(bundle.clone()).or_default().extend(cold);
+        }
+    }
+
+    /// The files of the verdict-set heads `kept`, in `root`.
+    fn sets<'a>(&mut self, kept: impl Iterator<Item = (&'a String, &'a String)>, root: &Path) {
+        for (p, id) in kept {
+            self.set_heads.entry(p.clone()).or_default().insert(id.clone());
+            let bytes = crate::fsutil::read_nofollow_bounded(&store::head_path(root, p, id), store::MAX_HEAD);
+            let head = bytes.ok().and_then(|b| VerdictHead::from_bytes(&b).ok());
+            let blobs = self.set_blobs.entry(p.clone()).or_default();
+            match head {
+                Some(h) => {
+                    blobs.insert(h.base.clone());
+                    blobs.insert(h.manifest.base_idx.blake3.clone());
+                    blobs.extend(h.deltas.iter().map(|d| d.blake3.clone()));
+                }
+                None => {
+                    blobs.insert("*".into());
+                }
+            }
+        }
+    }
+}
+
 /// Adds the stored configs' maps `there` keeps (the SSD's record) to `r`'s, by recency: `r`'s
 /// first (the newer record: memory or the eMMC copy), then `there`'s, newest first, each config
 /// once, the oldest dropped past [`record::KEEP_CONFIGS`].
@@ -8111,7 +8180,7 @@ mod tests {
         let download = put("b", &crate::fsutil::tmp_name("kept"));
         put("dropped", &crate::fsutil::tmp_name("other"));
         let keep = HashMap::from([("b".to_owned(), HashSet::from(["kept".to_owned()]))]);
-        BundleManager::sweep_files(d.path(), "cold", &keep, false, &HashSet::new());
+        BundleManager::sweep_files(d.path(), "cold", &keep, false, &HashSet::new(), &Turn::new());
         assert!(kept.exists());
         assert!(download.exists(), "still being written");
         assert!(!unused.exists());

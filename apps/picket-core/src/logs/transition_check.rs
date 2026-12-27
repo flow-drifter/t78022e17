@@ -3924,7 +3924,7 @@ fn replay_endpoint(
                 // and an uncached live item (`!item.cached`) alongside a live set record proves
                 // the edge did not consult the set (e.g. SSD-less edge or unattached set), so
                 // decide from the logged item. For cached items, `sync_attempt` checks RAM before
-                // the verdict set while `activate_set_base` retains RAM entries strictly newer
+                // the verdict set while `drop_superseded` retains RAM entries strictly newer
                 // than the set's `obtained_at`.
                 if let Some(item) = logged {
                     if !item.cached {
