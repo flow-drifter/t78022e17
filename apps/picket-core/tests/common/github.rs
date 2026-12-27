@@ -94,7 +94,7 @@ fn ls_refs(repo: &Repo) -> Reply {
     reply
 }
 
-fn handle(r: &Repo, s: &Seen) -> Reply {
+pub fn handle(r: &Repo, s: &Seen) -> Reply {
     if r.down {
         return Reply::status(503);
     }
