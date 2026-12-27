@@ -590,7 +590,7 @@ impl SourceRead {
     ) -> SourceRead {
         let mut h = blake3::Hasher::new();
         // Bump this version tag whenever full-list rendering or rule conversion output changes.
-        hash_str(&mut h, "profile-full-v2");
+        hash_str(&mut h, "profile-full-v3");
         hash_str(&mut h, profile);
         hash_specs(&mut h, allow_specs);
         hash_specs(&mut h, block_specs);
@@ -685,7 +685,8 @@ impl SourceRead {
                 }
             }
             let out = &mut self.out[self.si];
-            out.extend(feed.into_iter().map(|(_, text)| Source {
+            let lines = feed.into_iter().filter(|(_, text)| !render::breaks_line(text));
+            out.extend(lines.map(|(_, text)| Source {
                 bundle: spec.id.clone(),
                 feed: m.feed.clone(),
                 text,
@@ -1037,7 +1038,7 @@ impl ListJob {
 
     async fn write_bundle(&self, out: render::BundleList) -> Result<()> {
         let bundle = self.key.trim_start_matches("bundle:").to_string();
-        let warnings = out
+        let mut warnings: Vec<_> = out
             .warnings
             .iter()
             .map(|w| {
@@ -1051,6 +1052,13 @@ impl ListJob {
                 )
             })
             .collect();
+        if out.more_warnings > 0 {
+            let title = format!(
+                "Bundle {bundle}'s browser list has more warnings than the {} listed",
+                render::MAX_WARNINGS
+            );
+            warnings.push((title, None, more_warnings(&bundle)));
+        }
         write_lists(
             &self.state,
             vec![Written {
@@ -1059,7 +1067,7 @@ impl ListJob {
                 target: bundle.clone(),
                 lines: out.lines,
                 title: format!("Picket {bundle}"),
-                extra: json!({"dropped": out.dropped}),
+                extra: json!({"dropped": out.dropped, "more_warnings": out.more_warnings}),
                 input_blake3: None,
             }],
             warnings,
@@ -1084,7 +1092,7 @@ impl ListJob {
         if let Ok(mut m) = self.state.lists.names.lock() {
             m.insert(profile.clone(), tracked);
         }
-        let warnings = out
+        let mut warnings: Vec<_> = out
             .warnings
             .iter()
             .map(|w| {
@@ -1101,10 +1109,19 @@ impl ListJob {
                 (title, Some(profile.clone()), w.clone())
             })
             .collect();
+        if out.more_warnings > 0 {
+            let title = format!(
+                "Profile {profile}'s browser list has more warnings than the {} listed",
+                render::MAX_WARNINGS
+            );
+            warnings.push((title, Some(profile.clone()), more_warnings("")));
+        }
         let extra = json!({"cancelled": out.cancelled, "dropped": out.dropped});
         let mut pruned_extra = extra.clone();
         if let Some(o) = pruned_extra.as_object_mut() {
             o.insert("dns_blocked".into(), json!(out.dns_blocked));
+            // Some depend on DNS, for which the full list isn't written again.
+            o.insert("more_warnings".into(), json!(out.more_warnings));
         }
         let full_path = format!("lists/profiles/{profile}-all.txt");
         let mut to_write = vec![Written {
@@ -1268,6 +1285,19 @@ struct Written {
     input_blake3: Option<String>,
 }
 
+/// The warning that stands for a list's others past [`render::MAX_WARNINGS`]: of `bundle`'s list, or
+/// of a profile's when empty. It gives no count, which the list's stats have, since an open alert
+/// isn't written again.
+fn more_warnings(bundle: &str) -> render::ListWarning {
+    render::ListWarning {
+        kind: "more_warnings",
+        rule: String::new(),
+        bundle: bundle.to_string(),
+        feed: String::new(),
+        detail: Vec::new(),
+    }
+}
+
 /// Writes lists (text and gzip copy) and their rows, and applies their warnings: new ones raise
 /// `bundle_guardrail`, the list's others resolve.
 async fn write_lists(
@@ -1367,15 +1397,17 @@ async fn write_lists(
                 if crate::alerts::Alerts::is_open_in(&tx, &key)? {
                     continue;
                 }
-                let spec = RaiseSpec::new(
+                let mut spec = RaiseSpec::new(
                     "bundle_guardrail",
                     Severity::Warning,
                     key,
                     title.clone(),
                     json!({"warning": format!("browser_{}", w.kind), "rule": w.rule, "feed": w.feed,
                            "bundle": w.bundle, "profile": profile, "detail": w.detail}),
-                )
-                .bundle(w.bundle.clone());
+                );
+                if !w.bundle.is_empty() {
+                    spec = spec.bundle(w.bundle.clone());
+                }
                 alerts.raise_in(&tx, &spec, &mut ch)?;
             }
             let open: Vec<String> = {

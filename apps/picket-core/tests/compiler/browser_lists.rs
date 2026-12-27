@@ -247,6 +247,85 @@ async fn browser_list_warnings() {
     assert!(open(&c).await.is_empty());
 }
 
+/// A list raises its first 100 warnings and one that says there are more, which comes and goes as
+/// their number passes 100.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn warnings_past_the_limit_are_one_alert() {
+    let c = core().await;
+    browser_feed(&c, "m1").await;
+    browser_feed(&c, "m2").await;
+    put_entity(
+        &c,
+        "bundles",
+        "ml",
+        json!({"id": "ml", "name": "ml", "feeds": [{"feed": "m1"}, {"feed": "m2"}]}),
+    )
+    .await;
+    let rules = |n: usize, exception: &str| -> String {
+        (0..n)
+            .map(|i| format!("{exception}||ads{i}.example/banner.js\n"))
+            .collect()
+    };
+    save(&c, "m1", &rules(103, "")).await;
+    for (n, listed, more) in [(103, 100, 1), (100, 100, 0), (101, 100, 1), (0, 0, 0)] {
+        save(&c, "m2", &rules(n, "@@")).await;
+        build(&c, "ml").await;
+        picket_core::lists::build_bundle_list(&c.state, "ml")
+            .await
+            .unwrap();
+        let open = c
+            .state
+            .alerts
+            .list(
+                picket_core::alerts::AlertFilter {
+                    kind: Some("bundle_guardrail".into()),
+                    bundle: Some("ml".into()),
+                    state: Some(picket_core::alerts::AlertState::Open),
+                    ..Default::default()
+                },
+                None,
+                200,
+            )
+            .await
+            .unwrap();
+        let count = |kind: &str| open.iter().filter(|a| a.details["warning"] == kind).count();
+        assert_eq!(
+            (count("browser_between_feeds"), count("browser_more_warnings")),
+            (listed, more),
+            "{n} exceptions"
+        );
+        let stats: Value =
+            serde_json::from_str(&list_row(&c, "lists/ml.txt").await.unwrap().stats_json).unwrap();
+        assert_eq!(stats["more_warnings"], n.saturating_sub(100), "{stats}");
+    }
+}
+
+/// A rule that a browser's regular expressions would read as two lines isn't in the list, nor in
+/// its count.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rule_with_a_hidden_line_break_isnt_listed() {
+    let c = core().await;
+    browser_feed(&c, "hb").await;
+    put_entity(
+        &c,
+        "bundles",
+        "hb1",
+        json!({"id": "hb1", "name": "hb1", "feeds": [{"feed": "hb"}]}),
+    )
+    .await;
+    save(&c, "hb", "a.example##.ad\u{2028}!#if false\nb.example##.ad\n").await;
+    build(&c, "hb1").await;
+    picket_core::lists::build_bundle_list(&c.state, "hb1")
+        .await
+        .unwrap();
+    let text = served(&c, "/lists/hb1.txt").await;
+    let rules: Vec<&str> = text.lines().filter(|l| !l.starts_with("! ")).collect();
+    assert_eq!(rules, ["b.example##.ad"]);
+    let stats: Value =
+        serde_json::from_str(&list_row(&c, "lists/hb1.txt").await.unwrap().stats_json).unwrap();
+    assert_eq!(stats["rules"], 1, "{stats}");
+}
+
 /// The served text of a list (empty while it isn't served).
 /// Issue 80: browser rules with no restriction and a pattern under 3 characters (`$image`,
 /// `*$third-party`, `$removeparam=utm_source`, `@@*$script`) are kept through ingest and reach the
