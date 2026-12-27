@@ -83,7 +83,12 @@ unsigned answer from a validating upstream is Insecure, never a failure; the cro
   Records that came without their signature (#2632: upstreams sometimes leave one out) are asked for up to
   three times more, if nothing else is wrong with the answer. A signature that comes then has to fit the logged records and hold at that time; without
   one the answer is Bogus. That goes for a record at the name or at the end of a CNAME chain, not for a
-  denial, a DNAME or an answer that Core fetched itself.
+  denial or a DNAME. A reply that Core fetches itself, for the chain or for the name, is asked for again when
+  it is NOERROR without any record, and, except to an NS query, when keys, DS records or proofs in it lack their
+  signature: up to four times for keys and DS records, but less for servers that answer other queries with nothing
+  too, at most twice for the name itself, and once for an NS query. One that still lacks a signature is kept for
+  the next check only when this one ends Insecure without a failed
+  request.
   When the answer as a whole gets no verdict (a request failed, or a limit was reached), Core judges the
   records that answer the question by themselves: each alias in turn, then the data or the denial at the end.
   The first that is Bogus without a failed request makes the answer Bogus; one without a verdict ends this. A

@@ -80,7 +80,7 @@ use hickory_net::proto::op::{
     DnsRequest, DnsRequestOptions, DnsResponse, Edns, Message, Query, ResponseCode,
 };
 use hickory_net::proto::rr::rdata::opt::EdnsCode;
-use hickory_net::proto::rr::rdata::{CNAME, NS, PTR};
+use hickory_net::proto::rr::rdata::{CNAME, NS, PTR, SOA};
 use hickory_net::proto::rr::{DNSClass, Name, RData, Record, RecordType, RecordTypeSet};
 use hickory_net::proto::serialize::binary::{BinDecodable, BinEncodable};
 use hickory_net::runtime::{
@@ -131,7 +131,8 @@ const MAX_NSEC3_ITERATIONS: u16 = 500;
 /// under 1 % of the checks still end with one.
 const EMPTY_RETRIES: usize = 4;
 /// How often an empty DS reply is asked for again after an empty NS reply, for names of up to
-/// [`SHORT_LABELS`] and while a check has sent few requests ([`Adapter::unsigned_delegation`]).
+/// [`SHORT_LABELS`] and while a check has sent few requests ([`Adapter::unsigned_delegation`]). Also how often
+/// core's own question is.
 const SILENT_RETRIES: usize = 2;
 const SHORT_LABELS: u8 = 5;
 
@@ -470,6 +471,18 @@ fn is_empty_reply(m: &Message) -> bool {
     m.metadata.response_code == ResponseCode::NoError && m.answers.is_empty() && m.authorities.is_empty()
 }
 
+/// Whether a set of keys, DS records or proofs in `m` came without its signature. They always have one, but for
+/// a DS in an unsigned zone (issue #2513).
+fn lacks_signatures(m: &Message) -> bool {
+    use RecordType::{DNSKEY, DS, NSEC, NSEC3};
+    let mut records = m.answers.iter().chain(&m.authorities);
+    records.any(|r| {
+        let signs = |s: &Record| matches!(&s.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().type_covered == r.record_type());
+        let mut all = m.answers.iter().chain(&m.authorities);
+        matches!(r.record_type(), DNSKEY | DS | NSEC | NSEC3) && !all.any(|s| s.name == r.name && signs(s))
+    })
+}
+
 /// How long a chain answer may be cached: the smallest TTL of its records (an SOA's for a
 /// negative answer), capped.
 fn cache_ttl(m: &Message) -> u32 {
@@ -735,6 +748,8 @@ struct Trace {
     /// Whether a DS query that looks for a zone cut failed ([`Adapter::unsigned_delegation`]): the zone may be
     /// an unsigned one, so a Bogus verdict counts as a failed request's.
     cut_unknown: bool,
+    /// An NS query was answered with nothing twice. Some servers answer every query so: then none is sent again.
+    silent: bool,
     /// The zones whose signed DS hickory didn't find Secure, while an answer is judged once more
     /// (`judge_again` in [`validate`]). hickory 0.26.4 calls each of them Bogus, also where it finds the DS
     /// Insecure: below a parent that signs but is itself insecure (issue #2630). Without the DS it asks
@@ -1291,7 +1306,11 @@ impl Adapter {
             return Err(self.fail(format!("{} {}: {rcode}", q.name(), q.query_type())));
         }
         if !is_fallback {
-            self.shared.cache.put(key, wire.clone(), by, cache_ttl(&msg));
+            // Without its signatures it is cached only when the check ends Insecure ([`validate`]): the next check
+            // may get them.
+            if !lacks_signatures(&msg) {
+                self.shared.cache.put(key, wire.clone(), by, cache_ttl(&msg));
+            }
             self.record_chain(&q, &wire);
         }
         if is_fallback {
@@ -1301,10 +1320,11 @@ impl Adapter {
         self.reply(&q, wire, false, Of::Chain).await
     }
 
-    /// Sends `q`, and again while the reply to a DNSKEY or DS query is empty ([`is_empty_reply`]), at most
-    /// `retries` times. Resolvers sometimes answer so for a zone that has them (issue #2595), and hickory calls
-    /// a signed zone without them Bogus. An empty reply stands when all are empty; a failure among them is
-    /// returned, so that the check is tried again. A reply without a record is remembered for this check:
+    /// Sends `q`, and again while the reply is empty ([`is_empty_reply`]) or lacks its signatures
+    /// ([`lacks_signatures`]): a DNSKEY or DS query at most `retries` times, an NS query once, until one was
+    /// silent twice ([`Trace::silent`]). Resolvers sometimes answer so for a zone that has them (issues #2595,
+    /// #2632), and hickory calls a signed zone without them Bogus. Such a reply stands when all are so; a failure
+    /// among them is returned, so that the check is tried again. A reply without a record or its signatures is remembered for this check:
     /// hickory asks for a zone's keys for every signature and walks up a name more than once, which mustn't use
     /// up the check's requests.
     async fn request_filled(&self, q: &Query, retries: usize) -> Result<Reply, ResolveError> {
@@ -1316,14 +1336,37 @@ impl Adapter {
         }
         let mut got = self.request(q).await?;
         let read = |wire: &[u8]| Message::from_vec(wire).ok().filter(usable_rcode);
-        let refill = matches!(q.query_type(), RecordType::DNSKEY | RecordType::DS);
-        for _ in 0..retries {
-            if !(refill && read(&got.0).is_some_and(|m| is_empty_reply(&m))) {
+        let ns = q.query_type() == RecordType::NS;
+        let empty = |wire: &[u8]| read(wire).is_some_and(|m| is_empty_reply(&m));
+        let bare = |wire: &[u8]| {
+            read(wire)
+                .is_some_and(|m| m.answers.is_empty() && m.authorities.is_empty() || lacks_signatures(&m))
+        };
+        let short =
+            |wire: &[u8]| read(wire).is_some_and(|m| is_empty_reply(&m) || (!ns && lacks_signatures(&m)));
+        let again = match q.query_type() {
+            RecordType::DNSKEY | RecordType::DS => retries,
+            RecordType::NS => u8::from(self.trace.lock().is_ok_and(|t| !t.silent)).into(),
+            // The question itself, when core asks it.
+            _ => SILENT_RETRIES,
+        };
+        for _ in 0..again {
+            if !short(&got.0) {
                 break;
             }
-            got = self.request(q).await?;
+            let next = self.request(q).await?;
+            // An empty reply is no better than one that only lacks its signatures.
+            if !empty(&next.0) || empty(&got.0) {
+                got = next;
+            }
+            if ns
+                && bare(&got.0)
+                && let Ok(mut t) = self.trace.lock()
+            {
+                t.silent = true;
+            }
         }
-        if read(&got.0).is_some_and(|m| m.answers.is_empty() && m.authorities.is_empty())
+        if bare(&got.0)
             && let Ok(mut t) = self.trace.lock()
         {
             t.empty.insert(key, (retries, got.clone()));
@@ -1406,7 +1449,7 @@ impl Adapter {
         }
         let few = || {
             let sent = self.trace.lock().map_or(u32::MAX, |t| t.requests);
-            name.num_labels() <= SHORT_LABELS && sent < MAX_REQUESTS_PER_VALIDATION / 4
+            name.num_labels() <= SHORT_LABELS && sent <= MAX_REQUESTS_PER_VALIDATION / 4
         };
         let retries = match silent {
             false => EMPTY_RETRIES,
@@ -1430,7 +1473,9 @@ impl Adapter {
             }
             return false;
         };
-        self.shared.cache.put(key, wire, by, cache_ttl(&m));
+        if !lacks_signatures(&m) {
+            self.shared.cache.put(key, wire, by, cache_ttl(&m));
+        }
         delegation_claimed(&m, name)
     }
 }
@@ -1441,9 +1486,18 @@ fn unsigned_in(m: &Message, r: &Record) -> bool {
     r.record_type() != RecordType::RRSIG && !m.answers.iter().any(|s| s.name == r.name && signs(s))
 }
 
+/// The message with hickory's proofs in its result, if it judged one. A Bogus denial or wildcard is an error.
+fn judged_message(result: &Result<DnsResponse, NetError>) -> Option<&Message> {
+    match result {
+        Ok(r) => Some(r),
+        Err(NetError::Dns(DnsError::Nsec { response, .. })) => Some(response),
+        Err(_) => None,
+    }
+}
+
 /// The answer's sets that hickory gave `proof`, if it judged them.
 fn sets_with(judged: &Result<DnsResponse, NetError>, proof: Proof) -> Vec<RrsetKey> {
-    let answers = judged.iter().flat_map(|m| &m.answers);
+    let answers = judged_message(judged).into_iter().flat_map(|m| &m.answers);
     answers
         .filter(|r| r.proof == proof && r.record_type() != RecordType::RRSIG)
         .map(|r| (r.name.to_lowercase(), r.record_type()))
@@ -1453,7 +1507,9 @@ fn sets_with(judged: &Result<DnsResponse, NetError>, proof: Proof) -> Vec<RrsetK
 /// Whether the only fault that `judged`, hickory's Bogus result for the answer `m`, finds in its sets is that
 /// some came without a signature.
 fn only_unsigned(m: &Message, judged: &Result<DnsResponse, NetError>) -> bool {
-    let Ok(j) = judged else { return false };
+    let Some(j) = judged_message(judged) else {
+        return false;
+    };
     let mut sets = j.answers.iter().filter(|r| r.record_type() != RecordType::RRSIG);
     outcome_of(judged).0 == Some(Outcome::Bogus)
         && j.answers.iter().any(|r| unsigned_in(m, r))
@@ -2073,11 +2129,7 @@ fn without_parents_soa(m: &Message, judged: &Result<DnsResponse, NetError>) -> O
     if m.metadata.response_code != ResponseCode::NoError {
         return None;
     }
-    let judged: &Message = match judged {
-        Ok(r) => r,
-        Err(NetError::Dns(DnsError::Nsec { response, .. })) => response,
-        Err(_) => return None,
-    };
+    let judged = judged_message(judged)?;
     let soas = |t: RecordType| {
         judged
             .authorities
@@ -2410,14 +2462,11 @@ fn answering(query: &Query, whole: &Message) -> Vec<Part> {
 /// record (hickory finds that denial Insecure, but only takes the state over from a key). For an
 /// RRset without a signature it looks for the delegation instead, and finds it Insecure only with
 /// the parent's proof that there is no DS, so an RRset of a secure zone stays Bogus. A
-/// DS keeps its signature, as hickory doesn't look for the delegation of one without. Leaving
+/// DS keeps its signature, as hickory doesn't look for the delegation of one without; where the DS itself is
+/// asked for, it is left out instead. Leaving
 /// signatures out can't hide an attack either: an attacker could have left them out as well.
-fn unverified_removed(m: &Message, judged: &Result<DnsResponse, NetError>) -> Option<Vec<u8>> {
-    let judged: &Message = match judged {
-        Ok(r) => r,
-        Err(NetError::Dns(DnsError::Nsec { response, .. })) => response,
-        Err(_) => return None,
-    };
+fn unverified_removed(m: &Message, q: &Query, judged: &Result<DnsResponse, NetError>) -> Option<Vec<u8>> {
+    let judged = judged_message(judged)?;
     let secure = |owner: &Name, t: RecordType| {
         judged
             .answers
@@ -2425,9 +2474,11 @@ fn unverified_removed(m: &Message, judged: &Result<DnsResponse, NetError>) -> Op
             .chain(&judged.authorities)
             .any(|r| r.proof == Proof::Secure && r.record_type() == t && r.name == *owner)
     };
+    let of_ds = q.query_type() == RecordType::DS;
     let kept = |r: &Record| match &r.data {
+        RData::DNSSEC(DNSSECRData::DS(_)) if of_ds => secure(&r.name, RecordType::DS),
         RData::DNSSEC(DNSSECRData::RRSIG(g)) => {
-            g.input().type_covered == RecordType::DS || secure(&r.name, g.input().type_covered)
+            (g.input().type_covered == RecordType::DS && !of_ds) || secure(&r.name, g.input().type_covered)
         }
         // It proves nothing without its signature, and hickory would look for the zone of each.
         RData::DNSSEC(DNSSECRData::NSEC(_) | DNSSECRData::NSEC3(_)) => secure(&r.name, r.record_type()),
@@ -2437,6 +2488,13 @@ fn unverified_removed(m: &Message, judged: &Result<DnsResponse, NetError>) -> Op
     m.answers.retain(kept);
     m.authorities.retain(kept);
     m.additionals.retain(kept);
+    if m.answers.is_empty() && m.authorities.is_empty() {
+        // hickory names a DS that it couldn't prove only when it judges a record, and `judge_again` needs that name.
+        let name = q.name();
+        let soa = SOA::new(name.clone(), name.clone(), 0, 0, 0, 0, 0);
+        m.authorities
+            .push(Record::from_rdata(name.clone(), 0, RData::SOA(soa)));
+    }
     m.to_vec().ok()
 }
 
@@ -2954,7 +3012,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                                      q: &Query,
                                      m: Option<&Message>,
                                      kinds: &[String]| {
-                let Some(wire) = m.and_then(|m| unverified_removed(m, &first)) else {
+                let Some(wire) = m.and_then(|m| unverified_removed(m, q, &first)) else {
                     return first;
                 };
                 let leave_out = |zones: &[String]| {
@@ -2970,9 +3028,10 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 // Once more while that finds another such zone, as hickory names one only where it gets to it.
                 for _ in 0..MAX_UNPROVED_LEVELS {
                     leave_out(&zones);
-                    // hickory found no DS or no key for a zone, so the answer may be an insecure one.
+                    // hickory found no DS or no key for a zone, so the answer may be an insecure one. A DS question's
+                    // may be, too: hickory judges a DS without a signature before it looks for the zone.
                     let keyless = trace.lock().is_ok_and(|t| t.dnskeys.values().any(Vec::is_empty));
-                    let doubt = keyless || !zones.is_empty();
+                    let doubt = keyless || !zones.is_empty() || q.query_type() == RecordType::DS;
                     let insecure = |o, _: &Result<DnsResponse, NetError>| o == Outcome::Insecure;
                     let (again, kinds) = rejudge(judged, q, wire.clone(), None, doubt, &insecure).await;
                     judged = again;
@@ -3004,8 +3063,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                     // unsigned zone); the fresh reply's own records never do.
                     for _ in 0..SIGNATURE_TRIES {
                         let used = started.elapsed().saturating_sub(adapter.waits.total());
-                        if logged_msg.is_none() || !only_unsigned(m, &judged) || used > VALIDATION_TIMEOUT / 2
-                        {
+                        if !only_unsigned(m, &judged) || used > VALIDATION_TIMEOUT / 2 {
                             break;
                         }
                         // A slow reply mustn't cost the verdict there is.
@@ -3131,6 +3189,13 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
     let mut t = std::mem::take(&mut *trace.lock().unwrap_or_else(PoisonError::into_inner));
     if unproved_ds {
         (outcome, err_text) = (Some(Outcome::Bogus), Some(DS_UNPROVED.into()));
+    }
+    // Below an unsigned zone a DS never has a signature, so it needn't be asked for again and again.
+    if outcome == Some(Outcome::Insecure) && t.failed.is_none() {
+        for (key, (_, (wire, by))) in std::mem::take(&mut t.empty) {
+            let ttl = Message::from_vec(&wire).map_or(0, |m| cache_ttl(&m));
+            shared.cache.put(key, wire, by, ttl);
+        }
     }
     // The deciding lookup's proof errors, response and signatures; else whatever the validation
     // saw.
