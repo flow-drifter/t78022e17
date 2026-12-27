@@ -117,6 +117,9 @@ In each zone that holds a redirected network the edge therefore keeps one more p
 - **Only the ports redirects go to.** On a port change it holds the new port before the redirect
   moves, and the old one until the edge releases it (see "Port change" under
   [Lifecycle](#lifecycle)). While UniFi refuses that change, the redirect stays on the old port.
+  A new redirect is made even if its policy was refused, and the network is reported: without the
+  redirect it would have no DNS either, as Picket's block policies refuse it. In a zone that lets the
+  port through, DNS works without the policy.
 - **Order:** like Picket's block policies, it goes at the end of the administrator's own policies
   but above an enabled `Block All` for the zone or for one of its networks. A profile thus gives a network DNS from
   Picket in spite of a `Block All`. To keep a network from Picket's DNS, take its profile away.
@@ -131,6 +134,10 @@ In each zone that holds a redirected network the edge therefore keeps one more p
   are still redirected, and the edge reports them. A zone that names others but not this one shows
   that the network has left it, and the policy no longer names it. The policy of a network deleted in
   UniFi goes with its redirect at the latest.
+
+The same goes for the zone's block policies: they stay while UniFi leaves the zone out of its list. For such
+a zone the edge makes no new policy, and if `DNS-GW` or `DNS-Ext` is missing it doesn't count DNS as protected. When a zone
+is deleted, UniFi deletes its policies and the edge forgets them.
 
 When the edge can't put the policy in place, finds no zone for a network, or finds a policy above
 its own that blocks the port, it raises `unifi_nat:dns_firewall_redirect_blocked`. The alert names
