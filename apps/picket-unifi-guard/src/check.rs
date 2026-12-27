@@ -131,6 +131,15 @@ pub enum ProbeOutcome {
     Error(String),
 }
 
+/// What the guard remembers of its leak self-test from one check to the next.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LastProbes {
+    /// Since when it has had no result, in seconds after the boot.
+    pub untested_since: Option<u64>,
+    /// The last result was a leak.
+    pub leaked: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HealthStatusReport {
     pub version: u32,
@@ -161,6 +170,8 @@ pub struct HealthStatusReport {
     pub edge: Option<EdgeServiceStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub picket_ui_url: Option<String>,
+    #[serde(default)]
+    pub probes: LastProbes,
     /// True when this report was written by a startup/config failure rather than a completed check.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub startup: bool,
@@ -493,16 +504,11 @@ pub fn evaluate_check_results(
     if mode == Mode::Enforce {
         for (target, outcome) in probes {
             match outcome {
-                ProbeOutcome::BlockedLocal(_) => {}
+                // Without a network there is no result: see [`untested`].
+                ProbeOutcome::BlockedLocal(_) | ProbeOutcome::Inconclusive(_) => {}
                 ProbeOutcome::Leaked(detail) => {
                     failures.push(format!(
                         "LEAK DETECTED: non-Picket probe to {}:{}: {detail}",
-                        target.host, target.port
-                    ));
-                }
-                ProbeOutcome::Inconclusive(detail) => {
-                    failures.push(format!(
-                        "probe inconclusive for {}:{}: {detail}",
                         target.host, target.port
                     ));
                 }
@@ -513,6 +519,48 @@ pub fn evaluate_check_results(
         }
     }
     failures
+}
+
+/// The probes that found no route, as during an Internet outage. They say nothing about the guard.
+fn untested(mode: Mode, probes: &[(&ProbeTarget, &ProbeOutcome)]) -> Vec<String> {
+    let without_result = probes.iter().filter_map(|(target, outcome)| match outcome {
+        ProbeOutcome::Inconclusive(detail) if mode == Mode::Enforce => Some(format!(
+            "probe inconclusive for {}:{}: {detail}",
+            target.host, target.port
+        )),
+        _ => None,
+    });
+    without_result.collect()
+}
+
+impl LastProbes {
+    /// After probes that found a leak, or no route (`untested`), at `now` seconds after the boot.
+    fn next(self, leaked: bool, untested: bool, now: u64) -> Self {
+        Self {
+            // The status file can be from before the last boot.
+            untested_since: untested.then(|| self.untested_since.map_or(now, |since| since.min(now))),
+            leaked: leaked || (untested && self.leaked),
+        }
+    }
+
+    /// Whether a self-test without a result counts as failed: after a leak, which only a result can show to
+    /// be over, or once it lasts as long as the edge waits for a guard that says nothing
+    /// ([`HEALTH_MAX_AGE_SECS`]), as nobody has seen for that long that the guard works.
+    fn overdue(self, now: u64) -> bool {
+        self.leaked
+            || self
+                .untested_since
+                .is_some_and(|since| now.saturating_sub(since) >= HEALTH_MAX_AGE_SECS)
+    }
+}
+
+fn read_last_report(status_path: &Path) -> Option<HealthStatusReport> {
+    serde_json::from_str(&fs::read_to_string(status_path).ok()?).ok()
+}
+
+/// Seconds since the boot, which no correction of the clock changes.
+fn since_boot() -> u64 {
+    u64::try_from(rustix::time::clock_gettime(rustix::time::ClockId::Boottime).tv_sec).unwrap_or(0)
 }
 
 #[expect(
@@ -941,6 +989,7 @@ pub fn write_status_files_with(
         repaired_issues,
         failures,
         warnings: &[],
+        probes: None,
         edge,
         picket_ui_url,
     };
@@ -1040,6 +1089,7 @@ pub fn write_startup_failure_status(
         repaired_issues: &[],
         failures: &failures,
         warnings: &[],
+        probes: None,
         edge: Some(edge),
         picket_ui_url: None,
     };
@@ -1090,6 +1140,8 @@ struct HealthStatusInput<'a> {
     repaired_issues: &'a [String],
     failures: &'a [String],
     warnings: &'a [String],
+    /// `None`: no probe ran, and what the last report says of them still holds.
+    probes: Option<LastProbes>,
     edge: Option<EdgeServiceStatus>,
     picket_ui_url: Option<String>,
 }
@@ -1104,12 +1156,11 @@ fn build_health_status_report(input: HealthStatusInput<'_>) -> (HealthStatusRepo
         repaired_issues,
         failures,
         warnings,
+        probes,
         edge,
         picket_ui_url,
     } = input;
-    let prev: Option<HealthStatusReport> = status_path
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|text| serde_json::from_str(&text).ok());
+    let prev = status_path.and_then(read_last_report);
 
     let now = unix_now();
     let (last_repair_at_unix, repair_count) = if repaired {
@@ -1121,7 +1172,10 @@ fn build_health_status_report(input: HealthStatusInput<'_>) -> (HealthStatusRepo
         )
     };
 
-    let (status, summary) = health_status_summary(role, mode, repaired, repaired_issues, failures);
+    let (status, mut summary) = health_status_summary(role, mode, repaired, repaired_issues, failures);
+    if failures.is_empty() && probes.is_some_and(|p| p.untested_since.is_some()) {
+        summary.push_str("; the leak self-test found no network to try");
+    }
 
     let verdict = evaluate_console_health(&status, mode, edge.as_ref());
     let report = HealthStatusReport {
@@ -1145,6 +1199,7 @@ fn build_health_status_report(input: HealthStatusInput<'_>) -> (HealthStatusRepo
         guard_version: Some(crate::version::release_version().to_owned()),
         edge: edge.clone(),
         picket_ui_url,
+        probes: probes.or(prev.map(|p| p.probes)).unwrap_or_default(),
         startup: false,
     };
     let public_edge = edge.map(|e| EdgeServiceStatus {
@@ -1263,6 +1318,7 @@ fn persist_status_best_effort(
     repaired_issues: &[String],
     failures: &[String],
     warnings: &[String],
+    probes: Option<LastProbes>,
 ) -> bool {
     let failures = &explain_cut_off(failures, || {
         cfg.role == Role::Gateway && picket_is_cut_off(cfg.backstop.blackhole_ipv4)
@@ -1297,6 +1353,7 @@ fn persist_status_best_effort(
         repaired_issues,
         failures,
         warnings,
+        probes,
         edge,
         picket_ui_url,
     });
@@ -1344,7 +1401,7 @@ fn resolve_probe_user(cfg: &GuardConfig, uids: &ResolvedUids) -> Result<(u32, u3
                 "check.probe_user {:?} does not exist in /etc/passwd",
                 cfg.check.probe_user
             );
-            persist_status_best_effort(cfg, false, &[], std::slice::from_ref(&msg), &[]);
+            persist_status_best_effort(cfg, false, &[], std::slice::from_ref(&msg), &[], None);
             bail!("{msg}");
         }
     };
@@ -1353,7 +1410,7 @@ fn resolve_probe_user(cfg: &GuardConfig, uids: &ResolvedUids) -> Result<(u32, u3
             "check.probe_user ({}) has the same UID ({}) as picket",
             cfg.check.probe_user, uids.picket_uid
         );
-        persist_status_best_effort(cfg, false, &[], std::slice::from_ref(&msg), &[]);
+        persist_status_best_effort(cfg, false, &[], std::slice::from_ref(&msg), &[], None);
         bail!("{msg}");
     }
     Ok((probe_uid, probe_gid))
@@ -1396,7 +1453,7 @@ fn check_and_repair_chains(
         let msg = format!("repair apply failed: {err:#}");
         // First, as it is the cause of the others, and the edge keeps only 8 of them.
         rule_failures.insert(0, msg.clone());
-        persist_status_best_effort(cfg, false, &[], &rule_failures, &[]);
+        persist_status_best_effort(cfg, false, &[], &rule_failures, &[], None);
         bail!("{msg}");
     }
     // Discard pre-repair NAT snapshot and verify against fresh post-repair dumps.
@@ -2108,7 +2165,7 @@ pub fn run_check_ap(cfg: &GuardConfig, repair: bool, config_path: &Path, state_p
         eprintln!("WARNING: {w}");
     }
 
-    let persisted = persist_status_best_effort(cfg, repaired, &repaired_issues, &failures, &warnings);
+    let persisted = persist_status_best_effort(cfg, repaired, &repaired_issues, &failures, &warnings, None);
     if failures.is_empty() {
         if persisted {
             clear_stale_default_status(cfg.check.status_file.as_deref());
@@ -2218,6 +2275,25 @@ pub fn run_check(
 
     let paired: Vec<(&ProbeTarget, &ProbeOutcome)> = targets.iter().zip(outcomes.iter()).collect();
     let mut failures = evaluate_check_results(cfg.mode, &rule_failures, &route_failures, &paired);
+    let untested = untested(cfg.mode, &paired);
+    let leaked = cfg.mode == Mode::Enforce && outcomes.iter().any(|o| matches!(o, ProbeOutcome::Leaked(_)));
+    let now = since_boot();
+    // Without a status file nothing is remembered.
+    let last = cfg
+        .check
+        .status_file
+        .as_deref()
+        .map(Path::new)
+        .map(|path| read_last_report(path).map_or_else(LastProbes::default, |report| report.probes));
+    let probes = last.unwrap_or_default().next(leaked, !untested.is_empty(), now);
+    if last.is_none() || probes.overdue(now) {
+        failures.extend(untested);
+    } else {
+        for w in untested {
+            eprintln!("WARNING: {w}");
+            warnings.push(w);
+        }
+    }
     if let WatchCheckOutcome::Failed(f) = watch_outcome {
         failures.push(f);
     }
@@ -2225,7 +2301,14 @@ pub fn run_check(
         // Last: the reports show the first failure, and this one says that the traffic is blocked.
         failures.extend(boots::message(cfg));
     }
-    let persisted = persist_status_best_effort(cfg, repaired, &repaired_issues, &failures, &warnings);
+    let persisted = persist_status_best_effort(
+        cfg,
+        repaired,
+        &repaired_issues,
+        &failures,
+        &warnings,
+        Some(probes),
+    );
     // Only now, so that a slow DNS server doesn't hold up the report.
     if cfg.mode == Mode::Enforce && unifi_changes_wait() {
         println!(
@@ -2318,9 +2401,14 @@ mod tests {
         assert_eq!(leak_fails.len(), 1);
         assert!(leak_fails[0].contains("LEAK DETECTED"));
 
-        let inc_fails = evaluate_check_results(Mode::Enforce, &[], &[], &[(&target, &inconclusive)]);
-        assert_eq!(inc_fails.len(), 1);
-        assert!(inc_fails[0].contains("inconclusive"));
+        // Without a network there is no result: that is no failure, but noted.
+        let probes = [(&target, &inconclusive), (&target, &blocked_local)];
+        assert!(evaluate_check_results(Mode::Enforce, &[], &[], &probes).is_empty());
+        assert_eq!(
+            untested(Mode::Enforce, &probes),
+            ["probe inconclusive for 1.1.1.1:443: network unreachable"]
+        );
+        assert!(untested(Mode::Monitor, &probes).is_empty());
 
         let rule_fails = evaluate_check_results(
             Mode::Enforce,
@@ -2342,6 +2430,66 @@ mod tests {
             .len(),
             1
         );
+    }
+
+    /// The check runs every ten minutes. One outage doesn't fail it, but half an hour without a result does,
+    /// and any outage after a leak. The wall clock has no part in it.
+    #[test]
+    fn a_self_test_without_a_result_fails_after_half_an_hour_or_a_leak() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status.json");
+        let report = |probes: Option<LastProbes>, failures: &[&str]| {
+            let failures: Vec<String> = failures.iter().map(ToString::to_string).collect();
+            let input = HealthStatusInput {
+                name: HEALTH_CHECK_NAME,
+                role: Role::Gateway,
+                status_path: Some(&path),
+                mode: Mode::Enforce,
+                repaired: false,
+                repaired_issues: &[],
+                failures: &failures,
+                warnings: &[],
+                probes,
+                edge: None,
+                picket_ui_url: None,
+            };
+            let (report, _) = build_health_status_report(input);
+            atomic_write_json_0644(&path, &report).unwrap();
+            report
+        };
+        let last = || read_last_report(&path).map_or_else(LastProbes::default, |r| r.probes);
+        // As `run_check` reports a check whose probes found no route.
+        let untested = |now| {
+            let probes = last().next(false, true, now);
+            let failures: &[&str] = if probes.overdue(now) {
+                &["probe inconclusive"]
+            } else {
+                &[]
+            };
+            report(Some(probes), failures).status
+        };
+        let blocked = |now| report(Some(last().next(false, false, now)), &[]);
+        assert_eq!(untested(5_000), "ok", "no report yet");
+        assert_eq!(untested(5_630), "ok");
+        assert!(last().untested_since == Some(5_000));
+        assert_eq!(untested(6_890), "failed");
+        assert_eq!(untested(7_520), "failed");
+        // A report without probes, of a mistake in the config say, changes nothing.
+        report(None, &["cannot read the config"]);
+        assert_eq!(untested(8_150), "failed");
+        // A result ends it, and a restart of the gateway starts it again.
+        assert_eq!(blocked(8_780).summary, "egress guard check passed (mode=enforce)");
+        assert_eq!(untested(9_410), "ok");
+        assert_eq!(untested(130), "ok");
+
+        // An outage doesn't end a leak, right after the start either.
+        blocked(700);
+        report(Some(last().next(true, false, 1_330)), &["LEAK DETECTED"]);
+        assert_eq!(untested(1_960), "failed");
+        report(None, &["cannot read the config"]);
+        assert_eq!(untested(2_590), "failed");
+        blocked(3_220);
+        assert_eq!(untested(3_850), "ok");
     }
 
     #[test]
@@ -3944,6 +4092,7 @@ id 41 group 40/30 type resilient buckets 8 idle_timer 120 \n\
             repaired_issues: &[],
             failures: &[],
             warnings: &[],
+            probes: None,
             edge: None,
             picket_ui_url: None,
         });

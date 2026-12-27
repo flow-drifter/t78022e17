@@ -518,6 +518,11 @@ check timer, and `unifi-core.service` are not restarted automatically during `in
    /data/picket-unifi-guard/picket-unifi-guard check
    ```
 
+   The self-test tries to reach an outside address and must be blocked. During an Internet outage it can't tell:
+   `check` then passes with a warning. If it has had no result for 30 minutes, it fails, as nobody has seen for
+   that long that the guard works. It fails at once if the last result was a leak, or if `check.status_file` is
+   empty, as the guard then can't remember the last result.
+
 5. Reload atomically after editing `/data/picket-unifi-guard/egress.json`:
 
    ```sh
