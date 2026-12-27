@@ -52,7 +52,10 @@ pub enum SsdFailure {
     StaleMount,
     NoMarker,
     Foreign,
+    /// It can still be read.
     NotWritable,
+    /// Reported as [`Self::NotWritable`] too.
+    Unreadable,
     LowSpace,
     /// A check didn't finish within [`CHECK_LIMIT`].
     Stalled,
@@ -65,7 +68,7 @@ impl SsdFailure {
             Self::StaleMount => "stale_mount",
             Self::NoMarker => "no_marker",
             Self::Foreign => "foreign",
-            Self::NotWritable => "not_writable",
+            Self::NotWritable | Self::Unreadable => "not_writable",
             Self::LowSpace => "low_space",
             Self::Stalled => "stalled",
         }
@@ -374,17 +377,17 @@ impl SsdChecker {
         // `ssd_dir` itself must be a real directory on the same filesystem as its resolved parent,
         // never a symlink escaping the SSD mount or a submount onto another filesystem.
         match std::fs::symlink_metadata(&self.ssd.root) {
-            Ok(m) if !m.is_dir() => return Err(SsdFailure::NotWritable),
+            Ok(m) if !m.is_dir() => return Err(SsdFailure::Unreadable),
             Ok(m) if m.dev() != parent_dev => return Err(SsdFailure::Unmounted),
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(SsdFailure::NoMarker),
-            Err(_) => return Err(SsdFailure::NotWritable),
+            Err(_) => return Err(SsdFailure::Unreadable),
         }
         // 2. The marker. All else here can come from memory while the drive hangs.
         let marker = match fsutil::read_nofollow_uncached(&self.ssd.marker(), 256) {
             Ok(b) => String::from_utf8_lossy(&b).trim().to_owned(),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(SsdFailure::NoMarker),
-            Err(_) => return Err(SsdFailure::NotWritable),
+            Err(_) => return Err(SsdFailure::Unreadable),
         };
         if marker.is_empty() {
             return Err(SsdFailure::NoMarker);
@@ -401,14 +404,15 @@ impl SsdChecker {
             self.ssd.spool_dir(),
             self.ssd.verdicts_dir(),
         ] {
-            let ok = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
-                && rustix::fs::access(&dir, rustix::fs::Access::WRITE_OK).is_ok();
-            if !ok {
+            if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+                return Err(SsdFailure::Unreadable);
+            }
+            if rustix::fs::access(&dir, rustix::fs::Access::WRITE_OK).is_err() {
                 return Err(SsdFailure::NotWritable);
             }
         }
         // 4. Free space, Picket's own files counted as free.
-        let (avail, floor) = ssd_space(&self.ssd.root).ok_or(SsdFailure::NotWritable)?;
+        let (avail, floor) = ssd_space(&self.ssd.root).ok_or(SsdFailure::Unreadable)?;
         if avail.saturating_add(own_bytes) < floor {
             return Err(SsdFailure::LowSpace);
         }
@@ -642,6 +646,16 @@ impl Storage {
 
     pub fn ssd_passing(&self) -> bool {
         self.ssd_state() == SsdState::Passing
+    }
+
+    /// Whether its files can be read: also while it is full or takes no writes, but not while work that was
+    /// given up still hangs there.
+    pub fn ssd_readable(&self) -> bool {
+        match self.ssd_state() {
+            SsdState::Passing => true,
+            SsdState::Failing(SsdFailure::LowSpace | SsdFailure::NotWritable) => self.given_up().jobs == 0,
+            _ => false,
+        }
     }
 
     /// Changes in the SSD's state.
@@ -1322,7 +1336,7 @@ mod tests {
             data: DataLayout::new("/proc/self"),
             mounts: mounts.clone(),
         };
-        assert_eq!(c_bad.check(0), Err(SsdFailure::NotWritable));
+        assert_eq!(c_bad.check(0), Err(SsdFailure::Unreadable));
 
         // When `.srv` doesn't exist in `picket-edge`'s stale mount namespace (making `/srv` a
         // dangling symlink and `<vol>/.srv` missing on disk) while the host mount table has `<vol>`
@@ -1378,11 +1392,11 @@ mod tests {
         assert_eq!(c.check(0), Err(SsdFailure::NoMarker));
         std::fs::write(c.ssd.marker(), "abc123").unwrap();
         std::fs::remove_dir(c.ssd.verdicts_dir()).unwrap();
-        assert_eq!(c.check(0), Err(SsdFailure::NotWritable));
+        assert_eq!(c.check(0), Err(SsdFailure::Unreadable));
         std::os::unix::fs::symlink(d.path(), c.ssd.verdicts_dir()).unwrap();
         assert_eq!(
             c.check(0),
-            Err(SsdFailure::NotWritable),
+            Err(SsdFailure::Unreadable),
             "a symlink isn't the directory"
         );
         std::fs::remove_file(c.ssd.verdicts_dir()).unwrap();

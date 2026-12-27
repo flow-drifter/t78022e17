@@ -1135,8 +1135,7 @@ fn overrides_files(b: &Bundle, out: &mut HashSet<String>) {
     }
 }
 
-/// Every store a head may be read from is usable (#153 §3.7 Restart): no SSD is configured, or
-/// it passes. Until then a head a start from disk can't read may be on an SSD not mounted yet,
+/// No SSD is configured, or it passes its checks. Until then a head a start from disk can't read may be on an SSD not mounted yet,
 /// so the start is retried rather than falling back.
 fn store_settled(edge: &Edge) -> bool {
     edge.storage.ssd.is_none() || edge.storage.ssd_passing()
@@ -1468,11 +1467,11 @@ impl BundleManager {
     }
 
     /// The record of the eMMC copy, or of `data_dir` on an edge without an SSD; else the SSD's, while
-    /// that passes its checks. One that wasn't checked yet, or hangs, would hold the caller. A copy that
+    /// that can be read. One that wasn't checked yet, or hangs, would hold the caller. A copy that
     /// names no config yet starts nothing: core's first one was only begun while the SSD was away.
     fn disk_record(storage: &Storage) -> Record {
         let copy = Record::load(&storage.data.bundles_dir());
-        let ssd = storage.ssd.as_ref().filter(|_| storage.ssd_passing());
+        let ssd = storage.ssd.as_ref().filter(|_| storage.ssd_readable());
         match ssd {
             Some(ssd) if copy.as_ref().is_none_or(|r| r.configs.is_empty()) => {
                 Record::load(&ssd.bundles_dir()).or(copy)
@@ -1495,7 +1494,7 @@ impl BundleManager {
         let ssd = edge.storage.ssd.as_ref().map(|s| s.bundles_dir());
         let read = move |_: &Turn| Self::disk_record(&storage);
         let r = match ssd.filter(|_| own.as_ref().is_none_or(|r| r.configs.is_empty())) {
-            Some(at) => edge.storage.on_disk(&[&at], (), read).await.ok().or(own),
+            Some(at) => edge.storage.read_in_use(&[&at], read).await.ok().or(own),
             None => own,
         };
         if let Some(r) = r
@@ -2265,8 +2264,9 @@ impl BundleManager {
     }
 
     /// A config went live. `loaded`: from the heads that its record names, not from others instead.
-    fn note_whole_record(&self, loaded: bool) {
-        if loaded && !self.record_unsaved.load(Relaxed) {
+    /// `there`: from files that the record on disk names, even if this one couldn't be saved.
+    fn note_whole_record(&self, loaded: bool, there: bool) {
+        if loaded && (there || !self.record_unsaved.load(Relaxed)) {
             self.record_whole.store(true, Relaxed);
         }
     }
@@ -2278,10 +2278,14 @@ impl BundleManager {
     }
 
     /// A config went live: its files are checked when one couldn't be written before it did.
-    fn check_unwritten_files(&self) {
-        if self.file_unwritten.swap(false, Relaxed) {
+    /// Whether it runs from files that the record on disk names: a start from disk (`from_disk`), with none
+    /// missing.
+    fn check_unwritten_files(&self, from_disk: bool) -> bool {
+        let unwritten = self.file_unwritten.swap(false, Relaxed);
+        if unwritten {
             self.record_behind();
         }
+        from_disk && !unwritten
     }
 
     /// The follower checks everything a restart needs again and writes what is missing.
@@ -3718,7 +3722,7 @@ impl BundleManager {
         // `state.json` right below, so they are saved first: a stop between the two
         // still starts the running config, whose own heads and files the record keeps until the
         // config swap.
-        self.check_unwritten_files();
+        let there = self.check_unwritten_files(t.from_disk);
         let on_disk = edge.state.get();
         self.lock_record().push_config(
             ConfigMaps {
@@ -3801,7 +3805,7 @@ impl BundleManager {
         self.leftover.store(false, Relaxed);
         self.disk_leftover.store(!fallen.is_empty(), Relaxed);
         self.persist(edge).await;
-        self.note_whole_record(fallen.is_empty());
+        self.note_whole_record(fallen.is_empty(), there);
         self.lock_counts().completed(self.publications.load(Relaxed));
         // The swap ends a leftover's `reverting`.
         self.settle_reverting();
@@ -7522,7 +7526,9 @@ impl BundleManager {
         // an unregistered file fails as "not held", which asks for nothing.
         self.pages.retain(&|id| in_use.contains(id));
         // Both possible write roots are already among the readable roots.
-        let hot_roots = store::read_roots(storage);
+        let mut hot_roots = store::read_roots(storage);
+        // Nothing is deleted on a drive that can only be read: its record stays as it is.
+        hot_roots.truncate(if storage.ssd_passing() { 2 } else { 1 });
         let cold_root = storage.bundles_root();
         let vroot = storage.verdict_root().map(|root| root.join("verdicts"));
         let me = Arc::clone(&edge.bundles);

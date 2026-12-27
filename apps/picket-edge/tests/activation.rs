@@ -2386,6 +2386,169 @@ async fn begin_another_config_when_closed(drive: Drive) {
     r.shutdown().await;
 }
 
+/// Every file under `dir` with its bytes.
+fn all_files(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut dirs = vec![dir.to_owned()];
+    while let Some(dir) = dirs.pop() {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                found.insert(path.clone(), std::fs::read(path).unwrap());
+            }
+        }
+    }
+    found
+}
+
+/// A drive that is full, or can only be read, still has the lists: a start without core runs them and
+/// makes the copy on internal storage from them. A damaged file isn't used. Nothing on the drive
+/// changes. With core, its newer lists run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_reads_the_lists_from_a_full_or_read_only_drive() {
+    use picket_edge::storage::SsdFailure;
+
+    for failure in [SsdFailure::LowSpace, SsdFailure::NotWritable] {
+        let up = FakeUpstream::plain(ok_upstream()).await;
+        let core = MockCore::start().await;
+        let d = dirs();
+        let s = ssd(&d);
+        let stored = stored_on_the_ssd(&core, &up, &d, &s).await;
+        let tuned = || {
+            ssd_tuning(&d, &s, |t| {
+                t.storage.ssd_check = Some(Arc::new(move || Err(failure)));
+                t.bundles.start_grace = Duration::ZERO;
+            })
+        };
+        let lists = s.root.join("bundles");
+        let before = all_files(&lists);
+
+        write_edge_json(&d.config, None, json!({"ssd_dir": s.root}));
+        let r = start(&d, tuned()).await;
+        let runs = || r.edge.active().config_hash.as_ref() == Some(&stored);
+        assert!(wait_until(T, runs).await, "{failure:?}");
+        assert!(blocked(&r, "one.example").await);
+        let copy = d.data.join("bundles");
+        let copied = || off_ssd(&r, "copy")["state"] == "in_use";
+        assert!(wait_until(T, copied).await);
+        r.shutdown().await;
+        assert!(all_files(&lists) == before, "{failure:?}");
+        // The copy has all of it.
+        s.hide();
+        let r = start(&d, tuned()).await;
+        assert!(wait_until(T, || r.edge.active().config.is_some()).await);
+        assert!(blocked(&r, "one.example").await);
+        r.shutdown().await;
+        s.unhide();
+
+        // The same start with one damaged file and no copy.
+        std::fs::remove_dir_all(&copy).unwrap();
+        let blob = before
+            .keys()
+            .find(|p| p.parent().unwrap().ends_with("blobs"))
+            .unwrap();
+        std::fs::write(blob, b"damaged").unwrap();
+        let r = start(&d, tuned()).await;
+        let refused = || r.edge.conditions.is_set("start_fallback", None);
+        assert!(wait_until(T, refused).await, "{failure:?}");
+        assert!(r.edge.active().config.is_none());
+        r.shutdown().await;
+        assert_eq!(std::fs::read(blob).unwrap(), b"damaged");
+        std::fs::write(blob, &before[blob]).unwrap();
+
+        // Core has a newer version.
+        write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+        let b = build_bundle("b", &["||two.example^"], None);
+        let cfg = core.set_config(&config(&up, json!({"b": publish(&core, &b.head, &b.blobs)})));
+        let r = start(&d, tuned()).await;
+        wait_live(&r, &cfg).await;
+        assert!(blocked(&r, "two.example").await);
+        assert!(!blocked(&r, "one.example").await);
+        activation_ended(&r).await;
+        r.shutdown().await;
+        assert!(all_files(&lists) == before, "{failure:?}");
+    }
+}
+
+/// The same start without a place for the lists yet, then core sends another configuration: nothing of it
+/// can be stored, so a second start without core still runs the first one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_config_after_a_start_from_a_full_drive_keeps_the_stored_one() {
+    use picket_edge::storage::SsdFailure;
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    let stored = stored_on_the_ssd(&core, &up, &d, &s).await;
+    let tuned = || {
+        ssd_tuning(&d, &s, |t| {
+            t.storage.ssd_check = Some(Arc::new(|| Err(SsdFailure::LowSpace)));
+            t.storage.place.down_after = Duration::from_secs(3600);
+        })
+    };
+    // Core is there, but holds back what it has.
+    core.with(|c| c.forbid_config = true);
+    let r = start(&d, tuned()).await;
+    let runs = |r: &Running| r.edge.active().config_hash.as_ref() == Some(&stored);
+    assert!(wait_until(T, || runs(&r)).await);
+    let b = build_bundle("b", &["||two.example^"], None);
+    let mut c = config(&up, json!({"b": publish(&core, &b.head, &b.blobs)}));
+    c["logging"]["spool_after_s"] = json!(2);
+    let cfg = core.set_config(&c);
+    core.with(|c| c.forbid_config = false);
+    core.changed(&cfg);
+    wait_live(&r, &cfg).await;
+    activation_ended(&r).await;
+    r.shutdown().await;
+
+    write_edge_json(&d.config, None, json!({"ssd_dir": s.root}));
+    let r = start(&d, tuned()).await;
+    assert!(wait_until(T, || runs(&r)).await);
+    assert!(blocked(&r, "one.example").await);
+    r.shutdown().await;
+}
+
+/// While the lists are on internal storage, a change finds one of its files on the full drive. It is copied
+/// too, as a start may have to do without the drive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_found_on_a_full_drive_is_copied_too() {
+    use picket_edge::storage::SsdFailure;
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let t = ssd_tuning(&d, &s, |t| {
+        t.storage.ssd_check = Some(Arc::new(|| Err(SsdFailure::LowSpace)));
+    });
+    let r = start(&d, t).await;
+    let b1 = build_bundle("b", &["||one.example^"], None);
+    let cfg = core.set_config(&config(&up, json!({"b": publish(&core, &b1.head, &b1.blobs)})));
+    core.changed(&cfg);
+    wait_live(&r, &cfg).await;
+    activation_ended(&r).await;
+    assert!(wait_until(T, || off_ssd(&r, "copy")["state"] == "in_use").await);
+
+    let lines = ["||one.example^", "||two.example^"];
+    let (h2, blobs, _, _) = incremental(&b1.head, &b1.blobs, &b1.hot_keys, &b1.cold_keys, &lines, None, 1);
+    let delta = &h2.shards[0].deltas[0].blake3;
+    let on_drive = s.root.join("bundles/b/blobs");
+    std::fs::create_dir_all(&on_drive).unwrap();
+    std::fs::write(on_drive.join(delta), &blobs[delta]).unwrap();
+    let cfg = core.set_config(&config(&up, json!({"b": publish(&core, &h2, &blobs)})));
+    core.changed(&cfg);
+    wait_live(&r, &cfg).await;
+    assert!(blocked(&r, "two.example").await);
+    let copy = d.data.join("bundles/b/blobs").join(delta);
+    assert!(wait_until(T, || copy.is_file()).await);
+    assert_eq!(gets(&core, delta), 0, "from the drive");
+    r.shutdown().await;
+}
+
 /// `check`, taking a moment, as on a real drive. The edge runs it on a blocking thread.
 fn slow_check(check: picket_edge::storage::SsdCheckFn) -> picket_edge::storage::SsdCheckFn {
     Arc::new(move || {

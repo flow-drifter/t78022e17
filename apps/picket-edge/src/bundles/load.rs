@@ -103,16 +103,16 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
         .map_err(|e| StepError::retry("load", crate::diag::cap(e)))
 }
 
-/// [`blocking`] for work that reads the files or directories `paths` ([`Storage::on_disk`]).
+/// [`blocking`] for work that reads the files or directories `paths` ([`Storage::read_in_use`]).
 ///
-/// [`Storage::on_disk`]: crate::storage::Storage::on_disk
+/// [`Storage::read_in_use`]: crate::storage::Storage::read_in_use
 async fn on_disk<T: Send + 'static>(
     edge: &Edge,
     paths: &[PathBuf],
     f: impl FnOnce(&Turn) -> T + Send + 'static,
 ) -> Result<T, StepError> {
     let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
-    let r = edge.storage.on_disk(&paths, (), f).await;
+    let r = edge.storage.read_in_use(&paths, f).await;
     r.map_err(|e| StepError::retry("load", crate::diag::cap(e)))
 }
 
