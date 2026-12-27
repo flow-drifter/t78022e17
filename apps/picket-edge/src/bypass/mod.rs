@@ -2319,18 +2319,20 @@ impl Bypass {
     pub async fn end_expired(&self, edge: &Edge) -> anyhow::Result<()> {
         // In turn with the changes, so none extends an allow meanwhile.
         let _g = self.ops.lock().await;
-        // Nor before the helper has told what is open: an entry whose allow is gone by then would
-        // count as a DNS answer's. An allow past its end grants nothing meanwhile.
-        if !edge.clock.synced() || (edge.fw.needed() && !edge.fw.seeded()) {
+        if !edge.clock.synced() {
             return Ok(());
         }
+        // An IP allow not before the helper has told what is open: an entry whose allow is gone by then
+        // would count as a DNS answer's. An allow past its end grants nothing meanwhile.
+        let told = !edge.fw.needed() || edge.fw.seeded();
         let now = self.now();
+        let ends = move |a: &StoredAllow| (told || a.kind == AllowKind::Dns) && a.over(now);
         let stored = edge.allows.snapshot();
         let (ended, kept): (Vec<_>, Vec<_>) = stored
             .allows
             .iter()
             .filter(|a| a.kind == AllowKind::Ip)
-            .partition(|a| a.over(now));
+            .partition(|a| ends(a));
         for a in ended {
             let mut keys = allow_keys(a);
             keys.retain(|k| {
@@ -2341,7 +2343,7 @@ impl Bypass {
             edge.fw.revoke_allow(&a.device, &keys);
         }
         let allows = Arc::clone(&edge.allows);
-        tokio::task::spawn_blocking(move || allows.expire(now)).await?;
+        tokio::task::spawn_blocking(move || allows.expire(ends)).await?;
         if edge.allows.dirty() {
             edge.allows.spawn_flush();
         }
@@ -10494,7 +10496,7 @@ pub(crate) mod tests {
     }
 
     /// A clock that stepped past an IP allow's end closes its firewall entry with it, but not one
-    /// that another allow of the device still opens.
+    /// that another allow of the device still opens. A name's allow has none, and ends at once.
     #[tokio::test]
     async fn an_ip_allow_the_clock_stepped_past_closes_as_it_ends() {
         let cfg = test_bypass_cfg(true, true);
@@ -10515,18 +10517,22 @@ pub(crate) mod tests {
                 .upsert(test_ip_allow(id, dev, src, dst, now, secs))
                 .unwrap();
         }
+        edge.allows
+            .upsert(crate::allows::tests::allow("a-name", AllowKind::Dns, 1800))
+            .unwrap();
         seed_initial_grants(&edge, &mut backend, dev, src, &[(alone, 1800), (shared, 7200)]).await;
         edge.fw.set_seeded_for_test(true);
         bypass.end_expired(&edge).await.unwrap();
-        assert_eq!(edge.allows.list().len(), 3);
+        assert_eq!(edge.allows.list().len(), 4);
 
         bypass.clock_skew_s.store(3600, Ordering::SeqCst);
         edge.fw.set_seeded_for_test(false);
         bypass.end_expired(&edge).await.unwrap();
+        let left = edge.allows.list();
         assert_eq!(
-            edge.allows.list().len(),
-            3,
-            "not before the helper told what is open"
+            left.iter().map(|a| &*a.allow_id).collect::<Vec<_>>(),
+            ["a-1", "a-2", "a-3"],
+            "an IP allow not before the helper told what is open"
         );
         edge.fw.set_seeded_for_test(true);
         bypass.end_expired(&edge).await.unwrap();

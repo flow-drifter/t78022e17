@@ -672,11 +672,11 @@ impl AllowsStore {
         ended
     }
 
-    /// Ends the allows that are [over](StoredAllow::over) (`action: expired`, `via: expiry`). Callers run it
-    /// only once the wall clock is synchronised (README §2 Clocks). The expiry is checked in the
-    /// same locked step that ends the allow, so one extended meanwhile is kept (#134).
-    pub fn expire(&self, now: Timestamp) -> Vec<StoredAllow> {
-        self.end_where(|a| a.over(now), AllowAction::Expired, "expiry")
+    /// Ends the allows whose time is up by `ends` (`action: expired`, `via: expiry`). Callers run it only
+    /// once the wall clock is synchronised. That is checked in the same locked step that ends the allow,
+    /// so one extended meanwhile is kept (#134).
+    pub fn expire(&self, ends: impl Fn(&StoredAllow) -> bool) -> Vec<StoredAllow> {
+        self.end_where(ends, AllowAction::Expired, "expiry")
     }
 
     fn log(&self, a: &StoredAllow, action: AllowAction, via: &str) {
@@ -751,7 +751,7 @@ pub(crate) mod tests {
         assert_eq!(s2.list().len(), 2);
         let ended = s2.end(&["a-19".into(), "a-unknown".into()], AllowAction::Revoked, "core");
         assert_eq!(ended.len(), 1);
-        let expired = s2.expire(Timestamp::now());
+        let expired = s2.expire(|a| a.over(Timestamp::now()));
         assert_eq!(expired[0].allow_id, "a-20");
         assert!(AllowsStore::load(&p, logs).list().is_empty());
         let recs: Vec<serde_json::Value> = std::iter::from_fn(|| rx.rx.try_recv().ok())
@@ -973,7 +973,7 @@ pub(crate) mod tests {
                 }
             });
             while !writer.is_finished() {
-                for a in s.expire(now) {
+                for a in s.expire(|a| a.over(now)) {
                     assert!(a.expires_at <= now, "ended an allow extended to {}", a.expires_at);
                 }
             }
