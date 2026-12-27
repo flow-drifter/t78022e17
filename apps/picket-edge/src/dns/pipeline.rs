@@ -2022,7 +2022,13 @@ impl<'a> Ctx<'a> {
             let settings = client.settings();
             let types = &settings.scope.qtypes;
             let in_scope = types.iter().any(|t| t.eq_ignore_ascii_case(&qtype_text));
-            let calls = if !call || q.qtype == rtype::ANY {
+            let never = !call || q.qtype == rtype::ANY;
+            // The provider can't be asked about such a name (the root, an odd label), nor does its
+            // verdict set hold one. So only for its own types is there a failure to judge.
+            if (never || !in_scope) && picket_lookup::check_name(&name_text).is_none() {
+                continue;
+            }
+            let calls = if never {
                 Call::Never
             } else if in_scope || self.active.without_verdict_set(&att.provider) {
                 Call::OnMiss

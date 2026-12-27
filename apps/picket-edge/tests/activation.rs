@@ -1364,6 +1364,8 @@ async fn a_start_without_core_answers_dns_though_a_verdict_sets_files_are_gone()
         let m = udp_q(addr, &Q::new("other.example", 1)).await;
         assert_eq!(m.ips(), ["93.184.216.34".parse::<std::net::IpAddr>().unwrap()]);
         assert!(blocked(&r, "onlist.example").await, "{what}");
+        let root = udp_q(addr, &Q::new(".", 2)).await;
+        assert_eq!((root.rcode, root.ede()), (0, vec![]), "{what}: the root's NS");
         // Not a type the provider is asked about while its set is loaded.
         let before = module.calls();
         udp_q(addr, &Q::new("text.example", 16)).await;
@@ -1397,6 +1399,48 @@ async fn a_start_without_core_answers_dns_though_a_verdict_sets_files_are_gone()
         }
         r.shutdown().await;
     }
+}
+
+/// While a provider's verdict set isn't loaded, the provider is asked about every type. It can't be
+/// asked about the root or an odd name, nor would its set hold one: `fail_mode: closed` blocks these
+/// only for the provider's own types.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_provider_without_its_set_blocks_the_root_for_its_own_types_only() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    s.set(false);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let (head, blobs) = verdict_set(
+        "vp",
+        "0123456789abcdef",
+        &[("listed.example", VerdictKind::Block)],
+    );
+    let mut c = lookup_config(&up, json!({"vp": publish_set(&core, &head, &blobs)}));
+    c["lookup_providers"]["vp"]["fail_mode"] = "closed".into();
+    let cfg = core.set_config(&c);
+    let (module, reg) = scripted();
+    let mut t = tuning(&d, true);
+    t.lookup_registry = Some(reg);
+    s.tune(&mut t);
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg).await;
+    assert!(r.edge.active().without_verdict_set("vp"));
+    let addr = dns_addr(&r).await;
+    for name in [".", "x!y.example"] {
+        for (qtype, answered) in [(2, true), (48, true), (1, false)] {
+            let m = udp_q(addr, &Q::new(name, qtype)).await;
+            let asked = up
+                .seen()
+                .iter()
+                .any(|q| q.msg.qname == name.trim_end_matches('.') && q.msg.qtype == qtype);
+            assert_eq!(m.ede().is_empty(), answered, "{name} {qtype}: {:?}", m.ede());
+            assert!(asked || !answered, "{name} {qtype}");
+        }
+    }
+    assert_eq!(module.calls(), 0);
+    r.shutdown().await;
 }
 
 /// The bytes a head's parts hold on the edge, from its hints (#153 §5.1): what the edge counts.

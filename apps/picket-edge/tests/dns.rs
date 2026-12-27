@@ -3681,6 +3681,54 @@ async fn a_lookup_provider_only_sees_the_names_of_its_scope() {
     env.shutdown().await;
 }
 
+/// A provider can't be asked about the root or an odd name. With `fail_mode: closed` that blocks them
+/// for the types it is asked about, and for no other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_provider_leaves_the_root_alone_for_types_it_isnt_asked_about() {
+    use picket_lookup::testkit::ScriptedModule;
+    use picket_lookup::{Answer, Verdict};
+    let module = ScriptedModule::new("scripted", |_cfg, _name, _n| {
+        Box::pin(async move {
+            Ok(Answer {
+                verdict: Verdict::Clean,
+                detail: None,
+            })
+        })
+    });
+    let mut reg = picket_lookup::Registry::empty();
+    reg.insert(module.clone());
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["profiles"]["default"]["lookup_providers"] = json!([{"provider": "am", "timing": "before_answer"}]);
+    cfg["lookup_providers"] = json!({"am": {"module": "scripted", "config": {}, "cache_generation": "0123456789abcdef",
+        "before_answer_timeout_ms": 3000, "after_answer_timeout_ms": 5000, "fail_mode": "closed",
+        "scope": {"exclude_bundles": [], "qtypes": ["A", "AAAA"]}}});
+    let env = start(cfg, |t| t.lookup_registry = Some(Arc::new(reg))).await;
+    let addr = env.dns();
+    for name in ["example.com", ".", "x!y.example"] {
+        // NS, DNSKEY and, answered by the edge itself, ANY.
+        for qtype in [2, 48, 255] {
+            let m = udp_q(addr, &Q::new(name, qtype)).await;
+            assert_eq!((m.rcode, m.ede()), (0, vec![]), "{name} type {qtype}");
+            let asked = up
+                .seen()
+                .iter()
+                .any(|q| q.msg.qname == name.trim_end_matches('.') && q.msg.qtype == qtype);
+            assert_eq!(asked, qtype != 255, "{name} type {qtype}");
+        }
+    }
+    assert_eq!(module.calls(), 0);
+    for name in [".", "x!y.example"] {
+        let m = udp_q(addr, &Q::new(name, 1)).await;
+        assert!(
+            m.ede().iter().any(|(_, why)| why.starts_with("lookup=am")),
+            "{name} A: {:?}",
+            m.ede()
+        );
+    }
+    env.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sync_lookups_block_fail_modes_and_late_answers() {
     use picket_lookup::testkit::ScriptedModule;
