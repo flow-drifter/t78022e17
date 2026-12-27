@@ -383,8 +383,19 @@ impl ReleaseHandoff {
         if pending_path.try_exists()? {
             return Ok(Next::Later("another handoff is pending"));
         }
-        match crate::update::blocks_version(&edge.state.get(), edge.update_result.as_deref(), &offer.version)
-        {
+        // The caller chose this from an earlier state. A transfer writes its receipt, and the wait
+        // after an automatic update, before or as it frees the slot.
+        let state = edge.state.get();
+        if request_id.is_some_and(|id| {
+            state.applied.install_now.as_deref() == Some(id) || state.installs_seen.iter().any(|s| s == id)
+        }) {
+            return Ok(Next::Later("this request was answered already"));
+        }
+        let auto = request_id.is_none() && !explicit;
+        if auto && g.auto.get(&key).is_some_and(|(at, _)| Instant::now() < *at) {
+            return Ok(Next::Later("waiting after an automatic update"));
+        }
+        match crate::update::blocks_version(&state, edge.update_result.as_deref(), &offer.version) {
             Ok(false) => {}
             Ok(true) => return Ok(Next::Later("the offered release was rolled back from")),
             Err(e) => {
@@ -522,15 +533,6 @@ impl UpdateHandoff for ReleaseHandoff {
     }
 
     async fn auto_update(&self, edge: &Arc<Edge>, offer: &ReleaseOffer) -> Result<()> {
-        let key = (offer.version.clone(), offer.blake3.clone());
-        if self
-            .lock()
-            .auto
-            .get(&key)
-            .is_some_and(|(next, _)| Instant::now() < *next)
-        {
-            return Ok(());
-        }
         self.start(edge, None, offer)
     }
 
@@ -671,6 +673,54 @@ mod tests {
             token: g.seq,
             open: true,
         }
+    }
+
+    /// A caller decided to hand a release over while the transfer before was just ending. By the time it
+    /// has the slot, that transfer's receipt or its wait counts: the same release isn't handed over
+    /// twice.
+    #[tokio::test]
+    async fn a_transfer_that_ended_meanwhile_is_not_started_again() {
+        const DONE: &str = "1111111111111111";
+        const EARLIER: &str = "2222222222222222";
+        const NEW: &str = "3333333333333333";
+        let (_dir, edge, _bypass, _rt) = crate::bypass::tests::build_offline_test_edge_with_fw_tuning(
+            &Default::default(),
+            Default::default(),
+        );
+        let url = crate::local_config::CoreUrl::parse("https://192.0.2.1:8443").unwrap();
+        let client =
+            crate::core_client::CoreClient::new(url, &edge.identity, &edge.identity.fingerprint).unwrap();
+        edge.core.store(Some(Arc::new(client)));
+        let handoff = ReleaseHandoff::with_wake(Arc::default(), Some(edge.layout.releases_dir()));
+        let offer = ReleaseOffer {
+            auto_update: true,
+            version: key().0,
+            blake3: key().1,
+            install_now: None,
+        };
+        // Whether it takes the slot, which it then gives back.
+        let starts = |id: Option<&str>| match handoff.next(&edge, id, &offer, false).unwrap() {
+            Next::Go(_, slot) => {
+                slot.finish(false, &Ok(JobOutcome::Later("")));
+                true
+            }
+            Next::Later(_) => false,
+        };
+        assert!(starts(Some(DONE)) && starts(None));
+
+        edge.state
+            .update(|s| {
+                s.set_install(EARLIER.into());
+                s.set_install_transfer(DONE.into(), 7);
+            })
+            .unwrap();
+        assert!(!starts(Some(DONE)), "answered last");
+        assert!(!starts(Some(EARLIER)), "answered before");
+        assert!(starts(Some(NEW)));
+
+        reserve(&handoff.st, &key()).finish(true, &Ok(JobOutcome::Done));
+        assert!(!starts(None), "an automatic update waits after a handoff");
+        assert!(starts(Some(NEW)), "a request doesn't");
     }
 
     /// A job whose task ends without an outcome (cancelled, panicked) frees the slot and backs
