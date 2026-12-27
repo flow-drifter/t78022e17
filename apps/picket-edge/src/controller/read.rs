@@ -345,6 +345,17 @@ fn site_groups(l: &SiteLists) -> Result<(BTreeMap<String, Group>, Vec<Group>), C
     Ok((groups, tags))
 }
 
+/// A site with more clients than Picket reads, and how many it has: whoever cleans it up needs to know
+/// how far to go.
+fn too_many_clients(l: &SiteLists, memberships: &BTreeMap<String, BTreeSet<String>>) -> ControllerError {
+    let listed = l.known.iter().chain(&l.active).filter_map(|c| mac(&c.mac));
+    let all: BTreeSet<String> = listed.chain(memberships.keys().cloned()).collect();
+    ControllerError::new(
+        code::TRUNCATED,
+        format!("clients: {} entries, over {MAX_SITE_CLIENTS}", all.len()),
+    )
+}
+
 /// Assembles one site: bounded, normalised, membership joined. Also says whether its devices
 /// report adoption.
 pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> {
@@ -399,7 +410,9 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
                 ..Default::default()
             });
             merge_client(e, c, active)?;
-            bound("clients", clients.len(), MAX_SITE_CLIENTS)?;
+            if clients.len() > MAX_SITE_CLIENTS {
+                return Err(too_many_clients(&l, &memberships));
+            }
         }
     }
     for (m, icon) in client_icons {
@@ -422,7 +435,9 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
         });
         e.groups = gs.iter().cloned().collect();
     }
-    bound("clients", clients.len(), MAX_SITE_CLIENTS)?;
+    if clients.len() > MAX_SITE_CLIENTS {
+        return Err(too_many_clients(&l, &memberships));
+    }
 
     let (mut devices, adoption_reported) = site_devices(&l)?;
     // Each uplink names its switch port's label, as that switch's port table had it.
@@ -1022,7 +1037,7 @@ mod tests {
                 name: "default".into(),
                 ..Default::default()
             },
-            known: (0..=MAX_SITE_CLIENTS)
+            known: (0..MAX_SITE_CLIENTS + 100)
                 .map(|i| {
                     client(
                         &format!(
@@ -1037,7 +1052,9 @@ mod tests {
                 .collect(),
             ..Default::default()
         };
-        assert_eq!(assemble(lists).unwrap_err().code, code::TRUNCATED);
+        let e = assemble(lists).unwrap_err();
+        assert_eq!(e.code, code::TRUNCATED);
+        assert_eq!(e.detail, "clients: 8292 entries, over 8192");
     }
 
     #[test]

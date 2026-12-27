@@ -1152,6 +1152,31 @@ async fn failed_reads_hold_a_condition_and_are_retried() {
     r.shutdown().await;
 }
 
+/// Reads core refuses renew nothing, so the edge says so until core takes one again. A core that is
+/// away or busy is no reason for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reads_core_refuses_hold_a_condition() {
+    let core = MockCore::start().await;
+    let d = dirs();
+    let f = Fixture::start(vec![site("s1", "default", "admin")], Duration::ZERO).await;
+    let (r, _) = integrated(&core, &d, &f, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    let held = || edge.conditions.is_set("unifi_controller", Some("core_refused"));
+    for status in [413, 422] {
+        core.with(|s| s.refuse_inventory = Some(status));
+        edge.controller.hint();
+        assert!(wait_until(T, held).await, "{:?}", edge.conditions.snapshot());
+        // Neither the next read nor one core doesn't answer ends it.
+        core.with(|s| s.refuse_inventory = Some(503));
+        let before = f.reads_of("/stat/sta");
+        assert!(wait_until(T, || f.reads_of("/stat/sta") > before + 2).await);
+        assert!(held());
+        core.with(|s| s.refuse_inventory = None);
+        assert!(wait_until(T, || !held()).await, "a read core takes ends it");
+    }
+    r.shutdown().await;
+}
+
 /// An edge fetches the leased assignment, verifies, stores and reports it; a
 /// restart applies the stored one under the same lease; an expired lease grants nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

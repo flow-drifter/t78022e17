@@ -1116,10 +1116,23 @@ function ControllerReadFeedbackNotes({
               )}
             </p>
           )}
-          {lastComplete?.observed_at && (
+          {lastComplete?.observed_at && unifiStatus.state !== "expired" && (
             <p>
               Continuing from the last complete read ({relativeTime(lastComplete.observed_at)}) until a fresh read
               succeeds.
+            </p>
+          )}
+          {unifiStatus.state === "expired" && <p>This gateway&apos;s assignment has ended, so it refuses DNS.</p>}
+          {unifiStatus.state === "active" && unifiStatus.lease_expires_at && (
+            <p>
+              Without one, this gateway refuses DNS from {timestamp(unifiStatus.lease_expires_at)} (
+              {relativeTime(unifiStatus.lease_expires_at)}).
+            </p>
+          )}
+          {lastRead.error.code === "truncated" && lastRead.error.detail?.startsWith("clients: ") && (
+            <p>
+              Picket never uses a part of UniFi&apos;s client list. In UniFi, remove offline clients that are no longer
+              used until fewer are left than the limit.
             </p>
           )}
         </Note>

@@ -100,6 +100,9 @@ pub struct ControllerRequests {
     pub nat_rules: Vec<NatRule>,
 }
 
+/// The `unifi_controller` condition of a read core answered with a refusal it would repeat.
+const CORE_REFUSED: &str = "core_refused";
+
 /// What the convergence loop and the webhook share with the worker.
 #[derive(Default)]
 pub struct Controller {
@@ -377,6 +380,11 @@ pub struct Worker {
     backoff: Duration,
     /// Core refused the last read it answered because its own clock isn't synchronised.
     clock_refused: bool,
+    /// Core refused the last read it answered, and would refuse one like it: without a read it
+    /// stores, the assignment runs out.
+    refused: Option<ControllerError>,
+    /// Core refused the last topology batch it answered.
+    topology_refused: bool,
     /// The last complete read.
     last: Option<Arc<Inventory>>,
     /// When `last` was read.
@@ -481,6 +489,8 @@ impl Worker {
             last_read: None,
             backoff: t.retry,
             clock_refused: false,
+            refused: None,
+            topology_refused: false,
             last: None,
             last_at: None,
             known_macs: HashSet::new(),
@@ -701,6 +711,7 @@ impl Worker {
             self.v6.clear_pending();
             self.redirect_reads.clear_pending();
             self.last = None;
+            (self.refused, self.topology_refused) = (None, false);
             return Ok(());
         };
         let name = secret_name(&cfg.api_key)
@@ -725,6 +736,8 @@ impl Worker {
         self.last_at = None;
         self.topology.clear();
         self.refusals = hints::Refusals::default();
+        // What core said of another controller's reads says nothing of this one's.
+        (self.refused, self.topology_refused) = (None, false);
         let c = ControllerClient::new(&cfg, key)?;
         self.client = Some(Arc::new(c));
         self.built = Some((cfg, hash));
@@ -2110,7 +2123,9 @@ impl Worker {
         if !inv.complete {
             batches.clear();
         }
-        self.set_condition(inv.error.as_ref());
+        if inv.error.is_some() {
+            self.set_condition(inv.error.as_ref());
+        }
         if inv
             .error
             .as_ref()
@@ -2144,35 +2159,17 @@ impl Worker {
                 self.reconcile_live_nat_after_read(&cfg, &inv, nat_rules).await;
             }
         }
-        // Whether core took it, and whether it replaced the snapshot with it.
         let (sent, stored) = match body {
-            Ok(body) => match core.post_unifi_inventory(body).await {
-                Ok(ack) => {
-                    self.clock_refused = false;
-                    (true, ack.stored)
-                }
-                Err(ClientError::Status(s @ (400 | 413))) => {
-                    tracing::warn!("core refused the controller read ({s}); reading again later");
-                    (false, false)
-                }
-                // Said once, not on every retry: nothing else on the edge names the cause.
-                Err(e @ ClientError::CoreClock) if !self.clock_refused => {
-                    self.clock_refused = true;
-                    tracing::warn!(
-                        "core refused the controller read; it can't renew the UniFi assignment, and DNS is refused once that expires: {e}"
-                    );
-                    (false, false)
-                }
-                Err(e) => {
-                    tracing::debug!("sending the controller read: {e}");
-                    (false, false)
-                }
-            },
+            Ok(body) => self.post_inventory(&core, body).await,
             Err(e) => {
                 tracing::warn!("encoding the controller read: {}", crate::diag::cap(e));
                 (false, false)
             }
         };
+        if inv.error.is_none() {
+            let refused = self.refused.clone();
+            self.set_condition(refused.as_ref());
+        }
         let now = Instant::now();
         let every = Duration::from_secs(u64::from(cfg.refresh_s)).max(self.t.min_refresh);
         if inv.complete && sent {
@@ -2206,6 +2203,40 @@ impl Worker {
         } else {
             self.next_read = Some(now + self.backoff);
             self.backoff = (self.backoff * 2).min(every);
+        }
+    }
+
+    /// Sends a read to core: whether core took it, and whether it replaced the snapshot with it.
+    async fn post_inventory(&mut self, core: &crate::core_client::CoreClient, body: Bytes) -> (bool, bool) {
+        match core.post_unifi_inventory(body).await {
+            Ok(ack) => {
+                self.clock_refused = false;
+                self.refused = None;
+                (true, ack.stored)
+            }
+            Err(e @ ClientError::Rejected { .. }) => {
+                tracing::warn!("sending the controller read: {e}; reading again later");
+                let why = match &e {
+                    ClientError::Rejected { code, .. } if code == "future" => {
+                        "this gateway's clock is ahead of core's".into()
+                    }
+                    e => e.to_string(),
+                };
+                self.refused = Some(ControllerError::new(CORE_REFUSED, why));
+                (false, false)
+            }
+            // Said once, not on every retry: nothing else on the edge names the cause.
+            Err(e @ ClientError::CoreClock) if !self.clock_refused => {
+                self.clock_refused = true;
+                tracing::warn!(
+                    "core refused the controller read; it can't renew the UniFi assignment, and DNS is refused once that expires: {e}"
+                );
+                (false, false)
+            }
+            Err(e) => {
+                tracing::debug!("sending the controller read: {e}");
+                (false, false)
+            }
         }
     }
 
@@ -2363,7 +2394,11 @@ impl Worker {
                     continue;
                 }
             };
-            match core.post_unifi_topology(body).await {
+            let sent = core.post_unifi_topology(body).await;
+            if sent.is_ok() {
+                self.topology_refused = false;
+            }
+            match sent {
                 Ok(TopologyAck { batch_id, .. }) if batch_id == b.batch_id => {
                     if let Some(at) = b.snapshot_ms {
                         self.topology
@@ -2383,6 +2418,13 @@ impl Worker {
                     }
                 }
                 Ok(_) => tracing::warn!("core acknowledged another topology batch; sending again later"),
+                // Said once: the same batch or one like it goes out after every read.
+                Err(e @ ClientError::Rejected { .. }) if !self.topology_refused => {
+                    self.topology_refused = true;
+                    tracing::warn!(
+                        "sending the UniFi connection history: {e}, so core can't tell where devices were connected; it is sent again after each controller read"
+                    );
+                }
                 Err(e) => tracing::debug!("sending the topology: {e}"),
             }
         }

@@ -181,6 +181,13 @@ original deadline. Check the last successful read and the expiry shown in
 **Networks**. Core refuses future-dated reads and withholds snapshots that
 appear to come from the future after a clock correction.
 
+A site with more than 8,192 known clients (active, offline or in a client
+group) can't be read whole, so its assignment runs out. The
+`edge_unifi_controller` alert and the gateway's page name
+the number of clients, the limit and the time from which DNS is refused. Remove
+offline clients in UniFi until fewer are left; the next read then renews the
+assignment by itself.
+
 The edge checks both its synchronised wall clock and elapsed time since
 boot, including time suspended. A service restart in the same boot keeps
 that elapsed time. After a reboot or when the boot identity is unknown,

@@ -658,6 +658,26 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
     expect(within(summary).getByText(/Replace the API key with a new one of a UniFi admin/i)).toBeInTheDocument();
     expect(within(summary).getByText("Unavailable controller capabilities")).toBeInTheDocument();
     expect(within(summary).getByText(/device tags, NAT rules/i)).toBeInTheDocument();
+    expect(within(summary).queryByText(/remove offline clients/i)).not.toBeInTheDocument();
+
+    // A site too large says how large, when DNS ends without a complete read, and what to do.
+    unifiStatus = makeUnifiEdgeStatus({
+      controller,
+      lease_expires_at: T2,
+      last_read: {
+        ...unifiStatus.last_read!,
+        error: { code: "truncated", detail: "clients: 8292 entries, over 8192" },
+      },
+    });
+    await qc.invalidateQueries({ queryKey: ["unifi", "status"] });
+    expect(await within(summary).findByText(/clients: 8292 entries, over 8192/)).toBeInTheDocument();
+    const ends = within(summary).getByText(/Without one, this gateway refuses DNS from/);
+    expect(ends.querySelector("time")).toHaveAttribute("datetime", new Date(T2).toISOString());
+    expect(within(summary).getByText(/remove offline clients/i)).toBeInTheDocument();
+    unifiStatus = { ...unifiStatus, state: "expired" };
+    await qc.invalidateQueries({ queryKey: ["unifi", "status"] });
+    expect(await within(summary).findByText(/assignment has ended, so it refuses DNS/)).toBeInTheDocument();
+    expect(within(summary).queryByText(/Without one, this gateway|Continuing from the last/)).not.toBeInTheDocument();
 
     // Recovery: a subsequent complete read clears the failure and unavailable capability warnings.
     unifiStatus = makeUnifiEdgeStatus({
