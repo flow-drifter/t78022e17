@@ -2179,6 +2179,14 @@ async fn integrated_blocks_keep_event_time_device_context() {
     let id = a["id"].as_i64().unwrap();
     let (st, detail) = get(&s.c, &format!("/alerts/{id}")).await;
     assert_eq!(st, 200, "{detail}");
+    let share: String = s
+        .scalar_core(&format!("SELECT quota_group FROM alerts WHERE id = {id}"))
+        .await;
+    assert_eq!(
+        share,
+        format!("{edge}/mac:{MAC1}"),
+        "whose share of the kind it takes"
+    );
     let ctx = detail["device_context"].clone();
     assert_eq!(ctx["mac"], MAC1, "{ctx}");
     assert_eq!(ctx["switch_mac"], SW);
@@ -2323,6 +2331,10 @@ async fn retro_match_alerts_each_device_on_its_edge() {
         picket_core::logs::evidence::run_backfill(&s.c.state, id)
             .await
             .unwrap();
+        let share: String = s
+            .scalar_core(&format!("SELECT quota_group FROM alerts WHERE id = {id}"))
+            .await;
+        assert_eq!(share, *device, "whose share of the kind it takes");
         ids.push((id, *seq, *offset_s, edge.clone(), device.clone()));
     }
     // Each alert's evidence is its own device's record on its edge, nothing else.

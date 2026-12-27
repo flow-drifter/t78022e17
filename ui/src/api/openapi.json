@@ -564,6 +564,13 @@
           "last_seen": {
             "type": "string"
           },
+          "omitted_since": {
+            "description": "When core began to leave out new alerts of this kind for the same device or domain, as it has as many as\ncore keeps for one. Only one of its alerts has it, until another is raised with room to spare.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "resolved_at": {
             "description": "When the alert entered `resolved`; null while open or reopened. Resolved alerts age out\nunder `retention.long_term` from this instant.",
             "type": [

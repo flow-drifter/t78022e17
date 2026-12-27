@@ -294,6 +294,11 @@ export type Alert = {
     kind: string;
     last_seen: string;
     /**
+     * When core began to leave out new alerts of this kind for the same device or domain, as it has as many as
+     * core keeps for one. Only one of its alerts has it, until another is raised with room to spare.
+     */
+    omitted_since?: string | null;
+    /**
      * When the alert entered `resolved`; null while open or reopened. Resolved alerts age out
      * under `retention.long_term` from this instant.
      */

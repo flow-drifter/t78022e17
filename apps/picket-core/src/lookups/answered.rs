@@ -324,7 +324,9 @@ pub fn raise_in(
             return Ok(me.raise_in(tx, &spec, ch)?.map(|_| false));
         }
     };
-    spec = spec.seen_on_edge(&a.edge);
+    spec = spec
+        .quota(crate::logs::evidence::group_of(&a.rec()))
+        .seen_on_edge(&a.edge);
     let Some(raised) = me.raise_in(tx, &spec, ch)? else {
         return Ok(None);
     };

@@ -1071,6 +1071,16 @@ async fn provider_alerts_each_device_and_keep_unrecorded_answers_apart() {
         .await,
         3
     );
+    // Each device's alert takes that device's share of the kind.
+    assert_eq!(
+        q::<String>(
+            &s.c,
+            "SELECT group_concat(coalesce(quota_group, '-'), ' ') FROM (SELECT quota_group FROM alerts
+             WHERE kind = 'category_answered' ORDER BY quota_group)"
+        )
+        .await,
+        format!("- {edge}/addr:192.168.1.141 {edge}/mac:aa:00:00:00:00:0a")
+    );
     // Context: the first device's first answer; none for the others.
     let (st, v) = common::bundles::get(&s.c, &format!("/alerts/{}", a.id)).await;
     assert_eq!(st, 200, "{v}");

@@ -270,9 +270,11 @@ pub struct Schema {
 /// Version 115: each bundle's current head is read from the view `bundle_heads`.
 /// Version 116: a bundle version and a record waiting for a trial's head name the bundle's incarnation
 /// (`bundle_versions.incarnation`, `trial_pending.incarnation`).
+/// Version 117: an alert keeps whose share of its kind it takes, and one of them that the share is used up
+/// (`alerts.quota_group`, `omitted_since`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 116,
+    version: 117,
     sql: CORE_SQL,
 };
 
@@ -1667,6 +1669,10 @@ CREATE TABLE alerts (
     last_seen TEXT NOT NULL,
     count INTEGER NOT NULL,
     state TEXT NOT NULL,
+    -- The device or domain whose share of the kind the alert takes (alerts::MAX_PER_GROUP), if any.
+    quota_group TEXT,
+    -- On one alert of the group: when core began to leave out new ones of the kind for it.
+    omitted_since TEXT,
     -- 1 once a record-raised alert was seen on more than one edge: edge_id stays null (core.md §9).
     several_edges INTEGER NOT NULL DEFAULT 0,
     -- history_dropped: the history rows core removed between the first and the kept newest
@@ -1681,6 +1687,7 @@ CREATE TABLE alerts (
 ) STRICT;
 CREATE INDEX alerts_state ON alerts(state, last_seen);
 CREATE INDEX alerts_kind ON alerts(kind, last_seen);
+CREATE INDEX alerts_quota ON alerts(kind, quota_group, severity, omitted_since) WHERE quota_group IS NOT NULL;
 CREATE INDEX alerts_last_seen ON alerts(last_seen);
 CREATE INDEX alerts_resolved ON alerts(state, resolved_at);
 

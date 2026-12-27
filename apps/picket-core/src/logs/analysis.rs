@@ -2077,7 +2077,8 @@ fn raise_category_blocked_in(
         ),
         details,
     )
-    // The alert's `edge` (core.md §9 record): the edge whose record raised it.
+    .quota(&group)
+    // The edge whose record raised it.
     .seen_on_edge(&r.edge);
     let rule = EvidenceRule {
         domain,

@@ -9,7 +9,8 @@
 //!   beyond [`MAX_PER_KIND`] for its kind or [`MAX_TOTAL`] in all is dropped and counted (repeats
 //!   of existing alerts always count), an alert about an edge also beyond [`MAX_PER_EDGE_KIND`]
 //!   of its kind for that edge (one edge can't take the kind's capacity
-//!   from the others), and each alert keeps at most [`MAX_HISTORY`] history rows.
+//!   from the others), one with a [`RaiseSpec::quota_group`] beyond [`MAX_PER_GROUP`] of its kind for
+//!   that device or domain (one alert of the group then says so, [`Alert::omitted_since`]), and each alert keeps at most [`MAX_HISTORY`] history rows.
 //! - **In the caller's transaction:** [`Alerts::raise_in`], [`Alerts::resolve_in`],
 //!   [`Alerts::condition_in`] and [`Alerts::note_in`] change alerts inside another module's
 //!   writer transaction, so an alert effect commits with what caused it, in commit order, or not
@@ -178,6 +179,9 @@ pub struct RaiseSpec {
     /// This raise comes from records of several edges ([`RaiseSpec::seen_on_edges`]): the alert
     /// names no edge from now on.
     pub edge_several: bool,
+    /// The device or domain the alert is about, whose new alerts of the kind take a share of
+    /// [`MAX_PER_GROUP`] ([`RaiseSpec::quota`]).
+    pub quota_group: Option<String>,
     pub feed_provider_id: Option<String>,
     pub feed_id: Option<String>,
     pub bundle_id: Option<String>,
@@ -209,6 +213,7 @@ impl RaiseSpec {
             edge_id: None,
             edge_share: false,
             edge_several: false,
+            quota_group: None,
             feed_provider_id: None,
             feed_id: None,
             bundle_id: None,
@@ -255,6 +260,11 @@ impl RaiseSpec {
                 ..self
             },
         }
+    }
+    /// See [`RaiseSpec::quota_group`].
+    pub fn quota(mut self, group: impl Into<String>) -> Self {
+        self.quota_group = Some(group.into());
+        self
     }
     pub fn feed(mut self, id: impl Into<String>) -> Self {
         self.feed_id = Some(id.into());
@@ -304,6 +314,9 @@ pub struct Alert {
     /// When the alert entered `resolved`; null while open or reopened. Resolved alerts age out
     /// under `retention.long_term` from this instant.
     pub resolved_at: Option<String>,
+    /// When core began to leave out new alerts of this kind for the same device or domain, as it has as many as
+    /// core keeps for one. Only one of its alerts has it, until another is raised with room to spare.
+    pub omitted_since: Option<String>,
 }
 
 /// Exact alert counts (`GET alerts/counts`, UI need A-20).
@@ -359,7 +372,7 @@ pub fn kind_names() -> Vec<&'static str> {
     KINDS.iter().map(|d| d.kind).collect()
 }
 
-const ALERT_COLUMNS: &str = "id, type, severity, kind, dedupe_key, title, details_json, edge_id, feed_id, bundle_id, first_seen, last_seen, count, state, feed_provider_id, resolved_by_hand, resolved_at";
+const ALERT_COLUMNS: &str = "id, type, severity, kind, dedupe_key, title, details_json, edge_id, feed_id, bundle_id, first_seen, last_seen, count, state, feed_provider_id, resolved_by_hand, resolved_at, omitted_since";
 
 /// A kind's area; a kind no longer in the catalogue (stored by an older release) is a health
 /// alert, as the UI files an unknown kind.
@@ -413,6 +426,7 @@ fn row_to_alert(r: &rusqlite::Row<'_>) -> rusqlite::Result<Alert> {
         feed_provider: r.get(14)?,
         resolved_by_hand: r.get(15)?,
         resolved_at: r.get(16)?,
+        omitted_since: r.get(17)?,
     })
 }
 
@@ -441,6 +455,10 @@ pub const MAX_TOTAL: i64 = 100_000;
 /// Resolved alerts count until they are deleted, as for the other caps. The spec gives no
 /// number: a tenth of the kind's cap.
 pub const MAX_PER_EDGE_KIND: i64 = 1_000;
+/// New alerts of one kind for one [`RaiseSpec::quota_group`]: a device asks for any number of names, so
+/// without a share one device could fill [`MAX_PER_KIND`] and silence the others' alerts. As many as an
+/// edge has. Its `info` alerts leave this many to its more severe ones.
+pub const MAX_PER_GROUP: i64 = 1_000;
 /// History rows kept per alert: the first raise and the newest changes (`count` stays exact).
 pub const MAX_HISTORY: usize = 1000;
 
@@ -462,6 +480,7 @@ pub struct Alerts {
     per_kind_cap: i64,
     total_cap: i64,
     per_edge_cap: i64,
+    per_group_cap: i64,
     history_cap: usize,
     #[cfg(feature = "testkit")]
     dropped: Arc<AtomicU64>,
@@ -629,6 +648,7 @@ impl Alerts {
             per_kind_cap: MAX_PER_KIND,
             total_cap: MAX_TOTAL,
             per_edge_cap: MAX_PER_EDGE_KIND,
+            per_group_cap: MAX_PER_GROUP,
             history_cap: MAX_HISTORY,
             #[cfg(feature = "testkit")]
             dropped: Arc::new(AtomicU64::new(0)),
@@ -657,6 +677,14 @@ impl Alerts {
     #[doc(hidden)]
     pub fn with_edge_cap(mut self, per_edge: i64) -> Self {
         self.per_edge_cap = per_edge;
+        self
+    }
+
+    /// The same engine with another share of each kind for a device or domain (tests).
+    #[cfg(feature = "testkit")]
+    #[doc(hidden)]
+    pub fn with_group_cap(mut self, per_group: i64) -> Self {
+        self.per_group_cap = per_group;
         self
     }
 
@@ -733,14 +761,14 @@ impl Alerts {
         self.announce(ch);
         alert.ok_or_else(|| {
             CoreError::Conflict(format!(
-                "alert {} dropped: too many alerts (at most {} per kind, {} per kind and edge, {} in total); delete some",
-                spec.kind, self.per_kind_cap, self.per_edge_cap, self.total_cap
+                "alert {} dropped: too many alerts (at most {} per kind, {} per kind and edge, {} per kind and device or domain, {} in total); delete some",
+                spec.kind, self.per_kind_cap, self.per_edge_cap, self.per_group_cap, self.total_cap
             ))
         })
     }
 
     /// [`Alerts::raise`] inside the caller's transaction `tx`. `Ok(None)` when the alert is new
-    /// and its kind, its edge's share of the kind or the table is at its cap (dropped and
+    /// and its kind, its edge's or group's share of the kind or the table is at its cap (dropped and
     /// counted), or its dedupe key is unusable.
     pub fn raise_in(
         &self,
@@ -821,15 +849,31 @@ impl Alerts {
                     )?,
                     None => 0,
                 };
-                if per_kind >= self.per_kind_cap || total >= self.total_cap || per_edge >= self.per_edge_cap {
+                let per_group: i64 = match &spec.quota_group {
+                    Some(g) => tx.query_row(
+                        "SELECT count(*) FROM alerts WHERE kind = ?1 AND quota_group = ?2
+                           AND (?3 = 'info' OR severity <> 'info')",
+                        params![spec.kind, g, s(spec.severity)],
+                        |r| r.get(0),
+                    )?,
+                    None => 0,
+                };
+                if per_kind >= self.per_kind_cap
+                    || total >= self.total_cap
+                    || per_edge >= self.per_edge_cap
+                    || per_group >= self.per_group_cap
+                {
                     ch.dropped.push(spec.kind.clone());
+                    if per_group >= self.per_group_cap {
+                        self.note_omitted_in(tx, spec, Some(&now), ch)?;
+                    }
                     return Ok(None);
                 }
                 let init_count = exact_count.unwrap_or_else(|| i64::from(spec.occurrences.max(1)));
                 tx.execute(
                     "INSERT INTO alerts(type, severity, kind, dedupe_key, title, details_json, edge_id, feed_id,
-                        bundle_id, first_seen, last_seen, count, state, feed_provider_id, several_edges)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?12, 'open', ?11, ?13)",
+                        bundle_id, first_seen, last_seen, count, state, feed_provider_id, several_edges, quota_group)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?12, 'open', ?11, ?13, ?14)",
                     params![
                         s(spec.alert_type),
                         s(spec.severity),
@@ -843,10 +887,13 @@ impl Alerts {
                         now,
                         spec.feed_provider_id,
                         init_count,
-                        spec.edge_several
+                        spec.edge_several,
+                        spec.quota_group
                     ],
                 )?;
-                (tx.last_insert_rowid(), "raised")
+                let id = tx.last_insert_rowid();
+                self.note_omitted_in(tx, spec, None, ch)?;
+                (id, "raised")
             }
         };
         tx.execute(
@@ -861,6 +908,49 @@ impl Alerts {
         )?;
         ch.changed.push((a.clone(), false));
         Ok(Some(a))
+    }
+
+    /// Keeps [`Alert::omitted_since`] of `spec`'s group: on its newest alert once one is left out, at `since`,
+    /// unless another has it; and gone when a new one was raised and no more than the group's share are there.
+    fn note_omitted_in(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        spec: &RaiseSpec,
+        since: Option<&str>,
+        ch: &mut Changes,
+    ) -> rusqlite::Result<()> {
+        if spec.quota_group.is_none() {
+            return Ok(());
+        }
+        let group = params![spec.kind, spec.quota_group];
+        let noted: Option<i64> = tx
+            .query_row(
+                "SELECT id FROM alerts WHERE kind = ?1 AND quota_group = ?2 AND omitted_since IS NOT NULL",
+                group,
+                |r| r.get(0),
+            )
+            .optional()?;
+        if noted.is_some() == since.is_some() {
+            return Ok(());
+        }
+        let (all, newest): (i64, Option<i64>) = tx.query_row(
+            "SELECT count(*), max(id) FROM alerts WHERE kind = ?1 AND quota_group = ?2",
+            group,
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let Some(id) = noted
+            .or(newest)
+            .filter(|_| since.is_some() || all <= self.per_group_cap)
+        else {
+            return Ok(());
+        };
+        let a = tx.query_row(
+            &format!("UPDATE alerts SET omitted_since = ?2 WHERE id = ?1 RETURNING {ALERT_COLUMNS}"),
+            params![id, since],
+            row_to_alert,
+        )?;
+        ch.changed.push((a, true));
+        Ok(())
     }
 
     /// [`Alerts::resolve`] inside the caller's transaction `tx`.
@@ -1279,7 +1369,7 @@ impl Alerts {
         for kind in &ch.dropped {
             #[cfg(feature = "testkit")]
             self.dropped.fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(kind = %kind, "alert dropped: its kind, its edge's share or the alert table is at its cap");
+            tracing::warn!(kind = %kind, "alert dropped: its kind, its edge's, device's or domain's share, or the alert table is at its cap");
         }
         for (a, updated) in ch.changed {
             match a.state {
@@ -2412,6 +2502,74 @@ mod tests {
         a.raise(spec("e2", 0)).await.unwrap();
         // Repeats of an existing alert always count.
         assert_eq!(a.raise(spec("e1", 0)).await.unwrap().count, 2);
+    }
+
+    /// One device's many alerts leave the other devices' room. It is told once, on the device's newest alert.
+    #[tokio::test]
+    async fn one_device_cannot_take_another_devices_share_of_a_kind() {
+        let (_d, a, _rx) = engine();
+        let a = a.with_caps(10, 100).with_group_cap(3);
+        let severe = |kind: &str, device: &str, i: usize, severity: Severity| {
+            let key = format!("{kind}:{device}:{i}");
+            RaiseSpec::new(kind, severity, key, "t", Value::Null)
+                .quota(device)
+                .seen_on_edge("e1")
+        };
+        let spec = |kind: &str, device: &str, i: usize| severe(kind, device, i, Severity::Info);
+        let omitted = async || {
+            let all = a.list(AlertFilter::default(), None, 100).await.unwrap();
+            let noted = all.into_iter().filter(|a| a.omitted_since.is_some());
+            noted
+                .map(|a| (a.dedupe_key, a.omitted_since.unwrap()))
+                .collect::<Vec<_>>()
+        };
+        for i in 0..3 {
+            a.raise(spec("category_blocked", "d1", i)).await.unwrap();
+        }
+        assert!(omitted().await.is_empty());
+        assert!(a.raise(spec("category_blocked", "d1", 3)).await.is_err());
+        let noted = omitted().await;
+        assert_eq!(noted.len(), 1);
+        assert_eq!(noted[0].0, "category_blocked:d1:2");
+        // Its alerts still repeat and reopen, and the note stays as it is.
+        a.resolve("category_blocked:d1:2", None).await.unwrap();
+        assert_eq!(a.raise(spec("category_blocked", "d1", 2)).await.unwrap().count, 2);
+        assert!(a.raise(spec("category_blocked", "d1", 4)).await.is_err());
+        assert_eq!(a.dropped(), 2);
+        assert_eq!(omitted().await, noted);
+        // Others have room: another device, another kind, an alert of no device, and the device's more severe
+        // alerts beside its `info` ones.
+        a.raise(spec("category_blocked", "d2", 0)).await.unwrap();
+        a.raise(spec("category_answered", "d1", 0)).await.unwrap();
+        a.raise(RaiseSpec::new(
+            "category_blocked",
+            Severity::Warning,
+            "none",
+            "t",
+            Value::Null,
+        ))
+        .await
+        .unwrap();
+        assert_eq!(omitted().await, noted);
+        a.raise(severe("category_blocked", "d1", 10, Severity::Warning))
+            .await
+            .unwrap();
+        assert_eq!(omitted().await, noted);
+        // A resolved alert keeps its place, a deleted one makes room, and the note goes.
+        a.resolve("category_blocked:d1:1", None).await.unwrap();
+        assert!(a.raise(spec("category_blocked", "d1", 3)).await.is_err());
+        assert_eq!(omitted().await, noted);
+        for i in [0, 1] {
+            let id = a
+                .get_by_key(&format!("category_blocked:d1:{i}"))
+                .await
+                .unwrap()
+                .unwrap()
+                .id;
+            a.delete(vec![id]).await.unwrap();
+        }
+        a.raise(spec("category_blocked", "d1", 3)).await.unwrap();
+        assert!(omitted().await.is_empty());
     }
 
     #[tokio::test]

@@ -2432,6 +2432,20 @@ function skippedNames(alert: Alert): FactRow[] {
   ];
 }
 
+/** On one alert of a device or domain that has as many of its kind as Core keeps for one. */
+function OmittedNote({ alert }: Readonly<{ alert: Alert }>) {
+  if (!alert.omitted_since) return null;
+  return (
+    <Note severity="warning" title="Some alerts were left out">
+      <p>
+        Core keeps a limited number of alerts of one kind for a device or domain. This one reached it on{" "}
+        {timestamp(alert.omitted_since)}, and some new alerts were left out since. Those that exist still count
+        repeats. Delete some to make room. Resolving them is not enough.
+      </p>
+    </Note>
+  );
+}
+
 function GenericAlertSummary({
   alert,
   edges,
@@ -2849,6 +2863,8 @@ function AlertInspectorBody({
           </Note>
         </div>
       )}
+
+      <OmittedNote alert={a} />
 
       <AlertKindBody
         detail={detail}
@@ -3308,6 +3324,7 @@ function AlertListRow({
       </td>
       <td>
         <State tone={open ? "amber" : "green"}>{alertStateLabel(open, alert.resolved_by_hand, true)}</State>
+        {alert.omitted_since && <State tone="amber">More left out</State>}
       </td>
       <td className="col-secondary">{fmt(alert.count)}</td>
       <td className="col-secondary">{edgeName(edges, alert.edge)}</td>
