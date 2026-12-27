@@ -1,0 +1,93 @@
+name: build-bench-extra
+# Temporary, not for merging: beside build-bench, where Core's and the edge's CPU time goes, and an
+# arm64 edge profiled under emulation on an x86-64 runner.
+on:
+  push:
+    branches: [t3/optimize-prod-resources]
+    paths: [.github/workflows/build-bench-extra.yml]
+permissions:
+  contents: read
+concurrency:
+  group: build-bench-extra
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
+  # The build-bench run whose release builds are used.
+  BASE_RUN: '52080245697'
+jobs:
+  profile:
+    name: where the CPU goes ${{ matrix.arch }}
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+        run: timeout --kill-after=10s 10m gh run download "$BASE_RUN" -D bins -n "base-$ARCH"
+      - run: scripts/apt-install.sh "linux-tools-$(uname -r)" linux-tools-common
+      - run: |
+          mkdir -p sym out
+          cp bins/core-base/picket-core.unstripped sym/picket-core
+          cp bins/edge-base/picket-test-edge.unstripped sym/picket-test-edge
+          chmod +x sym/* bins/picket-workload
+          export MALLOC_MMAP_THRESHOLD_=262144
+          sudo perf record -q -a -e cpu-clock -F 499 -o perf.data -- sleep 100000 &
+          sleep 2
+          bins/picket-workload run --core-bin sym/picket-core --edge-bin sym/picket-test-edge --profile standard --repeat 1 --label profile --out out/run
+          sudo pkill -INT -x perf; sleep 5
+          sudo chown "$USER" perf.data
+          perf report -i perf.data --stdio --no-children -s comm,dso 2>/dev/null | grep -v '^$' | awk 'NR <= 80' > out/by-dso.txt
+          perf report -i perf.data --stdio --no-children -s comm,dso,sym --percent-limit 0.02 2>/dev/null | grep -v '^$' | awk 'NR <= 1500' > out/by-symbol.txt
+          rm -rf out/run/work
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: profile-${{ matrix.arch }}
+          path: out
+          retention-days: 7
+
+  emulated:
+    name: arm64 edge trained under emulation
+    permissions:
+      contents: read
+      actions: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: |
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+          rustup component add llvm-tools
+          rustup target add aarch64-unknown-linux-gnu
+      - run: scripts/apt-install.sh gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user-static
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          timeout --kill-after=10s 10m gh run download "$BASE_RUN" -D base -n base-x86_64
+          mkdir peer
+          cp base/core-base/picket-core base/edge-base/picket-test-edge base/picket-workload peer/
+          chmod +x peer/*
+      - run: CROSS=aarch64 tools/build-bench/build.sh edge pgo bins/edge-pgoqemu
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bin-aarch64-edge-pgoqemu
+          path: bins/
+          retention-days: 7

@@ -7,8 +7,15 @@ set -euo pipefail
 prog=$1 spec=$2 out=$(mkdir -p "$3" && realpath "$3")
 root=$(git rev-parse --show-toplevel)
 cd "$root"
-arch=$(uname -m)
+host=$(uname -m)
+# CROSS=aarch64 on an x86 machine: the edge is cross-compiled and trained under emulation.
+arch=${CROSS:-$host}
 triple=$arch-unknown-linux-gnu
+strip="strip"
+if [[ $arch != "$host" ]]; then
+	strip=$arch-linux-gnu-strip
+	export "CARGO_TARGET_${arch^^}_UNKNOWN_LINUX_GNU_LINKER=$arch-linux-gnu-gcc"
+fi
 work=$root/target/bench
 mkdir -p "$work"
 export CARGO_TARGET_DIR=$work/target CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0
@@ -69,10 +76,16 @@ built=$CARGO_TARGET_DIR/$triple/release/$bin
 start=$SECONDS
 
 if [[ $pgo = 1 ]]; then
-	profdata=$(rustc --print sysroot)/lib/rustlib/$triple/bin/llvm-profdata
+	profdata=$(rustc --print sysroot)/lib/rustlib/$host-unknown-linux-gnu/bin/llvm-profdata
 	mkdir -p "$work/raw" "$work/train"
 	build -Cprofile-generate
 	cp "$built" "$work/train/$bin"
+	if [[ $arch != "$host" ]]; then
+		mv "$work/train/$bin" "$work/train/$bin.$arch"
+		printf '#!/bin/sh\nexec qemu-%s-static -L /usr/%s-linux-gnu "%s" "$@"\n' "$arch" "$arch" "$work/train/$bin.$arch" > "$work/train/$bin"
+		chmod +x "$work/train/$bin"
+		"$work/train/$bin" --version
+	fi
 	# Trained on other names and queries (seed 7) than the runs that are compared (seed 1).
 	if [[ $prog = core ]]; then core=$work/train/$bin edge=$root/peer/picket-test-edge
 	else core=$root/peer/picket-core edge=$work/train/$bin; fi
@@ -103,10 +116,10 @@ if [[ $bolt = 1 ]]; then
 fi
 
 cp "$built" "$out/$bin.unstripped"
-strip --strip-all -o "$out/$bin" "$out/$bin.unstripped"
+"$strip" --strip-all -o "$out/$bin" "$out/$bin.unstripped"
 [[ $spec = base ]] || rm "$out/$bin.unstripped"
 {
 	printf 'program\t%s\nsettings\t%s\narch\t%s\nseconds\t%s\nbytes\t%s\n' "$prog" "$spec" "$arch" "$((SECONDS - start))" "$(stat -c %s "$out/$bin")"
 	size -A "$out/$bin" | awk '$1 ~ /^\.(text|rodata|data|data\.rel\.ro|rel[a-z]*\.dyn|eh_frame|gcc_except_table)$/ {print $1 "\t" $2}'
 } | tee "$out/info.tsv"
-"$out/$bin" --version
+[[ $arch != "$host" ]] || "$out/$bin" --version
