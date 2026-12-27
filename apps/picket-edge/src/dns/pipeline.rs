@@ -48,7 +48,7 @@ use super::filter::{self, BundleHit, LadderOut, Scope, Target, TempAllowHit, Ver
 use super::profiles::{Choice, Device, DeviceKey};
 use super::runtime::{DnsRuntime, NameRoute, ProfileRt};
 use super::trace::{Recorder, Trace};
-use super::upstream::{Cause, Failure, upstream_do};
+use super::upstream::{Cause, Failure, HEDGE_MAX, upstream_do};
 use super::{BlockNote, FwAddr, FwRefusal, FwRequest};
 use crate::edge::{ActiveState, Edge};
 use crate::logs::{AnswerSlot, CheckWant, QueryChecks};
@@ -1234,15 +1234,21 @@ impl<'a> Ctx<'a> {
     /// `fallback`: a name goes to the profile's group only while no upstream of the zone's group
     /// can be reached, which its breakers tell: three failures in a row without an answer. One query
     /// that fails may be about that name alone, and sending it on would tell the profile's upstream a
-    /// private name.
+    /// private name. So may three, so the zone's group is still asked, for as long as a server nearby
+    /// takes. What it answers later still closes its breaker.
     async fn fetch_zone(&self, name: NameRef<'_>, zone: &super::zones::ZoneMatch, fallback: bool) -> Got {
-        let got = self.fetch_name(&zone.group, name, true, fallback).await;
         let down = || {
             let group = self.active.services.group(&zone.group);
             group.is_none_or(|g| self.edge.dns.resolver.pool.all_down(g))
         };
+        let wait = (fallback && down()).then_some(HEDGE_MAX);
+        let mut got = self.fetch_name(&zone.group, name, true, wait).await;
+        // The server answered another query meanwhile.
+        if wait.is_some() && matches!(got, Got::Fail { .. }) && !down() {
+            got = self.fetch_name(&zone.group, name, true, None).await;
+        }
         if fallback && matches!(got, Got::Fail { .. }) && down() {
-            return self.fetch_name(&self.profile.group, name, false, false).await;
+            return self.fetch_name(&self.profile.group, name, false, None).await;
         }
         got
     }
@@ -1279,13 +1285,19 @@ impl<'a> Ctx<'a> {
     }
 
     async fn get_answer(&self, group: &Arc<str>, via_zone: bool) -> Got {
-        self.fetch_name(group, self.q.qname().as_name(), via_zone, false)
+        self.fetch_name(group, self.q.qname().as_name(), via_zone, None)
             .await
     }
 
-    /// Cache, then upstream, with stale serving and the rules for a client that set DO. `fallback`: another
-    /// group answers when this one is down.
-    async fn fetch_name(&self, group: &Arc<str>, name: NameRef<'_>, via_zone: bool, fallback: bool) -> Got {
+    /// Cache, then upstream, with stale serving and the rules for a client that set DO. `wait`: at most this
+    /// long for the upstream, whose answer is still cached when it comes later.
+    async fn fetch_name(
+        &self,
+        group: &Arc<str>,
+        name: NameRef<'_>,
+        via_zone: bool,
+        wait: Option<Duration>,
+    ) -> Got {
         let dns = &self.edge.dns;
         let m = &self.edge.metrics;
         let client_do = self.q.do_bit();
@@ -1351,10 +1363,13 @@ impl<'a> Ctx<'a> {
                 // In an outage a wait would only delay the other answer, and a device's waiting queries
                 // mustn't take all its places, or all streams of its DoH connection, from those that the
                 // edge answers itself.
-                let fail_fast = fallback
-                    || (stale_candidate.is_some() && !client_do)
+                let fail_fast = (stale_candidate.is_some() && !client_do)
                     || dns.limiter.is_busy(self.dkey, self.rt.limits.client_inflight);
-                dns.resolver.fetch_traced(&key, g, fail_fast, self.trace).await
+                let fetch = dns.resolver.fetch_traced(&key, g, fail_fast, self.trace);
+                let within = tokio::time::timeout(wait.unwrap_or(Duration::MAX), fetch);
+                within.await.unwrap_or(Err(Failure {
+                    cause: Cause::Timeout,
+                }))
             }
             None => {
                 self.trace.begin("resolution", Some(group)).end("down");
@@ -1798,7 +1813,7 @@ impl<'a> Ctx<'a> {
             NameRoute::Core(ips) => return self.local_cname(log, who, &tname, Some(ips), ttl).await,
             NameRoute::Local(ips) => return self.local_cname(log, who, &tname, ips, ttl).await,
             NameRoute::Zone(zone, fallback) => self.fetch_zone(target, zone, fallback).await,
-            NameRoute::Default => self.fetch_name(&self.profile.group, target, false, false).await,
+            NameRoute::Default => self.fetch_name(&self.profile.group, target, false, None).await,
         };
         match got {
             Got::Fail { cause, group } => self.resolution_failed(log, cause, &group),

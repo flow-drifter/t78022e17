@@ -1554,7 +1554,8 @@ async fn a_zone_falls_back_only_while_its_group_is_down() {
         if m.qname.starts_with("dropped") {
             return Act::Drop;
         }
-        Act::Answer(Ans::records(vec![a(&m.qname, "192.168.1.50", 60)]))
+        let ttl = if m.qname.starts_with("old") { 1 } else { 60 };
+        Act::Answer(Ans::records(vec![a(&m.qname, "192.168.1.50", ttl)]))
     })
     .await;
     let up = FakeUpstream::plain(ok_upstream()).await;
@@ -1574,6 +1575,16 @@ async fn a_zone_falls_back_only_while_its_group_is_down() {
     assert_eq!(udp_q(addr, &Q::new("dropped.corp.example", 1)).await.rcode, 2);
     assert_eq!(udp_q(addr, &Q::new("b.corp.example", 1)).await.ips(), private);
     assert_eq!(up.count(), 0, "{:?}", up.seen());
+    // Names that the server leaves unanswered open its breaker too. It is still asked first, and its
+    // answer closes the breaker.
+    for i in 0..picket_edge::dns::upstream::BREAKER_FAILURES {
+        udp_q(addr, &Q::new(&format!("dropped{i}.corp.example"), 1)).await;
+    }
+    assert!(env.edge().dns.pool.group_down("local"));
+    assert_eq!(udp_q(addr, &Q::new("e.corp.example", 1)).await.ips(), private);
+    assert!(!up.seen().iter().any(|s| s.msg.qname == "e.corp.example"));
+    assert!(!env.edge().dns.pool.group_down("local"));
+    assert_eq!(udp_q(addr, &Q::new("old.corp.example", 1)).await.ips(), private);
     // The server stops answering at all: once its breaker is open, the zone's names go to the
     // profile's group.
     local.set(|_m: &Msg, _q: &[u8]| Act::Drop);
@@ -1582,11 +1593,20 @@ async fn a_zone_falls_back_only_while_its_group_is_down() {
     }
     let m = udp_q(addr, &Q::new("c.corp.example", 1)).await;
     assert_eq!(m.ips(), ["93.184.216.34".parse::<std::net::IpAddr>().unwrap()]);
-    let waited = local.seen().iter().any(|s| s.msg.qname == "c.corp.example");
-    assert!(
-        !waited,
-        "the fallback answers without a wait for the zone's server"
-    );
+    // An expired answer of the zone's comes before the fallback, also when the server is due for a probe.
+    // flaky-ok: a probe is due two seconds after the attempt for `c` failed, which takes 600 ms
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let asked = || {
+        local
+            .seen()
+            .iter()
+            .filter(|s| s.msg.qname == "old.corp.example")
+            .count()
+    };
+    let before = asked();
+    assert_eq!(udp_q(addr, &Q::new("old.corp.example", 1)).await.ips(), private);
+    assert!(!up.seen().iter().any(|s| s.msg.qname == "old.corp.example"));
+    assert!(asked() > before, "the probe asked the zone's server");
     env.shutdown().await;
 }
 
