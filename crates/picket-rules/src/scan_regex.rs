@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::adguard::{is_regex_pattern, pattern_ascii_regex};
+use crate::adguard::is_regex_pattern;
 use crate::analysis::{Exhausted, NFA_SIZE_LIMIT, build_nfa, building_work, reading_work, running_work};
 use crate::matcher::{PATTERN_CACHE_GROWTH, PatternRegex, RegexProvider};
 use crate::rule::{PatternForm, Rule};
@@ -14,8 +14,7 @@ fn most_bytes(regex: &PatternRegex) -> usize {
     regex.resident_cost().saturating_add(PATTERN_CACHE_GROWTH)
 }
 
-/// For a matcher that is asked about ASCII texts alone, which names and addresses are: the regexes are
-/// built without the runes that only other texts hold.
+/// The regexes a matcher asks for, built ahead.
 #[derive(Default)]
 pub(crate) struct ScanRegexes {
     /// By the text a matcher asks with, each with the bytes of its automaton.
@@ -47,11 +46,8 @@ impl ScanRegexes {
                 left_out.push(i);
                 continue;
             }
-            let regex = pattern_ascii_regex(&rule.key).ok();
-            let regex = regex.and_then(|r| {
-                let nfa = build_nfa(&r, NFA_SIZE_LIMIT)?;
-                Some((PatternRegex::build(&r)?, nfa.memory_usage()))
-            });
+            let regex = build_nfa(&text, NFA_SIZE_LIMIT)
+                .and_then(|nfa| Some((PatternRegex::build(&text)?, nfa.memory_usage())));
             spend(building_work(regex.as_ref().map(|(r, _)| most_bytes(r))))?;
             match regex {
                 Some(regex) if held.saturating_add(most_bytes(&regex.0)) <= room => {

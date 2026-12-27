@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
-use crate::adguard::{MatchTarget, URL_PREFIX, pattern_ascii_regex, shortcut_present};
+use crate::adguard::{MatchTarget, URL_PREFIX, shortcut_present};
 use crate::analysis::{Budget, IPV4_TEXT, IPV6_TEXT, build_regex, may_match, running_work};
 use crate::flags::{Flags, Level};
 use crate::ip::is_broad_range;
@@ -288,10 +288,7 @@ const PROBE_WORK: u64 = 10_000_000;
 pub fn probe_matches(rule: &Rule) -> Option<usize> {
     let spec = rule.pattern_spec()?;
     let regex = match &spec.form {
-        PatternForm::Regex(_) => {
-            let regex = pattern_ascii_regex(&spec.source).ok()?;
-            Some(build_regex(&regex).ok()?)
-        }
+        PatternForm::Regex(regex) => Some(build_regex(regex).ok()?),
         PatternForm::Nothing => return None,
         PatternForm::Text(_) | PatternForm::All => None,
     };

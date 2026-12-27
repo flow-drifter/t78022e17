@@ -35,8 +35,9 @@ use crate::entries::{Entries, Snapshot};
 /// looks for hostname globs by the longest text between their stars; version 15 doesn't count a pattern
 /// as one that can match an address if the address had to hold both a dot and a hex letter or a colon;
 /// version 16 applies no more than 1,024 wildcard exceptions to a block of one name; version 17 keeps
-/// public suffixes and names of one label out of the cold part.
-pub const COMPILER_VERSION: u32 = 17;
+/// public suffixes and names of one label out of the cold part; version 18 charges and builds a regex for
+/// ASCII text alone.
+pub const COMPILER_VERSION: u32 = 18;
 
 /// One feed of a bundle, as the compiler reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]

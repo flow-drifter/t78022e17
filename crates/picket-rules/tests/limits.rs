@@ -339,6 +339,24 @@ fn a_large_regex_within_the_limit_blocks() {
     assert_eq!(got.outcome, picket_rules::Outcome::Block);
 }
 
+/// A class of all Unicode costs what its ASCII part does: every name is matched as ASCII text.
+#[test]
+fn a_regex_is_built_for_ascii_text() {
+    use picket_rules::matcher::pattern_cost;
+    let spec = |line: &str| rules(&[line.to_string()])[0].pattern_spec().unwrap();
+    for (all, ascii) in [
+        ("/^ads[!-\u{10FFFF}]{9}x$/", "/^ads[!-\u{7F}]{9}x$/"),
+        ("/^ads[^a]{9}x$/", "/^ads[\\x00-@B-`b-\u{7F}]{9}x$/"),
+    ] {
+        assert_eq!(pattern_cost(&spec(all)), pattern_cost(&spec(ascii)), "{all}");
+    }
+    // Over the size limit with every letter of every script.
+    let rules = rules(&[r"/^ads\pL{0,400}\.example$/".to_string()]);
+    let m = BundleMatcher::new(BundlePurpose::Block, rules);
+    let got = m.match_dotted("adsx.example", &QueryCtx::default());
+    assert_eq!(got.outcome, picket_rules::Outcome::Block);
+}
+
 /// Searching grows the regexes' caches; what they hold stays within the matcher's budget, and one
 /// regex's growth within its allowance.
 #[test]
