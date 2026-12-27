@@ -773,6 +773,7 @@ impl Publisher {
                 .clone_from(&es.requests.ap_guard_targets);
             let mut config = (*p.config).clone();
             let mut config_changed = super::render::withdraw_networks(&mut config, es);
+            config_changed |= super::render::follow_core(&model.settings, &mut config, es);
             config_changed |= super::render::withdraw_ended_trials(model, &mut config, &mut manifest.bundles);
             config_changed |= super::render::clear_lookups(model, &mut config, &mut manifest.verdict_sets);
             // A held config cannot keep polling a replaced or removed controller while Core
@@ -2093,6 +2094,9 @@ impl SharedInputs {
                 named.extend(p.manifest.bundles.iter().map(|(b, h)| (b.clone(), h.clone())));
             }
         }
+        // Before the revision, which a change of names moves: the root made for the new names never comes with
+        // the settings before it.
+        let lanca_root = state.lanca.load().fingerprint();
         let needed = crate::edges::render::edge_bundles(model);
         let needed2 = needed.clone();
         let sync: BTreeSet<_> = crate::lookups::sync_providers(model).into_iter().collect();
@@ -2162,7 +2166,7 @@ impl SharedInputs {
             verdict_directories,
             release: state.edges.releases.offer(),
             guard_release: state.edges.releases.guard_offer(),
-            lanca_root: state.lanca.load().fingerprint(),
+            lanca_root,
             chrome_major: picket_provider_sdk::user_agent::chrome_major(),
             web_listener: state
                 .services

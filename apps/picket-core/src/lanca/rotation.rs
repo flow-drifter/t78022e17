@@ -348,7 +348,7 @@ pub async fn other_root_tick(
             "current_root": current,
             "listeners": listeners,
             "clock_synced": state.clock.synced(),
-            "hint": "Devices that trust the current root reject this edge's DoT or DoH. An online edge asks for new certificates within moments of a rotation: check that core's clock is synchronised (core refuses every certificate request with 503 until it is) and the edge's log for a certificate it couldn't request or store.",
+            "hint": "Devices that trust the current root reject this edge's DoT or DoH. An online edge asks for new certificates within moments of a rotation: check that core's clock is synchronised (core refuses every certificate request with 503 until it is) and the edge's log for a certificate it couldn't request or store. An edge whose configuration is held back may keep its old certificates until the hold ends, if the edges' DNS name changed as well.",
         }),
     )
     .edge(edge);
