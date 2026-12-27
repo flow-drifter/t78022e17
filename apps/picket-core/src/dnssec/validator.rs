@@ -104,6 +104,8 @@ pub const MAX_CHAIN_EVIDENCE: usize = 16;
 pub const MEMO_ANSWERS: usize = 4096;
 /// How often an answer is judged again, each time without the DS of one more zone ([`Trace::unproved_ds`]).
 const MAX_UNPROVED_LEVELS: usize = 4;
+/// How often a logged answer without its signature is asked for again ([`with_signatures`]).
+const SIGNATURE_TRIES: usize = 3;
 /// Requests one validation may make (hickory bounds its depth; this bounds the breadth).
 pub const MAX_REQUESTS_PER_VALIDATION: u32 = 64;
 /// The most NSEC3 iterations a proof may have (RFC 9276 §3.2 lets a validator choose): hickory's hard limit.
@@ -1295,6 +1297,37 @@ impl Adapter {
         self.shared.cache.put(key, wire, by, cache_ttl(&m));
         delegation_claimed(&m, name)
     }
+}
+
+/// Whether nothing in `m`'s answer section signs the set of `r`.
+fn unsigned_in(m: &Message, r: &Record) -> bool {
+    let signs = |s: &Record| matches!(&s.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().type_covered == r.record_type());
+    r.record_type() != RecordType::RRSIG && !m.answers.iter().any(|s| s.name == r.name && signs(s))
+}
+
+/// Whether the only fault that `judged`, hickory's Bogus result for the answer `m`, finds in its sets is that
+/// some came without a signature.
+fn only_unsigned(m: &Message, judged: &Result<DnsResponse, NetError>) -> bool {
+    let Ok(j) = judged else { return false };
+    let mut sets = j.answers.iter().filter(|r| r.record_type() != RecordType::RRSIG);
+    outcome_of(judged).0 == Some(Outcome::Bogus)
+        && sets.all(|r| r.proof == Proof::Secure || unsigned_in(m, r))
+}
+
+/// `logged` with the signatures in `fresh`, a later reply to the same question, for its sets that came without
+/// one (issue #2632); `None` when that has none for them. Only signatures are taken: they have to fit the
+/// logged records.
+fn with_signatures(logged: &Message, fresh: &Message) -> Option<Vec<u8>> {
+    let missing = |s: &&Record| {
+        let RData::DNSSEC(DNSSECRData::RRSIG(g)) = &s.data else {
+            return false;
+        };
+        let set = |r: &Record| r.name == s.name && r.record_type() == g.input().type_covered;
+        logged.answers.iter().any(|r| set(r) && unsigned_in(logged, r))
+    };
+    let mut m = logged.clone();
+    m.answers.extend(fresh.answers.iter().filter(missing).cloned());
+    (m.answers.len() > logged.answers.len()).then(|| m.to_vec().ok())?
 }
 
 impl DnsHandle for Adapter {
@@ -2530,8 +2563,15 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
     // Each lookup's proof errors are kept apart, so the verdict's details are those of the
     // lookup that decided it ([`Diag`]).
     let fut = {
-        let (fresh, query, trace, captured, part) =
-            (&fresh, query.clone(), trace.clone(), captured.clone(), &part);
+        let (fresh, query, trace, captured, part, adapter) = (
+            &fresh,
+            query.clone(),
+            trace.clone(),
+            captured.clone(),
+            &part,
+            &adapter,
+        );
+        let started = tokio::time::Instant::now();
         async move {
             let kinds = || {
                 captured
@@ -2563,6 +2603,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
             let rejudge = async |first: Result<DnsResponse, NetError>,
                                  q: &Query,
                                  wire: Vec<u8>,
+                                 of: Option<Of>,
                                  takes: fn(Outcome) -> bool| {
                 if outcome_of(&first).0 != Some(Outcome::Bogus) {
                     return (first, Vec::new());
@@ -2572,7 +2613,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                         question: q.clone(),
                         wire,
                         target: false,
-                        of: None,
+                        of,
                     });
                 }
                 let failures = || {
@@ -2615,7 +2656,8 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 // Once more while that finds another such zone, as hickory names one only where it gets to it.
                 for _ in 0..MAX_UNPROVED_LEVELS {
                     leave_out(&zones);
-                    let (again, kinds) = rejudge(judged, q, wire.clone(), |o| o == Outcome::Insecure).await;
+                    let (again, kinds) =
+                        rejudge(judged, q, wire.clone(), None, |o| o == Outcome::Insecure).await;
                     judged = again;
                     let more: Vec<String> =
                         named(&kinds).into_iter().filter(|z| !zones.contains(z)).collect();
@@ -2632,10 +2674,37 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
             match shape(&query, m) {
                 Shape::Plain => {
                     let whole = match stripped.as_ref().and_then(|m| m.to_vec().ok()) {
-                        Some(wire) => rejudge(whole, &query, wire, |o| o != Outcome::Bogus).await.0,
+                        Some(wire) => {
+                            rejudge(whole, &query, wire, None, |o| o != Outcome::Bogus)
+                                .await
+                                .0
+                        }
                         None => whole,
                     };
-                    let judged = judge_again(whole, &query, Some(m), &whole_diag.kinds).await;
+                    let mut judged = judge_again(whole, &query, Some(m), &whole_diag.kinds).await;
+                    // Upstreams sometimes leave a signature out. One that comes on asking again counts if it
+                    // makes the logged records Secure now; the fresh reply's own records never do.
+                    for _ in 0..SIGNATURE_TRIES {
+                        let used = started.elapsed().saturating_sub(adapter.waits.total());
+                        if logged_msg.is_none() || !only_unsigned(m, &judged) || used > VALIDATION_TIMEOUT / 2
+                        {
+                            break;
+                        }
+                        // A slow reply mustn't cost the verdict there is.
+                        let asked = tokio::time::timeout(VALIDATION_TIMEOUT / 4, adapter.request(&query));
+                        let Ok(Ok((wire, by))) = asked.await else {
+                            break;
+                        };
+                        adapter.note_answered(by.as_ref());
+                        let fresh = Message::from_vec(&wire).ok();
+                        if let Some(wire) = fresh.and_then(|f| with_signatures(m, &f)) {
+                            if let Ok(mut t) = trace.lock() {
+                                t.fallback_at = None;
+                            }
+                            let secure = |o| o == Outcome::Secure;
+                            judged = rejudge(judged, &query, wire, Some(Of::Fallback), secure).await.0;
+                        }
+                    }
                     (Looked::Plain(judged), vec![whole_diag])
                 }
                 Shape::Contradicts(why) => (
