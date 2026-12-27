@@ -54,7 +54,6 @@ pub async fn logs(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
-    let limits = crate::logs::decode::LIMITS;
     let gzip = headers
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
@@ -76,7 +75,23 @@ pub async fn logs(
         Ok(s) => s,
         Err(e) => return unavailable(&peer.edge_id, &e),
     };
-    let bytes = match tokio::time::timeout(BODY_DEADLINE, read_capped(body, limits.max_body)).await {
+    // To its end even when the edge hangs up: what is read stays in memory until it is stored, and
+    // only then may the edge's next batch start.
+    tokio::spawn(take_batch(state, peer, slot, body, gzip))
+        .await
+        .unwrap_or_else(|_| retry_later(5, "unavailable", "the batch wasn't stored; retry later"))
+}
+
+/// Reads and stores one log batch, holding the edge's `slot`.
+async fn take_batch(
+    state: SharedState,
+    peer: EdgePeer,
+    slot: crate::logs::ingest::EdgeSlot,
+    body: Body,
+    gzip: bool,
+) -> Response {
+    let max = crate::logs::decode::LIMITS.max_body;
+    let bytes = match tokio::time::timeout(BODY_DEADLINE, read_capped(body, max)).await {
         Err(_) => {
             return error(
                 StatusCode::REQUEST_TIMEOUT,

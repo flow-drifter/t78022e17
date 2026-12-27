@@ -398,9 +398,13 @@ async fn check(s: &Setup) -> Option<(String, String, i64)> {
 /// A record of `a.fill.example` whose copy takes some 4 KiB.
 fn large(s: &Setup, seq: u64, at: Timestamp) -> Value {
     let mut r = allowed(s, seq, at, "a.fill.example", "tablet");
-    r["lookups"] = json!([{"provider": "q9", "verdict": "clean", "cached": false,
-        "obtained_at": common::logs::ts(at), "gen": "b71e4d09a2c63f58", "ms": 12,
-        "timed_out": false, "retry": false, "detail": {"server": "x".repeat(4000)}}]);
+    // A lookup's detail is under 512 bytes.
+    let lookup = |n: u8| {
+        json!({"provider": format!("q{n}"), "verdict": "clean", "cached": false,
+            "obtained_at": common::logs::ts(at), "gen": "b71e4d09a2c63f58", "ms": 12,
+            "timed_out": false, "retry": false, "detail": {"server": "x".repeat(450)}})
+    };
+    r["lookups"] = (0..6).map(lookup).collect();
     r
 }
 
