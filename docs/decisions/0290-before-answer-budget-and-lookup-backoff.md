@@ -48,6 +48,9 @@ Each `LookupClient` reports an explicit runtime state (`LookupClientState`) alon
   without treating refusal as a normal DNS clean/block verdict.
 - **`breaker_open`**: consecutive transport failures or timeouts reaching `breaker.failures` open
   the circuit breaker for `breaker.open_s`, then allow `breaker.half_open` probe calls to close it.
+  An answer that is unusable for what the looked-up domain publishes (such as nine aliases in a
+  row, or more records than fit a message) isn't a failure of the provider: the next server is
+  asked, and without a verdict the lookup ends as an error for that name alone.
 - **`invalid_credentials`**: triggered by HTTP `401` or an unresolved `${secret:...}` reference.
   - Kept strictly separate from throttling/rate-limiting (`rate_limited` / `refused`): Core raises
     `lookup_provider_auth_failed:{id}` immediately rather than waiting for `lookup_provider_down`.

@@ -13,6 +13,11 @@
 //!   dropped included) is skipped for 30 s while another works. A truncated UDP answer is
 //!   retried over TCP within the same server's timeout; a truncated answer over a stream is
 //!   invalid.
+//! - **One domain's answer** that can't be used for what the domain publishes
+//!   ([`AskError::is_the_domains`]) moves on to the next server too, but isn't the server's
+//!   failure: it isn't skipped. Without a verdict from another server the lookup ends as
+//!   [`LookupError::Other`], which counts neither for nor against the provider, so nobody can
+//!   switch it off for every other name by getting such a name looked up.
 //! - **Query:** picket-wire's upstream query writer: the name with `qtype` (`A` or `AAAA`), RD, a
 //!   random ID, an OPT with DO and CD clear, no ECS, padding to 128 bytes on `dot` and `doh`.
 //! - **Answer:** checked like an upstream answer (ID, question, structure; edge.md §7) and read
@@ -116,6 +121,19 @@ pub enum AskError {
     Truncated(&'static str),
     #[error("couldn't write the query")]
     Query,
+}
+
+impl AskError {
+    /// True when the server answered, and what the looked-up domain publishes makes the answer
+    /// unusable (its aliases, its record data, more records than fit a message): that says
+    /// nothing about the server.
+    fn is_the_domains(&self) -> bool {
+        match self {
+            Self::Invalid(i) => i.leaves_upstream_unjudged(),
+            Self::Truncated(_) => true,
+            Self::Client(_) | Self::Timeout(_) | Self::Query => false,
+        }
+    }
 }
 
 /// How long the next server gets (providers.md §5 "Transport": "no answer within a per-server
@@ -238,6 +256,7 @@ impl LookupModule for Module {
         let mut route_skip: Option<String> = None;
         let mut any_failed = false;
         let mut any_refused = false;
+        let mut domains_own: Option<String> = None;
         let order = health.order(cfg.servers.len(), Instant::now());
         let count = order.len();
         for (k, i) in order.into_iter().enumerate() {
@@ -283,12 +302,21 @@ impl LookupModule for Module {
                     // Sender has no route to this server or proxy: skip without penalising health.
                     route_skip.get_or_insert(why);
                 }
+                Err(e) if e.is_the_domains() => {
+                    domains_own.get_or_insert(format!("{}: {e}", server.label));
+                }
                 Err(e) => {
                     health.failed(i, Instant::now());
                     any_failed = true;
                     last = format!("{}: {e}", server.label);
                 }
             }
+        }
+        // A server answered, so the provider works, whatever became of the other servers.
+        if let Some(why) = domains_own {
+            return Err(LookupError::Other(anyhow!(
+                "no usable answer for this name ({why})"
+            )));
         }
         if !any_failed
             && !any_refused
