@@ -3031,6 +3031,8 @@ pub async fn watch_once(state: &SharedState) -> CoreResult<()> {
     if let Err(e) = end_requests_dated_ahead(state).await {
         tracing::warn!(error = %e, "ending the requests dated ahead failed");
     }
+    // Whoever saved the change that refused an allow may have gone before the alert was raised.
+    crate::edges::grants::link_refusal_alerts(state).await;
     let alerts = state.alerts.clone();
     if let Err(e) = state.db.write(move |c| resolve_deleted_edges(c, &alerts)).await {
         tracing::warn!(error = %e, "resolving the alerts of deleted edges failed");

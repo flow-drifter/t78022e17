@@ -1886,6 +1886,32 @@ async fn an_allow_asked_for_with_the_clock_ahead_waits_once_it_is_right() {
     }
 }
 
+/// The alert of a waiting allow that a change refused comes though the request that saved the change ended
+/// before it raised it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_allows_alert_comes_though_the_change_was_cut_off() {
+    let (time, s) = asked_with_the_clock_ahead(jiff::SignedDuration::ZERO).await;
+    let c = &s.c;
+    let now = time.now();
+    let edges = c.state.db.write(move |c| {
+        let tx = c.transaction()?;
+        let mut model = picket_core::config::store::load_model(&tx)?;
+        model.profiles.remove("p1");
+        let edges = picket_core::edges::grants::recheck_pending_in(&tx, &model, now)?;
+        tx.commit()?;
+        Ok::<_, anyhow::Error>(edges)
+    });
+    assert_eq!(edges.await.unwrap(), std::slice::from_ref(&s.edge.id));
+    for _ in 0..2 {
+        picket_core::edges::status::watch_once(&c.state).await.unwrap();
+        let (_, alerts) = get(c, "/alerts?kind=temporary_allow_refused").await;
+        assert_eq!(alerts["items"].as_array().unwrap().len(), 1, "{alerts}");
+        let (_, list) = get(c, "/allow-grants").await;
+        assert_eq!(alerts["items"][0]["count"], 1, "{alerts}");
+        assert_eq!(list["items"][0]["alert_id"], alerts["items"][0]["id"], "{list}");
+    }
+}
+
 /// The edge is told how long an allow was asked for, whatever core's clock said then, and core shows the
 /// end that the edge gave it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
