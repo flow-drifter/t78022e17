@@ -281,7 +281,10 @@ The same routing applies when following CNAME rewrite targets. A CNAME or ANY qu
 the alias directly. Ordinary forward zones retain their configured fallback,
 which sends a name to the profile's upstream group only while every upstream of the zone's group is
 down. An upstream counts as down after three failures in a row without an answer in between, until it
-answers again. A query that fails before that gets SERVFAIL.
+answers again. A query that fails before that gets SERVFAIL. The names themselves can cause such failures,
+when their own servers are silent, so while the zone's group is down it is still asked first: a name goes to
+the profile's group when no answer comes within 250 ms and the cache has none. A device that already waits
+for many answers doesn't wait for this one.
 
 An undelegated final label in a feed produces an advisory from the bundled IANA root list.
 For example, `printer.lan` remains usable. Public suffix boundaries, including private suffixes
