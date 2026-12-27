@@ -137,11 +137,11 @@ command in the workflow.
 
 ## SonarQube Cloud SARIF sync
 
-SonarQube Cloud analyzes the repository automatically via the SonarQubeCloud GitHub App, but
-its native GitHub Code Scanning integration requires the SonarQube Cloud Enterprise plan.
+SonarQube Cloud analyzes the repository automatically via the SonarQubeCloud GitHub App. The app
+itself uploads the security findings to **Security → Code scanning**, under the `SonarCloud` tool.
 `.github/workflows/sonar-sarif.yml` bridges open SonarQube Cloud findings (Vulnerabilities,
-Bugs, and Code Smells) into **Security → Code scanning** under the `SonarQube Cloud` tool
-(`category: sonarqube-cloud`):
+Bugs, and Code Smells) into the same page under the `SonarQube Cloud` tool
+(`category: sonarqube-cloud`), so a security finding can appear under both:
 
 - Triggers when a `sonarqubecloud` check run completes (on `main` or a pull request, except one
   from a fork), on a daily schedule (so issues accepted or resolved in SonarQube Cloud propagate
@@ -154,9 +154,10 @@ Bugs, and Code Smells) into **Security → Code scanning** under the `SonarQube 
 - Maps Sonar `VULNERABILITY` findings to GitHub `security-severity` levels (Critical, High,
   Medium, Low) and `BUG` / `CODE_SMELL` findings to SARIF `error` / `warning` / `note` levels,
   with direct links back to each SonarQube Cloud issue.
-- Synchronization is one-way (SonarQube Cloud → GitHub): resolving or accepting an issue in
+- This synchronization is one-way (SonarQube Cloud → GitHub): resolving or accepting an issue in
   SonarQube Cloud closes the corresponding GitHub alert on the next sync, whereas dismissing
-  an alert in GitHub does not update SonarQube Cloud. Security Hotspots remain in SonarQube
+  a `SonarQube Cloud` alert in GitHub does not update SonarQube Cloud. Dismissing a `SonarCloud`
+  alert does, so dismiss that one if a finding has both. Security Hotspots remain in SonarQube
   Cloud.
 
 ## Dependency updates and review
