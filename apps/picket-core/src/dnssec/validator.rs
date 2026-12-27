@@ -66,6 +66,7 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -108,6 +109,11 @@ const MAX_UNPROVED_LEVELS: usize = 4;
 const SIGNATURE_TRIES: usize = 3;
 /// Requests one validation may make (hickory bounds its depth; this bounds the breadth).
 pub const MAX_REQUESTS_PER_VALIDATION: u32 = 64;
+/// The most records of a reply that is judged: a check with a larger one counts as failed. The largest
+/// among those for 1,349 real names (popular sites, reverse names, those of the audit's issues) had 30.
+pub const MAX_RECORDS: usize = 256;
+/// The stack of Core's threads, which run the validations.
+pub const STACK: usize = 8 << 20;
 /// The most NSEC3 iterations a proof may have (RFC 9276 §3.2 lets a validator choose): hickory's hard limit.
 /// Below it a proof counts for what it proves.
 const MAX_NSEC3_ITERATIONS: u16 = 500;
@@ -241,6 +247,8 @@ pub struct Verdict {
     pub stale: bool,
     /// Network requests made (cache misses).
     pub requests: u32,
+    /// Lookups made, those that needed no request included.
+    pub lookups: u32,
     /// The rcode of the fallback query's answer.
     pub rcode: Option<String>,
     /// The time cell the verdict holds for: `[lo, hi)` in Unix seconds of the logged answer's
@@ -615,7 +623,10 @@ impl tracing::Subscriber for ProofCapture {
         let meta = event.metadata();
         if meta.target().starts_with(HICKORY_DNSSEC) {
             let mut v = MessageVisitor(String::new());
-            event.record(&mut v);
+            // The level of the proof errors.
+            if *meta.level() == tracing::Level::DEBUG {
+                event.record(&mut v);
+            }
             if let Some(kind) = v.0.strip_prefix("failed to verify: ") {
                 #[expect(
                     clippy::let_underscore_must_use,
@@ -683,6 +694,7 @@ struct Trace {
     unreachable: bool,
     stale: bool,
     requests: u32,
+    lookups: u32,
     /// The replies without a record, which the chain cache doesn't keep, and how often each was asked for
     /// again ([`Adapter::request_filled`]).
     empty: HashMap<(String, u16), (usize, Reply)>,
@@ -809,6 +821,25 @@ pub struct SigWindow {
     pub at: u64,
 }
 
+/// What one validation may take, in all its judgements together. Over it the check ends and counts as failed.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub lookups: u32,
+    /// The time it computes, not that it waits.
+    pub work: Duration,
+}
+
+impl Default for Limits {
+    /// The costliest of the names that [`MAX_RECORDS`] tells of took 111 lookups, and 5 ms of work in a release
+    /// build on a fast x86_64 machine.
+    fn default() -> Self {
+        Self {
+            lookups: 1000,
+            work: Duration::from_secs(2),
+        }
+    }
+}
+
 /// The shared parts of every validation: the resolver, the chain cache, the limiter and core's
 /// clock, which chain and fallback answers are checked against.
 #[derive(Clone)]
@@ -818,6 +849,7 @@ pub struct Shared {
     pub limiter: Arc<Limiter>,
     pub anchors: Arc<TrustAnchors>,
     pub clock: Arc<Clock>,
+    pub limits: Limits,
 }
 
 /// The `DnsHandle` hickory's validator runs over (core.md §8).
@@ -1030,6 +1062,10 @@ impl Adapter {
     fn respond(&self, q: &Query, wire: Vec<u8>, original: bool, of: Of) -> Result<DnsResponse, NetError> {
         let mut resp =
             DnsResponse::from_buffer(wire).map_err(|e| self.fail(format!("a malformed answer: {e}")))?;
+        let records = [&resp.answers, &resp.authorities, &resp.additionals].map(Vec::len);
+        if records.iter().sum::<usize>() > MAX_RECORDS {
+            return Err(self.fail(format!("{} {}: too many records", q.name(), q.query_type())));
+        }
         let now = || clock_secs(&self.shared.clock);
         let at = match of {
             Of::Logged => logged_time(),
@@ -1070,6 +1106,7 @@ impl Adapter {
             && resp.authorities.iter().any(above)
             && let Ok(wire) = resp.to_vec()
             && let Ok(mut t) = self.trace.lock()
+            && !t.denied_above.iter().any(|p| p.wire == wire)
         {
             t.denied_above.push(Part {
                 question: q.clone(),
@@ -1087,6 +1124,11 @@ impl Adapter {
         let Some(q) = q else {
             return Err(NetError::from("no query in request"));
         };
+        // Each lookup counts. It gives way, to other work and for the check to end over its [`Limits`].
+        if let Ok(mut t) = self.trace.lock() {
+            t.lookups += 1;
+        }
+        tokio::task::yield_now().await;
         // Before the logged answer: a part may have its question ([`unverified_removed`]).
         let part = self
             .part
@@ -1592,12 +1634,18 @@ fn ds_denied_from_above(m: &Message) -> bool {
             .is_some_and(|h| n.matching(&h).is_none() && n.covering(&h).any(NSEC3::opt_out))
             && !next.is_some_and(|h| n.covering(&h).next().is_some())
     };
+    let mut zones: Vec<Name> = m
+        .authorities
+        .iter()
+        .filter(|r| r.proof == Proof::Secure && r.record_type() == RecordType::NSEC3)
+        .map(|r| r.name.base_name())
+        .filter(|zone| *zone != q.name().base_name() && zone.zone_of(q.name()))
+        .collect();
+    zones.sort();
+    zones.dedup();
     !m.answers.iter().any(|r| r.record_type() == RecordType::DS)
-        && m.authorities
-            .iter()
-            .filter(|r| r.proof == Proof::Secure && r.record_type() == RecordType::NSEC3)
-            .map(|r| r.name.base_name())
-            .filter(|zone| *zone != q.name().base_name() && zone.zone_of(q.name()))
+        && zones
+            .into_iter()
             .any(|zone| Nsec3s::of(m, zone).as_ref().is_some_and(unproved))
 }
 
@@ -2414,6 +2462,7 @@ impl CryptoMemo {
             .map(|(_, _, v)| Verdict {
                 reused: true,
                 requests: 0,
+                lookups: 0,
                 ..v.clone()
             })
     }
@@ -2781,11 +2830,28 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
     // The timeout bounds the validation's own work and requests: time spent waiting for rate
     // tokens moves the deadline (core.md §8: work beyond the rate waits).
     let mut fut = std::pin::pin!(fut);
+    let mut work = Duration::ZERO;
+    let mut fut = std::future::poll_fn(|cx| {
+        let from = Instant::now();
+        let turn = fut.as_mut().poll(cx);
+        work += from.elapsed();
+        let lookups = trace.lock().map_or(u32::MAX, |t| t.lookups);
+        match turn {
+            Poll::Pending if work > shared.limits.work || lookups > shared.limits.lookups => {
+                Poll::Ready(None)
+            }
+            turn => turn.map(Some),
+        }
+    });
     let mut deadline = tokio::time::Instant::now() + VALIDATION_TIMEOUT;
     let mut credited = Duration::ZERO;
     let ((mut outcome, mut err_text, result, decided), diags, unproved_ds) = loop {
-        match tokio::time::timeout_at(deadline, fut.as_mut()).await {
-            Ok(r) => break r,
+        match tokio::time::timeout_at(deadline, &mut fut).await {
+            Ok(Some(r)) => break r,
+            Ok(None) => {
+                let why = NetError::from("the validation took too much work");
+                break (Looked::Plain(Err(why)).verdict(), Vec::new(), false);
+            }
             Err(_) => {
                 let waited = waits.total();
                 let extra = waited.saturating_sub(credited);
@@ -2820,6 +2886,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         unreachable: t.unreachable,
         stale: t.stale,
         requests: t.requests,
+        lookups: t.lookups,
         rcode: t.rcode.clone(),
         cell: cell(&t.bounds, as_of),
         chain_cell: if t.bounds_dropped {

@@ -3386,6 +3386,7 @@ async fn a_chain_signature_ending_during_a_validation_bounds_its_memo() {
         limiter: Arc::new(Limiter::new(600)),
         anchors: Arc::new(w.anchors()),
         clock: Arc::new(picket_core::clock::Clock::with_time(Some(time.clone()))),
+        limits: Default::default(),
     };
     let received = u64::from(t) - 60;
     let v = validator::validate(
@@ -3419,7 +3420,7 @@ async fn a_chain_signature_ending_during_a_validation_bounds_its_memo() {
 }
 
 /// Pads each chain response with RRSIGs that cover nothing it holds, each with its own
-/// validity window (as many as fit one message: the validation's chain makes up the rest).
+/// validity window (most of the records a reply may have: the validation's chain makes up the rest).
 struct Padding(ZoneResolver);
 
 #[async_trait::async_trait]
@@ -3433,7 +3434,7 @@ impl picket_core::dnssec::validator::ChainResolver for Padding {
         use hickory_proto::serialize::binary::{BinDecodable, BinEncodable};
         let wire = self.0.query(n, t).await?;
         let mut m = Message::from_bytes(&wire).unwrap();
-        for i in 0..1000u32 {
+        for i in 0..240u32 {
             let input = SigInput {
                 type_covered: RecordType::TXT,
                 algorithm: hickory_proto::dnssec::Algorithm::ED25519,
@@ -3463,25 +3464,38 @@ async fn a_validation_past_its_signature_boundaries_is_not_memoised() {
     let time = picket_core::clock::ManualTime::new();
     let t = u32::try_from(time.now().as_second()).unwrap();
     let (root, test) = (Key::generate(), Key::generate());
-    let w = two_zones(
-        &root,
-        &test,
-        (t - 86_400, t + 30 * 86_400),
-        (t - 86_400, t + 3600),
-    );
+    let window = (t - 86_400, t + 30 * 86_400);
+    let mut w = Arc::into_inner(two_zones(&root, &test, window, (t - 86_400, t + 3600))).unwrap();
+    // Enough zones for the replies of the chain to hold more signatures than that.
+    let mut apex = String::from("test.");
+    for i in 0..4 {
+        apex = format!("z{i}.{apex}");
+        let a = RData::A(A(Ipv4Addr::new(192, 0, 2, 1)));
+        w.zones.push(Zone {
+            apex: name(&apex),
+            key: Some(Key::generate()),
+            published: None,
+            ds_key: None,
+            window,
+            data_window: None,
+            records: vec![Record::from_rdata(name(&format!("www.{apex}")), 300, a)],
+        });
+    }
+    let (w, q) = (Arc::new(w), name(&format!("www.{apex}")));
     let shared = Shared {
         resolver: Arc::new(Padding(ZoneResolver(w.clone()))),
         cache: Arc::new(ChainCache::default()),
         limiter: Arc::new(Limiter::new(600)),
         anchors: Arc::new(w.anchors()),
         clock: Arc::new(picket_core::clock::Clock::with_time(Some(time.clone()))),
+        limits: Default::default(),
     };
     let received = u64::from(t) - 60;
     let v = validator::validate(
         &shared,
         Subject::Logged {
-            query: validator::question(&name("www.test."), RecordType::A),
-            wire: &w.answer(&name("www.test."), RecordType::A),
+            query: validator::question(&q, RecordType::A),
+            wire: &w.answer(&q, RecordType::A),
         },
         received,
     )
@@ -3770,6 +3784,133 @@ async fn validation_and_admission_stamps_wait_for_a_synchronised_clock() {
     assert_eq!(s.metric("dnssec_dropped", &[]).await, 1.0);
 }
 
+/// A check of the signed answer for `www.test.`, with `limits` and the chain as `chain` changes it.
+async fn checked(
+    limits: picket_core::dnssec::validator::Limits,
+    chain: Rewrite,
+) -> picket_core::dnssec::validator::Verdict {
+    use picket_core::dnssec::validator::{self, ChainCache, Limiter, Shared, Subject};
+    let w = World::standard();
+    let shared = Shared {
+        resolver: Arc::new(Changed(ZoneResolver(w.clone()), chain)),
+        cache: Arc::new(ChainCache::default()),
+        limiter: Arc::new(Limiter::new(6000)),
+        anchors: Arc::new(w.anchors()),
+        clock: Arc::new(picket_core::clock::Clock::new()),
+        limits,
+    };
+    let query = validator::question(&name("www.test."), RecordType::A);
+    let wire = w.answer(&name("www.test."), RecordType::A);
+    validator::validate(&shared, Subject::Logged { query, wire: &wire }, u64::from(now())).await
+}
+
+/// A check over its limits ends and counts as failed. At each lookup other work gets its turn.
+#[tokio::test]
+async fn the_work_of_a_check_is_limited() {
+    use picket_core::dnssec::validator::{Limits, Outcome};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let unchanged: Rewrite = Arc::new(|_, _, _| {});
+    let turns = Arc::new(AtomicU32::new(0));
+    let count = turns.clone();
+    let other = tokio::spawn(async move {
+        loop {
+            count.fetch_add(1, Ordering::Relaxed);
+            tokio::task::yield_now().await;
+        }
+    });
+    let usual = checked(Limits::default(), unchanged.clone()).await;
+    other.abort();
+    assert_eq!(usual.outcome, Some(Outcome::Secure), "{usual:?}");
+    assert_eq!(usual.failed, None, "{usual:?}");
+    assert!(
+        turns.load(Ordering::Relaxed) >= usual.lookups,
+        "{turns:?} {usual:?}"
+    );
+    let (lookups, work) = (usual.lookups, Duration::from_secs(60));
+    for (limits, ends) in [
+        (Limits { lookups, work }, false),
+        (
+            Limits {
+                lookups: lookups - 1,
+                work,
+            },
+            true,
+        ),
+        (
+            Limits {
+                lookups,
+                work: Duration::ZERO,
+            },
+            true,
+        ),
+    ] {
+        let v = checked(limits, unchanged.clone()).await;
+        assert_eq!(v.outcome.is_none(), ends, "{limits:?} {v:?}");
+        assert_eq!(v.retry(), ends, "{limits:?} {v:?}");
+    }
+}
+
+/// A check counts as failed when a reply has more records than are judged.
+#[tokio::test]
+async fn the_records_of_a_reply_are_limited() {
+    use picket_core::dnssec::validator::{Limits, MAX_RECORDS};
+    for (records, failed) in [(MAX_RECORDS, false), (MAX_RECORDS + 1, true)] {
+        let chain: Rewrite = Arc::new(move |n, t, m| {
+            if t == RecordType::DNSKEY {
+                let r = Record::from_rdata(n.clone(), 300, RData::A(A(Ipv4Addr::new(192, 0, 2, 1))));
+                let more = records - m.answers.len() - m.authorities.len() - m.additionals.len();
+                m.additionals.extend(std::iter::repeat_n(r, more));
+            }
+        });
+        let v = checked(Limits::default(), chain).await;
+        assert_eq!(v.failed.is_some(), failed, "{records}: {v:?}");
+    }
+}
+
+/// A check of a name many zones down takes less than half the stack of Core's threads.
+#[test]
+fn a_check_fits_the_stack_of_cores_threads() {
+    use picket_core::dnssec::validator::{self, ChainCache, Limiter, STACK, Shared, Subject};
+    let t = now();
+    let mut w = Arc::into_inner(World::standard()).unwrap();
+    let mut apex = String::from("test.");
+    for i in 0..25 {
+        apex = format!("z{i}.{apex}");
+        let a = RData::A(A(Ipv4Addr::new(192, 0, 2, 70)));
+        w.zones.push(Zone {
+            apex: name(&apex),
+            key: Some(Key::generate()),
+            published: None,
+            ds_key: None,
+            window: (t - 86_400, t + 30 * 86_400),
+            data_window: None,
+            records: vec![Record::from_rdata(name(&format!("www.{apex}")), 300, a)],
+        });
+    }
+    let (w, q) = (Arc::new(w), name(&format!("www.{apex}")));
+    let shared = Shared {
+        resolver: Arc::new(ZoneResolver(w.clone())),
+        cache: Arc::new(ChainCache::default()),
+        limiter: Arc::new(Limiter::new(6000)),
+        anchors: Arc::new(w.anchors()),
+        clock: Arc::new(picket_core::clock::Clock::new()),
+        limits: Default::default(),
+    };
+    let check = async move {
+        let query = validator::question(&q, RecordType::A);
+        let wire = w.answer(&q, RecordType::A);
+        validator::validate(&shared, Subject::Logged { query, wire: &wire }, u64::from(t)).await
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_stack_size(STACK / 2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let v = rt.block_on(async { tokio::spawn(check).await.unwrap() });
+    assert!(v.requests > 25, "{v:?}");
+}
+
 /// core.md §8: work beyond `dnssec.max_per_minute` waits; the wait doesn't count against the
 /// validation's timeout (a validation needing several requests at one a minute still ends
 /// Secure, not timed out).
@@ -3783,6 +3924,7 @@ async fn rate_waits_do_not_use_up_the_validation_timeout() {
         limiter: Arc::new(Limiter::new(1)),
         anchors: Arc::new(w.anchors()),
         clock: Arc::new(picket_core::clock::Clock::new()),
+        limits: Default::default(),
     };
     // Five chain requests (past.test's DNSKEY and DS, test.'s, the root's DNSKEY): four waits of
     // a minute. The answer was received two hours ago, inside its signatures' window.
@@ -3858,6 +4000,7 @@ async fn a_stale_fallback_answer_is_retried_for_ede_3_and_19() {
             limiter: Arc::new(Limiter::new(600)),
             anchors: Arc::new(w.anchors()),
             clock: Arc::new(picket_core::clock::Clock::new()),
+            limits: Default::default(),
         };
         let v = validator::validate(
             &shared,
