@@ -6,8 +6,9 @@
 //! filters take 16 MiB and cost every lookup milliseconds. So what one lookup may have to run is counted
 //! too. The limits are about ten times what public lists hold (`docs/benchmarks/pattern-work.md`).
 //!
-//! They are only for rules that block ([`is_limited`]). Without an exception its block would stand, so an
-//! allowed name would be blocked. Those that cancel rewrites run in every bundle, so Core refuses the update
+//! They are only for the blocks of a block bundle ([`is_limited`]). Without an exception its block would stand,
+//! so an allowed name would be blocked. Without a rule of a lookup scope its name could be sent to a provider
+//! that mustn't have it. Those that cancel rewrites run in every bundle, so Core refuses the update
 //! of a feed with too many ([`feed_group`]).
 
 use std::collections::HashMap;
@@ -66,9 +67,9 @@ pub struct Admission {
 }
 
 /// True for a rule that the limits count and may leave out: neither an exception nor a rule of an allow
-/// bundle.
+/// bundle or a lookup scope.
 pub fn is_limited(purpose: BundlePurpose, rule: &Rule) -> bool {
-    purpose != BundlePurpose::Allow && !rule.is_exception()
+    purpose == BundlePurpose::Block && !rule.is_exception()
 }
 
 /// The start of a pattern's shortcut, by which patterns are counted together; `None` where it has none, or one that most names hold. Of an IPv6
@@ -255,9 +256,9 @@ mod tests {
     }
 
     /// Without an exception its block would stand, so the limits leave out none, nor any rule of an allow
-    /// bundle, and none takes the place of a block.
+    /// bundle or a lookup scope, and none takes the place of a block.
     #[test]
-    fn rules_that_allow_are_not_limited() {
+    fn only_blocks_are_limited() {
         let n = MAX_ALIKE + 1;
         let of = |purpose, rules: &[Rule], name: &str, ctx: &QueryCtx<'_>| {
             assert_eq!(pattern_admission(purpose, rules, 224 << 20).past_limits, []);
@@ -298,6 +299,12 @@ mod tests {
         assert_eq!(of(BundlePurpose::LookupScope, &rules, &name, &any), Outcome::None);
         assert_eq!(
             of(BundlePurpose::LookupScope, &rules, "shop.example", &any),
+            Outcome::InScope
+        );
+
+        // Names in a scope, which a provider gets only then, or never.
+        assert_eq!(
+            of(BundlePurpose::LookupScope, &alike(""), &name, &any),
             Outcome::InScope
         );
 
