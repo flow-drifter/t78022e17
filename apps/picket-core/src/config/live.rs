@@ -164,18 +164,7 @@ pub fn preset_shape(p: &Value) -> Result<(), String> {
 /// A body's managed fields and its overrides (everything else). A body that isn't an object has
 /// neither.
 pub fn split(body: &Value) -> (Map<String, Value>, Value) {
-    let mut managed = Map::new();
-    let mut stored = Map::new();
-    if let Some(o) = body.as_object() {
-        for (k, v) in o {
-            if MANAGED.contains(&k.as_str()) {
-                managed.insert(k.clone(), v.clone());
-            } else {
-                stored.insert(k.clone(), v.clone());
-            }
-        }
-    }
-    (managed, Value::Object(stored))
+    layers::split(MANAGED, body)
 }
 
 /// Resolves a provider from its managed fields and stored overrides; an error when they don't

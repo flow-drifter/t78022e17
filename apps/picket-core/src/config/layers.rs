@@ -73,6 +73,34 @@ pub struct Provenance {
     pub inherited_path: Option<String>,
 }
 
+/// A body's managed fields and its overrides (everything else). A body that isn't an object has
+/// neither.
+pub fn split(managed_keys: &[&str], body: &Value) -> (Map<String, Value>, Value) {
+    let mut managed = Map::new();
+    let mut stored = Map::new();
+    if let Some(o) = body.as_object() {
+        for (k, v) in o {
+            if managed_keys.contains(&k.as_str()) {
+                managed.insert(k.clone(), v.clone());
+            } else {
+                stored.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    (managed, Value::Object(stored))
+}
+
+/// `v` with the managed fields set on it.
+pub fn with_managed(v: &Value, managed: &Map<String, Value>) -> Value {
+    let mut v = v.clone();
+    if let Some(o) = v.as_object_mut() {
+        for (k, x) in managed {
+            o.insert(k.clone(), x.clone());
+        }
+    }
+    v
+}
+
 /// `over` on top of `under` (module docs: objects key by key, anything else whole).
 pub fn overlay(under: &Value, over: &Value) -> Value {
     overlay_at(under, over, "", &[])

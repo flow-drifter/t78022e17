@@ -19,7 +19,7 @@
 
 use serde_json::{Map, Value, json};
 
-use super::layers::{self, Resolved};
+use super::layers::{self, Resolved, with_managed};
 use super::live::{Layer, View};
 use super::model::ProfileDef;
 
@@ -61,28 +61,7 @@ pub fn defaults() -> Value {
 
 /// A body's managed fields and its overrides (everything else).
 pub fn split(body: &Value) -> (Map<String, Value>, Value) {
-    let mut managed = Map::new();
-    let mut stored = Map::new();
-    if let Some(o) = body.as_object() {
-        for (k, v) in o {
-            if MANAGED.contains(&k.as_str()) {
-                managed.insert(k.clone(), v.clone());
-            } else {
-                stored.insert(k.clone(), v.clone());
-            }
-        }
-    }
-    (managed, Value::Object(stored))
-}
-
-fn with_managed(v: &Value, managed: &Map<String, Value>) -> Value {
-    let mut v = v.clone();
-    if let Some(o) = v.as_object_mut() {
-        for (k, x) in managed {
-            o.insert(k.clone(), x.clone());
-        }
-    }
-    v
+    layers::split(MANAGED, body)
 }
 
 /// Resolves a profile from its managed fields and stored overrides. The definition's `stored` is
