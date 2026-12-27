@@ -118,6 +118,13 @@ async fn take_topology(state: SharedState, peer: EdgePeer, headers: HeaderMap, b
         WrongSite,
     }
     let now = state.clock.now();
+    if dated_ahead(&t, now.as_second()) {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "future",
+            "the topology is dated ahead of core's clock",
+        );
+    }
     let edge = peer.edge_id.clone();
     let key = peer.fingerprint.clone();
     let alerts = state.alerts.clone();
@@ -168,6 +175,18 @@ async fn take_topology(state: SharedState, peer: EdgePeer, headers: HeaderMap, b
             ))
         }
     }
+}
+
+/// Whether anything in `t` is dated more than [`super::MAX_SKEW_S`] ahead of `now_s`. An edge reads
+/// history up to its own time only, so then its clock, or core's, is wrong: it keeps its place and
+/// reads that history again. Retention goes by these times, so such a row would stay for good.
+fn dated_ahead(t: &Topology, now_s: i64) -> bool {
+    let times = t.events.iter().map(|e| e.at_ms);
+    times
+        .chain(t.gaps.iter().map(|g| g.to_ms))
+        .chain(t.snapshot_ms)
+        .chain(t.history_to_ms)
+        .any(|ms| ms.div_euclid(1000) > now_s.saturating_add(super::MAX_SKEW_S))
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -4368,6 +4368,83 @@ async fn decompressed_upload_over_limit_returns_too_large() {
     );
 }
 
+/// A topology batch with any time more than a minute ahead of core's clock is refused as a whole and
+/// leaves nothing: its rows would outlive every retention window. The same history is taken once
+/// core's clock agrees with its times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn topology_dated_ahead_of_cores_clock_is_refused_until_the_clocks_agree() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
+    let (c, e1, _e2) = setup_at(json!({}), &time).await;
+    post_read(&c, &e1, &read("r1", time.now(), true, "Emma")).await;
+    let g = generation(&c, &e1).await;
+    let now = time.now().as_millisecond();
+    let (last, over) = (now + 60_999, now + 61_000);
+    let batch = |id: &str, more: Value| {
+        let mut b = json!({"batch_id": id, "generation": g, "site": "s1"});
+        b.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        b
+    };
+    let event = |at: i64| {
+        json!({"events": [{"key": format!("h:{at}"), "at_ms": at, "mac": MAC1, "kind": "connected",
+            "source": "history", "wired": false, "uplink": {"essid": format!("at {at}")}}]})
+    };
+    let kinds = |at: i64| {
+        [
+            event(at),
+            json!({"snapshot_read": "r1", "snapshot_ms": at}),
+            json!({"history_from_ms": now, "history_to_ms": at}),
+            json!({"gaps": [{"from_ms": now, "to_ms": at, "reason": "failed"}]}),
+        ]
+    };
+    let post = async |body: Value| {
+        let r = e1
+            .http
+            .post(e1.url(picket_api::edge_api::paths::UNIFI_TOPOLOGY))
+            .header("Content-Encoding", "gzip")
+            .header("Content-Type", "application/json")
+            .body(common::edge::gzip(body.to_string().as_bytes()))
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.json::<Value>().await.unwrap())
+    };
+    let rows = async || -> i64 {
+        c.state
+            .db
+            .read(|c| {
+                Ok::<_, picket_core::error::CoreError>(c.query_row(
+                    "SELECT (SELECT count(*) FROM unifi_topology) + (SELECT count(*) FROM unifi_topology_spans)
+                       + (SELECT count(*) FROM unifi_topology_gaps)",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+            .unwrap()
+    };
+    let before = rows().await;
+    for body in kinds(over).into_iter().chain([event(253_000_000_000_000)]) {
+        let (st, v) = post(batch("aaaaaaaaaaaaaaaa", body.clone())).await;
+        assert_eq!(
+            (st, &v["error"]["code"]),
+            (StatusCode::UNPROCESSABLE_ENTITY, &json!("future")),
+            "{body}: {v}"
+        );
+    }
+    assert_eq!(rows().await, before);
+    for body in kinds(last) {
+        let (st, v) = post(batch("aaaaaaaaaaaaaaaa", body.clone())).await;
+        assert_eq!(st, StatusCode::OK, "{body}: {v}");
+    }
+    assert_eq!(rows().await, before + 4);
+    // The edge sends it again; meanwhile core's time has come to it.
+    time.advance(Duration::from_secs(1));
+    let (st, v) = post(batch("bbbbbbbbbbbbbbbb", event(over))).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(1)), "{v}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn later_verification_clears_earlier_read_back_error() {
     let (c, e1, _e2) = setup(json!({})).await;
