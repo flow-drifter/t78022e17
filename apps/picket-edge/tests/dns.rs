@@ -33,6 +33,13 @@ fn tuning(d: &Dirs) -> Tuning {
     t
 }
 
+/// Lets an upstream query wait for the test: these limits only end a hang. (The client gives up after
+/// 5 s, and a stream that gives no answer for 3 s is opened again.)
+fn patient(t: &mut Tuning) {
+    t.dns.attempt_timeout = Duration::from_secs(6);
+    t.dns.resolve_budget = Duration::from_secs(10);
+}
+
 struct Env {
     core: MockCore,
     _d: Dirs,
@@ -2783,7 +2790,7 @@ async fn coalescing_hedging_and_failover() {
         }),
     );
     cfg["logging"]["query_waterfall"] = true.into();
-    let env = start(cfg.clone(), |_| {}).await;
+    let env = start(cfg.clone(), patient).await;
     let addr = env.dns();
     // Coalescing: identical queries in flight share one upstream query.
     let qs: Vec<_> = (0..5)
@@ -2810,6 +2817,7 @@ async fn coalescing_hedging_and_failover() {
     let mut c = cfg.clone();
     c["profiles"]["default"]["upstream_group"] = "h".into();
     env.set_config(&c).await;
+    slow.set(|_m: &Msg, _q: &[u8]| Act::Drop);
     let m = udp_q(env.dns(), &Q::new("hedge.example", 1)).await;
     assert_eq!(
         m.ips(),
@@ -2945,7 +2953,7 @@ async fn upstream_stale_answers_are_withheld_from_do_clients_even_when_coalesced
     .await;
     let mut cfg = one_upstream(&stale, "dot");
     cfg["logging"]["query_waterfall"] = true.into();
-    let env = start(cfg, |_| {}).await;
+    let env = start(cfg, patient).await;
     let addr = env.dns();
     let a0 = tokio::spawn(async move { udp_q(addr, &Q::new("st.example", 1)).await });
     let a1 = tokio::spawn(async move { udp_q(addr, &Q::new("st.example", 1).dnssec()).await });
@@ -2991,7 +2999,7 @@ async fn coalescing_keys_on_cd_and_upstream_do() {
         json!({"plain": plain_upstream(&plain, "tcp"), "enc": tls_upstream(&dot_up, "dot")}),
     );
     cfg["profiles"]["enc"] = json!({"upstream_group": "e"});
-    let env = start(cfg.clone(), |_| {}).await;
+    let env = start(cfg.clone(), patient).await;
     let addr = env.dns();
     let both = |a: Q, b: Q| async move {
         let x = tokio::spawn(async move { udp_q(addr, &a).await });
@@ -3733,7 +3741,11 @@ async fn a_closed_provider_leaves_the_root_alone_for_types_it_isnt_asked_about()
 async fn sync_lookups_block_fail_modes_and_late_answers() {
     use picket_lookup::testkit::ScriptedModule;
     use picket_lookup::{Answer, Verdict};
-    let module = ScriptedModule::new("scripted", |_cfg, name, _n| {
+    // Each answer about slow.example takes a permit.
+    let late = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = Arc::clone(&late);
+    let module = ScriptedModule::new("scripted", move |_cfg, name, _n| {
+        let gate = Arc::clone(&gate);
         Box::pin(async move {
             match name.as_str() {
                 "bad.example" => Ok(Answer {
@@ -3744,7 +3756,7 @@ async fn sync_lookups_block_fail_modes_and_late_answers() {
                     detail: None,
                 }),
                 "slow.example" => {
-                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    gate.acquire().await.unwrap().forget();
                     Ok(Answer {
                         verdict: Verdict::Block {
                             score: None,
@@ -3768,7 +3780,7 @@ async fn sync_lookups_block_fail_modes_and_late_answers() {
     cfg["profiles"]["default"]["lookup_providers"] = json!([{"provider": "am", "timing": "before_answer"}]);
     cfg["profiles"]["default"]["before_answer_budget_ms"] = 150.into();
     cfg["lookup_providers"] = json!({"am": {"module": "scripted", "config": {}, "cache_generation": "0123456789abcdef",
-        "before_answer_timeout_ms": 150, "after_answer_timeout_ms": 2000, "fail_mode": "open",
+        "before_answer_timeout_ms": 150, "after_answer_timeout_ms": 5000, "fail_mode": "open",
         "scope": {"exclude_bundles": [], "qtypes": ["A", "AAAA"]}}});
     let reg = Arc::new(reg);
     let env = start(cfg.clone(), |t| t.lookup_registry = Some(Arc::clone(&reg))).await;
@@ -3788,11 +3800,9 @@ async fn sync_lookups_block_fail_modes_and_late_answers() {
     assert_eq!(rec["lookups"][0]["reason"], "malware");
     // Clean: resolved.
     assert_eq!(udp_q(addr, &Q::new("good.example", 1)).await.ede(), vec![]);
-    // A slow provider under fail_mode open: the reply doesn't wait past the budget; the late
+    // A slow provider under fail_mode open: the reply doesn't wait for its answer; the late
     // answer is logged as a `lookup` record and lands in the RAM tier.
-    let t0 = std::time::Instant::now();
     let m = udp_q(addr, &Q::new("slow.example", 1)).await;
-    assert!(t0.elapsed() < Duration::from_millis(390), "{:?}", t0.elapsed());
     assert!(m.ede().is_empty(), "fail open");
     let rec = env.q_record("slow.example").await;
     assert_eq!(rec["lookups"][0]["timed_out"], true);
@@ -3805,6 +3815,7 @@ async fn sync_lookups_block_fail_modes_and_late_answers() {
     assert!(resolution["start_us"].as_u64().unwrap() <= span_end(lookup));
     assert!(lookup["start_us"].as_u64().unwrap() <= span_end(resolution));
     assert_eq!(rec["lookups"][0]["retry"], true);
+    late.add_permits(1);
     assert!(
         wait_until(T, || env.core.with(|s| s
             .logs
@@ -4055,12 +4066,14 @@ async fn flush_requests_empty_the_cache() {
 async fn a_flush_isnt_undone_by_a_lookup_in_flight() {
     let calls = Arc::new(AtomicU32::new(0));
     let c = Arc::clone(&calls);
-    // The first upstream query (begun before the flush) is slow and says 192.0.2.1; later ones
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Arc::clone(&gate);
+    // The first upstream query (begun before the flush) is held and says 192.0.2.1; later ones
     // are quick and say 192.0.2.2.
     let up = FakeUpstream::plain(move |m: &Msg, _q: &[u8]| {
         if c.fetch_add(1, Ordering::SeqCst) == 0 {
-            Act::Delay(
-                Duration::from_millis(3000),
+            Act::Hold(
+                Arc::clone(&held),
                 Box::new(Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 300)]))),
             )
         } else {
@@ -4070,16 +4083,12 @@ async fn a_flush_isnt_undone_by_a_lookup_in_flight() {
     .await;
     // Over TCP: a slow UDP answer has its query sent again.
     let cfg = one_upstream(&up, "tcp");
-    let env = start(cfg.clone(), |t| {
-        t.dns.attempt_timeout = Duration::from_secs(6);
-        t.dns.resolve_budget = Duration::from_secs(10);
-    })
-    .await;
+    let env = start(cfg.clone(), patient).await;
     let addr = env.dns();
     let ip = |s: &str| vec![s.parse::<std::net::IpAddr>().unwrap()];
     let early = tokio::spawn(async move { udp_q(addr, &Q::new("fl.example", 1)).await });
     assert!(
-        wait_until(T, || up.count() == 1).await,
+        wait_until(T, || calls.load(Ordering::SeqCst) == 1).await,
         "the first query is in flight"
     );
     let mut c = cfg.clone();
@@ -4100,6 +4109,7 @@ async fn a_flush_isnt_undone_by_a_lookup_in_flight() {
     assert_eq!(m.ips(), ip("192.0.2.2"));
     assert_eq!(up.count(), 2);
     // The query from before the flush still gets its answer...
+    gate.add_permits(1);
     assert_eq!(early.await.unwrap().ips(), ip("192.0.2.1"));
     // ...which doesn't replace the cached post-flush answer.
     let m = udp_q(addr, &Q::new("fl.example", 1)).await;
@@ -4873,10 +4883,12 @@ async fn a_dot_client_without_a_profile_is_disconnected() {
 /// pool is configured, as an activation does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn upstream_changes_never_reuse_old_answers() {
-    let old = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Arc::clone(&gate);
+    let old = FakeUpstream::plain(move |m: &Msg, _q: &[u8]| {
         let ans = Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.1", 300)]));
         if m.qname == "slow.example" {
-            Act::Delay(Duration::from_millis(400), Box::new(ans))
+            Act::Hold(Arc::clone(&held), Box::new(ans))
         } else {
             ans
         }
@@ -4886,8 +4898,9 @@ async fn upstream_changes_never_reuse_old_answers() {
         Act::Answer(Ans::records(vec![a(&m.qname, "192.0.2.2", 300)]))
     })
     .await;
-    let cfg = one_upstream(&old, "udp");
-    let env = start(cfg.clone(), |_| {}).await;
+    // Over TCP: a slow UDP answer has its query sent again.
+    let cfg = one_upstream(&old, "tcp");
+    let env = start(cfg.clone(), patient).await;
     let edge = Arc::clone(env.edge());
     let addr = env.dns();
     let ip = |s: &str| vec![s.parse::<std::net::IpAddr>().unwrap()];
@@ -4899,10 +4912,10 @@ async fn upstream_changes_never_reuse_old_answers() {
     assert_eq!(edge.dns.pool.group("g").unwrap().generation, gen_before);
     // Work in flight at the old server...
     let slow = tokio::spawn(async move { udp_q(addr, &Q::new("slow.example", 1)).await });
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(wait_until(T, || old.count() == 2).await);
     // ...when the upstream moves to another server under the same id.
     let mut moved = cfg.clone();
-    moved["upstreams"]["up1"] = plain_upstream(&new, "udp");
+    moved["upstreams"]["up1"] = plain_upstream(&new, "tcp");
     let parsed: picket_api::edge_config::EdgeConfig = serde_json::from_value(moved.clone()).unwrap();
     edge.dns.pool.configure(&parsed);
     publish_services(&edge);
@@ -4912,6 +4925,7 @@ async fn upstream_changes_never_reuse_old_answers() {
         ip("192.0.2.2"),
         "a new query doesn't join the old server's work"
     );
+    gate.add_permits(1);
     assert_eq!(
         slow.await.unwrap().ips(),
         ip("192.0.2.1"),
@@ -4925,7 +4939,7 @@ async fn upstream_changes_never_reuse_old_answers() {
     assert_eq!(new.count(), 2);
     // A membership change does the same.
     let mut two = moved.clone();
-    two["upstreams"]["up2"] = plain_upstream(&old, "udp");
+    two["upstreams"]["up2"] = plain_upstream(&old, "tcp");
     two["upstream_groups"]["g"]["upstreams"] = json!(["up2"]);
     env.set_config(&two).await;
     assert_eq!(udp_q(addr, &Q::new("x.example", 1)).await.ips(), ip("192.0.2.1"));

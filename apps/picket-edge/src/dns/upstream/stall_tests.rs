@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 
 use super::route_tests::{UPSTREAM, acceptor, answer, ask, edge_config, identity, pool};
 use super::{ATTEMPT_TIMEOUT, HEDGE_MAX, UpstreamPool};
@@ -20,6 +21,8 @@ struct Server {
     addr: SocketAddr,
     pem: String,
     accepts: Arc<AtomicUsize>,
+    /// It answers only while this has a permit, as it has at the start.
+    gate: Arc<Semaphore>,
 }
 
 /// A DoT server that answers the queries on its `n`th connection (from 0) after `delay(n)`, or
@@ -31,8 +34,11 @@ async fn dot_server(delay: fn(usize) -> Option<Duration>) -> Server {
     let addr = listener.local_addr().unwrap();
     let accepts = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&accepts);
+    let gate = Arc::new(Semaphore::new(1));
+    let open = Arc::clone(&gate);
     tokio::spawn(async move {
         while let Ok((tcp, _)) = listener.accept().await {
+            let open = Arc::clone(&open);
             let wait = delay(counted.fetch_add(1, SeqCst));
             let tls = tls.clone();
             tokio::spawn(async move {
@@ -46,6 +52,7 @@ async fn dot_server(delay: fn(usize) -> Option<Duration>) -> Server {
                     let Some(wait) = wait else { continue };
                     // flaky-ok: the server's response time, which these tests are about
                     tokio::time::sleep(wait).await;
+                    drop(open.acquire().await);
                     let a = answer(&q);
                     let mut framed = u16::try_from(a.len()).unwrap().to_be_bytes().to_vec();
                     framed.extend_from_slice(&a);
@@ -56,7 +63,12 @@ async fn dot_server(delay: fn(usize) -> Option<Duration>) -> Server {
             });
         }
     });
-    Server { addr, pem, accepts }
+    Server {
+        addr,
+        pem,
+        accepts,
+        gate,
+    }
 }
 
 fn dot_json(s: &Server) -> serde_json::Value {
@@ -205,12 +217,13 @@ async fn a_silent_failover_primary_opens_its_breaker_even_when_hedges_answer() {
     );
 }
 
-/// (d) A transiently slow primary (answers after the 125 ms hedge delay, well before
-/// `attempt_timeout`) loses the race to a faster backup but finishes in its detached monitor,
-/// recording its real RTT without counting a failure or opening its breaker.
+/// (d) A transiently slow primary (it answers once the backup has, well before `attempt_timeout`)
+/// loses the race to a faster backup but finishes in its detached monitor, recording its real RTT
+/// without counting a failure or opening its breaker.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_primary_does_not_open_its_breaker_when_hedged_out() {
-    let slow = dot_server(|_| Some(Duration::from_millis(190))).await;
+    let slow = dot_server(|_| Some(Duration::ZERO)).await;
+    slow.gate.forget_permits(1);
     let fast = dot_server(|_| Some(Duration::from_millis(15))).await;
     let pool = pool();
     let cfg = edge_config(
@@ -230,6 +243,7 @@ async fn a_slow_primary_does_not_open_its_breaker_when_hedged_out() {
             attempt("fast", "hedge", "answer"),
         ]
     );
+    slow.gate.add_permits(1);
     let deadline = Instant::now() + Duration::from_secs(2);
     while slow_member.rtt.ewma_us.load(SeqCst) == 0 {
         assert!(Instant::now() < deadline, "detached slow attempt never completed");
@@ -238,6 +252,9 @@ async fn a_slow_primary_does_not_open_its_breaker_when_hedged_out() {
     }
     assert!(slow_member.healthy(), "slow primary must stay healthy");
     assert_eq!(slow_member.counters.errors.load(SeqCst), 0);
+    // However slow it is, the backup is asked by then.
+    slow_member.rtt.record(Duration::from_secs(1));
+    assert_eq!(slow_member.hedge_after(), HEDGE_MAX);
 }
 
 /// (b) A lone upstream whose first connection reads queries but never answers, while a fresh
@@ -293,6 +310,7 @@ async fn a_failed_connect_counts_once_for_the_queries_waiting_on_it() {
             addr: listener.local_addr().unwrap(),
             pem: identity(UPSTREAM).2,
             accepts: Arc::new(AtomicUsize::new(0)),
+            gate: Arc::new(Semaphore::new(1)),
         };
         let counted = Arc::clone(&server.accepts);
         tokio::spawn(async move {
