@@ -1371,3 +1371,40 @@ async fn account_preferences_first_login_and_password_bounds() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+/// A backup whose client doesn't read on takes nothing from a sign-in or from live events, and is
+/// whole once it is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_backup_leaves_sign_in_and_events_alone() {
+    let c = start_core(plain()).await;
+    let base = c.base("http");
+    let mut ws = open_events(&c, &c.cookie()).await;
+    let backup = stalling_client()
+        .get(format!("{base}/api/ui/v1/instance/backup"))
+        .header("cookie", c.cookie())
+        .header("X-Picket-UI", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(backup.status(), StatusCode::OK);
+    assert_eq!(sign_in(&base, &c.init.password).await.status(), StatusCode::OK);
+    bundles::put_entity(
+        &c,
+        "bundles",
+        "seen",
+        json!({"id": "seen", "name": "seen", "feeds": []}),
+    )
+    .await;
+    let event = async {
+        while let Some(m) = ws.next().await {
+            if m.unwrap().to_text().is_ok_and(|t| t.contains("\"seen\"")) {
+                return;
+            }
+        }
+        panic!("the events ended");
+    };
+    tokio::time::timeout(Duration::from_secs(30), event)
+        .await
+        .expect("the change's event");
+    assert!(!backup.bytes().await.expect("the whole backup").is_empty());
+}

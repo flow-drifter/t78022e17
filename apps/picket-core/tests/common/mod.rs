@@ -542,6 +542,32 @@ pub fn stalling_client() -> reqwest::Client {
         .unwrap()
 }
 
+/// Holds every reader of core.db (once this returns) until the returned sender is dropped, 30 s at
+/// most: what reads it waits.
+pub async fn hold_readers(c: &Core) -> tokio::sync::watch::Sender<()> {
+    let readers = picket_core::db::DbOptions::core(c.dir.path()).readers;
+    let (go, _) = tokio::sync::watch::channel(());
+    let held = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    for _ in 0..readers {
+        let (db, held, mut gone) = (c.state.db.clone(), held.clone(), go.subscribe());
+        tokio::spawn(async move {
+            db.read(move |_| {
+                held.add_permits(1);
+                let wait = tokio::time::timeout(Duration::from_secs(30), gone.changed());
+                tokio::runtime::Handle::current().block_on(wait).ok();
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        });
+    }
+    wait::poll("the readers are held", || async {
+        held.available_permits() == readers
+    })
+    .await;
+    go
+}
+
 /// Runs the binary to completion.
 pub fn run_bin(args: &[&str]) -> std::process::Output {
     Command::new(bin())

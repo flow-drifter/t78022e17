@@ -314,8 +314,8 @@ fn not_modified_if_matched(headers: &HeaderMap, quoted: &str) -> Option<Response
 /// its snapshot.
 pub async fn get(s: &SharedState, target: Target, checksum: bool, headers: &HeaderMap) -> Response {
     let name = target.name();
-    // Only the feeds are kept: a request may wait below, and each loads a model of its own.
-    let feeds = match s.config.model().await {
+    // Analysis's copy of the model: anyone on the network may ask, for a name that doesn't exist too.
+    let feeds = match s.analysis.model(s).await {
         Ok(model) => target.feeds(&model),
         Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
     };

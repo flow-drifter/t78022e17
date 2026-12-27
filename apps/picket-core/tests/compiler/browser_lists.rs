@@ -1014,7 +1014,8 @@ async fn a_rule_that_is_disabled_and_enabled_again() {
 /// still answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn stalled_rules_downloads_leave_core_answering() {
-    const PER_CONNECTION: usize = 128;
+    // As many as a connection may have at once.
+    const PER_CONNECTION: usize = 32;
     let c = core().await;
     manual_feed(&c, "et", json!({"format": "suricata", "category": "security"})).await;
     put_entity(
@@ -1039,7 +1040,7 @@ async fn stalled_rules_downloads_leave_core_answering() {
     let deadline = std::time::Duration::from_secs(60);
     let stalled = tokio::time::timeout(deadline, async {
         let mut held = Vec::new();
-        for _ in 0..5 {
+        for _ in 0..20 {
             let slow = common::stalling_client();
             let all = (0..PER_CONNECTION).map(|_| slow.get(&url).send());
             held.extend(futures_util::future::try_join_all(all).await.unwrap());
@@ -1065,6 +1066,33 @@ async fn stalled_rules_downloads_leave_core_answering() {
     .await;
     let r = stalled.into_iter().next().unwrap();
     assert!(r.text().await.unwrap() == want, "the whole file");
+}
+
+/// Anyone on the network may ask for a rules file: a name that doesn't exist takes no read of the
+/// configuration, and a change of the bundle still shows at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unknown_rules_file_costs_no_read_of_the_database() {
+    let c = core().await;
+    manual_feed(&c, "et", json!({"format": "suricata", "category": "security"})).await;
+    let rule = "alert dns any any -> any any (msg:\"a\"; dns.query; content:\"a.example\"; sid:1; rev:1;)\n";
+    save(&c, "et", rule).await;
+    let bundle = |feeds: Value| json!({"id": "sb", "name": "sb", "feeds": feeds});
+    put_entity(&c, "bundles", "sb", bundle(json!([{"feed": "et"}]))).await;
+    common::settled(&c).await;
+    let before = fetch(&c, "/lists/sb.rules", &[]).await;
+    let etag = before.headers()["etag"].to_str().unwrap().to_string();
+    assert!(before.text().await.unwrap().contains(rule));
+
+    let readers = common::hold_readers(&c).await;
+    let unknown = fetch(&c, "/lists/nope.rules", &[]);
+    let r = tokio::time::timeout(std::time::Duration::from_secs(10), unknown).await;
+    assert_eq!(r.expect("no reader is needed").status(), StatusCode::NOT_FOUND);
+    drop(readers);
+
+    put_entity(&c, "bundles", "sb", bundle(json!([]))).await;
+    let after = fetch(&c, "/lists/sb.rules", &[("If-None-Match", &etag)]).await;
+    assert_eq!(after.status(), StatusCode::OK);
+    assert_eq!(after.text().await.unwrap(), "# no signatures\n");
 }
 
 /// A list of many chunks arrives whole, plain and compressed, with its headers.

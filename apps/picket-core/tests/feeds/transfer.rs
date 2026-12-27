@@ -79,9 +79,10 @@ async fn stalled_file_views_leave_core_answering() {
     let url = common::feeds::url(&c, "/feeds/src/file");
     let held = tokio::time::timeout(std::time::Duration::from_secs(60), async {
         let mut held = Vec::new();
-        for _ in 0..5 {
+        // As many on each connection as it may have at once.
+        for _ in 0..20 {
             let slow = common::stalling_client();
-            let all = (0..128).map(|_| slow.get(&url).header("cookie", c.cookie()).send());
+            let all = (0..32).map(|_| slow.get(&url).header("cookie", c.cookie()).send());
             held.extend(futures_util::future::try_join_all(all).await.unwrap());
         }
         held
