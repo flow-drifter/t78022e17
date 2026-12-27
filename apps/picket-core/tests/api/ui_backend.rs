@@ -1944,7 +1944,20 @@ async fn an_allow_asked_for_with_the_clock_ahead_ends_when_its_edge_says() {
         let g = grant().await;
         assert_eq!(g["allow_state"], "active", "{hours}: {g}");
         assert_eq!(g["allow_expires_at"], picket_core::util::ts(&end), "{hours}: {g}");
-        time.advance(std::time::Duration::from_secs(601));
+        // While core's clock is ahead for a moment it still counts as active, so that it can be revoked: the
+        // edge says when it has ended.
+        let hour = jiff::SignedDuration::from_hours(1);
+        c.state.clock.last_step();
+        time.step_wall(hour);
+        assert_eq!(grant().await["allow_state"], "active", "{hours}");
+        let (_, active) = get(c, "/temp-allows?state=active").await;
+        assert_eq!(active["items"][0]["allow_id"], id, "{hours}: {active}");
+        time.step_wall(-hour);
+        // Without its word, the clock counts once it has been steady.
+        assert_eq!(grant().await["allow_state"], "active", "{hours}");
+        time.advance(std::time::Duration::from_secs(1800));
+        assert_eq!(grant().await["allow_state"], "active", "{hours}");
+        time.advance(std::time::Duration::from_secs(1800));
         let g = grant().await;
         assert_eq!(g["allow_state"], "expired", "{hours}: {g}");
     }
@@ -2037,6 +2050,9 @@ async fn a_revoked_grant_stays_revoked_past_temp_allow_retention() {
     // Past temporary-allow retention (1d): the revoke's row goes, the grant (2 days left) stays. The
     // wall clock steps: UI sessions and timers run on the monotonic one.
     time.step_wall(jiff::SignedDuration::from_hours(25));
+    // Nothing goes for its age until the clock has been steady for an hour.
+    c.state.clock.last_step();
+    time.advance(std::time::Duration::from_secs(3600));
     common::logs::run_retention(c).await;
     assert_eq!(
         s.scalar_core::<i64>("SELECT count(*) FROM temp_allows").await,
@@ -3035,6 +3051,9 @@ async fn temporary_allow_grants_enforce_governing_profiles_policy_rechecks_and_s
     .await;
     assert_eq!(st, StatusCode::OK, "{v}");
     time.step_wall(jiff::SignedDuration::from_hours(26));
+    // Nothing goes for its age until the clock has been steady for an hour.
+    c.state.clock.last_step();
+    time.advance(std::time::Duration::from_secs(3600));
     common::logs::run_retention(c).await;
     let (st, v) = post_grant(&edge, &rec_named, 600, false).await;
     assert_eq!(
@@ -3271,7 +3290,7 @@ async fn temporary_allow_grant_allow_state_edge_refusal_profile_delete_and_unifi
     assert!(del_row["alert_id"].as_i64().is_some(), "{del_row}");
 
     // Advancing clock past `g_exp`'s expiry marks `allow_state == expired`.
-    time.step_wall(jiff::SignedDuration::from_secs(180));
+    time.advance(std::time::Duration::from_secs(180));
     assert_eq!(grant_row(&g_exp).await["allow_state"], "expired");
 
     // 2. UniFi recheck paths: retire_deleted_networks (delete-only + config-apply), site_changed (409),
@@ -3655,10 +3674,9 @@ async fn temporary_allow_eligibility_and_rechecks_match_gateway_requirements() {
     })
     .await;
 
-    // 5. Expired assignment: refuses new preview/creation (503) AND refuses an existing pending
-    //    grant on recheck.
+    // 5. Expired assignment: refuses new preview/creation (503), and an existing pending grant waits.
     set_p1("Home", true, "2h").await;
-    let (st, v) = post_grant(&rec_ll, 1800).await;
+    let (st, v) = post_grant(&rec_ll, 3600).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     let g_exp_assign = v["grant"]["id"].as_str().unwrap().to_string();
     time.advance(std::time::Duration::from_secs(905));
@@ -3672,11 +3690,26 @@ async fn temporary_allow_eligibility_and_rechecks_match_gateway_requirements() {
     );
     let (st, v) = post_grant(&rec_ll2, 600).await;
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{v}");
-    // Trigger pending recheck via an unrelated edit: expired assignment refuses `g_exp_assign`.
+    // A recheck by an unrelated edit leaves `g_exp_assign` waiting: the edge makes none without an assignment
+    // either, and it may only be the clock that is wrong. So also with the read dated ahead of it.
     set_p1("Home After Expiry", true, "2h").await;
+    assert_eq!(grant_row(&g_exp_assign).await["state"], "requested");
+    let back = jiff::SignedDuration::from_mins(20);
+    time.step_wall(-back);
+    set_p1("Home Clock Behind", true, "2h").await;
+    assert_eq!(grant_row(&g_exp_assign).await["state"], "requested");
+    time.step_wall(back);
+    // With the next read it is judged again and still waits. Without the profile's leave it is refused, also
+    // while there is no assignment.
+    post_empty_clients_read("r1b").await;
+    assert_eq!(grant_row(&g_exp_assign).await["state"], "requested");
+    time.advance(std::time::Duration::from_secs(905));
+    set_p1("Home After Expiry", false, "2h").await;
     let r_exp = grant_row(&g_exp_assign).await;
     assert_eq!(r_exp["state"], "refused", "{r_exp}");
     assert_eq!(r_exp["refusal"], "bypass_off", "{r_exp}");
+    set_p1("Home", true, "2h").await;
+    time.advance(std::time::Duration::from_secs(1));
 
     // 6. Controller removal: fresh read allows creating `g_rm`, then removing the controller
     //    causes preview/creation to fail (503) and pending recheck to refuse `g_rm`.

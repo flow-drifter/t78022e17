@@ -203,7 +203,8 @@ fn effective_expires<'a>(grant_expires: &'a str, temp_expires: Option<&'a str>) 
     temp_expires.unwrap_or(grant_expires)
 }
 
-fn row(r: &rusqlite::Row<'_>, now: &str) -> rusqlite::Result<AllowGrant> {
+/// A waiting grant expires by `now`, an allow its edge made by `over_by` ([`crate::clock::Clock::over_by`]).
+fn row(r: &rusqlite::Row<'_>, now: &str, over_by: &str) -> rusqlite::Result<AllowGrant> {
     let stored: String = r.get(11)?;
     let expires_at: String = r.get(10)?;
     let state = match stored.as_str() {
@@ -243,7 +244,7 @@ fn row(r: &rusqlite::Row<'_>, now: &str) -> rusqlite::Result<AllowGrant> {
             }
         } else if grant_revoked_at.is_some() {
             GrantAllowState::Revoked
-        } else if effective_expires <= now {
+        } else if effective_expires <= over_by {
             GrantAllowState::Expired
         } else {
             GrantAllowState::Active
@@ -274,7 +275,13 @@ fn row(r: &rusqlite::Row<'_>, now: &str) -> rusqlite::Result<AllowGrant> {
     })
 }
 
-fn one(c: &rusqlite::Connection, edge: &str, id: &str, now: &str) -> rusqlite::Result<Option<AllowGrant>> {
+fn one(
+    c: &rusqlite::Connection,
+    edge: &str,
+    id: &str,
+    now: &str,
+    over_by: &str,
+) -> rusqlite::Result<Option<AllowGrant>> {
     c.query_row(
         &format!(
             "SELECT {COLUMNS} FROM edge_grants g
@@ -283,7 +290,7 @@ fn one(c: &rusqlite::Connection, edge: &str, id: &str, now: &str) -> rusqlite::R
              WHERE g.edge_id = ?1 AND g.grant_id = ?2"
         ),
         params![edge, id],
-        |r| row(r, now),
+        |r| row(r, now, over_by),
     )
     .optional()
 }
@@ -385,7 +392,7 @@ pub async fn create(
                 ));
             }
             let now = clock.now_noted();
-            let now_s = crate::util::ts(&now);
+            let (now_s, over_by) = (crate::util::ts(&now), clock.over_by());
             let raw = crate::unifi::store::load_inputs_from(&tx)?;
             let inputs = crate::unifi::inputs_from_raw(raw, now);
             authorize_grant_create(&tx, &model, &inputs, &edge_s, &rec, duration_s, held.as_ref())?;
@@ -408,16 +415,16 @@ pub async fn create(
                            AND t.ended_at IS NULL
                            AND (
                              (g.state = 'requested' AND g.expires_at > ?3)
-                             OR (g.state = 'made' AND {EFFECTIVE_EXPIRES_SQL} > ?3)
+                             OR (g.state = 'made' AND {EFFECTIVE_EXPIRES_SQL} > ?4)
                            )
                          ORDER BY g.requested_at DESC, g.grant_id DESC LIMIT 1"
                     ),
-                    params![edge_s, record, now_s],
+                    params![edge_s, record, now_s, over_by],
                     |r| r.get(0),
                 )
                 .optional()?;
             if let Some(id) = live {
-                let grant = one(&tx, &edge_s, &id, &now_s)?
+                let grant = one(&tx, &edge_s, &id, &now_s, &over_by)?
                     .ok_or_else(|| CoreError::Other(anyhow::anyhow!("grant {id} vanished")))?;
                 return Ok(GrantAnswer {
                     grant,
@@ -478,7 +485,7 @@ pub async fn create(
                     expires
                 ],
             )?;
-            let grant = one(&tx, &edge_s, &id, &now_s)?
+            let grant = one(&tx, &edge_s, &id, &now_s, &over_by)?
                 .ok_or_else(|| CoreError::Other(anyhow::anyhow!("grant {id} not stored")))?;
             tx.commit()?;
             coalesced.temp_allow(&edge_s, crate::web::events::AllowChange::Granted);
@@ -1148,7 +1155,11 @@ struct PendingGrantRow {
 
 enum PendingDecision {
     Refuse(&'static str),
-    Allow { max_duration_s: u64 },
+    /// Judged again with the next UniFi read or change.
+    Wait,
+    Allow {
+        max_duration_s: u64,
+    },
 }
 
 fn evaluate_pending_grant(
@@ -1175,7 +1186,18 @@ fn evaluate_pending_grant(
         })
         .as_ref();
     let Some(issued) = issued else {
-        return PendingDecision::Refuse("bypass_off");
+        // UniFi's data is there, but gives no assignment now: mostly it has ended, or the clock is wrong for a
+        // moment. The edge makes no allow without one in force either, so nothing has to be final, unless the
+        // block's own profile no longer permits it.
+        let permits = PolicyOf::Saved(model)
+            .of(profile_id)
+            .is_some_and(|allows| allows.self_service && allows.max_duration.as_secs() >= MIN_DURATION_S);
+        let read = inputs.controller(&row.edge_id).is_some() && inputs.snapshots.contains_key(&row.edge_id);
+        return if permits && read {
+            PendingDecision::Wait
+        } else {
+            PendingDecision::Refuse("bypass_off")
+        };
     };
     let Some(mac) = row.device.as_deref().filter(|m| picket_api::unifi::is_mac(m)) else {
         return PendingDecision::Refuse("unknown_device");
@@ -1207,8 +1229,9 @@ fn evaluate_pending_grant(
 /// Rechecks every pending (`requested`) grant against `model` and each edge's active UniFi
 /// assignment across ALL governing profiles (both the block's profile and the device's current
 /// UniFi-assigned profiles): refuses grants whose governing profile was removed, disabled
-/// temporary allows, lacks verified identity/assignment, or revoked device authorisation, and
-/// clamps `expires_at` to the shortest governing `max_duration`.
+/// temporary allows, lacks verified identity or UniFi data, or revoked device authorisation, and
+/// clamps `expires_at` to the shortest governing `max_duration`. One whose edge has UniFi data that
+/// gives no assignment now waits for the next read.
 /// Returns the distinct edge IDs whose pending grants changed.
 pub fn recheck_pending_in(
     tx: &Transaction<'_>,
@@ -1256,6 +1279,7 @@ pub fn recheck_pending_in(
                     changed_edges.insert(row.edge_id.clone());
                 }
             }
+            PendingDecision::Wait => {}
             PendingDecision::Allow { max_duration_s } => {
                 // One dated ahead keeps its duration, up to the longest allowed (`end_grants_dated_ahead`).
                 let from = crate::util::parse_ts(&row.requested_at)
@@ -1562,8 +1586,9 @@ pub fn list(
     q: &GrantQuery,
     limit: usize,
     after: Option<&str>,
-    now: &str,
+    clock: &crate::clock::Clock,
 ) -> rusqlite::Result<(Vec<AllowGrant>, Option<String>)> {
+    let (now, over_by) = (clock.now_ts(), clock.over_by());
     let mut st = c.prepare(&format!(
         "SELECT {COLUMNS}, g.requested_at || char(31) || g.edge_id || char(31) || g.grant_id AS k
          FROM edge_grants g
@@ -1578,7 +1603,7 @@ pub fn list(
     let mut out: Vec<(String, AllowGrant)> = Vec::new();
     let mut more = false;
     while let Some(r) = rows.next()? {
-        let g = row(r, now)?;
+        let g = row(r, &now, &over_by)?;
         if q.state.is_some_and(|s| s != g.state) {
             continue;
         }

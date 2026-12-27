@@ -1369,7 +1369,8 @@ async fn temp_allows(
     }
     let edge = q.edge.clone();
     let device = crate::logs::api::device_filter(&s, edge.as_deref(), q.device.clone()).await?;
-    let now = s.clock.now_ts();
+    // The edge reports the end of each.
+    let now = s.clock.over_by();
     let mut rows: Vec<(String, TempAllowView)> =
         s.db.read(move |c| {
             // Newest first, keyed by (created_at/ended_at, edge, allow id) for the cursor. The
