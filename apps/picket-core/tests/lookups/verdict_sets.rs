@@ -994,6 +994,8 @@ async fn after_a_delta(time: &picket_core::clock::ManualTime, q9: Value) -> Setu
         q::<i64>(&s.c, "SELECT count(*) FROM verdict_set_state").await == 2
     })
     .await;
+    // A second base queued meanwhile would take the Clean in, and there would be no delta.
+    common::settled(&s.c).await;
     s.post(vec![s.late("q9", "ok.example.org", "clean", &ts_at(time.now()))])
         .await;
     picket_core::lookups::verdict_sets::plan(&s.c.state)
@@ -1113,4 +1115,93 @@ async fn an_expired_block_removes_a_clean_at_once() {
     .await;
     let (set, pages) = load_set(&s.c, &head);
     assert_eq!(set.lookup("ok.example.org", &pages).unwrap(), None);
+}
+
+/// The head of provider q9's set in `state`.
+async fn head_of_q9(state: &picket_core::state::SharedState) -> picket_bundle::verdict::VerdictHead {
+    let id: String = state
+        .db
+        .read(|db| {
+            let sql = "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'";
+            Ok::<_, anyhow::Error>(db.query_row(sql, [], |r| r.get(0))?)
+        })
+        .await
+        .unwrap();
+    let path = picket_core::blobs::path(&state.data_dir, &id).unwrap();
+    picket_bundle::verdict::VerdictHead::from_bytes(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// Removes the file of the newest delta of q9's set, whose head core has checked, and gives its id.
+async fn lose_a_delta(s: &Setup) -> String {
+    picket_core::lookups::verdict_sets::plan(&s.c.state)
+        .await
+        .unwrap();
+    let lost = head_of_q9(&s.c.state).await.deltas.pop().unwrap().blake3;
+    std::fs::remove_file(picket_core::blobs::path(&s.c.state.data_dir, &lost).unwrap()).unwrap();
+    lost
+}
+
+/// Waits until the head of q9's set names no delta `lost`.
+async fn without_file(state: &picket_core::state::SharedState, lost: &str) {
+    wait_for("a head without the lost file", 20, || async {
+        head_of_q9(state).await.deltas.iter().all(|d| d.blake3 != lost)
+    })
+    .await;
+}
+
+/// A set whose stored delta was lost gets a new base with its next verdict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_set_with_a_lost_file_is_written_again_with_the_next_verdict() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = after_a_delta(&time, json!({"cache": {"clean_ttl_s": 86400}})).await;
+    let lost = lose_a_delta(&s).await;
+    // A Block goes out at once.
+    s.post(vec![s.late("q9", "bad.example.org", "block", &ts_at(time.now()))])
+        .await;
+    picket_core::lookups::verdict_sets::plan(&s.c.state)
+        .await
+        .unwrap();
+    published(&s, "the Block").await;
+    without_file(&s.c.state, &lost).await;
+    common::settled(&s.c).await;
+    let id: String = q(
+        &s.c,
+        "SELECT head_id FROM verdict_set_state WHERE provider_id = 'q9'",
+    )
+    .await;
+    let (set, pages) = load_set(&s.c, &id);
+    assert_same(&set, &pages, &expected(&s.c, "q9").await);
+    // The version before still names the file, so a backup needs it, and says what to do.
+    let r = common::feeds::ui(&s.c, Method::GET, "/instance/backup")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 500);
+    let said = r.text().await.unwrap();
+    assert!(said.contains("verdict set of the lookup provider q9"), "{said}");
+}
+
+/// A set without new verdicts is written again too, at the next start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restart_writes_a_set_with_a_lost_file_again() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = after_a_delta(&time, json!({"cache": {"clean_ttl_s": 86400}})).await;
+    let lost = lose_a_delta(&s).await;
+    s.c.stop.cancel();
+    let copy = tempfile::tempdir().unwrap();
+    common::snapshot_dir(s.c.dir.path(), copy.path());
+    let stop = tokio_util::sync::CancellationToken::new();
+    let opts = picket_core::run::StartOptions {
+        release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+        any_port: true,
+        clock_synced: Some(true),
+        disk_watch: false,
+        time: Some(time.clone()),
+        ..Default::default()
+    };
+    let (state, _) = picket_core::run::start_with(copy.path(), stop.clone(), opts)
+        .await
+        .unwrap();
+    without_file(&state, &lost).await;
+    stop.cancel();
 }

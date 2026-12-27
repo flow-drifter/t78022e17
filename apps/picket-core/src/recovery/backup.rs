@@ -229,6 +229,14 @@ fn blob_remedy(c: &rusqlite::Connection, path: &Path, b3: &str) -> Result<Option
             "delete the file and build the bundle {bundle} again; an older version's file goes once no edge \
              uses that version and the short-term retention has passed"
         )
+    } else if let Some(provider) =
+        user("SELECT provider_id FROM verdict_set_blobs WHERE blake3 = ?1 ORDER BY provider_id LIMIT 1")?
+    {
+        format!(
+            "delete the file and restart core, which writes the verdict set of the lookup provider {provider} \
+             again if its newest version needs the file; an older version's file goes once no edge uses that \
+             version and the short-term retention has passed"
+        )
     } else {
         "restart core, which copies its own edge release in again; core removes other files some time after \
          their last use"
