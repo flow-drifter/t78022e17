@@ -117,6 +117,57 @@ async fn requests_with_an_unknown_field_are_refused() {
     assert_eq!(st, StatusCode::CONFLICT, "{text}");
 }
 
+/// A save that carries a check in its query refuses a misspelt name there, as it would skip the check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_conditional_save_refuses_an_unknown_name_in_its_query() {
+    let c = core().await;
+    let (put, post, delete) = (Method::PUT, Method::POST, Method::DELETE);
+    let revision = "0".repeat(32);
+    for (method, path, name, value) in [
+        (&put, "/profiles/p", "base_revision", revision.as_str()),
+        (&put, "/edges/e", "base_revision", &revision),
+        (&put, "/feeds/f", "base_revision", &revision),
+        (&put, "/feed-providers/p", "base_revision", &revision),
+        (&put, "/bundles/b", "base_revision", &revision),
+        (&put, "/profiles/p", "accept_subdomains", &revision),
+        (&put, "/lookup-providers/p", "accept_subdomains", &revision),
+        (&put, "/lookup-providers/p", "clear_cached_verdicts", "true"),
+        (&post, "/profiles/p/trials", "base_revision", &revision),
+        (
+            &post,
+            "/profiles/p/trials/b/promote",
+            "bundle_revision",
+            &revision,
+        ),
+        (&post, "/profiles/p/trials/b/keep", "bundle_revision", &revision),
+        (&delete, "/profiles/p/trials/b", "bundle_revision", &revision),
+        (&delete, "/session", "session", "another"),
+        (&put, "/settings", "base_version", "1"),
+        (&put, "/feeds/f/file", "base_version", "1"),
+        (&post, "/feeds/f/file/lines", "expect_action", "block"),
+        (&post, "/feeds/f/import", "base_version", "1"),
+        (&post, "/feeds/import", "strict_hostnames", "true"),
+        (&put, "/secrets/s", "revision", "1"),
+        (&put, "/unifi/controllers/e", "revision", "new"),
+    ] {
+        let send = async |query: String| {
+            let path = format!("{path}?{query}");
+            let r = ui(&c, method.clone(), &path)
+                .json(&json!({}))
+                .send()
+                .await
+                .unwrap();
+            (r.status(), r.text().await.unwrap())
+        };
+        let (st, text) = send(format!("{name}={value}&other={value}")).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{path} {name}: {text}");
+        assert!(text.contains("unknown field `other`"), "{path} {name}: {text}");
+        // The right name gets past the query, to a body or an object that isn't there.
+        let (_, text) = send(format!("{name}={value}")).await;
+        assert!(!text.contains("query string"), "{path} {name}: {text}");
+    }
+}
+
 fn enc(s: &str) -> String {
     s.replace(':', "%3A").replace('+', "%2B")
 }

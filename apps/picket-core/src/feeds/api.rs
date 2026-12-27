@@ -1282,6 +1282,7 @@ fn encoding(h: &HeaderMap) -> Option<String> {
 
 /// `PUT feeds/{id}/file?base_version=…`: the body is the file itself.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FileSaveQuery {
     /// The version the file was edited from (`GET feeds/{id}/file`'s `version`). Left out only
     /// while the feed has no file (the first save); any other than the current one: 409.
@@ -1318,6 +1319,7 @@ async fn put_file(
 
 /// Optional server-side revalidation query parameters for permanent-rule appends.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AppendLinesQuery {
     /// Expected rule action (`allow` or `block`); validates each appended line as an Adblock rule.
     #[schemars(extend("enum" = ["allow", "block"]))]
@@ -4274,6 +4276,9 @@ pub struct ImportNewQuery {
     pub name: Option<String>,
     #[serde(flatten)]
     pub settings: ImportSettingsQuery,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub no_others: crate::web::error::NoOtherNames,
 }
 
 /// What an import body is, by its media type alone (a MISP list is JSON text, but a file).
@@ -4324,6 +4329,9 @@ pub struct ImportQuery {
     /// Each setting named must be the feed's own (`422` naming the field otherwise).
     #[serde(flatten)]
     pub settings: ImportSettingsQuery,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub no_others: crate::web::error::NoOtherNames,
 }
 
 async fn import_into(

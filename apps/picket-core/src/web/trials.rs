@@ -40,7 +40,7 @@ use crate::config::{layers, profile_live};
 use crate::error::CoreError;
 use crate::state::SharedState;
 use crate::web::api::{AcceptQuery, IntentSaveQuery, actor, parse_revision};
-use crate::web::error::{ApiJson, ApiPath, ApiQuery, ApiResult};
+use crate::web::error::{ApiJson, ApiPath, ApiQuery, ApiResult, NoOtherNames};
 use crate::web::openapi::{Op as Route, Routes};
 use crate::web::protect::PeerAddr;
 
@@ -60,6 +60,9 @@ pub struct TrialBundleQuery {
     pub bundle_revision: Option<String>,
     #[serde(flatten)]
     pub accept: AcceptQuery,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub no_others: NoOtherNames,
 }
 
 impl TrialBundleQuery {
