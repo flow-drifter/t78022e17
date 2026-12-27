@@ -585,10 +585,13 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
                 .into(),
         ),
         "unifi_controller" if c.key.as_deref() == Some("truncated") => {
-            controller_detail(c).filter(|d| d.starts_with("clients: ")).map(|_| {
-                "Picket never uses a part of UniFi's client list. In UniFi, remove offline clients that are no longer \
-                 used until fewer are left than the limit. The edge reads the list again by itself. If that is \
-                 before its UniFi assignment ends, DNS isn't interrupted."
+            let of_clients = |d: &String| d.starts_with("clients: ") || d.starts_with("group members: ");
+            controller_detail(c).filter(of_clients).map(|_| {
+                "Picket lists every connected client and every member of a client group, and won't leave one out, as that \
+                 could change who gets DNS. In UniFi, take clients that are no longer used out of their client groups until \
+                 there are at most as many as the limit. If the connected clients alone are more, the site is too large for \
+                 Picket. The edge reads the list again by itself. If that is before its UniFi assignment ends, DNS isn't \
+                 interrupted."
                     .into()
             })
         }
@@ -4256,15 +4259,15 @@ mod tests {
         let large = condition(
             condition_kind::UNIFI_CONTROLLER,
             "truncated",
-            "clients: 8292 entries, over 8192",
+            "clients: 8292 connected or in a client group, over 8192",
         );
         let (title, steps) = alert(std::slice::from_ref(&large), Some(3600));
         assert_eq!(
             title,
-            "Edge Home: Picket can't read its whole UniFi site (clients: 8292 entries, over 8192); \
+            "Edge Home: Picket can't read its whole UniFi site (clients: 8292 connected or in a client group, over 8192); \
              without a complete read it refuses DNS from 15 Jan 2027 09:00 UTC"
         );
-        assert!(steps.unwrap().contains("remove offline clients"));
+        assert!(steps.unwrap().contains("out of their client groups"));
         // Once the assignment has ended, and where there never was one, the edge reports no lease.
         for (key, says) in [
             ("expired", "it refuses DNS until a complete read"),

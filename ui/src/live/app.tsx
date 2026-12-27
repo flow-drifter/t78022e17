@@ -596,7 +596,7 @@ function LiveDeviceResolver({
     <div className="log-gap">
       <Note severity="warning" title="Device not found">
         <p>
-          No gateway controller currently lists device <code>{escapeControl(deviceId)}</code>
+          Picket doesn&apos;t list a device <code>{escapeControl(deviceId)}</code>
           {edgeFilter ? ` on gateway ${escapeControl(edgeFilter)}` : ""}.
         </p>
       </Note>

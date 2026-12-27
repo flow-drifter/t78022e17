@@ -299,7 +299,7 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     window.history.pushState(null, "", "/clients/e2%7Caa%3Abb%3Acc%3Add%3Aee%3A10");
     window.dispatchEvent(new PopStateEvent("popstate"));
     expect(
-      await screen.findByText("This client is not present in the current UniFi inventory or recent query logs."),
+      await screen.findByText("Picket couldn't match this identifier to a listed client or to recent query records."),
     ).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Office Tablet" })).not.toBeInTheDocument();
 
@@ -337,7 +337,7 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     ]);
     const bareView = renderLive("/clients/cli-shared");
     expect(
-      await screen.findByText("This client is not present in the current UniFi inventory or recent query logs."),
+      await screen.findByText("Picket couldn't match this identifier to a listed client or to recent query records."),
     ).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Office Tablet" })).not.toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Cabin Tablet" })).not.toBeInTheDocument();

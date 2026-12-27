@@ -1532,3 +1532,53 @@ pub fn list(
     let next = more.then(|| out.last().map(|(k, _)| k.clone())).flatten();
     Ok((out.into_iter().map(|(_, g)| g).collect(), next))
 }
+
+#[cfg(test)]
+mod tests {
+    use picket_api::unifi::{Assignment, ClientInfo, NetworkAssignment, SiteInventory};
+
+    use super::*;
+
+    /// Whether a client the inventory doesn't list may have a temporary allow goes by the network and the
+    /// address of its record: the client is unknown there, not gone.
+    #[test]
+    fn a_client_left_out_is_judged_by_its_record() {
+        const MAC: &str = "aa:00:00:00:00:02";
+        let network = |id: &str, subnet: &str, profile: &str| NetworkAssignment {
+            id: id.into(),
+            subnets: vec![subnet.into()],
+            profile: Some(profile.into()),
+            ..Default::default()
+        };
+        let assignment = Assignment {
+            networks: vec![
+                network("lan", "192.168.1.1/24", "home"),
+                network("iot", "192.168.20.1/24", "things"),
+            ],
+            ..Default::default()
+        };
+        let listed = SiteInventory {
+            clients: vec![ClientInfo {
+                mac: MAC.into(),
+                network_id: Some("lan".into()),
+                ips: vec!["192.168.1.20".parse().unwrap()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let left_out = SiteInventory {
+            clients_left_out: 1,
+            ..Default::default()
+        };
+        let allowed = |inv: &SiteInventory, (network, ip), profile: &str| {
+            governing_profiles_for(&assignment, Some(inv), MAC, Some(network), Some(ip), profile).1
+        };
+        let (lan, iot) = (("lan", "192.168.1.20"), ("iot", "192.168.20.20"));
+        for (record, home, things) in [(lan, true, false), (iot, false, true)] {
+            assert_eq!(allowed(&left_out, record, "home"), home);
+            assert_eq!(allowed(&left_out, record, "things"), things);
+        }
+        // A listed one goes by where UniFi has it, whatever its record says.
+        assert!(allowed(&listed, iot, "home") && !allowed(&listed, iot, "things"));
+    }
+}

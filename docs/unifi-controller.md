@@ -182,13 +182,6 @@ original deadline. Check the last successful read and the expiry shown in
 **Networks**. Core refuses future-dated reads and withholds snapshots that
 appear to come from the future after a clock correction.
 
-A site with more than 8,192 known clients (active, offline or in a client
-group) can't be read whole, so its assignment runs out. The
-`edge_unifi_controller` alert and the gateway's page name
-the number of clients, the limit and the time from which DNS is refused. Remove
-offline clients in UniFi until fewer are left; the next read then renews the
-assignment by itself.
-
 The edge checks both its synchronised wall clock and elapsed time since
 boot, including time suspended. A service restart in the same boot keeps
 that elapsed time. After a reboot or when the boot identity is unknown,
@@ -208,6 +201,23 @@ only says that the assignment expired. Once the clock is right again, DNS comes
 back within 15 seconds. If the edge restarted or the access ended meanwhile, it
 comes back with the next complete read that reaches Core, or later if Core holds
 a new configuration back for the edge (see below).
+
+### Sites with very many clients
+
+Picket lists at most 8,192 clients of a site. Every connected client and every
+member of a client group is listed, and of the other, offline clients the ones
+seen last. The gateway's page and the client list say how many are left out. That
+makes no difference to DNS: when a client that isn't listed connects, its
+network's DNS policy applies, and the next complete read lists it. Until then it
+can't be renamed or given a profile of its own. A preview by address alone can't
+tell which device is meant on such a site; choose the device instead.
+
+If the connected clients and the group members alone are more than that, the site
+can't be read, and its assignment runs out. The `edge_unifi_controller` alert and
+the gateway's page then name their number, the limit and the time from which DNS
+is refused. In UniFi, take clients that are no longer used out of their groups
+until there are at most 8,192; the next read renews the assignment by itself. A
+site with more connected clients than that is too large for Picket.
 
 ### Alerts during a gateway reboot
 

@@ -820,9 +820,13 @@ fn preview_source(
     })
 }
 
-/// The MAC of the one UniFi client or device the controller lists at `ip`.
+/// The MAC of the one UniFi client or device the controller lists at `ip`. `None` too where the
+/// inventory leaves clients out: one of them may have had the address as well.
 fn mac_at(unifi: &crate::unifi::Inputs, edge: &str, ip: IpAddr) -> Option<String> {
     let inv = &unifi.snapshots.get(edge)?.inventory;
+    if inv.clients_left_out > 0 {
+        return None;
+    }
     let clients = inv.clients.iter().map(|c| (&c.mac, &c.ips));
     let mut at = clients
         .chain(inv.devices.iter().map(|d| (&d.mac, &d.ips)))
@@ -1783,6 +1787,39 @@ mod tests {
 
     fn name(text: &str) -> replay::Value {
         replay::Value::Name(text.split('.').map(|l| l.as_bytes().to_vec()).collect())
+    }
+
+    /// An address says which client is meant only where every client that may have had it is listed.
+    #[test]
+    fn an_address_names_no_client_where_some_are_left_out() {
+        use picket_api::unifi::{ClientInfo, SiteInventory};
+        const MAC: &str = "aa:00:00:00:00:01";
+        let ip: IpAddr = "192.168.1.20".parse().unwrap();
+        let at = |clients_left_out| {
+            let snapshot = crate::unifi::Snapshot {
+                site: "s1".into(),
+                read_id: "r1".into(),
+                observed_at: jiff::Timestamp::UNIX_EPOCH,
+                adoption: true,
+                max_age_s: 3600,
+                inventory: std::sync::Arc::new(SiteInventory {
+                    clients: vec![ClientInfo {
+                        mac: MAC.into(),
+                        ips: vec![ip],
+                        ..Default::default()
+                    }],
+                    clients_left_out,
+                    ..Default::default()
+                }),
+            };
+            let unifi = crate::unifi::Inputs {
+                snapshots: [("e1".to_owned(), snapshot)].into(),
+                ..Default::default()
+            };
+            mac_at(&unifi, "e1", ip)
+        };
+        assert_eq!(at(0).as_deref(), Some(MAC));
+        assert_eq!(at(1), None);
     }
 
     /// R1: a 64-address sample over changed bundles builds each bundle's matcher once. The

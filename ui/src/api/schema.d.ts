@@ -11084,6 +11084,11 @@ export type SinceRecord = {
  */
 export type SiteStatus = {
     age_s?: number | null;
+    /**
+     * How many clients UniFi has that Picket doesn't list: offline and in no client group. It makes no
+     * difference to who gets DNS.
+     */
+    clients_left_out: number;
     desc?: string | null;
     /**
      * When assignments resting on it stop granting access.

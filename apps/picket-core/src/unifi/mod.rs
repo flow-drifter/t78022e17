@@ -753,6 +753,8 @@ pub struct KnownDevices {
     /// (edge, lowercase MAC) of every UniFi device (gateway, switch or access point), with an ID
     /// or without.
     equipment: BTreeSet<(String, String)>,
+    /// The edges whose inventory leaves clients out: an ID it doesn't list may still be one of theirs.
+    partly_listed: BTreeSet<String>,
 }
 
 impl KnownDevices {
@@ -762,6 +764,9 @@ impl KnownDevices {
         for (edge, snapshot) in snapshots {
             known.reads.insert(edge.clone(), snapshot.read_id.clone());
             let inv = &snapshot.inventory;
+            if inv.clients_left_out > 0 {
+                known.partly_listed.insert(edge.clone());
+            }
             let clients = inv
                 .clients
                 .iter()
@@ -809,7 +814,8 @@ impl KnownDevices {
     ///
     /// When `edge` is provided and lists `id`, returns that edge's MAC directly (disambiguating
     /// cross-gateway ID collisions). Otherwise resolves an unambiguous match across edges so a
-    /// roaming device's controller ID can still filter records on another edge (`?device=...&edge=...`).
+    /// roaming device's controller ID can still filter records on another edge (`?device=...&edge=...`),
+    /// but not if `edge`'s inventory leaves clients out: another edge's device may not be the one meant.
     /// Returns `Err(AmbiguousDevice)` if multiple edges map `id` to different MACs and `edge`
     /// does not disambiguate it.
     pub fn mac_for(&self, edge: Option<&str>, id: &str) -> Result<Option<&str>, AmbiguousDevice> {
@@ -817,6 +823,9 @@ impl KnownDevices {
             && let Some(d) = self.list.iter().find(|d| d.edge == edge && d.id == id)
         {
             return Ok(Some(d.mac.as_str()));
+        }
+        if edge.is_some_and(|e| self.partly_listed.contains(e)) {
+            return Ok(None);
         }
         let mut found: Option<&str> = None;
         for d in &self.list {

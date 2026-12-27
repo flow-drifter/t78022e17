@@ -341,6 +341,9 @@ pub struct SiteStatus {
     /// When assignments resting on it stop granting access.
     pub expires_at: Option<String>,
     pub freshness: Freshness,
+    /// How many clients UniFi has that Picket doesn't list: offline and in no client group. It makes no
+    /// difference to who gets DNS.
+    pub clients_left_out: u32,
 }
 
 /// Where an edge's assignment stands.
@@ -466,6 +469,7 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
                 age_s,
                 expires_at: snap.map(|x| ts_of(x.expires_at(c))),
                 freshness,
+                clients_left_out: snap.map_or(0, |x| x.inventory.clients_left_out),
             };
             let issued = super::issue(&inputs, &model, def);
             let (applied, applied_lease, applied_at) = states
@@ -1805,6 +1809,12 @@ pub fn write_op(
     caps: &Capabilities,
 ) -> CoreResult<WriteOp> {
     let bad = |m: String| Err(CoreError::Invalid(m));
+    // UniFi may still have a client the inventory doesn't list.
+    let why = if inv.clients_left_out > 0 {
+        ". The site has more clients than Picket lists: an offline one is listed again once it connects"
+    } else {
+        ""
+    };
     let (mac, profile, allowed) = match r {
         WriteRequest::RenameClient { mac, name } | WriteRequest::RenameDevice { mac, name } => {
             let device = matches!(r, WriteRequest::RenameDevice { .. });
@@ -1812,7 +1822,7 @@ pub fn write_op(
                 return bad(format!("op.mac: site has no device {mac:?}"));
             }
             if !device && !inv.clients.iter().any(|c| &c.mac == mac) {
-                return bad(format!("op.mac: site has no client {mac:?}"));
+                return bad(format!("op.mac: Picket lists no client {mac:?} of the site{why}"));
             }
             if name.len() > wire::MAX_TEXT || name.chars().any(char::is_control) {
                 return bad(format!(
@@ -1848,7 +1858,9 @@ pub fn write_op(
     };
     let device = inv.devices.iter().any(|d| &d.mac == mac);
     if !device && !inv.clients.iter().any(|c| &c.mac == mac) {
-        return bad(format!("op.mac: site has no client or device {mac:?}"));
+        return bad(format!(
+            "op.mac: Picket lists no client or device {mac:?} of the site{why}"
+        ));
     }
     let (kind, list, can, what) = if device {
         (GroupKind::DeviceTag, &inv.tags, caps.tags, "device tags")

@@ -4,8 +4,12 @@ import type { AllowGrant, TempAllowView, UnifiEdgeStatus } from "@/api/types";
 import {
   buildClientInspectorNotices,
   computeClientActiveSummary,
+  DEFAULT_CLIENT_FILTERS,
+  describeClientEffective,
+  matchesClientFilters,
   matchesDeviceAllows,
   matchesDeviceGrant,
+  type ClientRowContext,
   type CombinedClientRow,
 } from "./client-model";
 
@@ -35,6 +39,17 @@ describe("temporary allows of a client", () => {
       expect(matchesDeviceAllows(r, allow(over) as unknown as TempAllowView), who).toBe(matches);
       expect(matchesDeviceGrant(r, allow(over) as unknown as AllowGrant), who).toBe(matches);
     }
+  });
+});
+
+describe("a client Picket doesn't list", () => {
+  it("isn't taken for one that is refused", () => {
+    const effective = describeClientEffective(undefined, [], true);
+    expect(effective.tableText).toBe("Not listed by Picket");
+    const ctx = { row: {}, connection: {}, allows: {}, effective } as unknown as ClientRowContext;
+    const matches = (over: object) => matchesClientFilters({ ...ctx, ...over }, { ...DEFAULT_CLIENT_FILTERS, profile: "__unassigned__" });
+    expect(matches({})).toBe(false);
+    expect(matches({ effective: { ...effective, hasEffective: true } })).toBe(true);
   });
 });
 

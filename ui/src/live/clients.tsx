@@ -108,6 +108,7 @@ import { shouldSelectLiveRow } from "./helpers";
 import { encodeNetworkKey } from "./network-model";
 import { LivePermanentRule } from "./permanent-rule";
 import { useLiveSession } from "./provider";
+import { ClientsLeftOutNote } from "./clients-left-out";
 import { ReadErrorNote } from "./read-note";
 import { sortAriaValue, SortIcon } from "./sorting";
 import { describeGrantState, refusalReasonText, useGrantExpiryNow } from "./temporary-allow";
@@ -454,6 +455,7 @@ function ClientsPageAlerts({
   grantsFetching,
   onRetryGrants,
   tempAccessTruncated,
+  clientsLeftOut,
   firstPageRange,
   firstPageIncomplete,
 }: Readonly<{
@@ -479,6 +481,7 @@ function ClientsPageAlerts({
   grantsFetching: boolean;
   onRetryGrants: () => void;
   tempAccessTruncated: boolean;
+  clientsLeftOut: number;
   firstPageRange: { clipped?: boolean; retained_from?: string | null } | null | undefined;
   firstPageIncomplete: boolean;
 }>) {
@@ -493,6 +496,11 @@ function ClientsPageAlerts({
         prefixStale="Could not refresh UniFi clients: "
         onRetry={onRetryClients}
       />
+      {clientsLeftOut > 0 && (
+        <div className="log-gap">
+          <ClientsLeftOutNote count={clientsLeftOut} />
+        </div>
+      )}
       <ClientReadAlert
         error={unifiDevicesError}
         hasData={unifiDevicesHasData}
@@ -592,7 +600,7 @@ export function LiveClientsPage({
   const needle = trimmed.toLowerCase();
 
   // Reconcile external inventory reads even when no client inspector is open.
-  useControllerStatus();
+  const controllerStatus = useControllerStatus().data;
   const clientsQuery = useUnifiClients();
   const unifiDevicesQuery = useUnifiDevices();
   // Core leaves out known UniFi equipment before it counts and pages (`clients_only`).
@@ -744,6 +752,7 @@ export function LiveClientsPage({
         grantsFetching={grantsQuery.isFetching}
         onRetryGrants={() => void grantsQuery.refetch()}
         tempAccessTruncated={tempAccessTruncated}
+        clientsLeftOut={(controllerStatus?.edges ?? []).reduce((n, e) => n + e.site.clients_left_out, 0)}
         firstPageRange={firstPage?.range}
         firstPageIncomplete={!scanComplete}
       />
@@ -1823,7 +1832,7 @@ function ClientNotFoundPanel({
   let heading = "Client not found";
   let body: ReactNode = (
     <Note severity="warning" title="Client not found">
-      <p>This client is not present in the current UniFi inventory or recent query logs.</p>
+      <p>Picket couldn&apos;t match this identifier to a listed client or to recent query records.</p>
     </Note>
   );
   if (loading) {

@@ -229,6 +229,37 @@ fn an_assignment_holds_only_what_is_bound() {
     assert!(issue(&i, &m, &m.edges["e3"]).is_none());
 }
 
+/// An offline client in no group has no part in the assignment: leaving it out of the inventory, its
+/// name and all, changes nothing the edge gets, on whichever network the client comes back.
+#[test]
+fn a_client_left_out_changes_no_assignment() {
+    let m = model();
+    let mut listed = inputs(standard());
+    let mut left_out = inputs(standard());
+    let set = |i: &mut Inputs, inv: SiteInventory| {
+        i.snapshots.get_mut("e1").unwrap().inventory = Arc::new(inv);
+    };
+    let mut inv = site();
+    inv.clients[1].name = Some("Old phone".into());
+    set(&mut listed, inv.clone());
+    inv.clients.retain(|c| !c.groups.is_empty());
+    inv.clients_left_out = 2;
+    set(&mut left_out, inv);
+    let with = issue(&listed, &m, &m.edges["e1"]).unwrap();
+    let without = issue(&left_out, &m, &m.edges["e1"]).unwrap();
+    assert_eq!(with.lease, without.lease);
+    assert_eq!(with.assignment, without.assignment);
+    let gets = |network| {
+        let client = Source::Local {
+            network: Some(network),
+            mac: &mac(2),
+        };
+        select(&without.assignment, client, None).map(|c| c.profile)
+    };
+    assert_eq!(gets("lan").as_deref(), Ok("home"));
+    assert_eq!(gets("iot"), Err(Refusal::NetworkUnassigned));
+}
+
 #[test]
 fn network_renames_and_unrelated_memberships_keep_the_assignment() {
     let m = model();
@@ -1143,6 +1174,7 @@ fn known_devices_mac_for_scopes_by_edge_and_rejects_ambiguous_unscoped_id() {
         reads: BTreeMap::new(),
         ids,
         equipment: Default::default(),
+        partly_listed: Default::default(),
         list: vec![
             KnownDevice {
                 id: "dev-1".into(),
@@ -1174,6 +1206,14 @@ fn known_devices_mac_for_scopes_by_edge_and_rejects_ambiguous_unscoped_id() {
     assert_eq!(known.mac_for(None, "dev-2"), Ok(Some("aa:bb:cc:dd:ee:03")));
     assert_eq!(known.mac_for(None, "dev-1"), Err(AmbiguousDevice));
     assert_eq!(known.mac_for(Some("e3"), "dev-1"), Err(AmbiguousDevice));
+
+    // e2 may have a client of its own with that ID which its inventory leaves out.
+    let known = KnownDevices {
+        partly_listed: ["e1".to_owned(), "e2".to_owned()].into(),
+        ..known
+    };
+    assert_eq!(known.mac_for(Some("e2"), "dev-2"), Ok(None));
+    assert_eq!(known.mac_for(Some("e1"), "dev-2"), Ok(Some("aa:bb:cc:dd:ee:03")));
     assert_eq!(
         known.id(Some("e1"), Some("aa:bb:cc:dd:ee:03")),
         Some("dev-2".into())

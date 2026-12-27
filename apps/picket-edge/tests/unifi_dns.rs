@@ -2728,6 +2728,42 @@ async fn temporary_allows_keep_the_device_and_its_link() {
     env.r.shutdown().await;
 }
 
+/// A client in no group is nowhere in the assignment, so whether the inventory lists it makes no
+/// difference: it gets its network's profile, keeps its temporary allow at another address, and is
+/// refused where its network has no profile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_the_inventory_leaves_out_is_served_as_any_other() {
+    use Heard::*;
+    let env = start().await;
+    let edge = Arc::clone(env.edge());
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let a = assignment();
+    assert!(!serde_json::to_string(&a).unwrap().contains(&mac_text(50)));
+    env.assign(&a, 3600).await;
+    let ask =
+        async |from: &str, link: u32, name: &str| env.ask(from, Some(link), Proto::Udp, None, name).await;
+    assert_eq!(ask("192.168.10.8", LAN, "fine.example").await, Answered);
+    let block = env
+        .block("192.168.10.8", Some(LAN), Proto::Udp, None, "client.example")
+        .await;
+    env.lift(50, "192.168.10.8", Some(LAN), &block).await.unwrap();
+    assert_eq!(ask("192.168.10.8", LAN, "client.example").await, Answered);
+    let at = |addr: &str| Change::Upsert {
+        ip: ip(addr),
+        mac: mac(50),
+    };
+    edge.neighbours.apply_on(&[(at("192.168.10.88"), LAN)]);
+    assert_eq!(ask("192.168.10.88", LAN, "fine.example").await, Answered);
+    assert_eq!(
+        ask("192.168.10.88", LAN, "client.example").await,
+        Answered,
+        "its allow came along"
+    );
+    edge.neighbours.apply_on(&[(at("192.168.20.88"), IOT)]);
+    assert_eq!(ask("192.168.20.88", IOT, "fine.example").await, Refused);
+    env.r.shutdown().await;
+}
+
 /// A device that is asleep or away keeps its allow through config and assignment changes
 /// (#758), while other devices are known: it can't be judged until it is seen. Once it is, the
 /// allow lifts its block again, or ends if the device may no longer use the profile.

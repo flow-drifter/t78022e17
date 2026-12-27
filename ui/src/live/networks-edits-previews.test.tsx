@@ -229,6 +229,38 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     await waitFor(() => expect(panel.getAllByText(/no longer present in Core/)).toHaveLength(2));
   });
 
+  it("says that offline clients Picket doesn't list may be affected too", async () => {
+    let leftOut = 12;
+    const routes = baseNetworkRoutes({
+      bindings: () => [makeBinding({ id: "b1", profile: "home" })],
+      status: () => ({
+        edges: [{
+          edge: "e1",
+          name: "Home gateway",
+          controller: { edge: "e1", url: "https://unifi.example", generation: "g1" },
+          ready: true,
+          state: "active",
+          site: { freshness: "fresh", clients_left_out: leftOut },
+        }],
+      }),
+      extra: [{
+        method: "POST",
+        path: "/unifi/preview",
+        body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
+      }],
+    });
+    mockApi(routes);
+    const { qc } = renderLive("/networks/e1%3Alan/settings");
+    const panel = within(await screen.findByRole("tabpanel", { name: "Settings" }));
+    await panel.findByText("Home Safe");
+    await selectChoice("Default profile", "Kids Strict");
+    fireEvent.click(panel.getByRole("button", { name: "Preview changes" }));
+    expect(await panel.findByText(/Offline clients that Picket doesn't list may be affected too/)).toBeInTheDocument();
+    leftOut = 0;
+    await qc.invalidateQueries({ queryKey: ["unifi", "status"] });
+    await waitFor(() => expect(panel.queryByText(/Offline clients that Picket/)).not.toBeInTheDocument());
+  });
+
   it.each(["active", "controller_changed"])("removes only the selected binding during a profile outage with %s assignments", async (state) => {
     const routes = baseNetworkRoutes({
       profiles: () => ({
@@ -1367,6 +1399,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
               controller: { edge: "e1", url: "https://192.168.1.1", generation: "g2" },
               ready: true,
               state: "pending",
+              site: { freshness: "fresh", clients_left_out: 0 },
               waiting: {
                 profiles: ["home"],
                 reason: "Configuration exceeds the gateway memory budget.",

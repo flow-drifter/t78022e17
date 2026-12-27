@@ -166,7 +166,14 @@ after ordinary query history expires.
   redirects need an admin's key. Verify writes by reading back.
   A controller accepting an edit and an edge activating it are separate events.
 - Treat internal Network API capabilities as version-dependent. Partial reads
-  cannot replace a complete snapshot. Failure to read adoption state cannot
+  cannot replace a complete snapshot. A read is complete when UniFi gave every list in full, every
+  record in them passed its checks, and the inventory holds everything that decides who gets DNS:
+  the networks, the UniFi devices, the groups and tags with all their members, and every connected
+  client. Only offline clients in no group may be left out of it, past 8,192 clients, and the
+  inventory says how many (`clients_left_out`). Earlier such a site had no complete read, so its
+  assignment ran out and DNS ended a day later, though those clients have no part in an assignment.
+  They are its names, their pages and the choice to give one a profile. So a client that isn't
+  listed is unknown to Picket, never gone. Failure to read adoption state cannot
   turn infrastructure into an ungrouped client. Reconcile after reconnects.
   Webhook delivery cannot prove a membership or port change.
 - Redirect IPv4 DNS and always reject IPv6 DNS, and verify each separately. IPv6 DNS isn't redirected:
