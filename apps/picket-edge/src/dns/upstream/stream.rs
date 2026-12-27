@@ -53,8 +53,9 @@ pub const SUSPECT_MAX: Duration = Duration::from_millis(300);
 /// No reply at all for this long while queries are outstanding: the connection is dead. Longer
 /// than one attempt's timeout, so a merely slow answer doesn't close it.
 pub const STALL_AFTER: Duration = Duration::from_secs(3);
-/// TCP connect plus TLS handshake.
-pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+/// TCP connect plus TLS handshake: the time of one attempt. Longer, DNS would come back later after an
+/// outage that swallows packets, since a connect begun in it must end first.
+pub const CONNECT_TIMEOUT: Duration = super::ATTEMPT_TIMEOUT;
 /// Writing one query frame (README §2 "every external call has a timeout"). A write blocks only
 /// when the server stops reading; past this the connection is closed as failed, its queries fail
 /// over to another upstream (counting against this one's health), and the next query opens a
@@ -142,7 +143,7 @@ pub struct StreamTransport {
     /// The proxy it is dialed through; `None`: direct.
     route: Option<Arc<Route>>,
     conn: Mutex<Option<Arc<Conn>>>,
-    connect_lock: tokio::sync::Mutex<()>,
+    connect_lock: Arc<tokio::sync::Mutex<()>>,
     backoff: Mutex<Backoff>,
     slots: Semaphore,
 }
@@ -159,7 +160,7 @@ impl StreamTransport {
             tls,
             route,
             conn: Mutex::new(None),
-            connect_lock: tokio::sync::Mutex::new(()),
+            connect_lock: Arc::default(),
             backoff: Mutex::new(Backoff {
                 next_allowed: None,
                 delay: BACKOFF_MIN,
@@ -188,11 +189,13 @@ impl StreamTransport {
         }
     }
 
-    async fn connection(&self, deadline: Instant) -> Result<Arc<Conn>, TxError> {
+    /// The open connection, or a new one. The connect runs in a task of its own with its whole time: a
+    /// query that gives up first leaves it to those that wait for it.
+    async fn connection(self: &Arc<Self>, deadline: Instant) -> Result<Arc<Conn>, TxError> {
         if let Some(c) = self.current() {
             return Ok(c);
         }
-        let _g = tokio::time::timeout_at(deadline.into(), self.connect_lock.lock())
+        let one = tokio::time::timeout_at(deadline.into(), Arc::clone(&self.connect_lock).lock_owned())
             .await
             .map_err(|_| TxError::Timeout)?;
         if let Some(c) = self.current() {
@@ -204,7 +207,19 @@ impl StreamTransport {
                 return Err(TxError::BackingOff);
             }
         }
-        let limit = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+        let me = Arc::clone(self);
+        let connect = tokio::spawn(async move {
+            let _one = one;
+            me.connect().await
+        });
+        tokio::time::timeout_at(deadline.into(), connect)
+            .await
+            .map_err(|_| TxError::Timeout)?
+            .unwrap_or_else(|e| Err(TxError::Connect(crate::diag::cap(e))))
+    }
+
+    async fn connect(&self) -> Result<Arc<Conn>, TxError> {
+        let limit = Instant::now() + CONNECT_TIMEOUT;
         match tokio::time::timeout_at(limit.into(), self.open(limit)).await {
             Ok(Ok(c)) => {
                 let mut b = self.backoff.lock().unwrap_or_else(PoisonError::into_inner);
@@ -275,7 +290,7 @@ impl StreamTransport {
     /// Sends `msg` and returns the answer with `msg`'s ID. `p99` is the server's p99 RTT, for
     /// the idle-suspect check.
     pub async fn query(
-        &self,
+        self: &Arc<Self>,
         msg: &[u8],
         timeout: Duration,
         p99: Option<Duration>,
@@ -727,7 +742,7 @@ mod tests {
                 tokio::spawn(answer_all(sock));
             }
         });
-        let t = StreamTransport::new(addr, None);
+        let t = Arc::new(StreamTransport::new(addr, None));
         // The stale connection: nothing received for longer than SUSPECT_IDLE, a send just now (so
         // the edge's own idle close isn't due), and a server that reads one query and closes.
         let (client, mut server) = tokio::io::duplex(1 << 10);

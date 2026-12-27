@@ -816,3 +816,72 @@ async fn an_http_providers_routed_dns_group_fails_with_its_proxy_offline() {
         "nothing asked the member directly"
     );
 }
+
+/// A listener that passes each connection on to `to` once `gate` has a permit.
+async fn gated(to: SocketAddr, gate: Arc<tokio::sync::Semaphore>) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut from, _)) = listener.accept().await {
+            let gate = Arc::clone(&gate);
+            tokio::spawn(async move {
+                drop(gate.acquire().await);
+                let mut to = TcpStream::connect(to).await.unwrap();
+                tokio::io::copy_bidirectional(&mut from, &mut to).await
+            });
+        }
+    });
+    addr
+}
+
+/// A query that has little time left doesn't cut the connect short that others wait for, and a proxy isn't
+/// called unreachable for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connect_outlives_the_query_that_started_it() {
+    for (protocol, proxied) in [("dot", false), ("doh", false), ("dot", true), ("doh", true)] {
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let mut server = if protocol == "dot" {
+            dot_server().await
+        } else {
+            doh_server().await
+        };
+        let mut via = proxy(Kind::Https).await;
+        let mut group = serde_json::json!({"upstreams": ["u"], "strategy": "failover"});
+        if proxied {
+            via.addr = gated(via.addr, Arc::clone(&gate)).await;
+            group["proxy"] = "p".into();
+        } else {
+            server.addr = gated(server.addr, Arc::clone(&gate)).await;
+        }
+        let pool = pool();
+        let cfg = edge_config(
+            serde_json::json!({"u": upstream_json(protocol, &server)}),
+            serde_json::json!({"g": group}),
+            serde_json::json!({"p": proxy_json(Kind::Https, &via)}),
+        );
+        assert!(pool.configure(&cfg).is_empty());
+        let u = member(&pool, "u", proxied.then_some("g"));
+        let mut buf = [0u8; 512];
+        let name = WireName::from_text("routed.example").unwrap();
+        let params = picket_wire::upstream::QueryParams {
+            id: 7,
+            cd: false,
+            do_bit: true,
+            pad: true,
+        };
+        let n = picket_wire::upstream::write_query(&mut buf, name.as_name(), 1, 1, &params).unwrap();
+        let what = format!("{protocol}, proxied: {proxied}");
+        let hurried = u
+            .transport
+            .query(&buf[..n], Duration::from_millis(100), None)
+            .await;
+        let kind = picket_api::session::condition_kind::PROXY_UNREACHABLE;
+        assert!(!pool.conditions.is_set(kind, Some("p")), "{what}");
+        let patient = u.transport.query(&buf[..n], Duration::from_secs(5), None);
+        let (patient, ()) = tokio::join!(patient, async { gate.add_permits(1) });
+        assert!(patient.is_ok(), "{what}: {patient:?}");
+        assert_eq!(hurried, Err(super::transport::TxError::Timeout), "{what}");
+        assert_eq!(server.accepts.load(SeqCst), 1, "{what}");
+        assert!(!pool.conditions.is_set(kind, Some("p")), "{what}");
+    }
+}

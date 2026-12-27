@@ -1054,7 +1054,7 @@ impl UpstreamPool {
                 let now = Instant::now();
                 let judged = match e {
                     TxError::Timeout => u.breaker.timed_out(start, now),
-                    // The connect that failed was counted by the query that made it.
+                    // The query that began the failed connect counted it, unless it had given up.
                     TxError::BackingOff => false,
                     TxError::Connect(_) | TxError::Transport(_) | TxError::TooLarge | TxError::Mismatch => {
                         u.breaker.failure(now);
