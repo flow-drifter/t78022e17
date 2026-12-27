@@ -383,7 +383,7 @@ pub async fn create(
                         .into(),
                 ));
             }
-            let now = clock.now();
+            let now = clock.now_noted();
             let now_s = crate::util::ts(&now);
             let raw = crate::unifi::store::load_inputs_from(&tx)?;
             let inputs = crate::unifi::inputs_from_raw(raw, now);
@@ -527,6 +527,43 @@ pub fn listed(c: &rusqlite::Connection, edge: &str, now: &str) -> rusqlite::Resu
         },
     )?;
     rows.collect()
+}
+
+/// Ends the waiting grants that are dated ahead of `now` and whose time is over: they were asked for before
+/// the clock's `last_step` ([`crate::clock::Clock::last_step`]), so it is once their duration has passed
+/// since. The same can then be asked for again.
+pub fn end_grants_dated_ahead(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    last_step: jiff::Timestamp,
+) -> rusqlite::Result<()> {
+    let rows: Vec<(String, String, String, String)> = tx
+        .prepare_cached(
+            "SELECT edge_id, grant_id, requested_at, expires_at FROM edge_grants
+             WHERE state = 'requested' AND requested_at > ?1",
+        )?
+        .query_map([crate::util::ts(&crate::clock::latest(now))], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for (edge, grant, requested, expires) in rows {
+        let Some((from, to)) = crate::util::parse_ts(&requested).zip(crate::util::parse_ts(&expires)) else {
+            continue;
+        };
+        let end = picket_api::time::saturating_add(last_step, to.duration_since(from));
+        if end <= now {
+            tx.execute(
+                "UPDATE edge_grants SET requested_at = ?3, expires_at = ?4 WHERE edge_id = ?1 AND grant_id = ?2",
+                params![
+                    edge,
+                    grant,
+                    crate::util::ts(&last_step),
+                    crate::util::ts(&end)
+                ],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn refusal_reason(code: &str) -> &'static str {
@@ -1097,6 +1134,7 @@ struct PendingGrantRow {
     client_ip: String,
     network: Option<String>,
     profile: Option<String>,
+    requested_at: String,
     expires_at: String,
 }
 
@@ -1172,7 +1210,7 @@ pub fn recheck_pending_in(
     let now_s = crate::util::ts(&now);
     let pending: Vec<PendingGrantRow> = {
         let mut st = tx.prepare(
-            "SELECT edge_id, grant_id, device, client, network, profile, expires_at
+            "SELECT edge_id, grant_id, device, client, network, profile, requested_at, expires_at
              FROM edge_grants
              WHERE state = 'requested' AND expires_at > ?1",
         )?;
@@ -1184,7 +1222,8 @@ pub fn recheck_pending_in(
                 client_ip: r.get(3)?,
                 network: r.get(4)?,
                 profile: r.get(5)?,
-                expires_at: r.get(6)?,
+                requested_at: r.get(6)?,
+                expires_at: r.get(7)?,
             })
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()?
@@ -1210,9 +1249,14 @@ pub fn recheck_pending_in(
                 }
             }
             PendingDecision::Allow { max_duration_s } => {
-                let capped = crate::util::ts(
-                    &(now + jiff::SignedDuration::from_secs(crate::util::sat_i64(max_duration_s))),
-                );
+                // One dated ahead keeps its duration, up to the longest allowed (`end_grants_dated_ahead`).
+                let from = crate::util::parse_ts(&row.requested_at)
+                    .filter(|t| *t > crate::clock::latest(now))
+                    .unwrap_or(now);
+                let capped = crate::util::ts(&picket_api::time::saturating_add(
+                    from,
+                    jiff::SignedDuration::from_secs(crate::util::sat_i64(max_duration_s)),
+                ));
                 if row.expires_at > capped
                     && tx.execute(
                         "UPDATE edge_grants SET expires_at = ?3

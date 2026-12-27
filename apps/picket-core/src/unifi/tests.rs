@@ -787,30 +787,50 @@ fn renames_name_what_the_site_lists_of_their_kind() {
 }
 
 /// A write asked for while core's clock ran ahead isn't the latest one: the next is asked for as if there
-/// had been none.
+/// had been none. Writes are made in the order they were asked for, whatever their dates, and it waits no
+/// longer than another.
 #[test]
-fn a_write_dated_ahead_is_not_the_latest() {
+fn a_write_dated_ahead_is_an_earlier_one() {
     let mut c = rusqlite::Connection::open_in_memory().unwrap();
     crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+    c.execute_batch(
+        "INSERT INTO unifi_controllers(edge_id, generation, url, api_key_secret, refresh_s, max_age_s, updated_at, proven_url)
+         VALUES ('e1', 'g1', 'https://192.0.2.1', 'u1', 60, 600, '2026-06-01T00:00:00Z', 'https://192.0.2.1')",
+    )
+    .unwrap();
     let now: jiff::Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
-    for (id, days) in [("before", 0), ("ahead", 30)] {
+    let after = |minutes| now + jiff::SignedDuration::from_mins(minutes);
+    let ask = |id: &str, at| {
         let w = picket_api::unifi::ControllerWrite {
             id: id.into(),
             generation: "g1".into(),
             site: "default".into(),
-            op: WriteOp::CreateGroup {
-                kind: GroupKind::ClientGroup,
-                name: "Picket:Default:kids".into(),
+            op: WriteOp::RenameClient {
+                mac: mac(2),
+                name: id.into(),
             },
         };
-        let at = crate::util::ts(&(now + jiff::SignedDuration::from_hours(24 * days)));
-        super::store::insert_write(&c, &w, "e1", &at).unwrap();
-    }
-    let recent = super::store::recent_writes(&c, "e1", "g1", now).unwrap();
+        super::store::insert_write(&c, &w, "e1", &crate::util::ts(&at)).unwrap();
+    };
+    ask("before", now);
+    ask("ahead", after(30 * 1440));
+    ask("since", after(1));
+    let recent = super::store::recent_writes(&c, "e1", "g1", after(2)).unwrap();
     assert_eq!(
         recent.iter().map(|w| w.id.as_str()).collect::<Vec<_>>(),
-        ["before"]
+        ["since", "before"]
     );
+    let listed = |c: &rusqlite::Connection, at| {
+        let writes = super::store::listed_writes(c, "e1", at).unwrap();
+        writes.into_iter().map(|w| w.id).collect::<Vec<_>>()
+    };
+    assert_eq!(listed(&c, after(2)), ["before", "ahead", "since"]);
+    let tx = c.transaction().unwrap();
+    let expire = |at| super::store::expire_writes_dated_ahead(&tx, at, now).unwrap();
+    assert_eq!(expire(after(14)), 0, "it can still be made");
+    assert_eq!(expire(after(15)), 1);
+    tx.commit().unwrap();
+    assert_eq!(listed(&c, after(15)), ["since"]);
 }
 
 #[test]

@@ -668,7 +668,7 @@ pub(crate) fn inputs_from_rows(state: &AppState, mut rows: store::InputRows) -> 
         state.unifi.parse(&r.edge, &r.read_id, &r.body)
     });
     // After parsing, so no snapshot's age is understated.
-    inputs_of(rows, snapshots, state.clock.now())
+    inputs_of(rows, snapshots, state.clock.now_noted())
 }
 
 /// Builds [`Inputs`] from raw database rows at `now` without needing [`AppState`]'s parse cache

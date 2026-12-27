@@ -2102,6 +2102,53 @@ async fn a_condition_dated_ahead_has_its_delay_from_the_correction() {
     }
 }
 
+/// UniFi writes and temporary allows that were asked for while core's clock ran ahead wait for their edge
+/// no longer than others: a write 15 minutes, an allow its duration, from the correction. With a clock that
+/// is behind for a moment, what was asked for before is lost no sooner.
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_dated_ahead_end_on_time() {
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(plain(), &time).await;
+    let _a = FakeEdge::registered(&c, "edge-a").await;
+    let day = jiff::SignedDuration::from_hours(24);
+    let waiting = async || {
+        picket_core::edges::status::watch_once(&c.state).await.unwrap();
+        let now = ts(time.now());
+        let count = move |db: &mut rusqlite::Connection| {
+            let sql =
+                "SELECT (SELECT count(*) FROM edge_grants WHERE state = 'requested' AND expires_at > ?1),
+                              (SELECT count(*) FROM unifi_writes WHERE state = 'requested')";
+            Ok::<(i64, i64), anyhow::Error>(db.query_row(sql, [&now], |r| Ok((r.get(0)?, r.get(1)?)))?)
+        };
+        c.state.db.write(count).await.unwrap()
+    };
+    for (asked, corrected) in [(day, -day), (jiff::SignedDuration::ZERO, -day)] {
+        time.step_wall(asked);
+        let (from, to) = (time.now(), time.now() + jiff::SignedDuration::from_mins(5));
+        let ask = move |db: &mut rusqlite::Connection| {
+            db.execute("DELETE FROM edge_grants", [])?;
+            db.execute("DELETE FROM unifi_writes", [])?;
+            db.execute(
+                "INSERT INTO edge_grants(edge_id, grant_id, record_id, client, target, subdomains, requested_at,
+                     expires_at, state)
+                 SELECT id, 'g-1', 'r', '192.0.2.9', 'a.example', 0, ?1, ?2, 'requested' FROM edges",
+                [ts(from), ts(to)],
+            )?;
+            let sql = "INSERT INTO unifi_writes(write_id, generation, site_id, edge_id, op_kind, target, op_json,
+                           requested_at, state)
+                       SELECT 'w1', 'g', 'default', id, 'rename_client', 't', '{}', ?1, 'requested' FROM edges";
+            Ok::<_, anyhow::Error>(db.execute(sql, [ts(from)])?)
+        };
+        assert_eq!(c.state.db.write(ask).await.unwrap(), 1);
+        time.step_wall(corrected);
+        assert_eq!(waiting().await, (1, 1));
+        for (after, left) in [(299, (1, 1)), (2, (0, 1)), (598, (0, 1)), (2, (0, 0))] {
+            time.advance(Duration::from_secs(after));
+            assert_eq!(waiting().await, left, "{asked:?} {after}");
+        }
+    }
+}
+
 /// `edge_crash_loop` resolved by hand can be reopened while the edge's boots are recent; once it
 /// has gone ten minutes without a new boot, the watcher clears it and reopening is refused.
 #[tokio::test(flavor = "multi_thread")]
