@@ -147,16 +147,18 @@ async fn every_reader_leaves_out_the_rules_past_the_entity_cap() {
     }
     let (_, now) = versions.remove(1);
     assert_eq!(in_scope(&c, "eb").await, now);
-    assert_eq!(in_scope(&c, "es").await, now);
+    // A lookup scope that lost a rule can't decide: each name may be one that no lookup is to get.
+    assert_eq!(in_scope(&c, "es").await, [true; 5]);
     save(&c, "ef", &rules(8)).await;
     // The warning checks take a name's rule without the `$badfilter` rules on it.
     assert_eq!(warned(&c).await[..4], [true, true, false, false]);
-    assert_eq!(in_scope(&c, "es").await, [true, true, false, false, false]);
+    assert_eq!(in_scope(&c, "es").await, [true; 5]);
     // One more name than fits, and nothing past the cap once it goes.
     save(&c, "ef", &rules(6)).await;
     let all = build(&c, "eb").await.unwrap();
     assert_eq!(edge(&c, &all), [false, true, true, true, true]);
     assert_eq!(replayed(&c, &all).await, [false, true, true, true, true]);
+    assert_eq!(in_scope(&c, "es").await, [false, true, true, true, true]);
 }
 
 /// A rule with no pattern text, stored under an empty key, counts for the cap like any other: it

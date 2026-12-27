@@ -462,9 +462,15 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                     named.join("; ")
                 ));
             }
-            if rules_left_out > 0 && crate::lookups::scope::excludes(tx, &b)? {
+            let is_scope = purpose == crate::config::model::BundlePurpose::LookupScope;
+            if rules_left_out > 0 && (is_scope || crate::lookups::scope::excludes(tx, &b)?) {
+                let (what, harm, or) = if is_scope {
+                    ("scope", "names that they exclude", "")
+                } else {
+                    ("exclusion", "names they block", ", or until it is no longer a lookup exclusion")
+                };
                 return Err(anyhow!(
-                    "the bundle is a lookup exclusion, and {rules_left_out} rule(s) of its feeds have no effect in it, so names they block could be sent to the lookup provider. Its previous version stays, and the changes of all its feeds wait until the feeds no longer have these rules, the feeds that have them leave the bundle, or it is no longer a lookup exclusion: {which_rules}"
+                    "the bundle is a lookup {what}, and {rules_left_out} rule(s) of its feeds have no effect in it, so {harm} could be sent to the lookup provider. Its previous version stays, and the changes of all its feeds wait until the feeds no longer have these rules or leave the bundle{or}: {which_rules}"
                 ));
             }
             // The same head built again carries the reading that built it last, and is this bundle's.

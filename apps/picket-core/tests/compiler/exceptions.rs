@@ -553,6 +553,71 @@ async fn a_bundle_that_leaves_blocks_out_is_no_lookup_exclusion() {
     assert_eq!(in_scope_bundle(&c, "xb", &names, true).await, [true, true, false]);
 }
 
+/// A lookup scope that a limit leaves rules out of could let a name be sent that they exclude: its build is
+/// refused, and Core's own check, which reads the feeds as they are now, can't decide a name. Rules that a
+/// `$badfilter` cancels are no loss. An allow bundle goes on without what doesn't fit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lookup_scope_that_loses_rules_is_refused() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let regexes: String = (0..500).map(|i| format!("/^ad{i:05}[a-z]+\\./\n")).collect();
+    let entities: String = (0..9)
+        .map(|i| format!("||ent{i}.example^$denyallow=entity{i}.*\n"))
+        .collect();
+    // Its NFA passes the limit.
+    let too_large = format!("/(?:{}){{1000}}/", "[a-z]x".repeat(600));
+    let fits = format!("||plain.example^\n||gone*.example^\n{too_large}\n{too_large}$badfilter\n");
+    let gates = json!({"min_change_allowance": 1_000, "reject_drop_ratio": null});
+    lists
+        .set_as(&c, "lx", &fits, json!({"update_gates": gates}))
+        .await;
+    let def = |id: &str, purpose: &str| json!({"id": id, "name": id, "purpose": purpose, "pattern_budget_mib": 1, "feeds": [{"feed": "lx"}]});
+    put_entity(&c, "bundles", "sc", def("sc", "lookup_scope")).await;
+    let good = build(&c, "sc").await.unwrap();
+    let names = ["plain.example", "gone1.example", "other.example"];
+    for undecided in [true, false] {
+        assert_eq!(
+            in_scope_bundle(&c, "sc", &names, undecided).await,
+            [true, true, false]
+        );
+    }
+    for (list, what) in [
+        (&regexes, "with wildcards, regular expressions or parts of names"),
+        (&entities, "1 with $denyallow entities"),
+    ] {
+        lists.set(&c, "lx", list).await;
+        let error = async || {
+            c.state
+                .db
+                .read(|db| {
+                    let sql = "SELECT coalesce(error, '') FROM bundle_builds WHERE bundle_id = 'sc'";
+                    Ok::<_, anyhow::Error>(db.query_row(sql, [], |r| r.get::<_, String>(0))?)
+                })
+                .await
+                .unwrap()
+        };
+        wait(what, async || error().await.contains(what)).await;
+        assert!(
+            error().await.starts_with("the bundle is a lookup scope"),
+            "{}",
+            error().await
+        );
+        assert_eq!(
+            build_row(&c, "sc").await.unwrap().1.as_deref(),
+            Some(good.as_str())
+        );
+        for undecided in [true, false] {
+            assert_eq!(in_scope_bundle(&c, "sc", &names, undecided).await, [undecided; 3]);
+        }
+    }
+    lists.set(&c, "lx", &regexes).await;
+    put_entity(&c, "bundles", "al", def("al", "allow")).await;
+    build(&c, "al").await.unwrap();
+    let alerts = open_alerts(&c, "bundle_guardrail", "al").await;
+    let key = aggregate_key("al", "patterns_over_budget");
+    assert!(alerts.iter().any(|a| a.dedupe_key == key), "{alerts:?}");
+}
+
 /// None of the exceptions of a feed with more than 100,000 applies, those on its wildcards and
 /// regular expressions neither: a lookup scope holds the names the published bundle blocks, whether
 /// the patterns alone decide or a rule at the name's keys is there too. Another feed's still apply.
