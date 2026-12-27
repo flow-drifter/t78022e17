@@ -6105,9 +6105,18 @@ async fn an_unreadable_page_survives_a_failed_replacement() {
     let entry = std::fs::symlink_metadata(&path).unwrap().ino();
     let gets = || core.with(|s| s.object_gets.get(&key).copied().unwrap_or(0));
     let before = gets();
-    assert!(!blocked(&r, "cold.example").await);
+    // A request is dropped while the worker still ends the first repair, and ignored for the backoff
+    // after one that came late from a read during it. The next lookup asks again.
+    let requested = async {
+        loop {
+            assert!(!blocked(&r, "cold.example").await);
+            if wait_until(Duration::from_millis(100), || gets() > before).await {
+                break;
+            }
+        }
+    };
     assert!(
-        wait_until(T, || gets() > before).await,
+        tokio::time::timeout(T, requested).await.is_ok(),
         "the worker requested the unavailable blob"
     );
     assert_eq!(std::fs::symlink_metadata(&path).unwrap().ino(), entry);
@@ -6137,6 +6146,55 @@ async fn an_unreadable_page_survives_a_failed_replacement() {
             .iter()
             .any(|e| e["still_bad"] == true))
         .await
+    );
+    r.shutdown().await;
+}
+
+/// A lookup that failed during a repair may ask for one only after it. The file is whole by then, and
+/// isn't called bad before a second look.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_request_after_a_repair_does_not_call_the_file_bad() {
+    use picket_edge::bundles::pages::Owner;
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (r, id, path) = cold_edge(&d, &core, &up, |_| {}).await;
+    let refetched = |bundle: &str| {
+        events(&core, "page_file_refetched")
+            .into_iter()
+            .filter(|e| e["bundle"] == bundle)
+            .collect::<Vec<_>>()
+    };
+    // The worker takes one request after the other and reports a file that core lacks: once such a
+    // report is in, the requests before it are done, and so are their events.
+    let done_before = async |name: &str| {
+        let absent = picket_api::ids::object_id(name.as_bytes());
+        let at = path.with_file_name(&absent);
+        let pages = &r.edge.bundles.pages;
+        pages.register(&absent, at, Owner::Bundle(name.into()), Some(8192));
+        r.edge.bundles.request_refetch(&absent);
+        assert!(wait_until(T, || !refetched(name).is_empty()).await, "{name}");
+    };
+    let still_bad = || refetched("b").iter().any(|e| e["still_bad"] == true);
+    // The test asks in place of the lookups: one of them could ask late too, and so make the first look.
+    std::fs::remove_file(&path).unwrap();
+    r.edge.bundles.request_refetch(&id);
+    done_before("the-repair").await;
+    assert!(path.exists(), "repaired");
+
+    r.edge.bundles.request_refetch(&id);
+    done_before("the-late-request").await;
+    assert!(!still_bad(), "nothing is said at the first look");
+
+    // Requests that go on mean that the file is bad as core serves it.
+    assert!(
+        wait_until(T, || {
+            r.edge.bundles.request_refetch(&id);
+            still_bad()
+        })
+        .await,
+        "reported at the second look"
     );
     r.shutdown().await;
 }

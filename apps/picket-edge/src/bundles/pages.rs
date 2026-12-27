@@ -359,8 +359,8 @@ impl ReadGate {
 
 /// Requests to fetch a page file again, one per file at a time (#120): a request for a file
 /// already queued or being handled is dropped, so the reads that fail while a file is bad ask
-/// once, and none of them is handled after the file is back (it would find an intact file and
-/// call it bad as served).
+/// once. One that failed before the file was back may still ask after it: that request finds an
+/// intact file, which isn't called bad before a second look.
 pub struct RefetchQueue {
     tx: tokio::sync::mpsc::Sender<String>,
     pending: std::sync::Mutex<PendingRefetches>,
