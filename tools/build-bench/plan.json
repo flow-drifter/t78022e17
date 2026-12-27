@@ -1,8 +1,8 @@
 {
- "note": "wave 2: the winners together, on top of the look-up cache's eviction fix; ~50 is a home's query rate",
+ "note": "wave 2, x86-64 again: its measurements alone, from the builds of the run before",
  "reuse": [
   52080245697,
-  52082955645
+  52098264737
  ],
  "shards": 5,
  "holdout": [
@@ -14,16 +14,7 @@
   "jemalloc"
  ],
  "x86_64": {
-  "builds": [
-   "core:lru",
-   "core:lru+zlibrs",
-   "core:lru+jemalloc",
-   "core:lru+pgo",
-   "core:lru+pgo+zlibrs",
-   "core:lru+pgo+zlibrs+jemalloc",
-   "core:pgo+zlibrs",
-   "edge:pgo+bolt"
-  ],
+  "builds": [],
   "pairs": [
    "base/base",
    "lru/base",
@@ -45,35 +36,7 @@
   ]
  },
  "aarch64": {
-  "builds": [
-   "core:lru",
-   "core:lru+zlibrs",
-   "core:lru+jemalloc",
-   "core:lru+pgo",
-   "core:lru+pgo+zlibrs",
-   "core:lru+pgo+zlibrs+jemalloc",
-   "core:pgo+zlibrs",
-   "edge:pgo+bolt"
-  ],
-  "pairs": [
-   "base/base",
-   "lru/base",
-   "lru+zlibrs/base",
-   "lru+jemalloc@purge/base",
-   "lru@mmap/base",
-   "lru+pgo/base",
-   "lru+pgo@mmap/base",
-   "base/base",
-   "lru+pgo+zlibrs/base",
-   "lru+pgo+zlibrs@mmap/base",
-   "lru+pgo+zlibrs+jemalloc@purge/base",
-   "pgo+zlibrs/base",
-   "base/pgo",
-   "base/pgoqemu",
-   "base/pgo+bolt",
-   "lru+pgo+zlibrs@mmap/pgo",
-   "base/base~50",
-   "lru+pgo+zlibrs@mmap/pgo~50"
-  ]
+  "builds": [],
+  "pairs": []
  }
 }

@@ -9,7 +9,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: build-bench
+  group: build-bench-${{ github.sha }}
   cancel-in-progress: true
 defaults:
   run:
@@ -27,6 +27,7 @@ jobs:
       shards: ${{ steps.plan.outputs.shards }}
       reuse: ${{ steps.plan.outputs.reuse }}
       holdout: ${{ steps.plan.outputs.holdout }}
+      arches: ${{ steps.plan.outputs.arches }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -37,6 +38,7 @@ jobs:
           {
             echo "builds=$(jq -c '[("x86_64","aarch64") as $a | .[$a].builds[] | {arch: $a, runner: (if $a == "x86_64" then "ubuntu-24.04" else "ubuntu-24.04-arm" end), program: split(":")[0], settings: split(":")[1]}]' $p)"
             echo "shards=$(jq -c '[("x86_64","aarch64") as $a | select(.[$a].pairs | length > 0) | range(.shards) as $s | {arch: $a, shard: $s, runner: (if $a == "x86_64" then "ubuntu-24.04" else "ubuntu-24.04-arm" end), pairs: (.[$a].pairs | join(" "))}]' $p)"
+            echo "arches=$(jq -c '[("x86_64","aarch64") as $a | select(.[$a].pairs | length > 0) | {arch: $a, runner: (if $a == "x86_64" then "ubuntu-24.04" else "ubuntu-24.04-arm" end)}]' $p)"
             echo "reuse=$(jq -r '.reuse | join(" ")' $p)"
             echo "holdout=$(jq -r '.holdout | join(" ")' $p)"
           } | tee -a "$GITHUB_OUTPUT"
@@ -44,6 +46,7 @@ jobs:
   base:
     name: base ${{ matrix.arch }}
     needs: plan
+    if: needs.plan.outputs.builds != '[]'
     strategy:
       fail-fast: false
       matrix:
@@ -117,9 +120,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {arch: x86_64, runner: ubuntu-24.04}
-          - {arch: aarch64, runner: ubuntu-24.04-arm}
+        include: ${{ fromJSON(needs.plan.outputs.arches) }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     permissions:
@@ -139,7 +140,7 @@ jobs:
           for run in $REUSE "$GITHUB_RUN_ID"; do
             rm -rf dl; mkdir dl
             timeout --kill-after=10s 10m gh run download "$run" -D dl -p "base-$ARCH" -p "bin-$ARCH-*" || true
-            for d in dl/*/; do cp -R "$d". bins/; done
+            for d in dl/*/; do [ ! -d "$d" ] || cp -R "$d". bins/; done
           done
           mv bins/picket-workload .
           find bins picket-workload -type f -name 'picket-*' -exec chmod +x {} +
@@ -184,7 +185,7 @@ jobs:
           for run in $REUSE "$GITHUB_RUN_ID"; do
             rm -rf dl; mkdir dl
             timeout --kill-after=10s 10m gh run download "$run" -D dl -p "base-$ARCH" -p "bin-$ARCH-*" || true
-            for d in dl/*/; do cp -R "$d". bins/; done
+            for d in dl/*/; do [ ! -d "$d" ] || cp -R "$d". bins/; done
           done
           mv bins/picket-workload .
           find bins picket-workload -type f -name 'picket-*' -exec chmod +x {} +
