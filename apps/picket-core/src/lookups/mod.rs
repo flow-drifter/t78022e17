@@ -35,6 +35,7 @@ pub mod store;
 pub mod verdict_sets;
 pub(crate) mod waterfall;
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -42,6 +43,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use jiff::Timestamp;
 use picket_api::edge_config::ProfileChecks;
+use picket_api::logs::LookupItem;
 use picket_lookup::{ClientOptions, LookupClient, ProviderSpec, Registry, Role};
 use tokio::sync::Notify;
 
@@ -1512,6 +1514,17 @@ impl crate::retention::RetentionHook for VerdictRetention {
             })
         })
     }
+}
+
+/// The name the edge asked `item`'s provider about for a query of `qname` (log text): the domain a name
+/// with an odd label is in, if it asked about one. Its verdict and retry belong to that name.
+pub fn asked_name<'a>(qname: &'a str, item: &LookupItem) -> Cow<'a, str> {
+    // Without a call or a verdict the edge only noted that the provider can't be asked.
+    let asked = item.obtained_at.is_some() || item.retry;
+    (asked && picket_lookup::check_name(qname).is_none())
+        .then(|| picket_lookup::judged_name(qname))
+        .flatten()
+        .unwrap_or(Cow::Borrowed(qname))
 }
 
 #[cfg(test)]

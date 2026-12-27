@@ -400,6 +400,55 @@ async fn turning_retries_off_drops_the_queued_ones() {
     );
 }
 
+/// For a name with an odd label the edge asks about the domain it is in: the verdict and the retry are
+/// that domain's. An item for a name the provider wasn't asked about gives neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_with_an_odd_label_files_its_lookup_under_the_domain_asked_about() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        by_name(),
+    )
+    .await;
+    let g = s.generation("q9");
+    let ask = |name: &str, item: Value| {
+        let mut r = s.query(name);
+        r["lookups"] = json!([{"provider": "q9", "gen": g, "ms": 1}]);
+        r["lookups"][0]
+            .as_object_mut()
+            .unwrap()
+            .extend(item.as_object().unwrap().clone());
+        r
+    };
+    let records = vec![
+        ask(
+            "a!.bad.one.example",
+            json!({"verdict": "block", "cached": false, "timed_out": false, "retry": false, "obtained_at": now_ts()}),
+        ),
+        ask(
+            "a!.bad.two.example",
+            json!({"verdict": "timeout", "cached": false, "timed_out": true, "retry": true}),
+        ),
+        ask(
+            "a!.bad.three.example",
+            json!({"verdict": "unknown", "cached": false, "timed_out": false, "retry": false}),
+        ),
+    ];
+    s.post(records).await;
+    assert_eq!(
+        q::<String>(&s.c, "SELECT group_concat(name) FROM lookup_verdicts").await,
+        "bad.one.example"
+    );
+    assert_eq!(
+        q::<String>(
+            &s.c,
+            "SELECT group_concat(name) FROM lookup_queue WHERE reason = 'retry'"
+        )
+        .await,
+        "bad.two.example"
+    );
+}
+
 /// Restarts (README §2 Restarts): a queue item persisted by an earlier run is worked after the
 /// start, and a Block whose answer check an earlier run claimed but didn't finish is checked
 /// again.

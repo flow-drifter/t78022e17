@@ -14,7 +14,7 @@ pub use ctx::{
     Connections, DnsClientError, DnsServer, DnsServerClient, HttpClient, HttpError, HttpRequest,
     HttpResponse, LookupCtx, NoDnsClient, NoHttpClient,
 };
-pub use name::check_name;
+pub use name::{check_name, judged_name};
 
 /// An [`Answer::detail`] stays under this many bytes serialised; the `LookupClient` drops one
 /// that doesn't (providers.md §4 "Detail": "under 512 bytes serialised").

@@ -370,7 +370,7 @@ fn prepare(
             {
                 verdicts.push(LoggedVerdict {
                     provider: l.provider.clone(),
-                    name: q.qname.clone(),
+                    name: super::asked_name(&q.qname, l).into_owned(),
                     verdict: v,
                     score: l.score,
                     reason: l.reason.clone(),
@@ -388,7 +388,7 @@ fn prepare(
                 admissions.push(Admission {
                     trace_query: None,
                     provider: l.provider.clone(),
-                    name: q.qname.clone(),
+                    name: super::asked_name(&q.qname, l).into_owned(),
                     kind: AdmitKind::Need {
                         kind: NeedKind::Retry,
                         due_at: base

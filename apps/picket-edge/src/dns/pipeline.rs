@@ -46,7 +46,7 @@ use super::cache::{Entry, KeyRef, Lookup};
 use super::cold::ColdBudget;
 use super::filter::{self, BundleHit, LadderOut, Scope, Target, TempAllowHit, Verdict, Who};
 use super::profiles::{Choice, Device, DeviceKey};
-use super::runtime::{DnsRuntime, NameRoute, ProfileRt};
+use super::runtime::{DnsRuntime, NameRoute, ProfileRt, SyncAttachment};
 use super::trace::{Recorder, Trace};
 use super::upstream::{Cause, Failure, HEDGE_MAX, upstream_do};
 use super::{BlockNote, FwAddr, FwRefusal, FwRequest};
@@ -2036,21 +2036,26 @@ impl<'a> Ctx<'a> {
             )
             .await;
             match scope {
-                Scope::In => asked.push((att, client)),
+                Scope::In => {
+                    let name = self
+                        .domain_to_ask(who, att, settings, &name_text, &mut unread)
+                        .await;
+                    asked.push((att, client, name.unwrap_or_else(|| name_text.clone())));
+                }
                 Scope::Unknown(by) if settings.fail_mode == FailMode::Closed => unchecked.extend(by),
                 Scope::Out | Scope::Excluded(_) | Scope::Unknown(_) => {}
             }
         }
         self.note_unread(&unread);
         let mut futs = vec![];
-        for (att, client) in asked {
+        for (att, client, name) in asked {
             let settings = client.settings();
             let types = &settings.scope.qtypes;
             let in_scope = types.iter().any(|t| t.eq_ignore_ascii_case(&qtype_text));
             let never = !call || q.qtype == rtype::ANY;
             // The provider can't be asked about such a name (the root, an odd label), nor does its
             // verdict set hold one. So only for its own types is there a failure to judge.
-            if (never || !in_scope) && picket_lookup::check_name(&name_text).is_none() {
+            if (never || !in_scope) && picket_lookup::check_name(&name).is_none() {
                 continue;
             }
             let calls = if never {
@@ -2068,7 +2073,6 @@ impl<'a> Ctx<'a> {
             let provider = Arc::clone(&att.provider);
             let fail_mode = settings.fail_mode;
             let tag: Arc<str> = Arc::clone(&self.profile.id);
-            let name = name_text.clone();
             futs.push(async move {
                 let span = self.trace.begin("provider", Some(&provider));
                 let outcome = client
@@ -2108,6 +2112,60 @@ impl<'a> Ctx<'a> {
             results: futures_util::future::join_all(futs).await,
             unchecked,
         }
+    }
+
+    /// The domain a provider is asked about in place of the query's name, for a name with an odd label
+    /// ([`picket_lookup::judged_name`]). `None` for any other name, and where the domain may not be asked
+    /// about: it is a public suffix, or isn't looked up when asked for itself (a forward zone's, the edge's
+    /// own, an allowed or rewritten one, one outside the lookup's scope). One that a list blocks by itself is
+    /// asked about: the list says nothing about the names below it. Under `fail_mode: closed` the name is blocked
+    /// as unknown, whatever its domain is.
+    async fn domain_to_ask(
+        &self,
+        who: &Who<'_>,
+        att: &SyncAttachment,
+        settings: &picket_api::edge_config::LookupSettings,
+        name: &str,
+        unread: &mut filter::Unread,
+    ) -> Option<String> {
+        if settings.fail_mode == FailMode::Closed || picket_lookup::check_name(name).is_some() {
+            return None;
+        }
+        let domain = picket_lookup::judged_name(name)?;
+        let qn = QName::from_text(&domain).ok()?;
+        if !picket_rules::name::covers_subdomains(&domain)
+            || !matches!(
+                self.rt.route(self.profile, qn.as_name(), self.q.qclass),
+                NameRoute::Default
+            )
+        {
+            return None;
+        }
+        let allows = self.edge.dns.temp_allows(self.edge);
+        let ladder = filter::ladder(
+            &self.active.bundles,
+            self.profile,
+            who,
+            self.dkey,
+            &*allows,
+            Target::Name(&qn),
+            self.q.qtype,
+            &self.cold,
+        );
+        if !matches!(ladder.await.verdict, Verdict::Pass(_) | Verdict::Block(_)) {
+            return None;
+        }
+        let scope = filter::scope(
+            &self.active.bundles,
+            [&settings.scope.include_bundles, &att.include],
+            [&settings.scope.exclude_bundles, &att.exclude],
+            &qn,
+            who,
+            self.q.qtype,
+            &self.cold,
+            unread,
+        );
+        (scope.await == Scope::In).then(|| domain.into_owned())
     }
 
     /// The reply when a lookup keeps the name from the client: a block, or a refusal when one with
