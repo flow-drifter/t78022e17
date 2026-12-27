@@ -2900,10 +2900,11 @@ pub fn aggregate_key(bundle: &str, what: &str) -> String {
 }
 
 /// The aggregate warnings of the patterns pass ([`super::assemble::patterns_step`]).
-pub const PATTERN_AGGREGATES: [&str; 6] = [
+pub const PATTERN_AGGREGATES: [&str; 7] = [
     "too_many_patterns",
     "too_many_mappings",
     "patterns_over_budget",
+    "patterns_past_limits",
     "patterns_too_large",
     "entities",
     "too_many_conditions",

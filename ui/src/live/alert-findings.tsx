@@ -1369,6 +1369,41 @@ function publicSuffixGuardrailFacts(d: Record<string, unknown>): FactRow[] {
   return rows;
 }
 
+function patternBudgetFacts(d: Record<string, unknown>): FactRow[] {
+  const min = numVal(d, "minimum_mib");
+  const recommended = numVal(d, "recommended_mib");
+  const rows: FactRow[] = [
+    { label: "Pattern budget", value: `${numVal(d, "budget_mib")} MiB` },
+    { label: "Usable allowance", value: formatBytes(numVal(d, "allowance_bytes")) },
+    { label: "Admitted cost", value: `${formatBytes(numVal(d, "admitted_bytes"))} (${numVal(d, "used_percent")?.toFixed(1)}%)` },
+    { label: "Patterns omitted", value: fmt(numVal(d, "count") ?? 0) },
+    { label: "Estimated minimum for all buildable patterns", value: min == null ? "Incomplete · some costs unknown" : `${fmt(min)} MiB` },
+  ];
+  if (min != null) {
+    rows.push({
+      label: "Budget to stay below 80%",
+      value: recommended == null ? "Above the 1,024 MiB maximum" : `${fmt(recommended)} MiB`,
+    });
+  }
+  return rows;
+}
+
+function patternsPastLimitsFacts(d: Record<string, unknown>): FactRow[] {
+  const rows: FactRow[] = [{ label: "Rules without effect", value: fmt(numVal(d, "count") ?? 0) }];
+  const feed = strVal(d, "feed");
+  if (feed) {
+    rows.push({
+      label: "Most of them in feed",
+      value: `${escapeControl(feed)} (${fmt(numVal(d, "feed_count") ?? 0)} of ${fmt(numVal(d, "feed_patterns") ?? 0)})`,
+    });
+  }
+  rows.push(
+    { label: "Why", value: escapeControl(strVal(d, "why") ?? "") },
+    { label: "What can help", value: escapeControl(strVal(d, "help") ?? "") },
+  );
+  return rows;
+}
+
 function genericGuardrailFacts(
   warning: string | undefined,
   d: Record<string, unknown>,
@@ -1400,24 +1435,8 @@ function buildGuardrailFacts(
   d: Record<string, unknown>,
   flagged: ReadonlySet<string>,
 ): FactRow[] {
-  if (warning === "patterns_over_budget") {
-    const min = numVal(d, "minimum_mib");
-    const recommended = numVal(d, "recommended_mib");
-    const rows: FactRow[] = [
-      { label: "Pattern budget", value: `${numVal(d, "budget_mib")} MiB` },
-      { label: "Usable allowance", value: formatBytes(numVal(d, "allowance_bytes")) },
-      { label: "Admitted cost", value: `${formatBytes(numVal(d, "admitted_bytes"))} (${numVal(d, "used_percent")?.toFixed(1)}%)` },
-      { label: "Patterns omitted", value: fmt(numVal(d, "count") ?? 0) },
-      { label: "Estimated minimum for all buildable patterns", value: min == null ? "Incomplete · some costs unknown" : `${fmt(min)} MiB` },
-    ];
-    if (min != null) {
-      rows.push({
-        label: "Budget to stay below 80%",
-        value: recommended == null ? "Above the 1,024 MiB maximum" : `${fmt(recommended)} MiB`,
-      });
-    }
-    return rows;
-  }
+  if (warning === "patterns_over_budget") return patternBudgetFacts(d);
+  if (warning === "patterns_past_limits") return patternsPastLimitsFacts(d);
   if (warning === "cancel_scan_skipped") {
     const limit = numVal(d, "limit");
     return [

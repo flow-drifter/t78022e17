@@ -517,6 +517,7 @@ pub fn admit_once(patterns: Vec<CompiledPattern>, adm: &PatternAdmission) -> Vec
     let first: HashMap<usize, usize> = adm.copies.iter().copied().collect();
     let over: HashSet<usize> = adm.over_budget.iter().copied().collect();
     let large: HashSet<usize> = adm.too_large.iter().copied().collect();
+    let past_limits: HashSet<usize> = adm.past_limits.iter().map(|p| p.0).collect();
     let mut seen: HashSet<PatternSpec> = HashSet::new();
     patterns
         .into_iter()
@@ -529,6 +530,8 @@ pub fn admit_once(patterns: Vec<CompiledPattern>, adm: &PatternAdmission) -> Vec
                 PatternAdmit::OverBudget
             } else if large.contains(&p.rule) {
                 PatternAdmit::TooLarge
+            } else if past_limits.contains(&p.rule) {
+                PatternAdmit::PastLimit
             } else {
                 PatternAdmit::Free
             };

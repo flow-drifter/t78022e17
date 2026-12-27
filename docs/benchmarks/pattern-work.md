@@ -1,0 +1,48 @@
+# What patterns cost a lookup
+
+A bundle's pattern budget bounds memory, not time. This is what patterns cost one lookup on the edge
+(`PatternSegment`), and why a bundle also limits what an ordinary name can make it run
+(`crates/picket-rules/src/admission.rs`). Medians on GitHub's runners, arm64 / x86-64, one thread, with the
+default budget of 224 MiB, of which 168 MiB admit patterns.
+
+**Before the limits**
+
+| Patterns | Kept | Of the 168 MiB | Ordinary name | Name of 240 bytes | Name of escaped bytes |
+| --- | --- | --- | --- | --- | --- |
+| 114 public lists: 2,396 | all | 1.7 % | 0.3 / 0.3 µs | 6 / 8 µs | 15 / 20 µs |
+| A Pi-hole user's list (pi-hole/pi-hole#2281): 20,620 regexes | 10,040 / 10,006 | 100 % | 0.3 / 0.3 µs | 1.7 / 1.9 µs | 2.2 / 2.5 µs |
+| 60,000 short texts that nothing filters (`a*b*c*d^`) | all | 9 % | 2.7 / 2.5 ms | 18 / 18 ms | 50 / 51 ms |
+| 10,000 texts of 60 separators that start alike | all | 5 % | < 0.1 µs | 0.1 µs | 248 / 129 ms |
+
+**With them**
+
+| Patterns | Kept | Ordinary name | Name of 240 bytes | Name of escaped bytes |
+| --- | --- | --- | --- | --- |
+| 114 public lists, and the Pi-hole list | as before | as before | as before | as before |
+| 60,000 short texts that nothing filters | 1,000 | 43 / 53 µs | 0.3 / 0.4 ms | 0.8 / 1.2 ms |
+| 10,000 texts of 60 separators | none | | | |
+| 10,000 texts of 8 separators that start alike | 1,000 | < 0.1 µs | 0.1 µs | 6.3 / 4.7 ms |
+| 61,000 texts with every piece of `http://www.` and `.com` | 4,000 | 40 / 41 µs, under `.com` 105 / 117 µs | 1.3 / 1.2 ms | 3.4 / 2.3 ms |
+
+**The limits, and the most in the two real sets**
+
+| Limit | Value | 114 lists | Pi-hole list |
+| --- | --- | --- | --- |
+| Patterns that nearly every name runs: no text of 3 bytes to search for first, or a piece of `http://www.` | 1,000 | 5 | 3 |
+| Patterns whose text to search for starts with the same 5 bytes | 1,000 | 84 | 102 |
+| Separators in one text | 8 | 1 | 0 |
+
+- Rules for every name (`*$denyallow=…`) count among the first. They take nothing of the budget.
+- Only rules that block are limited. An exception, or a rule of an allow bundle, always counts, since without
+  it an allowed name would be blocked.
+- The limits are for each start of a text. A list made for one name can hold 1,000 patterns for each of the
+  many starts in it: with those of 3, 4 and 5 bytes in `www.google.com`, a lookup of that name takes
+  0.8 / 1.0 ms, and other names cost nothing more.
+- The times are for stand-ins of the two real sets, with the same forms and lengths and other letters. The real
+  ones have the same costs and lose nothing by the limits either.
+- A smaller budget bounds no time. With 16 MiB the Pi-hole list keeps about 1,000 regexes, and 46,260 of the
+  short texts still fit.
+- A regex for a domain (`name\.com$`) is charged about 17 KiB and takes about 2 KiB on the edge, so half of
+  the Pi-hole list is over the budget, with or without the limits.
+- Not limited: regexes that the edge has to compile itself. 241 made to be slow fill the budget, cost an
+  ordinary name 0.1 ms and one of 240 bytes 1.6 s. The 114 lists have one or two such regexes.

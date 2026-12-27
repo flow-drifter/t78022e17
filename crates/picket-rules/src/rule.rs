@@ -648,10 +648,10 @@ impl PatternSpec {
         }
     }
 
-    /// True for a pattern that takes a part of a bundle's pattern budget
-    /// ([`crate::matcher::pattern_cost`]): not one that matches everything or nothing.
-    pub fn is_charged(&self) -> bool {
-        matches!(self.form, PatternForm::Text(_) | PatternForm::Regex(_))
+    /// True for a pattern that takes a place in a bundle, which [`crate::admission::Admission`] gives: not
+    /// one that matches nothing. One that matches everything costs nothing of the budget.
+    pub fn takes_place(&self) -> bool {
+        !matches!(self.form, PatternForm::Nothing)
     }
 }
 

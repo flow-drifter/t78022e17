@@ -1,0 +1,361 @@
+//! Which of a bundle's patterns it holds. Core's build, its reference matcher and its log replay all
+//! ask [`Admission`], pattern by pattern in the same order, so that they leave out the same ones. The
+//! edge gets only what the build kept.
+//!
+//! The pattern budget bounds memory, which says little about time: 60,000 short texts that nothing
+//! filters take 16 MiB and cost every lookup milliseconds. So what one lookup may have to run is counted
+//! too. The limits are about ten times what public lists hold (`docs/benchmarks/pattern-work.md`).
+//!
+//! They are only for rules that block ([`is_limited`]). Without an exception its block would stand, so an
+//! allowed name would be blocked.
+
+use std::collections::HashMap;
+use std::net::Ipv6Addr;
+
+use crate::matcher::{BundlePurpose, pattern_admission_limit};
+use crate::rule::{PatternForm, PatternSpec, Rule};
+
+/// The most patterns whose shortcuts start alike, with the same [`START`] bytes, and the most that nearly
+/// every name runs ([`group`]). This bounds what an ordinary name runs. One that a list is made for can
+/// hold many starts, each with its own patterns.
+pub const MAX_ALIKE: usize = 1000;
+const START: usize = 5;
+/// The shortest shortcut that keeps a pattern from running for most names.
+const SHORTEST: usize = 3;
+/// What shortcuts are looked for in begins so, for many names.
+const COMMON: &[u8] = b"http://www.";
+/// The most separators (`^`) in a text rule. A name of separators can nearly match a long run of them at
+/// each of its places.
+pub const MAX_SEPARATORS: usize = 8;
+
+/// The limit, besides the budget, that leaves a pattern out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WorkLimit {
+    /// [`MAX_SEPARATORS`].
+    Separators,
+    /// [`MAX_ALIKE`] that nearly every name runs.
+    Unfiltered,
+    /// [`MAX_ALIKE`] whose shortcuts start alike.
+    Alike,
+}
+
+/// What [`Admission::decide`] says of a pattern.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    /// The bundle holds it, at this cost.
+    Kept(usize),
+    /// The budget is used up.
+    OverBudget,
+    PastLimit(WorkLimit),
+    /// Its regex doesn't build.
+    TooLarge,
+}
+
+/// Decides one pattern after the other.
+#[derive(Clone, Debug)]
+pub struct Admission {
+    limit: usize,
+    used: usize,
+    /// A pattern didn't fit the budget: every later one is over it too.
+    full: bool,
+    /// The limited patterns kept, by their [`group`].
+    alike: HashMap<Option<Box<[u8]>>, usize>,
+}
+
+/// True for a rule that the limits count and may leave out: neither an exception nor a rule of an allow
+/// bundle.
+pub fn is_limited(purpose: BundlePurpose, rule: &Rule) -> bool {
+    purpose != BundlePurpose::Allow && !rule.is_exception()
+}
+
+/// The start of a pattern's shortcut, by which patterns are counted together; `None` where it has none, or one that most names hold. Of an IPv6
+/// address the whole, which only its own text holds: a list can have thousands in one network.
+pub fn group(spec: &PatternSpec) -> Option<&[u8]> {
+    let shortcut = spec.shortcut.as_deref()?;
+    let is_address = shortcut.parse::<Ipv6Addr>().is_ok();
+    let shortcut = shortcut.as_bytes();
+    if is_address {
+        return Some(shortcut);
+    }
+    let start = shortcut.get(..START).unwrap_or(shortcut);
+    let common = COMMON.windows(start.len().max(1)).any(|w| w == start);
+    (start.len() >= SHORTEST && !common).then_some(start)
+}
+
+impl Admission {
+    /// For a bundle with this pattern budget.
+    pub fn new(budget: usize) -> Admission {
+        Admission {
+            limit: pattern_admission_limit(budget),
+            used: 0,
+            full: false,
+            alike: HashMap::new(),
+        }
+    }
+
+    /// The same with room for any cost: what a larger budget would keep of the patterns still to come.
+    pub fn without_budget(&self) -> Admission {
+        Admission {
+            limit: usize::MAX,
+            full: false,
+            ..self.clone()
+        }
+    }
+
+    /// True once the budget is used up.
+    pub fn is_full(&self) -> bool {
+        self.full
+    }
+
+    /// Decides `spec`, one that takes a place ([`PatternSpec::takes_place`]). `cost` works out what it costs,
+    /// `None` when it doesn't build; it isn't asked for a pattern that is left out anyway. One that matches
+    /// every name is never over the budget. `limited`: [`is_limited`].
+    pub fn decide(
+        &mut self,
+        spec: &PatternSpec,
+        limited: bool,
+        cost: impl FnOnce() -> Option<usize>,
+    ) -> Decision {
+        if self.full && !matches!(spec.form, PatternForm::All) {
+            return Decision::OverBudget;
+        }
+        let separators = spec.source.bytes().filter(|b| *b == b'^').count();
+        if limited && matches!(spec.form, PatternForm::Text(_)) && separators > MAX_SEPARATORS {
+            return Decision::PastLimit(WorkLimit::Separators);
+        }
+        let group = group(spec).map(Box::from);
+        let alike = self.alike.get(&group).copied().unwrap_or(0);
+        if limited && alike >= MAX_ALIKE {
+            return Decision::PastLimit(match group {
+                Some(_) => WorkLimit::Alike,
+                None => WorkLimit::Unfiltered,
+            });
+        }
+        let Some(cost) = cost() else {
+            return Decision::TooLarge;
+        };
+        if self.used.saturating_add(cost) > self.limit {
+            self.full = true;
+            return Decision::OverBudget;
+        }
+        self.used = self.used.saturating_add(cost);
+        if limited {
+            self.alike.insert(group, alike.saturating_add(1));
+        }
+        Decision::Kept(cost)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::QueryCtx;
+    use crate::flags::Flags;
+    use crate::matcher::{BundleMatcher, Outcome, pattern_admission, pattern_cost};
+
+    fn rule(kind: &str, text: &str, flags: Flags) -> Rule {
+        Rule::from_stored("dns", kind, text, flags.bits(), "{}").unwrap()
+    }
+
+    fn read(line: &str) -> Rule {
+        use crate::classify::{Item, Line, classify_adblock_line};
+        match classify_adblock_line(line, false) {
+            Line::Items(items) => match items.into_iter().next() {
+                Some(Item::Rule(rule)) => rule,
+                other => panic!("{line}: {other:?}"),
+            },
+            Line::Skipped => panic!("{line}"),
+        }
+    }
+
+    fn block(text: &str) -> Rule {
+        rule("pattern", text, Flags::B_EXACT)
+    }
+
+    /// `n` texts without two bytes in a row to search for.
+    fn unfiltered(n: usize) -> Vec<Rule> {
+        let letter = |i: usize| char::from(b'a' + u8::try_from(i % 26).unwrap());
+        (0..n)
+            .map(|i| block(&format!("{}*{}*{}^", letter(i), letter(i / 26), letter(i / 676))))
+            .collect()
+    }
+
+    fn past(rules: &[Rule]) -> Vec<(usize, WorkLimit)> {
+        let budget = 224 << 20;
+        let admission = pattern_admission(BundlePurpose::Block, rules, budget);
+        assert!(admission.over_budget.is_empty() && admission.too_large.is_empty());
+        // The matcher leaves out the same.
+        let matcher = BundleMatcher::new(BundlePurpose::Block, rules.to_vec()).with_regex_budget(budget);
+        let places: Vec<usize> = admission.past_limits.iter().map(|p| p.0).collect();
+        assert_eq!(matcher.patterns_past_limits(), places);
+        admission.past_limits
+    }
+
+    #[test]
+    fn patterns_that_one_text_runs_are_counted() {
+        let mut rules = unfiltered(MAX_ALIKE);
+        // A regex without a shortcut counts too, one with a shortcut has a group of its own.
+        rules.push(block("||tracker*.example^"));
+        assert_eq!(past(&rules), []);
+        rules.push(rule("regex", "/^[a-z]?x$/", Flags::B_EXACT));
+        rules.push(block("z*z*z*z^"));
+        // A shortcut that most names hold keeps none of them out.
+        rules.extend(["co*z^", "||www.*z^", "http*z^"].map(block));
+        // One that repeats a pattern left out is left out with it, and one that repeats a kept one kept.
+        rules.push(block("z*z*z*z^"));
+        rules.push(rules[0].clone());
+        let n = MAX_ALIKE;
+        let left_out: Vec<_> = (n + 1..n + 7).map(|i| (i, WorkLimit::Unfiltered)).collect();
+        assert_eq!(past(&rules), left_out);
+
+        // Those whose shortcuts have five bytes at their start in common, whatever follows.
+        let mut rules: Vec<Rule> = (0..=n)
+            .map(|i| block(&format!("||track{i:04}*.example^")))
+            .collect();
+        rules.push(block("||tracing-ads*.example^"));
+        rules.push(rule("regex", "/^trackers\\./", Flags::B_EXACT));
+        assert_eq!(past(&rules), [(n, WorkLimit::Alike), (n + 2, WorkLimit::Alike)]);
+
+        // Addresses of one network start alike too, but none runs for another.
+        let addresses: Vec<Rule> = (0..n + 500)
+            .map(|i| block(&format!("||2001:db8::{i:x}^")))
+            .collect();
+        assert_eq!(past(&addresses), []);
+    }
+
+    #[test]
+    fn a_text_has_a_most_separators() {
+        let of = |n: usize| block(&format!("{}ads", "^001".repeat(n)));
+        assert_eq!(
+            past(&[of(MAX_SEPARATORS), of(MAX_SEPARATORS + 1)]),
+            [(1, WorkLimit::Separators)]
+        );
+        // In a regex that byte is an anchor or part of a class.
+        let regex = rule("regex", &format!("/^{}x/", "[^a]".repeat(20)), Flags::B_EXACT);
+        assert_eq!(past(&[regex]), []);
+    }
+
+    /// Without an exception its block would stand, so the limits leave out none, nor any rule of an allow
+    /// bundle, and none takes the place of a block.
+    #[test]
+    fn rules_that_allow_are_not_limited() {
+        let n = MAX_ALIKE + 1;
+        let of = |purpose, rules: &[Rule], name: &str, ctx: &QueryCtx<'_>| {
+            assert_eq!(pattern_admission(purpose, rules, 224 << 20).past_limits, []);
+            let matcher = BundleMatcher::new(purpose, rules.to_vec());
+            assert!(matcher.patterns_past_limits().is_empty());
+            matcher.match_dotted(name, ctx).outcome
+        };
+        let any = QueryCtx::default();
+
+        // For every name, with a client each. The last keeps its answer.
+        let lines = (0..n).map(|i| format!("@@*$dnsrewrite,client=192.0.{}.{}", 2 + i / 250, 1 + i % 250));
+        let lines = std::iter::once("||x.example^$dnsrewrite=NXDOMAIN;;".to_string()).chain(lines);
+        let rules: Vec<Rule> = lines.map(|l| read(&l)).collect();
+        assert_eq!(rules.len(), n + 1);
+        let last = QueryCtx {
+            client_ip: Some(
+                format!("192.0.{}.{}", 2 + (n - 1) / 250, 1 + (n - 1) % 250)
+                    .parse()
+                    .unwrap(),
+            ),
+            ..QueryCtx::default()
+        };
+        assert_eq!(
+            of(BundlePurpose::Block, &rules, "x.example", &last),
+            Outcome::None
+        );
+        assert_ne!(of(BundlePurpose::Block, &rules, "x.example", &any), Outcome::None);
+
+        // Names left out of a scope, by texts that start alike.
+        let alike = |prefix: &str| -> Vec<Rule> {
+            (0..n)
+                .map(|i| read(&format!("{prefix}||track{i:04}*.shop.example^")))
+                .collect()
+        };
+        let mut rules = vec![read("||shop.example^")];
+        rules.extend(alike("@@"));
+        let name = format!("track{:04}x.shop.example", n - 1);
+        assert_eq!(of(BundlePurpose::LookupScope, &rules, &name, &any), Outcome::None);
+        assert_eq!(
+            of(BundlePurpose::LookupScope, &rules, "shop.example", &any),
+            Outcome::InScope
+        );
+
+        // Names an allow bundle allows, by a rule with `@@` and without.
+        for prefix in ["", "@@"] {
+            assert_eq!(
+                of(BundlePurpose::Allow, &alike(prefix), &name, &any),
+                Outcome::Allow
+            );
+        }
+
+        // Any number of exceptions leaves the blocks their places.
+        let mut rules = alike("@@");
+        rules.extend(alike("").drain(..MAX_ALIKE));
+        assert_eq!(past(&rules), []);
+        rules.push(read("||trackers*.shop.example^"));
+        assert_eq!(past(&rules), [(n + MAX_ALIKE, WorkLimit::Alike)]);
+        let separators = read(&format!("@@{}ads", "^001".repeat(MAX_SEPARATORS + 1)));
+        assert_eq!(past(&[separators]), []);
+    }
+
+    /// A rule for every name, of which a list can have any number with other conditions, runs for each. It has
+    /// a place after the budget has run out too.
+    #[test]
+    fn rules_for_every_name_are_counted() {
+        let every = |i: usize| {
+            let (kind, text) = [("pattern", "*"), ("regex", "/.*/")][i % 2];
+            let conditions = format!(r#"{{"denyallow":["n{i}.test"]}}"#);
+            Rule::from_stored("dns", kind, text, Flags::B_EXACT.bits(), &conditions).unwrap()
+        };
+        let mut rules: Vec<Rule> = (0..=MAX_ALIKE).map(every).collect();
+        assert_eq!(past(&rules), [(MAX_ALIKE, WorkLimit::Unfiltered)]);
+        rules.insert(0, block("||tracker*.example^"));
+        let admission = pattern_admission(BundlePurpose::Block, &rules, 1);
+        assert_eq!(admission.over_budget, [0]);
+        assert_eq!(admission.past_limits, [(MAX_ALIKE + 1, WorkLimit::Unfiltered)]);
+    }
+
+    /// What is left out by a limit takes nothing of the budget, and past the budget all is over it.
+    #[test]
+    fn a_pattern_left_out_costs_nothing() {
+        let specs: Vec<PatternSpec> = unfiltered(MAX_ALIKE + 1)
+            .iter()
+            .filter_map(Rule::pattern_spec)
+            .collect();
+        let cost = |s: &PatternSpec| pattern_cost(s).unwrap();
+        let all: usize = specs[..MAX_ALIKE].iter().map(cost).sum();
+        let other = block("||tracker*.example^").pattern_spec().unwrap();
+        // The budget whose usable part holds just these and one more.
+        let budget = (all + cost(&other)).div_ceil(3) * 4;
+        let mut admission = Admission::new(budget);
+        for s in &specs[..MAX_ALIKE] {
+            assert_eq!(
+                admission.decide(s, true, || Some(cost(s))),
+                Decision::Kept(cost(s))
+            );
+        }
+        let asked = || panic!("its cost isn't needed");
+        assert_eq!(
+            admission.decide(&specs[MAX_ALIKE], true, asked),
+            Decision::PastLimit(WorkLimit::Unfiltered)
+        );
+        assert_eq!(admission.decide(&other, true, || None), Decision::TooLarge);
+        assert_eq!(
+            admission.decide(&other, true, || Some(cost(&other))),
+            Decision::Kept(cost(&other))
+        );
+        assert!(!admission.is_full());
+        let more = block("||banner*.example^").pattern_spec().unwrap();
+        assert_eq!(
+            admission.decide(&more, true, || Some(cost(&more))),
+            Decision::OverBudget
+        );
+        assert!(admission.is_full());
+        assert_eq!(
+            admission.decide(&specs[MAX_ALIKE], true, || None),
+            Decision::OverBudget
+        );
+    }
+}

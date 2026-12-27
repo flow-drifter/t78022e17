@@ -17,6 +17,7 @@
 //! - [`matcher`]: the reference matcher for one bundle (per query, or for any query as warn and
 //!   allow checks need); [`compile`]: key-level helpers for the compiler (folding, subsumption with
 //!   hot/cold parts, broad tests, probe set, PSL check).
+//! - [`admission`]: which patterns a bundle holds, by memory and by what a lookup has to run.
 //! - [`exclusion`]: a block bundle's exceptions, each on the blocks of its own feed.
 //! - [`browser`]: browser-list helpers (bundles.md §8): allow conversion, exact cancellation and
 //!   the names pruning checks.
@@ -43,6 +44,7 @@
 )]
 
 pub mod adguard;
+pub mod admission;
 pub mod analysis;
 pub mod badfilter;
 mod bare;

@@ -30,6 +30,7 @@ use aho_corasick::AhoCorasick;
 use serde::{Deserialize, Serialize};
 
 use crate::adguard::{MatchTarget, URL_PREFIX, shortcut_present};
+use crate::admission::{Admission, Decision, WorkLimit, is_limited};
 use crate::analysis::build_regex;
 use crate::badfilter::{BadfilterEffect, resolve, resolve_by_feed};
 use crate::entity::EntityExpansion;
@@ -176,6 +177,8 @@ struct PatternEntry {
     spec: PatternSpec,
     /// An exception (`@@`): admitted before every block pattern (#153 §6.7).
     allow: bool,
+    /// [`is_limited`].
+    limited: bool,
     /// The entry this one repeats ([`pattern_copies`]).
     copy_of: Option<usize>,
 }
@@ -224,6 +227,8 @@ pub struct PatternAdmission {
     /// Patterns whose regex doesn't build (over the NFA limit), among those tried: they match
     /// nothing (rule indices, bundle order).
     pub too_large: Vec<usize>,
+    /// Patterns past a limit on what a lookup runs: they match nothing (rule indices, bundle order).
+    pub past_limits: Vec<(usize, WorkLimit)>,
 }
 
 impl PatternAdmission {
@@ -241,6 +246,10 @@ impl PatternAdmission {
             left_out.extend(copies.iter().filter(|c| firsts.contains(c.1)).map(|c| *c.0));
             left_out.sort_unstable();
         }
+        let firsts: HashMap<usize, WorkLimit> = self.past_limits.iter().copied().collect();
+        let repeat = |(i, first): (&usize, &usize)| Some((*i, *firsts.get(first)?));
+        self.past_limits.extend(copies.iter().filter_map(repeat));
+        self.past_limits.sort_unstable();
         self
     }
 }
@@ -334,11 +343,9 @@ pub fn pattern_admission_of<F: Copy + Eq + std::hash::Hash>(
         .iter()
         .enumerate()
         .filter(|(i, r)| is_pattern(purpose, feeds.is_some(), r) && !copies.contains_key(i))
-        .filter_map(|(i, r)| pattern_entry(i, r))
+        .filter_map(|(i, r)| pattern_entry(purpose, i, r))
         .collect();
-    let admitted = admit_in_order(&patterns, pattern_admission_limit(budget), |spec| {
-        pattern_cost(spec).map(|c| ((), c))
-    });
+    let admitted = admit_in_order(&patterns, budget, |spec| pattern_cost(spec).map(|c| ((), c)));
     let rule = |pi: usize| patterns.get(pi).map(|p| p.rule);
     PatternAdmission {
         resident: admitted
@@ -349,6 +356,11 @@ pub fn pattern_admission_of<F: Copy + Eq + std::hash::Hash>(
         copies: Vec::new(),
         over_budget: admitted.over.into_iter().filter_map(rule).collect(),
         too_large: admitted.failed.into_iter().filter_map(rule).collect(),
+        past_limits: admitted
+            .past_limits
+            .into_iter()
+            .filter_map(|(pi, limit)| Some((rule(pi)?, limit)))
+            .collect(),
     }
     .with_copies(&copies)
 }
@@ -370,65 +382,65 @@ pub fn takes_part(purpose: BundlePurpose, by_feed: bool, r: &Rule) -> bool {
 }
 
 /// The entry of rule `i`, one that [`is_pattern`].
-fn pattern_entry(i: usize, r: &Rule) -> Option<PatternEntry> {
+fn pattern_entry(purpose: BundlePurpose, i: usize, r: &Rule) -> Option<PatternEntry> {
     r.pattern_spec().map(|spec| PatternEntry {
         rule: i,
         spec,
         allow: r.is_exception(),
+        limited: is_limited(purpose, r),
         copy_of: None,
     })
 }
 
 /// The resident-set rule ([`RegexCache`]): in admission order (the exceptions in bundle order,
 /// then every other pattern in bundle order, so a block pattern added to a bundle can never push
-/// an exception out of it: #153 §6.7), patterns that match everything or nothing, or failed to
-/// build, cost nothing and are skipped; each other one is built (`build` gives it and its cost, or
+/// an exception out of it: #153 §6.7), patterns that match nothing are skipped; each other one is built (`build` gives it and its cost, or
 /// `None` when it doesn't build, which records it in `failed`) and kept while the total fits
-/// `limit`; at the first that doesn't, it and every later pattern in that order are over the
-/// budget (not built). One that repeats an earlier one is passed over. Returns the resident patterns
+/// `budget`; at the first that doesn't, it and every later pattern in that order are over the
+/// budget (not built). Those past a limit on what a lookup runs aren't built either ([`Admission`]).
+/// One that repeats an earlier one is passed over. Returns the resident patterns
 /// (index, built value, cost) and those over the budget, each in bundle order.
 fn admit_in_order<T>(
     patterns: &[PatternEntry],
-    limit: usize,
+    budget: usize,
     mut build: impl FnMut(&PatternSpec) -> Option<(T, usize)>,
 ) -> Admitted<T> {
     let mut resident = Vec::new();
     let mut over = Vec::new();
     let mut failed = Vec::new();
-    let mut used = 0usize;
-    let mut full = false;
+    let mut past_limits = Vec::new();
+    let mut admission = Admission::new(budget);
     let order = patterns
         .iter()
         .enumerate()
         .filter(|(_, p)| p.allow)
         .chain(patterns.iter().enumerate().filter(|(_, p)| !p.allow));
     for (pi, p) in order {
-        if !p.spec.is_charged() || p.copy_of.is_some() {
+        if !p.spec.takes_place() || p.copy_of.is_some() {
             continue;
         }
-        if full {
-            over.push(pi);
-            continue;
+        let mut built = None;
+        let decision = admission.decide(&p.spec, p.limited, || {
+            let (t, cost) = build(&p.spec)?;
+            built = Some(t);
+            Some(cost)
+        });
+        match decision {
+            Decision::Kept(cost) => resident.extend(built.map(|t| (pi, t, cost))),
+            Decision::OverBudget => over.push(pi),
+            Decision::TooLarge => failed.push(pi),
+            Decision::PastLimit(limit) => past_limits.push((pi, limit)),
         }
-        let Some((t, cost)) = build(&p.spec) else {
-            failed.push(pi);
-            continue;
-        };
-        if used.saturating_add(cost) > limit {
-            full = true;
-            over.push(pi);
-            continue;
-        }
-        used = used.saturating_add(cost);
-        resident.push((pi, t, cost));
     }
     resident.sort_by_key(|r| r.0);
     over.sort_unstable();
     failed.sort_unstable();
+    past_limits.sort_unstable();
     Admitted {
         resident,
         over,
         failed,
+        past_limits,
     }
 }
 
@@ -440,6 +452,8 @@ struct Admitted<T> {
     over: Vec<usize>,
     /// Those that don't build.
     failed: Vec<usize>,
+    /// Those past a limit on what a lookup runs.
+    past_limits: Vec<(usize, WorkLimit)>,
 }
 
 /// The growth [`PatternRegex::is_match`] allows a lazy-DFA cache past its fresh size before it resets it.
@@ -563,6 +577,8 @@ struct RegexCache {
     failed: Vec<usize>,
     /// Patterns past the budget, in bundle order: they match nothing.
     over_budget: Vec<usize>,
+    /// Patterns past a limit on what a lookup runs, in bundle order: they match nothing.
+    past_limits: Vec<usize>,
     builds: u64,
 }
 
@@ -576,9 +592,8 @@ impl RegexCache {
         if self.admitted {
             return;
         }
-        let limit = pattern_admission_limit(self.budget);
         let mut builds = 0u64;
-        let admitted = admit_in_order(patterns, limit, |spec| {
+        let admitted = admit_in_order(patterns, self.budget, |spec| {
             let PatternForm::Regex(source) = &spec.form else {
                 return pattern_cost(spec).map(|cost| (None, cost));
             };
@@ -595,6 +610,7 @@ impl RegexCache {
         self.builds = self.builds.saturating_add(builds);
         self.over_budget = admitted.over;
         self.failed = admitted.failed;
+        self.past_limits = admitted.past_limits.into_iter().map(|p| p.0).collect();
         self.resident = admitted.resident.iter().map(|r| r.2).sum();
         self.growth = 0;
         let regexes = admitted.resident.into_iter();
@@ -603,10 +619,10 @@ impl RegexCache {
         self.admitted = true;
     }
 
-    /// True when text rule `pi` is resident.
-    fn holds_text(&mut self, pi: usize, patterns: &[PatternEntry]) -> bool {
+    /// True when `pi`, a pattern without a regex, is resident.
+    fn holds_unbuilt(&mut self, pi: usize, patterns: &[PatternEntry]) -> bool {
         self.admit(patterns);
-        self.over_budget.binary_search(&pi).is_err()
+        self.over_budget.binary_search(&pi).is_err() && self.past_limits.binary_search(&pi).is_err()
     }
 
     /// The regex of resident pattern `pi`; `None` when it isn't resident (over the NFA limit or past
@@ -806,7 +822,7 @@ impl BundleMatcher {
                         continue;
                     }
                     // The same filter as `pattern_admission`, so both see one pattern list.
-                    if let Some(mut p) = pattern_entry(i, r) {
+                    if let Some(mut p) = pattern_entry(purpose, i, r) {
                         p.copy_of = copies.get(&i).and_then(|first| entry_of.get(first)).copied();
                         entry_of.insert(i, patterns.len());
                         patterns.push(p);
@@ -941,6 +957,11 @@ impl BundleMatcher {
     /// those built (patterns past the budget aren't built): they match nothing either.
     pub fn patterns_too_large(&self) -> Vec<usize> {
         self.dropped(|c| c.failed.clone())
+    }
+
+    /// The rules whose pattern is past a limit on what a lookup runs ([`Admission`]).
+    pub fn patterns_past_limits(&self) -> Vec<usize> {
+        self.dropped(|c| c.past_limits.clone())
     }
 
     fn dropped(&self, f: impl Fn(&RegexCache) -> Vec<usize>) -> Vec<usize> {
@@ -1286,11 +1307,12 @@ impl BundleMatcher {
                 MatchTarget::Host => text,
                 MatchTarget::HttpHost => url.as_str(),
             };
+            // Asked last: the first to ask has every regex built.
+            let is_held = || self.provider.is_some() || self.regexes().holds_unbuilt(held, &self.patterns);
             let source = match &p.spec.form {
-                PatternForm::Text(t) => Err(t.is_match(hay.as_bytes())
-                    && (self.provider.is_some() || self.regexes().holds_text(held, &self.patterns))),
+                PatternForm::Text(t) => Err(t.is_match(hay.as_bytes()) && is_held()),
                 PatternForm::Regex(source) => Ok(source),
-                PatternForm::All => Err(true),
+                PatternForm::All => Err(!p.limited || is_held()),
                 PatternForm::Nothing => Err(false),
             };
             let hit = if let Err(hit) = source {
