@@ -2967,6 +2967,9 @@ pub async fn watch_once(state: &SharedState) -> CoreResult<()> {
     let settings = state.settings();
     let now = state.clock.now();
     let hour_ago = crate::util::ts(&(now - jiff::SignedDuration::from_hours(1)));
+    // Repairs dated ahead raise nothing. They hold an open alert until their dates are sure to be wrong.
+    let latest = crate::util::ts(&crate::clock::latest(now));
+    let wrong_after = crate::util::ts(&state.clock.wrong_after());
     // The events of these times may not have come yet: too few of them end no alert then.
     let repairs_missing = crate::logs::room::may_miss(state, Duration::from_secs(3600)).await;
     let refusals_missing = crate::logs::room::may_miss(state, TLS_REFUSED_QUIET).await;
@@ -2992,18 +2995,20 @@ pub async fn watch_once(state: &SharedState) -> CoreResult<()> {
         {
             tracing::warn!(edge = %id, error = %e, "condition threshold check failed");
         }
-        let (id2, hour) = (id.clone(), hour_ago.clone());
-        let repairs: i64 = state
+        let dates = [id.clone(), hour_ago.clone(), latest.clone(), wrong_after.clone()];
+        let (repairs, dated_ahead): (i64, i64) = state
             .db
             .read(move |c| {
                 Ok::<_, CoreError>(c.query_row(
-                    "SELECT count(*) FROM edge_events WHERE edge_id = ?1 AND kind = 'rules_repaired' AND at >= ?2",
-                    params![id2, hour],
-                    |r| r.get(0),
+                    "SELECT coalesce(sum(at <= ?3), 0), coalesce(sum(at > ?3 AND at <= ?4), 0) FROM edge_events
+                     WHERE edge_id = ?1 AND kind = 'rules_repaired' AND at >= ?2",
+                    dates,
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )?)
             })
             .await?;
-        if repairs > FW_REPAIRS_PER_HOUR || !repairs_missing {
+        let ended = !repairs_missing && repairs + dated_ahead <= FW_REPAIRS_PER_HOUR;
+        if repairs > FW_REPAIRS_PER_HOUR || ended {
             fw_repairs_alert(state, id, &def.name, repairs).await;
         }
         if let Err(e) = crash_loop_tick(state, id).await {

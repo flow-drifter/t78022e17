@@ -2268,3 +2268,38 @@ async fn a_refused_batch_ends_no_alert_of_an_edge() {
         assert_eq!(alert_open(&c, &key).await, open, "{minutes}");
     }
 }
+
+/// Repairs dated while core's clock ran ahead neither raise `edge_fw_repairs` with the next one nor keep it
+/// open until then.
+#[tokio::test(flavor = "multi_thread")]
+async fn repairs_dated_ahead_count_for_no_alert() {
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(plain(), &time).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let key = format!("edge_fw_repairs:{}", a.id);
+    let date = async |at: Timestamp| {
+        let set = move |db: &mut rusqlite::Connection| {
+            Ok::<_, anyhow::Error>(db.execute("UPDATE edge_events SET at = ?1", [ts(at)])?)
+        };
+        c.state.db.write(set).await.unwrap();
+    };
+    let ahead = time.now() + jiff::SignedDuration::from_hours(240);
+    assert_eq!(a.post_logs(&repaired(time.now(), 1..11)).await.status(), 200);
+    date(ahead).await;
+    assert_eq!(a.post_logs(&repaired(time.now(), 11..12)).await.status(), 200);
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(!alert_open(&c, &key).await);
+
+    date(time.now()).await;
+    assert_eq!(a.post_logs(&repaired(time.now(), 12..13)).await.status(), 200);
+    assert!(alert_open(&c, &key).await);
+    date(ahead).await;
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(
+        alert_open(&c, &key).await,
+        "the clock may be the one that is wrong"
+    );
+    time.advance(Duration::from_secs(3600));
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(!alert_open(&c, &key).await);
+}
