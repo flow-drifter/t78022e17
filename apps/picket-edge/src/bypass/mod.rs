@@ -3644,18 +3644,23 @@ impl Bypass {
         };
         let _g = self.ops.lock().await;
         let stored = edge.allows.snapshot();
-        let Some(stored_a) = stored.allows.iter().find(|x| x.allow_id == id).cloned() else {
-            // Ended meanwhile: the new entries go, except where another of the device's allows
-            // lists them now.
-            let listed: std::collections::HashSet<FwKey> = stored
-                .allows
-                .iter()
-                .filter(|x| x.device == a.device)
-                .flat_map(allow_keys)
-                .collect();
-            let mut keys = Self::device_keys_of(&a.device, &outcomes.newly_granted);
-            keys.retain(|(_, k)| !listed.contains(&k.unscoped()));
-            revoke_each(edge, &keys);
+        let stored_a = stored.allows.iter().find(|x| x.allow_id == id).cloned();
+        // What was tried and no allow of the device lists goes: all of it if the allow ended
+        // meanwhile, else what wasn't granted. A request for the same destination that failed after
+        // this one may have put this one's entry back.
+        let ours = stored.allows.iter().filter(|x| x.device == a.device);
+        let mut kept: std::collections::HashSet<FwKey> = ours.flat_map(allow_keys).collect();
+        if stored_a.is_some() {
+            let granted = Self::device_keys_of(&a.device, &outcomes.newly_granted);
+            kept.extend(granted.iter().map(|(_, k)| k.unscoped()));
+        }
+        let mut tried = allow_keys(&StoredAllow {
+            addresses: current.iter().map(ToString::to_string).collect(),
+            ..a.clone()
+        });
+        tried.retain(|k| !kept.contains(k));
+        edge.fw.revoke_allow(&a.device, &tried);
+        let Some(stored_a) = stored_a else {
             return true;
         };
         let mut n = stored_a.clone();
@@ -9493,6 +9498,88 @@ pub(crate) mod tests {
             "both keys follow the extension: {old_exp} vs {new_exp}"
         );
         assert!(edge.fw.holds_allow(dev, &new_key));
+    }
+
+    /// A retry opens an address the allow doesn't list yet. Meanwhile the allow ends, and the device
+    /// asks for the destination again. Both requests fail, the newer one last: it puts back what it
+    /// found, the ended allow's entry, which no later revoke would name. The retry closes it.
+    #[tokio::test]
+    async fn an_address_a_retry_tried_in_vain_does_not_stay_open_for_an_ended_allow() {
+        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:79").unwrap();
+        let dev = "aa:bb:cc:dd:ee:79";
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        let src_new: IpAddr = "192.168.1.20".parse().unwrap();
+        let dst: IpAddr = "93.184.216.184".parse().unwrap();
+        let cfg = test_bypass_cfg(true, true);
+        let (_dir, edge, bypass, rt_on) = build_offline_test_edge_with_fw_tuning(
+            &cfg,
+            crate::firewall::FwTuning {
+                allow_ack: Duration::from_secs(30),
+                ..crate::firewall::FwTuning::default()
+            },
+        );
+        let mut backend = edge
+            .fw
+            .enable_manual_backend_for_test(&cfg, &br0_ingress(&edge, &cfg))
+            .expect("manual backend available");
+        edge.dns.interfaces.set_with_local_uncertainty(br0_table(), false);
+        edge.neighbours.replace_on(&on_br0(&[(src, mac), (src_new, mac)]));
+        let now = Timestamp::from_second(Timestamp::now().as_second()).unwrap();
+        edge.allows
+            .upsert(test_ip_allow("a-old", dev, src, dst, now, 1800))
+            .unwrap();
+        seed_initial_grants(&edge, &mut backend, dev, src, &[(dst, 1800)]).await;
+        let (old_key, new_key) = (v4_pair_key(src, dst), v4_pair_key(src_new, dst));
+
+        let (b, e) = (Arc::clone(&bypass), Arc::clone(&edge));
+        let retry = tokio::spawn(async move { b.retry_timed_out_expansions(&e).await });
+        let tried = backend.recv().await.unwrap();
+        assert!(tried.is_ensure() && tried.key() == new_key);
+
+        bypass.revoke(&edge, &["a-old".into()], "core").await.unwrap();
+        let closed = backend.recv().await.unwrap();
+        assert!(closed.is_delete() && closed.key() == old_key);
+        closed.ack_ok();
+
+        let entry = AllowEntry {
+            allow_id: None,
+            block_id: None,
+            ip: Some(dst.to_string()),
+            expires_at: now.as_second() + 900,
+            subdomains: None,
+        };
+        let (b, e, rt) = (Arc::clone(&bypass), Arc::clone(&edge), Arc::clone(&rt_on));
+        let again = tokio::spawn(async move {
+            let key = DeviceKey::Mac(mac);
+            b.change(&e, &rt, &key, (src, None), vec![entry], false, "extension")
+                .await
+        });
+        let mut asked = Vec::new();
+        while asked.len() < 2 {
+            let op = backend.recv().await.unwrap();
+            assert!(op.is_ensure());
+            asked.push(op);
+        }
+        // The retry takes its failure first, and then waits for its turn behind the newer request.
+        tried.ack_failed("permission");
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!retry.is_finished() && !again.is_finished());
+        for op in asked {
+            op.ack_failed("permission");
+        }
+        while !(retry.is_finished() && again.is_finished()) {
+            if let Ok(Some(op)) = tokio::time::timeout(Duration::from_millis(20), backend.recv()).await {
+                op.ack_ok();
+            }
+        }
+        assert!(again.await.unwrap().is_err());
+        retry.await.unwrap();
+        assert!(edge.allows.list().is_empty());
+        for k in [old_key, new_key] {
+            assert_eq!(edge.fw.live_exp(&k), None, "{k:?}");
+        }
     }
 
     /// In a multi-allow re-check, an earlier allow provisionally settled into `changes` is
