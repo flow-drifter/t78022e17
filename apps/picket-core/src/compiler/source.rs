@@ -1114,6 +1114,17 @@ pub fn reference_matcher(purpose: BundlePurpose, rows: &[Row]) -> BundleMatcher 
     matcher_by_feed(purpose, rules, &row_feeds(rows))
 }
 
+/// True when the order of the `$dnsrewrite` rules that `r` applied can change its answer. `m`, which
+/// gave it, has the bundle's order only with [`BundleMatcher::with_rewrite_orders`].
+pub(crate) fn rewrite_order_decides(m: &BundleMatcher, r: &picket_rules::MatchResult) -> bool {
+    use picket_rules::matcher::{OverriddenBy, Role};
+    let applied = r
+        .matches
+        .iter()
+        .filter(|m| m.role != Role::Overridden(OverriddenBy::Badfilter));
+    m.rewrite_order_matters(applied.map(|m| m.rule))
+}
+
 /// [`reference_matcher`] over bare rules, `feeds[i]` telling `rules[i]`'s feed from the others'.
 pub fn matcher_by_feed<F: Copy + Eq + Hash>(
     purpose: BundlePurpose,
