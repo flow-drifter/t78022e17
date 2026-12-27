@@ -296,6 +296,38 @@ async fn a_new_feeds_import_stores_only_into_the_feed_it_created() {
     }
 }
 
+/// An import into a new manual feed whose client goes away once its feed is created still stores
+/// its file: no empty feed is left behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_feeds_import_is_finished_without_its_client() {
+    use picket_core::feeds::transfer::{self, ImportBody, QuerySettings, Target};
+    let c = core_with(None).await;
+    let id = "left";
+    // The import creates its feed, then waits to store the file, as behind another save.
+    let saves = c.state.feeds.save_lock(id).lock_owned().await;
+    let state = c.state.clone();
+    let request = tokio::spawn(async move {
+        let target = Target::NewManual {
+            id: Some(id.into()),
+            name: None,
+            settings: QuerySettings {
+                format: Some(FeedFormat::Plain),
+                ..Default::default()
+            },
+        };
+        let body = axum::body::Body::from("a.example\n");
+        let actor = picket_core::config::Actor::ui(None);
+        transfer::import(&state, target, ImportBody::File, body, None, actor).await
+    });
+    wait_until("the feed created", || async { c.state.feeds.def(id).is_some() }).await;
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    drop(saves);
+    runs_done(&c, id, 1).await;
+    let file = get_json(&c, &format!("/feeds/{id}/file")).await;
+    assert_eq!(file["content"], "a.example\n");
+}
+
 /// #136: an import into a new manual feed stores its file only while the feed it created reads
 /// files as created: an edit of its format after it was created and before its file is stored
 /// refuses the import (`409`), storing nothing; a rename meanwhile is fine.
