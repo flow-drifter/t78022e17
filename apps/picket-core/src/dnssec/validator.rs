@@ -1014,6 +1014,16 @@ fn leave_out_surplus(m: &mut Message) {
     }
 }
 
+/// Leaves the NSEC and NSEC3 records out of `m`, an answer that has data of the question's type and none from a
+/// wildcard. Such an answer needs no proof. Some resolvers send the one that a zone in it is unsigned, and it
+/// would be judged as a denial of the answer. A DS keeps it: that proof says whether there is one.
+fn leave_out_unneeded_proofs(m: &mut Message, qtype: RecordType) {
+    let data = qtype != RecordType::DS && m.answers.iter().any(|r| r.record_type() == qtype);
+    if data && !m.answers.iter().any(of_wildcard) {
+        m.authorities.retain(|r| !is_proof(r));
+    }
+}
+
 /// What the reply `m` to an NS query for `name` says about a zone that starts there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cut {
@@ -1157,6 +1167,7 @@ impl Adapter {
         let mut resp =
             DnsResponse::from_buffer(wire).map_err(|e| self.fail(format!("a malformed answer: {e}")))?;
         leave_out_surplus(&mut resp);
+        leave_out_unneeded_proofs(&mut resp, q.query_type());
         let now = || clock_secs(&self.shared.clock);
         let at = match of {
             Of::Logged => logged_time(),
@@ -4485,6 +4496,37 @@ mod tests {
         assert_eq!(answered(address, nx, vec![end(0)]), ["h0.test. A", "h0.test. A"]);
         let loops = vec![cname("h0.test.", "h1.test."), cname("h1.test.", "h0.test.")];
         assert_eq!(answered(address, ok, loops), ["h0.test. CNAME", "h1.test. CNAME"]);
+    }
+
+    #[test]
+    fn a_proof_beside_data_that_needs_none_is_left_out() {
+        let proof = r(
+            "a.test.",
+            RData::DNSSEC(DNSSECRData::NSEC(NSEC::new(n("b.test."), [RecordType::NS]))),
+        );
+        let left_for = |qtype, answers: Vec<Record>| {
+            let (_, mut m) = msg("a.test.", qtype, ResponseCode::NoError, answers);
+            m.authorities = vec![proof.clone(), sig("a.test.", RecordType::NSEC, "test.", 2)];
+            leave_out_unneeded_proofs(&mut m, qtype);
+            m.authorities.len()
+        };
+        let left = |answers| left_for(RecordType::A, answers);
+        assert_eq!(left(vec![a("a.test.")]), 0);
+        assert_eq!(left(vec![cname("a.test.", "b.test."), a("b.test.")]), 0);
+        // A wildcard's data, a denial and a DS need theirs.
+        let ds = hickory_net::proto::dnssec::rdata::DS::new(
+            1,
+            Algorithm::ED25519,
+            hickory_net::proto::dnssec::DigestType::SHA256,
+            vec![0; 32],
+        );
+        let ds = RData::DNSSEC(DNSSECRData::DS(ds));
+        assert_eq!(left_for(RecordType::DS, vec![r("a.test.", ds)]), 2);
+        assert_eq!(
+            left(vec![a("a.test."), sig("a.test.", RecordType::A, "test.", 1)]),
+            2
+        );
+        assert_eq!(left(vec![cname("a.test.", "b.test.")]), 2);
     }
 
     #[test]
