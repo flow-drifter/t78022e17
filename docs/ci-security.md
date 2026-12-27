@@ -57,7 +57,7 @@ elevated access only where needed (unselected jobs skip before allocating a runn
 
 - `security-events: write`: only the SARIF-uploading jobs — the three CodeQL jobs in `codeql.yml`
   (`contents: read`, `actions: read`, `security-events: write`), `sonar-sarif.yml` `sync`
-  (`contents: read`, `security-events: write`), and `scorecard.yml` `analysis`
+  and `semgrep.yml` `scan` (`contents: read`, `security-events: write`), and `scorecard.yml` `analysis`
   (`contents: read`, `actions: read`, `checks: read`, `issues: read`, `pull-requests: read`,
   `statuses: read`, `security-events: write`).
 - The `decision` job in `dependency-changes.yml` uses `issues: write` and `pull-requests: write`
@@ -106,7 +106,8 @@ maintains those pins. Tool binaries (`cargo-machete`, `cargo-hawk`, `cargo-deny`
 `cargo-nextest`, `cargo-llvm-cov`, `cargo-auditable`, `typos`, `zizmor`, `shellcheck`,
 `actionlint`, `hadolint`, `osv-scanner`, `ruff`, and `uv`) are downloaded at pinned versions and checked
 against pinned SHA-256 sums (`scripts/install-ci-tool.sh`). `scripts/ci-versions.env` pins Zig,
-`cargo-deb` and the browser tests' image, and `scripts/renovate-image.env` pins Renovate's.
+`cargo-deb` and the browser tests' image, `scripts/renovate-image.env` pins Renovate's, and
+`scripts/semgrep-image.env` Semgrep's.
 `scripts/check-deny.sh` enforces advisories, licenses, bans and sources on the root workspace plus
 licenses and sources on all secondary Rust workspaces (`fuzz/*`, `tools/workload`,
 `fixtures/provider-workspace`), and `scripts/check-updater-deps.sh` enforces the privileged binary
@@ -160,6 +161,21 @@ Bugs, and Code Smells) into the same page under the `SonarQube Cloud` tool
   alert does, so dismiss that one if a finding has both. Security Hotspots remain in SonarQube
   Cloud.
 
+## Semgrep
+
+`.github/workflows/semgrep.yml` scans `main` on every push and weekly with Semgrep's public default
+rules (`p/default`), and uploads the results to **Security → Code scanning** under the `Semgrep OSS`
+tool (`category: semgrep`). It needs no token. Findings don't fail it. The rules aren't pinned, so an
+alert can appear without a change here.
+
+The Semgrep GitHub app scans separately: `main` every few days and each pull request's diff. It adds
+Semgrep's own Pro rules and its supply-chain advisories, and shows its results as pull request comments
+and at semgrep.dev. The two don't share dismissals. Its Pro rule for path traversal is written for the
+Actix web framework and takes every function parameter as untrusted input: of 154 reports in December
+2026, three lines were real faults (#2669, #2671).
+
+Dismiss an invalid alert in GitHub, with the reason. It stays dismissed while the flagged line does.
+
 ## Dependency updates and review
 
 `.github/dependabot.yml` checks weekly (Mondays) for version updates to:
@@ -195,7 +211,7 @@ two never open a pull request for the same version:
 - The tools in `scripts/install-ci-tool.sh`, with their SHA-256 sums. cargo-deny is updated by hand,
   because Renovate 45 gets its sum wrong. The daily dependency health check reports new versions.
 - Zig and cargo-deb in `scripts/ci-versions.env`, and Renovate's own image in
-  `scripts/renovate-image.env`.
+  `scripts/renovate-image.env`. Semgrep's image in `scripts/semgrep-image.env`.
 - Playwright's image in `scripts/ci-versions.env`, always together with `@playwright/test` and `playwright-core`.
   `browser-extension/test/ci.test.ts` rejects a mismatch. A security update of those two packages
   still comes from Dependabot, and then needs the image changed in the same PR.

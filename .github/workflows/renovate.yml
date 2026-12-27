@@ -12,6 +12,7 @@ on:
       - .github/workflows/renovate.yml
       - scripts/ci-versions.env
       - scripts/renovate-image.env
+      - scripts/semgrep-image.env
       - scripts/install-ci-tool.sh
 permissions:
   contents: read
@@ -59,7 +60,7 @@ jobs:
             | [.depName, .currentValue, ([.updates[]?.newValue] | join(" ")), ([.warnings[]?.message] | join(" ")), .skipReason // ""]
             | @tsv' "$RUNNER_TEMP/renovate/report.json" | tee "$RUNNER_TEMP/versions.tsv"
           # A version it can't find or look up would silently get no updates.
-          for dep in cargo-deb zig renovate/renovate mcr.microsoft.com/playwright @playwright/test playwright-core \
+          for dep in cargo-deb zig renovate/renovate semgrep/semgrep mcr.microsoft.com/playwright @playwright/test playwright-core \
             $(sed -n 's|.*url="https://github.com/\([^/]*/[^/]*\)/.*|\1|p' scripts/install-ci-tool.sh | grep -v /cargo-deny | sort -u); do
             awk -F '\t' -v dep="$dep" '$1 == dep { found = 1; if ($4 $5 != "") exit 1 } END { if (!found) exit 1 }' "$RUNNER_TEMP/versions.tsv" ||
               { echo "::error::Renovate can't look up $dep"; exit 1; }
