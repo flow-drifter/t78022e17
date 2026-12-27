@@ -26,7 +26,7 @@
 //!   a probe slot the attempt held goes back. So does an attempt refused while the transport backs
 //!   off from a failed connect (that connect already counted), and a timeout that says no more
 //!   about the upstream than is known already ([`Breaker::timed_out`]). With every breaker of a group
-//!   open, a query is refused only when it fails fast ([`ResolveRequest::fail_fast`]). A
+//!   open, a query is refused only when it fails fast ([`places::Asker::fail_fast`]). A
 //!   group whose upstreams are all unhealthy for 30 s holds `upstream_down` (key: the group). An
 //!   upstream is healthy while its breaker is closed:
 //!   a half-open one takes a query as its probe but counts as unhealthy until that probe
@@ -48,6 +48,7 @@
 //!   member, is refused: its queries fail, never go direct.
 
 pub mod doh;
+pub mod places;
 pub mod route;
 #[cfg(test)]
 mod route_tests;
@@ -81,6 +82,7 @@ use picket_wire::{AnswerLimits, Invalid, ScrubbedAnswer, SentQuery, WireName};
 use super::trace::Trace;
 use crate::conditions::Conditions;
 use crate::metrics::{Metrics, UpstreamCounters};
+use places::Asker;
 use std::sync::PoisonError;
 use transport::{Endpoint, Transport, TxError};
 
@@ -428,8 +430,7 @@ pub struct ResolveRequest {
     pub exclude: Option<Arc<str>>,
     /// An answer carrying EDE 3 fails its upstream (for a client that set DO).
     pub reject_stale: bool,
-    /// While the group is down it fails at once instead of waiting for an upstream.
-    pub fail_fast: bool,
+    pub asker: Asker,
 }
 
 /// A checked and scrubbed upstream answer.
@@ -840,7 +841,7 @@ impl UpstreamPool {
             }
             // First one that is due for a probe: it may work again.
             let due = choose(false, BREAKER_OPEN_GROUP_DOWN);
-            if req.fail_fast {
+            if req.asker.fail_fast {
                 return due;
             }
             due.or_else(|| choose(true, BREAKER_OPEN_GROUP_DOWN))
@@ -947,6 +948,11 @@ impl UpstreamPool {
         let limits = *limits;
         let attempt_timeout = self.attempt_timeout;
         let hedge = matches!(kind, AttemptKind::Hedge);
+        let asker = if hedge {
+            req.asker.hedge()
+        } else {
+            req.asker.clone()
+        };
         let fut: AttemptFut = Box::pin(Self::run_attempt(
             guard,
             qname,
@@ -955,6 +961,7 @@ impl UpstreamPool {
             do_up,
             cd,
             reject_stale,
+            asker,
             hedge,
             limits,
             attempt_timeout,
@@ -978,6 +985,7 @@ impl UpstreamPool {
         do_up: bool,
         cd: bool,
         reject_stale: bool,
+        asker: Asker,
         hedge: bool,
         limits: AnswerLimits,
         attempt_timeout: Duration,
@@ -991,6 +999,7 @@ impl UpstreamPool {
             do_up,
             cd,
             reject_stale,
+            asker,
             hedge,
             &limits,
             attempt_timeout,
@@ -1014,6 +1023,7 @@ impl UpstreamPool {
         do_up: bool,
         cd: bool,
         reject_stale: bool,
+        asker: Asker,
         hedge: bool,
         limits: &AnswerLimits,
         attempt_timeout: Duration,
@@ -1045,7 +1055,7 @@ impl UpstreamPool {
         let start = Instant::now();
         let raw = u
             .transport
-            .query_leg(&buf[..n], attempt_timeout, u.rtt.p99())
+            .query_leg(&buf[..n], attempt_timeout, u.rtt.p99(), asker)
             .await;
         let rtt = start.elapsed();
         let (raw, stream_leg) = match raw {
@@ -1378,7 +1388,10 @@ mod tests {
             }
         };
         let fast = ResolveRequest {
-            fail_fast: true,
+            asker: Asker {
+                fail_fast: true,
+                ..Asker::default()
+            },
             ..request(&pool)
         };
         let pick = || pool.pick(&fast, &HashSet::new(), Instant::now());
@@ -1414,7 +1427,10 @@ mod tests {
             let key = DeviceKey::Mac([2, 0, 0, 0, 0, device]);
             let slot = limiter.admit(key.clone(), 100, 64, now).ok()?;
             let req = ResolveRequest {
-                fail_fast: limiter.is_busy(&key, 64),
+                asker: Asker {
+                    fail_fast: limiter.inflight(&key).load(Relaxed) > 64 / 4,
+                    ..Asker::default()
+                },
                 ..request(&pool)
             };
             Some((req, Arc::new(slot)))
@@ -1565,7 +1581,7 @@ mod tests {
             cd: false,
             exclude: None,
             reject_stale: false,
-            fail_fast: false,
+            asker: Asker::default(),
         }
     }
 
@@ -2000,7 +2016,7 @@ mod tests {
                     cd: false,
                     exclude: None,
                     reject_stale: false,
-                    fail_fast: false,
+                    asker: Asker::default(),
                 };
                 let answer = pool.resolve(&r).await;
                 answer.map(|a| a.upstream.to_string()).map_err(|f| f.cause)

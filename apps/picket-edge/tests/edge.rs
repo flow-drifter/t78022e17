@@ -2414,7 +2414,7 @@ async fn a_routed_group_restarts_offline_and_follows_a_credential_rotation() {
                 cd: false,
                 exclude: None,
                 reject_stale: false,
-                fail_fast: false,
+                asker: Default::default(),
             };
             pool.resolve(&req).await.is_ok()
         }
@@ -2524,7 +2524,7 @@ async fn a_waiting_config_leaves_the_running_one_its_secrets() {
                 cd: false,
                 exclude: None,
                 reject_stale: false,
-                fail_fast: false,
+                asker: Default::default(),
             };
             pool.resolve(&req).await.is_ok()
         }

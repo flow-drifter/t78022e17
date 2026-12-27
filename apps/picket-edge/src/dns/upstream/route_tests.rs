@@ -18,6 +18,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
 
+use super::places::Asker;
 use super::{BREAKER_FAILURES, BREAKER_OPEN_MAX, ResolveRequest, Upstream, UpstreamPool, doh};
 use crate::conditions::Conditions;
 use crate::metrics::Metrics;
@@ -343,7 +344,7 @@ pub(super) fn ask(pool: &UpstreamPool, group: &str) -> ResolveRequest {
         cd: false,
         exclude: None,
         reject_stale: false,
-        fail_fast: false,
+        asker: Asker::default(),
     }
 }
 
@@ -561,7 +562,10 @@ async fn breaker_admission_and_probes_are_scoped_to_the_route() {
     }
     let tried = std::collections::HashSet::new();
     let fast = ResolveRequest {
-        fail_fast: true,
+        asker: Asker {
+            fail_fast: true,
+            ..Asker::default()
+        },
         ..ask(&pool, "routed")
     };
     assert!(

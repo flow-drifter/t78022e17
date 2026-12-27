@@ -36,8 +36,9 @@ use rustls::ClientConfig;
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 
+use super::places::{Asker, Places};
 use super::route::{Opened, Route};
 use super::transport::{TxError, question_matches};
 use std::sync::PoisonError;
@@ -145,7 +146,7 @@ pub struct StreamTransport {
     conn: Mutex<Option<Arc<Conn>>>,
     connect_lock: Arc<tokio::sync::Mutex<()>>,
     backoff: Mutex<Backoff>,
-    slots: Semaphore,
+    places: Arc<Places>,
 }
 
 impl StreamTransport {
@@ -165,7 +166,7 @@ impl StreamTransport {
                 next_allowed: None,
                 delay: BACKOFF_MIN,
             }),
-            slots: Semaphore::new(MAX_INFLIGHT),
+            places: Places::new(MAX_INFLIGHT),
         }
     }
 
@@ -294,15 +295,15 @@ impl StreamTransport {
         msg: &[u8],
         timeout: Duration,
         p99: Option<Duration>,
+        asker: Asker,
     ) -> Result<Vec<u8>, TxError> {
         if msg.len() < 12 || msg.len() > picket_wire::MAX_MESSAGE {
             return Err(TxError::Transport("query size".into()));
         }
         let deadline = Instant::now() + timeout;
-        let _slot = tokio::time::timeout_at(deadline.into(), self.slots.acquire())
+        let _place = tokio::time::timeout_at(deadline.into(), self.places.take(asker))
             .await
-            .map_err(|_| TxError::Timeout)?
-            .map_err(|_| TxError::Transport("closed".into()))?;
+            .map_err(|_| TxError::Timeout)?;
         let mut retried = false;
         loop {
             let conn = self.connection(deadline).await?;
@@ -394,7 +395,8 @@ where
         }
         let idle_at = tokio::time::Instant::now() + IDLE_CLOSE.saturating_sub(conn.idle_for());
         tokio::select! {
-            cmd = rx.recv(), if pending.len() < MAX_INFLIGHT => {
+            // Those whose caller gave up stay until the next sweep: they mustn't hold up the others.
+            cmd = rx.recv(), if pending.len() < 2 * MAX_INFLIGHT => {
                 let Some(Cmd { mut msg, reply }) = cmd else { break ("dropped", None) };
                 let mut id: u16 = rand::random();
                 let mut tries = 0;
@@ -772,7 +774,9 @@ mod tests {
         *t.conn.lock().unwrap() = Some(Arc::clone(&stale));
         let mut msg = query_msg();
         msg[..2].copy_from_slice(&[0x12, 0x34]);
-        let r = t.query(&msg, Duration::from_secs(5), None).await;
+        let r = t
+            .query(&msg, Duration::from_secs(5), None, Asker::default())
+            .await;
         assert!(
             closer.await.unwrap(),
             "the stale connection's server read the query"
