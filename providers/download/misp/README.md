@@ -36,6 +36,10 @@ The events of a [MISP](https://www.misp-project.org/) server, one file per event
 - **Dates:** each value is written under a `picket-first-seen` line with its attribute's
   `first_seen`, else its `timestamp` (the date MISP shows beside it). A value that several
   attributes give takes the earliest. Core never moves an entry's first-seen date later.
+- **Limits:** a server's index may list 200,000 events, and one event may have 2,000,000
+  attributes with those of its objects. Past either the check fails and says how many there are;
+  the feeds keep what they have. The index holds every event the API key's user can see, whatever
+  `files` and `published_only` select.
 - `version`: the SHA-256 of the converted list. An event change that leaves the values and
   their dates alone (a comment, a skipped type) is `Unchanged`; editing a kept attribute moves
   its `timestamp`, and so its date when it has no `first_seen`. `updated_at`: the event's
