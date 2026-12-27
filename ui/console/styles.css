@@ -4156,6 +4156,9 @@ input[type="number"]::-webkit-outer-spin-button {
   background: var(--canvas);
   padding: 2px 4px 2px 12px;
 }
+.copy-text {
+  white-space: pre-wrap;
+}
 .subscription code {
   overflow-wrap: anywhere;
   text-wrap: balance;
