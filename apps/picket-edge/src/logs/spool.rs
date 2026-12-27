@@ -10,9 +10,9 @@
 //! - Segment numbers grow across both locations and across runs: the next free number is
 //!   reserved in `<data_dir>/spool/next-segment` (on the eMMC, there whether or not the SSD is),
 //!   so a segment a run writes to `data_dir` before the drive is mounted still sorts after the
-//!   drive's older backlog (an accepted eMMC write, docs/edge-storage.md). Draining merges the two classes' oldest segments by record order
-//!   (`seq` within a run, segment number across runs), so delivery keeps the order records were
-//!   made in.
+//!   drive's older backlog (an accepted eMMC write, docs/edge-storage.md). Draining merges the two
+//!   classes' oldest segments by record order (`seq` within a run, segment number across runs), so
+//!   delivery keeps the order records were made in, unless that file was lost ([`Spool::open`]).
 //! - A class's records run in segment-number order, whichever location each segment is in: a
 //!   write seals the class's open segment at the other location, and an open segment takes
 //!   records only while no segment of its class has a higher number.
@@ -114,11 +114,6 @@ pub struct SsdSpace {
 /// What the spool needs from the rest of the edge.
 pub trait SpoolEnv: Send + Sync {
     fn dirs(&self) -> SpoolDirs;
-    /// The SSD's spool root whether or not the drive passes now: its segment names are only
-    /// listed (never written) at start, so new segments are numbered after them.
-    fn ssd_spool_root(&self) -> Option<PathBuf> {
-        None
-    }
     fn ssd_space(&self) -> Option<SsdSpace>;
     /// `data_dir`'s free space and floor; `None` when it can't be read (no floor applied: the
     /// eMMC spool is the last resort).
@@ -264,6 +259,9 @@ pub struct Spool {
 
 impl Spool {
     /// Indexes the segments already on disk (from earlier runs); they are never appended to.
+    /// The SSD's are indexed once it passes its checks, not before: one that hangs would hold the start.
+    /// Until then [`NEXT_FILE`] numbers new segments after them. Without it, or with a stale one, new ones
+    /// may be shipped before them, but none is lost: a number counts for one root and class.
     pub fn open(env: &dyn SpoolEnv, dropped: Arc<DropCounters>) -> Self {
         let dirs = env.dirs();
         let next_file = dirs.data.join(NEXT_FILE);
@@ -292,9 +290,6 @@ impl Spool {
         if let Some(ssd) = &dirs.ssd {
             s.index_root(ssd, Loc::Ssd);
             s.ssd_indexed = Some(ssd.clone());
-        } else if let Some(root) = env.ssd_spool_root() {
-            // The drive hasn't passed yet: only number after what it may hold.
-            s.next_n = s.next_n.max(max_segment_n(&root).saturating_add(1));
         }
         s
     }
@@ -1083,22 +1078,6 @@ fn segment_n(name: &std::ffi::OsStr) -> Option<u64> {
     name.to_str()?.strip_suffix(".jsonl.gz")?.parse().ok()
 }
 
-/// The highest segment number under a spool root (names only; nothing is opened or changed).
-fn max_segment_n(root: &Path) -> u64 {
-    let mut max = 0;
-    for class in Class::ALL {
-        let Ok(rd) = std::fs::read_dir(root.join(class.dir_name())) else {
-            continue;
-        };
-        for e in rd.flatten().take(MAX_SEGMENTS) {
-            if let Some(n) = segment_n(&e.file_name()) {
-                max = max.max(n);
-            }
-        }
-    }
-    max
-}
-
 /// One gzip member ready to append.
 struct Member {
     bytes: Vec<u8>,
@@ -1313,8 +1292,6 @@ pub(crate) mod tests {
     pub(crate) struct FakeEnv {
         pub data: PathBuf,
         pub ssd: Mutex<Option<PathBuf>>,
-        /// The SSD spool root whether or not it passes (listed at open for numbering).
-        pub ssd_root: Mutex<Option<PathBuf>>,
         pub space: Mutex<Option<SsdSpace>>,
         pub data_space: Mutex<Option<SsdSpace>>,
         pub synced: AtomicBool,
@@ -1331,7 +1308,6 @@ pub(crate) mod tests {
             Self {
                 data: root.join("data/spool"),
                 ssd: Mutex::new(None),
-                ssd_root: Mutex::new(None),
                 space: Mutex::new(None),
                 data_space: Mutex::new(None),
                 synced: AtomicBool::new(true),
@@ -1349,9 +1325,6 @@ pub(crate) mod tests {
                 data: self.data.clone(),
                 ssd: self.ssd.lock().unwrap().clone(),
             }
-        }
-        fn ssd_spool_root(&self) -> Option<PathBuf> {
-            self.ssd_root.lock().unwrap().clone()
         }
         fn ssd_space(&self) -> Option<SsdSpace> {
             *self.space.lock().unwrap()
@@ -2119,17 +2092,62 @@ pub(crate) mod tests {
             .unwrap();
         let on_data = s2.keys()[0];
         assert!(on_data.n > on_ssd.n, "{on_data:?} after {on_ssd:?}");
-        // A run that sees the SSD's names (not passing yet) numbers after them too, even
-        // without the reservation file.
-        std::fs::remove_file(d.path().join("data/spool").join(NEXT_FILE)).unwrap();
-        std::fs::create_dir_all(ssd.join("bulk")).unwrap();
-        std::fs::write(ssd.join("bulk/5000.jsonl.gz"), b"").unwrap();
-        let env3 = FakeEnv::new(d.path());
-        *env3.ssd_root.lock().unwrap() = Some(ssd.clone());
-        let mut s3 = Spool::open(&env3, Arc::default());
-        s3.append(Class::Bulk, &[&e], &env3, &limits(), &hdr()).unwrap();
-        assert!(s3.keys().iter().all(|k| k.loc == Loc::DataDir));
-        assert!(s3.keys().iter().any(|k| k.class == Class::Bulk && k.n > 5000));
+    }
+
+    /// A start doesn't look at an SSD that hasn't passed. Without the reservation, or with a stale or
+    /// damaged one, it can give a segment a number the SSD has already. Nothing is lost or overwritten
+    /// then, and once the SSD passes, new segments come after all of them.
+    #[test]
+    fn a_number_given_twice_loses_no_segment() {
+        for reservation in [None, Some(&b"1"[..]), Some(b"garbage"), Some(b"\xff"), Some(b"")] {
+            let d = tempfile::tempdir().unwrap();
+            let env = FakeEnv::new(d.path());
+            let ssd = d.path().join("ssd/spool");
+            *env.space.lock().unwrap() = Some(SsdSpace {
+                avail: 100 << 30,
+                floor: 1 << 30,
+            });
+            let now = Timestamp::now();
+            let write = |s: &mut Spool, seq| {
+                for class in Class::ALL {
+                    let e = entry(seq, class, now, None, 0);
+                    s.append(class, &[&e], &env, &limits(), &hdr()).unwrap();
+                }
+            };
+            *env.ssd.lock().unwrap() = Some(ssd.clone());
+            write(&mut Spool::open(&env, Arc::default()), 1);
+
+            // The next run starts before the drive has passed.
+            *env.ssd.lock().unwrap() = None;
+            let file = env.data.join(NEXT_FILE);
+            match reservation {
+                None => std::fs::remove_file(&file).unwrap(),
+                Some(bytes) => std::fs::write(&file, bytes).unwrap(),
+            }
+            let mut s = Spool::open(&env, Arc::default());
+            write(&mut s, 2);
+            assert_eq!(
+                read_all(&s),
+                (vec![2; Class::ALL.len()], false),
+                "{reservation:?}"
+            );
+
+            *env.ssd.lock().unwrap() = Some(ssd);
+            s.sync_ssd(&env);
+            let numbers = |s: &Spool| s.keys().iter().map(|k| k.n).collect::<Vec<_>>();
+            let highest = numbers(&s).into_iter().max().unwrap();
+            let had = s.keys();
+            write(&mut s, 3);
+            let new = s.keys().into_iter().filter(|k| !had.contains(k));
+            assert!(
+                new.clone().count() > 0 && new.into_iter().all(|k| k.n > highest),
+                "{reservation:?}"
+            );
+            let (mut seqs, corrupt) = read_all(&s);
+            seqs.sort_unstable();
+            let all: Vec<u64> = (1..=3).flat_map(|seq| Class::ALL.map(|_| seq)).collect();
+            assert_eq!((seqs, corrupt), (all, false), "{reservation:?}");
+        }
     }
 
     #[test]

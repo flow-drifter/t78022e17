@@ -1065,10 +1065,6 @@ impl SpoolEnv for Storage {
         }
     }
 
-    fn ssd_spool_root(&self) -> Option<PathBuf> {
-        self.ssd.as_ref().map(SsdLayout::spool_dir)
-    }
-
     fn ssd_space(&self) -> Option<SsdSpace> {
         let s = self.ssd.as_ref()?;
         let (avail, floor) = ssd_space(&s.root)?;

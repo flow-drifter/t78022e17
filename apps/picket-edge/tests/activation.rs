@@ -2184,6 +2184,200 @@ async fn after_a_reboot_with_core_down_the_edge_starts_once_the_ssd_mounts() {
     r.shutdown().await;
 }
 
+/// An edge whose stored config needs a bundle on the SSD, and nothing on internal storage. Core serves
+/// `cfg1` with it. Returns its config's id.
+async fn stored_on_the_ssd(core: &MockCore, up: &FakeUpstream, d: &Dirs, s: &Ssd) -> String {
+    write_edge_json(&d.config, Some(core), json!({"ssd_dir": s.root}));
+    let b = build_bundle("b", &["||one.example^"], None);
+    let id = publish(core, &b.head, &b.blobs);
+    let cfg = core.set_config(&config(up, json!({"b": id})));
+    let r = start(d, ssd_tuning(d, s, |_| {})).await;
+    wait_live(&r, &cfg).await;
+    wait_head(&r, "b", &id).await;
+    let stored = || r.edge.state.get().configs.first().map(|c| c.hash.clone());
+    assert!(
+        wait_until(T, || stored() == Some(core.config_id())).await,
+        "the config is stored"
+    );
+    r.shutdown().await;
+    assert!(
+        s.root.join("bundles/active.json").exists(),
+        "the record is on the SSD"
+    );
+    assert!(!d.data.join("bundles/active.json").exists(), "and nowhere else");
+    core.config_id()
+}
+
+/// The record on the SSD isn't read before the drive passes its first check: one that hangs would hold the
+/// start, and with it DNS and core. Without a copy on internal storage the stored config waits for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_leaves_the_record_on_an_ssd_that_was_not_checked() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    let config = stored_on_the_ssd(&core, &up, &d, &s).await;
+    write_edge_json(&d.config, None, json!({"ssd_dir": s.root}));
+    drop(core);
+
+    let (release, hung) = std::sync::mpsc::channel::<()>();
+    let hung = std::sync::Mutex::new(hung);
+    let t = ssd_tuning(&d, &s, |t| {
+        t.storage.ssd_check = Some(Arc::new(move || {
+            // The sender is never used, only dropped: from then on checks pass at once.
+            assert!(hung.lock().unwrap().recv().is_err());
+            Ok(())
+        }));
+    });
+    let r = tokio::time::timeout(T, start(&d, t))
+        .await
+        .expect("the start doesn't wait for the drive");
+    assert!(r.edge.bundles.record().configs.is_empty(), "nothing was read");
+    assert!(r.edge.active().config.is_none());
+    drop(release);
+    let running = || r.edge.active().config_hash.clone();
+    assert!(wait_until(T, || running() == Some(config.clone())).await);
+    dns_addr(&r).await;
+    assert!(blocked(&r, "one.example").await);
+    r.shutdown().await;
+}
+
+/// Counts as many crashed starts as close the edge.
+fn close_next_start(d: &Dirs) {
+    let state = picket_edge::state::StateStore::load(&d.data.join("state.json")).unwrap();
+    state
+        .update(|s| {
+            for _ in 0..3 {
+                picket_edge::starts::count(s, "signal", Timestamp::now());
+            }
+        })
+        .unwrap();
+}
+
+/// A closed edge reads the record of what it ran once the SSD has passed: the list version before
+/// core's config stays its fallback, as for any other edge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_edges_first_config_keeps_the_version_before_it() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    stored_on_the_ssd(&core, &up, &d, &s).await;
+    close_next_start(&d);
+
+    core.with(|s| s.config = None);
+    let r = start(&d, ssd_tuning(&d, &s, |_| {})).await;
+    assert!(r.edge.closed);
+    assert!(wait_until(T, || r.edge.storage.ssd_passing()).await);
+    let before = build_bundle("b", &["||one.example^"], None).head_blob.id;
+    let b = build_bundle("b", &["||two.example^"], None);
+    let next = publish(&core, &b.head, &b.blobs);
+    let cfg = core.set_config(&config(&up, json!({"b": next})));
+    core.changed(&cfg);
+    wait_live(&r, &cfg).await;
+    wait_head(&r, "b", &next).await;
+    let heads = r.edge.bundles.record().heads;
+    assert_eq!(heads["b"].previous.as_ref(), Some(&before), "{heads:?}");
+    r.shutdown().await;
+}
+
+/// A closed edge doesn't start what it has stored, so core's config is the first it runs. Saving that
+/// one's heads keeps the stored one's: until the new config is stored too, a start without core runs the
+/// old one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_closed_edges_first_config_keeps_the_record_of_the_stored_one() {
+    begin_another_config_when_closed(Drive::Passes).await;
+}
+
+/// The same when the SSD passes its first check only once that activation is under way.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ssd_that_passes_during_the_first_activation_keeps_its_record() {
+    begin_another_config_when_closed(Drive::PassesLate).await;
+}
+
+/// The same when the SSD is away meanwhile: the record begun on internal storage, which names no config
+/// yet, doesn't hide the SSD's once that is back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_config_begun_without_the_ssd_leaves_the_stored_one_to_start() {
+    begin_another_config_when_closed(Drive::Away).await;
+}
+
+/// The SSD during a closed edge's first activation.
+#[derive(Clone, Copy, PartialEq)]
+enum Drive {
+    Passes,
+    /// Its first check ends while core still holds back the new config's first head.
+    PassesLate,
+    Away,
+}
+
+async fn begin_another_config_when_closed(drive: Drive) {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    let old = stored_on_the_ssd(&core, &up, &d, &s).await;
+    close_next_start(&d);
+
+    // The new config gets as far as its first bundle: the second one's files are missing.
+    let b = build_bundle("b", &["||two.example^"], None);
+    let next = publish(&core, &b.head, &b.blobs);
+    let c = build_bundle("c", &["||three.example^"], None);
+    let stuck = publish(&core, &c.head, &Store::default());
+    core.set_config(&config(&up, json!({"b": next, "c": stuck})));
+    let head = core.with(|s| s.objects.keys().find(|k| k.contains(&next)).cloned().unwrap());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (release, hung) = std::sync::mpsc::channel::<()>();
+    let hung = std::sync::Mutex::new(hung);
+    let mut t = ssd_tuning(&d, &s, |_| {});
+    if drive == Drive::PassesLate {
+        core.with(|s| s.object_gates.insert(head.clone(), Arc::clone(&gate)));
+        t.storage.ssd_check = Some(Arc::new(move || {
+            // The sender is never used, only dropped: from then on checks pass at once.
+            assert!(hung.lock().unwrap().recv().is_err());
+            Ok(())
+        }));
+    }
+    if drive == Drive::Away {
+        // Its place is internal storage at once (`down_after` in `ssd_tuning`).
+        s.hide();
+        s.set(false);
+    }
+    let r = start(&d, t).await;
+    assert!(r.edge.closed);
+    if drive == Drive::PassesLate {
+        assert!(wait_until(T, || core.with(|s| s.object_gets.contains_key(&head))).await);
+        assert!(!r.edge.storage.ssd_passing());
+        drop(release);
+        assert!(wait_until(T, || r.edge.storage.ssd_passing()).await);
+        core.with(|s| s.object_gates.remove(&head));
+        // One request waits; its permit is kept should it not have got there yet.
+        gate.notify_one();
+    }
+    let away = drive == Drive::Away;
+    let root = if away { &d.data } else { &s.root }.join("bundles");
+    let record = || picket_edge::bundles::record::Record::load(&root).unwrap_or_default();
+    let begun = || record().heads.get("b").is_some_and(|h| h.active == next);
+    assert!(wait_until(T, begun).await, "{:?}", r.edge.convergence.load());
+    assert_eq!(record().maps_for(&old).is_some(), !away, "{:?}", record().configs);
+    assert!(r.edge.active().config.is_none());
+    r.shutdown().await;
+    if away {
+        s.unhide();
+        s.set(true);
+    }
+
+    // Without core the stored config runs again.
+    write_edge_json(&d.config, None, json!({"ssd_dir": s.root}));
+    drop(core);
+    let r = start(&d, ssd_tuning(&d, &s, |_| {})).await;
+    let running = || r.edge.active().config_hash.clone();
+    assert!(wait_until(T, || running() == Some(old.clone())).await);
+    dns_addr(&r).await;
+    assert!(blocked(&r, "one.example").await);
+    r.shutdown().await;
+}
+
 /// `check`, taking a moment, as on a real drive. The edge runs it on a blocking thread.
 fn slow_check(check: picket_edge::storage::SsdCheckFn) -> picket_edge::storage::SsdCheckFn {
     Arc::new(move || {
@@ -2194,7 +2388,8 @@ fn slow_check(check: picket_edge::storage::SsdCheckFn) -> picket_edge::storage::
 
 /// #525: a start from disk waits for the SSD's first check, so the first activation has the cold
 /// parts and verdict sets and no `cold_unchecked` comes and goes. A check that hangs holds the
-/// start up only so long: it runs without them, says so, and loads them once the SSD passes.
+/// start up only so long: it runs core's config without them, says so, and loads them once the SSD
+/// passes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_start_from_disk_waits_a_bounded_time_for_the_first_ssd_check() {
     let up = FakeUpstream::plain(ok_upstream()).await;
@@ -2267,7 +2462,8 @@ async fn a_start_from_disk_waits_a_bounded_time_for_the_first_ssd_check() {
     let r = tokio::time::timeout(T, start(&d, t))
         .await
         .expect("the wait is bounded");
-    assert!(r.edge.active().config.is_some(), "runs without the SSD");
+    // Which files it needs is only on the SSD too, so its config comes from core.
+    wait_live(&r, &cfg1).await;
     assert_eq!(cold_reason(&r, "b").as_deref(), Some("storage_unavailable"));
     assert!(!all_loaded(&r));
     drop(release);

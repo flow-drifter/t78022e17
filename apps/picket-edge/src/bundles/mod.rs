@@ -1460,20 +1460,26 @@ impl BundleManager {
             .is_some()
     }
 
-    /// Loads `active.json` at start (edge-unifi.md §1): the eMMC copy's is the authority when it
-    /// exists; otherwise the SSD's (read only: every file is verified before use anyway), else
-    /// `data_dir`'s on an edge without `ssd_dir`.
+    /// Loads `active.json` at start, as [`Self::disk_record`] finds it. The SSD hasn't had its first
+    /// check by then, so without an eMMC copy this is empty, and the first activation reads it
+    /// ([`Self::reload_record`]).
     pub fn load_record(&self, edge: &Edge) {
         *self.lock_record() = Self::disk_record(&edge.storage);
     }
 
+    /// The record of the eMMC copy, or of `data_dir` on an edge without an SSD; else the SSD's, while
+    /// that passes its checks. One that wasn't checked yet, or hangs, would hold the caller. A copy that
+    /// names no config yet starts nothing: core's first one was only begun while the SSD was away.
     fn disk_record(storage: &Storage) -> Record {
-        let emmc = Record::load(&storage.data.bundles_dir());
-        match (emmc, &storage.ssd) {
-            (Some(r), _) => r,
-            (None, Some(s)) => Record::load(&s.bundles_dir()).unwrap_or_default(),
-            (None, None) => Record::default(),
+        let copy = Record::load(&storage.data.bundles_dir());
+        let ssd = storage.ssd.as_ref().filter(|_| storage.ssd_passing());
+        match ssd {
+            Some(ssd) if copy.as_ref().is_none_or(|r| r.configs.is_empty()) => {
+                Record::load(&ssd.bundles_dir()).or(copy)
+            }
+            _ => copy,
         }
+        .unwrap_or_default()
     }
 
     /// A newly mounted SSD or eMMC copy may now hold what a start from disk
@@ -2187,6 +2193,7 @@ impl BundleManager {
         if self.in_trial() {
             return;
         }
+        let first = edge.active().config.is_none();
         if let Err(e) = edge
             .blocking(move |mgr, storage| {
                 let Some(dir) = storage.bundles_root() else {
@@ -2194,7 +2201,14 @@ impl BundleManager {
                     mgr.record_unsaved.store(true, Relaxed);
                     return;
                 };
-                let saved = mgr.record().save(&dir);
+                let mut r = mgr.record();
+                // The SSD may have passed its first check since this activation began, its record unread.
+                // The stored config's heads are in it, which a start needs until the first one is stored.
+                if first && let Some(there) = Record::load(&dir) {
+                    merge_configs(&mut r, there);
+                    mgr.lock_record().configs.clone_from(&r.configs);
+                }
+                let saved = r.save(&dir);
                 // A later step that saves it makes an earlier failure good.
                 mgr.record_unsaved.store(saved.is_err(), Relaxed);
                 if let Err(e) = saved {
@@ -3226,7 +3240,9 @@ impl BundleManager {
                 reason: "a config already runs".into(),
             };
         }
-        if t.from_disk {
+        // Core's config is a closed edge's first, and the SSD hadn't passed when the edge started.
+        let unread = edge.active().config.is_none() && self.lock_record().configs.is_empty();
+        if t.from_disk || unread {
             self.reload_record(edge).await;
         }
         let cfg = if t.from_disk {
