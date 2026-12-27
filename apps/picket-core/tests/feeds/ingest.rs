@@ -2207,6 +2207,7 @@ async fn an_appended_line_may_be_two_rules() {
         ("&ad=", "block", "dns", "rule parsed as browser instead of dns"),
         ("_728x90.", "block", "ip", "rule parsed as dns instead of ip"),
         ("_728x90.", "allow", "dns", "expected an allow exception"),
+        ("@@_728x90.", "block", "dns", "expected a block rule"),
         ("a.example,b.example", "block", "dns", "Unusable"),
     ] {
         let (status, text) = append("manual-block", line, action, rule_type).await;
