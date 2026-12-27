@@ -3681,6 +3681,35 @@ async fn one_failing_name_is_no_stalled_audit() {
     assert_eq!(stalled(&s).await, 1, "no member of the group is reachable");
 }
 
+/// Core's clock ran ahead and was corrected: a validation dated in the future neither holds
+/// `dnssec_unavailable` off nor hides one since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn times_of_a_clock_that_ran_ahead_do_not_silence_dnssec_unavailable() {
+    let s = Setup::new(None).await;
+    s.c.state.edges.backdate_start(Duration::from_hours(12));
+    s.post(vec![fallback(&s, "mail.test")]).await;
+    s.run().await;
+    assert_eq!(s.outcome("mail.test").await, "secure");
+    let validated = async |ago: &'static str| {
+        let sql = "UPDATE dnssec_results SET at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?1)";
+        let set = move |db: &mut rusqlite::Connection| Ok::<_, anyhow::Error>(db.execute(sql, [ago])?);
+        assert_eq!(s.c.state.db.write(set).await.unwrap(), 1);
+    };
+    s.c.state.dnssec.set_resolver(Arc::new(Refusing));
+    s.post(vec![fallback(&s, "www.test"), fallback(&s, "bits.test")])
+        .await;
+    s.run().await;
+    waiting_since(&s, "%", "-2 hours").await;
+    validated("+10 days").await;
+    assert_eq!(stalled(&s).await, 1, "that validation wasn't just now");
+    // One since the correction counts, though the other still has the latest date.
+    let again = "INSERT INTO dnssec_results(qname, qtype, at, outcome)
+                 SELECT qname, qtype, strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-1 minutes'), outcome FROM dnssec_results";
+    let again = move |db: &mut rusqlite::Connection| Ok::<_, anyhow::Error>(db.execute(again, [])?);
+    assert_eq!(s.c.state.db.write(again).await.unwrap(), 1);
+    assert_eq!(stalled(&s).await, 0, "validation runs again");
+}
+
 /// Nor do such times hold back a check: names waiting for a date ahead are due now, and a result or a
 /// cross-check dated ahead isn't a recent one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
