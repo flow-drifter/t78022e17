@@ -278,6 +278,15 @@ fn condition_title(c: &Condition, name: &str) -> String {
         "helper_unreachable" => "picket-edge-helper is unreachable".into(),
         "unifi_conflict" => format!("a UniFi setting conflicts with Picket ({key})"),
         "unifi_assignment" => match key {
+            "clock_ahead" => {
+                let by = c.detail.as_ref().and_then(|d| d["ahead_s"].as_i64()).unwrap_or(0);
+                let by = match by / 3600 {
+                    h if h >= 48 => format!("to be about {} days ahead", h / 24),
+                    h if h >= 2 => format!("to be about {h} hours ahead"),
+                    _ => "to be ahead".into(),
+                };
+                format!("its clock seems {by}, so it refuses DNS until the time is right")
+            }
             "expired" => "its UniFi assignment expired; it refuses DNS".into(),
             "unverifiable" => {
                 "its clock isn't synchronised, so it can't check its UniFi assignment; it refuses DNS".into()
@@ -689,6 +698,12 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
             "The edge goes on with the lists and settings it had when this began. Every other change in the \
              new configuration waits too. The edge takes it by itself once it fits. Sooner than that: free \
              space on the gateway, bring its SSD back, or take the bundle with the large lists out of the profiles."
+                .into(),
+        ),
+        "unifi_assignment" if c.key.as_deref() == Some("clock_ahead") => Some(
+            "The gateway's date and time look wrong: it is not a fault in UniFi's groups or networks. Check the time \
+             servers (NTP) in UniFi's settings; `date` on the gateway shows its time. DNS comes back by itself once \
+             the time is right."
                 .into(),
         ),
         "unifi_nat" => Some(format!(
@@ -3954,6 +3969,32 @@ mod tests {
                 title.contains("DNS is off on purpose") && title.contains(why),
                 "{title}"
             );
+        }
+
+        for (key, ahead_s, needle) in [
+            (
+                "clock_ahead",
+                json!(365 * 86_400),
+                "its clock seems to be about 365 days ahead, so",
+            ),
+            (
+                "clock_ahead",
+                json!(26 * 3600),
+                "its clock seems to be about 26 hours ahead, so",
+            ),
+            ("clock_ahead", json!(3600), "its clock seems to be ahead, so"),
+            ("expired", Value::Null, "its UniFi assignment expired"),
+        ] {
+            let c = Condition {
+                kind: "unifi_assignment".into(),
+                key: Some(key.into()),
+                since: Timestamp::UNIX_EPOCH,
+                detail: Some(json!({"expires_at": 1, "ahead_s": ahead_s})),
+            };
+            let title = condition_title(&c, "edge-1");
+            assert!(title.contains(needle), "{title}");
+            let steps = condition_steps(&c, &crate::settings::EdgeDnsSettings::default());
+            assert_eq!(steps.is_some(), key == "clock_ahead", "{key}");
         }
 
         let title = condition_title(

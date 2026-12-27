@@ -188,6 +188,19 @@ the edge allows for up to 15 minutes and 15 seconds of unsaved elapsed
 time. Access can expire that much earlier. Restore time synchronisation
 and check for a new complete read before assuming a new expiry.
 
+A clock set back can't bring back access that has ended: the edge goes by the
+latest synchronised time it has seen, carried on by the time since boot. Only a
+complete read since the boot can show that this time was wrong, as the time since
+boot shows how old the read is. No read gives access for longer than its maximum
+age.
+
+If the gateway's clock is ahead of the end of access, the edge refuses DNS, and
+the alert says that the clock seems to be ahead. After a restart of the edge it
+only says that the assignment expired. Once the clock is right again, DNS comes
+back within 15 seconds. If the edge restarted or the access ended meanwhile, it
+comes back with the next complete read that reaches Core, or later if Core holds
+a new configuration back for the edge (see below).
+
 ### Alerts during a gateway reboot
 
 After a gateway reboot the edge starts before the UniFi Network application,
