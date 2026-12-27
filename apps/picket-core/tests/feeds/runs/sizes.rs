@@ -172,7 +172,7 @@ async fn long_answers_of_patterns_are_refused() {
     );
 }
 
-/// One short condition on each of very many names is far from the limit: it counts by its value alone.
+/// One short condition on each of very many names is within the limit: each counts 8 bytes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_short_condition_on_every_name_applies() {
     let c = core_with(None, None).await;

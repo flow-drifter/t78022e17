@@ -76,11 +76,9 @@ fn conditions(value_json: &str) -> Option<&str> {
 
 /// The bytes of what a stored record's conditions list: names, clients, tags and types, from the second
 /// one on with its quotes and comma. A single short condition so counts by its value alone, and a long
-/// list by about what it takes.
-pub fn condition_bytes(value_json: &str) -> usize {
-    let Some(text) = conditions(value_json) else {
-        return 0;
-    };
+/// list by about what it takes. `None` without conditions; `$denyallow=.*` is one that lists nothing.
+pub fn condition_bytes(value_json: &str) -> Option<usize> {
+    let text = conditions(value_json)?;
     let (mut bytes, mut listed, mut len, mut quoted) = (0usize, 0usize, 0usize, false);
     let mut rest = text.bytes().peekable();
     while let Some(b) = rest.next() {
@@ -102,7 +100,7 @@ pub fn condition_bytes(value_json: &str) -> usize {
             _ => bytes += usize::from(b.is_ascii_digit()),
         }
     }
-    bytes + 3 * listed.saturating_sub(1)
+    Some(bytes + 3 * listed.saturating_sub(1))
 }
 
 /// True when a stored record is a DNS rewrite (`HostMapping` or `$dnsrewrite`).
@@ -1344,18 +1342,19 @@ pub(crate) mod tests {
     #[test]
     fn conditions_count_by_what_they_list() {
         for (line, bytes) in [
-            ("||a.example^", 0),
-            ("||a.example^$dnsrewrite=192.0.2.1", 0),
-            ("||a.example^$client=kids", 4),
-            ("||a.much.longer.example^$client=kids", 4),
-            ("||a.example^$client=kids,dnsrewrite=192.0.2.1", 4),
-            ("||a.example^$dnstype=A", 1),
-            ("||a.example^$denyallow=b.example", 9),
+            ("||a.example^", None),
+            ("||a.example^$dnsrewrite=192.0.2.1", None),
+            ("||a.example^$client=kids", Some(4)),
+            ("||a.much.longer.example^$client=kids", Some(4)),
+            ("||a.example^$client=kids,dnsrewrite=192.0.2.1", Some(4)),
+            ("||a.example^$dnstype=A", Some(1)),
+            ("||a.example^$denyallow=b.example", Some(9)),
             // `b.example","c.example`
-            ("||a.example^$denyallow=b.example|c.example", 21),
-            ("||a.example^$denyallow=b.example,client=kids", 16),
+            ("||a.example^$denyallow=b.example|c.example", Some(21)),
+            ("||a.example^$denyallow=b.example,client=kids", Some(16)),
+            ("||a.example^$denyallow=.*", Some(0)),
             // Quotes within a client's name end nothing.
-            (r#"||a.example^$client='a"b":c'|kids"#, 13),
+            (r#"||a.example^$client='a"b":c'|kids"#, Some(13)),
         ] {
             let items = picket_rules::classify::classify_adblock_line(line, false);
             let picket_rules::classify::Line::Items(items) = items else {
@@ -1369,7 +1368,7 @@ pub(crate) mod tests {
             assert_eq!(condition_bytes(&value), bytes, "{line}: {value}");
             assert_eq!(
                 has_conditions(&value),
-                bytes > 0 || value.contains("dnsrewrite"),
+                bytes.is_some() || value.contains("dnsrewrite"),
                 "{value}"
             );
         }
