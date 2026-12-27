@@ -244,7 +244,18 @@ fn recovered(
             last = Some(e);
             continue;
         }
-        match read_version(&scratch.dir.join("db"), journal.is_some()) {
+        let stand_in = scratch.dir.join("db");
+        let mut version = read_version(&stand_in, journal.is_some());
+        // A read of the WAL or journal that failed is damage to SQLite too: it is so only if they can
+        // be read, and SQLite says it again.
+        if version.as_ref().is_err_and(is_corruption) {
+            if let Err(e) = read_side_files(&stand_in) {
+                last = Some(e);
+                continue;
+            }
+            version = read_version(&stand_in, journal.is_some());
+        }
+        match version {
             Ok(v) => {
                 return Ok(match u32::try_from(v) {
                     Ok(v) => Committed::Version(v),
@@ -264,6 +275,19 @@ fn recovered(
         }
     }
     Err(last.unwrap_or_else(|| anyhow::anyhow!("no workspace for the stand-ins")))
+}
+
+/// Reads the files beside the stand-in at `stand_in` to their end.
+fn read_side_files(stand_in: &Path) -> Result<()> {
+    for file in side_files(stand_in) {
+        match std::fs::File::open(&file).and_then(|mut f| std::io::copy(&mut f, &mut std::io::sink())) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(e).with_context(|| format!("read {}", file.display()));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// `PRAGMA user_version` of the stand-in at `stand_in`, which SQLite recovers as it opens it:

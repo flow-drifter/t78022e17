@@ -1122,6 +1122,78 @@ mod tests {
         .unwrap();
     }
 
+    /// An instance last run by another release, which the next start upgrades.
+    fn before_upgrade(dir: &Path) {
+        instance(dir, "old");
+        let mut marker = crate::instance::require_marker(dir).unwrap();
+        marker.confirmed_release = "999.0.0".into();
+        fs::write(
+            dir.join(crate::instance::MARKER),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// An upgrade that can't be prepared changes nothing. A read that failed lets the service start
+    /// again; what the files are doesn't.
+    #[test]
+    fn an_upgrade_that_cannot_be_prepared_is_tried_again_after_a_failed_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        before_upgrade(dir);
+        let marker = crate::instance::require_marker(dir).unwrap();
+        let refused = |code: u8| {
+            let e = upgrade::prepare(dir).unwrap_err();
+            assert_eq!(e.code, code, "{e}");
+            assert!(e.message.contains("cannot prepare the upgrade"), "{e}");
+            assert_eq!(read_state(dir).unwrap(), State::default());
+            assert_eq!(crate::instance::require_marker(dir).unwrap(), marker);
+            assert_eq!(tag_of(dir), "old");
+        };
+        let mode = |m| fs::set_permissions(dir.join("feeds/x"), fs::Permissions::from_mode(m)).unwrap();
+        // Root reads it all the same.
+        if !rustix::process::geteuid().is_root() {
+            mode(0o000);
+            refused(1);
+            mode(0o600);
+        }
+        let link = dir.join("feeds/link");
+        std::os::unix::fs::symlink("x", &link).unwrap();
+        refused(crate::error::EXIT_CONFIG);
+        fs::remove_file(link).unwrap();
+        assert!(upgrade::prepare(dir).unwrap().unconfirmed.is_some());
+        assert_eq!(file(dir, "feeds/x"), "old");
+    }
+
+    /// Without room for the whole copy nothing is copied: the service starts core again every few
+    /// seconds, and each start would write most of it.
+    #[test]
+    fn an_upgrade_without_room_copies_nothing() {
+        let d = tempfile::tempdir().unwrap();
+        let dir = d.path();
+        before_upgrade(dir);
+        // As large as the disk, and without a block of its own.
+        let (_, size) = crate::run::disk_space(dir).unwrap();
+        let large = fs::File::create(dir.join("logs/large")).unwrap();
+        large.set_len(size).unwrap();
+        let e = match upgrade::prepare(dir) {
+            // This file system clones files, which needs no room.
+            Ok(_) => return,
+            Err(e) => e,
+        };
+        assert_eq!(e.code, 1, "{e}");
+        assert!(e.message.contains("insufficient disk space"), "{e}");
+        let copy = fs::read_dir(super::dir(dir).join("previous"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("core.db");
+        assert_eq!(fs::metadata(copy).unwrap().len(), 0);
+    }
+
     /// Makes [`write_state`] fail, as on a full disk: its temporary file's name is taken.
     fn refuse_writes(dir: &Path) {
         fs::create_dir_all(super::dir(dir).join(".state.json.tmp/taken")).unwrap();

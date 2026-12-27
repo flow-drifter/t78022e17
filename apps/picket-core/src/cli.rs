@@ -455,7 +455,7 @@ fn lock_offline(dir: &Path) -> Result<(crate::instance::DataDirLock, crate::reco
     let lock = crate::instance::lock_data_dir(dir)?;
     crate::instance::require_marker(dir)?;
     let journal = crate::recovery::read_state(dir)
-        .map_err(|e| ExitError::config(format!("cannot check instance recovery: {e:#}")))?;
+        .map_err(|e| ExitError::failed(format!("cannot check instance recovery: {e:#}")))?;
     if journal
         .current
         .as_ref()

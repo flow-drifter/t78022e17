@@ -49,8 +49,10 @@ device. A supported hello resumes normal publication.
    mutable files use a copy-on-write clone where available. Keep the state on one filesystem.
 3. Core locks the directory. On a release change it saves the previous instance, including
    SQLite side files and progress rows, in `recovery/previous/<id>`. An interruption while
-   copying leaves the live state untouched. After the snapshot is durable core records
-   `starting` and opens the live data. The dataset ID remains unchanged.
+   copying leaves the live state untouched. So does a failed read or a full disk: core exits 1,
+   and the next start tries again. It copies nothing unless there is room for all of it. After
+   the snapshot is durable core records `starting` and opens the live data. The dataset ID
+   remains unchanged.
 4. Wait for HTTP 200 from `/healthz` on the new process. After both listeners bind, core
    gives the database writer two seconds to answer. Only then does it persist the release
    marker and complete the recovery journal. Until confirmation the UI cannot change

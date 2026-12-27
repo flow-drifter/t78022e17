@@ -14,8 +14,9 @@ Group=picket-core
 ExecStart=/usr/bin/picket-core run --data-dir /var/lib/picket-core
 Environment=MALLOC_ARENA_MAX=2
 Environment=SQLITE_TMPDIR=/var/lib/picket-core/tmp
-# 78 (EX_CONFIG) includes an unsupported instance or an upgrade that was rolled back.
-# Restarting can't fix any of them, so systemd leaves core stopped.
+# 78 (EX_CONFIG) is for what core's files say: no instance, an unsupported one, or an upgrade that was
+# rolled back. Restarting can't fix any of them, so systemd leaves core stopped. After a read or write
+# that failed core exits 1, and is started again.
 Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=78
