@@ -23,7 +23,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult};
+use super::error::{ApiError, ApiJson, ApiPath, ApiQuery, ApiResult, NoOtherNames};
 use super::openapi::{self, Op, Routes, SchemaFn};
 use super::protect::PeerAddr;
 use super::session;
@@ -232,6 +232,9 @@ pub struct LookupSaveQuery {
     pub clear_cached_verdicts: Option<bool>,
     #[serde(flatten)]
     pub accept: AcceptQuery,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub no_others: NoOtherNames,
 }
 
 pub(crate) fn parse_revision(param: &str, value: Option<&str>) -> ApiResult<Option<[u8; 16]>> {
@@ -253,6 +256,9 @@ pub struct IntentSaveQuery {
     pub base_revision: Option<String>,
     #[serde(flatten)]
     pub accept: AcceptQuery,
+    #[serde(flatten)]
+    #[schemars(skip)]
+    pub no_others: NoOtherNames,
 }
 
 impl IntentSaveQuery {
@@ -601,6 +607,7 @@ async fn list_secrets(
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct SecretPutQuery {
     /// When true, refuse with `409 secret_exists` if a local secret with this key already exists.
     #[serde(default)]
@@ -1241,6 +1248,7 @@ async fn get_settings(State(s): State<SharedState>) -> ApiResult<Json<SettingsVi
 
 /// `PUT settings`' query string.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SettingsSaveQuery {
     /// `version` from the GET settings the change was made from: the write is refused (409,
     /// `settings_changed`, nothing changes) when the settings changed since. Without it the write

@@ -284,6 +284,22 @@ where
     }
 }
 
+/// The last field of a query with a flattened part, flattened too: refuses a name that no field took, as
+/// `deny_unknown_fields` does elsewhere, which serde doesn't support beside `flatten`. For a query that
+/// carries a check, such as `base_revision`: misspelt, the check would be skipped.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct NoOtherNames;
+
+impl<'de> serde::Deserialize<'de> for NoOtherNames {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let left = std::collections::BTreeMap::<String, serde::de::IgnoredAny>::deserialize(d)?;
+        match left.keys().next() {
+            None => Ok(Self),
+            Some(name) => Err(serde::de::Error::custom(format!("unknown field `{name}`"))),
+        }
+    }
+}
+
 /// Path parameters whose rejections use the API's error shape, as [`ApiQuery`]'s (an alert id
 /// that isn't a number: `400`).
 pub struct ApiPath<T>(pub T);

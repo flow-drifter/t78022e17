@@ -230,6 +230,7 @@ async fn get_controller(
 }
 
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct ControllerEdit {
     /// Optional controller revision (`generation@updated_at`), or `new` for initial setup.
     revision: Option<String>,

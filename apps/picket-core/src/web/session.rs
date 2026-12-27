@@ -1083,6 +1083,7 @@ pub async fn current(
 
 /// `DELETE session`'s query string.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SignOutQuery {
     /// The session this sign-out is for (`SessionView::id`), when it retries one that wasn't
     /// confirmed: core then ends only that session. When the request presents any other current

@@ -2580,7 +2580,7 @@ async function exerciseGatewaySettingsAndKeyRotation(page, adminUrl, approvedEdg
   await apiJson(
     page,
     "PUT",
-    `${adminUrl}/api/ui/v1/edges/${approvedEdgeId}?revision=${encodeURIComponent(curResolved.revision)}`,
+    `${adminUrl}/api/ui/v1/edges/${approvedEdgeId}?base_revision=${encodeURIComponent(curResolved.revision)}`,
     externalBody,
   );
   await page.getByRole("button", { name: "Apply Changes" }).click();
