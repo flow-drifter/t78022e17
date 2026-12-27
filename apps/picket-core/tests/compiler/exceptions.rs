@@ -1108,6 +1108,81 @@ async fn a_broad_block_its_feed_exempts_is_reviewed_when_that_ends() {
     assert_eq!(found, [("||com^".to_string(), None)]);
 }
 
+/// Blocks that an exception no longer cancels are counted beside those the feed gains, each once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocks_back_in_force_are_counted_once() {
+    let c = crate::common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    manual_feed(&c, "mf", json!({})).await;
+    bundle(&c, "mb", &[("mf", "hot")]).await;
+    let mut text = String::from("||z.ck^\n");
+    for i in 0..12_000 {
+        writeln!(text, "||n{i}.ck^").unwrap();
+    }
+    // Nor does it matter that a `$badfilter` rule on each new block goes too.
+    let cancelled = text.replace("^\n", "^$badfilter\n");
+    save(
+        &c,
+        "mf",
+        &format!(
+            "||z.ck^\n@@||ck^\n{}",
+            cancelled.replace("||z.ck^$badfilter\n", "")
+        ),
+    )
+    .await;
+    build(&c, "mb").await.unwrap();
+    let suffixes = async || get(&c, "/bundles/mb/public-suffixes?feed=mf").await.1["total"].clone();
+    assert_eq!(suffixes().await, 0);
+    save(&c, "mf", &text).await;
+    build(&c, "mb").await.unwrap();
+    assert_eq!(suffixes().await, 12_001);
+}
+
+/// A review of more broad rules than it holds says that there may be more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_review_of_too_many_rules_says_so() {
+    let c = crate::common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    manual_feed(&c, "mf", json!({})).await;
+    bundle(&c, "mb", &[("mf", "hot")]).await;
+    save(&c, "mf", "||ads.example^\n").await;
+    let review = async |text: String| {
+        let version = get(&c, "/feeds/mf/file").await.1["version"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let path = format!("/feeds/mf/file?review_broad=true&base_version={version}");
+        let put = ui(&c, reqwest::Method::PUT, &path).header("content-type", "text/plain");
+        let put = put.timeout(std::time::Duration::from_secs(120)).body(text);
+        let v: Value = put.send().await.unwrap().json().await.unwrap();
+        assert_eq!(v["error"]["code"], "broad_blocks_review", "{v}");
+        v["error"]["details"].clone()
+    };
+    let few = review("||n1.ck^\n||n2.ck^\n".into()).await;
+    assert_eq!((&few["total"], &few["more"]), (&json!(2), &json!(false)), "{few}");
+    // Exceptions have a limit of their own.
+    let mut text = String::from("||net^\n||com^\n");
+    for i in 0..90_000 {
+        writeln!(text, "@@||n{i}.example^").unwrap();
+    }
+    let excepted = review(text + "@@||com^\n").await;
+    assert_eq!(
+        (&excepted["total"], &excepted["more"]),
+        (&json!(1), &json!(false)),
+        "{excepted}"
+    );
+    assert_eq!(excepted["rules"][0]["rule"], "||net^");
+    // The conditions count too.
+    let clients: Vec<String> = (0..100).map(|i| format!("c{i:04}")).collect();
+    let mut text = String::new();
+    for i in 0..30_000 {
+        writeln!(text, "||n{i}.ck^$client={}", clients.join("|")).unwrap();
+    }
+    let many = review(text).await;
+    assert_eq!(many["more"], true);
+    let total = many["total"].as_u64().unwrap();
+    assert!((1_000..30_000).contains(&total), "{total}");
+    assert_eq!(many["rules"][0]["line"], 1);
+}
+
 /// A file saved to a disabled manual feed is read once the feed is enabled, and nothing asks then: its
 /// broad blocks are reviewed at the save. The same file still saves without a review.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

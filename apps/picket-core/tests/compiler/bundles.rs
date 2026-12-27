@@ -1915,7 +1915,7 @@ async fn a_save_can_review_the_broad_blocks_it_makes_effective() {
         "rb",
         "||net^\n|org^\n||co.uk^\n||www.co.uk^\n||city.kawasaki.jp^\n||any.kawasaki.jp^\n||github.io^\n\
          ||*^$dnstype=AAAA\n||biz^\n||biz^$badfilter\n||sch.uk^\n\
-         ||*.*^\n||*.*^$badfilter\n",
+         ||*.*^\n||*.*^$badfilter\n||nas.lan^\n||lan^\n",
     )
     .await;
     save(&c, "rc", "8.0.0.0/8\n192.0.2.0/24\n").await;
@@ -1964,6 +1964,7 @@ async fn a_save_can_review_the_broad_blocks_it_makes_effective() {
         row("rb", "||any.kawasaki.jp^", 6, "public_suffix"),
         row("rb", "||co.uk^", 3, "public_suffix"),
         row("rb", "||github.io^", 7, "private_suffix"),
+        row("rb", "||lan^", 15, "broad"),
         row("rb", "||net^", 1, "broad"),
         row("rb", "||sch.uk^", 11, "public_suffix"),
         row("rc", "8.0.0.0/8", 1, "broad"),
@@ -1984,7 +1985,7 @@ async fn a_save_can_review_the_broad_blocks_it_makes_effective() {
     assert_eq!(st, StatusCode::OK, "{v}");
     let (st, v) = send("/bundles/rv1?review_broad=true", dns_ip(json!(["dns", "ip"]))).await;
     assert_eq!(st, StatusCode::CONFLICT, "{v}");
-    assert_eq!(rules(&v), want[..6]);
+    assert_eq!(rules(&v), want[..7]);
     // A draft of an older revision is refused as its save is, not sent for review.
     let stale = format!("/bundles/rv1?review_broad=true&base_revision={}", "0".repeat(32));
     let (st, v) = send(&stale, all.clone()).await;

@@ -355,8 +355,8 @@ pub struct Findings {
     /// Public-suffix blocks the build read, at most [`MAX_PSL_HITS`] of each feed and section: each is one
     /// stored row behind its feed's grouped warnings.
     pub psl: Vec<PslHit>,
-    /// How many `psl` has of each feed and section (ICANN: true).
-    psl_of: HashMap<(String, bool), usize>,
+    /// Those `psl` has of each feed and section (ICANN: true), by [`Identity::short`].
+    psl_of: HashMap<(String, bool), HashSet<String>>,
     /// The cancelling rules the cross-feed scan found (or couldn't check), at most
     /// [`MAX_CANCELLERS`]: each is one stored row behind its feed's grouped warning.
     pub cancellers: Vec<Found>,
@@ -397,20 +397,26 @@ impl Findings {
         }
     }
 
-    /// Adds what a build found in force.
-    pub fn take(&mut self, hits: Vec<Hit>) {
-        for h in hits {
-            if let Some(f) = h.broad {
-                self.push(f);
-            }
-            if let Some(p) = h.psl {
-                let n = self.psl_of.entry((p.identity.feed.clone(), p.icann)).or_default();
-                if *n < MAX_PSL_HITS {
-                    *n += 1;
-                    self.psl.push(p);
-                }
-            }
+    fn push_psl(&mut self, p: PslHit) {
+        let of = self.psl_of.entry((p.identity.feed.clone(), p.icann)).or_default();
+        if of.len() < MAX_PSL_HITS && of.insert(p.identity.short()) {
+            self.psl.push(p);
         }
+    }
+
+    /// Adds what a build found in force.
+    pub fn take(&mut self, hits: impl IntoIterator<Item = Hit>) {
+        for h in hits {
+            h.broad.into_iter().for_each(|f| self.push(f));
+            h.psl.into_iter().for_each(|p| self.push_psl(p));
+        }
+    }
+
+    /// Adds the rules `found` has.
+    pub(super) fn add(&mut self, found: Findings) {
+        self.dropped = self.dropped.saturating_add(found.dropped);
+        found.items.into_iter().for_each(|f| self.push(f));
+        found.psl.into_iter().for_each(|p| self.push_psl(p));
     }
 
     /// Sets an aggregate condition for `bundle`: raised when `spec` is `Some`, resolved when not.
@@ -610,7 +616,7 @@ pub(super) fn in_force(
     Ok(out)
 }
 
-/// The hits of member `m`'s blocks that are in force again because its exceptions no longer cancel
+/// What member `m`'s blocks give that are in force again because its exceptions no longer cancel
 /// them ([`super::broad::lifted`]).
 pub(super) fn lifted_by_exceptions(
     c: &rusqlite::Connection,
@@ -618,13 +624,21 @@ pub(super) fn lifted_by_exceptions(
     spec: &Spec,
     m: &Member,
     runs: (&Runs, &Runs),
-) -> Result<Vec<Hit>> {
-    let rows = super::broad::lifted(c, entries, spec, m, runs)?;
-    let hit = |r: &Row| {
+) -> Result<Findings> {
+    let mut found = Findings::default();
+    super::broad::lifted(c, entries, spec, m, runs, &mut |r| {
         let o = &r.order;
-        check_entry(spec, m, r.rule.rule_type, o.kind, &o.key, o.flags, &o.value_json)
-    };
-    Ok(rows.iter().filter_map(hit).collect())
+        found.take(check_entry(
+            spec,
+            m,
+            r.rule.rule_type,
+            o.kind,
+            &o.key,
+            o.flags,
+            &o.value_json,
+        ));
+    })?;
+    Ok(found)
 }
 
 /// A broad rule or a blocked public suffix [`check_entry`] found.

@@ -1576,10 +1576,10 @@ impl BuildJob {
             return Ok(());
         };
         let (spec, old, new) = (ctx.spec.clone(), ctx.old_runs.clone(), ctx.runs.clone());
-        let hits = db
+        let found = db
             .read(move |c| super::guard::lifted_by_exceptions(c, &entries, &spec, &m, (&old, &new)))
             .await?;
-        ctx.findings.take(hits);
+        ctx.findings.add(found);
         Ok(())
     }
 
