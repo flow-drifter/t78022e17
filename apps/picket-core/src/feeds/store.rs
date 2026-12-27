@@ -64,6 +64,7 @@ impl FeedState {
         }
         self.last_check_at = self.last_check_at.map(|t| t.min(now));
         self.last_ok_at = self.last_ok_at.map(|t| t.min(now));
+        self.failing_since = self.failing_since.map(|t| t.min(now));
         self.last_download_at = self.last_download_at.filter(|t| *t <= now);
         self
     }
@@ -272,7 +273,7 @@ pub fn upsert_provider_file_probe(
              previews_json = excluded.previews_json,
              error = excluded.error,
              failed_since = CASE WHEN excluded.outcome = 'error'
-                                 THEN coalesce(failed_since, excluded.failed_since) END,
+                                 THEN min(coalesce(failed_since, excluded.failed_since), excluded.failed_since) END,
              over_limit = excluded.outcome = 'error' AND (over_limit OR excluded.over_limit)",
         params![
             provider_id,
@@ -1154,7 +1155,7 @@ pub fn record_check(c: &Connection, r: &CheckRecord) -> rusqlite::Result<i64> {
         )?;
     } else {
         c.execute(
-            "UPDATE feed_state SET last_check_at = ?2, failures = failures + 1, failing_since = coalesce(failing_since, ?2)
+            "UPDATE feed_state SET last_check_at = ?2, failures = failures + 1, failing_since = min(coalesce(failing_since, ?2), ?2)
              WHERE feed_id = ?1",
             params![r.feed, ts(&r.at)],
         )?;
@@ -1874,4 +1875,56 @@ pub fn manual_file(c: &Connection, feed: &str) -> rusqlite::Result<Option<(Strin
     )
     .optional()
     .map(|o| o.map(|(b, v, s)| (b, v, parse_ts(&s).unwrap_or_default())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A streak of failures that began while core's clock ran ahead counts from the first one since: its
+    /// alert would else wait for that date, and then for its delay.
+    #[test]
+    fn a_failing_streak_dated_ahead_begins_anew() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+        let day = |d: i64| Timestamp::from_second(1_790_000_000 + d * 86_400).unwrap();
+        let fail = |at: Timestamp| {
+            let check = CheckRecord {
+                feed: "f".into(),
+                at,
+                duration_ms: 1,
+                method: "http".into(),
+                ok: false,
+                changed: false,
+                bytes: 0,
+                version: None,
+                predicted_rate: None,
+                error: Some("x".into()),
+                changes: vec![],
+                origin: "check",
+                provider_check_id: None,
+            };
+            record_check(&c, &check).unwrap();
+            let probe = crate::feeds::check::FileFormatProbe {
+                file: "a.txt".into(),
+                outcome: "error".into(),
+                detected_format: None,
+                candidates: vec![],
+                addresses_only: false,
+                previews: vec![],
+                error: Some("x".into()),
+                over_limit: false,
+            };
+            upsert_provider_file_probe(&c, "p", &probe, &ts(&at)).unwrap();
+            let file = load_provider_file_formats(&c, "p")
+                .unwrap()
+                .remove("a.txt")
+                .unwrap();
+            let feed = load_state(&c, "f").unwrap();
+            (feed.failing_since, file.failed_since)
+        };
+        assert_eq!(fail(day(30)), (Some(day(30)), Some(ts(&day(30)))));
+        assert_eq!(fail(day(0)), (Some(day(0)), Some(ts(&day(0)))));
+        assert_eq!(fail(day(1)), (Some(day(0)), Some(ts(&day(0)))));
+    }
 }

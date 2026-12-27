@@ -2071,6 +2071,37 @@ async fn times_dated_ahead_keep_no_alert_and_no_update_result() {
     assert!(eventually(newer).await);
 }
 
+/// A condition that began while core's clock ran ahead is held since the correction: its alert has its
+/// delay from then, also when its edge reports no more.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_condition_dated_ahead_has_its_delay_from_the_correction() {
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(plain(), &time).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let day = jiff::SignedDuration::from_hours(24);
+    time.step_wall(day);
+    let mut h = hello("b1");
+    h["ts"] = json!(ts(time.now()));
+    h["conditions"] = json!([{"kind": "helper_unreachable", "since": ts(time.now())}]);
+    drop(a.session(h).await);
+    time.step_wall(-day);
+    let key = format!("edge_helper_unreachable:{}", a.id);
+    let delay = c
+        .state
+        .settings()
+        .alerts
+        .threshold(picket_core::alerts::delayed::EDGE_HELPER_UNREACHABLE);
+    for (after, open) in [
+        (Duration::ZERO, false),
+        (delay - Duration::from_secs(1), false),
+        (Duration::from_secs(2), true),
+    ] {
+        time.advance(after);
+        picket_core::edges::status::watch_once(&c.state).await.unwrap();
+        assert_eq!(alert_open(&c, &key).await, open, "{after:?}");
+    }
+}
+
 /// `edge_crash_loop` resolved by hand can be reopened while the edge's boots are recent; once it
 /// has gone ten minutes without a new boot, the watcher clears it and reopening is refused.
 #[tokio::test(flavor = "multi_thread")]

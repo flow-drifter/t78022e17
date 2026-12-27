@@ -1338,7 +1338,8 @@ async fn finish_feeds(
                     [&p],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )?;
-                let start = |t: Option<String>| t.as_deref().and_then(crate::util::parse_ts).unwrap_or(now);
+                let start =
+                    |t: Option<String>| t.as_deref().and_then(crate::util::parse_ts).map_or(now, |t| t.min(now));
                 let failures = if all_failed { failures.saturating_add(1) } else { 0 };
                 let failing = all_failed.then(|| start(failing));
                 let since = (all_failed && !feeds_over_limit).then(|| start(down));
