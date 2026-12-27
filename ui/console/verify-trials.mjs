@@ -104,9 +104,11 @@ try {
   await summary.waitFor();
   const follow = async () => {
     await go("queries");
+    await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1000);
     await page.getByRole("switch", { name: "Follow", exact: true }).click();
     await page.clock.runFor(51000);
     await page.getByRole("switch", { name: "Follow", exact: true }).click();
+    await page.clock.resume();
     const file = page.waitForEvent("download");
     await button("Export matching queries as JSON").click();
     const report = JSON.parse(await readFile(await (await file).path(), "utf8"));

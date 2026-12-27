@@ -11,6 +11,10 @@
   test's runtime; with that worker blocked, there may be nobody left to poll the runtime's I/O.
 - `ui-sleep`: a fixed wait in a UI or browser extension test.
 - `ui-clock`: a read of the clock in a UI or browser extension unit test.
+- `ui-running-clock`: Playwright's fake clock moved forward while it also runs by itself: the time
+  the steps themselves take then counts too, and shifts an exact limit.
+- `ui-shared-output`: a browser check that writes into the build output under `target/`, which other
+  checks read at the same time and later runs find changed.
 
 The uses that were there already are counted per file in `flaky-patterns.json`. A file may not go
 over its count; move the entry with a renamed file. Where a new use is right, say why on its line or the line above:
@@ -53,6 +57,7 @@ RUST_PACKAGES = ("apps/*", "crates/*", "providers/*/*")
 UI_UNIT = tuple(
     f"{d}/**/*.test.{ext}" for d in ("ui", "browser-extension/test") for ext in ("ts", "tsx")
 )
+UI_BROWSER = ("browser-extension/test/**/*.spec.ts", "ui/**/*.test.mjs", "ui/console/verify*.mjs")
 
 PATTERNS = {
     "released-port": Pattern(
@@ -86,12 +91,31 @@ PATTERNS = {
         "hold the reply with Reply::held, or with a ReplyBody that waits",
     ),
     "ui-sleep": Pattern(
-        (*UI_UNIT, "browser-extension/test/**/*.spec.ts", "ui/**/*.test.mjs", "ui/console/verify*.mjs"),
+        (*UI_UNIT, *UI_BROWSER),
         re.compile(
             r"\bwaitForTimeout\s*\("
             r"|\bnew Promise(?:<[^>]*>)?\s*\(\s*\(?\s*(\w+)[^)=]*\)?\s*=>\s*\{?\s*setTimeout\s*\(\s*\1\b"
         ),
         "wait for the element, request or state itself (findBy*, waitFor, expect.poll)",
+    ),
+    "ui-running-clock": Pattern(
+        UI_BROWSER,
+        re.compile(
+            r"(\b[\w.]+\.clock)\.(?:install|resume)\s*\((?:(?!\1\.pauseAt\s*\().)*?"
+            r"(?P<at>(?<![\w.])\1\.(?:fastForward|runFor)\s*\()",
+            re.DOTALL,
+        ),
+        "stop the clock with clock.pauseAt before moving it",
+    ),
+    "ui-shared-output": Pattern(
+        UI_BROWSER,
+        re.compile(
+            r"\b(?:const|let)\s+(\w+)\s*=\s*[^;]*?\btarget/[^;]*;.*?"
+            r"(?P<at>\bwriteFile(?:Sync)?\s*\(\s*\1\b)"
+            r"|\bwriteFile(?:Sync)?\s*\([^,;]*?\btarget/",
+            re.DOTALL,
+        ),
+        "write into a directory of its own (mkdtemp) and remove it at the end",
     ),
     "ui-clock": Pattern(
         UI_UNIT,
@@ -132,7 +156,9 @@ def hits(pattern: Pattern, src: str, rust: bool, inline: bool = False) -> list[i
     lines = src.splitlines()
     found = []
     for m in pattern.regex.finditer(code):
-        line = code.count("\n", 0, m.start()) + 1
+        # `at` marks the use itself where the match begins at an earlier line that it depends on.
+        start = m.start("at") if m.groupdict().get("at") else m.start()
+        line = code.count("\n", 0, start) + 1
         text, above = lines[line - 1], lines[line - 2].strip() if line > 1 else ""
         comment = text.lstrip().startswith(("//", "*", "/*"))
         if not (comment or ALLOWED.search(text) or ALLOWED.match(above)):

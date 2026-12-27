@@ -1941,6 +1941,50 @@ fn the_openapi_command_prints_the_document_without_an_instance() {
     );
 }
 
+/// PUTs without the version they were made from: the last of two saves wins. The console compares
+/// what it read with what core has just before it sends one, which leaves a short gap; these are
+/// seldom changed, and by one person at a time.
+const PUTS_WITHOUT_A_BASE: &[&str] = &[
+    "/account/preferences",
+    "/forward-zones/{id}",
+    "/lookup-providers/{id}",
+    "/proxies/{id}",
+    "/sqs-queues/{id}",
+    "/trust-stores/{id}",
+    "/upstream-groups/{id}",
+    "/upstreams/{id}",
+];
+
+/// A save made from an outdated form must not silently undo what was saved since. Four kinds of
+/// object got a PUT without such a check before anyone noticed, so a new one must decide.
+#[test]
+fn every_put_names_the_version_it_was_made_from_or_is_listed() {
+    let doc = picket_core::web::openapi::document();
+    let schemas = &doc["components"]["schemas"];
+    let mut without = vec![];
+    for (path, item) in doc["paths"].as_object().unwrap() {
+        let Some(put) = item.get("put") else { continue };
+        let params = put["parameters"].as_array().into_iter().flatten();
+        let body = &put["requestBody"]["content"]["application/json"]["schema"];
+        let body = match body["$ref"].as_str() {
+            Some(r) => &schemas[r.rsplit('/').next().unwrap()],
+            None => body,
+        };
+        let names = params
+            .filter(|p| p["in"] == "query")
+            .filter_map(|p| p["name"].as_str())
+            .chain(body["properties"].get("base").map(|_| "base"));
+        if !names
+            .into_iter()
+            .any(|n| ["base", "base_revision", "base_version", "revision"].contains(&n))
+        {
+            without.push(path.trim_start_matches("/api/ui/v1"));
+        }
+    }
+    without.sort_unstable();
+    assert_eq!(without, PUTS_WITHOUT_A_BASE);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn every_documented_operation_is_routed() {
     // The OpenAPI document generates the UI's client (api.md §7): each operation it describes

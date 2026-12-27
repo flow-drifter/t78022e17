@@ -1,0 +1,18 @@
+rules:
+  - id: database-error-as-no-row
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Every database error reads as "no such row" here: a locked or damaged database, a wrong column.
+      Use `.optional()?` (rusqlite's OptionalExtension), so that only a missing row is `None`.
+    paths:
+      exclude: ["**/tests/**", "**/tests.rs", "**/*_tests.rs", "/fuzz/", "/tools/"]
+    patterns:
+      - pattern-either:
+          - pattern: $C.query_row(...).ok()
+          - pattern: $C.query_row(...).unwrap_or_default()
+          - pattern: $C.query_row(...).unwrap_or(...)
+          - pattern: $C.query_row(...).unwrap_or_else(...)
+          - pattern: $C.query_one(...).ok()
+          - pattern: $C.query_row_and_then(...).ok()
+          - pattern: if let Ok($V) = $C.query_row(...) { ... }

@@ -502,6 +502,28 @@ jobs:
             echo '::warning title=PR fail-fast::Could not cancel the run, so its other jobs keep running.'
           fi
 
+  semgrep:
+    name: Our Semgrep rules
+    # A job of its own, on every run: it needs no build, and holds none up.
+    if: >-
+      (github.event_name != 'workflow_dispatch' || inputs.jobs == 'all') &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions: *cancel-run-permissions
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Repeats of mistakes made here before (scripts/semgrep)
+        timeout-minutes: 5
+        run: |
+          python3 -m unittest scripts/test_check_semgrep.py
+          python3 scripts/check-semgrep.py
+
+      - *cancel-run
+
   rust:
     name: ${{ needs.changes.outputs.full == 'true' && 'Rust (x86_64)' || 'Rust formatting' }}
     needs: changes
@@ -1690,6 +1712,7 @@ jobs:
     needs:
       - changes
       - shell-lint
+      - semgrep
       - rust
       - rust-independent
       - rust-test-build
