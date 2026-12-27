@@ -16,7 +16,7 @@ once), and in the Emerging Threats Open rules as one feed:
 | Rules at one name, address or pattern | 5 | 1,000 |
 | IP address rules (addresses and ranges) | 629 | 2,000,000 |
 | Bytes of patterns and regular expressions with their options | 31,669 | 8,388,608 |
-| Bytes of what conditions list (`$denyallow`, `$client`, `$ctag`, `$dnstype`) | 0 | 8,388,608 |
+| Bytes of what conditions list (`$denyallow`, `$client`, `$ctag`, `$dnstype`), at least 8 for each rule | 0 | 8,388,608 |
 | Suricata signatures, with the disabled ones | 72,818 | 500,000 |
 | Names, record types, clients and tags in the conditions of rules for one name or address, or for patterns that run together | 1 | 10,000 |
 | Conditions that `$badfilter` rules can add to other rules | 0 | 25,000 |
@@ -37,7 +37,8 @@ One feed of 5,000,000 different names in hosts format, on `main` and with the ch
 | Time to apply | 45.3 s, 45.5 s | 45.3 s, 46.6 s |
 | Peak memory | 400 MiB | 400 MiB |
 
-As `||name^` they are applied too, with a peak of 350 MiB with and without the check.
+As `||name^`, three times each: 50.0 s, 50.0 s and 50.1 s on `main`, 50.1 s, 50.1 s and 50.4 s with the check, all with
+a peak of about 350 MiB.
 
 ## At the limits
 
@@ -68,7 +69,7 @@ Many short conditions, peak of the whole process, unoptimised and on another x86
 | Feed | Update | Build |
 |---|---:|---:|
 | 250,000 names with `$client=kids` | 214 MiB | 263 MiB |
-| 2,000,000 names with `$client=kids`, near the limit | 283 MiB | 525 MiB |
+| 2,000,000 names with `$client=kids`, now refused | 283 MiB | 525 MiB |
 | 2,000,000 names without a condition | 247 MiB | 281 MiB |
 | 139 patterns with answers of 60 KB, near the limit of patterns | 218 MiB | 297 MiB |
 
@@ -76,6 +77,10 @@ Names with the same condition share one rule in the bundle, which holds at most 
 need more than 96 MiB. A build also keeps an entry for each name with a condition, which is most of the difference in the
 third column. By default a downloaded feed drops rules with `$client` or `$ctag`, and rewrites that answer with an address or
 a record; it keeps `$dnstype` and `$denyallow`.
+
+These entries add up over the feeds of a bundle, so each rule with conditions counts at least 8 bytes: a feed can have about
+1,000,000 of them. A build of two feeds with 1,048,000 names with `$dnstype=A` each, on a GitHub runner, peaks at
+414 MiB and takes 38 s.
 
 ## Method
 
