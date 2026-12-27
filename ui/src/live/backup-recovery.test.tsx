@@ -147,12 +147,12 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
     expect(screen.getByText(/buffer the archive/i)).toBeInTheDocument();
     expect(
       screen.getByText(
-        "sudo -u picket-core picket-core backup --data-dir /var/lib/picket-core --output /var/lib/picket-core/backup.tar.zst",
+        "sudo -u picket-core picket-core backup --data-dir /var/lib/picket-core --output /var/lib/picket-core/backup-$(date +%Y%m%d-%H%M%S).tar.zst",
       ),
     ).toBeInTheDocument();
     expect(
       screen.getByText(
-        "docker run --rm --network host -v <data-dir>:/var/lib/picket-core picket-core:<version> backup --data-dir /var/lib/picket-core --output /var/lib/picket-core/backup.tar.zst",
+        "docker run --rm --network host -v <data-dir>:/var/lib/picket-core picket-core:<version> backup --data-dir /var/lib/picket-core --output /var/lib/picket-core/backup-$(date +%Y%m%d-%H%M%S).tar.zst",
       ),
     ).toBeInTheDocument();
   });

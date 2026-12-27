@@ -405,7 +405,7 @@ function BackupDownloadSection({
                 Browser downloads buffer the archive in memory/storage before handing it to your browser's downloads
                 manager. For large instances, stop Core and write the archive directly to its data directory with{" "}
                 <OfflineCommand command={offlineBackupCommand} />. Then start Core again, and move the
-                file out of that directory (this needs <code>sudo</code>): the next backup fails while it is there.
+                file out of that directory (this needs <code>sudo</code>).
               </>
             ),
           },

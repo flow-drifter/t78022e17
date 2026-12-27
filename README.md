@@ -61,7 +61,16 @@ docker run --rm -it --network host -v <data-dir>:/var/lib/picket-core picket-cor
     passwd --data-dir /var/lib/picket-core
 ```
 
-For another command below, put its name and options in place of `passwd`, and keep `--data-dir`.
+For another command below, put its name and options in place of `passwd`, and keep `--data-dir`. For example,
+with Core stopped, this writes a backup with the date and time in its name:
+
+```sh
+sudo -u picket-core picket-core backup --data-dir /var/lib/picket-core \
+    --output /var/lib/picket-core/backup-$(date +%Y%m%d-%H%M%S).tar.zst
+# in a container:
+docker run --rm --network host -v <data-dir>:/var/lib/picket-core picket-core:<version> \
+    backup --data-dir /var/lib/picket-core --output /var/lib/picket-core/backup-$(date +%Y%m%d-%H%M%S).tar.zst
+```
 
 ## Reaching core through NAT or a port forward (containers, WSL)
 
