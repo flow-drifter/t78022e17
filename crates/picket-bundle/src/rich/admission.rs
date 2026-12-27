@@ -15,7 +15,6 @@ use picket_rules::order::MatchOrder;
 use picket_rules::rule::RichRule;
 
 use super::{MAX_RICH_MEMORY, MAX_RULES, MAX_SET_ELEMENTS, MAX_SETS, RichBuilder, rich_rule_heap_bytes};
-use smallvec::SmallVec;
 
 /// What is kept free for the entity table: more than eight entities of the whole public suffix list
 /// take.
@@ -105,6 +104,61 @@ impl MoreSets {
     }
 }
 
+/// Marks the place of a list in [`Noted::at`]. No [`rule_hash`] has it.
+const LIST: u64 = 1 << 63;
+
+fn rule_hash(rule: &RichRule) -> u64 {
+    hash_of(rule) & !LIST
+}
+
+/// The place of the list that `at` marks.
+fn list_at(at: u64) -> Option<usize> {
+    usize::try_from(at ^ LIST).ok().filter(|_| at & LIST != 0)
+}
+
+/// The different rules noted at each name, by [`rule_hash`]. There can be many millions of names, and nearly
+/// every one has a single rule, which is held without a list.
+#[derive(Debug, Default)]
+struct Noted {
+    /// A name's single rule, or [`LIST`] and the place of its rules in `lists`.
+    at: HashMap<u64, u64>,
+    /// The rules of a name with several, in order.
+    lists: Vec<Vec<u64>>,
+}
+
+impl Noted {
+    /// Notes `rule` at `name`. False when it has no room there.
+    fn add(&mut self, name: u64, rule: u64) -> bool {
+        let at = self.at.entry(name).or_insert(rule);
+        let Some(rules) = list_at(*at).and_then(|i| self.lists.get_mut(i)) else {
+            if *at != rule {
+                let rules = vec![rule.min(*at), rule.max(*at)];
+                *at = LIST | self.lists.len() as u64;
+                self.lists.push(rules);
+            }
+            return true;
+        };
+        match rules.binary_search(&rule) {
+            Err(_) if rules.len() >= MAX_NOTED => return false,
+            Err(i) => rules.insert(i, rule),
+            Ok(_) => {}
+        }
+        true
+    }
+
+    fn get(&self, name: u64) -> &[u64] {
+        let Some(at) = self.at.get(&name) else { return &[] };
+        let list = list_at(*at).and_then(|i| self.lists.get(i));
+        list.map_or(std::slice::from_ref(at), Vec::as_slice)
+    }
+
+    fn all(&self) -> impl Iterator<Item = &[u64]> {
+        let one = self.at.values().filter(|at| *at & LIST == 0);
+        one.map(std::slice::from_ref)
+            .chain(self.lists.iter().map(Vec::as_slice))
+    }
+}
+
 /// The rules with conditions a bundle holds. `K` is a rule's place in bundle order.
 #[derive(Debug)]
 pub struct RichAdmission<K> {
@@ -116,8 +170,7 @@ pub struct RichAdmission<K> {
     shared: BTreeSet<Place<K>>,
     /// The rules held that name a `$denyallow` entity.
     entities: BTreeSet<K>,
-    /// The different rules noted at each name, all hashed.
-    names: HashMap<u64, SmallVec<[u64; 1]>>,
+    names: Noted,
     /// Some name has more than [`MAX_NOTED`]: its sets aren't told apart.
     crowded: bool,
     cut: Option<K>,
@@ -131,7 +184,7 @@ impl<K> Default for RichAdmission<K> {
             heap: 0,
             shared: BTreeSet::new(),
             entities: BTreeSet::new(),
-            names: HashMap::new(),
+            names: Noted::default(),
             crowded: false,
             cut: None,
         }
@@ -189,34 +242,24 @@ impl<K: Ord + Clone> RichAdmission<K> {
     /// exclusions is noted at a name with a rule that has conditions of its own
     /// ([`crate::compile::exclusions_at`]), and with [`Self::note_set`] at any other.
     pub fn note(&mut self, name: &str, by_address: bool, rule: &RichRule) {
-        let (name, rule) = (hash_of((name, by_address)), hash_of(rule));
-        let rules = self.names.entry(name).or_default();
-        if let Err(i) = rules.binary_search(&rule) {
-            self.crowded |= rules.len() >= MAX_NOTED;
-            if rules.len() < MAX_NOTED {
-                rules.insert(i, rule);
-            }
-        }
+        self.crowded |= !self.names.add(hash_of((name, by_address)), rule_hash(rule));
     }
 
     /// Notes the set `rules` of a name whose only rules are blocks with exclusions: once, however many
     /// names have it.
     pub fn note_set<'a>(&mut self, rules: impl Iterator<Item = &'a RichRule>) {
-        let mut set: SmallVec<[u64; 1]> = rules.map(hash_of).collect();
+        let mut set: Vec<u64> = rules.map(rule_hash).collect();
         set.sort_unstable();
         set.dedup();
         self.crowded |= set.len() > MAX_NOTED;
         set.truncate(MAX_NOTED);
-        self.names.entry(hash_of(&set)).or_insert(set);
+        let name = hash_of(&set);
+        set.into_iter().for_each(|rule| _ = self.names.add(name, rule));
     }
 
     /// The sets at `names`, should each have up to `each` rules more than are noted there.
     pub fn grown<'a>(&self, names: impl Iterator<Item = &'a String>, each: usize) -> MoreSets {
-        let noted = names.map(|name| {
-            self.names
-                .get(&hash_of((name.as_str(), false)))
-                .map_or(0, SmallVec::len)
-        });
+        let noted = names.map(|name| self.names.get(hash_of((name.as_str(), false))).len());
         noted
             .map(|n| MoreSets::of(1, n.saturating_add(each)))
             .fold(MoreSets::default(), MoreSets::and)
@@ -225,7 +268,7 @@ impl<K: Ord + Clone> RichAdmission<K> {
     /// The sets of several rules, and the rules in them all.
     fn sets(&self) -> (usize, usize) {
         let mut seen: HashSet<&[u64]> = HashSet::new();
-        let several = self.names.values().filter(|r| r.len() > 1 && seen.insert(r));
+        let several = self.names.all().filter(|r| r.len() > 1 && seen.insert(r));
         several.fold((0, 0), |(sets, all), rules| {
             (sets.saturating_add(1), all.saturating_add(rules.len()))
         })
@@ -241,7 +284,7 @@ impl<K: Ord + Clone> RichAdmission<K> {
     /// room for one more: the rules before it may be the ones left.
     pub fn offer_shared(&mut self, at: &K, name: &str, by_address: bool) {
         let name = hash_of((name, by_address));
-        if self.names.get(&name).is_some_and(|r| r.len() > 1) {
+        if self.names.get(name).len() > 1 {
             self.offer_several(at, by_address);
         }
     }
@@ -259,10 +302,10 @@ impl<K: Ord + Clone> RichAdmission<K> {
     /// names aren't known here, so rules that name one don't count. Nor does a name with as many rules as are
     /// noted: which ones those are depends on the order they came in.
     pub fn is_refused(&self) -> bool {
-        let noted: HashSet<u64> = self.names.values().flatten().copied().collect();
+        let noted: HashSet<u64> = self.names.all().flatten().copied().collect();
         let mut out = RichBuilder::new();
         let mut ids: HashMap<u64, u32> = HashMap::new();
-        let held = self.held.values().map(|r| (hash_of(r), r));
+        let held = self.held.values().map(|r| (rule_hash(r), r));
         for (hash, r) in held.filter(|(hash, r)| noted.contains(hash) && !names_entity(r)) {
             let id = u32::try_from(out.rules.len()).unwrap_or(u32::MAX);
             // An order that whoever asks gives a rewrite alike, whatever its own.
@@ -275,7 +318,7 @@ impl<K: Ord + Clone> RichAdmission<K> {
         }
         let mut sets: BTreeSet<Vec<u32>> = BTreeSet::new();
         let mut elements = 0usize;
-        for rules in self.names.values().filter(|rules| rules.len() < MAX_NOTED) {
+        for rules in self.names.all().filter(|rules| rules.len() < MAX_NOTED) {
             let mut set: Vec<u32> = rules.iter().filter_map(|r| ids.get(r).copied()).collect();
             set.sort_unstable();
             let len = set.len();
@@ -439,6 +482,33 @@ mod tests {
             a.offer(at, false, &rule(*i, 0));
         }
         assert_eq!(a.cut(), one);
+    }
+
+    /// A name's rules are the same in whatever order they come, and a full name takes no other.
+    #[test]
+    fn a_name_has_each_rule_noted_once() {
+        let mut noted = Noted::default();
+        for rule in [7, 7] {
+            assert!(noted.add(1, rule));
+            assert_eq!(noted.get(1), [7]);
+        }
+        for rule in [9, 3, 7, 9, 5] {
+            assert!(noted.add(1, rule));
+        }
+        assert!(noted.add(2, 4));
+        assert_eq!(noted.get(1), [3, 5, 7, 9]);
+        assert_eq!(noted.get(2), [4]);
+        assert!(noted.get(3).is_empty());
+        let mut all: Vec<&[u64]> = noted.all().collect();
+        all.sort_unstable();
+        assert_eq!(all, [&[3, 5, 7, 9][..], &[4]]);
+
+        let full = u64::try_from(MAX_NOTED).unwrap();
+        assert!((0..full).all(|rule| noted.add(3, rule)));
+        assert!(!noted.add(3, full));
+        assert!(noted.add(3, 0), "it is there already");
+        assert_eq!(noted.get(3).len(), MAX_NOTED);
+        assert_eq!(noted.get(1), [3, 5, 7, 9]);
     }
 
     /// Few rules, a different two for each name: their sets fill the segment.
