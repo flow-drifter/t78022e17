@@ -45,7 +45,6 @@ from __future__ import annotations
 import http.client
 import json
 import os
-import random
 import secrets
 import socket
 import ssl
@@ -108,7 +107,7 @@ def read_name(msg: bytes, off: int) -> tuple[str, int]:
 
 def query(server: tuple[str, int], name: str, qtype: int = 1) -> tuple[str, list[str]]:
     """Asks `server` for `name` over UDP: the rcode and the A addresses of the answer section."""
-    qid = random.randrange(1 << 16)
+    qid = secrets.randbelow(1 << 16)
     packet = struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0) + encode_name(name) + struct.pack(">HH", qtype, 1)
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.settimeout(5)
