@@ -1671,9 +1671,11 @@ fn store_one(
             let now = ctx.clock.now_ts();
             match a.action {
                 AllowAction::Created | AllowAction::Changed => {
-                    // Delivery is at-least-once: a record older than the one applied changes nothing.
+                    // Delivery is at-least-once: a record older than the one applied changes nothing,
+                    // unless that one is dated ahead.
                     if let Some((Some(u), _)) = &existing
                         && u.as_str() > ts.as_str()
+                        && u.as_str() <= crate::clock::latest_ts(&now).as_str()
                     {
                         return Ok(Stored::Old);
                     }
