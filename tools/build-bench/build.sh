@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# Temporary: builds one program with one set of build settings, for the comparison in this branch.
+#   build.sh core|edge SETTING[+SETTING...] OUTDIR
+# Settings: base fat1 thin1 pgo bolt v2 v3 nolse a73 noovf sqlite zlibrs jemalloc mimalloc relr
+set -euo pipefail
+prog=$1 spec=$2 out=$(mkdir -p "$3" && realpath "$3")
+root=$(git rev-parse --show-toplevel)
+cd "$root"
+arch=$(uname -m)
+triple=$arch-unknown-linux-gnu
+work=$root/target/bench
+mkdir -p "$work"
+export CARGO_TARGET_DIR=$work/target CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0
+flags="" cfg=() pgo=0 bolt=0
+if [[ $prog = core ]]; then pkg=picket-core bin=picket-core feat=()
+else pkg=picket-edge bin=picket-test-edge feat=(--features testkit); fi
+
+allocator() { # crate, path of its type
+	cargo add -q -p "$pkg" "$1"
+	local main=apps/$pkg/src/main.rs
+	[[ $prog = core ]] || main=apps/$pkg/src/test_edge.rs
+	printf '\n#[global_allocator]\nstatic ALLOCATOR: %s = %s;\n' "$2" "$2" >> "$main"
+}
+
+IFS=+ read -ra parts <<< "$spec"
+for s in "${parts[@]}"; do
+	case "$s" in
+	base) ;;
+	fat1) export CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 ;;
+	thin1) export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 ;;
+	pgo) pgo=1 ;;
+	bolt) bolt=1; flags+=" -Clink-arg=-Wl,--emit-relocs" ;;
+	v2) flags+=" -Ctarget-cpu=x86-64-v2"; export CFLAGS="${CFLAGS:-} -march=x86-64-v2" ;;
+	v3) flags+=" -Ctarget-cpu=x86-64-v3"; export CFLAGS="${CFLAGS:-} -march=x86-64-v3" ;;
+	nolse) flags+=" -Ctarget-feature=-outline-atomics" ;;
+	a73) flags+=" -Ctarget-cpu=cortex-a73 -Ctarget-feature=-outline-atomics" ;;
+	noovf) cfg+=(--config 'profile.release.package."*".overflow-checks=false') ;;
+	sqlite) export LIBSQLITE3_FLAGS="-USQLITE_ENABLE_API_ARMOR -USQLITE_ENABLE_FTS3 -USQLITE_ENABLE_FTS3_PARENTHESIS -USQLITE_ENABLE_FTS5 -USQLITE_ENABLE_RTREE -USQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_DEFAULT_MEMSTATUS=0 -DSQLITE_OMIT_SHARED_CACHE -DSQLITE_LIKE_DOESNT_MATCH_BLOBS -DSQLITE_MAX_EXPR_DEPTH=0 -DSQLITE_USE_ALLOCA" ;;
+	zlibrs) sed -i 's/^\(flate2 = .*\)"rust_backend"/\1"zlib-rs"/' Cargo.toml; grep -q '^flate2.*zlib-rs' Cargo.toml ;;
+	jemalloc) allocator tikv-jemallocator tikv_jemallocator::Jemalloc ;;
+	mimalloc) allocator mimalloc mimalloc::MiMalloc ;;
+	relr) flags+=" -Clink-arg=-Wl,-z,pack-relative-relocs" ;;
+	*) echo "unknown setting $s" >&2; exit 2 ;;
+	esac
+done
+locked=(--locked)
+git diff --quiet || locked=()
+
+build() { # further flags
+	RUSTFLAGS="$flags $1" cargo build --release "${locked[@]}" "${cfg[@]}" --target "$triple" -p "$pkg" --bin "$bin" "${feat[@]}"
+}
+built=$CARGO_TARGET_DIR/$triple/release/$bin
+start=$SECONDS
+
+if [[ $pgo = 1 ]]; then
+	profdata=$(rustc --print sysroot)/lib/rustlib/$triple/bin/llvm-profdata
+	mkdir -p "$work/raw" "$work/train"
+	build -Cprofile-generate
+	cp "$built" "$work/train/$bin"
+	# Trained on other names and queries (seed 7) than the runs that are compared (seed 1).
+	if [[ $prog = core ]]; then core=$work/train/$bin edge=$root/peer/picket-test-edge
+	else core=$root/peer/picket-core edge=$work/train/$bin; fi
+	for load in ${TRAIN:-standard tls}; do
+		LLVM_PROFILE_FILE=$work/raw/%p-%m.profraw "$root/peer/picket-workload" run --core-bin "$core" --edge-bin "$edge" \
+			--profile "$load" --repeat 1 --seed 7 --label train --out "$work/train-$load"
+	done
+	# The other program isn't instrumented, so every raw profile is this one's.
+	"$profdata" merge -o "$work/$prog.profdata" "$work"/raw/*.profraw
+	"$profdata" show --topn=40 "$work/$prog.profdata" > "$out/profile-top.txt"
+	build "-Cprofile-use=$work/$prog.profdata" 2>&1 | tee "$work/use.log"
+	grep -c 'warning:.*\(hash mismatch\|no profile\)' "$work/use.log" > "$out/profile-warnings.txt" || true
+else
+	build ""
+fi
+
+if [[ $bolt = 1 ]]; then
+	b=$(command -v llvm-bolt || find /usr/lib -path "*/bin/llvm-bolt" | sort | tail -1)
+	cp "$built" "$work/pre-bolt"
+	"$b" "$work/pre-bolt" -instrument -instrumentation-file="$work/bolt.fdata" -instrumentation-file-append-pid -o "$work/train/$bin"
+	if [[ $prog = core ]]; then core=$work/train/$bin edge=$root/peer/picket-test-edge
+	else core=$root/peer/picket-core edge=$work/train/$bin; fi
+	"$root/peer/picket-workload" run --core-bin "$core" --edge-bin "$edge" --profile standard --repeat 1 --seed 7 \
+		--label bolt --out "$work/train-bolt"
+	"$(dirname "$b")/merge-fdata" "$work"/bolt.fdata* > "$work/bolt.merged"
+	"$b" "$work/pre-bolt" -o "$built" -data="$work/bolt.merged" -reorder-blocks=ext-tsp -reorder-functions=cdsort \
+		-split-functions -split-all-cold -split-eh -dyno-stats -icf=1 2>&1 | tee "$out/bolt.txt"
+fi
+
+cp "$built" "$out/$bin.unstripped"
+strip --strip-all -o "$out/$bin" "$out/$bin.unstripped"
+[[ $spec = base ]] || rm "$out/$bin.unstripped"
+{
+	printf 'program\t%s\nsettings\t%s\narch\t%s\nseconds\t%s\nbytes\t%s\n' "$prog" "$spec" "$arch" "$((SECONDS - start))" "$(stat -c %s "$out/$bin")"
+	size -A "$out/$bin" | awk '$1 ~ /^\.(text|rodata|data|data\.rel\.ro|rela\.dyn|relr\.dyn|eh_frame|gcc_except_table)$/ {print $1 "\t" $2}'
+} | tee "$out/info.tsv"
+"$out/$bin" --version

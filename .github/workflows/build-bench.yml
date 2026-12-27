@@ -1,0 +1,192 @@
+name: build-bench
+# Temporary, not for merging: compares build settings of picket-core and picket-edge under
+# tools/workload on GitHub's x86-64 and arm64 runners. tools/build-bench/plan.json says what to build
+# and which pairs to run; a push that changes the plan starts it.
+on:
+  push:
+    branches: [t3/optimize-prod-resources]
+    paths: [tools/build-bench/plan.json]
+permissions:
+  contents: read
+concurrency:
+  group: build-bench
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: bash
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '5'
+jobs:
+  plan:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    outputs:
+      builds: ${{ steps.plan.outputs.builds }}
+      shards: ${{ steps.plan.outputs.shards }}
+      reuse: ${{ steps.plan.outputs.reuse }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: plan
+        run: |
+          p=tools/build-bench/plan.json
+          {
+            echo "builds=$(jq -c '[("x86_64","aarch64") as $a | .[$a].builds[] | {arch: $a, runner: (if $a == "x86_64" then "ubuntu-24.04" else "ubuntu-24.04-arm" end), program: split(":")[0], settings: split(":")[1]}]' $p)"
+            echo "shards=$(jq -c '[("x86_64","aarch64") as $a | select(.[$a].pairs | length > 0) | range(.shards) as $s | {arch: $a, shard: $s, runner: (if $a == "x86_64" then "ubuntu-24.04" else "ubuntu-24.04-arm" end), pairs: (.[$a].pairs | join(" "))}]' $p)"
+            echo "reuse=$(jq -r '.reuse | join(" ")' $p)"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  base:
+    name: base ${{ matrix.arch }}
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install --no-self-update
+      - run: |
+          tools/build-bench/build.sh core base bins/core-base
+          tools/build-bench/build.sh edge base bins/edge-base
+          (cd tools/workload && cargo build --release --locked)
+          cp tools/workload/target/release/picket-workload bins/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: base-${{ matrix.arch }}
+          path: bins
+          retention-days: 7
+
+  build:
+    name: ${{ matrix.program }} ${{ matrix.settings }} ${{ matrix.arch }}
+    needs: [plan, base]
+    if: needs.plan.outputs.builds != '[]'
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.builds) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: |
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+          rustup component add llvm-tools
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: base-${{ matrix.arch }}
+          path: base
+      - run: |
+          mkdir peer
+          cp base/core-base/picket-core base/edge-base/picket-test-edge base/picket-workload peer/
+          chmod +x peer/*
+      - if: contains(matrix.settings, 'bolt')
+        run: scripts/apt-install.sh bolt-18
+      - env:
+          PROGRAM: ${{ matrix.program }}
+          SETTINGS: ${{ matrix.settings }}
+        run: tools/build-bench/build.sh "$PROGRAM" "$SETTINGS" "bins/$PROGRAM-$SETTINGS"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: bin-${{ matrix.arch }}-${{ matrix.program }}-${{ matrix.settings }}
+          path: bins/
+          retention-days: 7
+
+  profile:
+    name: where the CPU goes ${{ matrix.arch }}
+    needs: [plan, base]
+    if: needs.plan.outputs.reuse == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: base-${{ matrix.arch }}
+          path: bins
+      - run: scripts/apt-install.sh "linux-tools-$(uname -r)" linux-tools-common
+      - run: |
+          mkdir -p sym out
+          cp bins/core-base/picket-core.unstripped sym/picket-core
+          cp bins/edge-base/picket-test-edge.unstripped sym/picket-test-edge
+          chmod +x sym/* bins/picket-workload
+          export MALLOC_MMAP_THRESHOLD_=262144
+          sudo perf record -q -a -e cpu-clock -F 499 -o perf.data -- sleep 100000 &
+          sleep 2
+          bins/picket-workload run --core-bin sym/picket-core --edge-bin sym/picket-test-edge --profile standard --repeat 1 --label profile --out out/run
+          sudo pkill -INT -x perf; sleep 5
+          sudo chown "$USER" perf.data
+          perf report -i perf.data --stdio --no-children -s comm,dso 2>/dev/null | grep -v '^$' | head -80 > out/by-dso.txt
+          perf report -i perf.data --stdio --no-children -s comm,dso,sym --percent-limit 0.02 2>/dev/null | grep -v '^$' | head -1500 > out/by-symbol.txt
+          rm -rf out/run/work
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: profile-${{ matrix.arch }}
+          path: out
+          retention-days: 7
+
+  bench:
+    name: bench ${{ matrix.arch }} ${{ matrix.shard }}
+    needs: [plan, build]
+    if: "!cancelled() && needs.plan.outputs.shards != '[]'"
+    strategy:
+      fail-fast: false
+      max-parallel: 12
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.shards) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 340
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE: ${{ needs.plan.outputs.reuse }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p dl bins
+          # shellcheck disable=SC2086 # a list of run ids
+          for run in $REUSE "$GITHUB_RUN_ID"; do
+            rm -rf dl; mkdir dl
+            gh run download "$run" -D dl -p "base-$ARCH" -p "bin-$ARCH-*" || true
+            for d in dl/*/; do cp -R "$d". bins/; done
+          done
+          mv bins/picket-workload .
+          find bins picket-workload -type f -name 'picket-*' -exec chmod +x {} +
+          ls -R bins
+      - env:
+          SHARD: ${{ matrix.shard }}
+          PAIRS: ${{ matrix.pairs }}
+        run: |
+          # shellcheck disable=SC2086 # a list of pairs
+          tools/build-bench/run.sh "$SHARD" $PAIRS
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: results-${{ matrix.arch }}-${{ matrix.shard }}
+          path: results
+          retention-days: 30
