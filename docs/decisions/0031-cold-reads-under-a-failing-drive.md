@@ -46,7 +46,8 @@ also where `destination` isn't `enforce`.
   allows decide first. Picking out popular sites when a filter is built was left out: more code for a
   few minutes after a hardware failure.
 - *A lookup provider without its verdict set* is asked about every type of query, not only those in its
-  scope: nothing else on the edge knows the names in the set.
+  scope: nothing else on the edge knows the names in the set. The root and names with other characters
+  than a provider takes are in no set, so `fail_mode: closed` blocks them only for types in its scope.
 - *A bundle in a lookup's scope* that can't tell whether it holds a name keeps the name from the
   provider, which could else see one that the scope keeps back. That is every name while the bundle can't
   be loaded or core hasn't built it yet, and those that need a page that can't be read. For `exclude_bundles` the lookup counts as out
