@@ -171,6 +171,15 @@ pub fn set_confirmed_format(c: &Connection, feed: &str, fmt: Option<&str>) -> ru
     set_state_column(c, feed, "confirmed_format", fmt)
 }
 
+/// The `$ctag` value of each profile.
+pub fn profile_tags(c: &Connection) -> rusqlite::Result<Vec<String>> {
+    c.prepare("SELECT id FROM profiles")?
+        .query_map([], |r| {
+            Ok(picket_api::unifi::profile_ctag(&r.get::<_, String>(0)?))
+        })?
+        .collect()
+}
+
 pub fn confirmed_format(c: &Connection, feed: &str) -> rusqlite::Result<Option<String>> {
     Ok(c.query_row(
         "SELECT confirmed_format FROM feed_state WHERE feed_id = ?1",

@@ -1354,12 +1354,7 @@ impl IngestJob {
                 let dir = control::ensure_store(&tx, &feed2)?.dir;
                 let confirmed_fmt = store::confirmed_format(&tx, &feed2)?;
                 let source_gen = store::source_gen(&tx, &feed2)?;
-                let profile_tags = tx
-                    .prepare("SELECT id FROM profiles")?
-                    .query_map([], |r| {
-                        Ok(picket_api::unifi::profile_ctag(&r.get::<_, String>(0)?))
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let profile_tags = store::profile_tags(&tx)?;
                 tx.commit()?;
                 Ok(Some((
                     id,

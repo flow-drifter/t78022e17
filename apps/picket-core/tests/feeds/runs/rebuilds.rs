@@ -1600,3 +1600,47 @@ async fn a_rebuild_leaves_out_a_kept_download_that_fails_its_hash_check() {
     keys.sort_unstable();
     assert_eq!(keys, ["dns:example.good1", "dns:example.good2"]);
 }
+
+/// A rebuild's run says of a kept rule what the run that read the file said: a rule for a tag that a
+/// profile has isn't reported as one that never matches.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rebuild_reports_no_rule_for_a_profiles_tag_as_never_matching() {
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_with(
+        Some(json!({"web": {"tls": "off"}})),
+        picket_core::run::StartOptions {
+            release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+            time: Some(time.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    common::bundles::put_entity(&c, "profiles", "kids", json!({"id": "kids", "name": "Kids"})).await;
+    let feed = json!({"id": "tg", "name": "TG", "provider": "manual", "format": "adblock"});
+    create_feed(&c, feed).await;
+    let blocks: String = (0..200).map(|i| format!("||a{i}.example^\n")).collect();
+    save_and_run(
+        &c,
+        "tg",
+        1,
+        format!("||game.example^$ctag=picket_kids\n||work.example^$ctag=picket_nobody\n{blocks}"),
+    )
+    .await;
+    let saved = newest_run(&c, "tg").await["parse"].clone();
+    assert_eq!(saved["notices"]["TagNeverMatches"], json!(1), "{saved}");
+    retention_pass(&c).await;
+    let view = picket_core::feeds::testkit::view(&c.state, "tg").unwrap();
+    common::feeds::damage_file(view.segs[0].path());
+    drop(view);
+    // The scrub reads each file once a week.
+    time.step_wall(jiff::SignedDuration::from_hours(24 * 8));
+    retention_pass(&c).await;
+    wait_until("the rebuild", || async {
+        newest_run(&c, "tg").await["kind"] == "rebuild" && !c.state.feeds.is_busy("tg")
+    })
+    .await;
+    let parse = &newest_run(&c, "tg").await["parse"];
+    assert_eq!(parse["notices"], saved["notices"]);
+    let samples = &parse["notice_samples"];
+    assert_eq!(samples, &saved["notice_samples"]);
+}
