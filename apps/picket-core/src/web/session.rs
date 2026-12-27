@@ -348,25 +348,7 @@ impl Sessions {
                 replaced |= s.map.remove(key).is_some();
             }
             s.map.retain(|_, e| live(e, now, limits));
-            let evicted = s.map.len() >= MAX_SESSIONS
-                && s.map
-                    .iter()
-                    .min_by_key(|(_, e)| e.last_used)
-                    .map(|(k, _)| *k)
-                    .is_some_and(|oldest| s.map.remove(&oldest).is_some());
-            let raw = crate::util::random_bytes::<32>();
-            let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
-            let key = *blake3::hash(&raw).as_bytes();
-            let created_at = self.clock.now();
-            s.map.insert(
-                key,
-                Entry {
-                    identity: identity.clone(),
-                    created: now,
-                    created_at,
-                    last_used: now,
-                },
-            );
+            let (token, session, evicted) = self.insert(&mut s, identity, now);
             drop(s);
             drop(credentials);
             if evicted {
@@ -379,15 +361,7 @@ impl Sessions {
                 // Replaced or evicted sessions' WebSockets close now rather than at their next ping.
                 self.ended.send_modify(|n| *n += 1);
             }
-            return Created::Created(
-                token,
-                Authenticated {
-                    identity,
-                    key,
-                    created_at,
-                },
-                limits,
-            );
+            return Created::Created(token, session, limits);
         }
         Created::Inconclusive
     }
@@ -406,6 +380,23 @@ impl Sessions {
         }
         let mut s = self.store.lock().ok()?;
         let now = self.clock.instant();
+        let (token, session, evicted) = self.insert(&mut s, identity, now);
+        drop(s);
+        drop(credentials);
+        if evicted {
+            tracing::info!(
+                max = MAX_SESSIONS,
+                "a UI session ended to make room for a new one: the least recently used"
+            );
+            self.ended.send_modify(|n| *n += 1);
+        }
+        Some((token, session))
+    }
+
+    /// Adds a session for `identity` to the locked store, ending the least recently used one when
+    /// the store is full (`true` in the result). The caller logs that and tells the WebSockets once
+    /// it has dropped its locks.
+    fn insert(&self, s: &mut Store, identity: Identity, now: Instant) -> (String, Authenticated, bool) {
         let evicted = s.map.len() >= MAX_SESSIONS
             && s.map
                 .iter()
@@ -425,23 +416,15 @@ impl Sessions {
                 last_used: now,
             },
         );
-        drop(s);
-        drop(credentials);
-        if evicted {
-            tracing::info!(
-                max = MAX_SESSIONS,
-                "a UI session ended to make room for a new one: the least recently used"
-            );
-            self.ended.send_modify(|n| *n += 1);
-        }
-        Some((
+        (
             token,
             Authenticated {
                 identity,
                 key,
                 created_at,
             },
-        ))
+            evicted,
+        )
     }
 
     /// The session `token` names, if it is current under `limits`; `touch` counts this as a use
@@ -1314,6 +1297,57 @@ mod tests {
         assert!(ended.has_changed().unwrap());
         assert!(matches!(s.check(&first, LIMITS, true), Check::Valid(_)));
         assert_eq!(s.check(&second, LIMITS, true), Check::Ended);
+    }
+
+    /// The replacement session after a password change makes room when the store is full: only the
+    /// least recently used session ends, an expired one isn't pruned, and the sockets are told once.
+    #[test]
+    fn a_session_created_without_pruning_makes_room_in_a_full_store() {
+        let manual = crate::clock::ManualTime::new();
+        let s = Sessions::new(Arc::new(Clock::with_time(Some(manual.clone()))));
+        let long = Limits {
+            idle: Duration::from_secs(3600),
+            lifetime: Duration::from_secs(12 * 3600),
+        };
+        let mut tokens = Vec::new();
+        for _ in 0..MAX_SESSIONS {
+            tokens.push(s.create(admin(), s.generation(), long).unwrap().0);
+            manual.advance(Duration::from_secs(1));
+        }
+        // The first is used again: the second is the least recently used.
+        assert!(matches!(s.check(&tokens[0], long, true), Check::Valid(_)));
+        let mut ended = s.ended();
+        ended.borrow_and_update();
+
+        assert!(s.create_without_pruning(admin(), s.generation() + 1).is_none());
+        assert_eq!(s.count(), MAX_SESSIONS);
+        assert!(!ended.has_changed().unwrap());
+
+        // Past the idle time: every session has expired, and still only one goes.
+        manual.advance(Duration::from_secs(2 * 3600));
+        let (token, auth) = s.create_without_pruning(admin(), s.generation()).unwrap();
+        assert_eq!(s.count(), MAX_SESSIONS);
+        assert!(ended.has_changed().unwrap());
+        assert_eq!(*ended.borrow_and_update(), 1);
+        assert_eq!(auth.identity, admin());
+        assert_eq!(auth.created_at, manual.now());
+        assert_eq!(key_of(&token), Some(auth.key));
+        let longer = Limits {
+            idle: Duration::from_secs(6 * 3600),
+            ..long
+        };
+        assert!(matches!(s.check(&token, longer, false), Check::Valid(a) if a == auth));
+        for (i, old) in tokens.iter().enumerate() {
+            let alive = matches!(s.check(old, longer, false), Check::Valid(_));
+            assert_eq!(alive, i != 1, "{i}");
+        }
+
+        // With room again nothing ends.
+        s.end(&auth.key);
+        ended.borrow_and_update();
+        assert!(s.create_without_pruning(admin(), s.generation()).is_some());
+        assert_eq!(s.count(), MAX_SESSIONS);
+        assert!(!ended.has_changed().unwrap());
     }
 
     #[test]
