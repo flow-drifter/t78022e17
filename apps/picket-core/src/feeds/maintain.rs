@@ -27,7 +27,8 @@
 //! reader took a run below the fold's floor meanwhile, the result is dropped and the store is
 //! looked at again. Interrupted, the work leaves a file under `staging/` that the next start
 //! removes. One merge or fold is in progress at a time, whoever steps it. A store whose merge or
-//! fold failed is passed over for [`RETRY_AFTER_FAILURE`], so that the others have their turn.
+//! fold failed is passed over for [`RETRY_AFTER_FAILURE`] and then waits behind the others, so that
+//! they have their turn however many fail.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -69,7 +70,7 @@ pub struct Maintain {
     /// Until when (seconds) the hourly pass leaves the stores alone after a step of theirs
     /// failed.
     rest_until: Mutex<i64>,
-    /// The stores whose merge or fold failed, each with the time (seconds) until which it is
+    /// The stores whose last merge or fold failed, each with the time (seconds) until which it is
     /// passed over.
     failed: Mutex<BTreeMap<u64, i64>>,
 }
@@ -106,14 +107,25 @@ impl Maintain {
         }
     }
 
-    /// The stores passed over at `now` (seconds). One that failed while the clock was ahead isn't.
-    fn passed_over(&self, now: i64) -> BTreeMap<u64, i64> {
+    /// The merge or fold of store `dir` succeeded.
+    fn succeeded(&self, dir: u64) {
+        if let Ok(mut f) = self.failed.lock() {
+            f.remove(&dir);
+        }
+    }
+
+    /// The stores whose last merge or fold failed, each with how long (seconds) from `now` it is passed
+    /// over: 0 or less once it may be tried again. One that failed while the clock was ahead isn't among
+    /// them.
+    fn waiting(&self, now: i64) -> BTreeMap<u64, i64> {
         self.failed.lock().map_or_else(
             |_| BTreeMap::new(),
             |mut f| {
                 let most = crate::util::sat_i64(RETRY_AFTER_FAILURE.as_secs());
-                f.retain(|_, until| (1..=most).contains(&until.saturating_sub(now)));
-                f.clone()
+                f.retain(|_, until| until.saturating_sub(now) <= most);
+                f.iter()
+                    .map(|(dir, until)| (*dir, until.saturating_sub(now)))
+                    .collect()
             },
         )
     }
@@ -259,7 +271,8 @@ async fn next(cx: &MaintainCx) -> Result<Option<Box<Work>>> {
     let cut = crate::util::window_start(cx.clock.now(), window).as_microsecond();
     let reg2 = reg.clone();
     let now = cx.clock.now().as_second();
-    let failed = cx.stores.slot.passed_over(now);
+    let slot = Arc::clone(&cx.stores.slot);
+    let failed = slot.waiting(now);
     // On the writer: the recorded runs are read, and a store removed, in order with the
     // commits that record runs and the publications that install views.
     let pick = cx
@@ -268,7 +281,8 @@ async fn next(cx: &MaintainCx) -> Result<Option<Box<Work>>> {
             let reg = reg2;
             let recorded = Recorded::read(c)?;
             let mut gone = Vec::new();
-            let mut pick = None;
+            // Those that didn't fail come first, then the one that failed longest ago.
+            let mut pick: Option<(i64, _)> = None;
             for v in reg.views() {
                 let pinned = reg.pinned_floor(v.dir);
                 if v.closed_run.is_some() {
@@ -277,12 +291,13 @@ async fn next(cx: &MaintainCx) -> Result<Option<Box<Work>>> {
                     }
                     continue;
                 }
-                if pick.is_some() || reg.is_damaged(v.dir) || failed.contains_key(&v.dir) {
+                let turn = failed.get(&v.dir).copied().unwrap_or(i64::MIN);
+                if turn > 0 || pick.as_ref().is_some_and(|p| p.0 <= turn) || reg.is_damaged(v.dir) {
                     continue;
                 }
                 let floor = floor_of(&v, &recorded, pinned, cut);
                 if let Some(due) = maintain::due(&v, floor) {
-                    pick = Some((v, due, floor));
+                    pick = Some((turn, (v, due, floor)));
                 }
             }
             if !gone.is_empty() {
@@ -291,12 +306,13 @@ async fn next(cx: &MaintainCx) -> Result<Option<Box<Work>>> {
                     for dir in &gone {
                         control::delete_store(tx, *dir)?;
                     }
-                    let (reg, gone) = (reg.clone(), gone.clone());
+                    let (reg, gone, slot) = (reg.clone(), gone.clone(), Arc::clone(&slot));
                     swaps.then(move || {
                         for dir in &gone {
                             // Its files go with their last reader, its directory when it is
                             // empty (at the latest at the next start).
                             reg.remove(*dir);
+                            slot.forget_dir(*dir);
                             #[expect(
                                 clippy::let_underscore_must_use,
                                 reason = "best-effort filesystem cleanup"
@@ -308,7 +324,7 @@ async fn next(cx: &MaintainCx) -> Result<Option<Box<Work>>> {
                 })?;
                 tracing::info!(stores = gone.len(), "removed deleted feeds' stores");
             }
-            Ok::<_, anyhow::Error>(pick)
+            Ok::<_, anyhow::Error>(pick.map(|p| p.1))
         })
         .await?;
     let Some((view, due, floor)) = pick else {
@@ -683,6 +699,7 @@ pub async fn step_with(cx: &MaintainCx, entries: usize) -> Result<bool> {
                 slot.failed(dir, cx.clock.now().as_second());
                 return Err(e);
             }
+            slot.succeeded(dir);
         }
         // A damaged file: the store waits for its rebuild and is passed over from here on.
         Err(e) if e.is_damage() => damaged(cx, work.dir, &work.feed, &work.old, &e),
