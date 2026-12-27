@@ -49,7 +49,8 @@
 //!   version), whose `$client`, `$ctag` or `$dnstype`, if any, matches the record, and which no
 //!   exception or `$badfilter` rule of the same feed lifts there. An exception lifts what the
 //!   compiler lets it, up to its limits on the exceptions of one block and of one feed
-//!   ([`ReplayCaches::local_at`]). A value the edge checks at several stages is checked with each
+//!   ([`ReplayCaches::local_at`]). Nor does one count that the bundle, as its feeds are now, leaves out
+//!   ([`ReplayCaches::leaves_out`]). A value the edge checks at several stages is checked with each
 //!   stage's record type, and an entry counts once per value. Each match counts in `retro_hits{feed}` at the time of the run, and
 //!   raises `category_answered` (keyed on the feed, the record's device on its edge and the
 //!   registrable domain) for profiles whose
@@ -88,10 +89,11 @@ use super::attribution::{Env, stage_str};
 use super::evidence::EvidenceRule;
 use super::partition::{CLOSED_INDEXES, LogStore, Partition, closed_index, hour_key};
 use super::record::Rec;
-use super::replay::{ClientCtx, ReplayCaches, Value, names_client, row_bytes};
+use super::replay::{BundleNow, ClientCtx, ReplayCaches, Value, names_client, row_bytes};
 use crate::alerts::{self as alerts_mod, Changes, RaiseSpec};
+use crate::compiler::guard::Identity;
 use crate::compiler::source::{Row, cuts};
-use crate::compiler::spec::rule_type;
+use crate::compiler::spec::{Spec, rule_type};
 use crate::config::model::{BundleDef, BundlePurpose, Model};
 use crate::entries::{Added as AddedBy, Entries, Entry, EntrySource};
 use crate::metrics::outbox::{self, Item};
@@ -150,6 +152,14 @@ impl Added {
             .saturating_add(self.feed.len())
             .saturating_add(self.raw.len().saturating_mul(4))
             .saturating_add(self.value_json.len())
+    }
+
+    /// Its row in a bundle of its feed alone.
+    fn row(&self) -> Row {
+        let mut row = Row::alone(self.feed.clone(), self.rule.clone(), self.entry);
+        row.order.line_no = self.line.unwrap_or(0);
+        row.order.value_json.clone_from(&self.value_json);
+        row
     }
 
     /// Bytes a list with this entry takes. The [`RunMatcher`] holds the patterns.
@@ -723,6 +733,10 @@ struct StepMatch<'a> {
     memo: HashMap<Value, Arc<[Arc<Added>]>>,
     /// Per run, rule types and canonical value, the run's blocks there.
     blocks: HashMap<(RunTypes, Value), Arc<RunBlocks>>,
+    /// The block bundles asked for what they leave out.
+    bundles: HashMap<String, BundleNow>,
+    /// Whether a bundle leaves out an entry.
+    left_out: HashMap<(String, i64), bool>,
     tally: Tally,
     /// Work done ([`STEP_WORK`]).
     work: usize,
@@ -741,6 +755,8 @@ impl<'a> StepMatch<'a> {
             m,
             memo: HashMap::new(),
             blocks: HashMap::new(),
+            bundles: HashMap::new(),
+            left_out: HashMap::new(),
             tally: Tally::default(),
             work: 0,
             kept: 0,
@@ -827,12 +843,7 @@ impl<'a> StepMatch<'a> {
         let blocks = names_clients(&rules, &lifts);
         let blocks = own.iter().map(|a| a.entry).zip(blocks).collect();
         let mut rows: Vec<Row> = Vec::with_capacity(own.len().saturating_add(lifts.len()));
-        for a in &own {
-            let mut row = Row::alone(a.feed.clone(), a.rule.clone(), a.entry);
-            row.order.line_no = a.line.unwrap_or(0);
-            row.order.value_json.clone_from(&a.value_json);
-            rows.push(row);
-        }
+        rows.extend(own.iter().map(|a| a.row()));
         let excepted = lifts.iter().any(|r| is_local_exception(&r.rule));
         let local = excepted
             .then(|| caches.local_at(c, feed, run, types))
@@ -864,7 +875,7 @@ impl<'a> StepMatch<'a> {
         if entries.is_empty() {
             return Ok(Some(Vec::new()));
         }
-        let bundles = self.bundles(r)?;
+        let bundles = self.block_bundles(r)?;
         let mut out = Vec::new();
         // The entries that block the value for this record.
         let mut blocking: HashMap<RunTypes, HashSet<i64>> = HashMap::new();
@@ -873,7 +884,10 @@ impl<'a> StepMatch<'a> {
                 continue;
             }
             self.work = self.work.saturating_add(1);
-            for types in types_taken(&bundles, a) {
+            let taken = bundles
+                .iter()
+                .flat_map(|b| types_taken(b, a).map(move |types| (*b, types)));
+            for (bundle, types) in taken {
                 let blocking = match blocking.entry((a.run, types)) {
                     hash_map::Entry::Occupied(b) => b.into_mut(),
                     hash_map::Entry::Vacant(new) => {
@@ -883,7 +897,7 @@ impl<'a> StepMatch<'a> {
                         new.insert(b.blocking(&ClientCtx::of(r), value, vt))
                     }
                 };
-                if blocking.contains(&a.entry) {
+                if blocking.contains(&a.entry) && !self.left_out(bundle, a)? {
                     out.push(a.clone());
                     break;
                 }
@@ -892,8 +906,23 @@ impl<'a> StepMatch<'a> {
         Ok(Some(out))
     }
 
+    /// Whether block bundle `def` leaves out `a`, a rule of one of its feeds.
+    fn left_out(&mut self, def: &BundleDef, a: &Added) -> anyhow::Result<bool> {
+        let of = (def.id.clone(), a.entry);
+        if let Some(known) = self.left_out.get(&of) {
+            return Ok(*known);
+        }
+        let env = self.env;
+        let now = || BundleNow::new(&env.caches.entries, Spec::of(def, env.model));
+        let bundle = self.bundles.entry(def.id.clone()).or_insert_with(now);
+        let rule = Identity::from_row(&a.row());
+        let left_out = env.caches.leaves_out(env.c, bundle, &a.feed, &rule)?;
+        self.left_out.insert(of, left_out);
+        Ok(left_out)
+    }
+
     /// The block bundles of record `r`'s profile, as in the record's config version.
-    fn bundles(&self, r: &Rec) -> anyhow::Result<Vec<&'a BundleDef>> {
+    fn block_bundles(&self, r: &Rec) -> anyhow::Result<Vec<&'a BundleDef>> {
         let env = self.env;
         let Some(versions) = super::replay::parse_versions(&r.versions_json) else {
             return Ok(Vec::new());
@@ -963,10 +992,11 @@ impl<'a> StepMatch<'a> {
     }
 }
 
-/// The rule types each of `bundles` that takes `entry` takes of its feed.
-fn types_taken(bundles: &[&BundleDef], entry: &Added) -> BTreeSet<Vec<RuleType>> {
-    let feeds = bundles.iter().flat_map(|b| &b.feeds);
-    feeds
+/// The rule types `bundle` takes of `entry`'s feed, when it takes `entry`.
+fn types_taken(bundle: &BundleDef, entry: &Added) -> impl Iterator<Item = Vec<RuleType>> {
+    bundle
+        .feeds
+        .iter()
         .filter(|f| f.feed == entry.feed)
         .map(|f| {
             let taken = |t: &RuleType| {
@@ -977,7 +1007,6 @@ fn types_taken(bundles: &[&BundleDef], entry: &Added) -> BTreeSet<Vec<RuleType>>
             types.into_iter().filter(taken).collect::<Vec<_>>()
         })
         .filter(|types| types.contains(&entry.rule.rule_type))
-        .collect()
 }
 
 /// Whether each of `blocks` turns on who the client was, itself or through a `$badfilter` rule of
@@ -2336,6 +2365,49 @@ mod tests {
         let mut sm = StepMatch::new(&env, &matcher);
         assert!(sm.record(&answered("a.wide.example"), &|_| true).unwrap());
         assert_eq!(sm.tally.hits, 1);
+    }
+
+    /// A pattern that the bundle leaves out blocks nothing, so it counts nothing.
+    #[test]
+    fn a_pattern_the_bundle_leaves_out_counts_nothing() {
+        use picket_rules::admission::MAX_ALIKE;
+        let lines: Vec<String> = (0..=MAX_ALIKE)
+            .map(|i| format!("||adserver{i:04}*.example^"))
+            .collect();
+        let feed = OneFeed::new(&lines);
+        let (env, matcher) = (feed.env(), feed.matcher());
+        for (i, hits) in [(0, 1), (MAX_ALIKE - 1, 1), (MAX_ALIKE, 0)] {
+            let mut sm = StepMatch::new(&env, &matcher);
+            let name = format!("adserver{i:04}-x.example");
+            assert!(sm.record(&answered(&name), &|_| true).unwrap());
+            assert_eq!(sm.tally.hits, hits, "{name}");
+        }
+    }
+
+    /// So it is when the feed dropped the pattern and lists it again: the entry is another then.
+    #[test]
+    fn a_pattern_listed_again_is_still_left_out() {
+        use crate::feeds::testkit;
+        use crate::store::record::tests::run;
+        use picket_rules::admission::MAX_ALIKE;
+        let line = |i: usize| format!("||adserver{i:04}*.example^");
+        let lines: Vec<String> = (0..=MAX_ALIKE).map(line).collect();
+        let feed = OneFeed::new(&lines);
+        let mut recs: Vec<_> = (1u64..)
+            .zip(&lines)
+            .map(|(id, l)| testkit::rule(id, &adblock_rule(l), l, run(1)))
+            .collect();
+        let last = recs.last_mut().unwrap();
+        last.removed = Some(run(2));
+        let mut again = testkit::rule(5_000, &adblock_rule(&lines[MAX_ALIKE]), &lines[MAX_ALIKE], run(3));
+        again.line_no = last.line_no;
+        recs.push(again);
+        testkit::seed(&feed.c, feed.caches.entries.registry(), "f", Some(3), recs).unwrap();
+        let (env, matcher) = (feed.env(), feed.matcher());
+        let mut sm = StepMatch::new(&env, &matcher);
+        let name = format!("adserver{MAX_ALIKE:04}-x.example");
+        assert!(sm.record(&answered(&name), &|_| true).unwrap());
+        assert_eq!(sm.tally.hits, 0);
     }
 
     /// The matches a step has counted hold their entries until it commits, so it stops when they take
