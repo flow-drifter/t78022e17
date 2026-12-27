@@ -145,14 +145,9 @@ impl Storage {
         self.ssd.as_ref().is_some_and(|s| path.starts_with(&s.root))
     }
 
-    /// Whether the SSD takes work: while it passes its checks, and what is loaded already is also read
-    /// from one that is full or read-only.
+    /// Whether the SSD takes work: while it passes its checks, and reads also while it is full or read-only.
     fn takes(&self, only_reads: bool) -> bool {
-        match self.ssd_state() {
-            SsdState::Passing => true,
-            SsdState::Failing(f) => only_reads && f != SsdFailure::Stalled && self.given_up().jobs == 0,
-            _ => false,
-        }
+        self.ssd_passing() || only_reads && self.ssd_readable()
     }
 
     /// Whether one of `paths` is on the SSD, or an error if one is and that doesn't take the work.
@@ -183,14 +178,28 @@ impl Storage {
         self.run_on_disk(paths, false, held, job).await
     }
 
-    /// [`Self::on_disk`] for work that only reads files in use, also from an SSD that is full or
-    /// read-only.
+    /// [`Self::on_disk`] for work that only reads, also from an SSD that is full or read-only.
     pub async fn read_in_use<T: Send + 'static>(
         self: &Arc<Self>,
         paths: &[&Path],
         job: impl FnOnce(&Turn) -> T + Send + 'static,
     ) -> io::Result<T> {
         self.run_on_disk(paths, true, (), job).await
+    }
+
+    /// [`Self::on_disk`] for a copy of `from` to `to`: also from an SSD that is full or read-only.
+    pub async fn copy_file<T, H>(
+        self: &Arc<Self>,
+        from: &Path,
+        to: &Path,
+        held: H,
+        job: impl FnOnce(&Turn) -> T + Send + 'static,
+    ) -> io::Result<T>
+    where
+        T: Send + 'static,
+        H: Send + 'static,
+    {
+        self.run_on_disk(&[from, to], !self.on_ssd(to), held, job).await
     }
 
     async fn run_on_disk<T, H>(
@@ -235,7 +244,10 @@ impl Storage {
                 () = me.stops_answering(&turn, only_reads), if on_ssd => None,
             };
             let stuck = done.is_none().then(|| me.gave_up(&turn));
-            me.count_file(file, stuck.is_some());
+            // Work that never started says nothing about its file.
+            if !matches!(done, Some(Err(_))) {
+                me.count_file(file, stuck.is_some());
+            }
             drop(held);
             // A caller that was cancelled doesn't want it.
             drop(caller.send(done.unwrap_or_else(|| Err(stopped_answering()))));

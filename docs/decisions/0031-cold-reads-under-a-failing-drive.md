@@ -126,6 +126,9 @@ too. Rejected: keeping all bundle files there always.
   then it is their place again, then the copy is deleted. So the place never lacks a file for good.
 - *What is copied:* what a restart of the running configuration needs, from files that can still be
   read, else from core. Afterwards activations write there as they do on the SSD.
+- *A full or read-only drive can still be read*: a start, the copy and a change take list files from it, each checked
+  by its BLAKE3 as always. Nothing is written or deleted there. The newest lists still come from core once that is
+  reached. A drive that fails its checks otherwise isn't read.
 - *A loaded cold part stays* throughout, with its filter in memory. Only the names the filter passes
   need a page, and go unchecked until the copy has it.
 - *A configuration that needs other cold files* waits while there is no place for them, and the

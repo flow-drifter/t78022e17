@@ -178,7 +178,7 @@ pub enum Tree {
 }
 
 /// Every directory hot files may be read from: the eMMC copy, then the SSD while
-/// it passes. A file is verified whatever its source.
+/// it can be read. A file is verified whatever its source.
 pub fn hot_read_roots(edge: &Edge) -> Vec<PathBuf> {
     read_roots(&edge.storage)
 }
@@ -186,7 +186,7 @@ pub fn hot_read_roots(edge: &Edge) -> Vec<PathBuf> {
 pub(super) fn read_roots(storage: &Storage) -> Vec<PathBuf> {
     let mut v = vec![storage.data.bundles_dir()];
     if let Some(s) = &storage.ssd
-        && storage.ssd_passing()
+        && storage.ssd_readable()
     {
         v.push(s.bundles_dir());
     }
@@ -360,7 +360,13 @@ pub async fn fetch_local(
     for root in read_roots {
         let p = blob_path(root, tree, scope, id);
         match verifies(edge, &p, id, max).await {
-            Ok(true) => return Ok(Local::Path(p)),
+            Ok(true) => {
+                // The follower copies it to where the files are kept now.
+                if tree == Tree::Hot && write_root.is_some_and(|w| w != root) {
+                    edge.bundles.hot_write_failed();
+                }
+                return Ok(Local::Path(p));
+            }
             Ok(false) => {
                 tracing::warn!("{} fails its BLAKE3 check; fetching it again", p.display());
                 remove(edge, &p, None).await;
@@ -711,14 +717,14 @@ pub(super) async fn copy_or_download(
         }
         let from = src.clone();
         let len = move |_: &Turn| std::fs::metadata(from).map(|m| m.len()); // NOSONAR: in a blocking thread
-        let len = edge.storage.on_disk(&[src], (), len).await.flatten();
+        let len = edge.storage.read_in_use(&[src], len).await.flatten();
         admit(edge, dest, len.unwrap_or(max))?;
         let (from, to, charge) = (src.clone(), dest.to_owned(), charge(edge, dest));
         let copy = move |turn: &Turn| {
             let tmp = copy_file(&from, &to, turn)?;
             install_file(&tmp, &to, charge)
         };
-        let copied = edge.storage.on_disk(&[src, dest], install.clone(), copy).await;
+        let copied = edge.storage.copy_file(src, dest, install.clone(), copy).await;
         match copied.flatten() {
             Ok(()) => match verifies(edge, dest, id, max).await {
                 Ok(true) => return Ok(()),
@@ -814,7 +820,7 @@ fn write_beside(dest: &Path, from: impl Read, turn: &Turn) -> io::Result<PathBuf
 pub(super) async fn read_file(edge: &Edge, path: &Path, max: u64) -> io::Result<Vec<u8>> {
     let p = path.to_owned();
     let read = move |_: &Turn| fsutil::read_nofollow_bounded(&p, max);
-    edge.storage.on_disk(&[path], (), read).await?
+    edge.storage.read_in_use(&[path], read).await?
 }
 
 async fn read_local(
@@ -833,7 +839,7 @@ async fn read_local(
         let b = fsutil::read_nofollow_bounded(&p, max)?;
         Ok((picket_api::ids::object_id(&b) == id).then_some(b))
     };
-    match edge.storage.on_disk(&[path], (), read).await.flatten() {
+    match edge.storage.read_in_use(&[path], read).await.flatten() {
         Ok(Some(b)) => Some(b),
         Ok(None) => {
             tracing::warn!("{} fails its BLAKE3 check; fetching it again", path.display());
@@ -858,7 +864,7 @@ async fn verifies(edge: &Edge, path: &Path, id: &str, max: u64) -> io::Result<bo
         let (f, _) = fsutil::open_nofollow_bounded(&p, max)?;
         Ok(hash_file(ssd_jobs::reading(f)).map_err(|e| fsutil::annotate(e, &p))? == id)
     };
-    edge.storage.on_disk(&[path], (), hash).await?
+    edge.storage.read_in_use(&[path], hash).await?
 }
 
 /// Makes sure the page file `id` is at `path` and verified (streaming BLAKE3, never read into
