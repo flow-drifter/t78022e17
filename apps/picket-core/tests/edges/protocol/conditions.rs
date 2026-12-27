@@ -2303,3 +2303,55 @@ async fn repairs_dated_ahead_count_for_no_alert() {
     picket_core::edges::status::watch_once(&c.state).await.unwrap();
     assert!(!alert_open(&c, &key).await);
 }
+
+/// More than 1 % invalid answers among an edge's upstream answers, for as long as `alerts.delays` says, is
+/// an alert, and a share below that for as long resolves it. Totals of another start don't count.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_invalid_upstream_answers_are_an_alert() {
+    let c = common::start_core(plain()).await;
+    c.state
+        .edges
+        .hub
+        .set_heartbeat_interval(std::time::Duration::ZERO);
+    let r = common::feeds::ui(&c, reqwest::Method::PUT, "/settings")
+        .json(&json!({"alerts": {"delays": {"upstream_invalid_spike": "0s"}}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let key = format!("upstream_invalid_spike:{}", a.id);
+    // Totals since the edge's start: cache misses, invalid answers, and whether the alert is open.
+    let beats = [
+        ("b1", 1_000, 500, false),
+        ("b1", 2_000, 510, false),
+        ("b1", 3_000, 521, true),
+        ("b1", 4_000, 521, false),
+        ("b2", 100, 600, false),
+        ("b2", 100, 601, true),
+    ];
+    for (n, (boot, misses, invalid, open)) in beats.into_iter().enumerate() {
+        if n == 4 {
+            (ws, _) = a.session(hello(boot)).await;
+        }
+        let up_ms = 1_000 * (n as u64 + 1);
+        let mut hb = heartbeat(boot, "2026-11-13T10:00:00Z".parse().unwrap(), up_ms, 0);
+        hb["metrics"]["cache_misses"] = misses.into();
+        hb["metrics"]["upstream"] =
+            json!({"u1": {"invalid": {"question": invalid - 1}}, "u2": {"invalid": {"id": 1}}});
+        send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+        // Its alerts are written before the live copy changes.
+        let taken = || async {
+            c.state
+                .edges
+                .hub
+                .live(&a.id)
+                .heartbeat
+                .as_ref()
+                .is_some_and(|h| h.up_ms == up_ms)
+        };
+        assert!(eventually(taken).await);
+        assert_eq!(alert_open(&c, &key).await, open, "beat {n}");
+    }
+}
