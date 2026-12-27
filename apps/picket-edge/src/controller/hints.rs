@@ -1,22 +1,24 @@
 //! Pacing of the reads that hints ask for (#729). A new IPv6 address for a known client asks for
-//! a read at most every [`PACED_EVERY`]: temporary addresses come and go. So does a redirect that the
-//! helper no longer finds, which may flap ([`MissingRedirects`]). The DNS path's refusals
+//! a read at most every [`PACED_EVERY`]: temporary addresses come and go. So do a redirect that the
+//! helper no longer finds, which may flap ([`MissingRedirects`]), and a redirected network that has moved to
+//! another firewall zone ([`Zones`]). The DNS path's refusals
 //! that a newer read may lift (an unknown network, an adoption pending or unreported) ask first
 //! after [`REFUSAL_EVERY`], then back off to the periodic refresh while the same sources stay
 //! refused ([`Refusals`]); the query path only notes which source and reason
 //! ([`super::Controller::note_unresolved`]).
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
-/// Least time between reads that only new IPv6 addresses, or only missing redirects, ask for.
+/// Least time between reads that only new IPv6 addresses, or only missing redirects and moved networks, ask
+/// for.
 pub const PACED_EVERY: Duration = Duration::from_secs(60);
 /// Least time between reads that DNS refusals ask for.
 pub const REFUSAL_EVERY: Duration = Duration::from_secs(60);
 
-/// Pacing of reads triggered by one kind of hint: new IPv6 addresses, or missing redirects.
+/// Pacing of reads triggered by one kind of hint: new IPv6 addresses, or missing redirects and moved networks.
 ///
 /// Multiple hints arriving before a read runs share one pending deadline, and the
 /// cooldown ([`PACED_EVERY`]) is measured from when that read actually runs rather than when it was
@@ -62,6 +64,23 @@ impl MissingRedirects {
         let new = now.iter().any(|n| !self.0.contains(n) && has_rule(n));
         self.0 = now;
         new
+    }
+}
+
+/// The firewall zone of each redirected network, as the helper last saw it.
+#[derive(Debug, Default)]
+pub(super) struct Zones(BTreeMap<String, String>);
+
+impl Zones {
+    /// Takes what the helper sees now. Whether a network is in another zone than before. One without a
+    /// zone keeps the last: while UniFi rewrites its rules there may be none.
+    pub(super) fn note(&mut self, now: BTreeMap<String, String>) -> bool {
+        let mut moved = false;
+        for (network, zone) in now {
+            let before = self.0.insert(network, zone.clone());
+            moved |= before.is_some_and(|b| b != zone);
+        }
+        moved
     }
 }
 
@@ -212,6 +231,18 @@ mod tests {
         assert!(note(&["iot", "lan"]), "and gone again");
         assert!(!note(&["iot", "lan", "new"]), "its rule isn't made yet");
         assert!(!note(&[]));
+    }
+
+    #[test]
+    fn a_network_in_another_zone_has_moved() {
+        let mut z = Zones::default();
+        let mut note =
+            |now: &[(&str, &str)]| z.note(now.iter().map(|(n, c)| ((*n).into(), (*c).into())).collect());
+        assert!(!note(&[("lan", "LAN"), ("iot", "LAN")]), "first seen");
+        assert!(!note(&[("lan", "LAN"), ("iot", "LAN")]));
+        assert!(!note(&[("lan", "LAN")]), "no zone while the rules are rewritten");
+        assert!(note(&[("lan", "LAN"), ("iot", "DMZ")]));
+        assert!(!note(&[("lan", "LAN"), ("iot", "DMZ")]), "news once");
     }
 
     const REFRESH: Duration = Duration::from_secs(300);

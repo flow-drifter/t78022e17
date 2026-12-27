@@ -265,6 +265,8 @@ pub struct Engine<B: Backend> {
     /// showed UniFi's DNSFILTER. A family whose read fails keeps its last finding.
     dnsfilter_nat: BTreeMap<Family, bool>,
     dnsfilter_filter: BTreeMap<Family, bool>,
+    /// [`Conditions::zone_chains`] as last read.
+    zone_chains: BTreeMap<String, String>,
     findings: BTreeMap<Family, Vec<IfFinding>>,
     /// Each family's local destinations, read on every pass with its table; a family whose table
     /// can't be read has none (they would be stale).
@@ -338,6 +340,7 @@ impl<B: Backend> Engine<B> {
             addrs: None,
             dnsfilter_nat: BTreeMap::new(),
             dnsfilter_filter: BTreeMap::new(),
+            zone_chains: BTreeMap::new(),
             findings: BTreeMap::new(),
             local_dst: BTreeMap::new(),
             shadowed: BTreeMap::new(),
@@ -1713,6 +1716,7 @@ impl<B: Backend> Engine<B> {
         let mut c = Conditions {
             helper_disabled: self.disabled,
             dns_bypass: self.dns_bypass,
+            zone_chains: self.zone_chains.clone(),
             ..Default::default()
         };
         self.dns_conditions(&mut c);
@@ -2222,6 +2226,12 @@ impl<B: Backend> Engine<B> {
         }
         self.account_counters(f, &table);
         self.dnsfilter_filter.insert(f, layout::dnsfilter_active(&table));
+        if f == Family::V4 {
+            let redirected = self.desired.redirect.iter().flat_map(|r| &r.interfaces);
+            self.zone_chains = redirected
+                .filter_map(|i| Some((i.clone(), layout::zone_chain(&table, i)?)))
+                .collect();
+        }
         let scopes = self.scopes(f, &table, now);
         let want = Want {
             family: f,

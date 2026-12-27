@@ -547,6 +547,24 @@ pub fn missing_redirects(edge: &Edge) -> BTreeSet<String> {
         .collect()
 }
 
+/// The redirected networks' firewall zones, as the chains that the helper last found them in.
+pub fn zone_chains(edge: &Edge) -> BTreeMap<String, String> {
+    let active = edge.active();
+    let Some(cfg) = active.config.as_ref().map(|c| &c.policy) else {
+        return BTreeMap::new();
+    };
+    let ing = edge.fw.ingress();
+    let st = edge.fw.state.load();
+    let chain = |network: &str| {
+        let link = ing.link(network).ok()?;
+        st.conditions.zone_chains.get(&link.interface).cloned()
+    };
+    policies(cfg)
+        .filter(|p| p.redirect)
+        .filter_map(|p| Some((p.network.clone(), chain(&p.network)?)))
+        .collect()
+}
+
 /// How often ingress is re-resolved without a change notice.
 const EVERY: Duration = Duration::from_secs(10);
 

@@ -68,6 +68,7 @@ fn findings(c: &picket_helper_api::helper::Conditions) -> picket_helper_api::hel
         local_dst: vec![],
         fw_networks: vec![],
         dns_coverage: vec![],
+        zone_chains: Default::default(),
         ..c.clone()
     }
 }
@@ -871,6 +872,12 @@ fn ucgf_6019_block_all_reject_all_three_logging_modes() {
     let r = g.apply(&with_dns6);
     assert!(r.rules_ok, "{r:?}");
     assert_eq!(findings(&r.conditions), Default::default());
+    // The edge sees by its chain when a redirected network moves to another zone.
+    let zone = |iface: &str| r.conditions.zone_chains.get(iface).map(String::as_str);
+    assert_eq!(
+        (zone("br0"), zone("br99")),
+        (Some("UBIOS_LAN_IN_USER"), Some("UBIOS_DMZ_IN_USER"))
+    );
     // Verify UBIOS_local_zoned_subnets (list:set) resolves both IPv4 and IPv6 local CIDRs.
     let local = &r.conditions.local_dst;
     assert_eq!(local.len(), 4, "{local:#?}");

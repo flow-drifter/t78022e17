@@ -125,8 +125,10 @@ In each zone that holds a redirected network the edge therefore keeps one more p
   Picket in spite of a `Block All`. To keep a network from Picket's DNS, take its profile away.
   An administrator's narrower policy above it, such as a block of the port, stays there and wins. A
   block of the port has to come before the first such `Block All`: below it, it has no effect.
-- **Changes:** it follows a network to another zone at the next controller read, and goes once the
-  last redirect of the zone is gone, after its network lost its profile. An edited policy is put back; one whose
+- **Changes:** it follows a network to another zone. The firewall helper notices the move once UniFi has
+  changed the gateway's rules, and the edge then reads UniFi, at most once a minute. Where the helper can't tell
+  the zone, the policy follows with the next regular read. The policy goes once the last redirect of the zone
+  is gone, after its network lost its profile. An edited policy is put back; one whose
   `PicketEdge:` prefix or marker was removed is the administrator's for as long as it is missing.
 - **Incomplete lists:** UniFi sometimes answers without some networks, their ids or the zones' lists of
   networks. The edge records in `unifi-state.json` which networks its policy names, so it still finds

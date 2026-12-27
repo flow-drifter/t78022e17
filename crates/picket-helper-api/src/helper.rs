@@ -2,6 +2,7 @@
 //! (`tokio-util` `LengthDelimitedCodec`, 1 MiB maximum on both sides), each
 //! `{type, id?, data}`. A response repeats its request's `id`; events have none.
 
+use std::collections::BTreeMap;
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -407,6 +408,9 @@ pub struct Conditions {
     pub fw_networks: Vec<FwNetwork>,
     /// Per redirect interface and family: how its port-53 traffic is intercepted.
     pub dns_coverage: Vec<DnsCoverage>,
+    /// Per redirect interface: the chain of the firewall zone that UniFi puts it in, where one is known.
+    /// Another one shows the edge that the network has moved.
+    pub zone_chains: BTreeMap<String, String>,
 }
 
 /// [`FwNetwork::reason`] on a guest network: UniFi's own jump to its portal, which checks a guest's

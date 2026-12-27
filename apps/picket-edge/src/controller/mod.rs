@@ -11,7 +11,8 @@
 //!   shortly after the neighbour table shows a MAC the last read didn't know, or an IPv4 address
 //!   for a known MAC that the last read didn't give it (a move, or an address reused); an IPv6
 //!   address the read didn't give a known MAC asks at most once a minute ([`hints::PACED_EVERY`]),
-//!   as does a redirect of Picket's that the helper no longer finds;
+//!   as do a redirect of Picket's that the helper no longer finds and a redirected network that the
+//!   helper finds in another firewall zone;
 //!   a DNS refusal a newer read may lift first after a minute, then backing off to `refresh_s`
 //!   while the same sources stay refused ([`hints::Refusals`]). Hints are coalesced:
 //!   a read starts no sooner than [`Timing::coalesce`] after the hint and [`Timing::min_gap`]
@@ -399,6 +400,8 @@ pub struct Worker {
     v6: hints::Paced,
     /// The redirects the helper doesn't find, and the reads they ask for.
     redirects_missing: hints::MissingRedirects,
+    zones: hints::Zones,
+    zone_reads: hints::Paced,
     redirect_reads: hints::Paced,
     /// Pacing of DNS refusals.
     refusals: hints::Refusals,
@@ -499,6 +502,8 @@ impl Worker {
             known_v6: HashMap::new(),
             v6: hints::Paced::default(),
             redirects_missing: hints::MissingRedirects::default(),
+            zones: hints::Zones::default(),
+            zone_reads: hints::Paced::default(),
             redirect_reads: hints::Paced::default(),
             refusals: hints::Refusals::default(),
             pending_macs: BTreeSet::new(),
@@ -680,7 +685,8 @@ impl Worker {
 
     /// A read soon, at most every [`hints::PACED_EVERY`], when the helper no longer finds a redirect
     /// that Picket has a rule for in UniFi: someone may have changed it there, and the network's
-    /// clients have no DNS until it is put back.
+    /// clients have no DNS until it is put back. The same when a redirected network is in another firewall
+    /// zone, which may block its DNS until Picket's policy there lets it through.
     fn check_redirects(&mut self, req: &ControllerRequests) {
         let Some((cfg, _)) = &self.built else {
             return;
@@ -691,6 +697,11 @@ impl Worker {
             |n: &str| live_rules(req, &st).any(|r| r.network == n && r.generation == cfg.generation);
         if self.redirects_missing.note(missing, has_rule) {
             let at = self.redirect_reads.schedule(self.earliest_read());
+            self.read_by(at);
+        }
+        // Paced apart: UniFi's change of zone can make the redirect go missing for a moment too.
+        if self.zones.note(crate::network_dns::zone_chains(&self.edge)) {
+            let at = self.zone_reads.schedule(self.earliest_read());
             self.read_by(at);
         }
     }
@@ -711,6 +722,7 @@ impl Worker {
             self.next_read = None;
             self.v6.clear_pending();
             self.redirect_reads.clear_pending();
+            self.zone_reads.clear_pending();
             self.last = None;
             (self.refused, self.topology_refused) = (None, false);
             return Ok(());
@@ -792,6 +804,7 @@ impl Worker {
             self.next_read = None;
             self.v6.clear_pending();
             self.redirect_reads.clear_pending();
+            self.zone_reads.clear_pending();
             self.edge.fw.set_unifi_dot_managed(false);
             self.set_condition(Some(&e));
             return;
@@ -2087,6 +2100,7 @@ impl Worker {
         self.last_read = Some(read_start);
         self.v6.on_read(read_start);
         self.redirect_reads.on_read(read_start);
+        self.zone_reads.on_read(read_start);
         self.refusals.on_read(read_start);
         let read_id = picket_api::ids::new_id64();
         let started_boot = crate::assignment::Now::read().boot;
