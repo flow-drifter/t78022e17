@@ -509,6 +509,8 @@ pub enum Act {
     Raw(Vec<u8>),
     Drop,
     Delay(Duration, Box<Act>),
+    /// The rest once the test adds a permit, which lets all of them go on.
+    Hold(Arc<tokio::sync::Semaphore>, Box<Act>),
 }
 
 pub type Handler = Arc<dyn Fn(&Msg, &[u8]) -> Act + Send + Sync>;
@@ -561,6 +563,10 @@ async fn act(
             Act::Drop => return None,
             Act::Delay(d, next) => {
                 tokio::time::sleep(d).await;
+                a = *next;
+            }
+            Act::Hold(gate, next) => {
+                drop(gate.acquire().await);
                 a = *next;
             }
         }

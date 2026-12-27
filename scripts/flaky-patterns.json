@@ -42,7 +42,7 @@
     "apps/picket-edge/src/unifi.rs": 1,
     "apps/picket-edge/tests/activation.rs": 31,
     "apps/picket-edge/tests/bypass.rs": 7,
-    "apps/picket-edge/tests/dns.rs": 36,
+    "apps/picket-edge/tests/dns.rs": 34,
     "apps/picket-edge/tests/dnsh/mod.rs": 1,
     "apps/picket-edge/tests/edge.rs": 12,
     "apps/picket-edge/tests/fw_alloc.rs": 2,
