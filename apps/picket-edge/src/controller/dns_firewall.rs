@@ -169,7 +169,7 @@ fn redirect_zone(entry: &TrackedResource) -> Option<&str> {
 
 /// Whether `live` still has the marks that make it Picket's. Asked anew in every pass: an administrator takes
 /// a policy over by removing one, but a single reply may also lack them.
-fn entry_is_owned(entry: &TrackedResource, live: &FirewallPolicy) -> bool {
+pub(super) fn entry_is_owned(entry: &TrackedResource, live: &FirewallPolicy) -> bool {
     entry.marker.as_deref().map_or_else(
         || ManagedOwner::Edge.matches_name(&live.name),
         |m| is_owned_live(live, m),
@@ -1020,8 +1020,9 @@ async fn refresh_live_ownership(
     for entry in tracked.iter_mut() {
         if let Some(live) = live_by_id.get(&entry.unifi_id) {
             entry.name = Some(live.name.clone());
-            // Only the next pass takes one back: what this one wants comes from its first read.
-            entry.released |= !entry_is_owned(entry, live);
+            if !entry.released && !entry_is_owned(entry, live) {
+                entry.released = true;
+            }
         }
     }
     Ok(())
@@ -1454,31 +1455,23 @@ impl<'a> ReconcileCtx<'a> {
         }
     }
 
-    /// Notes which networks each policy for redirected DNS has, but none that UniFi refused to add. A
-    /// policy that isn't wanted any more, and may outlast this pass, places none. One without its zone keeps
-    /// its record: nothing shows that it isn't wanted.
-    fn record_networks(&mut self) {
+    /// Notes which networks each policy for redirected DNS has, but none that UniFi refused to add. An
+    /// obsolete one, which may outlast this pass, places none.
+    fn record_networks(&mut self, obsolete: &[String]) {
         for t in self.tracked.iter_mut().filter(|t| !t.released) {
-            let live = self.live_by_id.get(&t.unifi_id);
-            if live.is_some_and(|p| p.source.zone_id.is_empty()) {
+            if obsolete.contains(&t.unifi_id) {
+                t.networks.clear();
                 continue;
             }
             let wanted = self.redirected.iter().find(|z| z.key() == t.logical_key);
-            let (Some(z), Some(live)) = (wanted, live) else {
-                t.networks.clear();
-                continue;
-            };
-            t.networks.clone_from(&z.ids);
-            t.networks.retain(|_, api_id| names_network(live, api_id));
+            if let (Some(z), Some(live)) = (wanted, self.live_by_id.get(&t.unifi_id)) {
+                t.networks.clone_from(&z.ids);
+                t.networks.retain(|_, api_id| names_network(live, api_id));
+            }
         }
     }
 
-    fn preserve_incomplete_dpi_policies(
-        &mut self,
-        target_zones: &[FirewallZone],
-        external_id: &str,
-        keep_keys: &mut BTreeSet<String>,
-    ) {
+    fn preserve_incomplete_dpi_policies(&mut self, target_zones: &[FirewallZone], external_id: &str) {
         for zone in target_zones {
             let key = PolicyKind::ExternalDpiDns.logical_key(&zone.id);
             if let Some(entry) = self.tracked.iter().find(|t| t.logical_key == key && !t.released) {
@@ -1487,7 +1480,6 @@ impl<'a> ReconcileCtx<'a> {
                     .or_default()
                     .push(entry.unifi_id.clone());
             }
-            keep_keys.insert(key);
         }
     }
 
@@ -1517,23 +1509,12 @@ impl<'a> ReconcileCtx<'a> {
         }
     }
 
-    async fn sweep_obsolete_policies(&mut self, keep_keys: &BTreeSet<String>) {
-        let obsolete_ids: Vec<String> = self
-            .tracked
-            .iter()
-            .filter(|t| !t.released && !keep_keys.contains(&t.logical_key))
-            // Without its zone nothing shows that the policy is obsolete.
-            .filter(|t| {
-                let live = self.live_by_id.get(&t.unifi_id);
-                live.is_none_or(|p| !p.source.zone_id.is_empty())
-            })
-            .map(|t| t.unifi_id.clone())
-            .collect();
-        for id in obsolete_ids {
+    async fn sweep_obsolete_policies(&mut self, obsolete: &[String]) {
+        for id in obsolete {
             if self.aborted {
                 break;
             }
-            self.delete_obsolete_policy(&id).await;
+            self.delete_obsolete_policy(id).await;
         }
     }
 
@@ -1833,6 +1814,21 @@ fn only_existing(
     });
 }
 
+/// The ids of Picket's policies that aren't wanted any more. Told only from the read that says what is
+/// wanted: a later one may show a policy whole that this one gave without its marks or its zone.
+fn obsolete_policies(
+    tracked: &[TrackedResource],
+    live: &BTreeMap<String, FirewallPolicy>,
+    keep_keys: &BTreeSet<String>,
+) -> Vec<String> {
+    let has_zone = |id: &str| live.get(id).is_some_and(|p| !p.source.zone_id.is_empty());
+    tracked
+        .iter()
+        .filter(|t| !t.released && !keep_keys.contains(&t.logical_key) && has_zone(&t.unifi_id))
+        .map(|t| t.unifi_id.clone())
+        .collect()
+}
+
 /// The redirected networks by zone, those no zone names, and why the networks couldn't be read.
 fn place_redirects(
     redirects: &Redirects,
@@ -1935,6 +1931,19 @@ pub async fn reconcile(
     );
     only_existing(&mut desired, &hidden_ids, &live_by_id);
 
+    let mut keep_keys: BTreeSet<String> = desired.iter().map(|d| d.logical_key.clone()).collect();
+    let mut keep_all = |kind: PolicyKind| {
+        keep_keys.extend(site.target_zones.iter().map(|z| kind.logical_key(&z.id)));
+    };
+    if dpi_app_ids.is_none() {
+        keep_all(PolicyKind::ExternalDpiDns);
+    }
+    if networks_error.is_some() {
+        // Which networks and zones still need one isn't known.
+        keep_all(PolicyKind::RedirectDns);
+    }
+    let obsolete = obsolete_policies(&tracked, &live_by_id, &keep_keys);
+
     let mut ctx = ReconcileCtx {
         stuck,
         written: BTreeSet::new(),
@@ -1963,23 +1972,14 @@ pub async fn reconcile(
 
     ctx.reconcile_desired_policies(&desired).await;
     if networks_error.is_none() {
-        ctx.record_networks();
+        ctx.record_networks(&obsolete);
     }
 
-    let mut keep_keys: BTreeSet<String> = desired.iter().map(|d| d.logical_key.clone()).collect();
     if dpi_app_ids.is_none() {
-        ctx.preserve_incomplete_dpi_policies(&site.target_zones, &site.external_id, &mut keep_keys);
-    }
-    if networks_error.is_some() {
-        // Which networks and zones still need one isn't known.
-        keep_keys.extend(
-            site.target_zones
-                .iter()
-                .map(|z| PolicyKind::RedirectDns.logical_key(&z.id)),
-        );
+        ctx.preserve_incomplete_dpi_policies(&site.target_zones, &site.external_id);
     }
     if !ctx.aborted {
-        ctx.sweep_obsolete_policies(&keep_keys).await;
+        ctx.sweep_obsolete_policies(&obsolete).await;
     }
     if !ctx.aborted {
         // Read even where Picket has no policy left to order: an administrator may have taken over

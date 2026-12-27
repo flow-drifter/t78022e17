@@ -351,11 +351,7 @@ fn plan_firewall_cleanup(
             None => report.tracked_firewall_already_gone.push(tracked),
             Some(live) => {
                 // What UniFi shows now decides: one incomplete reply may have set `released`.
-                let owned = tracked.marker.as_deref().map_or_else(
-                    || ManagedOwner::Edge.matches_name(&live.name),
-                    |m| dns_firewall::is_owned_live(live, m),
-                );
-                if owned {
+                if dns_firewall::entry_is_owned(&tracked, live) {
                     report.tracked_firewall_to_delete.push(tracked);
                 } else if tracked.released {
                     report.tracked_firewall_released.push(named(tracked, &live.name));
@@ -593,11 +589,7 @@ async fn apply_firewall_cleanup(
                     continue;
                 }
                 Some(live) => {
-                    let owned = res.marker.as_deref().map_or_else(
-                        || ManagedOwner::Edge.matches_name(&live.name),
-                        |m| dns_firewall::is_owned_live(live, m),
-                    );
-                    if !owned {
+                    if !dns_firewall::entry_is_owned(&res, live) {
                         report
                             .tracked_firewall_skipped_modified
                             .push(named(res, &live.name));
