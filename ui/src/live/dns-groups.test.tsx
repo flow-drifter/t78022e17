@@ -1948,3 +1948,121 @@ describe("live #1333 upstreams and upstream groups parity", () => {
     await waitFor(() => expect(putCount).toBe(1));
   });
 });
+
+describe("resetting a group's stored overrides", () => {
+  function openGroup() {
+    const upstreams: UpstreamDef[] = [
+      { id: "u-dot", name: "Quad9 DoT", protocol: "dot", ip: "9.9.9.9", port: 853, tls_host: "dns.quad9.net", operator: "quad9" },
+      { id: "u-plain", name: "Router", protocol: "udp", ip: "192.0.2.53", port: 53, operator: "router" },
+    ];
+    const proxies: ProxyDef[] = [
+      { id: "p1", name: "Proxy one", protocol: "https", address: "192.0.2.11:443", reachable_from: { core: true, edges: "all" } },
+    ];
+    const store = new NetStore(upstreams, [
+      { id: "g", name: "Group", upstreams: ["u-dot"], strategy: "failover", optimistic: false, proxy: "p1" },
+    ]);
+    const saved: Record<string, unknown>[] = [];
+    const none = { items: [], next_cursor: null };
+    mockApi([
+      { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
+      { method: "GET", path: "/upstream-groups", pure: true, body: () => ({ items: store.allGroups(), next_cursor: null }) },
+      { method: "GET", path: "/upstream-groups/g/resolved", pure: true, body: () => store.groupView("g") },
+      { method: "GET", path: "/upstream-groups/g/health", pure: true, body: { group_id: "g", sender: "core", strategy: "failover", members: [] } },
+      { method: "GET", path: "/proxies", pure: true, body: { items: proxies, next_cursor: null } },
+      { method: "GET", path: "/profiles", pure: true, body: none },
+      { method: "GET", path: "/forward-zones", pure: true, body: none },
+      { method: "GET", path: "/lookup-providers", pure: true, body: none },
+      { method: "GET", path: "/edges", pure: true, body: none },
+      { method: "GET", path: "/settings", pure: true, body: makeSettingsResponse() },
+      { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
+      {
+        method: "PUT",
+        path: "/upstream-groups/g",
+        body: (c: Call) => {
+          const body = c.body as Record<string, unknown>;
+          saved.push(body);
+          store.groups = [body];
+          return { id: "g", entity: store.group("g") ?? body, warnings: [] };
+        },
+      },
+    ]);
+    renderLive("/groups/g/settings");
+    return { saved, store };
+  }
+
+  it("shows the default strategy, optimistic mode and proxy that saving then applies", async () => {
+    const { saved, store } = openGroup();
+    expect(await screen.findByRole("combobox", { name: "Selection strategy" })).toHaveTextContent("Failover (in order)");
+    fireEvent.click(screen.getByRole("button", { name: "Reset Selection strategy to default" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reset Optimistic mode to default" }));
+    fireEvent.click(screen.getByRole("button", { name: "Reset Outbound proxy to default" }));
+    const shown = () => ({
+      strategy: screen.getByRole("combobox", { name: "Selection strategy" }).textContent,
+      optimistic: screen.getByRole("switch", { name: "Optimistic mode" }).getAttribute("aria-checked"),
+      proxy: screen.getByRole("combobox", { name: "Outbound proxy" }).textContent,
+    });
+    const beforeSave = shown();
+    expect(beforeSave).toEqual({
+      strategy: expect.stringContaining("Fastest") as string,
+      optimistic: "true",
+      proxy: expect.stringContaining("Direct") as string,
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(store.group("g")).toMatchObject({ strategy: "fastest", optimistic: true });
+    for (const field of ["strategy", "optimistic", "proxy"]) expect(saved[0]).not.toHaveProperty(field);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Apply Changes" })).not.toBeInTheDocument());
+    expect(beforeSave).toEqual(shown());
+  });
+
+  it("saves plain members once the stored proxy is reset", async () => {
+    const { saved } = openGroup();
+    fireEvent.click(await screen.findByRole("button", { name: "Reset Outbound proxy to default" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove Quad9 DoT" }));
+    await chooseOption("Add upstream", /Router/);
+    expect(screen.queryByText(/Proxied groups require DoT or DoH/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(saved).toHaveLength(1));
+    expect(saved[0]).not.toHaveProperty("proxy");
+  });
+
+  it("shows the default again for a new group whose preset was previewed with an own strategy", async () => {
+    const store = new NetStore([], []);
+    const created: Record<string, unknown>[] = [];
+    const none = { items: [], next_cursor: null };
+    mockApi([
+      { method: "GET", path: "/upstreams", pure: true, body: () => ({ items: store.allUpstreams(), next_cursor: null }) },
+      { method: "GET", path: "/upstream-groups", pure: true, body: () => ({ items: store.allGroups(), next_cursor: null }) },
+      { method: "GET", path: "/settings", pure: true, body: makeSettingsResponse() },
+      ...["/proxies", "/profiles", "/forward-zones", "/lookup-providers", "/edges"].map((path) => ({ method: "GET", path, pure: true, body: none })),
+      {
+        method: "POST",
+        path: "/upstream-groups",
+        status: 201,
+        body: (c: Call) => {
+          const group = c.body as Record<string, unknown>;
+          created.push(group);
+          store.groups.push(group);
+          return { entity: store.group(String(group.id)) ?? group, effects: { none: true } };
+        },
+      },
+    ]);
+    renderLive("/groups");
+    fireEvent.click(await screen.findByRole("button", { name: /New upstream group/i }));
+    const dialog = await screen.findByRole("dialog", { name: "New upstream group" });
+    fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Home" } });
+    await chooseOption("Preset", "Quad9", dialog);
+    await chooseOption("Selection strategy", "Failover (in order)", dialog);
+    // The preview for the new transport is made with the strategy chosen above.
+    await chooseOption("Transport", "DNS over HTTPS (DoH)", dialog);
+    await waitFor(() => expect(within(dialog).getAllByRole("switch", { name: /DoH/i }).length).toBeGreaterThan(0));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Reset Selection strategy to default" }));
+    expect(within(dialog).getByRole("combobox", { name: "Selection strategy" })).toHaveTextContent("Fastest");
+    expect(within(dialog).getAllByRole("switch", { name: /DoH/i }).length).toBeGreaterThan(0);
+    fireEvent.click(within(dialog).getByRole("button", { name: /^Create/ }));
+    await waitFor(() => expect(created).toHaveLength(1));
+    expect(created[0]).toMatchObject({ preset: { id: "quad9", params: { transport: "doh" } } });
+    expect(created[0]).not.toHaveProperty("strategy");
+  });
+});

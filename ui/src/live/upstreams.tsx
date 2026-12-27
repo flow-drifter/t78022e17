@@ -1728,6 +1728,15 @@ interface PresetMemberSummary {
   upstream?: UpstreamDef;
 }
 
+/**
+ * What a group runs with where its draft sets nothing: a field whose own value was reset gets the inherited one,
+ * while `effective` still has the value saved before.
+ */
+function groupFallback(view: ResolvedView): Record<string, unknown> {
+  const { strategy, optimistic, proxy } = asRecord(view.inherited);
+  return { strategy, optimistic, proxy, preset_members: asRecord(view.effective).preset_members };
+}
+
 function extractPresetMembers(effective: Record<string, unknown>): PresetMemberSummary[] {
   const raw = effective.preset_members;
   if (!Array.isArray(raw)) return [];
@@ -2525,7 +2534,7 @@ function GroupSettingsForm({
   const { saveError, setSaveError, staleEntity, setStaleEntity, clearSaveNotices } = useSaveNotices();
   const standaloneUpstreams = useMemo(() => upstreams.filter((u) => !u.owner), [upstreams]);
   const draft = draftOverride ?? initialDraft;
-  const effective = effectiveOverride ?? asRecord(resolved.effective);
+  const effective = effectiveOverride ?? groupFallback(resolved);
   const presetProblem = presetProblemOverride !== undefined ? presetProblemOverride : (resolved.preset_problem ?? null);
   const presetMembers = extractPresetMembers(effective);
   const dirty = draftOverride !== null;
@@ -2549,7 +2558,7 @@ function GroupSettingsForm({
     void previewTask.run(
       (signal) => resolveUpstreamGroupDraft(buildGroupPayload(groupId, next), signal),
       (view) => {
-        const nextEffective = asRecord(view.effective);
+        const nextEffective = groupFallback(view);
         const nextProblem = view.preset_problem ?? null;
         setEffectiveOverride(nextEffective);
         setResolvedPresetKey(presetKey);
@@ -2613,7 +2622,7 @@ function GroupSettingsForm({
       return { effective, problem: presetProblem, exclude: draft.exclude };
     }
     const view = await resolveUpstreamGroupDraft(buildGroupPayload(groupId, draft));
-    const nextEffective = asRecord(view.effective);
+    const nextEffective = groupFallback(view);
     const nextProblem = view.preset_problem ?? null;
     const nextExclude = pruneExcludedSlots(draft.exclude, nextEffective, nextProblem);
     setEffectiveOverride(nextEffective);
@@ -2926,7 +2935,7 @@ export function UpstreamGroupCreateForm({
           signal,
         ),
       (view) => {
-        const nextEffective = asRecord(view.effective);
+        const nextEffective = groupFallback(view);
         const nextProblem = view.preset_problem ?? null;
         setEffective(nextEffective);
         setResolvedPresetKey(presetKey);
@@ -2956,7 +2965,7 @@ export function UpstreamGroupCreateForm({
     }
     const view = await resolveUpstreamGroupDraft(buildGroupPayload(computedId, draft));
     if (!stillActive()) return null;
-    const nextEffective = asRecord(view.effective);
+    const nextEffective = groupFallback(view);
     const nextProblem = view.preset_problem ?? null;
     const nextExclude = pruneExcludedSlots(draft.exclude, nextEffective, nextProblem);
     setEffective(nextEffective);
