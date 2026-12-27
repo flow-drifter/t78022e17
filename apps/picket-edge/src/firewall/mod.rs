@@ -4693,7 +4693,7 @@ impl FwClient {
             let now = self.now_s();
             let file = self.allows.snapshot();
             for a in &file.allows {
-                if a.kind != picket_api::logs::AllowKind::Ip {
+                if a.kind != picket_api::logs::AllowKind::Ip || a.over(now_wall) {
                     continue;
                 }
                 let Some(left) = u64::try_from((a.expires_at - now_wall).as_secs())
@@ -8270,8 +8270,16 @@ mod tests {
         stored.target = dst2.to_string();
         stored.addresses = vec![x.to_string(), y.to_string()];
         c.interfaces.set(crate::dns::interfaces::Table::default());
+        // And one made while the clock was two days ahead.
+        let mut ahead = stored.clone();
+        let dst3: IpAddr = "100.100.100.103".parse().unwrap();
+        (ahead.allow_id, ahead.target) = ("a-2".into(), dst3.to_string());
+        ahead.created_at += jiff::SignedDuration::from_hours(48);
+        ahead.expires_at += jiff::SignedDuration::from_hours(48);
         c.allows.upsert(stored).unwrap();
+        c.allows.upsert(ahead).unwrap();
         c.replay_allows();
+        assert!(c.live_exp(&key(y, dst3)).is_none(), "it is over");
         assert!(
             c.live_exp(&key(x, dst2)).is_none(),
             "the replay leaves b's address out"

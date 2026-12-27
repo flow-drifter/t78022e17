@@ -224,14 +224,15 @@ pub trait TempAllows: Send + Sync {
     fn find(&self, device: &DeviceKey, profile: &str, name: NameRef<'_>) -> Option<TempAllowHit>;
 }
 
-/// One indexed allow: name, subdomains, expiry, allow id and the profile of its block.
-type Indexed = (
-    WireName,
-    bool,
-    picket_api::time::Timestamp,
-    String,
-    Option<Arc<str>>,
-);
+/// One indexed allow, with the profile of its block.
+struct Indexed {
+    name: WireName,
+    subdomains: bool,
+    created_at: Timestamp,
+    expires_at: Timestamp,
+    id: String,
+    profile: Option<Arc<str>>,
+}
 
 /// An index over a snapshot of `allows.json`: device → its DNS allows.
 pub struct AllowIndex {
@@ -250,13 +251,14 @@ impl AllowIndex {
             let Ok(name) = WireName::from_text(&a.target) else {
                 continue;
             };
-            by_device.entry(a.device.clone()).or_default().push((
+            by_device.entry(a.device.clone()).or_default().push(Indexed {
                 name,
-                a.subdomains.unwrap_or(false),
-                a.expires_at,
-                a.allow_id.clone(),
-                a.profile.as_deref().map(Arc::from),
-            ));
+                subdomains: a.subdomains.unwrap_or(false),
+                created_at: a.created_at,
+                expires_at: a.expires_at,
+                id: a.allow_id.clone(),
+                profile: a.profile.as_deref().map(Arc::from),
+            });
         }
         Self { by_device, clock }
     }
@@ -274,20 +276,20 @@ impl TempAllows for AllowIndex {
             .filter(|c| c.synced())
             .map(|_| Timestamp::now());
         let mut best: Option<(Timestamp, &String)> = None;
-        for (t, subs, exp, id, p) in list {
-            if now.is_some_and(|n| *exp <= n) {
+        for a in list {
+            if now.is_some_and(|n| crate::allows::over(a.created_at, a.expires_at, n)) {
                 continue;
             }
-            if p.as_deref() != Some(profile) {
+            if a.profile.as_deref() != Some(profile) {
                 continue;
             }
-            let hit = if *subs {
-                name.is_at_or_below(t.as_name())
+            let hit = if a.subdomains {
+                name.is_at_or_below(a.name.as_name())
             } else {
-                name == t.as_name()
+                name == a.name.as_name()
             };
-            if hit && best.is_none_or(|(bexp, _)| *exp > bexp) {
-                best = Some((*exp, id));
+            if hit && best.is_none_or(|(exp, _)| a.expires_at > exp) {
+                best = Some((a.expires_at, &a.id));
             }
         }
         best.map(|(exp, id)| {
@@ -886,8 +888,19 @@ mod tests {
         assert!(!find(&dev, "kids", "expired.example.com"));
         // An allow holds only under the profile of its block (kids).
         assert!(!find(&dev, "adults", "ads.example.com"));
-        // Without a synchronised clock nothing counts as expired and remaining_s is None.
+        // One made while the clock was two days ahead counts no more once it is right.
+        let days = jiff::SignedDuration::from_hours(48);
+        let mut c = a.clone();
+        c.target = "ahead.example.com".into();
+        (c.created_at, c.expires_at) = (a.created_at + days, a.expires_at + days);
+        f.allows.push(c);
+        let idx = AllowIndex::build(&f, Some(crate::clock::Clock::fixed(true)));
+        let find = |n: &str| idx.find(&dev, "kids", q(n).as_name()).is_some();
+        assert!(!find("ahead.example.com") && find("ads.example.com"));
+        // Without a synchronised clock nothing counts as over and remaining_s is None: an edge that
+        // starts behind keeps its allows.
         let idx = AllowIndex::build(&f, Some(crate::clock::Clock::fixed(false)));
+        assert!(idx.find(&dev, "kids", q("ahead.example.com").as_name()).is_some());
         let hit = idx
             .find(&dev, "kids", q("expired.example.com").as_name())
             .expect("unsynced hit");
