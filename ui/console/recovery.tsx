@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ArchiveArrowUp, Download, FingerprintPattern, Router, Globe, MonitorSmartphone, Terminal } from "lucide-react";
 import { CopyValue } from "./copy";
 import { derFingerprint } from "../src/lib/pem";
-import { offlineRecoveryCommand, startCoreCommand } from "../src/lib/recovery";
+import { offlineCommand, offlineRecoveryCommand, resetListenersCommand, startCoreCommand } from "../src/lib/recovery";
 import { GatewayLabel, Note, SettingsGroup } from "./shared";
 import type { DetailProps } from "./inventory";
 import type { Data } from "./model";
@@ -258,7 +258,14 @@ export function Backup({ data }: Readonly<{ data: Data }>) {
           Offline recovery
         </h2>
         <p>
-          Use a release with the same database version. On a fresh host, run <code>picket-core init</code> first.
+          Use a release with the same database version. On a fresh host,{" "}
+          {container ? (
+            <>
+              run <code>{offlineCommand(true, "init")}</code> first.
+            </>
+          ) : (
+            "install the Debian package first."
+          )}
         </p>
         <fieldset className="segments" aria-label="Installation">
           {["Systemd", "Docker"].map((name, i) => (
@@ -273,7 +280,7 @@ export function Backup({ data }: Readonly<{ data: Data }>) {
         <pre>{command}</pre>
         <p>
           <code>recover</code> warns if this host doesn't have a listener address or TLS file that the backup names:
-          then run <code>picket-core reset-listeners</code> before starting Core. If the archive is refused, leave Core stopped,
+          then run <code>{resetListenersCommand(container)}</code> before starting Core. If the archive is refused, leave Core stopped,
           check the error output, and fix the archive or release mismatch before retrying — or start the existing
           instance explicitly if you decide not to restore.
         </p>

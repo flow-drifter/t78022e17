@@ -321,7 +321,7 @@ fn current_local(data_dir: &Path) -> Result<Option<Local>> {
             "core.db can't be read, so its admin password and the edges' state can't be taken over. \
              Nothing was changed. If this stays so, stop core, move core.db, core.db-wal and \
              core.db-shm out of {} and run `picket-core recover` again: the backup's admin password \
-             applies afterwards. Reason: {why}",
+             applies afterwards. Do both as core's user. Reason: {why}",
             data_dir.display()
         );
     }

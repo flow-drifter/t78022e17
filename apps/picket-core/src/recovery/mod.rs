@@ -318,7 +318,8 @@ impl State {
         let target = picket_api::release_version();
         if self.blocked_upgrades.contains(target) {
             return Err(ExitError::config(format!(
-                "the previous start of {target} failed and its changes were rolled back. Use the previous release to finish any pending recovery, or fix the cause and run `picket-core retry-upgrade` with this release and data directory"
+                "the previous start of {target} failed and its changes were rolled back. Use the previous release to finish any pending recovery, or fix the cause and run `picket-core retry-upgrade` with this release and data directory, {}",
+                crate::instance::AS_CORES_USER
             )));
         }
         Ok(())

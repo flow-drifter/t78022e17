@@ -848,7 +848,8 @@ pub async fn setup(
                 println!("Trusted without comparing it (--yes).");
             } else if !same_core {
                 println!(
-                    "Compare it with `picket-core identity` on core's host, or with \"Core fingerprint\" in core's \
+                    "Compare it with `picket-core identity` on core's host (with the Debian package: \
+                     `sudo -u picket-core picket-core identity`), or with \"Core fingerprint\" in core's \
                      UI over verified HTTPS, under Administration → Instance identity: anyone answering at \
                      this address could show a key here."
                 );

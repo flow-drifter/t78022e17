@@ -15,6 +15,7 @@ import { formatSeconds } from "@/lib/format";
 import { isDnsLabel } from "@/lib/ids";
 import { isIpAddress, parseAndValidateWebAddresses, validateBindAddress } from "@/lib/ip";
 import { PASSWORD_CONTROL_HINT, hasControlCharacter, validateNewPassword } from "@/lib/password";
+import { offlineCommand, resetListenersCommand } from "@/lib/recovery";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
 import { corePortDefaults, sessionLimitDefaults } from "./defaults";
@@ -30,6 +31,7 @@ import {
 } from "../../console/primitives";
 import type { Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
+import { OfflineCommand } from "./offline-command";
 import { useLiveSession } from "./provider";
 import {
   computePendingRestartSummary,
@@ -901,7 +903,7 @@ export function computeNextConsoleOrigin(
 
 function RecoveryGuidanceNote({
   title,
-  note = "If Core cannot bind or you are locked out after changing listener ports or TLS, recover offline on the host with",
+  note = "If Core cannot bind or you are locked out after changing listener ports or TLS, stop Core and run this on its host:",
   children,
 }: Readonly<{
   title: string;
@@ -912,7 +914,7 @@ function RecoveryGuidanceNote({
     <Note severity="warning" title={title}>
       {children}
       <p>
-        {note} <code>picket-core reset-listeners --data-dir &lt;data-dir&gt;</code>.
+        {note} <OfflineCommand command={resetListenersCommand} />. Then start Core again.
       </p>
     </Note>
   );
@@ -965,8 +967,11 @@ function buildAccessWarnings({
           <p>
             Core updates its Host allowlist and gateway DNS answers immediately on save without restarting. Listener
             binds are configured separately below. If Core refuses the address you use with “unknown Host”, stop Core
-            and run <code>picket-core reset-listeners --web-addresses &lt;address&gt;</code>. It also resets the
-            listeners.
+            and run{" "}
+            <OfflineCommand
+              command={(container) => offlineCommand(container, "reset-listeners", " --web-addresses <address>")}
+            />
+            . It also resets the listeners.
           </p>
         </Note>
       )}

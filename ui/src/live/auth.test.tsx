@@ -1854,7 +1854,10 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
       fireEvent.click(screen.getByRole("button", { name: "Retry" }));
       expect(await screen.findByRole("heading", { name: "Sign in to Picket" })).toBeInTheDocument();
       expect(screen.getByText("Unencrypted connection")).toBeInTheDocument();
-      expect(screen.getByText(/picket-core passwd/i)).toBeInTheDocument();
+      expect(
+        screen.getByText("sudo -u picket-core picket-core passwd --data-dir /var/lib/picket-core"),
+      ).toBeInTheDocument();
+      expect(screen.getByText(/^docker run --rm -it .* passwd --data-dir/)).toBeInTheDocument();
 
       // Switch to signed-in first-run -> FirstRunSetup ALSO shows remote plain HTTP warning.
       sessionMode = "ok";
@@ -1867,7 +1870,10 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
       // Skip first-run -> Administration shows offline recovery guidance and plain HTTP banner stays visible.
       fireEvent.click(screen.getByRole("button", { name: "Continue for now" }));
       expect(await screen.findByRole("heading", { name: "Administration" })).toBeInTheDocument();
-      expect(screen.getByText(/picket-core passwd/i)).toBeInTheDocument();
+      expect(
+        screen.getByText("sudo -u picket-core picket-core passwd --data-dir /var/lib/picket-core"),
+      ).toBeInTheDocument();
+      expect(screen.getByText(/^docker run --rm -it .* passwd --data-dir/)).toBeInTheDocument();
     } finally {
       Object.defineProperty(window, "location", { configurable: true, value: origLocation });
     }

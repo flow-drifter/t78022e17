@@ -45,6 +45,24 @@ See [edge activation](docs/edge-activation.md) for staged updates, recovery and 
 | `fixtures/` | Recorded feeds, upstream answers, golden bundles |
 | `build-support/` | Code the build scripts share (firmware minimums, release public keys) |
 
+## Commands on Core's host
+
+Only Core's own user can read its data directory, so run its commands as that user. Most need Core to be
+stopped. With the Debian package, for example to set a new administrator password:
+
+```sh
+sudo -u picket-core picket-core passwd --data-dir /var/lib/picket-core
+```
+
+In a container, with the data folder and the version of your Core:
+
+```sh
+docker run --rm -it --network host -v <data-dir>:/var/lib/picket-core picket-core:<version> \
+    passwd --data-dir /var/lib/picket-core
+```
+
+For another command below, put its name and options in place of `passwd`, and keep `--data-dir`.
+
 ## Reaching core through NAT or a port forward (containers, WSL)
 
 Core's `Host` allowlist accepts its names (`web.names`, or `picket.home.arpa` while none is set:
@@ -61,9 +79,17 @@ docker run --rm -v <dir>:/var/lib/picket-core picket-core:<version> \
     init --data-dir /var/lib/picket-core --web-addresses 192.168.1.50
 ```
 
+The Debian package has already run `init`: use `reset-listeners` below instead.
+
 On an existing instance, set it under Administration → HTTPS and DNS. If the console can't be reached,
-stop core and run `picket-core reset-listeners --web-addresses 192.168.1.50`, which also resets the
-listeners (see "Isolating Core services"). Forward the host port to core's
+stop core and run this ("Commands on Core's host" has the form for a container). It also resets the
+listeners (see "Isolating Core services"):
+
+```sh
+sudo -u picket-core picket-core reset-listeners --data-dir /var/lib/picket-core --web-addresses 192.168.1.50
+```
+
+Forward the host port to core's
 `web.port` (8443 by default); the external port may differ. Entries are exact IPv4 or IPv6
 literals: no names, brackets, ports or CIDR prefixes, and no unspecified, multicast or broadcast
 addresses. `::ffff:192.168.1.50` and `192.168.1.50` are the same entry. Unknown DNS names stay
@@ -124,7 +150,9 @@ UniFi first (`docs/unifi-controller.md`, "First connection"); `docs/unifi-dns-re
 "Administrator DoH/DoT bypass rules", lists the groups and ports exactly.
 
 For local recovery, check the host firewall before broadening the bind
-addresses. Stop Core and run `picket-core reset-listeners --data-dir /path/to/data`.
+addresses. Stop Core and run
+`sudo -u picket-core picket-core reset-listeners --data-dir /var/lib/picket-core`
+("Commands on Core's host" has the form for a container).
 It restores managed TLS, disables metrics and plain HTTP downloads, and
 binds administration, downloads and the edge API on all addresses. The
 edge API keeps its port. If it already uses 8443 or 8444, the conflicting
@@ -151,7 +179,8 @@ a block, check [how to edit UniFi rules on an Enforce network](docs/unifi-firewa
 
 Core has one account, `admin`. `picket-core init` prints its first password and leaves it in
 `<data-dir>/initial-password` until the password is first changed.
-Lost it? Stop core and run `picket-core passwd` (or `passwd --generate`) on core's host.
+Lost it? Stop core and run `sudo -u picket-core picket-core passwd --data-dir /var/lib/picket-core`; with
+`--generate` it makes a password for you. "Commands on Core's host" has the form for a container.
 
 The API authenticates with a session cookie that the page's scripts can't read: `__Host-picket-session`
 over HTTPS, or `picket-session` with `web.tls = off` (marked `Secure` when the page itself is
@@ -208,8 +237,9 @@ An edge and core pin each other's keys (mutual TLS, no CA). A fingerprint on a s
 which key answered there, not whose it is. Compare it with one read over a console or connection
 you already trust:
 
-- **Core's key**, as the edge pins it: `picket-core identity` on core's host prints it offline;
-  `picket-core init` printed it too. On the gateway, interactive
+- **Core's key**, as the edge pins it: on core's host,
+  `sudo -u picket-core picket-core identity --data-dir /var/lib/picket-core` prints it offline (see "Commands
+  on Core's host" for a container); `picket-core init` printed it too. On the gateway, interactive
   `/data/picket/bin/current/picket-edge setup --core https://<core IP>:7443` shows the key that answered
   at that address and asks before pinning it: accept it only if it matches. It doesn't ask when that key
   is the pinned one, as after Core's address changed.

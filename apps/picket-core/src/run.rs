@@ -251,7 +251,8 @@ async fn open_after_recovery(
         .map_err(|e| {
             failed(format!(
                 "cannot read the configuration from core.db: {e:#}. If every start says so, check the disk. \
-                 If core.db is damaged, stop core and restore a backup with `picket-core recover`"
+                 If core.db is damaged, stop core and restore a backup with `picket-core recover`, run {}",
+                crate::instance::AS_CORES_USER
             ))
         })?;
     if let Some(why) = refused {

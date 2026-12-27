@@ -19,8 +19,10 @@ import {
   hasControlCharacter,
   validateNewPassword,
 } from "@/lib/password";
+import { offlineCommand } from "@/lib/recovery";
 import { Note } from "../../console/primitives";
 import { SignedOutFrame } from "../../console/shell";
+import { OfflineCommand } from "./offline-command";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
@@ -52,8 +54,8 @@ function RemotePlainHttpWarning() {
 export function OfflineRecoveryGuidance() {
   return (
     <p className="hint">
-      Forgot the password? Stop Picket Core, run <code>picket-core passwd --data-dir &lt;data-dir&gt;</code> on the
-      Core host, then restart Core.
+      Forgot the password? Stop Picket Core and run this on its host:{" "}
+      <OfflineCommand command={(container) => offlineCommand(container, "passwd")} />. Then start Core again.
     </p>
   );
 }
