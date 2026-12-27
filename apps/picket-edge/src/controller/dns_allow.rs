@@ -89,8 +89,8 @@ pub struct Blocked {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZoneRedirects {
     pub zone: FirewallZone,
-    /// The networks' `_id`s.
-    pub ids: BTreeSet<String>,
+    /// The networks' Integration API ids by their `_id`.
+    pub ids: BTreeMap<String, String>,
     /// The networks' names by their Integration API id.
     pub networks: BTreeMap<String, String>,
     pub ports: BTreeSet<u16>,
@@ -108,22 +108,44 @@ impl ZoneRedirects {
 }
 
 /// Finds each redirected network's zone. The NAT rules name a network by its `_id`, the zones and
-/// policies by its Integration API id, which `rest/networkconf` gives as `external_id`. The second
-/// value names the networks found in no zone.
+/// policies by its Integration API id, which `rest/networkconf` gives as `external_id`, and `own`,
+/// the networks Picket's policy names in each zone (by its id), once it did. The second value names the
+/// networks that no zone names.
+///
+/// A zone that names no network at all doesn't show that one has left it: the redirected networks that
+/// Picket's policy there names stay in it, and are in the second value too.
 pub fn by_zone(
     redirects: &Redirects,
     listed: &[WNetwork],
     zones: &[FirewallZone],
+    own: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> (Vec<ZoneRedirects>, Vec<Blocked>) {
     let mut found: BTreeMap<&str, ZoneRedirects> = BTreeMap::new();
     let mut lost = redirects.clone();
+    let mut unnamed = Vec::new();
     for id in redirects.networks.keys() {
         let live = listed.iter().find(|n| n.id == *id);
-        let ids = [Some(id.as_str()), live.and_then(|n| n.external_id.as_deref())];
-        let Some((zone, api_id)) = zones.iter().find_map(|z| {
+        // An id that UniFi gives to several networks, or that is recorded for another, isn't this one's.
+        let others = |x: &str| {
+            let listed = listed.iter().filter(|n| n.id != *id);
+            let recorded = own.values().flatten().filter(|(n, _)| *n != id);
+            listed.filter_map(|n| n.external_id.as_deref()).any(|n| n == x)
+                || recorded.map(|(_, n)| n).any(|n| n == x)
+        };
+        let recorded = || own.values().find_map(|n| n.get(id)).map(String::as_str);
+        let listed_id = live
+            .and_then(|n| n.external_id.as_deref())
+            .filter(|x| !x.is_empty() && !others(x));
+        let ids = [Some(id.as_str()), listed_id.or_else(recorded)];
+        let named = zones.iter().find_map(|z| {
             let hit = z.network_ids.iter().find(|n| ids.contains(&Some(n.as_str())))?;
             Some((z, hit))
-        }) else {
+        });
+        let kept = || {
+            let mut silent = zones.iter().filter(|z| z.network_ids.is_empty());
+            silent.find_map(|z| Some((z, own.get(&z.id)?.get(id)?)))
+        };
+        let Some((zone, api_id)) = named.or_else(kept) else {
             continue;
         };
         lost.networks.remove(id);
@@ -131,17 +153,28 @@ pub fn by_zone(
             .map(|n| n.name.clone())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| redirects.name_of(id));
+        if named.is_none() {
+            unnamed.push(Blocked {
+                zone: Some(zone.name.clone()),
+                networks: vec![name.clone()],
+                ports: redirects.ports.clone(),
+                why:
+                    "UniFi doesn't say which networks this zone has, so Picket keeps its policy there as it \
+                      was"
+                    .to_owned(),
+            });
+        }
         let entry = found.entry(zone.id.as_str()).or_insert_with(|| ZoneRedirects {
             zone: zone.clone(),
-            ids: BTreeSet::new(),
+            ids: BTreeMap::new(),
             networks: BTreeMap::new(),
             ports: redirects.ports.clone(),
         });
-        entry.ids.insert(id.clone());
+        entry.ids.insert(id.clone(), api_id.clone());
         entry.networks.insert(api_id.clone(), name);
     }
-    let lost = lost.all_blocked("UniFi lists them in no firewall zone Picket manages");
-    (found.into_values().collect(), lost)
+    unnamed.extend(lost.all_blocked("UniFi lists them in no firewall zone Picket manages"));
+    (found.into_values().collect(), unnamed)
 }
 
 fn present(v: Option<&Value>) -> Option<&Value> {
@@ -299,7 +332,7 @@ mod tests {
                 name: "Dmz".into(),
                 ..FirewallZone::default()
             },
-            ids: BTreeSet::new(),
+            ids: BTreeMap::new(),
             networks: BTreeMap::from([("n1".into(), "Lab".into()), ("n2".into(), "Guests".into())]),
             ports: BTreeSet::from([5353, 5454]),
         };

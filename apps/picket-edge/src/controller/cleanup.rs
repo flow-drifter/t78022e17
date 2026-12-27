@@ -1018,6 +1018,7 @@ mod tests {
             site: Some("default".into()),
             marker: Some("0123456789abcdef".into()),
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::from([("target".into(), json!("192.0.2.1:5353"))]),
         });
         ledger.record_resource(TrackedResource {
@@ -1028,6 +1029,7 @@ mod tests {
             site: Some("default".into()),
             marker: Some("1111111111111111".into()),
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
         ledger.record_resource(TrackedResource {
@@ -1038,6 +1040,7 @@ mod tests {
             site: Some("default".into()),
             marker: Some("2222222222222222".into()),
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
         ledger.save_atomic(&state_path, 0o640).unwrap();
@@ -1172,6 +1175,7 @@ mod tests {
             site: Some("default".into()),
             marker: Some("0123456789abcdef".into()),
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
         ledger.save_atomic(&state_path, 0o640).unwrap();
@@ -1227,6 +1231,7 @@ mod tests {
             site: Some("default".into()),
             marker: Some("0123456789abcdef".into()),
             released: true,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
         ledger.save_atomic(&state_path, 0o640).unwrap();
@@ -1298,6 +1303,7 @@ mod tests {
             site: Some("default".into()),
             marker: None,
             released: true,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         };
         let mut ledger = StateLedger::new(ManagedOwner::Edge);
@@ -1359,6 +1365,7 @@ mod tests {
             site: Some("default".into()),
             marker: Some("0123456789abcdef".into()),
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
         let opts = CleanupOptions {
@@ -1492,6 +1499,7 @@ mod tests {
             site: Some("default".into()),
             marker: Some("gw:zone-internal".into()),
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
         ledger.record_resource(TrackedResource {
@@ -1502,6 +1510,7 @@ mod tests {
             site: Some("default".into()),
             marker: Some("ext:zone-internal".into()),
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
         ledger.record_resource(TrackedResource {
@@ -1512,6 +1521,7 @@ mod tests {
             site: Some("default".into()),
             marker: Some("ext:zone-vpn".into()),
             released: true,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
         ledger.record_resource(TrackedResource {
@@ -1522,6 +1532,7 @@ mod tests {
             site: Some("default".into()),
             marker: Some("gw:zone-gone".into()),
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
         ledger.record_resource(TrackedResource {
@@ -1532,6 +1543,7 @@ mod tests {
             site: Some("default".into()),
             marker: Some("0123456789abcdef".into()),
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::from([("target".into(), json!("192.0.2.1:5353"))]),
         });
         ledger.save_atomic(&state_path, 0o640).unwrap();
@@ -1629,6 +1641,7 @@ mod tests {
             site: Some("default".into()),
             marker: Some("gw:zone-internal".into()),
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
         ledger.save_atomic(&state_path, 0o640).unwrap();

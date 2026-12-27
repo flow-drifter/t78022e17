@@ -4927,6 +4927,7 @@ mod nat_rules {
             site: Some("default".into()),
             marker: Some("gw:zone-internal".into()),
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
         ledger.save_atomic(&state_path, 0o640).unwrap();
@@ -5725,6 +5726,267 @@ mod nat_rules {
         assert_eq!(blocked[0].zone, None);
     }
 
+    /// UniFi's lists come back empty, half or without the ids, with status 200. The policy of a network
+    /// that is still redirected stays, also after a restart, and the edge says so where the zones don't
+    /// name the network. It writes nothing on such a reply, and the next good one ends the report.
+    #[tokio::test]
+    async fn a_list_that_hides_a_redirected_network_doesnt_close_its_way() {
+        type Break = fn(&mut Site);
+        let networks: [(&str, Break); 5] = [
+            ("no networks", |s| s.networks.clear()),
+            ("half of them", |s| s.networks.retain(|n| n["_id"] != "s1n2")),
+            ("no external_id", |s| {
+                for n in &mut s.networks {
+                    n.as_object_mut().unwrap().remove("external_id");
+                }
+            }),
+            ("an empty external_id", |s| {
+                for n in s.networks.iter_mut().filter(|n| n["_id"] == "s1n2") {
+                    n["external_id"] = "".into();
+                }
+            }),
+            ("another network's external_id", |s| {
+                for n in &mut s.networks {
+                    n["external_id"] = "ext-s1n1".into();
+                }
+            }),
+        ];
+        let zones: [(&str, Break); 3] = [
+            ("zones without networkIds", |s| {
+                for z in s.firewall_zones.iter_mut().flatten() {
+                    z.as_object_mut().unwrap().remove("networkIds");
+                }
+            }),
+            ("its zone missing", |s| {
+                s.firewall_zones
+                    .as_mut()
+                    .unwrap()
+                    .retain(|z| z["id"] != "zone-hotspot");
+            }),
+            ("neither networks nor networkIds", |s| {
+                s.networks.clear();
+                for z in s.firewall_zones.iter_mut().flatten() {
+                    z["networkIds"] = json!([]);
+                }
+            }),
+        ];
+        let all = networks
+            .into_iter()
+            .map(|b| (b, false))
+            .chain(zones.into_iter().map(|b| (b, true)));
+        for ((what, broken), reported) in all {
+            let f = with_zone_firewall().await;
+            f.with(|s| {
+                s.sites[0].move_to_zone("s1n2", "zone-hotspot");
+                // Looked at before the other's zone.
+                s.sites[0].move_to_zone("s1n1", "zone-dmz");
+            });
+            let c = client(&f.config());
+            let redirects = kids_redirected("192.168.20.1:5335", &[]);
+            let out = reconcile(&c, "default", &[], &redirects, &AlwaysGate).await;
+            assert_eq!(out.redirects_blocked, Some(vec![]), "{what}");
+            let policy = allow_policies(&f);
+            assert_eq!(policy.len(), 1, "{what}");
+
+            let good = f.with(|s| (s.sites[0].networks.clone(), s.sites[0].firewall_zones.clone()));
+            f.with(|s| broken(&mut s.sites[0]));
+            // As `unifi-state.json` keeps them.
+            let stored = serde_json::to_vec(&out.tracked).unwrap();
+            let tracked: Vec<TrackedResource> = serde_json::from_slice(&stored).unwrap();
+            let zones = f.with(|s| s.sites[0].firewall_zones.as_ref().unwrap().len());
+            let writes = f.writes_seen().len();
+            let out = reconcile(&c, "default", &tracked, &redirects, &AlwaysGate).await;
+            assert_eq!(allow_policies(&f), policy, "{what}");
+            if zones == good.1.as_ref().unwrap().len() {
+                assert_eq!(f.writes_seen().len(), writes, "{what}");
+            }
+            let blocked = out.redirects_blocked.unwrap();
+            assert_eq!(!blocked.is_empty(), reported, "{what}: {blocked:?}");
+            assert!(
+                blocked.iter().all(|b| b.networks == ["Kids"]),
+                "{what}: {blocked:?}"
+            );
+
+            // The next good reply ends the report.
+            f.with(|s| (s.sites[0].networks, s.sites[0].firewall_zones) = good);
+            let out = reconcile(&c, "default", &out.tracked, &redirects, &AlwaysGate).await;
+            assert_eq!(out.redirects_blocked, Some(vec![]), "{what}");
+            assert_eq!(allow_policies(&f), policy, "{what}");
+
+            // Once the redirect is gone so is the policy, whatever the lists say.
+            f.with(|s| broken(&mut s.sites[0]));
+            reconcile(&c, "default", &out.tracked, &Default::default(), &AlwaysGate).await;
+            assert_eq!(allow_policies(&f), Vec::<Value>::new(), "{what}");
+        }
+    }
+
+    /// Two redirected networks of a zone, and lists that say nothing of either: the policy keeps
+    /// the one that is still redirected and drops the other. A move that the zones do show is followed
+    /// though the networks aren't listed.
+    #[tokio::test]
+    async fn a_kept_policy_lets_through_only_what_is_still_redirected() {
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let both = Redirects::new(
+            "g1",
+            &[
+                managed("k4", "192.168.20.1:5335"),
+                intent("m4", "s1n1", Family::Ipv4, Some("192.168.1.1:5335")),
+            ],
+            std::iter::empty(),
+            std::iter::empty(),
+        );
+        let out = reconcile(&c, "default", &[], &both, &AlwaysGate).await;
+        let ids = |f: &Fixture| {
+            let p = allow_policies(f);
+            assert_eq!(p.len(), 1, "{p:?}");
+            let source = &p[0]["source"];
+            let networks = source["trafficFilter"]["networkFilter"]["networkIds"]
+                .as_array()
+                .unwrap();
+            (source["zoneId"].as_str().unwrap().to_owned(), networks.clone())
+        };
+        let internal = "zone-internal".to_owned();
+        assert_eq!(
+            ids(&f),
+            (internal.clone(), vec![json!("ext-s1n1"), json!("ext-s1n2")])
+        );
+
+        f.with(|s| {
+            for z in s.sites[0].firewall_zones.iter_mut().flatten() {
+                z["networkIds"] = json!([]);
+            }
+        });
+        let kids = kids_redirected("192.168.20.1:5335", &[]);
+        let out = reconcile(&c, "default", &out.tracked, &kids, &AlwaysGate).await;
+        assert_eq!(ids(&f), (internal, vec![json!("ext-s1n2")]));
+
+        f.with(|s| {
+            let s = &mut s.sites[0];
+            s.move_to_zone("s1n1", "zone-internal");
+            s.move_to_zone("s1n2", "zone-hotspot");
+            // Not in the list, but UniFi still takes a policy that names it.
+            for n in &mut s.networks {
+                n["_id"] = "another".into();
+            }
+        });
+        let out = reconcile(&c, "default", &out.tracked, &kids, &AlwaysGate).await;
+        assert_eq!(out.redirects_blocked, Some(vec![]));
+        assert_eq!(ids(&f), ("zone-hotspot".to_owned(), vec![json!("ext-s1n2")]));
+    }
+
+    /// A policy kept because its zone isn't listed is still held to what the redirects need: UniFi refused
+    /// to take a network off it, and the redirect's port changes.
+    #[tokio::test]
+    async fn a_policy_kept_without_its_zone_follows_the_redirects() {
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let main = |port: u16| intent("m4", "s1n1", Family::Ipv4, Some(&format!("192.168.1.1:{port}")));
+        let kids = |port: u16| managed("k4", &format!("192.168.20.1:{port}"));
+        let to =
+            |intents: &[NatIntent]| Redirects::new("g1", intents, std::iter::empty(), std::iter::empty());
+        let networks = || {
+            let p = allow_policies(&f);
+            let ids = &p[0]["source"]["trafficFilter"]["networkFilter"]["networkIds"];
+            (p.len(), ids.as_array().unwrap().len(), policy_ports(&p[0]))
+        };
+        let out = reconcile(&c, "default", &[], &to(&[main(5335), kids(5335)]), &AlwaysGate).await;
+        assert_eq!(networks(), (1, 2, vec![5335]));
+
+        let policy = format!(
+            "/firewall/policies/{}",
+            allow_policies(&f)[0]["id"].as_str().unwrap()
+        );
+        let refuse = |yes: bool| {
+            f.with(|s| s.fail = yes.then(|| (policy.clone(), 400)).into_iter().collect());
+        };
+        refuse(true);
+        let only_kids = to(&[kids(5335)]);
+        let out = reconcile(&c, "default", &out.tracked, &only_kids, &AlwaysGate).await;
+        assert_eq!(networks().1, 2, "refused");
+
+        f.with(|s| {
+            let zones = s.sites[0].firewall_zones.as_mut().unwrap();
+            zones.retain(|z| z["id"] != "zone-internal");
+        });
+        refuse(false);
+        let out = reconcile(&c, "default", &out.tracked, &only_kids, &AlwaysGate).await;
+        assert_eq!(networks(), (1, 1, vec![5335]));
+
+        // The redirect waits on its old port until UniFi took the new one.
+        refuse(true);
+        let moved = to(&[kids(5400)]);
+        let out = reconcile(&c, "default", &out.tracked, &moved, &AlwaysGate).await;
+        assert_eq!(networks().2, [5335]);
+        assert!(out.redirects_outdated.contains("s1n2"));
+        refuse(false);
+        let out = reconcile(&c, "default", &out.tracked, &moved, &AlwaysGate).await;
+        assert_eq!(networks(), (1, 1, vec![5400]));
+        assert!(out.redirects_outdated.is_empty());
+    }
+
+    /// A list that gives one redirected network the other's id: the policy keeps naming both, and still does
+    /// once the list is right again.
+    #[tokio::test]
+    async fn another_networks_id_is_not_taken_over() {
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let both = Redirects::new(
+            "g1",
+            &[
+                managed("k4", "192.168.20.1:5335"),
+                intent("m4", "s1n1", Family::Ipv4, Some("192.168.1.1:5335")),
+            ],
+            std::iter::empty(),
+            std::iter::empty(),
+        );
+        let mut out = reconcile(&c, "default", &[], &both, &AlwaysGate).await;
+        let policy = allow_policies(&f);
+        let good = f.with(|s| s.sites[0].networks.clone());
+        f.with(|s| {
+            for n in &mut s.sites[0].networks {
+                n["external_id"] = if n["_id"] == "s1n2" {
+                    "ext-s1n1".into()
+                } else {
+                    Value::Null
+                };
+            }
+        });
+        out = reconcile(&c, "default", &out.tracked, &both, &AlwaysGate).await;
+        assert_eq!(allow_policies(&f), policy);
+        f.with(|s| s.sites[0].networks = good);
+        reconcile(&c, "default", &out.tracked, &both, &AlwaysGate).await;
+        assert_eq!(allow_policies(&f), policy);
+    }
+
+    /// A network moved, and UniFi wouldn't delete the policy in its old zone: when the zones then name no
+    /// networks, the policy that stays is the one in its new zone.
+    #[tokio::test]
+    async fn a_leftover_policy_is_not_taken_for_the_networks_place() {
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let redirects = kids_redirected("192.168.20.1:5335", &[]);
+        f.with(|s| s.sites[0].move_to_zone("s1n2", "zone-dmz"));
+        let out = reconcile(&c, "default", &[], &redirects, &AlwaysGate).await;
+        let old = allow_policies(&f)[0]["id"].as_str().unwrap().to_owned();
+        f.with(|s| {
+            s.sites[0].move_to_zone("s1n2", "zone-hotspot");
+            s.fail.insert(format!("/firewall/policies/{old}"), 500);
+        });
+        let out = reconcile(&c, "default", &out.tracked, &redirects, &AlwaysGate).await;
+        assert_eq!(allow_policies(&f).len(), 2, "the old one is left");
+        f.with(|s| {
+            s.fail.clear();
+            for z in s.sites[0].firewall_zones.iter_mut().flatten() {
+                z["networkIds"] = json!([]);
+            }
+        });
+        reconcile(&c, "default", &out.tracked, &redirects, &AlwaysGate).await;
+        let left = allow_policies(&f);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0]["source"]["zoneId"], "zone-hotspot");
+    }
+
     /// The most redirected networks an edge takes, in one zone.
     #[tokio::test]
     async fn every_redirected_network_of_a_zone_is_in_its_policy() {
@@ -6367,6 +6629,7 @@ mod nat_rules {
             site: Some("default".into()),
             marker: Some("gw:zone-internal".into()),
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
         old_ledger.save_atomic(&state_path, 0o640).unwrap();
