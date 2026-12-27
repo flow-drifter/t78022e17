@@ -188,8 +188,9 @@ impl ItemCtx {
         self.need.is_none() && self.rechecks.is_empty()
     }
 
-    /// The earliest pending deadline, and the class of the work it opens: a need first (retry 0,
-    /// async 1), else a re-check (2).
+    /// The earliest pending deadline, and the class of the row: its need's (retry 0, async 1), also when a
+    /// re-check is due before that, or the need would wait behind all others once it is due; else a
+    /// re-check's (2).
     pub fn schedule(&self) -> Option<(String, i64, &'static str)> {
         let need = self.need.as_ref().map(|n| {
             let (c, r) = match n.kind {
@@ -200,13 +201,7 @@ impl ItemCtx {
         });
         let re = self.rechecks.first().map(|d| (d.clone(), 2, "recheck"));
         let first = match (need, re) {
-            (Some(n), Some(r)) => {
-                if n.0 <= r.0 {
-                    n
-                } else {
-                    r
-                }
-            }
+            (Some(n), Some(r)) => (n.0.min(r.0), n.1, n.2),
             (Some(n), None) => n,
             (None, Some(r)) => r,
             (None, None) => return None,
@@ -2247,6 +2242,63 @@ mod tests {
 
     fn t(s: i64) -> Timestamp {
         Timestamp::new(1_763_700_000 + s, 0).unwrap()
+    }
+
+    #[test]
+    fn a_retry_merged_into_a_row_with_a_due_recheck_is_a_retry() {
+        let (_d, mut c) = db();
+        let cache = VerdictCacheSettings::default();
+        let pv = ProviderView {
+            id: "q9",
+            generation: "b71e4d09a2c63f58",
+            cache: &cache,
+        };
+        let mut room = Room::default();
+        let tx = c.transaction().unwrap();
+        // Answered a day ago: the re-check is due at t(100).
+        let a = admit(
+            &tx,
+            &pv,
+            "n.example",
+            &AdmitKind::Recheck {
+                answered_at: t(-86_300),
+                deadlines: vec![t(100)],
+            },
+            Some("kids"),
+            None,
+            &mut room,
+            t(-86_300),
+        )
+        .unwrap();
+        assert_eq!(a, Admitted::Queued);
+        // Five minutes after that deadline, with the re-check still waiting, a lookup of the
+        // name fails on the edge: its retry is due 15 s later.
+        let a = admit(
+            &tx,
+            &pv,
+            "n.example",
+            &AdmitKind::Need {
+                kind: NeedKind::Retry,
+                due_at: t(415),
+            },
+            Some("kids"),
+            None,
+            &mut room,
+            t(400),
+        )
+        .unwrap();
+        assert_eq!(a, Admitted::Merged);
+        let (reason, class, next): (String, i64, String) = tx
+            .query_row(
+                "SELECT reason, class, next_at FROM lookup_queue WHERE name = 'n.example'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(next, crate::util::ts(&t(100)));
+        // The dispatcher pages `ORDER BY class, next_at`: as class 2 the retry waits behind
+        // every other name's retry and after-answer lookup.
+        assert_eq!((reason.as_str(), class), ("retry", 0));
     }
 
     /// core.md §7 Queue: a live entry settles a need at admission; needs and re-checks merge into
