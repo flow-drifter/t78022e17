@@ -2023,6 +2023,54 @@ async fn a_condition_alert_resolved_by_hand_is_not_reopened_once_a_heartbeat_cle
     assert!(!again.resolved_by_hand, "{again:?}");
 }
 
+/// Boots and refusals dated while core's clock ran ahead don't keep their alerts open until then, and an
+/// update result dated so gives way to the next one.
+#[tokio::test(flavor = "multi_thread")]
+async fn times_dated_ahead_keep_no_alert_and_no_update_result() {
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(plain(), &time).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let result =
+        |id: &str| json!({"result_id": id, "outcome": "failed", "version": "9.9.9", "at": ts(time.now())});
+    let mut h = hello("b1");
+    h["starts"] = json!(4);
+    h["update"] = result("r1");
+    let (mut ws, _) = a.session(h).await;
+    let crash = format!("edge_crash_loop:{}", a.id);
+    assert!(eventually(|| alert_open(&c, &crash)).await);
+    let refused = json!({"t": "event", "ts": ts(time.now()), "boot": "b1", "seq": 1,
+        "kind": "tls_version_refused", "listener": "lan-dot", "transport": "dot", "source_addr": "192.0.2.50",
+        "device": "tv", "sni": "dns.home.arpa", "offered": "tls12", "refused": 1});
+    assert_eq!(a.post_logs(&[refused]).await.status(), 200);
+    let tls = format!("edge_tls_version_refused:{}:tv", a.id);
+    assert!(alert_open(&c, &tls).await);
+
+    let ahead = ts(time.now() + jiff::SignedDuration::from_hours(240));
+    let set = move |db: &mut rusqlite::Connection| {
+        db.execute("UPDATE edge_boots SET first_seen = ?1", [&ahead])?;
+        db.execute("UPDATE alerts SET last_seen = ?1", [&ahead])?;
+        let sql = "UPDATE edge_status SET update_result_json = json_set(update_result_json, '$.at', ?1)";
+        Ok::<_, anyhow::Error>(db.execute(sql, [&ahead])?)
+    };
+    c.state.db.write(set).await.unwrap();
+    // The clock has just stepped, and may be the one that is wrong.
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(alert_open(&c, &crash).await && alert_open(&c, &tls).await);
+    time.advance(Duration::from_secs(3600));
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(!alert_open(&c, &crash).await);
+    assert!(!alert_open(&c, &tls).await);
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let mut hb = heartbeat("b1", time.now(), 1000, 0);
+    hb["update"] = result("r2");
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    let newer = || async {
+        let v = picket_core::edges::status::view(&c.state, &a.id).await.unwrap();
+        v.update.is_some_and(|u| u.result_id == "r2")
+    };
+    assert!(eventually(newer).await);
+}
+
 /// `edge_crash_loop` resolved by hand can be reopened while the edge's boots are recent; once it
 /// has gone ten minutes without a new boot, the watcher clears it and reopening is refused.
 #[tokio::test(flavor = "multi_thread")]

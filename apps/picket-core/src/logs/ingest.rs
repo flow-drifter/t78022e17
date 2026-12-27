@@ -1499,7 +1499,9 @@ fn store_one(
                             at: crate::util::ts(&e.h.ts),
                             stage: decode::event_str(e, "stage").map(|s| s.chars().take(64).collect()),
                         };
-                        if let Some(r) = crate::edges::status::reconcile_update(tx, edge, rec)? {
+                        if let Some(r) =
+                            crate::edges::status::reconcile_update(tx, edge, rec, ctx.clock.wrong_after())?
+                        {
                             crate::edges::status::update_alert_in(&ctx.alerts, tx, edge, &r, &mut fx.alerts)?;
                             fx.updates.push(r);
                         }

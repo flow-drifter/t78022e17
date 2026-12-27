@@ -1327,12 +1327,14 @@ pub(crate) fn key_holds(c: &rusqlite::Connection, edge: &str, fingerprint: &str)
 // ---------------------------------------------------------------------------------------------
 // Update outcomes (core.md §9 One-off events)
 
-/// Replaces the edge's update record with `candidate` when its `at` is later and its
-/// `result_id` differs; returns the new record then. Anything else has no alert effect.
+/// Replaces the edge's update record with `candidate` when its `at` is later, or the record's is later
+/// than `wrong_after` ([`crate::clock::Clock::wrong_after`]), and its `result_id` differs; returns the new
+/// record then. Anything else has no alert effect.
 pub fn reconcile_update(
     tx: &Transaction<'_>,
     edge: &str,
     candidate: UpdateRecord,
+    wrong_after: Timestamp,
 ) -> rusqlite::Result<Option<UpdateRecord>> {
     let current: Option<UpdateRecord> = tx
         .query_row(
@@ -1351,7 +1353,7 @@ pub fn reconcile_update(
             crate::util::parse_ts(&cur.at),
             crate::util::parse_ts(&candidate.at),
         );
-        if !matches!((a, b), (Some(a), Some(b)) if b > a) {
+        if !matches!((a, b), (Some(a), Some(b)) if b > a || a > wrong_after) {
             return Ok(None);
         }
     }
@@ -1690,8 +1692,9 @@ pub async fn on_hello(
             fx.windows_closed =
                 crate::logs::transition_check::close_other_boots_in(&tx, &edge_id, &h.boot, &now_s)? > 0;
             fx.recent_boots = tx.query_row(
-                "SELECT count(*) FROM edge_boots WHERE edge_id = ?1 AND edge_version IS NOT NULL AND first_seen >= ?2",
-                params![edge_id, window_start],
+                "SELECT count(*) FROM edge_boots WHERE edge_id = ?1 AND edge_version IS NOT NULL AND first_seen >= ?2
+                   AND first_seen <= ?3",
+                params![edge_id, window_start, crate::clock::latest_ts(&now_s)],
                 |r| r.get(0),
             )?;
             // Only the persisted copy carries this key. It comes from the authenticated
@@ -1716,7 +1719,7 @@ pub async fn on_hello(
             )?;
             replace_external_health(&tx, &edge_id, &h.external_health)?;
             if let Some(u) = &h.update {
-                fx.update = reconcile_update(&tx, &edge_id, update_record(u, now))?;
+                fx.update = reconcile_update(&tx, &edge_id, update_record(u, now), clock.wrong_after())?;
             }
             // Apply alert updates atomically in this transaction.
             let mut ch = Changes::default();
@@ -2136,7 +2139,7 @@ pub async fn on_heartbeat(
                 )?;
             }
             if let Some(u) = &hb2.update {
-                fx.update = reconcile_update(&tx, &edge_id, update_record(u, now))?;
+                fx.update = reconcile_update(&tx, &edge_id, update_record(u, now), clock.wrong_after())?;
             }
             // Not `now`: what is acknowledged may have been committed while this write waited.
             let acked_at = clock.now_ts();
@@ -3041,9 +3044,11 @@ async fn crash_loop_tick(state: &AppState, edge: &str) -> CoreResult<()> {
         .write(move |c| {
             let tx = c.transaction()?;
             let mut ch = Changes::default();
-            let cutoff = crate::util::ts(
-                &(clock.now() - jiff::SignedDuration::try_from(CRASH_LOOP_WINDOW).unwrap_or_default()),
-            );
+            let now = clock.now();
+            let cutoff =
+                crate::util::ts(&(now - jiff::SignedDuration::try_from(CRASH_LOOP_WINDOW).unwrap_or_default()));
+            // What is dated ahead says nothing: it would keep the alert open until then.
+            let wrong_after = crate::util::ts(&clock.wrong_after());
             let raised: Option<String> = tx
                 .query_row(
                     "SELECT last_seen FROM alerts
@@ -3055,14 +3060,20 @@ async fn crash_loop_tick(state: &AppState, edge: &str) -> CoreResult<()> {
             if let Some(raised) = raised {
                 let recent_boot = tx
                     .query_row(
-                        "SELECT 1 FROM edge_boots WHERE edge_id = ?1 AND edge_version IS NOT NULL AND first_seen >= ?2 LIMIT 1",
-                        params![edge, cutoff],
+                        "SELECT 1 FROM edge_boots WHERE edge_id = ?1 AND edge_version IS NOT NULL AND first_seen >= ?2
+                           AND first_seen <= ?3 LIMIT 1",
+                        params![edge, cutoff, wrong_after],
                         |_| Ok(()),
                     )
                     .optional()?
                     .is_some();
-                if !recent_boot && raised < cutoff {
-                    alerts.resolve_in(&tx, &key, Some(&json!({"by": "10 min without a new boot"})), &mut ch)?;
+                if !recent_boot && (raised < cutoff || raised > wrong_after) {
+                    let by = if raised > wrong_after {
+                        DATED_AHEAD
+                    } else {
+                        "10 min without a new boot"
+                    };
+                    alerts.resolve_in(&tx, &key, Some(&json!({"by": by})), &mut ch)?;
                 }
             }
             tx.commit()?;
@@ -3078,18 +3089,21 @@ async fn crash_loop_tick(state: &AppState, edge: &str) -> CoreResult<()> {
 /// a new event, decided in the resolving transaction: an event that raised one again while the
 /// watcher waited for the writer keeps it open. At most [`MAX_TLS_REFUSED_PER_TICK`] a tick.
 async fn tls_refused_tick(state: &AppState, edge: &str) -> CoreResult<()> {
-    const QUIET_SQL: &str = "SELECT dedupe_key FROM alerts
+    const QUIET_SQL: &str = "SELECT dedupe_key, last_seen > ?4 FROM alerts
          WHERE kind = 'edge_tls_version_refused' AND edge_id = ?1 AND (state = 'open' OR resolved_by_hand = 1)
-           AND last_seen < ?2
+           AND (last_seen < ?2 OR last_seen > ?4)
          LIMIT ?3";
-    let cutoff = crate::util::ts(&crate::util::window_start(state.clock.now(), TLS_REFUSED_QUIET));
+    let now = state.clock.now();
+    let cutoff = crate::util::ts(&crate::util::window_start(now, TLS_REFUSED_QUIET));
+    // One dated ahead would stay open until then.
+    let latest = crate::util::ts(&state.clock.wrong_after());
     // Most ticks have none: no writer transaction for them.
-    let (e, c) = (edge.to_string(), cutoff.clone());
+    let (e, c, l) = (edge.to_string(), cutoff.clone(), latest.clone());
     let any = state
         .db
         .read(move |db| {
             Ok::<_, CoreError>(
-                db.query_row(QUIET_SQL, params![e, c, 1], |_| Ok(()))
+                db.query_row(QUIET_SQL, params![e, c, 1, l], |_| Ok(()))
                     .optional()?
                     .is_some(),
             )
@@ -3105,14 +3119,20 @@ async fn tls_refused_tick(state: &AppState, edge: &str) -> CoreResult<()> {
         .write(move |db| {
             let tx = db.transaction()?;
             let mut ch = Changes::default();
-            let keys: Vec<String> = tx
+            let keys: Vec<(String, bool)> = tx
                 .prepare(QUIET_SQL)?
-                .query_map(params![edge, cutoff, MAX_TLS_REFUSED_PER_TICK], |r| r.get(0))?
+                .query_map(params![edge, cutoff, MAX_TLS_REFUSED_PER_TICK, latest], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })?
                 .collect::<Result<_, _>>()?;
             let hours = TLS_REFUSED_QUIET.as_secs() / 3600;
-            let by = json!({"by": format!("{hours} h without a refused handshake")});
-            for k in keys {
-                alerts.resolve_in(&tx, &k, Some(&by), &mut ch)?;
+            for (k, ahead) in keys {
+                let by = if ahead {
+                    DATED_AHEAD.to_owned()
+                } else {
+                    format!("{hours} h without a refused handshake")
+                };
+                alerts.resolve_in(&tx, &k, Some(&json!({"by": by})), &mut ch)?;
             }
             tx.commit()?;
             alerts.committed(&ch);
@@ -3128,6 +3148,9 @@ async fn tls_refused_tick(state: &AppState, edge: &str) -> CoreResult<()> {
 /// `blocked_name_reached` event isn't among them: its alert tells it.
 pub const PAGE_EVENTS: i64 = 50;
 pub const PAGE_TLS_REFUSALS: i64 = 20;
+
+/// Why an alert is resolved whose last date is ahead ([`crate::clock::Clock::wrong_after`]).
+const DATED_AHEAD: &str = "a correction of core's clock: its last date was ahead";
 
 /// `edge_tls_version_refused` alerts resolved per edge and watcher tick (the rest wait a tick).
 const MAX_TLS_REFUSED_PER_TICK: i64 = 200;
