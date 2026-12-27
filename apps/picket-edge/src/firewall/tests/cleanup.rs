@@ -1,7 +1,8 @@
-//! Cleanup that doesn't reach the kernel: a `delete` or shortening `ensure` the helper fails, or
-//! the full fast queue refuses, leaves the kernel holding an entry for longer than the shadow
-//! map says. A reconcile follows once the queue drains, without waiting for the periodic one,
-//! and repeats no more often than `drop_reconcile_every` while the failure persists.
+//! Ops that don't reach the kernel. A `delete` or shortening `ensure` the helper fails, or the full
+//! fast queue refuses, leaves the kernel holding an entry for longer than the shadow map says;
+//! any other `ensure` that no answer waits for leaves it without the entry, or with a shorter
+//! one. A reconcile follows once the queue drains, without waiting for the periodic one, and
+//! repeats no more often than `drop_reconcile_every` while the failure persists.
 //!
 //! The fake helper's dump stands for the kernel: it lists what the test says the kernel holds.
 
@@ -86,7 +87,7 @@ async fn settled(f: &Fake, c: &FwClient, k: &FwKey) -> Vec<(bool, u32)> {
     loop {
         tokio::time::sleep(EVERY * 3).await;
         let now = ops_on(f, k).len();
-        let asked = c.dropped.load(Relaxed) || c.cleanup_failed.load(Relaxed);
+        let asked = c.dropped.load(Relaxed) || c.compare_due.load(Relaxed);
         if now == last && !asked && !c.reconcile_due() {
             return ops_on(f, k);
         }
@@ -291,10 +292,10 @@ async fn a_correction_failing_after_a_failed_removal_is_compared_by_a_reconcile_
     let failed = OpResult::Failed("permission".into());
     c.complete(delete, &failed);
     // A reconcile ran while the correction was out.
-    c.cleanup_failed.store(false, Relaxed);
+    c.compare_due.store(false, Relaxed);
     c.complete(fix, &failed);
     assert!(
-        c.cleanup_failed.load(Relaxed),
+        c.compare_due.load(Relaxed),
         "a reconcile is due once the queue drains"
     );
     let sh = c.shadow();
@@ -321,6 +322,62 @@ async fn a_refusal_after_the_queue_drained_asks_for_a_reconcile_at_once() {
         until(T, || c.reconcile_asked.load(Relaxed) > asked).await,
         "no reconcile was asked for"
     );
+}
+
+/// An `ensure` that opens an entry or makes it longer and doesn't land leaves the kernel without
+/// it: a reconcile compares the key even within the second the map changed it. One asks for that
+/// reconcile where the connection stays, unless the set is full or gone: another pass would only
+/// be refused again.
+#[tokio::test]
+async fn an_ensure_that_does_not_land_is_compared_by_a_reconcile_at_once() {
+    let failed = |why: &str| OpResult::Failed(why.into());
+    for (res, asks) in [
+        (OpResult::Unreachable, false),
+        (failed("permission"), true),
+        (failed("set_full"), false),
+        (failed(error_code::NO_SET), false),
+    ] {
+        for held in [None, Some(60_u32)] {
+            let (c, mut rx, _d) = super::confirm::manual();
+            let k = pkey("192.168.1.10", "100.64.1.9");
+            let start = c.now_s();
+            c.shadow().upsert(k, 0, Some(start + 60), 1, start);
+            c.set_allow(&[k], Some(start + 600));
+            let op = rx.try_recv().unwrap();
+            assert!(op.kind == OpKind::Ensure && op.record.is_none() && !op.shortening);
+            c.complete(op, &res);
+            assert_eq!(c.compare_due.load(Relaxed), asks, "{res:?}");
+            let kernel = [(SetId::P4, held.map(|s| (k, s)).into_iter().collect())];
+            let d = reconcile_diff(&c.shadow(), &kernel, start, start, &Default::default());
+            assert_eq!(d.short, [k], "{res:?}, held {held:?}");
+        }
+    }
+}
+
+/// The same through the helper: an extension is lost with the fast connection, or refused, and is
+/// sent again without a periodic reconcile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_extension_that_does_not_land_is_sent_again() {
+    for lost in [true, false] {
+        let f = fake(Duration::ZERO);
+        let k = pkey("192.168.1.50", "100.64.1.10");
+        let c = granted(&f, k).await;
+        let sent = count(&f, &k, true);
+        if lost {
+            f.st().drop_ensure = true;
+        } else {
+            failing(&f, Some(&k));
+        }
+        c.set_allow(&[k], Some(1200));
+        if !lost {
+            retried_within_bounds(&f, &k, true).await;
+            recovers(&f, &k, true).await;
+        }
+        assert!(until(T, || count(&f, &k, true) > sent).await, "lost: {lost}");
+        f.st().dump.insert(sets::PICKET4.into(), vec![k.entry(1200)]);
+        let ops = settled(&f, &c, &k).await;
+        assert!(ops.last().is_some_and(|(e, s)| *e && *s > 1100), "{ops:?}");
+    }
 }
 
 /// A forced re-send after an address move brings the key back to its new owner's expiry, which
@@ -369,7 +426,7 @@ async fn a_forced_re_send_after_an_address_move_that_fails_is_compared_by_a_reco
     c.complete(resend, &failed);
     c.complete(again, &failed);
     assert!(
-        c.cleanup_failed.load(Relaxed),
+        c.compare_due.load(Relaxed),
         "a reconcile is due once the queue drains"
     );
     let sh = c.shadow();
@@ -462,10 +519,15 @@ impl Move {
         u64::from(self.c.shadow().get(&self.k).unwrap().changed)
     }
 
-    /// What a reconcile whose dump began at `start` finds with `kernel` left on the key.
+    /// What a reconcile whose dump began at `start` finds with `kernel` left on the key, and the
+    /// unrelated key as the map has it.
     fn diff(&self, start: u64, kernel: u32) -> Diff {
         let flights = self.c.inflight().keys().copied().collect();
-        let dump = [(SetId::P4, vec![(self.k, kernel)])];
+        let mut held = vec![(self.k, kernel)];
+        if self.c.live_exp(&self.unrelated).is_some() {
+            held.push((self.unrelated, 60));
+        }
+        let dump = [(SetId::P4, held)];
         reconcile_diff(&self.c.shadow(), &dump, self.c.now_s(), start, &flights)
     }
 }
@@ -474,7 +536,8 @@ impl Move {
 /// and the new owner's shorter grant is backfilled behind it. The helper applies the first
 /// `ensure` and the connection drops before any reply: the kernel holds the previous owner's
 /// longer expiry, and a reconcile that starts within the second the backfill changed the key
-/// brings it back to the new owner's. An unrelated key backfilled with it is left alone.
+/// brings it back to the new owner's. An unrelated key backfilled with it is left alone if the
+/// kernel has it, and sent again if not.
 #[tokio::test]
 async fn a_backfill_lost_behind_the_previous_owners_ensure_is_compared_by_a_reconcile_at_once() {
     for retaken in [false, true] {
@@ -489,6 +552,9 @@ async fn a_backfill_lost_behind_the_previous_owners_ensure_is_compared_by_a_reco
         let d = m.diff(start, 720);
         assert_eq!(d.shortenings, [(m.k, exp)], "retaken: {retaken}");
         assert_eq!((d.longer, d.unknown, d.missing), (1, 0, 0), "{d:?}");
+        let empty = [(SetId::P4, vec![])];
+        let d = reconcile_diff(&m.c.shadow(), &empty, m.c.now_s(), start, &Default::default());
+        assert!(d.short.contains(&m.unrelated), "{d:?}");
     }
 }
 
@@ -503,7 +569,6 @@ async fn a_landed_backfill_and_a_move_without_a_grant_need_no_shortening() {
     }
     let now = m.c.now_s();
     assert!(m.c.shadow().get(&m.k).is_some_and(|e| e.held(now + 1)));
-    m.c.shadow().remove(&m.unrelated);
     assert_eq!(m.diff(now + 1, 60), Diff::default());
 
     let mut m = moved(None, false);
@@ -690,11 +755,6 @@ async fn a_takeover_of_an_existing_entry_lost_with_its_ensure_is_compared_by_a_r
         assert_eq!((d.longer, d.unknown, d.missing), (1, 0, 0), "{left}: {d:?}");
         let left = u32::try_from(exp - m.c.now_s()).unwrap();
         assert_eq!(m.diff(start, left), Diff::default(), "within the tolerance");
-        let unrelated = m.c.shadow().get(&m.unrelated).unwrap().changed;
-        assert!(
-            u64::from(unrelated) >= start,
-            "nothing was out for the unrelated key"
-        );
     }
 }
 
@@ -763,11 +823,13 @@ async fn a_grant_behind_a_lost_takeover_of_an_existing_entry_stands() {
     }
 }
 
-/// Control: with nothing out for the key when the new owner's answer comes, a lost reply leaves
-/// the key changed when it was, and a dump begun within that second doesn't judge it.
+/// Nothing was out for the key when the new owner's answer comes. A longer grant's `ensure`, lost,
+/// leaves the key to be compared, even with a dump begun within the second it changed. Control:
+/// an equal grant sends none, and the answer's own lost `ensure` leaves the key changed when it
+/// was: the device asks again.
 #[tokio::test]
-async fn an_existing_entry_with_nothing_out_at_the_move_stays_recently_changed() {
-    for left in [240, 180] {
+async fn an_existing_entry_with_nothing_out_at_the_move_is_compared_if_its_grants_ensure_is_lost() {
+    for (left, compared) in [(240, true), (180, false)] {
         let (c, mut rx, _d) = super::confirm::manual();
         let k = pkey("192.168.1.50", "100.64.1.13");
         let ip = k.src.unwrap();
@@ -789,6 +851,7 @@ async fn an_existing_entry_with_nothing_out_at_the_move_stays_recently_changed()
         assert_eq!(c.live_exp(&k), Some(now + left));
         let dump = [(SetId::P4, vec![(k, 720)])];
         let d = reconcile_diff(&c.shadow(), &dump, c.now_s(), start, &Default::default());
-        assert_eq!(d, Diff::default(), "{left}");
+        let expected = if compared { vec![(k, now + left)] } else { vec![] };
+        assert_eq!(d.shortenings, expected, "{left}");
     }
 }
