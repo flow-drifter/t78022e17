@@ -413,7 +413,10 @@ impl Shadow {
             e.dns_owner = dns_owner.filter(|_| dns_exp > 0);
             e.allow_exp = allow_exp;
             e.allow_owner = allow_owner.filter(|_| allow_exp > 0);
-            e.changed = stamp(now);
+            // One left to be compared stays so while its end does: nothing is sent for it then.
+            if e.changed != 0 || e.exp() != old_exp {
+                e.changed = stamp(now);
+            }
             if e.exp() < old_exp {
                 self.note_key_invalidation(k);
             }
