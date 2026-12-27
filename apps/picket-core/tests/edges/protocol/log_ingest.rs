@@ -1058,11 +1058,14 @@ async fn a_batch_a_wrong_clock_would_lose_or_misplace_waits_for_synchronisation(
     let hour = picket_core::logs::partition::hour_start(&Timestamp::now());
     let real = hour + jiff::SignedDuration::from_mins(30);
     let at = ts(hour + jiff::SignedDuration::from_mins(20));
-    for wrong in [100, -3].map(jiff::SignedDuration::from_hours) {
+    // Also if it counts as synchronised, for an hour after the step.
+    for (hours, synced) in [(100, false), (-3, false), (100, true), (-3, true)] {
+        let wrong = jiff::SignedDuration::from_hours(hours);
         let time = picket_core::clock::ManualTime::starting_at(real);
         let c = common::start_core_at(plain(), &time).await;
         let a = FakeEdge::registered(&c, "edge-a").await;
-        c.state.clock.pin(false);
+        c.state.clock.pin(synced);
+        c.state.clock.last_step();
         time.step_wall(wrong);
         let lines = vec![
             query("b1", 1, &at, "a.example.com", None),
@@ -1089,7 +1092,8 @@ async fn a_batch_a_wrong_clock_would_lose_or_misplace_waits_for_synchronisation(
         }
         assert_eq!(too_old(&c), 0.0, "{wrong}");
 
-        // Synchronised, retention is as ever: a record past the window is dropped and acked.
+        // Synchronised, an hour later, retention is as ever: a record past the window is dropped and acked.
+        time.advance(Duration::from_secs(3600));
         let old = ts(real - jiff::SignedDuration::from_hours(100));
         let r = a
             .post_logs(&[query("b1", 3, &old, "old.example.com", None)])

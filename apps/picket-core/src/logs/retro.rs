@@ -1249,7 +1249,7 @@ pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyho
             .await?
     };
     let window = state.settings().retention.short_term.as_duration();
-    let oldest = crate::util::window_start(now, window);
+    let oldest = state.clock.window_start(window);
     let (step_records, _) = state.analysis.retro_steps();
     // 1. Records not in the hour's tables yet: the close, or late records.
     let store = state.logs.writer().store().clone();

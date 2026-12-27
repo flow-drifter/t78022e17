@@ -1374,6 +1374,37 @@ async fn log_retention_follows_core_clock() {
     assert!(!file(old).exists(), "the expired hour isn't made again");
 }
 
+/// A clock that is ahead for a moment, though synchronised, deletes no logs. Once it has gone an hour without a
+/// step, it counts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clock_ahead_for_a_moment_deletes_nothing() {
+    use picket_core::logs::partition::{hour_start, partition_file_name};
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(Some(serde_json::json!({"web": {"tls": "off"}})), &time).await;
+    c.state.clock.pin(true);
+    common::settled(&c).await;
+    let a = common::edge::FakeEdge::registered(&c, "edge-a").await;
+    let at = picket_api::time::format_micros(&c.state.clock.now());
+    let r = a
+        .post_logs(&[common::edge::query("b1", 1, &at, "x.example", None)])
+        .await;
+    assert_eq!(r.status(), 200);
+    let hour = partition_file_name(&hour_start(&c.state.clock.now()));
+    let file = c.dir.path().join("logs").join(hour);
+    let ahead = jiff::SignedDuration::from_hours(24 * 400);
+    c.state.clock.last_step();
+    for step in [ahead, -ahead] {
+        time.step_wall(step);
+        run_retention(&c).await;
+        assert!(file.exists(), "{step}");
+    }
+    time.step_wall(ahead);
+    run_retention(&c).await;
+    time.advance(Duration::from_secs(3600));
+    run_retention(&c).await;
+    assert!(!file.exists(), "past the window by a steady clock");
+}
+
 /// #279: the lookups' retention sweep reads core's clock: what it keeps for the log window
 /// (resend ranges, answers no record holds) stays until core's clock passes `query_logs`.
 #[tokio::test(flavor = "multi_thread")]

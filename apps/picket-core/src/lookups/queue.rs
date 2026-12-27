@@ -1635,7 +1635,7 @@ async fn prepare(
     // Work due longer ago than the log retention window is dropped and counted, once the wall
     // clock can say so (README §2 Clocks).
     let window = state.settings().retention.short_term.as_duration();
-    let old = crate::queues::expiry_cutoff(now, window);
+    let old = crate::queues::expiry_cutoff(&state.clock, window);
     let synced = state.clock.synced();
     let stale_need = synced && ctx.need.as_ref().is_some_and(|n| n.due_at < old);
     let stale_re = synced && ctx.rechecks.iter().any(|d| *d < old);
@@ -1913,7 +1913,7 @@ async fn record_answer(
         // scan finds them, so the Block raises for them here.
         let mut ch = crate::alerts::Changes::default();
         let made_rule = if r.new_block {
-            let since = crate::util::ts(&crate::util::window_start(clock.now, window));
+            let since = crate::util::ts(&decision_clock.window_start(window));
             super::answered::raise_unrecorded_in(&tx, &me, &m2, &pid, &nm, &since, &mut ch)?.unwrap_or(false)
         } else {
             false

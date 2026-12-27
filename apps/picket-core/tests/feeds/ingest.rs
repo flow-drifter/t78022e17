@@ -1566,6 +1566,14 @@ async fn an_entry_dropped_at_a_date_ahead_still_expires() {
     .await;
     *body.lock().unwrap() = "new.example\n".into();
     check_now(&c, "agg").await;
+    // A sweep while the clock is ahead for a moment ends nothing.
+    let year = jiff::SignedDuration::from_hours(24 * 365);
+    c.state.clock.last_step();
+    time.step_wall(year);
+    picket_core::feeds::sweep_expired(&c.state);
+    common::settled(&c).await;
+    assert_eq!(open_keys(&c, "agg").len(), 2);
+    time.step_wall(-year);
     common::feeds::age_dropped(&c, "agg", "2099-01-01T00:00:00.000000Z").await;
     c.state.clock.last_step();
     time.advance(std::time::Duration::from_secs(3600));

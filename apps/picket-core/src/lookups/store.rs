@@ -240,10 +240,11 @@ pub fn discard_generation(tx: &Transaction<'_>, provider: &str) -> rusqlite::Res
 pub struct RecordClock {
     pub now: Timestamp,
     /// Blocks obtained before this (older than `retention.short_term`) aren't kept; `None`
-    /// while the clock isn't synchronised (every Block is kept).
+    /// while the clock isn't synchronised or has just stepped (every Block is kept). A verdict already
+    /// expired when it arrives leaves a tombstone only when there is one: else it is stored as it came, and
+    /// its expiry is judged at each use.
     pub block_cutoff: Option<Timestamp>,
-    /// The clock is synchronised: a verdict already expired when it arrives leaves a tombstone.
-    /// Unsynchronised, it is stored as it came, and its expiry is judged at each use.
+    /// The clock is synchronised.
     pub synced: bool,
 }
 
@@ -253,7 +254,8 @@ impl RecordClock {
         let now = clock.now();
         Self {
             now,
-            block_cutoff: synced.then(|| crate::util::window_start(now, block_window)),
+            block_cutoff: (synced && !clock.just_stepped())
+                .then(|| crate::util::window_start(now, block_window)),
             synced,
         }
     }
@@ -308,10 +310,10 @@ pub fn record(
     {
         return Ok(out);
     }
-    let live = if clock.synced {
+    let live = if clock.block_cutoff.is_some() {
         is_live(p.cache, v.verdict, v.obtained_at, now)
     } else {
-        // Expiry needs a synchronised clock: only a TTL of 0 decides now.
+        // Expiry needs a clock that can be trusted: only a TTL of 0 decides now.
         !ttl(p.cache, v.verdict).is_zero()
     };
     let seq = next_seq(tx, p.id)?;

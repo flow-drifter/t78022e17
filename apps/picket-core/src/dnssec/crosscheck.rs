@@ -747,7 +747,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     super::restamp(state).await?;
     let now = state.clock.now();
     let window = settings.retention.short_term.as_duration();
-    let cutoff = crate::queues::expiry_cutoff(now, window);
+    let cutoff = crate::queues::expiry_cutoff(&state.clock, window);
     // Items older than the retention window are dropped and counted (once the wall clock is
     // synchronised: a drop can't be undone), as is what is queued for a check that is off.
     let moved = state.metrics.outbox.clone();

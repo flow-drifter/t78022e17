@@ -298,6 +298,8 @@ async fn a_closed_entry_keeps_its_age_without_its_closing_runs_row() {
     );
 
     time.step_wall(jiff::SignedDuration::from_hours(24 * 30));
+    c.state.clock.last_step();
+    time.advance(Duration::from_secs(3600));
     retention_pass(&c).await;
     assert_eq!(b().len(), 0, "past its 30 days, b.example goes");
     assert_eq!(listed_runs(&c, "h").await, vec![ids[3]]);

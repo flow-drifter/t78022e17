@@ -16,6 +16,14 @@ other jobs that check
 with code `clock` and the edge keeps serving the certificate it has; a rotation (`lanca.zones`
 change) gets `503` and no root is staged.
 
+Even a synchronised clock can be wrong for a moment. For an hour after core sees its wall clock
+step by more than a minute (`Clock::just_stepped`), nothing is deleted or dropped for its age:
+retention's wall-clock deletes and the expiry of list entries wait, queued checks and lookups get
+their turn, and a batch of logs that holds a record past the window or from a later hour waits as it
+does without synchronisation. On a host whose clock steps again and again, this ends after a day, so
+that the disk doesn't fill up. If the clock is still wrong after that hour, or core starts with a wrong
+one, core can't tell.
+
 ### UniFi controller reads
 
 An edge posts what it reads from its UniFi controller (`POST /v1/unifi/inventory`), and the time of
@@ -55,7 +63,7 @@ doesn't go through the gateway.
 `POST /v1/logs` uses the clock for two decisions it can't take back: a record older than the log
 retention window is dropped, and one from a later hour than the clock is clamped to now, which
 fixes its partition. (An `answer` record's own time decides neither: it goes with the records that
-reference it.) While the clock isn't synchronised, a batch holding such a record gets `503` and
+reference it.) While the clock isn't synchronised, or has just stepped, a batch holding such a record gets `503` and
 nothing of it is stored. The edge keeps the batch, spools behind it and retries (at most a minute
 apart), so soon after the clock synchronises it is stored once, each record in its own hour. By
 then the usual limits apply again: a record that passed the retention window meanwhile is dropped.

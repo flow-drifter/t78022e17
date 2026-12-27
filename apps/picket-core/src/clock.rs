@@ -55,12 +55,24 @@ pub struct Clock {
     pinned: AtomicBool,
     /// Where the time comes from when not the system (tests).
     manual: Option<ManualTime>,
-    /// Both clocks when the wall clock was last seen to step ([`Clock::wrong_after`]).
-    step: std::sync::Mutex<Option<(Timestamp, Instant)>>,
+    step: std::sync::Mutex<Option<Step>>,
+}
+
+/// The wall clock was last seen to step, or was first looked at.
+#[derive(Clone, Copy, Debug)]
+struct Step {
+    wall: Timestamp,
+    mono: Instant,
+    /// The first of the steps that followed one another within twice [`STEADY`]; none if it was only looked at.
+    first: Option<Instant>,
 }
 
 /// A wall clock that hasn't stepped for this long is taken to be right.
 const STEADY: Duration = Duration::from_secs(3600);
+
+/// The longest that steps hold off what goes for its age ([`Clock::just_stepped`]): on a host whose clock
+/// steps every hour, the disk would else fill up.
+const LONGEST_HOLD: Duration = Duration::from_secs(86_400);
 
 impl Clock {
     /// Not synchronised until probed, unless `PICKET_CLOCK_SYNCED=1`.
@@ -119,13 +131,44 @@ impl Clock {
 
     /// The time after which a stored one can't be right: it was dated while the clock ran ahead, and is put
     /// right, or the moment of wrong time would last until then. Before the clock has gone an hour without
-    /// a step no time is, as with a clock that is behind for a moment all the good ones look so.
+    /// a step, or while it isn't synchronised, no time is, as with a clock that is behind all the good ones look
+    /// so.
     pub fn wrong_after(&self) -> Timestamp {
         let (step, steady) = self.last_step();
-        if steady < STEADY {
+        if steady < STEADY || !self.synced() {
             return Timestamp::MAX;
         }
         latest(SignedDuration::try_from(steady).map_or(step, |s| picket_api::time::saturating_add(step, s)))
+    }
+
+    /// Whether the wall clock stepped within the last hour. It may be ahead for a moment, or have been behind:
+    /// good things look too old then, and nothing is deleted or dropped for its age. A clock that keeps
+    /// stepping holds that off for a day ([`LONGEST_HOLD`]).
+    pub fn just_stepped(&self) -> bool {
+        let (step, steady) = self.step();
+        step.first.is_some_and(|first| {
+            steady < STEADY && step.mono.saturating_duration_since(first) + steady < LONGEST_HOLD
+        })
+    }
+
+    /// The start of `window` up to now, for what goes when it is older. Right after a step, nothing is
+    /// ([`Clock::just_stepped`]).
+    pub fn window_start(&self, window: Duration) -> Timestamp {
+        if self.just_stepped() {
+            Timestamp::UNIX_EPOCH
+        } else {
+            crate::util::window_start(self.now(), window)
+        }
+    }
+
+    /// The time by which something that is said to have ended when it has counts as over without that: now, or
+    /// none right after a step ([`Clock::just_stepped`]), as the clock may be ahead for a moment.
+    pub fn over_by(&self) -> String {
+        if self.just_stepped() {
+            crate::util::ts(&Timestamp::UNIX_EPOCH)
+        } else {
+            self.now_ts()
+        }
     }
 
     /// Since when something has gone on that a stored time says began at `began`. If that is ahead of now it
@@ -142,18 +185,29 @@ impl Clock {
     /// time since. What is dated ahead of now ([`latest`]) was stored before that: what lasts for some time
     /// from its date is over that time after this.
     pub fn last_step(&self) -> (Timestamp, Duration) {
+        let (step, steady) = self.step();
+        (step.wall, steady)
+    }
+
+    fn step(&self) -> (Step, Duration) {
         let (wall, mono) = self.sample();
-        let mut step = self
+        let mut last = self
             .step
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (was, at) = *step.get_or_insert((wall, mono));
-        let run = mono.saturating_duration_since(at);
+        let was = *last.get_or_insert(Step {
+            wall,
+            mono,
+            first: None,
+        });
+        let run = mono.saturating_duration_since(was.mono);
         let due =
-            SignedDuration::try_from(run).map_or(wall, |run| picket_api::time::saturating_add(was, run));
+            SignedDuration::try_from(run).map_or(wall, |run| picket_api::time::saturating_add(was.wall, run));
         if wall.duration_since(due).abs() > SignedDuration::from_mins(1) {
-            *step = Some((wall, mono));
-            return (wall, Duration::ZERO);
+            let first = was.first.filter(|_| run < 2 * STEADY).or(Some(mono));
+            let step = Step { wall, mono, first };
+            *last = Some(step);
+            return (step, Duration::ZERO);
         }
         (was, run)
     }
@@ -443,12 +497,45 @@ pub fn held_since(
 mod tests {
     use super::*;
 
+    /// A step holds off what goes for its age for an hour, and steps that go on for a day at the most.
+    #[test]
+    fn steps_hold_off_what_goes_for_its_age_for_a_day_at_the_most() {
+        let time = ManualTime::starting_at("2026-06-01T12:00:00Z".parse().unwrap());
+        let clock = Clock::with_time(Some(time.clone()));
+        let held = |minutes: u64| {
+            time.advance(Duration::from_secs(minutes * 60));
+            clock.just_stepped()
+        };
+        assert!(!held(0) && !held(1), "looked at, no step");
+        time.step_wall(SignedDuration::from_hours(-5));
+        assert!(held(0) && held(59) && !held(1));
+        // Every half hour, or every hour: over after a day, and a new one counts after two hours without.
+        for minutes in [30, 60] {
+            time.advance(Duration::from_secs(2 * 3600));
+            for step in 0..60 * 48 / minutes {
+                time.step_wall(SignedDuration::from_mins(2));
+                assert_eq!(held(0), step * minutes < 24 * 60, "{minutes}: step {step}");
+                let half = minutes / 2;
+                assert_eq!(
+                    held(half),
+                    step * minutes + half < 24 * 60,
+                    "{minutes}: step {step}"
+                );
+                held(half);
+            }
+            time.advance(Duration::from_secs(2 * 3600));
+            time.step_wall(SignedDuration::from_hours(1));
+            assert!(held(0), "{minutes}");
+        }
+    }
+
     /// Stored times can be told to be wrong only while the wall clock goes on without a step, whichever
     /// way it stepped.
     #[test]
     fn no_time_is_wrong_until_the_clock_is_steady() {
         let time = ManualTime::starting_at("2026-06-01T12:00:00Z".parse().unwrap());
         let clock = Clock::with_time(Some(time.clone()));
+        clock.pin(true);
         let steady = |after: u64| {
             time.advance(Duration::from_secs(after));
             clock.wrong_after() < Timestamp::MAX

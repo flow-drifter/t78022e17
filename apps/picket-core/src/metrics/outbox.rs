@@ -126,7 +126,8 @@ pub fn queue_in(tx: &Transaction<'_>, items: &[Item], clock: &Clock, moved: &Mov
     let j = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into());
     tx.prepare_cached("INSERT INTO metric_outbox(bytes, queued_at, items_json) VALUES (?1, ?2, ?3)")?
         .execute(params![j.len(), now.unwrap_or(0), j])?;
-    bound_in(tx, now, clock)
+    // Nothing is too old right after a step.
+    bound_in(tx, now.filter(|_| !clock.just_stepped()), clock)
 }
 
 /// Keeps the outbox within [`MAX_ROWS`], [`MAX_BYTES`] and [`MAX_AGE_MS`], dropping the oldest
