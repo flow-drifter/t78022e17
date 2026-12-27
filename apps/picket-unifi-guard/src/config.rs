@@ -1052,36 +1052,42 @@ fn parse_console_badge_config(
     })
 }
 
-fn validate_status_file_path(raw: &str) -> Result<String> {
-    let trimmed = raw.trim();
-    if trimmed.len() > MAX_STATUS_FILE_PATH_LEN {
-        bail!("check.status_file exceeds max length ({MAX_STATUS_FILE_PATH_LEN} bytes)");
-    }
+/// The checks that the settings naming a file share: an absolute path without `..`.
+fn normalize_file_path(setting: &str, trimmed: &str) -> Result<PathBuf> {
     if trimmed.ends_with('/') {
-        bail!("check.status_file must be a file path, not a directory: {trimmed:?}");
+        bail!("{setting} must be a file path, not a directory: {trimmed:?}");
     }
     if !trimmed
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+'))
     {
         bail!(
-            "check.status_file contains disallowed characters (only ASCII letters, digits, '/', '.', '_', '-', '+' are permitted): {trimmed:?}"
+            "{setting} contains disallowed characters (only ASCII letters, digits, '/', '.', '_', '-', '+' are permitted): {trimmed:?}"
         );
     }
     let path = Path::new(trimmed);
     if !path.is_absolute() {
-        bail!("check.status_file must be an absolute path: {trimmed:?}");
+        bail!("{setting} must be an absolute path: {trimmed:?}");
     }
     let mut normalized = PathBuf::new();
     for comp in path.components() {
         match comp {
             Component::CurDir => {}
             Component::ParentDir => {
-                bail!("check.status_file must not contain '..': {trimmed:?}");
+                bail!("{setting} must not contain '..': {trimmed:?}");
             }
             other => normalized.push(other),
         }
     }
+    Ok(normalized)
+}
+
+fn validate_status_file_path(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_STATUS_FILE_PATH_LEN {
+        bail!("check.status_file exceeds max length ({MAX_STATUS_FILE_PATH_LEN} bytes)");
+    }
+    let normalized = normalize_file_path("check.status_file", trimmed)?;
     let normalized_str = normalized
         .to_str()
         .with_context(|| format!("invalid check.status_file: {trimmed:?}"))?;
@@ -1178,31 +1184,7 @@ fn validate_uidb_source_path(raw: &str) -> Result<String> {
     if trimmed.is_empty() || trimmed.len() > MAX_UIDB_SOURCE_PATH_LEN {
         bail!("uidb_loopback.source_path must be 1..={MAX_UIDB_SOURCE_PATH_LEN} bytes");
     }
-    if trimmed.ends_with('/') {
-        bail!("uidb_loopback.source_path must be a file path, not a directory: {trimmed:?}");
-    }
-    if !trimmed
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+'))
-    {
-        bail!(
-            "uidb_loopback.source_path contains disallowed characters (only ASCII letters, digits, '/', '.', '_', '-', '+' are permitted): {trimmed:?}"
-        );
-    }
-    let path = Path::new(trimmed);
-    if !path.is_absolute() {
-        bail!("uidb_loopback.source_path must be an absolute path: {trimmed:?}");
-    }
-    let mut normalized = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                bail!("uidb_loopback.source_path must not contain '..': {trimmed:?}");
-            }
-            other => normalized.push(other),
-        }
-    }
+    let normalized = normalize_file_path("uidb_loopback.source_path", trimmed)?;
     if normalized == Path::new(DEFAULT_UNIFI_UIDB_SEED_PATH) {
         bail!(
             "uidb_loopback.source_path must not point to {DEFAULT_UNIFI_UIDB_SEED_PATH} \
@@ -2084,5 +2066,78 @@ mod tests {
         let missing = tmp.path().join("missing.info");
         assert!(verify_ap_model_supported(false, &missing).is_err());
         assert!(verify_ap_model_supported(true, &missing).unwrap().is_none());
+    }
+
+    /// The checks of `check.status_file` and `uidb_loopback.source_path`, in their order: a path that
+    /// fails several is refused for the first.
+    #[test]
+    fn path_settings_name_what_is_wrong() {
+        const CHARS: &str = "contains disallowed characters (only ASCII letters, digits, '/', '.', '_', '-', '+' are permitted)";
+        type Check = fn(&str) -> Result<String>;
+        let checks: [(&str, Check); 2] = [
+            ("check.status_file", validate_status_file_path),
+            ("uidb_loopback.source_path", validate_uidb_source_path),
+        ];
+        for (setting, check) in checks {
+            let refused = |raw: &str| format!("{:#}", check(raw).unwrap_err());
+            for (raw, why) in [
+                ("/data/dir/", "must be a file path, not a directory"),
+                ("a b/", "must be a file path, not a directory"),
+                ("/data/x;.json", CHARS),
+                ("../x y", CHARS),
+                ("/data/bü.json", CHARS),
+                ("data/x.json", "must be an absolute path"),
+                ("../x.json", "must be an absolute path"),
+                ("/data/../x.json", "must not contain '..'"),
+                ("/data/x.json/..", "must not contain '..'"),
+            ] {
+                assert_eq!(refused(&format!(" {raw}\n")), format!("{setting} {why}: {raw:?}"));
+            }
+            assert_eq!(check(" /data/.//x+1_-.json ").unwrap(), "/data/x+1_-.json");
+        }
+
+        let refused = |check: Check, raw: &str| format!("{:#}", check(raw).unwrap_err());
+        let status = |raw: &str| refused(validate_status_file_path, raw);
+        let long = |max: usize| format!("{}/", "x".repeat(max));
+        assert_eq!(
+            status(&long(MAX_STATUS_FILE_PATH_LEN)),
+            format!("check.status_file exceeds max length ({MAX_STATUS_FILE_PATH_LEN} bytes)")
+        );
+        assert_eq!(status(""), "check.status_file must be an absolute path: \"\"");
+        assert_eq!(
+            status(&DEFAULT_PUBLIC_STATUS_FILE.replacen('/', "//", 1)),
+            format!(
+                "check.status_file must not be the reserved public console status path \
+                 ({DEFAULT_PUBLIC_STATUS_FILE})"
+            )
+        );
+        assert_eq!(
+            status("/x/./unifi-state.json"),
+            "check.status_file must not target the state ledger or its lock files (/x/unifi-state.json)"
+        );
+
+        let source = |raw: &str| refused(validate_uidb_source_path, raw);
+        for raw in ["", " ", &long(MAX_UIDB_SOURCE_PATH_LEN)] {
+            assert_eq!(
+                source(raw),
+                format!("uidb_loopback.source_path must be 1..={MAX_UIDB_SOURCE_PATH_LEN} bytes")
+            );
+        }
+        assert_eq!(
+            source(&DEFAULT_UNIFI_UIDB_SEED_PATH.replacen('/', "/./", 1)),
+            format!(
+                "uidb_loopback.source_path must not point to {DEFAULT_UNIFI_UIDB_SEED_PATH} \
+                 (unifi-core rewrites that file on fetch, defeating 304 caching)"
+            )
+        );
+        assert_eq!(
+            source("/x//y"),
+            "uidb_loopback.source_path must end with '.json': \"/x//y\""
+        );
+
+        let status_file = |text: &str| parse_config_str(text).unwrap().check.status_file;
+        assert_eq!(status_file(r#"{"check":{"status_file":" "}}"#), None);
+        assert_eq!(status_file("{}").as_deref(), Some(DEFAULT_STATUS_FILE));
+        parse_config_str(r#"{"uidb_loopback":{"source_path":" "}}"#).unwrap_err();
     }
 }
