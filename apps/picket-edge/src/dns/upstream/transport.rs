@@ -77,7 +77,7 @@ pub fn question_matches(answer: &[u8], question: &[u8]) -> bool {
 
 /// When a query without an answer is sent again, from its first packet on: one lost packet mustn't fail
 /// it. A dead server gets at most these packets more for each query, and few queries once its breaker
-/// is open.
+/// is open and another server works.
 const UDP_RESEND: [Duration; 2] = [Duration::from_millis(500), Duration::from_millis(1_000)];
 
 /// A UDP server; TC answers are retried over TCP to the same address. Each query uses a new

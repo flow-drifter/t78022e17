@@ -343,6 +343,7 @@ pub(super) fn ask(pool: &UpstreamPool, group: &str) -> ResolveRequest {
         cd: false,
         exclude: None,
         reject_stale: false,
+        fail_fast: false,
     }
 }
 
@@ -559,16 +560,19 @@ async fn breaker_admission_and_probes_are_scoped_to_the_route() {
         routed.breaker.failure(Instant::now());
     }
     let tried = std::collections::HashSet::new();
-    let group = |id: &str| pool.group(id).unwrap();
+    let fast = ResolveRequest {
+        fail_fast: true,
+        ..ask(&pool, "routed")
+    };
     assert!(
-        pool.pick(&group("routed"), &tried, None).is_none(),
+        pool.pick(&fast, &tried, Instant::now()).is_none(),
         "its route's breaker is open"
     );
     let other = pool
-        .pick(&group("other"), &tried, None)
+        .pick(&ask(&pool, "other"), &tried, Instant::now())
         .expect("another route admits");
     let direct = pool
-        .pick(&group("direct"), &tried, None)
+        .pick(&ask(&pool, "direct"), &tried, Instant::now())
         .expect("the direct actor admits");
     assert!(Arc::ptr_eq(&direct.u, &member(&pool, "dot", None)));
     assert!(!Arc::ptr_eq(&other.u, &routed));
@@ -583,8 +587,8 @@ async fn breaker_admission_and_probes_are_scoped_to_the_route() {
         None,
         "one probe at a time on this route"
     );
-    assert!(pool.pick(&group("direct"), &tried, None).is_some());
-    assert!(pool.pick(&group("other"), &tried, None).is_some());
+    assert!(pool.pick(&ask(&pool, "direct"), &tried, Instant::now()).is_some());
+    assert!(pool.pick(&ask(&pool, "other"), &tried, Instant::now()).is_some());
 }
 
 /// #66: an edit of the proxy gives the routed members new actors (connections, breaker,

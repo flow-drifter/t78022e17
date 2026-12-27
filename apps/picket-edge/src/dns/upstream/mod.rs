@@ -25,7 +25,8 @@
 //!   success, so a refused reply never erases earlier failures or closes a half-open breaker), and
 //!   a probe slot the attempt held goes back. So does an attempt refused while the transport backs
 //!   off from a failed connect (that connect already counted), and a timeout that says no more
-//!   about the upstream than is known already ([`Breaker::timed_out`]). A
+//!   about the upstream than is known already ([`Breaker::timed_out`]). With every breaker of a group
+//!   open, a query is refused only when it fails fast ([`ResolveRequest::fail_fast`]). A
 //!   group whose upstreams are all unhealthy for 30 s holds `upstream_down` (key: the group). An
 //!   upstream is healthy while its breaker is closed:
 //!   a half-open one takes a query as its probe but counts as unhealthy until that probe
@@ -101,8 +102,8 @@ pub const DOWN_AFTER: Duration = Duration::from_secs(30);
 pub const BREAKER_FAILURES: u32 = 3;
 const BREAKER_OPEN_MIN: Duration = Duration::from_secs(5);
 const BREAKER_OPEN_MAX: Duration = Duration::from_secs(60);
-/// The longest an open breaker refuses queries while its whole group is down: nothing else can
-/// answer them, so DNS must come back soon after the upstreams do.
+/// The longest an open breaker refuses queries that fail fast while its whole group is down: when
+/// all of them do, DNS must still come back soon after the upstreams do. The others aren't refused then.
 const BREAKER_OPEN_GROUP_DOWN: Duration = Duration::from_secs(2);
 const RTT_SAMPLES: usize = 128;
 
@@ -427,6 +428,8 @@ pub struct ResolveRequest {
     pub exclude: Option<Arc<str>>,
     /// An answer carrying EDE 3 fails its upstream (for a client that set DO).
     pub reject_stale: bool,
+    /// While the group is down it fails at once instead of waiting for an upstream.
+    pub fail_fast: bool,
 }
 
 /// A checked and scrubbed upstream answer.
@@ -812,10 +815,11 @@ impl UpstreamPool {
     /// Picks an upstream the query hasn't tried and admits it. Confirmed-unreachable upstreams
     /// are skipped without dialing or touching their breakers; unknown routes are preserved.
     /// While the whole group is down its breakers' open times are cut to
-    /// [`BREAKER_OPEN_GROUP_DOWN`].
-    fn pick(&self, g: &Group, tried: &HashSet<Arc<str>>, exclude: Option<&Arc<str>>) -> Option<ProbeGuard> {
-        let now = Instant::now();
-        let within = |longest: Duration| {
+    /// [`BREAKER_OPEN_GROUP_DOWN`], and a query that needn't fail fast is admitted all the same: names
+    /// whose own servers are silent open a breaker too, and nothing better is left to ask.
+    fn pick(&self, req: &ResolveRequest, tried: &HashSet<Arc<str>>, now: Instant) -> Option<ProbeGuard> {
+        let (g, exclude) = (&*req.group, req.exclude.as_ref());
+        let choose = |open: bool, longest: Duration| {
             let candidates: smallvec::SmallVec<[&Arc<Upstream>; 8]> = g
                 .upstreams
                 .iter()
@@ -823,17 +827,23 @@ impl UpstreamPool {
                     !tried.contains(&u.id)
                         && exclude != Some(&u.id)
                         && !self.route_status(u).is_confirmed_unreachable()
-                        && u.breaker.selectable(now, longest)
+                        && (open || u.breaker.selectable(now, longest))
                 })
                 .collect();
-            Self::choose(g.strategy, candidates, |u| u.breaker.admit(now, longest))
+            Self::choose(g.strategy, candidates, |u| {
+                u.breaker.admit(now, longest).or(open.then_some(false))
+            })
         };
-        within(BREAKER_OPEN_MAX).or_else(|| {
-            if self.all_down(g) {
-                within(BREAKER_OPEN_GROUP_DOWN)
-            } else {
-                None
+        choose(false, BREAKER_OPEN_MAX).or_else(|| {
+            if !self.all_down(g) {
+                return None;
             }
+            // First one that is due for a probe: it may work again.
+            let due = choose(false, BREAKER_OPEN_GROUP_DOWN);
+            if req.fail_fast {
+                return due;
+            }
+            due.or_else(|| choose(true, BREAKER_OPEN_GROUP_DOWN))
         })
     }
 
@@ -1140,7 +1150,7 @@ impl UpstreamPool {
         let mut last: Option<Cause> = None;
         let mut inflight = FuturesUnordered::new();
         let mut hedged = false;
-        let first = self.pick(g, &tried, req.exclude.as_ref());
+        let first = self.pick(req, &tried, Instant::now());
         let Some(first) = first else {
             return Err(Failure { cause: Cause::Down });
         };
@@ -1175,7 +1185,7 @@ impl UpstreamPool {
                         Some(Attempt::Fail(_u, cause) | Attempt::Unjudged(_u, cause)) => {
                             last = Some(cause);
                             if inflight.is_empty() {
-                                match self.pick(g, &tried, req.exclude.as_ref()) {
+                                match self.pick(req, &tried, Instant::now()) {
                                     Some(next) => {
                                         tried.insert(Arc::clone(&next.u.id));
                                         inflight.push(self.start_attempt(
@@ -1195,7 +1205,7 @@ impl UpstreamPool {
                 }
                 _ = tokio::time::sleep_until(hedge_at), if can_hedge => {
                     hedged = true;
-                    if let Some(next) = self.pick(g, &tried, req.exclude.as_ref()) {
+                    if let Some(next) = self.pick(req, &tried, Instant::now()) {
                         tried.insert(Arc::clone(&next.u.id));
                         inflight.push(self.start_attempt(next, req, AttemptKind::Hedge, &limits, trace));
                     }
@@ -1249,6 +1259,8 @@ pub fn upstream_do(group_encrypted: bool, via_zone: bool, client_do: bool) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dns::limits::DeviceLimiter;
+    use crate::dns::profiles::DeviceKey;
 
     #[test]
     fn breaker_opens_after_failures_and_probes_once() {
@@ -1329,10 +1341,8 @@ mod tests {
         assert!(pool.resolve(&ask("ok.example")).await.is_ok());
     }
 
-    /// With every upstream's breaker open, however long, one is probed again within seconds; a
-    /// group with a working member leaves the open one alone for its whole time.
-    #[test]
-    fn a_group_that_is_down_is_probed_soon() {
+    /// The group `g` of `upstreams`, none of which is there.
+    fn pool_of(upstreams: &[&str]) -> Arc<UpstreamPool> {
         let (logs, _rx) = crate::logs::LogProducer::new("b".into(), Arc::default());
         let pool = UpstreamPool::new(Metrics::new(), Conditions::new(logs));
         let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
@@ -1342,10 +1352,18 @@ mod tests {
                 "u": {"protocol": "udp", "ip": "127.0.0.1", "port": 5399},
                 "v": {"protocol": "udp", "ip": "127.0.0.1", "port": 5398},
             },
-            "upstream_groups": {"g": {"upstreams": ["u", "v"], "strategy": "failover"}},
+            "upstream_groups": {"g": {"upstreams": upstreams, "strategy": "failover"}},
         }))
         .unwrap();
         assert!(pool.configure(&cfg).is_empty());
+        pool
+    }
+
+    /// With every upstream's breaker open, however long, one is probed again within seconds; a
+    /// group with a working member leaves the open one alone for its whole time.
+    #[test]
+    fn a_group_that_is_down_is_probed_soon() {
+        let pool = pool_of(&["u", "v"]);
         let group = pool.group("g").unwrap();
         let [u, v] = group.upstreams.as_slice() else {
             panic!("expected two group members");
@@ -1359,16 +1377,94 @@ mod tests {
                 }
             }
         };
-        let pick = || pool.pick(&group, &HashSet::new(), None);
+        let fast = ResolveRequest {
+            fail_fast: true,
+            ..request(&pool)
+        };
+        let pick = || pool.pick(&fast, &HashSet::new(), Instant::now());
         // Opened in the future, so that a slow test can't reach the end of the pause.
         open_since(Instant::now() + BREAKER_OPEN_MAX);
         assert!(pick().is_none(), "refused at first");
+        let asks = pool.pick(&request(&pool), &HashSet::new(), Instant::now());
+        assert!(
+            asks.is_some_and(|p| !p.active && p.u.id == u.id),
+            "nothing better to ask"
+        );
+        assert!(!u.healthy() && !v.healthy());
         open_since(Instant::now().checked_sub(BREAKER_OPEN_GROUP_DOWN).unwrap());
         let probe = pick().expect("a probe");
         assert!(probe.active && probe.u.id == u.id);
         drop(probe);
+        u.breaker.failure(Instant::now() + BREAKER_OPEN_MAX);
+        let next = pool.pick(&request(&pool), &HashSet::new(), Instant::now());
+        assert!(
+            next.is_some_and(|p| p.active && p.u.id == v.id),
+            "the one that is due"
+        );
         v.breaker.success();
         assert!(pick().is_some_and(|p| p.u.id == v.id), "u stays open");
+    }
+
+    /// One device asks for a dead name every `every` ms, and another for an ordinary one every 8 s. Returns how
+    /// many of the ordinary ones were asked and answered in ten minutes, when each upstream answers those.
+    fn quiet_home(upstreams: &[&str], every: u64) -> (u32, u32) {
+        let pool = pool_of(upstreams);
+        let limiter = DeviceLimiter::new();
+        let ask = |device: u8, now: Instant| {
+            let key = DeviceKey::Mac([2, 0, 0, 0, 0, device]);
+            let slot = limiter.admit(key.clone(), 100, 64, now).ok()?;
+            let req = ResolveRequest {
+                fail_fast: limiter.is_busy(&key, 64),
+                ..request(&pool)
+            };
+            Some((req, Arc::new(slot)))
+        };
+        let t0 = Instant::now();
+        let (mut asked, mut answered) = (0, 0);
+        let mut waiting: VecDeque<(Instant, ProbeGuard, Arc<_>)> = VecDeque::new();
+        for ms in (0..600_000).step_by(50) {
+            let now = t0 + Duration::from_millis(ms);
+            while waiting
+                .front()
+                .is_some_and(|(since, ..)| now >= *since + ATTEMPT_TIMEOUT)
+            {
+                let (since, mut dead, _slot) = waiting.pop_front().unwrap();
+                dead.active &= !dead.u.breaker.timed_out(since, now);
+            }
+            if ms % every == 0
+                && let Some((req, slot)) = ask(1, now)
+            {
+                // The first attempt and its hedge.
+                let mut tried = HashSet::new();
+                while let Some(dead) = pool.pick(&req, &tried, now) {
+                    tried.insert(Arc::clone(&dead.u.id));
+                    waiting.push_back((now, dead, Arc::clone(&slot)));
+                }
+            }
+            if ms % 8_000 == 1_000 {
+                asked += 1;
+                let (req, _slot) = ask(2, now).unwrap();
+                if let Some(mut ok) = pool.pick(&req, &HashSet::new(), now) {
+                    ok.u.breaker.success();
+                    ok.u.breaker.lock().last_success = Some(now);
+                    ok.active = false;
+                    answered += 1;
+                }
+            }
+        }
+        (asked, answered)
+    }
+
+    /// One device asks again and again for names whose own servers are silent, and little else is asked:
+    /// the upstreams still answer every other name, however fast that device asks.
+    #[test]
+    fn dead_names_in_a_quiet_home_leave_the_other_names_their_answers() {
+        for upstreams in [&["u"][..], &["u", "v"]] {
+            for every in [2_500, 50] {
+                let found = quiet_home(upstreams, every);
+                assert_eq!(found, (75, 75), "{upstreams:?}, one dead name in {every} ms");
+            }
+        }
     }
 
     #[test]
@@ -1469,6 +1565,7 @@ mod tests {
             cd: false,
             exclude: None,
             reject_stale: false,
+            fail_fast: false,
         }
     }
 
@@ -1903,6 +2000,7 @@ mod tests {
                     cd: false,
                     exclude: None,
                     reject_stale: false,
+                    fail_fast: false,
                 };
                 let answer = pool.resolve(&r).await;
                 answer.map(|a| a.upstream.to_string()).map_err(|f| f.cause)
@@ -1950,12 +2048,12 @@ mod tests {
             u.breaker.failure(past);
         }
         let tried = HashSet::new();
-        let admitted = pool.pick(&req.group, &tried, None).expect("half-open probe");
+        let admitted = pool.pick(&req, &tried, Instant::now()).expect("half-open probe");
         let limits = UpstreamPool::answer_limits(req.group.max_rrset);
         let hedge = pool.start_attempt(admitted, &req, AttemptKind::Hedge, &limits, Trace::default());
         assert!(!u.breaker.selectable(Instant::now(), BREAKER_OPEN_MAX));
         drop(hedge);
-        assert!(pool.pick(&req.group, &tried, None).is_some());
+        assert!(pool.pick(&req, &tried, Instant::now()).is_some());
     }
 
     /// Issue #142: when another lookup takes a half-open upstream's probe slot between selection
@@ -2062,7 +2160,7 @@ mod tests {
         );
         // A query may still probe it; a failed probe keeps it down, a passing one clears it.
         let picked = pool
-            .pick(&pool.group("g").unwrap(), &HashSet::new(), None)
+            .pick(&route_tests::ask(&pool, "g"), &HashSet::new(), Instant::now())
             .expect("a half-open upstream takes a probe");
         assert!(picked.active && picked.u.id == u.id);
         u.breaker.failure(Instant::now());
@@ -2140,7 +2238,9 @@ mod tests {
 
         // IPv4-only: v6pub skipped with explicit reason and zero failure count; v4pub selected.
         let tried = HashSet::new();
-        let p = pool.pick(&pool.group("dual").unwrap(), &tried, None).unwrap();
+        let p = pool
+            .pick(&route_tests::ask(&pool, "dual"), &tried, Instant::now())
+            .unwrap();
         assert_eq!(&*p.u.id, "v4pub");
         let reasons = pool.route_skip_reasons();
         assert_eq!(
@@ -2149,13 +2249,20 @@ mod tests {
         );
         assert!(!reasons.contains_key("v4pub"));
         // LAN/VPN exception: ULA IPv6 fd00::53 stays reachable while public v6pub is skipped.
-        let p_ula = pool.pick(&pool.group("lan6").unwrap(), &tried, None).unwrap();
+        let p_ula = pool
+            .pick(&route_tests::ask(&pool, "lan6"), &tried, Instant::now())
+            .unwrap();
         assert_eq!(&*p_ula.u.id, "v6ula");
         // Proxied group checks next-hop proxy IP: IPv4 proxy -> IPv6 upstream is reachable;
         // IPv6 proxy -> IPv4 upstream is skipped.
-        let p_via4 = pool.pick(&pool.group("via4").unwrap(), &tried, None).unwrap();
+        let p_via4 = pool
+            .pick(&route_tests::ask(&pool, "via4"), &tried, Instant::now())
+            .unwrap();
         assert_eq!(&*p_via4.u.id, "v6pub");
-        assert!(pool.pick(&pool.group("via6").unwrap(), &tried, None).is_none());
+        assert!(
+            pool.pick(&route_tests::ask(&pool, "via6"), &tried, Instant::now())
+                .is_none()
+        );
         assert_eq!(
             reasons.get("v4pub@via6").map(String::as_str),
             Some("No IPv6 route to the configured proxy.")
@@ -2170,7 +2277,9 @@ mod tests {
         // IPv6-only: v4pub skipped, v6pub selected first.
         mode.store(1, Ordering::SeqCst);
         routes.invalidate();
-        let p = pool.pick(&pool.group("dual").unwrap(), &tried, None).unwrap();
+        let p = pool
+            .pick(&route_tests::ask(&pool, "dual"), &tried, Instant::now())
+            .unwrap();
         assert_eq!(&*p.u.id, "v6pub");
         assert_eq!(
             pool.route_skip_reasons().get("v4pub").map(String::as_str),
@@ -2183,18 +2292,24 @@ mod tests {
         mode.store(2, Ordering::SeqCst);
         routes.invalidate();
         assert!(pool.route_skip_reasons().is_empty());
-        let p1 = pool.pick(&pool.group("dual").unwrap(), &tried, None).unwrap();
+        let p1 = pool
+            .pick(&route_tests::ask(&pool, "dual"), &tried, Instant::now())
+            .unwrap();
         assert_eq!(&*p1.u.id, "v6pub");
         let mut tried2 = HashSet::new();
         tried2.insert(Arc::clone(&p1.u.id));
-        let p2 = pool.pick(&pool.group("dual").unwrap(), &tried2, None).unwrap();
+        let p2 = pool
+            .pick(&route_tests::ask(&pool, "dual"), &tried2, Instant::now())
+            .unwrap();
         assert_eq!(&*p2.u.id, "v4pub");
 
         // Unknown probe status never skips destinations.
         mode.store(3, Ordering::SeqCst);
         routes.invalidate();
         assert!(pool.route_skip_reasons().is_empty());
-        let p = pool.pick(&pool.group("dual").unwrap(), &tried, None).unwrap();
+        let p = pool
+            .pick(&route_tests::ask(&pool, "dual"), &tried, Instant::now())
+            .unwrap();
         assert_eq!(&*p.u.id, "v6pub");
     }
 }

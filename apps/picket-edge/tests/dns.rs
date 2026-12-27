@@ -1582,6 +1582,11 @@ async fn a_zone_falls_back_only_while_its_group_is_down() {
     }
     let m = udp_q(addr, &Q::new("c.corp.example", 1)).await;
     assert_eq!(m.ips(), ["93.184.216.34".parse::<std::net::IpAddr>().unwrap()]);
+    let waited = local.seen().iter().any(|s| s.msg.qname == "c.corp.example");
+    assert!(
+        !waited,
+        "the fallback answers without a wait for the zone's server"
+    );
     env.shutdown().await;
 }
 
@@ -3462,6 +3467,70 @@ async fn a_panic_on_the_udp_ready_path_is_contained() {
     env.shutdown().await;
 }
 
+/// In an outage a device's queries wait for the upstream in at most a quarter of its places. The rest fail at
+/// once, one for a name already waited for too, and names in the cache are answered as before, those past
+/// their time too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_outage_delays_no_answer_from_the_cache() {
+    let ok = |m: &Msg| {
+        let ttl = if m.qname.starts_with("old") { 1 } else { 300 };
+        Ans::records(vec![a(&m.qname, "192.0.2.80", ttl)])
+    };
+    let up = FakeUpstream::plain(move |m: &Msg, _q: &[u8]| Act::Answer(ok(m))).await;
+    let cfg = base_config(
+        json!({"g": {"upstreams": ["up1"], "strategy": "failover", "optimistic": false}}),
+        json!({"up1": plain_upstream(&up, "udp")}),
+    );
+    let env = start(cfg, patient).await;
+    let addr = env.dns();
+    let ask = move |name: String| async move { udp_q(addr, &Q::new(&name, 1)).await };
+    for name in ["hot.example", "old.example"] {
+        assert_eq!(ask(name.into()).await.rcode, 0, "{name}");
+    }
+    // Broken answers open the breaker at once.
+    up.set(move |m: &Msg, q: &[u8]| {
+        let mut r = answer(q, &ok(m));
+        r.extend_from_slice(&[0, 0]);
+        Act::Raw(r)
+    });
+    for i in 0..picket_edge::dns::upstream::BREAKER_FAILURES {
+        assert_eq!(ask(format!("d{i}.example")).await.rcode, 2);
+    }
+    assert!(env.edge().dns.pool.group_down("g"));
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    let held = Arc::clone(&gate);
+    up.set(move |m: &Msg, _q: &[u8]| Act::Hold(Arc::clone(&held), Box::new(Act::Answer(ok(m)))));
+    // flaky-ok: `old.example` expires after a second, and the first query below is the probe after two
+    tokio::time::sleep(Duration::from_millis(2_300)).await;
+    let down = |m: &Msg| m.rcode == 2 && m.ede() == vec![(23, "cause=down".to_owned())];
+    let mut waiting = vec![];
+    for i in 0..24 {
+        let name = format!("wait{i}.example");
+        let reply = tokio::spawn(ask(name.clone()));
+        let asked = || up.seen().iter().any(|s| s.msg.qname == name);
+        assert!(wait_until(T, || asked() || reply.is_finished()).await);
+        if asked() {
+            waiting.push(reply);
+        } else {
+            assert!(down(&reply.await.unwrap()), "{name}");
+        }
+    }
+    assert_eq!(waiting.len(), 16);
+    assert!(down(&ask("wait0.example".into()).await));
+    let want = ["192.0.2.80".parse::<std::net::IpAddr>().unwrap()];
+    assert_eq!(ask("hot.example".into()).await.ips(), want);
+    let old = ask("old.example".into()).await;
+    assert_eq!(old.ips(), want);
+    assert_eq!(old.ede(), vec![(3, "cause=down".to_owned())]);
+    // The first valid answer ends the outage.
+    gate.add_permits(1);
+    for reply in waiting {
+        assert_eq!(reply.await.unwrap().ips(), want);
+    }
+    assert!(!env.edge().dns.pool.group_down("g"));
+    env.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn group_down_condition_and_mixed_groups_refused() {
     let dead = FakeUpstream::plain(|_m: &Msg, _q: &[u8]| Act::Drop).await;
@@ -3479,13 +3548,17 @@ async fn group_down_condition_and_mixed_groups_refused() {
         env.edge().dns.pool.group("mixed").is_none(),
         "a mixed group is refused"
     );
-    // Failures open the breaker; the group is unhealthy, and a query fails fast with `down`.
+    // Failures open the breaker; the group is unhealthy. Another query still tries it.
     for i in 0..4 {
         let _ = udp_q(env.dns(), &Q::new(&format!("d{i}.example"), 1)).await;
     }
     assert!(env.edge().dns.pool.group_down("g"));
     let m = udp_q(env.dns(), &Q::new("down.example", 1)).await;
-    assert_eq!(m.ede(), vec![(23, "cause=down".to_owned())]);
+    assert_eq!(m.ede(), vec![(23, "cause=timeout".to_owned())]);
+    assert!(
+        env.edge().dns.pool.group_down("g"),
+        "a query that fails changes nothing"
+    );
     // All unhealthy for `down_after` (30 s in production): `upstream_down` for the group, in the
     // heartbeat, and as a condition record.
     let edge = Arc::clone(env.edge());
