@@ -6,7 +6,8 @@
 //! A connection that stops answering (a WAN address change or PPPoE reconnect leaves it open on
 //! our side) is replaced, never reused until TCP gives up (edge.md §6 connection model; README §2
 //! Health):
-//! - a query that times out on a connection drops it: the next query opens a fresh one;
+//! - a query that times out on a connection drops it, unless another got its answer meanwhile: the next
+//!   query opens a fresh one;
 //! - HTTP/2 PINGs carry DoT's idle-suspect rule: while a query is open on a connection that has
 //!   read nothing for [`SUSPECT_IDLE`], it is pinged, and closed unless the ping is acknowledged
 //!   within [`SUSPECT_MAX`]; the query then retries once on a fresh connection.
@@ -65,6 +66,8 @@ struct Cached {
     sender: SendRequest<Full<Bytes>>,
     /// Through a proxy: what its tunnel was opened with.
     opened: Option<Opened>,
+    /// When the last answer came over it.
+    answered: Option<Instant>,
 }
 
 pub struct DohTransport {
@@ -256,6 +259,7 @@ impl DohTransport {
             generation,
             sender: s.clone(),
             opened,
+            answered: None,
         });
         Ok((generation, s))
     }
@@ -274,11 +278,20 @@ impl DohTransport {
             .map(|c| (c.generation, c.sender.clone()))
     }
 
-    /// Drops the connection of `generation` if it is still the open one: a query on it timed out.
-    fn drop_conn(&self, generation: u64) {
+    /// Drops the connection of `generation` if it is still the open one: a query on it, begun at `since`,
+    /// timed out. Not when another got its answer meanwhile: then only that name gets none.
+    fn drop_conn(&self, generation: u64, since: Instant) {
         let mut g = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
-        if g.1.as_ref().is_some_and(|c| c.generation == generation) {
+        let silent = |c: &Cached| c.generation == generation && c.answered.is_none_or(|t| t < since);
+        if g.1.as_ref().is_some_and(silent) {
             g.1 = None;
+        }
+    }
+
+    fn answered(&self, generation: u64) {
+        let mut g = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(c) = g.1.as_mut().filter(|c| c.generation == generation) {
+            c.answered = Some(Instant::now());
         }
     }
 
@@ -291,7 +304,8 @@ impl DohTransport {
         if msg.len() < 12 {
             return Err(TxError::Transport("query size".into()));
         }
-        let deadline = Instant::now() + timeout;
+        let start = Instant::now();
+        let deadline = start + timeout;
         let mut q = msg.to_vec();
         q[..2].copy_from_slice(&[0, 0]);
         let body = Bytes::from(q);
@@ -311,7 +325,7 @@ impl DohTransport {
             let resp = match tokio::time::timeout_at(deadline.into(), s.send_request(req)).await {
                 Err(_) => {
                     // No answer in time: the connection may be dead; the next query opens a new one.
-                    self.drop_conn(generation);
+                    self.drop_conn(generation, start);
                     return Err(TxError::Timeout);
                 }
                 Ok(Err(e)) => {
@@ -349,7 +363,7 @@ impl DohTransport {
             .await;
             let Ok(collected) = collected else {
                 // The answer stalled mid-body: as a query that timed out.
-                self.drop_conn(generation);
+                self.drop_conn(generation, start);
                 return Err(TxError::Timeout);
             };
             let collected = collected.map_err(|e| {
@@ -359,6 +373,7 @@ impl DohTransport {
                     TxError::Transport(crate::diag::cap(e))
                 }
             })?;
+            self.answered(generation);
             let mut out = collected.to_bytes().to_vec();
             if out.len() < 12 {
                 return Err(TxError::Transport("short answer".into()));
@@ -544,7 +559,7 @@ mod tests {
                     .await
                     .unwrap();
             }
-            t.drop_conn(1);
+            t.drop_conn(1, Instant::now());
             for _ in 0..3 {
                 t.query(&q, Duration::from_secs(2), Asker::default())
                     .await
@@ -553,6 +568,50 @@ mod tests {
             }
             assert_eq!(accepts.load(SeqCst), 2);
         }
+    }
+
+    /// A name that gets no answer doesn't cost the others their connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_that_answers_others_is_kept() {
+        let (addr, pem, accepts) = server(|_| true).await;
+        let t = Arc::new(DohTransport::new(addr, Some(NAME), "/dns-query", Some(&pem), false).unwrap());
+        let q = query();
+        let ask = || t.query(&q, Duration::from_secs(5), Asker::default());
+        let start = Instant::now();
+        ask().await.unwrap();
+        // One that began before that answer times out, then one that began after it.
+        t.drop_conn(1, start);
+        ask().await.unwrap();
+        assert_eq!(accepts.load(SeqCst), 1);
+        t.drop_conn(1, Instant::now());
+        ask().await.unwrap();
+        assert_eq!(accepts.load(SeqCst), 2);
+    }
+
+    /// Headers are no answer yet: a server that stalls after them loses the connection.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_that_stalls_after_the_headers_is_dropped() {
+        let (acceptor, pem) = tls_server();
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        tokio::spawn(async move {
+            let tls = acceptor.accept(tcp.accept().await.unwrap().0).await.unwrap();
+            let svc = hyper::service::service_fn(|_: Request<Incoming>| async {
+                let never =
+                    futures_util::stream::pending::<Result<hyper::body::Frame<Bytes>, hyper::Error>>();
+                let response = hyper::Response::builder().header("content-type", DNS_MESSAGE);
+                Ok::<_, hyper::Error>(response.body(http_body_util::StreamBody::new(never)).unwrap())
+            });
+            hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                .serve_connection(TokioIo::new(tls), svc)
+                .await
+        });
+        let t = Arc::new(DohTransport::new(addr, Some(NAME), "/dns-query", Some(&pem), false).unwrap());
+        let r = t
+            .query(&query(), Duration::from_millis(500), Asker::default())
+            .await;
+        assert_eq!(r, Err(TxError::Timeout));
+        assert!(t.current(None).is_none());
     }
 
     /// A TCP proxy to `to`. Bumping the returned epoch kills the path of every connection opened
