@@ -1092,6 +1092,77 @@ async fn a_held_config_still_revokes_controller_writes() {
     );
 }
 
+/// While Core holds an edge's config back, whatever the reason, a network that takes no entries from
+/// DNS answers stays so. A tightening applies at once, a relaxation once the new config can run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_restricted_network_stays_restricted_while_a_config_is_held() {
+    use common::bundles::{build, manual_feed, resize_bundle, save};
+    use picket_api::envelope::{self, KeyPair};
+    use picket_core::edges::publish::HeldReason;
+
+    let (c, edge, _) = setup(json!({})).await;
+    let publisher = &c.state.edges.publisher;
+    let session = async |boot: &str, key: Value| {
+        let mut h = hello(boot);
+        h["have"]["secrets_key"] = key;
+        edge.session(h).await.0
+    };
+    let key = json!(KeyPair::generate().unwrap().report());
+    let ws = session("initial", key.clone()).await;
+    post_read(&c, &edge, &read("r1", Timestamp::now(), true, "Emma")).await;
+    let g = generation(&c, &edge).await;
+    let restricted = json!({"network": "lan", "redirect": false, "destination": "enforce", "add_entries": false,
+        "granularity": "per_device", "on_full": "servfail", "confirm_before_answer": false});
+    let open = json!({"network": "lan", "redirect": false, "destination": "enforce", "add_entries": true,
+        "granularity": "global", "on_full": "reply_anyway", "confirm_before_answer": false});
+    let set = async |applied: &Value| {
+        let mut policy = applied.clone();
+        policy.as_object_mut().unwrap().remove("redirect");
+        put_policy(&c, &edge.id, &g, policy).await;
+        publisher.render(&c.state, None).await.unwrap();
+    };
+    let networks = async || edge.config(None).await.2["unifi"]["networks"].clone();
+    let why = || publisher.served(&edge.id).1.held.map(|h| h.reason);
+    common::settled(&c).await;
+    set(&restricted).await;
+    assert_eq!((why(), networks().await), (None, json!([restricted])));
+
+    // A bundle that doesn't fit the edge.
+    manual_feed(&c, "large", json!({})).await;
+    save(&c, "large", "||late.example^\n").await;
+    let bundle = json!({"id": "large", "name": "large", "feeds": [{"feed": "large"}]});
+    put_entity(&c, "bundles", "large", bundle).await;
+    let head = build(&c, "large").await.unwrap();
+    resize_bundle(&c, &head, 1 << 40).await;
+    let late = json!({"id": "late", "name": "late", "block": ["large"]});
+    put_entity(&c, "profiles", "late", late).await;
+    publisher.render(&c.state, None).await.unwrap();
+    let over = Some(HeldReason::OverBudget);
+    assert_eq!((why(), networks().await), (over, json!([restricted])));
+    set(&open).await;
+    assert_eq!((why(), networks().await), (over, json!([restricted])));
+    resize_bundle(&c, &head, 1).await;
+    publisher.render(&c.state, None).await.unwrap();
+    assert_eq!((why(), networks().await), (None, json!([open])));
+
+    // Secrets that can't be sealed for the edge.
+    drop(ws);
+    let unsealable = envelope::PublicKey::new(
+        [0; envelope::X25519_PUBLIC_LEN],
+        [0; envelope::ML_KEM_768_PUBLIC_LEN],
+    );
+    let ws = session("unsealable", json!(unsealable.to_report())).await;
+    let unsealed = Some(HeldReason::CannotSeal);
+    for policy in [&restricted, &open] {
+        set(policy).await;
+        assert_eq!((why(), networks().await), (unsealed, json!([restricted])));
+    }
+    drop(ws);
+    let _ws = session("sealable", key).await;
+    publisher.render(&c.state, None).await.unwrap();
+    assert_eq!((why(), networks().await), (None, json!([open])));
+}
+
 /// While core holds an edge's config, an assignment naming a profile that config lacks waits: the
 /// previous one stays, unrenewed, and the status says why. Near the end of its lease the current
 /// one goes out, so the edge's other networks keep their DNS.
