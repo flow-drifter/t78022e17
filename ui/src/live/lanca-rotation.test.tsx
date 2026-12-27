@@ -495,6 +495,60 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
     expect(screen.queryByText("Encrypted DNS hostname will change immediately")).not.toBeInTheDocument();
   });
 
+  it("refuses zones that a hostname in use or the inherited encrypted DNS name doesn't fit", async () => {
+    let view = baseSettingsView();
+    let zones: string[] = [];
+    mockApi([
+      { method: "GET", path: "/identity", pure: true, body: () => baseIdentity({ lanca_zones: zones }) },
+      { method: "GET", path: "/settings", pure: true, body: () => view },
+    ]);
+    const open = async (webNames: string[], edgeDns: string | null) => {
+      zones = ["home.arpa", "lan"];
+      view = baseSettingsView({ stored: ["web.names", ...(edgeDns === null ? [] : ["edge_dns.name"])] });
+      view.lanca.zones = zones;
+      view.settings.lanca.zones = zones;
+      view.settings.web.names = webNames;
+      if (edgeDns !== null) view.settings.edge_dns.name = edgeDns;
+      const { unmount } = renderLive("/ca");
+      const input = await screen.findByLabelText("Permitted zones");
+      const problem = (zones: string) => {
+        fireEvent.change(input, { target: { value: zones } });
+        const alert = screen.queryByText("Check permitted zones")?.closest('[role="alert"]');
+        const why = alert?.textContent.replace("Check permitted zones", "") ?? null;
+        // Zones with a problem can't be used.
+        expect(screen.getByRole<HTMLButtonElement>("button", { name: /^(Rotate root|Review)/ }).disabled, zones).toBe(why !== null);
+        return why;
+      };
+      return { problem, unmount };
+    };
+
+    let page = await open(["picket.home.arpa"], "dns.home.arpa");
+    for (const good of ["home.arpa", "HOME.arpa.", "lan, home.arpa"]) expect(page.problem(good), good).toBeNull();
+    expect(page.problem(" , ")).toContain("Enter at least one permitted zone");
+    for (const bad of ["home.arpa -x.lan", "home.arpa a..b", `home.arpa ${"a23456789.".repeat(26)}lan`]) {
+      expect(page.problem(bad), bad).toContain("is not a valid DNS zone");
+    }
+    for (const lost of ["lan", "me.arpa", "sub.home.arpa"]) {
+      expect(page.problem(lost), lost).toContain("Keep a permitted zone for picket.home.arpa");
+    }
+    expect(page.problem("home.arpa dns.home.arpa")).toContain("cannot be a permitted zone itself");
+    page.unmount();
+
+    page = await open(["picket.home.arpa"], "dns.lan");
+    expect(page.problem("home.arpa")).toContain("Keep a permitted zone for dns.lan");
+    page.unmount();
+
+    // Without a name of its own the encrypted DNS name follows the first zone.
+    page = await open(["dns.lan"], null);
+    expect(page.problem("lan")).toContain("would collide with console hostname dns.lan");
+    expect(page.problem("home.arpa lan")).toBeNull();
+    page.unmount();
+    page = await open(["picket.dns.lan"], null);
+    expect(page.problem("lan")).toContain("would collide with console hostname picket.dns.lan");
+    expect(page.problem("home.arpa lan")).toBeNull();
+    page.unmount();
+  });
+
   it("keeps edits and conflict banner across a failed refresh after 409 lanca_root_changed and 409 settings_changed until fresh data arrives", async () => {
     let settingsFail = false;
     let version = "v1";
