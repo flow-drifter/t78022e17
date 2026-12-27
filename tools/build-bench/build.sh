@@ -107,6 +107,6 @@ strip --strip-all -o "$out/$bin" "$out/$bin.unstripped"
 [[ $spec = base ]] || rm "$out/$bin.unstripped"
 {
 	printf 'program\t%s\nsettings\t%s\narch\t%s\nseconds\t%s\nbytes\t%s\n' "$prog" "$spec" "$arch" "$((SECONDS - start))" "$(stat -c %s "$out/$bin")"
-	size -A "$out/$bin" | awk '$1 ~ /^\.(text|rodata|data|data\.rel\.ro|rela\.dyn|relr\.dyn|eh_frame|gcc_except_table)$/ {print $1 "\t" $2}'
+	size -A "$out/$bin" | awk '$1 ~ /^\.(text|rodata|data|data\.rel\.ro|rel[a-z]*\.dyn|eh_frame|gcc_except_table)$/ {print $1 "\t" $2}'
 } | tee "$out/info.tsv"
 "$out/$bin" --version
