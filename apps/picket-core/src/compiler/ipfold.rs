@@ -27,7 +27,7 @@ use picket_bundle::Value;
 use picket_bundle::checksum::SetChecksum;
 use picket_bundle::ips::{IpShardId, Run};
 use picket_bundle::rich::RichBuilder;
-use picket_bundle::runs::{IpRuleInput, diff_runs};
+use picket_bundle::runs::{IpRuleInput, diff_runs, split_into};
 use picket_rules::Flags;
 use picket_rules::exclusion::next_left;
 use picket_rules::ip::IpRange;
@@ -233,29 +233,6 @@ impl Sweep {
         if let Some(r) = self.pending.take() {
             emit(r);
         }
-    }
-}
-
-/// Adds a run to its shard(s), split at IPv4 /8 boundaries (picket-bundle's rule).
-pub fn split_into(out: &mut BTreeMap<IpShardId, Vec<Run>>, v4: bool, run: Run) {
-    if !v4 {
-        out.entry(IpShardId::V6).or_default().push(run);
-        return;
-    }
-    let mut s = run.first;
-    loop {
-        let shard = IpShardId::of(true, s);
-        let (_, hi) = shard.bounds();
-        let e = run.last.min(hi);
-        out.entry(shard).or_default().push(Run {
-            first: s,
-            last: e,
-            value: run.value,
-        });
-        if e >= run.last {
-            break;
-        }
-        s = e.saturating_add(1);
     }
 }
 
