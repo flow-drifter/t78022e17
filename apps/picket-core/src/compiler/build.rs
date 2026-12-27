@@ -794,6 +794,7 @@ impl BuildJob {
                     lost_file,
                     hot_cost,
                     first_cutoffs,
+                    super::guard::psl_full(c, &bundle)?,
                 )))
             })
             .await?;
@@ -810,6 +811,7 @@ impl BuildJob {
             lost_file,
             hot_cost,
             first_cutoffs,
+            psl_full,
         )) = read
         else {
             // Deleted since the model was read: as above.
@@ -871,9 +873,10 @@ impl BuildJob {
         if let Some(file) = &lost_file {
             tracing::warn!(bundle = %self.bundle, file = %file, "a file of the bundle's published version is missing; this build writes every file again");
         }
+        let up_to_date = spec::feeds_up_to_date(&old_runs, &changed_runs);
         let mode = if !has_state || damaged.is_some() || no_index || lost_file.is_some() || start_fresh {
             Mode::Fresh
-        } else if old_hash != spec.def_hash || !replayable {
+        } else if old_hash != spec.def_hash || !replayable || psl_full && !up_to_date {
             Mode::Full
         } else {
             Mode::Incremental
@@ -893,7 +896,6 @@ impl BuildJob {
         // for this re-rank, but a stop can have lost its request.
         request.rerank |=
             mode == Mode::Incremental && state.tier.as_ref().is_some_and(|t| !t.hold_for(&spec));
-        let up_to_date = spec::feeds_up_to_date(&old_runs, &changed_runs);
         let hot_bytes = prev.as_ref().map_or(0, |p| {
             p.head.shards.iter().fold(0u64, |n, r| n.saturating_add(r.ram))
         });
