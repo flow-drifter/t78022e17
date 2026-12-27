@@ -1446,8 +1446,8 @@ impl<'a> ReconcileCtx<'a> {
         }
     }
 
-    /// Notes which networks each policy for redirected DNS names now, as UniFi has it: a write it refused
-    /// leaves the ones before. One that isn't wanted any more, and may outlast this pass, places none.
+    /// Notes which networks each policy for redirected DNS has, but none that UniFi refused to add. A
+    /// policy that isn't wanted any more, and may outlast this pass, places none.
     fn record_networks(&mut self) {
         for t in self.tracked.iter_mut().filter(|t| !t.released) {
             let wanted = self.redirected.iter().find(|z| z.key() == t.logical_key);
@@ -1455,7 +1455,7 @@ impl<'a> ReconcileCtx<'a> {
                 t.networks.clear();
                 continue;
             };
-            t.networks.extend(z.ids.clone());
+            t.networks.clone_from(&z.ids);
             t.networks.retain(|_, api_id| names_network(live, api_id));
         }
     }
@@ -1762,12 +1762,12 @@ impl<'a> ReconcileCtx<'a> {
     }
 }
 
-/// Whether `p`'s source names the network with this Integration API id.
+/// Whether `p`'s source has the network with this Integration API id, as far as UniFi says which it has.
 fn names_network(p: &FirewallPolicy, api_id: &str) -> bool {
     let filter = p.source.traffic_filter.as_ref();
     filter
         .and_then(|f| f["networkFilter"]["networkIds"].as_array())
-        .is_some_and(|ids| ids.iter().any(|i| i == api_id))
+        .is_none_or(|ids| ids.is_empty() || ids.iter().any(|i| i == api_id))
 }
 
 /// The zones that UniFi didn't list though a policy for redirected DNS is there, named as in the policy.
@@ -1870,7 +1870,6 @@ pub async fn reconcile(
         if !entry.released && !entry_is_owned(entry, live) {
             entry.released = true;
         }
-        entry.networks.retain(|_, api_id| names_network(live, api_id));
         true
     });
     let own = tracked
@@ -1928,11 +1927,7 @@ pub async fn reconcile(
     }
     if networks_error.is_some() {
         // Which networks and zones still need one isn't known.
-        keep_keys.extend(
-            site.target_zones
-                .iter()
-                .map(|z| PolicyKind::RedirectDns.logical_key(&z.id)),
-        );
+        keep_keys.extend(zones.iter().map(|z| PolicyKind::RedirectDns.logical_key(&z.id)));
     }
     if !ctx.aborted {
         ctx.sweep_obsolete_policies(&keep_keys).await;
