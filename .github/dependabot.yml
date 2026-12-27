@@ -58,6 +58,12 @@ updates:
       - dependency-name: netlink-packet-core
         versions:
           - ">= 0.10"
+      # rtnetlink 0.24 requires nix 0.31, and its 1.0 pre-releases 0.32: another version beside it
+      # fails cargo deny too. Move it with the netlink crates (#1974). Dependabot counts 0.31 to 0.32
+      # as major. Update types, not versions, so security updates still come.
+      - dependency-name: nix
+        update-types:
+          - version-update:semver-major
   - package-ecosystem: npm
     directories:
       - /ui
