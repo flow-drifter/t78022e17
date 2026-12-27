@@ -2342,7 +2342,16 @@ impl RecheckJob {
                     KEYS_PER_STEP - checked,
                 )?;
                 for d in &page {
-                    check_key_one_ordered(c, ord, view, compiled, matcher, warn, d, &mut ops)?;
+                    check_key_one(
+                        c,
+                        view,
+                        compiled,
+                        matcher,
+                        warn,
+                        d,
+                        |bad| view.key_rules_ordered(ord, d, bad),
+                        &mut ops,
+                    )?;
                 }
                 checked += page.len();
                 below = next;
@@ -2360,7 +2369,16 @@ impl RecheckJob {
                     Some(o) => o,
                     None => ordered.insert(view.open_ordered()?),
                 };
-                check_key_one_ordered(c, ord, view, compiled, matcher, warn, &after, &mut ops)?;
+                check_key_one(
+                    c,
+                    view,
+                    compiled,
+                    matcher,
+                    warn,
+                    &after,
+                    |bad| view.key_rules_ordered(ord, &after, bad),
+                    &mut ops,
+                )?;
             }
             if !f.subs().is_empty() {
                 below = Some(String::new());
@@ -2415,7 +2433,16 @@ impl RecheckJob {
             if key == prev_key {
                 continue;
             }
-            check_key_one(c, view, compiled, matcher, warn, &key, &mut ops)?;
+            check_key_one(
+                c,
+                view,
+                compiled,
+                matcher,
+                warn,
+                &key,
+                |bad| view.key_rules(c, &key, bad),
+                &mut ops,
+            )?;
             prev_key = key;
         }
         let next = match page.next {
@@ -3062,51 +3089,12 @@ fn holds(
     Ok(ip_match || key_match)
 }
 
-/// [`check_key_ordered`] against one matcher (holds only), using a persistent [`OrderedEntries`]
-/// reader.
+/// [`check_key_ordered`] against one matcher (holds only). `rows` reads the key's rules, only
+/// once the matcher takes the key.
 #[expect(
     clippy::too_many_arguments,
-    reason = "re-check step's connection, persistent reader, view, matcher and ops"
+    reason = "re-check step's connection, row reader, view, matcher and ops"
 )]
-fn check_key_one_ordered(
-    c: &Connection,
-    src: &mut OrderedEntries,
-    view: &View<'_>,
-    compiled: &Compiled,
-    m: &Matcher,
-    warn: &BTreeMap<String, BTreeSet<String>>,
-    key: &str,
-    ops: &mut Vec<WarnOp>,
-) -> Result<()> {
-    let Some(by_feed) = m.matches_key(key)? else {
-        return Ok(());
-    };
-    let mut bad = 0u64;
-    let rows = compiled.blocks(view.spec, By::Name, view.key_rules_ordered(src, key, &mut bad)?);
-    let value = reverse_dotted(key);
-    let mut seen = BTreeSet::new();
-    for r in &rows {
-        if !seen.insert(r.feed.clone()) {
-            continue;
-        }
-        if m.kind == "warn" && !warn.get(&m.bundle).is_some_and(|fs| fs.contains(&r.feed)) {
-            continue;
-        }
-        let raw = view.raw_of(c, r)?.map(|x| x.0).unwrap_or_default();
-        ops.push(WarnOp::Hold {
-            kind: m.kind,
-            by_bundle: m.bundle.clone(),
-            by_feed: by_feed.clone(),
-            value: value.clone(),
-            feed: r.feed.clone(),
-            raw,
-            bundle: view.spec.id.clone(),
-        });
-    }
-    Ok(())
-}
-
-/// [`check_key_ordered`] against one matcher (holds only).
 fn check_key_one(
     c: &Connection,
     view: &View<'_>,
@@ -3114,13 +3102,14 @@ fn check_key_one(
     m: &Matcher,
     warn: &BTreeMap<String, BTreeSet<String>>,
     key: &str,
+    rows: impl FnOnce(&mut u64) -> entries::Result<Vec<Row>>,
     ops: &mut Vec<WarnOp>,
 ) -> Result<()> {
     let Some(by_feed) = m.matches_key(key)? else {
         return Ok(());
     };
     let mut bad = 0u64;
-    let rows = compiled.blocks(view.spec, By::Name, view.key_rules(c, key, &mut bad)?);
+    let rows = compiled.blocks(view.spec, By::Name, rows(&mut bad)?);
     let value = reverse_dotted(key);
     let mut seen = BTreeSet::new();
     for r in &rows {
