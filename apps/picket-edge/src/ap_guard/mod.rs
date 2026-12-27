@@ -120,6 +120,8 @@ fn ap_activation_cmd(bin: &str, cfg: &str) -> String {
 /// Minimum cooldown between health-driven repair redeploys so a blocked report push or stamped
 /// version difference never loops every 60 seconds.
 const HEALTH_REDEPLOY_COOLDOWN_SECS: i64 = 15 * 60;
+/// How far ahead of the clock a deploy may be dated and still count as just made.
+const MAX_AHEAD_SECS: i64 = 60;
 
 /// Validates an SSH username from either `edge.json` or the UniFi controller (`x_ssh_username`).
 /// Rejects empty strings, leading hyphens (SSH option injection), and non-POSIX characters.
@@ -818,8 +820,9 @@ fn needs_deploy(
     {
         return true;
     }
+    // A deploy dated ahead, while the clock was, tells nothing of when it was: no wait for it.
     let elapsed = now_unix.saturating_sub(rec.deployed_at_unix);
-    if elapsed < HEALTH_REDEPLOY_COOLDOWN_SECS {
+    if (-MAX_AHEAD_SECS..HEALTH_REDEPLOY_COOLDOWN_SECS).contains(&elapsed) {
         return false;
     }
     match health {
@@ -2576,6 +2579,12 @@ mod tests {
             Some(&ok_health),
             5000,
         ));
+        // Dated ahead while the clock was, and no report: no wait of days. A small step back
+        // right after a deploy is no reason to repeat it.
+        for (now, redeploy) in [(1000 - 2 * 86_400, true), (1000 - 30, false)] {
+            let due = needs_deploy(&target, "0.1.0", &hash, url, &pin, true, Some(&rec), None, now);
+            assert_eq!(due, redeploy, "{now}");
+        }
         // Missing certificate triggers immediate redeploy regardless of cooldown.
         assert!(needs_deploy(
             &target,
