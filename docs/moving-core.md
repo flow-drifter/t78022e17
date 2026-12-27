@@ -122,8 +122,8 @@ names such as `picket.home.arpa` stop working with DNS. Keep this guide open too
 
 4. In the new Core's console, open **UniFi Devices → New gateway** and approve the gateway under
    **Pending keys**. The fingerprint there must be the one that `setup` printed as this edge's key.
-5. On the gateway's page, set the UniFi controller. If the new Core is in a network behind this gateway,
-   [first create its firewall rule](unifi-dns-redirection.md#administrator-dohdot-bypass-rules).
+5. On the **Settings** tab of the gateway's page, set the UniFi controller. If the new Core is in a network
+   behind this gateway, [first create its firewall rule](unifi-dns-redirection.md#administrator-dohdot-bypass-rules).
 6. In **Networks**, choose a profile for each network. A network without one has no DNS as soon as the
    controller is connected. [Connecting UniFi Network](unifi-controller.md#first-connection) describes
    steps 5 and 6 in full.
