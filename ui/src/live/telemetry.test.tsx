@@ -1685,7 +1685,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
               id: "lookup",
               name: "Async lookups",
               lane: "light",
-              ready: recovered ? 0 : 0,
+              ready: 0,
               delayed: recovered ? 0 : 5,
               in_flight: 0,
               oldest_ready_age_s: null,

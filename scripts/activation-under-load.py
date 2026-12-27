@@ -82,7 +82,7 @@ def pressure(resource):
 def record(out, disk, stop, samples):
     """Every 5 s: the load average, the CPU and I/O pressure, and how long one small fsync took."""
     began = time.monotonic()
-    with open(out / "load.csv", "w", newline="") as f, open(disk / "probe", "wb", buffering=0) as probe:
+    with open(out / "load.csv", "w", encoding="utf-8", newline="") as f, open(disk / "probe", "wb", buffering=0) as probe:
         w = csv.writer(f)
         w.writerow(["elapsed_s", "load1", "cpu_some_pct", "io_some_pct", "fsync_ms"])
         while not stop.is_set():
@@ -158,7 +158,7 @@ def main():
             for p in load:
                 p.join()
 
-    with open(o.out / "results.csv", "w", newline="") as f:
+    with open(o.out / "results.csv", "w", encoding="utf-8", newline="") as f:
         csv.writer(f).writerows([("round", "copy", "test", "result"), *rows])
     loads, syncs = zip(*samples[settled:])
     failed = [r for r in rows if r[3] == "FAILED"]

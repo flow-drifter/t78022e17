@@ -27,7 +27,7 @@ def summary(findings, complete):
     if complete:
         print(f"\n{len(findings)} candidates. Confirm each before changing dependencies.")
     if os.environ.get("GITHUB_OUTPUT"):
-        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
             if complete:
                 print(f"count={len(findings)}", file=out)
             if any(finding.startswith("Node security release available") for finding in findings):

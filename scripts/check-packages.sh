@@ -2830,7 +2830,7 @@ prepare_reboot_rootfs() {
 	# certificate. As root it reads core's own files on every connection, so a certificate core
 	# re-issues during a long call (still from its root, for the same name) is accepted: only core
 	# writes those files.
-	cat <<EOF | as_root tee "$rootfs/root/picket-check/e2" >/dev/null || return 1
+	as_root tee "$rootfs/root/picket-check/e2" >/dev/null <<EOF || return 1
 #!/bin/sh
 set -eu
 PICKET_E2_TLS_NAME=\$(/root/picket-check/core-curl.sh --tls-name)
@@ -2840,7 +2840,7 @@ exec python3 -I /root/picket-check/package-transitions.py "\$@"
 EOF
 	as_root chmod 0755 "$rootfs/root/picket-check/e2" || return 1
 	# Persistent stub upstream resolver unit (named without the picket- prefix so the updater never retires it).
-	cat <<EOF | as_root tee "$rootfs/etc/systemd/system/test-e2-upstream.service" >/dev/null || return 1
+	as_root tee "$rootfs/etc/systemd/system/test-e2-upstream.service" >/dev/null <<EOF || return 1
 [Unit]
 Description=Test stub DNS upstream for package reboot check
 After=network.target
@@ -2853,7 +2853,7 @@ ExecStart=/usr/bin/python3 -I /root/picket-check/package-transitions.py upstream
 WantedBy=multi-user.target
 EOF
 	# The LAN with its one client, made again on each boot.
-	cat <<EOF | as_root tee "$rootfs/etc/systemd/system/test-e2-lan.service" >/dev/null || return 1
+	as_root tee "$rootfs/etc/systemd/system/test-e2-lan.service" >/dev/null <<EOF || return 1
 [Unit]
 Description=Test LAN for package reboot check
 Before=picket-edge.service
@@ -2882,7 +2882,7 @@ prepare_reboot_second_boot() {
 
 	# Deliberate 2-second mount delay (DefaultDependencies=no avoids any ordering cycle with
 	# local-fs.target / sysinit.target).
-	cat <<'EOF' | as_root tee "$rootfs/etc/systemd/system/test-mount-delay.service" >/dev/null || return 1
+	as_root tee "$rootfs/etc/systemd/system/test-mount-delay.service" >/dev/null <<'EOF' || return 1
 [Unit]
 Description=Delay separate state mounts to prove RequiresMountsFor ordering
 DefaultDependencies=no
@@ -2895,7 +2895,7 @@ EOF
 
 	# Static .mount units (no [Install], not wanted by local-fs.target): only RequiresMountsFor=
 	# in the picket units can pull them in during boot.
-	cat <<'EOF' | as_root tee "$rootfs/etc/systemd/system/$core_mount_unit" >/dev/null || return 1
+	as_root tee "$rootfs/etc/systemd/system/$core_mount_unit" >/dev/null <<'EOF' || return 1
 [Unit]
 Description=Separate ext4 state mount for picket-core
 After=test-mount-delay.service
@@ -2908,7 +2908,7 @@ Type=none
 Options=bind
 EOF
 
-	cat <<'EOF' | as_root tee "$rootfs/etc/systemd/system/$edge_mount_unit" >/dev/null || return 1
+	as_root tee "$rootfs/etc/systemd/system/$edge_mount_unit" >/dev/null <<'EOF' || return 1
 [Unit]
 Description=Separate ext4 state mount for picket-edge
 After=test-mount-delay.service

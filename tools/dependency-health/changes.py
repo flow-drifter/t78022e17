@@ -57,7 +57,7 @@ class Result:
 
 def output(key, value):
     if os.getenv("GITHUB_OUTPUT"):
-        with open(os.environ["GITHUB_OUTPUT"], "a") as stream:
+        with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
             print(f"{key}={value}", file=stream)
 
 

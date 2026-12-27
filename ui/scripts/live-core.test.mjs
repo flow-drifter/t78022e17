@@ -4966,7 +4966,7 @@ test("publishes browser subscriptions, original Suricata rules, and safety alert
   await findingsTable.getByText("ads.example", { exact: true }).waitFor({ timeout: 20_000 });
   await findingsTable.getByRole("link", { name: "Pub Reference" }).waitFor();
 
-  await page.locator(".inspector").getByRole("link", { name: new RegExp(safetyAlert.title.slice(0, 24)) }).click();
+  await page.locator(".inspector").getByRole("link", { name: safetyAlert.title.slice(0, 24) }).click();
   await page.getByText("Safety check finding").waitFor();
   await page.locator(".inspector").getByRole("link", { name: /Pub Reference/ }).waitFor();
   await page.locator(".inspector").getByRole("link", { name: /Pub Adblock/ }).waitFor();
