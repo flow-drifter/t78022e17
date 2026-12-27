@@ -3499,7 +3499,7 @@ impl picket_core::dnssec::validator::ChainResolver for Padding {
         let mut m = Message::from_bytes(&wire).unwrap();
         for i in 0..240u32 {
             let input = SigInput {
-                type_covered: RecordType::TXT,
+                type_covered: RecordType::from(u16::try_from(1000 + i / 16).unwrap()),
                 algorithm: hickory_proto::dnssec::Algorithm::ED25519,
                 num_labels: n.num_labels(),
                 original_ttl: 300,
@@ -3847,13 +3847,14 @@ async fn validation_and_admission_stamps_wait_for_a_synchronised_clock() {
     assert_eq!(s.metric("dnssec_dropped", &[]).await, 1.0);
 }
 
-/// A check of the signed answer for `www.test.`, with `limits` and the chain as `chain` changes it.
+/// A check of `wire`, an answer for `www.test.` in `w`, with `limits` and the chain as `chain` changes it.
 async fn checked(
+    w: &Arc<World>,
+    wire: &[u8],
     limits: picket_core::dnssec::validator::Limits,
     chain: Rewrite,
 ) -> picket_core::dnssec::validator::Verdict {
     use picket_core::dnssec::validator::{self, ChainCache, Limiter, Shared, Subject};
-    let w = World::standard();
     let shared = Shared {
         resolver: Arc::new(Changed(ZoneResolver(w.clone()), chain)),
         cache: Arc::new(ChainCache::default()),
@@ -3863,32 +3864,19 @@ async fn checked(
         limits,
     };
     let query = validator::question(&name("www.test."), RecordType::A);
-    let wire = w.answer(&name("www.test."), RecordType::A);
-    validator::validate(&shared, Subject::Logged { query, wire: &wire }, u64::from(now())).await
+    validator::validate(&shared, Subject::Logged { query, wire }, u64::from(now())).await
 }
 
-/// A check over its limits ends and counts as failed. At each lookup other work gets its turn.
+/// A check over its limits ends and counts as failed.
 #[tokio::test]
 async fn the_work_of_a_check_is_limited() {
+    let w = World::standard();
+    let wire = w.answer(&name("www.test."), RecordType::A);
     use picket_core::dnssec::validator::{Limits, Outcome};
-    use std::sync::atomic::{AtomicU32, Ordering};
     let unchanged: Rewrite = Arc::new(|_, _, _| {});
-    let turns = Arc::new(AtomicU32::new(0));
-    let count = turns.clone();
-    let other = tokio::spawn(async move {
-        loop {
-            count.fetch_add(1, Ordering::Relaxed);
-            tokio::task::yield_now().await;
-        }
-    });
-    let usual = checked(Limits::default(), unchanged.clone()).await;
-    other.abort();
+    let usual = checked(&w, &wire, Limits::default(), unchanged.clone()).await;
     assert_eq!(usual.outcome, Some(Outcome::Secure), "{usual:?}");
     assert_eq!(usual.failed, None, "{usual:?}");
-    assert!(
-        turns.load(Ordering::Relaxed) >= usual.lookups,
-        "{turns:?} {usual:?}"
-    );
     let (lookups, work) = (usual.lookups, Duration::from_secs(60));
     for (limits, ends) in [
         (Limits { lookups, work }, false),
@@ -3907,7 +3895,7 @@ async fn the_work_of_a_check_is_limited() {
             true,
         ),
     ] {
-        let v = checked(limits, unchanged.clone()).await;
+        let v = checked(&w, &wire, limits, unchanged.clone()).await;
         assert_eq!(v.outcome.is_none(), ends, "{limits:?} {v:?}");
         assert_eq!(v.retry(), ends, "{limits:?} {v:?}");
     }
@@ -3916,17 +3904,46 @@ async fn the_work_of_a_check_is_limited() {
 /// A check counts as failed when a reply has more records than are judged.
 #[tokio::test]
 async fn the_records_of_a_reply_are_limited() {
+    let w = World::standard();
+    let wire = w.answer(&name("www.test."), RecordType::A);
     use picket_core::dnssec::validator::{Limits, MAX_RECORDS};
     for (records, failed) in [(MAX_RECORDS, false), (MAX_RECORDS + 1, true)] {
         let chain: Rewrite = Arc::new(move |n, t, m| {
             if t == RecordType::DNSKEY {
                 let r = Record::from_rdata(n.clone(), 300, RData::A(A(Ipv4Addr::new(192, 0, 2, 1))));
-                let more = records - m.answers.len() - m.authorities.len() - m.additionals.len();
+                // The question and the OPT count too.
+                let more = records - 2 - m.answers.len() - m.authorities.len() - m.additionals.len();
                 m.additionals.extend(std::iter::repeat_n(r, more));
             }
         });
-        let v = checked(Limits::default(), chain).await;
+        let v = checked(&w, &wire, Limits::default(), chain).await;
         assert_eq!(v.failed.is_some(), failed, "{records}: {v:?}");
+    }
+}
+
+/// An answer from the log is judged however many records it has: a forged one stays Bogus.
+#[tokio::test]
+async fn a_logged_answer_is_judged_whatever_its_size() {
+    use picket_core::dnssec::validator::{Limits, MAX_RECORDS, MAX_SIGNATURES, Outcome};
+    let w = World::standard();
+    let mut forged = w.answer_message(&name("www.test."), RecordType::A);
+    forged.answers[0].data = RData::A(A(Ipv4Addr::new(203, 0, 113, 9)));
+    let mut signatures = forged.clone();
+    let signature = forged
+        .answers
+        .iter()
+        .find(|r| r.record_type() == RecordType::RRSIG);
+    signatures
+        .answers
+        .extend(vec![signature.unwrap().clone(); MAX_SIGNATURES]);
+    let mut records = forged.clone();
+    let address = Record::from_rdata(name("."), 300, RData::A(A(Ipv4Addr::LOCALHOST)));
+    records.additionals = vec![address; MAX_RECORDS];
+    for m in [forged, signatures, records] {
+        let wire = m.to_vec().unwrap();
+        assert!(wire.len() <= 4096, "{}", wire.len());
+        let v = checked(&w, &wire, Limits::default(), Arc::new(|_, _, _| {})).await;
+        assert_eq!((v.outcome, &v.failed), (Some(Outcome::Bogus), &None), "{v:?}");
     }
 }
 

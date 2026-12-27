@@ -34,7 +34,7 @@ use hickory_net::proto::rr::{Name, RecordType};
 use picket_lookup::DnsClientError;
 
 use super::group::Failure;
-use super::validator::{Answered, ChainResolver, Charge, Free, ResolveError, chain_query};
+use super::validator::{Answered, ChainResolver, Charge, Free, ResolveError, chain_query, too_many_records};
 use crate::config::shared::{CoreGroup, CoreMember};
 use crate::state::AppState;
 
@@ -68,6 +68,10 @@ fn answered_by(group: &CoreGroup, m: &CoreMember) -> Answered {
 /// Whether a reply can be validated: one that parses, NOERROR or NXDOMAIN (with CD=1 a bogus
 /// answer comes back as data, for core to judge). Else why not.
 fn usable(answer: &[u8]) -> Result<(), String> {
+    // The validator refuses it unread. Another member would send the same, so this one isn't passed over.
+    if too_many_records(answer) {
+        return Ok(());
+    }
     let m = Message::from_vec(answer).map_err(|e| format!("a malformed answer: {e}"))?;
     match m.metadata.response_code {
         ResponseCode::NoError | ResponseCode::NXDomain => Ok(()),
