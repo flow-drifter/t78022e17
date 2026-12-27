@@ -13,18 +13,26 @@ Run the `picket-edge` commands as root on the gateway, for example over SSH.
 
 ## The same Core at a new address
 
-1. If Core moves to another machine, move its data first. In the old Core's console, open
+1. In Core's console, look at **Administration → HTTPS and DNS → Advertised addresses**. These are the
+   addresses at which your devices reach Core.
+   - If the list is empty, leave it empty. Only if Core will run in a container with published ports, or
+     behind another port forward, enter the old address and the new one: the new one is that of the
+     machine whose ports are forwarded.
+   - If it lists addresses, add the new one, and leave the old one in for now.
+2. Look at **Administration → Core ports and binds**. If a bind address is set there, Core answers only at
+   that address. Clear the fields, or Core can't start at the new address, or the edge can't reach it. Core
+   then answers on every address of its machine, so check that machine's firewall first. You can set the new
+   address there after the move. If metrics are on, also clear **Settings → Metrics endpoint → Metrics bind
+   address**.
+3. If Core moves to another machine, move its data now. In the old Core's console, open
    **Manage → Backup and recovery**, download a backup, and copy the commands to restore it. Then stop the
    old Core for good, as two Cores with the same key must not run at the same time, and restore the
-   backup on the new machine.
-
-   If you had set Core to answer only at its old address, it can't start at the new one, or the edge
-   can't reach it there. [Isolating Core services](../README.md#isolating-core-services) says how to reset
-   that with `picket-core reset-listeners`.
-2. If Core is in a network behind this gateway, change its new address in the UniFi firewall rule that
+   backup on the new machine. If Core stays on its machine, change the machine's address now and restart
+   Core.
+4. If Core is in a network behind this gateway, change its new address in the UniFi firewall rule that
    lets Core reach its own DNS servers
    ([Core behind the gateway](unifi-dns-redirection.md#administrator-dohdot-bypass-rules)).
-3. Give the edge the new address, then restart it:
+5. Give the edge the new address, then restart it:
 
    ```sh
    /data/picket/bin/current/picket-edge setup --core https://<new IP address>:7443
@@ -34,6 +42,34 @@ Run the `picket-edge` commands as root on the gateway, for example over SSH.
    7443 is the port for edges unless you changed it in Core. `setup` sees that it is the same Core and
    asks nothing. If it does ask whether to trust a key, then
    something else answers at that address: say no, and check the address and the backup.
+6. If **Advertised addresses** lists the old address, open the console at the new address and remove the old
+   one. Until then, devices that look for Core by its name may be sent to the old address.
+
+**If the console answers `unknown Host` at the new address,** that address is missing from **Advertised
+addresses** (step 1). **If Core doesn't start,** or nothing answers at the new address and the firewall of Core's
+machine isn't the reason, it may still have the old bind address (step 2). One command helps with both. Stop
+Core, and run it with the new address and any other address you want to keep, separated by commas. If
+you restored a backup, run it after `recover` and before you start Core. If Core has already failed to start with
+the backup, let it start once more, which brings back what was there before; then stop it, and run `recover`
+again first. With the Debian package:
+
+```sh
+sudo -u picket-core picket-core reset-listeners --data-dir /var/lib/picket-core --web-addresses <new IP address>
+```
+
+In a container, with the data folder and the version of your Core:
+
+```sh
+docker run --rm --network host -v <data-dir>:/var/lib/picket-core picket-core:<version> \
+  reset-listeners --data-dir /var/lib/picket-core --web-addresses <new IP address>
+```
+
+It also puts these settings back to their defaults: Core's names, the web ports, the HTTPS certificate (Core
+uses its own again), metrics and downloads over plain HTTP (both off). Core then listens on every address of
+its machine. The port for edges stays. The command prints the ports; start Core and set again what you had
+changed. More is in [Reaching core through NAT or a port
+forward](../README.md#reaching-core-through-nat-or-a-port-forward-containers-wsl) and
+[Isolating Core services](../README.md#isolating-core-services).
 
 The gateway stays registered in Core, and there is nothing to approve. Only if the backup is older than
 the gateway's registration, approve the gateway again: **UniFi Devices → New gateway**.
