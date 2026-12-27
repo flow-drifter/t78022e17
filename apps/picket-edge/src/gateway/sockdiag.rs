@@ -288,7 +288,10 @@ pub fn owner_of(
         .find(|(local, _)| {
             local.port() == peer.port() && (local.ip() == peer.ip() || picket_api::is_unspecified(local.ip()))
         })
-        .map(|(_, o)| o))
+        .map(|(_, o)| o)
+        // A closed TCP socket has no inode, and a moment later UID 0, root's. One that has only
+        // finished sending keeps both.
+        .filter(|o| o.inode != 0))
 }
 
 /// Every TCP listener and every bound UDP socket of both families: who could be serving DNS on
@@ -451,7 +454,18 @@ mod tests {
                 .unwrap()
                 .expect("the TCP client");
             assert_eq!(o.uid, uid());
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            assert_eq!(
+                owner_of(Transport::Tcp, peer, ours).unwrap(),
+                Some(o),
+                "half closed"
+            );
             drop(client);
+            assert_eq!(
+                owner_of(Transport::Tcp, peer, ours).unwrap(),
+                None,
+                "closed: none"
+            );
         }
     }
 
