@@ -20,7 +20,9 @@ use crate::rule::{PatternForm, PatternSpec, Rule};
 /// every name runs ([`group`]). This bounds what an ordinary name runs. One that a list is made for can
 /// hold many starts, each with its own patterns.
 pub const MAX_ALIKE: usize = 1000;
-const START: usize = 5;
+/// Names written so that they are patterns (`||www.name`) start alike in thousands with fewer bytes. With more, a
+/// list made for one name has more starts to use.
+const START: usize = 8;
 /// The shortest shortcut that keeps a pattern from running for most names.
 const SHORTEST: usize = 3;
 /// What shortcuts are looked for in begins so, for many names.
@@ -219,13 +221,19 @@ mod tests {
         let left_out: Vec<_> = (n + 1..n + 7).map(|i| (i, WorkLimit::Unfiltered)).collect();
         assert_eq!(past(&rules), left_out);
 
-        // Those whose shortcuts have five bytes at their start in common, whatever follows.
+        // Those whose shortcuts have eight bytes at their start in common, whatever follows.
         let mut rules: Vec<Rule> = (0..=n)
-            .map(|i| block(&format!("||track{i:04}*.example^")))
+            .map(|i| block(&format!("||trackers{i:04}*.example^")))
             .collect();
         rules.push(block("||tracing-ads*.example^"));
         rules.push(rule("regex", "/^trackers\\./", Flags::B_EXACT));
         assert_eq!(past(&rules), [(n, WorkLimit::Alike), (n + 2, WorkLimit::Alike)]);
+
+        // Names written as patterns differ within them.
+        let names: Vec<Rule> = (0..3 * n)
+            .map(|i| block(&format!("||www.a{i:04}.example")))
+            .collect();
+        assert_eq!(past(&names), []);
 
         // Addresses of one network start alike too, but none runs for another.
         let addresses: Vec<Rule> = (0..n + 500)
@@ -324,7 +332,7 @@ mod tests {
         ] {
             assert_eq!(of(line), None, "{line}");
         }
-        assert_eq!(of("@@||cdn7*.shop.example^"), Some(b".shop".to_vec()));
+        assert_eq!(of("@@||cdn7*.shop.example^"), Some(b".shop.ex".to_vec()));
         assert_eq!(of("@@||2001:db8::1*2^"), Some(b"2001:db8::1".to_vec()));
     }
 

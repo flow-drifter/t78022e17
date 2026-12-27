@@ -5525,7 +5525,9 @@ async fn patterns_past_a_limit_on_a_lookups_work_are_left_out_everywhere() {
     manual_feed(&c, "honest", json!({})).await;
     manual_feed(&c, "crowd", json!({})).await;
     let lines = |from: usize, to: usize| -> String {
-        (from..to).map(|i| format!("||track{i:04}*.example^\n")).collect()
+        (from..to)
+            .map(|i| format!("||trackers{i:04}*.example^\n"))
+            .collect()
     };
     save(&c, "honest", &lines(0, 10)).await;
     save(&c, "crowd", &lines(10, MAX_ALIKE)).await;
@@ -5582,7 +5584,7 @@ async fn patterns_past_a_limit_on_a_lookups_work_are_left_out_everywhere() {
         (MAX_ALIKE, false),
         (MAX_ALIKE + 29, false),
     ] {
-        let name = format!("track{i:04}x.example");
+        let name = format!("trackers{i:04}x.example");
         let q = Q::name(&name);
         assert_eq!(decide(&b, &pages, &q) == "block", blocked, "{name}");
         assert_eq!(decide_ref(&matcher, &q) == "block", blocked, "{name}");
@@ -5670,7 +5672,7 @@ async fn patterns_past_a_limit_on_a_lookups_work_are_left_out_everywhere() {
     for (honest, crowd, late, title) in [
         (
             lines(0, MAX_ALIKE),
-            alike("banner", 0, MAX_ALIKE + 2),
+            alike("bannerad", 0, MAX_ALIKE + 2),
             lines(MAX_ALIKE, MAX_ALIKE + 3),
             "3 of the 3 pattern rules of feed late have no effect in bundle lim, and 2 of other feeds",
         ),
