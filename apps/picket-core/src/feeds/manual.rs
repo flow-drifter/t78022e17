@@ -1592,45 +1592,53 @@ pub(crate) async fn store_and_check(
     let data_dir = state.data_dir.clone();
     let (f, v) = (feed.to_string(), version.clone());
     let clock = state.clock.clone();
-    // Stored and returned as one string, so the run's `updated_at` equals it.
-    let saved_at = state
-        .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            if let Err(e) = still_current(&tx, &f, &base)? {
-                return Ok(Err(e));
-            }
-            // The file was checked for the bundles that listed the feed then.
-            if crate::config::store::revision(&tx)? != revision {
-                let now = crate::config::store::load_selected(&tx, None, &Default::default())?;
-                if !super::exceptions::same_uses(&model, &now, &f) {
-                    return Ok(Err(SaveError::Edited(
-                        "a block bundle took it in, or its settings changed",
-                    )));
+    let st = state.clone();
+    // The writer finishes the write of a request whose client went away: the run must start then too,
+    // so a task of its own does both.
+    let stored = tokio::spawn(async move {
+        let feed = f.clone();
+        // Stored and returned as one string, so the run's `updated_at` equals it.
+        let saved_at = st
+            .db
+            .write(move |c| {
+                let tx = c.transaction()?;
+                if let Err(e) = still_current(&tx, &f, &base)? {
+                    return Ok(Err(e));
                 }
-            }
-            let now = clock.now();
-            crate::blobs::store_staged(&data_dir, &mut file)?;
-            crate::blobs::register(&tx, &b3, crate::blobs::kind::MANUAL_FILE, size, &crate::util::ts(&now))?;
-            let at = next_saved_at(&tx, now, &f)?;
-            tx.execute(
-                "INSERT INTO manual_files(feed_id, blob, version, saved_at) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(feed_id) DO UPDATE SET blob = excluded.blob, version = excluded.version, saved_at = excluded.saved_at",
-                rusqlite::params![f, b3, v, at],
-            )?;
-            crate::config::journal::record(
-                &tx, now,
-                actor.ip.as_deref(),
-                &actor.source,
-                crate::config::EntityKind::Feed,
-                &f,
-                &serde_json::json!({"op": "update", "file": "saved", "version": v, "size": size}),
-            )?;
-            tx.commit()?;
-            Ok::<_, anyhow::Error>(Ok(at))
-        })
-        .await??;
-    state.feeds.trigger_manual(state, feed);
+                // The file was checked for the bundles that listed the feed then.
+                if crate::config::store::revision(&tx)? != revision {
+                    let now = crate::config::store::load_selected(&tx, None, &Default::default())?;
+                    if !super::exceptions::same_uses(&model, &now, &f) {
+                        return Ok(Err(SaveError::Edited(
+                            "a block bundle took it in, or its settings changed",
+                        )));
+                    }
+                }
+                let now = clock.now();
+                crate::blobs::store_staged(&data_dir, &mut file)?;
+                crate::blobs::register(&tx, &b3, crate::blobs::kind::MANUAL_FILE, size, &crate::util::ts(&now))?;
+                let at = next_saved_at(&tx, now, &f)?;
+                tx.execute(
+                    "INSERT INTO manual_files(feed_id, blob, version, saved_at) VALUES (?1, ?2, ?3, ?4)
+                     ON CONFLICT(feed_id) DO UPDATE SET blob = excluded.blob, version = excluded.version, saved_at = excluded.saved_at",
+                    rusqlite::params![f, b3, v, at],
+                )?;
+                crate::config::journal::record(
+                    &tx, now,
+                    actor.ip.as_deref(),
+                    &actor.source,
+                    crate::config::EntityKind::Feed,
+                    &f,
+                    &serde_json::json!({"op": "update", "file": "saved", "version": v, "size": size}),
+                )?;
+                tx.commit()?;
+                Ok::<_, anyhow::Error>(Ok(at))
+            })
+            .await??;
+        st.feeds.trigger_manual(&st, &feed);
+        Ok::<_, SaveError>(saved_at)
+    });
+    let saved_at = stored.await.map_err(anyhow::Error::from)??;
     Ok(SaveResult {
         version,
         saved_at: Some(saved_at),

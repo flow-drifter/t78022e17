@@ -361,6 +361,34 @@ pub async fn on_write(
     .unwrap();
 }
 
+/// Sends `request` to core's router in this process and drops it as its client going away does, at the
+/// write that sets off `trigger` ([`on_write`]), which then goes on.
+pub async fn gone_in_write(c: &Core, trigger: &'static str, request: reqwest::RequestBuilder) {
+    use tower::ServiceExt as _;
+    let (reached_tx, mut reached) = tokio::sync::mpsc::unbounded_channel::<()>();
+    let (go, held) = std::sync::mpsc::channel::<()>();
+    let held = std::sync::Mutex::new(held);
+    on_write(&c.state.db, trigger, move || {
+        reached_tx.send(()).ok();
+        // Ends as `go` is dropped, for later writes at once.
+        held.lock().unwrap().recv_timeout(Duration::from_secs(30)).ok();
+    })
+    .await;
+    let mut request = http::Request::<reqwest::Body>::try_from(request.build().unwrap()).unwrap();
+    let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 40000));
+    request
+        .extensions_mut()
+        .insert(picket_core::web::protect::PeerAddr(peer));
+    request.extensions_mut().insert(picket_core::web::ConnTls(false));
+    let router = picket_core::web::router(c.state.clone());
+    let request = tokio::spawn(router.oneshot(request.map(axum::body::Body::new)));
+    let at = tokio::time::timeout(Duration::from_secs(30), reached.recv()).await;
+    at.expect("the request gets to its write").unwrap();
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    drop(go);
+}
+
 /// Checks that a queue whose writes fail, counted by `tries`, makes one try per
 /// [`FAILED_WAIT`](picket_core::queues::FAILED_WAIT) of the manual clock `time`, and goes on trying.
 pub async fn one_try_per_wait(time: &picket_core::clock::ManualTime, tries: &std::sync::atomic::AtomicUsize) {

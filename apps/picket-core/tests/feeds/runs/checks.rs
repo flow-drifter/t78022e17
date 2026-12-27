@@ -779,6 +779,42 @@ async fn a_manual_save_whose_run_fails_is_retried() {
     assert_eq!(open_keys(&c, "m"), vec!["dns:example.a"]);
 }
 
+/// A manual save whose client goes away while the database writes it is stored, so its run starts too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_manual_save_whose_client_goes_away_is_run() {
+    let c = core_with(None, None).await;
+    create_feed(
+        &c,
+        json!({"id": "m", "name": "M", "provider": "manual", "format": "plain"}),
+    )
+    .await;
+    common::settled(&c).await;
+    let put = || {
+        ui(&c, Method::PUT, "/feeds/m/file")
+            .header("content-type", "text/plain")
+            .body("a.example\n")
+    };
+    common::gone_in_write(
+        &c,
+        "CREATE TRIGGER saved BEFORE INSERT ON manual_files BEGIN SELECT happened(); END",
+        put(),
+    )
+    .await;
+    wait_until("the saved file's run", || async {
+        runs(&c, "m").await == 1 && !c.state.feeds.is_busy("m")
+    })
+    .await;
+    assert_eq!(open_keys(&c, "m"), vec!["dns:example.a"]);
+    // The same text again changes nothing, and starts no run.
+    let version = get_json(&c, "/feeds/m/file").await["version"].clone();
+    let r = put().base_version(&version).send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let r: Value = r.json().await.unwrap();
+    assert_eq!(r["changed"], false, "{r}");
+    common::settled(&c).await;
+    assert_eq!(runs(&c, "m").await, 1);
+}
+
 /// A request body that sends `first` and then nothing.
 fn stalled_body(first: Vec<u8>) -> reqwest::Body {
     reqwest::Body::wrap_stream(
