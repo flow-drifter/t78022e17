@@ -9,7 +9,7 @@
 //!    The question matches what was sent; nothing trails; at most one OPT, in the additional
 //!    section; at most 8 CNAME/DNAME hops. Where hickory reads data outside its type's format, the
 //!    record makes the answer invalid in any section, kept or not: empty data for a type that
-//!    needs data, an empty TXT, a broken NSEC/NSEC3 type bitmap, and SVCB/HTTPS parameters RFC 9460
+//!    needs data, an empty TXT, a broken NSEC/NSEC3/CSYNC type bitmap, and SVCB/HTTPS parameters RFC 9460
 //!    forbids (§2.2; [`crate::svcb`]). A DNAME target is decoded with hickory's name decoder over
 //!    the record data alone and must be one uncompressed name that fills it. A kept record of a
 //!    type whose data may hold compressed names that hickory doesn't decode makes the answer

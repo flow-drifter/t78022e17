@@ -1395,6 +1395,21 @@ fn kept_records_that_cannot_be_kept() {
     assert!(check(&m, "x.example", 65280).is_ok());
 }
 
+/// An NSEC's data goes to the client as the upstream sent it, its next name in its own case; one
+/// compressed against RFC 4034 §4.1.1 is written out, never as a pointer into another message.
+#[test]
+fn nsec_data_is_copied_as_received() {
+    let bitmap = &nsec("z", &[rtype::A, rtype::NSEC])[n("z").len()..];
+    let whole = [&n("Next.example.com"), bitmap].concat();
+    let pointer = [&b"\x04Next"[..], &ptr(12), bitmap].concat();
+    for data in [&whole, &pointer] {
+        let mut m = Msg::response(ID, "example.com", rtype::NSEC, 0);
+        m.rr(1, &ptr(12), rtype::NSEC, 60, data);
+        let s = check(&m, "example.com", rtype::NSEC).unwrap();
+        assert!(s.wire().ends_with(&whole), "{:02x?}", s.wire());
+    }
+}
+
 /// RFC 4034 §4.1.2: NSEC/NSEC3 type bitmaps are refused unless their window blocks are in
 /// order, 1 to 32 bytes long and fill the data (hickory keeps them unchecked).
 #[test]

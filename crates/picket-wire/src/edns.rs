@@ -9,8 +9,12 @@
 //! Where hickory reads data that isn't in its type's format, [`read_item`] refuses the record
 //! itself, in whatever section it is and whether or not the scrub would keep it (edge.md §7 step
 //! 1, "the formats of the types it knows"): empty data for a type that needs data, an empty TXT,
-//! an NSEC/NSEC3 type bitmap that breaks its framing, and SVCB/HTTPS parameters RFC 9460 forbids
-//! ([`crate::svcb`]).
+//! a type bitmap (NSEC, NSEC3, CSYNC) that breaks its framing, and SVCB/HTTPS parameters RFC 9460
+//! forbids ([`crate::svcb`]).
+//!
+//! Records with a type bitmap are checked here and kept as bytes, never read into a list of the types
+//! the bitmap names: one record can name 65,536, and a query's records are read before the first
+//! limit.
 
 use std::ops::Range;
 
@@ -120,7 +124,9 @@ pub(crate) fn read_item(dec: &mut BinDecoder<'_>) -> Result<Item, ItemError> {
     } else {
         None
     };
-    let rdata = if let Some(raw) = alias {
+    let rdata = if matches!(rtype, rtype::NSEC | rtype::NSEC3 | rtype::CSYNC) {
+        bitmap_rdata(dec, rtype, usize::from(rdlen))?
+    } else if let Some(raw) = alias {
         // AliasMode: its structure is checked and its bytes kept as received, never handed to
         // hickory's parameter decoder (RFC 9460 §2.4.2; crate::svcb).
         match crate::svcb::alias(raw) {
@@ -147,23 +153,20 @@ pub(crate) fn read_item(dec: &mut BinDecoder<'_>) -> Result<Item, ItemError> {
     } else {
         match RData::read(dec, record_type, Restrict::new(rdlen)) {
             Ok(d) => d,
-            Err(_) if matches!(rtype, rtype::NSEC3 | rtype::NSEC3PARAM) => {
+            Err(_) if rtype == rtype::NSEC3PARAM => {
                 let at = u16::try_from(rdata_at).map_err(|_| ItemError::Decode)?;
                 let mut raw = dec.clone(at);
                 let data = raw
                     .read_slice(usize::from(rdlen))
                     .map_err(|_| ItemError::Decode)?
-                    .unverified(/*checked by nsec3_unknown_values*/);
-                let opaque = nsec3_unknown_values(rtype, data).ok_or(ItemError::BadRdata)?;
+                    .unverified(/*checked by nsec3param_unknown_values*/);
+                let opaque = nsec3param_unknown_values(data).ok_or(ItemError::BadRdata)?;
                 *dec = raw;
                 opaque
             }
             Err(_) => return Err(ItemError::BadRdata),
         }
     };
-    if matches!(rtype, rtype::NSEC | rtype::NSEC3) && !type_bitmap_ok(dec, rdata_at, rtype, rdlen) {
-        return Err(ItemError::BadRdata);
-    }
     if let RData::SVCB(s) | RData::HTTPS(HTTPS(s)) = &rdata {
         let at = u16::try_from(rdata_at).map_err(|_| ItemError::Decode)?;
         let raw = dec
@@ -180,69 +183,83 @@ pub(crate) fn read_item(dec: &mut BinDecoder<'_>) -> Result<Item, ItemError> {
     Ok(Item::Record(ReadRecord { rec, rtype, class }))
 }
 
-/// NSEC3 or NSEC3PARAM data hickory refused only for its hash algorithm or flags, kept as opaque
-/// bytes. hickory 0.26 knows only hash algorithm 1 and refuses undefined flag bits, but a
-/// validator ignores such records (RFC 5155 §8.1, §8.2, §4.1.2) and a forwarder passes them
-/// through (RFC 3597). The format is still checked: a copy with algorithm 1 and no flags must
-/// decode, filling the data exactly, so data refused for its format is refused again. The data
-/// holds no names, so the bytes are safe to copy. `None` when the data is malformed.
-fn nsec3_unknown_values(rtype: u16, data: &[u8]) -> Option<RData> {
+/// NSEC3PARAM data hickory refused only for its hash algorithm or flags, kept as opaque bytes.
+/// hickory 0.26 knows only hash algorithm 1 and refuses undefined flag bits, but a validator
+/// ignores such records (RFC 5155 §8.1, §8.2, §4.1.2) and a forwarder passes them through (RFC
+/// 3597). The format is still checked: a copy with algorithm 1 and no flags must decode, filling
+/// the data exactly, so data refused for its format is refused again. The data holds no names, so
+/// the bytes are safe to copy. `None` when the data is malformed.
+fn nsec3param_unknown_values(data: &[u8]) -> Option<RData> {
     let mut copy = data.to_vec();
     *copy.first_mut()? = 1;
     *copy.get_mut(1)? = 0;
     let len = u16::try_from(copy.len()).ok()?;
     let mut d = BinDecoder::new(&copy);
-    RData::read(&mut d, RecordType::from(rtype), Restrict::new(len)).ok()?;
+    RData::read(&mut d, RecordType::NSEC3PARAM, Restrict::new(len)).ok()?;
     if !d.is_empty() {
         return None;
     }
     Some(RData::Unknown {
-        code: RecordType::from(rtype),
+        code: RecordType::NSEC3PARAM,
         rdata: NULL::with(data.to_vec()),
     })
 }
 
-/// RFC 4034 §4.1.2 / RFC 5155 §3.2.1: the type bitmap of an NSEC or NSEC3 record hickory
-/// decoded is window blocks in increasing order, each with a length of 1 to 32 that its bytes
-/// fill exactly. hickory keeps the bitmap's original bytes without checking that framing.
-fn type_bitmap_ok(dec: &BinDecoder<'_>, rdata_at: usize, rtype: u16, rdlen: u16) -> bool {
-    let Ok(at) = u16::try_from(rdata_at) else {
-        return false;
-    };
-    let mut d = dec.clone(at);
-    let fixed = if rtype == rtype::NSEC {
-        // The next owner name, read as hickory read it.
-        if Name::read(&mut d).is_err() {
-            return false;
+/// Reads the `rdlen` bytes of an NSEC, NSEC3 or CSYNC record's data at the decoder's position and
+/// checks its type bitmap's framing ([`type_bitmap_ok`]). NSEC3's hash algorithm and flags may have
+/// any value: a validator ignores a record whose values it doesn't know (RFC 5155 §8.1, §8.2), and
+/// a forwarder passes it through. The bytes are kept as received, except that an NSEC's next name
+/// is written out if it was compressed, which RFC 4034 §4.1.1 forbids: a pointer would point into
+/// the upstream's message.
+fn bitmap_rdata(dec: &mut BinDecoder<'_>, rtype: u16, rdlen: usize) -> Result<RData, ItemError> {
+    let start = dec.index();
+    let mut data = Vec::new();
+    if rtype == rtype::NSEC {
+        let next = Name::read(dec).map_err(|_| ItemError::BadRdata)?;
+        data.reserve(rdlen);
+        for label in next.iter() {
+            data.push(u8::try_from(label.len()).map_err(|_| ItemError::BadRdata)?);
+            data.extend_from_slice(label);
         }
-        d.index().saturating_sub(rdata_at)
-    } else {
-        // Hash algorithm, flags, iterations, salt, hash.
-        let Ok(head) = d.read_slice(4) else {
-            return false;
-        };
-        let _ = head;
-        let Ok(salt_len) = d.read_u8() else {
-            return false;
-        };
-        if d.read_slice(usize::from(salt_len.unverified())).is_err() {
-            return false;
-        }
-        let Ok(hash_len) = d.read_u8() else {
-            return false;
-        };
-        if d.read_slice(usize::from(hash_len.unverified())).is_err() {
-            return false;
-        }
-        d.index().saturating_sub(rdata_at)
+        data.push(0);
+    }
+    let rest = rdlen
+        .checked_sub(dec.index().saturating_sub(start))
+        .ok_or(ItemError::BadRdata)?;
+    let rest = dec
+        .read_slice(rest)
+        .map_err(|_| ItemError::BadRdata)?
+        .unverified(/*checked below*/);
+    let bitmap = match rtype {
+        rtype::NSEC => Some(rest),
+        // Hash algorithm, flags and iterations (4 bytes), then the salt and the hash, each after
+        // its length.
+        rtype::NSEC3 => rest.get(4..).and_then(after_counted).and_then(after_counted),
+        // CSYNC (RFC 7477 §2.1.1): the serial and the flags. An undefined flag in their low byte is
+        // refused.
+        _ => rest
+            .split_at_checked(6)
+            .and_then(|(head, bitmap)| matches!(head, [.., 0..=3]).then_some(bitmap)),
     };
-    let Some(len) = usize::from(rdlen).checked_sub(fixed) else {
-        return false;
-    };
-    let Ok(bitmap) = d.read_slice(len) else {
-        return false;
-    };
-    let bitmap = bitmap.unverified();
+    if !bitmap.is_some_and(type_bitmap_ok) {
+        return Err(ItemError::BadRdata);
+    }
+    data.extend_from_slice(rest);
+    Ok(RData::Unknown {
+        code: RecordType::from(rtype),
+        rdata: NULL::with(data),
+    })
+}
+
+/// What follows a field that starts with its length in one byte.
+fn after_counted(data: &[u8]) -> Option<&[u8]> {
+    let (len, rest) = data.split_first()?;
+    rest.get(usize::from(*len)..)
+}
+
+/// RFC 4034 §4.1.2 / RFC 5155 §3.2.1: a type bitmap is window blocks in increasing order, each
+/// with a length of 1 to 32 that its bytes fill exactly.
+fn type_bitmap_ok(bitmap: &[u8]) -> bool {
     let mut rest = bitmap;
     let mut last: Option<u8> = None;
     while let [window, blen, tail @ ..] = rest {
