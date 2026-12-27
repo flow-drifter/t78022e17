@@ -3024,7 +3024,7 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   margin-right: 4px;
   font-weight: 600;
 }
-:is(.editor, .inline-edit, .profile-check) input:not([type="checkbox"], [type="radio"]) {
+:is(.editor, .inline-edit, .profile-check, .live-card) input:not([type="checkbox"], [type="radio"]) {
   width: 100%;
   height: 35px;
   padding: 0 10px;
@@ -3034,7 +3034,7 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   color: var(--text);
   font-weight: 440;
 }
-:is(.editor, .inline-edit, .profile-check) input:focus-visible {
+:is(.editor, .inline-edit, .profile-check, .live-card) input:focus-visible {
   outline: 1px solid var(--blue);
 }
 :is(.editor, .inline-edit) input[type="checkbox"] {
