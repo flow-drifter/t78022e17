@@ -35,6 +35,88 @@ where
     );
 }
 
+/// A request with a field or a parameter core doesn't know is refused: a misspelt check would be
+/// skipped, and a misspelt part of the request left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_with_an_unknown_field_are_refused() {
+    let c = core().await;
+    let send = async |method, path: &str, body: &Value| {
+        let r = ui(&c, method, path).json(body).send().await.unwrap();
+        (r.status(), r.text().await.unwrap())
+    };
+    for (path, body, field) in [
+        (
+            "/feed-providers/p/files",
+            json!({"file": "f", "version": "1"}),
+            "version",
+        ),
+        (
+            "/feed-providers/p/files/probe",
+            json!({"files": ["f"], "version": "1"}),
+            "version",
+        ),
+        (
+            "/feed-providers/p/files/apply",
+            json!({"delete": ["f"]}),
+            "delete",
+        ),
+        (
+            "/feed-providers/p/files/apply",
+            json!({"add": [{"file": "f", "bundle": ["b"]}]}),
+            "bundle",
+        ),
+        (
+            "/feed-providers/p/discoveries/review",
+            json!({"feeds": ["f"], "action": "keep", "version": "1"}),
+            "version",
+        ),
+        ("/edges/e/flush", json!({"provider_id": "q9"}), "provider_id"),
+    ] {
+        let (st, text) = send(Method::POST, path, &body).await;
+        assert!(st.is_client_error(), "{path}: {st} {text}");
+        assert!(
+            text.contains(&format!("unknown field `{field}`")),
+            "{path}: {text}"
+        );
+    }
+    // Beside the bundle to add to, not only beside the action.
+    let nested = json!({"feeds": ["f"], "action": {"add_to_bundle": "b", "source_version": "1"}});
+    let (st, text) = send(Method::POST, "/feed-providers/p/discoveries/review", &nested).await;
+    assert!(
+        st.is_client_error() && text.contains("ReviewAction"),
+        "{st} {text}"
+    );
+    let (st, text) = send(Method::PUT, "/secrets/s", &json!({"value": "v", "text": "v"})).await;
+    assert!(
+        st.is_client_error() && text.contains("unknown field `text`"),
+        "{st} {text}"
+    );
+    // What core gives of a bundle and a zone is a body it takes, and the save's checks still work.
+    let zone = json!({"id": "z", "zone": "corp.example", "group": "cloudflare", "fallback": "default"});
+    let (st, text) = send(Method::POST, "/forward-zones", &zone).await;
+    assert_eq!(st, StatusCode::CREATED, "{text}");
+    for path in ["/bundles/block-common", "/forward-zones/z"] {
+        let (_, body) = get(&c, path).await;
+        let (st, text) = send(Method::PUT, path, &body).await;
+        assert_eq!(st, StatusCode::OK, "{path}: {text}");
+        assert_eq!(get(&c, path).await.1, body, "{path}");
+    }
+    let path = "/bundles/block-common";
+    let (_, body) = get(&c, path).await;
+    let revision = body["revision"].as_str().unwrap();
+    let (st, text) = send(Method::PUT, &format!("{path}?base={revision}"), &body).await;
+    assert!(
+        st.is_client_error() && text.contains("unknown field `base`"),
+        "{st} {text}"
+    );
+    let known = format!("{path}?base_revision={revision}&review_broad=true&accept_subdomains={revision}");
+    let (st, text) = send(Method::PUT, &known, &body).await;
+    assert_eq!(st, StatusCode::OK, "{text}");
+    let other = "0".repeat(32);
+    let (st, text) = send(Method::PUT, &format!("{path}?base_revision={other}"), &body).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{text}");
+}
+
 fn enc(s: &str) -> String {
     s.replace(':', "%3A").replace('+', "%2B")
 }

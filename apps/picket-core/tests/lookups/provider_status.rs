@@ -458,7 +458,7 @@ async fn flush_confirmation_auth_alerts_scopes_scores_and_log_filter() {
         })
         .await;
     let r = ui(&c, Method::POST, &format!("/edges/{}/flush", edge.id))
-        .json(&json!({"kind": "lookups", "provider": "sync1"}))
+        .json(&json!({"provider": "sync1"}))
         .send()
         .await
         .unwrap();

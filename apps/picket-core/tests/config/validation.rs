@@ -162,6 +162,80 @@ fn a_bundle_feed_names_its_feed_and_nothing_unknown() {
     );
 }
 
+/// A misspelt field of a bundle or a forward zone is refused, as it would take its default: a block
+/// bundle for an allow one, or no fallback. What core gives of one is accepted back.
+#[test]
+fn a_bundle_and_a_zone_refuse_unknown_fields() {
+    let mut c = Cfg::new();
+    let zone = json!({"id": "z", "zone": "corp.example", "group": "cloudflare", "fallback": "default"});
+    for (kind, id, good, wrong) in [
+        (
+            EntityKind::Bundle,
+            "b",
+            json!({"id": "b", "name": "b", "purpose": "allow", "hot_max_mib": null}),
+            "kind",
+        ),
+        (EntityKind::ForwardZone, "z", zone, "fall_back"),
+    ] {
+        let mut bad = good.clone();
+        bad[wrong] = json!("allow");
+        let refused = |r: Result<store::Outcome, CoreError>| match r {
+            Err(CoreError::Invalid(m)) => assert!(m.contains(&format!("unknown field `{wrong}`")), "{m}"),
+            other => panic!("{wrong}: {other:?}"),
+        };
+        refused(c.create(kind, bad.clone()));
+        c.ok(kind, good);
+        let stored = |c: &Cfg| {
+            let m = c.model();
+            match kind {
+                EntityKind::Bundle => serde_json::to_value(&m.bundles[id]).unwrap(),
+                _ => serde_json::to_value(&m.forward_zones[id]).unwrap(),
+            }
+        };
+        let before = stored(&c);
+        refused(c.update(kind, id, bad));
+        assert_eq!(stored(&c), before, "unchanged");
+        c.update(kind, id, before.clone()).unwrap();
+        assert_eq!(stored(&c), before);
+    }
+}
+
+/// Every kind of entity refuses a field it doesn't know, so that a misspelt one can't take its default.
+/// A secret has an endpoint of its own, in `requests_with_an_unknown_field_are_refused`.
+#[test]
+fn every_entity_refuses_an_unknown_field() {
+    let mut c = Cfg::new();
+    let refused = |what: &str, r: Result<(), CoreError>| match r {
+        Err(CoreError::Invalid(m)) => assert!(m.contains("unknown"), "{what}: {m}"),
+        other => panic!("{what}: {other:?}"),
+    };
+    use EntityKind::*;
+    // First in the body, so that nothing missing is named before it.
+    let body = json!({"a_misspelt_field": 1, "id": "x", "name": "x"});
+    for kind in [
+        Edge,
+        Profile,
+        Upstream,
+        UpstreamGroup,
+        Proxy,
+        SqsQueue,
+        TrustStore,
+        ForwardZone,
+        FeedProvider,
+        Feed,
+        Bundle,
+        LookupProvider,
+    ] {
+        // A new kind belongs in the list above.
+        match kind {
+            Edge | Profile | Upstream | UpstreamGroup | Proxy | SqsQueue | TrustStore | ForwardZone
+            | FeedProvider | Feed | Bundle | LookupProvider | Secret | Settings => {}
+        }
+        refused(kind.as_str(), c.create(kind, body.clone()).map(drop));
+    }
+    refused("settings", c.settings(json!({"a_misspelt_field": 1})));
+}
+
 #[test]
 fn trial_bundles() {
     let mut c = Cfg::new();

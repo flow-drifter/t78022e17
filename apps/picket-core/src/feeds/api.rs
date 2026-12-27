@@ -2654,6 +2654,7 @@ pub(super) fn check_source_version(
 
 /// **Add as feed**: a file to add to the provider's `files`, with the settings of its feed.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct AddFile {
     pub file: String,
     /// Feed settings. A setting left out takes the module's default (`download-modules`
@@ -2772,6 +2773,7 @@ async fn add_as_feed(
 
 /// Request body for `POST /feed-providers/{id}/files/probe`.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ProbeFilesRequest {
     pub files: Vec<String>,
     /// Optional `source_version` from the provider's listing or status; refused (`409 source_changed`)
@@ -2856,6 +2858,7 @@ async fn probe_provider_files(
 
 /// One file to add in `POST /feed-providers/{id}/files/apply`.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ApplyFileAdd {
     pub file: String,
     /// Optional explicit format (required when content detection is ambiguous or empty).
@@ -2871,6 +2874,7 @@ pub struct ApplyFileAdd {
 
 /// Atomic batch Files mutation request (`POST /feed-providers/{id}/files/apply`).
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ApplyFilesRequest {
     #[serde(default)]
     pub add: Vec<ApplyFileAdd>,

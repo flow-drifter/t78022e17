@@ -1373,7 +1373,7 @@ async fn dns_only_changes_keep_full_profile_list_unchanged() {
         &c,
         "forward-zones",
         "fz-tracker",
-        json!({"id": "fz-tracker", "name": "fz-tracker", "zone": "tracker.example", "group": "g-lan"}),
+        json!({"id": "fz-tracker", "zone": "tracker.example", "group": "g-lan"}),
     )
     .await;
     let (_, mut p) = get(&c, "/profiles/default").await;

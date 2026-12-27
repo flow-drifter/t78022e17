@@ -265,8 +265,9 @@ impl IntentSaveQuery {
     }
 }
 
-/// `PUT bundles/{id}`'s query string.
+/// `PUT bundles/{id}`'s query string. A misspelt check would be skipped, so an unknown name is refused.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct BundleSaveQuery {
     /// The `revision` of the bundle (`GET bundles/{id}`) the body was composed from. The save is
     /// refused with `409 intent_changed` unless the bundle still has it, so nothing written since
@@ -276,17 +277,22 @@ pub struct BundleSaveQuery {
     /// Refuse the save with `409 broad_blocks_review` when members or rule types it adds to a
     /// block bundle would make blocks of a whole top-level domain, a public suffix or most names
     /// effective, `details` naming them. Send it again without this once they are reviewed.
-    #[serde(default, deserialize_with = "query_flag")]
+    #[serde(default)]
     pub review_broad: bool,
-    #[serde(flatten)]
-    pub accept: AcceptQuery,
+    /// Feeds that read bare names, or `$all`, `$document` and `$popup` rules in DNS, with their subdomains may let those through in the allow bundles
+    /// and lookup exclusions this save puts them in: `details.accept` of the `409
+    /// subdomains_review` that named the feeds, their new places and some of the names. Without it
+    /// such a save is refused with that, and again when it opens others than those named.
+    // Not a flattened `AcceptQuery`: serde doesn't support that with `deny_unknown_fields`.
+    #[schemars(regex(pattern = REVISION_PATTERN))]
+    pub accept_subdomains: Option<String>,
 }
 
 impl BundleSaveQuery {
     pub(crate) fn opts(&self) -> ApiResult<crate::config::SaveOpts> {
         Ok(crate::config::SaveOpts {
             base_revision: parse_revision("base_revision", self.base_revision.as_deref())?,
-            accept_subdomains: self.accept.parse()?,
+            accept_subdomains: crate::feeds::attach::Accept::parse(self.accept_subdomains.as_deref())?,
             ..Default::default()
         })
     }
@@ -307,13 +313,6 @@ impl AcceptQuery {
     pub(crate) fn parse(&self) -> ApiResult<crate::feeds::attach::Accept> {
         crate::feeds::attach::Accept::parse(self.accept_subdomains.as_deref())
     }
-}
-
-// serde(flatten) passes URL query values through as text.
-fn query_flag<'de, D: serde::Deserializer<'de>>(value: D) -> Result<bool, D::Error> {
-    String::deserialize(value)?
-        .parse()
-        .map_err(serde::de::Error::custom)
 }
 
 fn affects_crosscheck_independence(kind: EntityKind) -> bool {
@@ -864,6 +863,7 @@ pub struct RequestMade {
 
 /// `POST edges/{id}/flush`: flush the DNS cache, or one lookup provider's RAM tier.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct FlushRequest {
     /// A lookup provider id: flush its RAM tier on this edge; left out: the DNS cache.
     #[serde(default)]
