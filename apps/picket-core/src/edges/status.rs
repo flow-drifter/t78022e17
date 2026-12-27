@@ -2838,14 +2838,10 @@ fn known_since(state: &AppState, edge: &str, created: Option<&str>) -> Option<to
     known.note(&key, true, state.clock.instant())
 }
 
-/// A-51: while `edge` is offline, the time `edge_offline`'s delay is counted from
-/// ([`last_seen`], as the watcher counts it), and that delay in seconds.
-pub fn offline_accounting(
-    state: &AppState,
-    edge: &str,
-    created: Option<&str>,
-    now: Timestamp,
-) -> (Option<Timestamp>, u64) {
+/// While `edge` is offline, the time `edge_offline`'s delay is counted from ([`last_seen`], as the
+/// watcher counts it), and that delay in seconds. It reads the clock itself, as a caller's time can be
+/// from before a wait: whoever shows whether the edge is online goes by this.
+pub fn offline_accounting(state: &AppState, edge: &str, created: Option<&str>) -> (Option<Timestamp>, u64) {
     let live = state.edges.hub.live(edge);
     let after = state
         .settings()
@@ -2853,10 +2849,9 @@ pub fn offline_accounting(
         .threshold(crate::alerts::delayed::EDGE_OFFLINE)
         .as_secs();
     let core_started = state.edges.core_started_at(&state.clock);
+    let now = state.clock.now();
     let since = (!online(&live, core_started, now)).then(|| {
-        // Both clocks read together: `now` can be from before a wait.
         let known = known_since(state, edge, created);
-        let now = state.clock.now();
         let known = crate::clock::held_since(known, state.clock.instant(), now).unwrap_or(now);
         last_seen(&live, known, core_started, now)
     });
@@ -3143,24 +3138,22 @@ const MAX_TLS_REFUSED_PER_TICK: i64 = 200;
 /// Decided on the writer against the live copy there, so a hello or heartbeat that committed
 /// first (it updates the live copy right after its commit) wins.
 async fn offline_tick(
-    state: &AppState,
+    state: &SharedState,
     edge: &str,
     name: &str,
     created: Option<String>,
     threshold: Duration,
 ) -> CoreResult<()> {
-    let hub = state.edges.hub.clone();
-    let alerts = state.alerts.clone();
-    let clock = state.clock.clone();
-    let core_started = state.edges.core_started_at(&state.clock);
+    let s = state.clone();
     let known = known_since(state, edge, created.as_deref());
     let (edge, name) = (edge.to_string(), name.to_string());
     let ch = state
         .db
         .write(move |c| {
-            let live = hub.live(&edge);
-            let now = clock.now();
-            let known = crate::clock::held_since(known, clock.instant(), now).unwrap_or(now);
+            let live = s.edges.hub.live(&edge);
+            // Read together: the clock may have stepped while this write waited.
+            let (now, core_started) = (s.clock.now(), s.edges.core_started_at(&s.clock));
+            let known = crate::clock::held_since(known, s.clock.instant(), now).unwrap_or(now);
             let seen = last_seen(&live, known, core_started, now);
             let offline = !online(&live, core_started, now);
             let spec = RaiseSpec::new(
@@ -3172,10 +3165,17 @@ async fn offline_tick(
             )
             .edge(&edge);
             let tx = c.transaction()?;
+            // `known` is of the edge added then, not of one created again with its id since.
+            let same = tx
+                .prepare_cached("SELECT 1 FROM edges WHERE id = ?1 AND created_at IS ?2")?
+                .exists(params![edge, created])?;
             let mut ch = Changes::default();
-            alerts.condition_in(&tx, &spec, offline.then_some(seen), threshold, now, &mut ch)?;
+            if same {
+                s.alerts
+                    .condition_in(&tx, &spec, offline.then_some(seen), threshold, now, &mut ch)?;
+            }
             tx.commit()?;
-            alerts.committed(&ch);
+            s.alerts.committed(&ch);
             Ok::<_, CoreError>(ch)
         })
         .await?;
@@ -3559,11 +3559,11 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
             }
         })
         .collect();
-    let (offline_since, alert_after_s) = offline_accounting(state, edge, def.created_at.as_deref(), now);
+    let (offline_since, alert_after_s) = offline_accounting(state, edge, def.created_at.as_deref());
     Ok(EdgeStatusView {
         edge: edge.to_string(),
         name: def.name.clone(),
-        online: online(&live, state.edges.core_started_at(&state.clock), now),
+        online: offline_since.is_none(),
         last_seen: live.last_seen.map(|t| crate::util::ts(&t)),
         offline_since: offline_since.map(|t| crate::util::ts(&t)),
         alert_after_s,

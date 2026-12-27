@@ -803,9 +803,11 @@ pub struct StatusSummary {
 /// Every registered edge's status, from `edge_status`; whether it is online as its own page and the
 /// `edge_offline` alert say ([`status::online`]).
 pub async fn statuses(state: &crate::state::AppState) -> CoreResult<Vec<StatusSummary>> {
-    let (db, hub, now) = (&state.db, state.edges.hub.clone(), state.clock.now());
+    let (db, hub, clock) = (&state.db, state.edges.hub.clone(), state.clock.clone());
     let core_started = state.edges.core_started_at(&state.clock);
     db.read(move |c| {
+        // Read here: the wait for the database can be long.
+        let now = clock.now();
         let mut st = c.prepare(
             "SELECT e.id, s.last_seen, s.conditions_json, s.edge_version,
                     s.guard_state, s.guard_installed, s.guard_mode, s.guard_version,

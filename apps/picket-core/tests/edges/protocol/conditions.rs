@@ -291,21 +291,44 @@ async fn a_new_edge_has_its_whole_delay_after_a_clock_step() {
     }
 }
 
-/// A page can read the clock and then wait for the database: since when an edge is offline doesn't
-/// depend on that.
+/// The watcher can wait for the database after it read the edges. One deleted meanwhile and created again
+/// with its id has its own whole delay.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_slow_read_moves_no_edges_offline_time() {
+async fn an_edge_created_again_has_its_own_delay() {
     let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
     let c = common::start_core_at(plain(), &time).await;
     let a = FakeEdge::registered(&c, "edge-a").await;
-    c.state.edges.hub.update_live(&a.id, |l| {
-        l.last_seen = Some(time.now());
-        l.last_seen_mono = tokio::time::Instant::now().checked_sub(Duration::from_secs(120));
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    time.advance(Duration::from_secs(301));
+
+    let (writing, started) = tokio::sync::oneshot::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (id, created, db) = (a.id.clone(), time.now().to_string(), c.state.db.clone());
+    let again = tokio::spawn(async move {
+        db.write(move |c| {
+            writing.send(()).unwrap();
+            wait.recv()?;
+            c.execute("UPDATE edges SET created_at = ?2 WHERE id = ?1", [id, created])?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
     });
-    let read_before = time.now() - jiff::SignedDuration::from_mins(10);
-    let (since, _) = picket_core::edges::status::offline_accounting(&c.state, &a.id, None, read_before);
-    let ago = (time.now() - since.expect("offline")).as_secs();
-    assert!((120..180).contains(&ago), "{ago} s ago");
+    started.await.unwrap();
+    let (state, queued) = (c.state.clone(), c.state.db.pending_writes());
+    let round = tokio::spawn(async move { picket_core::edges::status::watch_once(&state).await });
+    // It has read the edges and waits for the writer.
+    let waits = || async { c.state.db.pending_writes() > queued };
+    common::wait::poll("the watcher's write", waits).await;
+    go.send(()).unwrap();
+    again.await.unwrap().unwrap();
+    round.await.unwrap().unwrap();
+    let offline = format!("edge_offline:{}", a.id);
+    assert!(!alert_open(&c, &offline).await, "that was the edge before it");
+
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    time.advance(Duration::from_secs(301));
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    assert!(alert_open(&c, &offline).await, "its own delay is over");
 }
 
 /// A session outlives a rename: an alert its next heartbeat raises has the edge's new name.
