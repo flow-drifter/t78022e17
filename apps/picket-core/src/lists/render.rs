@@ -782,6 +782,14 @@ pub fn breaks_line(rule: &str) -> bool {
     rule.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
 }
 
+/// How many of a list's `lines` its text `before` doesn't have, and how many of that text's rules
+/// are gone. A list has no line twice.
+pub fn changed(before: &str, lines: &[Arc<str>]) -> (usize, usize) {
+    let mut before: HashSet<&str> = before.lines().filter(|l| !l.starts_with('!')).collect();
+    let added = lines.iter().filter(|l| !before.remove(&***l)).count();
+    (added, before.len())
+}
+
 /// The whole list text.
 pub fn text(title: &str, at: jiff::Timestamp, lines: &[Arc<str>]) -> String {
     let mut s = header(title, at);
@@ -873,6 +881,23 @@ mod tests {
             &[src("b", "f1", "||x.example/a"), src("b", "f1", "@@||x.example/a")],
         );
         assert!(out.warnings.is_empty());
+    }
+
+    #[test]
+    fn a_rebuilt_list_counts_what_came_and_went() {
+        let lines = |rules: &[&str]| -> Vec<Arc<str>> { rules.iter().map(|r| (*r).into()).collect() };
+        let before = text(
+            "T",
+            jiff::Timestamp::UNIX_EPOCH,
+            &lines(&["||a^", "||b^", "||c^"]),
+        );
+        assert_eq!(changed("", &lines(&["||a^", "||b^"])), (2, 0));
+        assert_eq!(changed(&before, &lines(&["||c^", "||a^", "||b^"])), (0, 0));
+        assert_eq!(
+            changed(&before, &lines(&["||b^", "||d^", "||e^", "||f^"])),
+            (3, 2)
+        );
+        assert_eq!(changed(&before, &[]), (0, 3));
     }
 
     #[test]

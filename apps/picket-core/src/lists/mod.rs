@@ -1320,17 +1320,8 @@ async fn write_lists(
         let (title, lines) = (l.title, l.lines);
         let (added, removed_n, b3, stat) =
             tokio::task::spawn_blocking(move || -> Result<(usize, usize, String, Option<VerifiedFull>)> {
-                let mut previous: HashSet<String> = std::fs::read_to_string(&path)
-                    .map(|t| {
-                        t.lines()
-                            .filter(|x| !x.starts_with('!'))
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                // A list has no line twice.
-                let added = lines.iter().filter(|x| !previous.remove(&***x)).count();
-                let removed_n = previous.len();
+                let previous = std::fs::read_to_string(&path).unwrap_or_default();
+                let (added, removed_n) = render::changed(&previous, &lines);
                 drop(previous);
                 let bytes = render::text(&title, at, &lines).into_bytes();
                 let gz = {
