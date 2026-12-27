@@ -1184,6 +1184,39 @@ mod tests {
         assert!((1..=64 * 1024).contains(&given), "{given} bytes are held");
     }
 
+    /// With no room left for unread chunks, a client that reads still gets its file: the server gives
+    /// each chunk's room back as it writes the chunk.
+    #[tokio::test]
+    async fn a_download_goes_on_while_others_leave_everything_unread() {
+        const LEN: usize = 1024 * 1024;
+        let _alone = download::FILLS_UNREAD.lock().await;
+        let _all = download::UNREAD.clone().acquire_many_owned(4096).await.unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let stop = tokio_util::sync::CancellationToken::new();
+        let router = Router::new().route(
+            "/",
+            get(|| async {
+                let file = tempfile::tempfile().unwrap();
+                file.set_len(LEN as u64).unwrap();
+                download::file_body(file, None).unwrap().0
+            }),
+        );
+        let _h = serve_with(listener, None, router, stop.clone(), ServeLimits::default());
+        // It only fails if another test has set it.
+        drop(rustls::crypto::aws_lc_rs::default_provider().install_default());
+        let client = || {
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(Duration::from_secs(60))
+        };
+        for client in [client().http1_only(), client().http2_prior_knowledge()] {
+            let r = client.build().unwrap().get(&url).send().await.unwrap();
+            assert_eq!(r.bytes().await.unwrap().len(), LEN);
+        }
+        stop.cancel();
+    }
+
     /// A page may ask for more at once than a connection's streams: the rest waits its turn, and none
     /// fails.
     #[tokio::test]

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use axum::body::Body;
 use bytes::Bytes;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 /// How long any file download may take, besides the time its size allows ([`MIN_RATE`]).
 const FILE_GRACE: Duration = Duration::from_secs(60);
@@ -21,6 +21,34 @@ const FILE_GRACE: Duration = Duration::from_secs(60);
 const MIN_RATE: u64 = 8_000;
 /// Bytes read from a file at a time.
 const FILE_CHUNK: usize = 4 * 1024;
+/// Chunks of files that core holds for clients that haven't taken them, all downloads together: 16 MiB.
+/// Each download may hold one more, so none ever waits for another's client.
+const MAX_UNREAD: usize = 4096;
+
+/// The room for [`MAX_UNREAD`] chunks. Clients need no sign-in for a list, and may leave many unread.
+pub(super) static UNREAD: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(MAX_UNREAD)));
+
+/// A chunk of a file, which gives its room back once it is written to the client or dropped.
+struct Chunk {
+    bytes: Vec<u8>,
+    _room: OwnedSemaphorePermit,
+}
+
+impl AsRef<[u8]> for Chunk {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+/// Room for a download's next chunk: its `own`, else some of [`UNREAD`], else its own once its client
+/// has taken that chunk.
+async fn room_for(own: &Arc<Semaphore>) -> std::io::Result<OwnedSemaphorePermit> {
+    let free = own.clone().try_acquire_owned();
+    match free.or_else(|_| UNREAD.clone().try_acquire_owned()) {
+        Ok(room) => Ok(room),
+        Err(_) => own.clone().acquire_owned().await.map_err(std::io::Error::other),
+    }
+}
 
 /// What a [`body`] is written to. Dropping it without [`BodyWriter::finish`] fails the response.
 pub struct BodyWriter {
@@ -110,7 +138,7 @@ fn shared(file: File, meta: &std::fs::Metadata) -> Arc<File> {
 
 /// The first `len` bytes of `file` (all of it for `None`) and their count, read a small chunk at a
 /// time as the client takes them (a client may open thousands of downloads), for at most the time
-/// their count allows.
+/// their count allows. What clients leave unread is bounded ([`UNREAD`]).
 pub fn file_body(file: File, len: Option<u64>) -> std::io::Result<(Body, u64)> {
     let meta = file.metadata()?;
     let len = len.unwrap_or(meta.len());
@@ -118,21 +146,23 @@ pub fn file_body(file: File, len: Option<u64>) -> std::io::Result<(Body, u64)> {
     let (writer, body) = body(1);
     let limit = FILE_GRACE + Duration::from_secs(len / MIN_RATE);
     tokio::spawn(async move {
+        let own = Arc::new(Semaphore::new(1));
         let send = async {
             let mut at = 0;
             while at < len {
                 // A chunk is read only once there is room for it.
-                let Ok(room) = writer.tx.reserve().await else {
+                let Ok(slot) = writer.tx.reserve().await else {
                     return Ok(false);
                 };
+                let room = room_for(&own).await?;
                 let mut chunk = vec![0; FILE_CHUNK.min(usize::try_from(len - at).unwrap_or(FILE_CHUNK))];
                 let file = file.clone();
-                let chunk =
+                let bytes =
                     tokio::task::spawn_blocking(move || file.read_exact_at(&mut chunk, at).map(|()| chunk))
                         .await
                         .map_err(std::io::Error::other)??;
-                at += chunk.len() as u64;
-                room.send(chunk.into());
+                at += bytes.len() as u64;
+                slot.send(Bytes::from_owner(Chunk { bytes, _room: room }));
             }
             Ok::<_, std::io::Error>(true)
         };
@@ -145,6 +175,10 @@ pub fn file_body(file: File, len: Option<u64>) -> std::io::Result<(Body, u64)> {
     });
     Ok((body, len))
 }
+
+/// Held by the tests that fill [`UNREAD`], for test runners that run them in one process.
+#[cfg(test)]
+pub(super) static FILLS_UNREAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[cfg(test)]
 mod tests {
@@ -188,6 +222,39 @@ mod tests {
             let (n, whole) = read(file_body(file(), None).unwrap().0, pause).await;
             assert!(!whole && n < LEN, "{pause:?}: {n}");
         }
+    }
+
+    /// Clients that leave everything unread fill the room for it and hold no more. One that reads gets its
+    /// file all the same, and the room is free again once they are gone.
+    #[tokio::test(start_paused = true)]
+    async fn what_clients_leave_unread_is_bounded() {
+        // Up to ten chunks, none of them let go.
+        async fn held(file: &File) -> (axum::body::BodyDataStream, Vec<Bytes>) {
+            let mut chunks = file_body(file.try_clone().unwrap(), None)
+                .unwrap()
+                .0
+                .into_data_stream();
+            let mut held = Vec::new();
+            while held.len() < 10
+                && let Ok(Some(c)) = tokio::time::timeout(Duration::from_secs(1), chunks.next()).await
+            {
+                held.push(c.unwrap());
+            }
+            (chunks, held)
+        }
+        let _alone = FILLS_UNREAD.lock().await;
+        let file = file();
+        let unread = futures_util::future::join_all((0..1000).map(|_| held(&file))).await;
+        let chunks: usize = unread.iter().map(|(_, held)| held.len()).sum();
+        // Up to one more for each waits in its channel.
+        assert!(
+            (MAX_UNREAD - 1000..=MAX_UNREAD + 1000).contains(&chunks),
+            "{chunks}"
+        );
+        let body = file_body(file.try_clone().unwrap(), None).unwrap().0;
+        assert_eq!(read(body, Duration::ZERO).await, (LEN, true));
+        drop(unread);
+        assert_eq!(held(&file).await.1.len(), 10);
     }
 
     /// Sends 64 chunks of 256 KiB, as a backup does, to a client that takes one each `pause`.
