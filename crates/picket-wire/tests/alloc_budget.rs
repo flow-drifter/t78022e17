@@ -268,6 +268,28 @@ fn allocation_budgets() {
     many.extend_from_slice(&[0xC0; 64]);
     let n = count(|| check_query(black_box(&many)).unwrap_err());
     assert_eq!(n, 0, "65,535-question header");
+    // A query of 61 KB with seven records whose type bitmaps each name all 65,536 types: checked
+    // before the first limit, so its cost must not grow with what the bitmaps name.
+    let bitmap: Vec<u8> = (0..=255u8)
+        .flat_map(|window| [&[window, 32][..], &[0xFF; 32]].concat())
+        .collect();
+    for (what, rtype, head) in [
+        ("NSEC", 47u8, &b"\x01z\x00"[..]),
+        ("NSEC3", 50, &[1, 0, 0, 0, 0, 1, 7]),
+        ("CSYNC", 62, &[0, 0, 0, 1, 0, 3]),
+    ] {
+        let mut full = vec![0xAB, 0xCD, 0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 7];
+        full.extend_from_slice(b"\x07example\x03com\0\0\x01\0\x01");
+        for _ in 0..7 {
+            full.extend_from_slice(&[0xC0, 0x0C, 0, rtype, 0, 1, 0, 0, 0, 60]);
+            full.extend_from_slice(&u16::try_from(head.len() + bitmap.len()).unwrap().to_be_bytes());
+            full.extend_from_slice(head);
+            full.extend_from_slice(&bitmap);
+        }
+        let n = count(|| check_query(black_box(&full)).unwrap());
+        report.push(format!("7 full {what} bitmaps: decode {n}"));
+        assert!(n <= 7 * 4, "7 full {what} bitmaps: {n} allocations");
+    }
     let mut answer = vec![0xAB, 0xCD, 0x81, 0x80, 0, 1, 0x04, 0x01, 0, 0, 0, 0];
     answer.extend_from_slice(&[0xC0; 64]);
     let name = picket_wire::name::QName::from_text("example.com").unwrap();

@@ -268,6 +268,57 @@ fn malformed_svcb_record_in_a_query() {
     }
 }
 
+/// A query's extra records with a type bitmap (NSEC, NSEC3, CSYNC) are checked for their framing,
+/// however much the bitmap names.
+#[test]
+fn type_bitmaps_in_a_query() {
+    let window = |w: u8| [&[w, 32][..], &[0xFF; 32]].concat();
+    let full: Vec<u8> = (0..=255).flat_map(window).collect();
+    // Algorithm 1, no flags, no iterations, a salt of 1 byte and a hash of 2.
+    let nsec3 = vec![1, 0, 0, 0, 1, 7, 2, 7, 7];
+    for (rtype, head) in [
+        (rtype::NSEC, n("z.example")),
+        (rtype::NSEC3, nsec3),
+        (rtype::CSYNC, vec![0, 0, 0, 1, 0, 3]),
+    ] {
+        let ask = |section, head: &[u8], bitmap: &[u8]| {
+            let mut m = Msg::query(1, "example.com", rtype::A);
+            m.rr(section, &ptr(12), rtype, 60, &[head, bitmap].concat());
+            check_query(&m.build()).map(drop)
+        };
+        for section in 1..=3 {
+            assert_eq!(ask(section, &head, &full), Ok(()), "{rtype}");
+            assert_eq!(ask(section, &head, &[]), Ok(()), "{rtype}");
+            for (head, bitmap) in [
+                // Windows out of order, an empty one, one over 32 bytes, one cut short.
+                (&head[..], &[1, 1, 1, 0, 1, 1][..]),
+                (&head, &[0, 0]),
+                (&head, &[&[0, 33][..], &[1; 33]].concat()),
+                (&head, &full[..full.len() - 1]),
+                (&head, &[0]),
+                // What comes before the bitmap, cut short.
+                (&head[..head.len() - 1], &[]),
+                (&[], &[]),
+            ] {
+                assert!(
+                    matches!(
+                        ask(section, head, bitmap),
+                        Err(QueryError::FormErr(_, FormErr::Undecodable))
+                    ),
+                    "{rtype} {head:?} {bitmap:?}"
+                );
+            }
+        }
+    }
+    // CSYNC's flags: an undefined one in the low byte is refused.
+    for (flags, ok) in [([0, 3], true), ([1, 0], true), ([0, 4], false)] {
+        let mut m = Msg::query(1, "example.com", rtype::A);
+        let data = [&[0, 0, 0, 1][..], &flags, &[0, 1, 0x40]].concat();
+        m.rr(3, &ptr(12), rtype::CSYNC, 60, &data);
+        assert_eq!(check_query(&m.build()).is_ok(), ok, "{flags:?}");
+    }
+}
+
 #[test]
 fn edns_version_and_udp_size() {
     let mut m = Msg::query(0x0102, "example.com", rtype::A);
