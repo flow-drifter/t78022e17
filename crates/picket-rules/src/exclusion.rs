@@ -191,7 +191,7 @@ fn find(t: &[u8], needle: &[u8], from: usize) -> Option<usize> {
         .map(|i| from.saturating_add(i))
 }
 
-/// The glob of a wildcard pattern written `||…*….name^|` or `||…*….name^`, and the name its matches
+/// The glob, with one star for each run of them, of a wildcard pattern written `||…*….name^|` or `||…*….name^`, and the name its matches
 /// end with, by whole labels: `trbo.com` for `||api-v*.trbo.com^|`. That name bounds the keys the
 /// exception can meet, so one of a single label (`||ads*.com^`) doesn't count.
 fn glob_of(pattern: &str) -> Option<(RuleName, String)> {
@@ -202,7 +202,16 @@ fn glob_of(pattern: &str) -> Option<(RuleName, String)> {
     }
     let name = glob_ending(glob)?;
     let name = RuleName::parse(name).ok().filter(|n| n.as_str() == name)?;
-    (name.label_count() >= 2).then(|| (name, glob.to_string()))
+    if name.label_count() < 2 {
+        return None;
+    }
+    let mut text = String::with_capacity(glob.len());
+    for c in glob.chars() {
+        if c != '*' || !text.ends_with('*') {
+            text.push(c);
+        }
+    }
+    Some((name, text))
 }
 
 /// Why no indexed block can carry an exception, or a block can't carry it.
@@ -1060,6 +1069,26 @@ mod tests {
         ] {
             assert_eq!(glob_of(p), None, "{p}");
         }
+    }
+
+    /// Each star of a run would cost every query a step.
+    #[test]
+    fn a_run_of_stars_is_one() {
+        for (written, one) in [
+            ("||a***b.c.com^", "||a*b.c.com^"),
+            ("||**ads**x*.c.com^|", "||*ads*x*.c.com^|"),
+            ("||a**.c.com^", "||a*.c.com^"),
+        ] {
+            assert_eq!(glob_of(written), glob_of(one), "{written}");
+        }
+        // A block carries it once, however it is written.
+        let e = ["@@||n*.b.c^", "@@||n**.b.c^", "@@||n****.b.c^|"].map(rule);
+        let index = LocalExceptions::of(e.iter().map(|r| (r, &BadfilterEffect::Kept)));
+        let r = index.restrict("c.b", Level::Block, Flags::B_EXACT | Flags::B_SUBS);
+        assert_eq!(r.except.globs, ["n*.b.c"]);
+        // The pattern is compared as it is written, as AdGuard compares it.
+        assert!(same_pattern(&rule("@@||a**b.c.com^"), &rule("||a**b.c.com^")));
+        assert!(!same_pattern(&rule("@@||a**b.c.com^"), &rule("||a*b.c.com^")));
     }
 
     #[test]
