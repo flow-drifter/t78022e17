@@ -73,6 +73,13 @@ impl Entry {
         std::str::from_utf8(&self.block_id).unwrap_or("")
     }
 
+    /// When it was blocked, by the clock that shows `now`: no later than its age allows, if the
+    /// clock was ahead then.
+    pub fn time(&self, now: Timestamp) -> Timestamp {
+        let age = jiff::SignedDuration::try_from(self.at.elapsed()).unwrap_or(jiff::SignedDuration::MAX);
+        self.wall.min(now.saturating_sub(age).unwrap_or(self.wall))
+    }
+
     /// `hold` for this entry's block TTL ([`hold_s`]).
     pub fn hold_s(&self) -> u64 {
         hold_s(self.response.ttl)
@@ -197,6 +204,7 @@ impl Ring {
         device: &DeviceKey,
         name: &[u8],
         profile: Option<&str>,
+        now: Timestamp,
     ) -> Vec<(Timestamp, u32)> {
         let g = self.lock();
         g.devices.get(device).map_or_else(Vec::new, |d| {
@@ -205,7 +213,7 @@ impl Ring {
                 .filter(|e| {
                     e.name.as_slice().eq_ignore_ascii_case(name) && profile.is_none_or(|p| &*e.profile == p)
                 })
-                .map(|e| (e.wall, e.response.ttl))
+                .map(|e| (e.time(now), e.response.ttl))
                 .collect()
         })
     }
@@ -374,6 +382,37 @@ mod tests {
         assert!(r.devices() > 100, "still many devices: {}", r.devices());
     }
 
+    /// A block recorded while the clock was two days ahead holds an allow no longer than any other.
+    #[test]
+    fn a_block_recorded_while_the_clock_was_ahead_counts_by_its_age() {
+        let r = Ring::default();
+        let (b, h): (Arc<str>, Arc<str>) = ("block-common".into(), "0".repeat(64).into());
+        let p: Arc<str> = "kids".into();
+        let resp = BlockResponse::default();
+        let d = DeviceKey::Addr("192.168.1.10".parse().unwrap());
+        let n = QName::from_text("ahead.example").unwrap();
+        let source = BlockSource::Bundle { bundle: &b, head: &h };
+        r.record(&d, &note("ahead111", &n, source, &p, &resp));
+        let recorded = r.find_id(&d, "ahead111").unwrap().wall;
+        let ahead = recorded + jiff::SignedDuration::from_hours(48);
+        {
+            let mut g = r.lock();
+            let e = &mut g.devices.get_mut(&d).unwrap().entries[0];
+            e.wall = ahead;
+            e.at -= std::time::Duration::from_secs(40);
+        }
+
+        // By the corrected clock, 40 s later: the hold's time that passed counts.
+        let now = recorded + jiff::SignedDuration::from_secs(40);
+        let latest = now - jiff::SignedDuration::from_secs(40);
+        let blocks = r.name_blocks(&d, n.wire(), Some(&p), now);
+        assert!(blocks[0].0 <= latest, "{} is after {latest}", blocks[0].0);
+        assert!(r.find_id(&d, "ahead111").unwrap().time(now) <= latest);
+        // While the clock is still ahead, the time it showed.
+        let still = ahead + jiff::SignedDuration::from_hours(1);
+        assert_eq!(r.name_blocks(&d, n.wire(), Some(&p), still)[0].0, ahead);
+    }
+
     #[test]
     fn find_name_and_name_blocks_match_profile() {
         let r = Ring::default();
@@ -417,11 +456,11 @@ mod tests {
         assert_eq!(r.find_name(&d, &p2, n.wire()).unwrap().block_id(), "adlt2222");
         assert!(r.find_name(&d, "other", n.wire()).is_none());
 
-        let kids_blocks = r.name_blocks(&d, n.wire(), Some(&p1));
+        let kids_blocks = r.name_blocks(&d, n.wire(), Some(&p1), Timestamp::now());
         assert_eq!(kids_blocks.len(), 1);
         assert_eq!(kids_blocks[0].1, 10);
 
-        let all_blocks = r.name_blocks(&d, n.wire(), None);
+        let all_blocks = r.name_blocks(&d, n.wire(), None, Timestamp::now());
         assert_eq!(all_blocks.len(), 2);
     }
 }

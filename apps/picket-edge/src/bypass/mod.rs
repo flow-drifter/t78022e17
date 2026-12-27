@@ -1198,7 +1198,7 @@ fn build_new_allow(
                 subdomains: Some(e.subdomains.unwrap_or(false)),
                 block_id: Some(b.block_id().to_owned()),
                 profile: Some(b.profile.to_string()),
-                block_time: Some(governing.map_or(b.wall, |g| g.1)),
+                block_time: Some(governing.map_or(b.time(ctx.now), |g| g.1)),
                 block_ttl: Some(governing.map_or(b.response.ttl, |g| g.2)),
                 addresses: vec![],
                 created_at: ctx.now,
@@ -1552,7 +1552,10 @@ impl Bypass {
         }
         if a.kind == AllowKind::Dns {
             let others = WireName::from_text(&a.target)
-                .map(|w| self.ring.name_blocks(key, w.wire(), a.profile.as_deref()))
+                .map(|w| {
+                    self.ring
+                        .name_blocks(key, w.wire(), a.profile.as_deref(), check_now)
+                })
                 .unwrap_or_default();
             let governing = std::iter::once((a.block_time, a.block_ttl))
                 .chain(others.into_iter().map(|(t, l)| (Some(t), Some(l))))
@@ -1890,14 +1893,14 @@ impl Bypass {
             return Ok(None);
         }
         let (bt, ttl) = match (block, existing) {
-            (Some(b), _) => (Some(b.wall), Some(b.response.ttl)),
+            (Some(b), _) => (Some(b.time(now)), Some(b.response.ttl)),
             (None, Some(x)) => (x.block_time, x.block_ttl),
             (None, None) => (None, None),
         };
         let others = match (block, existing) {
-            (Some(b), _) => self.ring.name_blocks(key, &b.name, block_profile),
+            (Some(b), _) => self.ring.name_blocks(key, &b.name, block_profile, now),
             (None, Some(x)) => WireName::from_text(&x.target)
-                .map(|w| self.ring.name_blocks(key, w.wire(), block_profile))
+                .map(|w| self.ring.name_blocks(key, w.wire(), block_profile, now))
                 .unwrap_or_default(),
             (None, None) => vec![],
         };
