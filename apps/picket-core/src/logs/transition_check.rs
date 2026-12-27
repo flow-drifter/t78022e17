@@ -2914,6 +2914,51 @@ fn load_window_reclassify_page(
     })
 }
 
+/// The revisions a window's records are checked against: previous, target and leftovers.
+type WindowRevisions = (
+    Option<PublishedRevision>,
+    Option<PublishedRevision>,
+    Vec<PublishedRevision>,
+);
+
+/// Loads the revisions window `w` names, or says which is the first one missing.
+fn load_revisions(c: &Connection, w: &WindowRow) -> Result<Result<WindowRevisions, String>> {
+    let prev = match w.prev_object_id.as_deref() {
+        Some(id) => match load_revision(c, &w.edge_id, id)? {
+            Some(rev) => Some(rev),
+            None => {
+                return Ok(Err(format!(
+                    "previous manifest {}",
+                    picket_api::ids::short_id(id)
+                )));
+            }
+        },
+        None => None,
+    };
+    let target = match w.target_object_id.as_deref() {
+        Some(id) => match load_revision(c, &w.edge_id, id)? {
+            Some(rev) => Some(rev),
+            None => {
+                return Ok(Err(format!("target manifest {}", picket_api::ids::short_id(id))));
+            }
+        },
+        None => None,
+    };
+    let mut leftovers: Vec<PublishedRevision> = Vec::new();
+    for id in &w.leftover_objects {
+        match load_revision(c, &w.edge_id, id)? {
+            Some(rev) => leftovers.push(rev),
+            None => {
+                return Ok(Err(format!(
+                    "leftover manifest {}",
+                    picket_api::ids::short_id(id)
+                )));
+            }
+        }
+    }
+    Ok(Ok((prev, target, leftovers)))
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "shares the replay context and bounded page inputs with evaluate_window"
@@ -2936,36 +2981,13 @@ fn evaluate_leftover_reclassify(
         mixed_state_revisions: BTreeSet::new(),
         next_leftover_cursor: lcursor.clone(),
     };
-    let prev_rev = match w.prev_object_id.as_deref() {
-        Some(id) => match load_revision(c, &w.edge_id, id)? {
-            Some(rev) => Some(rev),
-            None => {
-                out.unavailable = Some(format!("previous manifest {}", picket_api::ids::short_id(id)));
-                return Ok(out);
-            }
-        },
-        None => None,
-    };
-    let target_rev = match w.target_object_id.as_deref() {
-        Some(id) => match load_revision(c, &w.edge_id, id)? {
-            Some(rev) => Some(rev),
-            None => {
-                out.unavailable = Some(format!("target manifest {}", picket_api::ids::short_id(id)));
-                return Ok(out);
-            }
-        },
-        None => None,
-    };
-    let mut leftover_revs: Vec<PublishedRevision> = Vec::new();
-    for id in &w.leftover_objects {
-        match load_revision(c, &w.edge_id, id)? {
-            Some(rev) => leftover_revs.push(rev),
-            None => {
-                out.unavailable = Some(format!("leftover manifest {}", picket_api::ids::short_id(id)));
-                return Ok(out);
-            }
+    let (prev_rev, target_rev, leftover_revs) = match load_revisions(c, w)? {
+        Ok(revs) => revs,
+        Err(why) => {
+            out.unavailable = Some(why);
+            return Ok(out);
         }
-    }
+    };
 
     let env = Env { c, caches, model };
     let cold_access = cold::Access {
@@ -3340,36 +3362,13 @@ fn evaluate_window(
     };
 
     // Load required revisions (O, T, and any leftover revisions).
-    let prev_rev = match w.prev_object_id.as_deref() {
-        Some(id) => match load_revision(c, &w.edge_id, id)? {
-            Some(rev) => Some(rev),
-            None => {
-                out.unavailable = Some(format!("previous manifest {}", picket_api::ids::short_id(id)));
-                return Ok(out);
-            }
-        },
-        None => None,
-    };
-    let target_rev = match w.target_object_id.as_deref() {
-        Some(id) => match load_revision(c, &w.edge_id, id)? {
-            Some(rev) => Some(rev),
-            None => {
-                out.unavailable = Some(format!("target manifest {}", picket_api::ids::short_id(id)));
-                return Ok(out);
-            }
-        },
-        None => None,
-    };
-    let mut leftover_revs: Vec<PublishedRevision> = Vec::new();
-    for id in &w.leftover_objects {
-        match load_revision(c, &w.edge_id, id)? {
-            Some(rev) => leftover_revs.push(rev),
-            None => {
-                out.unavailable = Some(format!("leftover manifest {}", picket_api::ids::short_id(id)));
-                return Ok(out);
-            }
+    let (prev_rev, target_rev, leftover_revs) = match load_revisions(c, w)? {
+        Ok(revs) => revs,
+        Err(why) => {
+            out.unavailable = Some(why);
+            return Ok(out);
         }
-    }
+    };
 
     // For `start_from_disk`, the single revision is `O`; for normal/resume/after_degraded attempts,
     // the pair is `(O, T)`.
@@ -4750,9 +4749,8 @@ mod tests {
         assert_eq!(cache.opened.len(), MAX_PARTITION_CACHE);
     }
 
-    #[test]
-    fn window_hour_bounds_handles_backward_clock_step_and_missing_start() {
-        let mut w = WindowRow {
+    fn window() -> WindowRow {
+        WindowRow {
             edge_id: "e1".into(),
             attempt_id: "a1".into(),
             boot: "b1".into(),
@@ -4786,7 +4784,76 @@ mod tests {
             mixed_state: false,
             mixed_state_revisions: BTreeSet::new(),
             not_kept: 0,
+        }
+    }
+
+    /// A revision that core no longer has leaves the window as it was: nothing counted, the cursors
+    /// where they stood, and the first one missing named (the previous, the target, a leftover).
+    #[test]
+    fn a_missing_manifest_leaves_the_cursors_and_names_the_first_one() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+        let (caches, cold, sets) = (
+            ReplayCaches::default(),
+            cold::ColdCache::default(),
+            SetCache::default(),
+        );
+        let (model, dir) = (Model::default(), Path::new("/nonexistent"));
+        let id = |n: u8| format!("{n:02x}").repeat(32);
+        let rec = |ts: &str| {
+            let rec = Rec {
+                rowid: 9,
+                ts: ts.into(),
+                ..Default::default()
+            };
+            ("2026-12-01T12".to_string(), rec)
         };
+        let records = || vec![rec("2026-12-01T12:16:00Z"), rec("2026-12-01T12:15:30Z")];
+        let cursor = BTreeMap::from([("2026-12-01T11".to_string(), 4), ("2026-12-01T12".to_string(), 5)]);
+        let leftover_cursor = BTreeMap::from([("2026-12-01T11".to_string(), 2)]);
+        for (prev, target, leftovers, why) in [
+            (Some(1), Some(2), vec![3, 4], "previous manifest 0101010101010101"),
+            (None, Some(2), vec![3, 4], "target manifest 0202020202020202"),
+            (None, None, vec![3, 4], "leftover manifest 0303030303030303"),
+        ] {
+            let w = WindowRow {
+                prev_object_id: prev.map(id),
+                target_object_id: target.map(id),
+                leftover_objects: leftovers.into_iter().map(id).collect(),
+                cursor: cursor.clone(),
+                ..window()
+            };
+            let out = evaluate_window(&c, &caches, &cold, &sets, &model, dir, &w, records()).unwrap();
+            assert_eq!(out.unavailable.as_deref(), Some(why));
+            assert_eq!((out.checked, out.determined, out.indeterminate), (0, 0, 0));
+            assert_eq!(out.next_cursor, cursor);
+            assert_eq!(out.min_query_ts.as_deref(), Some("2026-12-01T12:15:30Z"));
+            assert_eq!(out.max_query_ts.as_deref(), Some("2026-12-01T12:16:00Z"));
+            assert!(!out.mixed_state && out.mixed_state_revisions.is_empty());
+
+            let done = vec![("2026-12-01T11".to_string(), 70)];
+            let out = evaluate_leftover_reclassify(
+                &c,
+                &caches,
+                &cold,
+                &sets,
+                &model,
+                dir,
+                &w,
+                &leftover_cursor,
+                records(),
+                done,
+            )
+            .unwrap();
+            assert_eq!(out.unavailable.as_deref(), Some(why));
+            assert_eq!(out.next_leftover_cursor, leftover_cursor);
+            assert!(!out.mixed_state && out.mixed_state_revisions.is_empty());
+        }
+    }
+
+    #[test]
+    fn window_hour_bounds_handles_backward_clock_step_and_missing_start() {
+        let mut w = window();
         let (lo, hi) = window_hour_bounds(&w);
         assert_eq!(lo, Some("2026-12-01T08:00:00Z".parse().unwrap()));
         assert_eq!(hi, Some("2026-12-01T13:00:00Z".parse().unwrap()));
