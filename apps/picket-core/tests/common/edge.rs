@@ -445,6 +445,15 @@ pub async fn close_code(ws: &mut Ws) -> Option<u16> {
     }
 }
 
+/// Waits until one of the edge's requests has `turn` ([`picket_core::logs::ingest::Ingest::admit`]).
+pub async fn turn_taken(core: &Core, turn: &str) {
+    super::wait::poll("the request to have its turn", || async {
+        let free = tokio::time::timeout(Duration::ZERO, core.state.logs.admit(turn));
+        free.await.is_err()
+    })
+    .await;
+}
+
 pub fn gzip(b: &[u8]) -> Vec<u8> {
     let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     e.write_all(b).unwrap();

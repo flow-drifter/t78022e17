@@ -194,6 +194,8 @@ pub struct MockState {
     pub topologies: Vec<picket_api::unifi::Topology>,
     /// Answer the next topology batches with 503.
     pub topology_fail: u32,
+    /// The status each controller read is refused with.
+    pub refuse_inventory: Option<u16>,
 }
 
 /// A LAN CA stand-in for CSR tests.
@@ -792,6 +794,12 @@ async fn handle(
             return Ok(resp(200, serde_json::json!({"left": s.nat_left}).to_string()));
         }
         if path == picket_api::edge_api::paths::UNIFI_INVENTORY {
+            if picket_api::unifi::inventory_fits(&raw).is_err() {
+                return Ok(resp(413, ""));
+            }
+            if let Some(status) = st.lock().unwrap().refuse_inventory {
+                return Ok(resp(status, ""));
+            }
             let Ok(inv) = serde_json::from_slice::<picket_api::unifi::Inventory>(&raw) else {
                 return Ok(resp(400, ""));
             };

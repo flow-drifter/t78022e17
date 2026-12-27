@@ -5,9 +5,11 @@
 //! Answers: `200` [`InventoryAck`]; `400` `bad_body` (unreadable, not an inventory); `403`
 //! `no_controller` (the edge has no controller); `409`
 //! `stale_generation` (read under a controller since replaced: the edge reads again under the new
-//! one); `413` `too_large`; `422` `invalid` (past a bound, a malformed id or MAC, a duplicate, a
+//! one); `413` `too_large` (its bytes, or its JSON values, counted before any is parsed: [`picket_api::unifi::inventory_fits`],
+//! which the edge checks too); `422` `invalid` (past a bound, a malformed id or MAC, a duplicate, a
 //! membership its two sides disagree on) or `future` (dated ahead of core's clock); `503`
-//! `clock_unsynced` (core can't date the read: the edge sends it again) or `unavailable`.
+//! `clock_unsynced` (core can't date the read: the edge sends it again), `busy` (the edge's last
+//! upload is still being stored: [`one_upload`]) or `unavailable`.
 //!
 //! While core's clock isn't synchronised, it takes only a read whose edge has a synchronised clock
 //! that agrees with core's to within [`super::MAX_SKEW_S`], and dates it by that clock. Refusing every read could last for
@@ -31,7 +33,8 @@ use axum::body::Body;
 use axum::extract::State;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use picket_api::unifi::{CLOCK_UNSYNCED, Inventory, InventoryAck, MAX_INVENTORY_BYTES};
+use picket_api::edge_limits::Shape;
+use picket_api::unifi::{CLOCK_UNSYNCED, INVENTORY_SHAPE, Inventory, InventoryAck, MAX_INVENTORY_BYTES};
 use rusqlite::OptionalExtension;
 use serde_json::json;
 
@@ -75,16 +78,48 @@ pub(super) fn clock_unsynced(what: &str) -> Response {
     ))
 }
 
-/// Shared preamble for `POST /v1/unifi/inventory` and `POST /v1/unifi/topology`: verifies the edge
-/// has a controller, reads the bounded (optionally gzip) body, checks `refused_since`, decodes JSON
+/// Runs `upload`, which reads and stores one of `peer`'s UniFi uploads, once the one before it has
+/// ended (`503` `busy` when that takes too long). It then runs to its end even when the edge hangs
+/// up: what it has read stays in memory until it is stored, so only then may the next one start.
+pub(super) async fn one_upload(
+    state: &SharedState,
+    peer: &EdgePeer,
+    upload: impl Future<Output = Response> + Send + 'static,
+) -> Response {
+    // An edge's log batches have a turn of their own: a backlog of them never delays a read.
+    let Ok(turn) = state.logs.admit(&format!("unifi/{}", peer.edge_id)).await else {
+        return retry(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "busy",
+            "core is still storing this edge's last UniFi upload",
+        ));
+    };
+    let done = tokio::spawn(async move {
+        let _turn = turn;
+        upload.await
+    });
+    done.await
+        .unwrap_or_else(|_| retry(error(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "try again")))
+}
+
+/// A kind of UniFi upload, for [`decode_upload`].
+pub(super) struct Kind {
+    /// What a refusal calls it.
+    pub what: &'static str,
+    /// And what the body should have been.
+    pub of: &'static str,
+    pub shape: Shape,
+}
+
+/// Shared preamble of the UniFi uploads: verifies the edge has a controller, reads the bounded
+/// (optionally gzip) body, checks `refused_since`, counts the JSON's values before it decodes them
 /// as `T`, and runs `finish` on a blocking thread.
 pub(super) async fn decode_upload<T, F, O>(
     state: &SharedState,
     peer: &EdgePeer,
     headers: &HeaderMap,
     body: Body,
-    what: &'static str,
-    kind: &'static str,
+    Kind { what, of, shape }: Kind,
     finish: F,
 ) -> Result<O, Response>
 where
@@ -153,8 +188,15 @@ where
         } else {
             bytes.to_vec()
         };
+        shape.check(&raw).map_err(|e| {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                format!("the {what} is too large: {e}"),
+            )
+        })?;
         let val: T = serde_json::from_slice(&raw)
-            .map_err(|e| (StatusCode::BAD_REQUEST, "bad_body", format!("not {kind}: {e}")))?;
+            .map_err(|e| (StatusCode::BAD_REQUEST, "bad_body", format!("not {of}: {e}")))?;
         finish(val)
     })
     .await;
@@ -175,14 +217,22 @@ pub async fn inventory(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    let take = take_inventory(state.clone(), peer.clone(), headers, body);
+    one_upload(&state, &peer, take).await
+}
+
+async fn take_inventory(state: SharedState, peer: EdgePeer, headers: HeaderMap, body: Body) -> Response {
     let dir = state.data_dir.join("unifi-icons");
     let (inv, uploads) = match decode_upload(
         &state,
         &peer,
         &headers,
         body,
-        "read",
-        "an inventory",
+        Kind {
+            what: "read",
+            of: "an inventory",
+            shape: INVENTORY_SHAPE,
+        },
         move |mut inv: Inventory| {
             inv.check()
                 .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, "invalid", e))?;

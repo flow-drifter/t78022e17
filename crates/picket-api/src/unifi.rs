@@ -22,6 +22,7 @@ use std::net::IpAddr;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::edge_limits::Shape;
 use crate::time::Timestamp;
 
 /// Reserved sentinel profile ID meaning "no ordinary/unnamed DNS default" (`Picket:Default:none`
@@ -111,6 +112,22 @@ pub const MAX_ADDRESSES: usize = 16;
 pub const MAX_SUBNETS: usize = 8;
 /// Most bytes of a decoded inventory body core reads.
 pub const MAX_INVENTORY_BYTES: usize = 32 << 20;
+/// The JSON of an inventory. Nothing an edge reads from a controller comes near: the client groups and
+/// the device tags it reads take at most 8 MiB each and so name at most 1.3 million MACs (a group's
+/// members go once with the group and once with each client), and everything else of a site at its
+/// bounds is under half a million values and some 33,000 objects. A read past it can't be cut to fit,
+/// since a list with a part missing would take permissions away.
+pub const INVENTORY_SHAPE: Shape = Shape {
+    values: 2 << 20,
+    objects: 40 << 10,
+    depth: 16,
+};
+/// The JSON of a topology batch, or of a cleanup's list of NAT rules. A batch at every bound
+/// [`Topology::check`] sets has some 575,000 values and 33,000 objects.
+pub const TOPOLOGY_SHAPE: Shape = Shape {
+    values: 640 << 10,
+    ..INVENTORY_SHAPE
+};
 /// Most controller writes one manifest carries.
 pub const MAX_CONTROLLER_WRITES: usize = 32;
 /// Longest text field (names, aliases, hostnames, ids) kept from the controller.
@@ -1038,6 +1055,15 @@ fn bound(what: &str, n: usize, max: usize) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether an inventory's JSON is within what core reads: [`MAX_INVENTORY_BYTES`] and
+/// [`INVENTORY_SHAPE`]. Says which it is over.
+pub fn inventory_fits(json: &[u8]) -> Result<(), String> {
+    if json.len() > MAX_INVENTORY_BYTES {
+        return Err(format!("{} bytes, over {MAX_INVENTORY_BYTES}", json.len()));
+    }
+    INVENTORY_SHAPE.check(json).map(|_| ()).map_err(|e| e.to_string())
+}
+
 impl Inventory {
     /// Checks the read against this release's bounds and formats: what an edge may
     /// send and core accepts. An error names the first problem.
@@ -1527,6 +1553,22 @@ mod tests {
         full.gaps = vec![full.gaps[0].clone(); MAX_TOPOLOGY_GAPS];
         full.snapshot_macs = Some(vec!["aa:bb:cc:dd:ee:01".into(); MAX_TOPOLOGY_EVENTS]);
         assert_eq!(full.check(), Ok(()));
+        // Nothing `check` takes is over what core counts before it parses a batch.
+        for e in &mut full.events {
+            (e.clock_ahead, e.wired) = (true, Some(true));
+            (e.name, e.network) = (Some("n".into()), Some("n".into()));
+            e.uplink = Uplink {
+                switch_mac: Some("aa:bb:cc:dd:ee:02".into()),
+                port: Some(1),
+                ap_mac: Some("aa:bb:cc:dd:ee:03".into()),
+                essid: Some("e".into()),
+                port_name: Some("p".into()),
+            };
+        }
+        let json = serde_json::to_vec(&full).unwrap();
+        let values = TOPOLOGY_SHAPE.check(&json).unwrap().values;
+        assert!(values > 570_000, "{values}");
+        assert!(json.len() <= MAX_INVENTORY_BYTES);
         let refused = |change: &dyn Fn(&mut Topology), says: &str| {
             let mut t = topology();
             change(&mut t);

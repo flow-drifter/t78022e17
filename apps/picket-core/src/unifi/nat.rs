@@ -592,13 +592,21 @@ pub async fn gone(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    let take = take_gone(state.clone(), peer.clone(), headers, body);
+    super::ingest::one_upload(&state, &peer, take).await
+}
+
+async fn take_gone(state: SharedState, peer: EdgePeer, headers: HeaderMap, body: Body) -> Response {
     let report = match super::ingest::decode_upload(
         &state,
         &peer,
         &headers,
         body,
-        "report",
-        "a list of NAT rules",
+        super::ingest::Kind {
+            what: "report",
+            of: "a list of NAT rules",
+            shape: picket_api::unifi::TOPOLOGY_SHAPE,
+        },
         |r: GoneRules| Ok(r),
     )
     .await
