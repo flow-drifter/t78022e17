@@ -1,5 +1,5 @@
-//! Matching of AdGuard's text and wildcard rules (`-ads.`, `||ads*.example^`) from their text,
-//! without a regex or an automaton.
+//! Matching of AdGuard's text and wildcard rules (`-ads.`, `||ads*.example^`), and of regex rules that are only
+//! a text (`/^ads\.example$/`), from their text, without a regex or an automaton.
 //!
 //! [`TextPattern`] decides exactly as urlfilter's regex for the same rule does
 //! ([`crate::adguard::pattern_to_go_regex`]):
@@ -9,7 +9,7 @@
 //! - `||` starts the rule at the host of `http://` + text, or after a dot of it that only
 //!   `a-z 0-9 - _ .` precede.
 //!
-//! Regex rules, and the `*` of bare globs and of exceptions, which follow other rules, are not
+//! Other regex rules, and the `*` of bare globs and of exceptions, which follow other rules, are not
 //! matched here.
 //!
 //! **Time.** Between two stars the text is fixed, so where such a piece starts decides where it ends,
@@ -60,10 +60,13 @@ pub struct TextPattern {
 }
 
 impl TextPattern {
-    /// Reads a normalised pattern ([`crate::adguard::normalize_pattern`]). `None` for a regex rule
-    /// and for one that matches every text ([`crate::adguard::matches_all`]).
+    /// Reads a normalised pattern ([`crate::adguard::normalize_pattern`]). `None` for one that matches every
+    /// text ([`crate::adguard::matches_all`]), and for a regex rule that is more than a text.
     pub fn new(pattern: &str) -> Option<TextPattern> {
-        if is_regex_pattern(pattern) || matches_all(pattern) {
+        if is_regex_pattern(pattern) {
+            return TextPattern::of_regex(pattern);
+        }
+        if matches_all(pattern) {
             return None;
         }
         let (start, rest) = if let Some(rest) = pattern.strip_prefix("||") {
@@ -83,18 +86,48 @@ impl TextPattern {
             .replace('\u{17f}', "s")
             .replace('\u{212a}', "k")
             .into_bytes();
+        Some(TextPattern::with(pattern, text, start, end))
+    }
+
+    /// Reads a regex rule that is only a text: letters, digits, `-`, `_`, `\.` and `\-`, with `^` before it, `$`
+    /// after it, both or neither. A list can have many thousand (`/ads\.example$/`), and an automaton for
+    /// each is charged some 17 KiB.
+    fn of_regex(pattern: &str) -> Option<TextPattern> {
+        let regex = pattern.strip_prefix('/')?.strip_suffix('/')?;
+        let (start, rest) = match regex.strip_prefix('^') {
+            Some(rest) => (Start::Text, rest),
+            None => (Start::Anywhere, regex),
+        };
+        let (end, rest) = match rest.strip_suffix('$') {
+            Some(rest) => (true, rest),
+            None => (false, rest),
+        };
+        let mut text = Vec::with_capacity(rest.len());
+        let mut bytes = rest.bytes();
+        while let Some(b) = bytes.next() {
+            text.push(match b {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' => b.to_ascii_lowercase(),
+                b'\\' => bytes.next().filter(|b| matches!(b, b'.' | b'-'))?,
+                _ => return None,
+            });
+        }
+        (!text.is_empty()).then(|| TextPattern::with(pattern, text, start, end))
+    }
+
+    /// `text`: the rule `pattern` without its anchors, lowercased.
+    fn with(pattern: &str, text: Vec<u8>, start: Start, end: bool) -> TextPattern {
         // Only the separators at the end can stand for the end of the text.
         let open = text.iter().rev().take_while(|b| matches!(b, b'^' | b'*')).count();
         let needed = text.iter().take(text.len().saturating_sub(open));
         let min_len = needed.filter(|&&b| b != b'*').count();
         let too_long = pattern.len() > MAX_PATTERN_LEN || min_len > MAX_NEEDED;
         let min_len = u32::try_from(min_len).ok().filter(|_| !too_long);
-        Some(TextPattern {
+        TextPattern {
             text: text.into_boxed_slice(),
             min_len: min_len.unwrap_or(u32::MAX),
             start,
             end,
-        })
+        }
     }
 
     /// True when the rule matches `text`: a name's or address's text form, or `http://` + it, as
@@ -268,7 +301,7 @@ mod tests {
         assert_eq!(long("^*").cost("", None), Some(RECORD_COST));
         assert_eq!(long("^b").cost("", None), None);
         assert_eq!(TextPattern::new("a^*b^*").unwrap().min_len, 3);
-        assert!(TextPattern::new("/x/").is_none());
+        assert!(TextPattern::new("/x+/").is_none());
         assert!(TextPattern::new("||").is_none());
     }
 }

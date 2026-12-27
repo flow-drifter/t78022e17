@@ -1,5 +1,5 @@
-//! `patterns.bin` (bundles.md §4): text and wildcard rules as they are written, and regex rules with a
-//! pre-built sparse DFA each.
+//! `patterns.bin`: text and wildcard rules, and regex rules that are only a text, as they are written, and
+//! other regex rules with a pre-built sparse DFA each.
 //!
 //! Layout, little-endian: a 16-byte header (magic `PKTPATS\0`, format `u32`, entry count `u32`),
 //! then per entry, in bundle order: its length `u32`, then kind `u8` (1 sparse DFA, 2 lazy DFA,

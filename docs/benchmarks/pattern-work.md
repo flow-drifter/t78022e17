@@ -18,7 +18,8 @@ default budget of 224 MiB, of which 168 MiB admit patterns.
 
 | Patterns | Kept | Ordinary name | Name of 240 bytes | Name of escaped bytes |
 | --- | --- | --- | --- | --- |
-| 114 public lists, and the Pi-hole list | as before | as before | as before | as before |
+| 114 public lists | as before | as before | as before | as before |
+| The Pi-hole list, now that a regex which is only a text is read as one | all, 7 % of the 168 MiB | 0.1 / 0.1 µs | 0.8 / 0.8 µs | 1.4 / 1.5 µs |
 | 60,000 short texts that nothing filters | 1,000 | 43 / 53 µs | 0.3 / 0.4 ms | 0.8 / 1.2 ms |
 | 10,000 texts of 60 separators | none | | | |
 | 10,000 texts of 8 separators that start alike | 1,000 | < 0.1 µs | 0.1 µs | 6.3 / 4.7 ms |
@@ -48,12 +49,12 @@ default budget of 224 MiB, of which 168 MiB admit patterns.
   profile, one run).
 - The limits are for each start of a text. A list made for one name can hold 1,000 patterns for each of the
   many starts in it, and other names cost nothing more. See below.
-- The times are for stand-ins of the two real sets, with the same forms and lengths and other letters. The real
-  ones have the same costs and lose nothing by the limits either.
-- A smaller budget bounds no time. With 16 MiB the Pi-hole list keeps about 1,000 regexes, and 46,260 of the
-  short texts still fit.
-- A regex for a domain (`name\.com$`) is charged about 17 KiB and takes about 2 KiB on the edge, so half of
-  the Pi-hole list is over the budget, with or without the limits.
+- The times are for stand-ins of the two real sets, with the same forms and similar lengths and other letters. The
+  real ones lose nothing by the limits either.
+- A smaller budget bounds no time. With 16 MiB, 46,260 of the short texts still fit.
+- All regexes of the Pi-hole list are a text with at most one anchor (`name\.com$`, `^name\.`). Each is matched and
+  charged like that text, under 1 KiB. Until then it had an automaton and was charged about 17 KiB, so half of the
+  list was over the budget. A regex with more in it, `(^|\.)name\.com$` too, still is.
 - Not limited: regexes that the edge has to compile itself. 241 made to be slow fill the budget, cost an
   ordinary name 0.1 ms and one of 240 bytes 1.6 s. The 114 lists have one or two such regexes.
 
