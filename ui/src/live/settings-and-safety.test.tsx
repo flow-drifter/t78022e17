@@ -475,6 +475,90 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
     expect(dedupeInput.value).toBe("1h30m");
   });
 
+  it("sends each typed setting under its own path, null once it is reset, and shows what Core says of it beside it", async () => {
+    const fields = [
+      ["Short-term storage", "retention.short_term", "5d", "5d"],
+      ["Long-term storage", "retention.long_term", "90d", "90d"],
+      ["Maximum download (MiB)", "feeds.max_download_mib", "300", 300],
+      ["Feeds per provider", "feeds.max_per_provider", "70", 70],
+      ["Grace after DNS expiry (seconds)", "firewall.grace_s", "30", 30],
+      ["Audit repeat interval", "dnssec.dedupe_window", "12h", "12h"],
+      ["Checks per minute", "dnssec.max_per_minute", "80", 80],
+      ["Cross-check repeat interval", "crosscheck.dedupe_window", "6h", "6h"],
+      ["Cross-checks per minute", "crosscheck.max_per_minute", "40", 40],
+      ["Metrics port", "metrics.port", "9500", 9500],
+      ["Metrics bind address", "metrics.bind", "192.0.2.10", "192.0.2.10"],
+    ] as const;
+    const view = makeSettings({ stored: fields.map(([, path]) => path) });
+    view.settings.crosscheck.enabled = true;
+    view.settings.crosscheck.group = "quad9";
+    view.settings.metrics.enabled = true;
+    view.settings.metrics.bind = "192.0.2.9";
+    const puts: unknown[] = [];
+    let refuse = false;
+    mockApi([
+      { method: "GET", path: "/identity", pure: true, body: () => baseIdentity() },
+      { method: "GET", path: "/settings", pure: true, body: () => view },
+      {
+        method: "PUT",
+        path: "/settings",
+        body: (c: Call) => {
+          puts.push(c.body);
+          if (!refuse) return view;
+          const issues = fields.map(([, id]) => ({ severity: "error", entity: "settings", id, field: null, code: "bad_setting", message: `Core refuses ${id}` }));
+          return reply(422, { error: { code: "validation", message: "Refused", issues } });
+        },
+      },
+    ]);
+    const nested = (values: ReadonlyArray<readonly [string, unknown]>) => {
+      const out: Record<string, Record<string, unknown>> = {};
+      for (const [path, value] of values) {
+        const [group = "", name = ""] = path.split(".");
+        out[group] = { ...out[group], [name]: value };
+      }
+      return out;
+    };
+
+    renderLive("/settings");
+    const first = await screen.findByLabelText("Short-term storage");
+    const form = within(first.closest("form")!);
+    const apply = () => fireEvent.click(form.getByRole("button", { name: "Apply Changes" }));
+    // The answer to a save clears the edits: what is typed before it would be lost.
+    const saved = async (count: number) => {
+      await waitFor(() => expect(form.queryByRole("button", { name: "Apply Changes" })).not.toBeInTheDocument());
+      expect(puts).toHaveLength(count);
+    };
+
+    for (const [label, , typed] of fields) fireEvent.change(screen.getByLabelText(label), { target: { value: typed } });
+    apply();
+    await saved(1);
+    expect(puts[0]).toEqual(nested(fields.map(([, path, , sent]) => [path, sent])));
+
+    for (const [label] of fields) fireEvent.click(screen.getByRole("button", { name: `Reset ${label} to default` }));
+    apply();
+    await saved(2);
+    expect(puts[1]).toEqual(nested(fields.map(([, path]) => [path, null])));
+
+    // Only the address may be left empty: it is sent as null, all addresses.
+    for (const [label, path] of fields) {
+      const input = await screen.findByLabelText<HTMLInputElement>(label);
+      fireEvent.change(input, { target: { value: "" } });
+      expect(input.validity.valueMissing, label).toBe(path !== "metrics.bind");
+      if (path !== "metrics.bind") fireEvent.click(form.getByRole("button", { name: "Cancel" }));
+    }
+    apply();
+    await saved(3);
+    expect(puts[2]).toEqual({ metrics: { bind: null } });
+
+    refuse = true;
+    fireEvent.change(await screen.findByLabelText("Feeds per provider"), { target: { value: "71" } });
+    apply();
+    expect(await screen.findByText("Core refuses feeds.max_per_provider")).toBeInTheDocument();
+    for (const [label, path] of fields) {
+      expect(screen.getByLabelText(label).closest("fieldset")?.nextElementSibling?.textContent, label).toBe(`Core refuses ${path}`);
+    }
+  });
+
   it("manages all 6 independent DNS check options, distinguishes Off/Ready/Paused, preserves stored choices when disabled, and preserves explicit System DNS", async () => {
     let bootId = "boot-a";
     let metricsService: string | null = null;
