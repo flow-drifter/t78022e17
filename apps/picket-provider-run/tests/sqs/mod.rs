@@ -44,8 +44,10 @@ struct TestQueue {
     inflight: Vec<(String, String, String)>,
     receive_fails: bool,
     receives: watch::Sender<usize>,
-    /// Whether `provider.nudged_at` was already non-NULL in SQLite when each delete arrived.
+    /// Whether SQLite had a nudge for the messages when each delete arrived.
     nudged_at_delete: Vec<bool>,
+    /// The last nudge's number at the last delete.
+    nudge_seq: i64,
     bad_auth: Vec<String>,
     db: Option<PathBuf>,
     next_seq: u32,
@@ -67,6 +69,7 @@ impl Default for TestQueue {
             receive_fails: false,
             receives: watch::channel(0).0,
             nudged_at_delete: Vec::new(),
+            nudge_seq: 0,
             bad_auth: Vec::new(),
             db: None,
             next_seq: 0,
@@ -198,16 +201,18 @@ fn handle_sqs_receive(q: &mut TestQueue) -> Reply {
 }
 
 fn handle_sqs_delete(q: &mut TestQueue, body: &Value) -> Reply {
-    let nudged = q.db.as_ref().is_some_and(|db| {
+    // A check can have used the nudge up by now: its number tells that there was one.
+    let (pending, seq) = q.db.as_ref().map_or((false, 0), |db| {
         let c = rusqlite::Connection::open(db).unwrap();
         c.query_row(
-            "SELECT nudged_at IS NOT NULL FROM provider WHERE id = 1",
+            "SELECT nudged_at IS NOT NULL, nudge_seq FROM provider WHERE id = 1",
             [],
-            |r| r.get::<_, bool>(0),
+            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?)),
         )
-        .unwrap_or(false)
+        .unwrap_or_default()
     });
-    q.nudged_at_delete.push(nudged);
+    q.nudged_at_delete.push(pending || seq > q.nudge_seq);
+    q.nudge_seq = seq;
     let mut reply = if q.reject_deletes {
         let mut r = Reply::ok(r#"{"__type":"ServiceUnavailable","message":"PRIVATE-DELETE-DETAIL"}"#)
             .header("content-type", "application/x-amz-json-1.0");
@@ -1601,6 +1606,7 @@ async fn sqs_payload_delivery_attributes_restart_failure_backoff_and_zero_min_in
     }
     assert_eq!(pending_msg_count(&db), 0);
     assert_eq!(pending_msg_attr_count(&db), 0);
+    wait_until("the deletes", || q.lock().unwrap().deleted.len() == 2).await;
     assert!(q.lock().unwrap().nudged_at_delete.iter().all(|n| *n));
 
     // 3. Selective update: only group-a changes; group-b returns `unchanged`.

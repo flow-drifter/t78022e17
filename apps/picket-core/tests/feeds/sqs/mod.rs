@@ -61,8 +61,10 @@ struct Queue {
     receive_redirect: Option<String>,
     expected_key_id: Option<String>,
     receives: tokio::sync::watch::Sender<usize>,
-    /// `nudged_at` as core.db held it when each delete arrived.
+    /// Whether core.db had a nudge for the messages when each delete arrived.
     nudged_at_delete: Vec<bool>,
+    /// The last nudge's number at the last delete.
+    nudge_seq: i64,
     /// A request whose signature header was wrong.
     bad_auth: Vec<String>,
     db: Option<std::path::PathBuf>,
@@ -223,16 +225,18 @@ fn handle_receive(q: &mut Queue) -> Reply {
 }
 
 fn handle_delete_batch(q: &mut Queue, body: &Value) -> Reply {
-    let nudged = q.db.as_ref().is_some_and(|db| {
-        let c = rusqlite::Connection::open(db).unwrap();
-        c.query_row(
-            "SELECT nudged_at IS NOT NULL FROM feed_provider_state WHERE provider_id = 'q'",
-            [],
-            |r| r.get::<_, bool>(0),
-        )
-        .unwrap_or(false)
-    });
-    q.nudged_at_delete.push(nudged);
+    // Pending, or used up by a check since the last delete: then its number is a new one.
+    const NUDGE: &str =
+        "SELECT nudge_seq, nudged_at IS NOT NULL FROM feed_provider_state WHERE provider_id = 'q'";
+    let (seq, pending): (i64, bool) = match &q.db {
+        Some(db) => rusqlite::Connection::open(db)
+            .unwrap()
+            .query_row(NUDGE, [], |r| r.try_into())
+            .unwrap_or_default(),
+        None => (0, false),
+    };
+    q.nudged_at_delete.push(pending || seq > q.nudge_seq);
+    q.nudge_seq = seq;
     if q.reject_deletes {
         let mut r = Reply::ok(r#"{"__type":"ServiceUnavailable","message":"private queue detail"}"#);
         r.status = 503;
