@@ -1433,11 +1433,22 @@ async fn set_activation_drops_superseded_entries_before_the_swap() {
     assert_eq!(source(&sync(&f.client, "a.example").await), Some(Source::Set));
     assert_eq!(source(&sync(&f.client, "b.example").await), Some(Source::Ram));
     // A new base: every entry checked.
-    let dropped = f.client.activate_set_base(set, |name| {
-        (name == "b.example").then(|| t0() + SignedDuration::from_secs(1))
-    });
+    let dropped = f
+        .client
+        .drop_superseded(|name| (name == "b.example").then(|| t0() + SignedDuration::from_secs(1)));
+    f.client.set_verdict_set(Some(set));
     assert_eq!(dropped, 1);
     assert_eq!(source(&sync(&f.client, "b.example").await), Some(Source::Set));
+}
+
+/// A set that isn't swapped in after all has cost entries and nothing else.
+#[tokio::test]
+async fn dropping_superseded_entries_alone_leaves_the_set() {
+    let f = fixture(json!({"verdict": "block"}));
+    sync(&f.client, "a.example").await; // obtained at t0
+    assert_eq!(f.client.drop_superseded(|_| Some(t0())), 1);
+    assert!(!f.client.snapshot().has_set());
+    assert_eq!(source(&sync(&f.client, "a.example").await), Some(Source::Call));
 }
 
 #[tokio::test]
@@ -1460,11 +1471,12 @@ async fn verdict_set_activation_drops_only_older_or_equal_entries() {
     assert_eq!(f.client.metrics().entries, 2);
     // A new base: every RAM entry checked; one obtained after the record stays, and a record
     // from the future counts as obtained now (clamped).
-    let dropped = f.client.activate_set_base(set, |name| match name {
+    let dropped = f.client.drop_superseded(|name| match name {
         "c.example" => Some(t0() - SignedDuration::from_secs(1)),
         "d.example" => Some(t0() + SignedDuration::from_hours(24)),
         _ => None,
     });
+    f.client.set_verdict_set(Some(set));
     assert_eq!(dropped, 1);
     assert_eq!(f.client.metrics().entries, 1);
     assert_eq!(source(&sync(&f.client, "c.example").await), Some(Source::Ram));
@@ -2159,7 +2171,7 @@ fn activation_checks_entries_without_holding_ram_locks() {
     let client = f.client.clone();
     std::thread::spawn(move || {
         let ram_reader = client.clone();
-        client.activate_set_base(TestSet::new(), move |name| {
+        client.drop_superseded(move |name| {
             // A RAM read of the same shard while the entry is checked.
             let ram = ram_reader.inner.ram.as_ref().unwrap();
             let _ = ram.get(name, &LookupSettings::default().cache, 0, 0, Instant::now());
@@ -2361,7 +2373,8 @@ async fn a_snapshot_keeps_its_settings_and_set() {
     let snap = f.client.snapshot();
     assert!(snap.has_set());
     let next = TestSet::new();
-    let _ = f.client.activate_set_base(next.clone(), |_| None);
+    let _ = f.client.drop_superseded(|_| None);
+    f.client.set_verdict_set(Some(next.clone()));
     let s = LookupSettings {
         before_answer_timeout_ms: 40,
         ..LookupSettings::default()

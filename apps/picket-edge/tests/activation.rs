@@ -6222,7 +6222,7 @@ async fn concurrent_page_replacements_download_and_charge_the_file_once() {
     tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000))
         .await
         .unwrap();
-    edge.storage.recount();
+    edge.storage.recount(edge.storage.ssd_passing());
     let before_bytes = edge.storage.disk.get(Loc::DataDir);
     let repair = || {
         picket_edge::bundles::store::ensure_page_file(&edge, &path, &id, &key, Some(good.len() as u64), false)
@@ -6238,7 +6238,7 @@ async fn concurrent_page_replacements_download_and_charge_the_file_once() {
     assert_eq!(tokio::fs::read(&path).await.unwrap(), good);
     let charged = edge.storage.disk.get(Loc::DataDir);
     assert!(charged < before_bytes, "the larger, damaged file released blocks");
-    edge.storage.recount();
+    edge.storage.recount(edge.storage.ssd_passing());
     assert_eq!(charged, edge.storage.disk.get(Loc::DataDir));
 }
 
@@ -6419,6 +6419,179 @@ async fn a_drive_that_hangs_while_a_list_loads_holds_up_no_change() {
     drop(release);
     assert!(wait_until(T, || r.edge.storage.ssd_passing()).await);
     r.shutdown().await;
+}
+
+/// #2722: work that was given up deletes a file late, which a newer change needs again, and puts an old
+/// record in place. The SSD takes nothing until then, so the follower finds both and makes them good.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_ends_late_on_the_drive_is_made_good_before_it_is_used() {
+    use picket_edge::storage::{SsdFailure, StorageTuning};
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let one = hot_and_cold_bundle("hot", "cold");
+    let (r, s) = ssd_edge(&d, &core, &up, &one, |_| {}).await;
+    let two = hot_and_cold_bundle("next", "cold2");
+    let id = publish(&core, &two.head, &two.blobs);
+    let cfg = core.set_config(&config(&up, json!({"b": id})));
+    core.changed(&cfg);
+    wait_live(&r, &cfg).await;
+
+    // The clean-up has seen that nobody gave it up, and hangs at the delete itself.
+    let file = page_files(&one.head, &one.blobs).remove(0);
+    let file = s.root.join("bundles/b/cold").join(file);
+    assert!(file.exists(), "the head before stays as the fallback");
+    let (release, hung) = std::sync::mpsc::channel::<()>();
+    let (edge, gone) = (Arc::clone(&r.edge), file.clone());
+    let record = s.root.join("bundles/active.json");
+    let old = std::fs::read(&record).unwrap();
+    let (began, begins) = tokio::sync::oneshot::channel();
+    let sweep = tokio::spawn(async move {
+        let delete = move |_: &picket_edge::ssd_jobs::Turn| {
+            began.send(()).unwrap();
+            assert!(hung.recv().is_err());
+            std::fs::remove_file(gone).unwrap();
+            std::fs::write(record, old).unwrap();
+        };
+        let paths = [edge.storage.ssd.as_ref().unwrap().root.as_path()];
+        edge.storage.on_disk(&paths, (), delete).await
+    });
+    let check = |r: Result<(), SsdFailure>| StorageTuning {
+        place: picket_edge::place::Limits {
+            down_after: Duration::ZERO,
+            back_after: Duration::ZERO,
+            ..Default::default()
+        },
+        ssd_check: Some(Arc::new(move || r)),
+        ..Default::default()
+    };
+    begins.await.unwrap();
+    r.edge.storage.tune(&check(Err(SsdFailure::Stalled)));
+    s.set(true);
+    assert!(sweep.await.unwrap().is_err(), "given up");
+
+    // The first list again, from core and internal storage. The drive could pass, but isn't used yet.
+    r.edge.storage.tune(&check(Ok(())));
+    let cfg = core.set_config(&config(&up, json!({"b": one.head_blob.id})));
+    core.changed(&cfg);
+    wait_live(&r, &cfg).await;
+    s.set(true);
+    assert!(blocked_again(&r, "cold.example").await);
+    assert!(!r.edge.storage.ssd_passing());
+    drop(release);
+    assert!(wait_until(T, || r.edge.storage.ssd_passing()).await);
+    assert!(
+        wait_until(T, || !d.data.join("bundles").exists()).await,
+        "all is on the SSD"
+    );
+    assert!(file.exists());
+    let saved = picket_edge::bundles::record::Record::load(&s.root.join("bundles")).unwrap();
+    assert_eq!(saved, r.edge.bundles.record());
+    r.shutdown().await;
+
+    write_edge_json(&d.config, None, json!({"ssd_dir": s.root}));
+    drop(core);
+    let r = start(&d, ssd_tuning(&d, &s, |_| {})).await;
+    assert!(blocked_again(&r, "cold.example").await);
+    r.shutdown().await;
+}
+
+/// Work on `file` on the SSD is given up twice, and the drive passes its checks again after each time.
+async fn hang_twice(r: &Running, s: &Ssd, file: &Path) {
+    use picket_edge::storage::{SsdFailure, StorageTuning};
+
+    let checks = async |answer: Result<(), SsdFailure>| {
+        r.edge.storage.tune(&StorageTuning {
+            ssd_check: Some(Arc::new(move || answer)),
+            ..Default::default()
+        });
+        s.set(true);
+        assert!(wait_until(T, || r.edge.storage.ssd_passing() == answer.is_ok()).await);
+    };
+    for _ in 0..2 {
+        let (release, hung) = std::sync::mpsc::channel::<()>();
+        let (began, begins) = tokio::sync::oneshot::channel();
+        let (edge, path) = (Arc::clone(&r.edge), file.to_owned());
+        let read = tokio::spawn(async move {
+            let read = move |_: &picket_edge::ssd_jobs::Turn| {
+                began.send(()).unwrap();
+                assert!(hung.recv().is_err());
+            };
+            edge.storage.on_disk(&[&path], (), read).await
+        });
+        begins.await.unwrap();
+        checks(Err(SsdFailure::Stalled)).await;
+        assert!(read.await.unwrap().is_err());
+        drop(release);
+        checks(Ok(())).await;
+    }
+}
+
+/// #2722: a file whose reading was given up twice comes from core. If core doesn't have it, the next try
+/// reads the drive's again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_that_was_given_up_twice_comes_from_core() {
+    use std::os::unix::fs::MetadataExt;
+
+    use picket_edge::bundles::store;
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (r, s) = ssd_edge(&d, &core, &up, &hot_and_cold_bundle("hot", "cold"), |_| {}).await;
+    // A file that no list names, so that the follower doesn't read it meanwhile.
+    let stored = || !r.edge.state.get().configs.is_empty();
+    assert!(wait_until(T, || stored() && r.edge.convergence.load().in_progress.is_none()).await);
+    let bytes = vec![7u8; 4096];
+    let id = picket_api::ids::object_id(&bytes);
+    let (key, file) = (format!("blobs/{id}"), s.root.join("bundles/b/cold").join(&id));
+    std::fs::write(&file, &bytes).unwrap();
+    core.with(|c| c.objects.insert(key.clone(), bytes));
+    let state = || r.edge.session.load().state;
+    assert!(wait_until(T, || state() == picket_edge::edge::CoreState::Connected).await);
+    let place = async || store::place(&r.edge, &[], &file, &id, &key, 1 << 20, false).await;
+    let inode = || std::fs::metadata(&file).unwrap().ino();
+
+    let before = (gets(&core, &id), inode());
+    place().await.unwrap();
+    assert_eq!((gets(&core, &id), inode()), before, "it verifies");
+    hang_twice(&r, &s, &file).await;
+    place().await.unwrap();
+    assert_eq!(gets(&core, &id), before.0 + 1);
+    assert_ne!(inode(), before.1, "a new copy");
+    place().await.unwrap();
+    assert_eq!(gets(&core, &id), before.0 + 1, "once");
+
+    hang_twice(&r, &s, &file).await;
+    core.with(|c| c.objects.remove(&key));
+    let e = place().await.unwrap_err();
+    assert!(!e.permanent, "{e}");
+    place().await.unwrap();
+    r.shutdown().await;
+}
+
+/// #2722: so does a `patterns.bin`, which is read as it streams.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn patterns_that_were_given_up_twice_come_from_core() {
+    use std::os::unix::fs::MetadataExt;
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let mut t = tuning(&d, true);
+    s.tune(&mut t);
+    let c = before_a_pattern_change(&core, &up, &d, t).await;
+    let file = s.root.join(format!("bundles/b/blobs/{}", c.patterns));
+    std::fs::write(&file, &c.bytes).unwrap();
+    let before = std::fs::metadata(&file).unwrap().ino();
+    hang_twice(&c.r, &s, &file).await;
+    c.activate(&core, &up).await;
+    assert_eq!(c.downloads(&core), 1);
+    assert_ne!(std::fs::metadata(&file).unwrap().ino(), before, "a new copy");
+    c.r.shutdown().await;
 }
 
 /// #2722: a download to the SSD is given up while core still sends it, and one that core sends wrong

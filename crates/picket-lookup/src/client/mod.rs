@@ -16,7 +16,7 @@
 //! - **Settings** (edge.md §13): a call starts under the settings current when it is admitted
 //!   (limits, config, connections), not those of when its lookup began.
 //! - **Verdict-set activation** ([`LookupClient::activate_set_delta_by_name`],
-//!   [`LookupClient::activate_set_base`]): superseded RAM-tier entries are dropped, checked with no
+//!   [`LookupClient::drop_superseded`]): superseded RAM-tier entries are dropped, checked with no
 //!   RAM-tier lock held, before the set is swapped in; a call in flight across an activation
 //!   doesn't fill the RAM tier, so nothing older than the new set can appear behind it.
 //! - **Sync** ([`LookupClient::lookup_sync`], the edge): waits until the caller's deadline, then
@@ -617,7 +617,7 @@ impl LookupClient {
     }
 
     /// Sets (or removes) the verdict-set tier, leaving the RAM tier as it is. A new head is
-    /// activated with [`Self::activate_set_delta_by_name`] or [`Self::activate_set_base`].
+    /// activated with [`Self::activate_set_delta_by_name`] or [`Self::drop_superseded`].
     pub fn set_verdict_set(&self, set: Option<Arc<dyn VerdictSet>>) {
         self.inner.set.store(set.map(|s| Arc::new(SetHook(s))));
     }
@@ -650,44 +650,31 @@ impl LookupClient {
             self.set_verdict_set(Some(set));
             return 0;
         }
-        self.activate(set, |name| records.get(name).copied())
+        let dropped = self.drop_superseded(|name| records.get(name).copied());
+        self.set_verdict_set(Some(set));
+        dropped
     }
 
-    /// Activates a verdict-set head with a new base (edge.md §10): `held_at` gives, for a name
-    /// in the RAM tier, the `obtained_at` of the new head's record for it, if it holds one (a
-    /// page read, say); every entry the head holds a record for with an equal or later
-    /// `obtained_at` is dropped, then the set is swapped in. `held_at` runs with no RAM-tier
-    /// lock held, so lookups go on meanwhile; call this off the hot path (e.g. in a blocking
-    /// thread). Returns how many entries were dropped.
-    pub fn activate_set_base(
-        &self,
-        set: Arc<dyn VerdictSet>,
-        held_at: impl FnMut(&str) -> Option<Timestamp>,
-    ) -> usize {
-        self.activate(set, held_at)
-    }
-
-    /// The drop is part of the activation (edge.md §10): calls that started before it don't
-    /// fill the RAM tier when they end ([`CallGuard::complete`]), so none can put back an entry
-    /// the new set supersedes after its name was checked; the entries already there are checked
-    /// and dropped; then the set is swapped in. A call that starts after this point answers
-    /// later than any record the head holds, and its entry stays, as a newer one should.
-    fn activate(
-        &self,
-        set: Arc<dyn VerdictSet>,
-        mut held_at: impl FnMut(&str) -> Option<Timestamp>,
-    ) -> usize {
+    /// The first half of activating a set (edge.md §10): calls that started before it don't fill the
+    /// RAM tier when they end ([`CallGuard::complete`]), so none can put back an entry the new set
+    /// supersedes after its name was checked. Then every entry is checked: `held_at` gives the
+    /// `obtained_at` of the new set's record for a name, if it holds one (a page read, say), and one
+    /// that is as late or later drops the entry. [`Self::set_verdict_set`] is the second half. A call
+    /// that starts in between answers later than any record the set holds, and its entry stays. A set
+    /// that isn't swapped in after all has only cost the entries.
+    ///
+    /// `held_at` runs with no RAM-tier lock held, so lookups go on meanwhile; call this off the hot
+    /// path (e.g. in a blocking thread). Returns how many entries were dropped.
+    pub fn drop_superseded(&self, mut held_at: impl FnMut(&str) -> Option<Timestamp>) -> usize {
         {
             let mut n = lock(&self.inner.activation);
             *n = n.wrapping_add(1);
         }
-        let dropped = self.inner.ram.as_ref().map_or(0, |ram| {
+        self.inner.ram.as_ref().map_or(0, |ram| {
             let now = self.inner.clock.now();
             // Timestamps are clamped to the receiver's clock (README §2).
             ram.drop_superseded(|name| held_at(name).map(|at| clamp_to_now(at, now)))
-        });
-        self.set_verdict_set(Some(set));
-        dropped
+        })
     }
 
     /// The heartbeat's `lookups.<provider>`.

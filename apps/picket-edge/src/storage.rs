@@ -528,6 +528,7 @@ pub fn count_bytes(roots: &[PathBuf]) -> u64 {
             continue;
         };
         seen += 1;
+        crate::ssd_jobs::got_on();
         if seen > 2_000_000 {
             break;
         }
@@ -936,12 +937,12 @@ impl Storage {
         st
     }
 
-    /// Recounts Picket's disk use (at start, then periodically to correct drift).
-    pub fn recount(&self) {
+    /// Recounts Picket's disk use (at start, then periodically to correct drift), `with_ssd` while that
+    /// passes its checks: one that fails them may hold the thread, and is counted when it passes again.
+    pub fn recount(&self, with_ssd: bool) {
         let data = count_bytes(std::slice::from_ref(&self.data.root));
         self.disk.set(Place::DataDir, data);
-        // A drive that fails its checks may hold the thread, and is counted when it passes again.
-        if self.ssd_passing() {
+        if with_ssd {
             self.recount_ssd();
         }
         self.disk.counted.store(true, Relaxed);
@@ -1009,14 +1010,14 @@ impl Storage {
         // through the data directory.
         self.check().await;
         let me = Arc::clone(&self);
-        let mut recount = tokio::task::spawn_blocking(move || me.recount());
+        let mut recount = tokio::task::spawn_blocking(move || me.recount(me.ssd_passing()));
         if self.checker.is_none() {
             let mut every = tokio::time::interval(Duration::from_secs(600));
             every.tick().await;
             loop {
                 every.tick().await;
                 let me = Arc::clone(&self);
-                tokio::task::spawn_blocking(move || me.recount()).await?;
+                tokio::task::spawn_blocking(move || me.recount(me.ssd_passing())).await?;
             }
         }
         let mut poll = tokio::time::interval(Duration::from_secs(1));
@@ -1046,7 +1047,7 @@ impl Storage {
             if last_recount.elapsed() >= Duration::from_secs(600) && recount.is_finished() {
                 last_recount = Instant::now();
                 let me = Arc::clone(&self);
-                recount = tokio::task::spawn_blocking(move || me.recount());
+                recount = tokio::task::spawn_blocking(move || me.recount(me.ssd_passing()));
             }
         }
     }
@@ -1721,7 +1722,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(&seg_dir).unwrap().count(), 1);
         assert!(s.disk.get(Loc::Ssd) >= 20_000);
         // The heartbeat splits the total by part and gives each file system's floor.
-        s.recount();
+        s.recount(true);
         s.look_at_room();
         let disk = s.disk_snapshot();
         let ssd = disk.ssd_dir.unwrap();

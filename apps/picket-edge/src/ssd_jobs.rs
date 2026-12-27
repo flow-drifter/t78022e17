@@ -6,12 +6,14 @@
 //! fails. Until the thread ends the SSD doesn't pass its checks again, so nothing new is written there
 //! while an old write is still due.
 //!
-//! What was given up may still finish, and must do no harm then: work only returns what it found or
-//! writes files that are named by their content, and its caller does the rest.
+//! What was given up may still finish, and must do no harm then. It only returns what it found, and its
+//! caller does the rest, or it writes and deletes files on the SSD: nothing new comes there until it has
+//! ended, and what is there is checked again afterwards.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::io::{self, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock, PoisonError};
 use std::time::Duration;
@@ -49,7 +51,12 @@ pub(crate) struct GivenUp {
     /// The SSD doesn't pass before this is zero.
     pub(crate) jobs: usize,
     bytes: u64,
+    /// How often work on just this file was given up since the drive last answered it.
+    files: HashMap<PathBuf, u32>,
 }
+
+/// Files counted in [`GivenUp::files`]. Past it all are forgotten.
+const MAX_FILES: usize = 1024;
 
 /// One piece of work, as it runs.
 #[derive(Debug)]
@@ -64,7 +71,7 @@ pub struct Turn {
 }
 
 impl Turn {
-    fn new() -> Arc<Self> {
+    pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             asked: Instant::now(),
             progress: AtomicU64::new(0),
@@ -129,7 +136,7 @@ pub(crate) fn reads_whole(bytes: u64) {
     });
 }
 
-fn stopped_answering() -> io::Error {
+pub(crate) fn stopped_answering() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, "the SSD stopped answering")
 }
 
@@ -198,12 +205,17 @@ impl Storage {
         H: Send + 'static,
     {
         let on_ssd = self.uses_ssd(paths, only_reads)?;
+        let file = match paths {
+            [one] if on_ssd => Some(one.to_path_buf()),
+            _ => None,
+        };
         let turn = Turn::new();
         let mut running = tokio::task::spawn_blocking({
-            let turn = Arc::clone(&turn);
+            let (turn, storage) = (Arc::clone(&turn), Arc::clone(self));
             move || {
-                if turn.given_up() {
-                    // It waited for a thread until then.
+                // It may have waited for a thread. A drive that went away since leaves its mount point on
+                // the internal flash, where nothing may be written.
+                if turn.given_up() || on_ssd && !storage.takes(only_reads) {
                     return None;
                 }
                 turn.progress();
@@ -223,6 +235,7 @@ impl Storage {
                 () = me.stops_answering(&turn, only_reads), if on_ssd => None,
             };
             let stuck = done.is_none().then(|| me.gave_up(&turn));
+            me.count_file(file, stuck.is_some());
             drop(held);
             // A caller that was cancelled doesn't want it.
             drop(caller.send(done.unwrap_or_else(|| Err(stopped_answering()))));
@@ -249,6 +262,30 @@ impl Storage {
             self.publish_check(SsdState::Failing(SsdFailure::Stalled));
         }
         bytes
+    }
+
+    fn count_file(&self, file: Option<PathBuf>, given_up: bool) {
+        let Some(file) = file else { return };
+        let files = &mut self.given_up().files;
+        if !given_up {
+            files.remove(&file);
+        } else if files.len() < MAX_FILES || files.contains_key(&file) {
+            *files.entry(file).or_default() += 1;
+        } else {
+            files.clear();
+        }
+    }
+
+    /// Work on the file at `path` was given up twice: a drive that answers otherwise can't read it. A
+    /// new copy from core makes it good. Says so once for each time after that, so that the file is read
+    /// again if core couldn't give it.
+    pub(crate) fn keeps_failing(&self, path: &Path) -> bool {
+        let mut g = self.given_up();
+        let Some(n) = g.files.get_mut(path).filter(|n| **n > 1) else {
+            return false;
+        };
+        *n = 1;
+        true
     }
 
     fn ended(&self, bytes: u64) {

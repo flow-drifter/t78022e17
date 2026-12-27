@@ -97,6 +97,7 @@ fn over_allowance(e: &LoadError) -> bool {
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, StepError> {
+    // semgrep-ok: builds from what is in memory
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| StepError::retry("load", crate::diag::cap(e)))
@@ -647,8 +648,18 @@ impl Loader<'_> {
         let write = self.edge.storage.bundles_root();
         let key = store::blob_key(id);
         let at = |root: &std::path::Path| store::blob_path(root, Tree::Hot, self.bundle, id);
-        for root in store::hot_read_roots(self.edge) {
-            let path = at(&root);
+        let mut unreadable = store::Unreadable::default();
+        let mut roots = store::hot_read_roots(self.edge);
+        // Asked once, as the answer is given once.
+        roots.retain(|root| {
+            let skip = store::core_first(self.edge, &at(root));
+            if skip {
+                unreadable.note(&crate::ssd_jobs::stopped_answering());
+            }
+            !skip
+        });
+        for root in &roots {
+            let path = at(root);
             match self
                 .read_patterns(id, store::Local::Path(path.clone()), max, rich)
                 .await?
@@ -676,7 +687,7 @@ impl Loader<'_> {
         // The local copies again, so that a failure says which of them couldn't be read.
         let fetched = store::fetch_local(
             self.edge,
-            &store::hot_read_roots(self.edge),
+            &roots,
             write.as_deref(),
             Tree::Hot,
             self.bundle,
@@ -684,7 +695,8 @@ impl Loader<'_> {
             &key,
             max,
         )
-        .await?;
+        .await
+        .map_err(|e| unreadable.explain(e))?;
         let on_disk = matches!(fetched, store::Local::Path(_));
         match self.read_patterns(id, fetched, max, rich).await? {
             Err(LoadError::Patterns(PatternsError::Read(e))) if on_disk => {

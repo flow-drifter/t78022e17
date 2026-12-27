@@ -335,6 +335,7 @@ impl ReadGate {
             abandoned: Arc::clone(&self.abandoned),
             _permit: permit,
         };
+        // semgrep-ok: its caller waits a bounded time (ReadGate)
         let mut job = tokio::task::spawn_blocking(move || {
             let _read = read;
             f()

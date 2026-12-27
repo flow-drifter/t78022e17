@@ -155,17 +155,32 @@ it without a limit:
   the file in memory or tries the attempt again. An activation isn't cancelled, so its undo is the usual one.
 - *Until the thread ends* the SSD doesn't pass its checks again. So nothing new is written there while an old
   write is still due.
-- *A late thread does no harm.* It only returns what it found. A copy that was given up removes its temporary
-  file. One that is at its rename just then still puts the whole file in its place, named by its content and
-  checked before it is used.
+- *A late thread does no harm.* It only returns what it found, and its caller changes memory and internal
+  storage. Or it writes or deletes on the SSD: a list file named by its content, the record of the active lists,
+  a clean-up. Nothing new comes there until it has ended. Then the files a restart needs are checked again,
+  missing ones are fetched, and the record is saved from memory.
+- *The activation lock* is held until such work ends, also when its caller is cancelled, as before. New is that
+  work which is given up lets go of it, together with the error its caller gets.
+- *Internal storage* is waited for without a limit. The clean-up sweeps each storage on its own, since a late
+  delete on internal storage could hit a file that came meanwhile.
 - *What it read or built in memory* counts against the bundle budget until it ends.
 - *A download's work on disk* is all done by one such thread, which removes its temporary file if the download
   ends early.
 - A task of its own keeps the time, so a caller that was cancelled changes nothing.
 
-*Known until the rest of #2722 is done:* a file that the drive fails to read only after a long wait (minutes,
-then EIO) while the rest of it answers. The list goes live from core sooner than before. But each later try to
-keep the file on the SSD is given up again, and the drive counts as `stalled` until that try has ended.
+*Moving back to the SSD:* first the record is saved there, then the copy's goes, then the copy. At each point a
+start finds one complete record, and it prefers the copy's.
+
+*A file whose reading as a whole was given up twice* is taken from core while that is connected: the drive answers
+for the rest, but fails this file only after minutes. The new copy replaces it. If core can't give it, the next try
+reads the file on the drive again. This is the one case where a file that can't be read is fetched again. The count
+is lost at a restart. A page file that was checked since the edge started, and is only read in parts, isn't covered.
+
+*A verdict set* that couldn't be checked against the entries in memory isn't attached, and
+counts as not loaded: the provider is asked until the follower has loaded and attached it.
+
+*Known limit:* a restart without core before the newest record is saved runs the lists before it. A permanent
+allow that was removed meanwhile then works again until core is reached.
 
 Applying an update to a cold part only reads it, so that goes on with a drive that is full or read-only.
 Installing a file is locked by its path, so a repair that hangs on the SSD doesn't hold up the same file on

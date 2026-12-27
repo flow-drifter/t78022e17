@@ -277,6 +277,11 @@ async fn create_dir(edge: &Edge, dir: &Path) -> io::Result<()> {
     edge.storage.on_disk(&[dir], (), make).await?
 }
 
+/// Whether to leave the file at `path` alone and take a new copy from core, which is there.
+pub(super) fn core_first(edge: &Edge, path: &Path) -> bool {
+    edge.session.load().state == crate::edge::CoreState::Connected && edge.storage.keeps_failing(path)
+}
+
 /// Whether there is something at `path` that can be looked at.
 pub(super) async fn exists(edge: &Edge, path: &Path) -> bool {
     let p = path.to_owned();
@@ -816,6 +821,10 @@ async fn read_local(
     max: u64,
     unreadable: &mut Unreadable,
 ) -> Option<Vec<u8>> {
+    if core_first(edge, path) {
+        unreadable.note(&ssd_jobs::stopped_answering());
+        return None;
+    }
     let (p, id) = (path.to_path_buf(), id.to_owned());
     let read = move |_: &Turn| {
         let b = fsutil::read_nofollow_bounded(&p, max)?;
@@ -836,8 +845,11 @@ async fn read_local(
 }
 
 /// Whether the file at `path` is object `id`, hashed as it streams (never read whole). An error
-/// says nothing about its bytes: it isn't there, can't be read, or is over `max`.
+/// says nothing about its bytes: it isn't there, can't be read, is over `max`, or comes from core first.
 async fn verifies(edge: &Edge, path: &Path, id: &str, max: u64) -> io::Result<bool> {
+    if core_first(edge, path) {
+        return Err(ssd_jobs::stopped_answering());
+    }
     let (p, id) = (path.to_owned(), id.to_owned());
     let hash = move |_: &Turn| {
         let (f, _) = fsutil::open_nofollow_bounded(&p, max)?;
@@ -861,7 +873,11 @@ pub async fn ensure_page_file(
     if already_verified && exists(edge, path).await {
         return Ok(());
     }
-    let local = page_file_state(edge, path, id, None).await;
+    let local = if core_first(edge, path) {
+        PageFileState::Unreadable(ssd_jobs::stopped_answering())
+    } else {
+        page_file_state(edge, path, id, None).await
+    };
     let mut unreadable = Unreadable::default();
     match local {
         PageFileState::Intact => return Ok(()),

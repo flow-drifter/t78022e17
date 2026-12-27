@@ -1,0 +1,18 @@
+rules:
+  - id: ssd-files-without-a-limit
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Work on the edge's list files that may wait for the SSD without a limit. A drive that hangs then
+      holds up every later change (#2722). Run it with `Storage::on_disk`, which gives it up. Work that
+      touches no file, or only internal storage, says so.
+    paths:
+      include: ["/apps/picket-edge/src/bundles/**", "/scripts/semgrep/**"]
+      exclude: ["**/tests/**", "**/tests.rs"]
+    patterns:
+      - pattern-either:
+          - pattern: tokio::fs::$F(...)
+          - pattern: tokio::task::spawn_blocking(...)
+          - pattern: spawn_blocking(...)
+      # Test code: clippy refuses unwrap() elsewhere.
+      - pattern-not-inside: $RESULT.unwrap()
