@@ -95,6 +95,7 @@ rationale (`Cargo.lock` net change: `438 -> 401` packages).
 |---|---|---|---|
 | `rustix` | `core`, `edge`, `edge-helper`, `edge-update`, `unifi`, `unifi-guard` (shipped) | **Reduce features (done)** | Safe Linux syscall wrappers (`fs`, `process`, `termios`, `net`, `param`). Narrowed workspace default to `["fs"]`, unified `picket-edge-update`, and enforced resolved `rustix` features in `scripts/check-updater-deps.sh`. |
 | `rtnetlink`, `netlink-packet-route` | `picket-edge` (shipped) | **Keep** | Linux routing/interface and ARP/neighbor observation on edge hosts. |
+| `nix` | `picket-edge` (shipped) | **Keep; moves with `rtnetlink`** | `sendmsg` with `IP_PKTINFO`, so that the edge can send on a named link without `unsafe` (`neighbour_resolve.rs`). `rtnetlink` brings the same version, so it adds no crate. |
 | `netlink-sys`, `netlink-packet-core` | `picket-edge-helper` (shipped) | **Keep** | Netlink ipset/iptables control plane in `picket-edge-helper` (`CAP_NET_ADMIN`). |
 | `notify` | `picket-edge-helper` (shipped) | **Monitor / replace (#938)** | Watches helper drop-in files via inotify; introduces `CC0-1.0` transitive. Follow-up #938 tracks replacing with direct `rustix::fs::inotify` (−6 crates). |
 | `sd-notify` | `picket-edge`, `picket-edge-helper` (shipped) | **Keep** | Lightweight zero-dep systemd `READY=1` / watchdog notification. |
