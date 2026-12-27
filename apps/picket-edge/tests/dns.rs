@@ -4622,7 +4622,7 @@ async fn firewall_ensure_covers_every_answer_with_addresses() {
 }
 
 /// D7 (owner decision S6, edge.md §6): a UDP upstream's TCP retry that also comes back with TC
-/// fails that upstream like any stream TC, and the query moves to another upstream instead of
+/// fails the attempt like any stream TC, and the query moves to another upstream instead of
 /// serving the truncated answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tc_on_a_udp_upstreams_tcp_retry_fails_that_upstream() {

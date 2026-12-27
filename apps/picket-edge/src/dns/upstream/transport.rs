@@ -99,7 +99,7 @@ impl UdpTransport {
     }
 
     /// Sends `msg`; returns the raw answer and whether it came over the TCP retry (where TC
-    /// fails the upstream, owner decision S6).
+    /// fails the attempt, owner decision S6).
     pub async fn query(&self, msg: &[u8], timeout: Duration) -> Result<(Vec<u8>, bool), TxError> {
         if msg.len() < 12 {
             return Err(TxError::Transport("query size".into()));
@@ -241,8 +241,8 @@ impl Transport {
     }
 
     /// [`Self::query`], also saying whether the answer came over a stream (TCP, DoT, DoH, or a
-    /// UDP query's TCP retry): there an answer with TC set fails the upstream (owner decision
-    /// S6, edge.md §6).
+    /// UDP query's TCP retry): there an answer with TC set fails the attempt (owner
+    /// decision S6).
     pub async fn query_leg(
         &self,
         msg: &[u8],
