@@ -650,10 +650,10 @@ async fn window_error_isolation_partition_bounds_and_backoff() {
         0
     );
 
-    // Repair the corrupt partition and expire `retry_after` to simulate time passing past the 30s
-    // backoff: `aid_bad` checks cleanly and resets `error_count` / `retry_after`.
+    // Repair the corrupt partition and move `retry_after` a year on, as a clock that ran ahead for a moment
+    // would have set it: it is no reason to wait. `aid_bad` checks cleanly and resets `error_count` / `retry_after`.
     std::fs::remove_file(&bad_path).unwrap();
-    let past_retry = ts(now - jiff::SignedDuration::from_secs(1));
+    let past_retry = ts(now + jiff::SignedDuration::from_hours(24 * 365));
     s.c.state
         .db
         .write(move |c| {

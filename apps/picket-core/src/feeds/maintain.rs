@@ -145,9 +145,13 @@ impl Maintain {
         }
     }
 
-    /// True while the hourly pass leaves the stores alone ([`Self::rest`]).
+    /// True while the hourly pass leaves the stores alone ([`Self::rest`]). Not for a rest the clock set while
+    /// it was ahead.
     pub(super) fn resting(&self, now: i64) -> bool {
-        self.rest_until.lock().is_ok_and(|r| now < *r)
+        self.rest_until.lock().is_ok_and(|r| {
+            let most = crate::util::sat_i64(REST_AFTER_FAILURE.as_secs());
+            (1..=most).contains(&r.saturating_sub(now))
+        })
     }
 }
 

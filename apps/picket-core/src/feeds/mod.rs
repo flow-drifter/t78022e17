@@ -591,6 +591,16 @@ fn follow_clock_back(i: &mut Inner, now: Timestamp) {
         }
         recompute_due_in(i, &id, now);
     }
+    // The other retries wait a minute at the most.
+    let soon = crate::clock::latest(now);
+    for f in i.feeds.values_mut() {
+        for t in [&mut f.import_retry, &mut f.manual_retry] {
+            *t = t.map(|t| t.min(soon));
+        }
+    }
+    for r in i.providers.values_mut().filter_map(|p| p.schedule_retry.as_mut()) {
+        r.at = r.at.min(soon);
+    }
     // What is still too late wasn't counted from that check. No place in the start's spread, and no
     // wait before a retry, is longer than these.
     let spread_end = picket_api::time::saturating_add(now, jiff::SignedDuration::from_secs(START_SPREAD_S));
@@ -2543,7 +2553,7 @@ impl Feeds {
             let loaded = state
                 .db
                 .read(move |c| {
-                    let obs = schedule::epoch_observations(c, &f, clock.now())?;
+                    let obs = schedule::epoch_observations(c, &f, clock.now(), clock.wrong_after())?;
                     let k = store::load_provider_state(c, &p)?.k;
                     Ok::<_, anyhow::Error>((obs, k))
                 })
@@ -4701,6 +4711,30 @@ mod lifecycle_tests {
                 "{spread}"
             );
         }
+        // An import's or a manual list's, and one of storing the next check.
+        let mut f = feeds_with(0);
+        f.clock = Arc::new(crate::clock::Clock::with_time(Some(
+            crate::clock::ManualTime::starting_at(now),
+        )));
+        rt(&f, |p| {
+            p.schedule_retry = Some(ScheduleRetry {
+                at: ahead,
+                attempts: 1,
+                persisting_claim: None,
+                generation: 1,
+                trigger_edit: false,
+                provider_next: None,
+            });
+        });
+        f.with(|i| {
+            let feed = i.feeds.entry("l".into()).or_default();
+            (feed.import_retry, feed.manual_retry) = (Some(ahead), Some(ahead));
+            follow_clock_back(i, now);
+            let soon = now + secs(60);
+            assert_eq!(i.feeds["l"].import_retry, Some(soon));
+            assert_eq!(i.feeds["l"].manual_retry, Some(soon));
+            assert_eq!(i.providers[P].schedule_retry.as_ref().unwrap().at, soon);
+        });
         // A retry counted from a check of that clock keeps its distance from it.
         let mut f = feeds_with(0);
         let time = crate::clock::ManualTime::starting_at(now);

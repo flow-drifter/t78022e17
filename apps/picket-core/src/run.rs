@@ -469,12 +469,15 @@ async fn confirm_install(state: SharedState) -> Result<SharedState, ExitError> {
     }
     let dir = state.data_dir.clone();
     let at = state.recovery.at_start.clone();
-    let retire = state.clock.synced().then(|| crate::recovery::Retire::of(&state));
+    let retire = state
+        .clock
+        .synced()
+        .then(|| (crate::recovery::Retire::of(&state), state.clock.now()));
     tokio::task::spawn_blocking(move || {
         crate::recovery::confirm_start(&dir, &at)?;
         // Otherwise retention does, once the clock is synchronised.
-        if let Some(retire) = retire
-            && let Err(e) = retire.run()
+        if let Some((retire, now)) = retire
+            && let Err(e) = retire.run(now, jiff::Timestamp::MAX)
         {
             tracing::warn!(error = %format!("{e:#}"), "cannot set how long the replaced instance is kept");
         }

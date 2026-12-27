@@ -2149,6 +2149,33 @@ async fn requests_dated_ahead_end_on_time() {
     }
 }
 
+/// A trial that started while core's clock ran ahead counts from the correction, not from its date. With a
+/// clock that is behind for a moment, one keeps its start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trial_dated_ahead_starts_with_the_correction() {
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(plain(), &time).await;
+    let year = jiff::SignedDuration::from_hours(24 * 365);
+    c.state.clock.last_step();
+    let started = ts(time.now() + year);
+    let at = started.clone();
+    let put = move |db: &mut rusqlite::Connection| {
+        let sql = "INSERT INTO profile_trials(profile_id, bundle_id, started_at) VALUES ('p', 'b', ?1)";
+        Ok::<_, anyhow::Error>(db.execute(sql, [at])?)
+    };
+    c.state.db.write(put).await.unwrap();
+    let start = async || {
+        picket_core::edges::status::watch_once(&c.state).await.unwrap();
+        q1::<String>(&c, "SELECT started_at FROM profile_trials", vec![])
+            .await
+            .unwrap()
+    };
+    time.step_wall(jiff::SignedDuration::from_mins(-5));
+    assert_eq!(start().await, started, "the clock may be behind");
+    time.advance(Duration::from_secs(3600));
+    assert_eq!(start().await, ts(time.now()));
+}
+
 /// `edge_crash_loop` resolved by hand can be reopened while the edge's boots are recent; once it
 /// has gone ten minutes without a new boot, the watcher clears it and reopening is refused.
 #[tokio::test(flavor = "multi_thread")]

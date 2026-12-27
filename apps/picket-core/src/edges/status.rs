@@ -3052,8 +3052,8 @@ pub async fn watch_once(state: &SharedState) -> CoreResult<()> {
     crate::lanca::rotation::forget_deleted_edges(state, &model);
     state.edges.fw_ack_late.retain(|e| model.edges.contains_key(e));
     state.metrics.retain_cpu(|e| model.edges.contains_key(e));
-    if let Err(e) = end_requests_dated_ahead(state).await {
-        tracing::warn!(error = %e, "ending the requests dated ahead failed");
+    if let Err(e) = correct_dates_ahead(state).await {
+        tracing::warn!(error = %e, "correcting the requests and trials dated ahead failed");
     }
     // Whoever saved the change that refused an allow may have gone before the alert was raised.
     crate::edges::grants::link_refusal_alerts(state).await;
@@ -3065,8 +3065,9 @@ pub async fn watch_once(state: &SharedState) -> CoreResult<()> {
 }
 
 /// Ends what waits for an edge, UniFi writes and temporary allows, and was asked for while the clock ran
-/// ahead, when its time is over. By its date it would wait, and be carried out, until then.
-async fn end_requests_dated_ahead(state: &AppState) -> CoreResult<()> {
+/// ahead, when its time is over. By its date it would wait, and be carried out, until then. A trial of a
+/// bundle that started then starts now: it would count no query before its date.
+async fn correct_dates_ahead(state: &AppState) -> CoreResult<()> {
     if !state.clock.synced() {
         return Ok(());
     }
@@ -3078,6 +3079,10 @@ async fn end_requests_dated_ahead(state: &AppState) -> CoreResult<()> {
             let (now, last_step) = (clock.now(), clock.last_step().0);
             crate::edges::grants::end_grants_dated_ahead(&tx, now, last_step)?;
             crate::unifi::store::expire_writes_dated_ahead(&tx, now, last_step)?;
+            tx.execute(
+                "UPDATE profile_trials SET started_at = ?1 WHERE started_at > ?2",
+                [now, clock.wrong_after()].map(|t| crate::util::ts(&t)),
+            )?;
             tx.commit()?;
             Ok(())
         })

@@ -705,9 +705,12 @@ async fn a_clock_not_synchronised_yet_keeps_the_start_of_a_hold() {
     };
     checked().await;
     assert_eq!(checks::held_since(&c, "f").await, since);
-    // The same time from a synchronised clock: the hold was dated ahead.
+    // The same time from a synchronised clock: the hold was dated ahead, once that is sure.
     c.state.clock.pin(true);
-    checked().await;
+    c.state.clock.last_step();
+    for _ in 0..7 {
+        checked().await;
+    }
     assert!(checks::held_since(&c, "f").await < since);
 }
 

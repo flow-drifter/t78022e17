@@ -178,10 +178,12 @@ fn next_scheduled(state: &AppState, provider: &str, after: Timestamp) -> Option<
 /// The scheduler: runs due tests in the light lane (module docs).
 pub async fn run(state: SharedState) {
     let mut was_unsynced = false;
+    let mut last_step = state.clock.last_step().0;
     loop {
         let synced = state.clock.synced();
-        if synced && was_unsynced {
-            // The times were worked out on an unsynchronised clock: again, now. A save's test is
+        let stepped = std::mem::replace(&mut last_step, state.clock.last_step().0) != last_step;
+        if synced && (was_unsynced || stepped) {
+            // The times were worked out on an unsynchronised clock, or before it stepped: again, now. A save's test is
             // due at once.
             let model = state.lookups.model();
             for id in model.lookup_providers.keys() {

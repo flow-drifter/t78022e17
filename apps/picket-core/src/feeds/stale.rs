@@ -91,6 +91,16 @@ impl Reference {
         }
     }
 
+    /// A change dated after `wrong_after`, by a clock that ran ahead, counts as one of `t`: nothing would be
+    /// expected before its date. Whether it was.
+    fn count_from(&mut self, t: f64, wrong_after: f64) -> bool {
+        let ahead = self.t_change > wrong_after;
+        if ahead {
+            self.t_change = t;
+        }
+        ahead
+    }
+
     /// True when a check at `t` finds the feed stale.
     pub fn stale_at(&self, t: f64, days: u32) -> bool {
         self.count >= MIN_CHANGES && self.expected_at(t) > self.threshold(days)
@@ -111,6 +121,10 @@ pub struct Input {
     pub pattern: Option<String>,
     /// `alerts.feed_stale_days`.
     pub days: u32,
+    /// [`crate::clock::Clock::wrong_after`].
+    pub wrong_after: jiff::Timestamp,
+    /// The clock may be ahead for a moment ([`crate::clock::Clock::just_stepped`]): no feed is quiet for that.
+    pub just_stepped: bool,
 }
 
 /// Judges a feed after a successful check, in the check's transaction: a change freezes a new
@@ -129,11 +143,17 @@ pub fn after_check(
         alerts.resolve_in(tx, &key, Some(&json!({"by": "the feed changed"})), ch)?;
         return Ok(());
     }
-    let Some(r) = reference(tx, &i.feed)? else {
+    let Some(mut r) = reference(tx, &i.feed)? else {
         return Ok(());
     };
     let t = schedule::to_secs(i.now);
-    if !r.stale_at(t, i.days) || Alerts::is_open_in(tx, &key)? {
+    if r.count_from(t, schedule::to_secs(i.wrong_after)) {
+        // Its changes were counted up to that date.
+        let (count, span_days) = changes_before(tx, &i.feed, t)?;
+        r = Reference::new(r.model, t, count, span_days, r.pattern);
+        super::store::set_stale_ref(tx, &i.feed, Some(&r.to_json()))?;
+    }
+    if i.just_stepped || !r.stale_at(t, i.days) || Alerts::is_open_in(tx, &key)? {
         return Ok(());
     }
     let last = schedule::from_unix(r.t_change);
@@ -295,6 +315,15 @@ mod tests {
             "E = {}",
             r.expected_at(last + 7.0 * DAY)
         );
+        // Its last change dated ahead: judged from when that is known.
+        let mut ahead = Reference {
+            t_change: last + 365.0 * DAY,
+            ..r.clone()
+        };
+        assert!(!ahead.count_from(last, f64::INFINITY), "the clock may be behind");
+        assert!(!ahead.stale_at(last + 7.0 * DAY, 30));
+        assert!(ahead.count_from(last, last + 60.0));
+        assert!(!ahead.stale_at(last + H, 30) && ahead.stale_at(last + 7.0 * DAY, 30));
         // Fewer than 5 changes: never.
         let few = Reference {
             count: 4,
