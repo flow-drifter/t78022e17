@@ -395,7 +395,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
   });
   const results = [
     result(12, "www.dnssec-failed.example.", "A", "bogus", 50 * MIN, { zone: "dnssec-failed.example.", ede: 6, ede_text: "DNSSEC Bogus", proof: "The signature over the A records has expired." }),
-    result(11, "portal.broken-chain.example.", "AAAA", "bogus", 3 * HOUR, { kind: "fallback", zone: "broken-chain.example.", ede: 9, ede_text: "DNSKEY Missing", proof: "No DNSKEY matches the DS record at the parent.", received_at: null, edges: ["e-office"], clients: ["10.0.10.31"] }),
+    result(11, "portal.broken-chain.example.", "AAAA", "bogus", 3 * HOUR, { kind: "fallback", zone: "broken-chain.example.", ede: 9, ede_text: "DNSKEY Missing, or a key too short to check", proof: "No DNSKEY matches the DS record at the parent.", received_at: null, edges: ["e-office"], clients: ["10.0.10.31"] }),
     result(10, "slow-ns.example.net.", "A", "indeterminate", 4 * HOUR, { proof: "The zone's name servers did not answer the DNSKEY query.", edges: ["e-home", "e-office"], clients: [EMMA, "10.0.20.5"] }),
     result(9, "www.example.com.", "A", "insecure", 5 * HOUR),
     result(8, "cdn.example.net.", "A", "insecure", 6 * HOUR, { clients: [KIDS, "a4:83:e7:01:02:03"] }),

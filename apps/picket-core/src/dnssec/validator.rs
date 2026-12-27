@@ -2310,7 +2310,9 @@ fn zone_in_kind(kind: &str) -> Option<String> {
 /// | everything else (revoked or insecure keys, algorithm mismatch, bad crypto, a bad denial) | 6 DNSSEC Bogus |
 ///
 /// Codes 1 and 2 (unsupported DNSKEY algorithm, unsupported DS digest) never apply: hickory
-/// proves those answers Insecure, not Bogus.
+/// proves those answers Insecure, not Bogus. Not so for a key of a size it can't check, RSA below 1024
+/// bits: when the DS is for such a key, hickory can say that no DNSKEY matches it, code 9
+/// (`docs/decisions/0040-dnssec-assurance.md`).
 pub fn ede_for(kind: Option<&str>, nsec_error: bool, had_nsec: bool, sigs: &[SigWindow]) -> u16 {
     const DNSSEC_BOGUS: u16 = 6;
     const SIG_EXPIRED: u16 = 7;
