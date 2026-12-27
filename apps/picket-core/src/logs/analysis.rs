@@ -1868,7 +1868,8 @@ fn apply_attribution_in(
                 Severity::Warning,
                 key,
                 format!(
-                    "Edge {}: logs name config version {} that core no longer keeps",
+                    "Edge {}: logs name config version {}, which core doesn't have. The queries can be from \
+                     before this gateway was added to this core",
                     crate::util::sanitize_for_message(edge_name, 64),
                     crate::util::sanitize_for_message(cfg, 64)
                 ),

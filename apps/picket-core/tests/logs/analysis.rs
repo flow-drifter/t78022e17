@@ -26,6 +26,8 @@ async fn attribution_roles_self_check_and_block_alerts() {
     let now = Timestamp::now() - jiff::SignedDuration::from_secs(30);
     let mut gone = s.block("b-1", 5, now, "gone.example", "gone.example");
     gone["versions"]["bundles"]["b1"] = json!("deadbeefdeadbeef");
+    let mut foreign = s.block("b-1", 8, now, "foreign.example", "foreign.example");
+    foreign["versions"]["config"] = json!("feedfacefeedface");
     let mut resp = s.q(
         "b-1",
         4,
@@ -55,9 +57,10 @@ async fn attribution_roles_self_check_and_block_alerts() {
         gone,
         // Not decided by a rule: no attribution.
         s.q("b-1", 6, now, "plain.example", "allow", Value::Null),
+        foreign,
     ])
     .await;
-    assert_eq!(s.drain().await, 6);
+    assert_eq!(s.drain().await, 7);
 
     // Roles: decisive, also matched, overridden by $badfilter.
     let (st, page) = get(&s.c, "/logs?qname=ads.example&match=exact").await;
@@ -149,6 +152,16 @@ async fn attribution_roles_self_check_and_block_alerts() {
     assert!(d["attribution"]["matches"].as_array().unwrap().is_empty());
     let key = format!("attribution_unavailable:{}:b1:deadbeefdeadbeef", s.edge.id);
     assert_eq!(s.alert(&key).await.expect("unavailable alert")["count"], 1);
+    // A config this core never had, as from a gateway that belonged to another core before.
+    let key = format!("attribution_unavailable:{}:config:feedfacefeedface", s.edge.id);
+    let title = s.alert(&key).await.expect("unavailable alert")["title"].clone();
+    assert!(
+        title
+            .as_str()
+            .unwrap()
+            .contains("can be from before this gateway was added to this core"),
+        "{title}"
+    );
     // Not rule-decided: no attribution row.
     let (_, page) = get(&s.c, "/logs?qname=plain.example&match=exact").await;
     let id = page["items"][0]["id"].as_str().unwrap().to_string();
