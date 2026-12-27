@@ -41,7 +41,8 @@ exit "${PROBE_STATUS:-0}"
 EOF
 chmod 755 "$work/probe/usr/bin/picket-core"
 dpkg-deb --build --root-owner-group "$work/probe" "$work/context/picket-core.deb"
-docker build --tag "$image" "$work/context"
+# Takes under 30 s, most of it downloads.
+timeout --kill-after=30s 5m docker build --tag "$image" "$work/context"
 check_exit() {
     child_status=$1
     expected=$2

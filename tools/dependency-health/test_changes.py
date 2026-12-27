@@ -199,6 +199,12 @@ source = "{}"
         changes.inspect_dependency(self.result, "Go", "example.com/foo", "v1", "")
         self.assertTrue(self.result.blocks)
 
+    @patch("changes.subprocess.run", side_effect=changes.subprocess.TimeoutExpired("npm", 60))
+    def test_hanging_install_leaves_the_scan_incomplete(self, run):
+        changes.compare_usage(self.result, ["ui"], Path("base"))
+        self.assertEqual(self.result.errors, {"ui install"})
+        self.assertIsNotNone(run.call_args.kwargs.get("timeout"))
+
     @patch("changes.npm_install")
     @patch("changes.run_tool", side_effect=[OSError("Knip failed"), {"already disabled"}, {"already disabled", "new"}])
     def test_plugin_regression_survives_another_tool_failure(self, _tool, _install):

@@ -15,6 +15,10 @@ def findings(text: str) -> list[str]:
             found.append("use scripts/apt-install.sh, which limits the downloads")
         if re.search(r"\bcurl\s+[\"']?(-|\$|https?:)", command) and "--max-time" not in command:
             found.append("give curl --max-time")
+        if re.search(r"\bgh run download\b", command) and not re.search(r"\btimeout\s[^;&|]*\bgh run download\b", command):
+            found.append("run gh run download under timeout")
+        if re.search(r"\bnpm\s+(-[^;&|]*\s)?(ci|install)\b", command):
+            found.append("use scripts/npm-ci.sh, which limits the downloads")
     # A step runs from its "- " to the next line that is indented no deeper.
     for i, line in enumerate(lines):
         if "uses: actions/download-artifact@" not in line:
@@ -44,6 +48,11 @@ class CiDownloadTests(unittest.TestCase):
             "run: curl -fsS https://example.com",
             "run: curl https://example.com",
             "run: |\n  curl -fsS \\\n    https://example.com",
+            "run: gh run download 1 --dir x || mkdir x",
+            "run: timeout 1m gh auth status && gh run download 1",
+            "run: npm ci --prefix ui --ignore-scripts",
+            "run: npm --prefix ui ci",
+            "run: |\n  cd ui\n  npm install",
             "- uses: actions/download-artifact@v8\n- timeout-minutes: 5\n  run: x",
             "- name: x\n  uses: actions/download-artifact@v8\n  with:\n    name: y",
         ):
@@ -54,6 +63,8 @@ class CiDownloadTests(unittest.TestCase):
         for text in (
             "run: scripts/apt-install.sh minisign",
             "run: curl -fsS \\\n  --max-time 30 https://example.com",
+            "run: if timeout --kill-after=10s 5m gh run download 1 \\\n  --dir x; then",
+            "run: ../scripts/npm-ci.sh",
             "# apt-get update, then curl -fsS",
             "name: curl",
             "- timeout-minutes: 5\n  uses: actions/download-artifact@v8",

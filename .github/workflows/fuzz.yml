@@ -164,7 +164,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
-        run: gh run download "$RUN_ID" --pattern 'fuzz-results-*' --dir shards || mkdir -p shards
+        # Usually 15 s at most. Part of a download could replace a whole corpus, so it isn't used: the
+        # corpora stay last night's, and the next step fails on the missing targets.
+        run: |
+          if timeout --kill-after=10s 5m gh run download "$RUN_ID" --pattern 'fuzz-results-*' --dir "$RUNNER_TEMP/shards"; then
+            mv "$RUNNER_TEMP/shards" shards
+          else
+            echo "::warning::The shards' results could not be downloaded completely; the corpora stay last night's."
+            mkdir shards
+          fi
 
       - name: Every target of every workspace
         run: |

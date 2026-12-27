@@ -3291,7 +3291,9 @@ core_container() {
 	mkdir -p "$work/context"
 	cp "$root/packaging/docker/Dockerfile" "$root/packaging/docker/picket-core-container" "$work/context/"
 	cp "$deb" "$work/context/picket-core.deb"
-	check "build Core Docker image from assembled .deb ($arch)" docker build --tag "$container_image" "$work/context"
+	# Takes under 30 s, most of it downloads.
+	check "build Core Docker image from assembled .deb ($arch)" \
+		timeout --kill-after=30s 5m docker build --tag "$container_image" "$work/context"
 	check "Core Docker image contains only packaged browser extension builds (0644 root:root)" \
 		verify_container_browser_extension_files "$container_image" "$v"
 
