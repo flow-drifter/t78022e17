@@ -267,6 +267,8 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     // Core enrolment address stays distinct from DoH.
     expect(within(inspector).getByText("https://198.51.100.1:7443")).toBeInTheDocument();
     expect(within(inspector).queryByText("https://dns.example.test:8443/dns-query")).not.toBeInTheDocument();
+    // Before a key is approved, what that does to a gateway that answers DNS now.
+    expect(within(inspector).getByText(/takes its settings from this Core.*refuses all DNS queries/)).toBeInTheDocument();
     // Display fingerprint remains visible for comparison.
     expect(within(inspector).getByText(FP_PEND_1_DISPLAY)).toBeInTheDocument();
     expect(within(inspector).getByText(FP_PEND_2_DISPLAY)).toBeInTheDocument();

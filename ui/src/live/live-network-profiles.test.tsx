@@ -143,6 +143,7 @@ describe("live console #997 and #998 flows", () => {
 
     // Inspect gateway: shows Guard not installed + Open alert link + DNS endpoint.
     fireEvent.click(screen.getByRole("link", { name: /Home gateway/i }));
+    expect(await screen.findByText(/this gateway refuses all DNS queries/)).toBeInTheDocument();
     expect(await screen.findByText("Picket Guard · Not installed")).toBeInTheDocument();
     expect(screen.getByText("192.168.1.1:5353")).toBeInTheDocument();
     expect(await screen.findByRole("link", { name: /Open alert/i })).toHaveAttribute("href", "/alerts/42");
