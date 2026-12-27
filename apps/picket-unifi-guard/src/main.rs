@@ -1045,7 +1045,14 @@ fn run(cli: Cli) -> Result<bool> {
                 .config
                 .try_exists()?
                 .then(|| load_config(&cli.config))
-                .transpose()?;
+                .transpose()
+                .with_context(|| {
+                    format!(
+                        "nothing was installed, because {} can't be used. Correct it, or move it away to get \
+                         a default one",
+                        cli.config.display()
+                    )
+                })?;
             let effective_role = match role {
                 Some(r) => {
                     let parsed = Role::parse(&r)?;
@@ -1185,6 +1192,32 @@ mod tests {
             err.to_string(),
             format!("picket-unifi-guard {}\n", version::release_version())
         );
+    }
+
+    #[test]
+    fn install_refuses_a_config_it_cannot_use_and_leaves_it() {
+        for text in ["", r#"{"mode": "enf"#, r#"{"mode": "nope"}"#] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dir = |name: &str| tmp.path().join(name).display().to_string();
+            let config = tmp.path().join("egress.json");
+            std::fs::write(&config, text).unwrap();
+            let args = [
+                "picket-unifi-guard",
+                "--config",
+                &dir("egress.json"),
+                "install",
+                "--no-enable",
+                "--dir",
+                &dir("install"),
+                "--systemd-dir",
+                &dir("systemd"),
+            ];
+            let err = format!("{:#}", run(Cli::try_parse_from(args).unwrap()).unwrap_err());
+            assert!(err.contains("nothing was installed, because"), "{err}");
+            assert!(err.contains(&dir("egress.json")), "{err}");
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), text);
+            assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 1);
+        }
     }
 
     #[test]

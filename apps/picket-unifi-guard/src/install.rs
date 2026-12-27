@@ -22,7 +22,7 @@ use crate::config::{
     DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, DEFAULT_UBNTHAL_SYSTEM_INFO, Role,
     verify_ap_model_supported,
 };
-use crate::csp::atomic_write_0644;
+use crate::csp::{atomic_write_0644, atomic_write_bytes_with_mode};
 use crate::files::{
     ManagedFilePaths, TrackedRemoveAction, ap_role_gateway_blocker, check_remove_tracked_file,
     left_in_unifi_warning, remove_empty_dir_best_effort, remove_managed_files, scan_untracked_host_files,
@@ -816,9 +816,8 @@ fn install_program_files(abs_install: &Path, abs_config: &Path, role: Role) -> R
             Role::Gateway => EXAMPLE_CONFIG,
             Role::Ap => AP_EXAMPLE_CONFIG,
         };
-        fs::write(abs_config, template).with_context(|| format!("cannot write {}", abs_config.display()))?;
-        fs::set_permissions(abs_config, fs::Permissions::from_mode(0o640))
-            .with_context(|| format!("cannot chmod {}", abs_config.display()))?;
+        // Whole or not at all: the next install keeps whatever is there.
+        atomic_write_bytes_with_mode(abs_config, template.as_bytes(), 0o640, None, || Ok(()))?;
         println!(
             "Created default config at {} (role={})",
             abs_config.display(),
@@ -1296,6 +1295,10 @@ mod tests {
         let sysd_dir = tmp.path().join("systemd");
         let cfg_path = inst_dir.join("egress.json");
 
+        // As an install cut short leaves it: the atomic writer deletes it when it writes the config.
+        fs::create_dir_all(&inst_dir).unwrap();
+        let left = inst_dir.join(format!(".picket-managed.tmp.{}.0", i32::MAX));
+        fs::write(&left, "{").unwrap();
         run_install(&inst_dir, &cfg_path, &sysd_dir, false, Role::Gateway, false).unwrap();
         assert!(inst_dir.join(BIN_NAME).try_exists().unwrap());
         assert!(cfg_path.try_exists().unwrap());
@@ -1371,6 +1374,13 @@ mod tests {
                 && !files_dropin.contains("TasksMax=")
                 && !files_dropin.contains("Environment="),
             "unifi-core drop-in must never impose resource limits onto unifi-core.service"
+        );
+
+        assert!(!left.try_exists().unwrap());
+        assert_eq!(fs::read_to_string(&cfg_path).unwrap(), EXAMPLE_CONFIG);
+        assert_eq!(
+            fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777,
+            0o640
         );
 
         // Re-install must preserve customized config

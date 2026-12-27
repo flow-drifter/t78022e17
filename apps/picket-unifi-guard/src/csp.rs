@@ -43,6 +43,7 @@ frame-src 'self' blob:; \
 object-src 'none';";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+const TEMP_PREFIX: &str = ".picket-managed.tmp.";
 
 pub trait NginxControl {
     fn is_running(&self) -> bool;
@@ -278,6 +279,30 @@ pub(crate) fn read_existing_file(path: &Path) -> Result<Option<String>> {
     }
 }
 
+/// Deletes the files in `dir` that begin with `prefix` and whose rest `left_behind` accepts: temporary
+/// ones of a run that was killed before it renamed them.
+pub(crate) fn remove_leftovers(dir: &Path, prefix: &str, left_behind: impl Fn(&str) -> bool) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name();
+        if name
+            .to_str()
+            .and_then(|name| name.strip_prefix(prefix))
+            .is_some_and(&left_behind)
+        {
+            drop(fs::remove_file(entry.path()));
+        }
+    }
+}
+
+/// Whether `<pid>.<seq>`, the end of a temporary name, is of a process that is gone.
+fn writer_is_gone(end: &str) -> bool {
+    end.split_once('.')
+        .filter(|(_, seq)| seq.parse::<u64>().is_ok())
+        .and_then(|(pid, _)| i32::try_from(pid.parse::<u32>().ok()?).ok())
+        .and_then(rustix::process::Pid::from_raw)
+        .is_some_and(|pid| rustix::process::test_kill_process(pid) == Err(rustix::io::Errno::SRCH))
+}
+
 pub(crate) fn atomic_write_bytes_with_mode(
     path: &Path,
     content: &[u8],
@@ -291,7 +316,10 @@ pub(crate) fn atomic_write_bytes_with_mode(
     // Hidden temp filename that does NOT end in `.conf` or `.yaml`, so nginx, systemd,
     // syslog-ng, and node-config globs never pick it up mid-write.
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".picket-managed.tmp.{}.{seq}", std::process::id()));
+    let tmp = parent.join(format!("{TEMP_PREFIX}{}.{seq}", std::process::id()));
+    remove_leftovers(parent, TEMP_PREFIX, writer_is_gone);
+    // This process uses a name once, so a file there is of an earlier one with the same id.
+    drop(fs::remove_file(&tmp));
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -371,6 +399,43 @@ mod tests {
             report_only,
             policy: DEFAULT_CONSOLE_CSP.to_string(),
         }
+    }
+
+    #[test]
+    fn a_write_deletes_what_a_killed_run_left_but_no_live_ones_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = |end: &str| tmp.path().join(format!("{TEMP_PREFIX}{end}"));
+        // Above every process id Linux gives.
+        let left = file(&format!("{}.0", i32::MAX));
+        let kept = [
+            // init's, this process's, and one that isn't the guard's.
+            file("1.0"),
+            file(&format!("{}.123456", std::process::id())),
+            file("mine"),
+            file(&format!("{}.backup", i32::MAX)),
+        ];
+        for path in kept.iter().chain([&left]) {
+            fs::write(path, "cut").unwrap();
+        }
+        atomic_write_0644(&tmp.path().join("target"), "whole").unwrap();
+        assert!(!left.try_exists().unwrap());
+        for path in &kept {
+            assert!(path.try_exists().unwrap(), "{}", path.display());
+        }
+        assert_eq!(fs::read_to_string(tmp.path().join("target")).unwrap(), "whole");
+    }
+
+    #[test]
+    fn a_file_left_by_an_earlier_process_with_the_same_id_is_no_obstacle() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Other tests of this process may take some of the next names first.
+        let next = TEMP_SEQ.load(Ordering::Relaxed);
+        for seq in next..next + 1000 {
+            let name = format!("{TEMP_PREFIX}{}.{seq}", std::process::id());
+            fs::write(tmp.path().join(name), "cut").unwrap();
+        }
+        atomic_write_0644(&tmp.path().join("target"), "whole").unwrap();
+        assert_eq!(fs::read_to_string(tmp.path().join("target")).unwrap(), "whole");
     }
 
     #[test]
