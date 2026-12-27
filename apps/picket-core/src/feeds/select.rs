@@ -6,7 +6,7 @@
 //!   that matches a `files` glob and no `exclude` glob; for one that doesn't, each `files` path
 //!   not excluded (the module's [`DownloadModule::default_files`] when `files` is empty).
 //! - **New feeds** ([`apply_in`], in the caller's transaction: a provider save, or a check that
-//!   listed files): id `<provider id>-<file>` ([`feed_id`]), name = the file, settings from the
+//!   listed files or found room for those left out before): id `<provider id>-<file>` ([`feed_id`]), name = the file, settings from the
 //!   first matching entry's `feed`, enabled and in no bundle, a new source generation and model
 //!   epoch. At most `feeds.max_per_provider` feeds per provider; the files skipped past the cap
 //!   are kept in `feed_provider_state.skipped_json`. Never more feeds in all than the
@@ -587,6 +587,17 @@ pub(super) fn record_listing(
     }
     let mut model = crate::config::store::load_selected(tx, Some(EntityKind::Feed), modules)?;
     apply_in(tx, now, &mut model, provider, Some(&listing)).map(Some)
+}
+
+/// Whether files of `provider` were left out for the provider's cap, and it now has fewer than `cap`: the cap
+/// was raised, or a feed deleted, and a source that hasn't changed gives no listing to apply.
+pub(super) fn has_room(tx: &Transaction<'_>, provider: &str, cap: u32) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM feed_provider_state WHERE provider_id = ?1 AND skipped_json IS NOT NULL)
+            AND (SELECT count(DISTINCT file) FROM feeds WHERE provider_id = ?1) < ?2",
+        params![provider, cap],
+        |r| r.get(0),
+    )
 }
 
 /// Creates a feed for each selected file of `provider` that has none (feeds.md §1), within the

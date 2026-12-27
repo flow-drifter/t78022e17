@@ -3349,8 +3349,26 @@ async fn discoveries_are_reviewed_and_skipped_files_say_why() {
     )
     .await;
     assert_eq!(v["results"][0]["ok"], true, "{v}");
-    let d = get_json(&c, "/feed-providers/hz/discoveries").await;
-    assert_eq!(d["pending"], json!([]), "{d}");
+    // The next check gives the deleted feed's place to the file past the cap.
+    check_provider(&c, "hz").await;
+    wait_until("the feed of the skipped file", || async {
+        feed_ids(&c).contains(&"hz-e".to_string())
+    })
+    .await;
+    let pending = async || {
+        let d = get_json(&c, "/feed-providers/hz/discoveries").await;
+        let of = |p: &Value| (p["feed"].as_str().unwrap().to_string(), p["reopened"] == true);
+        d["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(of)
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert_eq!(
+        pending().await,
+        std::collections::BTreeMap::from([("hz-e".into(), false)])
+    );
     wait_until("feed_added of the kept feed resolved", || async {
         alert_state(&c, "feed_added:hz-a").await.as_deref() == Some("resolved")
     })
@@ -3360,9 +3378,10 @@ async fn discoveries_are_reviewed_and_skipped_files_say_why() {
     f["enabled"] = json!(true);
     let (st, v) = put(&c, "/feeds/hz-c", f).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    let d = get_json(&c, "/feed-providers/hz/discoveries").await;
-    assert_eq!(d["pending"][0]["feed"], "hz-c", "{d}");
-    assert_eq!(d["pending"][0]["reopened"], true);
+    assert_eq!(
+        pending().await,
+        std::collections::BTreeMap::from([("hz-c".into(), true), ("hz-e".into(), false)])
+    );
     let (st, _) = post(
         &c,
         "/feed-providers/hz/discoveries/review",
@@ -7200,4 +7219,73 @@ async fn a_provider_without_feeds_backs_off_after_a_failed_check() {
     let cron: Timestamp = "2027-01-01T00:00:00Z".parse().unwrap();
     checked(&c, 4).await;
     assert_eq!(c.state.feeds.next_due("m"), Some(cron));
+}
+
+/// The console says to raise the cap, or remove feeds, and check the provider again when files are
+/// left out by `max_per_provider`: that check adds them, also when the source hasn't changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_adds_the_files_a_raised_cap_or_a_deleted_feed_has_room_for() {
+    let (srv, repo) = github::fake().await;
+    let files = ["lists/a.txt", "lists/b.txt", "lists/c.txt", "lists/d.txt"];
+    repo.lock().unwrap().set(1, &files.map(|f| (f, "||a.example^\n")));
+    let c = core_with(Some(&srv), Some(json!({"feeds": {"max_per_provider": 2}}))).await;
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({"id": "hz", "name": "HZ", "module": "github", "config": {"owner": "o", "repo": "r"},
+               "files": [{"match": "lists/*.txt", "feed": {"format": "adblock"}}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let ran = async |feed: &'static str| {
+        wait_until("the feed's first run", || async { runs(&c, feed).await == 1 }).await;
+        settle(&c, "hz").await;
+    };
+    ran("hz-lists-a").await;
+    ran("hz-lists-b").await;
+    let provider_checks = async || {
+        q_i64(
+            &c,
+            "SELECT count(*) FROM feed_provider_checks WHERE provider_id = ?1 AND ok = 1",
+            "hz",
+        )
+        .await
+    };
+    let check_again = async || {
+        let n = provider_checks().await;
+        check_provider(&c, "hz").await;
+        wait_until("the check", || async { provider_checks().await > n }).await;
+        settle(&c, "hz").await;
+    };
+
+    let (st, v) = put(&c, "/settings", json!({"feeds": {"max_per_provider": 3}})).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    check_again().await;
+    let raised = feed_ids(&c);
+
+    let r = ui(&c, Method::DELETE, "/feeds/hz-lists-a")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    wait_until("the deletion", || async {
+        !feed_ids(&c).contains(&"hz-lists-a".to_string())
+    })
+    .await;
+    check_again().await;
+    let deleted = feed_ids(&c);
+    // With the provider full again, a further check changes nothing.
+    let generation = *c.state.config.subscribe().borrow();
+    check_again().await;
+    assert_eq!(*c.state.config.subscribe().borrow(), generation);
+
+    assert_eq!(
+        (raised, deleted),
+        (
+            vec!["hz-lists-a".into(), "hz-lists-b".into(), "hz-lists-c".into()],
+            vec!["hz-lists-b".into(), "hz-lists-c".into(), "hz-lists-d".into()],
+        ),
+        "after the raised cap; after the deletion"
+    );
 }
