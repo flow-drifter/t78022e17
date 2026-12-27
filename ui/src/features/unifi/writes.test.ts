@@ -51,7 +51,7 @@ function makeEdgeStatus(overrides: Partial<UnifiEdgeStatus> = {}): UnifiEdgeStat
       max_age_s: 86400,
     },
     ready: true,
-    site: { freshness: "fresh", observed_at: T0 },
+    site: { freshness: "fresh", clients_left_out: 0, observed_at: T0 },
     state: "active",
     ...overrides,
   };

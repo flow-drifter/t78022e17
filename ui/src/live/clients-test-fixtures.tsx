@@ -65,7 +65,7 @@ export function makeEdgeStatus(overrides: Partial<UnifiEdgeStatus> = {}): UnifiE
       capabilities: { groups: true, tags: true, port_history: true, nat: true },
     },
     ready: true,
-    site: { id: "site-1", name: "Default", freshness: "fresh", observed_at: T0, read_id: "r1" },
+    site: { id: "site-1", name: "Default", freshness: "fresh", clients_left_out: 0, observed_at: T0, read_id: "r1" },
     state: "active",
     ...overrides,
   };

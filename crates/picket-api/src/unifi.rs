@@ -276,6 +276,10 @@ pub struct InventoryAck {
     pub stored: bool,
 }
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 /// One site's lists.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -287,7 +291,13 @@ pub struct SiteInventory {
     /// Its display name.
     pub desc: String,
     pub networks: Vec<Network>,
+    /// Every active client and every member of a client group, and of the others the ones seen last,
+    /// up to [`MAX_SITE_CLIENTS`].
     pub clients: Vec<ClientInfo>,
+    /// How many more clients UniFi has: offline, and in no client group. A client that isn't listed
+    /// may be one of them, so its absence never says that UniFi doesn't know it.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub clients_left_out: u32,
     pub devices: Vec<DeviceInfo>,
     /// Client groups.
     pub groups: Vec<Group>,

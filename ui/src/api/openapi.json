@@ -24058,6 +24058,13 @@
               "null"
             ]
           },
+          "clients_left_out": {
+            "description": "How many clients UniFi has that Picket doesn't list: offline and in no client group. It makes no\ndifference to who gets DNS.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": "integer"
+          },
           "desc": {
             "type": [
               "string",
@@ -24102,7 +24109,8 @@
           }
         },
         "required": [
-          "freshness"
+          "freshness",
+          "clients_left_out"
         ],
         "type": "object"
       },

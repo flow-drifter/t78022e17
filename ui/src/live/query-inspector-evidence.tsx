@@ -740,7 +740,7 @@ function resolveQueryClientTarget(inputs: ClientLookupInputs): ResolvedClientTar
       : { kind: "none" };
   }
   if (deviceId) {
-    return { kind: "unavailable", label: fallbackLabel, meta: `Client unavailable on ${edgeName} (deleted or not found)` };
+    return { kind: "unavailable", label: fallbackLabel, meta: `Client unavailable on ${edgeName} (Picket doesn't list it now)` };
   }
   return fallbackLabel
     ? { kind: "unavailable", label: fallbackLabel, meta: `Observed client on ${edgeName} (no verified client record)` }

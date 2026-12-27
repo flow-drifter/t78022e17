@@ -770,18 +770,21 @@ function NetworkPreviewChangeItem({
 }
 
 function NetworkPreviewSummary({
+  edge,
   changes,
   coreTruncated,
   profiles,
   showAll,
   onToggleShowAll,
 }: Readonly<{
+  edge: string;
   changes: readonly PreviewChange[];
   coreTruncated: boolean;
   profiles: readonly ProfileDef[];
   showAll: boolean;
   onToggleShowAll: () => void;
 }>) {
+  const status = useControllerStatus().data?.edges.find((e) => e.edge === edge);
   const locallyLimited = changes.length > PREVIEW_DISPLAY_LIMIT;
   const shown = showAll ? changes : changes.slice(0, PREVIEW_DISPLAY_LIMIT);
   const titleCount = coreTruncated ? `${fmt(changes.length)}+` : fmt(changes.length);
@@ -813,6 +816,9 @@ function NetworkPreviewSummary({
             </p>
           )}
         </>
+      )}
+      {(status?.site.clients_left_out ?? 0) > 0 && (
+        <p>Offline clients that Picket doesn&apos;t list may be affected too.</p>
       )}
     </Note>
   );
@@ -990,6 +996,7 @@ function InactiveBindingCleanupEditor({
         )}
         {activeReviewed && (
           <NetworkPreviewSummary
+            edge={edge}
             changes={previewChanges}
             coreTruncated={coreTruncated}
             profiles={profiles}
@@ -1583,6 +1590,7 @@ function NetworkAssignmentEditor({
         </SavingFields>
         {activeReviewed && (
           <NetworkPreviewSummary
+            edge={network.edge}
             changes={previewChanges}
             coreTruncated={coreTruncated}
             profiles={profiles}

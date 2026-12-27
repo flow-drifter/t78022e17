@@ -202,7 +202,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
             makeEdgeStatus({
               ready: false,
               state: "pending",
-              site: { id: "site-1", name: "Default", freshness: "stale", observed_at: T0 },
+              site: { id: "site-1", name: "Default", freshness: "stale", observed_at: T0, clients_left_out: 0 },
             }),
           ],
         }),
@@ -225,7 +225,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
             makeEdgeStatus({
               ready: false,
               state: "active",
-              site: { id: "site-1", name: "Default", freshness: "stale", observed_at: T0 },
+              site: { id: "site-1", name: "Default", freshness: "stale", observed_at: T0, clients_left_out: 0 },
             }),
           ],
         }),
@@ -237,6 +237,29 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(within(activeStaleOv).queryByText("Gateway offline")).not.toBeInTheDocument();
     expect(within(activeStaleOv).getByRole("heading", { name: "Studio Mac" })).toBeInTheDocument();
     activeStaleView.unmount();
+  });
+
+  it("says how many offline clients of large sites aren't listed", async () => {
+    const site = { id: "site-1", name: "Default", freshness: "fresh" as const, observed_at: T0 };
+    let leftOut = [1000, 118];
+    mockApi(
+      makeClientRoutes({
+        edges: [
+          { id: "e1", name: "Office gateway", gateway_id: "gw-1", online: true },
+          { id: "e2", name: "Attic gateway", gateway_id: "gw-2", online: true },
+        ],
+        clients: () => [makeClient({ id: "c1", name: "Studio Mac" })],
+        status: () => ({
+          edges: leftOut.map((n, i) => makeEdgeStatus({ edge: `e${i + 1}`, site: { ...site, clients_left_out: n } })),
+        }),
+      }),
+    );
+    const large = renderLive("/clients");
+    expect(await screen.findByText(/1,118 more offline clients than Picket/)).toBeInTheDocument();
+    leftOut = [0, 0];
+    await large.qc.invalidateQueries({ queryKey: ["unifi", "status"] });
+    await waitFor(() => expect(screen.queryByText(/more offline clients than Picket/)).not.toBeInTheDocument());
+    expect(screen.getByText("Studio Mac")).toBeInTheDocument();
   });
 
   it("renders directly addressable Activity tab with Profiles used, Observed protection history, and address-scoped fallback (#1256, #1259)", async () => {

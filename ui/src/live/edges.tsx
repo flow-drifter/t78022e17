@@ -145,6 +145,7 @@ import { NestedCreateDialog } from "./nested-create";
 import { cleanupOwnershipKind, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
 import { shouldSelectLiveRow } from "./helpers";
+import { ClientsLeftOutNote } from "./clients-left-out";
 import { ReadErrorNote } from "./read-note";
 import { isSelectableSecret, LiveReferences, secretDisplayName } from "./references";
 import {
@@ -1130,10 +1131,11 @@ function ControllerReadFeedbackNotes({
               {relativeTime(unifiStatus.lease_expires_at)}).
             </p>
           )}
-          {lastRead.error.code === "truncated" && lastRead.error.detail?.startsWith("clients: ") && (
+          {lastRead.error.code === "truncated" && /^(clients|group members): /.test(lastRead.error.detail ?? "") && (
             <p>
-              Picket never uses a part of UniFi&apos;s client list. In UniFi, remove offline clients that are no longer
-              used until fewer are left than the limit.
+              Picket lists every connected client and every member of a client group, and won&apos;t leave one out. In UniFi,
+              take clients that are no longer used out of their client groups until there are at most as many as the limit.
+              If the connected clients alone are more, the site is too large for Picket.
             </p>
           )}
         </Note>
@@ -1154,6 +1156,7 @@ function ControllerReadFeedbackNotes({
           </p>
         </Note>
       )}
+      <ClientsLeftOutNote count={unifiStatus.site.clients_left_out} />
     </>
   );
 }

@@ -720,6 +720,7 @@ function buildDefaultLiveFixtures(populated) {
             name: "default",
             desc: "Workshop",
             freshness: "fresh",
+            clients_left_out: 0,
             read_id: "r-layout-1",
             observed_at: nowMinus8,
           },

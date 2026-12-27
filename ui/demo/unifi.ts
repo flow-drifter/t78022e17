@@ -213,7 +213,7 @@ function delivery(s: DemoState, now: number): StatusView {
     return [{ edge: def.id, name: def.name || def.id, controller, last_read: read, last_complete_read: read,
       ready: true,
       site: { id: site.id, name: site.id, desc: site.name, read_id: read.read_id, observed_at: observed, age_s: 30,
-        expires_at: iso(now - 30000 + 1000 * controller.max_age_s), freshness: "fresh" },
+        expires_at: iso(now - 30000 + 1000 * controller.max_age_s), freshness: "fresh", clients_left_out: 0 },
       assignment: assignment(u), applied: online ? assignment(u) : null, state: online ? "active" : "pending",
       lease_observed_at: observed, lease_expires_at: iso(now - 30000 + 1000 * controller.max_age_s) }];
   });

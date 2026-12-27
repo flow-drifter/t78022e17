@@ -6333,3 +6333,56 @@ async fn an_upload_keeps_its_turn_until_it_is_stored() {
     until("the next turn", async || c.state.logs.admit(&turn).await.is_ok()).await;
     assert_eq!(edge_status(&c, &e1).await["last_read"]["read_id"], "r1");
 }
+
+/// A read that leaves clients out renews the lease as any other complete read does, and the console is
+/// told how many. A client that isn't listed is unknown, not gone: a change of it says so, and its past
+/// membership ends as "not listed".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_site_with_clients_left_out_keeps_its_lease() {
+    let time = picket_core::clock::ManualTime::new();
+    let (c, e1, _e2) = setup_at(json!({}), &time).await;
+    let (_, v) = post_read(&c, &e1, &read("r1", time.now(), true, "Test")).await;
+    assert_eq!(v["stored"], true, "{v}");
+    let before = edge_status(&c, &e1).await;
+    assert_eq!(before["site"]["clients_left_out"], 0);
+
+    time.advance(Duration::from_secs(300));
+    let mut r = read("r2", time.now(), true, "Test");
+    // The second client is offline and in no group.
+    r["site"]["clients"].as_array_mut().unwrap().truncate(1);
+    r["site"]["clients_left_out"] = json!(1118);
+    let (_, v) = post_read(&c, &e1, &r).await;
+    assert_eq!(v["stored"], true, "{v}");
+    let after = edge_status(&c, &e1).await;
+    assert_eq!(after["site"]["clients_left_out"], 1118);
+    assert_eq!(after["last_complete_read"]["read_id"], "r2");
+    assert_eq!(after["assignment"], before["assignment"]);
+    let ends = |s: &Value| {
+        s["lease_expires_at"]
+            .as_str()
+            .unwrap()
+            .parse::<Timestamp>()
+            .unwrap()
+    };
+    assert_eq!(ends(&after).duration_since(ends(&before)).as_secs(), 300);
+
+    let g = generation(&c, &e1).await;
+    let rename = json!({"rename_client": {"mac": MAC2, "name": "Phone"}});
+    let (st, v) = post_write(&c, &e1, &g, rename).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("more clients than Picket lists"), "{message}");
+    let rows: Vec<bool> = c
+        .state
+        .db
+        .read(|c| {
+            let listed = c
+                .prepare("SELECT listed FROM unifi_membership WHERE mac = ?1 ORDER BY id")?
+                .query_map([MAC2], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok::<_, anyhow::Error>(listed)
+        })
+        .await
+        .unwrap();
+    assert_eq!(rows, [true, false]);
+}

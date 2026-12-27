@@ -116,7 +116,7 @@ function makeUnifiEdgeStatus(overrides: Partial<UnifiEdgeStatus> = {}): UnifiEdg
     name: "Home gateway",
     controller: makeController(),
     ready: true,
-    site: { id: "s1", name: "Default", freshness: "fresh", observed_at: T0 },
+    site: { id: "s1", name: "Default", freshness: "fresh", observed_at: T0, clients_left_out: 0 },
     state: "active",
     lease_expires_at: "2026-12-20T10:00:00Z",
     ...overrides,

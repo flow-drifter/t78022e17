@@ -658,7 +658,7 @@ function ActiveDevicesAndProfilesCard({
             value: formatSeenDevicesCount(seenQuery.isPending, Boolean(seenQuery.error), seenQuery.data),
           },
           ...(totalClients > 0
-            ? [{ label: "Online UniFi clients", value: `${fmt(onlineClients)} / ${fmt(totalClients)}` }]
+            ? [{ label: "Online / listed clients", value: `${fmt(onlineClients)} / ${fmt(totalClients)}` }]
             : []),
           {
             label: "Configured profiles",

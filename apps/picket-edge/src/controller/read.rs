@@ -21,7 +21,8 @@
 //! change, the other after) makes the read `inconsistent`, so a stale side never grants a
 //! membership the other removed. A list over its bound, or a legacy reply whose `meta.count`
 //! differs from its `data`, is `truncated`, and the read incomplete: a partial list is never sent
-//! as complete. History (`stat/event` and the wired port timeline) is read by
+//! as complete. Only of the clients that are offline and in no group may the inventory of a complete
+//! read list fewer than UniFi has ([`listed_clients`]), and then it says how many are left out. History (`stat/event` and the wired port timeline) is read by
 //! [`super::topology`] after a complete read; the timeline sets `port_history`. NAT rules aren't
 //! read by this release (`nat`: false).
 //!
@@ -345,15 +346,68 @@ fn site_groups(l: &SiteLists) -> Result<(BTreeMap<String, Group>, Vec<Group>), C
     Ok((groups, tags))
 }
 
-/// A site with more clients than Picket reads, and how many it has: whoever cleans it up needs to know
-/// how far to go.
-fn too_many_clients(l: &SiteLists, memberships: &BTreeMap<String, BTreeSet<String>>) -> ControllerError {
-    let listed = l.known.iter().chain(&l.active).filter_map(|c| mac(&c.mac));
-    let all: BTreeSet<String> = listed.chain(memberships.keys().cloned()).collect();
-    ControllerError::new(
-        code::TRUNCATED,
-        format!("clients: {} entries, over {MAX_SITE_CLIENTS}", all.len()),
-    )
+/// The clients the inventory lists, and how many others UniFi has. Every active client and every
+/// group's member is listed: a site with more of them than fit can't be read. The other clients, all
+/// of them offline and in no group, have no part in who gets DNS; when they don't fit, those seen
+/// last are listed. Every record is checked here, also one that is left out: a bad one says
+/// something is wrong with the whole list.
+fn listed_clients(
+    l: &SiteLists,
+    groups: &BTreeMap<String, Group>,
+    memberships: &BTreeMap<String, BTreeSet<String>>,
+) -> Result<(BTreeSet<String>, usize), ControllerError> {
+    let mut listed: BTreeSet<String> = memberships.keys().cloned().collect();
+    let mut others: Vec<(Option<i64>, String)> = Vec::new();
+    for (list, active) in [(&l.active, true), (&l.known, false)] {
+        let mut seen = BTreeSet::new();
+        for c in list {
+            let m = need_mac("client", &c.mac)?;
+            if !seen.insert(m.clone()) {
+                return Err(twice("clients"));
+            }
+            // A record that lists its groups must list the ones that list it.
+            if l.groups.is_some()
+                && let Some(ids) = &c.network_members_group_ids
+            {
+                let said: BTreeSet<&str> = ids
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|g| groups.contains_key(*g))
+                    .collect();
+                let member_of: BTreeSet<&str> = memberships
+                    .get(&m)
+                    .map(|s| s.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
+                if said != member_of {
+                    return Err(ControllerError::new(
+                        code::INCONSISTENT,
+                        "a client's groups and the groups' members disagree (changed during the read)",
+                    ));
+                }
+            }
+            client_network(c, active)?;
+            if active {
+                listed.insert(m);
+            } else if !listed.contains(&m) {
+                others.push((c.last_seen, m));
+            }
+        }
+    }
+    if listed.len() > MAX_SITE_CLIENTS {
+        return Err(ControllerError::new(
+            code::TRUNCATED,
+            format!(
+                "clients: {} connected or in a client group, over {MAX_SITE_CLIENTS}",
+                listed.len()
+            ),
+        ));
+    }
+    let room = MAX_SITE_CLIENTS - listed.len();
+    let left_out = others.len().saturating_sub(room);
+    // By their MAC where the time is the same, so the next read lists the same ones.
+    others.sort_by(|(at, a), (bt, b)| bt.cmp(at).then_with(|| a.cmp(b)));
+    listed.extend(others.into_iter().take(room).map(|(_, m)| m));
+    Ok((listed, left_out))
 }
 
 /// Assembles one site: bounded, normalised, membership joined. Also says whether its devices
@@ -374,35 +428,21 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
         }
     }
 
-    // Clients: known ones, then the active list over them (it has the live location). A record
-    // that lists its groups must list the ones that list it.
+    let (listed, left_out) = listed_clients(&l, &groups, &memberships)?;
+    if left_out > 0 {
+        tracing::debug!(
+            left_out,
+            "the site has more offline clients than the inventory lists"
+        );
+    }
+    // Clients: known ones, then the active list over them (it has the live location).
     let mut clients: BTreeMap<String, ClientInfo> = BTreeMap::new();
     let mut client_icons: BTreeMap<String, ClientIcon> = BTreeMap::new();
     for (list, active) in [(&l.known, false), (&l.active, true)] {
-        let mut seen = BTreeSet::new();
         for c in list {
             let m = need_mac("client", &c.mac)?;
-            if !seen.insert(m.clone()) {
-                return Err(twice("clients"));
-            }
-            if l.groups.is_some()
-                && let Some(ids) = &c.network_members_group_ids
-            {
-                let said: BTreeSet<&str> = ids
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|g| groups.contains_key(*g))
-                    .collect();
-                let listed: BTreeSet<&str> = memberships
-                    .get(&m)
-                    .map(|s| s.iter().map(String::as_str).collect())
-                    .unwrap_or_default();
-                if said != listed {
-                    return Err(ControllerError::new(
-                        code::INCONSISTENT,
-                        "a client's groups and the groups' members disagree (changed during the read)",
-                    ));
-                }
+            if !listed.contains(&m) {
+                continue;
             }
             client_icons.entry(m.clone()).or_default().update(c);
             let e = clients.entry(m.clone()).or_insert_with(|| ClientInfo {
@@ -410,9 +450,6 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
                 ..Default::default()
             });
             merge_client(e, c, active)?;
-            if clients.len() > MAX_SITE_CLIENTS {
-                return Err(too_many_clients(&l, &memberships));
-            }
         }
     }
     for (m, icon) in client_icons {
@@ -434,9 +471,6 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
             ..Default::default()
         });
         e.groups = gs.iter().cloned().collect();
-    }
-    if clients.len() > MAX_SITE_CLIENTS {
-        return Err(too_many_clients(&l, &memberships));
     }
 
     let (mut devices, adoption_reported) = site_devices(&l)?;
@@ -471,11 +505,30 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
         desc: clean(&l.site.desc),
         networks,
         clients: clients.into_values().collect(),
+        clients_left_out: u32::try_from(left_out).unwrap_or(u32::MAX),
         devices,
         groups: groups.into_values().collect(),
         tags,
     };
     Ok((site, adoption_reported))
+}
+
+/// The network a client's record places it on.
+fn client_network(c: &WClient, active: bool) -> Result<Option<String>, ControllerError> {
+    let set = |n: &Option<String>| n.clone().filter(|n| !n.is_empty());
+    // The last connection is useful for offline clients only. A live observation
+    // without a network must not inherit a prior connection's location.
+    let last = || {
+        if active {
+            None
+        } else {
+            set(&c.last_connection_network_id)
+        }
+    };
+    set(&c.network_id)
+        .or_else(last)
+        .map(|n| object_id("client network", &n))
+        .transpose()
 }
 
 fn merge_client(e: &mut ClientInfo, c: &WClient, active: bool) -> Result<(), ControllerError> {
@@ -489,19 +542,7 @@ fn merge_client(e: &mut ClientInfo, c: &WClient, active: bool) -> Result<(), Con
     set(&mut e.name, c.name.as_deref());
     set(&mut e.hostname, c.hostname.as_deref());
     set(&mut e.oui, c.oui.as_deref());
-    // The last connection is useful for offline clients only. A live observation
-    // without a network must not inherit a prior connection's location.
-    let network = c.network_id.as_deref().filter(|n| !n.is_empty()).or({
-        if active {
-            None
-        } else {
-            c.last_connection_network_id.as_deref()
-        }
-    });
-    e.network_id = network
-        .filter(|n| !n.is_empty())
-        .map(|n| object_id("client network", n))
-        .transpose()?;
+    e.network_id = client_network(c, active)?;
     if let Some(w) = c.is_wired {
         e.wired = w;
     }
@@ -1029,32 +1070,121 @@ mod tests {
         assert_eq!(assemble(twice).unwrap_err().code, code::INCOMPATIBLE);
     }
 
-    #[test]
-    fn lists_over_their_bound_are_truncated_not_cut() {
-        let lists = SiteLists {
+    fn numbered(i: usize) -> String {
+        format!(
+            "aa:bb:cc:{:02x}:{:02x}:{:02x}",
+            i >> 16,
+            (i >> 8) & 0xff,
+            i & 0xff
+        )
+    }
+
+    /// `n` known clients, each seen a second after the one before it, and `active` ones after them.
+    fn crowd(n: usize, active: usize) -> SiteLists {
+        let row = |i: usize| WClient {
+            last_seen: Some(1_000 + i as i64),
+            ..client(&numbered(i), &[])
+        };
+        SiteLists {
             site: WSite {
                 id: "s1".into(),
                 name: "default".into(),
                 ..Default::default()
             },
-            known: (0..MAX_SITE_CLIENTS + 100)
-                .map(|i| {
-                    client(
-                        &format!(
-                            "aa:bb:cc:{:02x}:{:02x}:{:02x}",
-                            i >> 16,
-                            (i >> 8) & 0xff,
-                            i & 0xff
-                        ),
-                        &[],
-                    )
-                })
-                .collect(),
+            known: (0..n).map(row).collect(),
+            active: (n..n + active).map(row).collect(),
             ..Default::default()
+        }
+    }
+
+    fn group(members: &[usize]) -> WGroup {
+        WGroup {
+            id: "g1".into(),
+            name: "Picket:Default:kids".into(),
+            kind: CLIENTS.into(),
+            members: Some(members.iter().map(|&i| numbered(i)).collect()),
+        }
+    }
+
+    /// Every connected client and every group's member is listed, whatever UniFi says of when it was
+    /// seen, with what its record says of it; of the others those seen last. The next read lists the same.
+    #[test]
+    fn a_site_with_too_many_clients_lists_those_that_matter() {
+        // 100 more than fit, with the active ones; a group has the oldest and one without a record.
+        let lists = || {
+            let mut l = crowd(MAX_SITE_CLIENTS + 49, 50);
+            l.groups = Some(vec![group(&[0, 99_999])]);
+            l.known[0].network_members_group_ids = Some(vec!["g1".into()]);
+            l.known[0].name = Some("Oldest".into());
+            // Never seen: before all the others. The same time: by the MAC.
+            l.known[4_000].last_seen = None;
+            l.known[99].last_seen = l.known[100].last_seen;
+            l.known.reverse();
+            l
         };
-        let e = assemble(lists).unwrap_err();
+        let (s, _) = assemble(lists()).unwrap();
+        assert_eq!((s.clients.len(), s.clients_left_out), (MAX_SITE_CLIENTS, 100));
+        let has = |i: usize| s.clients.iter().find(|c| c.mac == numbered(i));
+        let oldest = has(0).unwrap();
+        assert_eq!((oldest.name.as_deref(), oldest.groups.len()), (Some("Oldest"), 1));
+        assert!(has(99_999).unwrap().group_only);
+        assert_eq!(s.clients.iter().filter(|c| c.active).count(), 50);
+        let macs: BTreeSet<&str> = s.clients.iter().map(|c| c.mac.as_str()).collect();
+        let gone: Vec<usize> = (0..MAX_SITE_CLIENTS + 99)
+            .filter(|&i| !macs.contains(numbered(i).as_str()))
+            .collect();
+        let expected: Vec<usize> = (1..=98).chain([100, 4_000]).collect();
+        assert_eq!(gone, expected);
+        assert_eq!(assemble(lists()).unwrap().0, s, "the same ones again");
+
+        // One that was left out and connects is listed: nothing else about it changes.
+        let mut back = lists();
+        back.active.push(client(&numbered(5), &[]));
+        let (s, _) = assemble(back).unwrap();
+        assert!(s.clients.iter().any(|c| c.mac == numbered(5) && c.active));
+        assert_eq!((s.clients.len(), s.clients_left_out), (MAX_SITE_CLIENTS, 100));
+
+        // The ones that must be listed may take all the room.
+        let (s, _) = assemble(crowd(50, MAX_SITE_CLIENTS)).unwrap();
+        assert_eq!((s.clients.len(), s.clients_left_out), (MAX_SITE_CLIENTS, 50));
+        assert!(s.clients.iter().all(|c| c.active));
+
+        // At the limit, none is left out.
+        let (s, _) = assemble(crowd(MAX_SITE_CLIENTS - 1, 1)).unwrap();
+        assert_eq!((s.clients.len(), s.clients_left_out), (MAX_SITE_CLIENTS, 0));
+    }
+
+    /// No part of what decides who gets DNS is ever left out: the read fails and says how many there are.
+    /// So it does for a bad record of a client that would be left out.
+    #[test]
+    fn a_site_is_never_read_in_part_where_it_matters() {
+        let mut l = crowd(500, MAX_SITE_CLIENTS);
+        l.groups = Some(vec![group(&[0, 1, 99_999])]);
+        for c in &mut l.known[..2] {
+            c.network_members_group_ids = Some(vec!["g1".into()]);
+        }
+        let e = assemble(l).unwrap_err();
         assert_eq!(e.code, code::TRUNCATED);
-        assert_eq!(e.detail, "clients: 8292 entries, over 8192");
+        assert_eq!(
+            e.detail,
+            "clients: 8195 connected or in a client group, over 8192"
+        );
+
+        let refused = |change: fn(&mut WClient)| {
+            let mut l = crowd(MAX_SITE_CLIENTS + 10, 0);
+            l.groups = Some(vec![group(&[])]);
+            change(&mut l.known[0]);
+            assemble(l).unwrap_err().code
+        };
+        assert_eq!(refused(|c| c.mac = "nope".into()), code::INCOMPATIBLE);
+        assert_eq!(
+            refused(|c| c.mac = numbered(1)),
+            code::INCOMPATIBLE,
+            "listed twice"
+        );
+        assert_eq!(refused(|c| c.network_id = Some("a b".into())), code::INCOMPATIBLE);
+        let stale = |c: &mut WClient| c.network_members_group_ids = Some(vec!["g1".into()]);
+        assert_eq!(refused(stale), code::INCONSISTENT);
     }
 
     #[test]

@@ -106,6 +106,7 @@ function makeUnifiEdgeStatus(overrides: Partial<UnifiEdgeStatus> = {}): UnifiEdg
       name: "default",
       desc: "Main Site",
       freshness: "fresh",
+      clients_left_out: 0,
       observed_at: T1,
       read_id: "r-2",
       age_s: 15,
@@ -616,6 +617,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
         name: "default",
         desc: "Main Site",
         freshness: "stale",
+        clients_left_out: 0,
         observed_at: T0,
         read_id: "r-1",
         age_s: 950,
@@ -658,7 +660,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
     expect(within(summary).getByText(/Replace the API key with a new one of a UniFi admin/i)).toBeInTheDocument();
     expect(within(summary).getByText("Unavailable controller capabilities")).toBeInTheDocument();
     expect(within(summary).getByText(/device tags, NAT rules/i)).toBeInTheDocument();
-    expect(within(summary).queryByText(/remove offline clients/i)).not.toBeInTheDocument();
+    expect(within(summary).queryByText(/out of their client groups/i)).not.toBeInTheDocument();
 
     // A site too large says how large, when DNS ends without a complete read, and what to do.
     unifiStatus = makeUnifiEdgeStatus({
@@ -666,21 +668,23 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
       lease_expires_at: T2,
       last_read: {
         ...unifiStatus.last_read!,
-        error: { code: "truncated", detail: "clients: 8292 entries, over 8192" },
+        error: { code: "truncated", detail: "clients: 8292 connected or in a client group, over 8192" },
       },
     });
     await qc.invalidateQueries({ queryKey: ["unifi", "status"] });
-    expect(await within(summary).findByText(/clients: 8292 entries, over 8192/)).toBeInTheDocument();
+    expect(await within(summary).findByText(/clients: 8292 connected or in a client group, over 8192/)).toBeInTheDocument();
     const ends = within(summary).getByText(/Without one, this gateway refuses DNS from/);
     expect(ends.querySelector("time")).toHaveAttribute("datetime", new Date(T2).toISOString());
-    expect(within(summary).getByText(/remove offline clients/i)).toBeInTheDocument();
+    expect(within(summary).getByText(/out of their client groups/i)).toBeInTheDocument();
     unifiStatus = { ...unifiStatus, state: "expired" };
     await qc.invalidateQueries({ queryKey: ["unifi", "status"] });
     expect(await within(summary).findByText(/assignment has ended, so it refuses DNS/)).toBeInTheDocument();
     expect(within(summary).queryByText(/Without one, this gateway|Continuing from the last/)).not.toBeInTheDocument();
 
     // Recovery: a subsequent complete read clears the failure and unavailable capability warnings.
+    expect(within(summary).queryByText(/more offline clients than Picket/)).not.toBeInTheDocument();
     unifiStatus = makeUnifiEdgeStatus({
+      site: { ...unifiStatus.site, freshness: "fresh", clients_left_out: 1118 },
       controller,
       state: "active",
       assignment: "asg-new",
@@ -691,6 +695,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
     await waitFor(() => expect(within(summary).queryByText("Latest controller read failed")).not.toBeInTheDocument());
     expect(within(summary).queryByText("Unavailable controller capabilities")).not.toBeInTheDocument();
     expect(within(summary).getByText("Complete")).toBeInTheDocument();
+    expect(within(summary).getByText(/1,118 more offline clients than Picket/)).toBeInTheDocument();
     storesFail = false;
     stores = [{ id: "ca-1", name: "Private CA" }];
   });

@@ -230,9 +230,9 @@ function buildMissingClientEffective(client: UnifiClientView | undefined): Clien
     hasEffective: false,
     profileIds: [],
     profileLabels: [],
-    tableText: missingController ? "Not in UniFi inventory" : "Unavailable",
+    tableText: missingController ? "Not listed by Picket" : "Unavailable",
     defaultProfileId: null,
-    defaultLabel: missingController ? "Not in UniFi inventory" : "No effective assignment reported",
+    defaultLabel: missingController ? "Not listed by Picket" : "No effective assignment reported",
     defaultSource: null,
     ordinaryRefusal: null,
     namedProfiles: [],
@@ -728,7 +728,7 @@ function matchesTempAccessFilter(allows: ClientAllowCounts, filter: ClientFilter
 
 function matchesProfileFilter(effective: ClientEffectiveSummary, filter: string): boolean {
   if (filter === "all") return true;
-  if (filter === "__unassigned__") return effective.profileIds.length === 0;
+  if (filter === "__unassigned__") return effective.hasEffective && effective.profileIds.length === 0;
   return effective.profileIds.includes(filter);
 }
 

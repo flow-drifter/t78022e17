@@ -672,6 +672,7 @@ describe("live console #997 and #998 flows", () => {
               controller: { edge: "e1", url: "https://unifi.example", site: "default", generation: "g1" },
               ready: true,
               state: "active",
+              site: { freshness: "fresh", clients_left_out: 0 },
               last_complete_read: {
                 at: "2026-12-19T05:00:00Z",
                 capabilities: { groups: true, tags: true },

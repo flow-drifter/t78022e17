@@ -48,14 +48,20 @@ fn read_err(s: &SharedState, e: anyhow::Error) -> ApiError {
     map_err(e)
 }
 
+/// Why an ID names no device. Another gateway than `edge` may list one with it.
+fn unlisted(edge: Option<&str>) -> &'static str {
+    match edge {
+        Some(_) => "no device Picket lists on this gateway has this ID",
+        None => "no device Picket lists has this ID",
+    }
+}
+
 /// The MAC of the device a filter names by its controller's ID; the log names devices by MAC.
 async fn filter_mac(s: &SharedState, field: &str, edge: Option<&str>, id: &str) -> ApiResult<String> {
     let edge = edge.filter(|e| !e.is_empty() && *e != "all");
     match crate::unifi::known_devices(s).await?.mac_for(edge, id) {
         Ok(Some(mac)) => Ok(mac.to_owned()),
-        Ok(None) => Err(ApiError::bad_request(format!(
-            "{field}: no edge's UniFi controller lists a device with this ID"
-        ))),
+        Ok(None) => Err(ApiError::bad_request(format!("{field}: {}", unlisted(edge)))),
         Err(crate::unifi::AmbiguousDevice) => Err(ApiError::bad_request(format!(
             "{field}: multiple gateways list a device with this ID; specify edge"
         ))),
@@ -88,9 +94,7 @@ async fn device_at(s: &SharedState, edge: Option<&str>, id: &str) -> ApiResult<S
     let edge = edge.filter(|e| !e.is_empty() && *e != "all");
     match crate::unifi::known_devices(s).await?.mac_for(edge, id) {
         Ok(Some(mac)) => Ok(mac.to_owned()),
-        Ok(None) => Err(ApiError::not_found(
-            "no edge's UniFi controller lists a device with this ID",
-        )),
+        Ok(None) => Err(ApiError::not_found(unlisted(edge))),
         Err(crate::unifi::AmbiguousDevice) => Err(ApiError::bad_request(
             "device: multiple gateways list a device with this ID; specify edge",
         )),
