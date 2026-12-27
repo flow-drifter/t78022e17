@@ -492,13 +492,15 @@ they go on bypassing the filter after the edge is back:
   then `/data/picket/bin/current/picket-edge cleanup-unifi --yes` to delete tracked firewall policies and NAT rules from
   `<data_dir>/unifi-state.json` that are still Picket's (firewall policies are removed before NAT
   rules): a policy with its prefix and marker, a NAT rule with its prefix, network, family and
-  target. Released resources and those that fail these checks are skipped;
+  target. Those that fail these checks are skipped;
   `--include-profile-objects` and `--include-untracked` are opt-in. Cleanup verifies the
   controller and site against `unifi-state.json` before acting (another address counts as the same
   controller if the site's id and its gateway's MAC are the recorded ones) and preserves tracked
   entries if the firewall policy or NAT endpoint is unavailable. The preview and `--yes` exit
   with an error if such an endpoint hides tracked entries, or if a NAT rule or firewall policy
   stays that may still send DNS to the edge or block it (released, modified or untracked).
+  What a rule or policy looks like at that moment decides: one that has Picket's marks and is the
+  recorded one is deleted, even if the edge last read it without them.
   After `--yes` it reads the NAT rules again and tells Core (`POST /v1/unifi/nat-gone`, over the
   edge's own connection) which of the edge's rules are no longer listed. With `--controller-url`,
   `--pin-sha256` or `--insecure-tls` it names none, since it may have reached another console. Core

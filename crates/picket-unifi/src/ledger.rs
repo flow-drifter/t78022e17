@@ -206,12 +206,11 @@ pub struct TrackedResource {
     /// isn't on the controller and proves nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub marker: Option<String>,
-    /// Whether this resource is the administrator's. For a firewall policy, whether it lacked its marks when
-    /// last read; the marks it has now decide.
+    /// Whether this resource was the administrator's when last read, as it no longer looked like
+    /// Picket's. What it looks like now decides: a single incomplete reply may have left something out.
     ///
-    /// Released resources stay in the ledger while live so Pass 2 orphan detection and explicit
-    /// cleanup never classify them as untracked or delete them, even if their name still carries a
-    /// Picket prefix.
+    /// Released resources stay in the ledger while live so Pass 2 orphan detection never classifies them
+    /// as untracked, even if their name still carries a Picket prefix.
     #[serde(default, skip_serializing_if = "is_false")]
     pub released: bool,
     /// For the policy that lets redirected DNS through: the networks it names, by their `_id`, with
