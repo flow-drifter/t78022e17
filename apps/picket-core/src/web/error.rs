@@ -3,17 +3,22 @@
 //! body, query string and path through [`ApiJson`], [`ApiQuery`] and [`ApiPath`], so what they
 //! can't read gets this shape too (README §2: JSON everywhere).
 
+use std::sync::Arc;
+
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request};
+use axum::extract::{FromRequest, FromRequestParts, Path, Query, Request, State};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
+use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::config::validate::Issue;
 use crate::error::CoreError;
+use crate::state::SharedState;
+use crate::write_fault::{self, WriteFault};
 
 #[derive(Debug)]
 pub struct ApiError {
@@ -24,7 +29,12 @@ pub struct ApiError {
     /// Data the message words, for the UI to read instead of parsing it (e.g. the instant a
     /// range can start from, the run that superseded a reviewed one).
     pub details: Option<serde_json::Value>,
+    write_failed: Option<WriteFailed>,
 }
+
+/// The error of a failed write, for [`name_write_fault`].
+#[derive(Clone, Debug)]
+struct WriteFailed(Arc<(WriteFault, String)>);
 
 /// The `Error` component of the OpenAPI document: the shape [`Body`] serialises.
 pub fn error_schema(c: &mut super::openapi::Components) -> serde_json::Value {
@@ -67,6 +77,7 @@ impl ApiError {
             message: message.into(),
             issues: vec![],
             details: None,
+            write_failed: None,
         }
     }
     /// The same error carrying `details`.
@@ -96,6 +107,15 @@ impl ApiError {
     pub fn unprocessable(m: impl Into<String>) -> Self {
         Self::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", m)
     }
+    fn internal() -> Self {
+        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error")
+    }
+    /// Core couldn't write to its data directory.
+    pub fn cannot_write(f: WriteFault, error: &impl std::fmt::Display) -> Self {
+        let mut e = Self::new(StatusCode::INSUFFICIENT_STORAGE, "cannot_write", f.message());
+        e.write_failed = Some(WriteFailed(Arc::new((f, format!("{error:#}")))));
+        e
+    }
 }
 
 impl IntoResponse for ApiError {
@@ -108,7 +128,11 @@ impl IntoResponse for ApiError {
                 details: self.details.as_ref(),
             },
         };
-        (self.status, Json(body)).into_response()
+        let mut r = (self.status, Json(body)).into_response();
+        if let Some(f) = self.write_failed {
+            r.extensions_mut().insert(f);
+        }
+        r
     }
 }
 
@@ -133,21 +157,46 @@ impl From<CoreError> for ApiError {
                     message,
                     issues,
                     details: None,
+                    write_failed: None,
                 }
             }
-            CoreError::Db(err) => {
-                tracing::error!(error = %err, "database error in the UI API");
-                Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error")
-            }
+            CoreError::Db(err) => Self::from(CoreError::Other(err.into())),
             CoreError::Other(err) => {
                 // A CoreError wrapped in anyhow (from the writer task) keeps its meaning.
                 match err.downcast::<CoreError>() {
                     Ok(inner) => Self::from(inner),
                     Err(err) => {
+                        if let Some(f) = WriteFault::of(&err) {
+                            return Self::cannot_write(f, &err);
+                        }
                         tracing::error!(error = %format!("{err:#}"), "error in the UI API");
-                        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error")
+                        Self::internal()
                     }
                 }
+            }
+        }
+    }
+}
+
+/// Checks what a failed write found, as SQLite's "disk I/O error" stands for more than one cause.
+pub async fn name_write_fault(State(s): State<SharedState>, req: Request, next: Next) -> Response {
+    let r = next.run(req).await;
+    let Some(WriteFailed(failed)) = r.extensions().get().cloned() else {
+        return r;
+    };
+    let (seen, error) = failed.as_ref();
+    match write_fault::check(&s).await {
+        // The check logged it, once.
+        Some(f) => ApiError::cannot_write(f, error).into_response(),
+        None => {
+            tracing::error!(
+                error,
+                "an operation of the UI API failed, and the disk's check found no fault"
+            );
+            match seen {
+                // It can have been a read.
+                WriteFault::IoError => ApiError::internal().into_response(),
+                _ => r,
             }
         }
     }

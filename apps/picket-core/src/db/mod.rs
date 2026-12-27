@@ -299,7 +299,7 @@ impl Db {
         &self.inner.opts
     }
 
-    /// Writes queued for the writer and not yet started (tests use it to order their steps).
+    /// Writes queued for the writer and not yet started (`write_fault` leaves them the turn; tests order their steps by it).
     pub fn pending_writes(&self) -> usize {
         self.inner.writer.max_capacity() - self.inner.writer.capacity()
     }

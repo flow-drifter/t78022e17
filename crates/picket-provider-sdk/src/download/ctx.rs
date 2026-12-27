@@ -333,7 +333,7 @@ impl StageWriter {
         })
         .await
         .map_err(|e| HttpError::Transport(format!("cannot open staging: {e}")))?
-        .map_err(|e| HttpError::Transport(format!("cannot create a staged file: {e}")))?;
+        .map_err(|e| HttpError::Staging("create", e))?;
         Ok(Self {
             path: std::mem::take(&mut temp.path),
             file: Some(tokio::fs::File::from_std(file)),
@@ -358,7 +358,7 @@ impl StageWriter {
             .ok_or_else(|| HttpError::Transport("the staged file is closed".into()))?;
         f.write_all(chunk)
             .await
-            .map_err(|e| HttpError::Transport(format!("cannot write the staged file: {e}")))
+            .map_err(|e| HttpError::Staging("write", e))
     }
 
     /// Bytes written so far.
@@ -372,12 +372,8 @@ impl StageWriter {
             .file
             .take()
             .ok_or_else(|| HttpError::Transport("the staged file is closed".into()))?;
-        f.flush()
-            .await
-            .map_err(|e| HttpError::Transport(format!("cannot write the staged file: {e}")))?;
-        f.sync_all()
-            .await
-            .map_err(|e| HttpError::Transport(format!("cannot sync the staged file: {e}")))?;
+        f.flush().await.map_err(|e| HttpError::Staging("write", e))?;
+        f.sync_all().await.map_err(|e| HttpError::Staging("sync", e))?;
         drop(f);
         let path = std::mem::take(&mut self.path);
         Ok(StagedFile {

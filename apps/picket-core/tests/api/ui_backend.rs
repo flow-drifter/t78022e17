@@ -3649,3 +3649,57 @@ async fn temporary_allow_grants_use_effective_expiry_for_listing_and_repeat_requ
     assert_eq!(after_exp["created"], true, "{after_exp}");
     assert_ne!(after_exp["grant"]["id"], g_exp);
 }
+
+/// A save that core can't write says why, and `GET /attention` says so while it lasts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_save_that_cannot_be_written_names_the_cause() {
+    let c = core().await;
+    crate::common::bundles::manual_feed(&c, "mine", json!({})).await;
+    let pragma = async |sql: &'static str| {
+        let run = |db: &mut rusqlite::Connection| Ok::<_, anyhow::Error>(db.execute_batch(sql)?);
+        c.state.db.write(run).await.unwrap();
+    };
+    let save = async || {
+        let r = ui(&c, Method::POST, "/bundles")
+            .json(&json!({"id": "b", "name": "b", "feeds": []}))
+            .send()
+            .await
+            .unwrap();
+        (r.status(), r.json::<Value>().await.unwrap())
+    };
+    let shown = async || {
+        let (st, a) = get(&c, "/attention").await;
+        assert_eq!(st, StatusCode::OK, "{a}");
+        a["waiting"].as_object().unwrap()["write_fault"].clone()
+    };
+    assert_eq!(shown().await, Value::Null);
+
+    // SQLite refuses every write then, as on a read-only file system.
+    pragma("PRAGMA query_only = 1").await;
+    let (st, v) = save().await;
+    assert_eq!(st, StatusCode::INSUFFICIENT_STORAGE, "{v}");
+    assert_eq!(v["error"]["code"], "cannot_write", "{v}");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("read-only"),
+        "{v}"
+    );
+    assert_eq!(shown().await, v["error"]["message"]);
+    let file = ui(&c, Method::PUT, "/feeds/mine/file")
+        .header("content-type", "text/plain")
+        .body("||ads.example^\n");
+    let r = file.send().await.unwrap();
+    assert_eq!(r.status(), StatusCode::INSUFFICIENT_STORAGE);
+    assert_eq!(r.json::<Value>().await.unwrap()["error"]["code"], "cannot_write");
+    // A database another process holds says nothing of the disk.
+    pragma("PRAGMA query_only = 0; PRAGMA busy_timeout = 0").await;
+    let other = rusqlite::Connection::open(c.state.data_dir.join("core.db")).unwrap();
+    other.execute_batch("BEGIN IMMEDIATE").unwrap();
+    assert_eq!(picket_core::write_fault::check(&c.state).await, None);
+    assert_ne!(shown().await, Value::Null);
+    other.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(picket_core::write_fault::check(&c.state).await, None);
+    assert_eq!(shown().await, Value::Null);
+
+    let (st, v) = save().await;
+    assert!(st.is_success(), "{v}");
+}

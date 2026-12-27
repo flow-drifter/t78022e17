@@ -40,6 +40,9 @@ pub enum HttpError {
     /// A staged file over the download limit.
     #[error(transparent)]
     OverDownloadLimit(#[from] OverDownloadLimit),
+    /// The host's own file for a body: what it was doing, and why it couldn't.
+    #[error("cannot {0} the staged file: {1}")]
+    Staging(&'static str, #[source] std::io::Error),
     #[error("cancelled")]
     Cancelled,
 }

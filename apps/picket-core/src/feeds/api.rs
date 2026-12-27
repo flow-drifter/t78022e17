@@ -1258,6 +1258,9 @@ pub(crate) fn save_error(e: manual::SaveError) -> ApiError {
         e @ E::Timeout(_) => ApiError::new(StatusCode::REQUEST_TIMEOUT, "timeout", e.to_string()),
         e @ E::Busy(_) => ApiError::new(StatusCode::SERVICE_UNAVAILABLE, "busy", e.to_string()),
         E::Other(err) => {
+            if let Some(f) = crate::write_fault::WriteFault::of(&err) {
+                return ApiError::cannot_write(f, &err);
+            }
             tracing::error!(error = %format!("{err:#}"), "manual feed write failed");
             // Writing the spool or the staged file: what went wrong is the host's to put right.
             let write = err.chain().find_map(|e| {

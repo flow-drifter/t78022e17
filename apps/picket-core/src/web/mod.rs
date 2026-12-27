@@ -173,7 +173,9 @@ pub fn router(state: SharedState) -> Router {
     let r = Router::new()
         .nest(
             "/api/ui/v1",
-            api::router().layer(DefaultBodyLimit::max(API_BODY_LIMIT)),
+            api::router()
+                .layer(DefaultBodyLimit::max(API_BODY_LIMIT))
+                .layer(from_fn_with_state(state.clone(), error::name_write_fault)),
         )
         .route("/healthz", get(healthz))
         .fallback(assets::serve);

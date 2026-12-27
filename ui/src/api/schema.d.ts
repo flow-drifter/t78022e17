@@ -12281,6 +12281,10 @@ export type Waiting = {
      * Secrets that have no value.
      */
     secrets_empty: number;
+    /**
+     * Why core can't write to its data directory now, and what to do; null when it can.
+     */
+    write_fault?: string | null;
 };
 
 export type WaitingReason = 'rate_limited' | 'provider_busy' | 'circuit_open' | 'invalid_credentials' | 'clock_unsynchronised' | 'scheduled' | 'retry_backoff' | 'lane_full' | 'disabled' | 'not_configured' | 'upstream_unreachable';

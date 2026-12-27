@@ -401,6 +401,7 @@ async fn open_after_recovery(
             recovery: Arc::new(crate::recovery::Runtime::new(dataset, at)),
             unifi: crate::unifi::Runtime::default(),
             routes,
+            write_fault: Default::default(),
             shutdown,
             metrics_db,
             db,
@@ -570,6 +571,7 @@ async fn start_opened(
     state.routes.spawn_netlink_watcher(shutdown.clone());
     if opts.disk_watch {
         spawn_disk_watch(state.clone());
+        crate::write_fault::spawn_watch(state.clone());
     }
     // Trust store certificates' expiry: at start, after each configuration change and daily.
     crate::config::trust::spawn_expiry_watch(state.clone());

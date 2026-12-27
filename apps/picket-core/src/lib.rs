@@ -78,6 +78,7 @@ pub mod store;
 pub mod unifi;
 pub mod util;
 pub mod web;
+pub mod write_fault;
 
 pub use error::{CoreError, ExitError};
 pub use state::AppState;

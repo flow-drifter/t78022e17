@@ -26647,6 +26647,13 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
+          },
+          "write_fault": {
+            "description": "Why core can't write to its data directory now, and what to do; null when it can.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
