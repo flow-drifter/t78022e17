@@ -553,7 +553,8 @@ pub fn prune_deletions(c: &mut Connection) -> CoreResult<()> {
 }
 
 /// `edge`'s writes of controller `generation` asked for lately, newest first: within a day, so one
-/// that failed is still known when it is due again.
+/// that failed is still known when it is due again. One dated ahead of `now` isn't among them, or it
+/// would stay the newest, and nothing be asked for again, until that time.
 pub fn recent_writes(
     c: &Connection,
     edge: &str,
@@ -563,9 +564,10 @@ pub fn recent_writes(
     let since = crate::util::ts(&(now - jiff::SignedDuration::from_hours(24)));
     let mut st = c.prepare(&format!(
         "SELECT {WRITE_COLUMNS} FROM unifi_writes WHERE edge_id = ?1 AND generation = ?2 AND requested_at > ?3
-         ORDER BY requested_at DESC, write_id DESC"
+           AND requested_at <= ?4 ORDER BY requested_at DESC, write_id DESC"
     ))?;
-    st.query_map(params![edge, generation, since], write_row)?
+    let latest = crate::util::ts(&crate::clock::latest(now));
+    st.query_map(params![edge, generation, since, latest], write_row)?
         .filter_map(Result::transpose)
         .collect()
 }
