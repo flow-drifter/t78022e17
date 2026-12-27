@@ -803,6 +803,26 @@ impl Drop for RateWait<'_> {
     }
 }
 
+/// `work`'s result, or `None` when it takes longer than `limit`: time spent waiting for rate tokens moves the
+/// deadline (work beyond the rate waits).
+async fn within<T>(limit: Duration, waits: &RateWaits, work: impl Future<Output = T>) -> Option<T> {
+    let mut work = std::pin::pin!(work);
+    let mut deadline = tokio::time::Instant::now() + limit;
+    let mut credited = waits.total();
+    loop {
+        if let Ok(r) = tokio::time::timeout_at(deadline, work.as_mut()).await {
+            return Some(r);
+        }
+        let waited = waits.total();
+        let extra = waited.saturating_sub(credited);
+        if extra.is_zero() {
+            return None;
+        }
+        credited = waited;
+        deadline += extra;
+    }
+}
+
 /// One RRSIG the validation saw.
 #[derive(Clone, Debug)]
 struct SigSeen {
@@ -918,6 +938,13 @@ fn without_unsigned_ds(m: &mut Message, q: &Query, unproved: bool) {
         m.answers
             .retain(|r| r.record_type() != RecordType::DS || (signed && r.name == *q.name()));
     }
+}
+
+/// Leaves the DNSKEY records of other zones than the one asked for out of a chain answer to `q`.
+fn only_keys_asked_for(m: &mut Message, q: &Query) {
+    m.answers.retain(|r| {
+        q.query_type() != RecordType::DNSKEY || r.record_type() != RecordType::DNSKEY || r.name == *q.name()
+    });
 }
 
 /// What the reply `m` to an NS query for `name` says about a zone that starts there.
@@ -1095,6 +1122,7 @@ impl Adapter {
                 .lock()
                 .is_ok_and(|t| t.unproved_ds.contains(&zone_text(&q.name().to_string())));
             without_unsigned_ds(&mut m, q, unproved);
+            only_keys_asked_for(&mut m, q);
             resp = DnsResponse::from_message(m).map_err(|e| self.fail(format!("a malformed answer: {e}")))?;
         }
         // The question is the one asked, whatever the reply says.
@@ -1347,13 +1375,23 @@ fn unsigned_in(m: &Message, r: &Record) -> bool {
     r.record_type() != RecordType::RRSIG && !m.answers.iter().any(|s| s.name == r.name && signs(s))
 }
 
+/// The answer's sets that hickory gave `proof`, if it judged them.
+fn sets_with(judged: &Result<DnsResponse, NetError>, proof: Proof) -> Vec<RrsetKey> {
+    let answers = judged.iter().flat_map(|m| &m.answers);
+    answers
+        .filter(|r| r.proof == proof && r.record_type() != RecordType::RRSIG)
+        .map(|r| (r.name.to_lowercase(), r.record_type()))
+        .collect()
+}
+
 /// Whether the only fault that `judged`, hickory's Bogus result for the answer `m`, finds in its sets is that
 /// some came without a signature.
 fn only_unsigned(m: &Message, judged: &Result<DnsResponse, NetError>) -> bool {
     let Ok(j) = judged else { return false };
     let mut sets = j.answers.iter().filter(|r| r.record_type() != RecordType::RRSIG);
     outcome_of(judged).0 == Some(Outcome::Bogus)
-        && sets.all(|r| r.proof == Proof::Secure || unsigned_in(m, r))
+        && j.answers.iter().any(|r| unsigned_in(m, r))
+        && sets.all(|r| matches!(r.proof, Proof::Secure | Proof::Insecure) || unsigned_in(m, r))
 }
 
 /// `logged` with the signatures in `fresh`, a later reply to the same question, for its sets that came without
@@ -2655,7 +2693,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                                  q: &Query,
                                  wire: Vec<u8>,
                                  of: Option<Of>,
-                                 takes: fn(Outcome) -> bool| {
+                                 takes: &(dyn Fn(Outcome, &Result<DnsResponse, NetError>) -> bool + Sync)| {
                 if outcome_of(&first).0 != Some(Outcome::Bogus) {
                     return (first, Vec::new());
                 }
@@ -2676,7 +2714,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 let before = failures();
                 let again = with_gaps_filled(fresh().lookup(q.clone(), opts).first_answer().await);
                 let errors = kinds();
-                if outcome_of(&again).0.is_some_and(takes) {
+                if outcome_of(&again).0.is_some_and(|o| takes(o, &again)) {
                     return (again, errors);
                 }
                 if let Ok(mut t) = trace.lock() {
@@ -2708,7 +2746,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 for _ in 0..MAX_UNPROVED_LEVELS {
                     leave_out(&zones);
                     let (again, kinds) =
-                        rejudge(judged, q, wire.clone(), None, |o| o == Outcome::Insecure).await;
+                        rejudge(judged, q, wire.clone(), None, &|o, _| o == Outcome::Insecure).await;
                     judged = again;
                     let more: Vec<String> =
                         named(&kinds).into_iter().filter(|z| !zones.contains(z)).collect();
@@ -2726,7 +2764,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 Shape::Plain => {
                     let whole = match stripped.as_ref().and_then(|m| m.to_vec().ok()) {
                         Some(wire) => {
-                            rejudge(whole, &query, wire, None, |o| o != Outcome::Bogus)
+                            rejudge(whole, &query, wire, None, &|o, _| o != Outcome::Bogus)
                                 .await
                                 .0
                         }
@@ -2734,7 +2772,8 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                     };
                     let mut judged = judge_again(whole, &query, Some(m), &whole_diag.kinds).await;
                     // Upstreams sometimes leave a signature out. One that comes on asking again counts if it
-                    // makes the logged records Secure now; the fresh reply's own records never do.
+                    // makes the logged records Secure now, or those of them that were Bogus (an alias into an
+                    // unsigned zone); the fresh reply's own records never do.
                     for _ in 0..SIGNATURE_TRIES {
                         let used = started.elapsed().saturating_sub(adapter.waits.total());
                         if logged_msg.is_none() || !only_unsigned(m, &judged) || used > VALIDATION_TIMEOUT / 2
@@ -2742,8 +2781,8 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                             break;
                         }
                         // A slow reply mustn't cost the verdict there is.
-                        let asked = tokio::time::timeout(VALIDATION_TIMEOUT / 4, adapter.request(&query));
-                        let Ok(Ok((wire, by))) = asked.await else {
+                        let asked = within(VALIDATION_TIMEOUT / 4, &adapter.waits, adapter.request(&query));
+                        let Some(Ok((wire, by))) = asked.await else {
                             break;
                         };
                         adapter.note_answered(by.as_ref());
@@ -2752,8 +2791,13 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                             if let Ok(mut t) = trace.lock() {
                                 t.fallback_at = None;
                             }
-                            let secure = |o| o == Outcome::Secure;
-                            judged = rejudge(judged, &query, wire, Some(Of::Fallback), secure).await.0;
+                            let faulty = sets_with(&judged, Proof::Bogus);
+                            let takes = |o, again: &Result<DnsResponse, NetError>| {
+                                let secure = sets_with(again, Proof::Secure);
+                                o == Outcome::Secure
+                                    || (o == Outcome::Insecure && faulty.iter().all(|k| secure.contains(k)))
+                            };
+                            judged = rejudge(judged, &query, wire, Some(Of::Fallback), &takes).await.0;
                         }
                     }
                     (Looked::Plain(judged), vec![whole_diag])
@@ -2827,11 +2871,10 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         next: AtomicU64::new(as_of),
     });
     let fut = CAPTURED.scope(captured.clone(), AS_OF.scope(times, fut));
-    // The timeout bounds the validation's own work and requests: time spent waiting for rate
-    // tokens moves the deadline (core.md §8: work beyond the rate waits).
+    // The timeout bounds the validation's own work and requests.
     let mut fut = std::pin::pin!(fut);
     let mut work = Duration::ZERO;
-    let mut fut = std::future::poll_fn(|cx| {
+    let bounded = std::future::poll_fn(|cx| {
         let from = Instant::now();
         let turn = fut.as_mut().poll(cx);
         work += from.elapsed();
@@ -2843,30 +2886,16 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
             turn => turn.map(Some),
         }
     });
-    let mut deadline = tokio::time::Instant::now() + VALIDATION_TIMEOUT;
-    let mut credited = Duration::ZERO;
-    let ((mut outcome, mut err_text, result, decided), diags, unproved_ds) = loop {
-        match tokio::time::timeout_at(deadline, &mut fut).await {
-            Ok(Some(r)) => break r,
-            Ok(None) => {
-                let why = NetError::from("the validation took too much work");
-                break (Looked::Plain(Err(why)).verdict(), Vec::new(), false);
-            }
-            Err(_) => {
-                let waited = waits.total();
-                let extra = waited.saturating_sub(credited);
-                if extra.is_zero() {
-                    break (
-                        Looked::Plain(Err(NetError::from("the validation timed out"))).verdict(),
-                        Vec::new(),
-                        false,
-                    );
-                }
-                credited = waited;
-                deadline += extra;
-            }
-        }
+    let ended = |why: &str| {
+        let ended = Looked::Plain(Err(NetError::from(why.to_string())));
+        (ended.verdict(), Vec::new(), false)
     };
+    let done = match within(VALIDATION_TIMEOUT, &waits, bounded).await {
+        Some(Some(done)) => done,
+        Some(None) => ended("the validation took too much work"),
+        None => ended("the validation timed out"),
+    };
+    let ((mut outcome, mut err_text, result, decided), diags, unproved_ds) = done;
     let mut t = std::mem::take(&mut *trace.lock().unwrap_or_else(PoisonError::into_inner));
     if unproved_ds {
         (outcome, err_text) = (Some(Outcome::Bogus), Some(DS_UNPROVED.into()));
@@ -4029,6 +4058,26 @@ mod tests {
             let want = (!UNVERIFIABLE.contains(&n)).then_some(n);
             assert_eq!(parse_qtype(&text).map(u16::from), want, "{text}");
         }
+    }
+
+    #[test]
+    fn a_key_reply_keeps_the_keys_of_its_zone() {
+        use hickory_net::proto::dnssec::rdata;
+        let key = |owner: &str| {
+            let key = hickory_net::proto::dnssec::PublicKeyBuf::new(vec![1; 32], Algorithm::ED25519);
+            r(
+                owner,
+                RData::DNSSEC(DNSSECRData::DNSKEY(rdata::DNSKEY::new(true, true, false, key))),
+            )
+        };
+        let kept = |qtype| {
+            let records = vec![cname("a.test.", "b.test."), key("A.test."), key("b.test.")];
+            let (q, mut m) = msg("a.test.", qtype, ResponseCode::NoError, records);
+            only_keys_asked_for(&mut m, &q);
+            m.answers.iter().map(|r| r.name.to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(kept(RecordType::DNSKEY), ["a.test.", "A.test."]);
+        assert_eq!(kept(RecordType::A), ["a.test.", "A.test.", "b.test."]);
     }
 
     #[test]
