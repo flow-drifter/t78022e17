@@ -232,6 +232,7 @@ impl Dnssec {
             limiter: self.limiter.clone(),
             anchors,
             clock: clock.clone(),
+            limits: validator::Limits::default(),
         })
     }
 }

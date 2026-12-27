@@ -383,6 +383,7 @@ pub(crate) fn run_service(service: impl Future<Output = Result<(), ExitError>>) 
 fn runtime() -> Result<tokio::runtime::Runtime, ExitError> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
+        .thread_stack_size(crate::dnssec::validator::STACK)
         .thread_name("picket-core")
         .build()
         .map_err(|e| ExitError::new(1, format!("cannot start the runtime: {e}")))
