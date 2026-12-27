@@ -833,3 +833,116 @@ async fn an_undetected_file_that_is_excluded_resolves_the_alert_during_an_outage
     })
     .await;
 }
+
+/// The `http` module, but with no route to its source while `down` is set. Records how many
+/// feeds each check was given.
+struct NoRoute {
+    http: Arc<dyn picket_download::DownloadModule>,
+    down: Arc<AtomicBool>,
+    asked: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+#[async_trait::async_trait]
+impl picket_download::DownloadModule for NoRoute {
+    fn id(&self) -> &'static str {
+        "no_route"
+    }
+    fn config_schema(&self) -> schemars::Schema {
+        self.http.config_schema()
+    }
+    fn location(&self, cfg: &serde_json::Value) -> String {
+        self.http.location(cfg)
+    }
+    fn fixed_file(&self) -> Option<&'static str> {
+        self.http.fixed_file()
+    }
+    fn normalize_config(&self, cfg: &serde_json::Value) -> Result<picket_download::Normalized, String> {
+        self.http.normalize_config(cfg)
+    }
+    async fn check(
+        &self,
+        ctx: &picket_download::Ctx,
+        cfg: &serde_json::Value,
+        state: Option<&serde_json::Value>,
+        feeds: &[picket_download::FileCheck],
+        select: &[String],
+    ) -> Result<picket_download::ProviderCheck, picket_download::CheckError> {
+        self.asked.lock().unwrap().push(feeds.len());
+        if self.down.load(Ordering::SeqCst) {
+            return Err(picket_download::CheckError::RouteUnavailable("no route".into()));
+        }
+        self.http.check(ctx, cfg, state, feeds, select).await
+    }
+}
+
+/// "Check now" reads a cron feed before its list's `! Expires:`. When that check finds no route,
+/// the retry is still the check the administrator asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_now_that_finds_no_route_is_retried_as_one() {
+    let srv = TestServer::start(&[HOST], move |_: &Seen| {
+        Reply::ok("! Expires: 4 days\n||a.example^\n")
+    })
+    .await;
+    let time = ManualTime::new();
+    let (down, asked) = (Arc::new(AtomicBool::new(false)), Arc::default());
+    let mut opts = picket_core::run::StartOptions {
+        release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+        feed_http: picket_download::testkit::http_options(&srv),
+        time: Some(time.clone()),
+        ..Default::default()
+    };
+    let http = opts.modules.downloads.get("http").unwrap();
+    Arc::make_mut(&mut opts.modules.downloads)
+        .register(Arc::new(NoRoute {
+            http,
+            down: down.clone(),
+            asked: Arc::clone(&asked),
+        }))
+        .unwrap();
+    let c = common::start_core_with(Some(json!({"web": {"tls": "off", "session_idle": "12h"}})), opts).await;
+    let r = ui(&c, Method::POST, "/feed-providers")
+        .json(
+            &json!({"id": "cron", "name": "Cron", "module": "no_route", "config": {"url": format!("https://{HOST}/c.txt")},
+                      "trigger": {"kind": "cron", "cron": "0 0 1 1 *"},
+                      "files": [{"match": "response", "feed": {"format": "adblock"}}]}),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::CREATED, "{}", r.text().await.unwrap());
+    let free = || async { !c.state.feeds.is_busy("cron") && !c.state.feeds.is_checking("cron") };
+    let calls = |n: usize| {
+        let asked: Arc<std::sync::Mutex<Vec<usize>>> = Arc::clone(&asked);
+        move || asked.lock().unwrap().len() >= n
+    };
+    wait_until("the first download", || async {
+        checks(&c, "cron").await >= 1 && free().await
+    })
+    .await;
+
+    // Hours later, days before the list expires, the route is gone and the administrator
+    // asks for a check.
+    time.advance(Duration::from_secs(6 * 3600));
+    down.store(true, Ordering::SeqCst);
+    let r = ui(&c, Method::POST, "/feed-providers/cron/check")
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::ACCEPTED);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body["result"], "started", "{body}");
+    let second = calls(2);
+    wait_until("the check without a route", || async { second() && free().await }).await;
+
+    // The route is back when the retry is due.
+    down.store(false, Ordering::SeqCst);
+    time.advance(Duration::from_secs(31));
+    let third = calls(3);
+    wait_until("the retry", || async { third() && free().await }).await;
+    assert_eq!(
+        asked.lock().unwrap()[..3],
+        [1, 1, 1],
+        "the feeds each check was for: the retry leaves the feed out"
+    );
+}
