@@ -1,6 +1,7 @@
 //! DNS modifiers that restrict a rule (rules.md §2, §4): `$dnstype`, `$client`, `$ctag`,
 //! `$denyallow`, parsed and evaluated as urlfilter v0.23 does.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 
 use serde::{Deserialize, Serialize};
@@ -118,21 +119,20 @@ impl ClientSet {
                 } else {
                     cidr_text(&r)
                 };
-                if !self.nets.contains(&text) {
-                    self.nets.push(text);
-                }
+                self.nets.push(text);
             }
             None => {
-                let name = mac_text(&client).unwrap_or(client);
-                if !self.names.contains(&name) {
-                    self.names.push(name);
-                }
+                self.names.push(mac_text(&client).unwrap_or(client));
             }
         }
     }
 
     fn finish(&mut self) {
         self.names.sort();
+        self.names.dedup();
+        // Two different texts can have the same sort key.
+        let mut seen = HashSet::new();
+        self.nets.retain(|n| seen.insert(n.clone()));
         self.nets.sort_by_key(|n| net_sort_key(n));
     }
 
@@ -413,9 +413,7 @@ pub(crate) fn parse_denyallow_with(
                 }
                 Err(_) => prefix.to_ascii_lowercase(),
             };
-            if !entities.contains(&p) {
-                entities.push(p);
-            }
+            entities.push(p);
             continue;
         }
         let name = match RuleName::parse_with(part, strict) {
@@ -430,15 +428,15 @@ pub(crate) fn parse_denyallow_with(
             invalid = true;
             continue;
         }
-        if !out.contains(&name) {
-            out.push(name);
-        }
+        out.push(name);
     }
     if invalid {
         return Err(DenyallowError::Invalid);
     }
     out.sort();
+    out.dedup();
     entities.sort();
+    entities.dedup();
     Ok((out, entities))
 }
 
@@ -612,6 +610,18 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_client_counts_once() {
+        let of = |value: &str| ClientCond::parse(value).unwrap();
+        assert_eq!(
+            of("pc|10.0.0.1|AA-BB-CC-DD-EE-FF|10.0.0.1/32|tv|pc|aa:bb:cc:dd:ee:ff"),
+            of("aa:bb:cc:dd:ee:ff|tv|pc|10.0.0.1")
+        );
+        // An IPv4-mapped address and an IPv6 one of the same bits are two.
+        let mapped = of("::ffff:10.0.0.1|::a00:1|::ffff:10.0.0.1");
+        assert_eq!(mapped.permitted.nets, ["::ffff:10.0.0.1/128", "::a00:1/128"]);
+    }
+
+    #[test]
     fn denyallow() {
         let (l, e) = parse_denyallow("Example.COM|b.org").unwrap();
         assert_eq!((l.len(), e.len()), (2, 0));
@@ -622,6 +632,11 @@ mod tests {
                 vec![RuleName::parse("a.com").unwrap()],
                 vec!["*".to_string(), "tracker".to_string()]
             ))
+        );
+        // Each once, wherever it is repeated.
+        assert_eq!(
+            parse_denyallow("b.org|x.*|a.com|B.org|a.*|X.*|b.org"),
+            parse_denyallow("a.com|b.org|a.*|x.*")
         );
         assert_eq!(parse_denyallow("1.2.3.4"), Err(DenyallowError::Invalid));
         assert!(parse_denyallow("com").is_ok());
