@@ -3248,14 +3248,14 @@ async fn stream_tc_fails_the_upstream_and_udp_tc_retries_over_tcp() {
     env.set_config(&c).await;
     let m = udp_q(env.dns(), &Q::new("tc2.example", 1)).await;
     assert_eq!(m.ips(), vec!["192.0.2.4".parse::<std::net::IpAddr>().unwrap()]);
-    assert!(
+    // The good upstream's answer can come first.
+    let refused = || {
         env.edge().metrics.snapshot().upstream["bad"]
             .invalid
             .get("tc_stream")
-            .copied()
-            .unwrap_or(0)
-            >= 1
-    );
+            .is_some_and(|n| *n >= 1)
+    };
+    assert!(wait_until(T, refused).await);
     env.shutdown().await;
 }
 
@@ -3293,11 +3293,11 @@ async fn doh_upstream_and_invalid_answers_are_counted_per_reason() {
     let s = &doh_up.seen()[0];
     assert_eq!(s.raw[..2], [0, 0], "DoH queries use ID 0 (RFC 8484)");
     assert_eq!(s.raw.len() % 128, 0, "padded");
-    let s = env.edge().metrics.snapshot();
-    assert_eq!(
-        s.upstream["bad"].invalid.get("question_mismatch").copied(),
-        Some(1)
-    );
+    let mismatches = || {
+        let s = env.edge().metrics.snapshot();
+        s.upstream["bad"].invalid.get("question_mismatch").copied()
+    };
+    assert!(wait_until(T, || mismatches() == Some(1)).await);
     // A malformed answer is counted per reason and upstream; no other upstream → SERVFAIL.
     let mut c = cfg.clone();
     c["lan"] = "p".into();
