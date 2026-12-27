@@ -3428,6 +3428,81 @@ mod tests {
         (q, m)
     }
 
+    /// Issue #2632: from a later reply only the signatures that the logged sets came without are taken, and
+    /// only where nothing else is wrong with the answer. (With those of a wildcard comes its proof; there is
+    /// none here.)
+    #[test]
+    fn a_later_reply_gives_missing_signatures_only() {
+        let (alias, target) = ("www.test.", "cdn.test.");
+        let of = |answers: &[Record]| msg(alias, RecordType::A, ResponseCode::NoError, answers.to_vec()).1;
+        let signed = |owner: &str, t: RecordType| sig(owner, t, "test.", 2);
+        let logged = of(&[
+            cname(alias, target),
+            a(target),
+            signed(target, RecordType::A),
+            signed(alias, RecordType::A),
+        ]);
+        let taken = |fresh: &[Record]| {
+            let wire = with_signatures(&logged, &of(fresh))?;
+            let m = Message::from_vec(&wire).unwrap();
+            assert_eq!(m.answers[..4], logged.answers);
+            Some(m.answers[4..].to_vec())
+        };
+        let missing = signed(alias, RecordType::CNAME);
+        assert_eq!(
+            taken(&[
+                cname(alias, "evil.test."),
+                missing.clone(),
+                a(target),
+                signed(target, RecordType::A),
+                signed(alias, RecordType::AAAA),
+                signed("other.test.", RecordType::CNAME),
+            ]),
+            Some(vec![missing])
+        );
+        assert_eq!(
+            taken(&[cname(alias, target), signed(target, RecordType::A)]),
+            None
+        );
+
+        let judged = |proofs: [Proof; 2]| {
+            let mut m = logged.clone();
+            for (r, proof) in m.answers.iter_mut().zip(proofs) {
+                r.proof = proof;
+            }
+            DnsResponse::from_message(m).map_err(NetError::from)
+        };
+        use Proof::{Bogus, Insecure, Secure};
+        for (proofs, only) in [
+            ([Bogus, Secure], true),
+            ([Bogus, Insecure], true),
+            // The signature there is doesn't hold.
+            ([Bogus, Bogus], false),
+            ([Secure, Bogus], false),
+            ([Secure, Secure], false),
+            ([Insecure, Secure], false),
+        ] {
+            assert_eq!(only_unsigned(&logged, &judged(proofs)), only, "{proofs:?}");
+        }
+        // An answer without a set that lacks a signature: a denial, Bogus as it has no SOA.
+        let mut denial = msg(alias, RecordType::A, ResponseCode::NXDomain, vec![]).1;
+        let mut proof = nsec("test.", "z.test.");
+        proof.proof = Secure;
+        denial.authorities.push(proof);
+        let judged = DnsResponse::from_message(denial.clone()).map_err(NetError::from);
+        assert_eq!(outcome_of(&judged).0, Some(Outcome::Bogus));
+        assert!(!only_unsigned(&denial, &judged));
+
+        // The sets of a proof, without the signatures.
+        let mut m = logged.clone();
+        for (r, proof) in m.answers.iter_mut().zip([Bogus, Secure, Bogus]) {
+            r.proof = proof;
+        }
+        let m = DnsResponse::from_message(m).map_err(NetError::from);
+        assert_eq!(sets_with(&m, Bogus), [(n(alias), RecordType::CNAME)]);
+        assert_eq!(sets_with(&m, Secure), [(n(target), RecordType::A)]);
+    }
+
     /// Issue #138: how an answer section reads, from its structure alone (pure classification:
     /// no signature is checked here).
     #[test]
