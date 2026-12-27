@@ -12495,7 +12495,10 @@ async fn object_gate(gate: Gate) {
     let mut violations = objects::Violations::default();
     let mut coverage = ObjectCoverage::default();
     for seed in 0..count {
-        check_object_transition(seed, gate, &mut violations, &mut coverage).await;
+        // One that hangs ends the test, so that it can say so before its own time is up.
+        if !check_object_transition(seed, gate, &mut violations, &mut coverage).await {
+            break;
+        }
     }
     assert!(
         violations.0.is_empty(),
@@ -12668,6 +12671,9 @@ fn object_heads(
         .collect()
 }
 
+/// The most time a whole transition of the object gate may take, every step of it: a limit for a hang.
+const TRANSITION: Duration = Duration::from_secs(120);
+
 /// Offers `cfg` until it goes live: its publications up to its swap go to `each`, and the swap's
 /// comes back. With `bump`, a plan refused for the budget (random headroom too small for one of
 /// its steps, #153 §5.3: nothing published) is offered again with 1 MiB more, as an admin would;
@@ -12681,7 +12687,7 @@ async fn offer_until_live(
     refused: &mut usize,
     mut each: impl FnMut(objects::ObjectPublication),
 ) -> Option<objects::ObjectPublication> {
-    let deadline = tokio::time::Instant::now() + T;
+    let deadline = tokio::time::Instant::now() + TRANSITION;
     loop {
         let id = core.set_config(&cfg);
         core.changed(&id);
@@ -12733,7 +12739,7 @@ async fn until_object(
     id: &str,
     mut each: impl FnMut(objects::ObjectPublication),
 ) -> Option<objects::ObjectPublication> {
-    tokio::time::timeout(T, async {
+    tokio::time::timeout(TRANSITION, async {
         loop {
             let p = recv.recv().await.expect("observer installed");
             if p.object.as_deref() == Some(id) {
@@ -12926,12 +12932,13 @@ fn merged_undo(x: &Executed) -> bool {
     })
 }
 
+/// Holds one seed's transitions to the gate. False once one didn't end in its time.
 async fn check_object_transition(
     seed: u64,
     gate: Gate,
     v: &mut objects::Violations,
     cov: &mut ObjectCoverage,
-) {
+) -> bool {
     use objects::{ObjectObserver, ObjectRevision, Rng, Seen};
 
     let step_by_step = matches!(gate, Gate::StepByStep | Gate::Degraded);
@@ -13131,7 +13138,7 @@ async fn check_object_transition(
     // record as soon as its revert ends. Past the seed's end on a seed that skips T: T is never
     // offered again, and its retry must not race T2 (a new object converges at once).
     let retry = Duration::from_secs(if skip {
-        30
+        3600
     } else if headroom {
         1
     } else {
@@ -13222,14 +13229,19 @@ async fn check_object_transition(
             core.with(|s| s.unavailable.insert(blob.clone()));
             let cfg_new = core.set_config(&new_cfg);
             core.changed(&cfg_new);
-            let failed = wait_until(T, || events(&core, "activation_failed").len() > failed_before).await;
+            let failed = wait_until(TRANSITION, || {
+                events(&core, "activation_failed").len() > failed_before
+            })
+            .await;
             cov.failed += usize::from(failed);
             if !failed {
                 v.0.push(phase(&format!("forward: the attempt didn't fail at {blob}")));
+                r.shutdown().await;
+                return false;
             }
-            t_failed = failed;
+            t_failed = true;
             let mut published = Vec::new();
-            while failed && let Ok(p) = recv.try_recv() {
+            while let Ok(p) = recv.try_recv() {
                 published.push(p);
             }
             if !published.iter().any(|p| !is_o(p)) {
@@ -13244,7 +13256,15 @@ async fn check_object_transition(
                 // Every publication up to O exactly, the revert's last, whether it came before
                 // the failure was seen or after: once `activation_reverted` is out, all are in the
                 // channel (the observer sends each as it is published).
-                wait_until(T, || events(&core, "activation_reverted").len() > reverted_before).await;
+                let reverted = wait_until(TRANSITION, || {
+                    events(&core, "activation_reverted").len() > reverted_before
+                })
+                .await;
+                if !reverted {
+                    v.0.push(phase("the failed attempt's revert didn't end"));
+                    r.shutdown().await;
+                    return false;
+                }
                 let mut all = published;
                 let start = all.iter().position(|p| !is_o(p)).unwrap_or(0);
                 if !all[start..].iter().any(&is_o) {
@@ -13346,7 +13366,7 @@ async fn check_object_transition(
         let Some((_, permit)) = held_fetch else {
             v.0.push(phase("supersede: the edge never fetched a config"));
             r.shutdown().await;
-            return;
+            return false;
         };
         #[expect(
             clippy::let_underscore_must_use,
@@ -13406,11 +13426,13 @@ async fn check_object_transition(
     let at_target = match fwd {
         Some(p) => {
             v.complete(&forward, &queries, &ref_new, &p.seen);
-            Some(p)
+            p
         }
         None => {
+            // The edge can still be on its way there: a way back from that shows nothing.
             v.0.push(format!("{forward}: the target never went live"));
-            None
+            r.shutdown().await;
+            return false;
         }
     };
 
@@ -13432,9 +13454,13 @@ async fn check_object_transition(
     xs.extend(back.as_ref().map(|p| p.executed.clone()));
     records(&back_phase, &xs.iter().collect::<Vec<_>>(), v);
     let held = held_queries(&x, &new, &old, &target_parts(&old_heads), &queries, cov);
-    let start = at_target.as_ref().unwrap_or(&at_old);
     for p in &seen {
-        cov.note(p, &held, served_transitional(p, start, &held), &back_revisions);
+        cov.note(
+            p,
+            &held,
+            served_transitional(p, &at_target, &held),
+            &back_revisions,
+        );
         v.intermediate(
             &back_phase,
             &queries,
@@ -13444,11 +13470,13 @@ async fn check_object_transition(
             &held.all,
         );
     }
+    let ended = back.is_some();
     match back {
         Some(p) => v.complete(&back_phase, &queries, &ref_old, &p.seen),
         None => v.0.push(format!("{back_phase}: O never went live again")),
     }
     r.shutdown().await;
+    ended
 }
 
 // ---------------------------------------------------------------------------------------------
