@@ -788,7 +788,7 @@ export function DeviceDetails({ d, ctx }: Readonly<{ d: Station; ctx: DetailProp
             {request && (
               <Note title={request.refusal ? "Temporary allow refused" : "Temporary allow pending"} severity={request.refusal ? "warning" : undefined}
                 action={<AlertLink alert={data.alerts.find((a) => a.id === request.alertId)} go={go} />}>
-                {data.display(request.name)} · {request.refusal ?? "Waiting for gateway confirmation. Access hasn’t been granted yet."}
+                {data.display(request.name)} · {request.refusal ?? "Waiting for the gateway. If the device is away, the gateway will check the request again when it returns, unless it expires first."}
               </Note>
             )}
             <DeviceAllowsSection d={d} allows={allows} ctx={ctx} />

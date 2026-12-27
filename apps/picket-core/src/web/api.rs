@@ -2450,7 +2450,7 @@ pub fn routes() -> Routes {
             )
             .err(
                 "403",
-                "The blocked query has no verified device MAC address, the device is no longer authorised for the profile, or a governing profile doesn't permit temporary allows (temporary_allows.self_service is false or max_duration is below 60 seconds).",
+                "The blocked query has no verified device MAC address or is the gateway's own, the device is no longer authorised for the profile, or a governing profile doesn't permit temporary allows (temporary_allows.self_service is false or max_duration is below 60 seconds).",
             )
             .err(
                 "503",

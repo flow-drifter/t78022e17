@@ -2546,6 +2546,7 @@ async fn temporary_allow_grants_enforce_governing_profiles_policy_rechecks_and_s
     .await;
 
     const MAC_A: &str = "02:00:00:00:00:44";
+    const GATEWAY: &str = "02:00:00:00:00:01";
     common::unifi::connect(c, &edge).await;
     let upload_inventory = |read_id: &str, client_net: &str, client_ip: &str| {
         time.step_wall(jiff::SignedDuration::from_secs(1));
@@ -2563,7 +2564,10 @@ async fn temporary_allow_grants_enforce_governing_profiles_policy_rechecks_and_s
                 "clients": [
                     {"id": "c-a", "mac": MAC_A, "name": "Tablet", "network_id": client_net, "ips": [client_ip], "active": true}
                 ],
-                "devices": [], "groups": [], "tags": []
+                "devices": [{"id": "d-1", "mac": GATEWAY, "name": "Gateway", "type": "udm", "adoption": "adopted",
+                             "is_gateway": true, "connected": true}],
+                "groups": [],
+                "tags": [{"id": "t-1", "name": "Picket:Default:p1", "members": [GATEWAY]}]
             }
         });
         async move {
@@ -2610,7 +2614,10 @@ async fn temporary_allow_grants_enforce_governing_profiles_policy_rechecks_and_s
     blk_zero["mac"] = json!(MAC_A);
     blk_zero["network"] = json!("lan");
     blk_zero["reason"]["block_id"] = json!("blk-zero");
-    s.post(vec![blk_no_mac, blk_named, blk_zero]).await;
+    let mut blk_gateway = s.block("b1", 4, at, "gateway.example", "gateway.example");
+    blk_gateway["mac"] = json!(GATEWAY);
+    blk_gateway["reason"]["block_id"] = json!("blk-gateway");
+    s.post(vec![blk_no_mac, blk_named, blk_zero, blk_gateway]).await;
 
     let (_, logs) = get(c, "/logs?limit=10").await;
     let id_of = |qname: &str| {
@@ -2653,6 +2660,14 @@ async fn temporary_allow_grants_enforce_governing_profiles_policy_rechecks_and_s
         "{det}"
     );
     let (st, v) = post_grant(&edge, &rec_no_mac, 600, false).await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+    // The gateway's own query: the edge never makes an allow for it.
+    let rec_gateway = id_of("gateway.example");
+    let (st, det) = get(c, &format!("/logs/{}", enc(&rec_gateway))).await;
+    assert_eq!(st, StatusCode::OK, "{det}");
+    let reason = det["temporary_allow"]["reason"].as_str().unwrap_or_default();
+    assert!(reason.contains("gateway's own"), "{det}");
+    let (st, v) = post_grant(&edge, &rec_gateway, 600, false).await;
     assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
     // Malformed record -> 422; stale/missing record -> 404; wrong gateway -> 422; duration < 60s -> 422.
     let (st, v) = post_grant(&edge, "not-a-record-id", 600, false).await;

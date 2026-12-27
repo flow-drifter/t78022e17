@@ -647,8 +647,8 @@ async fn bypass_off_is_refused_and_core_revokes_allows() {
 
 /// Grants from core (UI need A-26; the config object's `granted_allows`): each made once under
 /// its id (`via: core`), shortened to the governing `max_duration`, refused with a code in
-/// `applied.grants` past `max_active` or for an address that names another device now; one past
-/// its expiry is left alone; a made grant is never made again, even after it is revoked.
+/// `applied.grants` where the policy forbids it or no MAC names the device; one past its expiry is
+/// left alone; a made grant is never made again, even after it is revoked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn core_grants_are_made_once_and_refusals_are_reported() {
     let e = env(json!({"self_service": true, "max_duration": "1h"}), None, None).await;
@@ -760,6 +760,77 @@ async fn core_grants_are_made_once_and_refusals_are_reported() {
         .filter(|r| r["action"] == "created" && r["allow_id"] == "g-000000000001")
         .count();
     assert_eq!(created, 1, "made once");
+    e.r.shutdown().await;
+}
+
+/// A grant for a device that is away stays as core sent it and is made when the device is back, with
+/// the end it was asked for. One that core withdraws meanwhile is never made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_core_grant_waits_for_a_device_that_is_away() {
+    use picket_edge::neighbours::{Change, format_mac};
+    let e = env(json!({"self_service": true, "max_duration": "1h"}), None, None).await;
+    let edge = Arc::clone(&e.r.edge);
+    let mac_of = |ip: &str| picket_edge::testkit::mac(ip.parse().unwrap());
+    let end = now() + 600;
+    let grant = |id: &str, ip: &str| {
+        json!({"id": id, "source_addr": ip, "target": "blocked.example", "subdomains": false,
+            "block_id": "k3j9q2", "profile": "default", "block_time": end - 630,
+            "device": format_mac(&mac_of(ip)), "expires_at": end})
+    };
+    let waits = grant("g-000000000001", "127.0.0.1");
+    let withdrawn = grant("g-000000000002", "127.0.0.1");
+    let quiet: IpAddr = "127.0.0.1".parse().unwrap();
+    edge.neighbours.apply_on(&on_lan(&[Change::Remove { ip: quiet }]));
+    // The present device's grant is judged in the same call as the others.
+    let send = async |grants: Value, present: &str| {
+        let bypass = json!({"self_service": true, "max_duration": "1h"});
+        let mut cfg = config(&e.up, &e.head, bypass, None);
+        cfg["granted_allows"] = grants;
+        let id = e.core.set_config(&cfg);
+        e.core.changed(&id);
+        let made = || edge.state.get().applied.grants.get(present).map(String::as_str) == Some("made");
+        assert!(wait_until(T, made).await, "{:?}", edge.state.get().applied.grants);
+        edge.state.get().applied.grants.clone()
+    };
+    let present = grant("g-000000000003", "127.0.0.2");
+    let applied = send(json!([waits, withdrawn, present]), "g-000000000003").await;
+    assert_eq!(applied.len(), 1, "both wait: {applied:?}");
+    // Withdrawn before the device is back.
+    let applied = send(
+        json!([waits, grant("g-000000000005", "127.0.0.4")]),
+        "g-000000000005",
+    )
+    .await;
+    assert_eq!(applied.len(), 1, "it still waits: {applied:?}");
+    // Core can't be asked while the device comes back: the grant may be withdrawn by now. The first
+    // round of these has ended once the second one asks.
+    e.core.with(|s| s.config_unavailable = true);
+    edge.neighbours.apply_on(&on_lan(&[Change::Upsert {
+        ip: quiet,
+        mac: mac_of("127.0.0.1"),
+    }]));
+    for _ in 0..2 {
+        let before = e.core.with(|s| s.fetches.len());
+        edge.fetch_now.notify_one();
+        assert!(wait_until(T, || e.core.with(|s| s.fetches.len()) > before).await);
+    }
+    let applied = edge.state.get().applied.grants.clone();
+    assert!(!applied.contains_key("g-000000000001"), "{applied:?}");
+    e.core.with(|s| s.config_unavailable = false);
+    let applied = send(
+        json!([waits, grant("g-000000000004", "127.0.0.3")]),
+        "g-000000000004",
+    )
+    .await;
+    assert_eq!(applied["g-000000000001"], "made");
+    let own = format_mac(&mac_of("127.0.0.1"));
+    let allows = edge.allows.list();
+    let made: Vec<_> = allows.iter().filter(|a| a.device == own).collect();
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert_eq!(
+        (made[0].allow_id.as_str(), made[0].expires_at.as_second()),
+        ("g-000000000001", end)
+    );
     e.r.shutdown().await;
 }
 

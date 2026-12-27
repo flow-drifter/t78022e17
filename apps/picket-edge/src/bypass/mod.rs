@@ -44,8 +44,9 @@
 //!   revocation removes every address the memory lists; the write is retried until it lands
 //!   ([`AllowsStore::commit_held`]).
 //! - **Grants from core** (UI need A-26; the config object's `granted_allows`, [`Bypass::grant`]):
-//!   a DNS allow core asks for, made once under the grant's id (`via: core`) for the device the
-//!   blocked query's address belongs to now, bounded as a bypass request would be by the
+//!   a DNS allow core asks for, made once under the grant's id (`via: core`) for the device whose
+//!   MAC the grant names, at whatever address it has now. While the device is away the grant waits, until
+//!   it expires or core withdraws it. The allow is bounded as a bypass request would be by the
 //!   governing profiles (`temporary_allows.self_service`, `max_duration` shortening or denying it)
 //!   and by [`crate::allows::MAX_ALLOWS`]; a refusal is a code in `applied.grants`. A grant needs
 //!   no block in the ring (core checked the logged block) and is never refused as too short.
@@ -2348,9 +2349,10 @@ impl Bypass {
     }
 
     /// Judges one grant of core's, before anything is written: the allow to make, `Some(Ok(None))`
-    /// when `existing` holds it already, a refusal code, or `None` to leave it open: it has expired, or
-    /// the active policy refuses or shortens it while another config is `waiting` to be activated,
-    /// under which core made it.
+    /// when `existing` holds it already, a refusal code, or `None` to leave it open: it has expired; its
+    /// device is away, or the policy refuses it at another address than the one it asked from; or the
+    /// active policy refuses or shortens it while another config is `waiting` to be activated, under
+    /// which core made it.
     #[expect(
         clippy::too_many_arguments,
         reason = "judges one grant against one captured ActiveState snapshot"
@@ -2375,48 +2377,16 @@ impl Bypass {
             }
             _ => return Some(Err("invalid")),
         };
-        let link = g.link.filter(|&l| l != 0);
-        let (_, device, key) = crate::dns::assigned::identity(edge, src, link);
-        let name = device.log_name();
-        let Some(want_device) = g.device.as_deref() else {
+        // By its MAC, as stored allows are kept: another device may have the address by now.
+        let Some(key @ DeviceKey::Mac(mac)) = g.device.as_deref().and_then(DeviceKey::parse) else {
             return Some(Err("unknown_device"));
         };
-        if !matches!(key, DeviceKey::Mac(_)) || name.as_deref() != Some(want_device) {
-            return Some(Err("unknown_device"));
-        }
         let text = key.text();
-        let addrs = policy_addrs(&edge.neighbours.snapshot(), &key, Some((src, link)));
-        let ifs = edge.dns.interfaces.snapshot();
-        let gov = governing(edge, active_state, &ifs, rt, &key, &addrs);
-        let Ok(profs) = allow_profiles(
-            edge,
-            active_state,
-            &ifs,
-            rt,
-            &key,
-            &addrs,
-            &gov,
-            AllowKind::Dns,
-            g.profile.as_deref(),
-        ) else {
-            return (!waiting).then_some(Err("bypass_off"));
-        };
-        let refs: Vec<&ProfileRt> = profs.iter().map(|p| &**p).collect();
-        let Some(lim) = limits(&refs, AllowKind::Dns) else {
-            return (!waiting).then_some(Err("bypass_off"));
-        };
-        let ends = ends_by(now, lim.max_duration);
-        if waiting && ends < expires {
-            return None;
-        }
-        if existing.len() + made_count >= crate::allows::MAX_ALLOWS {
-            return Some(Err("limit"));
-        }
-        Some(Ok(Some(StoredAllow {
+        let mut a = StoredAllow {
             allow_id: g.id.clone(),
             kind: AllowKind::Dns,
+            device_name: Some(text.clone()),
             device: text,
-            device_name: name,
             source_addr: src.to_string(),
             target: g.target.clone(),
             subdomains: Some(g.subdomains),
@@ -2426,9 +2396,31 @@ impl Bypass {
             block_ttl: None,
             addresses: vec![],
             created_at: now,
-            expires_at: expires.min(ends),
+            expires_at: expires,
             extra: Default::default(),
-        })))
+        };
+        // As the re-check will judge it.
+        let snap = edge.neighbours.snapshot();
+        let judged = evaluate_allow_policy(edge, active_state, rt, &a, &key, Some(mac), None, &snap);
+        let Some(lim) = judged.lim else {
+            // Final only where the device asked from, with every interface read: it may be back, or
+            // a network may still come up.
+            let link = g.link.filter(|&l| l != 0);
+            let there = policy_addrs(&snap, &key, None)
+                .iter()
+                .any(|&(ip, l)| ip == src && (link.is_none() || l.is_none() || l == link));
+            let known = there && !judged.waits && !judged.table.addrs.is_empty();
+            return (known && !waiting).then_some(Err("bypass_off"));
+        };
+        let ends = ends_by(now, lim.max_duration);
+        if waiting && ends < expires {
+            return None;
+        }
+        if existing.len() + made_count >= crate::allows::MAX_ALLOWS {
+            return Some(Err("limit"));
+        }
+        a.expires_at = expires.min(ends);
+        Some(Ok(Some(a)))
     }
 
     /// Makes the allows core grants (module docs) that the edge holds none for yet (`via: core`),
@@ -2438,6 +2430,8 @@ impl Bypass {
     /// edge holds no allow for is left out (core stops listing it). An `Err` (no synchronised
     /// clock, no active config, no usable UniFi assignment, the write failed) reports nothing: the
     /// grants are tried again with the next object, and one saved already counts as `made` then.
+    /// A grant whose device is away, or whose policy forbids it at another address than the one it
+    /// asked from, is left out as well.
     ///
     /// Core judged the grants by `config`, the one its manifest names. While the edge still runs
     /// another, a grant that the running policy refuses or would shorten is left out as well, and
@@ -10842,10 +10836,11 @@ pub(crate) mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn grant_lifts_block_for_link_local_and_overlapping_subnet_using_recorded_link() {
+    /// An edge with two networks of the same subnet: `lan` on link 2 and `guest` on link 3, each with
+    /// its own profile.
+    fn overlapping_networks() -> (tempfile::TempDir, Arc<Edge>, Arc<Bypass>) {
         use picket_api::duration::DurationStr;
-        use picket_api::edge_config::{GrantedAllow, Profile, TemporaryAllows};
+        use picket_api::edge_config::{Profile, TemporaryAllows};
         use picket_api::unifi::{Assignment, NetworkAssignment};
 
         let mut cfg = test_bypass_cfg(true, false);
@@ -10897,6 +10892,76 @@ pub(crate) mod tests {
             ..Default::default()
         };
         crate::testkit::hold(&edge, a, CONFIG);
+        (_dir, edge, bypass)
+    }
+
+    /// A grant goes by the device's MAC. While it is away or may be back at the address it asked from,
+    /// nothing is final, and no other device gets the allow.
+    #[tokio::test]
+    async fn a_grant_waits_for_its_device_and_goes_to_no_other() {
+        use picket_api::edge_config::GrantedAllow;
+        let mac = |n: u8| crate::neighbours::parse_mac(&format!("aa:bb:cc:dd:ee:{n}")).unwrap();
+        let (own, other) = (mac(21), mac(22));
+        let (asked, elsewhere): (IpAddr, IpAddr) =
+            ("192.168.1.10".parse().unwrap(), "192.168.1.20".parse().unwrap());
+        let now = Timestamp::now().as_second();
+        let grant = |profile: &str| GrantedAllow {
+            id: "g-000000000001".into(),
+            source_addr: asked.to_string(),
+            link: Some(2),
+            device: Some(crate::neighbours::format_mac(&own)),
+            target: "ads.example".into(),
+            profile: Some(profile.into()),
+            block_time: Some(now - 5),
+            expires_at: now + 1800,
+            ..Default::default()
+        };
+        let (_dir, edge, bypass) = overlapping_networks();
+        let judge = async |table: &[(IpAddr, crate::neighbours::Mac, u32)], g: GrantedAllow| {
+            edge.neighbours.replace_on(table);
+            let done = bypass.grant(&edge, &[g], None).await.unwrap();
+            done.first().map(|(_, what)| what.clone())
+        };
+        for (away, table) in [
+            ("nobody has the address", vec![]),
+            ("another device has it", vec![(asked, other, 2)]),
+            (
+                "another device has it on the other network",
+                vec![(asked, other, 3)],
+            ),
+            // `lan`'s profile isn't given there.
+            (
+                "it is on the other network",
+                vec![(asked, own, 3), (asked, other, 2)],
+            ),
+        ] {
+            assert_eq!(judge(&table, grant("lan")).await, None, "{away}");
+            assert!(edge.allows.list().is_empty(), "{away}");
+        }
+        // It expired meanwhile: core ends it.
+        let mut late = grant("lan");
+        late.expires_at = now - 1;
+        assert_eq!(judge(&[(asked, own, 2)], late).await, None);
+        // Where it asked from, what the policy says is final.
+        let refused = judge(&[(asked, own, 2)], grant("guest")).await;
+        assert_eq!(refused.as_deref(), Some("bypass_off"));
+        assert!(edge.allows.list().is_empty());
+
+        // Back at another address, its old one taken: made for its MAC, once, with the end asked for.
+        for _ in 0..2 {
+            let made = judge(&[(elsewhere, own, 2), (asked, other, 2)], grant("lan")).await;
+            assert_eq!(made.as_deref(), Some(picket_api::edge_config::GRANT_MADE));
+            let all = edge.allows.list();
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].device, crate::neighbours::format_mac(&own));
+            assert_eq!(all[0].expires_at.as_second(), now + 1800);
+        }
+    }
+
+    #[tokio::test]
+    async fn grant_lifts_block_for_link_local_and_overlapping_subnet_using_recorded_link() {
+        use picket_api::edge_config::GrantedAllow;
+        let (_dir, edge, bypass) = overlapping_networks();
 
         let mac1 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:21").unwrap();
         let mac2 = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:22").unwrap();
@@ -11300,7 +11365,21 @@ pub(crate) mod tests {
                 ("192.168.1.10".parse().unwrap(), mac, 2),
                 ("192.168.20.10".parse().unwrap(), mac, 3),
             ]);
-            edge.allows.upsert(waiting_allow(AllowKind::Dns)).unwrap();
+            // A grant of core's is judged as the re-check judges the allow.
+            let a = waiting_allow(AllowKind::Dns);
+            let g = picket_api::edge_config::GrantedAllow {
+                id: a.allow_id.clone(),
+                source_addr: a.source_addr.clone(),
+                link: Some(2),
+                device: Some(a.device.clone()),
+                target: a.target.clone(),
+                profile: a.profile.clone(),
+                expires_at: a.expires_at.as_second(),
+                ..Default::default()
+            };
+            bypass.grant(&edge, &[g], None).await.unwrap();
+            assert_eq!(!edge.allows.list().is_empty(), kept, "a grant: {why}");
+            edge.allows.upsert(a).unwrap();
             bypass.recheck_all(&edge).await;
             assert_eq!(!edge.allows.list().is_empty(), kept, "{why}");
         }

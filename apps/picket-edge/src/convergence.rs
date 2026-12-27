@@ -932,6 +932,8 @@ pub struct Convergence {
     retry_at: Option<Instant>,
     backoff: Duration,
     fetch_backoff: Duration,
+    /// The last fetch reached core, so what `latest` asks for still stands.
+    current: bool,
     next_fetch: Instant,
     forbidden_logged: bool,
     /// `have.activation` (#119): changed only here, never by a fetch that brings nothing new.
@@ -980,6 +982,7 @@ impl Convergence {
             retry_at: None,
             backoff: timings.retry_min,
             fetch_backoff: timings.retry_min,
+            current: false,
             next_fetch: Instant::now(),
             forbidden_logged: false,
             status,
@@ -1069,7 +1072,9 @@ impl Convergence {
     /// One round: fetch if due, then apply requests and converge on the latest object.
     pub async fn round(&mut self) {
         if Instant::now() >= self.next_fetch {
-            match self.fetch().await {
+            let fetched = self.fetch().await;
+            self.current = fetched.is_ok();
+            match fetched {
                 Ok(()) => {
                     self.fetch_backoff = self.timings.retry_min;
                     self.next_fetch = Instant::now() + self.timings.every;
@@ -1629,11 +1634,12 @@ impl Convergence {
                 Err(e) => tracing::warn!("revoked_allows {}: {}", list.id, crate::diag::cap_chain(&e)),
             }
         }
-        // Grants: each acted on once; what became of it stays while the object carries it.
+        // Grants: each acted on once; what became of it stays while the object carries it. One that
+        // waits for its device isn't made while core can't be asked: it may be withdrawn by now.
         let open: Vec<GrantedAllow> = req
             .granted_allows
             .iter()
-            .filter(|g| !applied.grants.contains_key(&g.id))
+            .filter(|g| self.current && !applied.grants.contains_key(&g.id))
             .cloned()
             .collect();
         if !open.is_empty() {
@@ -1682,7 +1688,7 @@ impl Convergence {
         let open: Vec<GrantedAllow> = req
             .granted_allows
             .iter()
-            .filter(|g| !state.applied.grants.contains_key(&g.id))
+            .filter(|g| self.current && !state.applied.grants.contains_key(&g.id))
             .cloned()
             .collect();
         if open.is_empty() {

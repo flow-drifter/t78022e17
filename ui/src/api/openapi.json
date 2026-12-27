@@ -1154,7 +1154,7 @@
             "type": "string"
           },
           "refusal": {
-            "description": "Refused: the edge's code, `limit` (the edge holds as many allows as it keeps),\n`bypass_off` (a profile governing the device doesn't permit temporary allows now),\n`profile_gone` (the block's profile was deleted), `unknown_device` (the address\nbelongs to another device now) or `invalid`.",
+            "description": "Refused: the edge's code, `limit` (the edge holds as many allows as it keeps),\n`bypass_off` (a profile governing the device doesn't permit temporary allows now),\n`profile_gone` (the block's profile was deleted), `unknown_device` (the request names no\ndevice by its MAC address) or `invalid`.",
             "type": [
               "string",
               "null"
@@ -31740,7 +31740,7 @@
                 }
               }
             },
-            "description": "The blocked query has no verified device MAC address, the device is no longer authorised for the profile, or a governing profile doesn't permit temporary allows (temporary_allows.self_service is false or max_duration is below 60 seconds)."
+            "description": "The blocked query has no verified device MAC address or is the gateway's own, the device is no longer authorised for the profile, or a governing profile doesn't permit temporary allows (temporary_allows.self_service is false or max_duration is below 60 seconds)."
           },
           "409": {
             "content": {
