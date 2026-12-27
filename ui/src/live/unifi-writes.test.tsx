@@ -1,57 +1,20 @@
 import { QueryClient } from "@tanstack/react-query";
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { applyEvent } from "@/api/events";
 import { reconcileControllerStatus } from "@/api/queries/unifi";
 import type { Alert, UnifiClientView, UnifiDeviceView, UnifiEdgeStatus, WriteView } from "@/api/types";
-import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Call } from "@/test/mock-api";
-import { LiveApp } from "./app";
+import { makeEdgeStatus, renderLive, selectChoiceOption } from "./clients-test-fixtures";
 
 const T0 = "2026-12-19T10:00:00Z";
 const T1 = "2026-12-19T10:01:00Z";
 const T2 = "2026-12-19T10:02:00Z";
 
-function renderLive(path: string) {
-  window.history.replaceState(null, "", path);
-  const qc = makeQueryClient({ retry: false });
-  return { qc, ...render(<LiveApp queryClient={qc} />) };
-}
-
 function panel(name: "Overview" | "Settings"): HTMLElement {
   const el = document.querySelector(`[data-panel="${name}"]`);
   if (!(el instanceof HTMLElement)) throw new Error(`Missing panel ${name}`);
   return el;
-}
-
-function makeEdgeStatus(overrides: Partial<UnifiEdgeStatus> = {}): UnifiEdgeStatus {
-  return {
-    edge: "e1",
-    name: "Home gateway",
-    controller: {
-      edge: "e1",
-      generation: "g1",
-      updated_at: T0,
-      url: "https://192.168.1.1",
-      api_key_secret: "unifi-key",
-      api_key_set: true,
-      refresh_s: 300,
-      max_age_s: 86400,
-    },
-    last_complete_read: {
-      edge: "e1",
-      read_id: "r1",
-      complete: true,
-      started_at: T0,
-      observed_at: T0,
-      received_at: T0,
-      capabilities: { groups: true, tags: true, port_history: true, nat: true },
-    },
-    ready: true,
-    site: { id: "site-1", name: "Default", freshness: "fresh", observed_at: T0 },
-    state: "active",
-    ...overrides,
-  };
 }
 
 function makeClient(overrides: Partial<UnifiClientView> = {}): UnifiClientView {
@@ -147,7 +110,7 @@ function makeClientBaseRoutes(opts: {
     {
       method: "GET" as const,
       path: "/edges",
-      body: { items: [{ id: "e1", name: "Home gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
+      body: { items: [{ id: "e1", name: "Office gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
     },
     { method: "GET" as const, path: "/unifi/networks", body: [] },
     { method: "GET" as const, path: "/unifi/status", body: () => ({ edges: [opts.getEdgeStatus()] }) },
@@ -156,15 +119,6 @@ function makeClientBaseRoutes(opts: {
     { method: "GET" as const, path: "/temp-allows", body: { items: [], next_cursor: null } },
     { method: "GET" as const, path: "/allow-grants", body: { items: [], next_cursor: null } },
   ];
-}
-
-async function selectChoiceOption(label: RegExp, optionName: string) {
-  const combo = await screen.findByRole("combobox", { name: label });
-  fireEvent.click(combo);
-  const opt = await screen.findByRole("option", { name: optionName });
-  fireEvent.pointerDown(opt);
-  fireEvent.mouseUp(opt);
-  fireEvent.click(opt);
 }
 
 describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes (#1062)", () => {
@@ -180,7 +134,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       {
         method: "GET",
         path: "/edges",
-        body: { items: [{ id: "e1", name: "Home gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
+        body: { items: [{ id: "e1", name: "Office gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
       },
       { method: "GET", path: "/unifi/networks", body: [] },
       { method: "GET", path: "/unifi/status", body: () => ({ edges: [edgeStatus] }) },
@@ -371,7 +325,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       {
         method: "GET",
         path: "/edges",
-        body: { items: [{ id: "e1", name: "Home gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
+        body: { items: [{ id: "e1", name: "Office gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
       },
       { method: "GET", path: "/unifi/status", body: () => ({ edges: [makeEdgeStatus()] }) },
       { method: "GET", path: "/unifi/writes", body: () => writesResponse },
@@ -597,7 +551,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       {
         method: "GET",
         path: "/edges",
-        body: { items: [{ id: "e1", name: "Home gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
+        body: { items: [{ id: "e1", name: "Office gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
       },
       { method: "GET", path: "/unifi/networks", body: [] },
       { method: "GET", path: "/unifi/status", body: () => ({ edges: [makeEdgeStatus()] }) },
@@ -636,7 +590,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     ]);
 
     const first = renderLive("/clients/e1%7Cc1/settings");
-    await selectChoiceOption(/Default profile/i, "Kids");
+    await selectChoiceOption(document.body, /Default profile/i, "Kids");
     fireEvent.click(screen.getByRole("button", { name: "Queue UniFi change" }));
 
     expect(await screen.findByText("Queued for gateway")).toBeInTheDocument();
@@ -665,7 +619,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     // Later reversal: revert back to Network default (inherit); w2 becomes active while w1 becomes Superseded.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     const settings2 = panel("Settings");
-    await selectChoiceOption(/Default profile/i, "Network default (inherit)");
+    await selectChoiceOption(document.body, /Default profile/i, "Network default (inherit)");
     fireEvent.click(within(settings2).getByRole("button", { name: "Queue UniFi change" }));
     expect(await within(settings2).findByText("Queued for gateway")).toBeInTheDocument();
 
@@ -710,7 +664,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     const firstStatusHeld = new Promise<void>((resolve) => {
       releaseFirstStatus = resolve;
     });
-    let currentEdgeName = "Home gateway";
+    let currentEdgeName = "Office gateway";
     let currentStatusState: UnifiEdgeStatus["state"] = "pending";
     let gatewayId: string | null = "gw-1";
 
@@ -915,7 +869,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     ];
     mockApi([
       { method: "GET", path: "/unifi/devices", body: [makeDevice()] },
-      { method: "GET", path: "/edges", body: { items: [{ id: "e1", name: "Home gateway" }], next_cursor: null } },
+      { method: "GET", path: "/edges", body: { items: [{ id: "e1", name: "Office gateway" }], next_cursor: null } },
       { method: "GET", path: "/unifi/status", body: { edges: [makeEdgeStatus()] } },
       { method: "GET", path: "/unifi/writes", body: () => writes },
       { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
@@ -943,10 +897,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       profiles: [],
       allowed: [],
     });
-    let edgeStatus = makeEdgeStatus({
-      controller: { ...makeEdgeStatus().controller, url: "https://192.0.2.1" },
-      state: "active",
-    });
+    let edgeStatus = makeEdgeStatus();
     let writes: WriteView[] = [];
     let counter = 0;
 
@@ -1022,7 +973,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     }
 
     // 2. Client profile assignment enters intermediate readback: stays disabled, keeps submitted profile, keeps 3 s polling.
-    await selectChoiceOption(/Default profile/i, "Kids");
+    await selectChoiceOption(document.body, /Default profile/i, "Kids");
     fireEvent.click(within(profileSection).getByRole("button", { name: "Queue UniFi change" }));
     expect(await within(profileSection).findByText("Queued for gateway")).toBeInTheDocument();
 
@@ -1080,12 +1031,12 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       {
         method: "GET",
         path: "/edges",
-        body: { items: [{ id: "e1", name: "Home gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
+        body: { items: [{ id: "e1", name: "Office gateway", status: { edge: "e1", online: true, conditions: [] } }], next_cursor: null },
       },
       {
         method: "GET",
         path: "/unifi/status",
-        body: () => ({ edges: [makeEdgeStatus({ controller: { ...makeEdgeStatus().controller, url: "https://192.0.2.1" } })] }),
+        body: () => ({ edges: [makeEdgeStatus()] }),
       },
       { method: "GET", path: "/unifi/writes", body: () => writes },
       { method: "GET", path: "/profiles", body: { items: [{ id: "home", name: "Home" }], next_cursor: null } },
@@ -1141,7 +1092,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     await waitFor(() => expect(within(renameSection).getByLabelText("UniFi device name")).toBeEnabled());
 
     // 2. Device profile tag intermediate readback.
-    await selectChoiceOption(/Default profile/i, "Home");
+    await selectChoiceOption(document.body, /Default profile/i, "Home");
     fireEvent.click(within(profileSection).getByRole("button", { name: "Queue UniFi change" }));
     expect(await within(profileSection).findByText("Queued for gateway")).toBeInTheDocument();
 
@@ -1204,10 +1155,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       resolved_by_hand: false,
     };
 
-    let edgeStatus = makeEdgeStatus({
-      controller: { ...makeEdgeStatus().controller, url: "https://192.0.2.1" },
-      state: "active",
-    });
+    let edgeStatus = makeEdgeStatus();
     let writes: WriteView[] = [];
 
     const api = mockApi([
@@ -1288,7 +1236,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     let failClientRead = false;
     let counter = 0;
 
-    const defaultStatus = makeEdgeStatus({ controller: { ...makeEdgeStatus().controller, url: "https://192.0.2.1" } });
+    const defaultStatus = makeEdgeStatus();
     mockApi([
       ...makeClientBaseRoutes({
         refusesClients: true,
@@ -1335,7 +1283,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     expect(within(renameSection).getByLabelText("UniFi client alias")).toHaveValue("Fast tablet");
 
     // 2. Profile write confirms with verified_read, but inventory refresh fails -> error surfaced, controls stay blocked, Retry recovers.
-    await selectChoiceOption(/Default profile/i, "Kids");
+    await selectChoiceOption(document.body, /Default profile/i, "Kids");
     fireEvent.click(within(profileSection).getByRole("button", { name: "Queue UniFi change" }));
     expect(await within(profileSection).findByText("Queued for gateway")).toBeInTheDocument();
 
@@ -1596,7 +1544,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     };
     let writes: WriteView[] = [readbackWrite, activeWrite];
 
-    const defaultStatus = makeEdgeStatus({ controller: { ...makeEdgeStatus().controller, url: "https://192.0.2.1" } });
+    const defaultStatus = makeEdgeStatus();
     mockApi(
       makeClientBaseRoutes({
         getClients: () => [clientRecord],
