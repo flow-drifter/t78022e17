@@ -94,6 +94,12 @@ unsigned answer from a validating upstream is Insecure, never a failure; the cro
   too, at most twice for the name itself, and once for an NS query. One that still lacks a signature is kept for
   the next check only when this one ends Insecure without a failed
   request.
+  A Bogus answer that rests on DNSKEY or DS replies which all came with nothing in them is checked once more,
+  about 30 seconds later, before it raises an alert, unless it was already tried again: some resolvers answer
+  so now and then for keys that are there. Whoever can suppress the keys gains that half minute, since the same
+  replies then raise the alert. If Core's requests fail then, the check is tried again and may end without a
+  verdict, as when they fail from the start. What breaks where the keys did come raises the alert at once,
+  except that the first broken part of an alias chain decides.
   When the answer as a whole gets no verdict (a request failed, or a limit was reached), Core judges the
   records that answer the question by themselves: each alias in turn, then the data or the denial at the end.
   The first that is Bogus without a failed request makes the answer Bogus; one without a verdict ends this. A

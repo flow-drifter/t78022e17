@@ -2807,7 +2807,7 @@ export type DnssecQueue = {
  */
 export type DnssecQueueItem = {
     /**
-     * Failed requests so far (an item waiting for a reachable member of the audit's group uses
+     * Checks so far that led to another try (an item waiting for a reachable member of the group uses
      * none).
      */
     attempts: number;

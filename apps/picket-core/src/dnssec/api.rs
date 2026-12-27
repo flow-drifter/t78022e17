@@ -25,7 +25,7 @@ pub struct DnssecQueueItem {
     /// `answer` (a logged answer), `fallback` (core's own query) or `servfail` (an upstream
     /// SERVFAIL's query, never retried).
     pub kind: String,
-    /// Failed requests so far (an item waiting for a reachable member of the audit's group uses
+    /// Checks so far that led to another try (an item waiting for a reachable member of the group uses
     /// none).
     pub attempts: i64,
     pub next_at: Option<String>,

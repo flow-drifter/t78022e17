@@ -5612,7 +5612,7 @@
         "description": "One queued check.",
         "properties": {
           "attempts": {
-            "description": "Failed requests so far (an item waiting for a reachable member of the audit's group uses\nnone).",
+            "description": "Checks so far that led to another try (an item waiting for a reachable member of the group uses\nnone).",
             "format": "int64",
             "type": "integer"
           },

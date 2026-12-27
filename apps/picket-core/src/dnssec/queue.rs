@@ -550,8 +550,8 @@ pub fn result_detail_in(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<Optio
         .and_then(|d| serde_json::from_str(&d).ok()))
 }
 
-/// Sets an item's next attempt (`attempts` counts only requests that were made and failed);
-/// false when the item is no longer queued.
+/// Sets an item's next attempt (`attempts` counts only checks with a request that failed or that got
+/// nothing for a zone's keys); false when the item is no longer queued.
 pub fn reschedule_in(
     tx: &Transaction<'_>,
     id: i64,
