@@ -35,7 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as Atomic};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use super::codec::{self, Reader, put_bytes, put_var};
+use super::codec::{self, Reader, put_bytes, put_var, read_part};
 use super::filter::{self, Filter};
 use super::fs::{self, FileRead, FileWrite, FsRef};
 use super::record::{self, Prev, Rec, RunRef, RunTable, Sect};
@@ -576,12 +576,7 @@ impl SegWriter {
         let Ok(footer_len) = u32::try_from(self.emit_part(&part, false)?) else {
             return misuse("segment footer too large");
         };
-        let mut tail = Vec::with_capacity(16);
-        tail.extend_from_slice(&footer_off.to_le_bytes());
-        tail.extend_from_slice(&footer_len.to_le_bytes());
-        let crc = codec::crc32(&tail);
-        tail.extend_from_slice(&crc.to_le_bytes());
-        self.emit(&tail)?;
+        self.emit(&codec::trailer(footer_off, footer_len))?;
         let hash = *self.hasher.finalize().as_bytes();
         if let Some(out) = self.out.as_mut() {
             out.write_all(&hash)?;
@@ -920,17 +915,6 @@ impl std::fmt::Debug for Segment {
             .field("path", &self.path)
             .finish_non_exhaustive()
     }
-}
-
-fn read_part(file: &dyn FileRead, off: u64, len: u64, raw: &mut Vec<u8>, out: &mut Vec<u8>) -> Result<()> {
-    let Ok(len) = usize::try_from(len) else {
-        return corrupt("part length out of range");
-    };
-    if len > codec::MAX_PART {
-        return corrupt("part length out of range");
-    }
-    fs::read_exact_at(file, off, len, raw)?;
-    codec::unpack(raw, out)
 }
 
 /// Reads the unit at `off` whose part is `len` bytes long in a single `read_at` call; its own

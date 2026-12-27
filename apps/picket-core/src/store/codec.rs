@@ -8,6 +8,7 @@
 use std::cell::RefCell;
 use std::io::Write;
 
+use super::fs::{self, FileRead};
 use super::{Result, StoreError, corrupt};
 
 thread_local! {
@@ -291,6 +292,34 @@ pub fn unpack(framed: &[u8], out: &mut Vec<u8>) -> Result<()> {
 
 fn short() -> StoreError {
     StoreError::Corrupt("part too short".into())
+}
+
+/// Reads the part of `len` bytes at `off` and unpacks it into `out`.
+pub fn read_part(
+    file: &dyn FileRead,
+    off: u64,
+    len: u64,
+    raw: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let Ok(len) = usize::try_from(len) else {
+        return corrupt("part length out of range");
+    };
+    if len > MAX_PART {
+        return corrupt("part length out of range");
+    }
+    fs::read_exact_at(file, off, len, raw)?;
+    unpack(raw, out)
+}
+
+/// The end of a file, before its hash: where its footer is and how long, and a CRC-32 of both.
+pub fn trailer(footer_off: u64, footer_len: u32) -> Vec<u8> {
+    let mut tail = Vec::with_capacity(16);
+    tail.extend_from_slice(&footer_off.to_le_bytes());
+    tail.extend_from_slice(&footer_len.to_le_bytes());
+    let crc = crc32(&tail);
+    tail.extend_from_slice(&crc.to_le_bytes());
+    tail
 }
 
 #[cfg(test)]
