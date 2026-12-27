@@ -9,9 +9,8 @@
 //! runs as a task of its own that holds the rotation lock and its staged root from the first check
 //! to the last step, so a caller that goes away (a closed tab, a proxy timeout) only stops waiting:
 //!
-//! 1. Checked before anything changes: the wall clock is synchronised (`503` otherwise: the new
-//!    root and the certificates it signs carry dates, and nothing repairs a root dated in the
-//!    future); every name in use is under the new zones (`edge_dns.name`
+//! 1. Checked before anything changes: the wall clock is synchronised (`503` otherwise: every
+//!    certificate the new root has to sign carries dates); every name in use is under the new zones (`edge_dns.name`
 //!    and `web.names` must be: `422` naming those the change would orphan); a
 //!    `base_version` that is no longer the settings' version (`409`); then the whole patch
 //!    against the whole model, as any settings save (`422`). What listeners serve
@@ -19,7 +18,7 @@
 //!    certificates, never blocks the next change.
 //! 2. The new root is generated and staged in `lanca/next-<hex>/ca.{key,crt}` (directory 0700,
 //!    files 0600, each fsync'd), the directory named by the root's fingerprint, so the staged files
-//!    of two roots can never be mixed. The clock is checked again right before the root is dated
+//!    of two roots can never be mixed. The clock is checked again right before the root is made
 //!    (`503`): it may have stopped being synchronised while the checks waited.
 //! 3. One `core.db` transaction checks again, writes the settings, replaces the root
 //!    (`lanca_roots` holds the current root alone: the old row is deleted) and journals both
@@ -173,8 +172,8 @@ impl Runtime {
 /// The refusal while the wall clock isn't synchronised (module docs, steps 1–2).
 fn unsynchronised() -> CoreError {
     CoreError::Unavailable(
-        "the wall clock isn't synchronised yet: a new LAN CA root and the certificates it signs \
-         carry dates, and a root dated in the future would leave every certificate invalid. \
+        "the wall clock isn't synchronised yet: a new LAN CA root could sign no \
+         certificate until it is, as those carry dates. \
          Try again once the clock is synchronised"
             .into(),
     )
@@ -697,7 +696,7 @@ async fn rotate_owned(
         .await?;
 
     // 2. The new root, staged in a directory of its own. The clock is checked again right before
-    //    the root is dated: it may have stopped being synchronised while the checks waited for a
+    //    the root is made: it may have stopped being synchronised while the checks waited for a
     //    reader (README §2 Clocks).
     let dir = lanca_dir(&state.data_dir);
     let ca = {
@@ -714,7 +713,7 @@ async fn rotate_owned(
                 picket_api::ids::short_id(&st.marker.instance_id),
                 crate::util::utc_minute(&now)
             );
-            let ca = LanCa::generate(&zones, &name, now)?;
+            let ca = LanCa::generate(&zones, &name)?;
             let next = stage_key(&dir, &ca)?;
             #[cfg(feature = "testkit")]
             st.lanca_rt.stop_at(Step::KeyStaged)?;
@@ -1013,12 +1012,7 @@ mod tests {
     }
 
     fn ca(zones: &[&str]) -> LanCa {
-        LanCa::generate(
-            &zones.iter().map(|z| z.to_string()).collect::<Vec<_>>(),
-            "t",
-            jiff::Timestamp::now(),
-        )
-        .unwrap()
+        LanCa::generate(&zones.iter().map(|z| z.to_string()).collect::<Vec<_>>(), "t").unwrap()
     }
 
     fn write(dir: &Path, ca: &LanCa) {
