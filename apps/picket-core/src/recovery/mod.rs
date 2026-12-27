@@ -52,7 +52,7 @@ use picket_api::files::MissingFile as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::clock::{host_now, host_now_ts};
+use crate::clock::host_now_ts;
 use crate::error::ExitError;
 
 /// The recovery's directory under the data directory: not cleaned at start.
@@ -582,8 +582,9 @@ fn keep_beyond_recent(o: &Operation, now: jiff::Timestamp) -> bool {
 
 /// Starts the time that the files of ended operations are kept for, and removes what has outlived
 /// it. `now` comes from a synchronised clock: a wrong one would remove them too early. An operation
-/// under way leaves everything as it is.
-pub fn retire(data_dir: &Path, now: jiff::Timestamp) -> Result<()> {
+/// under way leaves everything as it is. A time started while the clock was ahead, later than `wrong_after`
+/// ([`crate::clock::Clock::wrong_after`]) can give, starts anew.
+pub fn retire(data_dir: &Path, now: jiff::Timestamp, wrong_after: jiff::Timestamp) -> Result<()> {
     if !exists(&dir(data_dir).join(STATE_FILE))? {
         return Ok(());
     }
@@ -592,6 +593,11 @@ pub fn retire(data_dir: &Path, now: jiff::Timestamp) -> Result<()> {
         return Ok(());
     }
     let before = st.clone();
+    let after = |t: Option<&str>, end| t.and_then(crate::util::parse_ts).is_some_and(|t| t > end);
+    for op in &mut st.recent {
+        op.awaiting_clock |= after(op.previous_kept_until.as_deref(), plus_window(wrong_after))
+            || (op.phase == Phase::Failed && after(op.finished_at.as_deref(), wrong_after));
+    }
     for op in st.recent.iter_mut().filter(|o| o.awaiting_clock) {
         op.awaiting_clock = false;
         if op.phase == Phase::Completed {
@@ -633,9 +639,9 @@ impl Retire {
         }
     }
 
-    /// Runs [`retire`] now (blocking).
-    pub(crate) fn run(&self) -> Result<()> {
-        retire(&self.data_dir, host_now())
+    /// Runs [`retire`] (blocking).
+    pub(crate) fn run(&self, now: jiff::Timestamp, wrong_after: jiff::Timestamp) -> Result<()> {
+        retire(&self.data_dir, now, wrong_after)
     }
 }
 
@@ -646,14 +652,16 @@ impl crate::retention::RetentionHook for Retire {
 
     fn step<'a>(
         &'a self,
-        _cx: &'a crate::retention::RetentionCx,
+        cx: &'a crate::retention::RetentionCx,
     ) -> crate::scheduler::BoxFuture<'a, Result<crate::scheduler::Step>> {
+        // Read here, where retention has just checked the clock.
+        let (now, wrong_after) = (cx.clock.now(), cx.clock.wrong_after());
         let held = Self {
             data_dir: self.data_dir.clone(),
             lock: Arc::clone(&self.lock),
         };
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || held.run()).await??;
+            tokio::task::spawn_blocking(move || held.run(now, wrong_after)).await??;
             Ok(crate::scheduler::Step::Done)
         })
     }
@@ -1017,6 +1025,7 @@ pub fn new_dataset_id() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::host_now;
 
     /// A data directory with a `core.db` of this schema holding `tag` in `ui_account`, and a
     /// file in each other item, all saying `tag`.
@@ -1667,7 +1676,7 @@ mod tests {
         }
 
         // Once core has run properly, it is no news any more.
-        retire(dir, host_now()).unwrap();
+        retire(dir, host_now(), jiff::Timestamp::MAX).unwrap();
         assert_eq!(at_start(dir).unwrap().given_up, None);
 
         // It was only for a moment: the same backup again takes over what stays local.
@@ -1982,9 +1991,31 @@ mod tests {
             write_state(d.path(), &st).unwrap();
             at_start(d.path()).unwrap();
             assert!(kept.exists(), "undated: fails {fails}");
-            retire(d.path(), day(0)).unwrap();
-            retire(d.path(), day(6)).unwrap();
+            retire(d.path(), day(0), jiff::Timestamp::MAX).unwrap();
+            retire(d.path(), day(6), jiff::Timestamp::MAX).unwrap();
             assert!(kept.exists(), "within its time: fails {fails}");
+            // Its time was started by a clock that was a year ahead: it starts anew once that is sure.
+            let good = read_state(d.path()).unwrap();
+            let mut st = good.clone();
+            let year = Some(crate::util::ts(&day(365)));
+            if fails {
+                st.recent[0].finished_at = year;
+            } else {
+                st.recent[0].previous_kept_until = year;
+            }
+            write_state(d.path(), &st).unwrap();
+            retire(d.path(), day(6), jiff::Timestamp::MAX).unwrap();
+            assert_eq!(read_state(d.path()).unwrap(), st, "the clock may be behind");
+            retire(d.path(), day(6), day(6)).unwrap();
+            let op = &read_state(d.path()).unwrap().recent[0];
+            let dated = if fails {
+                &op.finished_at
+            } else {
+                &op.previous_kept_until
+            };
+            let from_then = if fails { day(6) } else { plus_window(day(6)) };
+            assert_eq!(*dated, Some(crate::util::ts(&from_then)), "fails {fails}");
+            write_state(d.path(), &good).unwrap();
             // Past its time, but a start can't tell whether the clock is right.
             let mut st = read_state(d.path()).unwrap();
             let past = Some("2000-01-01T00:00:00.000000Z".to_string());
@@ -1999,7 +2030,7 @@ mod tests {
             st.recent[0].finished_at = dated;
             st.recent[0].previous_kept_until = until;
             write_state(d.path(), &st).unwrap();
-            retire(d.path(), day(8)).unwrap();
+            retire(d.path(), day(8), jiff::Timestamp::MAX).unwrap();
             assert!(!kept.exists(), "after its time: fails {fails}");
         }
     }
@@ -2025,7 +2056,7 @@ mod tests {
         let first = accepted(d.path());
         let at = at_start(d.path()).unwrap();
         confirm_start(d.path(), &at).unwrap();
-        retire(d.path(), host_now()).unwrap();
+        retire(d.path(), host_now(), jiff::Timestamp::MAX).unwrap();
         let kept = |d: &Path| {
             let st = read_state(d).unwrap();
             st.recent

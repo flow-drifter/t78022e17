@@ -266,18 +266,23 @@ pub fn from_unix(s: f64) -> Timestamp {
 /// first (feed-scheduling.md §4 "Rebuild": the current epoch's last 60 days of `feed_checks` /
 /// `feed_changes`; `since` is the later of 60 days ago and the epoch's start). A check whose
 /// changes a warm start read from the feed's history (origin `history`) is a history
-/// observation, taken change by change (#190, [`Obs::history`]).
+/// observation, taken change by change (#190, [`Obs::history`]). None is later than `until`
+/// ([`crate::clock::Clock::wrong_after`]): the learner would take in no check before its date.
 pub fn load_observations(
     c: &rusqlite::Connection,
     feed: &str,
     since: Timestamp,
+    until: Timestamp,
 ) -> rusqlite::Result<Vec<Obs>> {
     let since_s = crate::util::ts(&since);
+    let until_s = crate::util::ts(&until);
     let mut st = c.prepare_cached(
-        "SELECT id, t FROM feed_checks WHERE feed_id = ?1 AND ok = 1 AND t >= ?2 ORDER BY t, id LIMIT 200000",
+        "SELECT id, t FROM feed_checks WHERE feed_id = ?1 AND ok = 1 AND t >= ?2 AND t <= ?3 ORDER BY t, id LIMIT 200000",
     )?;
     let checks: Vec<(i64, String)> = st
-        .query_map(rusqlite::params![feed, since_s], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(rusqlite::params![feed, since_s, until_s], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     let mut ch = c.prepare_cached(
         "SELECT check_id, t_change, exact, origin = 'history' FROM feed_changes WHERE feed_id = ?1 AND t_seen >= ?2 AND check_id IS NOT NULL",
@@ -325,9 +330,10 @@ pub fn epoch_observations(
     c: &rusqlite::Connection,
     feed: &str,
     now: Timestamp,
+    until: Timestamp,
 ) -> rusqlite::Result<Vec<Obs>> {
     let since = crate::feeds::store::history_since(c, feed, now)?;
-    let mut obs = load_observations(c, feed, since)?;
+    let mut obs = load_observations(c, feed, since, until)?;
     let st = crate::feeds::store::load_state(c, feed)?;
     if let (Some(span), Some(warmed)) = (st.warm_span_at, st.warm_started_at)
         && span < since
@@ -352,6 +358,26 @@ pub fn epoch_observations(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A check dated ahead, by a clock that ran ahead, is left out once that is sure: the learner would take
+    /// in none before its date.
+    #[test]
+    fn a_check_dated_ahead_is_no_observation() {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+        let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+        let hour = |h: i64| now + jiff::SignedDuration::from_hours(h);
+        for t in [hour(-2), hour(-1), hour(24 * 365)] {
+            c.execute(
+                "INSERT INTO feed_checks(feed_id, t, ok) VALUES ('f', ?1, 1)",
+                [crate::util::ts(&t)],
+            )
+            .unwrap();
+        }
+        let seen = |until| epoch_observations(&c, "f", now, until).unwrap().len();
+        assert_eq!(seen(Timestamp::MAX), 3, "the clock may be behind");
+        assert_eq!(seen(now), 2);
+    }
     use picket_api::DurationStr;
 
     fn utc(s: &str) -> Timestamp {

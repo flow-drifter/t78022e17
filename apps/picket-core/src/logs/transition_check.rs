@@ -1704,7 +1704,13 @@ impl PartitionCache {
 pub async fn run_pending(state: &AppState) -> Result<usize> {
     // Deletions a failure or a restart left (decision record 0043).
     drop_pending_transition_only(state, None).await;
-    let now_s = crate::util::ts(&state.clock.now());
+    let now = state.clock.now();
+    let now_s = crate::util::ts(&now);
+    // No retry waits longer: one that seems to was set by a clock that ran ahead.
+    let longest = crate::util::ts(&picket_api::time::saturating_add(
+        crate::clock::latest(now),
+        jiff::SignedDuration::from_secs(WINDOW_ERROR_BACKOFF_MAX_SECS),
+    ));
     let windows: Vec<WindowRow> = state
         .db
         .read(move |c| {
@@ -1719,14 +1725,14 @@ pub async fn run_pending(state: &AppState) -> Result<usize> {
                  FROM activation_windows
                  WHERE (status = 'pending'
                         OR (status = 'open' AND (dirty > 0 OR leftover_cursor_json IS NOT NULL)))
-                   AND (retry_after IS NULL OR retry_after <= ?2)
+                   AND (retry_after IS NULL OR retry_after <= ?2 OR retry_after > ?3)
                  ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END,
                           error_count ASC, started_at, attempt_id
                  LIMIT ?1",
             )?;
             let limit = i64::try_from(TURN_WINDOWS).unwrap_or(32);
             let rows = st
-                .query_map(params![limit, now_s], |r| {
+                .query_map(params![limit, now_s, longest], |r| {
                     let leftover_objects_json: String = r.get(6)?;
                     let leftover_objects = serde_json::from_str(&leftover_objects_json).unwrap_or_default();
                     let cursor_json: String = r.get(17)?;

@@ -169,6 +169,53 @@ async fn a_boot_clock_ahead_leaves_no_verdict_after_the_correction() {
     );
 }
 
+/// The next self-test was worked out while the clock was a year ahead. Once it is right, the test runs by its
+/// schedule again, not a year later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_self_test_planned_by_a_clock_ahead_runs_on_schedule() {
+    let test = SelfTest {
+        name: "malware.testcategory.example".into(),
+        expect: Expect::Block,
+        cron: "0 * * * *".into(),
+    };
+    let module = ScriptedModule::with_self_test("http_json", test, |_cfg, _name, _n| {
+        Box::pin(async move {
+            Ok(Answer {
+                verdict: Verdict::Block {
+                    score: None,
+                    reason: "malware".into(),
+                },
+                detail: None,
+            })
+        })
+    });
+    let time = picket_core::clock::ManualTime::new();
+    let year = jiff::SignedDuration::from_hours(24 * 365);
+    time.step_wall(year);
+    let s = Setup::with_time(
+        vec![http_json(json!({}))],
+        json!({"id": "kids", "name": "Kids"}),
+        module.clone(),
+        Some(&time),
+        true,
+    )
+    .await;
+    wait_for("the save-time self-test", 20, || async { module.calls() >= 1 }).await;
+    self_test_recorded(&s.c, "q9").await;
+    let before = module.calls();
+    time.step_wall(-year);
+    // The scheduler looks every 10 seconds: once to plan it anew, once to run it.
+    let mut ran = false;
+    for _ in 0..4 {
+        time.advance(Duration::from_secs(3601));
+        ran = common::wait::poll_within(Duration::from_secs(12), || async { module.calls() > before }).await;
+        if ran {
+            break;
+        }
+    }
+    assert!(ran, "no test within some hours");
+}
+
 /// U1 — README §2 Clocks; providers.md §4 Self-tests: the self-test schedule is wall-clock time,
 /// so a save's test waits while the clock isn't synchronised and runs once it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

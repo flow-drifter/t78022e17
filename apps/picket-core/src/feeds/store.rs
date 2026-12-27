@@ -938,7 +938,7 @@ pub fn oldest_import(c: &Connection, feed: &str) -> rusqlite::Result<Option<Pend
 /// The error of the feed's newest check; none when that succeeded.
 pub fn last_check_error(c: &Connection, feed: &str) -> rusqlite::Result<Option<String>> {
     c.query_row(
-        "SELECT error FROM feed_checks WHERE feed_id = ?1 AND method <> 'bootstrap' ORDER BY t DESC, id DESC LIMIT 1",
+        "SELECT error FROM feed_checks WHERE feed_id = ?1 AND method <> 'bootstrap' ORDER BY id DESC LIMIT 1",
         [feed],
         |r| r.get(0),
     )

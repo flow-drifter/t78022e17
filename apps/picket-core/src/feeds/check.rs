@@ -355,6 +355,8 @@ impl FeedCtx<'_> {
             change: tr.frozen.clone(),
             pattern: tr.pattern.clone(),
             days: self.state.settings().alerts.feed_stale_days,
+            wrong_after: self.state.clock.wrong_after(),
+            just_stepped: self.state.clock.just_stepped(),
         }
     }
 
@@ -435,7 +437,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         .get(&pdef.module)
         .ok_or_else(|| anyhow!("{:?} is not a download module", pdef.module))?;
     // Before the time it vouches for.
-    let synced = state.clock.synced();
+    let (last_step, wrong_after) = (state.clock.last_step().0, state.clock.wrong_after());
     let now = state.clock.now();
     // A feed whose `! Expires:` floor ends moments from now is covered too: the provider's next
     // cron time, when it would be checked otherwise, is a whole period away.
@@ -515,10 +517,14 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                 let stored = store::stored_provider(&tx, &p)?;
                 let mut befores = HashMap::new();
                 for f in &fids {
+                    // An epoch that began while the clock was ahead: nothing would be learned before its date.
+                    tx.execute(
+                        "UPDATE feed_state SET epoch_at = ?2 WHERE feed_id = ?1 AND epoch_at > ?3",
+                        rusqlite::params![f, crate::util::ts(&last_step), crate::util::ts(&wrong_after)],
+                    )?;
                     let mut before = load_feed_before(&tx, f, now)?;
-                    if synced && before.st.held_since.is_some_and(|t| t > now) {
-                        // Dated by a clock that was ahead: `confirm_after` counts from now. A clock
-                        // that isn't synchronised may itself be behind.
+                    if before.st.held_since.is_some_and(|t| t > wrong_after) {
+                        // Dated by a clock that was ahead: `confirm_after` counts from now.
                         before.st.held_since = Some(now);
                         store::set_held_since(&tx, f, Some(now))?;
                     }
@@ -2726,10 +2732,12 @@ async fn on_unchanged(
                 .st
                 .held_since
                 .or(m.downloaded_at.as_deref().and_then(crate::util::parse_ts))?;
-            let waited = now - since
-                >= jiff::SignedDuration::from_secs(crate::util::sat_i64(
-                    fc.def.update_gates.confirm_after.as_secs(),
-                ));
+            // Not by a clock that may be ahead for a moment.
+            let waited = !state.clock.just_stepped()
+                && now - since
+                    >= jiff::SignedDuration::from_secs(crate::util::sat_i64(
+                        fc.def.update_gates.confirm_after.as_secs(),
+                    ));
             (waited && method != "range").then_some(m.id)
         });
     // `confirmed_at` goes on the matched run; a held one only by its confirmation, which the
@@ -3170,7 +3178,7 @@ pub async fn choose_ks(state: &SharedState) {
         let due = feeds.iter().any(|f| {
             state.feeds.learner(&f.id).is_some_and(|l| {
                 l.k_chosen_at
-                    .is_none_or(|t| schedule::to_secs(now) - t >= 7.0 * 86_400.0)
+                    .is_none_or(|t| !(0.0..7.0 * 86_400.0).contains(&(schedule::to_secs(now) - t)))
             })
         });
         if !due {
@@ -3362,6 +3370,7 @@ async fn replay_inputs(
     pdef: &FeedProviderDef,
     now: Timestamp,
 ) -> Result<Vec<FeedReplay>> {
+    let wrong_after = state.clock.wrong_after();
     let feeds: Vec<String> = state
         .feeds
         .provider_feeds(&pdef.id)
@@ -3374,7 +3383,7 @@ async fn replay_inputs(
         .read(move |c| {
             let mut out = Vec::new();
             for f in &feeds {
-                let obs = schedule::epoch_observations(c, f, now)?;
+                let obs = schedule::epoch_observations(c, f, now, wrong_after)?;
                 let mean_unchanged_bytes: Option<f64> = c.query_row(
                     "SELECT avg(bytes) FROM feed_checks WHERE feed_id = ?1 AND ok = 1 AND changed = 0 AND method <> 'bootstrap'",
                     [f],
