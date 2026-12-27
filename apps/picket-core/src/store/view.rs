@@ -174,7 +174,7 @@ pub fn by_id(segs: &[Arc<Segment>], id: u64) -> Result<Option<Rec>> {
 }
 
 /// Pushes to `out` the records of `seg` under `lead` in section `sect` (with exactly the key
-/// `key`, when one is given) that a newer segment has not pushed already.
+/// `key`, when one is given). An entry can come from several segments ([`newest`]).
 fn collect_at(
     cache: &mut SeekCache,
     seg: &Arc<Segment>,
@@ -199,14 +199,23 @@ fn collect_at(
         if !here {
             break;
         }
-        if key.is_none_or(|k| r.key.as_bytes() == k) && !out.iter().any(|o| o.cmp_order(r) == Ordering::Equal)
-        {
+        if key.is_none_or(|k| r.key.as_bytes() == k) {
             out.push(r.clone());
         }
         c.advance()?;
     }
     cache.save(c, lead);
     Ok(())
+}
+
+/// `found` with each entry once, as the newest of the `segs` segments has it: `found` starts with that
+/// one's records.
+fn newest(mut found: Vec<Rec>, segs: usize) -> Vec<Rec> {
+    if segs > 1 {
+        found.sort_by(Rec::cmp_order);
+        found.dedup_by(|a, b| a.cmp_order(b) == Ordering::Equal);
+    }
+    found
 }
 
 /// The first address of the range `key` spells, when it spells one: where an address rule with
@@ -327,7 +336,7 @@ pub(crate) fn at_key_hashed(
     for (idx, seg) in segs.iter().enumerate().rev() {
         probe_segment_key(cache, seg, &probe, &mut filters, idx, &mut found)?;
     }
-    out.append(&mut found);
+    out.extend(newest(found, segs.len()));
     Ok(())
 }
 
@@ -350,7 +359,7 @@ pub fn at_addr(segs: &[Arc<Segment>], first: &[u8; 16], out: &mut Vec<Rec>) -> R
             &mut found,
         )?;
     }
-    out.append(&mut found);
+    out.extend(newest(found, segs.len()));
     Ok(())
 }
 
@@ -514,6 +523,39 @@ pub(crate) mod tests {
             want.sort_by(file_order);
             assert_eq!(all(&segs), want, "seed {seed}");
         }
+    }
+
+    /// Rules at one key with an entry of its own each, as the conditions differ.
+    fn at_one_key(ids: std::ops::Range<u64>) -> Vec<Rec> {
+        ids.map(|id| Rec {
+            value_json: format!("{{\"denyallow\":[\"n{id:06}\"]}}"),
+            ..name(id, "x.example.com", 1)
+        })
+        .collect()
+    }
+
+    /// Entries at one key come once each, as their newest segment has them.
+    #[test]
+    fn many_entries_at_one_key_come_once_in_their_newest_state() {
+        let (fs, _m) = mem();
+        let old = at_one_key(1..400);
+        let seen_again = |r: &Rec, run_id: u64| Rec {
+            seen: Seen::Run(run(run_id)),
+            ..r.clone()
+        };
+        let newer: Vec<Rec> = old.iter().skip(100).map(|r| seen_again(r, 2)).collect();
+        let newest: Vec<Rec> = old.iter().skip(300).map(|r| seen_again(r, 3)).collect();
+        let mut segs = Vec::new();
+        for (i, recs) in [&old, &newer, &newest].into_iter().enumerate() {
+            let path = format!("/d/staging/k{i}.seg");
+            write(&fs, &path, recs.clone());
+            segs.push(Segment::open(&fs, Path::new(&path), None).unwrap());
+        }
+        let mut got = Vec::new();
+        at_key(&segs, b"com.example.x", &mut got).unwrap();
+        got.sort_by_key(|r| r.id);
+        let want: Vec<Rec> = [&old[..100], &newer[..200], &newest[..]].concat();
+        assert_eq!(got, want);
     }
 
     #[test]
