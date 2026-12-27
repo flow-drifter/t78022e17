@@ -466,6 +466,20 @@ async fn fetch_from_core(
             Err(e) => return Err(e),
         }
     }
+    let bytes = Vec::from(fetch_verified(&core, id, key, max).await?);
+    if let Some(p) = &dest {
+        return cache_file(edge, tree, p, bytes).await;
+    }
+    Ok(bytes)
+}
+
+/// Object `id` from core, into memory: its bytes match the id.
+async fn fetch_verified(
+    core: &crate::core_client::CoreClient,
+    id: &str,
+    key: &str,
+    max: u64,
+) -> Result<bytes::Bytes, StepError> {
     let bytes = match core.get_object(key, None, max).await {
         Ok(ObjectReply::Body { bytes, .. }) => bytes,
         Ok(ObjectReply::NotModified) => {
@@ -475,10 +489,6 @@ async fn fetch_from_core(
     };
     if picket_api::ids::object_id(&bytes) != id {
         return Err(StepError::retry("verify", format!("{key}: blake3 mismatch")));
-    }
-    let bytes = Vec::from(bytes);
-    if let Some(p) = &dest {
-        return cache_file(edge, tree, p, bytes).await;
     }
     Ok(bytes)
 }
@@ -667,16 +677,7 @@ async fn download_copy(
         ));
     };
     if is_head {
-        let bytes = match core.get_object(key, None, max).await {
-            Ok(ObjectReply::Body { bytes, .. }) => bytes,
-            Ok(ObjectReply::NotModified) => {
-                return Err(StepError::retry("fetch", format!("{key}: unexpected 304")));
-            }
-            Err(e) => return Err(client_error("fetch", key, e)),
-        };
-        if picket_api::ids::object_id(&bytes) != id {
-            return Err(StepError::retry("verify", format!("{key}: blake3 mismatch")));
-        }
+        let bytes = fetch_verified(&core, id, key, max).await?;
         admit(edge, dest, u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
         return write_file(edge, dest, bytes)
             .await?
