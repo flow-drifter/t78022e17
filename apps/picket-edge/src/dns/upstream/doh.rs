@@ -132,14 +132,19 @@ impl DohTransport {
         })
     }
 
-    async fn connect(&self) -> Result<(SendRequest<Full<Bytes>>, Option<Opened>), TxError> {
+    /// Until `deadline` at most. A connect cut off there counts as failed: what waits for it fails
+    /// at once, and the next one, after the pause, has a query's whole time.
+    async fn connect(
+        &self,
+        deadline: Instant,
+    ) -> Result<(SendRequest<Full<Bytes>>, Option<Opened>), TxError> {
         {
             let b = self.backoff.lock().unwrap_or_else(PoisonError::into_inner);
             if b.next_allowed.is_some_and(|t| Instant::now() < t) {
                 return Err(TxError::BackingOff);
             }
         }
-        let limit = Instant::now() + CONNECT_TIMEOUT;
+        let limit = deadline.min(Instant::now() + CONNECT_TIMEOUT);
         let fut = async {
             let (tcp, opened) = match &self.route {
                 None => {
@@ -202,16 +207,22 @@ impl DohTransport {
     /// The open connection, or a fresh one when there is none, it closed, or it is `failed` (the
     /// generation a query found dead; a connection another query already replaced it with is
     /// kept).
-    async fn sender(&self, failed: Option<u64>) -> Result<(u64, SendRequest<Full<Bytes>>), TxError> {
+    async fn sender(
+        &self,
+        failed: Option<u64>,
+        deadline: Instant,
+    ) -> Result<(u64, SendRequest<Full<Bytes>>), TxError> {
         if let Some(c) = self.current(failed) {
             return Ok(c);
         }
-        let _one = self.connect_lock.lock().await;
+        let _one = tokio::time::timeout_at(deadline.into(), self.connect_lock.lock())
+            .await
+            .map_err(|_| TxError::Timeout)?;
         // Another query may have connected meanwhile.
         if let Some(c) = self.current(failed) {
             return Ok(c);
         }
-        let (s, opened) = self.connect().await?;
+        let (s, opened) = self.connect(deadline).await?;
         let mut g = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         g.0 += 1;
         let generation = g.0;
@@ -255,9 +266,7 @@ impl DohTransport {
         let body = Bytes::from(q);
         let mut failed = None;
         loop {
-            let (generation, mut s) = tokio::time::timeout_at(deadline.into(), self.sender(failed))
-                .await
-                .map_err(|_| TxError::Timeout)??;
+            let (generation, mut s) = self.sender(failed, deadline).await?;
             let req = Request::builder()
                 .method(Method::POST)
                 .uri(self.uri.clone())
@@ -545,5 +554,51 @@ mod tests {
             "found dead by the ping: {took:?}"
         );
         assert_eq!(accepts.load(SeqCst), 2);
+    }
+
+    /// After an outage without errors the first connect that has a query's whole time succeeds, however many
+    /// queries wait: one that waited for a connect doesn't dial with the rest of its time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_connection_opens_soon_after_a_silent_outage() {
+        const TIMEOUT: Duration = Duration::from_millis(500);
+        let (addr, pem, _) = server(|_| true).await;
+        let back = Arc::new(tokio::sync::watch::Sender::new(false));
+        // Connections made in the outage stay silent. Later ones take longer to open than the queries
+        // are apart.
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let via = l.local_addr().unwrap();
+        let is_back = back.subscribe();
+        tokio::spawn(async move {
+            let mut silent = vec![];
+            while let Ok((mut c, _)) = l.accept().await {
+                if !*is_back.borrow() {
+                    silent.push(c);
+                    continue;
+                }
+                tokio::spawn(async move {
+                    // flaky-ok: the time that a connect takes, which this test is about
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    let mut to = TcpStream::connect(addr).await.unwrap();
+                    tokio::io::copy_bidirectional(&mut c, &mut to).await
+                });
+            }
+        });
+        let t = Arc::new(DohTransport::new(via, Some(NAME), "/dns-query", Some(&pem), false).unwrap());
+        let started = Instant::now();
+        let mut every = tokio::time::interval(Duration::from_millis(10));
+        let (tx, mut answers) = tokio::sync::mpsc::unbounded_channel();
+        while answers.try_recv().is_err() {
+            every.tick().await;
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "no connection since the outage"
+            );
+            if started.elapsed() > TIMEOUT * 2 {
+                back.send_replace(true);
+            }
+            let (t, tx) = (Arc::clone(&t), tx.clone());
+            tokio::spawn(async move { t.query(&query(), TIMEOUT).await.map(|_| tx.send(())) });
+        }
+        assert!(t.query(&query(), TIMEOUT).await.is_ok());
     }
 }
