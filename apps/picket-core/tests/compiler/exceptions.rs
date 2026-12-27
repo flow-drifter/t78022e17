@@ -618,6 +618,21 @@ async fn a_lookup_scope_that_loses_rules_is_refused() {
     assert!(alerts.iter().any(|a| a.dedupe_key == key), "{alerts:?}");
 }
 
+/// The order of rewrites is for what an edge answers, so a reference bundle takes any number of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reference_takes_any_number_of_rewrites() {
+    let lists = Lists::start().await;
+    let c = lists.core().await;
+    let list: String = (0..=picket_core::compiler::build::MAX_WIDE_RULES)
+        .map(|i| format!("||o{i}.example^$dnsrewrite=NXDOMAIN;;\n"))
+        .collect();
+    lists.set(&c, "lx", &list).await;
+    let def = json!({"id": "rf", "name": "rf", "purpose": "reference", "feeds": [{"feed": "lx"}]});
+    put_entity(&c, "bundles", "rf", def).await;
+    build(&c, "rf").await;
+    assert_eq!(build_row(&c, "rf").await.unwrap().0, "ok");
+}
+
 /// None of the exceptions of a feed with more than 100,000 applies, those on its wildcards and
 /// regular expressions neither: a lookup scope holds the names the published bundle blocks, whether
 /// the patterns alone decide or a rule at the name's keys is there too. Another feed's still apply.

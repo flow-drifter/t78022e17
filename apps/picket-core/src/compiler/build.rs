@@ -2124,9 +2124,11 @@ impl WidePass {
                     .read(move |c| {
                         let view = View::new(&entries, &spec, &runs);
                         let mut bad = 0u64;
-                        let r = view
-                            .rewrites(c, cut.as_ref(), MAX_WIDE_RULES, &mut bad)?
-                            .map_err(|n| anyhow!("more than {n} $dnsrewrite rules"))?;
+                        let r = match view.rewrites(c, cut.as_ref(), MAX_WIDE_RULES, &mut bad)? {
+                            // Their order is for what an edge answers. Without it only a warning is missing.
+                            Err(_) if !view.spec.has_edge_bundle() => Vec::new(),
+                            r => r.map_err(|n| anyhow!("more than {n} $dnsrewrite rules"))?,
+                        };
                         let cancellers = super::guard::rewrite_cancellations(c, &view, &r)?;
                         Ok::<_, anyhow::Error>((r, cancellers, bad))
                     })
