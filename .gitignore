@@ -4,7 +4,7 @@
 /dev/
 /packaging/release.pub
 /packaging/image.pub
-**/node_modules/
+**/node_modules
 /ui/dist/
 /ui/dist-demo/
 /browser-extension/dist/
