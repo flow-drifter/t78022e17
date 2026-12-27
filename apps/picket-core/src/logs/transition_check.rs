@@ -3822,6 +3822,12 @@ fn replay_endpoint(
             let logged = logged_lookups
                 .iter()
                 .find(|l| l.provider == att.provider && l.generation == pcfg.cache_generation);
+            // The edge asked about the domain an odd name is in. Whether it would under this revision
+            // depends on the rules for that domain, which aren't replayed here.
+            if logged.is_some_and(|l| crate::lookups::asked_name(&r.qname, l) != r.qname) {
+                step4_indet.get_or_insert("asked_about_domain");
+                continue;
+            }
             // An answer that isn't from a cache is a call's, also for a type outside the scope: the
             // edge asks then when it can't read the verdict set. Without a loaded set it repeats what
             // it was told from its cache too.

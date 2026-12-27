@@ -3806,7 +3806,7 @@ async fn a_closed_provider_leaves_the_root_alone_for_types_it_isnt_asked_about()
         "scope": {"exclude_bundles": [], "qtypes": ["A", "AAAA"]}}});
     let env = start(cfg, |t| t.lookup_registry = Some(Arc::new(reg))).await;
     let addr = env.dns();
-    for name in ["example.com", ".", "x!y.example"] {
+    for name in ["example.com", ".", "x!y.example", "x!y.listed.example"] {
         // NS, DNSKEY and, answered by the edge itself, ANY.
         for qtype in [2, 48, 255] {
             let m = udp_q(addr, &Q::new(name, qtype)).await;
@@ -3819,13 +3819,116 @@ async fn a_closed_provider_leaves_the_root_alone_for_types_it_isnt_asked_about()
         }
     }
     assert_eq!(module.calls(), 0);
-    for name in [".", "x!y.example"] {
+    for name in [".", "x!y.example", "x!y.listed.example"] {
         let m = udp_q(addr, &Q::new(name, 1)).await;
         assert!(
             m.ede().iter().any(|(_, why)| why.starts_with("lookup=am")),
             "{name} A: {:?}",
             m.ede()
         );
+    }
+    env.shutdown().await;
+}
+
+/// A provider can't be asked about a name with an odd label. With `fail_mode: open` it is asked about the
+/// domain the name is in, or `a!.evil.example` would get past it. Not about a public suffix, and not where
+/// the name or the domain is kept from it: excluded, allowed or answered by a rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_with_an_odd_label_is_looked_up_as_the_domain_it_is_in() {
+    use picket_lookup::testkit::ScriptedModule;
+    use picket_lookup::{Answer, Verdict};
+    let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = Arc::clone(&asked);
+    let module = ScriptedModule::new("scripted", move |_cfg, name, _n| {
+        log.lock().unwrap().push(name.to_owned());
+        Box::pin(async move {
+            Ok(Answer {
+                verdict: Verdict::Block {
+                    score: None,
+                    reason: "listed".into(),
+                },
+                detail: None,
+            })
+        })
+    });
+    let mut reg = picket_lookup::Registry::empty();
+    reg.insert(module);
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["profiles"]["default"]["allow"] = json!(["allowed"]);
+    cfg["core"] = json!({"names": ["core.home.example"], "addresses": ["192.0.2.5"]});
+    cfg["profiles"]["default"]["block"] = json!(["mapped"]);
+    cfg["profiles"]["default"]["lookup_providers"] = json!([{"provider": "am", "timing": "before_answer"}]);
+    cfg["profiles"]["default"]["before_answer_budget_ms"] = 3000.into();
+    cfg["lookup_providers"] = json!({"am": {"module": "scripted", "config": {}, "cache_generation": "0123456789abcdef",
+        "before_answer_timeout_ms": 3000, "after_answer_timeout_ms": 5000, "fail_mode": "open",
+        "scope": {"exclude_bundles": ["out"], "qtypes": ["A"]}}});
+    let env = start(cfg, |t| t.lookup_registry = Some(Arc::new(reg))).await;
+    set_bundles(
+        env.edge(),
+        vec![
+            (
+                "out",
+                bundle(
+                    "out",
+                    BundlePurpose::LookupScope,
+                    &["|private.example^", "*.half.example^"],
+                ),
+            ),
+            (
+                "allowed",
+                bundle("allowed", BundlePurpose::Allow, &["@@|allowed.example^"]),
+            ),
+            (
+                "mapped",
+                bundle(
+                    "mapped",
+                    BundlePurpose::Block,
+                    &["192.0.2.10 mapped.example", "|listed.example^"],
+                ),
+            ),
+        ],
+    );
+    for (name, blocked) in [
+        ("a!.evil.example", true),
+        ("ok.a b.www.evil.example", true),
+        // Only the domain is kept from the provider, then only the name.
+        ("a!.private.example", false),
+        ("a!.half.example", false),
+        ("a!.allowed.example", false),
+        ("a!.mapped.example", false),
+        ("a!.core.home.example", false),
+        // The list blocks this domain, but no name below it.
+        ("a!.listed.example", true),
+        ("a!.co.uk", false),
+        // Suffixes by `*.compute.amazonaws.com` and `*.sch.uk`.
+        ("a!.eu-west-1.compute.amazonaws.com", false),
+        ("a!.sch.uk", false),
+        ("a!.example", false),
+        ("Printer 1._ipp._tcp.local", false),
+    ] {
+        let m = udp_q(env.dns(), &Q::new(name, 1)).await;
+        let by_provider = m.ede().iter().any(|(_, why)| why.starts_with("lookup=am"));
+        assert_eq!(by_provider, blocked, "{name}: {:?}", m.ede());
+    }
+    assert_eq!(
+        *asked.lock().unwrap(),
+        ["evil.example", "www.evil.example", "listed.example"]
+    );
+    // Of a type the provider isn't asked about, and for ANY, only a verdict it has counts.
+    for qtype in [16, 255] {
+        udp_q(env.dns(), &Q::new("a!.other.example", qtype)).await;
+    }
+    assert_eq!(asked.lock().unwrap().len(), 3);
+    // Without the odd label the two half-kept names show that the rules above hold.
+    for (name, asks) in [
+        ("private.example", false),
+        ("x.private.example", true),
+        ("half.example", true),
+        ("x.half.example", false),
+    ] {
+        udp_q(env.dns(), &Q::new(name, 1)).await;
+        assert_eq!(asked.lock().unwrap().iter().any(|n| n == name), asks, "{name}");
     }
     env.shutdown().await;
 }

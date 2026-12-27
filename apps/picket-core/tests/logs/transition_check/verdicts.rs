@@ -1631,6 +1631,20 @@ async fn ssd_less_and_not_loaded_verdict_sets_decide_from_live_lookup() {
     );
     q_not_loaded_live["versions"]["not_loaded"] = json!({"verdict_sets": ["q9"]});
     q_not_loaded_live["lookups"] = lookup_item("block", false, q_at);
+    // (e) A name with an odd label, for which the edge asks about the domain it is in, with an older cached
+    //     Clean -> not judged, as each revision's rules for that domain would have a say.
+    let mut q_odd = q_with(
+        &s,
+        "boot-nl",
+        6,
+        q_at,
+        "p-nl",
+        "a!.set-blocks.example",
+        "allow",
+        Value::Null,
+        Some(aid),
+    );
+    q_odd["lookups"] = lookup_item("clean", true, older_at);
 
     s.post(vec![
         ev(
@@ -1649,9 +1663,10 @@ async fn ssd_less_and_not_loaded_verdict_sets_decide_from_live_lookup() {
         q_live_block,
         q_not_loaded_ram,
         q_not_loaded_live,
+        q_odd,
         ev(
             "boot-nl",
-            6,
+            7,
             q_at,
             "activation_completed",
             json!({
@@ -1659,7 +1674,7 @@ async fn ssd_less_and_not_loaded_verdict_sets_decide_from_live_lookup() {
                 "previous_object": obj_o,
                 "target_object": obj_t,
                 "seq_start": 1,
-                "seq_end": 6
+                "seq_end": 7
             }),
         ),
     ])
@@ -1668,9 +1683,9 @@ async fn ssd_less_and_not_loaded_verdict_sets_decide_from_live_lookup() {
 
     let w = window_row(&s, aid).await;
     assert_eq!(w["status"], "checked", "{w}");
-    assert_eq!(w["checked_count"], 4, "{w}");
+    assert_eq!(w["checked_count"], 5, "{w}");
     assert_eq!(w["determined_count"], 4, "{w}");
-    assert_eq!(w["indeterminate_count"], 0, "{w}");
+    assert_eq!(w["indeterminate_count"], 1, "{w}");
     assert_eq!(
         w["false_blocks"], 0,
         "set-less live blocks must not raise false blocks: {w}"
