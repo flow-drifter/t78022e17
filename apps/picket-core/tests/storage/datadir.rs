@@ -727,6 +727,45 @@ fn the_binary_stops_cleanly_on_sigterm() {
     assert_eq!(o.status.code(), Some(4));
 }
 
+/// A stop during the start, or as soon as it is done, ends core soon and cleanly.
+#[test]
+fn the_binary_stops_during_and_right_after_its_start() {
+    use std::io::BufRead as _;
+    use std::os::unix::process::ExitStatusExt as _;
+    let (d, _, _, _) = init_dir();
+    // After so many lines of the log, up to the one that says it has started.
+    for after in 1.. {
+        let mut child = std::process::Command::new(bin())
+            .args(["run", "--any-port", "--data-dir"])
+            .arg(d.path())
+            .env_remove("RUST_LOG")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut log = std::io::BufReader::new(child.stderr.take().unwrap()).lines();
+        let mut started = false;
+        for _ in 0..after {
+            started = log.next().unwrap().unwrap().contains("picket-core started");
+            if started {
+                break;
+            }
+        }
+        let pid = rustix::process::Pid::from_child(&child);
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+        // It ends when core has, and the test's own limit bounds the wait.
+        let rest = log.map_while(Result::ok).count();
+        let status = child.wait().unwrap();
+        // Before core watches for it, the signal ends it by itself.
+        let clean = status.code() == Some(0) || status.signal() == Some(15);
+        assert!(clean, "after {after} lines, {rest} more: {status:?}");
+        if started {
+            assert_eq!(status.code(), Some(0));
+            break;
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn one_process_per_data_directory() {
     // A newer CLI (or a second `run`) against a live core must not check, clean or write under

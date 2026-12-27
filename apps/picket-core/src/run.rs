@@ -804,6 +804,8 @@ pub async fn run_with_modules(
     any_port: bool,
     modules: crate::modules::Catalogues,
 ) -> Result<(), ExitError> {
+    let stop = picket_api::stop::Stop::watch()
+        .map_err(|e| ExitError::new(1, format!("can't watch SIGTERM: {e}")))?;
     raise_open_files_limit();
     let shutdown = CancellationToken::new();
     let opts = StartOptions {
@@ -817,32 +819,11 @@ pub async fn run_with_modules(
     // Chrome's current major version for the outbound `User-Agent`, at start and daily. Only a
     // serving core reads it: cores that tests start make no request to the internet.
     crate::chrome::spawn(state.clone());
-    wait_for_signal().await;
+    stop.asked().await;
     tracing::info!("stopping");
     shutdown.cancel();
     tokio::time::sleep(Duration::from_millis(200)).await;
     Ok(())
-}
-
-async fn wait_for_signal() {
-    use tokio::signal::unix::{SignalKind, signal};
-    let term = signal(SignalKind::terminate());
-    let int = signal(SignalKind::interrupt());
-    match (term, int) {
-        (Ok(mut t), Ok(mut i)) => {
-            tokio::select! {
-                _ = t.recv() => {}
-                _ = i.recv() => {}
-            }
-        }
-        _ => {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "signal wait exits cleanly on shutdown"
-            )]
-            let _ = tokio::signal::ctrl_c().await;
-        }
-    }
 }
 
 /// Core's publication of a committed build (`compiler::publication`, #18): the UI event, the
