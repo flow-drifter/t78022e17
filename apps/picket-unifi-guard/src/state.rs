@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use picket_unifi::ledger::{ManagedOwner, ResourceKind, StateLedger};
 
 use crate::command::lock_deadline;
+use crate::csp::remove_leftovers;
 
 pub const STATE_FILENAME: &str = "unifi-state.json";
 pub const CONTROLLER_LOCK_FILENAME: &str = "unifi-controller.lock";
@@ -278,6 +279,10 @@ pub fn load_ledger_unlocked(state_path: &Path) -> Result<StateLedger> {
 
 /// Saves (or removes when empty) `unifi-state.json` assuming [`StateFileLock`] is already held.
 pub fn save_ledger_unlocked(state_path: &Path, ledger: &StateLedger) -> Result<()> {
+    // Nobody else writes it now, so a temporary file there is one of a run that was killed.
+    if let (Some(dir), Some(name)) = (state_path.parent(), state_path.file_name()) {
+        remove_leftovers(dir, &format!(".{}.tmp.", name.display()), |_| true);
+    }
     ledger
         .save_or_remove_atomic(state_path, STATE_FILE_MODE)
         .with_context(|| format!("failed saving state ledger {}", state_path.display()))
@@ -415,6 +420,21 @@ mod tests {
     use picket_unifi::ledger::{FileLifecycle, TrackedHostFile, TrackedResource};
 
     use super::*;
+
+    #[test]
+    fn saving_the_ledger_deletes_what_a_killed_run_left() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join(STATE_FILENAME);
+        let left = tmp.path().join(".unifi-state.json.tmp.1.0");
+        let other = tmp.path().join("unifi-state.json.tmp.1.0");
+        for path in [&left, &other] {
+            fs::write(path, "{").unwrap();
+        }
+        record_snat_target(&state_path, "192.0.2.1".parse().unwrap()).unwrap();
+        assert!(!left.try_exists().unwrap());
+        assert!(other.try_exists().unwrap(), "not a name the ledger uses");
+        assert_eq!(load_ledger(&state_path).unwrap().backstop_snat_targets.len(), 1);
+    }
 
     #[test]
     fn recorded_snat_targets_outlive_unprovisioning_until_kernel_converges() {

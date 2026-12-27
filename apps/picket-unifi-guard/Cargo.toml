@@ -17,7 +17,7 @@ anyhow.workspace = true
 picket-unifi.workspace = true
 clap.workspace = true
 ipnet.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["process"] }
 rustls.workspace = true
 # the gateway's own trusted certificates, for a controller on another host
 rustls-native-certs.workspace = true
