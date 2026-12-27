@@ -32,10 +32,11 @@
 //!   REFUSED, an invalid answer, and a timeout or transport error after 3 attempts (backoff 30 s →
 //!   30 min).
 //! - **Queue:** `crosscheck_queue`, light lane, `crosscheck.max_per_minute` resolver queries;
-//!   items older than the retention window or over the cap are dropped and counted (by age only
-//!   once the wall clock is synchronised, README §2 Clocks), and an item admitted before then
-//!   is checked only once stamped ([`restamp_in`]). A turn takes about a minute of queries
-//!   ([`turn_items`]) and stores each result as its check ends. A result needs its queue item.
+//!   items older than the retention window, over the cap or of a check that is switched off are
+//!   dropped and counted (by age only once the wall clock is synchronised: a drop can't be undone),
+//!   and an item admitted before then is checked only once stamped ([`restamp_in`]). A turn takes
+//!   about a minute of queries ([`turn_items`]) and stores each result as its check ends. A result
+//!   needs its queue item.
 //! - **Disagreement → `upstream_disagrees`**, one per check, registrable domain and upstream
 //!   group, naming the check, the name and qtype, the upstream's rcode and addresses, the resolver's
 //!   rcode, addresses and EDE, and the edges and clients; its evidence keeps the resolver's answer
@@ -714,12 +715,27 @@ pub(super) fn spawn_pause_watch(state: SharedState) {
     });
 }
 
+/// The checks that are switched on: what is queued for another is dropped, not asked. The negative
+/// check needs the DNSSEC audit, which tells the unsigned answers.
+fn switched_on(s: &crate::settings::Settings) -> Vec<Check> {
+    let cc = &s.crosscheck;
+    let all = [
+        (Check::Negative, cc.negative && s.dnssec.audit.enabled),
+        (Check::Sinkhole, cc.sinkhole),
+    ];
+    let on = cc.enabled && cc.group.is_some();
+    all.into_iter()
+        .filter(|(_, own)| on && *own)
+        .map(|(k, _)| k)
+        .collect()
+}
+
 /// One turn of the cross-check queue.
 pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
-    let settings = state.settings();
-    let cc = settings.crosscheck.clone();
     let rt = &state.dnssec.crosscheck;
     let _turn = rt.turn.lock().await;
+    let settings = state.settings();
+    let cc = &settings.crosscheck;
     rt.limiter.set_rate(cc.max_per_minute);
     let synced = state.clock.synced();
     // Items admitted before the clock was synchronised are stamped first (README §2 Clocks), so
@@ -729,38 +745,47 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     let window = settings.retention.short_term.as_duration();
     let cutoff = crate::queues::expiry_cutoff(now, window);
     // Items older than the retention window are dropped and counted (once the wall clock is
-    // synchronised: a drop can't be undone, README §2 Clocks), as is everything queued while the
-    // cross-check is off (nothing is sent then).
+    // synchronised: a drop can't be undone), as is what is queued for a check that is off.
     let moved = state.metrics.outbox.clone();
     let clock = state.clock.clone();
     let coalesced = state.events.coalesced().clone();
+    let st = state.clone();
     let dropped: Vec<String> = state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            let rows: Vec<(String, String, String)> = {
-                let sql = if !(cc.enabled && cc.group.is_some()) {
-                    "SELECT qname, qtype, \"check\" FROM crosscheck_queue WHERE ?1 IS NOT NULL LIMIT 1000"
-                } else if synced {
-                    "SELECT qname, qtype, \"check\" FROM crosscheck_queue WHERE first_seen < ?1 AND stamped = 1 LIMIT 1000"
-                } else {
-                    "SELECT qname, qtype, \"check\" FROM crosscheck_queue WHERE ?1 IS NULL LIMIT 1000"
-                };
-                let mut st = tx.prepare(sql)?;
-                st.query_map([&cutoff], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect::<rusqlite::Result<_>>()?
+            let on = serde_json::to_string(&switched_on(&st.settings()))?;
+            let rows: Vec<(String, String, String, bool, bool)> = {
+                let mut st = tx.prepare(
+                    "SELECT qname, qtype, \"check\", \"check\" NOT IN (SELECT value FROM json_each(?1)) AS off, stamped
+                     FROM crosscheck_queue WHERE off OR (?2 AND first_seen < ?3 AND stamped = 1) LIMIT 1000",
+                )?;
+                st.query_map(params![on, synced, cutoff], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?
             };
-            for (n, t, k) in &rows {
+            for (n, t, k, off, stamped) in &rows {
                 tx.execute(
                     "DELETE FROM crosscheck_queue WHERE qname = ?1 AND qtype = ?2 AND \"check\" = ?3",
                     params![n, t, k],
                 )?;
+                // Never asked, so it is new again once the check is switched on. One not stamped yet has no
+                // row of its own there.
+                if *off && *stamped {
+                    tx.execute(
+                        "DELETE FROM crosscheck_seen WHERE qname = ?1 AND qtype = ?2 AND \"check\" = ?3",
+                        params![n, t, k],
+                    )?;
+                }
             }
-            // The counts commit with the drop (README §2 Restarts).
-            let mut counts: Vec<_> = rows.iter().map(|(_, _, c)| count(c, "dropped", now)).collect();
-            if !rows.is_empty() {
-                let reason = if cc.enabled && cc.group.is_some() { DropReason::TooOld } else { DropReason::NoLongerApplies };
-                counts.push(reason.metric("crosscheck", now, f64::from(u32::try_from(rows.len())?)));
+            // The counts commit with the drop, so that a restart keeps both or neither.
+            let mut counts: Vec<_> = rows.iter().map(|(_, _, c, ..)| count(c, "dropped", now)).collect();
+            for (off, reason) in [(true, DropReason::NoLongerApplies), (false, DropReason::TooOld)] {
+                let n = rows.iter().filter(|r| r.3 == off).count();
+                if n > 0 {
+                    counts.push(reason.metric("crosscheck", now, f64::from(u32::try_from(n)?)));
+                }
             }
             crate::metrics::outbox::queue_in(&tx, &counts, &clock, &moved)?;
             tx.commit()?;
@@ -769,13 +794,12 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
                 dropped: rows.len() as u64,
                 ..Default::default()
             });
-            Ok::<_, anyhow::Error>(rows.into_iter().map(|(_, _, c)| c).collect())
+            Ok::<_, anyhow::Error>(rows.into_iter().map(|(_, _, c, ..)| c).collect())
         })
         .await?;
     if !dropped.is_empty() {
         flush_counts(state).await;
     }
-    let cc = settings.crosscheck.clone();
     let refs = state.config.refs();
     // Provider overlap pauses only independent checks; keep queued items intact for recheck on
     // recovery while ordinary DNS and DNSSEC validation continue.
@@ -783,7 +807,8 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
         return Ok(0);
     }
     let group = refs.crosscheck.clone();
-    let (true, Some(group), Some(client)) = (cc.enabled, group, state.dnssec.group.client()) else {
+    let on = switched_on(&state.settings());
+    let (false, Some(group), Some(client)) = (on.is_empty(), group, state.dnssec.group.client()) else {
         return Ok(0);
     };
     // A group that is gone, too large or holds a plain member has no member to ask (validation
@@ -796,6 +821,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     }
     let now_s = crate::util::ts(&now);
     let limit = turn_items(cc.max_per_minute);
+    let on = serde_json::to_string(&on)?;
     // Only stamped items (README §2 Clocks): one admitted before the wall clock was synchronised
     // waits until [`restamp_in`] gives it its times and its `crosscheck_seen` row, so its check
     // keeps the dedupe window (core.md §8) instead of running, and being forgotten, before.
@@ -804,9 +830,10 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
         .read(move |c| {
             let mut st = c.prepare(
                 "SELECT qname, qtype, \"check\", attempts FROM crosscheck_queue
-                 WHERE stamped = 1 AND next_at <= ?1 ORDER BY next_at LIMIT ?2",
+                 WHERE stamped = 1 AND next_at <= ?1 AND \"check\" IN (SELECT value FROM json_each(?3))
+                 ORDER BY next_at LIMIT ?2",
             )?;
-            let rows = st.query_map(params![now_s, limit], |r| {
+            let rows = st.query_map(params![now_s, limit, on], |r| {
                 Ok(Item {
                     qname: r.get(0)?,
                     qtype: r.get(1)?,
@@ -857,18 +884,19 @@ async fn check_item(
     group: CoreGroup,
     it: Item,
 ) -> anyhow::Result<()> {
-    if !st.clock.synced()
-        || !st.settings().crosscheck.enabled
-        || st.config.refs().crosscheck.as_ref() != Some(&group)
-    {
+    if !st.clock.synced() || st.config.refs().crosscheck.as_ref() != Some(&group) {
         return Ok(());
     }
     let ctx = queued_context(&st, &it).await?;
     let gc = &st.dnssec.group;
     let refs = st.config.refs();
-    // The group, or the references, may have changed while the context was read: the item stays
-    // queued for the next turn, with no attempt spent.
-    if !refs.loaded || refs.crosscheck_paused() || refs.crosscheck.as_ref() != Some(&group) {
+    // The group, the references or the switches may have changed while the context was read: the item
+    // stays queued for the next turn, with no attempt spent.
+    if !refs.loaded
+        || refs.crosscheck_paused()
+        || refs.crosscheck.as_ref() != Some(&group)
+        || !switched_on(&st.settings()).contains(&it.check)
+    {
         return Ok(());
     }
     let attempt = usize::try_from(it.attempts).unwrap_or(0);
@@ -982,7 +1010,12 @@ async fn apply(state: &SharedState, results: Vec<(Item, Asked, AskedBy)>) -> any
             // Checks retried or ended (the `dnssec_queued` UI event, api.md §7: the queue view
             // changes without a DNSSEC result).
             let mut changed = crate::web::events::DnssecQueuedEvent::default();
+            let on = switched_on(&st.settings());
             for (it, asked, by) in &results {
+                // Switched off while it was asked: no alert and no retry. The next turn drops it.
+                if !on.contains(&it.check) {
+                    continue;
+                }
                 if matches!(asked, Asked::RouteUnavailable(_)) {
                     let next = crate::util::ts(
                         &(now + jiff::SignedDuration::from_secs(30)),
