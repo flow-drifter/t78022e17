@@ -4118,6 +4118,156 @@ mod tests {
         assert_eq!(codes(&m, "lookup_provider", "lp"), refused);
     }
 
+    /// The address of an AWS queue names its region, account and queue, and nothing else: requests to
+    /// it are signed with the source's credentials.
+    #[test]
+    fn a_queue_url_is_an_aws_queues() {
+        let url = |region: &str, account: &str, queue: &str| {
+            format!("https://sqs.{region}.amazonaws.com/{account}/{queue}")
+        };
+        let (region, account) = ("eu-west-1", "123456789012");
+        for (region, queue) in [
+            (region, "My-queue_1"),
+            (region, "q.fifo"),
+            (region, &*"q".repeat(80)),
+            (region, &*format!("{}.fifo", "q".repeat(75))),
+            (&*"r".repeat(32), "q"),
+        ] {
+            assert_eq!(
+                parse_queue_url(&url(region, account, queue)),
+                Some((region.into(), account.into(), queue.into()))
+            );
+        }
+        for bad in [
+            url("", account, "q"),
+            url(&"r".repeat(33), account, "q"),
+            url("EU-west-1", account, "q"),
+            url("eu.west", account, "q"),
+            url("evil.example/x", account, "q"),
+            url(region, "12345678901", "q"),
+            url(region, "1234567890123", "q"),
+            url(region, "12345678901a", "q"),
+            url(region, account, ""),
+            url(region, account, ".fifo"),
+            url(region, account, "q.other"),
+            url(region, account, "q/x"),
+            url(region, account, "q?x=1"),
+            url(region, account, &"q".repeat(81)),
+            url(region, account, &format!("{}.fifo", "q".repeat(76))),
+            format!("http://sqs.{region}.amazonaws.com/{account}/q"),
+            format!("https://sqs.{region}.amazonaws.com.evil.example/{account}/q"),
+        ] {
+            assert_eq!(parse_queue_url(&bad), None, "{bad}");
+        }
+
+        for (id, ok) in [
+            ("A".repeat(15), false),
+            ("A".repeat(16), true),
+            ("a1B2".repeat(32), true),
+            ("A".repeat(129), false),
+            ("AKIA-EXAMPLE-0001".into(), false),
+            ("${secret:sqs-id}".into(), true),
+            ("${secret:sqs-id}AAAAAAAAAAAAAAAA".into(), false),
+        ] {
+            assert_eq!(is_valid_sqs_access_key_id(&id), ok, "{id}");
+        }
+    }
+
+    /// Each limit of a lookup provider by itself: its ends are taken, and one past them is refused.
+    #[test]
+    fn a_lookup_providers_limits_are_checked_one_by_one() {
+        use picket_api::DurationStr;
+        type Change = fn(&mut picket_api::edge_config::LookupSettings);
+        let refused = |change: Change| -> Vec<String> {
+            let mut p = LookupProviderDef {
+                id: "lp".into(),
+                name: "lp".into(),
+                module: "http_json".into(),
+                config: serde_json::json!({
+                    "url": "https://lookup.example/{domain}",
+                    "verdict": {"path": "$.risk_score", "block_if": ">= 7.0"},
+                }),
+                cache_generation: "0123456789abcdef".into(),
+                ..Default::default()
+            };
+            p.settings.scope.exclude_bundles.clear();
+            change(&mut p.settings);
+            let mut m = Model::default();
+            m.lookup_providers.insert("lp".into(), p);
+            let mut o = Out(Vec::new());
+            provider_rules(&m, &mut o);
+            let errors = o.0.into_iter().filter(|i| i.severity == Severity::Error);
+            errors.map(|i| i.field.unwrap_or(i.code)).collect()
+        };
+        let good: [Change; 11] = [
+            |_| {},
+            |s| (s.before_answer_timeout_ms, s.after_answer_timeout_ms) = (1, 1),
+            |s| (s.before_answer_timeout_ms, s.after_answer_timeout_ms) = (10_000, 120_000),
+            |s| s.after_answer_max_attempts = 1,
+            |s| s.after_answer_max_attempts = 50,
+            |s| {
+                let c = &mut s.cache;
+                (c.block_ttl_s, c.clean_ttl_s) = (30 * 86_400, 30 * 86_400);
+                (c.unknown_ttl_s, c.error_ttl_s) = (30 * 86_400, 30 * 86_400);
+                c.max_mib = picket_lookup::client::MAX_RAM_MIB;
+            },
+            |s| {
+                s.cache.max_mib = 1;
+                (s.limits.max_inflight, s.limits.rps, s.limits.burst) = (1, 1, 1);
+                (s.breaker.failures, s.breaker.open_s, s.breaker.half_open) = (1, 1, 1);
+            },
+            |s| s.limits.max_inflight = picket_lookup::client::MAX_INFLIGHT_CAP,
+            |s| {
+                s.recheck.after = vec![DurationStr::secs(1), DurationStr::secs(30 * 86_400)];
+                s.recheck.jitter = DurationStr::secs(86_400);
+            },
+            |s| s.recheck.after = vec![DurationStr::secs(1); 16],
+            // Nothing is kept or asked again.
+            |s| {
+                let c = &mut s.cache;
+                (c.block_ttl_s, c.clean_ttl_s, c.unknown_ttl_s, c.error_ttl_s) = (0, 0, 0, 0);
+                (s.recheck.after, s.recheck.jitter) = (vec![], DurationStr::secs(0));
+            },
+        ];
+        for (i, change) in good.into_iter().enumerate() {
+            assert_eq!(refused(change), Vec::<String>::new(), "{i}");
+        }
+        let bad: [(&str, Change); 23] = [
+            ("timeouts", |s| s.before_answer_timeout_ms = 0),
+            ("timeouts", |s| s.before_answer_timeout_ms = 10_001),
+            ("timeouts", |s| s.after_answer_timeout_ms = 120_001),
+            ("cache", |s| s.cache.block_ttl_s = 30 * 86_400 + 1),
+            ("cache", |s| s.cache.clean_ttl_s = 30 * 86_400 + 1),
+            ("cache", |s| s.cache.unknown_ttl_s = 30 * 86_400 + 1),
+            ("cache", |s| s.cache.error_ttl_s = 30 * 86_400 + 1),
+            ("cache.max_mib", |s| s.cache.max_mib = 0),
+            ("cache.max_mib", |s| {
+                s.cache.max_mib = picket_lookup::client::MAX_RAM_MIB + 1;
+            }),
+            ("limits", |s| s.limits.max_inflight = 0),
+            ("limits", |s| s.limits.rps = 0),
+            ("limits", |s| s.limits.burst = 0),
+            ("limits", |s| {
+                s.limits.max_inflight = picket_lookup::client::MAX_INFLIGHT_CAP + 1;
+            }),
+            ("breaker", |s| s.breaker.failures = 0),
+            ("breaker", |s| s.breaker.open_s = 0),
+            ("breaker", |s| s.breaker.half_open = 0),
+            ("after_answer_max_attempts", |s| s.after_answer_max_attempts = 0),
+            ("after_answer_max_attempts", |s| s.after_answer_max_attempts = 51),
+            ("recheck", |s| s.recheck.after = vec![DurationStr::secs(1); 17]),
+            ("recheck", |s| s.recheck.after = vec![DurationStr::secs(0)]),
+            ("recheck", |s| {
+                s.recheck.after = vec![DurationStr::secs(30 * 86_400 + 1)];
+            }),
+            ("recheck", |s| s.recheck.jitter = DurationStr::secs(86_401)),
+            ("timeouts", |s| s.after_answer_timeout_ms = 0),
+        ];
+        for (field, change) in bad {
+            assert_eq!(refused(change), [field]);
+        }
+    }
+
     #[test]
     fn registrable_domains_follow_the_full_list() {
         // Suffixes outside any short built-in list (core.md §9 groups alerts by them).

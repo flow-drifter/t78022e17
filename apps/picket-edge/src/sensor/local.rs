@@ -365,20 +365,24 @@ async fn take(sensor: &Sensor, stream: UnixStream) {
 mod tests {
     use super::*;
 
-    /// A burst of names waits to be judged.
+    /// A burst of names waits to be judged. Those there is no room for are counted as skipped.
     #[test]
     fn a_burst_of_names_waits() {
         let sensor = Sensor::new(super::super::HOLD);
-        for port in 1..=10_000 {
-            sensor.offer(Connection {
-                client: "192.0.2.5".parse().unwrap(),
-                server: "203.0.113.7".parse().unwrap(),
-                port,
-                kind: picket_api::sensor::Kind::Tls,
-                name: "www.example.com".into(),
-            });
-        }
-        assert_eq!(sensor.local.with(|s| (s.names, s.dropped)), (10_000, 0));
+        let offer = |ports: std::ops::RangeInclusive<u16>| {
+            for port in ports {
+                sensor.offer(Connection {
+                    client: "192.0.2.5".parse().unwrap(),
+                    server: "203.0.113.7".parse().unwrap(),
+                    port,
+                    kind: picket_api::sensor::Kind::Tls,
+                    name: "www.example.com".into(),
+                });
+            }
+            sensor.local.with(|s| (s.names, s.dropped))
+        };
+        assert_eq!(offer(1..=16_384), (16_384, 0));
+        assert_eq!(offer(16_385..=16_387), (16_387, 3));
     }
 
     #[test]
