@@ -883,7 +883,7 @@ async fn finish(
                     CheckError::RateLimited { .. } | CheckError::RouteUnavailable(_)
                 ) {
                     let over_limit = matches!(e, CheckError::OverDownloadLimit(_));
-                    let probe = FileFormatProbe::failed(&file, e.to_string(), over_limit);
+                    let probe = FileFormatProbe::failed(&file, &e.to_string(), over_limit);
                     store_probes(state, pdef, vec![probe], provider_gen).await?;
                 }
                 (Err(e), None)
@@ -1255,7 +1255,7 @@ async fn finish_feeds(
                         if let Some(f) = e.downcast_ref::<ProbeFailed>() {
                             let probes = to_probe
                                 .iter()
-                                .map(|file| FileFormatProbe::failed(file, f.error.clone(), f.over_limit))
+                                .map(|file| FileFormatProbe::failed(file, &f.error, f.over_limit))
                                 .collect();
                             store_probes(state, pdef, probes, provider_gen).await?;
                         }
@@ -1894,7 +1894,7 @@ pub struct FormatPreview {
 }
 
 impl FileFormatProbe {
-    fn failed(file: &str, error: String, over_limit: bool) -> Self {
+    fn failed(file: &str, error: &str, over_limit: bool) -> Self {
         Self {
             file: file.to_owned(),
             outcome: "error".into(),
@@ -1902,7 +1902,8 @@ impl FileFormatProbe {
             candidates: Vec::new(),
             addresses_only: false,
             previews: Vec::new(),
-            error: Some(error),
+            // A module's error may quote the answer.
+            error: Some(crate::util::sanitize_for_message(error, MAX_ERROR)),
             over_limit,
         }
     }
@@ -2056,7 +2057,7 @@ pub async fn probe_files(
             }
             let over_limit = matches!(e, CheckError::OverDownloadLimit(_));
             return Err(ProbeFailed {
-                error: msg,
+                error: crate::util::sanitize_for_message(&msg, MAX_ERROR),
                 over_limit,
             }
             .into());
@@ -2175,16 +2176,16 @@ async fn classify_probed_file(
         Some(Ok(outcome)) => Ok((classify_outcome(pdef, file, &outcome, module, now).await?, true)),
         // Neither says anything of the file, which may not even have been asked for.
         Some(Err(e @ (CheckError::RouteUnavailable(_) | CheckError::RateLimited { .. }))) => Ok((
-            FileFormatProbe::failed(file, redact_text(&e.to_string()), false),
+            FileFormatProbe::failed(file, &redact_text(&e.to_string()), false),
             false,
         )),
         Some(Err(e)) => {
             let over_limit = matches!(e, CheckError::OverDownloadLimit(_));
-            let probe = FileFormatProbe::failed(file, redact_text(&e.to_string()), over_limit);
+            let probe = FileFormatProbe::failed(file, &redact_text(&e.to_string()), over_limit);
             Ok((probe, true))
         }
         None => {
-            let why = "file not returned by provider".into();
+            let why = "file not returned by provider";
             Ok((FileFormatProbe::failed(file, why, false), true))
         }
     }
@@ -2248,7 +2249,7 @@ async fn classify_outcome(
             })
         }
         CheckOutcome::Unchanged { .. } => {
-            let why = "provider returned unchanged without file content".into();
+            let why = "provider returned unchanged without file content";
             Ok(FileFormatProbe::failed(file, why, false))
         }
     }
@@ -3378,4 +3379,17 @@ async fn replay_inputs(
             Ok::<_, anyhow::Error>(out)
         })
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A module's error can be as long as the answer it is about.
+    #[test]
+    fn a_failed_probe_keeps_a_short_error() {
+        let probe = FileFormatProbe::failed("list.txt", &"x".repeat(1 << 20), false);
+        let error = probe.error.unwrap();
+        assert!(error.len() <= MAX_ERROR + '…'.len_utf8(), "{}", error.len());
+    }
 }
