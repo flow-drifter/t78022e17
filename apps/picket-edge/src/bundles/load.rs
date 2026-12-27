@@ -22,6 +22,7 @@
 //! for the shard and part the head names it for. A shard falling back to its base after a chain fails re-checks the allowance for
 //! the whole base before it fetches anything.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures_util::stream::{FuturesOrdered, StreamExt};
@@ -48,6 +49,7 @@ use super::pages::Owner;
 use super::store::{self, Caps, MAX_MANIFEST, StepError, Tree};
 use super::{BundleManager, FitCandidate, ServingPeak};
 use crate::edge::Edge;
+use crate::ssd_jobs::{self, Turn};
 
 /// The deltas fetched and applied together (one overlay rebuild per run), by the decompressed
 /// bytes their head lists (`raw`): a run closes once its deltas list this many, so a delta bigger
@@ -98,6 +100,28 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> 
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| StepError::retry("load", crate::diag::cap(e)))
+}
+
+/// [`blocking`] for work that reads the files or directories `paths` ([`Storage::on_disk`]).
+///
+/// [`Storage::on_disk`]: crate::storage::Storage::on_disk
+async fn on_disk<T: Send + 'static>(
+    edge: &Edge,
+    paths: &[PathBuf],
+    f: impl FnOnce(&Turn) -> T + Send + 'static,
+) -> Result<T, StepError> {
+    let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let r = edge.storage.on_disk(&paths, (), f).await;
+    r.map_err(|e| StepError::retry("load", crate::diag::cap(e)))
+}
+
+/// The part a chain of deltas is applied to.
+#[derive(Clone, Copy)]
+struct PartOf<'a> {
+    /// A cold part's page file.
+    pages: Option<&'a str>,
+    /// What was charged to the step before it.
+    before: u64,
 }
 
 /// What a loader needs for one bundle head.
@@ -322,7 +346,7 @@ impl Loader<'_> {
         &self,
         chain: &[DeltaRef],
         after_seq: u64,
-        cold: bool,
+        part: PartOf<'_>,
         start: S,
         overlay: fn(&S) -> usize,
         apply: F,
@@ -350,7 +374,7 @@ impl Loader<'_> {
                 ));
             }
             let max = self.bound(d.size.max(1), &format!("delta {}", d.seq))?;
-            let local = if cold {
+            let local = if part.pages.is_some() {
                 let root = self.cold_root()?;
                 store::fetch_local(
                     self.edge,
@@ -395,12 +419,21 @@ impl Loader<'_> {
                 // go, when this run fails).
                 let replaced = if first { 0 } else { to_u64(overlay(&cur)) };
                 first = false;
-                let r = blocking(move || {
+                let files = batch.iter().filter_map(|(local, ..)| local.path());
+                let mut paths: Vec<PathBuf> = files.map(Path::to_owned).collect();
+                // The pages of a cold part that is updated may still be on the SSD.
+                let pages = part.pages.and_then(|id| self.mgr.pages.get(id));
+                paths.extend(pages.map(|f| f.path));
+                let before = part.before;
+                let apply_run = move |turn: &Turn| {
+                    turn.counts(&a, before);
                     let r = f(cur, batch, a.clone());
                     a.refund(replaced);
                     r
-                })
-                .await?;
+                };
+                let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+                let r = self.edge.storage.read_in_use(&paths, apply_run).await;
+                let r = r.map_err(|e| StepError::retry("load", crate::diag::cap(e)))?;
                 match r {
                     Ok(s) => cur = s,
                     Err(e) => return Ok(Err(e)),
@@ -428,18 +461,19 @@ impl Loader<'_> {
             Err(e) => {
                 let bundles = Arc::clone(&self.edge.bundles);
                 let roots = store::hot_read_roots(self.edge);
+                let roots2 = roots.clone();
                 let digest = id.clone();
-                let (bytes, unreadable) = blocking(move || {
+                let search = move |_: &Turn| {
                     let mut unreadable = store::Unreadable::default();
-                    let bytes = bundles.rich_paths(&roots, &digest).find_map(|path| {
+                    let bytes = bundles.rich_paths(&roots2, &digest).find_map(|path| {
                         crate::fsutil::read_nofollow_bounded(&path, max)
                             .inspect_err(|e| unreadable.note(e))
                             .ok()
                             .filter(|b| picket_api::ids::object_id(b) == digest)
                     });
                     (bytes, unreadable)
-                })
-                .await?;
+                };
+                let (bytes, unreadable) = on_disk(self.edge, &roots, search).await?;
                 let bytes = bytes.ok_or_else(|| unreadable.explain(e))?;
                 self.keep_rich(&id).await;
                 bytes
@@ -477,9 +511,9 @@ impl Loader<'_> {
         };
         let dest = store::blob_path(&write, Tree::Hot, self.bundle, id);
         let (roots, id2, dest2) = (store::hot_read_roots(self.edge), id.to_owned(), dest.clone());
-        let sources = blocking(move || copies_elsewhere(&roots, &id2, &dest2))
-            .await
-            .unwrap_or_default();
+        let roots2 = roots.clone();
+        let look = move |_: &Turn| copies_elsewhere(&roots2, &id2, &dest2);
+        let sources = on_disk(self.edge, &roots, look).await.unwrap_or_default();
         if let Err(e) = store::place_from(
             self.edge,
             &sources,
@@ -628,7 +662,7 @@ impl Loader<'_> {
                 r => {
                     // Keep a copy where hot files are kept now.
                     if let Some(dest) = write.as_deref().map(at)
-                        && tokio::fs::metadata(&dest).await.is_err()
+                        && !store::exists(self.edge, &dest).await
                         && let Err(e) =
                             store::place_from(self.edge, &[path], &dest, id, &key, max, false).await
                     {
@@ -676,20 +710,24 @@ impl Loader<'_> {
     ) -> Result<Result<PatternsPart, LoadError>, StepError> {
         let (id, head, rich) = (id.to_owned(), Arc::clone(&self.head.id), Arc::clone(rich));
         let (budget, a) = (self.head.head.pattern_budget, self.allowance.clone());
-        blocking(move || match local {
+        let at: Vec<PathBuf> = local.path().map(Path::to_owned).into_iter().collect();
+        let build = move |turn: &Turn| match local {
             store::Local::Path(p) => {
+                turn.counts(&a, a.used());
                 let (f, len) = crate::fsutil::open_nofollow_bounded(&p, max)
                     .map_err(|e| PatternsError::Read(e.to_string()))?;
                 let len = usize::try_from(len).map_err(|_| PatternsError::Limits)?;
-                let input = std::io::BufReader::with_capacity(READ_BUFFER, f);
+                let input = std::io::BufReader::with_capacity(READ_BUFFER, ssd_jobs::reading(f));
                 PatternsPart::load_streamed(head, &id, input, len, budget, rich, &a)
             }
             store::Local::Bytes(b) => {
                 let _held = a.hold(to_u64(b.len()), "patterns.bin in memory")?;
                 PatternsPart::load_within(head, &id, &b, budget, rich, &a)
             }
-        })
-        .await
+        };
+        // A drive that stops answering is a copy that can't be read: another one may be.
+        let r = on_disk(self.edge, &at, build).await;
+        Ok(r.unwrap_or_else(|e| Err(PatternsError::Read(e.reason).into())))
     }
 
     /// True when `seq` starts a part of `r`'s chain (the base, or one of its deltas).
@@ -705,6 +743,7 @@ impl Loader<'_> {
         rich: &Arc<RichSegment>,
     ) -> Result<Arc<HotShard>, StepError> {
         let what = format!("shards/{}", r.shard);
+        let before = self.allowance.used();
         let (head, rich2, want) = (Arc::clone(&self.head.id), Arc::clone(rich), r.checksum);
         let step = move |s: HotShard, run: Vec<RunItem>, a: Allowance| {
             s.apply_chain(
@@ -724,7 +763,7 @@ impl Loader<'_> {
                     .apply_chain(
                         &r.deltas,
                         p.seq(),
-                        false,
+                        PartOf { pages: None, before },
                         HotShard::clone(p),
                         HotShard::overlay_bytes,
                         step.clone(),
@@ -814,7 +853,14 @@ impl Loader<'_> {
         .map_err(|e| load_err("load", &what, e))?;
         drop((bf8_held, manifest_held));
         let s = self
-            .apply_chain(&r.deltas, r.base_seq, false, s, HotShard::overlay_bytes, step)
+            .apply_chain(
+                &r.deltas,
+                r.base_seq,
+                PartOf { pages: None, before },
+                s,
+                HotShard::overlay_bytes,
+                step,
+            )
             .await?
             .and_then(|s| {
                 if s.checksum() == want {
@@ -836,6 +882,7 @@ impl Loader<'_> {
         rich: &Arc<RichSegment>,
     ) -> Result<Arc<IpShard>, StepError> {
         let what = format!("ip_shards/{}", r.ip_shard);
+        let before = self.allowance.used();
         let (head, rich2, want) = (Arc::clone(&self.head.id), Arc::clone(rich), r.checksum);
         let step = move |s: IpShard, run: Vec<RunItem>, a: Allowance| {
             s.apply_chain(
@@ -855,7 +902,7 @@ impl Loader<'_> {
                     .apply_chain(
                         &r.deltas,
                         p.seq(),
-                        false,
+                        PartOf { pages: None, before },
                         IpShard::clone(p),
                         IpShard::overlay_bytes,
                         step.clone(),
@@ -897,7 +944,14 @@ impl Loader<'_> {
         .map_err(|e| load_err("load", &what, e))?;
         drop(held);
         let s = self
-            .apply_chain(&r.deltas, r.base_seq, false, s, IpShard::overlay_bytes, step)
+            .apply_chain(
+                &r.deltas,
+                r.base_seq,
+                PartOf { pages: None, before },
+                s,
+                IpShard::overlay_bytes,
+                step,
+            )
             .await?
             .and_then(|s| {
                 if s.checksum() == want {
@@ -919,6 +973,7 @@ impl Loader<'_> {
         reuse: Option<&Arc<ColdShard>>,
     ) -> Result<Arc<ColdShard>, StepError> {
         let what = format!("cold_shards/{}", r.shard);
+        let before = self.allowance.used();
         let reader: Arc<dyn PageReader> = self.mgr.pages.clone();
         let want = r.checksum;
         let rd = Arc::clone(&reader);
@@ -936,7 +991,10 @@ impl Loader<'_> {
                     .apply_chain(
                         &r.deltas,
                         p.seq(),
-                        true,
+                        PartOf {
+                            pages: Some(p.pages_file()),
+                            before,
+                        },
                         ColdShard::clone(p),
                         ColdShard::overlay_bytes,
                         step.clone(),
@@ -1030,7 +1088,8 @@ impl Loader<'_> {
             Arc::clone(&reader),
             self.allowance.clone(),
         );
-        let base_shard = blocking(move || {
+        let load = move |turn: &Turn| {
+            turn.counts(&a, before);
             let mut hdr = [0u8; PAGE_SIZE];
             rd.read_page(&pid, 0, &mut hdr)
                 .map_err(|e| LoadError::Page(picket_bundle::page::PageError::from_read(&e)))?;
@@ -1048,13 +1107,23 @@ impl Loader<'_> {
                 &hdr,
                 &a,
             )
-        })
-        .await?;
+        };
+        let base_shard = on_disk(self.edge, std::slice::from_ref(&root), load).await?;
         drop((bf8_held, manifest_held));
         let res = match base_shard {
             Ok(s) => {
-                self.apply_chain(&r.deltas, r.base_seq, true, s, ColdShard::overlay_bytes, step)
-                    .await?
+                self.apply_chain(
+                    &r.deltas,
+                    r.base_seq,
+                    PartOf {
+                        pages: Some(&pages_ref.blake3),
+                        before,
+                    },
+                    s,
+                    ColdShard::overlay_bytes,
+                    step,
+                )
+                .await?
             }
             Err(e) => Err(e),
         }

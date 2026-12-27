@@ -10,7 +10,6 @@
 //! - Every call has a timeout, and every reply body an overall deadline as well as an idle one;
 //!   idle HTTP/1.1 connections are reused (at most a few).
 
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -126,6 +125,31 @@ pub struct CoreClient {
     verifier: Arc<CoreVerifier>,
     idle: Mutex<Vec<SendRequest<Full<Bytes>>>>,
     pub timeouts: Timeouts,
+}
+
+/// An object core has begun to send.
+pub struct Object<'a> {
+    client: &'a CoreClient,
+    key: &'a str,
+    id: &'a str,
+    max: u64,
+    /// Its length, or the most it may have.
+    pub size: u64,
+    body: Incoming,
+    sender: SendRequest<Full<Bytes>>,
+}
+
+impl Object<'_> {
+    /// Streams it to `sink` and verifies its BLAKE3 at the end.
+    pub async fn stream(self, sink: &mut (impl tokio::io::AsyncWrite + Unpin)) -> Result<(), ClientError> {
+        let client = self.client;
+        let all = client.stream_body(self.body, sink, self.key, self.id, self.max);
+        tokio::time::timeout(client.timeouts.download, all)
+            .await
+            .map_err(|_| ClientError::Unreachable("download timed out".into()))??;
+        client.give_back(self.sender);
+        Ok(())
+    }
 }
 
 impl CoreClient {
@@ -330,20 +354,15 @@ impl CoreClient {
         }
     }
 
-    /// Streams `GET /objects/<key>` into `dir/<expected_blake3>` (tmp → fsync → rename), at most
-    /// `max` bytes, verifying the BLAKE3 before the rename. Charge the change in allocated
-    /// bytes after the directory sync, even if the caller stops waiting during installation.
-    pub async fn download_object(
-        &self,
-        key: &str,
-        dir: &Path,
-        expected_blake3: &str,
+    /// Asks for `GET /objects/<key>`, at most `max` bytes, whose BLAKE3 is `id`.
+    pub async fn object<'a>(
+        &'a self,
+        key: &'a str,
+        id: &'a str,
         max: u64,
-        admit: &(dyn Fn(u64) -> Result<(), &'static str> + Sync),
-        charge: impl FnOnce(i64) + Send + 'static,
-    ) -> Result<PathBuf, ClientError> {
+    ) -> Result<Object<'a>, ClientError> {
         check_key(key)?;
-        if !picket_api::ids::is_object_id(expected_blake3) {
+        if !picket_api::ids::is_object_id(id) {
             return Err(ClientError::Invalid("expected id isn't a BLAKE3 id".into()));
         }
         let path = format!("{}{key}", paths::OBJECTS);
@@ -357,52 +376,15 @@ impl CoreClient {
         if size > max {
             return Err(ClientError::Invalid(format!("object {key} is over {max} bytes")));
         }
-        admit(size).map_err(ClientError::Refused)?;
-        let final_path = dir.join(expected_blake3);
-        let tmp_path = dir.join(crate::fsutil::tmp_name(expected_blake3));
-        let result = tokio::time::timeout(self.timeouts.download, async {
-            let mut f = tokio::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o640)
-                .open(&tmp_path)
-                .await
-                .map_err(|e| ClientError::Io(crate::diag::cap(e)))?;
-            self.stream_body(resp.into_body(), &mut f, key, expected_blake3, max)
-                .await?;
-            f.sync_all()
-                .await
-                .map_err(|e| ClientError::Io(crate::diag::cap(e)))?;
-            // Once the rename starts, cancellation must not interrupt the directory sync.
-            let (tmp, dest, dir) = (tmp_path.clone(), final_path.clone(), dir.to_owned());
-            tokio::task::spawn_blocking(move || {
-                crate::fsutil::accounted_write(
-                    &dest,
-                    || {
-                        std::fs::rename(tmp, &dest)?;
-                        crate::fsutil::fsync_dir(&dir)
-                    },
-                    charge,
-                )
-            })
-            .await
-            .map_err(|e| ClientError::Io(crate::diag::cap(e)))?
-            .map_err(|e| ClientError::Io(crate::diag::cap(e)))?;
-            Ok(())
+        Ok(Object {
+            client: self,
+            key,
+            id,
+            max,
+            size,
+            body: resp.into_body(),
+            sender,
         })
-        .await
-        .unwrap_or_else(|_| Err(ClientError::Unreachable("download timed out".into())));
-        match result {
-            Ok(()) => {
-                self.give_back(sender);
-                Ok(final_path)
-            }
-            Err(e) => {
-                #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-                let _ = tokio::fs::remove_file(&tmp_path).await;
-                Err(e)
-            }
-        }
     }
 
     /// Stream one fixed-size executable. The updater verifies the file again on disk.

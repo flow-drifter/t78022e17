@@ -37,6 +37,7 @@ use super::pages::{FilePages, Owner};
 use super::store::{self, StepError, Tree};
 use crate::clock::Clock;
 use crate::edge::Edge;
+use crate::ssd_jobs::Turn;
 
 /// One active verdict set.
 pub struct ActiveSet {
@@ -361,16 +362,18 @@ pub(super) async fn load(
                         let batch = std::mem::take(&mut run);
                         listed = 0;
                         let rd = Arc::clone(&reader);
-                        let r = tokio::task::spawn_blocking(move || {
+                        let directory = cur.additional_index_bytes(current.map(|c| &**c));
+                        let apply = move |turn: &Turn| {
+                            turn.holds(batch.iter().map(|(b, _)| b.len()).sum());
+                            turn.holds(directory);
                             let refs: Vec<_> = batch
                                 .iter()
                                 .map(|(b, d)| DeltaInput::listed(b, d).within(caps.delta))
                                 .collect();
                             cur.apply_deltas_tracking(&refs, &*rd, changed)
-                        })
-                        .await
-                        .map_err(|e| StepError::retry("load", crate::diag::cap(e)))?;
-                        match r {
+                        };
+                        let r = edge.storage.on_disk(&[root], (), apply).await;
+                        match r.map_err(|e| StepError::retry("load", crate::diag::cap(e)))? {
                             Ok((next, next_changed)) => {
                                 cur = next;
                                 changed = next_changed;
@@ -482,7 +485,10 @@ pub(super) async fn load(
         ),
     };
     let (hid, h2, rd) = (Arc::<str>::from(id), head.clone(), Arc::clone(&reader));
-    let base = tokio::task::spawn_blocking(move || {
+    let load = move |turn: &Turn| {
+        if let BaseIndex::Fetched(bytes) = &index {
+            turn.holds(bytes.len());
+        }
         let mut hdr = [0u8; PAGE_SIZE];
         rd.read_page(&h2.base, 0, &mut hdr)
             .map_err(|e| VerdictLoadError::Mismatch(format!("base header: {e}")))?;
@@ -490,10 +496,9 @@ pub(super) async fn load(
             BaseIndex::Shared(running) => running.load_sharing_index(hid, &h2, &hdr),
             BaseIndex::Fetched(bytes) => VerdictSet::load(hid, &h2, &hdr, bytes),
         }
-    })
-    .await
-    .map_err(|e| StepError::retry("load", crate::diag::cap(e)))?;
-    let res = match base {
+    };
+    let base = edge.storage.on_disk(&[root], (), load).await;
+    let res = match base.map_err(|e| StepError::retry("load", crate::diag::cap(e)))? {
         Ok(s) => apply_chain(s, None, None).await?.map(|(s, _)| s),
         Err(e) => Err(e),
     }

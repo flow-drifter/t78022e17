@@ -37,6 +37,11 @@ async fn off_the_worker(path: PathBuf) -> Result<()> {
             std::fs::remove_file(&path) // NOSONAR: an example
         })
         .await?;
+    let read = move |turn: &Turn| {
+        // ok: blocking-file-io-in-async
+        std::fs::read(&path) // NOSONAR: an example
+    };
+    storage.on_disk(&[&path], (), read).await??;
     // ok: blocking-file-io-in-async
     let name = fsutil::tmp_name("a");
     Ok(())

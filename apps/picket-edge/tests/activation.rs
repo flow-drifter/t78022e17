@@ -6362,6 +6362,124 @@ fn withhold(core: &MockCore, b: &picket_bundle::compile::BuiltBundle, on: bool) 
     });
 }
 
+/// #2722: the drive stops answering while a new list is loaded from it. That work is given up, and the
+/// list goes live from core and internal storage. The drive is used again once it answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drive_that_hangs_while_a_list_loads_holds_up_no_change() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (r, s) = ssd_edge(&d, &core, &up, &hot_and_cold_bundle("hot", "cold"), |t| {
+        t.storage.place.back_after = Duration::from_secs(600);
+    })
+    .await;
+    let (release, hung) = std::sync::mpsc::channel::<()>();
+    let hung = Arc::new(std::sync::Mutex::new(hung));
+    let hangs = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // Until `release` goes, the checks and every read of a page on the SSD wait.
+    let (on, root) = (Arc::clone(&hangs), s.root.clone());
+    let waits = Arc::clone(&hung);
+    r.edge.bundles.pages.set_read_hook(Some(Arc::new(move |p, read| {
+        if p.starts_with(&root) {
+            on.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert!(waits.lock().unwrap().recv().is_err());
+        }
+        read()
+    })));
+    let on = Arc::clone(&hangs);
+    let check: picket_edge::storage::SsdCheckFn = Arc::new(move || {
+        if on.load(std::sync::atomic::Ordering::SeqCst) {
+            assert!(hung.lock().unwrap().recv().is_err());
+        }
+        Ok(())
+    });
+    let within = |limit| picket_edge::storage::StorageTuning {
+        place: picket_edge::place::Limits {
+            down_after: Duration::ZERO,
+            back_after: Duration::from_secs(600),
+            ..Default::default()
+        },
+        check_limit: limit,
+        ssd_check: Some(Arc::clone(&check)),
+        ..Default::default()
+    };
+    r.edge.storage.tune(&within(T));
+    let b2 = hot_and_cold_bundle("next", "cold2");
+    let id2 = publish(&core, &b2.head, &b2.blobs);
+    let cfg2 = core.set_config(&config(&up, json!({"b": id2})));
+    core.changed(&cfg2);
+    assert!(wait_until(T, || hangs.load(std::sync::atomic::Ordering::SeqCst)).await);
+    // Short only now: a check that is late before would move the files to internal storage.
+    r.edge.storage.tune(&within(Duration::from_millis(500)));
+    s.set(true);
+    wait_live(&r, &cfg2).await;
+    assert!(blocked_again(&r, "cold2.example").await);
+    assert!(blocked(&r, "next.example").await);
+    assert!(!r.edge.storage.ssd_passing());
+    drop(release);
+    assert!(wait_until(T, || r.edge.storage.ssd_passing()).await);
+    r.shutdown().await;
+}
+
+/// #2722: a download to the SSD is given up while core still sends it, and one that core sends wrong
+/// fails. Neither leaves a file, and the drive passes again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_download_that_ends_early_leaves_no_file() {
+    use picket_edge::bundles::store;
+    use picket_edge::storage::{SsdFailure, SsdState};
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let (r, s) = ssd_edge(&d, &core, &up, &hot_and_cold_bundle("hot", "cold"), |t| {
+        t.storage.check_limit = Duration::from_secs(4);
+    })
+    .await;
+    let bytes = vec![7u8; 1 << 20];
+    let id = picket_api::ids::object_id(&bytes);
+    let key = format!("blobs/{id}");
+    // The clean-ups after the first activation are over: they take files that no list names.
+    let stored = || !r.edge.state.get().configs.is_empty();
+    assert!(wait_until(T, || stored() && r.edge.convergence.load().in_progress.is_none()).await);
+    let dir = s.root.join("bundles/b/blobs");
+    let fetch = || {
+        let (edge, dest, id, key) = (Arc::clone(&r.edge), dir.join(&id), id.clone(), key.clone());
+        tokio::spawn(async move { store::place(&edge, &[], &dest, &id, &key, 1 << 20, false).await })
+    };
+    let files = || {
+        let names = std::fs::read_dir(&dir).into_iter().flatten().flatten();
+        names
+            .filter(|f| f.file_name().to_string_lossy().contains(&id))
+            .count()
+    };
+
+    core.with(|c| c.objects.insert(key.clone(), vec![8u8; 1 << 20]));
+    assert!(fetch().await.unwrap().is_err());
+    assert!(wait_until(T, || files() == 0).await);
+
+    let rest = Arc::new(tokio::sync::Notify::new());
+    core.with(|c| {
+        c.objects.insert(key.clone(), bytes.clone());
+        c.object_stalls.insert(key.clone(), Arc::clone(&rest));
+    });
+    let half = fetch();
+    assert!(wait_until(T, || files() == 1).await, "it has begun");
+    s.set(false);
+    assert!(half.await.unwrap().is_err());
+    assert_eq!(
+        r.edge.storage.ssd_state(),
+        SsdState::Failing(SsdFailure::Unmounted)
+    );
+    assert!(wait_until(T, || files() == 0).await);
+
+    core.with(|c| c.object_stalls.clear());
+    s.set(true);
+    assert!(wait_until(T, || r.edge.storage.ssd_passing()).await);
+    fetch().await.unwrap().unwrap();
+    assert_eq!(std::fs::read(dir.join(&id)).unwrap(), bytes);
+    r.shutdown().await;
+}
+
 /// #2337: before the SSD counts as down, nothing is written to internal storage. Only the names the
 /// cold filter passes go unchecked; a configuration with other cold files waits, and the one that
 /// runs goes on.

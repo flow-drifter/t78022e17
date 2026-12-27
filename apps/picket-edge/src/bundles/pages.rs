@@ -54,7 +54,7 @@ pub type ReadHook = Arc<
 pub struct FilePages {
     files: ArcSwap<HashMap<String, PageFile>>,
     write: std::sync::Mutex<()>,
-    installs: std::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    installs: std::sync::Mutex<HashMap<PathBuf, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     metrics: Arc<Metrics>,
     #[cfg(feature = "testkit")]
     hook: arc_swap::ArcSwapOption<ReadHook>,
@@ -76,13 +76,14 @@ impl FilePages {
         })
     }
 
-    /// Serialize verification, replacement and disk accounting for one content address.
+    /// Serialize verification, replacement and disk accounting for the file at `path`. A repair that
+    /// hangs on the SSD doesn't hold up the same file on internal storage.
     /// Only currently held or waiting installations keep their locks alive.
-    pub(super) async fn lock_install(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(super) async fn lock_install(&self, path: &std::path::Path) -> tokio::sync::OwnedMutexGuard<()> {
         let lock = {
             let mut installs = self.installs.lock().unwrap_or_else(PoisonError::into_inner);
             installs.retain(|_, lock| lock.strong_count() > 0);
-            let slot = installs.entry(id.to_owned()).or_default();
+            let slot = installs.entry(path.to_owned()).or_default();
             match slot.upgrade() {
                 Some(lock) => lock,
                 None => {
@@ -203,7 +204,9 @@ impl PageReader for FilePages {
         // Opened for this read and closed after it (edge-unifi.md §1).
         let mut read = || {
             let fh = std::fs::File::open(&f.path)?;
-            fh.read_exact_at(buf, offset)
+            fh.read_exact_at(buf, offset)?;
+            crate::ssd_jobs::got_on();
+            Ok(())
         };
         #[cfg(feature = "testkit")]
         if let Some(hook) = &*self.hook.load() {
