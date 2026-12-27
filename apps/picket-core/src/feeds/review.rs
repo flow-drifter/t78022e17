@@ -415,6 +415,7 @@ mod tests {
             replayed_listing: None,
             policy_drops: Box::new(|_| false),
             stored_line: None,
+            wrong_after: i64::MAX,
         };
         let view = reg.live("f").unwrap();
         let mut join = Join::start(reg.fs(), &reg.staging(), view, Some(&staged), plan).unwrap();

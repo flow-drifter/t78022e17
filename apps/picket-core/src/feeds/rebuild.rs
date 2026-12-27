@@ -806,6 +806,7 @@ impl RebuildJob {
             stored_line: replay
                 .listing
                 .then(|| super::replay::stored_line(&run.params, !run.params.mixed_settings())),
+            wrong_after: i64::MAX,
         };
         let (fs, staging, view) = (reg.fs().clone(), reg.staging(), run.view(&self.feed));
         let (set, join) = blocking(move || {

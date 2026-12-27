@@ -200,12 +200,14 @@ pub fn distinct_count_for_feeds(c: &Connection, feeds: &[&str]) -> rusqlite::Res
     Ok(u64::try_from(n).unwrap_or(0))
 }
 
-/// True when `feed` has at least one dropped signature old enough to expire at `cutoff_ts`.
-pub fn has_expired(c: &Connection, feed: &str, cutoff_ts: &str) -> rusqlite::Result<bool> {
+/// True when `feed` has at least one dropped signature old enough to expire at `cutoff_ts`, or marked
+/// dropped after `wrong_after` ([`expire_in`]).
+pub fn has_expired(c: &Connection, feed: &str, cutoff_ts: &str, wrong_after: &str) -> rusqlite::Result<bool> {
     c.prepare_cached(
-        "SELECT 1 FROM feed_suricata_signatures WHERE feed_id = ?1 AND dropped_at IS NOT NULL AND dropped_at <= ?2 LIMIT 1",
+        "SELECT 1 FROM feed_suricata_signatures WHERE feed_id = ?1 AND dropped_at IS NOT NULL
+            AND (dropped_at <= ?2 OR dropped_at > ?3) LIMIT 1",
     )?
-    .exists(params![feed, cutoff_ts])
+    .exists(params![feed, cutoff_ts, wrong_after])
 }
 
 /// True when a signature is enabled after a run in `mode` that lists it as `new`.
@@ -376,7 +378,7 @@ fn upsert_staged_signatures(
 fn reconcile_missing_signatures(
     tx: &Transaction<'_>,
     feed: &str,
-    run_ts: &str,
+    (run_ts, wrong_after): (&str, &str),
     mode: Mode,
     existing: &HashMap<(u32, u32), ExistingSig>,
     staged: &BTreeMap<(u32, u32), StagedSig>,
@@ -395,11 +397,11 @@ fn reconcile_missing_signatures(
         Mode::Aggregate => {
             let mut mark_dropped = tx.prepare_cached(
                 "UPDATE feed_suricata_signatures
-                 SET dropped_at = coalesce(dropped_at, ?4)
+                 SET dropped_at = CASE WHEN dropped_at <= ?5 THEN dropped_at ELSE ?4 END
                  WHERE feed_id = ?1 AND gid = ?2 AND sid = ?3",
             )?;
             for &(gid, sid) in existing.keys().filter(|k| !staged.contains_key(*k)) {
-                mark_dropped.execute(params![feed, i64::from(gid), i64::from(sid), run_ts])?;
+                mark_dropped.execute(params![feed, i64::from(gid), i64::from(sid), run_ts, wrong_after])?;
             }
         }
         Mode::Drop => {}
@@ -414,7 +416,7 @@ pub fn apply_in(
     tx: &Transaction<'_>,
     feed: &str,
     run_id: i64,
-    run_ts: &str,
+    (run_ts, wrong_after): (&str, &str),
     mode: Mode,
     staged: &BTreeMap<(u32, u32), StagedSig>,
 ) -> rusqlite::Result<(SigDiff, bool)> {
@@ -426,7 +428,8 @@ pub fn apply_in(
         return Ok((diff, changed));
     }
     let upsert_changed = upsert_staged_signatures(tx, feed, run_id, run_ts, mode, &existing, staged)?;
-    let missing_changed = reconcile_missing_signatures(tx, feed, run_ts, mode, &existing, staged)?;
+    let missing_changed =
+        reconcile_missing_signatures(tx, feed, (run_ts, wrong_after), mode, &existing, staged)?;
     let content_changed = upsert_changed || missing_changed;
     refresh_meta_if(tx, feed, content_changed)?;
     Ok((diff, content_changed))
@@ -492,8 +495,18 @@ fn delete_in(
 }
 
 /// Expires dropped aggregate signatures whose `dropped_at <= cutoff_ts`. Returns how many enabled
-/// ones went, and whether any did.
-pub fn expire_in(tx: &Transaction<'_>, feed: &str, cutoff_ts: &str) -> rusqlite::Result<(u64, bool)> {
+/// ones went, and whether any did. One marked dropped after `wrong_after`, while the clock ran ahead
+/// ([`crate::clock::Clock::wrong_after`]), is marked again with `run_ts`.
+pub fn expire_in(
+    tx: &Transaction<'_>,
+    feed: &str,
+    cutoff_ts: &str,
+    (run_ts, wrong_after): (&str, &str),
+) -> rusqlite::Result<(u64, bool)> {
+    tx.execute(
+        "UPDATE feed_suricata_signatures SET dropped_at = ?2 WHERE feed_id = ?1 AND dropped_at > ?3",
+        params![feed, run_ts, wrong_after],
+    )?;
     delete_in(
         tx,
         feed,
@@ -730,6 +743,39 @@ mod tests {
         assert!(parsed.contains_key(&(1, 1004)));
         assert!(!parsed.contains_key(&(1, 1002)));
         assert!(!parsed.contains_key(&(1, 1003)));
+    }
+
+    /// A signature marked dropped while the clock ran ahead is kept for the time that is set from when this
+    /// is known, not until its date.
+    #[test]
+    fn a_signature_dropped_at_a_date_ahead_still_expires() {
+        let mut c = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+        let at = |day: u8| format!("2026-06-{day:02}T00:00:00.000000Z");
+        c.execute(
+            "INSERT INTO feed_suricata_signatures(feed_id, gid, sid, rev, raw, disabled, action, dropped_at,
+                 first_run, first_seen_at, last_seen_at)
+             VALUES ('f', 1, 1001, 1, 'alert', 0, 'alert', '2099-01-01T00:00:00.000000Z', 1, ?1, ?1)",
+            [at(1)],
+        )
+        .unwrap();
+        let mut sweep = |cutoff: u8, now: u8, wrong_after: &str| {
+            let due = has_expired(&c, "f", &at(cutoff), wrong_after).unwrap();
+            let tx = c.transaction().unwrap();
+            let removed = expire_in(&tx, "f", &at(cutoff), (&at(now), wrong_after))
+                .unwrap()
+                .0;
+            tx.commit().unwrap();
+            (due, removed)
+        };
+        assert_eq!(
+            sweep(1, 2, &crate::util::ts(&Timestamp::MAX)),
+            (false, 0),
+            "it may be the clock that is wrong"
+        );
+        assert_eq!(sweep(2, 3, &at(3)), (true, 0));
+        assert_eq!(sweep(2, 3, &at(3)), (false, 0));
+        assert_eq!(sweep(3, 4, &at(4)), (true, 1));
     }
 
     #[test]

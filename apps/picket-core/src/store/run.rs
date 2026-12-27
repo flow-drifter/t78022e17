@@ -1133,6 +1133,10 @@ pub struct Plan {
     /// [`Listing::Replay`] replaces the ones their lines supersede; any run counts the others
     /// ([`Changes::unaccounted`]).
     pub stored_line: Option<StoredLine>,
+    /// An entry marked dropped after this ([`crate::clock::Clock::wrong_after`], in microseconds) was
+    /// marked while the clock ran ahead. It is marked again with this run, or it would stay that much
+    /// longer.
+    pub wrong_after: i64,
 }
 
 /// What a run changes, counted.
@@ -1470,6 +1474,17 @@ impl Join {
         Ok(())
     }
 
+    /// Whether an entry was marked dropped while the clock ran ahead ([`Plan::wrong_after`]).
+    fn marked_ahead(&self, rec: &Rec) -> bool {
+        rec.dropped.is_some_and(|d| d.at > self.plan.wrong_after)
+    }
+
+    fn mark_again(&mut self, mut rec: Rec) -> Result<()> {
+        rec.dropped = Some(self.plan.run);
+        self.kept(&rec);
+        self.write(&rec, None)
+    }
+
     /// An open entry the stage does not hold.
     fn missing(&mut self, rec: Rec) -> Result<()> {
         if self
@@ -1488,7 +1503,9 @@ impl Join {
             Listing::Replay(replay) => self.missing_from_replay(replay, rec),
             Listing::Expire { cutoffs } => {
                 let due = rec.dropped.zip(cutoffs[t]).is_some_and(|(d, cut)| d.at <= cut);
-                if due && self.mode(rec.rule_type) == Mode::Aggregate {
+                if self.marked_ahead(&rec) {
+                    self.mark_again(rec)
+                } else if due && self.mode(rec.rule_type) == Mode::Aggregate {
                     self.close(rec)
                 } else {
                     self.kept(&rec);
@@ -1501,7 +1518,9 @@ impl Join {
                     self.close(rec)
                 }
                 Mode::Aggregate if !(self.plan.policy_drops)(&rec) => {
-                    if rec.dropped.is_none() && !self.seen_after_listing(&rec) {
+                    if self.marked_ahead(&rec) {
+                        self.mark_again(rec)
+                    } else if rec.dropped.is_none() && !self.seen_after_listing(&rec) {
                         let mut marked = rec;
                         marked.seen = self.pinned_seen(&marked);
                         marked.dropped = Some(self.plan.run);
@@ -2211,6 +2230,7 @@ mod tests {
                 replayed_listing: None,
                 policy_drops: Box::new(move |r: &Rec| policy_drops(&r.key, policy)),
                 stored_line: None,
+                wrong_after: i64::MAX,
             };
             let mut join = Join::start(&self.fs, Path::new(STAGING), self.view.clone(), set, plan).unwrap();
             loop {
@@ -2931,6 +2951,7 @@ mod tests {
             replayed_listing: Some(2),
             policy_drops: Box::new(|_| false),
             stored_line: None,
+            wrong_after: i64::MAX,
         };
         let mut join = Join::start(
             &store.fs,
@@ -3149,6 +3170,7 @@ mod tests {
                     "example.stale" => LineCheck::Superseded(Box::new(was_stale())),
                     _ => LineCheck::Unknown,
                 })),
+                wrong_after: i64::MAX,
             };
             let mut join = Join::start(
                 &store.fs,
@@ -3308,6 +3330,7 @@ mod tests {
                 replayed_listing: None,
                 policy_drops: Box::new(|_| false),
                 stored_line: None,
+                wrong_after: i64::MAX,
             };
             // Materialized path
             let set_a = staged_set(
@@ -3408,6 +3431,7 @@ mod tests {
                 replayed_listing: None,
                 policy_drops: Box::new(|_| false),
                 stored_line: None,
+                wrong_after: i64::MAX,
             },
         )
         .unwrap();
@@ -3512,6 +3536,7 @@ mod tests {
                 replayed_listing: None,
                 policy_drops: Box::new(|_| false),
                 stored_line: None,
+                wrong_after: i64::MAX,
             },
         )
         .unwrap();
@@ -3560,6 +3585,7 @@ mod tests {
                 replayed_listing: None,
                 policy_drops: Box::new(|_| false),
                 stored_line: None,
+                wrong_after: i64::MAX,
             },
         )
         .unwrap();
@@ -3679,6 +3705,7 @@ mod tests {
             replayed_listing: None,
             policy_drops: Box::new(|_| false),
             stored_line: None,
+            wrong_after: i64::MAX,
         }
     }
 
