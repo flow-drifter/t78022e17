@@ -40,6 +40,24 @@ fn regex_alternatives_do_not_copy_the_growing_class() {
 }
 
 #[test]
+fn nested_groups_keep_no_copy_of_what_they_hold() {
+    let groups = |open: usize, inner: &str, after: &str| {
+        format!(
+            "{}{inner}{}",
+            "(?:".repeat(open),
+            format!("{after})").repeat(open)
+        )
+    };
+    // A sequence that grows by one in each group, and a class.
+    for pattern in [
+        groups(400, &"^".repeat(1_500), "^"),
+        groups(400, &"a|b|".repeat(500), ""),
+    ] {
+        within_bytes(8 * 1024 * 1024, || goregex::translate(&pattern)).unwrap();
+    }
+}
+
+#[test]
 fn rewrite_attribution_does_not_clone_survivors_per_exception() {
     let values: Vec<_> = (0..256)
         .map(|i| parse_dnsrewrite(&format!("10.1.0.{i}")).unwrap())
