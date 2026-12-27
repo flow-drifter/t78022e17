@@ -41,12 +41,10 @@ fuzz_target!(|data: &[u8]| {
     let qname = validator::parse_name("www.example.com").unwrap();
     for qtype in [RecordType::A, RecordType::DS] {
         let q = validator::question(&qname, qtype);
-        let v = rt.block_on(validator::validate(
+        let v = rt.block_on(validator::validate_logged(
             &shared,
-            Subject::Logged {
-                query: q.clone(),
-                wire: data,
-            },
+            q.clone(),
+            data,
             1_700_000_000,
         ));
         let _ = v.retry();
