@@ -507,6 +507,8 @@ struct Piece {
 /// What setup found, and the state the replays work on.
 struct Run {
     params: IngestParams,
+    /// Each profile's `$ctag` value, for the notices.
+    profile_tags: Vec<String>,
     feed_name: String,
     run: RunRef,
     dir: u64,
@@ -658,6 +660,7 @@ impl RebuildJob {
                 let version = store::latest_change(&tx, &feed)?
                     .map(|r| (r.version, r.updated_at))
                     .unwrap_or((None, None));
+                let profile_tags = store::profile_tags(&tx)?;
                 tx.commit()?;
                 // From here on the store's rows are the rebuild's to read: a merge or a fold
                 // that finishes now drops its result (`maintain::publish`).
@@ -671,10 +674,12 @@ impl RebuildJob {
                     prev,
                     params,
                     version,
+                    profile_tags,
                 )))
             })
             .await?;
-        let Some((row, why, run_id, segs, (replays, unread), prev, params, version)) = found else {
+        let Some((row, why, run_id, segs, (replays, unread), prev, params, version, profile_tags)) = found
+        else {
             return Ok(false);
         };
         self.guard.set_run(run_id);
@@ -686,6 +691,7 @@ impl RebuildJob {
         let salvager = Salvager::start(reg.fs(), &reg.staging(), files, tmp.path());
         self.run = Some(Run {
             params,
+            profile_tags,
             feed_name: def.name.clone(),
             run: RunRef {
                 id: u64::try_from(run_id)?,
@@ -751,8 +757,7 @@ impl RebuildJob {
                 Some(replay.blob.clone()),
                 ingest::Reading {
                     params: replay.parse.apply_to(&run.params),
-                    // Its notices are not kept.
-                    tags: Vec::new(),
+                    tags: run.profile_tags.clone(),
                     // What a replayed listing, import, or earlier download gives back was seen
                     // when that run read it.
                     run_time: jiff::Timestamp::from_microsecond(match replay.listing {
