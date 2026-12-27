@@ -2271,14 +2271,21 @@ pub fn end_pins(tx: &Transaction<'_>, edge: &str, have: &Have, now: &str) -> rus
     let Some(fetched) = have.fetched.as_deref() else {
         return Ok(0);
     };
-    let seq: Option<i64> = tx
+    let seq: Option<i64> = match tx
         .query_row(
             "SELECT served_seq FROM edge_manifests WHERE manifest_id = ?1 AND edge_id = ?2",
             params![fetched, edge],
             |r| r.get(0),
         )
-        .ok()
-        .flatten();
+        .optional()
+    {
+        Ok(seq) => seq.flatten(),
+        // The pins it would end stay until the edge's next report. The edge's status matters more.
+        Err(e) => {
+            tracing::warn!(edge, error = %e, "cannot read which manifest the edge fetched; the pins that would end with it stay for now");
+            None
+        }
+    };
     // An ETag may recur after a rollback. Only a receipt matching a
     // current pin on this edge can retire earlier release versions.
     if let Some(receipt) = have.release_receipt {

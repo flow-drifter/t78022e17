@@ -573,21 +573,11 @@ pub async fn record_pending(
                 claimed_name = excluded.claimed_name",
             params![key, addr, now, claimed],
         )?;
-        if let Some(share) = addr.as_deref().and_then(share_of) {
-            // The list holds at most MAX_PENDING + 1 rows here, so reading it is cheap.
-            let mut st = c.prepare(
-                "SELECT key_sha256, addr FROM edge_pending ORDER BY last_seen DESC, key_sha256",
-            )?;
-            let same: Vec<String> = st
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?
-                .filter_map(Result::ok)
-                .filter(|(_, a)| a.as_deref().and_then(share_of) == Some(share))
-                .map(|(k, _)| k)
-                .collect();
-            drop(st);
-            for k in same.iter().skip(MAX_PENDING_PER_ADDR) {
-                c.execute("DELETE FROM edge_pending WHERE key_sha256 = ?1", [k])?;
-            }
+        // Without it, the limit on the whole list below still holds.
+        if let Some(share) = addr.as_deref().and_then(share_of)
+            && let Err(e) = trim_share(c, share)
+        {
+            tracing::warn!(error = %e, "cannot trim the pending edge keys of an address");
         }
         c.execute(
             "DELETE FROM edge_pending WHERE key_sha256 IN (
@@ -597,6 +587,26 @@ pub async fn record_pending(
         Ok::<_, CoreError>(())
     })
     .await
+}
+
+/// Keeps the newest [`MAX_PENDING_PER_ADDR`] pending keys from `share`.
+fn trim_share(c: &rusqlite::Connection, share: std::net::IpAddr) -> rusqlite::Result<()> {
+    // The list holds at most MAX_PENDING + 1 rows here, so reading it is cheap.
+    let mut st =
+        c.prepare("SELECT key_sha256, addr FROM edge_pending ORDER BY last_seen DESC, key_sha256")?;
+    let mut rows = st.query([])?;
+    let mut same: Vec<String> = Vec::new();
+    while let Some(r) = rows.next()? {
+        // An address that isn't text belongs to no share.
+        let addr = r.get_ref(1)?.as_str_or_null().ok().flatten();
+        if addr.and_then(share_of) == Some(share) {
+            same.push(r.get(0)?);
+        }
+    }
+    for k in same.iter().skip(MAX_PENDING_PER_ADDR) {
+        c.execute("DELETE FROM edge_pending WHERE key_sha256 = ?1", [k])?;
+    }
+    Ok(())
 }
 
 /// The share a stored source address belongs to.
@@ -993,5 +1003,28 @@ mod tests {
             .count();
         assert_eq!(from_host, MAX_PENDING_PER_ADDR);
         assert!(list.iter().any(|p| p.key == other));
+
+        // An address that isn't text stops neither limit.
+        db.write(|c| {
+            c.execute(
+                "UPDATE edge_pending SET addr = CAST(x'ff' AS TEXT) WHERE addr = '192.0.2.1'",
+                [],
+            )
+            .map_err(CoreError::from)
+        })
+        .await
+        .unwrap();
+        let fp = picket_api::ids::fingerprint_spki(b"one more");
+        record_pending(&db, &Arc::default(), &fp, Some("2001:db8:1:2::1".into()), None)
+            .await
+            .unwrap();
+        let rows: i64 = db
+            .read(|c| {
+                c.query_row("SELECT count(*) FROM edge_pending", [], |r| r.get(0))
+                    .map_err(CoreError::from)
+            })
+            .await
+            .unwrap();
+        assert_eq!(usize::try_from(rows).unwrap(), MAX_PENDING_PER_ADDR + 1);
     }
 }

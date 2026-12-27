@@ -20,7 +20,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::Context;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use super::archive::{self, Kind, Limits, Manifest, Refusal, Unpacked, diagnostic_id};
 
@@ -112,7 +112,7 @@ fn validate_in(
                 [&f.path],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .ok();
+            .optional()?;
         match got {
             Some((size, b3)) if crate::util::nonneg(size) == f.size && hex::encode(&b3) == f.blake3 => {}
             Some(_) => return Err(invalid(format!("data/{} doesn't match the manifest", f.path))),
@@ -327,7 +327,7 @@ fn index_rows(c: &Connection, index_path: &Path, entries: u64) -> Result<(), Ref
             for f in files {
                 let got: Option<(i64, Vec<u8>)> = look
                     .query_row(params![dir, f.file], |r| Ok((r.get(0)?, r.get(1)?)))
-                    .ok();
+                    .optional()?;
                 match got {
                     Some((size, b3))
                         if crate::util::nonneg(size) == f.bytes && hex::encode(&b3) == f.blake3 => {}
@@ -562,5 +562,49 @@ mod tests {
         c.execute_batch("CREATE TRIGGER sqliteXtrigger AFTER INSERT ON ui_account BEGIN SELECT 1; END;")
             .unwrap();
         assert!(matches!(same_schema(&c), Err(Refusal::Invalid(_))));
+    }
+
+    /// A row of the index that can't be read says nothing about the backup; one that isn't there, or
+    /// holds something else, does.
+    #[test]
+    fn a_key_set_file_that_cannot_be_looked_up_is_no_verdict_on_the_backup() {
+        let d = tempfile::tempdir().unwrap();
+        let file = crate::store::keys::FileRow {
+            file: "f".into(),
+            kind: "names".into(),
+            bytes: 1,
+            records: 1,
+            blake3: "00".into(),
+            checked_at: None,
+        };
+        for (n, size, name, invalid) in [
+            (0, "1", "f", None),
+            (1, "2", "f", Some(true)),
+            (2, "1", "another", Some(true)),
+            (3, "'x'", "f", Some(false)),
+        ] {
+            let index = d.path().join(format!("{n}"));
+            Connection::open(&index)
+                .unwrap()
+                .execute_batch(&format!(
+                    "CREATE TABLE files (rel TEXT PRIMARY KEY, kind TEXT NOT NULL, dir INTEGER, name TEXT,
+                                         size INTEGER NOT NULL, blake3 BLOB NOT NULL);
+                     INSERT INTO files VALUES ('bundles/1/f', 'key_set_file', 1, '{name}', {size}, x'00');"
+                ))
+                .unwrap();
+            let mut c = Connection::open_in_memory().unwrap();
+            crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+            c.execute(
+                "INSERT INTO bundle_store(bundle_id, dir, files_json) VALUES ('b', 1, ?1)",
+                [serde_json::to_string(&[&file]).unwrap()],
+            )
+            .unwrap();
+            let got = match index_rows(&c, &index, 10) {
+                Ok(()) => None,
+                Err(Refusal::Invalid(_)) => Some(true),
+                Err(_) => Some(false),
+            };
+            assert_eq!(got, invalid, "size {size}, name {name}");
+        }
     }
 }
