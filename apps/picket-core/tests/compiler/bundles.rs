@@ -5507,6 +5507,186 @@ async fn patterns_two_feeds_share_are_charged_once() {
         .unwrap();
 }
 
+/// The patterns that one text makes a lookup run are limited, whatever they cost. The build, its
+/// reference, explain and replay leave out the same ones, and the alert names the feed with most of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn patterns_past_a_limit_on_a_lookups_work_are_left_out_everywhere() {
+    use picket_rules::admission::MAX_ALIKE;
+    let c = core().await;
+    manual_feed(&c, "honest", json!({})).await;
+    manual_feed(&c, "crowd", json!({})).await;
+    let lines = |from: usize, to: usize| -> String {
+        (from..to).map(|i| format!("||track{i:04}*.example^\n")).collect()
+    };
+    save(&c, "honest", &lines(0, 10)).await;
+    save(&c, "crowd", &lines(10, MAX_ALIKE)).await;
+    let feeds = json!([{"feed": "honest"}, {"feed": "crowd"}]);
+    let def = json!({"id": "lim", "name": "lim", "feeds": feeds});
+    put_entity(&c, "bundles", "lim", def).await;
+    let head = build(&c, "lim").await.unwrap();
+    assert_eq!(
+        load(&c, &head).0.patterns().patterns.len(),
+        MAX_ALIKE,
+        "just within"
+    );
+    let key = "bundle_guardrail:lim:patterns_past_limits";
+    assert!(alert(&c, key).await.is_none());
+
+    // Thirty more, one of which repeats the honest feed's, and one of too many separators.
+    let more = lines(MAX_ALIKE, MAX_ALIKE + 30);
+    let crowd = format!(
+        "{}{}{more}{}",
+        lines(10, MAX_ALIKE),
+        lines(0, 1),
+        "^001".repeat(9)
+    );
+    save(&c, "crowd", &crowd).await;
+    let head = build(&c, "lim").await.unwrap();
+    let (b, pages, files) = load(&c, &head);
+    assert_eq!(b.patterns().patterns.len(), MAX_ALIKE);
+    assert_eq!(
+        files.segment("patterns.bin"),
+        reference_head(&c, "lim").await.segment("patterns.bin")
+    );
+    let raised = alert_of(&c, key).await;
+    assert_eq!(raised.details["count"], 31);
+    assert_eq!(raised.details["feed"], "crowd");
+    assert_eq!(
+        raised.title,
+        "31 of the 1022 pattern rules of feed crowd have no effect in bundle lim"
+    );
+    let why = raised.details["why"].as_str().unwrap();
+    assert!(
+        why.starts_with("1 rule(s) with the sign ^ more than 8 times."),
+        "{why}"
+    );
+    assert!(why.contains(" 30 rule(s) like many others: "), "{why}");
+    assert_eq!(
+        raised.details["help"],
+        "Move a feed whose rules have no effect further up in the bundle, take out a list with \
+         many rules of this kind, or split the bundle. A rule with too many ^ has to be shortened."
+    );
+    let matcher = reference(&c, "lim").await;
+    for (i, blocked) in [
+        (0, true),
+        (MAX_ALIKE - 1, true),
+        (MAX_ALIKE, false),
+        (MAX_ALIKE + 29, false),
+    ] {
+        let name = format!("track{i:04}x.example");
+        let q = Q::name(&name);
+        assert_eq!(decide(&b, &pages, &q) == "block", blocked, "{name}");
+        assert_eq!(decide_ref(&matcher, &q) == "block", blocked, "{name}");
+        let (_, v) = get(&c, &format!("/bundles/lim/explain?name={name}")).await;
+        assert_eq!(v["outcome"] == "block", blocked, "{name}: {v}");
+    }
+    let entries = c.state.entries.clone();
+    c.state
+        .db
+        .read(move |db| {
+            use picket_core::logs::replay;
+            let caches = replay::ReplayCaches::new(entries);
+            let v = replay::load_version(db, &caches.entries, "lim", &head)?.unwrap();
+            let cut = caches.admission_cut(db, &v)?.unwrap();
+            let view = picket_core::compiler::source::View::new(&caches.entries, &v.spec, &v.runs);
+            let rows = view.patterns(db, 10_000, &mut 0)?.unwrap();
+            let dropped: Vec<_> = rows.iter().filter(|r| cut.drops(r)).collect();
+            assert_eq!(dropped.len(), 31);
+            assert!(dropped.iter().all(|r| r.feed == "crowd"));
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+
+    // The budget runs out after the limit is reached. A third feed repeats a pattern that is kept, one past
+    // the limit and one past the budget. Its rule for every name takes nothing of the budget.
+    let regexes: String = (0..200).map(|i| format!("/^ad{i:05}[a-z]+\\./\n")).collect();
+    save(&c, "crowd", &format!("{}{more}{regexes}", lines(10, MAX_ALIKE))).await;
+    manual_feed(&c, "late", json!({})).await;
+    let repeats = format!(
+        "{}{}/^ad00199[a-z]+\\./\n||new*.other^\n*$denyallow=other\n",
+        lines(3, 4),
+        lines(MAX_ALIKE, MAX_ALIKE + 1)
+    );
+    save(&c, "late", &repeats).await;
+    let feeds = json!([{"feed": "honest"}, {"feed": "crowd"}, {"feed": "late"}]);
+    let def = json!({"id": "lim", "name": "lim", "feeds": feeds, "pattern_budget_mib": 1});
+    put_entity(&c, "bundles", "lim", def).await;
+    let head = build(&c, "lim").await.unwrap();
+    assert_eq!(
+        load(&c, &head).2.segment("patterns.bin"),
+        reference_head(&c, "lim").await.segment("patterns.bin")
+    );
+    let matcher = reference(&c, "lim").await;
+    let (over, past) = (matcher.patterns_over_budget(), matcher.patterns_past_limits());
+    assert_eq!(past.len(), 31, "with the third feed's");
+    assert!(over.len() > 100, "{}", over.len());
+    let mut want: Vec<String> = over
+        .iter()
+        .chain(&past)
+        .map(|&i| matcher.rules()[i].key.clone())
+        .collect();
+    want.sort_unstable();
+    let entries = c.state.entries.clone();
+    let mut got = c
+        .state
+        .db
+        .read(move |db| {
+            use picket_core::logs::replay;
+            let caches = replay::ReplayCaches::new(entries);
+            let v = replay::load_version(db, &caches.entries, "lim", &head)?.unwrap();
+            let cut = caches.admission_cut(db, &v)?.unwrap();
+            let view = picket_core::compiler::source::View::new(&caches.entries, &v.spec, &v.runs);
+            let rows = view.patterns(db, 10_000, &mut 0)?.unwrap();
+            let dropped = rows.iter().filter(|r| cut.drops(r));
+            Ok::<_, anyhow::Error>(dropped.map(|r| r.rule.key.clone()).collect::<Vec<_>>())
+        })
+        .await
+        .unwrap();
+    got.sort_unstable();
+    assert_eq!(got, want);
+
+    // The alert names the feed that lost most, and doesn't say whose rules took the places: first another
+    // feed than the one that fills its own group, then two feeds together.
+    let help = "Move a feed whose rules have no effect further up in the bundle, take out a list with \
+                many rules of this kind, or split the bundle.";
+    let alike = |text: &str, from: usize, to: usize| -> String {
+        (from..to)
+            .map(|i| format!("||{text}{i:04}*.example^\n"))
+            .collect()
+    };
+    let feeds = json!([{"feed": "honest"}, {"feed": "crowd"}, {"feed": "late"}]);
+    let def = json!({"id": "lim", "name": "lim", "feeds": feeds});
+    put_entity(&c, "bundles", "lim", def).await;
+    for (honest, crowd, late, title) in [
+        (
+            lines(0, MAX_ALIKE),
+            alike("banner", 0, MAX_ALIKE + 2),
+            lines(MAX_ALIKE, MAX_ALIKE + 3),
+            "3 of the 3 pattern rules of feed late have no effect in bundle lim, and 2 of other feeds",
+        ),
+        (
+            lines(0, 400),
+            lines(400, MAX_ALIKE + 5),
+            String::new(),
+            "5 of the 605 pattern rules of feed crowd have no effect in bundle lim",
+        ),
+    ] {
+        save(&c, "honest", &honest).await;
+        save(&c, "crowd", &crowd).await;
+        save(&c, "late", &late).await;
+        build(&c, "lim").await.unwrap();
+        let raised = alert_of(&c, key).await;
+        assert_eq!(raised.title, title);
+        assert_eq!(raised.details["help"], help);
+    }
+
+    // It ends with the patterns.
+    save(&c, "crowd", &lines(400, MAX_ALIKE)).await;
+    build(&c, "lim").await.unwrap();
+    assert!(!is_open(&alert_of(&c, key).await));
+}
+
 /// The limit on patterns counts one that two feeds list once, as the bundle holds it. More than the
 /// limit of different ones still refuse the build.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

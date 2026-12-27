@@ -91,8 +91,8 @@ pub const DEFAULT_BUDGET: usize = picket_rules::matcher::REGEX_CACHE_BUDGET;
 /// Upper bound for a published bundle, independent of activation memory checks.
 pub const MAX_BUDGET: usize = 1024 << 20;
 /// Most entries in one file: 64 Ki, six times the count at which core warns (10k patterns). Those
-/// without a shortcut run on every query, so the cap bounds the work of one query: that many times a
-/// name's length by a rule's, at worst. Their costs bound the RAM. The
+/// without a shortcut run on every query, and the compiler keeps far fewer of them
+/// ([`picket_rules::admission`]). Their costs bound the RAM. The
 /// writer refuses to write more (core then raises an alert for the bundle) rather than drop some
 /// the reference would run. Policy bound (owner to confirm).
 pub const MAX_ENTRIES: usize = 64 * 1024;
@@ -144,6 +144,8 @@ pub enum PatternFate {
     TooLarge,
     /// Past the memory budget: dropped (core raises `bundle_guardrail`).
     OverBudget,
+    /// Past a limit on what a lookup runs: dropped (core raises `bundle_guardrail`).
+    PastLimit,
 }
 
 /// The reference matcher's admission decision for one pattern
@@ -156,6 +158,8 @@ pub enum PatternAdmit {
     OverBudget,
     /// Its regex doesn't build: dropped.
     TooLarge,
+    /// Past a limit on what a lookup runs ([`picket_rules::admission`]): dropped.
+    PastLimit,
     /// Not decided by an admission (patterns matching every text, regex-less ones, and callers
     /// without a budget): the writer costs a regex itself and admits it by the reference's rule,
     /// like every written entry ([`build`]).
@@ -294,6 +298,7 @@ pub fn build(inputs: &[PatternInput], budget: usize) -> Result<BuiltPatterns, Pa
             Ok((built, cost))
         };
         let decided: Result<((Built, usize), usize), PatternFate> = match (p.admit, &p.spec.form) {
+            (PatternAdmit::PastLimit, _) => Err(PatternFate::PastLimit),
             (_, PatternForm::All) => Ok(((Built::All, 0), 0)),
             (PatternAdmit::OverBudget, _) => Err(PatternFate::OverBudget),
             (PatternAdmit::TooLarge, _) => Err(PatternFate::TooLarge),

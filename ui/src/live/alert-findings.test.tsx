@@ -771,6 +771,25 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
         sample: ["/bad-regex-[0-9]+/"],
       },
     });
+    const guardrailLimits = makeDetail({
+      id: 139,
+      kind: "bundle_guardrail",
+      type: "operational",
+      area: "lists",
+      bundle: "b-main",
+      title: "3 of the 40 pattern rules of feed f-block have no effect in bundle b-main",
+      details: {
+        warning: "patterns_past_limits",
+        bundle: "b-main",
+        count: 5,
+        feed: "f-block",
+        feed_count: 3,
+        feed_patterns: 40,
+        why: "5 are so general that every lookup would have to try them.",
+        help: "Move a feed whose rules have no effect further up in the bundle.",
+        sample: ["a*b*c^"],
+      },
+    });
     const guardrailShards = makeDetail({
       id: 137,
       kind: "bundle_guardrail",
@@ -794,6 +813,7 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
             guardrailCancel.alert,
             guardrailPatterns.alert,
             guardrailShards.alert,
+            guardrailLimits.alert,
             guardrailMajor.alert,
           ],
           next_cursor: null,
@@ -805,6 +825,7 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
       { method: "GET", path: "/alerts/134", body: guardrailPsl },
       { method: "GET", path: "/alerts/135", body: guardrailCancel },
       { method: "GET", path: "/alerts/136", body: guardrailPatterns },
+      { method: "GET", path: "/alerts/139", body: guardrailLimits },
       { method: "GET", path: "/alerts/137", body: guardrailShards },
       { method: "GET", path: "/alerts/138", body: guardrailMajor },
       {
@@ -901,6 +922,13 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
     expect(screen.getByText("38 MiB")).toBeInTheDocument();
     expect(screen.getByText("48 MiB")).toBeInTheDocument();
     expect(screen.getByText("/bad-regex-[0-9]+/")).toBeInTheDocument();
+
+    cleanup();
+    renderLive("/alerts/139");
+    expect(await screen.findByText("f-block (3 of 40)")).toBeInTheDocument();
+    expect(screen.getByText("5 are so general that every lookup would have to try them.")).toBeInTheDocument();
+    expect(screen.getByText("Move a feed whose rules have no effect further up in the bundle.")).toBeInTheDocument();
+    expect(screen.getByText("a*b*c^")).toBeInTheDocument();
 
     cleanup();
     renderLive("/alerts/137");

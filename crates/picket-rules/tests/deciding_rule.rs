@@ -10,6 +10,7 @@
 use std::net::{IpAddr, Ipv4Addr};
 
 use jiff::Timestamp;
+use picket_rules::admission::MAX_ALIKE;
 use picket_rules::badfilter::{ScanLimits, left_out_exceptions_within};
 use picket_rules::flags::Level;
 use picket_rules::formats::{DomainsAs, Format, ParseConfig, parse_lines};
@@ -242,23 +243,33 @@ fn each_block_has_its_exception_among_many() {
     }
 }
 
-/// Tens of thousands of blocks and exceptions of one text, each with a condition of its own: a pair of
-/// them each would be a billion.
+/// Tens of thousands of blocks and exceptions of one name, each with a condition of its own: a pair of
+/// them each would be a billion. A bundle holds fewer of one wildcard.
 #[test]
 fn many_blocks_and_exceptions_of_one_text() {
-    let numbered = |prefix: &str| -> Vec<String> {
-        (0..30_000)
-            .map(|i| format!("{prefix}||a*.example^$denyallow=n{i}.test"))
-            .collect()
-    };
-    let lines = [numbered(""), numbered("@@"), vec!["@@||a*.example^".to_string()]].concat();
-    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let rules = adblock(&lines);
-    let feeds = vec![0; rules.len()];
-    let r = BundleMatcher::by_feed(BundlePurpose::Block, rules, &feeds).match_dotted("a.example", &A);
-    assert_eq!(r.outcome, Outcome::Exception);
-    let last = Some(lines.len() - 1);
-    assert_eq!(r.matches.iter().filter(|m| m.by == last).count(), 30_000);
+    for (text, blocks) in [("||a.example^", 30_000), ("||a*.example^", MAX_ALIKE)] {
+        let numbered = |prefix: &str, n: usize| -> Vec<String> {
+            (0..n)
+                .map(|i| format!("{prefix}{text}$denyallow=n{i}.test"))
+                .collect()
+        };
+        let lines = [
+            numbered("", blocks),
+            numbered("@@", 30_000),
+            vec![format!("@@{text}")],
+        ]
+        .concat();
+        let rules = adblock(&lines);
+        let feeds = vec![0; rules.len()];
+        let r = BundleMatcher::by_feed(BundlePurpose::Block, rules, &feeds).match_dotted("a.example", &A);
+        assert_eq!(r.outcome, Outcome::Exception);
+        let last = Some(lines.len() - 1);
+        assert_eq!(
+            r.matches.iter().filter(|m| m.by == last).count(),
+            blocks,
+            "{text}"
+        );
+    }
 }
 
 /// A `$badfilter` rule may list the clients in another order.

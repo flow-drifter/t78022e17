@@ -1793,7 +1793,7 @@ mod tests {
         let entries = testkit::memory(&c).unwrap();
         let patterns = |prefix: &str| -> Vec<String> {
             (0..2000)
-                .map(|i| format!("||{prefix}{i}x*.pattern.test^"))
+                .map(|i| format!("||{prefix}{i}x*.n{i}.pattern.test^"))
                 .collect()
         };
         seed(&c, &entries, "first-feed", &patterns("p"));
@@ -1844,12 +1844,12 @@ mod tests {
         assert_eq!(ev.matcher_builds, 2, "one matcher per changed bundle");
         // A matching name reuses the same matchers, and the second bundle still decides.
         let (o, winner) = ev
-            .ladder(&profile, &name("q7xyz.pattern.test"), 1, PreviewStage::Query)
+            .ladder(&profile, &name("q7xyz.n7.pattern.test"), 1, PreviewStage::Query)
             .unwrap();
         assert_eq!(o, Outcome::Block);
         let winner = winner.unwrap();
         assert_eq!(winner.bundle, "second");
-        assert_eq!(winner.matches[0].rule, "||q7x*.pattern.test^");
+        assert_eq!(winner.matches[0].rule, "||q7x*.n7.pattern.test^");
         assert_eq!(ev.matcher_builds, 2);
         // Every call still shows its stage, including the reused provider-scope decisions.
         let scoped: Vec<_> = ev

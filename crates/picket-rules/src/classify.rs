@@ -2400,7 +2400,7 @@ mod tests {
             !r.spec.matches_nothing,
             "/* normalises to ^ and matches everything"
         );
-        assert!(r.pattern_spec().unwrap().is_charged());
+        assert!(r.pattern_spec().unwrap().takes_place());
         assert_ne!(rule("^$dnstype=A"), r, "distinct identities");
         assert!(matches!(
             one("^"),

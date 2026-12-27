@@ -203,6 +203,7 @@ fn past_budget(view: &View<'_>, compiler: &Compiler, patterns: &[Row]) -> HashSe
         .iter()
         .chain(&admission.too_large)
         .copied()
+        .chain(admission.past_limits.iter().map(|p| p.0))
         .collect()
 }
 

@@ -41,6 +41,7 @@ use picket_api::logs::{BundleVersion, ColdShardVersion, Versions};
 use picket_bundle::hash::KeyHash;
 use picket_bundle::head::Head;
 use picket_rules::adguard::{MatchTarget, URL_PREFIX, shortcut_present};
+use picket_rules::admission::{Decision, is_limited};
 use picket_rules::badfilter::cancels;
 use picket_rules::compile::KeyValue;
 use picket_rules::exclusion::is_local_exception;
@@ -549,11 +550,10 @@ impl FeedPatterns {
     }
 }
 
-/// True when the reference matcher's pattern admission costs `rule`'s pattern `p` (picket-rules'
-/// `pattern_entry`, and a pattern that doesn't match everything or nothing): the patterns
-/// a compile can leave out past the budget.
+/// True when the reference matcher's pattern admission decides `rule`'s pattern `p` (picket-rules'
+/// `pattern_entry`, and a pattern that doesn't match nothing): the patterns a compile can leave out.
 fn admission_costed(purpose: picket_rules::BundlePurpose, rule: &Rule, p: &PatternSpec) -> bool {
-    is_pattern(purpose, false, rule) && p.is_charged()
+    is_pattern(purpose, false, rule) && p.takes_place()
 }
 
 /// The rows of each feed's patterns at its member's position, the `$badfilter` rules on them included,
@@ -575,29 +575,32 @@ fn placed(runs: &[(u32, Arc<FeedPatterns>)]) -> (Vec<Row>, Vec<Option<&PatternSp
     rows.into_iter().unzip()
 }
 
-/// The first costed pattern a version's compile left out as over the pattern budget
-/// ([`ReplayCaches::admission_cut`]), in admission order: the exceptions in bundle order, then the
-/// other patterns.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The costed patterns a version's compile left out ([`ReplayCaches::admission_cut`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AdmissionCut {
-    /// The cut came among the exceptions (every other pattern is left out too).
-    pub exceptions: bool,
-    /// The pattern at the cut (its member's position).
-    pub at: OrderKey,
-    /// The patterns past the cut that repeat one before it ([`pattern_copies`]): each one's member
-    /// position and entry id.
+    /// Where the pattern budget ran out, in admission order: whether among the exceptions (every other
+    /// pattern is left out too), and the pattern there (its member's position).
+    at: Option<(bool, OrderKey)>,
+    /// The patterns past the cut that are kept, those for every name and those that repeat one before it
+    /// ([`pattern_copies`]): each one's member position and entry id.
     kept: HashSet<(u32, i64)>,
+    /// The patterns past a limit on what a lookup runs ([`picket_rules::admission`]), as in `kept`.
+    past_limits: HashSet<(u32, i64)>,
 }
 
 impl AdmissionCut {
     /// True when the compile left out `row`, a costed pattern.
     pub fn drops(&self, row: &Row) -> bool {
-        self.is_past(row) && !self.kept.contains(&(row.order.position, row.entry_id))
+        let id = (row.order.position, row.entry_id);
+        self.past_limits.contains(&id) || self.is_past(row) && !self.kept.contains(&id)
     }
 
     fn is_past(&self, row: &Row) -> bool {
-        match (self.exceptions, row.rule.is_exception()) {
-            (true, true) | (false, false) => row.order >= self.at,
+        let Some((exceptions, at)) = &self.at else {
+            return false;
+        };
+        match (*exceptions, row.rule.is_exception()) {
+            (true, true) | (false, false) => row.order >= *at,
             (true, false) => true,
             (false, true) => false,
         }
@@ -941,7 +944,7 @@ impl CandKey {
     }
 }
 
-/// Where a version's pattern budget ran out; `None`: it didn't.
+/// The patterns a version's compile left out; `None`: none.
 type CachedCut = Option<Arc<AdmissionCut>>;
 
 /// A version's exceptions by feed; `None`: its feeds act as one list.
@@ -1201,9 +1204,9 @@ impl ReplayCaches {
         c
     }
 
-    /// Where the compile of pattern version `v` started leaving patterns out as over the pattern
-    /// budget, if it did: the compiler admits patterns as picket-rules' reference matcher does
-    /// over the whole bundle ([`picket_rules::matcher::pattern_admission`] under picket-bundle's
+    /// What the compile of pattern version `v` left out as over the pattern budget or past a limit on
+    /// what a lookup runs, if anything: the compiler admits patterns as picket-rules' reference matcher does
+    /// over the whole bundle ([`picket_rules::admission::Admission`] under picket-bundle's
     /// budget: the exceptions in bundle order, then the other patterns in bundle order (#153
     /// §6.7), each costed and kept while the total fits; at the first that doesn't, it and every
     /// later costed pattern in that order are dropped, but for one that repeats a pattern kept),
@@ -1220,7 +1223,7 @@ impl ReplayCaches {
             return Ok(cut);
         }
         let purpose = spec::rules_action(v.spec.purpose);
-        let limit = picket_rules::matcher::pattern_admission_limit(v.head.pattern_budget);
+        let mut admission = picket_rules::admission::Admission::new(v.head.pattern_budget);
         let view = View::new(&self.entries, &v.spec, &v.runs);
         let mut feeds: Vec<(&Member, i64)> = view
             .feeds()
@@ -1241,42 +1244,52 @@ impl ReplayCaches {
             (!(isolates && is_local_exception(&row.rule)) && admission_costed(purpose, &row.rule, p))
                 .then_some((row, p))
         };
-        let mut used = 0usize;
-        let mut cut: Option<AdmissionCut> = None;
-        'rounds: for exceptions in [true, false] {
+        let id = |r: &Row| (r.order.position, r.entry_id);
+        let mut cut = AdmissionCut::default();
+        for exceptions in [true, false] {
             for i in (0..rows.len()).filter(|i| !copies.contains_key(i)) {
                 let Some((row, p)) = charged(i) else { continue };
                 if row.rule.is_exception() != exceptions {
                     continue;
                 }
-                let cost = match &p.form {
+                let cost = || match &p.form {
                     PatternForm::Regex(source) => self.cost_of(source),
                     _ => picket_rules::matcher::pattern_cost(p),
                 };
-                let Some(cost) = cost else {
-                    continue;
-                };
-                if used.saturating_add(cost) > limit {
-                    cut = Some(AdmissionCut {
-                        exceptions,
-                        at: row.order.clone(),
-                        kept: HashSet::new(),
-                    });
-                    break 'rounds;
+                match admission.decide(p, is_limited(purpose, &row.rule), cost) {
+                    // One for every name, which is never over the budget.
+                    Decision::Kept(_) if cut.at.is_some() => {
+                        cut.kept.insert(id(row));
+                    }
+                    Decision::Kept(_) | Decision::TooLarge => {}
+                    Decision::PastLimit(_) => {
+                        cut.past_limits.insert(id(row));
+                    }
+                    Decision::OverBudget => {
+                        cut.at.get_or_insert_with(|| (exceptions, row.order.clone()));
+                    }
                 }
-                used = used.saturating_add(cost);
             }
         }
-        if let Some(cut) = &mut cut {
-            let past = |i: &usize| rows.get(*i).is_some_and(|r| cut.is_past(r));
-            let kept = copies.iter().filter(|(i, first)| past(i) && !past(first));
-            cut.kept = kept
-                .filter_map(|(i, _)| rows.get(*i).map(|r| (r.order.position, r.entry_id)))
-                .collect();
+        // One that repeats another is decided as that one.
+        for (row, first) in copies
+            .iter()
+            .filter_map(|(i, f)| Some((rows.get(*i)?, rows.get(*f)?)))
+        {
+            if cut.past_limits.contains(&id(first)) {
+                cut.past_limits.insert(id(row));
+            } else if cut.is_past(row) && !cut.drops(first) {
+                cut.kept.insert(id(row));
+            }
         }
-        let cut = cut.map(Arc::new);
+        let cut = (cut != AdmissionCut::default()).then(|| Arc::new(cut));
         // Each entry with the free places of its table.
-        let bytes = cut.as_ref().map_or(0, |c| c.kept.len().saturating_mul(32));
+        let bytes = cut.as_ref().map_or(0, |c| {
+            c.kept
+                .len()
+                .saturating_add(c.past_limits.len())
+                .saturating_mul(32)
+        });
         if let Ok(mut m) = self.admissions.lock() {
             m.insert(k, cut.clone(), bytes.saturating_add(1024));
         }

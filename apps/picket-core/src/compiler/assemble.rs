@@ -56,8 +56,10 @@ use picket_bundle::writer::{
     Blob, ColdBaseWriter, DeltaTarget, HotBaseWriter, KeyChange, ShardBase, ip_base, ip_delta, key_delta,
 };
 use picket_bundle::{FORMAT, Value};
+use picket_rules::admission::{Decision, WorkLimit, is_limited};
 use picket_rules::compile::Part;
 use picket_rules::exclusion::is_local_exception;
+use picket_rules::rule::PatternForm;
 use serde_json::json;
 
 use super::BuildCx;
@@ -272,11 +274,12 @@ pub struct PatternPass {
 /// unbuildable patterns separately since more budget cannot restore them.
 pub struct Admitting {
     purpose: picket_rules::BundlePurpose,
-    limit: usize,
+    decisions: picket_rules::admission::Admission,
+    /// Past the budget: what a larger one would keep.
+    unbounded: Option<picket_rules::admission::Admission>,
     /// The round: exceptions (`false`), then the other patterns (`true`).
     blocks: bool,
     next: usize,
-    used: usize,
     estimated_bytes: Option<u64>,
     remaining_tail: usize,
     adm: picket_rules::matcher::PatternAdmission,
@@ -286,18 +289,13 @@ impl Admitting {
     pub fn new(purpose: picket_rules::BundlePurpose, budget: usize) -> Admitting {
         Admitting {
             purpose,
-            limit: picket_rules::matcher::pattern_admission_limit(budget),
+            decisions: picket_rules::admission::Admission::new(budget),
+            unbounded: None,
             blocks: false,
             next: 0,
-            used: 0,
             estimated_bytes: Some(0),
             remaining_tail: ESTIMATE_TAIL,
-            adm: picket_rules::matcher::PatternAdmission {
-                resident: Vec::new(),
-                copies: Vec::new(),
-                over_budget: Vec::new(),
-                too_large: Vec::new(),
-            },
+            adm: Default::default(),
         }
     }
 
@@ -336,11 +334,11 @@ impl Admitting {
                 continue;
             }
             let Some(spec) = r.pattern_spec() else { continue };
-            if !spec.is_charged() {
+            if !spec.takes_place() {
                 continue;
             }
-            let full = !self.adm.over_budget.is_empty();
-            if full {
+            // Past the budget only what a larger one would keep is still of interest.
+            if self.decisions.is_full() && !matches!(spec.form, PatternForm::All) {
                 if self.remaining_tail == 0 {
                     self.estimated_bytes = None;
                     self.adm.over_budget.push(i);
@@ -349,17 +347,28 @@ impl Admitting {
                 self.remaining_tail -= 1;
             }
             costed += 1;
-            let Some(cost) = picket_rules::matcher::pattern_cost(&spec) else {
-                self.adm.too_large.push(i);
-                continue;
-            };
-            self.estimated_bytes = self.estimated_bytes.and_then(|n| n.checked_add(cost as u64));
-            if full || self.used.saturating_add(cost) > self.limit {
-                self.adm.over_budget.push(i);
-                continue;
+            let cost = || picket_rules::matcher::pattern_cost(&spec);
+            let limited = is_limited(self.purpose, r);
+            let mut decision = self.decisions.decide(&spec, limited, cost);
+            let mut needs = decision;
+            if decision == Decision::OverBudget {
+                let unbounded = self
+                    .unbounded
+                    .get_or_insert_with(|| self.decisions.without_budget());
+                needs = unbounded.decide(&spec, limited, cost);
+                if needs == Decision::TooLarge {
+                    decision = needs;
+                }
             }
-            self.used = self.used.saturating_add(cost);
-            self.adm.resident.push((i, cost));
+            if let Decision::Kept(cost) = needs {
+                self.estimated_bytes = self.estimated_bytes.and_then(|n| n.checked_add(cost as u64));
+            }
+            match decision {
+                Decision::Kept(cost) => self.adm.resident.push((i, cost)),
+                Decision::OverBudget => self.adm.over_budget.push(i),
+                Decision::TooLarge => self.adm.too_large.push(i),
+                Decision::PastLimit(limit) => self.adm.past_limits.push((i, limit)),
+            }
         }
         self.blocks && self.next >= len
     }
@@ -369,6 +378,7 @@ impl Admitting {
         self.adm.resident.sort_by_key(|r| r.0);
         self.adm.over_budget.sort_unstable();
         self.adm.too_large.sort_unstable();
+        self.adm.past_limits.sort_unstable();
         self.adm.with_copies(copies)
     }
 }
@@ -493,14 +503,12 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
                     })
                     .collect();
                 let mappings = crate::util::sat_i64(view.host_mappings(c)?);
-                let over: Vec<String> = compiled
-                    .admission
-                    .over_budget
-                    .iter()
-                    .filter_map(|i| compiled.rows.get(*i))
-                    .take(5)
-                    .map(|r| crate::util::sanitize_for_message(&r.order.key, 1024))
-                    .collect();
+                let over = LeftOut::of(&compiled.rows, &compiled.admission.over_budget);
+                let past: Vec<usize> = compiled.admission.past_limits.iter().map(|p| p.0).collect();
+                let past = (
+                    LeftOut::of(&compiled.rows, &past),
+                    Advice::of(&compiled.admission),
+                );
                 let large: Vec<String> = compiled
                     .admission
                     .too_large
@@ -516,7 +524,8 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
                     counts,
                     bad,
                     mappings,
-                    (compiled.admission.over_budget.len(), over),
+                    over,
+                    past,
                     (compiled.admission.too_large.len(), large),
                 ))
             })();
@@ -536,7 +545,7 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
             .await?;
         ctx.findings.major_sites = found.unwrap_or_default();
     }
-    let (inputs, classes, count, counts, bad, mappings, over, large) = res?;
+    let (inputs, classes, count, counts, bad, mappings, over, (past, advice), large) = res?;
     ctx.counts.badfiltered += counts.badfiltered;
     ctx.counts.entity_refused += counts.entity_refused;
     ctx.counts.suppressors = counts.suppressors;
@@ -574,6 +583,16 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
     );
     f.condition(k, s);
     let notice = pattern_condition(f, &b, ctx.spec.pattern_budget, used, estimate, over);
+    let (k, s) = super::guard::aggregate(
+        &b,
+        "patterns_past_limits",
+        past.count > 0,
+        past.without_effect(&b),
+        past.details(json!({
+            "count": past.count, "sample": past.sample, "why": advice.why, "help": advice.help,
+        })),
+    );
+    f.condition(k, s);
     let (k, s) = super::guard::aggregate(
         &b,
         "patterns_too_large",
@@ -617,6 +636,117 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
     Ok(())
 }
 
+/// The patterns that a build leaves out for one reason.
+#[derive(Default)]
+struct LeftOut {
+    count: usize,
+    /// The first few.
+    sample: Vec<String>,
+    /// The feed that has most of them, how many, and how many patterns it has in all.
+    most: Option<(String, usize, usize)>,
+}
+
+impl LeftOut {
+    /// `ids`: their places in `rows`, the bundle's patterns.
+    fn of(rows: &[Row], ids: &[usize]) -> LeftOut {
+        let left_out = || ids.iter().filter_map(|i| rows.get(*i));
+        let mut feeds: BTreeMap<&str, usize> = BTreeMap::new();
+        for r in left_out() {
+            *feeds.entry(&r.feed).or_default() += 1;
+        }
+        let most = feeds.into_iter().max_by_key(|(_, n)| *n).map(|(feed, n)| {
+            let own = |r: &&Row| r.feed == feed && (!r.rule.is_badfilter() || r.rule.is_rewrite());
+            (feed.to_string(), n, rows.iter().filter(own).count())
+        });
+        LeftOut {
+            count: ids.len(),
+            sample: left_out()
+                .take(5)
+                .map(|r| crate::util::sanitize_for_message(&r.order.key, 1024))
+                .collect(),
+            most,
+        }
+    }
+
+    /// For the end of an alert's title.
+    fn whose(&self) -> String {
+        self.most.as_ref().map_or(String::new(), |(feed, n, all)| {
+            format!(", {n} of the {all} of feed {feed}")
+        })
+    }
+
+    /// The title of an alert about rules that a limit leaves out.
+    fn without_effect(&self, bundle: &str) -> String {
+        let Some((feed, n, all)) = &self.most else {
+            return String::new();
+        };
+        let others = match self.count - n {
+            0 => String::new(),
+            others => format!(", and {others} of other feeds"),
+        };
+        let has = if *n == 1 { "has" } else { "have" };
+        format!("{n} of the {all} pattern rules of feed {feed} {has} no effect in bundle {bundle}{others}")
+    }
+
+    /// An alert's details with the feed.
+    fn details(&self, mut details: serde_json::Value) -> serde_json::Value {
+        if let Some((feed, n, all)) = &self.most {
+            details["feed"] = json!(feed);
+            details["feed_count"] = json!(n);
+            details["feed_patterns"] = json!(all);
+        }
+        details
+    }
+}
+
+/// Why a limit leaves rules out, and what can be done, in words.
+#[derive(Default)]
+struct Advice {
+    why: String,
+    help: String,
+}
+
+impl Advice {
+    fn of(admission: &picket_rules::matcher::PatternAdmission) -> Advice {
+        use picket_rules::admission::{MAX_ALIKE, MAX_SEPARATORS};
+        let mut counts: BTreeMap<WorkLimit, usize> = BTreeMap::new();
+        for (_, limit) in &admission.past_limits {
+            *counts.entry(*limit).or_default() += 1;
+        }
+        let why = counts.iter().map(|(limit, n)| match limit {
+            WorkLimit::Separators => format!(
+                "{n} rule(s) with the sign ^ more than {MAX_SEPARATORS} times. It stands for a character such as / or :, \
+                 and so many in one rule make lookups slow."
+            ),
+            WorkLimit::Unfiltered => format!(
+                "{n} rule(s) so general, like a*b*c^, that every lookup would have to try them. A bundle takes \
+                 {MAX_ALIKE} of those."
+            ),
+            WorkLimit::Alike => format!(
+                "{n} rule(s) like many others: the longest part of their text starts with the same characters. A \
+                 lookup of a name with these characters would have to try them all, so a bundle takes {MAX_ALIKE}."
+            ),
+        });
+        let why = why.collect::<Vec<_>>().join(" ");
+
+        // Which feeds have the places can differ for each group of rules, so it names none.
+        let mut help = Vec::new();
+        if counts.keys().any(|limit| *limit != WorkLimit::Separators) {
+            help.push(
+                "Move a feed whose rules have no effect further up in the bundle, take out a list \
+                 with many rules of this kind, or split the bundle.",
+            );
+        }
+        if counts.contains_key(&WorkLimit::Separators) {
+            help.push("A rule with too many ^ has to be shortened.");
+        }
+        Advice {
+            why,
+            help: help.join(" "),
+        }
+    }
+}
+
 /// Report the matcher's admission cost, independent of the loaded segment's RAM.
 fn pattern_condition(
     findings: &mut super::guard::Findings,
@@ -624,9 +754,10 @@ fn pattern_condition(
     budget: usize,
     used: usize,
     estimate: Option<u64>,
-    (dropped, sample): (usize, Vec<String>),
+    left_out: LeftOut,
 ) -> Option<super::PatternNotice> {
     use picket_rules::matcher::pattern_admission_limit;
+    let dropped = left_out.count;
     let limit = pattern_admission_limit(budget);
     let key = super::guard::aggregate_key(bundle, "patterns_over_budget");
     if dropped == 0 && (used as u64) * 5 < (limit as u64) * 4 {
@@ -645,7 +776,10 @@ fn pattern_condition(
     let (severity, title) = if dropped > 0 {
         (
             crate::alerts::Severity::Critical,
-            format!("Bundle {bundle} omitted {dropped} pattern(s) over its pattern budget"),
+            format!(
+                "Bundle {bundle} omitted {dropped} pattern(s) over its pattern budget{}",
+                left_out.whose()
+            ),
         )
     } else {
         (
@@ -653,11 +787,11 @@ fn pattern_condition(
             format!("Bundle {bundle} used {used_percent:.1}% of its pattern allowance"),
         )
     };
-    let details = json!({
-        "bundle": bundle, "warning": "patterns_over_budget", "count": dropped, "sample": sample,
+    let details = left_out.details(json!({
+        "bundle": bundle, "warning": "patterns_over_budget", "count": dropped, "sample": left_out.sample,
         "budget_mib": budget_mib, "allowance_bytes": limit, "admitted_bytes": used,
         "used_percent": used_percent, "minimum_mib": minimum, "recommended_mib": recommended_mib,
-    });
+    }));
     let alert = crate::alerts::RaiseSpec::new("bundle_guardrail", severity, key.clone(), title, details)
         .bundle(bundle.to_owned());
     findings.condition(key, Some(alert));
@@ -2600,14 +2734,24 @@ mod tests {
         let mib = 1 << 20;
         let budget = 5 * mib;
         let threshold = 3 * mib;
-        assert!(pattern_condition(&mut findings, "b", budget, threshold - 1, None, (0, vec![])).is_none());
+        assert!(
+            pattern_condition(
+                &mut findings,
+                "b",
+                budget,
+                threshold - 1,
+                None,
+                LeftOut::default()
+            )
+            .is_none()
+        );
         let warning = pattern_condition(
             &mut findings,
             "b",
             budget,
             threshold,
             Some(threshold as u64),
-            (0, vec![]),
+            LeftOut::default(),
         )
         .unwrap();
         assert_eq!(warning.used_percent, 80.0);
@@ -2615,12 +2759,21 @@ mod tests {
         let alert = findings.conditions[&key].as_ref().unwrap();
         assert_eq!(alert.severity, Severity::Warning);
         assert_eq!(alert.details["minimum_mib"], 4);
-        let critical =
-            pattern_condition(&mut findings, "b", budget, 0, None, (1, vec!["example".into()])).unwrap();
+        let over = LeftOut {
+            count: 1,
+            sample: vec!["example".into()],
+            most: Some(("list".into(), 1, 3)),
+        };
+        let critical = pattern_condition(&mut findings, "b", budget, 0, None, over).unwrap();
         assert_eq!(critical.recommended_mib, None);
         let alert = findings.conditions[&key].as_ref().unwrap();
         assert_eq!(alert.severity, Severity::Critical);
         assert!(alert.details["minimum_mib"].is_null());
+        assert!(
+            alert.title.ends_with("budget, 1 of the 3 of feed list"),
+            "{}",
+            alert.title
+        );
     }
 
     fn prev_head_with(shards: &[IpShardId]) -> Head {

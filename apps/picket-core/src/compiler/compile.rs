@@ -727,10 +727,20 @@ mod tests {
                 lines.push(format!("@@/[a-z]{{{}}}y[0-9]{{1,{}}}/", 2 + i % 30, 1 + i % 20));
             }
         }
+        // More that start alike than a bundle holds, some twice, and exceptions among them.
+        for i in 0..1100 {
+            let exception = if i % 100 == 99 { "@@" } else { "" };
+            lines.push(format!("{exception}||banner{i:04}*.example^"));
+            if i % 90 == 0 {
+                lines.push(format!("||banner{:04}*.example^", 1099 - i));
+            }
+        }
+        // Exceptions that start alike, which no limit leaves out.
+        lines.extend((0..1100).map(|i| format!("@@||excused{i:04}*.example^")));
         let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
         let r = rows(&refs);
         let rules: Vec<Rule> = r.iter().map(|x| x.rule.clone()).collect();
-        for (budget, per) in [(1 << 20, 3usize), (64 << 10, 7), (32 << 20, 1000), (4 << 10, 1)] {
+        for (budget, per) in [(2 << 20, 3usize), (64 << 10, 7), (32 << 20, 1000), (4 << 10, 1)] {
             let want = pattern_admission(BundlePurpose::Block, &rules, budget);
             let mut a = super::super::assemble::Admitting::new(BundlePurpose::Block, budget);
             let copies = pattern_copies(BundlePurpose::Block, false, &rules, &resolve(&rules));
@@ -738,9 +748,12 @@ mod tests {
             let got = a.finish(&copies);
             assert_eq!(got.resident, want.resident, "budget {budget}");
             assert_eq!(got.copies, want.copies, "budget {budget}");
-            assert_eq!(got.copies.is_empty(), budget < 1 << 20, "budget {budget}");
+            assert_eq!(got.copies.is_empty(), budget < 2 << 20, "budget {budget}");
             assert_eq!(got.over_budget, want.over_budget, "budget {budget}");
             assert_eq!(got.too_large, want.too_large, "budget {budget}");
+            assert_eq!(got.past_limits, want.past_limits, "budget {budget}");
+            assert_eq!(got.past_limits.is_empty(), budget < 32 << 20, "budget {budget}");
+            assert!(got.past_limits.iter().all(|&(i, _)| !rules[i].is_exception()));
             // No exception is over the budget while a block pattern is resident.
             let over_allow = got.over_budget.iter().any(|&i| rules[i].is_exception());
             let resident_block = got.resident.iter().any(|&(i, _)| !rules[i].is_exception());
