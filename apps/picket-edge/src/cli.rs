@@ -639,8 +639,9 @@ fn print_cleanup_applied(
     );
 }
 
-const DISMISS_IN_CORE: &str = "Check in UniFi that they are gone, delete this edge in Core, then dismiss \
-     them on Core's Networks page.";
+/// Not advice for everyone: an edge that goes on, or is linked to another Core by now, stays registered.
+const DISMISS_IN_CORE: &str = "If you are removing this edge from Core: check in UniFi that they are gone, \
+     delete the edge in Core, then dismiss any that Core's Networks page still lists.";
 
 async fn cleanup_unifi(
     common: &Common,
@@ -685,17 +686,15 @@ async fn cleanup_unifi(
         match told {
             Ok(None)
                 if report.tracked_nat_to_delete.is_empty() && report.tracked_nat_already_gone.is_empty() => {}
-            Ok(None) => println!(
-                "This edge lost its record of the rules it reported to Core, so Core may go on listing them \
-                 as cleanup. {DISMISS_IN_CORE}"
-            ),
+            Ok(None) => {
+                println!("This edge has no record of having reported these rules to Core. {DISMISS_IN_CORE}")
+            }
             Ok(Some(0)) => println!("Told Core that this edge's NAT rules are gone."),
             Ok(Some(n)) => println!(
                 "Core still lists {n} NAT rule(s) of this edge that weren't proven gone. {DISMISS_IN_CORE}"
             ),
             Err(e) => eprintln!(
-                "WARNING: couldn't tell Core which NAT rules are gone: {}. Core goes on listing them as \
-                 cleanup. {DISMISS_IN_CORE}",
+                "WARNING: couldn't tell Core which NAT rules are gone: {}. {DISMISS_IN_CORE}",
                 diag::cap_chain(&e)
             ),
         }
@@ -872,7 +871,7 @@ pub async fn setup(
     }
     if admin::edge_answers(&common.socket()) {
         // edge.json is read at start.
-        println!("picket-edge is running: restart it to use the new pin.");
+        println!("picket-edge is running: restart it to use the new settings.");
     }
     if ssd.is_some() {
         println!("{SSD_DIR_NEXT}");
