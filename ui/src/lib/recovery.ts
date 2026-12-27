@@ -13,9 +13,12 @@ export function offlineCommand(container: boolean, command: string, args = ""): 
     : `sudo -u picket-core picket-core ${run}`;
 }
 
-/** Writes to the data directory: Core's user can write there, also in a container, and nobody else can read it. */
+/**
+ * Writes to the data directory: Core's user can write there, also in a container, and nobody else can read it. The
+ * reader's own shell fills in the time, before `sudo` or `docker` runs, so that every backup has a new name.
+ */
 export const offlineBackupCommand = (container: boolean) =>
-  offlineCommand(container, "backup", " --output /var/lib/picket-core/backup.tar.zst");
+  offlineCommand(container, "backup", " --output /var/lib/picket-core/backup-$(date +%Y%m%d-%H%M%S).tar.zst");
 
 /** On a fresh host there is no container to stop yet: the restore must go on after `docker stop` fails. */
 export function offlineRecoveryCommand(container: boolean): string {
