@@ -539,10 +539,18 @@ pub(super) async fn act(s: &SharedState, def: &FeedDef, body: ReplayBody) -> Api
             if current(s, def).await?.state != "rejected" {
                 return refused("not_waiting", "no parser replay of this feed was rejected");
             }
-            let f = feed.clone();
-            s.db.write(move |c| Ok::<_, anyhow::Error>(forget_failure(c, &f)?))
-                .await?;
-            s.feeds.look_again(s, &feed).await;
+            // A task of its own: the writer finishes the write of a request whose client went away, and
+            // the replay must start then too.
+            let (st, f) = (s.clone(), feed.clone());
+            let again = tokio::spawn(async move {
+                let feed = f.clone();
+                st.db
+                    .write(move |c| Ok::<_, anyhow::Error>(forget_failure(c, &feed)?))
+                    .await?;
+                st.feeds.look_again(&st, &f).await;
+                Ok::<_, anyhow::Error>(())
+            });
+            again.await.map_err(anyhow::Error::from)??;
         }
     }
     Ok(current(s, def).await?)
