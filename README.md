@@ -210,7 +210,8 @@ you already trust:
 
 - **Core's key**, as the edge pins it: `picket-core identity` on core's host prints it offline;
   `picket-core init` printed it too. Interactive `picket-edge setup --core https://<core IP>:7443` shows the
-  key that answered at that address and asks before pinning it: accept it only if it matches.
+  key that answered at that address and asks before pinning it: accept it only if it matches. It
+  doesn't ask when that key is the pinned one, as after Core's address changed.
 - **Unattended provisioning**: `picket-edge setup --core <url> --core-key SHA256:…` pins the
   fingerprint you pass without connecting first. The edge then refuses any core that presents
   another key.
@@ -222,6 +223,10 @@ you already trust:
 - **The edge's key**, as core pins it: `picket-edge key` on the edge (its own console or SSH
   session) prints it, and `setup` prints it at the end. Register it through `POST /api/ui/v1/edges`. A waiting entry's name and address
   are what the connecting device claims, so approve by fingerprint, never by name.
+
+[Moving Core, or linking an edge to another Core](docs/moving-core.md) says what to do when Core gets
+another address or machine, and how to change to another Core. Linking a gateway to another Core stops
+its DNS filtering, and may stop DNS, until that Core has its UniFi controller and profiles.
 
 ## Secrets
 
