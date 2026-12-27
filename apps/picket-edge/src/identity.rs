@@ -12,6 +12,7 @@
 use std::os::fd::OwnedFd;
 
 use anyhow::{Context, Result, anyhow, bail};
+use picket_api::files::MissingFile as _;
 use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PublicKeyData};
 use rustls_pki_types::pem::PemObject;
 use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -167,27 +168,29 @@ fn issue(dir: &OwnedFd, key: &KeyPair, name: &str) -> Result<Identity> {
     build(key, cert.der().clone())
 }
 
+/// The bytes of `name` in `dir`; `Ok(None)` only when there is no such file.
+fn read_optional(dir: &OwnedFd, name: &str, max: u64) -> Result<Option<Vec<u8>>> {
+    let read = fsutil::read_at_bounded(dir, name, max).missing_as_none();
+    Ok(read
+        .map_err(|e| anyhow!("{name}: {}", crate::diag::cap(e)))?
+        .map(|(b, _)| b))
+}
+
 fn read_key(dir: &OwnedFd) -> Result<Option<KeyPair>> {
-    match fsutil::read_at_bounded(dir, KEY_FILE, MAX_PEM) {
-        Ok((b, _)) => {
-            let text = String::from_utf8(b).map_err(|_| anyhow!("key.pem isn't text"))?;
-            let key = KeyPair::from_pem(&text).map_err(|e| anyhow!("key.pem: {e}"))?;
-            if !key.is_compatible(&rcgen::PKCS_ED25519) {
-                bail!("key.pem isn't an Ed25519 key");
-            }
-            Ok(Some(key))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(anyhow!("key.pem: {}", crate::diag::cap(e))),
+    let Some(b) = read_optional(dir, KEY_FILE, MAX_PEM)? else {
+        return Ok(None);
+    };
+    let text = String::from_utf8(b).map_err(|_| anyhow!("key.pem isn't text"))?;
+    let key = KeyPair::from_pem(&text).map_err(|e| anyhow!("key.pem: {e}"))?;
+    if !key.is_compatible(&rcgen::PKCS_ED25519) {
+        bail!("key.pem isn't an Ed25519 key");
     }
+    Ok(Some(key))
 }
 
 fn read_cert(dir: &OwnedFd) -> Result<Option<CertificateDer<'static>>> {
-    match fsutil::read_at_bounded(dir, CERT_FILE, MAX_PEM) {
-        Ok((b, _)) => Ok(CertificateDer::from_pem_slice(&b).ok()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(anyhow!("cert.pem: {}", crate::diag::cap(e))),
-    }
+    let b = read_optional(dir, CERT_FILE, MAX_PEM)?;
+    Ok(b.and_then(|b| CertificateDer::from_pem_slice(&b).ok()))
 }
 
 fn build(key: &KeyPair, cert_der: CertificateDer<'static>) -> Result<Identity> {
@@ -245,15 +248,12 @@ pub struct SecretsKeys {
 /// Reads one key file: `Ok(None)` when it doesn't exist; `Err` when it can't be read or isn't a
 /// key (never quoting its bytes).
 fn read_secrets_key(dir: &OwnedFd, name: &str) -> Result<Option<picket_api::envelope::KeyPair>> {
-    match fsutil::read_at_bounded(dir, name, MAX_SECRETS_KEY) {
-        Ok((b, _)) => {
-            let k = picket_api::envelope::KeyPair::from_bytes(&b)
-                .map_err(|_| anyhow!("{name} isn't a valid hybrid secrets key"))?;
-            Ok(Some(k))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(anyhow!("{name}: {}", crate::diag::cap(e))),
-    }
+    let Some(b) = read_optional(dir, name, MAX_SECRETS_KEY)? else {
+        return Ok(None);
+    };
+    let k = picket_api::envelope::KeyPair::from_bytes(&b)
+        .map_err(|_| anyhow!("{name} isn't a valid hybrid secrets key"))?;
+    Ok(Some(k))
 }
 
 fn write_secrets_key(dir: &OwnedFd, name: &str, k: &picket_api::envelope::KeyPair) -> Result<()> {

@@ -23,6 +23,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use picket_api::files::MissingFile as _;
 
 /// The first bytes of every SQLite database file.
 pub const SQLITE_HEADER: &[u8; 16] = b"SQLite format 3\0";
@@ -169,12 +170,10 @@ pub fn committed_using(path: &Path, extra: &[PathBuf]) -> Result<Committed> {
 /// The length of a file beside the database: `None` when missing; a side "file" that isn't a
 /// regular file counts as content (`u64::MAX`), so it is never taken for empty.
 fn side_len(p: &Path) -> Result<Option<u64>> {
-    match std::fs::symlink_metadata(p) {
-        Ok(m) if m.is_file() => Ok(Some(m.len())),
-        Ok(_) => Ok(Some(u64::MAX)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("stat {}", p.display())),
-    }
+    let meta = std::fs::symlink_metadata(p)
+        .missing_as_none()
+        .with_context(|| format!("stat {}", p.display()))?;
+    Ok(meta.map(|m| if m.is_file() { m.len() } else { u64::MAX }))
 }
 
 /// A page size from its header field (1 stands for 65536), when SQLite could have written it.

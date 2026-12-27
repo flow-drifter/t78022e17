@@ -45,6 +45,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
+use picket_api::files::MissingFile as _;
 use picket_api::time::{SignedDuration, Timestamp};
 
 use crate::fsutil;
@@ -728,18 +729,15 @@ const MAX_RANGES: usize = 64;
 
 pub(crate) fn removals(dir: &Path) -> io::Result<Option<Vec<RemovedRange>>> {
     let fd = fsutil::open_dir_nofollow(dir)?;
-    match fsutil::read_at_bounded(&fd, REMOVED, BLOCK) {
-        Ok((bytes, meta)) => {
-            check_owner_mode(&meta, REMOVED)?;
-            let ranges: Vec<RemovedRange> = serde_json::from_slice(&bytes)?;
-            if ranges.len() > MAX_RANGES || ranges.iter().any(|(lo, hi)| lo > hi) {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            Ok(Some(ranges))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+    let Some((bytes, meta)) = fsutil::read_at_bounded(&fd, REMOVED, BLOCK).missing_as_none()? else {
+        return Ok(None);
+    };
+    check_owner_mode(&meta, REMOVED)?;
+    let ranges: Vec<RemovedRange> = serde_json::from_slice(&bytes)?;
+    if ranges.len() > MAX_RANGES || ranges.iter().any(|(lo, hi)| lo > hi) {
+        return Err(io::ErrorKind::InvalidData.into());
     }
+    Ok(Some(ranges))
 }
 
 fn record_removal(dir: &Path, range: Option<RemovedRange>) -> io::Result<()> {

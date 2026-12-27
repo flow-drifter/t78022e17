@@ -24,6 +24,7 @@ pub mod edge_config;
 pub mod edge_limits;
 #[cfg(feature = "envelope")]
 pub mod envelope;
+pub mod files;
 pub use picket_helper_api::helper;
 pub use picket_helper_api::names as name_reader;
 pub mod histogram;
