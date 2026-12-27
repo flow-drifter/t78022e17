@@ -991,6 +991,39 @@ fn is_placeholder_hostkey_fingerprint(fp: &str) -> bool {
             .all(|c| c == b"bad0")
 }
 
+/// The fingerprint the controller gives for a device's host key, if it is a real one.
+fn controller_fingerprint(given: Option<&str>) -> Option<&str> {
+    given.filter(|fp| !is_placeholder_hostkey_fingerprint(fp))
+}
+
+/// The keys in `ssh-keyscan`'s output, each as its type and data. Comments and lines without a key are
+/// left out.
+fn scanned_keys(stdout: &str) -> Vec<String> {
+    let key = |line: &str| {
+        let line = line.trim();
+        if line.starts_with('#') {
+            return None;
+        }
+        let mut parts = line.split_whitespace();
+        let _host = parts.next()?;
+        let key_type = parts.next()?;
+        let key_data = parts.next()?;
+        Some(format!("{key_type} {key_data}"))
+    };
+    stdout.lines().filter_map(key).collect()
+}
+
+/// The scanned `keys` to pin. With a fingerprint from the controller (`wanted`), only those it fits, never
+/// the device's other ones; `fingerprints` are then those of each key. Without one, all of them: the first
+/// contact is trusted once the neighbour table confirms the device's MAC.
+fn keys_to_pin(keys: Vec<String>, fingerprints: &[Vec<String>], wanted: Option<&str>) -> Vec<String> {
+    let Some(wanted) = wanted else { return keys };
+    keys.into_iter()
+        .zip(fingerprints)
+        .filter_map(|(key, own)| fingerprint_matches(wanted, own).then_some(key))
+        .collect()
+}
+
 /// Reads `/proc/net/arp` as a fast fallback for immediate post-probe IPv4 -> MAC resolution on Linux.
 fn read_proc_arp_mac(ip: Ipv4Addr) -> Option<String> {
     let text = std::fs::read_to_string("/proc/net/arp").ok()?;
@@ -1150,7 +1183,8 @@ async fn verify_live_authority_and_device(edge: &Edge, target: &ApGuardTarget) -
 /// 1. Scans the host's public keys with `ssh-keyscan` (sends no credentials and populates ARP).
 /// 2. Verifies the gateway's L2 neighbor table / ARP maps `target.ip` to `target.mac` (fail-closed).
 /// 3. If the controller provides a real (non-`ba:d0:...` placeholder) `x_ssh_hostkey_fingerprint`,
-///    requires an exact cryptographic match and pins ONLY the matching key line(s).
+///    requires an exact cryptographic match and pins ONLY the matching key line(s). Without one, all
+///    scanned keys are pinned ([`keys_to_pin`]).
 /// 4. Pins the verified host key(s) in `known_hosts` under `HostKeyAlias=picket-ap-<mac12>-<device_id>`
 ///    so every subsequent authenticated SSH command runs with `StrictHostKeyChecking=yes`.
 async fn ensure_verified_host_key(
@@ -1183,50 +1217,29 @@ async fn ensure_verified_host_key(
             crate::diag::truncate(String::from_utf8_lossy(&out.stderr).trim(), 200)
         );
     }
-    let key_lines: Vec<String> = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                return None;
-            }
-            let mut parts = trimmed.split_whitespace();
-            let _host = parts.next()?;
-            let key_type = parts.next()?;
-            let key_data = parts.next()?;
-            Some(format!("{key_type} {key_data}"))
-        })
-        .collect();
-    if key_lines.is_empty() {
+    let keys = scanned_keys(&String::from_utf8_lossy(&out.stdout));
+    if keys.is_empty() {
         bail!("ssh-keyscan returned no host keys for {}", target.ip);
     }
 
     // Always verify L2 neighbor MAC mapping for the target IP before trusting scanned keys.
     verify_neighbor_mac(edge, target.ip, &target.mac)?;
 
-    // When the controller provides a real (non-placeholder) SSH host key fingerprint, enforce it
-    // and pin ONLY the matching key line(s) so unverified peer algorithms are never trusted.
-    let lines_to_pin = if let Some(ref fp) = live_dev.x_ssh_hostkey_fingerprint
-        && !is_placeholder_hostkey_fingerprint(fp)
-    {
-        let mut matched_lines = Vec::new();
-        for line in &key_lines {
-            let observed = key_fingerprints(line).await?;
-            if fingerprint_matches(fp, &observed) {
-                matched_lines.push(line.clone());
-            }
+    let wanted = controller_fingerprint(live_dev.x_ssh_hostkey_fingerprint.as_deref());
+    let mut fingerprints = Vec::new();
+    if wanted.is_some() {
+        for key in &keys {
+            fingerprints.push(key_fingerprints(key).await?);
         }
-        if matched_lines.is_empty() {
-            bail!(
-                "SSH host key for AP {} ({}) does not match controller x_ssh_hostkey_fingerprint",
-                target.mac,
-                target.ip
-            );
-        }
-        matched_lines
-    } else {
-        key_lines
-    };
+    }
+    let lines_to_pin = keys_to_pin(keys, &fingerprints, wanted);
+    if lines_to_pin.is_empty() {
+        bail!(
+            "SSH host key for AP {} ({}) does not match controller x_ssh_hostkey_fingerprint",
+            target.mac,
+            target.ip
+        );
+    }
 
     blocking(|| upsert_known_host_alias(known_hosts, &target.mac, alias, &lines_to_pin))?;
     Ok(())
@@ -2900,6 +2913,75 @@ mod tests {
             "SHA256:AbCdEf123456",
             &["SHA256:abcdef123456".to_owned()]
         ));
+    }
+
+    #[test]
+    fn scanned_host_keys_are_read_from_the_lines_that_hold_one() {
+        let out = "# 192.0.2.7:22 SSH-2.0-dropbear\n\
+                   192.0.2.7 ssh-ed25519 AAAAed\n\
+                   \n  \n\
+                   192.0.2.7\n\
+                   192.0.2.7 ssh-rsa\n\
+                   \t192.0.2.7\tssh-rsa  AAAArsa a comment\r\n\
+                   \x20 #192.0.2.7 ssh-rsa AAAAno";
+        assert_eq!(scanned_keys(out), ["ssh-ed25519 AAAAed", "ssh-rsa AAAArsa"]);
+        for none in ["", "\n", "# only a comment\n", "192.0.2.7 ssh-rsa\n"] {
+            assert_eq!(scanned_keys(none), Vec::<String>::new(), "{none:?}");
+        }
+    }
+
+    /// With a real fingerprint from the controller only the key that has it is pinned. Without one, or with
+    /// UniFi's placeholder, all scanned keys are: trusting the first contact is on purpose.
+    #[test]
+    fn the_keys_to_pin_follow_the_controllers_fingerprint() {
+        const MD5: &str = "11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00";
+        const OTHER: &str = "00:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00";
+        let keys = ["ssh-ed25519 AAAAed", "ssh-rsa AAAArsa"]
+            .map(str::to_owned)
+            .to_vec();
+        let own = |md5: &str, sha256: &str| vec![format!("MD5:{md5}"), format!("SHA256:{sha256}")];
+        let fingerprints = [own(OTHER, "EdEd"), own(MD5, "RsaRsa")];
+        let pinned = |given: Option<&str>| {
+            let wanted = controller_fingerprint(given);
+            keys_to_pin(keys.clone(), &fingerprints, wanted)
+        };
+        let placeholder = "ba:d0:ba:d0:ba:d0:ba:d0:ba:d0:ba:d0:ba:d0:ba:d0";
+        for none in [
+            None,
+            Some(""),
+            Some("  "),
+            Some(placeholder),
+            Some("BAD0BAD0BAD0BAD0BAD0BAD0BAD0BAD0"),
+        ] {
+            assert_eq!(pinned(none), keys, "{none:?}");
+        }
+        // Their own fingerprints aren't read then.
+        assert_eq!(keys_to_pin(keys.clone(), &[], None), keys);
+        let md5 = format!("MD5:{MD5}");
+        for rsa in [
+            MD5,
+            &md5,
+            &MD5.to_uppercase(),
+            "SHA256:RsaRsa",
+            "SHA256:RsaRsa=",
+            "RsaRsa",
+        ] {
+            assert_eq!(pinned(Some(rsa)), keys[1..], "{rsa}");
+        }
+        assert_eq!(pinned(Some("SHA256:EdEd")), keys[..1]);
+        for other in [
+            "22:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00",
+            "SHA256:rsarsa",
+            "SHA256:",
+            "x",
+        ] {
+            assert_eq!(pinned(Some(other)), Vec::<String>::new(), "{other}");
+        }
+        // A key whose fingerprints couldn't be told is never pinned against one.
+        assert_eq!(
+            keys_to_pin(keys.clone(), &[vec![], vec![]], Some(MD5)),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
