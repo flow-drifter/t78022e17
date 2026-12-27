@@ -1155,11 +1155,8 @@ impl BundleMatcher {
         }
         let mut keyed = Vec::new();
         self.keyed_cands(labels, text, &mut keyed);
-        for c in keyed {
-            if !cands.iter().any(|x| x.rule == c.rule) {
-                cands.push(c);
-            }
-        }
+        let by_range: HashSet<usize> = cands.iter().map(|c| c.rule).collect();
+        cands.extend(keyed.into_iter().filter(|c| !by_range.contains(&c.rule)));
         let exempt = self.local.as_ref().and_then(|l| l.addresses.get(&ip));
         self.push_patterns(exempt, &mut cands);
         self.pattern_cands(text, &mut cands);
@@ -1276,6 +1273,8 @@ impl BundleMatcher {
         let mut url = String::with_capacity(URL_PREFIX.len().saturating_add(text.len()));
         url.push_str(URL_PREFIX);
         url.push_str(text);
+        // The texts whose exceptions are added: a list can have many blocks and exceptions of one text.
+        let mut lifted: HashSet<(Kind, &str)> = HashSet::new();
         for pi in self.indexed_patterns(&url) {
             let Some(p) = self.patterns.get(pi) else { continue };
             if !shortcut_present(p.spec.shortcut.as_deref(), text) || self.left_out.contains(&p.rule) {
@@ -1309,7 +1308,9 @@ impl BundleMatcher {
             };
             if hit {
                 let Some(r) = self.rules.get(p.rule) else { continue };
-                if let Some(l) = &self.local {
+                if let Some(l) = &self.local
+                    && lifted.insert((r.kind, &r.key))
+                {
                     self.push_patterns(l.texts.get(&(r.kind, r.key.clone())), out);
                 }
                 let applying = r.flags.exact().union(r.flags.subs_as_exact());
@@ -1424,11 +1425,26 @@ impl BundleMatcher {
                     .is_some_and(|r| r.is_exception() && !r.is_rewrite())
             });
             active = Vec::with_capacity(others.len());
+            let index = ExceptionIndex::of(self, local, &exceptions);
+            // Blocks that differ only in their conditions or their spelling have one exception.
+            let mut known: HashMap<_, Option<&Cand>> = HashMap::new();
             for b in others {
-                let by = exceptions
-                    .iter()
-                    .filter(|e| self.exempts(local, e, &b, labels, text));
-                match best_of(by, &rank_of) {
+                let Some(br) = rules.get(b.rule) else { continue };
+                let cut = local.cuts.get(&b.rule);
+                let alike = (
+                    local.feeds.get(b.rule),
+                    br.kind,
+                    &br.key,
+                    br.flags,
+                    br.is_rewrite(),
+                    b.how,
+                    cut,
+                );
+                let by = *known.entry(alike).or_insert_with(|| {
+                    let by = index.near(br).iter().copied();
+                    best_of(by.filter(|e| self.exempts(local, e, &b, labels, text)), &rank_of)
+                });
+                match by {
                     None => active.push(b),
                     Some(e) => {
                         matches.push(mk_by(&b, Role::Overridden(OverriddenBy::Exception), Some(e.rule)));
@@ -1675,6 +1691,62 @@ impl BundleMatcher {
             Outcome::Block | Outcome::Rewrite(_) | Outcome::HostMapping(_) => Outcome::InScope,
             _ => Outcome::None,
         }
+    }
+}
+
+/// The exceptions among a value's candidates that can cancel a block, for one look at each block: a list
+/// can have thousands of both that match one name.
+struct ExceptionIndex<'a> {
+    /// Of those that differ in nothing a block compares, the first.
+    distinct: Vec<&'a Cand>,
+    /// Those with the text of a wildcard or regular expression, which no other cancels.
+    of_text: HashMap<(Kind, &'a str), Vec<&'a Cand>>,
+}
+
+impl<'a> ExceptionIndex<'a> {
+    /// `exceptions`: in the order of the rules.
+    fn of(matcher: &'a BundleMatcher, local: &Local, exceptions: &'a [Cand]) -> ExceptionIndex<'a> {
+        let mut index = ExceptionIndex {
+            distinct: Vec::new(),
+            of_text: HashMap::new(),
+        };
+        let mut seen = HashSet::new();
+        for e in exceptions {
+            let Some(r) = matcher.rules.get(e.rule) else {
+                continue;
+            };
+            // One with a condition cancels no block, nor does one that a `$badfilter` rule touches.
+            if r.spec.has_restriction() || matcher.effects.get(e.rule) != Some(&BadfilterEffect::Kept) {
+                continue;
+            }
+            let texts: Vec<(Kind, &str)> = lifted_patterns(r).collect();
+            // The last tells a network rule from a host rule, which ranks lower.
+            let id = (
+                local.feeds.get(e.rule),
+                texts.clone(),
+                r.flags,
+                e.how,
+                e.depth,
+                r.spec.pattern.is_none(),
+            );
+            if !seen.insert(id) {
+                continue;
+            }
+            index.distinct.push(e);
+            for text in texts.into_iter().filter(|(kind, _)| kind.is_pattern()) {
+                index.of_text.entry(text).or_default().push(e);
+            }
+        }
+        index
+    }
+
+    /// The exceptions that may cancel `block`.
+    fn near(&self, block: &'a Rule) -> &[&'a Cand] {
+        if !block.kind.is_pattern() {
+            return &self.distinct;
+        }
+        let of_text = self.of_text.get(&(block.kind, block.key.as_str()));
+        of_text.map_or(&[], Vec::as_slice)
     }
 }
 

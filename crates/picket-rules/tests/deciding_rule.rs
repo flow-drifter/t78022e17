@@ -174,6 +174,93 @@ fn the_deciding_exception_of_a_feed() {
     assert_eq!(roles(&r), [(0, excepted), (1, Role::Decisive)]);
 }
 
+/// Many blocks and exceptions of a feed at one name: each block has the exception it would have if it met
+/// them one at a time.
+#[test]
+fn each_block_has_its_exception_among_many() {
+    let lines = [
+        "||a.example^",
+        "||A.example^",
+        "||a.example^$~script",
+        "||a.example^$dnstype=A",
+        "||a.example^$denyallow=x.test",
+        "||a.example^$important",
+        "||example^$denyallow=y.test",
+        "|a.example^",
+        "a.example",
+        "||a*.example^",
+        "||a*.example^$~script",
+        "||a*.example^$dnstype=A",
+        "||a*e^",
+        "/^a\\.ex/",
+        "/^a\\.ex/$dnstype=A",
+        "@@||a.example^$dnstype=A",
+        "@@||A.example^$~script",
+        "@@||a.example^",
+        "@@||example^",
+        "@@|a.example^",
+        "@@||a.example^|",
+        "@@||a*.example^$~script",
+        "@@||a*.example^",
+        "@@||a*e^",
+        "@@/^a\\.ex/",
+        "@@/^a\\.ex/$important",
+        "@@||a.example^$important",
+        "@@||a.example^$~image",
+        "@@||a.example^$~image,badfilter",
+    ];
+    let all = adblock(&lines);
+    let exceptions = lines.iter().position(|l| l.starts_with("@@")).unwrap();
+    assert_eq!(all.len(), lines.len());
+    // The block `b`, given the exceptions `with`: the one that cancels it.
+    let by = |feeds: &dyn Fn(usize) -> usize, b: usize, with: &[usize]| {
+        // The last cancels an exception, whichever others there are.
+        let ids: Vec<usize> = [b].iter().chain(with).copied().chain([all.len() - 1]).collect();
+        let rules = ids.iter().map(|&i| all[i].clone()).collect();
+        let feeds: Vec<usize> = ids.iter().map(|&i| feeds(i)).collect();
+        let r = BundleMatcher::by_feed(BundlePurpose::Block, rules, &feeds).match_dotted("a.example", &A);
+        let m = *r.matches.iter().find(|m| m.rule == 0).unwrap();
+        m.by.map(|e| ids[e])
+    };
+    let one = |_: usize| 0usize;
+    let two = |i: usize| i % 2;
+    for feeds in [&one as &dyn Fn(usize) -> usize, &two] {
+        let numbers: Vec<usize> = (0..all.len()).map(feeds).collect();
+        let m = BundleMatcher::by_feed(BundlePurpose::Block, all.clone(), &numbers);
+        let r = m.match_dotted("a.example", &A);
+        let mut cancelled = 0;
+        for (b, line) in lines.iter().enumerate().take(exceptions) {
+            let want = (exceptions..all.len() - 1).fold(None, |best: Option<usize>, e| {
+                let with: Vec<usize> = best.into_iter().chain([e]).collect();
+                by(feeds, b, &with)
+            });
+            let got = r.matches.iter().find(|m| m.rule == b).unwrap();
+            assert_eq!(got.by, want, "{line}");
+            cancelled += usize::from(want.is_some());
+        }
+        assert!(cancelled > 5, "{cancelled}");
+    }
+}
+
+/// Tens of thousands of blocks and exceptions of one text, each with a condition of its own: a pair of
+/// them each would be a billion.
+#[test]
+fn many_blocks_and_exceptions_of_one_text() {
+    let numbered = |prefix: &str| -> Vec<String> {
+        (0..30_000)
+            .map(|i| format!("{prefix}||a*.example^$denyallow=n{i}.test"))
+            .collect()
+    };
+    let lines = [numbered(""), numbered("@@"), vec!["@@||a*.example^".to_string()]].concat();
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let rules = adblock(&lines);
+    let feeds = vec![0; rules.len()];
+    let r = BundleMatcher::by_feed(BundlePurpose::Block, rules, &feeds).match_dotted("a.example", &A);
+    assert_eq!(r.outcome, Outcome::Exception);
+    let last = Some(lines.len() - 1);
+    assert_eq!(r.matches.iter().filter(|m| m.by == last).count(), 30_000);
+}
+
 /// A `$badfilter` rule may list the clients in another order.
 #[test]
 fn a_badfilter_rule_lists_its_clients_in_any_order() {
