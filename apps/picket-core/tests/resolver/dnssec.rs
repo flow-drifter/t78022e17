@@ -1581,6 +1581,7 @@ fn two_zones(root: &Arc<Key>, test: &Arc<Key>, window: (u32, u32), root_window: 
         asked: Mutex::new(vec![]),
         servfail: Mutex::new(Default::default()),
         unreachable: std::sync::atomic::AtomicBool::new(false),
+        without_ds: Default::default(),
     })
 }
 
@@ -1765,6 +1766,175 @@ async fn a_signed_zone_without_a_ds_is_insecure_when_its_dnskey_is_missing() {
     s.run().await;
     assert_eq!(s.outcome("other.test").await, "bogus");
     assert_eq!(bogus_alerts(&s).await, 1);
+}
+
+/// Issue #2630: a zone that signs but has no DS in its parent is insecure, and so is all below it, also a
+/// zone with a signed DS there. Below a secure parent a DS that doesn't hold stays Bogus.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_zone_below_an_insecure_one_is_insecure() {
+    let t = now();
+    let zone = |apex: &str, signed: bool| Zone {
+        apex: name(apex),
+        key: signed.then(Key::generate),
+        published: None,
+        ds_key: None,
+        window: (t - 86_400, t + 30 * 86_400),
+        data_window: None,
+        records: ["www", "*.wild"]
+            .map(|l| {
+                let a = RData::A(A(Ipv4Addr::new(192, 0, 2, 70)));
+                Record::from_rdata(name(&format!("{l}.{apex}")), 300, a)
+            })
+            .to_vec(),
+    };
+    let mut w = Arc::into_inner(World::standard()).unwrap();
+    w.zones.extend([
+        zone("island.test.", true),
+        zone("kid.island.test.", true),
+        zone("deep.kid.island.test.", true),
+        zone("plain.island.test.", false),
+        zone("plain.kid.island.test.", false),
+    ]);
+    let alias = RData::CNAME(CNAME(name("www.kid.island.test.")));
+    let test = w.zones.iter_mut().find(|z| z.apex == name("test.")).unwrap();
+    test.records
+        .push(Record::from_rdata(name("to-kid.test."), 300, alias));
+    w.without_ds.insert(name("island.test."));
+    let w = Arc::new(w);
+    // Each answer's outcome, with its chain from the world as `chain` changes it.
+    let judged = async |chain: Rewrite, answers: Vec<(&str, RecordType, Message)>| {
+        let s = Setup::new(None).await;
+        s.c.state.dnssec.set_trust_anchors(w.anchors());
+        s.c.state
+            .dnssec
+            .set_resolver(Arc::new(Changed(ZoneResolver(w.clone()), chain)));
+        let (mut ids, mut lines) = (vec![], vec![]);
+        for (qname, qtype, m) in answers {
+            let (a, id) = s.answer(&m.to_vec().unwrap());
+            let held = Some((id.as_str(), s.c.state.clock.now()));
+            lines.push(a);
+            lines.push(s.q(
+                qname,
+                &qtype.to_string(),
+                "NOERROR",
+                "allow",
+                held,
+                &[],
+                json!({}),
+            ));
+            ids.push(id);
+        }
+        s.post(lines).await;
+        s.run().await;
+        let mut got = vec![];
+        for id in &ids {
+            got.push(s.result_of(id).await);
+        }
+        got
+    };
+    let unchanged = || -> Rewrite { Arc::new(|_, _, _| {}) };
+    let answer = |qname: &str, qtype| w.answer_message(&name(&format!("{qname}.")), qtype);
+    let mut asked: Vec<_> = [
+        ("www.island.test", RecordType::A),
+        ("www.kid.island.test", RecordType::A),
+        ("www.kid.island.test", RecordType::TXT),
+        ("gone.kid.island.test", RecordType::A),
+        ("x.wild.kid.island.test", RecordType::A),
+        ("kid.island.test", RecordType::DNSKEY),
+        ("kid.island.test", RecordType::DS),
+        ("www.deep.kid.island.test", RecordType::A),
+        ("gone.deep.kid.island.test", RecordType::A),
+        ("deep.kid.island.test", RecordType::DS),
+        ("to-kid.test", RecordType::A),
+        ("www.plain.island.test", RecordType::A),
+        ("www.plain.kid.island.test", RecordType::A),
+    ]
+    .map(|(qname, qtype)| (qname, qtype, answer(qname, qtype)))
+    .to_vec();
+    let mut stripped = answer("www.kid.island.test", RecordType::A);
+    stripped.answers.retain(|r| r.record_type() != RecordType::RRSIG);
+    asked.push(("www.kid.island.test", RecordType::A, stripped));
+    for (got, (qname, qtype, _)) in judged(unchanged(), asked.clone()).await.iter().zip(&asked) {
+        assert_eq!(got.0, "insecure", "{qname} {qtype}: {}", got.1);
+    }
+    // The zone's keys are denied, with its signed SOA.
+    let denied = answer("kid.island.test", RecordType::TXT).authorities;
+    let keyless: Rewrite = Arc::new(move |n, t, m| {
+        if *n == name("kid.island.test.") && t == RecordType::DNSKEY {
+            m.answers.clear();
+            m.authorities = denied.clone();
+        }
+    });
+    let m = answer("www.kid.island.test", RecordType::A);
+    let got = judged(keyless, vec![("www.kid.island.test", RecordType::A, m)]).await;
+    assert_eq!(got[0].0, "insecure", "without its keys: {}", got[0].1);
+    // `other.test.` is below the secure `test.`.
+    let by_itself = w.ds_signed_by_its_zone(&name("other.test."));
+    let own = w.nsec3_at(
+        &name("test."),
+        &name("other.test."),
+        Some(&[RecordType::NS, RecordType::DS]),
+    );
+    let changes: [(&str, Rewrite); 5] = [
+        (
+            "another DS beside the parent's record of the name",
+            Arc::new(move |n, t, m| {
+                if *n == name("other.test.") && t == RecordType::DS {
+                    let other = World::standard().answer_message(n, t).answers;
+                    m.answers[0].data = other[0].data.clone();
+                    m.authorities = own.clone();
+                }
+            }),
+        ),
+        (
+            "a DS with another digest",
+            Arc::new(|n, t, m| {
+                if *n == name("other.test.") && t == RecordType::DS {
+                    let other = World::standard().answer_message(n, t).answers;
+                    m.answers[0].data = other[0].data.clone();
+                }
+            }),
+        ),
+        (
+            "a broken signature over the DS",
+            Arc::new(|n, t, m| {
+                if *n == name("other.test.") && t == RecordType::DS {
+                    let other = World::standard().answer_message(n, t).answers;
+                    m.answers[1].data = other[1].data.clone();
+                }
+            }),
+        ),
+        (
+            "a DS signed by its own zone",
+            Arc::new(move |n, t, m| {
+                if *n == name("other.test.") && t == RecordType::DS {
+                    m.answers = by_itself.clone();
+                }
+            }),
+        ),
+        (
+            "no DS and no proof",
+            Arc::new(|n, t, m| {
+                if *n == name("other.test.") && t == RecordType::DS {
+                    m.answers.clear();
+                    m.authorities.clear();
+                }
+            }),
+        ),
+    ];
+    for (what, chain) in changes {
+        let signed = answer("www.other.test", RecordType::A);
+        let mut stripped = signed.clone();
+        stripped.answers.retain(|r| r.record_type() != RecordType::RRSIG);
+        let asked = [signed, stripped].map(|m| ("www.other.test", RecordType::A, m));
+        for (got, detail) in judged(chain, asked.to_vec()).await {
+            assert_eq!(got, "bogus", "{what}: {detail}");
+        }
+    }
+    // Its DS names a key that the zone doesn't have.
+    let m = answer("www.nokey.test", RecordType::A);
+    let got = judged(unchanged(), vec![("www.nokey.test", RecordType::A, m)]).await;
+    assert_eq!(got[0].0, "bogus", "a DS for another key");
 }
 
 /// Serves a world, but its first `empty` replies for one name and type are NOERROR with nothing in them.

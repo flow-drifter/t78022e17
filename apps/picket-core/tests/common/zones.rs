@@ -94,6 +94,8 @@ pub struct World {
     pub servfail: Mutex<BTreeSet<String>>,
     /// Answer every query as unreachable.
     pub unreachable: std::sync::atomic::AtomicBool,
+    /// Signed zones whose parent has no DS for them.
+    pub without_ds: BTreeSet<Name>,
 }
 
 pub const TTL: u32 = 300;
@@ -387,6 +389,7 @@ impl World {
             asked: Mutex::new(vec![]),
             servfail: Mutex::new(BTreeSet::new()),
             unreachable: std::sync::atomic::AtomicBool::new(false),
+            without_ds: BTreeSet::new(),
         })
     }
 
@@ -452,7 +455,8 @@ impl World {
         out.extend(z.records.iter().cloned());
         for c in self.children(z) {
             out.push(rec(&c.apex, RData::NS(NS(name(&format!("ns.{}", c.apex))))));
-            if let Some(k) = c.ds_key.clone().or_else(|| c.key.clone()) {
+            let key = c.ds_key.clone().or_else(|| c.key.clone());
+            if let Some(k) = key.filter(|_| !self.without_ds.contains(&c.apex)) {
                 // The digest of the DNSKEY as published (its flags included).
                 let ds = DS::new(
                     k.tag,
@@ -742,6 +746,16 @@ impl World {
         let record = rec(owner, RData::DNSSEC(DNSSECRData::DS(ds)));
         let sig = Self::sign(z, owner, std::slice::from_ref(&record)).unwrap();
         vec![record, sig]
+    }
+
+    /// The DS of the zone `apex`, signed by that zone itself.
+    pub fn ds_signed_by_its_zone(&self, apex: &Name) -> Vec<Record> {
+        let mut set = self.answer_message(apex, RecordType::DS).answers;
+        set.retain(|r| r.record_type() == RecordType::DS);
+        let z = self.zones.iter().find(|z| z.apex == *apex).unwrap();
+        let sig = Self::sign(z, apex, &set).unwrap();
+        set.push(sig);
+        set
     }
 
     /// An opt-out NSEC3, with its signature, of the zone `apex` for `name` and `types`, or without types one
