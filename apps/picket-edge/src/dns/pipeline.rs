@@ -9,7 +9,7 @@
 //! ```
 //!
 //! - Owner decisions: QCLASS `*` (255) and the meta qtypes are answered NOTIMP (S7); an
-//!   upstream answer with TC over a stream transport fails that upstream (S6, in the pool).
+//!   upstream answer with TC over a stream transport fails that attempt (S6, in the pool).
 //! - Only recursion-desired queries are answered (edge.md §16): others get REFUSED, uncounted
 //!   as a decision (`rejected`).
 //! - Latency is `max(upstream, lookups)`: the two run concurrently. When \[4\] and \[5\] both block,

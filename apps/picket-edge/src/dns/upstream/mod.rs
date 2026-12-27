@@ -8,16 +8,16 @@
 //! - **Hedge:** if no answer arrives by the upstream's p90 RTT (bounded to 50–250 ms), the query
 //!   also goes to a different upstream and the first valid answer wins.
 //! - **Failure:** a timeout, a transport error, an invalid answer or (owner decision S6) an answer
-//!   with TC set over a stream (TCP, DoT, DoH, or a UDP upstream's TCP retry) fails that
-//!   upstream; the query moves to another. An answer
+//!   with TC set over a stream (TCP, DoT, DoH, or a UDP upstream's TCP retry) fails the
+//!   attempt; the query moves to another upstream. An answer
 //!   carrying EDE 3 is a failure only for a caller that must not get stale data (a client that set
 //!   DO, edge.md §7 step 3), and doesn't count against health.
 //! - **Health** is passive (only timeouts, transport errors and malformed answers count) plus a
 //!   breaker per upstream. An answer refused for its size alone
-//!   ([`Invalid::Encode`], records that no longer fit 65,535 bytes once written again;
-//!   [`Invalid::TooManyRecords`], too many records in a section; [`Invalid::RrsetTooLarge`], an
-//!   RRset over `limits.max_rrset_records`) or for one domain's data (a record whose data isn't in its
-//!   type's format, a valid record the edge can't decode;
+//!   (TC over a stream, a domain's records that don't fit 65,535 bytes; [`Invalid::Encode`], the
+//!   same once Picket has written them again; [`Invalid::TooManyRecords`], too many records in a
+//!   section; [`Invalid::RrsetTooLarge`], an RRset over `limits.max_rrset_records`) or for one
+//!   domain's data (a record whose data isn't in its type's format, a valid record the edge can't decode;
 //!   [`Invalid::leaves_upstream_unjudged`]) fails the
 //!   attempt (counted as invalid, the query moving on) without judging the upstream: the breaker is
 //!   left as it was (no failure, so one large domain can't take a single-upstream group down; no
@@ -1074,11 +1074,11 @@ impl UpstreamPool {
             }
         };
         if stream_leg && picket_wire::answer::is_truncated_response(&raw, 0) {
-            // Owner decision S6: TC over a stream fails the upstream, a UDP upstream's TCP retry
-            // included; the query moves to another upstream.
+            // Owner decision S6: TC over a stream fails the attempt, a UDP upstream's TCP retry
+            // included; the query moves to another upstream. A domain's records that don't fit a
+            // message say nothing about the upstream, so its health stays as it was.
             u.counters.invalid.get("tc_stream").fetch_add(1, Relaxed);
-            u.breaker.failure(Instant::now());
-            return Attempt::Fail(u, Cause::Invalid);
+            return Attempt::Unjudged(u, Cause::Invalid);
         }
         let sent = SentQuery {
             id: 0,
@@ -1804,14 +1804,15 @@ mod tests {
         format!("mx.{l}.{l}.{l}.{l}")
     }
 
-    /// The answer of [`fake_stream_upstream`] to `q`, by the question's first label: `mx`,
-    /// 200 MX records; anything else, one A record.
+    /// The answer of [`fake_stream_upstream`] to `q`, by the question's first label: `cut`, the
+    /// header and the question with TC set; `mx`, 200 MX records; anything else, one A record.
     fn odd_answer(q: &[u8]) -> Vec<u8> {
         let first = &q[13..13 + usize::from(q[12])];
         let mut a = q[..12 + transport::question_len(q)].to_vec();
         a[2..12].copy_from_slice(&[0x81, 0x80, 0, 1, 0, 0, 0, 0, 0, 0]);
         let mut records: Vec<Vec<u8>> = Vec::new();
         match first {
+            b"cut" => a[2] |= 0x02,
             b"mx" => {
                 for i in 0..200u8 {
                     let mut r = vec![0, 15, 0, 1, 0, 0, 0, 60, 0, 8, 0, 10, 3];
@@ -1852,14 +1853,15 @@ mod tests {
         port
     }
 
-    /// An answer whose records don't fit a message once Picket writes them again fails its query's attempt alone: the next member is
+    /// An answer whose records don't fit a message, as the upstream says (TC over a stream) or as
+    /// Picket finds when it writes them again, fails its query's attempt alone: the next member is
     /// asked, and the upstream's health stays as it was. It counts neither as a failure nor as a
     /// success, and a half-open breaker's probe slot goes back.
     #[tokio::test]
     async fn an_answer_that_does_not_fit_leaves_the_upstream_unjudged() {
         let (odd, good) = (fake_stream_upstream().await, fake_upstream(1, 1).await);
         let mx = long_mx_name();
-        for (name, qtype, reason) in [(mx.as_str(), 15, "encode")] {
+        for (name, qtype, reason) in [("cut.example", 1, "tc_stream"), (mx.as_str(), 15, "encode")] {
             let (logs, _rx) = crate::logs::LogProducer::new("b".into(), Arc::default());
             let pool = UpstreamPool::new(Metrics::new(), Conditions::new(logs));
             let cfg: EdgeConfig = serde_json::from_value(serde_json::json!({
