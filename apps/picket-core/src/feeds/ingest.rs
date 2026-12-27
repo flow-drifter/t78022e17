@@ -2762,10 +2762,14 @@ impl IngestJob {
                     store::set_last(tx, &feed, Some(last))?;
                 }
                 if source_ok && applied && judged_waiting {
-                    // Its `! Expires:` counts now, from the download.
-                    let at = store::load_state(tx, &feed)?.at(now).last_download_at;
-                    store::set_expires(tx, &feed, expires)?;
-                    floor = Some(super::schedule::expires_floor(at, expires));
+                    let st = store::load_state(tx, &feed)?;
+                    // Its `! Expires:` counts now, from the download; not where the source, another one since
+                    // perhaps, isn't known to serve it, as it would hold back the checks of that one.
+                    if st.seen_blake3.is_some() && st.seen_blake3 == blob {
+                        store::set_expires(tx, &feed, expires)?;
+                        let at = st.at(now).last_download_at;
+                        floor = Some(super::schedule::expires_floor(at, expires));
+                    }
                 }
                 if let Some(at) = downloaded_dt.filter(|_| source_ok) {
                     let expires = expires.filter(|_| applied);

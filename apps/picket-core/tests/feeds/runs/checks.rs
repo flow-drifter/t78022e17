@@ -109,6 +109,54 @@ async fn a_file_that_is_not_applied_sets_no_expires_floor() {
     );
 }
 
+/// The old source's held update can be accepted after the feed reads another source, but its `! Expires:`
+/// doesn't hold back the checks of that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_of_the_old_source_holds_no_check_of_the_new_one_back() {
+    let list = |prefix: &str| {
+        let rules: String = (0..50).map(|i| format!("||{prefix}{i}.example^\n")).collect();
+        format!("! Expires: 14 days\n{rules}")
+    };
+    let body = Arc::new(Mutex::new(names("a", 50)));
+    let b = body.clone();
+    let srv = TestServer::start(&[HOST], move |s: &Seen| match s.path.contains("other") {
+        true => Reply::status(404),
+        false => Reply::ok(b.lock().unwrap().clone()),
+    })
+    .await;
+    let time = picket_core::clock::ManualTime::starting_at("2026-11-21T10:00:00Z".parse().unwrap());
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    let mut def = feed_def("cr", "exact");
+    def["format"] = json!("adblock");
+    def["schedule"] = json!({"kind": "cron", "cron": "0 3 * * *", "jitter": "0s"});
+    create_feed(&c, def.clone()).await;
+    first_run(&c, "cr").await;
+    *body.lock().unwrap() = list("b");
+    check_now(&c, "cr").await;
+    let held = newest_run(&c, "cr").await;
+    assert_eq!(held["status"], "held");
+
+    let before = checks(&c, "cr").await;
+    def["provider_config"]["url"] = json!(format!("https://{HOST}/other.txt"));
+    update_feed(&c, "cr", def).await;
+    wait_until("the new source's first check", || async {
+        checks(&c, "cr").await > before && !c.state.feeds.is_checking("cr")
+    })
+    .await;
+    let r = ui(&c, Method::POST, &format!("/feeds/cr/runs/{}/accept", held["id"]))
+        .json(&json!({"blob": held["blob"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK, "it is the administrator's choice");
+    wait_until("the accept", || async { !c.state.feeds.is_busy("cr") }).await;
+    assert_eq!(newest_run(&c, "cr").await["status"], "accepted");
+    let next = c.state.feeds.next_due("cr").unwrap();
+    assert!(next <= "2026-11-22T03:00:00Z".parse().unwrap(), "{next}");
+    let expires = "SELECT count(*) FROM feed_state WHERE feed_id = ?1 AND expires_s IS NOT NULL";
+    assert_eq!(q_i64(&c, expires, "cr").await, 0);
+}
+
 /// F16: a failure before the provider is called is a recorded failed check that backs off; one
 /// that can't be recorded backs off in memory.
 #[tokio::test(flavor = "multi_thread")]
