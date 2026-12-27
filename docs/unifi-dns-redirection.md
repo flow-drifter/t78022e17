@@ -338,7 +338,8 @@ cleanup.
   waits until Core records that marker in `unifi_nat_rules` and returns it in the manifest. This
   lets the edge recover the rule after a lost `state.json`, even if it stopped before reporting
   the rule id. Each mutation requires Core to confirm the current redirect requests and
-  authority.
+  authority. Core keeps at most 512 rules of one edge that aren't gone, as many as a manifest
+  lists. Past that a new rule waits, its network says why, and it is created once another is gone or dismissed.
 - **Administrators' rules.** Picket never changes them. One on the same traffic is a conflict:
   Picket then writes nothing for that network and family. The result names rules that carry
   Picket's label without being proven Picket's.

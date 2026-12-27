@@ -272,9 +272,10 @@ pub struct Schema {
 /// (`bundle_versions.incarnation`, `trial_pending.incarnation`).
 /// Version 117: an alert keeps whose share of its kind it takes, and one of them that the share is used up
 /// (`alerts.quota_group`, `omitted_since`).
+/// Version 118: `unifi_nat_rules_live` indexes the redirect rules that aren't gone.
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 117,
+    version: 118,
     sql: CORE_SQL,
 };
 
@@ -2775,6 +2776,8 @@ CREATE TABLE unifi_nat_rules (
     first_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 ) STRICT;
+-- Every render reads the rules that aren't gone; those that are stay as tombstones.
+CREATE INDEX unifi_nat_rules_live ON unifi_nat_rules(marker, owner_edge) WHERE state NOT IN ('removed', 'dismissed');
 
 -- Controller writes requested from the UI or by core (its groups and tags), listed in the edge's manifest while
 -- `requested` and younger than the write lifetime; then `accepted`, `verified` or `failed` as
