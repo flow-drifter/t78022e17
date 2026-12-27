@@ -4459,10 +4459,12 @@ impl FwClient {
                     LinkOwner::Absent => None,
                 };
                 // A replacement can fail after maintenance has revoked the old device's
-                // access. Its saved expiry is usable only by the address's current owner.
+                // access. Its saved expiry is usable only by the address's current owner, and
+                // only if that made this request too: another device's allow ended there when the
+                // address left it, and nothing would end the entry if it came back with it.
                 let restore = old.filter(|e| match current_owner {
                     None => true,
-                    Some(Some(o)) => e.allow_owner == Some(o),
+                    Some(Some(o)) => o == owner && e.allow_owner == Some(o),
                     Some(None) => false,
                 });
                 let allow = restore.map_or(0, |e| e.allow_exp);
