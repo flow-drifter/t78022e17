@@ -203,6 +203,22 @@ pub struct PslHit {
 /// Suffixes a grouped public-suffix warning previews (the full list: the API).
 pub const PSL_PREVIEW: usize = 10;
 
+/// The most rules on public suffixes that a bundle keeps for a feed in each section, more than the public
+/// suffix list has suffixes. Under its wildcards (`*.ck`) every name is one, so a list can have any number.
+/// The warning then says that there may be more, and the bundle's next build reads all rules again
+/// ([`psl_full`]): one that was left out may stay when others go.
+const MAX_PSL_HITS: usize = 20_000;
+
+/// True when `bundle` keeps [`MAX_PSL_HITS`] rules of a feed and section.
+pub(super) fn psl_full(c: &rusqlite::Connection, bundle: &str) -> rusqlite::Result<bool> {
+    c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM bundle_psl_hits WHERE bundle_id = ?1
+                        GROUP BY feed_id, icann HAVING count(*) >= ?2)",
+        rusqlite::params![bundle, i64::try_from(MAX_PSL_HITS).unwrap_or(i64::MAX)],
+        |r| r.get(0),
+    )
+}
+
 /// The grouped ICANN public-suffix warning of `feed` in `bundle` (#49).
 pub fn psl_key(bundle: &str, feed: &str) -> String {
     format!("bundle_guardrail:{bundle}:public_suffix:{feed}")
@@ -274,9 +290,11 @@ pub enum Coverage {
 pub struct Findings {
     pub items: Vec<Finding>,
     pub dropped: u64,
-    /// Public-suffix blocks the build read, uncapped (each is one stored row, so the grouped
-    /// warnings' counts stay exact).
+    /// Public-suffix blocks the build read, at most [`MAX_PSL_HITS`] of each feed and section: each is one
+    /// stored row behind its feed's grouped warnings.
     pub psl: Vec<PslHit>,
+    /// How many `psl` has of each feed and section (ICANN: true).
+    psl_of: HashMap<(String, bool), usize>,
     /// The cancelling rules the cross-feed scan found (or couldn't check), at most
     /// [`MAX_CANCELLERS`]: each is one stored row behind its feed's grouped warning.
     pub cancellers: Vec<Found>,
@@ -323,7 +341,13 @@ impl Findings {
             if let Some(f) = h.broad {
                 self.push(f);
             }
-            self.psl.extend(h.psl);
+            if let Some(p) = h.psl {
+                let n = self.psl_of.entry((p.identity.feed.clone(), p.icann)).or_default();
+                if *n < MAX_PSL_HITS {
+                    *n += 1;
+                    self.psl.push(p);
+                }
+            }
         }
     }
 
@@ -2242,8 +2266,9 @@ fn open_or_by_hand_with_prefix(
 }
 
 /// The public-suffix step of a build's commit (#49): the rules it read go into
-/// `bundle_psl_hits`, rows whose rule left the bundle go, and each (bundle, feed) pair's grouped
-/// warning is brought in line with its current set ([`psl_summarise_section`]).
+/// `bundle_psl_hits`, rows whose rule left the bundle and new ones past [`MAX_PSL_HITS`] go, and each
+/// (bundle, feed) pair's grouped warning is brought in line with its current set
+/// ([`psl_summarise_section`]).
 #[expect(
     clippy::too_many_arguments,
     reason = "one commit's transaction, cancellations, entry store, bundle and hits"
@@ -2272,10 +2297,13 @@ fn apply_public_suffix(
             ],
         )?;
     }
-    let rows: Vec<(String, String, String)> = {
-        let mut st =
-            tx.prepare("SELECT feed_id, rule_hash, identity_json FROM bundle_psl_hits WHERE bundle_id = ?1")?;
-        st.query_map([bundle], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+    let rows: Vec<(String, bool, String, String)> = {
+        // Those a warning has shown come first, so the limit doesn't replace them.
+        let mut st = tx.prepare(
+            "SELECT feed_id, icann, rule_hash, identity_json FROM bundle_psl_hits WHERE bundle_id = ?1
+             ORDER BY alerted DESC",
+        )?;
+        st.query_map([bundle], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
     // A rule replacing another for the same suffix in this build (`||co.uk^` becoming
@@ -2287,8 +2315,8 @@ fn apply_public_suffix(
              AND o.suffix = bundle_psl_hits.suffix AND o.alerted = 1)",
         [bundle],
     )?;
-    let mut feeds: HashSet<String> = HashSet::new();
-    for (feed, hash, ij) in rows {
+    let mut kept: BTreeMap<String, [usize; 2]> = BTreeMap::new();
+    for (feed, icann, hash, ij) in rows {
         // Kept while the bundle still blocks with the rule: its feed is a member whose rule type
         // the bundle compiles as blocks, and the rule is still in the feed, not cancelled.
         let present = match serde_json::from_str::<Identity>(&ij) {
@@ -2301,8 +2329,9 @@ fn apply_public_suffix(
             }
             Err(_) => false,
         };
-        if present {
-            feeds.insert(feed);
+        let n = &mut kept.entry(feed.clone()).or_default()[usize::from(icann)];
+        if present && *n < MAX_PSL_HITS {
+            *n += 1;
         } else {
             tx.execute(
                 "DELETE FROM bundle_psl_hits WHERE bundle_id = ?1 AND feed_id = ?2 AND rule_hash = ?3",
@@ -2313,13 +2342,11 @@ fn apply_public_suffix(
     for prefix in [psl_key(bundle, ""), psl_private_key(bundle, "")] {
         for (_, feed) in open_or_by_hand_with_prefix(tx, bundle, &prefix)? {
             if let Some(f) = feed {
-                feeds.insert(f);
+                kept.entry(f).or_default();
             }
         }
     }
-    let mut feeds: Vec<String> = feeds.into_iter().collect();
-    feeds.sort();
-    for feed in feeds {
+    for feed in kept.into_keys() {
         psl_summarise_section(tx, alerts, bundle, &feed, true, ch)?;
         psl_summarise_section(tx, alerts, bundle, &feed, false, ch)?;
     }
@@ -2362,6 +2389,7 @@ fn psl_summarise_section(
     }
     let total = rows.len();
     let rules: i64 = rows.iter().map(|r| r.1).sum();
+    let at_least = usize::try_from(rules).is_ok_and(|n| n >= MAX_PSL_HITS);
     let added: Vec<&str> = rows.iter().filter(|r| !r.2).map(|r| r.0.as_str()).collect();
     let all: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
     let digest = picket_api::ids::object_id(all.join("\n").as_bytes())[..16].to_string();
@@ -2372,20 +2400,22 @@ fn psl_summarise_section(
         "feed": feed,
         "suffixes": total,
         "rules": rules,
+        "at_least": at_least,
         "preview": all.iter().take(PSL_PREVIEW).collect::<Vec<_>>(),
         "more": total.saturating_sub(PSL_PREVIEW),
         "added": added.iter().take(PSL_PREVIEW).collect::<Vec<_>>(),
         "added_count": added.len(),
         "suffix_digest": digest,
     });
+    let or_more = if at_least { "at least " } else { "" };
     let title = if icann {
         format!(
-            "Bundle {bundle} blocks {total} public suffix{} (feed {feed})",
+            "Bundle {bundle} blocks {or_more}{total} public suffix{} (feed {feed})",
             if total == 1 { "" } else { "es" }
         )
     } else {
         format!(
-            "Bundle {bundle} blocks {total} private public suffix{} (feed {feed})",
+            "Bundle {bundle} blocks {or_more}{total} private public suffix{} (feed {feed})",
             if total == 1 { "" } else { "es" }
         )
     };

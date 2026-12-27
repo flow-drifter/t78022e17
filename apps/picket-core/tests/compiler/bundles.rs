@@ -4262,6 +4262,46 @@ async fn the_alert_on_a_long_broad_rule_ends_with_the_rule() {
     assert!(open_alerts(&c, "broad_block", "lr1").await.is_empty());
 }
 
+/// A bundle keeps at most 20,000 rules on public suffixes for each feed. Its warning says that there are
+/// more, and another feed's rules are all kept. A rule that was left out is found once the others go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rules_on_public_suffixes_are_kept_up_to_a_limit_for_each_feed() {
+    let c = core().await;
+    manual_feed(&c, "na", json!({})).await;
+    manual_feed(&c, "nb", json!({})).await;
+    let feeds = json!([{"feed": "na"}, {"feed": "nb"}]);
+    put_entity(
+        &c,
+        "bundles",
+        "n1",
+        json!({"id": "n1", "name": "n1", "feeds": feeds}),
+    )
+    .await;
+    // Every name below `ck` is a public suffix, but for one.
+    let many: String = (0..20_005).map(|i| format!("||n{i}.ck^\n")).collect();
+    save(&c, "na", &format!("{many}||org.uk^\n")).await;
+    save(&c, "nb", "||co.uk^\n").await;
+    build(&c, "n1").await.unwrap();
+    let a = alert_of(&c, &psl_key("n1", "na")).await;
+    assert_eq!(a.details["rules"], 20_000);
+    assert_eq!(a.details["at_least"], true);
+    assert_eq!(
+        a.title,
+        "Bundle n1 blocks at least 20000 public suffixes (feed na)"
+    );
+    let b = alert_of(&c, &psl_key("n1", "nb")).await;
+    assert_eq!(
+        (b.details["rules"].clone(), b.details["at_least"].clone()),
+        (json!(1), json!(false))
+    );
+    save(&c, "na", "||org.uk^\n").await;
+    build(&c, "n1").await.unwrap();
+    let a = alert_of(&c, &psl_key("n1", "na")).await;
+    assert!(is_open(&a));
+    assert_eq!(a.details["preview"], json!(["org.uk"]));
+    assert_eq!(a.details["at_least"], false);
+}
+
 /// #1345: the rules of a feed that cancel rules of other feeds raise one warning per (bundle,
 /// feed) with the counts and a preview, most cancelled first, the full list behind it paginated;
 /// its summary follows the rules while open; a hand resolve holds until a cancelling rule it

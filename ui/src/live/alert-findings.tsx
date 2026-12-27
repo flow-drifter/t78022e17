@@ -1362,8 +1362,9 @@ function publicSuffixGuardrailFacts(d: Record<string, unknown>): FactRow[] {
   const rules = numVal(d, "rules");
   const addedCount = numVal(d, "added_count");
   if (section) rows.push({ label: "PSL section", value: escapeControl(section) });
-  if (suffixes !== undefined) rows.push({ label: "Blocked suffixes", value: fmt(suffixes) });
-  if (rules !== undefined) rows.push({ label: "Matching rules", value: fmt(rules) });
+  const count = (n: number) => (boolVal(d, "at_least") ? `At least ${fmt(n)}` : fmt(n));
+  if (suffixes !== undefined) rows.push({ label: "Blocked suffixes", value: count(suffixes) });
+  if (rules !== undefined) rows.push({ label: "Matching rules", value: count(rules) });
   if (addedCount !== undefined && addedCount > 0) rows.push({ label: "Newly added suffixes", value: fmt(addedCount) });
   return rows;
 }
