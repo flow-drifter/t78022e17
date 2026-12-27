@@ -524,6 +524,12 @@ function SecretSettingsTab({
           {...editMark(valueChanged)}
           onChange={(e) => handleValueChange(e.target.value)}
         />
+        {valueChanged && (
+          <p className="hint">
+            If this is the key of another service, store it as a new secret and choose that one in the provider or
+            proxy. Otherwise the old service can receive it too.
+          </p>
+        )}
       </div>
       {valueChanged && (
         <UniFiControllerImpactNote
