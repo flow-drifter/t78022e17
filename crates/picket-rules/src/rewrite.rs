@@ -279,26 +279,131 @@ pub struct RewriteCandidate<'a> {
 /// indices (into `cands`) of the rewrites left, in order, and of those removed, each paired with
 /// the exception that removed it.
 pub fn apply_rewrite_exceptions_by(cands: &[RewriteCandidate<'_>]) -> (Vec<usize>, Vec<(usize, usize)>) {
-    let mut live: Vec<usize> = (0..cands.len()).collect();
-    let mut removed = Vec::new();
-    let mut i = 0usize;
-    while let Some(&idx) = live.get(i) {
-        let Some(exc) = cands.get(idx) else { break };
-        if !exc.exception {
-            i = i.saturating_add(1);
-            continue;
+    cancel_rewrites(cands.len(), |i| {
+        let c = cands.get(i)?;
+        Some(Cancellable {
+            exception: c.exception,
+            important: c.important,
+            is_empty: c.rewrite.is_empty(),
+            cname: c.rewrite.cname.as_deref(),
+            rcode: c.rewrite.rcode,
+            rrtype: c.rewrite.rrtype,
+            value: c.rewrite.value.as_ref(),
+            comparable: is_comparable(c.rewrite.value.as_ref()),
+        })
+    })
+}
+
+/// True for a record value that an exception can name: Go compares MX, SRV and HTTPS/SVCB values as
+/// pointers.
+fn is_comparable(value: Option<&RewriteValue>) -> bool {
+    use RewriteValue::{Mx, Srv, Svcb};
+    !matches!(value, Some(Mx { .. } | Srv { .. } | Svcb { .. }))
+}
+
+/// What [`cancel_rewrites`] compares of a rewrite. `V`: a record's value, however it is held.
+#[derive(Clone, Copy, Debug)]
+pub struct Cancellable<'a, V> {
+    pub exception: bool,
+    pub important: bool,
+    /// The empty value: such an exception cancels rewrites whatever they answer, `$important` ones only if it
+    /// is `$important` itself.
+    pub is_empty: bool,
+    pub cname: Option<&'a str>,
+    pub rcode: u16,
+    pub rrtype: u16,
+    pub value: V,
+    /// False for a value that no exception equals.
+    pub comparable: bool,
+}
+
+/// What an exception cancels by: the first of these it has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum CancelKey<'a, V> {
+    Cname(&'a str),
+    Rcode(u16),
+    Record(u16, V),
+}
+
+impl<'a, V: Copy> Cancellable<'a, V> {
+    /// What the rewrite answers besides its CNAME.
+    fn answer(&self) -> CancelKey<'a, V> {
+        if self.rcode == rcodes::NOERROR {
+            CancelKey::Record(self.rrtype, self.value)
+        } else {
+            CancelKey::Rcode(self.rcode)
         }
-        live.remove(i);
-        // Record each removal as `retain` drops it: one pass over `live`, in its order.
-        live.retain(|&j| {
-            let keep = cands.get(j).is_none_or(|nr| !exception_cancels(nr, exc));
-            if !keep {
-                removed.push((j, idx));
-            }
-            keep
-        });
     }
-    (live, removed)
+
+    /// What it cancels as an exception, where that isn't everything.
+    fn cancels(&self) -> Option<CancelKey<'a, V>> {
+        let record = || (self.rcode != rcodes::NOERROR || self.comparable).then(|| self.answer());
+        self.cname.map(CancelKey::Cname).or_else(record)
+    }
+}
+
+/// [`apply_rewrite_exceptions_by`] for the `n` rewrites that `rewrite` gives, which core and edge hold
+/// differently. A list can put any number of exceptions at one name, so what each cancels is looked up
+/// and not searched for.
+pub fn cancel_rewrites<'a, V: Copy + Ord>(
+    n: usize,
+    rewrite: impl Fn(usize) -> Option<Cancellable<'a, V>>,
+) -> (Vec<usize>, Vec<(usize, usize)>) {
+    let all = || (0..n).filter_map(|i| Some((i, rewrite(i)?)));
+    let mut removed = Vec::new();
+    if !all().any(|(_, r)| r.exception) {
+        return ((0..n).collect(), removed);
+    }
+    let mut index: Vec<(CancelKey<'a, V>, usize)> = Vec::with_capacity(n);
+    for (i, r) in all() {
+        index.push((r.answer(), i));
+        index.extend(r.cname.map(|c| (CancelKey::Cname(c), i)));
+    }
+    index.sort_unstable();
+    let mut gone = vec![false; n];
+    let is_gone = |gone: &[bool], i: usize| gone.get(i).copied().unwrap_or(true);
+    let mut next = 0usize;
+    while next < n {
+        let at = next;
+        next = next.saturating_add(1);
+        let Some(exc) = rewrite(at).filter(|r| r.exception && !is_gone(&gone, at)) else {
+            continue;
+        };
+        let mut passed_over = 0usize;
+        let mut cancel = |i: usize| {
+            let spared = !exc.important && rewrite(i).is_none_or(|r| r.important);
+            if i == at || is_gone(&gone, i) || spared {
+                return;
+            }
+            if let Some(g) = gone.get_mut(i) {
+                *g = true;
+            }
+            removed.push((i, at));
+            if i < at {
+                passed_over = passed_over.saturating_add(1);
+            }
+        };
+        if exc.is_empty {
+            (0..n).for_each(&mut cancel);
+        } else if let Some(key) = exc.cancels() {
+            let from = index.partition_point(|(k, _)| *k < key);
+            let same = index.get(from..).unwrap_or(&[]).iter();
+            same.take_while(|(k, _)| *k == key).for_each(|(_, i)| cancel(*i));
+        }
+        if let Some(g) = gone.get_mut(at) {
+            *g = true;
+        }
+        // Go drops them from the list and goes on at the same place in it: for each one before this
+        // exception, one after it is never looked at.
+        while passed_over > 0 && next < n {
+            if !is_gone(&gone, next) {
+                passed_over = passed_over.saturating_sub(1);
+            }
+            next = next.saturating_add(1);
+        }
+    }
+    let left = (0..n).filter(|i| !is_gone(&gone, *i)).collect();
+    (left, removed)
 }
 
 /// True when exception `exc` removes `nr` from the rewrites that match one query. One without a value
@@ -322,8 +427,7 @@ pub fn exception_cancels(nr: &RewriteCandidate<'_>, exc: &RewriteCandidate<'_>) 
             return true;
         }
         if n.rrtype == e.rrtype {
-            use RewriteValue::{Mx, Srv, Svcb};
-            return !matches!(e.value, Some(Mx { .. } | Srv { .. } | Svcb { .. })) && n.value == e.value;
+            return is_comparable(e.value.as_ref()) && n.value == e.value;
         }
     }
     false
@@ -599,6 +703,7 @@ mod tests {
             p("REFUSED"),
             p("x.example"),
             p("NOERROR;TXT;hi"),
+            p("NOERROR;MX;10 x.example"),
         ];
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
         let mut next = move || {
@@ -608,12 +713,12 @@ mod tests {
             seed
         };
         for _ in 0..2000 {
-            let n = usize::try_from(next() % 12).unwrap();
+            let n = usize::try_from(next() % 24).unwrap();
             let cands: Vec<RewriteCandidate<'_>> = (0..n)
                 .map(|_| {
                     let r = next();
                     RewriteCandidate {
-                        rewrite: &pool[usize::try_from(r % 7).unwrap()],
+                        rewrite: &pool[usize::try_from(r % 8).unwrap()],
                         important: r & 0x100 != 0,
                         exception: r & 0x200 != 0,
                     }
@@ -627,15 +732,15 @@ mod tests {
         }
     }
 
-    /// Thousands of exceptions at one key that cancel nothing: one pass over the live rewrites
-    /// per exception. The old clone-and-`contains` attribution was cubic here and ran for minutes.
+    /// Exceptions at one key that cancel nothing, which are looked up and not compared with each rewrite:
+    /// 60,000 of each would take minutes.
     #[test]
-    fn many_non_cancelling_exceptions_take_one_pass_each() {
-        let rewrites: Vec<DnsRewrite> = (0..2000u32)
+    fn many_exceptions_that_cancel_nothing_are_looked_up() {
+        let rewrites: Vec<DnsRewrite> = (0..60_000u32)
             .map(|k| p(&format!("10.{}.{}.1", k / 256, k % 256)))
             .collect();
-        let exceptions: Vec<DnsRewrite> = (0..2000u32)
-            .map(|k| p(&format!("10.200.{}.{}", k / 256, k % 256)))
+        let exceptions: Vec<DnsRewrite> = (0..60_000u32)
+            .map(|k| p(&format!("172.16.{}.{}", k / 256, k % 256)))
             .collect();
         let cands: Vec<RewriteCandidate<'_>> = rewrites
             .iter()
@@ -651,7 +756,7 @@ mod tests {
             }))
             .collect();
         let (left, removed) = apply_rewrite_exceptions_by(&cands);
-        assert_eq!(left, (0..2000).collect::<Vec<_>>());
+        assert_eq!(left, (0..60_000).collect::<Vec<_>>());
         assert!(removed.is_empty());
     }
 

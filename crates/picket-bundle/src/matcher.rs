@@ -47,7 +47,7 @@ use picket_rules::flags::Level;
 use picket_rules::matcher::{BundlePurpose, Outcome};
 use picket_rules::modifiers::{NameSemantics, QueryCtx};
 use picket_rules::order::{MatchOrder, sequence};
-use picket_rules::rewrite::{DnsRewrite, RewriteAnswer, merge_rewrites};
+use picket_rules::rewrite::{DnsRewrite, RewriteAnswer, cancel_rewrites, merge_rewrites};
 use picket_wire::QName;
 use smallvec::SmallVec;
 
@@ -1634,9 +1634,15 @@ impl Bundle {
         // 1. Rewrites in urlfilter's matched-rule order, after `@@…$dnsrewrite` cancellations;
         // each source rule once, as the reference holds it (an IP-literal rule matches an address
         // both by its name key and by its IP run).
+        // Copies of one source have one order, so only rules of the same order are compared.
+        let mut found: SmallVec<[&RichCand<'_>; 4]> =
+            g.rich.iter().filter(|c| c.rule.has_dnsrewrite()).collect();
+        found.sort_by_key(|c| c.rule.order());
         let mut rws: SmallVec<[&RichCand<'_>; 4]> = SmallVec::new();
-        for c in &g.rich {
-            if c.rule.has_dnsrewrite() && !rws.iter().any(|x| x.rule.same_source(c.rule)) {
+        for c in found {
+            let order = c.rule.order();
+            let mut alike = rws.iter().rev().take_while(|x| x.rule.order() == order);
+            if !alike.any(|x| x.rule.same_source(c.rule)) {
                 rws.push(c);
             }
         }
@@ -1920,49 +1926,18 @@ fn go_ipv6_text(a: &std::net::Ipv6Addr, out: &mut [u8; IPV6_TEXT_CAP]) -> usize 
     n
 }
 
-/// Applies `@@…$dnsrewrite` cancellations on zero-allocation borrowed rewrite views, returning
-/// surviving indices into `seq` without decoding or copying cancelled rewrite payloads.
-///
-/// Mirrors `picket_rules::rewrite::apply_rewrite_exceptions_by` (and AdGuard `urlfilter`, verified
-/// by `urlfilter_expectations_replay`), including leaving `i` unadjusted after `retain`.
+/// Applies `@@…$dnsrewrite` cancellations ([`cancel_rewrites`]) to borrowed rewrites, so that none is
+/// decoded or copied before it is known to survive. Returns the indices of the survivors in `seq`.
 fn filter_rewrite_exceptions(seq: &[&RichCand<'_>]) -> Vec<usize> {
-    let borrowed: SmallVec<[(usize, crate::rich::DnsRewriteRef<'_>, bool, bool); 4]> = seq
+    let views: SmallVec<[_; 4]> = seq
         .iter()
-        .enumerate()
-        .filter_map(|(seq_idx, c)| {
-            let rw = c.rule.dnsrewrite_ref()?;
-            let f = c.rule.flags();
-            Some((seq_idx, rw, important(f), f.intersects(Flags::ALL_ALLOW)))
+        .map(|c| {
+            let flags = c.rule.flags();
+            let exception = flags.intersects(Flags::ALL_ALLOW);
+            Some(c.rule.dnsrewrite_ref()?.cancellable(exception, important(flags)))
         })
         .collect();
-    let mut live: Vec<usize> = (0..borrowed.len()).collect();
-    let mut i = 0usize;
-    while let Some(&pos) = live.get(i) {
-        let Some(&(_, exc_rw, exc_imp, exc_is_allow)) = borrowed.get(pos) else {
-            break;
-        };
-        if !exc_is_allow {
-            i = i.saturating_add(1);
-            continue;
-        }
-        live.remove(i);
-        if exc_rw.is_empty() {
-            if exc_imp {
-                live.clear();
-            } else {
-                live.retain(|&j| borrowed.get(j).is_some_and(|c| c.2));
-            }
-        } else {
-            live.retain(|&j| {
-                borrowed
-                    .get(j)
-                    .is_none_or(|&(_, nr_rw, nr_imp, _)| !exc_rw.cancels(&nr_rw, exc_imp, nr_imp))
-            });
-        }
-    }
-    live.into_iter()
-        .filter_map(|pos| borrowed.get(pos).map(|&(seq_idx, _, _, _)| seq_idx))
-        .collect()
+    cancel_rewrites(views.len(), |i| *views.get(i)?).0
 }
 
 fn write_decimal(b: u8, out: &mut [u8; 3]) -> usize {
