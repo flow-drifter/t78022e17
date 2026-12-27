@@ -498,6 +498,7 @@ pub async fn plan(state: &SharedState) -> Result<()> {
     }
     let interval = Duration::from_secs(u64::from(state.settings().lookups.verdict_delta_s.max(1)));
     let (now, mono) = state.clock.sample();
+    let wrong_after = state.clock.wrong_after();
     let stale_heads = stale_verdict_heads(state, &model, &sync, &rows).await?;
     for p in sync {
         let Some(def) = model.lookup_providers.get(&p) else {
@@ -511,7 +512,9 @@ pub async fn plan(state: &SharedState) -> Result<()> {
                     || stale_heads.contains(&p)
                     || s.deltas.as_ref().is_none_or(|ds| ds.len() >= MAX_DELTAS)
                     || crate::util::parse_ts(&s.base_at).is_none_or(|t| {
-                        std::time::Duration::try_from(now - t).unwrap_or(Duration::ZERO) >= MAX_BASE_AGE
+                        t > wrong_after
+                            || std::time::Duration::try_from(now - t).unwrap_or(Duration::ZERO)
+                                >= MAX_BASE_AGE
                     })
                     || maxes.get(&p).copied().unwrap_or(0) - s.published_seq > MAX_DELTA_ROWS
             }

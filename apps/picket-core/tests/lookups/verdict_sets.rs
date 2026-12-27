@@ -614,6 +614,36 @@ async fn verdict_set_publication_uses_the_core_clock() {
     assert_eq!(stamps(next).await, [at.clone(), at.clone(), at]);
 }
 
+/// A base built while the clock ran ahead is built again once it is corrected, not a month after the date
+/// it got.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_base_dated_ahead_is_built_again() {
+    use picket_core::lookups::verdict_sets::{plan, rebuild_base};
+    let time = picket_core::clock::ManualTime::starting_at("2001-04-05T06:07:08Z".parse().unwrap());
+    let s = Setup::with_time(
+        vec![http_json(json!({}))],
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        by_name(),
+        Some(&time),
+        true,
+    )
+    .await;
+    // No build from the start is left to date it.
+    rebuild_base(&s.c.state, "q9").await.unwrap();
+    common::settled(&s.c).await;
+    time.step_wall(jiff::SignedDuration::from_hours(24 * 365));
+    rebuild_base(&s.c.state, "q9").await.unwrap();
+    let base_at = || q::<String>(&s.c, "SELECT base_at FROM verdict_set_state");
+    assert!(base_at().await.starts_with("2002-"));
+    time.step_wall(jiff::SignedDuration::from_hours(-24 * 365));
+    steady(&s.c, &time);
+    plan(&s.c.state).await.unwrap();
+    wait_for("a base dated now", 20, || async {
+        base_at().await.starts_with("2001-")
+    })
+    .await;
+}
+
 /// A base whose version can't be committed leaves no file without a row: retention collects it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_base_that_is_not_published_leaves_no_file_without_a_row() {

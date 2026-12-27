@@ -55,7 +55,12 @@ pub struct Clock {
     pinned: AtomicBool,
     /// Where the time comes from when not the system (tests).
     manual: Option<ManualTime>,
+    /// Both clocks when the wall clock was last seen to step ([`Clock::wrong_after`]).
+    step: std::sync::Mutex<Option<(Timestamp, Instant)>>,
 }
+
+/// A wall clock that hasn't stepped for this long is taken to be right.
+const STEADY: Duration = Duration::from_secs(3600);
 
 impl Clock {
     /// Not synchronised until probed, unless `PICKET_CLOCK_SYNCED=1`.
@@ -103,6 +108,45 @@ impl Clock {
             Some(m) => m.sample(),
             None => (host_now(), Instant::now()),
         }
+    }
+
+    /// The time after which a stored one can't be right: it was dated while the clock ran ahead, and is put
+    /// right, or the moment of wrong time would last until then. Before the clock has gone an hour without
+    /// a step no time is, as with a clock that is behind for a moment all the good ones look so.
+    pub fn wrong_after(&self) -> Timestamp {
+        let (step, steady) = self.last_step();
+        if steady < STEADY {
+            return Timestamp::MAX;
+        }
+        latest(SignedDuration::try_from(steady).map_or(step, |s| picket_api::time::saturating_add(step, s)))
+    }
+
+    /// Since when something has gone on that a stored time says began at `began`. If that is ahead of now it
+    /// was stored before the wall clock's last step, and has gone on at least since then.
+    pub fn began(&self, began: Timestamp) -> Timestamp {
+        if began > latest(self.now()) {
+            self.last_step().0
+        } else {
+            began
+        }
+    }
+
+    /// When the wall clock last stepped, or was first looked at, and the time since.
+    fn last_step(&self) -> (Timestamp, Duration) {
+        let (wall, mono) = self.sample();
+        let mut step = self
+            .step
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (was, at) = *step.get_or_insert((wall, mono));
+        let run = mono.saturating_duration_since(at);
+        let due =
+            SignedDuration::try_from(run).map_or(wall, |run| picket_api::time::saturating_add(was, run));
+        if wall.duration_since(due).abs() > SignedDuration::from_mins(1) {
+            *step = Some((wall, mono));
+            return (wall, Duration::ZERO);
+        }
+        (was, run)
     }
 
     /// Waits until [`Clock::instant`] reaches `deadline`.
@@ -361,6 +405,19 @@ impl<K: Ord + Clone> Starts<K> {
     }
 }
 
+/// The latest time something stored until `now` can have, a minute more as `now` may have been read before
+/// a wait. A later one was dated while core's clock ran ahead, and isn't a recent one, or the moment of
+/// wrong time would last until then. What changes or drops stored things for it goes by
+/// [`Clock::wrong_after`].
+pub fn latest(now: Timestamp) -> Timestamp {
+    picket_api::time::saturating_add(now, SignedDuration::from_mins(1))
+}
+
+/// [`latest`] of a time in the storage form ([`crate::util::ts`]), as SQL compares them.
+pub fn latest_ts(now: &str) -> String {
+    crate::util::parse_ts(now).map_or_else(|| now.to_owned(), |t| crate::util::ts(&latest(t)))
+}
+
 /// When a condition started holding, as a wall-clock time for the alert engine, measured with
 /// the monotonic clock: `now_wall` minus the monotonic time since `start` (README §2 Clocks: a
 /// wall-clock step doesn't change how long the condition has held).
@@ -376,6 +433,25 @@ pub fn held_since(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stored times can be told to be wrong only while the wall clock goes on without a step, whichever
+    /// way it stepped.
+    #[test]
+    fn no_time_is_wrong_until_the_clock_is_steady() {
+        let time = ManualTime::starting_at("2026-06-01T12:00:00Z".parse().unwrap());
+        let clock = Clock::with_time(Some(time.clone()));
+        let steady = |after: u64| {
+            time.advance(Duration::from_secs(after));
+            clock.wrong_after() < Timestamp::MAX
+        };
+        assert_eq!([0, 3599, 1, 86_400].map(steady), [false, false, true, true]);
+        for hours in [-24, 24] {
+            time.step_wall(SignedDuration::from_hours(hours));
+            assert_eq!([0, 3599, 1].map(steady), [false, false, true], "{hours}");
+        }
+        time.step_wall(SignedDuration::from_secs(5));
+        assert!(steady(0), "an ordinary correction");
+    }
 
     /// Clippy reads core's `clippy.toml` instead of the workspace's, so core's holds every
     /// setting of the workspace's, and the ban on reading the host's clock beside [`Clock`].
