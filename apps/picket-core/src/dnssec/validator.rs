@@ -1532,6 +1532,15 @@ fn of_wildcard(r: &Record) -> bool {
     matches!(&r.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().num_labels < r.name.num_labels())
 }
 
+/// Whether `m` has a wildcard's set with an NSEC3 proof that didn't hold in `judged`, hickory's result for the
+/// whole. Such a proof is about the set that comes from the wildcard, which may not be the first of an alias
+/// chain.
+fn wildcard_unproved(judged: &Result<DnsResponse, NetError>, m: &Message) -> bool {
+    let nsec = matches!(judged, Err(NetError::Dns(DnsError::Nsec { proof, .. })) if *proof == Proof::Bogus);
+    nsec && m.answers.iter().any(of_wildcard)
+        && m.authorities.iter().any(|r| r.record_type() == RecordType::NSEC3)
+}
+
 /// Whether `r` is an NSEC or NSEC3 record, or the signature of one.
 fn is_proof(r: &Record) -> bool {
     let of = match &r.data {
@@ -1933,7 +1942,8 @@ enum Shape {
     /// data, or a CNAME question without a DNAME.
     Plain,
     /// An alias chain judged part by part ([`parts`]): a CNAME chain ending in a denial
-    /// (NXDOMAIN or NODATA), or any chain through a DNAME. Or a denial with records that don't answer the
+    /// (NXDOMAIN or NODATA), one with a wildcard's set whose NSEC3 proof hickory doesn't take for
+    /// the whole, or any chain through a DNAME. Or a denial with records that don't answer the
     /// question, whose chain is empty.
     Aliased {
         /// The chain's signed RRsets, in order: each alias (a DNAME for the CNAMEs synthesised
@@ -2008,8 +2018,9 @@ const AMBIGUOUS: &str = "an alias with more than one target";
 
 const CONTRADICTS: &str = "NXDOMAIN with an answer of the question's type";
 
-/// Follows `m`'s alias chain from the question's name (module docs, [`Shape`]).
-fn shape(query: &Query, m: &Message) -> Shape {
+/// Follows `m`'s alias chain from the question's name (module docs, [`Shape`]). `by_parts`: one that
+/// ends in data is judged part by part ([`wildcard_unproved`]).
+fn shape(query: &Query, m: &Message, by_parts: bool) -> Shape {
     let qtype = query.query_type();
     let nx = m.metadata.response_code == ResponseCode::NXDomain;
     if !(nx || m.metadata.response_code == ResponseCode::NoError) {
@@ -2050,7 +2061,7 @@ fn shape(query: &Query, m: &Message) -> Shape {
             if nx {
                 return Shape::Contradicts(CONTRADICTS);
             }
-            if !chain.iter().any(|(_, t)| *t == RecordType::DNAME) {
+            if !chain.iter().any(|(_, t)| by_parts || *t == RecordType::DNAME) {
                 return Shape::Plain;
             }
             chain.push((name, qtype));
@@ -3058,7 +3069,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
             };
             let stripped = without_parents_soa(m, &whole);
             let m = stripped.as_ref().unwrap_or(m);
-            match shape(&query, m) {
+            match shape(&query, m, wildcard_unproved(&whole, m)) {
                 Shape::Plain => {
                     let whole = match stripped.as_ref().and_then(|m| m.to_vec().ok()) {
                         Some(wire) => {
@@ -3522,7 +3533,7 @@ mod tests {
         use ResponseCode::{NXDomain, NoError, ServFail};
         let shape_of = |qname, qtype, rcode, answers| {
             let (q, m) = msg(qname, qtype, rcode, answers);
-            shape(&q, &m)
+            shape(&q, &m, false)
         };
         // Data at the name, or at the end of a CNAME chain: hickory's own judgement.
         assert_eq!(shape_of("a.test.", TA, NoError, vec![a("a.test.")]), Shape::Plain);
@@ -3670,7 +3681,7 @@ mod tests {
         use ResponseCode::{NXDomain, NoError};
         let shape_of = |qname, qtype, rcode, answers| {
             let (q, m) = msg(qname, qtype, rcode, answers);
-            shape(&q, &m)
+            shape(&q, &m, false)
         };
         let aliased = |chain: &[(&str, RecordType)], denied: Option<&str>, strays: &[(&str, RecordType)]| {
             let keys = |l: &[(&str, RecordType)]| l.iter().map(|(o, t)| (n(o), *t)).collect();
@@ -3783,7 +3794,7 @@ mod tests {
             let mut answers = vec![cname("a.test.", "gone.test.")];
             answers.extend(extra);
             let (q, m) = msg("a.test.", RecordType::A, ResponseCode::NXDomain, answers);
-            shape(&q, &m)
+            shape(&q, &m, false)
         };
         let strays = |len: usize| (0..len).map(|i| a(&format!("s{i}.test."))).collect::<Vec<_>>();
         match shape_of([strays(MAX_STRAYS), strays(MAX_STRAYS)].concat()) {
