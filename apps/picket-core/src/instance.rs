@@ -14,6 +14,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use picket_api::files::MissingFile as _;
 use serde::{Deserialize, Serialize};
 
 use crate::db::{DbOptions, schema};
@@ -548,13 +549,12 @@ pub fn lock_data_dir(dir: &Path) -> Result<DataDirLock, ExitError> {
 
 /// Reads the marker, if any.
 pub fn read_marker(dir: &Path) -> Result<Option<Marker>> {
-    match fs::read(dir.join(MARKER)) {
-        Ok(b) => Ok(Some(
-            serde_json::from_slice(&b).context("the marker is unreadable")?,
-        )),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).context("read the marker"),
-    }
+    let marker = fs::read(dir.join(MARKER))
+        .missing_as_none()
+        .context("read the marker")?;
+    marker
+        .map(|b| serde_json::from_slice(&b).context("the marker is unreadable"))
+        .transpose()
 }
 
 /// Check presence and shape before locking. An interrupted restore can leave a

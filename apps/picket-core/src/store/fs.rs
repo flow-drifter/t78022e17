@@ -5,6 +5,7 @@
 //! synced apart from what was only written, can fail at any call, and hands out the image a
 //! power cut would leave, which is what the crash matrix starts again from.
 
+use picket_api::files::MissingFile as _;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
@@ -149,10 +150,8 @@ impl Fs for RealFs {
     }
 
     fn list(&self, dir: &Path) -> io::Result<Vec<String>> {
-        let rd = match std::fs::read_dir(dir) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e),
+        let Some(rd) = std::fs::read_dir(dir).missing_as_none()? else {
+            return Ok(Vec::new());
         };
         let mut names = Vec::new();
         for entry in rd {
@@ -163,11 +162,7 @@ impl Fs for RealFs {
     }
 
     fn file_len(&self, path: &Path) -> io::Result<Option<u64>> {
-        match std::fs::metadata(path) {
-            Ok(m) => Ok(Some(m.len())),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e),
-        }
+        Ok(std::fs::metadata(path).missing_as_none()?.map(|m| m.len()))
     }
 }
 

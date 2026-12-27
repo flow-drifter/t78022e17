@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use aws_lc_rs::aead::{AES_256_GCM_SIV, Aad, NONCE_LEN, Nonce, RandomizedNonceKey};
+use picket_api::files::MissingFile as _;
 
 pub const SECRETS_KEY_FILE: &str = "secrets.key";
 const FORMAT_PLAIN: u8 = 0x00;
@@ -49,11 +50,10 @@ impl SecretsKey {
     /// Loads `secrets.key` when it exists.
     pub fn load(data_dir: &Path) -> Result<Option<Self>> {
         let p = key_path(data_dir);
-        match std::fs::read(&p) {
-            Ok(bytes) => Self::from_bytes(&bytes).map(Some),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e).with_context(|| format!("read {}", p.display())),
-        }
+        let bytes = std::fs::read(&p)
+            .missing_as_none()
+            .with_context(|| format!("read {}", p.display()))?;
+        bytes.map(|b| Self::from_bytes(&b)).transpose()
     }
 
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {

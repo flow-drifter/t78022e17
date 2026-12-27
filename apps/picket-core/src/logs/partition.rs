@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use jiff::tz::Offset;
 use jiff::{Timestamp, civil};
+use picket_api::files::MissingFile as _;
 use rusqlite::{Connection, OpenFlags, ToSql};
 
 pub const LOGS_DIR: &str = "logs";
@@ -346,10 +347,8 @@ impl LogStore {
     /// Every partition file, oldest first.
     pub fn list(&self) -> Result<Vec<(Timestamp, PathBuf)>> {
         let mut out = Vec::new();
-        let rd = match std::fs::read_dir(&self.dir) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
-            Err(e) => return Err(e.into()),
+        let Some(rd) = std::fs::read_dir(&self.dir).missing_as_none()? else {
+            return Ok(out);
         };
         for ent in rd {
             let ent = ent?;
@@ -367,10 +366,8 @@ impl LogStore {
     /// without one, or a damaged partition set aside.
     pub fn hours_on_disk(&self) -> Result<Vec<Timestamp>> {
         let mut out = BTreeSet::new();
-        let rd = match std::fs::read_dir(&self.dir) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(e.into()),
+        let Some(rd) = std::fs::read_dir(&self.dir).missing_as_none()? else {
+            return Ok(Vec::new());
         };
         for ent in rd {
             let name = ent?.file_name().to_string_lossy().into_owned();
