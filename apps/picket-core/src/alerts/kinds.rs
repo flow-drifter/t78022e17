@@ -178,7 +178,7 @@ delayed_kinds! {
         "How long a bundle's cold part must keep answering more than 1 % of its blocks over 24 h, counted from when the share \
          first passed it, before the alert is raised.";
     CORE_DISK_LOW = "core_disk_low", 0,
-        "How long the free space of core's data directory must stay low, counted from when core first saw it low since it \
+        "How long the free space for core's data directory or its logs must stay low, counted from when core first saw it low since it \
          started, before the alert is raised.";
     LANCA_LISTENER_OTHER_ROOT = "lanca_listener_other_root", 600,
         "How long an online edge's DoT or DoH must keep serving no certificate from the current LAN CA root, counted \
@@ -1489,7 +1489,7 @@ pub const KINDS: &[KindDef] = &[
             O,
             H,
             "Core disk space low",
-            "The disk holding core's data directory is low on free space.",
+            "The disk holding core's data directory or its logs is low on free space. While less than 512 MiB is free, core takes no new logs and doesn't check those it has, so alerts from them wait too. Edges keep their logs, up to their own limits, and send them once there is space again. Blocking goes on. Free some space, enlarge the disk, or keep logs for a shorter time.",
             Waits(delayed::CORE_DISK_LOW),
             Condition(None, "Resolved when the free space is back above the level."),
             NotRaised,

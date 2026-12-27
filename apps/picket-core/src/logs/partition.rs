@@ -239,15 +239,17 @@ CREATE TABLE IF NOT EXISTS transition_only_totals (
 ) WITHOUT ROWID;
 "#;
 
-/// The indexes a partition gets once its hour has closed ([`super::retro`]). Every batch
-/// would dirty a page of each for nearly every record: kept from the start they are three fifths of
-/// what an hour's records write (`docs/benchmarks/log-and-metric-writes.md`). Until then a search
-/// by one of these columns reads the hour by another index.
-pub(super) const CLOSED_INDEXES: [&str; 3] = [
-    "CREATE INDEX IF NOT EXISTS events_qname ON events(qname)",
-    "CREATE INDEX IF NOT EXISTS events_client_ip ON events(client_ip)",
-    "CREATE INDEX IF NOT EXISTS events_device ON events(device)",
-];
+/// The columns of `events` a partition gets an index of once its hour has closed
+/// ([`super::retro`]). Every batch would dirty a page of each for nearly every record: kept from the
+/// start they are three fifths of what an hour's records write
+/// (`docs/benchmarks/log-and-metric-writes.md`). Until then a search by one of these columns reads
+/// the hour by another index.
+pub(super) const CLOSED_INDEXES: [&str; 3] = ["qname", "client_ip", "device"];
+
+/// The statement that builds the index of one of [`CLOSED_INDEXES`].
+pub(super) fn closed_index(column: &str) -> String {
+    format!("CREATE INDEX IF NOT EXISTS events_{column} ON events({column})")
+}
 
 /// The file name of the partition holding `t`'s hour (UTC).
 pub fn partition_file_name(t: &Timestamp) -> String {

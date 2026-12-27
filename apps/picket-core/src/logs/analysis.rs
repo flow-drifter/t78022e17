@@ -883,8 +883,11 @@ impl crate::queues::scan::Scan for AnalysisScan {
 /// One loop turn's batches: the pending hours, newest first, at most [`TURN_BATCHES`]. A
 /// partition whose batch fails backs off and the others go on (README §2). True when more work is
 /// ready now, so the loop's next turn needn't wait; false when it's done, or when the light lane
-/// is full (the next turn waits rather than spins).
+/// is full or the work rests for want of free space (the next turn waits rather than spins).
 pub async fn batches(state: &SharedState) -> anyhow::Result<bool> {
+    if super::room::rests(state).await? {
+        return Ok(false);
+    }
     let an = state.analysis.clone();
     let mut ran = 0;
     let mut tried: BTreeSet<Timestamp> = BTreeSet::new();

@@ -86,7 +86,7 @@ use serde_json::json;
 use super::analysis::feed_category;
 use super::attribution::{Env, stage_str};
 use super::evidence::EvidenceRule;
-use super::partition::{CLOSED_INDEXES, Partition, hour_key};
+use super::partition::{CLOSED_INDEXES, LogStore, Partition, closed_index, hour_key};
 use super::record::Rec;
 use super::replay::{ClientCtx, ReplayCaches, Value, names_client, row_bytes};
 use crate::alerts::{self as alerts_mod, Changes, RaiseSpec};
@@ -1207,6 +1207,10 @@ pub async fn step(state: &AppState, hour: Timestamp, model: Arc<Model>) -> anyho
     if picket_api::time::saturating_add(hour, SignedDuration::from_hours(1) + CLOSE_GRACE) > now {
         return Ok(StepOutcome::default());
     }
+    // Every step stores more; the next tick looks again.
+    if super::room::rests(state).await? {
+        return Ok(StepOutcome::default());
+    }
     let hk = hour_key(&hour);
     let prog = {
         let hk = hk.clone();
@@ -1353,18 +1357,23 @@ fn late_runs(
 /// partition any more (retention deleted it). On a connection beside the writer's, so batches go
 /// on, until one brings a late record of this hour: that makes the writer wait for the index being
 /// built. Each is a transaction of its own, with a break as long as it took before the next, to let
-/// the writer in between.
+/// the writer in between. An error, so that the hour backs off, while the disk hasn't the room.
 async fn index_closed(state: &AppState, hour: Timestamp) -> anyhow::Result<bool> {
     let mut took = Duration::ZERO;
-    for sql in CLOSED_INDEXES {
+    for column in CLOSED_INDEXES {
         tokio::time::sleep(took).await;
+        let store = state.logs.writer().store().clone();
+        let needed = tokio::task::spawn_blocking(move || index_room(&store, hour, column)).await??;
+        if let Some(why) = super::room::lacking(state, needed).await? {
+            anyhow::bail!("no room for the index of {column}: {why}");
+        }
         let store = state.logs.writer().store().clone();
         let built = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let start = std::time::Instant::now();
             let Some(p) = store.open(&hour, false)? else {
                 return Ok(None);
             };
-            p.conn.execute_batch(sql)?;
+            p.conn.execute_batch(&closed_index(column))?;
             Ok(Some(start.elapsed()))
         })
         .await??;
@@ -1374,6 +1383,26 @@ async fn index_closed(state: &AppState, hour: Timestamp) -> anyhow::Result<bool>
         took = d;
     }
     Ok(true)
+}
+
+/// The most disk space building the index of `column` takes for a while: SQLite sorts the values in a
+/// file, then writes the index to the WAL and from there to the partition. A value over a quarter of
+/// a page takes a page of its own besides. None for an index that is there.
+fn index_room(store: &LogStore, hour: Timestamp, column: &str) -> anyhow::Result<u64> {
+    let Some(p) = store.open(&hour, false)? else {
+        return Ok(0);
+    };
+    let there = "SELECT count(*) FROM sqlite_master WHERE name = 'events_' || ?1";
+    if p.conn.query_row(there, [column], |r| r.get::<_, i64>(0))? > 0 {
+        return Ok(0);
+    }
+    let sum = format!(
+        "SELECT coalesce(sum(50 + n * 4 + (n > 900) * 10000), 0)
+         FROM (SELECT coalesce(octet_length({column}), 0) AS n FROM events)"
+    );
+    Ok(u64::try_from(
+        p.conn.query_row(&sum, [], |r| r.get::<_, i64>(0))?,
+    )?)
 }
 
 /// Commits a step: alert effects, metrics and the new progress in one core.db transaction,
@@ -1877,6 +1906,47 @@ mod tests {
             suffix_keys(&labels),
             vec!["com.example".to_string(), "com".to_string()]
         );
+    }
+
+    /// The room an index is given covers the sorted values, the WAL and the partition.
+    #[test]
+    fn an_index_fits_the_room_it_is_given() {
+        let hour = Timestamp::UNIX_EPOCH;
+        for name in [1, 30, 250, 600, 900, 901, 990, 1100] {
+            let d = tempfile::tempdir().unwrap();
+            let store = LogStore::new(d.path());
+            let p = store.open(&hour, true).unwrap().unwrap();
+            let tx = p.conn.unchecked_transaction().unwrap();
+            for i in 0..2_000 {
+                let qname = format!("{i:0>name$}");
+                p.insert(
+                    "events",
+                    &[
+                        ("edge_id", &"e"),
+                        ("boot", &"b"),
+                        ("seq", &i),
+                        ("ts", &"t"),
+                        ("qname", &qname),
+                    ],
+                    false,
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+            let pages = || {
+                p.conn
+                    .query_row("PRAGMA page_count", [], |r| r.get::<_, u64>(0))
+                    .unwrap()
+            };
+            let room = index_room(&store, hour, "qname").unwrap();
+            let before = pages();
+            p.conn.execute_batch(&closed_index("qname")).unwrap();
+            let index = (pages() - before) * 4096;
+            assert_eq!(index_room(&store, hour, "qname").unwrap(), 0, "it is there");
+            let sorted = 2_000 * name as u64;
+            assert!(room / 4 >= sorted, "{name}: {room}");
+            assert!(room >= sorted + 2 * index, "{name}: {room} for {index}");
+        }
     }
 
     #[test]

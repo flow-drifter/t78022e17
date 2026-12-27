@@ -269,6 +269,12 @@ impl Ingest {
             .map_err(|_| IngestError::Busy)?
             .map_err(|_| IngestError::Busy)?;
 
+        // All of the batch waits: its events too are only acked with its queries.
+        let lacking = super::room::lacking(state, 0).await;
+        if let Some(why) = lacking.map_err(|e| unavailable(&e))? {
+            return Err(IngestError::Unavailable(format!("core takes no logs now: {why}")));
+        }
+
         // Before the time is read: once this is true, `now` is right.
         let synced = state.clock.synced();
         let now = state.clock.now();

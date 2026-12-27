@@ -647,3 +647,22 @@ pub fn listing(dir: &Path) -> Vec<String> {
     v.sort();
     v
 }
+
+/// A disk for [`picket_core::run::StartOptions::disk_space`] with the free space [`set_free`] gave
+/// `dir`, or the directory it is in: the data directory and one in it can be on different disks.
+pub fn test_disk(dir: &Path) -> anyhow::Result<(u64, u64)> {
+    let set = dir
+        .ancestors()
+        .take(2)
+        .find_map(|d| std::fs::read_to_string(d.join(FREE)).ok());
+    Ok((set.map_or(Ok(1 << 40), |s| s.parse())?, 1 << 41))
+}
+
+const FREE: &str = ".test-free-bytes";
+
+pub fn set_free(dir: &Path, bytes: u64) {
+    // Moved into place, so that a core reading it finds one value or the other.
+    let new = dir.join(".test-free-new");
+    std::fs::write(&new, bytes.to_string()).unwrap();
+    std::fs::rename(new, dir.join(FREE)).unwrap();
+}

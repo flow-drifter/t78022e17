@@ -3735,8 +3735,10 @@ mod trial_tests {
             r.names[0].stage.clone()
         };
         assert_eq!(stage().as_deref(), Some("cname"));
-        for sql in crate::logs::partition::CLOSED_INDEXES {
-            p.conn.execute_batch(sql).unwrap();
+        for column in crate::logs::partition::CLOSED_INDEXES {
+            p.conn
+                .execute_batch(&crate::logs::partition::closed_index(column))
+                .unwrap();
         }
         assert_eq!(stage().as_deref(), Some("cname"));
     }
