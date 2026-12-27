@@ -257,6 +257,7 @@ impl LookupModule for Module {
         let mut any_failed = false;
         let mut any_refused = false;
         let mut domains_own: Option<String> = None;
+        let mut silent: Vec<(usize, String)> = Vec::new();
         let order = health.order(cfg.servers.len(), Instant::now());
         let count = order.len();
         for (k, i) in order.into_iter().enumerate() {
@@ -309,6 +310,32 @@ impl LookupModule for Module {
                     health.failed(i, Instant::now());
                     any_failed = true;
                     last = format!("{}: {e}", server.label);
+                    if matches!(
+                        e,
+                        AskError::Timeout(_) | AskError::Client(DnsClientError::Timeout)
+                    ) {
+                        silent.push((i, last.clone()));
+                    }
+                }
+            }
+        }
+        // A name whose own servers are silent gets no answer from a working server either. That one still
+        // answers about the root.
+        if domains_own.is_none() {
+            let count = silent.len();
+            for (k, (i, why)) in silent.into_iter().enumerate() {
+                let Some(server) = cfg.servers.get(i) else {
+                    continue;
+                };
+                let budget = server_budget(Instant::now(), ctx.deadline(), k + 1 == count);
+                let answered = match ask(ctx, &cfg, &server.dns, &QName::root(), budget).await {
+                    Ok(_) => true,
+                    Err(e) => e.is_the_domains(),
+                };
+                if answered {
+                    health.ok(i);
+                    domains_own = Some(why);
+                    break;
                 }
             }
         }
