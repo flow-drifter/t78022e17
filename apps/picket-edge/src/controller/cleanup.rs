@@ -3,8 +3,7 @@
 //! Designed for clean uninstalls and edge removal:
 //! - Preview by default (read-only); deletes only with `--yes`.
 //! - Deletes tracked `PicketEdge:` NAT rules from `unifi-state.json` by exact `_id`, verifying
-//!   each still has the prefix and is the recorded redirect (one that isn't, or was released, is
-//!   skipped).
+//!   each still has the prefix and is the recorded redirect (one that isn't is skipped).
 //! - Opt-in `--include-profile-objects` removes `Picket:Default:<id>` and `Picket:Allow:<id>`
 //!   client groups and device tags matching known profiles from the stored edge config (only when
 //!   explicitly requested, so reinstalling or cleaning NAT rules never wipes client/device
@@ -412,14 +411,13 @@ fn plan_nat_cleanup(ledger: &StateLedger, site: &str, live_nat: &[nat::Rule], re
     {
         match live_nat.iter().find(|r| r.id == tracked.unifi_id) {
             None => report.tracked_nat_already_gone.push(tracked),
-            Some(live) if tracked.released => {
-                report
-                    .tracked_nat_released
-                    .push(named(tracked, live.description()));
-            }
             Some(live) => {
                 if tracked_nat_owned(&tracked, live) {
                     report.tracked_nat_to_delete.push(tracked);
+                } else if tracked.released {
+                    report
+                        .tracked_nat_released
+                        .push(named(tracked, live.description()));
                 } else {
                     report
                         .tracked_nat_skipped_modified
@@ -1193,7 +1191,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cleanup_unifi_never_deletes_released_nat_rule_even_with_picket_prefix() {
+    async fn cleanup_unifi_never_deletes_a_changed_nat_rule_even_with_picket_prefix() {
         let tmp = tempfile::tempdir().unwrap();
         let state_path = tmp.path().join("unifi-state.json");
 
@@ -1606,17 +1604,30 @@ mod tests {
         );
     }
 
-    /// The last reply before the uninstall lacked a policy's marks. It has them, so it is deleted; one
-    /// that an administrator took over stays.
+    /// The last reply before the uninstall lacked the marks of a policy and of a redirect rule. They have
+    /// them, so they are deleted; those that an administrator took over stay.
     #[tokio::test]
-    async fn cleanup_unifi_deletes_a_policy_that_has_its_marks_again() {
-        for (description, left) in [("PicketEdge:DNSFW[gw:zone-internal]", 0), ("ours now", 1)] {
+    async fn cleanup_unifi_deletes_what_has_its_marks_again() {
+        let marks = ["PicketEdge:DNSFW[gw:zone-internal]", "PicketEdge:DNS:LAN1:IPv4"];
+        for ([policy, rule], left) in [(marks, 0), (["ours now"; 2], 1)] {
             let tmp = tempfile::tempdir().unwrap();
             let state_path = tmp.path().join("unifi-state.json");
             let mut site = Site {
                 id: "site1".into(),
                 name: "default".into(),
                 role: "admin".into(),
+                nat: Some(vec![json!({
+                    "_id": "nat1",
+                    "type": "DNAT",
+                    "description": rule,
+                    "in_interface": "lan1",
+                    "ip_version": "IPV4",
+                    "protocol": "tcp_udp",
+                    "ip_address": "192.0.2.1",
+                    "port": "5353",
+                    "destination_filter": {"port": "53"},
+                    "rule_index": 1,
+                })]),
                 ..Site::default()
             };
             site.enable_zone_firewall();
@@ -1624,7 +1635,7 @@ mod tests {
                 "id": "fp1",
                 "enabled": true,
                 "name": "PicketEdge:DNS-GW:Internal",
-                "description": description,
+                "description": policy,
                 "action": {"type": "REJECT"},
                 "source": {"zoneId": "zone-internal"},
                 "destination": {"zoneId": "zone-gateway"},
@@ -1646,6 +1657,17 @@ mod tests {
                 networks: BTreeMap::new(),
                 extra: BTreeMap::new(),
             });
+            ledger.record_resource(TrackedResource {
+                logical_key: "nat:lan1:ipv4".into(),
+                kind: ResourceKind::NatRule,
+                unifi_id: "nat1".into(),
+                name: Some("PicketEdge:DNS:LAN1:IPv4".into()),
+                site: Some("default".into()),
+                marker: Some("0123456789abcdef".into()),
+                released: true,
+                networks: BTreeMap::new(),
+                extra: BTreeMap::from([("target".into(), json!("192.0.2.1:5353"))]),
+            });
             ledger.save_atomic(&state_path, 0o640).unwrap();
             let opts = CleanupOptions {
                 yes: true,
@@ -1658,6 +1680,8 @@ mod tests {
             assert!(!report.firewall_endpoint_unavailable);
             assert_eq!(report.tracked_firewall_released.len(), left);
             assert_eq!(server.with(|st| st.sites[0].firewall_policies.len()), left);
+            assert_eq!(report.tracked_nat_released.len(), left);
+            assert_eq!(server.with(|st| st.sites[0].nat.as_ref().unwrap().len()), left);
         }
     }
 
