@@ -872,8 +872,9 @@ async fn check_claimed(
             // scan reads is forgotten meanwhile, however many newer answers are counted.
             let hold = state.lookups.scan_holds.hold(&b.provider, &b.name);
             // The window starts once the hold is taken (module docs): a retention that ran
-            // before it cut below this window, and one after it spares what the hold covers.
-            let since = crate::util::window_start(state.clock.now(), window);
+            // before it cut below this window, and one after it spares what the hold covers. Right after a
+            // step of the clock it takes in everything, also an answer whose count was forgotten since.
+            let since = state.clock.window_start(window);
             let answers = if profiles.is_empty() {
                 Vec::new()
             } else {

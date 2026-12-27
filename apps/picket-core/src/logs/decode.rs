@@ -9,7 +9,7 @@
 //! dropped as `too_old`, except `answer` records: an answer is kept with the records that
 //! reference it, whatever its own time, and its `ts` is only when the edge wrote that copy. A
 //! batch notes when one of these decisions rests on core's clock being right
-//! ([`Batch::clock_dependent`]): ingest stores no such batch while the clock isn't synchronised
+//! ([`Batch::clock_dependent`]): ingest stores no such batch while the clock isn't synchronised or has just stepped
 //! (docs/clocks-and-lan-ca.md).
 //!
 //! Pure functions of their inputs: fuzzed (`fuzz/core`, `log_batch`).

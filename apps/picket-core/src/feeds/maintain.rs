@@ -268,7 +268,7 @@ impl MaintainCx {
 async fn next(cx: &MaintainCx) -> Result<Option<Box<Work>>> {
     let reg = cx.stores.entries.registry().clone();
     let window = cx.settings.retention.short_term.as_duration();
-    let cut = crate::util::window_start(cx.clock.now(), window).as_microsecond();
+    let cut = cx.clock.window_start(window).as_microsecond();
     let reg2 = reg.clone();
     let now = cx.clock.now().as_second();
     let slot = Arc::clone(&cx.stores.slot);

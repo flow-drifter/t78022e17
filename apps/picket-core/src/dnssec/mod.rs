@@ -1557,7 +1557,7 @@ fn add_chain_evidence_in(
 async fn drop_old(state: &SharedState) -> anyhow::Result<()> {
     let window = state.settings().retention.short_term.as_duration();
     let now = state.clock.now();
-    let cutoff = crate::queues::expiry_cutoff(now, window);
+    let cutoff = crate::queues::expiry_cutoff(&state.clock, window);
     let moved = state.metrics.outbox.clone();
     let clock = state.clock.clone();
     let coalesced = state.events.coalesced().clone();

@@ -4353,6 +4353,40 @@ async fn checks_dated_ahead_are_due_once_the_clock_is_corrected() {
     assert_eq!(s.results("www.expired.test").await.len(), 2);
 }
 
+/// What was queued while the clock was behind looks too old once it is right. It is checked, not dropped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checks_queued_by_a_clock_behind_are_made_once_it_is_corrected() {
+    let time = picket_core::clock::ManualTime::new();
+    let (s, f) = crosscheck_setup_at(true, Some(&time)).await;
+    wait_lookup_exclude(&s).await;
+    s.c.state.clock.last_step();
+    s.post(servfail(&s, "www.expired.test")).await;
+    s.post(vec![s.q(
+        "ads.example.com",
+        "A",
+        "NOERROR",
+        "allow",
+        None,
+        &["0.0.0.0"],
+        json!({}),
+    )])
+    .await;
+    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+    let set = |db: &mut rusqlite::Connection| {
+        for t in ["dnssec_queue", "crosscheck_queue"] {
+            let sql = format!("UPDATE {t} SET first_seen = '2000-01-01T00:00:00.000000Z', stamped = 1");
+            assert!(db.execute(&sql, [])? > 0);
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    s.c.state.db.write(set).await.unwrap();
+    time.step_wall(jiff::SignedDuration::from_mins(2));
+    picket_core::dnssec::drain(&s.c.state).await.unwrap();
+    picket_core::dnssec::crosscheck::drain(&s.c.state).await.unwrap();
+    assert_eq!(s.outcome("www.expired.test").await, "bogus");
+    assert_eq!(f.asked.lock().unwrap().len(), 1);
+}
+
 /// Issue #2498: an open `dnssec_unavailable` follows what holds now, and resolves once answers are
 /// validated again, though others still wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

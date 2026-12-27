@@ -159,9 +159,10 @@ impl RetryBudget {
     }
 }
 
-/// Compare stored canonical timestamps against this boundary after checking clock sync.
-pub fn expiry_cutoff(now: jiff::Timestamp, retention: Duration) -> String {
-    crate::util::ts(&crate::util::window_start(now, retention))
+/// Compare stored canonical timestamps against this boundary after checking clock sync. Nothing is before it
+/// right after a step of the clock ([`crate::clock::Clock::window_start`]).
+pub fn expiry_cutoff(clock: &crate::clock::Clock, retention: Duration) -> String {
+    crate::util::ts(&clock.window_start(retention))
 }
 
 #[derive(Clone, Copy)]

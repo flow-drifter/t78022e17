@@ -1740,6 +1740,9 @@ async fn cancel_before_delivery_race_reconciles_views_preserves_revoke_and_survi
 
     drop(ws);
     time.step_wall(jiff::SignedDuration::from_hours(25));
+    // Nothing goes for its age until the clock has been steady for an hour.
+    c.state.clock.last_step();
+    time.advance(std::time::Duration::from_secs(3600));
     common::logs::run_retention(c).await;
     assert_eq!(
         s.scalar_core::<i64>("SELECT count(*) FROM temp_allows").await,
@@ -2139,6 +2142,9 @@ async fn core_refusal_of_a_grant_the_gateway_made_in_flight_reconciles_every_vie
     // refusal alert returns for them.
     drop(ws);
     time.step_wall(jiff::SignedDuration::from_hours(25));
+    // Nothing goes for its age until the clock has been steady for an hour.
+    c.state.clock.last_step();
+    time.advance(std::time::Duration::from_secs(3600));
     common::logs::run_retention(c).await;
     assert_eq!(
         s.scalar_core::<i64>("SELECT count(*) FROM temp_allows").await,

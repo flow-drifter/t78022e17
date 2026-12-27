@@ -1262,7 +1262,7 @@ impl IngestJob {
             {
                 return Ok(false);
             }
-            Work::Expire if !expiry_candidates(&self.state, &self.feed, &params, now).await => {
+            Work::Expire if !expiry_candidates(&self.state, &self.feed, &params).await => {
                 return Ok(false);
             }
             _ => {}
@@ -1700,7 +1700,7 @@ impl IngestJob {
             replayed_listing: None,
             policy_drops: policy_drops_of(&run.params),
             stored_line,
-            wrong_after: marked_ahead_after(&self.state.clock).as_microsecond(),
+            wrong_after: self.state.clock.wrong_after().as_microsecond(),
         };
         let staged = run.staged.take();
         let (fs, staging, v) = (reg.fs().clone(), reg.staging(), view.clone());
@@ -1929,9 +1929,10 @@ impl IngestJob {
             .as_ref()
             .and_then(|h| h.downloaded_at.as_deref().and_then(crate::util::parse_ts)));
         let waited = since.is_some_and(|s| {
-            now - s
-                >= jiff::SignedDuration::try_from(run.params.update_gates.confirm_after.as_duration())
-                    .unwrap_or_default()
+            !self.state.clock.just_stepped()
+                && now - s
+                    >= jiff::SignedDuration::try_from(run.params.update_gates.confirm_after.as_duration())
+                        .unwrap_or_default()
         });
         if run.held.is_some() && within_held && waited {
             return Outcome::Applied;
@@ -2139,7 +2140,7 @@ impl IngestJob {
         run.entries_version = latest.as_ref().map(|r| r.parser_version);
         if matches!(self.work, Work::Expire) {
             return Ok(Listing::Expire {
-                cutoffs: expiry_cutoffs(&run.params, self.state.clock.now()),
+                cutoffs: expiry_cutoffs(&run.params, &self.state.clock),
             });
         }
         run.params.replay_from = run.prev_params.as_ref().and_then(|p| p.replay_from);
@@ -2226,11 +2227,11 @@ impl IngestJob {
         let suricata_expire_cutoff = run
             .params
             .suricata_expire_after()
-            .map(|d| ts(&crate::util::window_start(self.state.clock.now(), d)));
+            .map(|d| ts(&self.state.clock.window_start(d)));
         let staged_sigs = std::mem::take(&mut run.staged_sigs);
         let run_sig_diff = run.sig_diff;
         let run_ts = ts(&run.run_time);
-        let wrong_after = ts(&marked_ahead_after(&self.state.clock));
+        let wrong_after = ts(&self.state.clock.wrong_after());
         let observed_ts = ts(&run.replay.as_ref().map_or(run.run_time, |r| r.observed_at));
         let base_head = Head {
             run: u64::try_from(run.run_id)?,
@@ -3012,23 +3013,12 @@ impl IngestJob {
     }
 }
 
-/// After when a mark that an entry was dropped is from a clock that ran ahead
-/// ([`crate::clock::Clock::wrong_after`]). Never while the clock isn't synchronised: a list runs then too,
-/// and if the clock is behind, the good marks look so.
-fn marked_ahead_after(clock: &crate::clock::Clock) -> Timestamp {
-    if clock.synced() {
-        clock.wrong_after()
-    } else {
-        Timestamp::MAX
-    }
-}
-
 /// True when an expiry sweep has something to close: an open `aggregate` entry (or original
 /// Suricata signature) dropped at or before its cut-off, or to mark again ([`Plan::wrong_after`]).
-async fn expiry_candidates(state: &SharedState, feed: &str, params: &IngestParams, now: Timestamp) -> bool {
-    let wrong_after = marked_ahead_after(&state.clock).as_microsecond();
+async fn expiry_candidates(state: &SharedState, feed: &str, params: &IngestParams) -> bool {
+    let wrong_after = state.clock.wrong_after().as_microsecond();
     let has_entry_expiry = state.entries.registry().live(feed).is_some_and(|view| {
-        expiry_cutoffs(params, now)
+        expiry_cutoffs(params, &state.clock)
             .iter()
             .zip(view.dropped_min)
             .any(|(cut, min)| {
@@ -3040,8 +3030,8 @@ async fn expiry_candidates(state: &SharedState, feed: &str, params: &IngestParam
         return true;
     }
     if let Some(d) = params.suricata_expire_after() {
-        let cutoff = ts(&crate::util::window_start(now, d));
-        let wrong_after = ts(&marked_ahead_after(&state.clock));
+        let cutoff = ts(&state.clock.window_start(d));
+        let wrong_after = ts(&state.clock.wrong_after());
         let f = feed.to_string();
         return state
             .db
@@ -3056,12 +3046,12 @@ async fn expiry_candidates(state: &SharedState, feed: &str, params: &IngestParam
 
 /// The cut-off of an expiry sweep per rule type, in microseconds: an `aggregate` entry dropped
 /// at or before it has been gone for `expire_after`.
-fn expiry_cutoffs(params: &IngestParams, now: Timestamp) -> PerType<Option<i64>> {
+fn expiry_cutoffs(params: &IngestParams, clock: &crate::clock::Clock) -> PerType<Option<i64>> {
     let mut out = [None; 3];
     for t in picket_rules::RuleType::ALL {
         out[type_index(t)] = params
             .expire_after(t)
-            .map(|d| crate::util::window_start(now, d).as_microsecond());
+            .map(|d| clock.window_start(d).as_microsecond());
     }
     out
 }

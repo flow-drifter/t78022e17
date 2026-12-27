@@ -27,7 +27,8 @@
 //! are what frees space (query log partitions, downloads, blobs).
 //!
 //! **Clock gate** (README §2 Clocks): every delete compares against a wall-clock cutoff, so the
-//! table rules and hooks run only while the clock is synchronised ([`crate::clock`]); a clock
+//! table rules and hooks run only while the clock is synchronised ([`crate::clock`]) and hasn't just
+//! stepped ([`crate::clock::Clock::just_stepped`]); a clock
 //! ahead of real time would otherwise delete history irreversibly before NTP corrects it. The
 //! vacuum, the checkpoint and `ANALYZE` need no wall time and always run. `ANALYZE` runs when the
 //! last one is a day old (monotonic), so a run that replaces another can't skip it. The cutoffs
@@ -630,7 +631,7 @@ impl RetentionJob {
             .await;
     }
 
-    /// Drops the deletes of this run (they need a synchronised clock); vacuum and `ANALYZE`
+    /// Drops the deletes of this run (they need a synchronised clock that hasn't just stepped); vacuum and `ANALYZE`
     /// stay.
     fn skip_deletes(&mut self) {
         let before = self.tasks.len();
@@ -638,7 +639,7 @@ impl RetentionJob {
             .retain(|t| !matches!(t, Task::Table(_) | Task::Hook(_)));
         tracing::warn!(
             skipped = before - self.tasks.len() + 1,
-            "retention deletes wait until the wall clock is synchronised"
+            "retention deletes wait until the wall clock is synchronised and hasn't stepped for an hour"
         );
     }
 }
@@ -685,7 +686,9 @@ impl HeavyJob for RetentionJob {
                 return Ok(Step::Done);
             };
             self.cx.settings = self.config.settings();
-            if matches!(task, Task::Table(_) | Task::Hook(_)) && !self.cx.clock.synced() {
+            if matches!(task, Task::Table(_) | Task::Hook(_))
+                && (!self.cx.clock.synced() || self.cx.clock.just_stepped())
+            {
                 self.skip_deletes();
                 return Ok(if self.tasks.is_empty() {
                     Step::Done

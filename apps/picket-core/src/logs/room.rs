@@ -67,6 +67,11 @@ pub(super) async fn paused(state: &AppState) -> anyhow::Result<Option<String>> {
     why
 }
 
+/// Core refused logs now for another reason that passes ([`may_miss`]).
+pub(super) fn note_missing(state: &AppState) {
+    state.logs_rested.store(Some(Arc::new(state.clock.instant())));
+}
+
 /// Whether records of the last `window` may be missing, as core takes no logs or took none at some time in
 /// it: having none of something then doesn't show that it ended. A restart forgets a pause that is over.
 pub(crate) async fn may_miss(state: &AppState, window: Duration) -> bool {

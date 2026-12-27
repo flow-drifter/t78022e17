@@ -110,8 +110,10 @@ pub enum IngestError {
     #[error("ingest is busy")]
     Busy,
     /// Storing the batch depends on core's clock ([`Batch::clock_dependent`]), which isn't
-    /// synchronised (`503`): the edge retries. Nothing of the batch is stored.
-    #[error("core's clock isn't synchronised, and the batch has records past its window or hour")]
+    /// synchronised or has just stepped (`503`): the edge retries. Nothing of the batch is stored.
+    #[error(
+        "core's clock isn't synchronised or has just stepped, and the batch has records past its window or hour"
+    )]
     ClockUnsynced,
     /// The request's key is no longer the edge's (`403`): replaced, or the edge deleted, after
     /// the request began (api.md §1 Key change). Nothing more of the batch is stored.
@@ -275,8 +277,9 @@ impl Ingest {
             return Err(IngestError::Unavailable(format!("core takes no logs now: {why}")));
         }
 
-        // Before the time is read: once this is true, `now` is right.
-        let synced = state.clock.synced();
+        // Before the time is read: once this is true, `now` is right, as far as core can tell. One that has
+        // just stepped may be ahead by more than the window, for a moment.
+        let trusted = state.clock.synced() && !state.clock.just_stepped();
         let now = state.clock.now();
         let window = state.settings().retention.short_term.as_duration();
         let ctx = decode::Context {
@@ -287,7 +290,9 @@ impl Ingest {
             tokio::task::spawn_blocking(move || decode::decode_body(&body, gzip, &ctx, &decode::LIMITS))
                 .await
                 .map_err(|e| IngestError::Unavailable(format!("decode task: {e}")))??;
-        if batch.clock_dependent && !synced {
+        if batch.clock_dependent && !trusted {
+            // What waits at the edge ends no alert meanwhile.
+            super::room::note_missing(state);
             return Err(IngestError::ClockUnsynced);
         }
         self.store_batch(state, edge, key, batch).await
