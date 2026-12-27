@@ -3681,6 +3681,70 @@ async fn one_failing_name_is_no_stalled_audit() {
     assert_eq!(stalled(&s).await, 1, "no member of the group is reachable");
 }
 
+/// Nor do such times hold back a check: names waiting for a date ahead are due now, and a result or a
+/// cross-check dated ahead isn't a recent one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checks_dated_ahead_are_due_once_the_clock_is_corrected() {
+    let time = picket_core::clock::ManualTime::new();
+    let (s, f) = crosscheck_setup_at(true, Some(&time)).await;
+    wait_lookup_exclude(&s).await;
+    f.answers.lock().unwrap().insert(
+        "ads.example.com".into(),
+        (0, vec![Ipv4Addr::new(1, 2, 3, 4)], None, None),
+    );
+    let sinkholed = || {
+        s.q(
+            "ads.example.com",
+            "A",
+            "NOERROR",
+            "allow",
+            None,
+            &["0.0.0.0"],
+            json!({}),
+        )
+    };
+    let ahead = async |sql: &'static str| {
+        let set = move |db: &mut rusqlite::Connection| {
+            let sql = sql.replace("AHEAD", "strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+10 days')");
+            Ok::<_, anyhow::Error>(db.execute(&sql, [])?)
+        };
+        assert!(s.c.state.db.write(set).await.unwrap() > 0, "{sql}");
+    };
+    // Checked once, on a clock that ran ahead: checked again.
+    for asked in [1, 2] {
+        s.post(vec![sinkholed()]).await;
+        picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+        picket_core::dnssec::crosscheck::drain(&s.c.state).await.unwrap();
+        assert_eq!(f.asked.lock().unwrap().len(), asked);
+        ahead("UPDATE crosscheck_seen SET at = AHEAD").await;
+    }
+    // Admitted, or put off, on it.
+    s.c.state.clock.pin(false);
+    s.post(vec![sinkholed()]).await;
+    s.post(servfail(&s, "www.expired.test")).await;
+    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+    ahead("UPDATE crosscheck_queue SET stamped = 1, first_seen = AHEAD, next_at = AHEAD").await;
+    ahead("UPDATE dnssec_queue SET stamped = 1, next_at = AHEAD").await;
+    s.c.state.clock.pin(true);
+    // The clock has just been corrected: nothing changes yet.
+    picket_core::dnssec::unavailable_check(&s.c.state).await.unwrap();
+    let due =
+        "SELECT count(*) FROM dnssec_queue WHERE next_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '+9 days')";
+    assert_eq!(s.sql::<i64>(due).await, 0);
+    time.advance(Duration::from_secs(3600));
+    picket_core::dnssec::unavailable_check(&s.c.state).await.unwrap();
+    picket_core::dnssec::drain(&s.c.state).await.unwrap();
+    picket_core::dnssec::crosscheck::drain(&s.c.state).await.unwrap();
+    assert_eq!(f.asked.lock().unwrap().len(), 3);
+    assert_eq!(s.outcome("www.expired.test").await, "bogus");
+    // Its result, dated ahead, doesn't answer for the name either.
+    ahead("UPDATE dnssec_results SET at = AHEAD").await;
+    s.post(servfail(&s, "www.expired.test")).await;
+    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+    picket_core::dnssec::drain(&s.c.state).await.unwrap();
+    assert_eq!(s.results("www.expired.test").await.len(), 2);
+}
+
 /// Issue #2498: an open `dnssec_unavailable` follows what holds now, and resolves once answers are
 /// validated again, though others still wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

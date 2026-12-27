@@ -923,6 +923,64 @@ async fn a_provider_slot_wait_excludes_the_running_row_from_delayed_depth() {
     assert_eq!(s.module.calls(), 2);
 }
 
+/// A lookup put off, or wanted, while the clock ran ahead runs once it is corrected; a re-check that is due
+/// in some days still waits, and one planned for a day none can be at is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lookups_dated_ahead_run_once_the_clock_is_corrected() {
+    let time = picket_core::clock::ManualTime::new();
+    let (module, asked) = recording();
+    let s = Setup::with_time(
+        vec![http_json(json!({}))],
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        module,
+        Some(&time),
+        true,
+    )
+    .await;
+    let at = |days: i64| common::logs::ts(time.now() + jiff::SignedDuration::from_hours(24 * days));
+    let need = |due: String| json!({"kind": "retry", "due_at": due});
+    let rows = [
+        (
+            "failed.example",
+            json!({"need": need(at(0)), "retry_at": at(9), "profiles": ["kids"]}),
+            at(9),
+        ),
+        (
+            "wanted.example",
+            json!({"need": need(at(9)), "profiles": ["kids"]}),
+            at(9),
+        ),
+        (
+            "later.example",
+            json!({"rechecks": [at(3), at(300)], "need": need(at(9)), "profiles": ["kids"]}),
+            at(3),
+        ),
+    ];
+    let put = move |db: &mut rusqlite::Connection| {
+        for (name, ctx, next) in rows {
+            db.execute(
+                "INSERT INTO lookup_queue(provider_id, name, reason, first_seen, attempts, next_at, context_json, class)
+                 VALUES ('q9', ?1, 'retry', ?2, 0, ?2, ?3, 0)",
+                rusqlite::params![name, next, ctx.to_string()],
+            )?;
+        }
+        Ok::<_, anyhow::Error>(())
+    };
+    s.c.state.db.write(put).await.unwrap();
+    steady(&s.c, &time);
+    common::logs::run_retention(&s.c).await;
+    wait_for("both lookups", 20, || async {
+        picket_core::lookups::queue::turn(&s.c.state).await.unwrap();
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 1
+    })
+    .await;
+    let mut names: Vec<String> = asked.lock().unwrap().iter().map(|(_, n)| n.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["failed.example", "later.example", "wanted.example"]);
+    let left = "SELECT json_array_length(context_json, '$.rechecks') FROM lookup_queue";
+    assert_eq!(q::<i64>(&s.c, left).await, 1);
+}
+
 /// A re-check whose start can't be stored is tried again once per wait, with no call, and holds up no
 /// other provider's lookups meanwhile.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

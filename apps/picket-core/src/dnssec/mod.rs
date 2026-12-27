@@ -734,8 +734,10 @@ async fn restamp(state: &SharedState) -> anyhow::Result<()> {
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            let now = clock.now_ts();
-            let n = queue::restamp_in(&tx, &now)? + crosscheck::restamp_in(&tx, &now)?;
+            let now = clock.now();
+            let wrong_after = clock.wrong_after();
+            let n =
+                queue::restamp_in(&tx, now, wrong_after)? + crosscheck::restamp_in(&tx, now, wrong_after)?;
             tx.commit()?;
             // On the writer, right after the commit (`web::events` module docs).
             coalesced.dnssec_queued(&QueueChanges {
@@ -750,7 +752,7 @@ async fn restamp(state: &SharedState) -> anyhow::Result<()> {
             if n > 0 {
                 tracing::info!(
                     items = n,
-                    "DNSSEC and cross-check items admitted before the clock was synchronised are stamped now"
+                    "DNSSEC and cross-check items dated by a wrong clock are stamped now"
                 );
             }
             Ok(())
@@ -1584,8 +1586,27 @@ pub async fn unavailable_check(state: &SharedState) -> anyhow::Result<()> {
     if !state.clock.synced() {
         return Ok(());
     }
-    // Items admitted before the clock was synchronised are stamped first: their stamps then
-    // were the unsynchronised clock's.
+    // Items a wrong clock dated are stamped first: before it was synchronised, or while it ran ahead.
+    let clock = state.clock.clone();
+    let ahead = state
+        .db
+        .read(move |c| {
+            let now = clock.now();
+            let any = |queue: &str| {
+                format!(
+                    "EXISTS(SELECT 1 FROM {queue} WHERE ?1 <> '' AND {})",
+                    queue::AHEAD
+                )
+            };
+            let sql = format!("SELECT {} OR {}", any("dnssec_queue"), any("crosscheck_queue"));
+            Ok::<_, anyhow::Error>(
+                c.query_row(&sql, queue::ahead_params(now, clock.wrong_after()), |r| r.get(0))?,
+            )
+        })
+        .await?;
+    if ahead {
+        state.dnssec.unstamped.store(true, Ordering::SeqCst);
+    }
     restamp(state).await?;
     let enabled = state.settings().dnssec.audit.enabled;
     let (oldest, stuck, last) = state

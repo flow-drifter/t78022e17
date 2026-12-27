@@ -954,6 +954,7 @@ pub async fn start(state: &SharedState) -> anyhow::Result<()> {
         .retention
         .register(Arc::new(verdict_sets::SetRetention::of(state)));
     state.retention.register(Arc::new(VerdictRetention::of(state)));
+    state.retention.register(Arc::new(QueueDates(state.db.clone())));
     // Configuration changes: clients, verdict sets, self-tests on save.
     {
         let state = state.clone();
@@ -1426,6 +1427,41 @@ impl VerdictRetention {
     /// With core's own lookups.
     pub fn of(state: &AppState) -> Self {
         Self::new(state.db.clone(), Arc::clone(&state.lookups.scan_holds))
+    }
+}
+
+/// Puts the lookup queue right after core's clock ran ahead ([`queue::correct_dates_in`]).
+struct QueueDates(crate::db::Db);
+
+impl crate::retention::RetentionHook for QueueDates {
+    fn name(&self) -> &str {
+        "lookup_queue_dates"
+    }
+
+    fn step<'a>(
+        &'a self,
+        cx: &'a crate::retention::RetentionCx,
+    ) -> crate::scheduler::BoxFuture<'a, anyhow::Result<crate::scheduler::Step>> {
+        Box::pin(async move {
+            let (now, wrong_after) = (cx.clock.now(), cx.clock.wrong_after());
+            if wrong_after == jiff::Timestamp::MAX {
+                return Ok(crate::scheduler::Step::Done);
+            }
+            let n = self
+                .0
+                .write(move |c| {
+                    let tx = c.transaction()?;
+                    let n = queue::correct_dates_in(&tx, now, wrong_after, crate::retention::CHUNK)?;
+                    tx.commit()?;
+                    Ok::<_, anyhow::Error>(n)
+                })
+                .await?;
+            Ok(if crate::util::sat_i64(n) >= crate::retention::CHUNK {
+                crate::scheduler::Step::More
+            } else {
+                crate::scheduler::Step::Done
+            })
+        })
     }
 }
 

@@ -427,68 +427,110 @@ fn write_row_route(
 /// Clears route-unavailable backoff on queued lookup rows waiting for a usable route so they run
 /// immediately once Core's routes change.
 pub(crate) async fn wake_route_blocked(state: &SharedState) -> anyhow::Result<usize> {
+    let which = "waiting_route = 1";
+    let any = format!("SELECT EXISTS(SELECT 1 FROM lookup_queue WHERE {which})");
     let has_waiting = state
         .db
-        .read(|c| {
-            let w: bool = c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM lookup_queue WHERE waiting_route = 1)",
-                [],
-                |r| r.get(0),
-            )?;
-            Ok::<_, anyhow::Error>(w)
-        })
+        .read(move |c| Ok::<_, anyhow::Error>(c.query_row(&any, [], |r| r.get::<_, bool>(0))?))
         .await?;
     if !has_waiting {
         return Ok(0);
     }
-    let now = crate::util::ts(&state.lookups.now());
+    let now = state.lookups.now();
     state
         .db
         .write(move |c| {
             let tx = c.transaction()?;
-            struct RouteBlockedRow {
-                provider: String,
-                name: String,
-                attempts: i64,
-                raw: Option<String>,
-                trace_key: Option<String>,
-            }
-            let rows: Vec<RouteBlockedRow> = {
-                let mut st = tx.prepare(
-                    "SELECT provider_id, name, attempts, context_json, trace_key
-                     FROM lookup_queue WHERE waiting_route = 1",
-                )?;
-                st.query_map([], |r| {
-                    Ok(RouteBlockedRow {
-                        provider: r.get(0)?,
-                        name: r.get(1)?,
-                        attempts: r.get(2)?,
-                        raw: r.get(3)?,
-                        trace_key: r.get(4)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<_>>()?
-            };
-            let count = rows.len();
-            for RouteBlockedRow {
-                provider,
-                name,
-                attempts,
-                raw,
-                trace_key,
-            } in rows
-            {
-                let mut ctx: ItemCtx = raw
-                    .and_then(|s| serde_json::from_str(&s).ok())
-                    .unwrap_or_default();
-                ctx.trace_key = trace_key;
-                ctx.retry_at = None;
-                write_row_route(&tx, &provider, &name, attempts, &ctx, &now, Some(false))?;
-            }
+            // Their needs keep the time they wait for.
+            let never = crate::util::ts(&Timestamp::MAX);
+            let n = make_due_in(&tx, which, (&never, &never), &crate::util::ts(&now))?;
             tx.commit()?;
-            Ok::<_, anyhow::Error>(count)
+            Ok::<_, anyhow::Error>(n)
         })
         .await
+}
+
+/// Longer than any failure or pause puts a lookup off.
+const LONGEST_WAIT: jiff::SignedDuration = jiff::SignedDuration::from_hours(2);
+/// Later than any re-check is planned: 30 days and a day of jitter.
+const LAST_RECHECK: jiff::SignedDuration = jiff::SignedDuration::from_hours(24 * 31);
+
+/// Makes the lookups due that a clock that ran ahead put off, and drops the re-checks it planned later
+/// than any can be, or the name would get none until then. `wrong_after`:
+/// [`crate::clock::Clock::wrong_after`]. At most `limit` rows; returns how many.
+pub(crate) fn correct_dates_in(
+    tx: &Transaction<'_>,
+    now: Timestamp,
+    wrong_after: Timestamp,
+    limit: i64,
+) -> rusqlite::Result<usize> {
+    let after = |d| crate::util::ts(&picket_api::time::saturating_add(wrong_after, d));
+    let (wait, recheck) = (after(LONGEST_WAIT), after(LAST_RECHECK));
+    let late = |field: &str, at: &str| format!("json_extract(context_json, '$.{field}') > '{at}'");
+    let which = format!(
+        "next_at > '{wait}' AND ({} OR {} OR {})",
+        late("retry_at", &wait),
+        late("need.due_at", &wait),
+        late("rechecks[#-1]", &recheck)
+    );
+    make_due_in(
+        tx,
+        &format!("{which} LIMIT {limit}"),
+        (&wait, &recheck),
+        &crate::util::ts(&now),
+    )
+}
+
+/// Ends the backoff of the rows `which` (SQL) selects. Their needs later than `wait` are due now, and their
+/// re-checks later than `recheck` go.
+fn make_due_in(
+    tx: &Transaction<'_>,
+    which: &str,
+    (wait, recheck): (&str, &str),
+    now: &str,
+) -> rusqlite::Result<usize> {
+    struct Row {
+        provider: String,
+        name: String,
+        attempts: i64,
+        raw: Option<String>,
+        trace_key: Option<String>,
+    }
+    let rows: Vec<Row> = tx
+        .prepare(&format!(
+            "SELECT provider_id, name, attempts, context_json, trace_key FROM lookup_queue WHERE {which}"
+        ))?
+        .query_map([], |r| {
+            Ok(Row {
+                provider: r.get(0)?,
+                name: r.get(1)?,
+                attempts: r.get(2)?,
+                raw: r.get(3)?,
+                trace_key: r.get(4)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    for r in &rows {
+        let mut ctx: ItemCtx = r
+            .raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default();
+        ctx.trace_key.clone_from(&r.trace_key);
+        ctx.retry_at = None;
+        ctx.rechecks.retain(|at| at.as_str() <= recheck);
+        let merged = [&mut ctx.async_merge, &mut ctx.retry_merge].into_iter().flatten();
+        for due in merged
+            .map(|(_, due)| due)
+            .chain(ctx.need.as_mut().map(|n| &mut n.due_at))
+        {
+            if due.as_str() > wait {
+                now.clone_into(due);
+            }
+        }
+        write_row_route(tx, &r.provider, &r.name, r.attempts, &ctx, now, Some(false))?;
+    }
+    Ok(rows.len())
 }
 
 /// Queues work for (provider, name) inside the caller's transaction (module docs). `room`: what
