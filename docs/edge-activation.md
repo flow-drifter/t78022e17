@@ -84,7 +84,7 @@ It reports `retrying` with stage `killed`, naming the config or the first bundle
 changes. It waits five minutes per kill, then runs the attempt one step per publication. After
 three kills on the same targets it reports `blocked` and keeps serving what it ran, until core
 sends a change. A kill for memory also raises `edge_oom_killed`.
-`picket-edge status` shows the RSS beside the accounted bundle memory and the budget. See
+`/data/picket/bin/current/picket-edge status` shows the RSS beside the accounted bundle memory and the budget. See
 decision record 0230.
 
 ## When the edge can't start with its stored config

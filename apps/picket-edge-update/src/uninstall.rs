@@ -60,7 +60,7 @@ const GUARD_BLOCKS: &str = "picket-unifi-guard is installed on this gateway. Whi
      blocks what UniFi's own resolver forwards, so clients left with that resolver lose DNS. Give clients an \
      outside DNS server or remove the guard as its README says, then add --ignore-gateway-guard if it stays";
 const NO_HELPER: &str = "picket-edge-helper.service is missing or masked, and without it DNS would stop with \
-     the edge. Unmask it or run `picket-edge-update install`, then uninstall again";
+     the edge. Unmask it or run `/data/picket/bin/current/picket-edge-update install`, then uninstall again";
 const LEFT_RULES: &str = "A PicketEdge: NAT rule left in UniFi stops DNS on its network once the edge is \
      removed, until it is deleted there.";
 const REDIRECTS_LEFT: &str = "UniFi may not have applied the deletion yet, which can take several minutes. \
@@ -451,7 +451,7 @@ impl Run<'_> {
                 .and_then(|()| self.release("picket-edge-helper", &["dns-bypass", "on"], None, say))
                 .context(
                     "nothing was removed, because DNS would stop with the edge. \
-                     `picket-edge-update install` repairs the helper",
+                     `/data/picket/bin/current/picket-edge-update install` repairs the helper",
                 )?;
         }
         say("Stopping the edge");

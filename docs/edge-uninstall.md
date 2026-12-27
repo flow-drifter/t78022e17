@@ -71,14 +71,14 @@ units are gone it can also be run from an unpacked release.
 
 | Problem | What to do |
 |---|---|
-| UniFi doesn't answer | Try again later. If the stored API key no longer works, run `picket-edge cleanup-unifi --yes --include-profile-objects --api-key-file <file>` by hand, then uninstall with `--ignore-unifi-errors`. A `PicketEdge:` NAT rule left in UniFi stops DNS on its network until it is deleted there. Access points need the key too: clean them by hand as below, then add `--ignore-ap-errors` |
+| UniFi doesn't answer | Try again later. If the stored API key no longer works, run `/data/picket/bin/current/picket-edge cleanup-unifi --yes --include-profile-objects --api-key-file <file>` by hand, then uninstall with `--ignore-unifi-errors`. A `PicketEdge:` NAT rule left in UniFi stops DNS on its network until it is deleted there. Access points need the key too: clean them by hand as below, then add `--ignore-ap-errors` |
 | Core can't be told which NAT rules are gone, or still lists some | Uninstalling goes on, and Core keeps those rows under outstanding cleanup. Check in UniFi that the rules are gone, delete the edge in Core, then dismiss the rows on Core's Networks page |
 | UniFi hasn't dropped a redirect yet | Wait a few minutes and run the same command again. If a rule stays, delete the `PicketEdge:` NAT rule in UniFi. If every rule it names belongs to another DNS server on this gateway, go on with `--ignore-redirects` |
 | The edge's data directory can't be opened | Mount its drive. If the data is gone, check UniFi and the access points by hand and give both flags, `--ignore-unifi-errors --ignore-ap-errors` |
 | A NAT rule or firewall policy stays that Picket won't delete | Look at it in UniFi, by the name in the message. Delete it if it sends DNS to this edge or blocks DNS; if it only looks like Picket's, go on with `--ignore-unifi-errors` |
 | An access point can't be cleaned | Connect it and try again, or go on with `--ignore-ap-errors` and clean it by hand |
-| The SSD isn't mounted | Mount it, or run `picket-edge setup --ssd-dir none` to leave Picket's data on it |
-| You want to keep Picket after all | Run `picket-edge-update install`, then `picket-edge-helper dns-bypass off` |
+| The SSD isn't mounted | Mount it, or run `/data/picket/bin/current/picket-edge setup --ssd-dir none` to leave Picket's data on it |
+| You want to keep Picket after all | Run `/data/picket/bin/current/picket-edge-update install`, then `/data/picket/bin/current/picket-edge-helper dns-bypass off` |
 
 By hand, on an access point (over SSH, as root):
 

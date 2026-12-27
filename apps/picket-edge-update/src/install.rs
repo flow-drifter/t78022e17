@@ -189,9 +189,10 @@ pub fn install(root: &Root, sys: &dyn System, opts: &InstallOptions) -> Result<I
         Ok(true) => {}
         // install never writes it (edge-unifi.md §2 step 4); say who does.
         Ok(false) => rep.warnings.push(format!(
-            "{} doesn't exist yet: run `picket-edge setup` as root to write it. Until then the \
-             units use the default data_dir and the gateway's SSD if it has one. \
-             `picket-edge setup --ssd-dir` sets another SSD directory; re-run install if you set either",
+            "{} doesn't exist yet: run `/data/picket/bin/current/picket-edge setup` as root to \
+             write it. Until then the units use the default data_dir and the gateway's SSD if it has one. \
+             `/data/picket/bin/current/picket-edge setup --ssd-dir <path>` sets another SSD directory; \
+             re-run install if you set either",
             layout.edge_json
         )),
         Err(e) => rep
@@ -1101,11 +1102,11 @@ fn find_drive(
     let refused = |why: String| none(SsdMount::Forbidden, why);
     let advice = if settings.ssd_auto {
         "Check the SSD mount point with findmnt. Re-run install once the SSD is mounted, or run \
-         `picket-edge setup --ssd-dir none` if this gateway has none any more."
+         `/data/picket/bin/current/picket-edge setup --ssd-dir none` if this gateway has none any more."
     } else {
         "Check the SSD mount point with findmnt. If it moved, update ssd_dir in edge.json \
-         (`picket-edge setup --ssd-dir`). Re-run install once the configured parent is mounted on \
-         the SSD."
+         (`/data/picket/bin/current/picket-edge setup --ssd-dir <path>`). Re-run install once the \
+         configured parent is mounted on the SSD."
     };
     sys.checkpoint("before_ssd").map_err(|e| refused(e.to_string()))?;
     let path = Path::new(ssd);

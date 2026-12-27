@@ -529,7 +529,7 @@ check timer, and `unifi-core.service` are not restarted automatically during `in
 
 ## Picket's local DNS recovery
 
-`picket-edge-helper dns-bypass on`, the local recovery when the edge is down
+`/data/picket/bin/current/picket-edge-helper dns-bypass on`, the local recovery when the edge is down
 (`docs/unifi-dns-redirection.md`), does not restore DNS through the gateway while this guard
 enforces Layer 1 or has Layer 2 provisioned. Queries to the gateway reach UniFi's own resolver, and
 the guard blocks what it forwards: Layer 1 drops it in `*raw OUTPUT` (in enforce mode; monitor mode

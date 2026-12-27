@@ -284,7 +284,7 @@ export function nameReaderWords(
 const NAME_READER_REASON: Record<string, string> = {
   accounting_off: "UniFi doesn't count the packets of connections. Switch on Traffic Identification in UniFi.",
   helper: "The gateway's firewall helper doesn't answer.",
-  helper_disabled: "The firewall helper was disabled on the gateway. To enable it, run picket-edge-helper enable there.",
+  helper_disabled: "The firewall helper was disabled on the gateway. To enable it, run /data/picket/bin/current/picket-edge-helper enable there as root.",
   not_running: "The reader doesn't run or keeps stopping. After a start this takes a few seconds; if it stays, look at the journal of picket-edge-names.service on the gateway.",
 };
 

@@ -477,7 +477,8 @@ export function NewEdge({ ctx, cancel }: Readonly<{ ctx: DetailProps; cancel: ()
             <NameField label="Key fingerprint" name={key} set={setKey} />
           )}
           <p>
-            Check the fingerprint against <code>picket-edge key</code> on the gateway. A new edge inherits Picket defaults.
+            Check the fingerprint against <code>/data/picket/bin/current/picket-edge key</code> on the gateway. A new edge
+            inherits Picket defaults.
           </p>
         </Section>
       </InlineEdit>
@@ -737,7 +738,8 @@ export function EdgeSettings({
                     />
                   </label>
                   <small>
-                    Paste the SHA256:... fingerprint printed by <code>picket-edge key</code> on the reinstalled gateway.
+                    Paste the SHA256:... fingerprint printed by <code>/data/picket/bin/current/picket-edge key</code> on the
+                    reinstalled gateway.
                   </small>
                 </>
               )}

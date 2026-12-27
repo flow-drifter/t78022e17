@@ -408,7 +408,7 @@ export const EDGE_CONDITION: Terms = {
 /** Why an edge cannot use its secrets (`secrets_unavailable`'s `reason`). */
 export const SECRETS_UNAVAILABLE_REASON: Terms = {
   key_lost: { label: "Its secrets key was lost", help: "The edge made a new key. Core encrypts the secrets to it once the edge reports it." },
-  key_unreadable: { label: "Its secrets key cannot be read", help: "Fix the key file's permissions on the edge, or make a new key there with picket-edge secrets-key rotate." },
+  key_unreadable: { label: "Its secrets key cannot be read", help: "Fix the key file's permissions on the edge, or make a new key there: run /data/picket/bin/current/picket-edge secrets-key rotate as root." },
   unopened: { label: "The edge cannot open the secrets core sent", help: "The secrets core sent do not open with the edge's key." },
   fetch: { label: "What core sent cannot be fetched", help: "The edge tries again on its next check." },
 };

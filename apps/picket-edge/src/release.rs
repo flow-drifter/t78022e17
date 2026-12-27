@@ -404,7 +404,7 @@ impl ReleaseHandoff {
         drop(g);
         let what = match (request_id, explicit) {
             (Some(id), _) => format!("install_now {id}"),
-            (None, true) => format!("picket-edge update --install of {}", offer.version),
+            (None, true) => format!("picket-edge update of {}", offer.version),
             (None, false) => format!("auto-update to {}", offer.version),
         };
         let slot = Reservation {

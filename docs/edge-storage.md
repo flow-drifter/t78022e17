@@ -18,7 +18,7 @@ such small files with their metadata, a drive that hangs can still pass.
 
 ## Choosing the SSD
 
-`ssd_dir` in `edge.json` has three states. `picket-edge setup --ssd-dir` sets them:
+`ssd_dir` in `edge.json` has three states. `/data/picket/bin/current/picket-edge setup --ssd-dir <value>` sets them:
 
 | `--ssd-dir` | `ssd_dir` | The edge uses |
 |---|---|---|
@@ -44,24 +44,26 @@ or a virtual one (`/dev/mmcblk*`, `/dev/mtdblock*`, `/dev/loop*`, `/dev/zram*`).
   gets no SSD.
 - If a drive is recorded but missing, `install` warns and the edge reports `ssd_unavailable`. After
   replacing the drive, run `install` again: the new drive gets the recorded id. If the gateway no
-  longer has a drive, run `picket-edge setup --ssd-dir none`.
+  longer has a drive, run `/data/picket/bin/current/picket-edge setup --ssd-dir none`.
 - If the drive holds another gateway's `.picket-ssd`, `install` warns and leaves it, and the edge
   doesn't use the drive (`foreign`). To give the drive to this gateway, delete that file and run
   `install` again.
 
 `setup --ssd-dir` without `--core`, `--core-key` or `--name` changes only `ssd_dir`. It also works
-before the first `install`, for example to opt out. It checks the path itself as `install` does: its
+before the first `install`, for example to opt out. In that case, run
+`./picket-edge setup --ssd-dir none` in the unpacked release. It checks the path itself as `install` does: its
 form, and that it overlaps neither `data_dir` nor a directory root owns. Only `install` checks the
 drive; it warns, and doesn't prepare the directory, if the path isn't on a usable mount. To apply a
 change:
 
-1. Run `picket-edge-update install` as root. It prepares the directory and updates the units, and
+1. Run `/data/picket/bin/current/picket-edge-update install` as root; before the first install,
+   `./picket-edge-update install` in the unpacked release. It prepares the directory and updates the units, and
    restarts the edge if its unit changed.
 2. If `install` didn't say it restarted `picket-edge.service`, run
    `systemctl restart picket-edge.service`. The edge reads `edge.json` only when it starts, and the
    unit doesn't change if, say, the new path is on the same drive.
 
-`picket-edge status` shows the edge's SSD directory as `ssd_dir`, or `-` without one (`null` with
+`/data/picket/bin/current/picket-edge status` shows the edge's SSD directory as `ssd_dir`, or `-` without one (`null` with
 `--json`), and whether the SSD passes its checks now as `ssd`. Data in the previous directory isn't
 moved or deleted.
 
