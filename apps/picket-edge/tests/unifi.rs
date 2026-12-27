@@ -5543,15 +5543,13 @@ mod nat_rules {
         }
     }
 
-    /// Lets every write through, and with the first one UniFi has these policies.
-    struct CompleteAgain<'a>(&'a Fixture, std::sync::Mutex<Option<Vec<Value>>>);
+    /// Lets every write through, after doing this.
+    struct BeforeWrite<F>(F);
 
     #[async_trait::async_trait]
-    impl picket_edge::controller::dns_firewall::Gate for CompleteAgain<'_> {
+    impl<F: Fn() + Send + Sync> picket_edge::controller::dns_firewall::Gate for BeforeWrite<F> {
         async fn may_write(&self) -> Result<(), ControllerError> {
-            if let Some(policies) = self.1.lock().unwrap().take() {
-                self.0.with(|s| s.sites[0].firewall_policies = policies);
-            }
+            (self.0)();
             Ok(())
         }
 
@@ -5586,7 +5584,12 @@ mod nat_rules {
                     }
                 }
             });
-            let gate = CompleteAgain(&f, Some(policies.clone()).into());
+            let whole = std::sync::Mutex::new(Some(policies.clone()));
+            let gate = BeforeWrite(|| {
+                if let Some(whole) = whole.lock().unwrap().take() {
+                    f.with(|s| s.sites[0].firewall_policies = whole);
+                }
+            });
             let out = reconcile(&c, "default", &out.tracked, &kids, &gate).await;
             assert_eq!(out.error, None, "{missing}");
             assert_eq!(firewall_policies(&f), policies, "{missing}");
@@ -5596,6 +5599,69 @@ mod nat_rules {
             assert!(out.external_dot_armed && out.gateway_dns_armed, "{missing}");
             assert!(out.tracked.iter().all(|t| !t.released), "{missing}");
         }
+    }
+
+    /// A network moves to another zone while its old policy comes without its zone, and the next list leaves
+    /// out the new zone. The old policy's record doesn't bring the network back there.
+    #[tokio::test]
+    async fn a_moved_network_isnt_placed_by_its_old_policys_record() {
+        let f = with_zone_firewall().await;
+        f.with(|s| s.sites[0].move_to_zone("s1n2", "zone-hotspot"));
+        let c = client(&f.config());
+        let kids = kids_redirected("192.168.20.1:5335", &[]);
+        let out = reconcile(&c, "default", &[], &kids, &AlwaysGate).await;
+        let old = allow_policies(&f);
+        assert_eq!(old[0]["name"], "PicketEdge:DNS-Allow4:Hotspot");
+
+        f.with(|s| s.sites[0].move_to_zone("s1n2", "zone-dmz"));
+        edit_policy(&f, "PicketEdge:DNS-Allow4:Hotspot", |p| {
+            p["source"].as_object_mut().unwrap().remove("zoneId");
+        });
+        let out = reconcile(&c, "default", &out.tracked, &kids, &AlwaysGate).await;
+        edit_policy(&f, "PicketEdge:DNS-Allow4:Hotspot", |p| *p = old[0].clone());
+        f.with(|s| {
+            let zones = s.sites[0].firewall_zones.as_mut().unwrap();
+            zones.retain(|z| z["id"] != "zone-dmz");
+        });
+        reconcile(&c, "default", &out.tracked, &kids, &AlwaysGate).await;
+        let left = allow_policies(&f);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0]["name"], "PicketEdge:DNS-Allow4:Dmz");
+    }
+
+    /// The policy is new, and a later read of the same pass gives it without its name. The edge still notes the
+    /// networks it named, so the policy stays when the next list leaves out the zone.
+    #[tokio::test]
+    async fn a_new_policy_read_without_its_name_still_tells_the_networks() {
+        let f = with_zone_firewall().await;
+        f.with(|s| s.sites[0].move_to_zone("s1n2", "zone-hotspot"));
+        let c = client(&f.config());
+        let kids = kids_redirected("192.168.20.1:5335", &[]);
+        let out = reconcile(&c, "default", &[], &kids, &AlwaysGate).await;
+        let name = "PicketEdge:DNS-Allow4:Hotspot";
+        f.with(|s| s.sites[0].firewall_policies.retain(|p| p["name"] != name));
+        for drifted in ["PicketEdge:DNS-GW:Internal", "PicketEdge:DNS-Ext:Internal"] {
+            edit_policy(&f, drifted, |p| p["enabled"] = false.into());
+        }
+        let gate = BeforeWrite(|| {
+            f.with(|s| {
+                let mut policies = s.sites[0].firewall_policies.iter_mut();
+                if let Some(p) = policies.find(|p| p["name"] == name) {
+                    p["name"] = "".into();
+                }
+            });
+        });
+        let out = reconcile(&c, "default", &out.tracked, &kids, &gate).await;
+        assert!(out.tracked.iter().any(|t| t.released));
+        edit_policy(&f, "", |p| p["name"] = name.into());
+        f.with(|s| {
+            let zones = s.sites[0].firewall_zones.as_mut().unwrap();
+            zones.retain(|z| z["id"] != "zone-hotspot");
+        });
+        let policies = allow_policies(&f);
+        assert_eq!(policies.len(), 1);
+        reconcile(&c, "default", &out.tracked, &kids, &AlwaysGate).await;
+        assert_eq!(allow_policies(&f), policies);
     }
 
     /// UniFi answers the create without the policy's source zone. The edge still notes the networks it
