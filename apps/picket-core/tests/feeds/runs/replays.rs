@@ -2336,9 +2336,8 @@ async fn a_download_cannot_pass_a_waiting_approval() {
     assert_eq!(alert_state(&c, "feed_held:f").await.as_deref(), Some("resolved"));
 }
 
-/// An admin tries a rejected replay again once its reason is gone.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_rejected_replay_is_tried_again_on_request() {
+/// Manual feed `f` whose replay was rejected as its file was missing. The file is back since.
+async fn rejected_replay() -> Core {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     create_feed(
         &c,
@@ -2368,18 +2367,49 @@ async fn a_rejected_replay_is_tried_again_on_request() {
     );
     let back = c.dir.path().join(name);
     std::fs::rename(back.with_extension("aside"), &back).unwrap();
-    let (code, body) = parser_replay(&c, "f", json!({})).await;
-    assert_eq!(code, StatusCode::OK, "{body}");
+    c
+}
+
+/// Waits for the replay of `f` that was asked for after a rejected one ([`rejected_replay`]).
+async fn tried_again(c: &Core) {
     wait_until("the replay asked for", || async {
-        open(&c, "f").contains_key("name:com.exaapi") && !c.state.feeds.is_busy("f")
+        open(c, "f").contains_key("name:com.exaapi") && !c.state.feeds.is_busy("f")
     })
     .await;
     assert_eq!(
-        alert_state(&c, "feed_parser_replay:f").await.as_deref(),
+        alert_state(c, "feed_parser_replay:f").await.as_deref(),
         Some("resolved")
     );
+}
+
+/// An admin tries a rejected replay again once its reason is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_replay_is_tried_again_on_request() {
+    let c = rejected_replay().await;
+    let (code, body) = parser_replay(&c, "f", json!({})).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    tried_again(&c).await;
     let (code, _) = parser_replay(&c, "f", json!({})).await;
     assert_eq!(code, StatusCode::CONFLICT, "what failed before is settled");
+}
+
+/// So it is when the admin's client goes away while the database notes it, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rejected_replay_is_tried_again_though_the_client_goes_away() {
+    let c = rejected_replay().await;
+    let request = ui(&c, Method::POST, "/feeds/f/parser-replay").json(&json!({}));
+    common::gone_in_write(
+        &c,
+        "CREATE TRIGGER noted BEFORE UPDATE OF gate ON feed_runs WHEN NEW.gate = 'superseded'
+         BEGIN SELECT happened(); END",
+        request,
+    )
+    .await;
+    tried_again(&c).await;
+    common::settled(&c).await;
+    let was = run_list(&c, "f").await;
+    let ended: Vec<&str> = was.iter().map(|r| r.1.as_str()).collect();
+    assert_eq!(ended, ["accepted", "rejected", "accepted"], "{was:?}");
 }
 
 /// An import while a replay waits changes what the approval would do, so the replay is judged
