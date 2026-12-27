@@ -1052,6 +1052,27 @@ mod tests {
         fs::read_to_string(dir.join(rel)).unwrap()
     }
 
+    /// Only a missing file means that nothing waits: one that can't be read may hold an install that
+    /// must finish first.
+    #[test]
+    fn what_cant_be_read_is_not_missing() {
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(read_state(d.path()).unwrap(), State::default());
+        remove_any(&d.path().join("gone")).unwrap();
+        // A file where a folder belongs: nothing below it can be read, and nothing says it is missing.
+        let file = d.path().join("file");
+        fs::write(&file, "x").unwrap();
+        let below = file.join("below");
+        read_state(&file).unwrap_err();
+        remove_any(&below).unwrap_err();
+        for p in [&file, &below, &below.join("further")] {
+            ensure_private_dir(p).unwrap_err();
+        }
+        fs::create_dir_all(dir(d.path()).join(STATE_FILE)).unwrap();
+        read_state(d.path()).unwrap_err();
+        assert_eq!(fs::read(&file).unwrap(), b"x");
+    }
+
     /// An accepted candidate ("new") beside the current instance ("old").
     fn accepted(dir: &Path) -> String {
         instance(dir, "old");
