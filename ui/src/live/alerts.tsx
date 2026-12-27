@@ -344,27 +344,20 @@ function parseTimestampList(values: (string | undefined)[]): number[] {
     .filter((ms) => !Number.isNaN(ms));
 }
 
-function parseReplayTimestamps(
-  firstSeen: string,
-  lastSeen: string,
-  details: Record<string, unknown>,
-): number[] {
-  // Prefer the recorded answer interval when supplied so retroactive alerts raised days later
-  // do not combine an earlier answer with a later detection time, while preserving the earlier
-  // first_seen bound for repeated live alerts (where first_seen <= answered_at).
-  const firstAnswered = parseTimestampList([strField(details, "first_answered_at")]);
-  const latestAnswered = parseTimestampList([strField(details, "answered_at")]);
-  if (firstAnswered.length > 0 || latestAnswered.length > 0) {
-    if (firstAnswered.length === 0 && latestAnswered.length === 1) {
-      const firstSeenMs = Date.parse(firstSeen);
-      const answeredMs = latestAnswered[0];
-      if (!Number.isNaN(firstSeenMs) && answeredMs !== undefined && firstSeenMs <= answeredMs) {
-        return [firstSeenMs, answeredMs];
-      }
-    }
-    return [...firstAnswered, ...latestAnswered];
-  }
-  return parseTimestampList([firstSeen, lastSeen, strField(details, "at")]);
+/**
+ * An alert for answers found later counts matches from anywhere in the log before it, and its details hold the time
+ * of one of them.
+ */
+const hasUnstatedMatches = (alert: Alert) => alert.kind === "category_answered" && alert.count > 1;
+
+function parseReplayTimestamps(alert: Alert, details: Record<string, unknown>, wholeLog: boolean): number[] {
+  if (wholeLog && hasUnstatedMatches(alert)) return [0, ...parseTimestampList([alert.last_seen])];
+  const answeredMs = parseTimestampList([strField(details, "answered_at")])[0];
+  if (answeredMs === undefined) return parseTimestampList([alert.first_seen, alert.last_seen, strField(details, "at")]);
+  // An answer found days later must not be joined with the time it was found. A live alert that repeats keeps its
+  // earlier first_seen.
+  const firstSeenMs = Date.parse(alert.first_seen);
+  return !hasUnstatedMatches(alert) && firstSeenMs <= answeredMs ? [firstSeenMs, answeredMs] : [answeredMs];
 }
 
 function resolveReplayFloor(
@@ -414,16 +407,16 @@ function clampReplayWindow(
 }
 
 function buildReplayWindow(
-  firstSeen: string,
-  lastSeen: string,
+  alert: Alert,
   details: Record<string, unknown>,
   coverageState: ReplayCoverageState,
+  wholeLog: boolean,
 ): ReplayWindow {
   if (coverageState.status === "pending") return { status: "pending" };
   if (coverageState.status === "error") return { status: "unavailable" };
   const coverage = coverageState.data;
   const nowMs = Date.now();
-  const points = parseReplayTimestamps(firstSeen, lastSeen, details);
+  const points = parseReplayTimestamps(alert, details, wholeLog);
   const rawStartMs = points.length > 0 ? Math.min(...points) : nowMs - 3_600_000;
   const rawEndMs = points.length > 0 ? Math.max(...points) : nowMs;
   const retentionS = coverage.query_logs.retention_s;
@@ -439,6 +432,27 @@ function replayMetaLabel(status: ReplayWindow["status"]): string {
   if (status === "pending") return "Checking query log retention…";
   if (status === "unavailable") return "Retention unavailable · scoped query search";
   return "Exact interval replay";
+}
+
+/** What the links by name, by domain and by device say about the time they cover. */
+function replayMetaLabels(
+  alert: Alert,
+  details: Record<string, unknown>,
+  status: ReplayWindow["status"],
+  clientStatus: ReplayWindow["status"],
+): { name: string; domain: string; client: string } {
+  const labels = { name: replayMetaLabel(status), domain: replayMetaLabel(status), client: replayMetaLabel(clientStatus) };
+  if (!hasUnstatedMatches(alert)) return labels;
+  const inLog = (s: ReplayWindow["status"]) => s === "retained" || s === "partial";
+  if (inLog(status)) {
+    // These alerts are grouped by domain, and `name` is that of one match.
+    labels.name = "Retained queries for this name; other matches may be for other names";
+    labels.domain = "Retained queries under this domain up to the last alert";
+  }
+  if (inLog(clientStatus) && strField(details, "answered_at") !== undefined) {
+    labels.client = "Time around one match; other matches may be outside it";
+  }
+  return labels;
 }
 
 function stripTrailingDots(name: string | undefined): string | undefined {
@@ -2166,8 +2180,10 @@ function SecurityAlertSection({
     edges,
   });
 
-  const replayWindow = buildReplayWindow(alert.first_seen, alert.last_seen, d, coverageState);
-  const replayMeta = replayMetaLabel(replayWindow.status);
+  const replayWindow = buildReplayWindow(alert, d, coverageState, true);
+  // Without a name to search for, the whole log of a device would hide the match among its other queries.
+  const clientReplayWindow = buildReplayWindow(alert, d, coverageState, false);
+  const replayMeta = replayMetaLabels(alert, d, replayWindow.status, clientReplayWindow.status);
   const showReplayLinks = replayWindow.status !== "pending";
   const replayableQueryName = queryName && queryName !== "." ? queryName : undefined;
   const nameReplayFilters = replayableQueryName
@@ -2176,7 +2192,7 @@ function SecurityAlertSection({
   const domainReplayFilters =
     groupedDomain && groupedDomain !== "." ? buildReplayFilters(replayWindow, edgeId, { qname: groupedDomain }) : undefined;
   const clientReplayFilters =
-    deviceId || sourceAddr ? buildReplayFilters(replayWindow, edgeId, { deviceId, sourceAddr }) : undefined;
+    deviceId || sourceAddr ? buildReplayFilters(clientReplayWindow, edgeId, { deviceId, sourceAddr }) : undefined;
   const rows = buildSecurityAlertFacts(detail, edges, d, edgeId, queryName, groupedDomain, flagged);
 
   return (
@@ -2258,7 +2274,7 @@ function SecurityAlertSection({
             page="queries"
             filters={nameReplayFilters}
             label={`Open in Queries · ${displayText(queryName, flagged)}`}
-            meta={replayMeta}
+            meta={replayMeta.name}
             icon={<Search size={16} />}
           />
         )}
@@ -2268,7 +2284,7 @@ function SecurityAlertSection({
             page="queries"
             filters={domainReplayFilters}
             label={`Queries under domain · ${displayText(groupedDomain, flagged)}`}
-            meta={replayMeta}
+            meta={replayMeta.domain}
             icon={<Globe size={16} />}
           />
         )}
@@ -2278,7 +2294,7 @@ function SecurityAlertSection({
             page="queries"
             filters={clientReplayFilters}
             label={deviceId ? `Device queries · ${deviceLabel}` : `Address queries · ${escapeControl(sourceAddr ?? "")}`}
-            meta={replayMeta}
+            meta={replayMeta.client}
             icon={<Search size={16} />}
           />
         )}
