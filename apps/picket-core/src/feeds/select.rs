@@ -624,6 +624,27 @@ pub fn apply_in(
     Ok(out)
 }
 
+/// [`apply_in`] with the stored listing, or `None` when that changed nothing: a file past a limit stays
+/// selected at every check, which is no new configuration.
+pub(super) fn apply_stored(
+    tx: &Transaction<'_>,
+    now: jiff::Timestamp,
+    model: &mut Model,
+    provider: &str,
+) -> Result<Option<Applied>> {
+    let skipped = || {
+        tx.query_row(
+            "SELECT skipped_json, capacity_skipped_json FROM feed_provider_state WHERE provider_id = ?1",
+            [provider],
+            |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<String>>(1)?)),
+        )
+    };
+    let before = skipped()?;
+    let applied = apply_in(tx, now, model, provider, None)?;
+    let same = applied.created.is_empty() && applied.bundled.is_empty() && skipped()? == before;
+    Ok((!same).then_some(applied))
+}
+
 /// Confirmed or unambiguously detected format for `file` from cached provider probes.
 pub(super) fn resolved_file_format<'a>(
     file_formats: &'a std::collections::HashMap<String, super::store::ProviderFileFormat>,
