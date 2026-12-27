@@ -33,7 +33,10 @@ pub const MAX_NAME: usize = 128;
 pub const MAX_EVENTS: usize = 200_000;
 
 /// The most attributes one event may have, its objects' included.
-pub const MAX_ATTRIBUTES: usize = 2_000_000;
+pub const MAX_ATTRIBUTES: usize = 1_000_000;
+
+/// The longest line written, in bytes.
+const MAX_LINE: usize = 1024;
 
 /// ` [` + a UUID + `]`: what a name shared by several events gets after the first.
 const SUFFIX_CHARS: usize = 39;
@@ -220,12 +223,13 @@ pub fn parse_index<R: Read>(r: R) -> io::Result<(Vec<Event>, u64)> {
             timestamp: item.timestamp,
             published: item.published,
         });
-        let uuid = m.uuid.as_deref().map(str::to_ascii_lowercase);
-        let (Some(uuid), Some(timestamp)) = (uuid, m.timestamp.int()) else {
+        let uuid = m.uuid.filter(|u| is_uuid(u));
+        let (Some(mut uuid), Some(timestamp)) = (uuid, m.timestamp.int()) else {
             skipped = skipped.saturating_add(1);
             return;
         };
-        if !is_uuid(&uuid) || !seen.insert(uuid.clone()) {
+        uuid.make_ascii_lowercase();
+        if !seen.insert(uuid.clone()) {
             skipped = skipped.saturating_add(1);
             return;
         }
@@ -487,7 +491,14 @@ pub(crate) fn values<'a>(kind: &str, value: &'a str) -> Option<Vec<(&'a str, boo
 /// leading `*.` or `.`); `None` when the line format can't hold it. The feed's parser checks
 /// that what's left is a name, address or CIDR.
 pub(crate) fn clean(v: &str, domain: bool) -> Option<String> {
-    let mut v = v.trim().trim_end_matches('.').to_lowercase();
+    let v = v.trim().trim_end_matches('.');
+    // A value can be as long as the answer: not one is copied that is too long for a line.
+    if v.len() > MAX_LINE {
+        return None;
+    }
+    let mut v = v.to_lowercase();
+    // A letter that is longer in lowercase leaves up to as much room unused.
+    v.shrink_to_fit();
     if domain {
         let bare = v
             .strip_prefix("*.")
@@ -498,7 +509,7 @@ pub(crate) fn clean(v: &str, domain: bool) -> Option<String> {
         }
     }
     let unfit = v.is_empty()
-        || v.len() > 1024
+        || v.len() > MAX_LINE
         // A leading U+FEFF is dropped by the line readers, so it could turn a value into a
         // comment or directive.
         || v.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\u{feff}')
@@ -597,7 +608,10 @@ pub fn convert<R: Read>(
         write(b"\n")?;
     }
     Ok(Converted {
-        uuid: ev.uuid.map(|u| u.to_ascii_lowercase()),
+        uuid: ev.uuid.map(|mut u| {
+            u.make_ascii_lowercase();
+            u
+        }),
         timestamp: ev_ts,
         counts,
     })
