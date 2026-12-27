@@ -384,7 +384,7 @@ pub fn requests(inputs: &Inputs, model: &Model, def: &EdgeDef) -> (Vec<NatIntent
     }
     let intents = intents(inputs, model, def);
     let keys = wanted_keys(inputs, model, def);
-    let mut rules: Vec<NatRule> = inputs
+    let rules: Vec<NatRule> = inputs
         .nat_rules
         .iter()
         .filter(|r| r.owner_edge == def.id && r.live())
@@ -403,17 +403,6 @@ pub fn requests(inputs: &Inputs, model: &Model, def: &EdgeDef) -> (Vec<NatIntent
             ..Default::default()
         })
         .collect();
-    if rules.len() > MAX_NAT_RULES {
-        // Removals first: the rest wait for room.
-        rules.sort_by_key(|r| !r.remove);
-        tracing::warn!(
-            edge = %def.id,
-            rules = rules.len(),
-            "more Picket NAT rules than a manifest carries"
-        );
-        rules.truncate(MAX_NAT_RULES);
-        rules.sort_by(|a, b| a.marker.cmp(&b.marker));
-    }
     (intents, rules)
 }
 
@@ -494,12 +483,24 @@ pub fn load_rules(c: &Connection) -> rusqlite::Result<Vec<RuleRow>> {
     st.query_map([], rule_row)?.collect()
 }
 
-/// The markers of `edge`'s rules that are tombstones.
-pub fn tombstones(c: &Connection, edge: &str) -> rusqlite::Result<BTreeSet<String>> {
-    let mut st = c.prepare_cached(
-        "SELECT marker FROM unifi_nat_rules WHERE owner_edge = ?1 AND state IN ('removed', 'dismissed')",
-    )?;
-    st.query_map([edge], |r| r.get(0))?.collect()
+/// Whether `marker` is a tombstone of one of `edge`'s rules. Asked per marker: tombstones stay, so
+/// an edge has more of them the longer it runs.
+pub fn is_tombstone(c: &Connection, edge: &str, marker: &str) -> rusqlite::Result<bool> {
+    c.prepare_cached(
+        "SELECT 1 FROM unifi_nat_rules
+         WHERE marker = ?2 AND owner_edge = ?1 AND state IN ('removed', 'dismissed')",
+    )?
+    .exists([edge, marker])
+}
+
+/// How many of `edge`'s rules aren't tombstones.
+fn live_rules(c: &Connection, edge: &str) -> rusqlite::Result<usize> {
+    c.query_row(
+        "SELECT count(*) FROM unifi_nat_rules
+         WHERE owner_edge = ?1 AND state NOT IN ('removed', 'dismissed')",
+        [edge],
+        |r| r.get(0),
+    )
 }
 
 fn rule(c: &Connection, marker: &str) -> rusqlite::Result<Option<RuleRow>> {
@@ -514,7 +515,9 @@ fn rule(c: &Connection, marker: &str) -> rusqlite::Result<Option<RuleRow>> {
 /// Stores the NAT rules `edge` reported of its own intents on its controller. Only while the edge
 /// has a controller does its report change or end a rule core knows; otherwise it only adds one
 /// core never heard of. A tombstone comes back only when the edge finds the rule on its
-/// controller again. Returns whether the rules' identity changed (the edge's manifest follows).
+/// controller again. An edge with [`MAX_NAT_RULES`] gets no further one until another is gone or
+/// dismissed, as one manifest lists no more: it reports the rule again, and creates it only once
+/// core lists it. Returns whether the rules' identity changed (the edge's manifest follows).
 pub fn note_rules(
     tx: &Transaction<'_>,
     edge: &str,
@@ -523,7 +526,14 @@ pub fn note_rules(
 ) -> rusqlite::Result<bool> {
     let controller = super::store::controller(tx, edge)?;
     let mut changed = false;
-    for (m, r) in rules.iter().filter(|(m, r)| **m == r.marker && r.edge == edge) {
+    let mut own: Vec<_> = rules
+        .iter()
+        .filter(|(m, r)| **m == r.marker && r.edge == edge)
+        .collect();
+    // Removals first: they make room in the same report.
+    own.sort_by_key(|(_, r)| r.state != RuleState::Removed);
+    let mut live = live_rules(tx, edge)?;
+    for (m, r) in own {
         let before = rule(tx, m)?;
         let write = match (&before, controller.is_some()) {
             (None, _) => r.state != RuleState::Removed,
@@ -544,9 +554,14 @@ pub fn note_rules(
                         .is_some_and(|ctl| ctl.generation == r.generation)
             }
         };
-        if !write {
+        let (was, is) = (
+            before.as_ref().is_some_and(RuleRow::live),
+            r.state != RuleState::Removed,
+        );
+        if !write || (is && !was && live >= MAX_NAT_RULES) {
             continue;
         }
+        live = live + usize::from(is && !was) - usize::from(was && !is);
         // A report without a target keeps the stored one (an edge that couldn't read its rules).
         changed |= before.as_ref().is_none_or(|b| {
             !b.live()
@@ -637,12 +652,7 @@ async fn take_gone(state: SharedState, peer: EdgePeer, headers: HeaderMap, body:
                     resolve_cleanup_alert(&tx, &alerts, &r, "removed", &mut ch)?;
                 }
             }
-            let left = tx.query_row(
-                "SELECT count(*) FROM unifi_nat_rules
-                 WHERE owner_edge = ?1 AND state NOT IN ('removed', 'dismissed')",
-                [&edge],
-                |r| r.get(0),
-            )?;
+            let left = u32::try_from(live_rules(&tx, &edge)?).unwrap_or(u32::MAX);
             tx.commit()?;
             alerts.committed(&ch);
             Ok(Some((GoneRulesAck { left }, changed, ch)))
@@ -972,6 +982,12 @@ pub const GUEST_ENFORCE: &str = "Enforce can't work on a guest network in UniFi'
      sign-in only after its firewall policies, and Picket would let traffic through before that check. Use Monitor or Off, or move \
      the network to another zone in UniFi. Guests have no internet access while a block covers the network.";
 
+/// Why a network has no redirect rule while its edge has [`MAX_NAT_RULES`].
+const FULL: &str = "Picket has as many redirect rules on record for this edge as it keeps, so this network's waits. \
+     Until then its devices have no DNS: it stops, and doesn't go past Picket. Of the rules listed for cleanup, \
+     remove those Picket can't remove itself in UniFi, if they are still there, and dismiss them: Picket tries \
+     again once there is room";
+
 /// The rows of `GET unifi/network-policies` (one edge's with `edge`).
 pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str>) -> Vec<PolicyRow> {
     // Results of the intents in force only.
@@ -1042,6 +1058,10 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
                 });
             let f = fit(inputs, reports, &e.id, n, !policy.is_default());
             let suspended = suspended(inputs, e, &policy);
+            let key = nat_key(&e.id, &id, Family::Ipv4);
+            let mut own = reports.rules.iter().filter(|r| r.owner_edge == e.id);
+            let full = own.clone().count() >= MAX_NAT_RULES
+                && !own.any(|r| r.key == key && r.proven_now(generation.as_deref()));
             let now = applied.iter().find(|a| a.network == id).cloned();
             let now = now.unwrap_or_else(|| AppliedNetwork {
                 network: id.clone(),
@@ -1075,7 +1095,7 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
                 .unzip();
             // Results of the intents in force only: one dropped with its policy says nothing.
             let mut nat: Vec<NatResult> = results
-                .get(nat_key(&e.id, &id, Family::Ipv4).as_str())
+                .get(key.as_str())
                 .map(|r| (*r).clone())
                 .into_iter()
                 .collect();
@@ -1101,7 +1121,9 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
                 generation: generation.clone(),
                 editable: f.editable,
                 off_only: f.off_only,
-                reason: f.reason,
+                reason: f
+                    .reason
+                    .or_else(|| (now.redirect && full).then(|| FULL.to_owned())),
                 enforce_warning: n
                     .filter(|n| n.purpose == "guest")
                     .map(|_| GUEST_ENFORCE.to_owned()),
@@ -1545,6 +1567,62 @@ mod tests {
             ),
             (1, "a", "a")
         );
+    }
+
+    /// An edge's rules that aren't gone are bounded, whatever it reports. A full set still takes
+    /// changes and removals, a removal makes room in the same report, and rules that are gone
+    /// don't count, however many there have been.
+    #[test]
+    fn an_edge_keeps_a_bounded_number_of_rules_and_removals_make_room() {
+        let mut c = db();
+        let tx = c.transaction().unwrap();
+        let k = nat_key("a", "n1", Family::Ipv4);
+        let m = |i: usize| format!("{i:016x}");
+        let report = |ids: std::ops::Range<usize>, state: RuleState| -> BTreeMap<String, NatRule> {
+            ids.map(|i| (m(i), rule(&m(i), &k, state, "g1"))).collect()
+        };
+        let live = || load_rules(&tx).unwrap().len();
+        // Twice as many come and go as may be there at once.
+        for start in [0, MAX_NAT_RULES] {
+            let all = start..start + MAX_NAT_RULES;
+            assert!(note_rules(&tx, "a", &report(all.clone(), RuleState::Owned), "t").unwrap());
+            assert_eq!(live(), MAX_NAT_RULES);
+            assert!(note_rules(&tx, "a", &report(all, RuleState::Removed), "t").unwrap());
+            assert_eq!(live(), 0);
+        }
+
+        let first = 2 * MAX_NAT_RULES;
+        let next = first + MAX_NAT_RULES;
+        note_rules(&tx, "a", &report(first..next, RuleState::Owned), "t").unwrap();
+        // Neither a new rule nor one that comes back gets in.
+        let mut more = report(next..next + 1, RuleState::Creating);
+        more.extend(report(0..1, RuleState::Owned));
+        assert!(!note_rules(&tx, "a", &more, "t").unwrap());
+        assert_eq!(live(), MAX_NAT_RULES);
+        // One it has is still changed.
+        note_rules(&tx, "a", &report(first..first + 1, RuleState::Released), "t").unwrap();
+        assert_eq!(super::rule(&tx, &m(first)).unwrap().unwrap().state, "released");
+        // The removed one sorts after the new one.
+        let mut swap = report(next - 1..next, RuleState::Removed);
+        swap.extend(report(0..1, RuleState::Owned));
+        assert!(note_rules(&tx, "a", &swap, "t").unwrap());
+        assert_eq!(live(), MAX_NAT_RULES);
+        assert!(super::rule(&tx, &m(0)).unwrap().unwrap().live());
+        assert!(!super::rule(&tx, &m(next - 1)).unwrap().unwrap().live());
+        // Another edge has room of its own.
+        let mut other = rule(&m(next), &k, RuleState::Creating, "g1");
+        other.edge = "x".into();
+        assert!(note_rules(&tx, "x", &BTreeMap::from([(m(next), other)]), "t").unwrap());
+        // And reading them doesn't go through the ones that are gone.
+        let plan: String = tx
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT marker FROM unifi_nat_rules
+                 WHERE state NOT IN ('removed', 'dismissed') ORDER BY marker",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("unifi_nat_rules_live"), "{plan}");
     }
 
     #[test]

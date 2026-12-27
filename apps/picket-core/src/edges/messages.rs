@@ -457,7 +457,16 @@ pub(crate) fn sanitize_nat(
     }
     *controller_nat = nat;
     let mut rules = BTreeMap::new();
-    for (k, mut v) in std::mem::take(controller_nat_rules) {
+    // Past the bound the rules that are gone come first, as they make room, and those only planned
+    // last: the edge plans one beside a full set, and what it says of the others mustn't be lost.
+    let place = |v: &picket_api::unifi_nat::NatRule| match (v.state, &v.rule_id) {
+        (picket_api::unifi_nat::RuleState::Removed, _) => 0,
+        (picket_api::unifi_nat::RuleState::Creating, None) => 2,
+        _ => 1,
+    };
+    let mut reported: Vec<_> = std::mem::take(controller_nat_rules).into_iter().collect();
+    reported.sort_by_key(|(_, v)| place(v));
+    for (k, mut v) in reported {
         if rules.len() >= picket_api::unifi_nat::MAX_NAT_RULES
             || !picket_api::unifi_nat::is_marker(&k)
             || !id_ok(&v.rule_id)
@@ -1171,6 +1180,39 @@ mod tests {
             .collect();
         sanitize_nat(&mut results, &mut BTreeMap::new());
         assert_eq!(results.len(), MAX_NAT_INTENTS + 1);
+    }
+
+    /// A full set with a rule waiting for room: that one is left out of the report, not what the edge
+    /// says of the last rule, that it is gone or no longer Picket's.
+    #[test]
+    fn a_planned_rule_is_what_a_report_with_too_many_leaves_out() {
+        use picket_api::unifi_nat::{MAX_NAT_RULES, NatRule, RuleState};
+        let marker = |i: usize| format!("{i:016x}");
+        for last in [RuleState::Removed, RuleState::Released] {
+            let mut rules: BTreeMap<String, NatRule> = (0..=MAX_NAT_RULES)
+                .map(|i| {
+                    let state = match i {
+                        0 => RuleState::Creating,
+                        MAX_NAT_RULES => last,
+                        _ => RuleState::Owned,
+                    };
+                    let rule = NatRule {
+                        marker: marker(i),
+                        key: "k".into(),
+                        edge: "e1".into(),
+                        network: "lan".into(),
+                        generation: "g1".into(),
+                        rule_id: (i > 0).then(|| format!("id{i}")),
+                        state,
+                        ..Default::default()
+                    };
+                    (marker(i), rule)
+                })
+                .collect();
+            sanitize_nat(&mut BTreeMap::new(), &mut rules);
+            assert_eq!(rules.len(), MAX_NAT_RULES);
+            assert!(!rules.contains_key(&marker(0)) && rules.contains_key(&marker(MAX_NAT_RULES)));
+        }
     }
 
     #[test]

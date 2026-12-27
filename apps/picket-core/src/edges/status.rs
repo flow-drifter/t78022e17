@@ -1133,9 +1133,9 @@ fn apply_nat_cleanup_alerts_in(
         BTreeMap::new();
     // The edge may report a rule again before it learns that core forgot it. After that it never
     // mentions the rule again, so an alert raised now would stay open.
-    let forgotten = crate::unifi::nat::tombstones(tx, ctx.edge_id)?;
     for r in applied.controller_nat_rules.values() {
-        let gone = r.state == picket_api::unifi_nat::RuleState::Removed || forgotten.contains(&r.marker);
+        let gone = r.state == picket_api::unifi_nat::RuleState::Removed
+            || crate::unifi::nat::is_tombstone(tx, ctx.edge_id, &r.marker)?;
         let entry = cleanup_groups.entry((r.network.as_str(), r.family)).or_default();
         if r.remove && r.error.is_some() && !gone {
             if entry.failed.is_none_or(|prev| r.marker < prev.marker) {

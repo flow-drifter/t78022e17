@@ -4445,6 +4445,61 @@ async fn topology_dated_ahead_of_cores_clock_is_refused_until_the_clocks_agree()
     assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(1)), "{v}");
 }
 
+/// An edge whose earlier controllers left as many redirect rules as core keeps for it: a further one
+/// waits, the network says why, and it is taken by itself once one is dismissed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_redirect_rule_waits_for_room_and_the_network_says_so() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
+    let (c, e1, _e2) = setup_at(json!({}), &time).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let mut r = read("r1", time.now(), true, "Emma");
+    r["capabilities"]["nat"] = json!(true);
+    post_read(&c, &e1, &r).await;
+    let g = generation(&c, &e1).await;
+    bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
+    let key = picket_api::unifi_nat::nat_key(&e1.id, "lan", picket_api::unifi_nat::Family::Ipv4);
+    let (id, own, rev) = (e1.id.clone(), key.clone(), g.clone());
+    c.state
+        .db
+        .write(move |c| {
+            c.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 511)
+                 INSERT INTO unifi_nat_rules(marker, intent_key, owner_edge, network_id, family, generation,
+                     state, reported_by, first_at, updated_at)
+                 SELECT format('%016x', i), 'old', ?1, 'gone', 'ipv4', 'g-old', 'unproven', ?1, 't', 't' FROM n",
+                [&id],
+            )?;
+            // Its own earlier rule, which somebody changed in UniFi, is no reason to say nothing.
+            c.execute(
+                "UPDATE unifi_nat_rules SET intent_key = ?1, generation = ?2, network_id = 'lan', state = 'released'
+                 WHERE marker = '0000000000000001'",
+                [&own, &rev],
+            )?;
+            Ok::<_, picket_core::error::CoreError>(())
+        })
+        .await
+        .unwrap();
+    let marker = "aaaaaaaaaaaaaaaa";
+    let (mut ws, _) = e1.session(hello("b1")).await;
+    let mut report = async || {
+        let mut hb = heartbeat("b1", time.now(), 1000, 0);
+        hb["applied"]["controller_nat_rules"] = json!({marker: {"marker": marker, "key": key, "generation": g,
+            "edge": e1.id, "network": "lan", "family": "ipv4", "state": "creating", "at": 1}});
+        stored_heartbeat(&c, &e1, &mut ws, json!({"type": "heartbeat", "data": hb})).await;
+        let rows = policies(&c, "").await;
+        row(&rows, &e1.id, "lan")["reason"].clone()
+    };
+    let listed = async || nat_requests(&e1).await.1.iter().any(|r| r["marker"] == marker);
+    let reason = report().await;
+    assert!(!listed().await, "no room");
+    assert!(reason.as_str().is_some_and(|r| r.contains("dismiss")), "{reason}");
+    let path = "/unifi/network-policies/cleanup/0000000000000000";
+    let (st, v) = send_ui(&c, Method::DELETE, path, None).await;
+    assert!(st.is_success(), "{st} {v}");
+    assert_eq!(report().await, Value::Null);
+    until("the rule in e1's manifest", || async { listed().await }).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn later_verification_clears_earlier_read_back_error() {
     let (c, e1, _e2) = setup(json!({})).await;
