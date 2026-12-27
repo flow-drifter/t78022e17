@@ -1514,7 +1514,12 @@ async fn valid_key_writes_replays_dedupe_and_busy_partition_remains_retryable() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn key_change_before_unifi_inventory_and_topology_storage_commits_nothing() {
-    for delete in [false, true] {
+    use picket_api::edge_api::paths::{UNIFI_INVENTORY, UNIFI_TOPOLOGY};
+    // An edge has one UniFi upload in progress, so each kind waits behind the key change on its own.
+    for (delete, path) in [false, true]
+        .into_iter()
+        .flat_map(|d| [UNIFI_INVENTORY, UNIFI_TOPOLOGY].map(|p| (d, p)))
+    {
         let c = common::views::core().await;
         add_profile(&c, "kids").await;
         let edge = FakeEdge::registered(&c, "edge-unifi").await;
@@ -1660,14 +1665,18 @@ async fn key_change_before_unifi_inventory_and_topology_storage_commits_nothing(
             Op::Update(edge.id.clone(), serde_json::to_value(&def).unwrap())
         };
         let change = c.state.config.apply(EntityKind::Edge, op, Actor::cli(), None);
-        let inv_post = common::unifi::post_read_as(&edge, &revoked_inv);
-        let topo_post = async {
+        let body = if path == UNIFI_INVENTORY {
+            &revoked_inv
+        } else {
+            &revoked_topo
+        };
+        let post = async {
             let r = edge
                 .http
-                .post(edge.url(picket_api::edge_api::paths::UNIFI_TOPOLOGY))
+                .post(edge.url(path))
                 .header("Content-Encoding", "gzip")
                 .header("Content-Type", "application/json")
-                .body(common::edge::gzip(revoked_topo.to_string().as_bytes()))
+                .body(common::edge::gzip(body.to_string().as_bytes()))
                 .send()
                 .await
                 .unwrap();
@@ -1675,19 +1684,19 @@ async fn key_change_before_unifi_inventory_and_topology_storage_commits_nothing(
             (st, r.json::<Value>().await.unwrap_or(Value::Null))
         };
         let release = async {
-            common::wait::poll("key change and both UniFi writes queued", || async {
-                c.state.db.pending_writes() >= queued + 3
+            common::wait::poll("the key change and the upload queued", || async {
+                c.state.db.pending_writes() >= queued + 2
             })
             .await;
             go.send(()).unwrap();
         };
-        let (changed, (inv_st, inv_body), (topo_st, topo_body), (), ()) =
-            tokio::join!(biased; change, inv_post, topo_post, release, held);
+        let (changed, (st, answer), (), ()) = tokio::join!(biased; change, post, release, held);
         changed.unwrap();
-        assert_eq!(inv_st.as_u16(), 403, "delete={delete} inv={inv_body}");
-        assert_eq!(inv_body["error"]["code"], "forbidden", "{inv_body}");
-        assert_eq!(topo_st.as_u16(), 403, "delete={delete} topo={topo_body}");
-        assert_eq!(topo_body["error"]["code"], "forbidden", "{topo_body}");
+        assert_eq!(st.as_u16(), 403, "delete={delete} {path}: {answer}");
+        assert_eq!(
+            answer["error"]["code"], "forbidden",
+            "delete={delete} {path}: {answer}"
+        );
 
         assert_eq!(
             q1::<i64>(

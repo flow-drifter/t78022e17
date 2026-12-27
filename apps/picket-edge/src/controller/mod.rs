@@ -71,7 +71,7 @@ use picket_api::session::condition_kind::{UNIFI_CONTROLLER, UNIFI_NAT};
 use picket_api::time::Timestamp;
 use picket_api::unifi::{
     ControllerAuthority, ControllerConfig, ControllerError, ControllerWrite, Inventory,
-    MAX_CONTROLLER_WRITES, MAX_INVENTORY_BYTES, RETRY_S, WriteResult, WriteState,
+    MAX_CONTROLLER_WRITES, RETRY_S, WriteResult, WriteState, inventory_fits,
 };
 use picket_api::unifi::{Topology, TopologyAck};
 use picket_api::unifi_nat::{NatIntent, NatRepair, NatResult, NatRule, NatState, RuleState, nat_description};
@@ -340,16 +340,16 @@ impl write::Gate for Fence<'_> {
     }
 }
 
-/// Gzip JSON of the inventory, within core's bound: one over it goes without its site,
-/// incomplete and `truncated`, and `inv` becomes what was sent.
+/// Gzip JSON of the inventory, within core's bounds ([`inventory_fits`]): one over them goes without
+/// its site, incomplete and `truncated`, and `inv` becomes what was sent.
 pub fn encode(inv: &mut Inventory) -> std::io::Result<Bytes> {
     let mut json = serde_json::to_vec(&*inv).map_err(std::io::Error::other)?;
-    if json.len() > MAX_INVENTORY_BYTES {
+    if let Err(over) = inventory_fits(&json) {
         inv.site = None;
         inv.complete = false;
         inv.error = Some(ControllerError::new(
             code::TRUNCATED,
-            format!("the read is over {MAX_INVENTORY_BYTES} bytes"),
+            format!("the site is too large for core: {over}"),
         ));
         json = serde_json::to_vec(&*inv).map_err(std::io::Error::other)?;
     }

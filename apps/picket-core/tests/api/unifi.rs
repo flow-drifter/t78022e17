@@ -6149,3 +6149,187 @@ async fn rules_an_uninstall_proved_gone_are_forgotten() {
         .collect();
     assert_eq!(markers, [LEFT]);
 }
+
+/// Posts `body` to the edge API as one gzipped upload; the status and the error's code and message.
+async fn upload(edge: &FakeEdge, path: &str, body: &[u8]) -> (StatusCode, Value) {
+    let r = edge
+        .http
+        .post(edge.url(path))
+        .header("Content-Encoding", "gzip")
+        .header("Content-Type", "application/json")
+        .body(common::edge::gzip(body))
+        .send()
+        .await
+        .unwrap();
+    (r.status(), r.json().await.unwrap())
+}
+
+/// An upload of a few kilobytes that would take core gigabytes to read is refused before core parses it,
+/// and the edge's next one is taken.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_is_refused_by_its_number_of_values() {
+    use picket_api::edge_api::paths::{UNIFI_INVENTORY, UNIFI_NAT_GONE, UNIFI_TOPOLOGY};
+    let time = picket_core::clock::ManualTime::new();
+    let (c, e1, _e2) = setup_at(json!({}), &time).await;
+    let many = |of: &str, n: usize| vec![of; n].join(",");
+    let over = |body: &str, n| (body.replace("..", &many("{}", n)), "objects");
+    let objects = picket_api::unifi::INVENTORY_SHAPE.objects;
+    let macs = many("\"\"", picket_api::unifi::INVENTORY_SHAPE.values);
+    for (path, (body, what)) in [
+        (UNIFI_INVENTORY, over(r#"{"site":{"clients":[..]}}"#, objects)),
+        (
+            UNIFI_INVENTORY,
+            (
+                format!(r#"{{"site":{{"tags":[{{"members":[{macs}]}}]}}}}"#),
+                "values",
+            ),
+        ),
+        (UNIFI_TOPOLOGY, over(r#"{"events":[..]}"#, objects)),
+        (
+            UNIFI_TOPOLOGY,
+            (format!(r#"{{"snapshot_macs":[{macs}]}}"#), "values"),
+        ),
+        (UNIFI_NAT_GONE, over(r#"{"rules":[..]}"#, objects)),
+    ] {
+        let (st, v) = upload(&e1, path, body.as_bytes()).await;
+        assert_eq!(st, StatusCode::PAYLOAD_TOO_LARGE, "{path}: {v}");
+        assert_eq!(v["error"]["code"], "too_large", "{path}: {v}");
+        let message = v["error"]["message"].as_str().unwrap();
+        assert!(message.ends_with(what), "{path}: {message}");
+    }
+    let (_, v) = post_read(&c, &e1, &read("r1", time.now(), true, "Test")).await;
+    assert_eq!(v["stored"], true, "{v}");
+}
+
+/// The largest site the edge's own code sends: a list of clients and devices at its bound with
+/// everything UniFi says of them, and each client in 29 groups. Core takes it whole. One group more
+/// would only make the lists larger, never the read partial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_largest_site_an_edge_reads_is_taken() {
+    use picket_api::unifi as u;
+    use picket_edge::controller::{encode, read};
+    fn of<T: serde::de::DeserializeOwned>(v: Value) -> T {
+        serde_json::from_value(v).unwrap()
+    }
+    let time = picket_core::clock::ManualTime::new();
+    let (c, e1, _e2) = setup_at(json!({}), &time).await;
+    let mac = |kind: &str, i: usize| format!("{kind}:00:00:00:{:02x}:{:02x}", i >> 8, i & 0xff);
+    let id = |kind: &str, i: usize| format!("{kind}{i:022x}");
+    let clients: Vec<String> = (0..u::MAX_SITE_CLIENTS).map(|i| mac("aa", i)).collect();
+    let client = |i: usize| {
+        of(json!({
+            "_id": id("c1", i), "mac": clients[i], "name": format!("Client {i}"), "hostname": format!("host-{i}"),
+            "oui": "Example", "ip": format!("10.0.{}.{}", i >> 8, i & 0xff),
+            "last_ipv6": (0..3).map(|n| format!("2001:db8::{n:x}:{i:x}")).collect::<Vec<_>>(),
+            "network_id": id("ab", i % 8), "is_wired": true, "last_seen": 1_790_000_000,
+            "sw_mac": mac("dd", i % u::MAX_SITE_DEVICES), "sw_port": 8, "ap_mac": mac("dd", 1), "essid": "Home",
+            "dev_id": i, "dev_id_override": i,
+        }))
+    };
+    let (site, adoption) = read::assemble(read::SiteLists {
+        site: of(json!({"_id": "s1", "name": "default", "desc": "Home"})),
+        networks: (0..u::MAX_SITE_NETWORKS)
+            .map(|i| of(json!({"_id": id("ab", i), "name": format!("Net {i}"), "purpose": "corporate"})))
+            .collect(),
+        known: Vec::new(),
+        active: (0..clients.len()).map(client).collect(),
+        devices: (0..u::MAX_SITE_DEVICES)
+            .map(|i| {
+                of(json!({"_id": id("de", i), "mac": mac("dd", i), "name": format!("Switch {i}"), "model": "USW",
+                    "type": "usw", "adopted": true, "state": 1, "last_seen": 1_790_000_000, "ip": "10.1.0.1",
+                    "uplink": {"uplink_mac": mac("dd", 0), "uplink_remote_port": 1}}))
+            })
+            .collect(),
+        groups: Some(
+            (0..29)
+                .map(|i| {
+                    of(json!({"id": id("c0", i), "name": format!("Group {i}"), "type": "CLIENTS",
+                        "members": clients}))
+                })
+                .collect(),
+        ),
+        tags: Some(
+            (0..u::MAX_SITE_GROUPS)
+                .map(|i| of(json!({"_id": id("a0", i), "name": format!("Tag {i}"), "member_device_macs": []})))
+                .collect(),
+        ),
+    })
+    .unwrap();
+    let now = time.now();
+    let mut inv = read::checked(u::Inventory {
+        read_id: "largest".into(),
+        generation: generation(&c, &e1).await,
+        url: "https://192.168.1.1".into(),
+        started_at: now,
+        observed_at: now,
+        clock_synced: true,
+        complete: true,
+        capabilities: u::Capabilities {
+            groups: true,
+            tags: true,
+            adoption,
+            ..Default::default()
+        },
+        site: Some(site),
+        ..Default::default()
+    });
+    let body = encode(&mut inv).unwrap();
+    assert!(inv.complete, "{:?}", inv.error);
+    let json = serde_json::to_vec(&inv).unwrap();
+    let values = u::INVENTORY_SHAPE.check(&json).unwrap().values;
+    assert!(values > 600_000, "{values}");
+    let r = e1
+        .http
+        .post(e1.url(picket_api::edge_api::paths::UNIFI_INVENTORY))
+        .header("Content-Encoding", "gzip")
+        .header("Content-Type", "application/json")
+        .body(body.to_vec())
+        .send()
+        .await
+        .unwrap();
+    let (st, v): (_, Value) = (r.status(), r.json().await.unwrap());
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+}
+
+/// An edge that hangs up during an upload doesn't get another turn while core still holds that one's
+/// data; it gets one once it is stored. Its log batches don't wait for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_keeps_its_turn_until_it_is_stored() {
+    use axum::extract::State;
+    let time = picket_core::clock::ManualTime::new();
+    let (c, e1, _e2) = setup_at(json!({}), &time).await;
+    let body = {
+        let mut r = read("r1", time.now(), true, "Test");
+        r["generation"] = json!(generation(&c, &e1).await);
+        r["url"] = json!("https://192.168.1.1");
+        serde_json::to_vec(&r).unwrap()
+    };
+    let peer = picket_core::edge_api::EdgePeer {
+        edge_id: e1.id.clone(),
+        edge_name: "e1".into(),
+        fingerprint: e1.fingerprint.clone(),
+        addr: ([127, 0, 0, 1], 1).into(),
+    };
+    let turn = format!("unifi/{}", e1.id);
+    let (go, held) = common::hold_writer(&c).await;
+    let state = c.state.clone();
+    let request = tokio::spawn(async move {
+        let headers = axum::http::HeaderMap::new();
+        picket_core::unifi::ingest::inventory(State(state), axum::Extension(peer), headers, body.into()).await
+    });
+    common::edge::turn_taken(&c, &turn).await;
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+
+    c.state.logs.set_admit_wait(Duration::from_millis(1));
+    let r2 = post_read(&c, &e1, &read("r2", time.now(), true, "Test")).await;
+    assert_error(r2, StatusCode::SERVICE_UNAVAILABLE, "busy");
+    assert!(
+        c.state.logs.admit(&e1.id).await.is_ok(),
+        "the log batches' turn is free"
+    );
+    go.send(()).unwrap();
+    held.await;
+    until("the next turn", async || c.state.logs.admit(&turn).await.is_ok()).await;
+    assert_eq!(edge_status(&c, &e1).await["last_read"]["read_id"], "r1");
+}

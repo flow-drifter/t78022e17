@@ -82,6 +82,11 @@ pub async fn ingest(
     headers: HeaderMap,
     body: Body,
 ) -> Response {
+    let take = take_topology(state.clone(), peer.clone(), headers, body);
+    super::ingest::one_upload(&state, &peer, take).await
+}
+
+async fn take_topology(state: SharedState, peer: EdgePeer, headers: HeaderMap, body: Body) -> Response {
     if !state.clock.synced() {
         return super::ingest::clock_unsynced("topology");
     }
@@ -90,8 +95,11 @@ pub async fn ingest(
         &peer,
         &headers,
         body,
-        "topology",
-        "a topology",
+        super::ingest::Kind {
+            what: "topology",
+            of: "a topology",
+            shape: picket_api::unifi::TOPOLOGY_SHAPE,
+        },
         |t: Topology| {
             t.check()
                 .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, "invalid", e))?;

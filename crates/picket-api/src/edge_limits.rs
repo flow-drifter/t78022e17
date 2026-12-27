@@ -113,60 +113,111 @@ pub fn check_object_within(bytes: &[u8], max_bytes: u64, max_values: usize) -> R
     if bytes.len() as u64 > max_bytes {
         return Err(format!("{} bytes, over {max_bytes}", bytes.len()));
     }
-    shape_within(bytes, max_values)
+    let config = Shape {
+        values: max_values,
+        objects: max_values,
+        depth: CONFIG_DEPTH,
+    };
+    config.check(bytes).map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// [`check_object`] without the size: the values and nesting.
 pub fn check_shape(bytes: &[u8]) -> Result<(), String> {
-    shape_within(bytes, CONFIG_VALUES)
+    check_object_within(bytes, u64::MAX, CONFIG_VALUES)
 }
 
-fn shape_within(bytes: &[u8], max_values: usize) -> Result<(), String> {
-    // Values = the root + one per object member (its ':') + one per array element (each ','
-    // in an array, plus the first element of a non-empty one).
-    let mut values = 1usize;
-    let mut stack: Vec<u8> = Vec::new();
-    let mut array_opened = false;
-    let mut in_string = false;
-    let mut escaped = false;
-    for &b in bytes {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        if b.is_ascii_whitespace() {
-            continue;
-        }
-        if std::mem::take(&mut array_opened) && b != b']' {
-            values += 1;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'{' | b'[' => {
-                if stack.len() >= CONFIG_DEPTH {
-                    return Err(format!("nested deeper than {CONFIG_DEPTH} levels"));
-                }
-                stack.push(b);
-                array_opened = b == b'[';
-            }
-            b'}' | b']' => {
-                stack.pop();
-            }
-            b':' => values += 1,
-            b',' if stack.last() == Some(&b'[') => values += 1,
-            _ => {}
-        }
-        if values > max_values {
-            return Err(format!("more than {max_values} values"));
+/// How much JSON a message may hold, counted by [`Shape::check`] before any of it is parsed. Text alone
+/// doesn't bound memory: an empty object takes 3 bytes of it, and a few hundred once it is read into
+/// the type it stands for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    /// JSON values (scalars, arrays and objects, at any depth).
+    pub values: usize,
+    /// Objects among them.
+    pub objects: usize,
+    /// Levels of nesting.
+    pub depth: usize,
+}
+
+/// Which bound of a [`Shape`] a message is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShapeError {
+    Depth(usize),
+    Values(usize),
+    Objects(usize),
+}
+
+impl std::fmt::Display for ShapeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Depth(n) => write!(f, "nested deeper than {n} levels"),
+            Self::Values(n) => write!(f, "more than {n} values"),
+            Self::Objects(n) => write!(f, "more than {n} objects"),
         }
     }
-    Ok(())
+}
+
+impl Shape {
+    /// Counts what `bytes` hold in one pass. On malformed JSON the count is still an upper bound of
+    /// what a parse reads before it stops.
+    pub fn check(self, bytes: &[u8]) -> Result<Shape, ShapeError> {
+        // Values = the root + one per object member (its ':') + one per array element (each ','
+        // in an array, plus the first element of a non-empty one).
+        let mut values = 1usize;
+        let mut objects = 0usize;
+        let mut depth = 0usize;
+        let mut stack: Vec<u8> = Vec::new();
+        let mut array_opened = false;
+        let mut in_string = false;
+        let mut escaped = false;
+        for &b in bytes {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            if b.is_ascii_whitespace() {
+                continue;
+            }
+            if std::mem::take(&mut array_opened) && b != b']' {
+                values += 1;
+            }
+            match b {
+                b'"' => in_string = true,
+                b'{' | b'[' => {
+                    if stack.len() >= self.depth {
+                        return Err(ShapeError::Depth(self.depth));
+                    }
+                    stack.push(b);
+                    depth = depth.max(stack.len());
+                    array_opened = b == b'[';
+                    objects += usize::from(b == b'{');
+                }
+                b'}' | b']' => {
+                    stack.pop();
+                }
+                b':' => values += 1,
+                b',' if stack.last() == Some(&b'[') => values += 1,
+                _ => {}
+            }
+            if values > self.values {
+                return Err(ShapeError::Values(self.values));
+            }
+            if objects > self.objects {
+                return Err(ShapeError::Objects(self.objects));
+            }
+        }
+        Ok(Shape {
+            values,
+            objects,
+            depth,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -190,5 +241,16 @@ mod tests {
         assert!(check_object_within(at(100).as_bytes(), CONFIG_BYTES, 100).is_ok());
         assert!(check_object_within(at(101).as_bytes(), CONFIG_BYTES, 100).is_err());
         assert!(check_object_within(b"{}", 1, CONFIG_VALUES).is_err());
+        // The count, and objects within a bound of their own.
+        let shape = |values, objects, depth| Shape {
+            values,
+            objects,
+            depth,
+        };
+        let json = br#"{"a":[{},{}],"b":"{,:["}"#;
+        assert_eq!(shape(9, 9, 9).check(json), Ok(shape(5, 3, 3)));
+        assert_eq!(shape(4, 3, 3).check(json), Err(ShapeError::Values(4)));
+        assert_eq!(shape(5, 2, 3).check(json), Err(ShapeError::Objects(2)));
+        assert_eq!(shape(5, 3, 2).check(json), Err(ShapeError::Depth(2)));
     }
 }
