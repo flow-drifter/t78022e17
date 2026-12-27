@@ -383,11 +383,10 @@ async fn alert_kinds_say_how_they_resolve_and_alerts_filter_by_area() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
 
-/// Review of #160/#186 (`edges::status::watch_once`): once an edge is deleted, its open alerts
-/// that core resolves itself (`edge_offline`, `lanca_listener_other_root`) are resolved by the
-/// watcher's next round, since no check of the edge runs again. One raised from its query records
-/// (about a name, naming the edge it came from) and one only an admin resolves stay open, and so
-/// do another edge's.
+/// Once an edge is deleted, its open alerts that core resolves itself (`edge_offline`,
+/// `edge_upstream_down`) are resolved at once: no check of the edge runs again, and one created
+/// with its id right after must not take them over. One raised from its query records (about a name,
+/// naming the edge it came from) and one only an admin resolves stay open, and so do another edge's.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_deleted_edges_alerts_that_core_resolves_are_resolved() {
     use picket_core::alerts::kinds::{Records, Resolves};
@@ -402,11 +401,8 @@ async fn a_deleted_edges_alerts_that_core_resolves_are_resolved() {
         .kind;
     let resolved = [
         ("edge_offline", format!("edge_offline:{g}"), &g),
-        (
-            "lanca_listener_other_root",
-            format!("lanca_listener_other_root:{g}"),
-            &g,
-        ),
+        // Not one the watcher evaluates for an edge reporting no conditions.
+        ("edge_upstream_down", format!("edge_upstream_down:{g}"), &g),
     ];
     let open = [
         (
@@ -415,7 +411,6 @@ async fn a_deleted_edges_alerts_that_core_resolves_are_resolved() {
             &g,
         ),
         (by_hand, format!("{by_hand}:{g}"), &g),
-        // Not one the watcher evaluates for an edge reporting no conditions.
         ("edge_upstream_down", format!("edge_upstream_down:{k}"), &k),
     ];
     for (kind, key, edge) in resolved.iter().chain(&open) {
@@ -427,7 +422,6 @@ async fn a_deleted_edges_alerts_that_core_resolves_are_resolved() {
         .apply(EntityKind::Edge, Op::Delete(g.clone()), Actor::cli(), None)
         .await
         .unwrap();
-    picket_core::edges::status::watch_once(&c.state).await.unwrap();
     for (_, key, _) in &resolved {
         let a = c.state.alerts.get_by_key(key).await.unwrap().unwrap();
         assert_eq!(a.state, AlertState::Resolved, "{key}");
@@ -442,6 +436,14 @@ async fn a_deleted_edges_alerts_that_core_resolves_are_resolved() {
         let a = c.state.alerts.get_by_key(key).await.unwrap().unwrap();
         assert_eq!(a.state, AlertState::Open, "{key}");
     }
+
+    // One that a check raised just after the change goes in the watcher's round.
+    let (kind, key, edge) = &resolved[0];
+    let spec = RaiseSpec::new(kind, Severity::Warning, key.clone(), *kind, json!({})).edge(edge.as_str());
+    c.state.alerts.raise(spec).await.unwrap();
+    picket_core::edges::status::watch_once(&c.state).await.unwrap();
+    let a = c.state.alerts.get_by_key(key).await.unwrap().unwrap();
+    assert_eq!(a.state, AlertState::Resolved);
 }
 
 /// An alert resolved by mistake can be reopened, until core sees its cause clear.

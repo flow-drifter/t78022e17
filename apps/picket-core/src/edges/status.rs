@@ -2945,7 +2945,8 @@ pub async fn watch_once(state: &SharedState) -> CoreResult<()> {
     crate::lanca::rotation::forget_deleted_edges(state, &model);
     state.edges.fw_ack_late.retain(|e| model.edges.contains_key(e));
     state.metrics.retain_cpu(|e| model.edges.contains_key(e));
-    if let Err(e) = resolve_deleted_edges(state).await {
+    let alerts = state.alerts.clone();
+    if let Err(e) = state.db.write(move |c| resolve_deleted_edges(c, &alerts)).await {
         tracing::warn!(error = %e, "resolving the alerts of deleted edges failed");
     }
     Ok(())
@@ -2962,10 +2963,11 @@ const DELETED_EDGES_OPEN: &str = "SELECT dedupe_key FROM alerts
 /// that clears or a later event, `alerts::kinds::Resolves`; not raised from query records, whose
 /// alerts concern a name or a device and only name the edge their records came from): no check
 /// of a deleted edge runs again, so `edge_offline`, an edge condition's alert or
-/// `lanca_listener_other_root` would stay open for good. Alerts only an admin resolves stay.
-/// Decided in the resolving transaction against the `edges` table; most rounds find none and
-/// only read.
-async fn resolve_deleted_edges(state: &AppState) -> CoreResult<()> {
+/// `lanca_listener_other_root` would stay open for good, and an edge created with the id again
+/// would take them over. Alerts only an admin resolves stay. On the writer right after each commit
+/// of the configuration, and in the watcher's rounds for one a check raised meanwhile; most find
+/// none and only read.
+pub(super) fn resolve_deleted_edges(c: &rusqlite::Connection, alerts: &Alerts) -> CoreResult<()> {
     use crate::alerts::kinds::{Records, Resolves};
     let kinds: Vec<&str> = crate::alerts::KINDS
         .iter()
@@ -2973,40 +2975,21 @@ async fn resolve_deleted_edges(state: &AppState) -> CoreResult<()> {
         .map(|d| d.kind)
         .collect();
     let kinds = serde_json::to_string(&kinds).map_err(anyhow::Error::from)?;
-    let k = kinds.clone();
-    let any = state
-        .db
-        .read(move |c| {
-            Ok::<_, CoreError>(
-                c.query_row(&format!("SELECT EXISTS({DELETED_EDGES_OPEN})"), [k], |r| {
-                    r.get::<_, bool>(0)
-                })?,
-            )
-        })
-        .await?;
-    if !any {
+    let keys: Vec<String> = c
+        .prepare_cached(DELETED_EDGES_OPEN)?
+        .query_map([&kinds], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    if keys.is_empty() {
         return Ok(());
     }
-    let me = state.alerts.clone();
-    let ch = state
-        .db
-        .write(move |c| {
-            let tx = c.transaction()?;
-            let keys: Vec<String> = {
-                let mut st = tx.prepare(DELETED_EDGES_OPEN)?;
-                st.query_map([&kinds], |r| r.get(0))?
-                    .collect::<rusqlite::Result<_>>()?
-            };
-            let mut ch = Changes::default();
-            for key in keys {
-                me.resolve_in(&tx, &key, Some(&json!({"edge_deleted": true})), &mut ch)?;
-            }
-            tx.commit()?;
-            me.committed(&ch);
-            Ok::<_, CoreError>(ch)
-        })
-        .await?;
-    state.alerts.announce(ch);
+    let tx = c.unchecked_transaction()?;
+    let mut ch = Changes::default();
+    for key in keys {
+        alerts.resolve_in(&tx, &key, Some(&json!({"edge_deleted": true})), &mut ch)?;
+    }
+    tx.commit()?;
+    alerts.committed(&ch);
+    alerts.announce(ch);
     Ok(())
 }
 

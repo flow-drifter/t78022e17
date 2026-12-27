@@ -127,7 +127,7 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
     // registry stale, so the edge port asks the database, which the commit has reached, until a
     // refresh succeeds; the retry below reads it again. Installed before the first load, which
     // runs on the writer too, so no commit falls between the two.
-    let (hub, csr) = (rt.hub.clone(), rt.csr.clone());
+    let (hub, csr, alerts) = (rt.hub.clone(), rt.csr.clone(), state.alerts.clone());
     anyhow::ensure!(
         state.config.on_commit(Arc::new(move |c| {
             // Stale while it reads, so admissions ask the database the commit has reached rather
@@ -135,6 +135,9 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
             hub.mark_registry_stale();
             if let Err(e) = follow_registry(&hub, &csr, c) {
                 tracing::warn!(error = %format!("{e:#}"), "cannot refresh the edge key registry after a commit; asking the database until a retry succeeds");
+            }
+            if let Err(e) = status::resolve_deleted_edges(c, &alerts) {
+                tracing::warn!(error = %e, "resolving the alerts of deleted edges failed");
             }
         })),
         "the configuration store already has a commit hook"
