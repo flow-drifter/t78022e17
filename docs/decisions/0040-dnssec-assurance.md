@@ -92,6 +92,9 @@ unsigned answer from a validating upstream is Insecure, never a failure; the cro
   a name whose upstream keeps failing is checked at most once in that time.
   The edge logs it as it does any answer: decision `allow`, `rcode` SERVFAIL. The decision `servfail`
   is the edge's own SERVFAIL, also when no upstream answered, and core asks nothing about it.
+- **RSA keys below 1024 bits** (#2633): the crypto library doesn't check them, so a zone that relies on such
+  keys raises `dnssec_bogus`, often with EDE 9 (DNSKEY Missing), though its keys are there. Its owner should
+  replace them, as keys that short protect hardly anything.
 - **NSEC3 opt-out** (#2590): in a zone that uses it, a forged denial of a name that only a signed wildcard
   answers ends as Insecure, without an alert. The zone's own signed records allow it, since opt-out leaves
   open whether an unsigned delegation is at that name; it never ends as Secure.

@@ -1208,7 +1208,7 @@ fn bogus_key(zone: &str) -> String {
     format!("dnssec_bogus:{zone}")
 }
 
-/// The text of an RFC 8914 code.
+/// The text of an RFC 8914 code. Core gives code 9 also for keys of a size it can't check.
 pub fn ede_text(code: u16) -> &'static str {
     match code {
         1 => "Unsupported DNSKEY Algorithm",
@@ -1216,7 +1216,7 @@ pub fn ede_text(code: u16) -> &'static str {
         6 => "DNSSEC Bogus",
         7 => "Signature Expired",
         8 => "Signature Not Yet Valid",
-        9 => "DNSKEY Missing",
+        9 => "DNSKEY Missing, or a key too short to check",
         10 => "RRSIGs Missing",
         11 => "No Zone Key Bit Set",
         12 => "NSEC Missing",
@@ -1742,7 +1742,7 @@ mod tests {
     #[test]
     fn ede_texts() {
         assert_eq!(ede_text(7), "Signature Expired");
-        assert_eq!(ede_text(9), "DNSKEY Missing");
+        assert_eq!(ede_text(9), "DNSKEY Missing, or a key too short to check");
     }
 
     /// What a zone's alert says after `raise`, and the edge it is about.
