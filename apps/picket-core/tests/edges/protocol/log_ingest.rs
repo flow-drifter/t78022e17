@@ -413,6 +413,30 @@ async fn temporary_allows_stay_within_the_edges_share() {
     );
 }
 
+/// An allow last changed at a date ahead takes a later change: it isn't an older one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_allow_changed_at_a_date_ahead_takes_the_next_change() {
+    let c = common::start_core(plain()).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let put = |db: &mut rusqlite::Connection| {
+        let sql = "INSERT INTO temp_allows(edge_id, allow_id, target, updated_at)
+                   SELECT id, 'a1', 'old.example', '2099-01-01T00:00:00.000000Z' FROM edges";
+        Ok::<_, anyhow::Error>(db.execute(sql, [])?)
+    };
+    assert_eq!(c.state.db.write(put).await.unwrap(), 1);
+    let at = ts(picket_core::clock::host_now());
+    let changed = json!({"t": "allow", "ts": at, "boot": "b1", "seq": 1, "action": "changed", "allow_id": "a1",
+        "source_addr": "192.0.2.140", "kind": "dns", "target": "new.example", "via": "extension"});
+    assert_eq!(a.post_logs(&[changed]).await.status(), 200);
+    let target: Option<String> = q1(
+        &c,
+        "SELECT target FROM temp_allows WHERE edge_id = ?1",
+        vec![a.id.clone()],
+    )
+    .await;
+    assert_eq!(target.as_deref(), Some("new.example"));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn ended_temporary_allows_do_not_block_active_replacements() {
     let c = common::start_core(plain()).await;
