@@ -156,7 +156,11 @@ impl ChainResolver for GroupResolver {
         for (i, m) in ask.into_iter().enumerate() {
             // The first request's token is the validator's; each further one takes its own.
             if i > 0 {
-                charge.another().await;
+                if !charge.another().await {
+                    // The other members weren't asked, so the group isn't unreachable.
+                    reached.get_or_insert_with(|| "too many requests for one validation".into());
+                    break;
+                }
                 if gc.asking() != asking {
                     return Err(ResolveError::Unreachable("the audit's client was reset".into()));
                 }

@@ -311,9 +311,10 @@ pub enum ResolveError {
 /// Takes a `dnssec.max_per_minute` token for each request a resolver sends beyond the first of
 /// one [`ChainResolver::answer`] call (the next member after one that failed, #72): the limit
 /// counts requests, not queries. Its wait, like the first's, isn't the validation's own time.
+/// False when the validation has sent all its requests: none may follow.
 #[async_trait]
 pub trait Charge: Send + Sync {
-    async fn another(&self);
+    async fn another(&self) -> bool;
 }
 
 /// No charge: for a query asked outside a validation.
@@ -321,7 +322,9 @@ pub struct Free;
 
 #[async_trait]
 impl Charge for Free {
-    async fn another(&self) {}
+    async fn another(&self) -> bool {
+        true
+    }
 }
 
 /// Sends one query with DO=1 and CD=1 and returns the raw answer (core.md §8).
@@ -791,13 +794,30 @@ pub struct RateWait<'a>(&'a RateWaits);
 struct AdapterCharge<'a> {
     limiter: &'a Limiter,
     waits: &'a RateWaits,
+    trace: &'a Mutex<Trace>,
+    /// [`Limits::requests`].
+    most: u32,
+}
+
+impl AdapterCharge<'_> {
+    /// Counts one more request of the validation, unless it has sent all it may.
+    fn counted(&self) -> bool {
+        let Ok(mut t) = self.trace.lock() else { return true };
+        let sent = t.requests;
+        t.requests = sent.saturating_add(1).min(self.most);
+        sent < self.most
+    }
 }
 
 #[async_trait]
 impl Charge for AdapterCharge<'_> {
-    async fn another(&self) {
+    async fn another(&self) -> bool {
+        if !self.counted() {
+            return false;
+        }
         let _wait = self.waits.begin();
         self.limiter.acquire().await;
+        true
     }
 }
 
@@ -1392,23 +1412,18 @@ impl Adapter {
 
     /// Sends one query, counted and paced.
     async fn request(&self, q: &Query) -> Result<(Vec<u8>, Option<Answered>), ResolveError> {
-        if let Ok(mut t) = self.trace.lock() {
-            if t.requests >= self.shared.limits.requests {
-                return Err(ResolveError::Failed(
-                    "too many requests for one validation".into(),
-                ));
-            }
-            t.requests += 1;
-        }
         // Work beyond the rate waits; the wait isn't the validation's own time.
-        {
-            let _wait = self.waits.begin();
-            self.shared.limiter.acquire().await;
-        }
         let charge = AdapterCharge {
             limiter: &self.shared.limiter,
             waits: &self.waits,
+            trace: &self.trace,
+            most: self.shared.limits.requests,
         };
+        if !charge.another().await {
+            return Err(ResolveError::Failed(
+                "too many requests for one validation".into(),
+            ));
+        }
         let reply = self
             .shared
             .resolver
@@ -4675,6 +4690,59 @@ mod tests {
                 waiting.retain_mut(|lookup| lookup.as_mut().poll(&mut cx).is_pending());
             }
             assert_eq!(waiting.len(), left);
+        }
+    }
+
+    /// A check's limit counts each request, also those to further members after one that failed.
+    #[tokio::test]
+    async fn requests_to_further_members_count_for_the_limit_of_a_check() {
+        /// Asks eight members, which all fail.
+        #[derive(Default)]
+        struct Failing(std::sync::atomic::AtomicU32);
+        #[async_trait::async_trait]
+        impl ChainResolver for Failing {
+            async fn query(&self, _: &Name, _: RecordType) -> Result<Vec<u8>, ResolveError> {
+                unreachable!("only answer is called")
+            }
+            async fn answer(
+                &self,
+                _: &Name,
+                _: RecordType,
+                charge: &dyn Charge,
+            ) -> Result<Reply, ResolveError> {
+                for member in 0..8 {
+                    if member > 0 && !charge.another().await {
+                        break;
+                    }
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(ResolveError::Failed("SERVFAIL".into()))
+            }
+        }
+        let resolver = Arc::new(Failing::default());
+        let adapter = Adapter {
+            shared: Shared {
+                resolver: resolver.clone(),
+                cache: Arc::default(),
+                limiter: Arc::new(Limiter::new(600)),
+                anchors: Arc::new(TrustAnchors::empty()),
+                clock: Arc::new(Clock::new()),
+                limits: Limits {
+                    requests: 20,
+                    ..Limits::default()
+                },
+            },
+            logged: None,
+            fallback: None,
+            part: Arc::default(),
+            trace: Arc::default(),
+            waits: Arc::default(),
+            turn: Arc::default(),
+        };
+        let ask = Query::query(n("a.test."), RecordType::NS);
+        for sent in [8, 16, 20, 20] {
+            assert!(adapter.request(&ask).await.is_err());
+            assert_eq!(resolver.0.load(Ordering::Relaxed), sent);
         }
     }
 

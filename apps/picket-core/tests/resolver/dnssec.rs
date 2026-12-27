@@ -1313,6 +1313,33 @@ async fn chain_queries_go_from_core_to_the_groups_members() {
         "{}",
         a.details
     );
+    // A check that may send no more asks no further member after one that failed, and says so: the group
+    // isn't unreachable for that.
+    use picket_core::dnssec::validator::ChainResolver as _;
+    struct NoMore;
+    #[async_trait::async_trait]
+    impl picket_core::dnssec::validator::Charge for NoMore {
+        async fn another(&self) -> bool {
+            false
+        }
+    }
+    let (dead, _) = dead_member().await;
+    put_entity(&s.c, "upstreams", "dead2", doh("dead2", dead.port())).await;
+    put_entity(
+        &s.c,
+        "upstream-groups",
+        "audit",
+        json!({"id": "audit", "name": "Audit", "upstreams": ["dead2", "live"]}),
+    )
+    .await;
+    let asked = paths.lock().unwrap().len();
+    let resolver = picket_core::dnssec::resolver::GroupResolver::new(Arc::downgrade(state));
+    let answer = resolver.answer(&name("www.test."), RecordType::DS, &NoMore).await;
+    assert!(
+        matches!(&answer, Err(picket_core::dnssec::validator::ResolveError::Failed(why)) if why.contains("too many requests")),
+        "{answer:?}"
+    );
+    assert_eq!(paths.lock().unwrap().len(), asked, "the other member isn't asked");
 }
 
 /// #72: a fallback query goes to a DoT member of `dnssec.group` too, with DO=1 and CD=1; its
