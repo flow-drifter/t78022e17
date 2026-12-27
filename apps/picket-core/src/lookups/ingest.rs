@@ -338,6 +338,8 @@ pub struct Applied {
     pub queued: usize,
     pub settled: usize,
     pub dropped: usize,
+    /// Re-checks dropped because the queue had no room for them.
+    pub rechecks_dropped: usize,
     pub alerts: usize,
     /// `check` records applied now: not applied by an earlier attempt (a resend adds none).
     pub checks: usize,
@@ -759,6 +761,7 @@ async fn apply_batch(
                     Admitted::Queued | Admitted::Merged => out.queued += 1,
                     Admitted::Settled => out.settled += 1,
                     Admitted::Full => out.dropped += 1,
+                    Admitted::RechecksFull => out.rechecks_dropped += 1,
                     Admitted::Unchanged => {}
                 }
                 #[cfg(feature = "testkit")]
@@ -858,17 +861,18 @@ async fn apply_batch(
                 ledger.add(boot, s.iter().copied());
             }
             write_ledger(&tx, &edge_s, &ledger, &crate::util::ts(&now))?;
-            if out.dropped > 0 {
-                crate::metrics::outbox::queue_in(
-                    &tx,
-                    &[crate::queues::DropReason::Full.metric(
-                        "lookup",
-                        now,
-                        f64::from(u32::try_from(out.dropped)?),
-                    )],
-                    &outbox_clock,
-                    &moved,
-                )?;
+            for (reason, n) in [
+                (crate::queues::DropReason::Full, out.dropped),
+                (crate::queues::DropReason::Rechecks, out.rechecks_dropped),
+            ] {
+                if n > 0 {
+                    crate::metrics::outbox::queue_in(
+                        &tx,
+                        &[reason.metric("lookup", now, f64::from(u32::try_from(n)?))],
+                        &outbox_clock,
+                        &moved,
+                    )?;
+                }
             }
             tx.commit()?;
             #[cfg(feature = "testkit")]
@@ -909,7 +913,7 @@ async fn apply_batch(
         return Ok(None);
     };
     state.alerts.announce(ch);
-    if applied.dropped > 0 {
+    if applied.dropped + applied.rechecks_dropped > 0 {
         crate::metrics::outbox::flush_committed(state).await;
     }
     if new_rules > 0 {
@@ -920,9 +924,15 @@ async fn apply_batch(
     let mut woke = false;
     for (p, a) in admitted {
         match a {
-            Admitted::Full => metrics.push((
+            Admitted::Full | Admitted::RechecksFull => metrics.push((
                 "lookup_dropped".to_string(),
-                crate::metrics::labels("", &[("provider", &p), ("reason", "full")]),
+                crate::metrics::labels(
+                    "",
+                    &[
+                        ("provider", &p),
+                        ("reason", if a == Admitted::Full { "full" } else { "rechecks" }),
+                    ],
+                ),
                 now.as_millisecond(),
                 1.0,
             )),

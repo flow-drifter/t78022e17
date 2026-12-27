@@ -13,8 +13,9 @@
 //!   has passed"). A provider's share of the queue is capped, and so is the whole queue; an item
 //!   that doesn't fit is dropped and counted. A batch reads the room left once, on the writer,
 //!   and counts each new row against both caps as it writes it ([`Room`]), so a batch that starts
-//!   one row short of a cap adds one row, not a batch's worth. The room comes from approximate
-//!   depths: counted from the table at start, every 30 s and after every reload of the
+//!   one row short of a cap adds one row, not a batch's worth. New re-checks are taken only while
+//!   less than half of both caps is used, so that they leave room for first lookups. The room comes
+//!   from approximate depths: counted from the table at start, every 30 s and after every reload of the
 //!   configuration (a provider's deletion empties rows without moving them), and
 //!   moved by each commit that adds or removes a row, right after it commits. A count that such a
 //!   commit overtook is not applied (`QueueState::depths`), so the depths never miss a row a
@@ -81,6 +82,9 @@ use std::sync::PoisonError;
 pub const MAX_PER_PROVIDER: i64 = 200_000;
 /// Rows across providers.
 pub const MAX_TOTAL: i64 = 1_000_000;
+/// New re-checks are taken only while the queue is below this part of both caps. A re-check keeps its row for
+/// days, a first lookup only until it is made, so re-checks of many names mustn't leave no room for those.
+const RECHECK_PART: i64 = 2;
 /// Lookup jobs dispatched to the light lane at once (their calls are paced by each client).
 pub const MAX_DISPATCHED: usize = 64;
 /// Profiles and askers kept per row.
@@ -321,6 +325,8 @@ pub enum Admitted {
     Unchanged,
     /// The provider's share is full: dropped and counted.
     Full,
+    /// New re-checks while the queue has room for first lookups only ([`RECHECK_PART`]): dropped and counted.
+    RechecksFull,
 }
 
 /// The re-check deadlines for an answer at `at` (each `after` delay plus a random share of
@@ -599,7 +605,8 @@ pub(super) fn admit_with_observation(
     }
     let existing = read_row(tx, p.id, name)?;
     let had = existing.is_some();
-    if !had && !room.fits(p.id, MAX_TOTAL, MAX_PER_PROVIDER) {
+    let need = matches!(kind, AdmitKind::Need { .. });
+    if need && !had && !room.fits(p.id, MAX_TOTAL, MAX_PER_PROVIDER) {
         return Ok(Admission {
             result: Admitted::Full,
             ..admission
@@ -641,6 +648,12 @@ pub(super) fn admit_with_observation(
                 });
             }
             if !blocked && !deadlines.is_empty() {
+                if !room.fits(p.id, MAX_TOTAL / RECHECK_PART, MAX_PER_PROVIDER / RECHECK_PART) {
+                    return Ok(Admission {
+                        result: Admitted::RechecksFull,
+                        ..admission
+                    });
+                }
                 ctx.rechecks.extend(deadlines.iter().map(crate::util::ts));
                 ctx.rechecks.sort();
                 ctx.rechecks.dedup();
@@ -2476,7 +2489,7 @@ mod tests {
             .unwrap(),
             Admitted::Full
         );
-        // Merging into an existing row needs no room.
+        // A new re-check needs room for re-checks, also on an existing row.
         let recheck = AdmitKind::Recheck {
             answered_at: t(0),
             deadlines: vec![t(86_400)],
@@ -2493,12 +2506,75 @@ mod tests {
                 t(0)
             )
             .unwrap(),
-            Admitted::Merged
+            Admitted::RechecksFull
         );
         let rows: i64 = tx
             .query_row("SELECT count(*) FROM lookup_queue", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 3);
+        tx.commit().unwrap();
+    }
+
+    /// Re-checks may take half of the queue: past it they are dropped, also for a name with a row, while first
+    /// lookups are still queued. An answer that adds no deadline still merges.
+    #[test]
+    fn rechecks_leave_room_for_first_lookups() {
+        let (_d, mut c) = db();
+        let cache = VerdictCacheSettings::default();
+        let pv = ProviderView {
+            id: "q9",
+            generation: "b71e4d09a2c63f58",
+            cache: &cache,
+        };
+        let need = AdmitKind::Need {
+            kind: NeedKind::AfterAnswer,
+            due_at: t(0),
+        };
+        let recheck = |at: i64| AdmitKind::Recheck {
+            answered_at: t(at),
+            deadlines: vec![t(at + 86_400)],
+        };
+        let room = |share: i64, total: i64| Room {
+            shares: std::collections::BTreeMap::from([("q9".to_string(), share)]),
+            total,
+        };
+        let tx = c.transaction().unwrap();
+        for (i, (share, total)) in [(MAX_PER_PROVIDER / 2, MAX_PER_PROVIDER / 2), (0, MAX_TOTAL / 2)]
+            .into_iter()
+            .enumerate()
+        {
+            let [scheduled, first, new] = ["scheduled", "first", "new"].map(|n| format!("{n}{i}.example"));
+            let add = |name: &str, kind: &AdmitKind, profile: &str, room: &mut Room| {
+                admit(&tx, &pv, name, kind, Some(profile), None, room, t(0)).unwrap()
+            };
+            // One row short of half, a re-check is queued, and the next one isn't.
+            let mut below = room((share - 1).max(0), total - 1);
+            assert_eq!(add(&scheduled, &recheck(0), "kids", &mut below), Admitted::Queued);
+            assert_eq!(add(&new, &recheck(0), "kids", &mut below), Admitted::RechecksFull);
+            let mut half = room(share, total);
+            assert_eq!(add(&first, &need, "kids", &mut half), Admitted::Queued);
+            assert_eq!(
+                add(&first, &recheck(0), "kids", &mut half),
+                Admitted::RechecksFull
+            );
+            assert_eq!(
+                add(&scheduled, &recheck(60), "adults", &mut half),
+                Admitted::Merged
+            );
+            let none = AdmitKind::Recheck {
+                answered_at: t(0),
+                deadlines: vec![],
+            };
+            assert_eq!(add(&new, &none, "kids", &mut half), Admitted::Unchanged);
+            let mut full = room(MAX_PER_PROVIDER, MAX_TOTAL);
+            assert_eq!(add(&new, &recheck(0), "kids", &mut full), Admitted::RechecksFull);
+            assert_eq!(add(&new, &need, "kids", &mut full), Admitted::Full);
+            // The queue has drained: re-checks are taken again.
+            assert_eq!(
+                add(&new, &recheck(0), "kids", &mut Room::default()),
+                Admitted::Queued
+            );
+        }
         tx.commit().unwrap();
     }
 

@@ -87,6 +87,7 @@ impl Receipts {
             None => Some(Completion::Superseded),
             Some(Admitted::Settled) => Some(Completion::Done),
             Some(Admitted::Full) => Some(Completion::Dropped(DropReason::Full)),
+            Some(Admitted::RechecksFull) => Some(Completion::Dropped(DropReason::Rechecks)),
             _ if rechecks.as_ref().is_some_and(Vec::is_empty) => Some(Completion::Done),
             _ => None,
         };
