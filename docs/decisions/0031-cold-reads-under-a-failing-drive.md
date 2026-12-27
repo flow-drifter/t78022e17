@@ -154,7 +154,8 @@ whatever it holds, and isn't hashed first). A file with core's BLAKE3 is left al
 look as on every later one: fetching it again would bring the same bytes. This is what a drive
 that went away for a moment leaves behind (a read failed as "not there", and by the time the
 edge looks the file is back and whole), and a file that is bad as core serves it. If reads keep
-failing against it, the second look logs `still_bad` once; the condition holds meanwhile. With
+failing against it, the second look logs `still_bad` once; the condition holds meanwhile. That goes for a file
+just fetched again too: the first look may be for a read that failed before the new copy was there. With
 core out of reach, a good file is therefore never thrown away.
 
 **A refetch writes only where the file was, on storage that passes now.** Right before writing,

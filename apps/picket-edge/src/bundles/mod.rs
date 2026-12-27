@@ -63,11 +63,10 @@
 //! - **Start from disk** (edge.md §3): while no config runs, each attempt reads `active.json`
 //!   again, so a drive mounted after edge startup is used as soon as it passes.
 //! - **Page files** ([`pages`]): read a page at a time; a page failing its checksum makes the file
-//!   be deleted and fetched again, logged as `page_file_refetched`. A file fetched again (same
-//!   BLAKE3, so the same bytes) that still has a bad page is a hard failure, however long after
-//!   the refetch it fails again: logged once more with `still_bad`, and not fetched again while
-//!   the file on disk still matches its BLAKE3 (fetching it again would bring the same bytes),
-//!   checked after a backoff (doubling); reads go unchecked meanwhile.
+//!   be deleted and fetched again, logged as `page_file_refetched`. While the file on disk matches
+//!   its BLAKE3 it isn't fetched again (that would bring the same bytes), only looked at after a
+//!   backoff (doubling). Reads that still fail by the second look mean a hard failure, logged once
+//!   with `still_bad`; reads go unchecked meanwhile.
 //! - **Verdict sets** of a config load before it goes live and are swapped in with it, so a config
 //!   that fails leaves the running one's sets as they were.
 //! - **Garbage:** after an activation, files neither the active nor the previous head of a bundle
@@ -7576,11 +7575,10 @@ impl BundleManager {
             std::future::pending::<()>().await;
             return Ok(());
         };
-        // Files fetched again this run. A file is named by its BLAKE3, so a refetched file has the
-        // same bytes as core's: one that fails its page checks again, however long after, is a
-        // hard failure (bundles.md §4 "Reading"), logged with `still_bad`. It isn't fetched again
-        // while the file on disk still matches its BLAKE3 (the same bytes would come back),
-        // checked after a backoff (doubling); one changed on disk since is fetched again.
+        // Files fetched again or found whole this run. A file is named by its BLAKE3, so one that
+        // matches it has the same bytes as core's: it isn't fetched again, only looked at after a
+        // backoff (doubling), and failing reads by the second look are a hard failure, logged with
+        // `still_bad`. One changed on disk since is fetched again.
         let mut again: HashMap<String, Refetch> = HashMap::new();
         while let Some(id) = rx.recv().await {
             if let Some(delay) = self.refetch_one(&edge, &id, &mut again).await
@@ -7679,10 +7677,10 @@ impl BundleManager {
             // The file is the one core names, so it is never deleted (#120): fetching it again
             // would bring the same bytes. Either the read that failed wasn't the file's fault (a
             // drive that went away for a moment and is back), or the file is bad as core serves
-            // it. Failing reads that go on say which: the second look, or the first after a
-            // refetch, logs `still_bad`, once per episode.
+            // it. Failing reads that go on say which: the second look logs `still_bad`, once per
+            // episode. The first one after a refetch may be for a read that failed before it.
             let (next, tell, told) = match seen {
-                Some(Refetch::Done { next }) => (next, true, true),
+                Some(Refetch::Done { next }) => (next, false, false),
                 Some(Refetch::Intact { next, told, .. }) => (next, !told, true),
                 Some(Refetch::Deferred { .. }) | None => (first, false, false),
             };
@@ -7820,7 +7818,6 @@ impl BundleManager {
         match out {
             Ok(()) => {
                 self.mark_page_verified(id);
-                // Another failing read of this file soon means it is bad as core serves it.
                 if again.len() >= pages::MAX_FILES {
                     again.clear();
                 }
@@ -7905,8 +7902,8 @@ fn save_if_changed(r: &Record, dir: &Path) -> std::io::Result<()> {
 /// A page file fetched again ([`BundleManager::run_refetch`]).
 #[derive(Clone, Copy, Debug)]
 enum Refetch {
-    /// Fetched again (verified: core's bytes); failing again is a hard failure, then a wait of
-    /// `next`.
+    /// Fetched again (verified: core's bytes). Found whole after another failing read, it isn't
+    /// looked at again for `next`.
     Done { next: Duration },
     /// The file on disk is the one core names, so fetching it again would bring the same bytes:
     /// not looked at again before `until`, then `next` after another failing read. `told`: the
