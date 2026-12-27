@@ -11401,6 +11401,15 @@ mod tests {
             c.live_exp(&pkey("192.168.1.10", "93.184.216.101")).is_none(),
             "stale unavailable inventory must block replay_allows"
         );
+        c.interfaces.set_with_local_uncertainty(make_tbl(), false);
+        c.clock.set(false);
+        assert!(!c.replay_allows());
+        assert!(
+            c.live_exp(&pkey("192.168.1.10", "93.184.216.101")).is_none(),
+            "an unsynchronised clock can't say what is left of an allow"
+        );
+        c.clock.set(true);
+        c.interfaces.mark_unavailable();
 
         // A worker observing the request may retire before replay. The next worker still
         // sees it. If readiness is then lost at the firewall lock, the request must survive.
