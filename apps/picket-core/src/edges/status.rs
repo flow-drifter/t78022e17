@@ -619,19 +619,32 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
         }
         "listener_failed" => {
             let (who, port, setting) = match c.key.as_deref() {
-                Some(DOT_LISTENER) => ("Devices that use DNS over TLS", dns.dot_port, "dot_port"),
+                Some(DOT_LISTENER) => (
+                    "Devices that use DNS over TLS",
+                    dns.dot_port,
+                    "Gateway DNS over TLS port",
+                ),
                 Some(DOH_LISTENER) => (
                     "Browsers that use DNS over HTTPS, and the browser extension,",
                     dns.doh_port,
-                    "doh_port",
+                    "Gateway DNS over HTTPS port",
                 ),
-                _ => ("Networks with a DNS profile", dns_port, "port"),
+                _ => ("networks with a DNS profile", dns_port, "Gateway DNS port"),
+            };
+            // The edge keeps its earlier port for plain DNS, until the new one opens.
+            let effect = if c.key.as_deref() == Some(DNS_LISTENER) {
+                format!(
+                    "If the port was changed while the edge was running, DNS goes on at the old port until the new one \
+                     opens and the redirects name it, unless DNS over TLS or HTTPS took the old port. Otherwise {who} \
+                     get no answers from this edge."
+                )
+            } else {
+                format!("{who} get no answers from this edge.")
             };
             Some(format!(
-                "{who} get no answers from this edge. If another process on the gateway holds port {port} \
-                 (ss -ltnup shows it), stop it. The edge keeps trying to open the port. Or set another port, which \
-                 then applies to all edges: change `edge_dns.{setting}` through core's settings API. The console has \
-                 no field for it."
+                "{effect} If another process on the gateway holds port {port} (ss -ltnup shows it), stop it. The edge \
+                 keeps trying to open the port. Or set another port, which then applies to all edges: change \
+                 \"{setting}\" under Administration → Gateway DNS ports."
             ))
         }
         "redirect_missing" => {
@@ -664,7 +677,9 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
                  In the UniFi Network app, under Settings → Policy Table, check that each of these networks \
                  has Picket's Destination NAT rule for both TCP and UDP port 53 to that address and port, and that \
                  no earlier NAT rule sends some port-53 traffic elsewhere. Picket checks a limited number of \
-                 NAT rules, so a long chain of earlier rules can also stop it verifying the redirect."
+                 NAT rules, so a long chain of earlier rules can also stop it verifying the redirect. If another \
+                 alert says that this edge can't open its DNS port, solve that first and leave the rules as they are: \
+                 rules made before stay on the old port until then."
             ))
         }
         "fw_layout_unknown" if holds_enforce_for_the_portal(c) => Some(crate::unifi::nat::GUEST_ENFORCE.into()),
@@ -3940,13 +3955,15 @@ mod tests {
         );
         assert!(condition_title(&c("doh"), "gw").contains("doesn't answer DNS over HTTPS"));
         for (key, port, setting) in [
-            ("dns", 5400, "`edge_dns.port`"),
-            ("dot", 853, "`edge_dns.dot_port`"),
-            ("doh", 9853, "`edge_dns.doh_port`"),
+            ("dns", 5400, "\"Gateway DNS port\""),
+            ("dot", 853, "\"Gateway DNS over TLS port\""),
+            ("doh", 9853, "\"Gateway DNS over HTTPS port\""),
         ] {
             let steps = condition_steps(&c(key), &dns(5400)).unwrap();
             assert!(steps.contains(&format!("holds port {port}")), "{steps}");
             assert!(steps.contains(setting), "{steps}");
+            // The edge keeps its earlier port for plain DNS only.
+            assert_eq!(steps.contains("goes on at the old port"), key == "dns", "{steps}");
         }
     }
 

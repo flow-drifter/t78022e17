@@ -313,8 +313,8 @@ pub struct EdgeDnsSettings {
     /// them the browser extension's temporary allows.
     pub name: String,
     /// The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi
-    /// send port 53 there. DNS on the redirected networks stops until each edge's redirects name
-    /// a changed port, usually a few seconds.
+    /// send port 53 there. After a change an edge answers on the old port too, until its redirects
+    /// name the new one, unless DNS over TLS or HTTPS takes the old one.
     pub port: u16,
     /// The port every edge answers DNS over TLS on.
     pub dot_port: u16,

@@ -18,7 +18,7 @@ import { PASSWORD_CONTROL_HINT, hasControlCharacter, validateNewPassword } from 
 import { offlineCommand, resetListenersCommand } from "@/lib/recovery";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
-import { corePortDefaults, sessionLimitDefaults } from "./defaults";
+import { corePortDefaults, edgeDnsPortDefaults, sessionLimitDefaults } from "./defaults";
 import {
   Choice,
   FactList,
@@ -833,6 +833,26 @@ export const ADMIN_CORE_BIND_FIELDS = [
 
 type CorePortKey = (typeof ADMIN_CORE_PORTS)[number][0];
 
+export const ADMIN_EDGE_DNS_PORTS = [
+  [
+    "port",
+    "Gateway DNS port",
+    "Plain DNS. UniFi sends the DNS of every network with a DNS profile to this port, so devices need no change.",
+  ],
+  [
+    "dot_port",
+    "Gateway DNS over TLS port",
+    "Many devices, Android phones among them, can use DNS over TLS on port 853 only.",
+  ],
+  [
+    "doh_port",
+    "Gateway DNS over HTTPS port",
+    "For browsers with DNS over HTTPS, and for temporary allows from the browser extension.",
+  ],
+] as const;
+
+type EdgeDnsPortKey = (typeof ADMIN_EDGE_DNS_PORTS)[number][0];
+
 interface AccessDraft {
   tls?: "managed" | "file" | "off" | null;
   cert?: string;
@@ -1579,8 +1599,7 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
       </h2>
       <p>
         Configure Core's HTTPS certificate, console hostnames, advertised IP addresses and shared encrypted DNS
-        hostname. The gateways' DNS ports have no field here: change them with <code>edge_dns.port</code>,{" "}
-        <code>edge_dns.dot_port</code> and <code>edge_dns.doh_port</code> in Core's settings API.
+        hostname.
       </p>
       <AccessRestartBanners
         immediateHostUrl={pendingRestart.immediateHostUrl}
@@ -2355,6 +2374,180 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
   );
 }
 
+/** The ports every gateway answers DNS on. Unlike Core's own, they change without a restart. */
+function EdgeDnsPortsEditor({ view }: Readonly<{ view: SettingsView }>) {
+  const { notify } = useLiveSession();
+  const saveSettings = useSaveSettings();
+  const editor = useDraftEditorState<Partial<Record<EdgeDnsPortKey, string | null>>>();
+  const { draft, conflict, fieldErrors } = editor;
+  const stored = new Set(view.stored);
+  const dns = view.settings.edge_dns;
+  const fields = ADMIN_EDGE_DNS_PORTS.map(([key, label, help]) => {
+    const path = `edge_dns.${key}`;
+    const saved = String(dns?.[key] ?? edgeDnsPortDefaults[key]);
+    const next = draft[key] === null ? edgeDnsPortDefaults[key] : Number(draft[key] ?? saved);
+    return { key, label, help, path, saved, next, dirty: isFieldDirty(draft[key], saved, stored.has(path)) };
+  });
+  const changed = fields.filter((f) => f.dirty);
+  // A gateway can't keep the old port open for plain DNS when encrypted DNS takes it.
+  const [plain, ...encrypted] = fields;
+  const encryptedOn = Boolean(dns?.name?.trim());
+  const taker = encryptedOn ? encrypted.find((f) => plain?.dirty && f.next === Number(plain.saved)) : undefined;
+
+  function updateField(key: EdgeDnsPortKey, value: string | null | undefined, saved: string) {
+    editor.setConflict(null);
+    editor.setSaveError("");
+    // A port can clash with another field's: Core's answer about either is out of date now.
+    editor.setFieldErrors({});
+    const next = { ...draft };
+    if (value === undefined || value === saved) Reflect.deleteProperty(next, key);
+    else next[key] = value;
+    editor.setDraft(next);
+    if (Object.keys(next).length === 0) editor.setEditBaseVersion(null);
+    else if (editor.editBaseVersion === null) editor.setEditBaseVersion(view.version);
+  }
+
+  async function savePorts(overwrite: boolean) {
+    editor.setSaveError("");
+    const patch: Partial<Record<EdgeDnsPortKey, number | null>> = {};
+    const errors: Record<string, string> = {};
+    for (const { key, label, path } of changed) {
+      const value = draft[key];
+      const port = value == null ? null : parseCorePort(value);
+      if (value != null && port === null) errors[path] = `${label} must be between 1 and 65535.`;
+      patch[key] = port;
+    }
+    editor.setFieldErrors(errors);
+    const [firstError] = Object.values(errors);
+    if (firstError) throw new Error(firstError);
+    editor.setConflict(null);
+    try {
+      await saveSettings.mutateAsync({
+        patch: { edge_dns: patch },
+        baseVersion: overwrite ? undefined : (editor.editBaseVersion ?? view.version),
+      });
+      editor.clearDraft();
+      notify("Changes saved · gateways move to the new ports by themselves");
+    } catch (e) {
+      const mapped = mapWriteError(e);
+      if (Object.keys(mapped.fields).length > 0) editor.setFieldErrors(mapped.fields);
+      if (mapped.staleSettings) {
+        editor.setConflict(mapped.staleSettings);
+        return;
+      }
+      throw new Error(mapped.message, { cause: e });
+    }
+  }
+
+  const warnings = (
+    <>
+      {taker && (
+        <Note severity="critical" title="DNS stops during this change">
+          <p>
+            {taker.label} takes the port that plain DNS uses now, so the gateways can't keep it open for DNS. DNS stops
+            until UniFi's redirect rules name the new port, and on a gateway that can't open the new port it stays off.
+            To avoid this, first change only the Gateway DNS port, to a port that is free, and wait until the redirect
+            rules in UniFi name it.
+          </p>
+        </Note>
+      )}
+      {plain?.dirty && !taker && (
+        <Note title="DNS goes on during the change">
+          <p>
+            Each gateway answers on the old port too, until its redirect rules in UniFi name the new one. If a gateway
+            can't open the new port, DNS goes on at the old one, and an alert names the gateway and the reason. If you
+            made firewall or redirect (NAT) rules of your own for the old port, change them too.
+          </p>
+        </Note>
+      )}
+      {encryptedOn && changed.some((f) => f.key !== "port") && (
+        <Note severity="warning" title="Update devices that use encrypted DNS">
+          <p>
+            Devices and browsers set up for it keep asking at the old port, which no longer answers, until you change it
+            there. If a gateway can't open the new port, encrypted DNS stops on that gateway until it can, and an alert
+            says so. If you made firewall rules of your own for the old port, change them too. Don't choose a port that
+            plain DNS used until now before every gateway has moved off it.
+          </p>
+        </Note>
+      )}
+    </>
+  );
+
+  return (
+    <section>
+      <h2>
+        <Server size={16} />
+        Gateway DNS ports
+      </h2>
+      <p>
+        Every gateway answers DNS on these ports. A change needs no restart. Choose ports that nothing else on the
+        gateway uses: UniFi itself holds 53 and 443. The ports for DNS over TLS and HTTPS are open only while an encrypted
+        DNS hostname is set.
+      </p>
+      <InlineEdit
+        noValidate
+        dirty={changed.length > 0}
+        error={editor.saveError}
+        cancel={editor.clearDraft}
+        saving={saveSettings.isPending || editor.reloading}
+        apply={() => savePorts(false)}
+        footerNote={
+          conflict && (
+            <SettingsConflictBanner
+              conflict={conflict}
+              saving={saveSettings.isPending}
+              reloading={editor.reloading}
+              reloadError={editor.reloadError}
+              warnings={warnings}
+              onReload={editor.reloadConflict}
+              onOverwrite={() => {
+                void savePorts(true).catch((err: unknown) => {
+                  editor.setSaveError(err instanceof Error ? err.message : String(err));
+                });
+              }}
+            />
+          )
+        }
+      >
+        {fields.map(({ key, label, help, path, saved, dirty }) => (
+          <div key={key}>
+            <InheritedField
+              inline
+              label={label}
+              help={help}
+              description={`Default: ${edgeDnsPortDefaults[key]}`}
+              baseline={String(edgeDnsPortDefaults[key])}
+              reset={
+                draft[key] !== null && (stored.has(path) || dirty)
+                  ? () => updateField(key, stored.has(path) ? null : undefined, saved)
+                  : undefined
+              }
+            >
+              <SettingInput
+                aria-label={label}
+                type="number"
+                required={draft[key] !== null}
+                min={1}
+                max={65535}
+                placeholder={draft[key] === null ? "Picket default" : undefined}
+                value={draft[key] === null ? "" : (draft[key] ?? saved)}
+                {...editMark(dirty)}
+                onChange={(e) => updateField(key, e.target.value, saved)}
+              />
+            </InheritedField>
+            {fieldErrors[path] && (
+              <span className="field-error" role="alert">
+                {fieldErrors[path]}
+              </span>
+            )}
+          </div>
+        ))}
+        {warnings}
+      </InlineEdit>
+    </section>
+  );
+}
+
 function CoreAccessAndPortsSection() {
   const settingsQuery = useSettings();
   if (settingsQuery.isPending) {
@@ -2391,6 +2584,7 @@ function CoreAccessAndPortsSection() {
     <>
       <AccessEditor view={view} />
       <CorePortsEditor view={view} />
+      <EdgeDnsPortsEditor view={view} />
     </>
   );
 }

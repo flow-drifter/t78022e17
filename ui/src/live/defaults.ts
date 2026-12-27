@@ -8,6 +8,8 @@ export const corePortDefaults = {
   metrics: 9464,
 } as const;
 
+export const edgeDnsPortDefaults = { port: 5335, dot_port: 853, doh_port: 9853 } as const;
+
 export const sessionLimitDefaults = {
   idle: "1h",
   idleSecs: 3600,

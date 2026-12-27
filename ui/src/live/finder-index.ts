@@ -26,7 +26,13 @@ import { pageMatchesFinder } from "../../console/finder-input";
 import { deviceKind } from "../../console/art";
 import { pages, type LiveFilters, type Page } from "../../console/routes";
 import { fieldPath } from "../../console/setting-focus";
-import { ADMIN_ACCESS_FIELDS, ADMIN_CORE_BIND_FIELDS, ADMIN_CORE_PORTS } from "./administration";
+import {
+  ADMIN_ACCESS_FIELDS,
+  ADMIN_CORE_BIND_FIELDS,
+  ADMIN_CORE_PORTS,
+  ADMIN_EDGE_DNS_PORTS,
+} from "./administration";
+import { edgeDnsPortDefaults } from "./defaults";
 import {
   clientSearchFields,
   combineClients,
@@ -208,6 +214,15 @@ const ADMIN_STATIC_DESCRIPTORS: readonly SettingDescriptor[] = [
       field: label,
       aliases: "core ports bind address plain http downloads listener",
       detail: "Administration · Core ports and binds",
+    }),
+  ),
+  ...ADMIN_EDGE_DNS_PORTS.map(
+    ([key, label]): SettingDescriptor => ({
+      page: "admin",
+      name: label,
+      field: label,
+      aliases: `edge dns listener dot doh ${edgeDnsPortDefaults[key]}`,
+      detail: "Administration · Gateway DNS ports",
     }),
   ),
   {

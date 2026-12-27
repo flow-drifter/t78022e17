@@ -6379,7 +6379,7 @@
           },
           "port": {
             "default": 5335,
-            "description": "The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi\nsend port 53 there. DNS on the redirected networks stops until each edge's redirects name\na changed port, usually a few seconds.",
+            "description": "The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi\nsend port 53 there. After a change an edge answers on the old port too, until its redirects\nname the new one, unless DNS over TLS or HTTPS takes the old one.",
             "format": "uint16",
             "maximum": 65535,
             "minimum": 0,
@@ -23317,7 +23317,7 @@
                 "anyOf": [
                   {
                     "default": 5335,
-                    "description": "The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi\nsend port 53 there. DNS on the redirected networks stops until each edge's redirects name\na changed port, usually a few seconds.",
+                    "description": "The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi\nsend port 53 there. After a change an edge answers on the old port too, until its redirects\nname the new one, unless DNS over TLS or HTTPS takes the old one.",
                     "format": "uint16",
                     "maximum": 65535,
                     "minimum": 0,
@@ -23327,7 +23327,7 @@
                     "type": "null"
                   }
                 ],
-                "description": "The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi\nsend port 53 there. DNS on the redirected networks stops until each edge's redirects name\na changed port, usually a few seconds."
+                "description": "The port every edge answers plain DNS on, over UDP and TCP. Picket's redirects in UniFi\nsend port 53 there. After a change an edge answers on the old port too, until its redirects\nname the new one, unless DNS over TLS or HTTPS takes the old one."
               }
             },
             "type": "object"
