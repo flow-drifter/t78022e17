@@ -283,7 +283,8 @@ describe("alert replay links and verified retention (#1206)", () => {
       details: {
         name: "mixed.example",
         edge: "e-home",
-        answered_at: "2026-12-06T10:00:00Z",
+        source_addr: "192.0.2.21",
+        answered_at: "2026-12-06T10:04:00Z",
         record: "rec-hist-retry",
         unrecorded_answers: 2,
       },
@@ -327,6 +328,10 @@ describe("alert replay links and verified retention (#1206)", () => {
     renderLive("/alerts/604");
     // Unrecorded answers note is visible, and initial failed log check is surfaced in History with Retry.
     expect(await screen.findByText("Answers without retained query records")).toBeInTheDocument();
+    // Raised before the answer in the details: the link still covers only the time around that answer.
+    const device = await screen.findByRole("link", { name: /Address queries/i });
+    expect(device.getAttribute("href")).toContain("from=2026-12-06T10%3A03%3A00Z");
+    expect(device.getAttribute("href")).toContain("to=2026-12-06T10%3A05%3A00Z");
     fireEvent.click(screen.getByRole("tab", { name: "History" }));
     expect(await screen.findByText("Query check failed")).toBeInTheDocument();
 
@@ -393,7 +398,7 @@ describe("alert replay links and verified retention (#1206)", () => {
     expect(replay.getAttribute("href")).toContain("to=2026-12-06T12%3A01%3A00Z");
   });
 
-  it("preserves genuine partial answer intervals and handles refused-grant errors and expired grant logs", async () => {
+  it("searches the whole retained log up to a repeated answered alert, and handles refused-grant errors and expired grant logs", async () => {
     const partialAlert = {
       id: 602,
       kind: "category_answered",
@@ -413,8 +418,9 @@ describe("alert replay links and verified retention (#1206)", () => {
       resolved_by_hand: false,
       details: {
         name: "malware.example",
+        domain: "grouped.example",
         edge: "e-home",
-        first_answered_at: "2026-12-01T22:00:00Z",
+        source_addr: "192.0.2.21",
         answered_at: "2026-12-02T03:00:00Z",
         record: "rec-ok",
       },
@@ -523,8 +529,19 @@ describe("alert replay links and verified retention (#1206)", () => {
     const first = renderLive("/alerts/602");
     const replay = await screen.findByRole("link", { name: /Open in Queries · malware\[\.\]example/i });
     expect(replay.getAttribute("href")).toContain("from=2026-12-02T00%3A00%3A00Z");
-    expect(replay.getAttribute("href")).toContain("to=2026-12-02T03%3A01%3A00Z");
-    expect(replay.textContent).toContain("Retained part of alert interval");
+    // The answer in the details is one of two matches: the others can be anywhere before the alert's last one.
+    expect(replay.getAttribute("href")).toContain("to=2026-12-06T10%3A05%3A00.001Z");
+    expect(replay.getAttribute("href")).toContain("source_addr=192.0.2.21");
+    expect(replay.textContent).toContain("Retained queries for this name; other matches may be for other names");
+    const domain = screen.getByRole("link", { name: /Queries under domain · grouped/i });
+    expect(domain.getAttribute("href")).toContain("from=2026-12-02T00%3A00%3A00Z");
+    expect(domain.getAttribute("href")).toContain("to=2026-12-06T10%3A05%3A00.001Z");
+    expect(domain.textContent).toContain("Retained queries under this domain up to the last alert");
+    const device = screen.getByRole("link", { name: /Address queries/i });
+    expect(device.getAttribute("href")).toContain("from=2026-12-02T02%3A59%3A00Z");
+    expect(device.getAttribute("href")).toContain("to=2026-12-02T03%3A01%3A00Z");
+    expect(device.textContent).toContain("Time around one match; other matches may be outside it");
+    expect(screen.queryByText("Exact interval replay")).not.toBeInTheDocument();
     expect(await screen.findByRole("link", { name: /Recorded query · malware\[\.\]example/i })).toHaveAttribute(
       "href",
       "/queries/rec-ok",
