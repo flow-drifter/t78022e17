@@ -366,3 +366,126 @@ async fn all_queue_status_paginates_and_matches_single_queue_status() {
     assert_eq!(items2[0]["subscribers"], json!(["q"]));
     assert!(page2["next_cursor"].is_null(), "{page2}");
 }
+
+/// A message that arrives while a check adds a feed is owed to the provider's other feeds too: the
+/// new feed's own first check, which leaves them out as just checked, doesn't serve it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nudge_during_a_check_that_adds_a_feed_still_reaches_the_other_feeds() {
+    use common::github;
+    let q = Arc::new(Mutex::new(Queue::default()));
+    let repo = Arc::new(Mutex::new(github::Repo::default()));
+    repo.lock().unwrap().set(1, &[("lists/a.txt", "a.example\n")]);
+    let (q2, r2) = (q.clone(), repo.clone());
+    let hosts: Vec<&str> = [SQS, LISTS].iter().chain(github::HOSTS).copied().collect();
+    let srv = TestServer::start(&hosts, move |s: &Seen| match s.host.as_str() {
+        SQS => handle(&mut q2.lock().unwrap(), s, QUEUE),
+        LISTS => Reply::ok("other.example\n"),
+        _ => github::handle(&r2.lock().unwrap(), s),
+    })
+    .await;
+    let time = picket_core::clock::ManualTime::new();
+    let c = core_with(&srv, json!({}), Some(time.clone())).await;
+    secrets(&c).await;
+    create_queue(&c).await;
+    // Another subscriber of the queue, so the poll goes on while `gh` is checked.
+    let other = json!([{"path": "$.list", "is": "== \"other\""}]);
+    save_config(
+        &c,
+        Method::POST,
+        "/feed-providers",
+        &subscriber("other", "q", other, "1m", "7d"),
+    )
+    .await;
+    save_config(
+        &c,
+        Method::POST,
+        "/feed-providers",
+        &json!({"id": "gh", "name": "GH", "module": "github", "config": {"owner": "o", "repo": "r"},
+                "files": [{"match": "lists/*.txt", "feed": {"format": "plain"}}],
+                "trigger": {"kind": "sqs", "queue": "q", "match": [{"path": "$.list", "is": "== \"gh\""}],
+                            "backstop": "7d", "min_interval": "2m"}}),
+    )
+    .await;
+    let runs = |feed: &'static str| {
+        let c = &c;
+        async move {
+            q_i64(
+                c,
+                &format!("SELECT count(*) FROM feed_runs WHERE feed_id = '{feed}'"),
+            )
+            .await
+        }
+    };
+    let idle = || {
+        !c.state.feeds.is_checking("gh")
+            && c.state
+                .feeds
+                .provider_feeds("gh")
+                .iter()
+                .all(|f| !c.state.feeds.is_busy(&f.id))
+    };
+    wait_until("the first feed's run", || async {
+        runs("gh-lists-a").await == 1 && idle()
+    })
+    .await;
+    reloaded(&c).await;
+
+    // `new.txt` appears and its message starts a check, held at its first request.
+    time.advance(Duration::from_secs(180));
+    let release = CancellationToken::new();
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(
+            2,
+            &[("lists/a.txt", "a.example\n"), ("lists/new.txt", "new.example\n")],
+        );
+        r.refs_release = Some(release.clone());
+    }
+    let refs = || srv.seen().iter().filter(|s| s.host == "github.com").count();
+    let before = refs();
+    q.lock().unwrap().push_body("m1", r#"{"list": "gh"}"#);
+    wait_until("the check of m1", || async { refs() > before }).await;
+    // Meanwhile `a.txt` changes, with a message of its own.
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(
+            3,
+            &[
+                ("lists/a.txt", "a.example\nb.example\n"),
+                ("lists/new.txt", "new.example\n"),
+            ],
+        );
+        r.refs_release = None;
+    }
+    deliver(&c, &q, "m2", r#"{"list": "gh"}"#).await;
+    assert!(c.state.feeds.is_checking("gh") && pending(&c, "gh").await);
+    release.cancel();
+    wait_until("the new feed's run", || async {
+        runs("gh-lists-new").await == 1 && idle()
+    })
+    .await;
+    assert_eq!(
+        runs("gh-lists-a").await,
+        1,
+        "just checked: it waits for `min_interval`"
+    );
+    assert!(pending(&c, "gh").await, "the nudge waits with it");
+
+    // Past `min_interval`, m2 is served for `a.txt` too.
+    time.advance(Duration::from_secs(180));
+    let served = common::wait::poll_within(Duration::from_secs(60), || async {
+        runs("gh-lists-a").await == 2
+    })
+    .await;
+    let due = c.state.feeds.next_due("gh").unwrap() - time.now();
+    assert!(
+        served,
+        "a.txt's change isn't fetched; pending: {}, next check in {due:#}",
+        pending(&c, "gh").await
+    );
+    // That check serves the nudge: nothing is due before the backstop.
+    wait_until("the end of that check", || async { idle() }).await;
+    assert!(!pending(&c, "gh").await);
+    let due = c.state.feeds.next_due("gh").unwrap() - time.now();
+    assert!(due.as_hours() > 24, "{due:#}");
+}

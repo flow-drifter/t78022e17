@@ -47,7 +47,8 @@
 //!    overwrites the reset an edit made (providers.md §2 Listing).
 //! 6. **Busy feeds** left out of the check (step 1) keep what made the provider due: the nudges
 //!    recorded before the check stay, and each such feed makes its provider due at once when its
-//!    run is stored ([`super::Feeds::owe`]).
+//!    run is stored ([`super::Feeds::owe`]). Nudges also stay for feeds left out because they were
+//!    just checked: the provider is due for them after its `min_interval`.
 //!
 //! Every successful check of a feed trains the feed's model and asks for the next check
 //! ([`schedule::feed_ask`]), spaced from the feed's own last check: one that came before its ask
@@ -464,6 +465,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     let min = jiff::SignedDuration::from_secs(crate::util::sat_i64(pdef.trigger.min_interval().as_secs()));
     // A check later than now was dated by a clock that was ahead.
     let within_min = |t: Timestamp| t <= now && picket_api::time::saturating_add(t, min) > now;
+    let covers = candidates.len();
     if state.feeds.last_check(provider).is_some_and(within_min) {
         let fids: Vec<String> = candidates.iter().map(|f| f.id.clone()).collect();
         let lasts = state
@@ -483,6 +485,8 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             .await?;
         candidates.retain(|f| !lasts.get(&f.id).copied().flatten().is_some_and(within_min));
     }
+    // A nudge is still owed to those.
+    let just_checked = candidates.len() < covers;
     let ids: Vec<String> = candidates.iter().map(|f| f.id.clone()).collect();
     let taken: BTreeSet<String> = state.feeds.acquire_many(&ids).into_iter().collect();
     // Busy feeds (a run staged or waiting): left out, with no check recorded, until their run is
@@ -597,6 +601,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                     provider_gen,
                     list_gen,
                     left_out,
+                    just_checked,
                     seen_nudge_seq,
                     duration_ms: picket_api::duration::as_millis_u64(started.elapsed()),
                     outcome,
@@ -803,6 +808,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             provider_gen,
             list_gen,
             left_out,
+            just_checked,
             seen_nudge_seq,
             duration_ms: picket_api::duration::as_millis_u64(started.elapsed()),
             outcome,
@@ -840,6 +846,8 @@ struct Finish {
     list_gen: Option<i64>,
     /// Busy feeds the check left out.
     left_out: Vec<String>,
+    /// It left out feeds that were checked within `min_interval`.
+    just_checked: bool,
     /// `feed_provider_state.nudge_seq` snapshotted when the check began.
     seen_nudge_seq: i64,
     duration_ms: u64,
@@ -866,6 +874,7 @@ async fn finish(
         provider_gen,
         list_gen,
         left_out,
+        just_checked,
         seen_nudge_seq,
         duration_ms,
         outcome,
@@ -895,6 +904,7 @@ async fn finish(
         provider_gen,
         list_gen,
         left_out,
+        just_checked,
         seen_nudge_seq,
         cooldown,
     };
@@ -1033,6 +1043,7 @@ struct Gens {
     provider_gen: Option<i64>,
     list_gen: Option<i64>,
     left_out: Vec<String>,
+    just_checked: bool,
     seen_nudge_seq: i64,
     /// A server cooldown the module met on a request whose check it kept
     /// ([`Ctx::note_cooldown`]): it pauses the scope like a `RateLimited` result.
@@ -1074,10 +1085,11 @@ async fn finish_feeds(
         provider_gen,
         list_gen,
         left_out,
+        just_checked,
         seen_nudge_seq,
         cooldown,
     } = gens;
-    let keep_nudges = !left_out.is_empty();
+    let keep_nudges = just_checked || !left_out.is_empty();
     let any_route_skipped = results
         .iter()
         .any(|r| matches!(r, Err(CheckError::RouteUnavailable(_))));
@@ -1085,7 +1097,7 @@ async fn finish_feeds(
         .iter()
         .any(|r| matches!(r, Err(e) if !matches!(e, CheckError::Missing)));
     let check_had_failure = whole.is_some() || any_file_failed || incomplete.is_some();
-    let clean_completion = !check_had_failure && left_out.is_empty();
+    let clean_completion = !check_had_failure && !keep_nudges;
     let all_failed = whole.is_some()
         || (!results.is_empty()
             && results
@@ -1611,11 +1623,14 @@ async fn finish_feeds(
     if let Some(retry_at) = sqs_retry_at {
         state.feeds.retry_at(&provider, retry_at);
     }
-    if nudged_during || (receives_sqs_messages && nudge_pending && left_out.is_empty()) {
-        // A nudge during the check, or retained SQS payloads after a failed check: schedule
-        // `Cause::Sqs` (holding any `sqs_retry_at` backoff set above).
+    // A nudge during the check, or retained SQS payloads after a failed check: schedule
+    // `Cause::Sqs` (holding any `sqs_retry_at` backoff set above).
+    let nudged = nudged_during || (receives_sqs_messages && nudge_pending && left_out.is_empty());
+    // Also for a nudge kept for the feeds that were just checked.
+    if nudged || (just_checked && nudge_pending && left_out.is_empty()) {
         state.feeds.want_now(&provider, Cause::Sqs);
-    } else if any_route_skipped {
+    }
+    if any_route_skipped && !nudged {
         state
             .feeds
             .set_route_waiting(&provider, None, now_done + jiff::SignedDuration::from_secs(30));
