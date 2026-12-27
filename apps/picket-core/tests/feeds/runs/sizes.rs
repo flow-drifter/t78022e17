@@ -134,7 +134,7 @@ async fn refused(c: &Core, feed: &str, format: &str, text: String) -> String {
     run["error"].as_str().unwrap().to_string()
 }
 
-/// What a feed's rules list in their conditions counts together, for rules at one name and for patterns.
+/// What a feed's rules list in their conditions counts together, for names and for patterns.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_feeds_conditions_have_a_size_together() {
     let c = core_with(None, None).await;
@@ -143,7 +143,11 @@ async fn a_feeds_conditions_have_a_size_together() {
     let names = names.join("|");
     let rules = |n: usize| -> String {
         (0..n)
-            .map(|i| format!("||x.example^$denyallow={names}|n{i}.aa\n||a{i}*.example^$denyallow={names}\n"))
+            .map(|i| {
+                format!(
+                    "||n{i}.example^$denyallow={names}|n{i}.aa\n||{i:05}-shop*.example^$denyallow={names}\n"
+                )
+            })
             .collect()
     };
     let reason = refused(&c, "f", "adblock", rules(990)).await;
@@ -178,6 +182,131 @@ async fn a_short_condition_on_every_name_applies() {
         .collect();
     save_and_run(&c, "f", 1, text).await;
     assert_eq!(outcome(&c, "f").await, is("accepted", ""));
+}
+
+/// What makes each lookup slow is limited too: `refused` is one rule more than `accepted` has room for.
+async fn one_more_is_refused(c: &Core, feed: &str, accepted: String, one: &str, says: &str) {
+    let reason = refused(c, feed, "adblock", format!("{accepted}{one}\n")).await;
+    assert!(reason.contains(says), "{feed}: {reason}");
+    let rules = accepted.lines().count();
+    save_and_run(c, feed, 2, accepted).await;
+    assert_eq!(outcome(c, feed).await, is("accepted", ""), "{feed}");
+    assert_eq!(open_keys(c, feed).len(), rules, "{feed}");
+}
+
+/// The names, record types, clients and tags that the rules for one name list, together.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_conditions_at_one_name_are_limited() {
+    let c = core_with(None, None).await;
+    // Ten rules of 1,000 values each: 996 names, two types, a client and a tag.
+    let rule = |i: usize| {
+        let names: Vec<String> = (0..996).map(|n| format!("n{n}.r{i}.example")).collect();
+        let names = names.join("|");
+        format!("||x.example^$denyallow={names},dnstype=A|AAAA,client=192.0.2.1,ctag=device_pc\n")
+    };
+    let mut full: String = (0..10).map(rule).collect();
+    // Another name has its own.
+    full.push_str("||y.example^$dnstype=A\n||y.example^$dnstype=TXT\n");
+    let says = "10,001 names, record types, clients and tags in the conditions of rules for one name";
+    one_more_is_refused(&c, "v", full, "||x.example^$dnstype=MX", says).await;
+
+    // Patterns that every name runs have theirs together.
+    let rule = |i: usize| {
+        let names: Vec<String> = (0..1_000).map(|n| format!("n{n}.example")).collect();
+        format!("/[^{i}]/$denyallow={}\n", names.join("|"))
+    };
+    let full: String = (0..10).map(rule).collect();
+    one_more_is_refused(&c, "p", full, "||a*b*c^$dnstype=MX", says).await;
+}
+
+/// Rules that differ only in a condition each take a copy of the conditions of every `$badfilter` rule for them. A
+/// list that takes back conditional rules of its own, one by one, stays far away from the limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn copied_badfilter_conditions_are_limited() {
+    let c = core_with(None, None).await;
+    // 249 rules and one that may be plain, with 50 of weight 2 each: 25,000.
+    let targets = (0..249).map(|i| format!("||x.example^$denyallow=a{i}.example\n"));
+    let cancels = (0..50).map(|i| format!("||x.example^$badfilter,denyallow=b{i}.example\n"));
+    let full: String = targets.chain(cancels).collect();
+    let says = "conditions that $badfilter rules can add to other rules, such as \"||x.example^$badfilter,";
+    let one = "||other.example^$badfilter,dnstype=A";
+    one_more_is_refused(&c, "copies", full, one, says).await;
+
+    let honest: String = (0..1_000)
+        .map(|i| {
+            format!(
+                "||n{i}.example^$dnstype=A|AAAA\n||n{i}.example^$denyallow=ok.n{i}.example\n\
+                 ||n{i}.example^$badfilter,dnstype=A\n"
+            )
+        })
+        .collect();
+    create_feed(&c, json!({"id": "own", "name": "Mine", "format": "adblock"})).await;
+    save_and_run(&c, "own", 1, honest).await;
+    assert_eq!(outcome(&c, "own").await, is("accepted", ""));
+}
+
+/// Exceptions with `$dnsrewrite` for patterns that most names are compared with, or whose texts start alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn exceptions_that_lookups_run_are_limited() {
+    let c = core_with(None, None).await;
+    let letter = |i: usize| char::from(b'a' + u8::try_from(i % 26).unwrap());
+    // Half of them cancel another rule too, and are run like the others.
+    let general = |i: usize| {
+        let cancels = ["", "badfilter,"][i % 2];
+        let text = format!("{}*{}*{}", letter(i), letter(i / 26), letter(i / 676));
+        format!("@@||{text}^${cancels}dnsrewrite=NXDOMAIN;;\n")
+    };
+    let general: String = (0..1_000).map(general).collect();
+    let says =
+        "1,001 exceptions with $dnsrewrite so general that nearly every name has to be compared with them";
+    one_more_is_refused(&c, "general", general.clone(), "@@||www.*z^$dnsrewrite", says).await;
+
+    // Those for one IPv6 address are all run for an answer with it. Another address has its own.
+    let alike = |from: &str| -> String {
+        (0..1_000)
+            .map(|i| format!("@@||{from}*{i:04}^$dnsrewrite\n"))
+            .collect()
+    };
+    let both = alike("2001:db8::1") + "@@||2001:db8::2*1^$dnsrewrite\n";
+    let says =
+        "1,001 exceptions with $dnsrewrite for patterns whose longest texts start alike, such as \"@@||2001:";
+    one_more_is_refused(&c, "address", both.clone(), "@@||2001:db8::1*x^$dnsrewrite", says).await;
+
+    // Each group has its own number.
+    create_feed(&c, json!({"id": "all", "name": "Mine", "format": "adblock"})).await;
+    save_and_run(&c, "all", 1, general + &both + &alike("cdn-a")).await;
+    assert_eq!(outcome(&c, "all").await, is("accepted", ""));
+}
+
+/// A list made from others can have any number of exceptions, however they are written. Many of these are kept as
+/// patterns that start alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn other_exceptions_are_not_limited() {
+    let c = core_with(None, None).await;
+    let kinds: [fn(usize) -> String; 14] = [
+        |i| format!("@@www.n{i}.example"),
+        |i| format!("@@||*.xn--n{i}.example^"),
+        |i| format!("@@104.16.{}.{}", i / 250, i % 250),
+        |i| format!("@@||104.17.{}.{}^", i / 250, i % 250),
+        |i| format!("@@||2001:db8::{i:x}^"),
+        |i| format!("@@2001:db8:1::{i:x}"),
+        |i| format!("@@||www.a{i}.example^"),
+        |i| format!("@@||www.b{i}.example^$important"),
+        |i| format!("@@||www.c{i}.example^$client=192.0.2.1"),
+        |i| format!("@@||www.d{i}.example^$dnstype=A"),
+        |i| format!("@@||WWW.E{i}.EXAMPLE^"),
+        |i| format!("@@||www.b\u{fc}cher{i}.example^"),
+        |i| format!("@@||www.f{i}.example.^"),
+        |i| format!("@@||www.*g{i}.example^"),
+    ];
+    let list: String = kinds
+        .iter()
+        .flat_map(|kind| (0..2_000).map(move |i| kind(i) + "\n"))
+        .collect();
+    create_feed(&c, json!({"id": "m", "name": "Mine", "format": "adblock"})).await;
+    save_and_run(&c, "m", 1, list).await;
+    assert_eq!(outcome(&c, "m").await, is("accepted", ""));
+    assert_eq!(open_keys(&c, "m").len(), kinds.len() * 2_000);
 }
 
 /// A file with more signatures than a feed may have is refused, though it has no DNS or address rules.

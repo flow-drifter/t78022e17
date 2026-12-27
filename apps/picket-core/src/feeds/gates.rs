@@ -31,6 +31,17 @@ pub const MAX_PATTERN_BYTES: u64 = 8 << 20;
 /// The most bytes of conditions ([`Load::condition_bytes`]). A build holds every name, client and tag of
 /// a rule by itself, which takes many times the memory of its text.
 pub const MAX_CONDITION_BYTES: u64 = 8 << 20;
+/// The most names, record types, clients and tags in the conditions of the rules for one name or address, or
+/// for patterns that run together. The edge goes through them for each query of the name, about 27 ns for one.
+pub const MAX_VALUES_TOGETHER: u64 = 10_000;
+/// The most conditions that `$badfilter` rules leave in the rules they cancel for some queries only
+/// ([`Load::badfilter_copies`]). A bundle can't be built with more than
+/// [`picket_rules::badfilter::MAX_SUPPRESSOR_COPIES`], of all its feeds.
+pub const MAX_BADFILTER_COPIES: u64 = 25_000;
+/// The most exceptions with `$dnsrewrite` for patterns that nearly every name runs, and the most for patterns
+/// whose text to search for starts alike. A bundle leaves out blocks past these numbers, but no exception, since
+/// what it cancels would stand. 135 public lists have none.
+pub const MAX_ALIKE_ANSWERS: u64 = picket_rules::admission::MAX_ALIKE as u64;
 /// The most Suricata signatures, disabled ones included. A run holds them in memory. The Emerging
 /// Threats Open rules have about 70,000.
 pub const MAX_SIGNATURES: u64 = 500_000;
@@ -132,14 +143,21 @@ pub fn allowance(s: &UpdateGates, prev_total: u64) -> u64 {
 /// The size gate: `None` when a feed with `load` and `signatures` or more Suricata signatures stays
 /// within what core can hold for one feed, else what it would have too much of.
 pub fn size_gate(load: &Load, signatures: u64) -> Option<String> {
+    let such_as = |what: &str, line: &str| {
+        let line = crate::util::sanitize_for_message(line, 200);
+        format!("{what}, such as \"{line}\"")
+    };
     let (at_one_key, line) = &load.at_one_key;
-    let line = crate::util::sanitize_for_message(line, 200);
+    let (values, values_line) = &load.values_together;
+    let (copies, copies_line) = &load.badfilter_copies;
+    let (for_most, for_most_line) = &load.answers_for_most;
+    let (alike, alike_line) = &load.answers_alike;
     [
         (
             *at_one_key,
             MAX_AT_ONE_KEY,
             "",
-            format!("rules for one name, address or pattern, such as \"{line}\""),
+            such_as("rules for one name, address or pattern", line),
         ),
         (load.addresses, MAX_ADDRESS_RULES, "", "IP address rules (host names aren't limited in number)".into()),
         (
@@ -153,6 +171,42 @@ pub fn size_gate(load: &Load, signatures: u64) -> Option<String> {
             MAX_CONDITION_BYTES,
             "",
             "bytes of conditions ($denyallow, $client, $ctag, $dnstype)".into(),
+        ),
+        (
+            *values,
+            MAX_VALUES_TOGETHER,
+            "",
+            such_as(
+                "names, record types, clients and tags in the conditions of rules for one name or address, or for similar patterns",
+                values_line,
+            ),
+        ),
+        (
+            *copies,
+            MAX_BADFILTER_COPIES,
+            "",
+            such_as(
+                "conditions that $badfilter rules can add to other rules",
+                copies_line,
+            ),
+        ),
+        (
+            *for_most,
+            MAX_ALIKE_ANSWERS,
+            "",
+            such_as(
+                "exceptions with $dnsrewrite so general that nearly every name has to be compared with them, or with more than 8 signs ^",
+                for_most_line,
+            ),
+        ),
+        (
+            *alike,
+            MAX_ALIKE_ANSWERS,
+            "",
+            such_as(
+                "exceptions with $dnsrewrite for patterns whose longest texts start alike",
+                alike_line,
+            ),
         ),
         (
             signatures,
@@ -344,6 +398,10 @@ mod tests {
             addresses,
             pattern_bytes,
             condition_bytes,
+            values_together: (MAX_VALUES_TOGETHER, String::new()),
+            badfilter_copies: (MAX_BADFILTER_COPIES, String::new()),
+            answers_for_most: (MAX_ALIKE_ANSWERS, String::new()),
+            answers_alike: (MAX_ALIKE_ANSWERS, String::new()),
         };
         let full = load(
             MAX_AT_ONE_KEY,
@@ -382,6 +440,33 @@ mod tests {
             let reason = size_gate(&load, signatures).unwrap();
             assert!(reason.contains(says), "{reason}");
         }
+        let past = |field: fn(&mut Load) -> &mut (u64, String), says: &str| {
+            let mut load = full.clone();
+            let field = field(&mut load);
+            *field = (field.0 + 1, "@@a*b^".into());
+            let reason = size_gate(&load, 0).unwrap();
+            assert!(reason.contains(says), "{reason}");
+        };
+        past(
+            |l| &mut l.values_together,
+            "have 10,001 names, record types, clients and tags in the conditions of rules for one name or \
+             address, or for similar patterns, such as \"@@a*b^\". A feed can have 10,000;",
+        );
+        past(
+            |l| &mut l.badfilter_copies,
+            "have 25,001 conditions that $badfilter rules can add to other rules, such as \"@@a*b^\". A feed \
+             can have 25,000;",
+        );
+        past(
+            |l| &mut l.answers_for_most,
+            "have 1,001 exceptions with $dnsrewrite so general that nearly every name has to be compared with them, or with \
+             more than 8 signs ^, such as \"@@a*b^\". A feed can have 1,000;",
+        );
+        past(
+            |l| &mut l.answers_alike,
+            "have 1,001 exceptions with $dnsrewrite for patterns whose longest texts start alike, such as \
+             \"@@a*b^\". A feed can have 1,000;",
+        );
     }
 
     #[test]

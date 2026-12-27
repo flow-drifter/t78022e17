@@ -18,8 +18,15 @@ once), and in the Emerging Threats Open rules as one feed:
 | Bytes of patterns and regular expressions | 24,339 | 8,388,608, with their options |
 | Bytes of what conditions list (`$denyallow`, `$client`, `$ctag`, `$dnstype`) | 0 | 8,388,608 |
 | Suricata signatures, with the disabled ones | 72,818 | 500,000 |
+| Names, record types, clients and tags in the conditions of rules for one name or address, or for patterns that run together | 1 | 10,000 |
+| Conditions that `$badfilter` rules can add to other rules | 0 | 25,000 |
+| Exceptions with `$dnsrewrite` for patterns that nearly every name runs | 0 | 1,000 |
+| Exceptions with `$dnsrewrite` for patterns whose text to search for starts alike | 0 | 1,000 |
 
-No list has a DNS rule with a condition. Their 98 lines with `$denyallow` are for browsers and have 43 KB together.
+The last four rows also cover 21 public allow lists and browser lists. Other exceptions aren't limited: a list made
+from others can have many thousand such as `@@www.example.com`, which are patterns that start alike.
+
+None of the 114 lists has a DNS rule with a condition. Their 98 lines with `$denyallow` are for browsers and have 43 KB together.
 
 ## Many host names
 

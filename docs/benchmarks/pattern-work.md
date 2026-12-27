@@ -33,8 +33,10 @@ default budget of 224 MiB, of which 168 MiB admit patterns.
 | Separators in one text | 8 | 1 | 0 |
 
 - Rules for every name (`*$denyallow=…`) count among the first. They take nothing of the budget.
-- Only rules that block are limited. An exception, or a rule of an allow bundle, always counts, since without
-  it an allowed name would be blocked.
+- Only rules that block are limited. An exception, or a rule of an allow bundle, is never left out for these
+  limits, since without it an allowed name would be blocked. In a block bundle the only
+  ones that lookups run are those with `$dnsrewrite`, and Core refuses the update of a feed with too many of them
+  (`docs/benchmarks/feed-update-limits.md`). What the rules of an allow bundle cost a lookup isn't limited.
 - The limits are for each start of a text. A list made for one name can hold 1,000 patterns for each of the
   many starts in it: with those of 3, 4 and 5 bytes in `www.google.com`, a lookup of that name takes
   0.8 / 1.0 ms, and other names cost nothing more.

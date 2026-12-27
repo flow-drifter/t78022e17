@@ -20,7 +20,10 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use picket_rules::{Kind, RuleType};
+use picket_rules::admission::feed_group;
+use picket_rules::badfilter::suppressor_weight;
+use picket_rules::rule::Suppressor;
+use picket_rules::{Kind, Rule, RuleType};
 
 use super::codec::{Reader, put_bytes, put_var};
 use super::feed::{FeedView, MatchKindCounts, PerType, type_index};
@@ -31,6 +34,7 @@ use super::segment::{SegMeta, SegWriter};
 use super::sort::{Sorted, Sorter, Spool, SpoolReader, SpoolWriter, temp_name};
 use super::view::Merge;
 use super::{Result, StoreError, corrupt, misuse};
+use crate::feeds::gates::{MAX_CONDITION_BYTES, MAX_PATTERN_BYTES};
 
 /// Memory of the sort of a run's parsed entries (decision 0003).
 const STAGE_SORT_BYTES: usize = 32 << 20;
@@ -1152,6 +1156,25 @@ pub struct Load {
     pub pattern_bytes: u64,
     /// Bytes of the rules' conditions ([`record::condition_bytes`]): the names, clients and tags they list.
     pub condition_bytes: u64,
+    /// The most names, record types, clients and tags in the conditions of rules that one lookup goes through:
+    /// those at one key, or for patterns of one [`feed_group`]. With the line of one.
+    pub values_together: (u64, String),
+    /// Conditions that `$badfilter` rules leave in the rules they cancel for some queries only
+    /// ([`picket_rules::badfilter::suppressor_weight`]), and the line of one at the key with the most. Each rule
+    /// at the key takes a copy of each, whether it is the one that is cancelled or not.
+    pub badfilter_copies: (u64, String),
+    /// Exceptions with `$dnsrewrite` for patterns that nearly every name runs, and the line of one. No others
+    /// count: those of a block bundle act through the blocks of their feed.
+    pub answers_for_most: (u64, String),
+    /// The most of them for patterns of another [`feed_group`], and the line of one.
+    pub answers_alike: (u64, String),
+}
+
+/// Sets `most` to `n` with `line`, if it is more.
+fn raise(most: &mut (u64, String), n: u64, line: &str) {
+    if n > most.0 {
+        *most = (n, line.to_string());
+    }
 }
 
 /// What a run changes, counted.
@@ -1309,6 +1332,19 @@ pub struct Join {
     moves: HashMap<Key, i64>,
     /// The entries that stayed at the last key: a section's come in the order of their keys.
     at_key: AtKey,
+    /// The patterns that stayed and have conditions, or are exceptions with `$dnsrewrite`, by their [`feed_group`].
+    alike: HashMap<Option<Box<[u8]>>, Alike>,
+    /// The most copies of `$badfilter` conditions at one key.
+    most_copies: u64,
+}
+
+/// Patterns of one group.
+#[derive(Default)]
+struct Alike {
+    /// The exceptions with `$dnsrewrite`.
+    answers: u64,
+    /// What their conditions list.
+    values: u64,
 }
 
 /// The entries at one key, as far as the walk has come.
@@ -1318,6 +1354,19 @@ struct AtKey {
     n: u64,
     /// They are the most of any key so far.
     most: bool,
+    work: KeyWork,
+}
+
+/// What the entries at one key make a lookup go through. Plain ones are not counted.
+#[derive(Default)]
+struct KeyWork {
+    /// What their conditions list, but for patterns ([`Alike`]).
+    values: u64,
+    /// The rules that a `$badfilter` rule can cancel, and the conditions of those that do for some queries.
+    targets: u64,
+    suppressors: u64,
+    /// The copies those rules take, and the line of one that cancels.
+    copies: (u64, String),
 }
 
 impl Join {
@@ -1391,6 +1440,8 @@ impl Join {
             samples: Vec::new(),
             moves,
             at_key: AtKey::default(),
+            alike: HashMap::new(),
+            most_copies: 0,
             plan,
             view,
         })
@@ -1431,17 +1482,18 @@ impl Join {
     }
 
     fn loads(&mut self, rec: &Rec) {
+        // Nearly every rule is a plain one: a name without conditions, which allows nothing.
+        let plain = self.sect == Sect::Plain.index();
         self.ch.load.addresses += u64::from(rec.addr.is_some());
         if rec.kind.is_pattern() || (rec.kind == Kind::Badfilter && rec.addr.is_none()) {
             self.ch.load.pattern_bytes += (rec.key.len() + rec.value_json.len()) as u64;
         }
-        // Nearly every rule is a plain one, which has no conditions.
-        if self.sect != Sect::Plain.index() {
-            self.ch.load.condition_bytes += record::condition_bytes(&rec.value_json) as u64;
-        }
         if self.at_key.key != rec.key {
             self.at_key.key.clone_from(&rec.key);
             (self.at_key.n, self.at_key.most) = (0, false);
+            if !plain {
+                self.at_key.work = KeyWork::default();
+            }
         }
         self.at_key.n += 1;
         let (most, line) = &mut self.ch.load.at_one_key;
@@ -1450,6 +1502,78 @@ impl Join {
             if !std::mem::replace(&mut self.at_key.most, true) {
                 line.clone_from(&rec.raw);
             }
+        }
+        if plain {
+            return;
+        }
+        let conditions = record::condition_bytes(&rec.value_json) as u64;
+        self.ch.load.condition_bytes += conditions;
+        if rec.kind != Kind::Badfilter {
+            self.at_key.work.targets += 1;
+            self.copied(self.at_key.work.suppressors);
+        }
+        // With more text than this the update is refused, whatever the rest is.
+        let within = self.ch.load.condition_bytes <= MAX_CONDITION_BYTES
+            && self.ch.load.pattern_bytes <= MAX_PATTERN_BYTES;
+        let answers = rec.allows() && record::has_dnsrewrite(&rec.value_json);
+        if within && (conditions > 0 || answers) {
+            self.lookup_work(rec);
+        }
+    }
+
+    /// Counts `n` more copies of `$badfilter` conditions at the key.
+    fn copied(&mut self, n: u64) {
+        let (total, line) = &mut self.ch.load.badfilter_copies;
+        *total += n;
+        let (copies, cancels) = &mut self.at_key.work.copies;
+        *copies += n;
+        if *copies > self.most_copies {
+            self.most_copies = *copies;
+            line.clone_from(cancels);
+        }
+    }
+
+    /// Counts what `rec`, a rule with conditions or an exception with `$dnsrewrite`, makes lookups do.
+    fn lookup_work(&mut self, rec: &Rec) {
+        let (rule_type, kind) = (rec.rule_type.as_str(), rec.kind.as_str());
+        let Ok(rule) = Rule::from_stored(rule_type, kind, &rec.key, rec.flags, &rec.value_json) else {
+            return;
+        };
+        if rule.is_badfilter() {
+            let suppressor = Suppressor::of(&rule);
+            if !suppressor.is_unconditional() {
+                let weight = suppressor_weight(&suppressor);
+                self.at_key.work.suppressors += weight;
+                self.at_key.work.copies.1.clone_from(&rec.raw);
+                // The rule it cancels can be a plain one, which is in another section.
+                self.copied(weight * (self.at_key.work.targets + 1));
+            }
+            // One with an answer is a rule too.
+            if !rule.is_rewrite() {
+                return;
+            }
+        }
+        let load = &mut self.ch.load;
+        let values = rule.spec.listed_values() as u64;
+        let Some(spec) = rule.pattern_spec() else {
+            self.at_key.work.values += values;
+            raise(&mut load.values_together, self.at_key.work.values, &rec.raw);
+            return;
+        };
+        if !spec.takes_place() {
+            return;
+        }
+        let group = feed_group(&spec).map(Box::from);
+        let answers = match group {
+            Some(_) => &mut load.answers_alike,
+            None => &mut load.answers_for_most,
+        };
+        let alike = self.alike.entry(group).or_default();
+        alike.values += values;
+        raise(&mut load.values_together, alike.values, &rec.raw);
+        if rule.is_exception() && rule.is_rewrite() {
+            alike.answers += 1;
+            raise(answers, alike.answers, &rec.raw);
         }
     }
 
@@ -2213,17 +2337,17 @@ mod tests {
                 }
             }
             let mut keys: BTreeMap<(usize, &str), u64> = BTreeMap::new();
+            let mut work = Vec::new();
             for r in self.rows.iter().filter(|r| r.open()) {
                 let t = r.rule_type();
                 ch.open[t] += 1;
                 let (rule_type, kind) = (type_of(r.ident.0).unwrap(), kind_of(r.ident.1).unwrap());
                 if rule_type != RuleType::Browser {
+                    work.push((rule_type, kind, &r.ident));
                     let ip = rule_type == RuleType::Ip;
                     let sect = Sect::of(rule_type, kind, r.ident.3, &r.ident.4, ip);
                     ch.load.addresses += u64::from(ip);
-                    if r.ident.4.contains("denyallow") {
-                        ch.load.condition_bytes += "example.a".len() as u64;
-                    }
+                    ch.load.condition_bytes += record::condition_bytes(&r.ident.4) as u64;
                     *keys.entry((sect.index(), &r.ident.2)).or_default() += 1;
                     if kind.is_pattern() || (kind == Kind::Badfilter && !ip) {
                         ch.load.pattern_bytes += (r.ident.2.len() + r.ident.4.len()) as u64;
@@ -2234,9 +2358,46 @@ mod tests {
                 }
             }
             ch.load.at_one_key.0 = keys.into_values().max().unwrap_or(0);
+            lookup_work(&work, &mut ch.load);
             ch.listed = self.listed;
             ch
         }
+    }
+
+    /// What `rules` make lookups do, from all of them at once.
+    fn lookup_work(rules: &[(RuleType, Kind, &Key)], load: &mut Load) {
+        // By section and key: what the conditions list, the rules, and the conditions of `$badfilter` rules.
+        let mut keys: BTreeMap<(usize, &str), (u64, u64, u64)> = BTreeMap::new();
+        // By the start of the text: what the conditions of patterns list, and the exceptions with `$dnsrewrite`.
+        let mut alike: BTreeMap<Option<&str>, (u64, u64)> = BTreeMap::new();
+        for &(rule_type, kind, (_, _, key, flags, value)) in rules {
+            // The `$badfilter` rules without conditions here name no target.
+            let rule = Rule::from_stored(rule_type.as_str(), kind.as_str(), key, *flags, value).ok();
+            let spec = rule.as_ref().map(|r| r.spec.clone()).unwrap_or_default();
+            let sect = Sect::of(rule_type, kind, *flags, value, rule_type == RuleType::Ip);
+            let at = keys.entry((sect.index(), key)).or_default();
+            let types = spec.dnstype.iter().map(|c| c.permitted.len()).sum::<usize>();
+            let listed = (types + spec.denyallow.len()) as u64;
+            match kind {
+                Kind::Badfilter if listed > 0 => at.2 += listed + 1,
+                Kind::Badfilter => {}
+                Kind::Pattern | Kind::Regex => at.1 += 1,
+                _ => (at.0, at.1) = (at.0 + listed, at.1 + 1),
+            }
+            if (kind == Kind::Pattern || kind == Kind::Badfilter && spec.dnsrewrite.is_some())
+                && let Some(rule) = rule
+            {
+                let start = key.strip_prefix("||").map(|text| &text[..5]);
+                let group = alike.entry(start).or_default();
+                group.0 += listed;
+                group.1 += u64::from(rule.is_exception() && rule.is_rewrite());
+            }
+        }
+        let values = keys.values().map(|k| k.0).chain(alike.values().map(|g| g.0));
+        load.values_together.0 = values.max().unwrap_or(0);
+        load.badfilter_copies.0 = keys.values().map(|k| k.2 * (k.1 + 1)).sum();
+        load.answers_for_most.0 = alike.remove(&None).map_or(0, |g| g.1);
+        load.answers_alike.0 = alike.into_values().map(|g| g.1).max().unwrap_or(0);
     }
 
     /// A feed's store without its control rows: the view and the id counter.
@@ -2421,7 +2582,7 @@ mod tests {
     fn line(rng: &mut Rng, now: i64) -> Staged {
         let h = rng.below(24);
         let name = reverse_dotted(&format!("h{h}.example"));
-        let mut s = match rng.below(15) {
+        let mut s = match rng.below(20) {
             0 | 1 => entry(
                 RuleType::Ip,
                 Kind::IpRange,
@@ -2473,6 +2634,43 @@ mod tests {
             ),
             8 => entry(RuleType::Dns, Kind::Regex, &format!("/h{h}/"), 3, "{}", now),
             9 => entry(RuleType::Dns, Kind::Badfilter, &name, 3, "{}", now),
+            12 => {
+                let text = [
+                    format!("||track{h}*^"),
+                    format!("||banner{h}*^"),
+                    format!("a*{h}*^"),
+                ];
+                let text = &text[usize::try_from(rng.below(3)).unwrap()];
+                let (flags, value) = [(4, "{}"), (3, "{\"denyallow\":[\"example.a\"]}")]
+                    [usize::try_from(rng.below(2)).unwrap()];
+                entry(RuleType::Dns, Kind::Pattern, text, flags, value, now)
+            }
+            15 => {
+                let cancels = ["", "badfilter,"][usize::try_from(rng.below(2)).unwrap()];
+                let text = ["||track", "a*"][usize::try_from(rng.below(2)).unwrap()];
+                let line = format!("@@{text}{h}*^${cancels}dnsrewrite=NXDOMAIN;;");
+                let read = picket_rules::classify::classify_adblock_line(&line, false);
+                let picket_rules::classify::Line::Items(items) = read else {
+                    panic!("{line}");
+                };
+                let [picket_rules::classify::Item::Rule(rule)] = &items[..] else {
+                    panic!("{line}: {items:?}");
+                };
+                let (flags, value) = (rule.flags.bits(), rule.value_json());
+                entry(RuleType::Dns, rule.kind, &rule.key, flags, &value, now)
+            }
+            13 => {
+                let value = "{\"target\":\"name\",\"denyallow\":[\"example.a\",\"example.b\"]}";
+                entry(RuleType::Dns, Kind::Badfilter, &name, 3, value, now)
+            }
+            14 => entry(
+                RuleType::Dns,
+                Kind::Name,
+                &name,
+                3,
+                "{\"dnstype\":{\"permitted\":[1,28]}}",
+                now,
+            ),
             10 => entry(
                 RuleType::Ip,
                 Kind::Badfilter,
@@ -2556,6 +2754,15 @@ mod tests {
             got.load.pattern_bytes, want.load.pattern_bytes,
             "patterns, {note}"
         );
+        let work = |l: &Load| {
+            [
+                l.values_together.0,
+                l.badfilter_copies.0,
+                l.answers_for_most.0,
+                l.answers_alike.0,
+            ]
+        };
+        assert_eq!(work(&got.load), work(&want.load), "lookup work, {note}");
         if full {
             assert_eq!(got.vs_added, want.vs_added, "gate added, {note}");
             assert_eq!(got.vs_removed, want.vs_removed, "gate removed, {note}");
