@@ -1307,6 +1307,98 @@ async fn a_shared_verdict_directory_is_repaired_on_disk_before_offline_restart()
     r.shutdown().await;
 }
 
+/// A start from disk goes on without a verdict set whose files are gone: the provider is asked
+/// about every name instead, and the set is loaded once core can give the files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_without_core_answers_dns_though_a_verdict_sets_files_are_gone() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let b = build_bundle("b", &["||onlist.example^"], None);
+    let (head, blobs) = verdict_set(
+        "vp",
+        "0123456789abcdef",
+        &[("listed.example", VerdictKind::Block)],
+    );
+    for (gone, core_returns) in [
+        ("heads", false),
+        ("blobs", false),
+        ("heads", true),
+        ("blobs", true),
+    ] {
+        let what = format!("{gone}, core returns: {core_returns}");
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let mut c = lookup_config(&up, json!({"vp": publish_set(&core, &head, &blobs)}));
+        c["bundles"] = json!({"b": publish(&core, &b.head, &b.blobs)});
+        c["profiles"]["default"]["block"] = json!(["b"]);
+        if !core_returns {
+            c["lookup_providers"]["vp"]["fail_mode"] = "closed".into();
+        }
+        let cfg = core.set_config(&c);
+        let settings = |reg| {
+            let mut t = tuning(&d, true);
+            t.lookup_registry = Some(reg);
+            t
+        };
+        let r = start(&d, settings(scripted().1)).await;
+        wait_live(&r, &cfg).await;
+        let stored = || r.edge.state.get().configs.first().map(|c| c.hash.clone());
+        assert!(wait_until(T, || stored().as_ref() == Some(&core.config_id())).await);
+        r.shutdown().await;
+
+        core.with(|s| {
+            s.config_unavailable = true;
+            s.unavailable = s.objects.keys().cloned().collect();
+        });
+        let core = core_returns.then_some(core);
+        std::fs::remove_dir_all(d.data.join("verdicts/vp").join(gone)).unwrap();
+        let (module, reg) = scripted();
+        let r = start(&d, settings(reg)).await;
+        let live = || r.edge.active().config.is_some();
+        assert!(
+            wait_until(T, live).await,
+            "{what}: {:?}",
+            r.edge.convergence.load().activation
+        );
+        let addr = dns_addr(&r).await;
+        let m = udp_q(addr, &Q::new("other.example", 1)).await;
+        assert_eq!(m.ips(), ["93.184.216.34".parse::<std::net::IpAddr>().unwrap()]);
+        assert!(blocked(&r, "onlist.example").await, "{what}");
+        // Not a type the provider is asked about while its set is loaded.
+        let before = module.calls();
+        udp_q(addr, &Q::new("text.example", 16)).await;
+        assert_eq!(module.calls(), before + 1, "{what}");
+        let missing = || {
+            r.edge
+                .active()
+                .versions
+                .as_ref()
+                .unwrap()
+                .not_loaded
+                .verdict_sets
+                .clone()
+        };
+        assert_eq!(missing(), ["vp"], "{what}");
+        let have = picket_edge::report::have(&r.edge).activation.unwrap();
+        let part = have.not_loaded.first().unwrap();
+        assert_eq!((&*part.component, &*part.id), ("verdict_set", "vp"));
+        assert!(
+            !["pending", "storage_unavailable"].contains(&&*part.reason),
+            "{}",
+            part.reason
+        );
+
+        // The files alone come back: no new object loads the set, the follower does.
+        if let Some(core) = core {
+            core.with(|s| s.unavailable.clear());
+            assert!(wait_until(T, || missing().is_empty()).await, "{what}: loaded");
+            let active = r.edge.active();
+            assert!(active.services.lookup("vp").unwrap().has_set(), "{what}");
+        }
+        r.shutdown().await;
+    }
+}
+
 /// The bytes a head's parts hold on the edge, from its hints (#153 §5.1): what the edge counts.
 fn hinted_bytes(h: &picket_bundle::head::Head) -> u64 {
     h.shards.iter().map(|r| r.ram).sum::<u64>()

@@ -3471,6 +3471,12 @@ impl BundleManager {
         for (p, h) in &cfg.verdict_sets {
             match self.prepare_set(edge, &cfg, p, h, &prepared).await {
                 Ok(x) => prepared.extend(x),
+                // Its files are gone and core can't give them now. The home would have no DNS, and
+                // lookups can ask the provider until the follower has the set.
+                Err(e) if t.from_disk && e.stage == "fetch" && !e.permanent => {
+                    tracing::warn!("verdict set {p} head {}: {e}; starting without it", short(h));
+                    self.follow_result("verdict_set", p, Some(e.to_string()));
+                }
                 Err(e) => {
                     tracing::warn!("verdict set {p} head {}: {e}", short(h));
                     self.fail_event(edge, ("verdict_set", p), h, Some("set"), &e);

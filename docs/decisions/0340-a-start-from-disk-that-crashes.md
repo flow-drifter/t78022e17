@@ -40,6 +40,12 @@ first try after two minutes for one that waits. From then on the run's end doesn
 at start. A damaged config stays named in `state.json`, so that the reason is still known after a
 restart.
 
+**A verdict set that can't be fetched doesn't stop the start.** If files of a lookup provider's set are
+gone and core can't be asked for them, the config runs without the set, as it does without the SSD: the
+provider is asked about every name, its fail mode decides when it can't answer, and the set is loaded
+once core gives the files. A set that is invalid or doesn't fit the memory still stops the start. So does
+a page, index or delta file that core has lost, unless the edge has a copy that it can't read just now.
+
 **Closed means no listener.** A SERVFAIL would tell clients more than silence, but the addresses,
 ports and certificates are in the config that can't be loaded. The firewall rules, redirects and
 block policies stay: an edge without a config writes nothing to the controller and applies nothing
