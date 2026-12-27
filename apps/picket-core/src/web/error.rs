@@ -34,7 +34,7 @@ pub struct ApiError {
 
 /// The error of a failed write, for [`name_write_fault`].
 #[derive(Clone, Debug)]
-struct WriteFailed(Arc<(WriteFault, String)>);
+struct WriteFailed(Arc<str>);
 
 /// The `Error` component of the OpenAPI document: the shape [`Body`] serialises.
 pub fn error_schema(c: &mut super::openapi::Components) -> serde_json::Value {
@@ -107,14 +107,19 @@ impl ApiError {
     pub fn unprocessable(m: impl Into<String>) -> Self {
         Self::new(StatusCode::UNPROCESSABLE_ENTITY, "invalid", m)
     }
-    fn internal() -> Self {
-        Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error")
-    }
-    /// Core couldn't write to its data directory.
-    pub fn cannot_write(f: WriteFault, error: &impl std::fmt::Display) -> Self {
-        let mut e = Self::new(StatusCode::INSUFFICIENT_STORAGE, "cannot_write", f.message());
-        e.write_failed = Some(WriteFailed(Arc::new((f, format!("{error:#}")))));
+    /// This error, or that core couldn't write to its data directory (`f`, from `error`), if that is
+    /// sure: an I/O error can have been a read, so [`name_write_fault`]'s check decides.
+    #[must_use]
+    pub fn or_cannot_write(self, f: WriteFault, error: &impl std::fmt::Display) -> Self {
+        let mut e = match f {
+            WriteFault::IoError => self,
+            _ => Self::cannot_write(f),
+        };
+        e.write_failed = Some(WriteFailed(format!("{error:#}").into()));
         e
+    }
+    fn cannot_write(f: WriteFault) -> Self {
+        Self::new(StatusCode::INSUFFICIENT_STORAGE, "cannot_write", f.message())
     }
 }
 
@@ -166,11 +171,13 @@ impl From<CoreError> for ApiError {
                 match err.downcast::<CoreError>() {
                     Ok(inner) => Self::from(inner),
                     Err(err) => {
+                        let internal =
+                            Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", "internal error");
                         if let Some(f) = WriteFault::of(&err) {
-                            return Self::cannot_write(f, &err);
+                            return internal.or_cannot_write(f, &err);
                         }
                         tracing::error!(error = %format!("{err:#}"), "error in the UI API");
-                        Self::internal()
+                        internal
                     }
                 }
             }
@@ -181,23 +188,15 @@ impl From<CoreError> for ApiError {
 /// Checks what a failed write found, as SQLite's "disk I/O error" stands for more than one cause.
 pub async fn name_write_fault(State(s): State<SharedState>, req: Request, next: Next) -> Response {
     let r = next.run(req).await;
-    let Some(WriteFailed(failed)) = r.extensions().get().cloned() else {
+    let Some(WriteFailed(error)) = r.extensions().get().cloned() else {
         return r;
     };
-    let (seen, error) = failed.as_ref();
     match write_fault::check(&s).await {
         // The check logged it, once.
-        Some(f) => ApiError::cannot_write(f, error).into_response(),
+        Some(f) => ApiError::cannot_write(f).into_response(),
         None => {
-            tracing::error!(
-                error,
-                "an operation of the UI API failed, and the disk's check found no fault"
-            );
-            match seen {
-                // It can have been a read.
-                WriteFault::IoError => ApiError::internal().into_response(),
-                _ => r,
-            }
+            tracing::error!(%error, "an operation of the UI API failed, and the disk's check found no fault");
+            r
         }
     }
 }
@@ -301,5 +300,25 @@ where
             .await
             .map(|Path(v)| Self(v))
             .map_err(|e| unreadable(e.status(), e.body_text()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Until the check has found the disk at fault, an I/O error keeps the answer it had.
+    #[test]
+    fn only_a_sure_cause_replaces_an_error() {
+        for (f, status, code) in [
+            (WriteFault::IoError, 500, "write_failed"),
+            (WriteFault::Full, 507, "cannot_write"),
+            (WriteFault::ReadOnly, 507, "cannot_write"),
+        ] {
+            let own = ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "write_failed", "why");
+            let e = own.or_cannot_write(f, &"why");
+            assert_eq!((e.status.as_u16(), e.code), (status, code), "{f:?}");
+            assert!(e.into_response().extensions().get::<WriteFailed>().is_some());
+        }
     }
 }
