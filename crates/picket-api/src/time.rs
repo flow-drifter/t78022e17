@@ -79,6 +79,14 @@ mod tests {
         }
     }
 
+    /// A text far longer than a date is none, whatever it starts with.
+    #[test]
+    fn a_long_text_is_no_date() {
+        let date = |digits: usize| format!("2026-11-13T10:22:01.{}Z", "5".repeat(digits));
+        assert!(parse_rfc3339(&date(43)).is_some(), "64 bytes");
+        assert_eq!(parse_rfc3339(&date(44)), None);
+    }
+
     /// Golden (reading RFC 3339): what the adapters accept and refuse.
     #[test]
     fn golden_parse() {
