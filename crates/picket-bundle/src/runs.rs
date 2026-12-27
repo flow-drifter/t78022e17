@@ -103,7 +103,7 @@ pub fn fold_runs(rules: &[IpRuleInput], rich: &mut RichBuilder) -> BTreeMap<IpSh
 }
 
 /// Adds a run to its shard(s), splitting it at IPv4 /8 boundaries.
-fn split_into(out: &mut BTreeMap<IpShardId, Vec<Run>>, v4: bool, run: Run) {
+pub fn split_into(out: &mut BTreeMap<IpShardId, Vec<Run>>, v4: bool, run: Run) {
     if !v4 {
         out.entry(IpShardId::V6).or_default().push(run);
         return;
@@ -189,8 +189,47 @@ mod tests {
         assert_eq!(v10[1].value, Value::flags_only(Flags::B_EXACT | Flags::A_EXACT));
         assert_eq!(runs[&IpShardId::V4(11)].len(), 1);
         assert_eq!(runs[&IpShardId::V6].len(), 1);
+        let ends = |shard| runs[&shard].iter().map(|r| (r.first, r.last)).collect::<Vec<_>>();
+        assert_eq!(
+            ends(IpShardId::V4(10)),
+            [
+                (0x0a00_0000, 0x0a01_01ff),
+                (0x0a01_0200, 0x0a01_02ff),
+                (0x0a01_0300, 0x0aff_ffff),
+            ]
+        );
+        // One run over two shards: split where the first one ends.
+        assert_eq!(ends(IpShardId::V4(11)), [(0x0b00_0000, 0x0bff_ffff)]);
+        let v6 = 0x2001_0db8_u128 << 96;
+        assert_eq!(ends(IpShardId::V6), [(v6, v6 | (u128::MAX >> 32))]);
+        assert_eq!(runs.len(), 3);
         let a = IpRange::parse("10.1.2.3").unwrap().first;
         assert_eq!(value_at(v10, a).unwrap().flags(), Flags::B_EXACT | Flags::A_EXACT);
+    }
+
+    /// A run is split at every /8 it crosses, also at the ends of the address space.
+    #[test]
+    fn a_run_is_split_at_each_shard_boundary() {
+        let run = |first, last| Run {
+            first,
+            last,
+            value: Value::flags_only(Flags::B_EXACT),
+        };
+        let mut out = BTreeMap::new();
+        split_into(&mut out, true, run(0, 0x00ff_ffff));
+        split_into(&mut out, true, run(0x09ff_ffff, 0x0c00_0000));
+        split_into(&mut out, true, run(0xffff_ff00, 0xffff_ffff));
+        split_into(&mut out, false, run(0x09ff_ffff, u128::MAX));
+        let want = [
+            (IpShardId::V4(0), vec![run(0, 0x00ff_ffff)]),
+            (IpShardId::V4(9), vec![run(0x09ff_ffff, 0x09ff_ffff)]),
+            (IpShardId::V4(10), vec![run(0x0a00_0000, 0x0aff_ffff)]),
+            (IpShardId::V4(11), vec![run(0x0b00_0000, 0x0bff_ffff)]),
+            (IpShardId::V4(12), vec![run(0x0c00_0000, 0x0c00_0000)]),
+            (IpShardId::V4(255), vec![run(0xffff_ff00, 0xffff_ffff)]),
+            (IpShardId::V6, vec![run(0x09ff_ffff, u128::MAX)]),
+        ];
+        assert_eq!(out, BTreeMap::from(want));
     }
 
     #[test]
