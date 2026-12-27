@@ -5,6 +5,8 @@ use serde_json::json;
 use super::*;
 use picket_provider_sdk::testkit::{Reply, Seen, Staging, TestServer};
 
+mod whole;
+
 const INDEX: &str = include_str!("index.json");
 const EVENT_2: &str = include_str!("event-2.json");
 const EVENT_2_LIST: &str = include_str!("event-2.txt");
@@ -520,6 +522,178 @@ fn file_names() {
     assert!(!event::is_uuid("5e6b322a/9f80-4e2f-9f2a-1c0d2b3a4f01"));
 }
 
+/// [`event::convert`] with the default filter, and the list it writes.
+fn convert(doc: &str) -> std::io::Result<(event::Converted, String)> {
+    let c: Config = serde_json::from_value(json!({"url": ""})).unwrap();
+    let mut out = Vec::new();
+    let conv = event::convert(doc.as_bytes(), UUID_2, &c.filter(), |b| {
+        out.extend_from_slice(b);
+        Ok(())
+    })?;
+    Ok((conv, String::from_utf8(out).unwrap()))
+}
+
+/// `v` as JSON, with every object's fields in the order `order` gives their sorted names.
+fn ordered(v: &Value, order: fn(&mut Vec<&String>)) -> String {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            order(&mut keys);
+            let fields: Vec<String> = keys
+                .into_iter()
+                .map(|k| format!("{}: {}", json!(k), ordered(&m[k], order)))
+                .collect();
+            format!("{{{}}}", fields.join(", "))
+        }
+        Value::Array(a) => {
+            let items: Vec<String> = a.iter().map(|v| ordered(v, order)).collect();
+            format!("[{}]", items.join(", "))
+        }
+        v => v.to_string(),
+    }
+}
+
+/// An object's `deleted` and the event's `timestamp` may come before or after the attributes
+/// they are about.
+#[test]
+fn an_events_fields_come_in_any_order() {
+    let mut doc: Value = serde_json::from_str(EVENT_2).unwrap();
+    let objects = doc["Event"]["Object"].as_array_mut().unwrap();
+    objects.push(json!({"deleted": "1", "name": "gone", "Attribute": [
+        {"type": "hostname", "to_ids": true, "value": "gone.example"},
+        {"type": "url", "to_ids": true, "value": "https://gone.example/"},
+        {"type": "hostname", "to_ids": true, "deleted": true, "value": "gone.example"}
+    ]}));
+    // No date of their own: the event's, which is earlier than the second one's.
+    for (at, value) in [(None, "undated.example"), (Some(1_797_674_401), "later.example")] {
+        for timestamp in [None, at] {
+            objects.push(json!({"Attribute": [
+                {"type": "hostname", "to_ids": true, "timestamp": timestamp, "value": value}
+            ]}));
+        }
+    }
+    let (first, first_text) = convert(&ordered(&doc, |_| ())).unwrap();
+    let (last, last_text) = convert(&ordered(&doc, |k| k.reverse())).unwrap();
+    assert_eq!((&first, &first_text), (&last, &last_text));
+    assert_eq!(first.timestamp, Some(1_797_674_400));
+    assert!(!first_text.contains("gone.example"), "{first_text}");
+    let (_, of_event) = first_text
+        .split_once("# picket-first-seen: 2026-12-19T10:00:00Z\n")
+        .unwrap();
+    let of_event: Vec<&str> = of_event.lines().take_while(|l| !l.starts_with('#')).collect();
+    assert!(
+        of_event.contains(&"undated.example") && of_event.contains(&"later.example"),
+        "{first_text}"
+    );
+    let (recorded, _) = convert(EVENT_2).unwrap();
+    assert_eq!(first.counts.deleted, recorded.counts.deleted + 3);
+    assert_eq!(first.counts.kept, recorded.counts.kept + 4);
+    assert_eq!(first.counts.other_type, recorded.counts.other_type);
+}
+
+/// The limit is the whole event's: its objects' attributes count, those left out too.
+#[test]
+fn an_event_past_the_limit_is_refused() {
+    let list = |n: usize| {
+        let some = "{},".repeat(n - 1);
+        format!(r#"[{some}{{"type": "hostname", "to_ids": 1, "value": "a.example"}}]"#)
+    };
+    let part = event::MAX_ATTRIBUTES / 4;
+    let doc = |last: usize| {
+        let (a, b) = (list(part), list(last));
+        format!(
+            r#"{{"Event": {{"Object": [{{"Attribute": {a}}}, {{"Attribute": {a}, "deleted": true}}, {{"Attribute": {b}}}], "Attribute": {a}}}}}"#
+        )
+    };
+    let last = event::MAX_ATTRIBUTES - 3 * part;
+    let (conv, _) = convert(&doc(last)).unwrap();
+    assert_eq!((conv.counts.attributes, conv.counts.kept), (2_000_000, 3));
+    assert_eq!(conv.counts.deleted, part as u64);
+    let e = convert(&doc(last + 5)).unwrap_err().to_string();
+    assert!(
+        e.contains(UUID_2) && e.contains("has 2000005 attributes") && e.contains("at most 2000000"),
+        "{e}"
+    );
+}
+
+#[test]
+fn an_index_past_the_limit_is_refused() {
+    let index = |events: usize| format!("[{}{{\"id\": [1, {{\"a\": 2}}]}}]", "{},".repeat(events - 1));
+    let (events, skipped) = event::parse_index(index(event::MAX_EVENTS).as_bytes()).unwrap();
+    assert_eq!((events.len(), skipped), (0, 200_000));
+    let e = event::parse_index(index(event::MAX_EVENTS + 2).as_bytes())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("lists 200002 events") && e.contains("at most 200000"),
+        "{e}"
+    );
+}
+
+/// An error says where the answer is wrong, and doesn't quote it: a value can be as long as the
+/// answer.
+#[test]
+fn errors_do_not_quote_the_answer() {
+    let long = "secret".repeat(100_000);
+    let event = json!({"Event": long}).to_string();
+    let index = format!("[\n{{}},\n{}]", json!(long));
+    for (e, says) in [
+        (
+            convert(&event).unwrap_err(),
+            "the event isn't MISP JSON: a value is missing or of the wrong type at line 1",
+        ),
+        (
+            convert("{\"Event\": {").unwrap_err(),
+            "it ends too early at line 1, column 11",
+        ),
+        (convert("{\"name\": \"x\"}").unwrap_err(), "a value is missing"),
+        (
+            convert("{\"Event\": {}} secret").unwrap_err(),
+            "malformed JSON at line 1, column 15",
+        ),
+        (
+            event::parse_index(index.as_bytes()).unwrap_err(),
+            "the event index isn't MISP JSON: a value is missing or of the wrong type at line 3",
+        ),
+        (
+            event::parse_index("<html>secret".as_bytes()).unwrap_err(),
+            "malformed JSON at line 1, column 1",
+        ),
+    ] {
+        let e = e.to_string();
+        assert!(e.contains(says), "{e:.200}");
+        assert!(e.len() < 150 && !e.contains("secret"), "{e:.200}");
+    }
+}
+
+/// The index lists an event bare or under `Event`, and other fields of any kind.
+#[test]
+fn an_index_item_is_bare_or_wrapped() {
+    let index = json!([
+        {"id": 7, "uuid": UUID_2, "timestamp": 5, "info": format!(" a/{}", "b".repeat(200)), "published": "1",
+         "Org": {"uuid": UUID_5}, "EventTag": [[1, 2], {"a": null}]},
+        {"Event": {"uuid": UUID_5, "timestamp": "6", "id": "8"}, "uuid": UUID_2, "timestamp": 9},
+        {"Event": null, "uuid": "11111111-9f80-4e2f-9f2a-1c0d2b3a4f01", "timestamp": 1, "id": [1, [2]], "published": {"a": 1}},
+        {"uuid": "22222222-9f80-4e2f-9f2a-1c0d2b3a4f01", "timestamp": 1.5}
+    ]);
+    let (events, skipped) = event::parse_index(index.to_string().as_bytes()).unwrap();
+    let got: Vec<_> = events
+        .iter()
+        .map(|e| (e.id, e.uuid.as_str(), e.timestamp, e.published))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (Some(7), UUID_2, 5, true),
+            (Some(8), UUID_5, 6, false),
+            (None, "11111111-9f80-4e2f-9f2a-1c0d2b3a4f01", 1, false),
+        ]
+    );
+    assert_eq!(events[0].info, format!("a-{}", "b".repeat(event::MAX_NAME - 2)));
+    assert_eq!(skipped, 1);
+}
+
 /// A value the line format can't hold is skipped, never written.
 #[test]
 fn unfit_values_are_skipped() {
@@ -529,22 +703,8 @@ fn unfit_values_are_skipped() {
         {"type": "hostname", "to_ids": true, "value": "two\nlines.example"},
         {"type": "hostname", "to_ids": true, "value": "kept.example"}
     ]}});
-    let filter = Config {
-        url: String::new(),
-        headers: BTreeMap::new(),
-        types: None,
-        to_ids_only: true,
-        published_only: false,
-    }
-    .filter();
-    let mut out = Vec::new();
-    let conv = event::convert(doc.to_string().as_bytes(), UUID_2, &filter, |b| {
-        out.extend_from_slice(b);
-        Ok(())
-    })
-    .unwrap();
+    let (conv, text) = convert(&doc.to_string()).unwrap();
     assert_eq!((conv.counts.unreadable, conv.counts.kept), (3, 1));
-    let text = String::from_utf8(out).unwrap();
     let values: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
     assert_eq!(values, ["kept.example"]);
 }
@@ -594,4 +754,136 @@ async fn a_cooldown_stops_the_check_and_keeps_what_it_read() {
         scope("https://MISP.example:443/b")
     );
     assert_ne!(scope("https://misp.example/"), scope("https://other.example/"));
+}
+
+/// Numbers for the generated documents (xorshift), the same on every run.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        usize::try_from(self.0 % n as u64).unwrap()
+    }
+
+    fn pick(&mut self, v: &[Value]) -> Value {
+        v[self.below(v.len())].clone()
+    }
+
+    /// An object of `fields` in a random order, one in eight left out.
+    fn object(&mut self, mut fields: Vec<(&str, String)>) -> String {
+        fields.retain(|_| self.below(8) != 0);
+        for i in (1..fields.len()).rev() {
+            fields.swap(i, self.below(i + 1));
+        }
+        let fields: Vec<String> = fields.iter().map(|(k, v)| format!("{k:?}: {v}")).collect();
+        format!("{{{}}}", fields.join(", "))
+    }
+
+    fn flag(&mut self) -> String {
+        self.pick(&[
+            json!(true),
+            json!(false),
+            json!(1),
+            json!(0),
+            json!("1"),
+            json!("0"),
+            json!(null),
+        ])
+        .to_string()
+    }
+
+    fn time(&mut self) -> String {
+        self.pick(&[
+            json!("1797674400"),
+            json!(1_797_672_600),
+            json!("1790812800"),
+            json!(null),
+            json!(""),
+        ])
+        .to_string()
+    }
+
+    fn attributes(&mut self) -> String {
+        let n = self.below(8);
+        let list: Vec<String> = (0..n)
+            .map(|_| {
+                let kind = match self.below(event::TYPES.len() + 1) {
+                    0 => "url",
+                    i => event::TYPES[i - 1],
+                };
+                let value = self.pick(&[
+                    json!("a.example"),
+                    json!("A.Example."),
+                    json!("*.b.example"),
+                    json!("b.example|192.0.2.1"),
+                    json!("192.0.2.1|80"),
+                    json!("two words"),
+                    json!(""),
+                ]);
+                let first_seen = self.pick(&[
+                    json!(null),
+                    json!("2026-11-01T08:00:00.000000+00:00"),
+                    json!("2020-01-01"),
+                ]);
+                let fields = vec![
+                    ("type", json!(kind).to_string()),
+                    ("value", value.to_string()),
+                    ("to_ids", self.flag()),
+                    ("deleted", self.flag()),
+                    ("timestamp", self.time()),
+                    ("first_seen", first_seen.to_string()),
+                    ("Tag", r#"[{"name": "tlp:clear"}]"#.into()),
+                ];
+                self.object(fields)
+            })
+            .collect();
+        format!("[{}]", list.join(", "))
+    }
+}
+
+/// The lines and counts are those of a reader that holds the whole document first.
+#[test]
+fn events_read_as_from_the_whole_document() {
+    let mut r = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut kept = 0;
+    for _ in 0..3000 {
+        let n = r.below(4);
+        let objects: Vec<String> = (0..n)
+            .map(|_| {
+                let fields = vec![
+                    ("Attribute", r.attributes()),
+                    ("deleted", r.flag()),
+                    ("timestamp", r.time()),
+                    ("name", json!("domain-ip").to_string()),
+                ];
+                r.object(fields)
+            })
+            .collect();
+        let fields = vec![
+            ("Attribute", r.attributes()),
+            ("Object", format!("[{}]", objects.join(", "))),
+            ("timestamp", r.time()),
+            ("uuid", json!(UUID_2).to_string()),
+            ("Org", r#"{"name": "ORGNAME"}"#.into()),
+        ];
+        let doc = format!(r#"{{"Event": {}}}"#, r.object(fields));
+        let mut c = json!({"url": "", "to_ids_only": r.below(2) == 0});
+        if r.below(3) == 0 {
+            c["types"] = json!(["domain", "ip-dst"]);
+        }
+        let filter = serde_json::from_value::<Config>(c).unwrap().filter();
+        let mut out = Vec::new();
+        let conv = event::convert(doc.as_bytes(), UUID_2, &filter, |b| {
+            out.extend_from_slice(b);
+            Ok(())
+        })
+        .unwrap();
+        let (text, counts) = whole::convert(&doc, UUID_2, &filter);
+        assert_eq!(String::from_utf8(out).unwrap(), text, "{doc}");
+        assert_eq!(conv.counts, counts, "{doc}");
+        kept += counts.kept;
+    }
+    assert!(kept > 1000, "{kept}");
 }
