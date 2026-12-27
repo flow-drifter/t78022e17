@@ -4131,41 +4131,40 @@ async fn a_missing_signature_is_not_held_against_an_answer_without_its_zones_key
 async fn a_wildcards_signature_brings_its_proof() {
     use picket_core::dnssec::validator::{Limits, Outcome};
     use std::sync::atomic::{AtomicU32, Ordering};
-    let mut w = Arc::into_inner(World::standard()).unwrap();
-    let test = w.zones.iter_mut().find(|z| z.apex == name("test.")).unwrap();
-    let alias = RData::CNAME(CNAME(name("x.wdata.test.")));
-    test.records
-        .push(Record::from_rdata(name("*.ws.test."), 300, alias));
-    let w = Arc::new(w);
-    let mut m = w.answer_message(&name("q.ws.test."), RecordType::A);
-    m.answers
-        .retain(|r| r.record_type() != RecordType::RRSIG || r.name != name("x.wdata.test."));
-    let wire = m.to_vec().unwrap();
-    for failing in 0.. {
-        let sent = Arc::new(AtomicU32::new(0));
-        let count = sent.clone();
-        let chain: Rewrite = Arc::new(move |_, _, m| {
-            if count.fetch_add(1, Ordering::Relaxed) == failing {
-                m.metadata.response_code = ResponseCode::ServFail;
+    // Behind an alias from a wildcard, and behind one that is not.
+    for owner in ["*.ws.test.", "q.ws.test."] {
+        let mut w = Arc::into_inner(World::standard()).unwrap();
+        let test = w.zones.iter_mut().find(|z| z.apex == name("test.")).unwrap();
+        let alias = RData::CNAME(CNAME(name("x.wdata.test.")));
+        test.records.push(Record::from_rdata(name(owner), 300, alias));
+        let w = Arc::new(w);
+        let mut m = w.answer_message(&name("q.ws.test."), RecordType::A);
+        m.answers
+            .retain(|r| r.record_type() != RecordType::RRSIG || r.name != name("x.wdata.test."));
+        let wire = m.to_vec().unwrap();
+        for failing in 0.. {
+            let sent = Arc::new(AtomicU32::new(0));
+            let count = sent.clone();
+            let chain: Rewrite = Arc::new(move |_, _, m| {
+                if count.fetch_add(1, Ordering::Relaxed) == failing {
+                    m.metadata.response_code = ResponseCode::ServFail;
+                }
+            });
+            let v = checked(&w, &wire, Limits::default(), chain).await;
+            if sent.load(Ordering::Relaxed) <= failing {
+                assert_eq!((v.outcome, &v.failed), (Some(Outcome::Secure), &None), "{v:?}");
+                break;
             }
-        });
-        let v = checked(&w, &wire, Limits::default(), chain).await;
-        if sent.load(Ordering::Relaxed) <= failing {
-            assert_eq!((v.outcome, &v.failed), (Some(Outcome::Secure), &None), "{v:?}");
-            break;
+            assert!(
+                v.outcome != Some(Outcome::Bogus) || v.failed.is_some(),
+                "{failing}: {v:?}"
+            );
         }
-        assert!(
-            v.outcome != Some(Outcome::Bogus) || v.failed.is_some(),
-            "{failing}: {v:?}"
-        );
     }
 }
 
-/// Whichever request of a check fails, a signed answer below a zone without a DS isn't Bogus.
-#[tokio::test]
-async fn a_failed_request_does_not_make_an_insecure_answer_bogus() {
-    use picket_core::dnssec::validator::{Limits, Outcome};
-    use std::sync::atomic::{AtomicU32, Ordering};
+/// The world with the signed zone `kid.other.test.`, below one without a DS in its parent.
+fn below_no_ds() -> Arc<World> {
     let mut w = Arc::into_inner(World::standard()).unwrap();
     let t = now();
     w.zones.push(Zone {
@@ -4182,7 +4181,341 @@ async fn a_failed_request_does_not_make_an_insecure_answer_bogus() {
         )],
     });
     w.without_ds.insert(name("other.test."));
+    Arc::new(w)
+}
+
+/// An answer below a zone without a DS is insecure, also an empty reply, and a DS signed by a zone whose keys
+/// don't come.
+#[tokio::test]
+async fn what_says_nothing_of_its_zone_is_judged_by_where_it_is() {
+    use picket_core::dnssec::validator::{Limits, Outcome};
+    let mut w = Arc::into_inner(below_no_ds()).unwrap();
+    let window = w.zones[0].window;
+    w.zones.push(Zone {
+        apex: name("deep.kid.other.test."),
+        key: Some(Key::generate()),
+        published: None,
+        ds_key: None,
+        window,
+        data_window: None,
+        records: vec![],
+    });
     let w = Arc::new(w);
+    let keyless: Rewrite = Arc::new(|n, t, m| {
+        if *n == name("other.test.") && t == RecordType::DNSKEY {
+            let soa = SOA::new(name("other.test."), name("other.test."), 1, 1, 1, 1, 1);
+            m.answers.clear();
+            m.authorities = vec![Record::from_rdata(name("other.test."), 300, RData::SOA(soa))];
+        }
+    });
+    let unchanged: Rewrite = Arc::new(|_, _, _| {});
+    let emptied = |mut m: Message| {
+        m.answers.clear();
+        m.authorities.clear();
+        m
+    };
+    let empty = |qname: &str| emptied(w.answer_message(&name(qname), RecordType::AAAA));
+    let ds = |qname: &str| w.answer_message(&name(qname), RecordType::DS);
+    let mut forged = ds("other.test.");
+    forged.answers = ds("kid.other.test.").answers;
+    forged
+        .answers
+        .iter_mut()
+        .for_each(|r| r.name = name("other.test."));
+    for (m, chain, want) in [
+        (empty("www.kid.other.test."), &unchanged, Outcome::Insecure),
+        (empty("www.kid.other.test."), &keyless, Outcome::Insecure),
+        (ds("kid.other.test."), &keyless, Outcome::Insecure),
+        (emptied(ds("deep.kid.other.test.")), &unchanged, Outcome::Insecure),
+        (empty("www.test."), &unchanged, Outcome::Bogus),
+        (forged, &unchanged, Outcome::Bogus),
+    ] {
+        let v = checked(&w, &m.to_vec().unwrap(), Limits::default(), chain.clone()).await;
+        assert_eq!((v.outcome, &v.failed), (Some(want), &None), "{m} {v:?}");
+    }
+}
+
+/// Takes every signature out of `m`, or all but the SOA's, or every record.
+fn take_out(m: &mut Message, what: u8) {
+    use hickory_proto::dnssec::rdata::DNSSECRData;
+    let kept = |r: &Record| match &r.data {
+        RData::DNSSEC(DNSSECRData::RRSIG(g)) => what == 1 && g.input().type_covered == RecordType::SOA,
+        _ => what < 2,
+    };
+    m.answers.retain(kept);
+    m.authorities.retain(kept);
+    if what == 2 && m.metadata.response_code == ResponseCode::NXDomain {
+        m.metadata.response_code = ResponseCode::NoError;
+    }
+}
+
+/// A reply that comes empty or without its signatures once is asked for again, whichever it is.
+#[tokio::test]
+async fn one_reply_that_lacks_something_does_not_change_the_verdict() {
+    use picket_core::dnssec::validator::{self, ChainCache, Limiter, Limits, Shared, Subject};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let w = below_no_ds();
+    for (qname, qtype) in [
+        ("www.test.", RecordType::A),
+        ("gone.test.", RecordType::A),
+        ("www.kid.other.test.", RecordType::A),
+    ] {
+        let wire = w.answer(&name(qname), qtype);
+        for (lacks, logged) in (0..3).flat_map(|lacks| [(lacks, true), (lacks, false)]) {
+            let mut usual = None;
+            // The first round, with no such reply, tells what is usual.
+            for lacking in std::iter::once(u32::MAX).chain(0..) {
+                let sent = Arc::new(AtomicU32::new(0));
+                let count = sent.clone();
+                let chain: Rewrite = Arc::new(move |_, _, m| {
+                    if count.fetch_add(1, Ordering::Relaxed) == lacking {
+                        take_out(m, lacks);
+                    }
+                });
+                let shared = Shared {
+                    resolver: Arc::new(Changed(ZoneResolver(w.clone()), chain)),
+                    cache: Arc::new(ChainCache::default()),
+                    limiter: Arc::new(Limiter::new(6000)),
+                    anchors: Arc::new(w.anchors()),
+                    clock: Arc::new(picket_core::clock::Clock::new()),
+                    limits: Limits::default(),
+                };
+                let query = validator::question(&name(qname), qtype);
+                let subject = match logged {
+                    true => Subject::Logged { query, wire: &wire },
+                    false => Subject::Fallback { query },
+                };
+                let v = validator::validate(&shared, subject, u64::from(now())).await;
+                let usual = *usual.get_or_insert(v.outcome);
+                assert_eq!(
+                    (v.outcome, &v.failed),
+                    (usual, &None),
+                    "{qname} {lacks} {logged} {lacking} {v:?}"
+                );
+                if lacking != u32::MAX && sent.load(Ordering::Relaxed) <= lacking {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Replies that lack their signatures, however often they are asked for, don't stay for the next check. Within
+/// one they do.
+#[tokio::test]
+async fn a_reply_without_its_signatures_is_not_cached() {
+    use picket_core::dnssec::validator::{ChainCache, Limits, Outcome};
+    let w = World::standard();
+    let wire = w.answer(&name("www.test."), RecordType::A);
+    let bare: Rewrite = Arc::new(|_, t, m| {
+        if t == RecordType::DS {
+            m.answers.retain(|r| r.record_type() != RecordType::RRSIG);
+        }
+    });
+    let cache: Arc<ChainCache> = Arc::default();
+    let v = checked_with(cache.clone(), &w, &wire, Limits::default(), bare).await;
+    assert_eq!(v.outcome, Some(Outcome::Bogus), "{v:?}");
+    assert!(v.requests < 20, "{v:?}");
+    let v = checked_with(cache, &w, &wire, Limits::default(), Arc::new(|_, _, _| {})).await;
+    assert_eq!((v.outcome, &v.failed), (Some(Outcome::Secure), &None), "{v:?}");
+}
+
+/// The world with the signed zone `kid.unsigned.test.`, below an unsigned one.
+fn below_unsigned() -> Arc<World> {
+    let mut w = Arc::into_inner(World::standard()).unwrap();
+    let window = w.zones[0].window;
+    w.zones.push(Zone {
+        apex: name("kid.unsigned.test."),
+        key: Some(Key::generate()),
+        published: None,
+        ds_key: None,
+        window,
+        data_window: None,
+        records: vec![Record::from_rdata(
+            name("www.kid.unsigned.test."),
+            300,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 70))),
+        )],
+    });
+    Arc::new(w)
+}
+
+/// A DS that came without its signature is asked for in the next check when this one had a failed request, or
+/// ended Secure in spite of it.
+#[tokio::test]
+async fn a_ds_without_its_signature_is_kept_only_after_a_clean_insecure_check() {
+    use picket_core::dnssec::validator::{ChainCache, Limits, Outcome};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let w = below_unsigned();
+    // The number of requests for the DS of `zone` in a check of `wire`.
+    let asked = async |cache: &Arc<ChainCache>, zone: &str, wire: &[u8], change: Rewrite| {
+        let sent = Arc::new(AtomicU32::new(0));
+        let (count, zone) = (sent.clone(), name(zone));
+        let chain: Rewrite = Arc::new(move |n, t, m| {
+            if *n == zone && t == RecordType::DS {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+            change(n, t, m);
+        });
+        let v = checked_with(cache.clone(), &w, wire, Limits::default(), chain).await;
+        (v, sent.load(Ordering::Relaxed))
+    };
+    let unchanged: Rewrite = Arc::new(|_, _, _| {});
+    let wire = w.answer(&name("www.kid.unsigned.test."), RecordType::A);
+    // Whichever request fails after the one for that DS.
+    let mut failed = 0;
+    for failing in 0..20 {
+        let count = AtomicU32::new(0);
+        let fails: Rewrite = Arc::new(move |_, _, m| {
+            if count.fetch_add(1, Ordering::Relaxed) == failing {
+                m.metadata.response_code = ResponseCode::ServFail;
+            }
+        });
+        let cache: Arc<ChainCache> = Arc::default();
+        let (v, sent) = asked(&cache, "kid.unsigned.test.", &wire, fails).await;
+        if v.failed.is_none() || v.outcome != Some(Outcome::Insecure) || sent < 5 {
+            continue;
+        }
+        failed += 1;
+        let (v, sent) = asked(&cache, "kid.unsigned.test.", &wire, unchanged.clone()).await;
+        assert_eq!((v.outcome, &v.failed), (Some(Outcome::Insecure), &None), "{v:?}");
+        assert!(sent > 0, "{failing} {v:?}");
+    }
+    assert!(failed > 0);
+
+    let other = w.answer_message(&name("www.other.test."), RecordType::A);
+    let mut beside = w.answer_message(&name("www.test."), RecordType::A);
+    beside.authorities.clone_from(&other.answers);
+    let strips: Rewrite = Arc::new(|n, t, m| {
+        if *n == name("other.test.") && t == RecordType::DS {
+            m.answers.retain(|r| r.record_type() != RecordType::RRSIG);
+        }
+    });
+    let cache: Arc<ChainCache> = Arc::default();
+    let (v, sent) = asked(&cache, "other.test.", &beside.to_vec().unwrap(), strips).await;
+    assert_eq!((v.outcome, &v.failed), (Some(Outcome::Secure), &None), "{v:?}");
+    assert!(sent > 0, "{v:?}");
+    let (v, _) = asked(&cache, "other.test.", &other.to_vec().unwrap(), unchanged).await;
+    assert_eq!((v.outcome, &v.failed), (Some(Outcome::Secure), &None), "{v:?}");
+}
+
+/// A signed zone's DS in an unsigned parent never has a signature. It is asked for again once, not in every
+/// check, and one failed request doesn't make an answer there Bogus, not even to a question for that DS.
+#[tokio::test]
+async fn a_ds_in_an_unsigned_zone_is_not_asked_for_in_every_check() {
+    use picket_core::dnssec::validator::{ChainCache, Limits, Outcome};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let w = below_unsigned();
+    let unchanged: Rewrite = Arc::new(|_, _, _| {});
+    for (qname, qtype) in [
+        ("www.kid.unsigned.test.", RecordType::A),
+        ("kid.unsigned.test.", RecordType::DS),
+    ] {
+        let wire = w.answer(&name(qname), qtype);
+        let cache: Arc<ChainCache> = Arc::default();
+        for again in [false, true] {
+            let v = checked_with(cache.clone(), &w, &wire, Limits::default(), unchanged.clone()).await;
+            assert_eq!((v.outcome, &v.failed), (Some(Outcome::Insecure), &None), "{v:?}");
+            assert!(!again || v.requests <= 2, "{v:?}");
+        }
+        for failing in 0.. {
+            let sent = Arc::new(AtomicU32::new(0));
+            let count = sent.clone();
+            let chain: Rewrite = Arc::new(move |_, _, m| {
+                if count.fetch_add(1, Ordering::Relaxed) == failing {
+                    m.metadata.response_code = ResponseCode::ServFail;
+                }
+            });
+            let v = checked(&w, &wire, Limits::default(), chain).await;
+            if sent.load(Ordering::Relaxed) <= failing {
+                break;
+            }
+            assert!(
+                v.outcome != Some(Outcome::Bogus) || v.failed.is_some(),
+                "{failing} {v:?}"
+            );
+        }
+    }
+}
+
+/// An empty reply doesn't take the place of one that only lacks its signature: with the DS over all of a zone's
+/// keys, those need none.
+#[tokio::test]
+async fn an_empty_reply_does_not_replace_one_with_records() {
+    use picket_core::dnssec::validator::{Limits, Outcome};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let w = World::standard();
+    let wire = w.answer(&name("www.test."), RecordType::A);
+    let sent = AtomicU32::new(0);
+    let chain: Rewrite = Arc::new(move |n, t, m| {
+        if *n == name("test.") && t == RecordType::DNSKEY {
+            let first = sent.fetch_add(1, Ordering::Relaxed) == 0;
+            m.answers
+                .retain(|r| first && r.record_type() == RecordType::DNSKEY);
+            m.authorities.clear();
+        }
+    });
+    let v = checked(&w, &wire, Limits::default(), chain).await;
+    assert_eq!((v.outcome, &v.failed), (Some(Outcome::Secure), &None), "{v:?}");
+}
+
+/// A server that answers every NS query below `unsigned.test.` with nothing is asked again once in a check. The
+/// answer is Insecure, also when the zone's own DS reply comes empty the first time.
+#[tokio::test]
+async fn a_silent_server_is_not_asked_everything_twice() {
+    use picket_core::dnssec::validator::{Limits, Outcome};
+    let w = World::standard();
+    let zone = name("unsigned.test.");
+    for (deep, second) in (1..5).flat_map(|n| [(n, ResponseCode::NoError), (n, ResponseCode::NXDomain)]) {
+        let asked: Arc<std::sync::Mutex<Vec<(String, RecordType)>>> = Arc::default();
+        let (noted, zone) = (asked.clone(), zone.clone());
+        let chain: Rewrite = Arc::new(move |n, t, m| {
+            if !zone.zone_of(n) || !matches!(t, RecordType::NS | RecordType::DS) {
+                return;
+            }
+            let mut noted = noted.lock().unwrap();
+            let before = noted
+                .iter()
+                .filter(|(q, of)| *q == n.to_string() && *of == t)
+                .count();
+            noted.push((n.to_string(), t));
+            if t == RecordType::NS || *n != zone || before == 0 {
+                m.answers.clear();
+                m.authorities.clear();
+                m.metadata.response_code = if t == RecordType::NS && before > 0 {
+                    second
+                } else {
+                    ResponseCode::NoError
+                };
+            }
+        });
+        let owner = name(&format!("{}unsigned.test.", "a.".repeat(deep)));
+        let mut m = w.answer_message(&name("www.test."), RecordType::A);
+        m.queries = vec![Query::query(owner.clone(), RecordType::A)];
+        m.answers = vec![Record::from_rdata(
+            owner,
+            300,
+            RData::A(A(Ipv4Addr::new(192, 0, 2, 7))),
+        )];
+        let v = checked(&w, &m.to_vec().unwrap(), Limits::default(), chain).await;
+        assert_eq!(
+            (v.outcome, &v.failed),
+            (Some(Outcome::Insecure), &None),
+            "{deep} {v:?}"
+        );
+        let asked = asked.lock().unwrap();
+        let ns: Vec<_> = asked.iter().filter(|(_, t)| *t == RecordType::NS).collect();
+        let names: std::collections::HashSet<_> = ns.iter().collect();
+        assert_eq!(ns.len(), names.len() + 1, "{ns:?}");
+    }
+}
+
+/// Whichever request of a check fails, a signed answer below a zone without a DS isn't Bogus.
+#[tokio::test]
+async fn a_failed_request_does_not_make_an_insecure_answer_bogus() {
+    use picket_core::dnssec::validator::{Limits, Outcome};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let w = below_no_ds();
     let wire = w.answer(&name("www.kid.other.test."), RecordType::A);
     for failing in 0.. {
         let sent = Arc::new(AtomicU32::new(0));
