@@ -37,4 +37,5 @@ one pair the new builder was slower, by 0.1 s.
 - **Same lists:** both builders gave the same lines, counts and warnings in all of those pairs, and for
   bundle lists.
 
-Not included: Core's own memory and reading the rules from the store.
+Not included: Core's own memory, reading the rules from the store, and a real compiled bundle of DNS
+names; the blocked names were simulated.
