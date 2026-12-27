@@ -25,14 +25,17 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use picket_api::edge_config::LookupAttachment;
+use picket_rules::badfilter::BadfilterEffect;
 use picket_rules::{BundleMatcher, Outcome, QueryCtx, Rule};
 
 use crate::compiler::compile::LeftOutRules;
-use crate::compiler::source::{LocalByFeed, Row, View, cuts, matcher_by_feed, rewrite_order_decides};
+use crate::compiler::source::{
+    LocalByFeed, Row, View, badfilter_effects, cuts, matcher_by_feed, rewrite_order_decides,
+};
 use crate::compiler::spec::{self, Runs, Spec};
 use crate::compiler::store;
 use crate::config::Model;
-use crate::config::model::{BundleDef, LookupProviderDef, ProfileDef};
+use crate::config::model::{BundleDef, BundlePurpose, LookupProviderDef, ProfileDef};
 use crate::config::validate::{Issue, Severity};
 use crate::entries::{Entries, Pin};
 use crate::logs::replay;
@@ -117,8 +120,8 @@ struct Patterns {
     regex_bytes: AtomicUsize,
 }
 
-/// A cached bundle: its key, and its patterns or the cap they exceed.
-type Cached = (String, Arc<Result<Patterns, usize>>);
+/// A cached bundle: its key, and its patterns, or `None` when they can't decide a name.
+type Cached = (String, Arc<Option<Patterns>>);
 type PatternCache = Mutex<VecDeque<Cached>>;
 
 fn weight((_, p): &Cached) -> usize {
@@ -155,7 +158,7 @@ pub fn in_forward_zone(model: &Model, profile: &ProfileDef, name: &str) -> bool 
 }
 
 /// True when `name` is in `bundle` (module docs). An unknown bundle holds nothing. A bundle with more
-/// pattern rules than a build takes, a block bundle before its first version, or one whose
+/// pattern rules than a build takes, a lookup scope that a limit leaves rules out of, a block bundle before its first version, or one whose
 /// published version can no longer be read (a rebuild of a feed's store ended its runs, or another
 /// compiler version built it) until its next build, can't be decided and answers `undecided`. So does a
 /// name for which the order of several `$dnsrewrite` rules decides, which isn't read here. Each
@@ -206,6 +209,8 @@ pub fn in_bundle(
                     let local = view.local_exceptions(c, &mut bad)?.map(|(l, _)| l);
                     let past = LeftOutRules::of(&view, c, local.as_ref())?;
                     let left_out = past.left_out(spec.purpose, &rows);
+                    let effects = (spec.purpose == BundlePurpose::LookupScope)
+                        .then(|| badfilter_effects(spec.isolates_feeds(), &rows));
                     let cuts = local.as_ref().map(|l| cuts(l, &rows)).unwrap_or_default();
                     // The rules are held twice, here and in the matcher with its indexes.
                     let bytes = rows
@@ -229,7 +234,24 @@ pub fn in_bundle(
                                 .with_public_suffix_list(crate::psl::rules_list()),
                         )
                     });
-                    Ok(Patterns {
+                    // Its build is refused then, but this reads its feeds as they are now.
+                    let loses = effects.is_some_and(|effects| {
+                        let stands =
+                            |i: usize| !matches!(effects.get(i), Some(BadfilterEffect::Removed { .. }));
+                        past.cuts()
+                            || matcher.as_ref().is_some_and(|m: &Arc<BundleMatcher>| {
+                                let mut lost = m.patterns_over_budget();
+                                lost.extend(m.patterns_too_large());
+                                lost.into_iter().any(stands)
+                            })
+                    });
+                    if loses {
+                        tracing::warn!(
+                            bundle,
+                            "a limit leaves rules out of a lookup scope bundle; no call is made for names it could exclude"
+                        );
+                    }
+                    (!loses).then(|| Patterns {
                         rules: p.into(),
                         feeds: feeds.into(),
                         past,
@@ -247,7 +269,7 @@ pub fn in_bundle(
                         cap = n,
                         "a lookup scope bundle has too many pattern rules to decide; no call is made for names it could exclude"
                     );
-                    Err(n)
+                    None
                 }
             };
             // Cached past the cap too, so a name retried soon doesn't read the rules again.
@@ -263,7 +285,7 @@ pub fn in_bundle(
             p
         }
     };
-    let Ok(patterns) = &*cached else {
+    let Some(patterns) = &*cached else {
         return Ok(undecided);
     };
     let ctx = QueryCtx {
@@ -528,7 +550,7 @@ mod tests {
             bytes,
             regex_bytes: AtomicUsize::new(regex_bytes),
         };
-        (key.into(), Arc::new(Ok(p)))
+        (key.into(), Arc::new(Some(p)))
     }
 
     /// The cached bundles stay within their bytes, regexes included: the heaviest go first, and the
@@ -540,7 +562,7 @@ mod tests {
                 cached("small", 10, 0),
                 cached("large", 10, 50),
                 cached("larger", 60, 10),
-                ("past".to_string(), Arc::new(Err(1))),
+                ("past".to_string(), Arc::new(None)),
             ])
         };
         for (keep, max, left) in [
