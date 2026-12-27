@@ -405,7 +405,10 @@ function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
             <AlertIcon severity={asSeverity(g.severity)} state={g.alert.state} />
             <span>
               {attentionGroupTitle(g, flagged)}
-              <small>{relativeTime(g.since, undefined, { inline: true })}</small>
+              <small>
+                {g.count > 1 && "First: "}
+                {relativeTime(g.since, undefined, { inline: true })}
+              </small>
             </span>
           </a>
         ))}
