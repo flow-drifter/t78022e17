@@ -1323,99 +1323,79 @@ impl Hub {
         }
     }
 
-    /// Loads every edge's stored status (at start).
+    /// Loads every edge's stored status (at start). A read that fails is an error, and nothing is
+    /// loaded: a map without some edges would pass for a complete one. A stored value that can't be
+    /// understood counts as missing, as the edge reports it again.
     pub fn load_live(&self, c: &Connection) -> rusqlite::Result<()> {
+        let health = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(String, ExternalHealthEntry)> {
+            let status: String = r.get(2)?;
+            let checked_at_unix: i64 = r.get(5)?;
+            let max_age_secs: Option<i64> = r.get(6)?;
+            Ok((
+                r.get(0)?,
+                ExternalHealthEntry {
+                    name: r.get(1)?,
+                    status: picket_api::session::ExternalHealthStatus::parse(&status)
+                        .unwrap_or(picket_api::session::ExternalHealthStatus::Invalid),
+                    version: r.get(3)?,
+                    summary: r.get(4)?,
+                    checked_at_unix: u64::try_from(checked_at_unix).unwrap_or(0),
+                    max_age_secs: max_age_secs.and_then(|v| u64::try_from(v).ok()),
+                },
+            ))
+        };
         let mut ext_by_edge: HashMap<String, Vec<ExternalHealthEntry>> = HashMap::new();
         {
-            let mut ext_st = c.prepare(
+            let mut st = c.prepare(
                 "SELECT edge_id, name, status, version, summary, checked_at_unix, max_age_secs
                  FROM edge_external_health
                  ORDER BY edge_id, name",
             )?;
-            let ext_rows = ext_st.query_map([], |r| {
-                let edge_id: String = r.get(0)?;
-                let name: String = r.get(1)?;
-                let status_s: String = r.get(2)?;
-                let version: Option<String> = r.get(3)?;
-                let summary: Option<String> = r.get(4)?;
-                let checked_at_unix: i64 = r.get(5)?;
-                let max_age_secs: Option<i64> = r.get(6)?;
-                Ok((
-                    edge_id,
-                    ExternalHealthEntry {
-                        name,
-                        status: picket_api::session::ExternalHealthStatus::parse(&status_s)
-                            .unwrap_or(picket_api::session::ExternalHealthStatus::Invalid),
-                        version,
-                        summary,
-                        checked_at_unix: u64::try_from(checked_at_unix).unwrap_or(0),
-                        max_age_secs: max_age_secs.and_then(|v| u64::try_from(v).ok()),
-                    },
-                ))
-            })?;
-            for (edge_id, entry) in ext_rows.filter_map(Result::ok) {
-                ext_by_edge.entry(edge_id).or_default().push(entry);
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                if let Ok((edge, entry)) = health(r) {
+                    ext_by_edge.entry(edge).or_default().push(entry);
+                }
             }
+        }
+        fn parse<T: for<'de> Deserialize<'de>>(r: &rusqlite::Row<'_>, i: usize) -> Option<T> {
+            let stored = r.get_ref(i).ok()?.as_bytes_or_null().ok()??;
+            serde_json::from_slice(stored).ok()
+        }
+        fn time(r: &rusqlite::Row<'_>, i: usize) -> Option<Timestamp> {
+            crate::util::parse_ts(r.get_ref(i).ok()?.as_str_or_null().ok()??)
         }
         let mut st = c.prepare(
             "SELECT s.edge_id, s.last_seen, s.versions_json, s.conditions_json, s.heartbeat_json,
-                    s.heartbeat_at, s.applied_json, s.update_result_json, s.hello_json, s.interfaces_json,
-                    json_extract(s.hello_json, '$.reported_key')
+                    s.heartbeat_at, s.applied_json, s.update_result_json, s.hello_json, s.interfaces_json
              FROM edge_status s JOIN edges e ON e.id = s.edge_id",
         )?;
-        let rows = st.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, Option<String>>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, Option<String>>(8)?,
-                r.get::<_, Option<String>>(9)?,
-                r.get::<_, Option<String>>(10)?,
-            ))
-        })?;
+        let mut rows = st.query([])?;
         let mut map = HashMap::new();
-        for row in rows.filter_map(Result::ok) {
-            let (
-                edge,
-                last_seen,
-                versions,
-                conditions,
-                heartbeat,
-                heartbeat_at,
-                applied,
-                update,
-                hello,
-                interfaces,
-                hello_key,
-            ) = row;
-            fn parse<T: for<'de> Deserialize<'de>>(s: Option<String>) -> Option<T> {
-                s.and_then(|s| serde_json::from_str(&s).ok())
-            }
-            let heartbeat: Option<Heartbeat> = parse(heartbeat);
-            let applied: Applied = parse(applied).unwrap_or_default();
+        while let Some(r) = rows.next()? {
+            let edge: String = r.get(0)?;
+            let heartbeat: Option<Heartbeat> = parse(r, 4);
+            let applied: Applied = parse(r, 6).unwrap_or_default();
             let stored_controller_nat = applied.controller_nat.clone();
             let external_health = ext_by_edge.remove(&edge).unwrap_or_default();
             let live = EdgeLive {
-                hello: parse(hello),
-                hello_key,
+                hello: parse(r, 8),
+                // The key that sent the hello, stored with it.
+                hello_key: parse::<serde_json::Value>(r, 8)
+                    .and_then(|h| h["reported_key"].as_str().map(str::to_owned)),
                 applied,
                 have: heartbeat.as_ref().map(|h| h.have.clone()).unwrap_or_default(),
                 heartbeat: heartbeat.map(Arc::new),
                 heartbeat_at: None,
-                stored_heartbeat_at: heartbeat_at.as_deref().and_then(crate::util::parse_ts),
+                stored_heartbeat_at: time(r, 5),
                 stored_controller_nat,
-                last_seen: last_seen.as_deref().and_then(crate::util::parse_ts),
+                last_seen: time(r, 1),
                 last_seen_mono: None,
-                conditions: parse(conditions).unwrap_or_default(),
+                conditions: parse(r, 3).unwrap_or_default(),
                 external_health,
-                versions: parse(versions),
-                update: parse(update),
-                interfaces: parse(interfaces).map(Arc::new),
+                versions: parse(r, 2),
+                update: parse(r, 7),
+                interfaces: parse(r, 9).map(Arc::new),
                 interfaces_unsaved: false,
                 // Memory only: the edge reports it again in its next hello.
                 cert_roots: None,
@@ -1599,6 +1579,76 @@ mod tests {
         hub.refresh_registry(&edges(&[("e1", "SHA256:new")])).unwrap();
         assert!(!hub.registry_stale());
         assert!(hub.pins("e1", "SHA256:new"));
+    }
+
+    /// A stored report that can't be parsed is a missing one, whatever is wrong with it. A row that
+    /// can't be read is an error, and leaves what was loaded before.
+    #[test]
+    fn a_failed_read_of_the_stored_status_loads_nothing() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+        c.execute_batch(
+            r#"INSERT INTO edges(id, name, key_sha256, settings_json, created_at) VALUES
+                 ('good', 'good', 'k1', '{}', ''), ('cut', 'cut', 'k2', '{}', ''),
+                 ('typed', 'typed', 'k3', '{}', ''), ('bytes', 'bytes', 'k4', '{}', '');
+               INSERT INTO edge_status(edge_id, last_seen, hello_json) VALUES
+                 ('good', '2026-12-01T00:00:00Z', '{"arch": "x86_64", "reported_key": "k1"}'),
+                 ('cut', '2026-12-01T00:00:00Z', '{'),
+                 ('typed', '2026-12-01T00:00:00Z', '{"arch": "x86_64", "reported_key": 3}'),
+                 ('bytes', '2026-12-01T00:00:00Z', CAST(x'7bff' AS TEXT));
+               INSERT INTO edge_external_health(edge_id, name, status, checked_at_unix) VALUES
+                 ('good', 'a', 'ok', 1), ('good', 'b', 'ok', 1);"#,
+        )
+        .unwrap();
+        let hub = Hub::new();
+        hub.load_live(&c).unwrap();
+        let live = |id: &str| hub.live(id);
+        for (id, hello, key) in [
+            ("good", true, Some("k1")),
+            ("cut", false, None),
+            ("typed", true, None),
+            ("bytes", false, None),
+        ] {
+            assert!(live(id).last_seen.is_some(), "{id}");
+            assert_eq!(live(id).hello.is_some(), hello, "{id}");
+            assert_eq!(live(id).hello_key.as_deref(), key, "{id}");
+        }
+        assert_eq!(live("good").external_health.len(), 2);
+
+        // A damaged value is missing too.
+        c.execute_batch(
+            "UPDATE edge_external_health SET summary = CAST(x'ff' AS TEXT) WHERE name = 'b';
+             UPDATE edge_status SET last_seen = CAST(x'ff' AS TEXT) WHERE edge_id = 'typed';",
+        )
+        .unwrap();
+        hub.load_live(&c).unwrap();
+        assert_eq!(live("good").external_health.len(), 1);
+        assert!(live("typed").last_seen.is_none() && live("typed").hello.is_some());
+
+        // A view that fails at a later row stands for a table whose next page can't be read.
+        for (table, columns) in [
+            (
+                "edge_status",
+                "CASE edge_id WHEN 'typed' THEN json_extract('{', '$.x') ELSE last_seen END AS last_seen,
+                 versions_json, conditions_json, heartbeat_json, heartbeat_at, applied_json,
+                 update_result_json, hello_json, interfaces_json",
+            ),
+            (
+                "edge_external_health",
+                "name, CASE name WHEN 'b' THEN json_extract('{', '$.x') ELSE status END AS status,
+                 version, summary, checked_at_unix, max_age_secs",
+            ),
+        ] {
+            let tx = c.unchecked_transaction().unwrap();
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} RENAME TO stored;
+                 CREATE VIEW {table} AS SELECT edge_id, {columns} FROM stored;"
+            ))
+            .unwrap();
+            hub.load_live(&tx).unwrap_err();
+            assert_eq!(hub.all_live().len(), 4, "{table}: what was loaded stays");
+            tx.rollback().unwrap();
+        }
     }
 
     #[test]

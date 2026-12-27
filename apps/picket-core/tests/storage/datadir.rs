@@ -809,19 +809,7 @@ async fn a_failed_read_of_the_configuration_is_no_refusal() {
     let (d, _, _, _) = init_dir();
     let db = d.path().join("core.db");
     let stop = tokio_util::sync::CancellationToken::new();
-    let (page, size): (i64, i64) = rusqlite::Connection::open(&db)
-        .unwrap()
-        .query_row(
-            "SELECT rootpage, page_size FROM sqlite_master, pragma_page_size WHERE name = 'feed_providers'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap();
-    let whole = fs::read(&db).unwrap();
-    let mut unread = whole.clone();
-    let at = usize::try_from((page - 1) * size).unwrap();
-    unread[at..at + usize::try_from(size).unwrap()].fill(0);
-    fs::write(&db, unread).unwrap();
+    let whole = unread_table(&db, "feed_providers");
     let e = start_on(d.path(), &stop).await.err().unwrap();
     assert_eq!(e.code, 1, "{e}");
     assert!(e.message.contains("malformed"), "{e}");
@@ -845,6 +833,60 @@ async fn a_failed_read_of_the_configuration_is_no_refusal() {
         .unwrap();
     start_on(d.path(), &stop).await.map(drop).unwrap();
     stop.cancel();
+}
+
+/// An edge's stored hello that can't be parsed doesn't keep core from starting. Stored status that can't
+/// be read does, with exit 1, and nothing is lost: core starts once the read works.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_needs_the_edges_status_but_not_a_whole_hello() {
+    let (d, _, _, _) = init_dir();
+    let db = d.path().join("core.db");
+    let token = tokio_util::sync::CancellationToken::new;
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            r#"INSERT INTO edges(id, name, key_sha256, settings_json, created_at) VALUES
+                 ('e1', 'one', 'SHA256:one', '{}', ''), ('e2', 'two', 'SHA256:two', '{}', '');
+               INSERT INTO edge_status(edge_id, last_seen, hello_json) VALUES
+                 ('e1', '2026-12-01T00:00:00Z', '{'),
+                 ('e2', '2026-12-01T00:00:00Z', '{"arch": "x86_64", "reported_key": "SHA256:two"}');
+               INSERT INTO edge_external_health(edge_id, name, status, checked_at_unix)
+                 VALUES ('e2', 'check', 'ok', 1);"#,
+        )
+        .unwrap();
+    let whole = unread_table(&db, "edge_external_health");
+    let e = start_on(d.path(), &token()).await.err().unwrap();
+    assert_eq!(e.code, 1, "{e}");
+    // Its databases are closed once it lets go of the directory.
+    let let_go = async || instance::lock_data_dir(d.path()).is_ok();
+    assert!(common::wait::poll_within(std::time::Duration::from_secs(30), let_go).await);
+    fs::write(&db, whole).unwrap();
+    let stop = token();
+    let state = start_on(d.path(), &stop).await.unwrap();
+    let live = |id: &str| state.edges.hub.live(id);
+    assert!(live("e1").last_seen.is_some() && live("e1").hello.is_none());
+    assert_eq!(live("e2").hello.unwrap().arch, "x86_64");
+    assert_eq!(live("e2").external_health.len(), 1);
+    stop.cancel();
+}
+
+/// Makes `table` in the database at `db` unreadable: SQLite finds its first page damaged, as it does
+/// after a read that failed. Returns the file as it was.
+fn unread_table(db: &Path, table: &str) -> Vec<u8> {
+    let (page, size): (i64, i64) = rusqlite::Connection::open(db)
+        .unwrap()
+        .query_row(
+            "SELECT rootpage, page_size FROM sqlite_master, pragma_page_size WHERE name = ?1",
+            [table],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let whole = fs::read(db).unwrap();
+    let mut unread = whole.clone();
+    let at = usize::try_from((page - 1) * size).unwrap();
+    unread[at..at + usize::try_from(size).unwrap()].fill(0);
+    fs::write(db, unread).unwrap();
+    whole
 }
 
 /// When no build or feed run was interrupted, opening the state, refreshing the definitions and the
