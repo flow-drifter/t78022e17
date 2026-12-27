@@ -710,6 +710,43 @@ async fn skipped_server_tried_last_when_the_others_fail() {
     assert_eq!(ips, ["192.0.2.1", "192.0.2.2", "192.0.2.2", "192.0.2.1"]);
 }
 
+/// A name whose own servers are silent gets no answer from a working server either. That isn't the
+/// provider's failure if one of its servers still answers about the root.
+#[tokio::test(start_paused = true)]
+async fn a_name_without_an_answer_is_not_the_servers_failure() {
+    let root = Msg::response(0, ".", 1, 0).build();
+    // The servers that work, and how many questions a name takes.
+    for (alive, asked) in [
+        (&["192.0.2.1", "192.0.2.2"][..], 3),
+        (&["192.0.2.2"], 4),
+        (&[], 4),
+    ] {
+        let root = root.clone();
+        let dns = MockDns::new(move |s: &DnsServer, q| {
+            // The question name of the root is one zero byte.
+            if alive.contains(&s.ip.to_string().as_str()) && q.get(12) == Some(&0) {
+                Ok(with_id(&root, q))
+            } else {
+                Err(DnsClientError::Timeout)
+            }
+        });
+        let cfg = json!({"transport": "tcp", "servers": [{"ip": "192.0.2.1"}, {"ip": "192.0.2.2"}]});
+        let c = ctx(dns.clone());
+        match Module.lookup(&c, &cfg, "silent.example").await {
+            Err(LookupError::Other(e)) if !alive.is_empty() => {
+                assert!(e.to_string().contains(&format!("({}", alive[0])), "{e}");
+            }
+            Err(LookupError::Failed(_)) if alive.is_empty() => {}
+            other => panic!("{alive:?}: {other:?}"),
+        }
+        assert_eq!(dns.sent().len(), asked, "{alive:?}");
+        // The one that answered isn't skipped: the next name goes to it first.
+        drop(Module.lookup(&c, &cfg, "next.example").await);
+        let first = dns.sent()[asked].0.ip.to_string();
+        assert_eq!(first, *alive.first().unwrap_or(&"192.0.2.1"));
+    }
+}
+
 /// providers.md §5 Transport: a truncated answer over a stream (TCP, DoT, DoH, or the TCP retry
 /// of a truncated UDP answer) is not a valid answer: the next server is tried.
 #[tokio::test]

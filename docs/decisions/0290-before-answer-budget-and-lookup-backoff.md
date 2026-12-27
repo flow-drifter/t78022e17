@@ -50,7 +50,9 @@ Each `LookupClient` reports an explicit runtime state (`LookupClientState`) alon
   the circuit breaker for `breaker.open_s`, then allow `breaker.half_open` probe calls to close it.
   An answer that is unusable for what the looked-up domain publishes (such as nine aliases in a
   row, or more records than fit a message) isn't a failure of the provider: the next server is
-  asked, and without a verdict the lookup ends as an error for that name alone.
+  asked, and without a verdict the lookup ends as an error for that name alone. The same goes for
+  a name that no DNS server answers in time, as its own servers may be silent: if a server that
+  timed out answers a question about the root, the provider works.
 - **`invalid_credentials`**: triggered by HTTP `401` or an unresolved `${secret:...}` reference.
   - Kept strictly separate from throttling/rate-limiting (`rate_limited` / `refused`): Core raises
     `lookup_provider_auth_failed:{id}` immediately rather than waiting for `lookup_provider_down`.
