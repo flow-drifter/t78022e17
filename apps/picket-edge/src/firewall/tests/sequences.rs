@@ -14,6 +14,8 @@
 
 use super::*;
 
+use std::collections::HashSet;
+
 use futures_util::FutureExt as _;
 use futures_util::future::BoxFuture;
 
@@ -92,6 +94,8 @@ struct World {
     lossy: bool,
     /// An op was lost or refused: a reconcile follows once the queue has drained.
     lost: bool,
+    /// The keys an answer's own `ensure` changed in the kernel with its reply lost.
+    unanswered: HashSet<FwKey>,
     steps: Vec<String>,
 }
 
@@ -112,6 +116,7 @@ impl World {
             dump: None,
             lossy,
             lost: false,
+            unanswered: HashSet::new(),
             steps: Vec::new(),
         };
         for (ip, mac) in ADDRESSES.iter().zip(DEVICES) {
@@ -323,6 +328,9 @@ impl World {
             while let Some(op) = held.pop_front() {
                 for op in self.sent(op, &mut held) {
                     self.reaches_the_kernel(&op);
+                    if op.record.is_some() {
+                        self.unanswered.insert(op.key);
+                    }
                     self.c.complete(op, &OpResult::Unreachable);
                 }
             }
@@ -411,23 +419,25 @@ impl World {
             self.reconcile_step();
             self.reconcile_step();
             self.apply(usize::MAX);
-            // What was lost within this second and leaves nothing open that shouldn't be waits for
-            // the next reconcile: up to 10 minutes (#2666 item 9). With that fixed, check all here.
-            self.check(false);
-            self.pass(1);
-            self.reconcile_step();
-            self.reconcile_step();
-            self.apply(usize::MAX);
+            let unanswered = std::mem::take(&mut self.unanswered);
+            if !unanswered.is_empty() {
+                self.check(&unanswered);
+                self.pass(1);
+                self.reconcile_step();
+                self.reconcile_step();
+                self.apply(usize::MAX);
+            }
         }
         self.steps.push("settled".into());
         assert!(self.c.inflight().is_empty(), "{:#?}", self.steps);
         assert!(self.asked.iter().all(|a| a.waits.is_none()) && self.granting.is_empty());
         assert_eq!(self.c.shadow().pending_total(), 0, "{:#?}", self.steps);
-        self.check(true);
+        self.check(&HashSet::new());
     }
 
-    /// All of it, or only that nothing is open too long (`whole` is false).
-    fn check(&self, whole: bool) {
+    /// The kernel may still hold the keys of `longer` for longer than the map, but no longer than was
+    /// asked for.
+    fn check(&self, longer: &HashSet<FwKey>) {
         let now = self.c.now_s();
         for (src, dst) in ADDRESSES.iter().flat_map(|a| TARGETS.map(|t| (a, t))) {
             let k = pkey(src, dst);
@@ -445,15 +455,16 @@ impl World {
                 map.saturating_sub(now),
                 self.steps
             );
+            let may_differ = kernel > map && longer.contains(&k);
             assert!(
-                !whole || kernel.abs_diff(map) <= SLACK,
+                may_differ || kernel.abs_diff(map) <= SLACK,
                 "the map is wrong: {what}"
             );
             assert!(
                 kernel <= answers.max(allow).max(now) + SLACK,
                 "open too long: {what}"
             );
-            assert!(!whole || kernel + SLACK >= least, "closed too early: {what}");
+            assert!(kernel + SLACK >= least, "closed too early: {what}");
         }
     }
 }
@@ -464,8 +475,9 @@ async fn any_order_of_changes_leaves_the_kernel_as_the_map() {
     all(0..400, false).await;
 }
 
-/// With them, the reconcile that follows at once closes what must be closed, and the one after it
-/// opens what is missing.
+/// With them, the reconcile that follows at once closes what must be closed and opens what is
+/// missing, also within the second of the last change. Only an answer's own `ensure` whose reply is
+/// lost waits for one a second later (its device asks again).
 #[tokio::test(start_paused = true)]
 async fn any_order_of_changes_and_lost_ops_is_put_right_by_reconciles() {
     all(1000..1400, true).await;
