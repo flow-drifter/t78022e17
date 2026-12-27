@@ -54,7 +54,8 @@
 //!   raises `category_answered` (keyed on the feed, the record's device on its edge and the
 //!   registrable domain) for profiles whose
 //!   `traffic_alerts.feed_categories` include the feed's category: a step's matches are grouped
-//!   by alert key and each key is raised once with their count. A feed the profile only trials
+//!   by alert key and each key is raised once with their count. A listed `0.0.0.0` or `::` in an answer
+//!   raises none: the upstream blocked the name, so the device reached nothing. A feed the profile only trials
 //!   never counts, nor does a record kept only for a trial (`trial_only`), nor one no block bundle
 //!   was asked about: a forward zone's or local name, or one a temporary allow or an allow bundle
 //!   let through ([`super::trial::eligible`]).
@@ -63,14 +64,17 @@
 //! record never race.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, hash_map};
+use std::net::IpAddr;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::Duration;
 
 use jiff::{SignedDuration, Timestamp};
+use picket_api::edge_config::{BlockResponse, BlockResponseType};
 use picket_api::logs::Stage;
 use picket_rules::badfilter::cancels;
 use picket_rules::exclusion::is_local_exception;
+use picket_rules::ip::canonical_ip;
 use picket_rules::matcher::Role;
 use picket_rules::rule::PatternSpec;
 use picket_rules::{BundleMatcher, Kind, Rule, RuleType};
@@ -174,7 +178,7 @@ pub struct SeenRun {
 /// One `category_answered` key's matches in a step: the first match (shown in the alert: its
 /// device's record, the rule, and the value with the stage it was checked at), the feed's
 /// category, the name the feed marks bad, the device ([`super::evidence::group_of`] on the
-/// record's edge), the matches' count and up to 16 matched addresses.
+/// record's edge), the matches' count and up to 16 matched addresses of servers ([`names_a_server`]).
 struct Group {
     rec: Arc<Rec>,
     run: SeenRun,
@@ -186,6 +190,15 @@ struct Group {
     device: String,
     n: u32,
     ips: BTreeSet<String>,
+}
+
+/// Whether `ip` in an answer tells which server it leads to, so that other answers with it are related.
+/// A loopback address doesn't, nor does the one a profile's blocked replies give (`reply`): the replies
+/// for unrelated names share it.
+fn names_a_server(ip: IpAddr, reply: &BlockResponse) -> bool {
+    let own = reply.kind == BlockResponseType::CustomIp
+        && (reply.ipv4.map(IpAddr::V4) == Some(ip) || reply.ipv6.map(|a| canonical_ip(a.into())) == Some(ip));
+    !own && !ip.is_loopback()
 }
 
 /// A step's matches, aggregated as they are found (core.md §6 retro-match: each match counts in
@@ -219,6 +232,10 @@ impl Tally {
             .per_run
             .entry((run.feed.clone(), run.at.as_millisecond()))
             .or_insert(0) += 1;
+        // An upstream that blocks a name answers with these: the device reached nothing.
+        if matches!(value, Value::Ip(ip) if picket_api::is_unspecified(*ip)) {
+            return;
+        }
         let Some(profile) = rec.profile.as_deref().and_then(|p| model.profiles.get(p)) else {
             return;
         };
@@ -278,10 +295,11 @@ impl Tally {
             }
         };
         g.n = g.n.saturating_add(1);
-        if let Some(ip) = ip
+        if let Some(ip) = ip.map(canonical_ip)
             && g.ips.len() < 16
+            && names_a_server(ip, &profile.edge.block_response)
         {
-            g.ips.insert(picket_rules::ip::canonical_ip(ip).to_string());
+            g.ips.insert(ip.to_string());
         }
     }
 }
