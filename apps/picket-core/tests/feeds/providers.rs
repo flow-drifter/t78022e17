@@ -1824,6 +1824,83 @@ async fn a_selection_edit_after_a_failed_walk_lists_again_at_once() {
     .await;
 }
 
+/// A walk that can't finish raises `feed_provider_listing_incomplete` also while a selected file
+/// of the stored listing has a detected format but no feed, here past the provider's cap.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_past_the_cap_does_not_hide_an_unfinished_listing() {
+    const KEY: &str = "feed_provider_listing_incomplete:w";
+    const FILES: &[(&str, &str)] = &[
+        ("a.txt", "||a.example^\n||b.example^\n||c.example^\n"),
+        ("b.txt", "||d.example^\n||e.example^\n||f.example^\n"),
+    ];
+    let (srv, repo) = github::fake().await;
+    repo.lock().unwrap().set(1, FILES);
+    let c = core_with(Some(&srv), Some(json!({"feeds": {"max_per_provider": 1}}))).await;
+    let (st, v) = post(
+        &c,
+        "/feed-providers",
+        json!({"id": "w", "name": "W", "module": "github", "config": {"owner": "o", "repo": "r"},
+               "files": [{"match": "**/*.txt"}]}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_until("the feed under the cap", || async {
+        c.state.feeds.provider_feeds("w").len() == 1
+    })
+    .await;
+    settle(&c, "w").await;
+    let detected = async || {
+        q_i64(
+            &c,
+            "SELECT count(*) FROM feed_provider_file_formats WHERE provider_id = ?1 AND outcome = 'detected'",
+            "w",
+        )
+        .await
+    };
+    let check = async || {
+        let checks = async || {
+            q_i64(
+                &c,
+                "SELECT count(*) FROM feed_provider_checks WHERE provider_id = ?1",
+                "w",
+            )
+            .await
+        };
+        let before = checks().await;
+        check_provider(&c, "w").await;
+        wait_until("the check", || async { checks().await > before }).await;
+        settle(&c, "w").await;
+    };
+    // The next check probes the file past the cap: a format, no feed.
+    check().await;
+    assert_eq!(detected().await, 2);
+    assert_eq!(c.state.feeds.provider_feeds("w").len(), 1);
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(2, FILES);
+        r.truncated = true;
+    }
+    srv.clear();
+    check().await;
+    let walked = srv
+        .seen()
+        .iter()
+        .filter(|s| s.path.contains("/git/trees/"))
+        .count();
+    assert!(walked >= 50, "the walk ran out of its budget: {walked} requests");
+    assert_eq!(alert_state(&c, KEY).await.as_deref(), Some("open"));
+    // The stored listing's selection is applied again by the next check: no listing finished.
+    check().await;
+    assert_eq!(alert_state(&c, KEY).await.as_deref(), Some("open"));
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(3, FILES);
+        r.truncated = false;
+    }
+    check().await;
+    assert_eq!(alert_state(&c, KEY).await.as_deref(), Some("resolved"));
+}
+
 /// Z2 (feeds.md §3: `files` and `exclude` edits apply at once; providers.md §2): a provider
 /// keeps an older head's whole listing while a walk at the new head couldn't finish (its retry
 /// delay running). A selection edit then ends that delay, so the next check walks the new head
