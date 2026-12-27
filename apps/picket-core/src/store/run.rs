@@ -1143,6 +1143,10 @@ pub struct Plan {
     pub wrong_after: i64,
 }
 
+/// What a rule's conditions count at least. A build keeps an entry of some 135 bytes for each name with a
+/// condition, however short that is, and it adds up over the feeds of a bundle.
+const MIN_CONDITION_BYTES: u64 = 8;
+
 /// What a feed's DNS and IP entries ask of a build, which holds them in memory.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Load {
@@ -1154,7 +1158,8 @@ pub struct Load {
     /// expressions and the `$badfilter` rules for names and patterns
     /// ([`crate::entries::Special::Patterns`]).
     pub pattern_bytes: u64,
-    /// Bytes of the rules' conditions ([`record::condition_bytes`]): the names, clients and tags they list.
+    /// Bytes of the rules' conditions ([`record::condition_bytes`]): the names, clients and tags they
+    /// list, at least [`MIN_CONDITION_BYTES`] for each rule.
     pub condition_bytes: u64,
     /// The most names, record types, clients and tags in the conditions of rules that one lookup goes through:
     /// those at one key, or for patterns of one [`feed_group`]. With the line of one.
@@ -1506,8 +1511,10 @@ impl Join {
         if plain {
             return;
         }
-        let conditions = record::condition_bytes(&rec.value_json) as u64;
-        self.ch.load.condition_bytes += conditions;
+        let conditions = record::condition_bytes(&rec.value_json);
+        if let Some(bytes) = conditions {
+            self.ch.load.condition_bytes += (bytes as u64).max(MIN_CONDITION_BYTES);
+        }
         if rec.kind != Kind::Badfilter {
             self.at_key.work.targets += 1;
             self.copied(self.at_key.work.suppressors);
@@ -1516,7 +1523,7 @@ impl Join {
         let within = self.ch.load.condition_bytes <= MAX_CONDITION_BYTES
             && self.ch.load.pattern_bytes <= MAX_PATTERN_BYTES;
         let answers = rec.allows() && record::has_dnsrewrite(&rec.value_json);
-        if within && (conditions > 0 || answers) {
+        if within && (conditions.is_some() || answers) {
             self.lookup_work(rec);
         }
     }
@@ -2347,7 +2354,12 @@ mod tests {
                     let ip = rule_type == RuleType::Ip;
                     let sect = Sect::of(rule_type, kind, r.ident.3, &r.ident.4, ip);
                     ch.load.addresses += u64::from(ip);
-                    ch.load.condition_bytes += record::condition_bytes(&r.ident.4) as u64;
+                    // `$dnstype=A|AAAA` lists three bytes.
+                    ch.load.condition_bytes += match record::condition_bytes(&r.ident.4) {
+                        None => 0,
+                        Some(0..8) => 8,
+                        Some(n) => n as u64,
+                    };
                     *keys.entry((sect.index(), &r.ident.2)).or_default() += 1;
                     if kind.is_pattern() || (kind == Kind::Badfilter && !ip) {
                         ch.load.pattern_bytes += (r.ident.2.len() + r.ident.4.len()) as u64;
