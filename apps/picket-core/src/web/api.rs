@@ -668,14 +668,14 @@ pub struct EdgeView {
 
 async fn edge_views(s: &SharedState) -> ApiResult<Vec<(String, EdgeView)>> {
     let m = s.config.model().await?;
-    let now = s.clock.now();
     let statuses: BTreeMap<String, StatusSummary> = crate::edges::statuses(s)
         .await?
         .into_iter()
         .map(|mut st| {
             // A-51: when `edge_offline`'s delay started, as the watcher counts it.
             let created = m.edges.get(&st.edge).and_then(|e| e.created_at.as_deref());
-            let (since, after) = crate::edges::status::offline_accounting(s, &st.edge, created, now);
+            let (since, after) = crate::edges::status::offline_accounting(s, &st.edge, created);
+            st.online = since.is_none();
             st.offline_since = since.map(|t| crate::util::ts(&t));
             st.alert_after_s = after;
             (st.edge.clone(), st)

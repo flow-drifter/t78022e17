@@ -211,7 +211,7 @@ pub async fn watched(
     };
     for (id, def) in &model.edges {
         let created = def.created_at.as_deref();
-        let (offline_since, after) = crate::edges::status::offline_accounting(s, id, created, now);
+        let (offline_since, after) = crate::edges::status::offline_accounting(s, id, created);
         if let Some(since) = offline_since {
             push("edge_offline", id, None, since, after);
         }
