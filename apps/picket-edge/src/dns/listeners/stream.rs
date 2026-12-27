@@ -32,7 +32,7 @@ use bytes::{Buf, BytesMut};
 use socket2::{Domain, Protocol, Socket, Type};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 
 use picket_api::logs::Proto;
 
@@ -345,7 +345,10 @@ pub async fn serve_stream<S>(
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
     let (mut rd, mut wr) = tokio::io::split(io);
-    let (tx, mut rx) = mpsc::channel::<(Vec<u8>, pipeline::Delivery)>(MAX_PIPELINE);
+    // A reply brings its query's place in the connection's pipeline: while replies wait for a client that
+    // reads slowly, at most [`MAX_PIPELINE`] are read ahead, or a long pipeline would go over the usual limit
+    // of its device.
+    let (tx, mut rx) = mpsc::channel::<(Vec<u8>, pipeline::Delivery, OwnedSemaphorePermit)>(MAX_PIPELINE);
     let progress = Arc::new(Progress::new());
     let wrote = Arc::clone(&progress);
     let pool = Arc::new(super::BufPool::new(CONN_POOL));
@@ -353,7 +356,7 @@ pub async fn serve_stream<S>(
     let mut writer = tokio::spawn(async move {
         // One frame buffer for the connection's life: no allocation per reply once warm.
         let mut frame = Vec::with_capacity(514);
-        while let Some((r, mut delivery)) = rx.recv().await {
+        while let Some((r, mut delivery, place)) = rx.recv().await {
             // No profile for this client: the connection ends without a reply.
             if r.is_empty() {
                 return;
@@ -368,6 +371,7 @@ pub async fn serve_stream<S>(
             frame.extend_from_slice(&len.to_be_bytes());
             frame.extend_from_slice(&r);
             delivery.begin();
+            drop(place);
             let w = tokio::time::timeout(WRITE_TIMEOUT, async {
                 wr.write_all(&frame).await?;
                 wr.flush().await
@@ -419,7 +423,6 @@ pub async fn serve_stream<S>(
             let named = named.clone();
             let pool = Arc::clone(&pool);
             tokio::spawn(async move {
-                let _permit = permit;
                 let mut delivery = pipeline::Delivery::default();
                 let out = pipeline::serve_observed(
                     &edge,
@@ -446,7 +449,7 @@ pub async fn serve_stream<S>(
                 // The writer settles a reply it takes; anything else settles as `owed` drops.
                 let reply = if out.close { Some(Vec::new()) } else { out.reply };
                 if let Some(r) = reply
-                    && tx.send((r, delivery)).await.is_ok()
+                    && tx.send((r, delivery, permit)).await.is_ok()
                 {
                     owed.handed_over();
                 }
