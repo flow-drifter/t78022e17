@@ -360,6 +360,12 @@ impl DownloadModule for Module {
         origin_scope(cfg.get("url").and_then(Value::as_str).unwrap_or_default())
     }
 
+    /// One at a time: an answer at the limits takes most of a gigabyte to read. The others wait for
+    /// it until its deadline; other modules don't.
+    fn max_concurrent(&self) -> usize {
+        1
+    }
+
     /// It writes `plain` lists.
     fn formats(&self) -> &'static [FeedFormat] {
         &[FeedFormat::Plain]

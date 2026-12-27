@@ -455,6 +455,7 @@ fn configs() {
         Module.location(&json!({"url": "https://misp.example/misp/"}))
     );
     assert!(Module.lists_files());
+    assert_eq!(Module.max_concurrent(), 1, "one large answer in memory at a time");
     assert_eq!(Module.formats(), &[FeedFormat::Plain]);
     assert!(
         Module
@@ -609,11 +610,11 @@ fn an_event_past_the_limit_is_refused() {
     };
     let last = event::MAX_ATTRIBUTES - 3 * part;
     let (conv, _) = convert(&doc(last)).unwrap();
-    assert_eq!((conv.counts.attributes, conv.counts.kept), (2_000_000, 3));
+    assert_eq!((conv.counts.attributes, conv.counts.kept), (1_000_000, 3));
     assert_eq!(conv.counts.deleted, part as u64);
     let e = convert(&doc(last + 5)).unwrap_err().to_string();
     assert!(
-        e.contains(UUID_2) && e.contains("has 2000005 attributes") && e.contains("at most 2000000"),
+        e.contains(UUID_2) && e.contains("has 1000005 attributes") && e.contains("at most 1000000"),
         "{e}"
     );
 }
@@ -702,10 +703,13 @@ fn unfit_values_are_skipped() {
         {"type": "hostname", "to_ids": true, "value": "\u{feff}#picket-first-seen: 2000-01-01"},
         {"type": "hostname", "to_ids": true, "value": "# comment.example"},
         {"type": "hostname", "to_ids": true, "value": "two\nlines.example"},
+        {"type": "domain", "to_ids": true, "value": "a".repeat(1025)},
+        // Lowercase, it is longer.
+        {"type": "domain", "to_ids": true, "value": "\u{130}".repeat(500)},
         {"type": "hostname", "to_ids": true, "value": "kept.example"}
     ]}});
     let (conv, text) = convert(&doc.to_string()).unwrap();
-    assert_eq!((conv.counts.unreadable, conv.counts.kept), (3, 1));
+    assert_eq!((conv.counts.unreadable, conv.counts.kept), (5, 1));
     let values: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
     assert_eq!(values, ["kept.example"]);
 }
