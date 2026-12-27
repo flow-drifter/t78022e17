@@ -847,6 +847,7 @@ pub fn keep(
         .ok_or_else(|| RenderError::UnknownEdge(edge_id.into()))?;
     let mut config = config;
     withdraw_networks(&mut config, state);
+    follow_core(&model.settings, &mut config, state);
     withdraw_ended_trials(model, &mut config, &mut targets.bundles);
     clear_lookups(model, &mut config, &mut targets.verdict_sets);
     // Keep the controller in a held config in sync with the controller in force:
@@ -881,6 +882,31 @@ pub fn keep(
         (_, None) => {}
     }
     finish(edge, config, targets, state)
+}
+
+/// Takes the LAN CA's new root into `cfg` (a held one), at which its edge asks for new certificates, and
+/// core's addresses with the link to its console. Each only while the names are still the same: core signs for the edges' present name,
+/// and the edge goes on answering to the one it has.
+pub(super) fn follow_core(
+    settings: &crate::settings::Settings,
+    cfg: &mut EdgeConfig,
+    state: &EdgeState,
+) -> bool {
+    let mut changed = false;
+    let name = settings.edge_dns.tls_name();
+    let mut encrypted = cfg.listeners.iter().filter(|l| l.id != DNS_LISTENER);
+    if cfg.lanca_root != state.lanca_root && encrypted.all(|l| l.name == name) {
+        cfg.lanca_root.clone_from(&state.lanca_root);
+        changed = true;
+    }
+    let addresses = core_addresses(&settings.web, state);
+    if !addresses.is_empty() && cfg.core.names == settings.web_names() {
+        let before = (cfg.core.addresses.clone(), cfg.core_ui.clone());
+        cfg.core.addresses = addresses;
+        cfg.core_ui = core_ui_of(&settings.web, state.web_listener, &cfg.core);
+        changed |= before != (cfg.core.addresses.clone(), cfg.core_ui.clone());
+    }
+    changed
 }
 
 /// The addresses an edge gives for core's names: `web.addresses`, or those of core's own on one of
@@ -2199,6 +2225,31 @@ mod tests {
         );
         assert!(r2.manifest.release.is_none());
         assert!(render(&model(), "nope", &s2).is_err());
+    }
+
+    /// A held config names the LAN CA's new root and core's new address, or its edge would go on with
+    /// certificates that devices no longer trust and an address that core has left; not under another name,
+    /// which its certificates would be for.
+    #[test]
+    fn a_held_config_follows_the_lan_ca_and_core() {
+        let (mut m, mut s) = (model(), state());
+        let root = |c: &str| Some(format!("SHA256:{}", c.repeat(32)));
+        s.lanca_root = root("ab");
+        s.core_ips = vec!["192.0.2.5".parse().unwrap()];
+        let old = render(&m, "e-01", &s).unwrap();
+        assert_eq!(old.config.core.addresses, s.core_ips);
+        s.lanca_root = root("cd");
+        s.core_ips = vec!["192.0.2.6".parse().unwrap()];
+        let held = |m: &Model| keep(m, "e-01", old.config.clone(), Targets::default(), &s).unwrap();
+        let mut expected = old.config.clone();
+        expected.lanca_root.clone_from(&s.lanca_root);
+        expected.core.addresses.clone_from(&s.core_ips);
+        expected.core_ui = render(&m, "e-01", &s).unwrap().config.core_ui;
+        assert_eq!(held(&m).config, expected);
+
+        m.settings.edge_dns.name = "dns.other.example".into();
+        m.settings.web.names = vec!["picket.other.example".into()];
+        assert_eq!(held(&m).config, old.config);
     }
 
     /// #2518: "Clear cache" reaches an edge whose config is held.

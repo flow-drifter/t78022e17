@@ -1291,6 +1291,24 @@ async fn too_many_secrets_hold_one_edge_and_the_others_still_converge() {
         assert_eq!(decision.held.map(|h| h.reason), Some(HeldReason::TooLarge));
         assert_eq!(served.unwrap().config.name_reader, on);
     }
+    // So does a new LAN CA root: the edge asks for new certificates by it.
+    let served = c.state.edges.publisher.served(&a.id).0.unwrap();
+    let old = c.state.lanca.load().fingerprint();
+    let r = ui(&c, Method::POST, "/lanca/rotate")
+        .json(&json!({"rotate_from": old}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (now, decision) = c.state.edges.publisher.served(&a.id);
+    assert_eq!(decision.held.map(|h| h.reason), Some(HeldReason::TooLarge));
+    let now = now.unwrap();
+    let root = c.state.lanca.load().fingerprint();
+    assert_ne!(root, old);
+    assert_eq!(now.config.lanca_root, Some(root));
+    assert_ne!(now.config_id, served.config_id, "the edge fetches it");
+    assert_eq!(now.config.lookup_providers, served.config.lookup_providers);
     // edge-b, which reported no key (nothing to seal), runs the new configuration.
     let (served_b, decision_b) = c.state.edges.publisher.served(&b.id);
     assert_eq!(decision_b.held, None);

@@ -95,6 +95,10 @@ back once the edge is sent the current assignment and the held policy has the ne
 every one that a client's group or a device's tag gives. Otherwise it waits for the new policy, as
 redirecting clients whose profile the edge lacks would stop their DNS.
 
+The LAN CA's root and core's addresses, with the link to its console, follow during a hold too, each only
+while the names in the held policy are the present ones. Core signs an edge's certificate for the present
+name, which listeners with another one couldn't use. After a change of name both wait for the new policy.
+
 When the previous policy cannot be served, or a first policy is held back, core can send
 a release-only response at the same authenticated URL. It contains
 `config: null`, `release` (null withdraws an offer), `requests.install_now` and any pending
