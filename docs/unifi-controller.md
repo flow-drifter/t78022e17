@@ -30,9 +30,9 @@ of that object, including other applications.
    [Administrator DoH/DoT bypass rules](unifi-dns-redirection.md#administrator-dohdot-bypass-rules).
    The same section covers routing those groups through an outbound proxy instead.
 3. Create an API key with an account that administers Network, and save it in
-   Picket’s secret store. After its name and key, adding an edge asks for the console URL and
-   this API key; the same form is on the **UniFi** tab of the gateway's page afterwards. There is
-   no site to choose: the edge reads the controller's one site.
+   Picket’s secret store. Then open the gateway in **UniFi Devices**. On its **Settings** tab, under
+   **UniFi controller**, enter the console URL and choose this API key; approving a gateway doesn't
+   ask for them. There is no site to choose: the edge reads the controller's one site.
 
    Picket needs that role to change group membership, tags and DNS redirects.
    A view-only key is refused like a wrong one: the edge reports the condition
@@ -42,10 +42,10 @@ of that object, including other applications.
    SHA-256 fingerprint for a specific certificate. Check the fingerprint
    independently. After certificate replacement, verify the new fingerprint
    before updating it.
-5. Confirm the reported site, controller status, permissions and last
-   successful read on the **UniFi** tab of the gateway's page, which opens after the first
-   complete read. Expect DNS to be refused until a valid assignment grants access. Plan this
-   change with local management access available.
+5. Under **UniFi controller** on the **Overview** tab of the gateway's page, check the site and the
+   last complete read, and that there is no warning about a failed read or unavailable capabilities.
+   Expect DNS to be refused until a valid assignment grants access. Plan this change with local
+   management access available.
 6. In **Networks**, select the edge, assign an ordinary DNS profile and
    preview the effect before saving. Add named profiles only where needed.
    As soon as the edge connects with write authority, Picket arms zone-wide UniFi firewall policies
