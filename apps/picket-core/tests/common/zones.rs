@@ -832,6 +832,16 @@ impl World {
         self.answer_message(qname, qtype).to_vec().unwrap()
     }
 
+    /// An answer without its RRSIG records and with an address that no zone has.
+    pub fn forged(&self, qname: &Name) -> Vec<u8> {
+        let mut m = self.answer_message(qname, RecordType::A);
+        m.answers.retain(|r| r.record_type() == RecordType::A);
+        for r in &mut m.answers {
+            r.data = RData::A(A(Ipv4Addr::new(203, 0, 113, 99)));
+        }
+        m.to_vec().unwrap()
+    }
+
     /// An answer with its RRSIG records taken out (a signed zone's answer stripped).
     pub fn stripped(&self, qname: &Name, qtype: RecordType) -> Vec<u8> {
         let mut m = self.answer_message(qname, qtype);

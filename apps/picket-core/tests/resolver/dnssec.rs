@@ -254,12 +254,7 @@ async fn logged_answers_are_validated_as_the_edge_got_them() {
         w.answer(&name("www.unsigned.test."), RecordType::A),
         at,
     ));
-    lines.extend(s.logged(
-        "mail.test",
-        "A",
-        w.stripped(&name("mail.test."), RecordType::A),
-        at,
-    ));
+    lines.extend(s.logged("mail.test", "A", w.forged(&name("mail.test.")), at));
     lines.extend(s.logged(
         "www.expired.test",
         "A",
@@ -322,7 +317,7 @@ async fn logged_answers_are_validated_as_the_edge_got_them() {
     let stripped = s.results("mail.test").await;
     assert_eq!(
         stripped[0].0, "bogus",
-        "a signed zone's answer without signatures: {stripped:?}"
+        "a signed zone's changed answer without signatures: {stripped:?}"
     );
     assert_eq!(stripped[0].1["ede"], json!(10), "{stripped:?}");
     let expired = s.results("www.expired.test").await;
@@ -1937,6 +1932,183 @@ async fn a_signed_zone_below_an_insecure_one_is_insecure() {
     assert_eq!(got[0].0, "bogus", "a DS for another key");
 }
 
+/// Issue #2632: a logged answer that came without its signature is Secure when one that comes on asking again
+/// fits its records and holds now. Nothing else of the fresh reply counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_logged_answer_gets_the_signature_it_came_without() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let mut w = Arc::into_inner(World::standard()).unwrap();
+    let a = |n: u8| RData::A(A(Ipv4Addr::new(192, 0, 2, n)));
+    let test = w.zones.iter_mut().find(|z| z.apex == name("test.")).unwrap();
+    test.records
+        .extend([10, 20].map(|n| Record::from_rdata(name("set.test."), 300, a(n))));
+    let w = Arc::new(w);
+    // How many of the fresh replies come without a signature or fail, and how often Core then asks.
+    let never = usize::MAX;
+    for (what, qname, addresses, unsigned, failed, want, asked) in [
+        ("one that comes", "set.test", vec![10, 20], 0, 0, "secure", 1),
+        ("one that comes late", "set.test", vec![20, 10], 2, 0, "secure", 3),
+        (
+            "one that comes after a failure",
+            "set.test",
+            vec![10, 20],
+            0,
+            1,
+            "secure",
+            2,
+        ),
+        (
+            "one that never comes",
+            "set.test",
+            vec![10, 20],
+            never,
+            0,
+            "bogus",
+            3,
+        ),
+        ("a changed address", "set.test", vec![10, 21], 0, 0, "bogus", 3),
+        ("another set", "set.test", vec![30, 40], 0, 0, "bogus", 3),
+        ("a part of the set", "set.test", vec![10], 0, 0, "bogus", 3),
+        ("an expired one", "www.past.test", vec![6], 0, 0, "bogus", 3),
+    ] {
+        let s = Setup::new(None).await;
+        s.c.state.dnssec.set_trust_anchors(w.anchors());
+        let count = Arc::new(AtomicUsize::new(0));
+        let sent = count.clone();
+        let chain: Rewrite = Arc::new(move |_, t, m| {
+            if t != RecordType::A {
+                return;
+            }
+            let n = sent.fetch_add(1, Ordering::SeqCst);
+            if n < failed {
+                m.answers.clear();
+                m.metadata.response_code = ResponseCode::ServFail;
+            } else if n < unsigned {
+                m.answers.retain(|r| r.record_type() != RecordType::RRSIG);
+            }
+        });
+        s.c.state
+            .dnssec
+            .set_resolver(Arc::new(Changed(ZoneResolver(w.clone()), chain)));
+        let owner = name(&format!("{qname}."));
+        let mut m = w.answer_message(&owner, RecordType::A);
+        m.answers = addresses
+            .iter()
+            .map(|n| Record::from_rdata(owner.clone(), 300, a(*n)))
+            .collect();
+        s.post(s.logged(qname, "A", m.to_vec().unwrap(), s.c.state.clock.now()))
+            .await;
+        s.run().await;
+        let results = s.results(qname).await;
+        assert_eq!(results[0].0, want, "{what}: {}", results[0].1);
+        if want == "bogus" {
+            assert_eq!(results[0].1["ede"], json!(10), "{what}: as it was logged");
+        }
+        assert_eq!(count.load(Ordering::SeqCst), asked, "{what}");
+    }
+
+    // Several sets, and the time a signature is judged at.
+    let mut w = Arc::into_inner(World::standard()).unwrap();
+    let mut add = |zone: &str, owner: &str, data: RData| {
+        let z = w.zones.iter_mut().find(|z| z.apex == name(zone)).unwrap();
+        z.records.push(Record::from_rdata(name(owner), 300, data));
+    };
+    add(
+        "test.",
+        "to-other.test.",
+        RData::CNAME(CNAME(name("other.test."))),
+    );
+    // Signed since half an hour ago.
+    add("late.test.", "www.late.test.", a(7));
+    let to = RData::CNAME(CNAME(name("www.late.test.")));
+    add("late.test.", "to-www.late.test.", to);
+    let w = Arc::new(w);
+    let strip = |m: &mut Message, of: &[RecordType]| {
+        m.answers.retain(|r| {
+            !matches!(&r.data, RData::DNSSEC(hickory_proto::dnssec::rdata::DNSSECRData::RRSIG(g))
+                if of.contains(&g.input().type_covered))
+        });
+    };
+    let answer = |qname: &str, t: RecordType, of: &[RecordType]| {
+        let mut m = w.answer_message(&name(&format!("{qname}.")), t);
+        strip(&mut m, of);
+        m
+    };
+    let mut other_ds = answer("to-other.test", RecordType::DS, &[RecordType::DS]);
+    let i = other_ds
+        .answers
+        .iter()
+        .position(|r| r.record_type() == RecordType::DS)
+        .unwrap();
+    other_ds.answers[i].data = w.signed_ds(&name("other.test."))[0].data.clone();
+    let (ago, both) = (
+        jiff::SignedDuration::from_mins(60),
+        [RecordType::CNAME, RecordType::A],
+    );
+    let cases = [
+        (
+            "the end of an alias",
+            "alias-www.test",
+            answer("alias-www.test", RecordType::A, &both[1..]),
+            None,
+            "secure",
+        ),
+        (
+            "an alias and its end",
+            "alias-www.test",
+            answer("alias-www.test", RecordType::A, &both),
+            None,
+            "secure",
+        ),
+        (
+            "a DS behind an alias",
+            "to-other.test",
+            answer("to-other.test", RecordType::DS, &[RecordType::DS]),
+            None,
+            "secure",
+        ),
+        (
+            "a changed DS behind an alias",
+            "to-other.test",
+            other_ds,
+            None,
+            "bogus",
+        ),
+        (
+            "one that holds now, not then",
+            "www.late.test",
+            answer("www.late.test", RecordType::A, &both),
+            Some(ago),
+            "secure",
+        ),
+        (
+            "an alias whose own signature didn't hold then",
+            "to-www.late.test",
+            answer("to-www.late.test", RecordType::A, &both[1..]),
+            Some(ago),
+            "bogus",
+        ),
+    ];
+    let s = Setup::new(None).await;
+    s.c.state.dnssec.set_trust_anchors(w.anchors());
+    s.c.state.dnssec.set_resolver(Arc::new(ZoneResolver(w.clone())));
+    let (mut lines, mut ids) = (vec![], vec![]);
+    for (_, qname, m, at, _) in &cases {
+        let (line, id) = s.answer(&m.to_vec().unwrap());
+        let held = Some((id.as_str(), s.c.state.clock.now() - at.unwrap_or_default()));
+        let qtype = m.queries[0].query_type().to_string();
+        lines.push(line);
+        lines.push(s.q(qname, &qtype, "NOERROR", "allow", held, &[], json!({})));
+        ids.push(id);
+    }
+    s.post(lines).await;
+    s.run().await;
+    for ((what, _, _, _, want), id) in cases.iter().zip(&ids) {
+        let (got, detail) = s.result_of(id).await;
+        assert_eq!(got, *want, "{what}: {detail}");
+    }
+}
+
 /// Serves a world, but its first `empty` replies for one name and type are NOERROR with nothing in them.
 struct EmptyAtFirst {
     world: ZoneResolver,
@@ -3032,7 +3204,7 @@ async fn insecure_delegations_that_hickory_misses_are_insecure() {
         })
     };
     let signed = |n: &str| w.answer(&name(n), RecordType::A);
-    let stripped = |n: &str| w.stripped(&name(n), RecordType::A);
+    let forged = |n: &str| w.forged(&name(n));
     for (what, chain, qname, wire, want) in [
         (
             "no NS, no DS",
@@ -3045,14 +3217,14 @@ async fn insecure_delegations_that_hickory_misses_are_insecure() {
             "no NS, a DS",
             no_ns.clone(),
             "www.other.test",
-            stripped("www.other.test."),
+            forged("www.other.test."),
             "bogus",
         ),
         (
             "no NS, no zone",
             no_ns.clone(),
             "www.test",
-            stripped("www.test."),
+            forged("www.test."),
             "bogus",
         ),
         (
@@ -3066,14 +3238,14 @@ async fn insecure_delegations_that_hickory_misses_are_insecure() {
             "an empty NS reply, a DS",
             empty_ns.clone(),
             "www.other.test",
-            stripped("www.other.test."),
+            forged("www.other.test."),
             "bogus",
         ),
         (
             "an empty NS reply, no zone",
             empty_ns.clone(),
             "www.test",
-            stripped("www.test."),
+            forged("www.test."),
             "bogus",
         ),
         (
@@ -3094,42 +3266,42 @@ async fn insecure_delegations_that_hickory_misses_are_insecure() {
             "an alias for NS, a DS",
             alias_ns.clone(),
             "www.other.test",
-            stripped("www.other.test."),
+            forged("www.other.test."),
             "bogus",
         ),
         (
             "an empty NXDOMAIN for NS, a DS",
             nx_ns,
             "www.other.test",
-            stripped("www.other.test."),
+            forged("www.other.test."),
             "bogus",
         ),
         (
             "an alias for NS, no zone",
             alias_ns.clone(),
             "www.test",
-            stripped("www.test."),
+            forged("www.test."),
             "bogus",
         ),
         (
             "another delegation's proof for the DS",
             replayed(false),
             "www.other.test",
-            stripped("www.other.test."),
+            forged("www.other.test."),
             "bogus",
         ),
         (
             "another delegation's proof, renamed",
             replayed(true),
             "www.other.test",
-            stripped("www.other.test."),
+            forged("www.other.test."),
             "bogus",
         ),
         (
             "an alias for the DS, with its target's proof",
             alias_ds,
             "www.other.test",
-            stripped("www.other.test."),
+            forged("www.other.test."),
             "bogus",
         ),
         (

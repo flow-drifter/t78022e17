@@ -80,6 +80,10 @@ unsigned answer from a validating upstream is Insecure, never a failure; the cro
   the outcome is Bogus or Indeterminate though the answer validated when received; the alert
   carries the validator's proof error and the chain answers it used, so an operator can tell.
   Historical chain data is not kept anywhere.
+  Records that came without their signature (#2632: upstreams sometimes leave one out) are asked for up to
+  three times more, if nothing else is wrong with the answer. A signature that comes then has to fit the logged records and hold at that time; without
+  one the answer is Bogus. That goes for a record at the name or at the end of a CNAME chain, not for a
+  denial, a DNAME or an answer that Core fetched itself.
 - **Fallback** (class `fallback`: the answer is over 4 KiB or missing). Core asks again and validates
   the fresh answer as of now: it says what the name resolves to now, not what the client got.
 - **An upstream SERVFAIL**: core's own query, never retried, tells a bogus name from an

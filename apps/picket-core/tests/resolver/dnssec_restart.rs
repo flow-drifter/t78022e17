@@ -21,7 +21,8 @@ async fn the_dnssec_queue_survives_a_restart_and_drops_what_ages_out() {
     let ts = |t: Timestamp| picket_api::time::format_micros(&t);
     let mut lines = Vec::new();
     for (i, n) in ["www.test", "mail.test"].iter().enumerate() {
-        let wire = world.answer(&name(&format!("{n}.")), RecordType::A);
+        // One without its signature, which core asks for after the restart.
+        let wire = world.stripped(&name(&format!("{n}.")), RecordType::A);
         let (a, id) = common::edge::answer("b0", (i * 2 + 1) as u64, &ts(Timestamp::now()), &wire);
         let mut q = common::edge::query("b0", (i * 2 + 2) as u64, &ts(Timestamp::now()), n, Some(&id));
         q["received_at"] = json!(ts(Timestamp::now()));
