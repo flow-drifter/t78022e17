@@ -595,6 +595,29 @@ function broadScopeLabel(scope: string | undefined): string | undefined {
   return scope ? escapeControl(scope) : undefined;
 }
 
+/** The bundle, the feed and the profile an alert is about, as far as it names them. */
+function RelatedPolicyItems({
+  bundleId,
+  feedId,
+  profileId,
+  go,
+}: Readonly<{ bundleId?: string; feedId?: string; profileId?: string; go: Go }>) {
+  if (!bundleId && !feedId && !profileId) return null;
+  return (
+    <Section title="Related items">
+      {bundleId && (
+        <VerifiedEntityRow kind="bundles" id={bundleId} page="bundles" meta="Bundle" icon={<Layers size={16} />} go={go} />
+      )}
+      {feedId && (
+        <VerifiedEntityRow kind="feeds" id={feedId} page="feeds" meta="Feed" icon={<List size={16} />} go={go} />
+      )}
+      {profileId && (
+        <VerifiedEntityRow kind="profiles" id={profileId} page="profiles" meta="Profile" icon={<Settings size={16} />} go={go} />
+      )}
+    </Section>
+  );
+}
+
 export function BroadRuleSection({
   alert,
   kindInfo,
@@ -642,16 +665,7 @@ export function BroadRuleSection({
         </p>
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
-      {(bundleId || feedId) && (
-        <Section title="Related items">
-          {bundleId && (
-            <VerifiedEntityRow kind="bundles" id={bundleId} page="bundles" meta="Bundle" icon={<Layers size={16} />} go={go} />
-          )}
-          {feedId && (
-            <VerifiedEntityRow kind="feeds" id={feedId} page="feeds" meta="Feed" icon={<List size={16} />} go={go} />
-          )}
-        </Section>
-      )}
+      <RelatedPolicyItems bundleId={bundleId} feedId={feedId} go={go} />
     </>
   );
 }
@@ -1507,16 +1521,7 @@ export function BundleGuardrailSection({
         <BoundedSamples title="Newly added suffixes" items={added} total={addedCount} flagged={flagged} />
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
-      {(bundleId || feedId) && (
-        <Section title="Related items">
-          {bundleId && (
-            <VerifiedEntityRow kind="bundles" id={bundleId} page="bundles" meta="Bundle" icon={<Layers size={16} />} go={go} />
-          )}
-          {feedId && (
-            <VerifiedEntityRow kind="feeds" id={feedId} page="feeds" meta="Feed" icon={<List size={16} />} go={go} />
-          )}
-        </Section>
-      )}
+      <RelatedPolicyItems bundleId={bundleId} feedId={feedId} go={go} />
     </>
   );
 }
@@ -1613,19 +1618,7 @@ export function PossibleOverblockSection({
         )}
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
-      {(bundleId || feedId || profileId) && (
-        <Section title="Related items">
-          {bundleId && (
-            <VerifiedEntityRow kind="bundles" id={bundleId} page="bundles" meta="Bundle" icon={<Layers size={16} />} go={go} />
-          )}
-          {feedId && (
-            <VerifiedEntityRow kind="feeds" id={feedId} page="feeds" meta="Feed" icon={<List size={16} />} go={go} />
-          )}
-          {profileId && (
-            <VerifiedEntityRow kind="profiles" id={profileId} page="profiles" meta="Profile" icon={<Settings size={16} />} go={go} />
-          )}
-        </Section>
-      )}
+      <RelatedPolicyItems bundleId={bundleId} feedId={feedId} profileId={profileId} go={go} />
     </>
   );
 }
