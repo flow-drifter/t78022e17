@@ -6552,6 +6552,7 @@ mod tests {
     mod confirm;
     mod ingress;
     mod move_overlap;
+    mod sequences;
 
     #[test]
     fn helper_conditions_name_each_family_and_network_without_coverage() {
