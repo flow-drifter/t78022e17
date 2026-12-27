@@ -102,6 +102,8 @@ pub const CHAIN_CACHE_MAX_TTL: u32 = 3600;
 pub const MAX_CHAIN_EVIDENCE: usize = 16;
 /// Answer ids the crypto memo keeps.
 pub const MEMO_ANSWERS: usize = 4096;
+/// How often an answer is judged again, each time without the DS of one more zone ([`Trace::unproved_ds`]).
+const MAX_UNPROVED_LEVELS: usize = 4;
 /// Requests one validation may make (hickory bounds its depth; this bounds the breadth).
 pub const MAX_REQUESTS_PER_VALIDATION: u32 = 64;
 /// The most NSEC3 iterations a proof may have (RFC 9276 §3.2 lets a validator choose): hickory's hard limit.
@@ -705,6 +707,11 @@ struct Trace {
     /// Whether a DS query that looks for a zone cut failed ([`Adapter::unsigned_delegation`]): the zone may be
     /// an unsigned one, so a Bogus verdict counts as a failed request's.
     cut_unknown: bool,
+    /// The zones whose signed DS hickory didn't find Secure, while an answer is judged once more
+    /// (`judge_again` in [`validate`]). hickory 0.26.4 calls each of them Bogus, also where it finds the DS
+    /// Insecure: below a parent that signs but is itself insecure (issue #2630). Without the DS it asks
+    /// whether the parent is insecure, as for one without a signature ([`without_unsigned_ds`]).
+    unproved_ds: Vec<String>,
     /// The DS denials by NSEC3 of a zone further up than the name's parent.
     denied_above: Vec<Part>,
 }
@@ -869,10 +876,11 @@ fn rtype_text(t: RecordType) -> String {
 /// every such DS Bogus, also below an insecure parent, where nothing is signed. It secures nothing, and
 /// without it hickory asks whether the parent is insecure, so below a signed one the name stays Bogus. The DS
 /// records of another name, which an alias brings, go too: they say nothing about the name asked for.
-fn without_unsigned_ds(m: &mut Message, q: &Query) {
+/// `unproved`: a signed DS goes as well ([`Trace::unproved_ds`]).
+fn without_unsigned_ds(m: &mut Message, q: &Query, unproved: bool) {
     let signs_ds = |r: &Record| matches!(&r.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().type_covered == RecordType::DS);
     if q.query_type() == RecordType::DS {
-        let signed = m.answers.iter().any(signs_ds);
+        let signed = !unproved && m.answers.iter().any(signs_ds);
         m.answers
             .retain(|r| r.record_type() != RecordType::DS || (signed && r.name == *q.name()));
     }
@@ -1044,7 +1052,11 @@ impl Adapter {
         even_out_sets(&mut resp);
         if of == Of::Chain {
             let mut m = resp.into_message();
-            without_unsigned_ds(&mut m, q);
+            let unproved = self
+                .trace
+                .lock()
+                .is_ok_and(|t| t.unproved_ds.contains(&zone_text(&q.name().to_string())));
+            without_unsigned_ds(&mut m, q, unproved);
             resp = DnsResponse::from_message(m).map_err(|e| self.fail(format!("a malformed answer: {e}")))?;
         }
         // The question is the one asked, whatever the reply says.
@@ -2117,7 +2129,8 @@ fn parts(
 /// records but has no DS in its parent, when the resolver answers the zone's DNSKEY query with no
 /// record (hickory finds that denial Insecure, but only takes the state over from a key). For an
 /// RRset without a signature it looks for the delegation instead, and finds it Insecure only with
-/// the parent's proof that there is no DS, so an RRset of a secure zone stays Bogus. Leaving
+/// the parent's proof that there is no DS, so an RRset of a secure zone stays Bogus. A
+/// DS keeps its signature, as hickory doesn't look for the delegation of one without. Leaving
 /// signatures out can't hide an attack either: an attacker could have left them out as well.
 fn unverified_removed(m: &Message, judged: &Result<DnsResponse, NetError>) -> Option<Vec<u8>> {
     let judged: &Message = match judged {
@@ -2133,7 +2146,9 @@ fn unverified_removed(m: &Message, judged: &Result<DnsResponse, NetError>) -> Op
             .any(|r| r.proof == Proof::Secure && r.record_type() == t && r.name == *owner)
     };
     let kept = |r: &Record| match &r.data {
-        RData::DNSSEC(DNSSECRData::RRSIG(g)) => secure(&r.name, g.input().type_covered),
+        RData::DNSSEC(DNSSECRData::RRSIG(g)) => {
+            g.input().type_covered == RecordType::DS || secure(&r.name, g.input().type_covered)
+        }
         _ => true,
     };
     let mut m = m.clone();
@@ -2222,13 +2237,16 @@ pub(super) fn zone_text(name: &str) -> String {
     }
 }
 
+/// hickory's proof error for a zone whose DS it didn't find Secure; its name follows.
+const DS_SHOULD_EXIST: &str = "ds record should exist: ";
+
 /// The zone named in a hickory proof error (`no dnskey was found: example.`, …).
 fn zone_in_kind(kind: &str) -> Option<String> {
     for p in [
         "no dnskey was found: ",
         "ds record exists, but no dnskey: ",
         "dnskey has no ds: ",
-        "ds record should exist: ",
+        DS_SHOULD_EXIST,
         "dnskey revoked: ",
         "dnskey insecure: ",
         "not a zone signing key: ",
@@ -2541,12 +2559,13 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
             }
             // `first`, or for a Bogus one hickory's result for `wire` in the answer's place, if `takes` takes
             // it. Whatever else comes of that, a failed request included, the first result stands as it was.
+            // With that look's proof errors.
             let rejudge = async |first: Result<DnsResponse, NetError>,
                                  q: &Query,
                                  wire: Vec<u8>,
                                  takes: fn(Outcome) -> bool| {
                 if outcome_of(&first).0 != Some(Outcome::Bogus) {
-                    return first;
+                    return (first, Vec::new());
                 }
                 if let Ok(mut g) = part.lock() {
                     *g = Some(Part {
@@ -2564,37 +2583,63 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 };
                 let before = failures();
                 let again = with_gaps_filled(fresh().lookup(q.clone(), opts).first_answer().await);
-                kinds();
+                let errors = kinds();
                 if outcome_of(&again).0.is_some_and(takes) {
-                    return again;
+                    return (again, errors);
                 }
                 if let Ok(mut t) = trace.lock() {
                     (t.failed, t.unreachable, t.cut_unknown) = before;
                 }
-                first
+                (first, errors)
             };
             // A Bogus result is judged once more without the signatures that didn't verify
-            // ([`unverified_removed`]), and only an Insecure one takes its place.
-            let judge_again =
-                async |first: Result<DnsResponse, NetError>, q: &Query, m: Option<&Message>| match m
-                    .and_then(|m| unverified_removed(m, &first))
-                {
-                    Some(wire) => rejudge(first, q, wire, |o| o == Outcome::Insecure).await,
-                    None => first,
+            // ([`unverified_removed`]) and without the DS records that weren't proved ([`Trace::unproved_ds`]),
+            // and only an Insecure one takes its place. `kinds`: the first look's proof errors.
+            let judge_again = async |first: Result<DnsResponse, NetError>,
+                                     q: &Query,
+                                     m: Option<&Message>,
+                                     kinds: &[String]| {
+                let Some(wire) = m.and_then(|m| unverified_removed(m, &first)) else {
+                    return first;
                 };
+                let leave_out = |zones: &[String]| {
+                    if let Ok(mut t) = trace.lock() {
+                        t.unproved_ds = zones.to_vec();
+                    }
+                };
+                let named = |kinds: &[String]| -> Vec<String> {
+                    let unproved = kinds.iter().filter(|k| k.contains(DS_SHOULD_EXIST));
+                    unproved.filter_map(|k| zone_in_kind(k)).collect()
+                };
+                let (mut judged, mut zones) = (first, named(kinds));
+                // Once more while that finds another such zone, as hickory names one only where it gets to it.
+                for _ in 0..MAX_UNPROVED_LEVELS {
+                    leave_out(&zones);
+                    let (again, kinds) = rejudge(judged, q, wire.clone(), |o| o == Outcome::Insecure).await;
+                    judged = again;
+                    let more: Vec<String> =
+                        named(&kinds).into_iter().filter(|z| !zones.contains(z)).collect();
+                    if more.is_empty() || outcome_of(&judged).0 != Some(Outcome::Bogus) {
+                        break;
+                    }
+                    zones.extend(more);
+                }
+                leave_out(&[]);
+                judged
+            };
             let stripped = without_parents_soa(m, &whole);
             let m = stripped.as_ref().unwrap_or(m);
             match shape(&query, m) {
                 Shape::Plain => {
                     let whole = match stripped.as_ref().and_then(|m| m.to_vec().ok()) {
-                        Some(wire) => rejudge(whole, &query, wire, |o| o != Outcome::Bogus).await,
+                        Some(wire) => rejudge(whole, &query, wire, |o| o != Outcome::Bogus).await.0,
                         None => whole,
                     };
-                    let judged = judge_again(whole, &query, Some(m)).await;
+                    let judged = judge_again(whole, &query, Some(m), &whole_diag.kinds).await;
                     (Looked::Plain(judged), vec![whole_diag])
                 }
                 Shape::Contradicts(why) => (
-                    Looked::Contradicts(judge_again(whole, &query, Some(m)).await, why),
+                    Looked::Contradicts(judge_again(whole, &query, Some(m), &whole_diag.kinds).await, why),
                     vec![whole_diag],
                 ),
                 Shape::Unfollowed(why) => (Looked::Unfollowed(why), Vec::new()),
@@ -2623,7 +2668,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                             message,
                             sigs: Some(from..sigs_seen()),
                         };
-                        results.push(judge_again(first, &q, diag.message.as_ref()).await);
+                        results.push(judge_again(first, &q, diag.message.as_ref(), &diag.kinds).await);
                         diags.push(diag);
                     }
                     (Looked::Aliased(results), diags)
