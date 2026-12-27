@@ -8102,7 +8102,7 @@
             "description": "The reference matcher's outcome (`none`, `block`, `exception`, `allow`, `in_scope`, a\nrewrite or host mapping)."
           },
           "partial": {
-            "description": "True when the bundle has more than 200,000 wildcard and regular expression rules: none of them\nwas checked, so the outcome and the matches can be wrong.",
+            "description": "True when the bundle has more than 200,000 wildcard and regular expression rules, an allow\nbundle or a lookup scope more than 65,536: none of them was checked, so the outcome and the\nmatches can be wrong.",
             "type": "boolean"
           },
           "represents": {

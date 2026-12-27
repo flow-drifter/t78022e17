@@ -348,6 +348,14 @@ impl Rec {
         self.flags & ALLOW_FLAGS != 0
     }
 
+    /// True for a rule for a pattern, or a `$badfilter` rule for one.
+    pub fn for_pattern(&self) -> bool {
+        let targets = |kind: &str| self.value_json.contains(kind);
+        self.kind.is_pattern()
+            || self.kind == Kind::Badfilter
+                && (targets("\"target\":\"pattern\"") || targets("\"target\":\"regex\""))
+    }
+
     /// The [`feature`] bits of this record.
     pub fn features(&self) -> u8 {
         let mut f = 0;

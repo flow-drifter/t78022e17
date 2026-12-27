@@ -179,7 +179,9 @@ struct PatternEntry {
     allow: bool,
     /// [`is_limited`].
     limited: bool,
-    /// The entry this one repeats ([`pattern_copies`]).
+    /// False for one that isn't in the bundle ([`PatternPlaces::removed`]).
+    held: bool,
+    /// The entry this one repeats ([`PatternPlaces::copies`]).
     copy_of: Option<usize>,
 }
 
@@ -220,7 +222,7 @@ pub fn regex_source_cost(source: &str) -> Option<usize> {
 pub struct PatternAdmission {
     /// Resident patterns, in bundle order: (rule index, [`pattern_cost`]). Of equal ones the first.
     pub resident: Vec<(usize, usize)>,
-    /// The other resident ones and the first each repeats ([`pattern_copies`]), in bundle order.
+    /// The other resident ones and the first each repeats ([`pattern_places`]), in bundle order.
     pub copies: Vec<(usize, usize)>,
     /// Patterns past the budget: they match nothing (rule indices, bundle order).
     pub over_budget: Vec<usize>,
@@ -232,7 +234,7 @@ pub struct PatternAdmission {
 }
 
 impl PatternAdmission {
-    /// Adds the patterns of `copies` ([`pattern_copies`]), each decided as the first it repeats.
+    /// Adds the patterns of `copies` ([`pattern_places`]), each decided as the first it repeats.
     pub fn with_copies(mut self, copies: &HashMap<usize, usize>) -> PatternAdmission {
         let resident: HashSet<usize> = self.resident.iter().map(|r| r.0).collect();
         self.copies = copies
@@ -268,23 +270,33 @@ struct PatternIdentity<'a> {
     unless: usize,
 }
 
-/// The patterns among `rules` (in bundle order) that repeat an earlier one: the same text, flags and
+/// Which places the patterns of a bundle take, by their indices among its rules.
+#[derive(Clone, Debug, Default)]
+pub struct PatternPlaces {
+    /// Those that repeat an earlier one, and that one.
+    pub copies: HashMap<usize, usize>,
+    /// Those that `$badfilter` rules remove, with all that repeat them: the bundle doesn't hold them. One that an
+    /// exception of its feed cancels, or that is left out for its conditions, isn't among them.
+    pub removed: HashSet<usize>,
+}
+
+/// The places of `rules` (in bundle order). One repeats another with the same text, flags and
 /// conditions, those `$badfilter` rules add included (`effects`). The bundle holds such a pattern once
 /// and charges it once, for the first. A pattern that a `$badfilter` rule or an exception of its own
 /// feed cancels takes its place in the order too, so a copy in another feed is decided as if both
 /// stood. A rewrite has an order of its own and repeats none. `by_feed` as for
 /// [`pattern_admission_of`].
-pub fn pattern_copies<'a>(
+pub fn pattern_places<'a>(
     purpose: BundlePurpose,
     by_feed: bool,
     rules: impl IntoIterator<Item = &'a Rule>,
     effects: &'a [BadfilterEffect],
-) -> HashMap<usize, usize> {
+) -> PatternPlaces {
     // The targets of one `$badfilter` rule share a list, which can be long: each is compared once.
     let mut lists: HashMap<&[Suppressor], usize> = HashMap::new();
     let mut known: HashMap<*const Suppressor, usize> = HashMap::new();
     let mut firsts: HashMap<PatternIdentity<'_>, usize> = HashMap::new();
-    let mut copies = HashMap::new();
+    let mut places = PatternPlaces::default();
     for (i, r) in rules.into_iter().enumerate() {
         if !is_pattern(purpose, by_feed, r) || r.is_rewrite() {
             continue;
@@ -306,16 +318,23 @@ pub fn pattern_copies<'a>(
                 _ => 0,
             },
         };
+        let removed = matches!(effects.get(i), Some(BadfilterEffect::Removed { .. }));
         match firsts.entry(id) {
             Entry::Occupied(first) => {
-                copies.insert(i, *first.get());
+                places.copies.insert(i, *first.get());
+                if !removed {
+                    places.removed.remove(first.get());
+                }
             }
             Entry::Vacant(first) => {
                 first.insert(i);
+                if removed {
+                    places.removed.insert(i);
+                }
             }
         }
     }
-    copies
+    places
 }
 
 /// The reference matcher's pattern admission for `rules` (in bundle order) under `budget`: what
@@ -338,12 +357,12 @@ pub fn pattern_admission_of<F: Copy + Eq + std::hash::Hash>(
         Some(feeds) => resolve_by_feed(rules, feeds),
         None => resolve(rules),
     };
-    let copies = pattern_copies(purpose, feeds.is_some(), rules, &effects);
+    let places = pattern_places(purpose, feeds.is_some(), rules, &effects);
     let patterns: Vec<PatternEntry> = rules
         .iter()
         .enumerate()
-        .filter(|(i, r)| is_pattern(purpose, feeds.is_some(), r) && !copies.contains_key(i))
-        .filter_map(|(i, r)| pattern_entry(purpose, i, r))
+        .filter(|(i, r)| is_pattern(purpose, feeds.is_some(), r) && !places.copies.contains_key(i))
+        .filter_map(|(i, r)| pattern_entry(purpose, &places, i, r))
         .collect();
     let admitted = admit_in_order(&patterns, budget, |spec| pattern_cost(spec).map(|c| ((), c)));
     let rule = |pi: usize| patterns.get(pi).map(|p| p.rule);
@@ -362,7 +381,7 @@ pub fn pattern_admission_of<F: Copy + Eq + std::hash::Hash>(
             .filter_map(|(pi, limit)| Some((rule(pi)?, limit)))
             .collect(),
     }
-    .with_copies(&copies)
+    .with_copies(&places.copies)
 }
 
 /// True for a rule that is a pattern of the reference matcher (the filter [`BundleMatcher::new`]
@@ -382,12 +401,13 @@ pub fn takes_part(purpose: BundlePurpose, by_feed: bool, r: &Rule) -> bool {
 }
 
 /// The entry of rule `i`, one that [`is_pattern`].
-fn pattern_entry(purpose: BundlePurpose, i: usize, r: &Rule) -> Option<PatternEntry> {
+fn pattern_entry(purpose: BundlePurpose, places: &PatternPlaces, i: usize, r: &Rule) -> Option<PatternEntry> {
     r.pattern_spec().map(|spec| PatternEntry {
         rule: i,
         spec,
         allow: r.is_exception(),
         limited: is_limited(purpose, r),
+        held: !places.removed.contains(&i),
         copy_of: None,
     })
 }
@@ -420,7 +440,7 @@ fn admit_in_order<T>(
             continue;
         }
         let mut built = None;
-        let decision = admission.decide(&p.spec, p.limited, || {
+        let decision = admission.decide(&p.spec, p.limited, p.held, || {
             let (t, cost) = build(&p.spec)?;
             built = Some(t);
             Some(cost)
@@ -798,7 +818,7 @@ impl BundleMatcher {
             .collect();
         let mut keyed: HashMap<String, Vec<usize>> = HashMap::new();
         let mut patterns: Vec<PatternEntry> = Vec::new();
-        let copies = pattern_copies(purpose, local.is_some(), &rules, &effects);
+        let places = pattern_places(purpose, local.is_some(), &rules, &effects);
         // Each pattern's entry, by its rule.
         let mut entry_of: HashMap<usize, usize> = HashMap::new();
         let mut ip_rules = Vec::new();
@@ -822,8 +842,12 @@ impl BundleMatcher {
                         continue;
                     }
                     // The same filter as `pattern_admission`, so both see one pattern list.
-                    if let Some(mut p) = pattern_entry(purpose, i, r) {
-                        p.copy_of = copies.get(&i).and_then(|first| entry_of.get(first)).copied();
+                    if let Some(mut p) = pattern_entry(purpose, &places, i, r) {
+                        p.copy_of = places
+                            .copies
+                            .get(&i)
+                            .and_then(|first| entry_of.get(first))
+                            .copied();
                         entry_of.insert(i, patterns.len());
                         patterns.push(p);
                     }
@@ -1312,7 +1336,7 @@ impl BundleMatcher {
             let source = match &p.spec.form {
                 PatternForm::Text(t) => Err(t.is_match(hay.as_bytes()) && is_held()),
                 PatternForm::Regex(source) => Ok(source),
-                PatternForm::All => Err(!p.limited || is_held()),
+                PatternForm::All => Err(is_held()),
                 PatternForm::Nothing => Err(false),
             };
             let hit = if let Err(hit) = source {

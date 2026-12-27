@@ -68,7 +68,7 @@ pub const DESCENDANT_ROWS_PER_STEP: usize = 20_000;
 pub const ENTRIES_PER_STEP: usize = 20_000;
 /// Changed keys whose descendants one expand step looks for (at most).
 pub const DESCENDANTS_PER_STEP: usize = 5_000;
-/// The most pattern rules a bundle compiles (the `patterns.bin` reader's cap).
+/// The most pattern rules a bundle holds (the `patterns.bin` reader's cap).
 pub const MAX_PATTERN_RULES: usize = picket_bundle::patterns::MAX_ENTRIES;
 /// The most IP rules a bundle folds in one build (README §2 Bounded; ~64 B each in RAM).
 pub const MAX_IP_RULES: usize = 2_000_000;

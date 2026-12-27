@@ -15,7 +15,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
-use picket_rules::matcher::{Outcome, PatternRegex, RegexProvider, pattern_copies};
+use picket_rules::matcher::{Outcome, PatternRegex, RegexProvider, pattern_places};
 use picket_rules::name::reverse_dotted;
 use picket_rules::{QueryCtx, Rule};
 use rusqlite::{Connection, params};
@@ -80,7 +80,7 @@ pub fn check(
     local: Option<&LocalByFeed>,
 ) -> anyhow::Result<Option<Found>> {
     let mut bad = 0u64;
-    let Ok(patterns) = view.patterns_and_exceptions(c, super::build::MAX_PATTERN_RULES, &mut bad)? else {
+    let Ok(patterns) = view.patterns_and_exceptions(c, view.pattern_cap(), &mut bad)? else {
         return Ok(None);
     };
     // The build remembers its admission by the patterns without these.
@@ -190,10 +190,10 @@ fn past_budget(view: &View<'_>, compiler: &Compiler, patterns: &[Row]) -> HashSe
     let digest = admission_digest(purpose, isolates, patterns, spec.pattern_budget);
     let admission = compiler.admission(&spec.id, &digest).unwrap_or_else(|| {
         let effects = badfilter_effects(isolates, patterns);
-        let copies = pattern_copies(purpose, isolates, patterns.iter().map(|r| &r.rule), &effects);
+        let places = pattern_places(purpose, isolates, patterns.iter().map(|r| &r.rule), &effects);
         let mut admitting = Admitting::new(purpose, spec.pattern_budget);
-        while !admitting.step_by(patterns.len(), |i| &patterns[i].rule, &copies, ADMIT_PER_STEP) {}
-        let admission = CostedAdmission::of(admitting, &copies);
+        while !admitting.step_by(patterns.len(), |i| &patterns[i].rule, &places, ADMIT_PER_STEP) {}
+        let admission = CostedAdmission::of(admitting, &places.copies);
         compiler.remember_admission(&spec.id, digest, admission.clone());
         admission
     });

@@ -39,7 +39,7 @@
 //!
 //! Matching looks the warn or allow bundle's names up in its feeds' stored entries ([`Names`]), whatever
 //! their number, and reads its patterns through the reference matcher and its IP rules as a range index
-//! (at most [`super::build::MAX_PATTERN_RULES`] and [`MAX_MATCHER_IPS`]; past either the check is skipped
+//! (at most [`View::pattern_cap`] and [`MAX_MATCHER_IPS`]; past either the check is skipped
 //! and logged). `$badfilter` inside such a bundle applies
 //! to its patterns only, not to its keyed rules and addresses: a warninglist only warns.
 //!
@@ -310,7 +310,7 @@ enum LoadStage {
     Entities(Box<Spec>),
     /// Counting the names, unless their number is known.
     Names(Box<(Names, Count)>),
-    /// The patterns, in one step (at most [`super::build::MAX_PATTERN_RULES`] rows).
+    /// The patterns, in one step (at most [`View::pattern_cap`]).
     Patterns,
     /// IP rules of the members taking `ip` rules: member index and the place in its IP rules.
     Ips {
@@ -437,14 +437,14 @@ impl MatcherLoad {
                 Ok(None)
             }
             LoadStage::Patterns => {
-                let pats = match view.patterns(c, super::build::MAX_PATTERN_RULES, &mut bad)? {
+                let pats = match view.patterns(c, view.pattern_cap(), &mut bad)? {
                     Ok(p) => p,
                     Err(n) => {
                         tracing::warn!(bundle = %self.id, limit = n, "warn/allow bundle has too many patterns to check");
                         return Ok(Some(Err(TooLarge {
                             over: "patterns",
                             count: n as u64 + 1,
-                            limit: super::build::MAX_PATTERN_RULES as u64,
+                            limit: n as u64,
                         })));
                     }
                 };

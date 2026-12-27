@@ -20,7 +20,7 @@
 //! - pattern admission: the reference matcher's ([`picket_rules::matcher::pattern_admission`]),
 //!   so the bundle drops exactly the patterns core's reference drops (past the budget, or over the
 //!   NFA limit), listed for `bundle_guardrail` (review round 1, B3). Equal patterns, whatever feeds
-//!   list them, are one entry and are charged once ([`picket_rules::matcher::pattern_copies`]).
+//!   list them, are one entry and are charged once ([`picket_rules::matcher::pattern_places`]).
 //!
 //! [`build`] then assigns parts (only plain blocks may go cold), prunes subsumed keys
 //! ([`picket_rules::compile::is_subsumed`], a hot parent covering hot and cold keys, a cold parent

@@ -1209,7 +1209,7 @@ fn prevents_pruning(c: &Connection, entries: &Entries, s: &Spec) -> Result<bool>
     if carried {
         return Ok(true);
     }
-    let Ok(pats) = view.patterns(c, crate::compiler::build::MAX_PATTERN_RULES, &mut bad)? else {
+    let Ok(pats) = view.patterns(c, view.pattern_cap(), &mut bad)? else {
         return Ok(true);
     };
     Ok(if s.purpose == BundlePurpose::Allow {

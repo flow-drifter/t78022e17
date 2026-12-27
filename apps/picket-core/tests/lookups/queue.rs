@@ -791,14 +791,21 @@ async fn a_scope_bundle_past_the_pattern_cap_answers_toward_no_call() {
         by_name(),
     )
     .await;
-    common::bundles::manual_feed(&s.c, "many", json!({})).await;
-    let rules: String = (0..200_001).map(|i| format!("||p{i}*.example.org^\n")).collect();
-    common::bundles::save(&s.c, "many", &rules).await;
+    // It takes three feeds.
+    let mut feeds = Vec::new();
+    for feed in ["many", "more", "most"] {
+        common::bundles::manual_feed(&s.c, feed, json!({})).await;
+        let rules: String = (0..67_000)
+            .map(|i| format!("||p{i}*.{feed}.example.org^\n"))
+            .collect();
+        common::bundles::save(&s.c, feed, &rules).await;
+        feeds.push(json!({"feed": feed}));
+    }
     common::bundles::put_entity(
         &s.c,
         "bundles",
         "manyb",
-        json!({"id": "manyb", "name": "manyb", "purpose": "lookup_scope", "feeds": [{"feed": "many"}]}),
+        json!({"id": "manyb", "name": "manyb", "purpose": "lookup_scope", "feeds": feeds}),
     )
     .await;
     wait_for("the runtime to see the bundle", 10, || async {
@@ -808,7 +815,7 @@ async fn a_scope_bundle_past_the_pattern_cap_answers_toward_no_call() {
     let entries = s.c.state.entries.clone();
     let model = s.c.state.lookups.model();
     // A name none of its patterns holds, and one they do: the answer is the caller's either way.
-    for (past_cap, name) in [(true, "nothing.example.net"), (false, "p7x.example.org")] {
+    for (past_cap, name) in [(true, "nothing.example.net"), (false, "p7x.many.example.org")] {
         let (entries, model) = (entries.clone(), model.clone());
         let r =
             s.c.state
@@ -872,6 +879,63 @@ async fn a_scope_leaves_out_none_of_its_names() {
                     .await
                     .unwrap();
             assert_eq!(called, in_list == listed, "{list}: {name}");
+        }
+    }
+}
+
+/// A scope with one pattern more than a bundle holds leaves out none: without the last exception its name would be
+/// sent to a provider that asks for the names in the scope, and without the last block to one that asks for the
+/// names outside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scope_bundle_leaves_out_no_pattern() {
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        by_name(),
+    )
+    .await;
+    let most = picket_core::compiler::build::MAX_PATTERN_RULES;
+    let lines = |n: usize, of: fn(usize) -> String| -> String { (0..n).map(of).collect() };
+    let except = |i: usize| format!("@@www.a{i}.shop.example\n");
+    let block = |i: usize| format!("||www.b{i}.example\n");
+    for (id, list) in [
+        ("fits", lines(most, block)),
+        ("in", format!("||shop.example^\n{}", lines(most + 1, except))),
+        ("out", lines(most + 1, block)),
+    ] {
+        common::bundles::manual_feed(&s.c, id, json!({})).await;
+        common::bundles::save(&s.c, id, &list).await;
+        let def = json!({"id": id, "name": id, "purpose": "lookup_scope", "feeds": [{"feed": id}]});
+        common::bundles::put_entity(&s.c, "bundles", id, def).await;
+    }
+    wait_for("the runtime to see the bundles", 10, || async {
+        let model = s.c.state.lookups.model();
+        ["fits", "in", "out"]
+            .iter()
+            .all(|id| model.bundles.contains_key(*id))
+    })
+    .await;
+    let last = |text: &str, n: usize| format!("www.{text}{n}");
+    for (bundle, name, holds) in [
+        ("fits", last("b", most - 1) + ".example", Some(true)),
+        ("fits", last("b", most) + ".example", Some(false)),
+        ("in", last("a", most) + ".shop.example", None),
+        ("out", last("b", most) + ".example", None),
+    ] {
+        for undecided in [true, false] {
+            let (entries, model) = (s.c.state.entries.clone(), s.c.state.lookups.model());
+            let asked = name.clone();
+            let r =
+                s.c.state
+                    .db
+                    .read(move |c| {
+                        Ok::<_, anyhow::Error>(picket_core::lookups::scope::in_bundle(
+                            c, &entries, &model, bundle, &asked, undecided,
+                        )?)
+                    })
+                    .await
+                    .unwrap();
+            assert_eq!(r, holds.unwrap_or(undecided), "{bundle}: {name}");
         }
     }
 }
