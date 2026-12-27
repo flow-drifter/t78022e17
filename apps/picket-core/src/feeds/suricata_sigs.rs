@@ -302,7 +302,8 @@ fn earliest_first_seen<'a>(
 
 struct ExistingSig {
     state: SigState,
-    raw: String,
+    /// Of its text: a feed that keeps adding can store far more text than one file has.
+    raw: blake3::Hash,
     first_seen_at: String,
 }
 
@@ -364,8 +365,9 @@ fn upsert_staged_signatures(
             Mode::Drop => false,
         };
         if should_replace {
-            content_changed |=
-                sig.rev != old.state.rev || sig.raw != old.raw || entry.disabled != old.state.disabled;
+            content_changed |= sig.rev != old.state.rev
+                || blake3::hash(sig.raw.as_bytes()) != old.raw
+                || entry.disabled != old.state.disabled;
             update_full.execute(params![
                 feed,
                 gid_i,
@@ -708,7 +710,7 @@ fn existing_keys(c: &Connection, feed: &str) -> rusqlite::Result<HashMap<(u32, u
         let gid = u32::try_from(r.get::<_, i64>(0)?).unwrap_or(1);
         let sid = u32::try_from(r.get::<_, i64>(1)?).unwrap_or(0);
         let rev = u32::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
-        let raw: String = r.get(3)?;
+        let raw = blake3::hash(r.get_ref(3)?.as_str()?.as_bytes());
         let first_seen_at: String = r.get(4)?;
         map.insert(
             (gid, sid),
