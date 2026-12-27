@@ -90,6 +90,11 @@ firewall set is full, waiting for the firewall before answering. A relaxation of
 the new policy can run, and so does a new network. A network whose destination access changed, that
 was removed, or whose controller was replaced opens no destination until then.
 
+A network's redirect goes with its DNS profile, also during a hold. Taken off and set again, it comes
+back once the edge is sent the current assignment and the held policy has the network's profile and
+every one that a client's group or a device's tag gives. Otherwise it waits for the new policy, as
+redirecting clients whose profile the edge lacks would stop their DNS.
+
 When the previous policy cannot be served, or a first policy is held back, core can send
 a release-only response at the same authenticated URL. It contains
 `config: null`, `release` (null withdraws an offer), `requests.install_now` and any pending
