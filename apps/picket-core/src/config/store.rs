@@ -1054,14 +1054,29 @@ pub(crate) fn lookup_report(
     key: Option<&str>,
 ) -> Result<Option<crate::edges::hub::HelloInfo>> {
     let mut report = conn.prepare_cached(
-        "SELECT s.hello_json FROM edge_status s JOIN edges e ON e.id = s.edge_id
-         WHERE e.id = ?1 AND (?2 IS NULL OR e.key_sha256 = ?2)
-           AND json_extract(s.hello_json, '$.reported_key') = e.key_sha256",
+        "SELECT s.hello_json, e.key_sha256 FROM edge_status s JOIN edges e ON e.id = s.edge_id
+         WHERE e.id = ?1 AND (?2 IS NULL OR e.key_sha256 = ?2)",
     )?;
-    let raw: Option<String> = report.query_row(params![edge, key], |r| r.get(0)).optional()?;
-    raw.map(|s| serde_json::from_str(&s))
-        .transpose()
-        .map_err(Into::into)
+    let stored = report
+        .query_row(params![edge, key], |r| {
+            let hello = r.get_ref(0)?.as_bytes_or_null()?.map(<[u8]>::to_vec);
+            Ok((hello, r.get::<_, String>(1)?))
+        })
+        .optional()?;
+    let Some((Some(hello), key)) = stored else {
+        return Ok(None);
+    };
+    let read = |hello: &[u8]| -> serde_json::Result<Option<crate::edges::hub::HelloInfo>> {
+        let hello: Value = serde_json::from_slice(hello)?;
+        if hello["reported_key"].as_str() != Some(&key) {
+            return Ok(None);
+        }
+        serde_json::from_value(hello).map(Some)
+    };
+    Ok(read(&hello).unwrap_or_else(|e| {
+        tracing::warn!(edge, error = %e, "an edge's stored hello can't be read; it counts as none until the edge connects again");
+        None
+    }))
 }
 
 /// An unreported identity may be registered or restored. Its synchronous providers stay gated
@@ -1489,4 +1504,45 @@ pub fn with_tx<T>(conn: &mut Connection, f: impl FnOnce(&Transaction<'_>) -> Cor
     let v = f(&tx)?;
     tx.commit()?;
     Ok(v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A stored hello counts for the key that sent it. One that can't be understood is none, whatever is
+    /// wrong with it, so it stops no save. A read that fails is an error.
+    #[test]
+    fn a_stored_hello_that_cannot_be_understood_counts_as_none() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+        c.execute_batch(
+            "INSERT INTO edges(id, name, key_sha256, settings_json, created_at) VALUES ('e', 'e', 'k', '{}', '');
+             INSERT INTO edge_status(edge_id) VALUES ('e');",
+        )
+        .unwrap();
+        let arch = |key: Option<&str>| lookup_report(&c, "e", key).unwrap().map(|hello| hello.arch);
+        for (hello, sent) in [
+            (r#"'{"arch": "x86_64", "reported_key": "k"}'"#, true),
+            (r#"'{"arch": "x86_64", "reported_key": "another"}'"#, false),
+            (r#"'{"arch": 1, "reported_key": "k"}'"#, false),
+            (r#"'{"arch": "x86_64", "reported_key": 1}'"#, false),
+            ("'{'", false),
+            ("CAST(x'7bff' AS TEXT)", false),
+            ("NULL", false),
+        ] {
+            c.execute(&format!("UPDATE edge_status SET hello_json = {hello}"), [])
+                .unwrap();
+            let want = sent.then(|| "x86_64".to_owned());
+            assert_eq!(arch(None), want, "{hello}");
+            assert_eq!(arch(Some("k")), want, "{hello}");
+            assert_eq!(arch(Some("another")), None, "{hello}");
+        }
+        c.execute_batch(
+            "ALTER TABLE edge_status RENAME TO stored;
+             CREATE VIEW edge_status AS SELECT edge_id, json_extract('{', '$.x') AS hello_json FROM stored;",
+        )
+        .unwrap();
+        lookup_report(&c, "e", None).unwrap_err();
+    }
 }
