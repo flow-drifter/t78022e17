@@ -529,17 +529,23 @@ async fn runs(
             Ok::<_, anyhow::Error>((v, oldest))
         })
         .await?;
-    let next = if items.len() > lim {
-        items.truncate(lim);
-        items.last().map(|r| encode_cursor(&r.id.to_string()))
-    } else {
-        None
-    };
+    let next = page_end(&mut items, lim, |r| r.id);
     Ok(Json(RangedPage {
         items,
         next_cursor: next,
         range: range.map(|r| ranged(r, oldest.as_deref())),
     }))
+}
+
+/// Cuts `items`, read with one row more than `lim`, to the page; the cursor of its last row when
+/// there are more.
+fn page_end<T>(items: &mut Vec<T>, lim: usize, id: impl Fn(&T) -> i64) -> Option<String> {
+    if items.len() > lim {
+        items.truncate(lim);
+        items.last().map(|r| encode_cursor(&id(r).to_string()))
+    } else {
+        None
+    }
 }
 
 /// The range a list was read in, with the oldest row its source still holds.
@@ -702,12 +708,7 @@ async fn checks(
             Ok::<_, anyhow::Error>(v)
         })
         .await?;
-    let next = if items.len() > lim {
-        items.truncate(lim);
-        items.last().map(|r| encode_cursor(&r.id.to_string()))
-    } else {
-        None
-    };
+    let next = page_end(&mut items, lim, |r| r.id);
     Ok(Json(Page {
         items,
         next_cursor: next,
@@ -1027,12 +1028,7 @@ async fn policy_drops(
             Ok::<_, anyhow::Error>(v)
         })
         .await?;
-    let next = if items.len() > lim {
-        items.truncate(lim);
-        items.last().map(|r| encode_cursor(&r.id.to_string()))
-    } else {
-        None
-    };
+    let next = page_end(&mut items, lim, |r| r.id);
     Ok(Json(Page {
         items,
         next_cursor: next,
@@ -3887,12 +3883,7 @@ async fn provider_checks(
             Ok::<_, anyhow::Error>((v, oldest))
         })
         .await?;
-    let next = if items.len() > lim {
-        items.truncate(lim);
-        items.last().map(|r| encode_cursor(&r.id.to_string()))
-    } else {
-        None
-    };
+    let next = page_end(&mut items, lim, |r| r.id);
     Ok(Json(RangedPage {
         items,
         next_cursor: next,
