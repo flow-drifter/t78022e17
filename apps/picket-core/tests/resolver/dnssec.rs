@@ -527,6 +527,131 @@ async fn answers_core_does_not_hold_take_the_fallback_query() {
     );
 }
 
+/// A record's preview holds four addresses. An answer with more is checked itself all the same: the forged one
+/// here, not a fresh one that core asks for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_longer_than_its_preview_is_checked_itself() {
+    let s = Setup::new(None).await;
+    let mut m = s.world.answer_message(&name("www.test."), RecordType::A);
+    m.answers = (1..=5)
+        .map(|i| Record::from_rdata(name("www.test."), 300, RData::A(A(Ipv4Addr::new(203, 0, 113, i)))))
+        .collect();
+    let mut lines = s.logged("www.test", "A", m.to_vec().unwrap(), s.c.state.clock.now());
+    lines[1]["answers"] = json!(["203.0.113.1", "203.0.113.2", "203.0.113.3", "203.0.113.4"]);
+    lines[1]["truncated"] = json!(true);
+    s.post(lines).await;
+    s.run().await;
+    let r = s.results("www.test").await;
+    assert_eq!(r[0].0, "bogus", "{r:?}");
+    assert_eq!(r[0].1["kind"], json!("answer"), "{r:?}");
+    assert_eq!(s.metric("dnssec_fallback", &[]).await, 0.0);
+    assert_eq!(s.metric("dnssec_coverage", &[("class", "bogus")]).await, 1.0);
+}
+
+/// Honest answers with more addresses than the preview holds raise no alert, however they come: their addresses in
+/// another order, a short TTL left, from a wildcard (proved by NSEC or NSEC3), through an alias, from an unsigned
+/// zone below a signed one with the proof of that or without, and signed by a key that its zone has replaced since
+/// but still publishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn honest_answers_longer_than_their_preview_raise_no_alert() {
+    let s = Setup::new(None).await;
+    let t = now();
+    let many = |owner: &str| -> Vec<Record> {
+        (1..=8)
+            .map(|i| Record::from_rdata(name(owner), 300, RData::A(A(Ipv4Addr::new(192, 0, 2, i)))))
+            .collect()
+    };
+    let (old, new) = (Key::generate(), Key::generate());
+    let rolled = |key: &Arc<Key>| Zone {
+        apex: name("rolled.test."),
+        key: Some(key.clone()),
+        published: Some(vec![new.clone(), old.clone()]),
+        ds_key: Some(new.clone()),
+        window: (t - 86_400, t + 30 * 86_400),
+        data_window: None,
+        records: many("www.rolled.test."),
+    };
+    let mut w = Arc::into_inner(World::standard()).unwrap();
+    for (apex, records) in [
+        ("test.", [many("large.test."), many("*.large.test.")].concat()),
+        ("unsigned.test.", many("large.unsigned.test.")),
+    ] {
+        let zone = w.zones.iter_mut().find(|z| z.apex == name(apex)).unwrap();
+        zone.records.extend(records);
+    }
+    let alias = |owner: &str, to: &str| Record::from_rdata(name(owner), 300, RData::CNAME(CNAME(name(to))));
+    let test = w.zones.iter_mut().find(|z| z.apex == name("test.")).unwrap();
+    test.records.push(alias("to-large.test.", "x.large.test."));
+    test.records.push(alias("to-large3.test.", "x.large.test."));
+    test.records.push(alias("to-plain.test.", "large.unsigned.test."));
+    w.zones.push(rolled(&new));
+    let w = Arc::new(w);
+    s.c.state.dnssec.set_trust_anchors(w.anchors());
+    s.c.state.dnssec.set_resolver(Arc::new(ZoneResolver(w.clone())));
+    let mut lines = vec![];
+    let mut held = vec![];
+    for (qname, want) in [
+        ("large.test", "secure"),
+        ("x.large.test", "secure"),
+        ("to-large.test", "secure"),
+        ("to-large3.test", "secure"),
+        ("large.unsigned.test", "insecure"),
+        ("to-plain.test", "insecure"),
+        ("www.rolled.test", "secure"),
+    ] {
+        for (turn, ttl) in [(0, 300), (3, 299), (5, 1)] {
+            let mut m = w.answer_message(&name(&format!("{qname}.")), RecordType::A);
+            if qname == "www.rolled.test" {
+                let records = many("www.rolled.test.");
+                let sig = World::sign(&rolled(&old), &name("www.rolled.test."), &records).unwrap();
+                m.answers = [records, vec![sig]].concat();
+            }
+            let first = m
+                .answers
+                .iter()
+                .position(|r| r.record_type() == RecordType::A)
+                .unwrap();
+            let addresses = m
+                .answers
+                .iter()
+                .filter(|r| r.record_type() == RecordType::A)
+                .count();
+            m.answers[first..first + addresses].rotate_left(turn);
+            m.answers.iter_mut().for_each(|r| r.ttl = ttl);
+            if qname == "to-large3.test" {
+                m.authorities = w.nsec3_at(&name("test."), &name("x.large.test."), None);
+            }
+            if want == "insecure" && turn > 0 {
+                // Some resolvers add the proof that the zone is unsigned.
+                let mut proof = w
+                    .answer_message(&name("unsigned.test."), RecordType::DS)
+                    .authorities;
+                proof.retain(|r| r.name != name("test."));
+                assert!(!proof.is_empty());
+                m.authorities = proof;
+            }
+            let mut l = s.logged(qname, "A", m.to_vec().unwrap(), s.c.state.clock.now());
+            l[1]["truncated"] = json!(true);
+            l[1]["answers"].as_array_mut().unwrap().truncate(4);
+            held.push((qname, want, l[1]["answer_id"].as_str().unwrap().to_string()));
+            lines.extend(l);
+        }
+    }
+    s.post(lines).await;
+    s.run().await;
+    let left: Option<String> = s.sql("SELECT group_concat(qname) FROM dnssec_queue").await;
+    assert_eq!(left, None, "not judged");
+    for (qname, want, id) in held {
+        let (outcome, detail) = s.result_of(&id).await;
+        assert_eq!(outcome, want, "{qname}: {detail}");
+        assert!(detail.contains("\"kind\":\"answer\""), "{qname}: {detail}");
+    }
+    let alerts: i64 = s
+        .sql("SELECT count(*) FROM alerts WHERE kind = 'dnssec_bogus'")
+        .await;
+    assert_eq!(alerts, 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upstream_servfail_is_a_candidate_never_retried() {
     let s = Setup::new(None).await;
@@ -4299,6 +4424,49 @@ async fn a_signature_left_out_behind_a_wildcards_alias_is_asked_for() {
     let unchanged: Rewrite = Arc::new(|_, _, _| {});
     let v = checked(&w, &m.to_vec().unwrap(), Limits::default(), unchanged).await;
     assert_eq!((v.outcome, &v.failed), (Some(Outcome::Secure), &None), "{v:?}");
+}
+
+/// The honest answers of [`honest_answers_longer_than_their_preview_raise_no_alert`], changed: a proof counts
+/// only for what it covers, and a signature only for the very set it is of.
+#[tokio::test]
+async fn a_proof_or_a_signature_of_something_else_is_no_excuse() {
+    use picket_core::dnssec::validator::{Limits, Outcome};
+    let mut w = Arc::into_inner(World::standard()).unwrap();
+    let address =
+        |owner: &str, i: u8| Record::from_rdata(name(owner), 300, RData::A(A(Ipv4Addr::new(192, 0, 2, i))));
+    let test = w.zones.iter_mut().find(|z| z.apex == name("test.")).unwrap();
+    for owner in ["large.test.", "*.large.test."] {
+        test.records.extend((1..=6).map(|i| address(owner, i)));
+    }
+    let alias = RData::CNAME(CNAME(name("x.large.test.")));
+    test.records
+        .push(Record::from_rdata(name("to-large3.test."), 300, alias));
+    let w = Arc::new(w);
+    let answer = |qname: &str| w.answer_message(&name(qname), RecordType::A);
+    let mut uncovered = answer("to-large3.test.");
+    uncovered.authorities = w.nsec3_at(&name("test."), &name("y.large.test."), None);
+    let mut forged = answer("www.test.");
+    forged.answers = vec![address("www.test.", 99)];
+    forged.authorities = w
+        .answer_message(&name("unsigned.test."), RecordType::DS)
+        .authorities;
+    let (mut added, mut removed) = (answer("large.test."), answer("large.test."));
+    added.answers.insert(0, address("large.test.", 99));
+    removed.answers.remove(0);
+    for (what, m) in [
+        ("a proof that covers another name", uncovered),
+        ("a proof that another zone is unsigned", forged),
+        ("an address added", added),
+        ("an address removed", removed),
+    ] {
+        let unchanged: Rewrite = Arc::new(|_, _, _| {});
+        let v = checked(&w, &m.to_vec().unwrap(), Limits::default(), unchanged).await;
+        assert_eq!(
+            (v.outcome, &v.failed),
+            (Some(Outcome::Bogus), &None),
+            "{what}: {v:?}"
+        );
+    }
 }
 
 /// An answer below a zone without a DS is insecure, also an empty reply, and a DS signed by a zone whose keys
