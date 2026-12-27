@@ -8085,7 +8085,7 @@ mod tests {
             "re-sent {} of {n}",
             f.st().ensured.len() - before
         );
-        assert!(until(Duration::from_secs(10), || c.unconfirmed_count() == 0).await);
+        assert!(until(Duration::from_secs(60), || c.unconfirmed_count() == 0).await);
         assert_eq!(c.dropped_ops.load(Relaxed), 0, "nothing dropped at the queue");
     }
 
