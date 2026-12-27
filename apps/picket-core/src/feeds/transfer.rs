@@ -1781,6 +1781,63 @@ fn new_manual_def(
     })
 }
 
+/// Creates manual feed `id` as `body` says, and saves `file` to it.
+async fn create_with_file(
+    state: &SharedState,
+    id: String,
+    body: Value,
+    misp_type: Option<String>,
+    file: crate::modules::download::StagedFile,
+    actor: Actor,
+) -> Result<(String, manual::SaveResult), SaveError> {
+    // The feed this import created is the one it may store its file into, while it reads
+    // files as created: its source generation and how it reads files are read in the
+    // transaction that creates it, so a deletion, a re-creation with its id or an edit
+    // of its format before the file is stored refuses the import
+    // (`manual::still_current`).
+    let (_, (source_gen, binding)) = state
+        .config
+        .apply_reading(
+            EntityKind::Feed,
+            actor.clone(),
+            crate::config::SaveOpts::default(),
+            move |_| Ok(Op::Create(body)),
+            move |tx, out| {
+                let created = crate::config::store::load_feed(tx, &out.id)
+                    .map_err(crate::error::CoreError::Other)?
+                    .ok_or_else(|| {
+                        crate::error::CoreError::Other(anyhow::anyhow!("the feed created isn't stored"))
+                    })?;
+                let binding = super::store::ImportBinding {
+                    format: created.format,
+                    format_options: created.format_options,
+                    misp_type,
+                };
+                Ok((super::store::source_gen(tx, &out.id)?, binding))
+            },
+        )
+        .await
+        .map_err(|e| match e {
+            crate::error::CoreError::Conflict(m) => SaveError::Conflict { current: m },
+            crate::error::CoreError::Invalid(m) => SaveError::Invalid(m),
+            // As an entity save's: each problem with its field. The query's rule_policy and
+            // safety_check_against are validated as the feed's own fields.
+            crate::error::CoreError::Validation(v) => SaveError::Issues(v),
+            e => SaveError::Other(e.into()),
+        })?;
+    // Created without a file: one saved meanwhile refuses the import too.
+    let base = manual::Base {
+        source_gen,
+        needs: manual::Needs::Reads(binding),
+        blob: None,
+    };
+    state.feeds.reload(state).await;
+    let lock = state.feeds.save_lock(&id);
+    let _g = lock.lock().await;
+    let r = manual::store_and_check(state, &id, file, None, base, actor).await?;
+    Ok((id, r))
+}
+
 /// `POST feeds/import` and `POST feeds/{id}/import`: `body` is `kind`.
 pub async fn import(
     state: &SharedState,
@@ -1901,61 +1958,22 @@ pub async fn import(
             let def = new_manual_def(&id, name, &s, made.declared.as_ref(), made.settings.is_some(), &q)?;
             let body = crate::config::feed_live::feed_body(&def);
             let own_type = s.misp_type.clone();
-            // The feed this import created is the one it may store its file into, while it reads
-            // files as created: its source generation and how it reads files are read in the
-            // transaction that creates it, so a deletion, a re-creation with its id or an edit
-            // of its format before the file is stored refuses the import
-            // (`manual::still_current`).
-            let (_, (source_gen, binding)) = state
-                .config
-                .apply_reading(
-                    EntityKind::Feed,
-                    actor.clone(),
-                    crate::config::SaveOpts::default(),
-                    move |_| Ok(Op::Create(body)),
-                    move |tx, out| {
-                        let created = crate::config::store::load_feed(tx, &out.id)
-                            .map_err(crate::error::CoreError::Other)?
-                            .ok_or_else(|| {
-                                crate::error::CoreError::Other(anyhow::anyhow!(
-                                    "the feed created isn't stored"
-                                ))
-                            })?;
-                        let binding = super::store::ImportBinding {
-                            format: created.format,
-                            format_options: created.format_options,
-                            misp_type: own_type,
-                        };
-                        Ok((super::store::source_gen(tx, &out.id)?, binding))
-                    },
-                )
-                .await
-                .map_err(|e| match e {
-                    crate::error::CoreError::Conflict(m) => SaveError::Conflict { current: m },
-                    crate::error::CoreError::Invalid(m) => SaveError::Invalid(m),
-                    // As an entity save's: each problem with its field (F2: the query's
-                    // rule_policy and safety_check_against are validated as the feed's own fields).
-                    crate::error::CoreError::Validation(v) => SaveError::Issues(v),
-                    e => SaveError::Other(e.into()),
-                })?;
-            // Created without a file: one saved meanwhile refuses the import too.
-            let base = manual::Base {
-                source_gen,
-                needs: manual::Needs::Reads(binding),
-                blob: None,
-            };
-            state.feeds.reload(state).await;
-            let lock = state.feeds.save_lock(&id);
-            let _g = lock.lock().await;
-            let r = manual::store_and_check(state, &id, made.file, None, base, actor).await?;
+            let (state, entries) = (state.clone(), made.entries);
+            // Its client may go away between the two: a task of its own does both, so that no empty feed
+            // is left behind.
+            let saved = tokio::spawn(async move {
+                let _upload = upload;
+                create_with_file(&state, id, body, own_type, made.file, actor).await
+            });
+            let (feed, r) = saved.await.map_err(anyhow::Error::from)??;
             Ok(Imported {
-                feed: id,
+                feed,
                 created: true,
                 version: Some(r.version),
                 saved_at: r.saved_at,
                 changed: r.changed,
                 run_queued: false,
-                entries: made.entries,
+                entries,
                 left_out,
             })
         }
