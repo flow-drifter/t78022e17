@@ -2,7 +2,7 @@
 # Temporary: builds one program with one set of build settings, for the comparison in this branch.
 #   build.sh core|edge SETTING[+SETTING...] OUTDIR
 # Settings: base fat1 thin1 pgo bolt v2 v3 nolse a73 noovf sqlite memstatus crc zlibrs jemalloc mimalloc
-#   relr stmt64 readcache segcache wal4000
+#   relr stmt64 readcache segcache wal4000 lru
 set -euo pipefail
 prog=$1 spec=$2 out=$(mkdir -p "$3" && realpath "$3")
 root=$(git rev-parse --show-toplevel)
@@ -60,6 +60,7 @@ for s in "${parts[@]}"; do
 		sub apps/picket-core/src/db/mod.rs 'reader_cache_kib: 8 * 1024' 'reader_cache_kib: 4 * 1024' ;;
 	segcache) sub apps/picket-core/src/store/segment.rs 'BLOCK_CACHE_BYTES: usize = 32 << 20' 'BLOCK_CACHE_BYTES: usize = 16 << 20' ;;
 	wal4000) sub apps/picket-core/src/logs/partition.rs 'PRAGMA synchronous = FULL; PRAGMA cache_size = -4096;' 'PRAGMA synchronous = FULL; PRAGMA cache_size = -4096; PRAGMA wal_autocheckpoint = 4000;' ;;
+	lru) git apply tools/build-bench/lru.patch ;;
 	jemalloc) allocator tikv-jemallocator tikv_jemallocator::Jemalloc ;;
 	mimalloc) allocator mimalloc mimalloc::MiMalloc ;;
 	relr) flags+=" -Clink-arg=-Wl,-z,pack-relative-relocs" ;;

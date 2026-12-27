@@ -1,0 +1,93 @@
+diff --git a/apps/picket-core/src/logs/replay.rs b/apps/picket-core/src/logs/replay.rs
+index cb3f51ba7..720214f33 100644
+--- a/apps/picket-core/src/logs/replay.rs
++++ b/apps/picket-core/src/logs/replay.rs
+@@ -92,17 +92,20 @@ pub const MAX_CANDIDATES: usize = 20_000;
+ /// A small LRU with weights: inserting past `cap` (entries) or `max_weight` evicts the least
+ /// recently used entries.
+ pub struct Lru<K, V> {
+-    map: HashMap<K, (V, u64, usize)>,
++    map: HashMap<Arc<K>, (V, u64, usize)>,
++    /// The keys by their last use, so that the oldest is found without a look at every entry.
++    order: BTreeMap<u64, Arc<K>>,
+     tick: u64,
+     cap: usize,
+     max_weight: usize,
+     weight: usize,
+ }
+ 
+-impl<K: std::hash::Hash + Eq + Clone, V: Clone> Lru<K, V> {
++impl<K: std::hash::Hash + Eq, V: Clone> Lru<K, V> {
+     pub fn new(cap: usize, max_weight: usize) -> Self {
+         Self {
+             map: HashMap::new(),
++            order: BTreeMap::new(),
+             tick: 0,
+             cap: cap.max(1),
+             max_weight,
+@@ -113,10 +116,12 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Lru<K, V> {
+     pub fn get(&mut self, k: &K) -> Option<V> {
+         self.tick = self.tick.wrapping_add(1);
+         let t = self.tick;
+-        self.map.get_mut(k).map(|e| {
+-            e.1 = t;
+-            e.0.clone()
+-        })
++        let e = self.map.get_mut(k)?;
++        if let Some(key) = self.order.remove(&e.1) {
++            self.order.insert(t, key);
++        }
++        e.1 = t;
++        Some(e.0.clone())
+     }
+ 
+     /// Inserts `v` under `k`, evicting the least recently used entries until the cache is within
+@@ -127,22 +132,24 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Lru<K, V> {
+         self.tick = self.tick.wrapping_add(1);
+         if weight > self.max_weight {
+             if let Some(old) = self.map.remove(&k) {
++                self.order.remove(&old.1);
+                 self.weight = self.weight.saturating_sub(old.2);
+             }
+             return false;
+         }
++        let k = Arc::new(k);
+         if let Some(old) = self.map.insert(k.clone(), (v, self.tick, weight)) {
++            self.order.remove(&old.1);
+             self.weight = self.weight.saturating_sub(old.2);
+         }
++        self.order.insert(self.tick, k);
+         self.weight = self.weight.saturating_add(weight);
+         while self.map.len() > self.cap || self.weight > self.max_weight {
+-            let Some(oldest) = self
+-                .map
+-                .iter()
+-                .filter(|(key, _)| **key != k)
+-                .min_by_key(|(_, e)| e.1)
+-                .map(|(key, _)| key.clone())
+-            else {
++            // The entry just inserted is the newest, and stays.
++            if self.order.len() <= 1 {
++                break;
++            }
++            let Some((_, oldest)) = self.order.pop_first() else {
+                 break;
+             };
+             if let Some(e) = self.map.remove(&oldest) {
+@@ -160,7 +167,7 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Lru<K, V> {
+ 
+     /// The entries with their last use (larger is more recent), in no order.
+     pub fn entries(&self) -> impl Iterator<Item = (&K, &V, u64)> {
+-        self.map.iter().map(|(k, e)| (k, &e.0, e.1))
++        self.map.iter().map(|(k, e)| (&**k, &e.0, e.1))
+     }
+ 
+     pub fn len(&self) -> usize {
+@@ -174,6 +181,7 @@ impl<K: std::hash::Hash + Eq + Clone, V: Clone> Lru<K, V> {
+ 
+     pub fn clear(&mut self) {
+         self.map.clear();
++        self.order.clear();
+         self.weight = 0;
+     }
+ }
