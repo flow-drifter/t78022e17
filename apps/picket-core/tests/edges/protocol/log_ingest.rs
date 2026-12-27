@@ -1750,3 +1750,47 @@ async fn key_change_before_unifi_inventory_and_topology_storage_commits_nothing(
         assert!(after_ctx.switch_mac.is_none());
     }
 }
+
+/// An edge that hangs up while its batch is stored doesn't get its next one in before that is done:
+/// until then core holds the first one's records.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_keeps_its_turn_until_it_is_stored() {
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(plain(), &time).await;
+    let edge = FakeEdge::registered(&c, "edge-a").await;
+    let now = time.now();
+    let line = query("b1", 1, &ts(now), "a.example", None).to_string();
+    let peer = picket_core::edge_api::EdgePeer {
+        edge_id: edge.id.clone(),
+        edge_name: edge.name.clone(),
+        fingerprint: edge.fingerprint.clone(),
+        addr: ([127, 0, 0, 1], 1).into(),
+    };
+    let (go, held) = common::hold_writer(&c).await;
+    let state = c.state.clone();
+    let request = tokio::spawn(async move {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("content-encoding", "gzip".parse().unwrap());
+        let body = common::edge::gzip(line.as_bytes()).into();
+        picket_core::edge_api::api::logs(axum::extract::State(state), axum::Extension(peer), headers, body)
+            .await
+    });
+    common::edge::turn_taken(&c, &edge.id).await;
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+
+    c.state.logs.set_admit_wait(Duration::from_millis(1));
+    assert!(
+        c.state.logs.admit(&edge.id).await.is_err(),
+        "the batch is still held"
+    );
+    go.send(()).unwrap();
+    held.await;
+    common::wait::poll("the next turn", || async {
+        c.state.logs.admit(&edge.id).await.is_ok()
+    })
+    .await;
+    let hour = picket_core::logs::partition::hour_start(&now);
+    let stored = part_count(&c, hour, "SELECT count(*) FROM events WHERE boot = 'b1'");
+    assert_eq!(stored, 1, "and was stored");
+}

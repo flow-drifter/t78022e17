@@ -2,7 +2,7 @@
 //!
 //! Every edge is untrusted: the body is bounded compressed and decompressed, a batch holds at
 //! most [`picket_api::logs::MAX_BATCH_RECORDS`] lines, and each record is checked for size,
-//! syntax and range before use. A batch core can't read at all is refused whole ([`BatchError`]:
+//! syntax and range before use. The JSON values of its lines are counted before any is parsed. A batch core can't read at all is refused whole ([`BatchError`]:
 //! `400` for bad gzip or too many records, `413` for too large), so the edge splits it; a record
 //! core can't parse or validate is dropped and counted, and the rest of the batch still goes in.
 //! Timestamps are clamped to core's clock, and records older than the log retention window are
@@ -19,6 +19,7 @@ use std::io::Read;
 
 use base64::Engine as _;
 use jiff::Timestamp;
+use picket_api::edge_limits::{CONFIG_DEPTH, Shape, ShapeError};
 use picket_api::logs::{
     AllowRecord, AnswerRecord, BundleVersion, CheckRecord, ConditionRecord, DeliveryRecord, EventRecord,
     LogRecord, LookupItem, LookupRecord, QueryRecord, RecordHeader, Versions,
@@ -37,6 +38,11 @@ pub struct Limits {
     pub max_records: usize,
     /// One JSON line; a longer one is an invalid record, not a bad batch.
     pub max_line: usize,
+    /// The JSON of all lines together: the records of a batch are held at once, and a small
+    /// object takes some hundred times its text. The edge's fullest batch (1,000 records, 4 MiB) has
+    /// some 300,000 values, 39,000 of them objects. A line at `max_line` stays below it, so a batch the
+    /// edge has split down to one record is never refused for it.
+    pub shape: Shape,
 }
 
 pub const LIMITS: Limits = Limits {
@@ -44,7 +50,15 @@ pub const LIMITS: Limits = Limits {
     max_decoded: 32 << 20,
     max_records: picket_api::logs::MAX_BATCH_RECORDS,
     max_line: picket_api::logs::MAX_INGEST_LINE,
+    shape: Shape {
+        values: 384 << 10,
+        objects: 96 << 10,
+        depth: CONFIG_DEPTH,
+    },
 };
+// A value takes at least 2 bytes of text, an object 3.
+const _: () =
+    assert!(LIMITS.max_line / 2 < LIMITS.shape.values && LIMITS.max_line / 3 < LIMITS.shape.objects);
 
 /// Why a whole batch is refused (api.md §2): the edge splits it in half and resends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -225,10 +239,23 @@ pub fn decode_lines(text: &[u8], ctx: &Context, limits: &Limits) -> Result<Batch
             .find_map(|l| ack_point(l)),
         ..Default::default()
     };
+    let mut left = limits.shape;
     for line in lines {
         if line.len() > limits.max_line {
             batch.drop_one(DropReason::Invalid);
             continue;
+        }
+        // Line by line: a quote left open in one hides nothing of the next.
+        match left.check(line) {
+            Ok(held) => {
+                left.values -= held.values;
+                left.objects -= held.objects;
+            }
+            Err(ShapeError::Depth(_)) => {
+                batch.drop_one(DropReason::Invalid);
+                continue;
+            }
+            Err(ShapeError::Values(_) | ShapeError::Objects(_)) => return Err(BatchError::TooLarge),
         }
         let Ok(rec) = read_record(line) else {
             batch.drop_one(DropReason::Invalid);
@@ -323,10 +350,12 @@ fn detail_ok(v: &Option<serde_json::Value>) -> bool {
     v.as_ref().is_none_or(|v| json_len(v) <= MAX_DETAIL)
 }
 
-/// A lookup's `detail`: the module's detail of the answer, a small JSON object (providers.md §4
-/// "Detail"; api.md §5), so the query log, alerts and evidence all hold an object or nothing.
+/// A lookup's `detail`: the module's detail of the answer, a JSON object of the size the edge's
+/// lookup client keeps at most, so the query log, alerts and evidence all hold a small object or
+/// nothing. A page of the query log holds the details of all its records at once.
 fn lookup_detail_ok(v: &Option<serde_json::Value>) -> bool {
-    v.as_ref().is_none_or(serde_json::Value::is_object) && detail_ok(v)
+    v.as_ref()
+        .is_none_or(|v| v.is_object() && picket_provider_sdk::lookup::detail_fits(json_len(v)))
 }
 
 /// Whether `ts` is in a later hour than core's clock, so that clamping it moves its partition.
@@ -719,6 +748,81 @@ mod tests {
             decode_body(&gz(&ok), true, &c, &LIMITS).unwrap().records.len(),
             1000
         );
+    }
+
+    /// The fullest batch an edge sends has the most JSON values where every query brings its whole
+    /// waterfall: at the edge's 4 MiB, none of it is refused.
+    #[test]
+    fn the_edges_fullest_batch_is_within_the_bound() {
+        let span = |id: usize| {
+            let parent = if id == 0 { "" } else { r#""parent":0,"# };
+            format!(
+                r#"{{"id":{id},{parent}"operation":"lookup","start_us":12,"duration_us":10,"outcome":"answered","cached":true}}"#
+            )
+        };
+        let spans: Vec<String> = (0..picket_api::logs::MAX_TRACE_SPANS).map(span).collect();
+        let trace = format!(
+            r#""trace":{{"spans":[{}],"truncated":false}},"filter":6"#,
+            spans.join(",")
+        );
+        let line = Q.replace(r#""filter":6"#, &trace);
+        let records = ((4 << 20) / (line.len() + 1)).min(LIMITS.max_records);
+        let one = LIMITS.shape.check(line.as_bytes()).unwrap();
+        assert!(records * one.values > 290_000, "{records} of {one:?}");
+        let text = vec![line; records].join("\n");
+        let batch = decode_lines(text.as_bytes(), &ctx(), &LIMITS).unwrap();
+        assert!(batch.dropped.is_empty(), "{:?}", batch.dropped);
+        let Record::Query(q) = &batch.records[0] else {
+            panic!()
+        };
+        assert!(q.q.us.trace.is_some(), "the waterfall is one core keeps");
+    }
+
+    /// A batch that takes far more memory than its text is refused before it is parsed, whatever a line
+    /// before it is; one line alone never is.
+    #[test]
+    fn a_batch_is_refused_by_its_number_of_values() {
+        let event = |n: usize| {
+            format!(
+                r#"{{"t":"event","ts":"2026-11-13T10:22:01Z","boot":"b","seq":1,"kind":"x","a":[{}]}}"#,
+                vec![r#"{"":0}"#; n].join(",")
+            )
+        };
+        let decode = |lines: Vec<String>| decode_lines(lines.join("\n").as_bytes(), &ctx(), &LIMITS);
+        assert_eq!(decode(vec![event(2_000); 49]).unwrap().records.len(), 49);
+        assert_eq!(
+            decode(vec![event(2_000); 50]),
+            Err(BatchError::TooLarge),
+            "objects"
+        );
+        let zeros = event(0).replace("[]", &format!("[{}]", vec!["0"; 8_000].join(",")));
+        assert_eq!(decode(vec![zeros.clone(); 49]).unwrap().records.len(), 49);
+        assert_eq!(decode(vec![zeros; 50]), Err(BatchError::TooLarge), "values");
+        // An open quote hides nothing of the lines after it.
+        let mut lines = vec![r#"{"t":"q","ts":""#.to_owned()];
+        lines.extend(vec![event(2_000); 100]);
+        assert_eq!(decode(lines), Err(BatchError::TooLarge));
+        // The densest line there is: too large an event, but the batch goes in.
+        let one = decode(vec![event((LIMITS.max_line - 100) / 7), Q.to_owned()]).unwrap();
+        assert_eq!((one.records.len(), one.dropped[&DropReason::Invalid]), (1, 1));
+        // So does one with a line nested too deeply.
+        let deep = format!(r#"{{"t":"event","a":{}{}}}"#, "[".repeat(40), "]".repeat(40));
+        let b = decode(vec![deep, Q.to_owned()]).unwrap();
+        assert_eq!((b.records.len(), b.dropped[&DropReason::Invalid]), (1, 1));
+    }
+
+    /// A lookup's detail is of the size the edge's lookup client keeps: under 512 bytes of JSON.
+    #[test]
+    fn a_lookup_detail_is_as_small_as_the_edge_makes_it() {
+        let q = |n: usize| {
+            let detail = format!(r#"{{"a":"{}"}}"#, "x".repeat(n - r#"{"a":""}"#.len()));
+            let item =
+                format!(r#""lookups":[{{"provider":"q9","verdict":"clean","gen":"g1","detail":{detail}}}]"#);
+            Q.replace(r#""lookups":[]"#, &item)
+        };
+        let max = picket_provider_sdk::lookup::DETAIL_MAX;
+        assert!(decode_record(q(max - 1).as_bytes(), &ctx()).is_ok());
+        assert_eq!(decode_record(q(max).as_bytes(), &ctx()), Err(DropReason::Invalid));
     }
 
     /// K3 (providers.md §4 "Detail": a small JSON object; README §2 Untrusted input): a lookup
