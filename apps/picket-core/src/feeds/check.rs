@@ -1306,6 +1306,8 @@ async fn finish_feeds(
                         rusqlite::params![p, s],
                     )?;
                 }
+                // Whether a listing finished, as `applied` may be the stored one's.
+                let mut listed = false;
                 let applied = if selection_ok {
                     // Not `now`, the check's start: configuration changes are dated when they are made.
                     match super::select::record_listing(
@@ -1317,7 +1319,10 @@ async fn finish_feeds(
                         retain_listing,
                         singleton,
                     )? {
-                        Some(a) => Some(a),
+                        Some(a) => {
+                            listed = true;
+                            Some(a)
+                        }
                         None if probed_detected => {
                             let mut model = crate::config::store::load_selected(
                                 tx,
@@ -1389,7 +1394,7 @@ async fn finish_feeds(
                 }
                 // A walk the module couldn't finish (providers.md §3).
                 let key = format!("feed_provider_listing_incomplete:{p}");
-                if applied.is_some() {
+                if listed {
                     alerts.resolve_in(tx, &key, Some(&json!({"by": "a listing finished"})), &mut ch)?;
                 } else if let Some(why) = incomplete2.as_ref().filter(|_| has_globs && selection_ok) {
                     let spec = RaiseSpec::new(
