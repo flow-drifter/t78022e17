@@ -549,6 +549,68 @@ function SettingFieldError({ message }: Readonly<{ message?: string }>) {
   );
 }
 
+/**
+ * A typed setting with its reset and its error: a number between `min` and `max`, else a text.
+ * `example` shows how to write a text. `blank` is what an empty field stands for, where it may stay
+ * empty.
+ */
+function TypedSettingField({
+  ctx,
+  path,
+  label,
+  description,
+  help,
+  baseline,
+  min,
+  max,
+  required = true,
+  example,
+  blank,
+}: Readonly<{
+  ctx: SettingsFormCtx;
+  path: string;
+  label: string;
+  description?: string;
+  help: string;
+  baseline: string;
+  min?: number;
+  max?: number;
+  required?: boolean;
+  example?: string;
+  blank?: string;
+}>) {
+  if (!ctx.showField(path)) return null;
+  const cleared = ctx.edits[path] === null;
+  const clearedText = example ? `Picket default (${example})` : "Picket default";
+  const number = max !== undefined;
+  return (
+    <div>
+      <InheritedField
+        inline
+        label={label}
+        description={description}
+        help={help}
+        baseline={baseline}
+        reset={ctx.resetAction(path)}
+      >
+        <SettingInput
+          aria-label={label}
+          type={number ? "number" : undefined}
+          min={min}
+          max={max}
+          spellCheck={number ? undefined : false}
+          required={required && blank === undefined && !cleared}
+          placeholder={blank ?? (cleared ? clearedText : example)}
+          value={String(ctx.currentValue(path))}
+          {...editMark(ctx.isDirty(path))}
+          onChange={(e) => ctx.updateField(path, e.target.value)}
+        />
+      </InheritedField>
+      <SettingFieldError message={ctx.fieldErrors[path]} />
+    </div>
+  );
+}
+
 function RetentionSettingsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
   if (!ctx.showSection(["retention.short_term", "retention.long_term"])) return null;
   return (
@@ -561,52 +623,24 @@ function RetentionSettingsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
         Shared retention windows govern stored history. Technical limits (previous raw download counts, temporary grant
         lifetimes and pending edge registration expiry) remain separate at their system defaults.
       </p>
-      {ctx.showField("retention.short_term") && (
-        <div>
-          <InheritedField
-            inline
-            label="Short-term storage"
-            description="Query logs, edge spools, trial matches, metrics, feed runs, lookup blocks, DNSSEC results, ended temporary allows and configuration history."
-            help="Enter a duration from 1h to 366d (for example 72h or 3d), or a whole number of days. Default: 3d (72h)."
-            baseline="3d (72h)"
-            reset={ctx.resetAction("retention.short_term")}
-          >
-            <SettingInput
-              aria-label="Short-term storage"
-              required={ctx.edits["retention.short_term"] !== null}
-              spellCheck={false}
-              placeholder={ctx.edits["retention.short_term"] === null ? "Picket default (3d)" : "3d"}
-              value={String(ctx.currentValue("retention.short_term"))}
-              {...editMark(ctx.isDirty("retention.short_term"))}
-              onChange={(e) => ctx.updateField("retention.short_term", e.target.value)}
-            />
-          </InheritedField>
-          <SettingFieldError message={ctx.fieldErrors["retention.short_term"]} />
-        </div>
-      )}
-      {ctx.showField("retention.long_term") && (
-        <div>
-          <InheritedField
-            inline
-            label="Long-term storage"
-            description="Feed provider checks, feed checks, change summaries and resolved alerts (aged from resolution time). Open, reopened, live and pinned data are protected."
-            help="Enter a duration from 1h to 366d (for example 60d), or a whole number of days. Default: 60d."
-            baseline="60d"
-            reset={ctx.resetAction("retention.long_term")}
-          >
-            <SettingInput
-              aria-label="Long-term storage"
-              required={ctx.edits["retention.long_term"] !== null}
-              spellCheck={false}
-              placeholder={ctx.edits["retention.long_term"] === null ? "Picket default (60d)" : "60d"}
-              value={String(ctx.currentValue("retention.long_term"))}
-              {...editMark(ctx.isDirty("retention.long_term"))}
-              onChange={(e) => ctx.updateField("retention.long_term", e.target.value)}
-            />
-          </InheritedField>
-          <SettingFieldError message={ctx.fieldErrors["retention.long_term"]} />
-        </div>
-      )}
+      <TypedSettingField
+        ctx={ctx}
+        path="retention.short_term"
+        label="Short-term storage"
+        description="Query logs, edge spools, trial matches, metrics, feed runs, lookup blocks, DNSSEC results, ended temporary allows and configuration history."
+        help="Enter a duration from 1h to 366d (for example 72h or 3d), or a whole number of days. Default: 3d (72h)."
+        baseline="3d (72h)"
+        example="3d"
+      />
+      <TypedSettingField
+        ctx={ctx}
+        path="retention.long_term"
+        label="Long-term storage"
+        description="Feed provider checks, feed checks, change summaries and resolved alerts (aged from resolution time). Open, reopened, live and pinned data are protected."
+        help="Enter a duration from 1h to 366d (for example 60d), or a whole number of days. Default: 60d."
+        baseline="60d"
+        example="60d"
+      />
     </section>
   );
 }
@@ -619,54 +653,24 @@ function FeedLimitsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
         <ShieldCheck size={16} aria-hidden />
         Feed limits
       </h2>
-      {ctx.showField("feeds.max_download_mib") && (
-        <div>
-          <InheritedField
-            inline
-            label="Maximum download (MiB)"
-            help="Maximum size of one decompressed feed file (1 to 4096 MiB)."
-            baseline="256"
-            reset={ctx.resetAction("feeds.max_download_mib")}
-          >
-            <SettingInput
-              aria-label="Maximum download (MiB)"
-              type="number"
-              min={1}
-              max={4096}
-              required={ctx.edits["feeds.max_download_mib"] !== null}
-              placeholder={ctx.edits["feeds.max_download_mib"] === null ? "Picket default" : undefined}
-              value={String(ctx.currentValue("feeds.max_download_mib"))}
-              {...editMark(ctx.isDirty("feeds.max_download_mib"))}
-              onChange={(e) => ctx.updateField("feeds.max_download_mib", e.target.value)}
-            />
-          </InheritedField>
-          <SettingFieldError message={ctx.fieldErrors["feeds.max_download_mib"]} />
-        </div>
-      )}
-      {ctx.showField("feeds.max_per_provider") && (
-        <div>
-          <InheritedField
-            inline
-            label="Feeds per provider"
-            help="Maximum number of feeds created under a single provider (1 to 1000)."
-            baseline="100"
-            reset={ctx.resetAction("feeds.max_per_provider")}
-          >
-            <SettingInput
-              aria-label="Feeds per provider"
-              type="number"
-              min={1}
-              max={1000}
-              required={ctx.edits["feeds.max_per_provider"] !== null}
-              placeholder={ctx.edits["feeds.max_per_provider"] === null ? "Picket default" : undefined}
-              value={String(ctx.currentValue("feeds.max_per_provider"))}
-              {...editMark(ctx.isDirty("feeds.max_per_provider"))}
-              onChange={(e) => ctx.updateField("feeds.max_per_provider", e.target.value)}
-            />
-          </InheritedField>
-          <SettingFieldError message={ctx.fieldErrors["feeds.max_per_provider"]} />
-        </div>
-      )}
+      <TypedSettingField
+        ctx={ctx}
+        path="feeds.max_download_mib"
+        label="Maximum download (MiB)"
+        help="Maximum size of one decompressed feed file (1 to 4096 MiB)."
+        baseline="256"
+        min={1}
+        max={4096}
+      />
+      <TypedSettingField
+        ctx={ctx}
+        path="feeds.max_per_provider"
+        label="Feeds per provider"
+        help="Maximum number of feeds created under a single provider (1 to 1000)."
+        baseline="100"
+        min={1}
+        max={1000}
+      />
     </section>
   );
 }
@@ -679,31 +683,16 @@ function FirewallSettingsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
         <Network size={16} aria-hidden />
         Destination firewall
       </h2>
-      {ctx.showField("firewall.grace_s") && (
-        <div>
-          <InheritedField
-            inline
-            label="Grace after DNS expiry (seconds)"
-            description="Keep addresses admitted from DNS answers allowed for this many extra seconds after the answer's TTL expires. Set 0 for no extra time."
-            help="Applies across all gateways and networks (0 to 86,400 seconds)."
-            baseline="120"
-            reset={ctx.resetAction("firewall.grace_s")}
-          >
-            <SettingInput
-              aria-label="Grace after DNS expiry (seconds)"
-              type="number"
-              min={0}
-              max={86400}
-              required={ctx.edits["firewall.grace_s"] !== null}
-              placeholder={ctx.edits["firewall.grace_s"] === null ? "Picket default" : undefined}
-              value={String(ctx.currentValue("firewall.grace_s"))}
-              {...editMark(ctx.isDirty("firewall.grace_s"))}
-              onChange={(e) => ctx.updateField("firewall.grace_s", e.target.value)}
-            />
-          </InheritedField>
-          <SettingFieldError message={ctx.fieldErrors["firewall.grace_s"]} />
-        </div>
-      )}
+      <TypedSettingField
+        ctx={ctx}
+        path="firewall.grace_s"
+        label="Grace after DNS expiry (seconds)"
+        description="Keep addresses admitted from DNS answers allowed for this many extra seconds after the answer's TTL expires. Set 0 for no extra time."
+        help="Applies across all gateways and networks (0 to 86,400 seconds)."
+        baseline="120"
+        min={0}
+        max={86400}
+      />
     </section>
   );
 }
@@ -771,52 +760,23 @@ function DnssecSettingsSection({
           <SettingFieldError message={ctx.fieldErrors["dnssec.group"]} />
         </div>
       )}
-      {ctx.showField("dnssec.dedupe_window") && (
-        <div>
-          <InheritedField
-            inline
-            label="Audit repeat interval"
-            help="How long Core reuses a DNSSEC result for a name it had to look up again because the reply was too large to log or failed (1m to 30d, default 24h). Short-term storage limits it. Replies in the query log are each checked."
-            baseline="24h"
-            reset={ctx.resetAction("dnssec.dedupe_window")}
-          >
-            <SettingInput
-              aria-label="Audit repeat interval"
-              spellCheck={false}
-              required={ctx.edits["dnssec.dedupe_window"] !== null}
-              placeholder={ctx.edits["dnssec.dedupe_window"] === null ? "Picket default (24h)" : "24h"}
-              value={String(ctx.currentValue("dnssec.dedupe_window"))}
-              {...editMark(ctx.isDirty("dnssec.dedupe_window"))}
-              onChange={(e) => ctx.updateField("dnssec.dedupe_window", e.target.value)}
-            />
-          </InheritedField>
-          <SettingFieldError message={ctx.fieldErrors["dnssec.dedupe_window"]} />
-        </div>
-      )}
-      {ctx.showField("dnssec.max_per_minute") && (
-        <div>
-          <InheritedField
-            inline
-            label="Checks per minute"
-            help="Maximum DNSSEC audit lookups per minute (1 to 100000)."
-            baseline="120"
-            reset={ctx.resetAction("dnssec.max_per_minute")}
-          >
-            <SettingInput
-              aria-label="Checks per minute"
-              type="number"
-              min={1}
-              max={100000}
-              required={ctx.edits["dnssec.max_per_minute"] !== null}
-              placeholder={ctx.edits["dnssec.max_per_minute"] === null ? "Picket default" : undefined}
-              value={String(ctx.currentValue("dnssec.max_per_minute"))}
-              {...editMark(ctx.isDirty("dnssec.max_per_minute"))}
-              onChange={(e) => ctx.updateField("dnssec.max_per_minute", e.target.value)}
-            />
-          </InheritedField>
-          <SettingFieldError message={ctx.fieldErrors["dnssec.max_per_minute"]} />
-        </div>
-      )}
+      <TypedSettingField
+        ctx={ctx}
+        path="dnssec.dedupe_window"
+        label="Audit repeat interval"
+        help="How long Core reuses a DNSSEC result for a name it had to look up again because the reply was too large to log or failed (1m to 30d, default 24h). Short-term storage limits it. Replies in the query log are each checked."
+        baseline="24h"
+        example="24h"
+      />
+      <TypedSettingField
+        ctx={ctx}
+        path="dnssec.max_per_minute"
+        label="Checks per minute"
+        help="Maximum DNSSEC audit lookups per minute (1 to 100000)."
+        baseline="120"
+        min={1}
+        max={100000}
+      />
     </section>
   );
 }
@@ -1030,52 +990,23 @@ function CrosscheckOptionFields({
           />
         </InheritedField>
       )}
-      {ctx.showField("crosscheck.dedupe_window") && (
-        <div>
-          <InheritedField
-            inline
-            label="Cross-check repeat interval"
-            help="How long Core reuses an independent check for the same name (1m to 30d, default 24h)."
-            baseline="24h"
-            reset={ctx.resetAction("crosscheck.dedupe_window")}
-          >
-            <SettingInput
-              aria-label="Cross-check repeat interval"
-              spellCheck={false}
-              required={ctx.edits["crosscheck.dedupe_window"] !== null}
-              placeholder={ctx.edits["crosscheck.dedupe_window"] === null ? "Picket default (24h)" : "24h"}
-              value={String(ctx.currentValue("crosscheck.dedupe_window"))}
-              {...editMark(ctx.isDirty("crosscheck.dedupe_window"))}
-              onChange={(e) => ctx.updateField("crosscheck.dedupe_window", e.target.value)}
-            />
-          </InheritedField>
-          <SettingFieldError message={ctx.fieldErrors["crosscheck.dedupe_window"]} />
-        </div>
-      )}
-      {ctx.showField("crosscheck.max_per_minute") && (
-        <div>
-          <InheritedField
-            inline
-            label="Cross-checks per minute"
-            help="Maximum independent DNS cross-checks per minute (1 to 100000)."
-            baseline="60"
-            reset={ctx.resetAction("crosscheck.max_per_minute")}
-          >
-            <SettingInput
-              aria-label="Cross-checks per minute"
-              type="number"
-              min={1}
-              max={100000}
-              required={ctx.edits["crosscheck.max_per_minute"] !== null}
-              placeholder={ctx.edits["crosscheck.max_per_minute"] === null ? "Picket default" : undefined}
-              value={String(ctx.currentValue("crosscheck.max_per_minute"))}
-              {...editMark(ctx.isDirty("crosscheck.max_per_minute"))}
-              onChange={(e) => ctx.updateField("crosscheck.max_per_minute", e.target.value)}
-            />
-          </InheritedField>
-          <SettingFieldError message={ctx.fieldErrors["crosscheck.max_per_minute"]} />
-        </div>
-      )}
+      <TypedSettingField
+        ctx={ctx}
+        path="crosscheck.dedupe_window"
+        label="Cross-check repeat interval"
+        help="How long Core reuses an independent check for the same name (1m to 30d, default 24h)."
+        baseline="24h"
+        example="24h"
+      />
+      <TypedSettingField
+        ctx={ctx}
+        path="crosscheck.max_per_minute"
+        label="Cross-checks per minute"
+        help="Maximum independent DNS cross-checks per minute (1 to 100000)."
+        baseline="60"
+        min={1}
+        max={100000}
+      />
     </>
   );
 }
@@ -1211,51 +1142,24 @@ function MetricsSettingsSection({
           />
         </InheritedField>
       )}
-      {ctx.showField("metrics.port") && (
-        <div>
-          <InheritedField
-            inline
-            label="Metrics port"
-            help="Validated and bound only when the metrics endpoint is enabled. Must differ from other Core ports."
-            baseline={String(corePortDefaults.metrics)}
-            reset={ctx.resetAction("metrics.port")}
-          >
-            <SettingInput
-              aria-label="Metrics port"
-              type="number"
-              min={metricsEnabled ? 1 : 0}
-              max={65535}
-              required={metricsEnabled && ctx.edits["metrics.port"] !== null}
-              placeholder={ctx.edits["metrics.port"] === null ? "Picket default" : undefined}
-              value={String(ctx.currentValue("metrics.port"))}
-              {...editMark(ctx.isDirty("metrics.port"))}
-              onChange={(e) => ctx.updateField("metrics.port", e.target.value)}
-            />
-          </InheritedField>
-          <SettingFieldError message={ctx.fieldErrors["metrics.port"]} />
-        </div>
-      )}
-      {ctx.showField("metrics.bind") && (
-        <div>
-          <InheritedField
-            inline
-            label="Metrics bind address"
-            help="Single unicast IP on Core to bind metrics to. Leave blank to bind on all addresses. Applies after Core restarts."
-            baseline="All addresses"
-            reset={ctx.resetAction("metrics.bind")}
-          >
-            <SettingInput
-              aria-label="Metrics bind address"
-              spellCheck={false}
-              placeholder="All addresses"
-              value={String(ctx.currentValue("metrics.bind"))}
-              {...editMark(ctx.isDirty("metrics.bind"))}
-              onChange={(e) => ctx.updateField("metrics.bind", e.target.value)}
-            />
-          </InheritedField>
-          <SettingFieldError message={ctx.fieldErrors["metrics.bind"]} />
-        </div>
-      )}
+      <TypedSettingField
+        ctx={ctx}
+        path="metrics.port"
+        label="Metrics port"
+        help="Validated and bound only when the metrics endpoint is enabled. Must differ from other Core ports."
+        baseline={String(corePortDefaults.metrics)}
+        min={metricsEnabled ? 1 : 0}
+        max={65535}
+        required={metricsEnabled}
+      />
+      <TypedSettingField
+        ctx={ctx}
+        path="metrics.bind"
+        label="Metrics bind address"
+        help="Single unicast IP on Core to bind metrics to. Leave blank to bind on all addresses. Applies after Core restarts."
+        baseline="All addresses"
+        blank="All addresses"
+      />
       {metricsUrl && (
         <div className="subscription">
           <small>Running metrics endpoint</small>
