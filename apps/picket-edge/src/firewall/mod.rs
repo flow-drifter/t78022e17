@@ -10,7 +10,8 @@
 //!   answer finding the key's `ensure` already out waits on that ack, and a longer expiry it wants
 //!   follows as an extension once the ack lands.
 //!   `per_device` keys are expanded across every address the client's MAC holds in the
-//!   answer's family; `global` keys are the answer IP alone. Each client may hold at most a
+//!   answer's family (the asking address first; the others only up to [`OTHERS_ENTRIES`]
+//!   for one answer); `global` keys are the answer IP alone. Each client may hold at most a
 //!   quarter of a set, keys whose `ensure` is still out included; over its share, or with the
 //!   set full, the profile's `on_full` applies.
 //! - **Confirm before answering** (#133, a profile's `firewall.confirm_before_answer`): where
@@ -146,6 +147,10 @@ use std::sync::PoisonError;
 pub const BATCH: usize = 64;
 /// Ops queued for the fast connection (README §2 Bounded).
 pub const QUEUE: usize = 16_384;
+/// The most entries one answer opens for its device's other addresses than the asking one, a quarter of
+/// [`QUEUE`]: an answer can have hundreds of addresses, and so can a device. One left out gets its entries when it
+/// asks itself.
+const OTHERS_ENTRIES: usize = QUEUE / 4;
 /// A client's share of a set: a quarter of `maxelem` (edge-firewall.md §2 "Share per client").
 pub const SHARE: u32 = sets::MAXELEM / 4;
 /// `fw_set_full` at 80 % of a set; cleared below 75 %.
@@ -2689,20 +2694,21 @@ impl FwClient {
     }
 
     /// The device's addresses in `ip`'s family for a `per_device` key: every address its MAC
-    /// holds, else the client address alone (a client behind another L3 hop).
+    /// holds, else the client address alone (a client behind another L3 hop). The client address
+    /// comes first.
     fn expand(&self, client: IpAddr, device: &crate::dns::profiles::DeviceKey, v4: bool) -> Vec<IpAddr> {
-        let mut out: Vec<IpAddr> = Vec::new();
+        let c = client.to_canonical();
+        let mut out = Vec::new();
+        if c.is_ipv4() == v4 {
+            out.push(c);
+        }
         if let crate::dns::profiles::DeviceKey::Mac(m) = device {
             out.extend(
                 self.neighbours
                     .addresses_of(m)
                     .into_iter()
-                    .filter(|a| a.is_ipv4() == v4),
+                    .filter(|a| a.is_ipv4() == v4 && *a != c),
             );
-        }
-        let c = client.to_canonical();
-        if c.is_ipv4() == v4 && !out.contains(&c) {
-            out.push(c);
         }
         out
     }
@@ -2762,9 +2768,12 @@ impl FwClient {
                 let client = req.client.to_canonical();
                 let mut withheld = false;
                 let mut keys = Vec::new();
+                let mut others = OTHERS_ENTRIES / req.addrs.len().max(1);
                 for src in self.expand(req.client, req.device, v4) {
                     let scope = if src == client {
                         own
+                    } else if others == 0 {
+                        continue;
                     } else {
                         self.scope_of(&v, src, mac, None)
                     };
@@ -2772,12 +2781,15 @@ impl FwClient {
                         // The device's other address, on a network whose own policy lets no answer open
                         // anything.
                         Scope::On(ingress) if src != client && v.admits(ingress) != Some(true) => {}
-                        Scope::On(ingress) => keys.push(FwKey {
-                            set: SetId::pair(v4),
-                            src: Some(src),
-                            dst: ip,
-                            ingress: Some(ingress),
-                        }),
+                        Scope::On(ingress) => {
+                            others -= usize::from(src != client);
+                            keys.push(FwKey {
+                                set: SetId::pair(v4),
+                                src: Some(src),
+                                dst: ip,
+                                ingress: Some(ingress),
+                            });
+                        }
                         Scope::Unprotected => {}
                         // The device's other addresses only follow where they can be placed.
                         Scope::Ambiguous => withheld |= src == client,
@@ -7150,6 +7162,69 @@ mod tests {
         assert!(c.live_exp(&key(a6)).is_some(), "backfilled");
         assert!(c.live_exp(&key(b6)).is_none(), "another device's address");
         assert!(until(Duration::from_secs(3), || !ops_on(&f, &key(a6)).is_empty()).await);
+    }
+
+    /// An answer with many addresses for a device with many takes only a part of the queue to the helper: the
+    /// device's asking address gets every entry, and its others share the rest.
+    #[tokio::test]
+    async fn one_answer_leaves_room_in_the_queue_however_many_addresses_its_device_has() {
+        let f = fake(Duration::ZERO);
+        let c = client(&f.path);
+        ready(&c).await;
+        // Thousands of acks can take a busy machine longer than `ready` allows.
+        c.prepare(&cfg(5000)).await.unwrap();
+        activate_br0(&c, &cfg(5000));
+        let mac = [0x02, 0, 0, 0, 0, 1];
+        let own = |i: u32| {
+            IpAddr::from(std::net::Ipv6Addr::from(
+                (0x2001_0db8_0001_u128 << 80) | u128::from(i),
+            ))
+        };
+        let far = |i: u32| {
+            IpAddr::from(std::net::Ipv6Addr::from(
+                (0x2001_0db8_00ff_u128 << 80) | u128::from(i),
+            ))
+        };
+        let table: Vec<_> = (1..=1000).map(|i| (own(i), mac)).collect();
+        c.neighbours.replace(&table);
+        let device = DeviceKey::Mac(mac);
+        let firewall = ProfileFirewall::default();
+        // The address that asks comes last in the table.
+        let ask = async |addrs: Vec<FwAddr>| {
+            c.ensure(&FwRequest {
+                client: own(1000),
+                ingress: None,
+                device: &device,
+                profile: "p",
+                firewall: &firewall,
+                addrs: &addrs,
+                ttl_cap: None,
+            })
+            .await
+        };
+        let addrs = |from: u32, n: u32| {
+            (from..from + n)
+                .map(|i| FwAddr {
+                    ip: far(i),
+                    client_ttl: 300,
+                })
+                .collect()
+        };
+        let key = |src, dst| FwKey {
+            set: SetId::P6,
+            src: Some(src),
+            dst,
+            ingress: IfName::new("br0"),
+        };
+        let out = ask(addrs(0, 256)).await;
+        let added = usize::try_from(out.added).unwrap();
+        assert_eq!(out.refusal, None, "{out:?}");
+        assert!((0..256).all(|i| c.live_exp(&key(own(1000), far(i))).is_some()));
+        assert_eq!(added, 256 + OTHERS_ENTRIES);
+        // An answer as they usually are opens for every address of the device.
+        let out = ask(addrs(1000, 4)).await;
+        assert_eq!(out.added, 4 * 1000);
+        assert_eq!(c.dropped_ops.load(Relaxed), 0);
     }
 
     #[tokio::test]
