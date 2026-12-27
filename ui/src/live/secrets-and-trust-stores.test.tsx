@@ -143,6 +143,66 @@ describe("Missing secrets, unavailable external sources, and direct creation (#1
     expect(screen.queryByLabelText("Secret value")).not.toBeInTheDocument();
   });
 
+  it("creates no secret under a key that is taken, unknown or malformed", async () => {
+    const secret = (name: string, over: Partial<SecretView>): SecretView => ({
+      name,
+      reference: `\${secret:${name}}`,
+      source: "",
+      writable: false,
+      has_value: false,
+      source_unavailable: false,
+      edges: [],
+      ...over,
+    });
+    const taken = secret("taken", { source: "local", writable: true, has_value: true });
+    // While an outside source can't be asked, Core says so of every key it has no value for.
+    let secrets = [taken, secret("missing", { source_unavailable: true })];
+    const puts: string[] = [];
+    mockApi([
+      { method: "GET", path: "/identity", pure: true, body: () => baseIdentity() },
+      { method: "GET", path: "/secrets", pure: true, body: () => ({ items: secrets, next_cursor: null }) },
+      { method: "GET", path: "/unifi/controllers", pure: true, body: () => [] },
+      { method: "GET", path: "/edges", pure: true, body: () => ({ items: [], next_cursor: null }) },
+      {
+        method: "PUT",
+        path: /^\/secrets\/[^/]+$/,
+        body: (c: Call) => {
+          puts.push(c.path);
+          secrets = [taken, secret("missing", { source: "local", writable: true, has_value: true })];
+          return { name: "missing", display_name: null, has_value: true };
+        },
+      },
+    ]);
+    const open = async () => {
+      const { unmount } = renderLive("/secrets");
+      await screen.findByText("taken");
+      fireEvent.click(screen.getByText("New secret"));
+      await screen.findByLabelText("Secret key");
+      return unmount;
+    };
+    const create = (name: string, value: string) => {
+      fireEvent.change(screen.getByLabelText("Secret key"), { target: { value: name } });
+      fireEvent.change(screen.getByLabelText("Secret value"), { target: { value } });
+      fireEvent.click(screen.getByRole("button", { name: "Create secret" }));
+    };
+    const unmount = await open();
+    for (const [name, value, why] of [
+      ["Not A Key", "v", /must be 1–64 lowercase letters/],
+      ["taken", "v", /"taken" already exists/],
+      ["missing", "v", /cannot confirm whether "missing" already exists/],
+    ] as const) {
+      create(name, value);
+      expect(await screen.findByText(why)).toBeInTheDocument();
+    }
+    expect(puts).toEqual([]);
+    unmount();
+    // Once the source answers, a key that is only referred to can be made.
+    secrets = [taken, secret("missing", {})];
+    await open();
+    create("missing", "v");
+    await waitFor(() => expect(puts).toEqual(["/secrets/missing"]));
+  });
+
   it("offers direct local creation on a direct link to an unreferenced missing secret when references return 404, while blocking on transient errors", async () => {
     let failRefs = true;
     const puts: string[] = [];
