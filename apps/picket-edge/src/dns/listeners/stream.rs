@@ -1,4 +1,5 @@
-//! TCP and DoT listeners (RFC 7766, RFC 7858): length-prefixed messages with pipelining (queries
+//! TCP and DoT listeners (RFC 7766, RFC 7858), and the accept loop DoH ([`super::doh`]) shares with
+//! them. TCP and DoT: length-prefixed messages with pipelining (queries
 //! are answered as they finish, out of order). DoT takes a profile id from the SNI prefix
 //! `<profile id>.<tls name>`; its handshake is TLS 1.3 only, refusals reported
 //! ([`super::handshake`]).
@@ -51,6 +52,8 @@ pub enum Kind {
     Tcp,
     /// TLS 1.3 under this config ([`super::handshake`]).
     Dot(Arc<rustls::ServerConfig>),
+    /// As [`Self::Dot`], serving HTTP ([`super::doh`]).
+    Doh(Arc<rustls::ServerConfig>),
 }
 
 /// Binds a TCP listening socket (dual-stack for a wildcard IPv6 bind).
@@ -231,6 +234,16 @@ async fn serve_conn(
                 .zip(own.as_deref())
                 .and_then(|(s, own)| profile_prefix(s, own));
             serve_stream(edge, tls, peer, local, spec, named, Proto::Dot, shutdown).await
+        }
+        Kind::Doh(cfg) => {
+            let id = Arc::clone(&spec.load().id);
+            let transport = super::handshake::Transport::Doh;
+            let Some(tls) =
+                super::handshake::accept(&edge, cfg, tcp, peer, &id, transport, HANDSHAKE_TIMEOUT).await
+            else {
+                return;
+            };
+            super::doh::serve_conn(edge, tls, peer, local, spec, shutdown).await
         }
     }
 }

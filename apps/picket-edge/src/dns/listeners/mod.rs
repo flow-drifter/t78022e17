@@ -753,12 +753,12 @@ fn bind(
             let tcp = stream::bind_tcp(addr)?;
             local.push(tcp.local_addr()?);
             let cfg = slot.server_config(&[b"h2", b"http/1.1"])?;
-            tasks.push(doh::spawn(
+            tasks.push(stream::spawn_accept(
                 Arc::clone(edge),
                 tcp,
                 Arc::clone(&shared),
                 rx.clone(),
-                cfg,
+                stream::Kind::Doh(cfg),
                 live(),
             )?);
         }
