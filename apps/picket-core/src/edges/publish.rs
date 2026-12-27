@@ -460,14 +460,14 @@ impl Decision {
         };
         let message = match (r.verdict_directory_hold, r.hold.as_ref()) {
             (Some(bytes), _) => Some(format!(
-                "The verdict sets this edge's lookup providers need take {} MiB of memory, more than its whole bundle budget of {} MiB. {} Raise memory.bundle_budget_mib to at least {} MiB.{still}",
+                "The verdict sets this edge's lookup providers need take {} MiB of memory, more than its whole bundle budget of {} MiB. {} In the gateway's Settings, under Memory, raise Bundles (MiB) to at least {}.{still}",
                 bytes.div_ceil(MIB),
                 r.budget / MIB,
                 serving,
                 bytes.div_ceil(MIB)
             )),
             (None, Some(Hold::VerdictSets)) => Some(format!(
-                "The overlays of the verdict sets this edge's lookup providers need take {} of {} available bytes, more than its whole overlay budget. {serving} Core rebuilds the sets without overlays; if this stays, raise memory.overlay_budget_mib.{still}",
+                "The overlays of the verdict sets this edge's lookup providers need take {} of {} available bytes, more than its whole overlay budget. {serving} Core rebuilds the sets without overlays; if this stays, raise Changes since build (MiB) in the gateway's Settings, under Memory.{still}",
                 r.sets_overlay, r.overlay_budget
             )),
             (None, Some(Hold::Bundle(b))) if has_current => Some(format!(
@@ -2643,7 +2643,21 @@ mod tests {
             let held = Decision::of_budget("key", has_current, &resolved).held.unwrap();
             assert_eq!(held.reason, HeldReason::OverBudget);
             assert!(
-                held.message.contains("9 MiB") && held.message.contains("budget of 8 MiB"),
+                held.message.contains("budget of 8 MiB")
+                    && held
+                        .message
+                        .contains("under Memory, raise Bundles (MiB) to at least 9."),
+                "{}",
+                held.message
+            );
+            let overlays = crate::compiler::budget::Resolved {
+                hold: Some(Hold::VerdictSets),
+                ..Default::default()
+            };
+            let held = Decision::of_budget("key", has_current, &overlays).held.unwrap();
+            assert!(
+                held.message
+                    .contains("raise Changes since build (MiB) in the gateway's Settings, under Memory."),
                 "{}",
                 held.message
             );

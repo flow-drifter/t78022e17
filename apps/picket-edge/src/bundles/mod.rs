@@ -956,14 +956,14 @@ fn peak_over_budget(cfg: &EdgeConfig, peak: usize, held: &[(Arc<str>, usize)]) -
     );
     if names.is_empty() {
         reason.push_str(&format!(
-            "; raise memory.bundle_budget_mib to at least {} MiB",
+            "; in the gateway's Settings in core's console, under Memory, raise Bundles (MiB) to at least {}",
             peak.div_ceil(MIB)
         ));
     } else {
         reason.push_str(&format!(
             ": the running config keeps using {} ({} MiB) until this config is live, so they stay \
-             in memory; raise memory.bundle_budget_mib to at least {} MiB, or make the change in \
-             two configs (the first without {})",
+             in memory; in the gateway's Settings in core's console, under Memory, raise Bundles (MiB) \
+             to at least {}, or make the change in two configs (the first without {})",
             names.join(", "),
             bytes.div_ceil(MIB),
             peak.div_ceil(MIB),
