@@ -3663,6 +3663,7 @@ mod tests {
             site: None,
             marker: None,
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
         let sla = left_in_unifi_warning(&ledger, Role::Gateway).unwrap();
@@ -5953,6 +5954,7 @@ mod tests {
                 site: None,
                 marker: None,
                 released: false,
+                networks: BTreeMap::new(),
                 extra: BTreeMap::new(),
             });
             l.prior.wan_slas.insert("wan-1".into(), String::new());

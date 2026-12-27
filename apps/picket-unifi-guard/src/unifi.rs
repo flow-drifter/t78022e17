@@ -965,6 +965,7 @@ fn record_managed_wan_sla(
         site: Some(site.to_string()),
         marker: None,
         released: false,
+        networks: BTreeMap::new(),
         extra: BTreeMap::new(),
     });
     save_unifi_ledger(ctx.state_path, ctx.ledger)
@@ -1306,6 +1307,7 @@ fn reconcile_firewall_group(
             site: Some(site.to_string()),
             marker: None,
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
         save_unifi_ledger(state_path, ledger)
@@ -1488,6 +1490,7 @@ fn active_group_resources(site: &str, groups: &ManagedGroupIds) -> Vec<TrackedRe
         site: Some(site.to_string()),
         marker: None,
         released: false,
+        networks: BTreeMap::new(),
         extra: BTreeMap::new(),
     };
     let mut active = vec![make(KEY_GROUP_GATEWAY_IPS, &groups.gateway_ips)];
@@ -1767,6 +1770,7 @@ fn write_nat_rule(
         site: Some(site.to_string()),
         marker: None,
         released: false,
+        networks: BTreeMap::new(),
         extra: BTreeMap::new(),
     })
 }
@@ -2242,6 +2246,7 @@ pub fn sync_gateway_ip_group(
         site: Some(site.clone()),
         marker: None,
         released: false,
+        networks: BTreeMap::new(),
         extra: BTreeMap::new(),
     });
     save_unifi_ledger(state_path, &ledger)?;
@@ -2596,6 +2601,7 @@ mod tests {
                 site: None,
                 marker: None,
                 released: false,
+                networks: BTreeMap::new(),
                 extra: BTreeMap::new(),
             });
         }
@@ -3140,6 +3146,7 @@ mod tests {
             site: Some("default".to_string()),
             marker: None,
             released,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         };
         let mut ledger = StateLedger::new(ManagedOwner::Guard);
@@ -4043,6 +4050,7 @@ mod tests {
             site: Some("default".to_string()),
             marker: None,
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         };
         let group = |id: &str, name: &str, kind: &str, members: &[&str]| json!({"_id": id, "name": name, "group_type": kind, "group_members": members});
@@ -4141,6 +4149,7 @@ mod tests {
                 site: Some("default".to_string()),
                 marker: None,
                 released: false,
+                networks: BTreeMap::new(),
                 extra: BTreeMap::new(),
             });
             Ok(())
@@ -4219,6 +4228,7 @@ mod tests {
                 site: Some("default".to_string()),
                 marker: None,
                 released: false,
+                networks: BTreeMap::new(),
                 extra: BTreeMap::new(),
             });
             Ok(())

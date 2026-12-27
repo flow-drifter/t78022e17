@@ -125,6 +125,12 @@ In each zone that holds a redirected network the edge therefore keeps one more p
 - **Changes:** it follows a network to another zone at the next controller read, and goes once the
   last redirect of the zone is gone, after its network lost its profile. An edited policy is put back; one whose
   `PicketEdge:` prefix or marker was removed is the administrator's from then on.
+- **Incomplete lists:** UniFi sometimes answers without some networks, their ids or the zones' lists of
+  networks. The edge records in `unifi-state.json` which networks its policy names, so it still finds
+  their zone. If the zone is missing, or names no network at all, the policy stays for the networks that
+  are still redirected, and the edge reports them. A zone that names others but not this one shows
+  that the network has left it, and the policy no longer names it. The policy of a network deleted in
+  UniFi goes with its redirect at the latest.
 
 When the edge can't put the policy in place, finds no zone for a network, or finds a policy above
 its own that blocks the port, it raises `unifi_nat:dns_firewall_redirect_blocked`. The alert names

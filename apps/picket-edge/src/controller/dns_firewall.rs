@@ -153,6 +153,13 @@ pub fn is_redirect_policy(entry: &TrackedResource) -> bool {
     entry.logical_key.starts_with("dns_fw:redirect_dns_")
 }
 
+/// The zone of a policy that lets redirected DNS through.
+fn redirect_zone(entry: &TrackedResource) -> Option<&str> {
+    entry
+        .logical_key
+        .strip_prefix(&PolicyKind::RedirectDns.logical_key(""))
+}
+
 fn entry_is_owned(entry: &TrackedResource, live: &FirewallPolicy) -> bool {
     entry.marker.as_deref().map_or_else(
         || ManagedOwner::Edge.matches_name(&live.name),
@@ -1237,6 +1244,7 @@ impl<'a> ReconcileCtx<'a> {
                     site: Some(self.legacy_site_name.to_owned()),
                     marker: Some(want.marker.clone()),
                     released: false,
+                    networks: BTreeMap::new(),
                     extra: BTreeMap::new(),
                 });
                 Ok(Some(self.tracked.len() - 1))
@@ -1383,6 +1391,7 @@ impl<'a> ReconcileCtx<'a> {
                     site: Some(self.legacy_site_name.to_owned()),
                     marker: Some(want.marker.clone()),
                     released: false,
+                    networks: BTreeMap::new(),
                     extra: BTreeMap::new(),
                 });
                 self.written.insert(id.clone());
@@ -1434,6 +1443,20 @@ impl<'a> ReconcileCtx<'a> {
                     self.armed_gw_zones.insert(want.src_zone_id.clone());
                 }
             }
+        }
+    }
+
+    /// Notes which networks each policy for redirected DNS names now, as UniFi has it: a write it refused
+    /// leaves the ones before. One that isn't wanted any more, and may outlast this pass, places none.
+    fn record_networks(&mut self) {
+        for t in self.tracked.iter_mut().filter(|t| !t.released) {
+            let wanted = self.redirected.iter().find(|z| z.key() == t.logical_key);
+            let (Some(z), Some(live)) = (wanted, self.live_by_id.get(&t.unifi_id)) else {
+                t.networks.clear();
+                continue;
+            };
+            t.networks.extend(z.ids.clone());
+            t.networks.retain(|_, api_id| names_network(live, api_id));
         }
     }
 
@@ -1719,7 +1742,7 @@ impl<'a> ReconcileCtx<'a> {
         let written = self.verified(desired, live_by_id, PolicyKind::RedirectDns, zone);
         let placed = written && self.ordered_gw_zones.contains(zone);
         let outdated = if !written && own.is_some_and(|id| live_by_id.contains_key(id)) {
-            z.ids.clone()
+            z.ids.keys().cloned().collect()
         } else {
             BTreeSet::new()
         };
@@ -1739,15 +1762,44 @@ impl<'a> ReconcileCtx<'a> {
     }
 }
 
-/// The redirected networks by zone, those in none, and why the networks couldn't be read.
+/// Whether `p`'s source names the network with this Integration API id.
+fn names_network(p: &FirewallPolicy, api_id: &str) -> bool {
+    let filter = p.source.traffic_filter.as_ref();
+    filter
+        .and_then(|f| f["networkFilter"]["networkIds"].as_array())
+        .is_some_and(|ids| ids.iter().any(|i| i == api_id))
+}
+
+/// The zones that UniFi didn't list though a policy for redirected DNS is there, named as in the policy.
+fn hidden_zones(tracked: &[TrackedResource], listed: &[FirewallZone]) -> Vec<FirewallZone> {
+    let prefix = format!(
+        "{}{}:",
+        ManagedOwner::Edge.prefix(),
+        PolicyKind::RedirectDns.name_tag()
+    );
+    let own = tracked.iter().filter(|t| !t.released);
+    own.filter_map(|t| {
+        let id = redirect_zone(t)?;
+        let name = t.name.as_deref().and_then(|n| n.strip_prefix(&prefix));
+        (!listed.iter().any(|z| z.id == id)).then(|| FirewallZone {
+            id: id.to_owned(),
+            name: name.unwrap_or(id).to_owned(),
+            ..Default::default()
+        })
+    })
+    .collect()
+}
+
+/// The redirected networks by zone, those no zone names, and why the networks couldn't be read.
 fn place_redirects(
     redirects: &Redirects,
     networks: Result<Vec<WNetwork>, ControllerError>,
     zones: &[FirewallZone],
+    own: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> (Vec<ZoneRedirects>, Vec<Blocked>, Option<ControllerError>) {
     match networks {
         Ok(listed) if !redirects.ports.is_empty() => {
-            let (placed, lost) = dns_allow::by_zone(redirects, &listed, zones);
+            let (placed, lost) = dns_allow::by_zone(redirects, &listed, zones, own);
             (placed, lost, None)
         }
         Ok(_) => (Vec::new(), Vec::new(), None),
@@ -1800,16 +1852,6 @@ pub async fn reconcile(
         }
     };
 
-    let (redirected, unplaced, networks_error) =
-        place_redirects(redirects, site.networks, &site.target_zones);
-    let desired = build_desired_policies(
-        &site.target_zones,
-        &site.gateway_id,
-        &site.external_id,
-        dpi_app_ids.as_deref(),
-        &redirected,
-    );
-
     let mut tracked: Vec<TrackedResource> = existing_tracked
         .iter()
         .filter(|r| r.kind == ResourceKind::FirewallPolicy)
@@ -1828,8 +1870,26 @@ pub async fn reconcile(
         if !entry.released && !entry_is_owned(entry, live) {
             entry.released = true;
         }
+        entry.networks.retain(|_, api_id| names_network(live, api_id));
         true
     });
+    let own = tracked
+        .iter()
+        .filter(|t| !t.released)
+        .filter_map(|t| Some((redirect_zone(t)?.to_owned(), t.networks.clone())))
+        .collect();
+
+    // A zone missing from the list says as little of its networks as one that names none.
+    let mut zones = site.target_zones.clone();
+    zones.extend(hidden_zones(&tracked, &site.target_zones));
+    let (redirected, unplaced, networks_error) = place_redirects(redirects, site.networks, &zones, &own);
+    let desired = build_desired_policies(
+        &site.target_zones,
+        &site.gateway_id,
+        &site.external_id,
+        dpi_app_ids.as_deref(),
+        &redirected,
+    );
 
     let mut ctx = ReconcileCtx {
         stuck,
@@ -1858,6 +1918,9 @@ pub async fn reconcile(
     };
 
     ctx.reconcile_desired_policies(&desired).await;
+    if networks_error.is_none() {
+        ctx.record_networks();
+    }
 
     let mut keep_keys: BTreeSet<String> = desired.iter().map(|d| d.logical_key.clone()).collect();
     if dpi_app_ids.is_none() {

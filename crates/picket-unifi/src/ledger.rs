@@ -213,6 +213,11 @@ pub struct TrackedResource {
     /// Picket prefix.
     #[serde(default, skip_serializing_if = "is_false")]
     pub released: bool,
+    /// For the policy that lets redirected DNS through: the networks it names, by their `_id`, with
+    /// the Integration API id that policies and firewall zones name them by. Only UniFi's network list
+    /// tells the two belong together, and it can come back incomplete.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub networks: BTreeMap<String, String>,
     /// Preserved unknown fields for forward/backward rollback compatibility.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -1281,6 +1286,7 @@ mod tests {
                 site: Some("default".into()),
                 marker: None,
                 released: false,
+                networks: BTreeMap::new(),
                 extra: BTreeMap::new(),
             });
         }
@@ -1292,6 +1298,7 @@ mod tests {
             site: Some("default".into()),
             marker: None,
             released: true,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
 
@@ -1303,6 +1310,7 @@ mod tests {
             site: Some("default".into()),
             marker: None,
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         }];
         let obsolete = ledger.obsolete_resources(&active);
@@ -1332,6 +1340,7 @@ mod tests {
                 site: tracked.map(str::to_owned),
                 marker: None,
                 released: false,
+                networks: BTreeMap::new(),
                 extra: BTreeMap::new(),
             };
             let live = LiveResource {
@@ -1374,6 +1383,7 @@ mod tests {
             site: Some("default".into()),
             marker: None,
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         }];
         let live = vec![
@@ -1595,6 +1605,7 @@ mod tests {
             site: None,
             marker: None,
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         };
         ledger.record_resource(resource("a", ResourceKind::NatRule, "1"));
@@ -1643,6 +1654,7 @@ mod tests {
             site: Some("default".into()),
             marker: Some("0123456789abcdef".into()),
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
         ledger.save_or_remove_atomic(&path, 0o600).unwrap();
@@ -1748,6 +1760,7 @@ mod tests {
             site: Some("default".into()),
             marker: Some("0123456789abcdef".into()),
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
 
@@ -1775,6 +1788,7 @@ mod tests {
             site: Some("default".into()),
             marker: Some("fedcba9876543210".into()),
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
         ledger.save_atomic(&path, 0o640).unwrap();

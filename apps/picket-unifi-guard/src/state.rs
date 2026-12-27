@@ -460,6 +460,7 @@ mod tests {
                 site: Some("default".to_string()),
                 marker: None,
                 released: false,
+                networks: BTreeMap::new(),
                 extra: BTreeMap::new(),
             });
             Ok(())
@@ -513,6 +514,7 @@ mod tests {
             site: Some("default".to_string()),
             marker: None,
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         };
         record_snat_target(&state_path, retired).unwrap();

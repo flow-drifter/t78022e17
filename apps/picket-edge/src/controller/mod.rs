@@ -1712,6 +1712,7 @@ impl Worker {
                     site: site.map(str::to_owned),
                     marker: Some(r.marker.clone()),
                     released: r.state == RuleState::Released,
+                    networks: BTreeMap::new(),
                     extra,
                 })
             })
@@ -2750,6 +2751,7 @@ mod tests {
             site: Some("default".into()),
             marker: None,
             released: false,
+            networks: BTreeMap::new(),
             extra: extra.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
         }
     }

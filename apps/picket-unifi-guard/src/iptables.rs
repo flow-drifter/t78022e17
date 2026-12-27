@@ -2638,6 +2638,7 @@ COMMIT
             site: None,
             marker: None,
             released: false,
+            networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         };
 
