@@ -277,6 +277,9 @@ pub struct Verdict {
     pub reused: bool,
     /// The name or type can't be queried: Indeterminate, and trying again wouldn't change that.
     pub unaskable: bool,
+    /// Bogus, and the replies about the keys or the DS of the zone it broke at, or of one above, all had nothing
+    /// in them. A later check may get them.
+    pub keys_empty: bool,
 }
 
 impl Verdict {
@@ -2769,7 +2772,7 @@ impl CryptoMemo {
 
     /// Keeps a verdict a validation found, unless it can't be reused (its chain cell is empty).
     pub fn put(&self, answer_id: &str, v: &Verdict) {
-        if v.retry() || v.unreachable || v.chain_cell.0 >= v.chain_cell.1 {
+        if v.retry() || v.keys_empty || v.unreachable || v.chain_cell.0 >= v.chain_cell.1 {
             return;
         }
         let Ok(mut g) = self.inner.lock() else { return };
@@ -3364,6 +3367,24 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
             .and_then(|z| names.iter().find_map(|n| zone_above(n, &z)))
             .or_else(|| covering.iter().find_map(|s| signer(s)))
             .or_else(|| original.and_then(|m| m.authorities.iter().find_map(soa)));
+        let empty = |name: &Name| {
+            [RecordType::DNSKEY, RecordType::DS].iter().any(|qtype| {
+                let reply = t.empty.get(&(name.to_string(), u16::from(*qtype)));
+                reply
+                    .and_then(|(_, (wire, _))| Message::from_vec(wire).ok())
+                    .is_some_and(|m| is_empty_reply(&m))
+            })
+        };
+        // Where no zone is told, it may be that of any name in question.
+        let broken = v
+            .zone
+            .as_deref()
+            .and_then(parse_name)
+            .map_or_else(|| names.clone(), |z| vec![z]);
+        v.keys_empty = outcome == Some(Outcome::Bogus)
+            && broken.into_iter().any(|n| {
+                std::iter::successors(Some(n), |n| (!n.is_root()).then(|| n.base_name())).any(|n| empty(&n))
+            });
         // hickory reports a zone whose DNSKEYs all lack the Zone Key bit as having no DNSKEY
         // (their signatures can't verify, so none counts): with keys fetched for that zone and
         // none a zone key, it is No Zone Key Bit Set (11) (RFC 8914 §4.12).

@@ -1511,6 +1511,13 @@ async fn crosscheck_setup_at(
     (s, f)
 }
 
+/// Runs what is due, then once more what waits for a second check.
+async fn run_twice(s: &Setup) {
+    s.run().await;
+    due_now(s, "dnssec_queue").await;
+    s.run().await;
+}
+
 async fn run_all(s: &Setup) {
     s.run().await;
     picket_core::dnssec::crosscheck::drain(&s.c.state).await.unwrap();
@@ -2213,7 +2220,7 @@ async fn a_signed_zone_below_an_insecure_one_is_insecure() {
             ids.push(id);
         }
         s.post(lines).await;
-        s.run().await;
+        run_twice(&s).await;
         let mut got = vec![];
         for id in &ids {
             got.push(s.result_of(id).await);
@@ -2610,7 +2617,11 @@ async fn an_empty_key_reply_is_asked_for_again() {
             let wire = s.world.answer(&name("www.other.test."), RecordType::A);
             s.post(s.logged("www.other.test", "A", wire, s.c.state.clock.now()))
                 .await;
-            s.run().await;
+            if empty == usize::MAX {
+                run_twice(&s).await;
+            } else {
+                s.run().await;
+            }
             assert_eq!(s.outcome("www.other.test").await, want, "{qtype}, {empty} empty");
             if want == "secure" {
                 assert_eq!(
@@ -2620,6 +2631,127 @@ async fn an_empty_key_reply_is_asked_for_again() {
                 );
             }
         }
+    }
+}
+
+/// A resolver may answer a zone's DNSKEY or DS query with nothing five times in a row for a zone that has them.
+/// So a Bogus answer that rests on such replies is checked once more, some time later, before it raises an
+/// alert. What is wrong while the keys are there raises one at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_answer_whose_keys_did_not_come_is_checked_once_more_before_the_alert() {
+    let alerts = "SELECT count(*) FROM alerts WHERE kind = 'dnssec_bogus'";
+    for (zone, qtype, empty, forged, want) in [
+        ("other.test.", RecordType::DNSKEY, 5, false, "secure"),
+        ("other.test.", RecordType::DS, 5, false, "secure"),
+        ("test.", RecordType::DNSKEY, 5, false, "secure"),
+        ("other.test.", RecordType::DNSKEY, 5, true, "bogus"),
+        ("other.test.", RecordType::DNSKEY, usize::MAX, false, "bogus"),
+        ("other.test.", RecordType::DS, usize::MAX, false, "bogus"),
+        ("other.test.", RecordType::DNSKEY, 0, true, "bogus"),
+    ] {
+        let case = format!("{zone} {qtype}, {empty} empty, forged: {forged}");
+        let s = Setup::new(None).await;
+        s.c.state.dnssec.set_resolver(Arc::new(EmptyAtFirst {
+            world: ZoneResolver(s.world.clone()),
+            question: (zone, qtype),
+            empty,
+        }));
+        let owner = name("www.other.test.");
+        let mut m = s.world.answer_message(&owner, RecordType::A);
+        if forged {
+            m.answers[0].data = RData::A(A(Ipv4Addr::new(203, 0, 113, 9)));
+        }
+        let at = s.c.state.clock.now();
+        s.post(s.logged("www.other.test", "A", m.to_vec().unwrap(), at))
+            .await;
+        s.run().await;
+        if empty > 0 {
+            let ended = s.results("www.other.test").await;
+            assert!(ended.is_empty(), "{case}: it waits: {ended:?}");
+            assert_eq!(s.sql::<i64>(alerts).await, 0, "{case}");
+            let next: String = s.sql("SELECT next_at FROM dnssec_queue").await;
+            let wait = next.parse::<Timestamp>().unwrap().duration_since(at);
+            assert!((20..60).contains(&wait.as_secs()), "{case}: {wait}");
+            due_now(&s, "dnssec_queue").await;
+            s.run().await;
+        }
+        assert_eq!(s.outcome("www.other.test").await, want, "{case}");
+        assert_eq!(s.sql::<i64>(alerts).await, i64::from(want == "bogus"), "{case}");
+    }
+    // What Core asks itself isn't checked again: the next reply may be another one.
+    for rcode in ["SERVFAIL", "NOERROR"] {
+        let s = Setup::new(None).await;
+        s.c.state.dnssec.set_resolver(Arc::new(EmptyAtFirst {
+            world: ZoneResolver(s.world.clone()),
+            question: ("other.test.", RecordType::DNSKEY),
+            empty: usize::MAX,
+        }));
+        s.post(vec![s.q(
+            "www.other.test",
+            "A",
+            rcode,
+            "allow",
+            None,
+            &[],
+            json!({}),
+        )])
+        .await;
+        s.run().await;
+        assert_eq!(s.outcome("www.other.test").await, "bogus", "{rcode}");
+        assert_eq!(s.sql::<i64>(alerts).await, 1, "{rcode}");
+    }
+}
+
+/// The keys that didn't come may be those of a zone that only an alias leads to, and a signature that is wrong
+/// doesn't wait for an empty reply about another name.
+#[tokio::test]
+async fn empty_key_replies_count_where_the_answer_needs_the_keys() {
+    use picket_core::dnssec::validator::{Limits, Outcome};
+    let mut w = Arc::into_inner(World::standard()).unwrap();
+    let window = w.zones[0].window;
+    let zone = |apex: &str, key, records| Zone {
+        apex: name(apex),
+        key,
+        published: None,
+        ds_key: None,
+        window,
+        data_window: None,
+        records,
+    };
+    let record = |owner: &str, data| Record::from_rdata(name(owner), 300, data);
+    let address = record("www.cdn.net.", RData::A(A(Ipv4Addr::new(192, 0, 2, 70))));
+    w.zones.push(zone("net.", Some(Key::generate()), vec![]));
+    w.zones.push(zone("cdn.net.", None, vec![address]));
+    let test = w.zones.iter_mut().find(|z| z.apex == name("test.")).unwrap();
+    let alias = RData::CNAME(CNAME(name("www.cdn.net.")));
+    test.records.push(record("to-cdn.test.", alias));
+    let w = Arc::new(w);
+    let honest = w.answer_message(&name("to-cdn.test."), RecordType::A);
+    let mut forged = w.answer_message(&name("www.other.test."), RecordType::A);
+    forged.answers[0].data = RData::A(A(Ipv4Addr::new(203, 0, 113, 9)));
+    for (m, zone, qtype, want, again) in [
+        (&honest, "none.test.", RecordType::DS, Outcome::Insecure, false),
+        (&honest, "net.", RecordType::DNSKEY, Outcome::Bogus, true),
+        (&honest, "net.", RecordType::DS, Outcome::Bogus, true),
+        (&forged, "www.other.test.", RecordType::DS, Outcome::Bogus, false),
+    ] {
+        let empty: Rewrite = Arc::new(move |n, t, m| {
+            // The NS reply leaves open whether a zone starts there, so that its DS is asked for.
+            if *n == name(zone) && (t == qtype || (qtype == RecordType::DS && t == RecordType::NS)) {
+                m.answers.clear();
+                m.authorities.clear();
+                m.metadata.response_code = ResponseCode::NoError;
+            }
+        });
+        let v = checked(&w, &m.to_vec().unwrap(), Limits::default(), empty).await;
+        let got = (v.outcome, &v.failed, v.keys_empty);
+        assert_eq!(
+            got,
+            (Some(want), &None, again),
+            "{zone} {qtype}: {:?} {:?}",
+            v.zone,
+            v.proof
+        );
     }
 }
 
@@ -2691,6 +2823,10 @@ async fn failed_refused_and_empty_replies_lead_to_a_retry_or_a_verdict() {
             s.run().await;
             assert_eq!(s.outcome(qname).await, "indeterminate", "{case}: at last");
         } else {
+            if want == "bogus" {
+                due_now(&s, "dnssec_queue").await;
+                s.run().await;
+            }
             assert_eq!(s.outcome(qname).await, want, "{case}");
         }
     }
@@ -2870,12 +3006,12 @@ async fn a_zone_without_keys_stays_bogus_however_often_they_are_needed() {
     }
     s.post(s.logged("alias-nx.test", "A", m.to_vec().unwrap(), s.c.state.clock.now()))
         .await;
-    s.run().await;
+    run_twice(&s).await;
     assert_eq!(s.outcome("alias-nx.test").await, "bogus");
     let asked = s.world.asked("test.", "DNSKEY");
     assert_eq!(
-        asked, 5,
-        "the question and its four retries, once for the whole check"
+        asked, 10,
+        "the question and its four retries, once for each of the two checks"
     );
 }
 
