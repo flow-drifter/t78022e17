@@ -1126,6 +1126,10 @@ async fn record_nudges(
             let mut recent = recent_ids(&tx, q)?;
             let ts = crate::util::ts(&now);
             let mut nudged = Vec::new();
+            // A failure dated ahead of now counts from now, or its delay would never pass.
+            for since in [&mut st.receive_failing_since, &mut st.delete_failing_since] {
+                *since = since.take().map(|t| t.min(ts.clone()));
+            }
             let error = match step {
                 Step::Start => {
                     st.delete_failing_since = None;

@@ -226,7 +226,7 @@ pub async fn watched(
             let Some((kind, _)) = crate::edges::status::condition_alert(&c.kind) else {
                 continue;
             };
-            let mut since = c.since;
+            let mut since = s.clock.began(c.since);
             if status::counts_after_start(&settings.alerts, kind) {
                 if start_end.is_none() {
                     start_end = Some(start_allowance_end(s, id, now).await?);

@@ -2759,7 +2759,7 @@ pub struct SpikeTracker {
 }
 
 /// Since when an edge has been above the spike threshold, and since when below.
-type SpikeState = (Option<Timestamp>, Option<tokio::time::Instant>);
+type SpikeState = (Option<tokio::time::Instant>, Option<tokio::time::Instant>);
 
 /// The `upstream_invalid_spike` effect of a heartbeat, applied in its transaction: the spec,
 /// since when the share has been above the threshold (`None` to resolve), and the threshold.
@@ -2795,8 +2795,8 @@ fn spike_decision(
         let e = m.entry(edge.to_string()).or_default();
         if above {
             e.1 = None;
-            let since = *e.0.get_or_insert(now);
-            (Some(since), false)
+            let since = *e.0.get_or_insert(mono);
+            (crate::clock::held_since(Some(since), mono, now), false)
         } else {
             e.0 = None;
             let below = *e.1.get_or_insert(mono);
@@ -3216,6 +3216,11 @@ async fn condition_tick(state: &AppState, edge: &str, live: &[Condition]) -> Cor
             let held: Vec<Condition> = stored
                 .into_iter()
                 .filter(|c| live.iter().any(|(k, key)| *k == c.kind && *key == c.key))
+                // Dated ahead it would never be held: its alert takes it for now each time.
+                .map(|c| Condition {
+                    since: clock.began(c.since),
+                    ..c
+                })
                 .collect();
             let now = clock.now();
             let mut ch = Changes::default();
