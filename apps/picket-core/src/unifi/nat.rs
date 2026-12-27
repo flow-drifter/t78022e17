@@ -625,6 +625,7 @@ async fn take_gone(state: SharedState, peer: EdgePeer, headers: HeaderMap, body:
                 return Ok::<_, CoreError>(None);
             }
             let mut rules = report.rules;
+            crate::edges::messages::sanitize_nat(&mut BTreeMap::new(), &mut rules);
             // A rule missing from another console proves nothing.
             let same_console = super::store::controller(&tx, &edge)?.is_some_and(|c| c.proven())
                 && super::store::snapshot_site(&tx, &edge)?.as_deref() == Some(report.site.as_str());

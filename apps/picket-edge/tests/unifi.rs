@@ -6999,6 +6999,7 @@ async fn cleanup_tells_core_which_nat_rules_are_gone() {
     let rule = |marker: &str, id: Option<&str>, generation: &str| {
         let r = NatRule {
             marker: marker.into(),
+            key: "k1".into(),
             generation: generation.into(),
             edge: "e1".into(),
             network: "lan1".into(),
@@ -7085,6 +7086,32 @@ async fn cleanup_tells_core_which_nat_rules_are_gone() {
     let left = cleanup::tell_core(&unifi, &layout, &elsewhere, &report, to_core).await;
     assert_eq!(left.unwrap(), Some(2));
     assert!(told().is_empty());
+
+    // More than core takes at a time: told in parts, each rule once, and core's last word counts.
+    let many: BTreeMap<_, _> = (0..=picket_api::unifi_nat::MAX_NAT_RULES)
+        .map(|i| rule(&format!("{i:016x}"), Some(&format!("nat_gone_{i}")), "gen1"))
+        .collect();
+    let all: Vec<String> = many.keys().cloned().collect();
+    StateStore::load(&layout.state_json())
+        .unwrap()
+        .update(|s| {
+            s.unifi_nat = many;
+            s.applied.controller_nat_rules.clear();
+        })
+        .unwrap();
+    core.with(|s| {
+        s.nat_gone.clear();
+        (s.nat_left, s.nat_left_next) = (9, Some(8));
+    });
+    let left = cleanup::tell_core(&unifi, &layout, &Default::default(), &report, to_core).await;
+    assert_eq!(left.unwrap(), Some(8));
+    let parts: Vec<Vec<String>> = core.with(|s| {
+        let parts = s.nat_gone.drain(..);
+        parts.map(|g| g.rules.into_keys().collect()).collect()
+    });
+    let sizes: Vec<usize> = parts.iter().map(Vec::len).collect();
+    assert_eq!(sizes, [picket_api::unifi_nat::MAX_NAT_RULES, 1]);
+    assert_eq!(parts.concat(), all);
 
     // Core is gone: a warning, and the cleanup succeeds.
     f.with(|s| s.sites[0].nat = Some(vec![]));

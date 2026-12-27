@@ -184,6 +184,8 @@ pub struct MockState {
     pub nat_gone: Vec<picket_api::unifi_nat::GoneRules>,
     /// How many rules the answer to it says core still lists.
     pub nat_left: u32,
+    /// What it says from the next report on, when set.
+    pub nat_left_next: Option<u32>,
     /// Controller reads the edge sent (`POST /v1/unifi/inventory`, #729).
     pub inventories: Vec<picket_api::unifi::Inventory>,
     /// Answer the next complete reads as not stored (core kept the snapshot it had).
@@ -791,7 +793,9 @@ async fn handle(
             };
             let mut s = st.lock().unwrap();
             s.nat_gone.push(gone);
-            return Ok(resp(200, serde_json::json!({"left": s.nat_left}).to_string()));
+            let left = s.nat_left;
+            s.nat_left = s.nat_left_next.take().unwrap_or(left);
+            return Ok(resp(200, serde_json::json!({ "left": left }).to_string()));
         }
         if path == picket_api::edge_api::paths::UNIFI_INVENTORY {
             if picket_api::unifi::inventory_fits(&raw).is_err() {

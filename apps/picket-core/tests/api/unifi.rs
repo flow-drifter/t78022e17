@@ -6211,6 +6211,10 @@ async fn rules_an_uninstall_proved_gone_are_forgotten() {
     );
     let gone = json!({(GONE): rule(GONE, &g, "removed")});
     assert_eq!(tell_of(&e1, "s2", gone.clone()).await, 2);
+    // What a report may not carry in a heartbeat it may not here either.
+    let mut long = rule(GONE, &g, "removed");
+    long["rule_id"] = json!("x".repeat(100_000));
+    assert_eq!(tell(&e1, json!({(GONE): long})).await, 2);
     assert_eq!(alert().await, before);
     assert_eq!(tell(&e1, gone.clone()).await, 1);
     assert_eq!(alert().await, "resolved");

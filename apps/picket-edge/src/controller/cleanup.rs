@@ -22,7 +22,7 @@ use http::{Method, StatusCode};
 
 use picket_api::edge_config::EdgeConfig;
 use picket_api::unifi::{ControllerConfig, NONE_PROFILE, ObjectRole, is_object_id};
-use picket_api::unifi_nat::{GoneRules, NatRule, RuleState};
+use picket_api::unifi_nat::{GoneRules, MAX_NAT_RULES, NatRule, RuleState};
 use picket_unifi::Trust;
 use picket_unifi::api::{
     CLIENTS, FirewallPolicy, Legacy, WGroup, WSite, WTag, delete_tag_path, firewall_policies_path,
@@ -876,12 +876,21 @@ pub async fn tell_core(
             }
         }
     }
-    let site = report.site_id.clone();
-    let body = super::gzip(&serde_json::to_vec(&GoneRules { site, rules })?)?;
-    let ack = tokio::time::timeout(TELL_CORE_TIMEOUT, core()?.post_unifi_nat_gone(body))
-        .await
-        .context("no answer in time")??;
-    Ok(Some(ack.left))
+    let core = core()?;
+    // Core takes no more than this many at a time. With none it still says how many it lists.
+    loop {
+        let next = rules.keys().nth(MAX_NAT_RULES).cloned();
+        let rest = next.map(|k| rules.split_off(&k));
+        let site = report.site_id.clone();
+        let body = super::gzip(&serde_json::to_vec(&GoneRules { site, rules })?)?;
+        let ack = tokio::time::timeout(TELL_CORE_TIMEOUT, core.post_unifi_nat_gone(body))
+            .await
+            .context("no answer in time")??;
+        match rest {
+            Some(more) => rules = more,
+            None => return Ok(Some(ack.left)),
+        }
+    }
 }
 
 /// Why a cleanup that deleted all it may still isn't finished: a NAT rule that can send clients'

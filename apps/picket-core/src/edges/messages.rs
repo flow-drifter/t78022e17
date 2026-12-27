@@ -416,7 +416,7 @@ fn sanitize_applied(a: &mut Applied) {
     *ap_guard = bounded_ap_guard;
 }
 
-fn sanitize_nat(
+pub(crate) fn sanitize_nat(
     controller_nat: &mut BTreeMap<String, picket_api::unifi_nat::NatResult>,
     controller_nat_rules: &mut BTreeMap<String, picket_api::unifi_nat::NatRule>,
 ) {
