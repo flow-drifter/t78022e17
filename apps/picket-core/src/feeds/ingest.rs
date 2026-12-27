@@ -1704,6 +1704,7 @@ impl IngestJob {
             replayed_listing: None,
             policy_drops: policy_drops_of(&run.params),
             stored_line,
+            wrong_after: marked_ahead_after(&self.state.clock).as_microsecond(),
         };
         let staged = run.staged.take();
         let (fs, staging, v) = (reg.fs().clone(), reg.staging(), view.clone());
@@ -2185,6 +2186,7 @@ impl IngestJob {
         let staged_sigs = std::mem::take(&mut run.staged_sigs);
         let run_sig_diff = run.sig_diff;
         let run_ts = ts(&run.run_time);
+        let wrong_after = ts(&marked_ahead_after(&self.state.clock));
         let observed_ts = ts(&run.replay.as_ref().map_or(run.run_time, |r| r.observed_at));
         let base_head = Head {
             run: u64::try_from(run.run_id)?,
@@ -2478,7 +2480,7 @@ impl IngestJob {
                 let (sig_added, sig_removed, sig_total, sig_changed) = if applied {
                     if work_is_expire {
                         if let Some(cutoff) = &suricata_expire_cutoff {
-                            let (rem, changed) = super::suricata_sigs::expire_in(tx, &feed, cutoff)?;
+                            let (rem, changed) = super::suricata_sigs::expire_in(tx, &feed, cutoff, (&run_ts, &wrong_after))?;
                             let tot = super::suricata_sigs::active_count(tx, &feed)?;
                             (0u64, rem, tot, changed)
                         } else {
@@ -2514,7 +2516,7 @@ impl IngestJob {
                             tx,
                             &feed,
                             run_id,
-                            &observed_ts,
+                            (&observed_ts, &wrong_after),
                             suricata_mode,
                             &staged_sigs,
                         )?;
@@ -2962,24 +2964,42 @@ impl IngestJob {
     }
 }
 
+/// After when a mark that an entry was dropped is from a clock that ran ahead
+/// ([`crate::clock::Clock::wrong_after`]). Never while the clock isn't synchronised: a list runs then too,
+/// and if the clock is behind, the good marks look so.
+fn marked_ahead_after(clock: &crate::clock::Clock) -> Timestamp {
+    if clock.synced() {
+        clock.wrong_after()
+    } else {
+        Timestamp::MAX
+    }
+}
+
 /// True when an expiry sweep has something to close: an open `aggregate` entry (or original
-/// Suricata signature) dropped at or before its cut-off.
+/// Suricata signature) dropped at or before its cut-off, or to mark again ([`Plan::wrong_after`]).
 async fn expiry_candidates(state: &SharedState, feed: &str, params: &IngestParams, now: Timestamp) -> bool {
+    let wrong_after = marked_ahead_after(&state.clock).as_microsecond();
     let has_entry_expiry = state.entries.registry().live(feed).is_some_and(|view| {
         expiry_cutoffs(params, now)
             .iter()
             .zip(view.dropped_min)
-            .any(|(cut, min)| cut.zip(min).is_some_and(|(cut, min)| min <= cut))
+            .any(|(cut, min)| {
+                cut.zip(min)
+                    .is_some_and(|(cut, min)| min <= cut || min > wrong_after)
+            })
     });
     if has_entry_expiry {
         return true;
     }
     if let Some(d) = params.suricata_expire_after() {
         let cutoff = ts(&crate::util::window_start(now, d));
+        let wrong_after = ts(&marked_ahead_after(&state.clock));
         let f = feed.to_string();
         return state
             .db
-            .read(move |c| Ok::<_, anyhow::Error>(super::suricata_sigs::has_expired(c, &f, &cutoff)?))
+            .read(move |c| {
+                Ok::<_, anyhow::Error>(super::suricata_sigs::has_expired(c, &f, &cutoff, &wrong_after)?)
+            })
             .await
             .unwrap_or(false);
     }

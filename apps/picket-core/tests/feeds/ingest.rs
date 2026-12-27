@@ -1538,6 +1538,65 @@ async fn reject_gates_parse_errors_and_entry_counts() {
     assert_eq!(open_keys(&c, "bad").len(), 10);
 }
 
+/// A list keeps an entry its source dropped for the time that is set. One dropped while the clock ran ahead
+/// is kept for that time from when this is known, not until the date it got.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_entry_dropped_at_a_date_ahead_still_expires() {
+    let (srv, body) = list_server().await;
+    let time = picket_core::clock::ManualTime::new();
+    let opts = picket_core::run::StartOptions {
+        release_dir: std::path::PathBuf::from("/nonexistent/picket-core/edge"),
+        feed_http: picket_download::testkit::http_options(&srv),
+        time: Some(time.clone()),
+        ..Default::default()
+    };
+    let c = common::start_core_with(Some(json!({"web": {"tls": "off"}})), opts).await;
+    c.state.clock.pin(true);
+    *body.lock().unwrap() = "old.example\nnew.example\n".into();
+    create_feed(
+        &c,
+        json!({"id": "agg", "name": "Agg", "provider": "http", "provider_config": {"url": format!("https://{HOST}/a.txt")}, "format": "plain",
+               "schedule": {"kind": "cron", "cron": "0 3 1 1 *", "jitter": "0s"},
+               "modes": {"dns": {"mode": "aggregate", "expire_after": "1h"}, "ip": {"mode": "drop"}}}),
+    )
+    .await;
+    wait_until("the first run", || async {
+        runs(&c, "agg").await >= 1 && !c.state.feeds.is_busy("agg")
+    })
+    .await;
+    *body.lock().unwrap() = "new.example\n".into();
+    check_now(&c, "agg").await;
+    common::feeds::age_dropped(&c, "agg", "2099-01-01T00:00:00.000000Z").await;
+    c.state.clock.last_step();
+    time.advance(std::time::Duration::from_secs(3600));
+    let marked = || {
+        let mut marks = common::feeds::stored(&c, "agg");
+        marks.retain(|r| r.is_open() && r.dropped_at.is_some());
+        marks.into_iter().filter_map(|r| r.dropped_at).collect::<Vec<_>>()
+    };
+    // Until the clock is known to be right, a run changes no mark: the clock may be behind.
+    c.state.clock.pin(false);
+    *body.lock().unwrap() = "new.example\nthird.example\n".into();
+    check_now(&c, "agg").await;
+    assert_eq!(open_keys(&c, "agg").len(), 3);
+    assert_eq!(marked(), ["2099-01-01T00:00:00.000000Z"]);
+    c.state.clock.pin(true);
+    // Core sweeps by itself as well, and leaves out a busy feed.
+    let dropped = || {
+        picket_core::feeds::sweep_expired(&c.state);
+        marked()
+    };
+    wait_until("the mark of now", || async {
+        let marks = dropped();
+        !marks.is_empty() && !marks.iter().any(|at| at.starts_with("2099"))
+    })
+    .await;
+    assert_eq!(open_keys(&c, "agg").len(), 3, "kept from now on");
+    time.advance(std::time::Duration::from_secs(3601));
+    wait_until("the end", || async { dropped().is_empty() }).await;
+    assert_eq!(open_keys(&c, "agg").len(), 2);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn aggregate_mode_expiry_drop_mode_and_first_seen() {
     let (srv, body) = list_server().await;
