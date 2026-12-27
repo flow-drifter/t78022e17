@@ -1111,7 +1111,7 @@ async fn a_sensors_blocked_names_become_events_and_its_allowed_ones_vanish() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_name_blocked_by_a_very_long_rule_becomes_an_event_core_takes() {
     let (env, ca) = start_sensor().await;
-    let names: Vec<String> = (0..2500).map(|i| format!("long{i:04}")).collect();
+    let names: Vec<String> = (0..440).map(|i| format!("long{i:04}")).collect();
     let rule = format!("/^({})\\.example$/", names.join("|"));
     let b = bundle("b", BundlePurpose::Block, &[&rule]);
     set_bundles(env.edge(), vec![("b", b)]);

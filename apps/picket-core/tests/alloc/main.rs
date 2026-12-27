@@ -4,6 +4,8 @@
 
 use picket_core::logs::decode::{BatchError, Context, LIMITS, decode_lines};
 use picket_provider_sdk::download::glob;
+use picket_rules::classify::{Item, Line};
+use picket_rules::formats::{Format, ReadOptions, parse_line_with};
 use picket_rules::rewrite::{RewriteCandidate, apply_rewrite_exceptions_by, parse_dnsrewrite};
 use picket_rules::{analysis, goregex};
 
@@ -54,6 +56,28 @@ fn nested_groups_keep_no_copy_of_what_they_hold() {
         groups(400, &"a|b|".repeat(500), ""),
     ] {
         within_bytes(8 * 1024 * 1024, || goregex::translate(&pattern)).unwrap();
+    }
+}
+
+#[test]
+fn a_signatures_regex_is_refused_before_it_is_read() {
+    let groups = format!("{}a{}", "(?:".repeat(9_000), "^)".repeat(9_000));
+    let unicode = format!("^ads(?ui){}$", "[!-\u{10FFFF}]".repeat(400));
+    for (content, regex, want) in [
+        ("", groups, "PatternTooLong"),
+        ("content:\"ads\"; ", unicode, "Unconverted"),
+    ] {
+        let line = format!(
+            "alert dns any any -> any any (msg:\"x\"; dns.query; {content}pcre:\"/{regex}/\"; sid:1;)"
+        );
+        let read = || parse_line_with(Format::Suricata, ReadOptions::default(), &line, false);
+        let Line::Items(items) = within_bytes(4 * 1024 * 1024, read) else {
+            panic!("no rule line");
+        };
+        let [Item::Warning { reason, .. }] = &items[..] else {
+            panic!("{items:?}");
+        };
+        assert_eq!(reason.name(), want);
     }
 }
 

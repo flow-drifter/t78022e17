@@ -1716,7 +1716,7 @@ pub fn spelled_key(r: &Rule) -> Option<String> {
 
 /// The name a pattern no key stands for spells out, open at its end: `||name`, `|name`.
 fn spelled_name(r: &Rule) -> Option<crate::name::RuleName> {
-    if r.kind != Kind::Pattern || r.key.len() > crate::wildcard::MAX_TEXT_PATTERN {
+    if r.kind != Kind::Pattern || r.key.len() > crate::wildcard::MAX_PATTERN_LEN {
         return None;
     }
     // One that is too long matches nothing. Any other `|` is a character, which no name has.
@@ -3176,11 +3176,18 @@ mod tests {
         let c = cross_feed_cancellations_within(&r, &[1, 1, 2, 1], limits);
         assert_eq!(c.get(3).unwrap().sample, [2]);
         // A pattern that is too long matches nothing.
-        let long = format!("||a.example{}", "^".repeat(crate::wildcard::MAX_TEXT_PATTERN));
+        let long = format!("||a.example{}", "^".repeat(crate::wildcard::MAX_PATTERN_LEN));
         for exception in ["@@|a.example", "@@||a.example^"] {
             for work in [0, DEFAULT_SCAN_WORK] {
-                let c = report(&[&long, exception], work);
-                assert!(c.get(1).is_none_or(|c| !c.own_name), "{work} {exception}");
+                let [exception] = <[Rule; 1]>::try_from(rules(&[exception])).unwrap();
+                let bits = Flags::B_EXACT.bits();
+                let long = Rule::from_stored("dns", "pattern", &long, bits, "{}").unwrap();
+                let limits = ScanLimits {
+                    work,
+                    ..ScanLimits::default()
+                };
+                let c = cross_feed_cancellations_within(&[long, exception.clone()], &[0, 1], limits);
+                assert!(c.get(1).is_none_or(|c| !c.own_name), "{work} {}", exception.key);
             }
         }
         // One the compiled bundle takes into account leaves nothing whole.

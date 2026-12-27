@@ -23,7 +23,7 @@ pub const DEFAULT_MAX_LINE_LEN: usize = 64 * 1024;
 /// and what core's feed ingest adds to them. Core then reads each feed's accepted file again. A
 /// change of what a bundle makes of stored rules bumps the compiler version instead. A new Public
 /// Suffix List is such a change too: it decides which bare names cover their subdomains.
-pub const PARSER_VERSION: i64 = 20;
+pub const PARSER_VERSION: i64 = 21;
 /// How many parse errors a run keeps as samples.
 pub const MAX_ERROR_SAMPLES: usize = 20;
 /// How many parse warnings of each reason a run keeps as samples ([`ParseStats::warning_samples`]).
@@ -189,7 +189,7 @@ pub struct ParseStats {
     pub warnings: TypeCounts,
     /// Rules dropped on purpose, per reason (`UnknownModifier`, `TooWide`, `AdguardOnly`,
     /// `Conditional`, `InvalidModifierValue`, `UnsupportedValue`, `Unconverted`, `NeverMatches`, `BareIp`,
-    /// `BareRegex`, `InvalidPunycode`, `LocalName`).
+    /// `BareRegex`, `InvalidPunycode`, `LocalName`, `PatternTooLong`, `Unusable`).
     pub warning_reasons: std::collections::BTreeMap<String, u64>,
     /// The first [`MAX_WARNING_SAMPLES`] of those rules for each reason.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -366,11 +366,13 @@ impl ParseStats {
         text: &str,
     ) {
         self.warnings.add(rule_type);
-        let reason = format!("{reason:?}");
+        let (reason, detail) = (reason.name(), reason.detail());
         let n = self.warning_reasons.entry(reason.clone()).or_insert(0);
         *n = n.saturating_add(1);
         if *n <= MAX_WARNING_SAMPLES {
-            self.warning_samples.push(sample(line_no, reason, text));
+            let said = detail.map(|detail| format!("{detail}: {text}"));
+            self.warning_samples
+                .push(sample(line_no, reason, said.as_deref().unwrap_or(text)));
         }
     }
 
@@ -1168,7 +1170,7 @@ mod tests {
         let list = crate::psl::BUNDLED_TEXT
             .lines()
             .find_map(|l| l.strip_prefix("// VERSION: "));
-        assert_eq!((PARSER_VERSION, list), (20, Some("2026-11-19_08-30-20_UTC")));
+        assert_eq!((PARSER_VERSION, list), (21, Some("2026-11-19_08-30-20_UTC")));
     }
 
     fn downloaded() -> ReadOptions {

@@ -833,7 +833,9 @@ fn validate_appended_rule_line(
                 return Err(SaveError::Invalid(format!("rule failed to parse: {e:?}")));
             }
             picket_rules::classify::Item::Warning { reason, .. } => {
-                return Err(SaveError::Invalid(format!("rule was not accepted: {reason:?}")));
+                let detail = reason.detail().map(|d| format!(" ({d})")).unwrap_or_default();
+                let why = format!("rule was not accepted: {}{detail}", reason.name());
+                return Err(SaveError::Invalid(why));
             }
         }
     }

@@ -1119,7 +1119,7 @@ mod tests {
         );
     }
 
-    /// The source of a rule as long as the longest line of a list is kept whole.
+    /// A source is kept whole at any length, also over the longest a list's rule has.
     #[test]
     fn a_long_source_is_kept_whole() {
         for len in [65_535, 65_536, 65_537] {
@@ -1163,7 +1163,7 @@ mod tests {
             assert!(PatternSegment::from_bytes(&good.bytes[..len], DEFAULT_BUDGET).is_err());
         }
         // Longer than any text a name has.
-        let long = input(&format!("||{}*.example^", "a".repeat(5_000)));
+        let long = input(&format!("||{}*.example^", "a".repeat(1_100)));
         assert_eq!(
             build(&[long], DEFAULT_BUDGET).unwrap().fates,
             [PatternFate::TooLarge]

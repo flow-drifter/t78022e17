@@ -454,6 +454,8 @@ the reference's.
     unclosed bracket.
 - In a DNS rule's options `\$` is `$`, as in urlfilter. A browser rule keeps both as written, since `$` ends
   the text in a regex and `\$` is a dollar sign: `domain=/^x\.com\$/` doesn't cancel `domain=/^x\.com$/`.
+- A DNS pattern or regex of more than 4,096 bytes is skipped with a warning (`PatternTooLong`), where
+  urlfilter takes any length. What such a line can cost grows faster than its length.
 - A bare `^` pattern matches nothing, whatever its modifiers; `/*` (normalised to `^`) matches all.
 - Parity is with one list. Each feed of a block bundle is read as AdGuard reads that list alone, so
   an exception cancels no other feed's block. An exception the compiled bundle can't carry leaves its
