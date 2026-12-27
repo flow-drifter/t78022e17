@@ -49,8 +49,8 @@ replays carry on (`feed_runs.observed_run`).
   stays and is counted in `feed_state.unreprocessed_*`. While there are such entries, every run
   checks the lines of what it leaves again, so the count and its examples follow the entries.
 
-**Judgement.** The replay passes the integrity and format checks and the parse-error, entry-count
-and drop gates. The change ratio does not judge it: rewriting the flags of every rule is 100 %
+**Judgement.** The replay passes the integrity and format checks and the parse-error, entry-count,
+drop and size gates. The change ratio does not judge it: rewriting the flags of every rule is 100 %
 removed and 100 % added. Nor does a replay become what the next download is judged against, since it
 counts imports too. The publishing transaction checks again that the accepted run, the source
 generation and the settings are the ones it was set up for.

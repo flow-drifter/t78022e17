@@ -21781,7 +21781,7 @@
             ]
           },
           "gate_kind": {
-            "description": "What `gate` names: `gate` for an update gate (`parse_errors`, `entries`, `drop`,\n`change_ratio`), `outcome` for an end no gate judged (`superseded`, `discarded`,\n`import_stale`, `import_dropped`); null without a gate.",
+            "description": "What `gate` names: `gate` for an update gate (`parse_errors`, `entries`, `drop`,\n`too_large`, `change_ratio`), `outcome` for an end no gate judged (`superseded`, `discarded`,\n`import_stale`, `import_dropped`); null without a gate.",
             "type": [
               "string",
               "null"

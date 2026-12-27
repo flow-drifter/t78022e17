@@ -1040,6 +1040,16 @@ async fn proposed_labels_scope_heads() {
     c.stop.cancel();
 }
 
+/// `each` rules for `name` and for each of the names above it, `names` in all: a feed may have 1,000 at
+/// one name.
+fn rules_down_to(name: &str, names: usize, each: usize) -> String {
+    let above = std::iter::successors(Some(name), |n| n.split_once('.').map(|(_, up)| up));
+    above
+        .take(names)
+        .flat_map(|name| (0..each).map(move |i| format!("||{name}^$ctag=absent{i}\n")))
+        .collect()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn explanation_caps_preserve_decisions_and_proposed_reads_stop_at_the_work_budget() {
     use picket_core::compiler::{
@@ -1110,11 +1120,9 @@ async fn explanation_caps_preserve_decisions_and_proposed_reads_stop_at_the_work
     // The work bound is shared across the values of a proposed result, and is distinct from
     // the display-only match bound above.
     manual_feed(&c, "preview-budget-feed", json!({})).await;
-    let rules = (0..4200)
-        .map(|i| format!("||budget.preview.demo^$ctag=tag{i}\n"))
-        .collect::<String>();
+    let rules = rules_down_to("a.b.c.d.budget.preview.demo", 5, 840);
     save_feed(&c, "preview-budget-feed", &rules).await;
-    let mut b = body(&edge, "budget.preview.demo");
+    let mut b = body(&edge, "a.b.c.d.budget.preview.demo");
     b["policy"] = json!("proposed");
     b["proposed_change"] = json!({"kind":"bundle","id":"preview-block","op":"put","body":{"id":"preview-block","name":"Bounded proposal","purpose":"block","feeds":[{"feed":"preview-budget-feed"}]}});
     let r = preview(&c, b).await;
@@ -1474,19 +1482,19 @@ async fn provider_scopes_short_circuit_and_provider_verdicts_precede_sample_fail
 async fn proposed_work_budget_is_cumulative_across_query_and_cname_calls() {
     let (c, edge) = setup().await;
     manual_feed(&c, "preview-cumulative-feed", json!({})).await;
-    let rules = ["first.budget.demo", "second.budget.demo"]
-        .into_iter()
-        .flat_map(|name| (0..2500).map(move |i| format!("||{name}^$ctag=absent{i}\n")))
-        .collect::<String>();
+    let (first_name, second_name) = ("a.b.first.budget.demo", "a.b.second.budget.demo");
+    let rules = [first_name, second_name]
+        .map(|name| rules_down_to(name, 3, 840))
+        .concat();
     save_feed(&c, "preview-cumulative-feed", &rules).await;
-    let mut b = body(&edge, "first.budget.demo");
+    let mut b = body(&edge, first_name);
     b["policy"] = json!("proposed");
     b["proposed_change"] = json!({"kind":"bundle","id":"preview-block","op":"put","body":{"id":"preview-block","name":"Cumulative proposal","purpose":"block","feeds":[{"feed":"preview-cumulative-feed"}]}});
     let first = preview(&c, b.clone()).await;
     assert_eq!(first["before"]["outcome"], "answer", "{first}");
     b["sample_answer"] = json!([
-        {"name":"first.budget.demo","type":"CNAME","data":"second.budget.demo","ttl":60},
-        {"name":"second.budget.demo","type":"A","data":"192.0.2.80","ttl":60}
+        {"name":first_name,"type":"CNAME","data":second_name,"ttl":60},
+        {"name":second_name,"type":"A","data":"192.0.2.80","ttl":60}
     ]);
     let r = preview(&c, b).await;
     assert_eq!(r["before"]["outcome"], "unknown", "{r}");

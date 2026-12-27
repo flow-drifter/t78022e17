@@ -84,17 +84,12 @@ pub struct StoredSig {
 /// Picket export marks as giving rules only ([`Gives::Rules`]) are no signatures. A commented-out
 /// rule is a disabled one. Other comments, blank lines, and malformed rules are skipped
 /// (malformed rules are already counted as syntax errors by `picket_rules::formats::parse_feed`).
+///
+/// Reading stops at `max_signatures`: one more is taken, for the caller to see that there are more.
 pub fn parse_from_reader<R: BufRead>(
-    reader: R,
-    run_time: Timestamp,
-) -> std::io::Result<BTreeMap<(u32, u32), StagedSig>> {
-    parse_from_reader_with_limit(reader, picket_rules::formats::DEFAULT_MAX_LINE_LEN, run_time)
-}
-
-/// Variant of [`parse_from_reader`] enforcing an explicit maximum line length in bytes.
-pub fn parse_from_reader_with_limit<R: BufRead>(
     mut reader: R,
     max_line_len: usize,
+    max_signatures: u64,
     run_time: Timestamp,
 ) -> std::io::Result<BTreeMap<(u32, u32), StagedSig>> {
     use picket_rules::formats::{ReadLine, read_bounded_line};
@@ -155,10 +150,25 @@ pub fn parse_from_reader_with_limit<R: BufRead>(
                         first_seen: current_first_seen.filter(|t| *t < run_time),
                     },
                 );
+                if out.len() as u64 > max_signatures {
+                    break;
+                }
             }
         }
     }
     Ok(out)
+}
+
+/// How many signatures, disabled ones included, a feed that keeps what it has would have with
+/// `listed` too.
+pub fn count_with(c: &Connection, feed: &str, listed: &BTreeMap<SigKey, StagedSig>) -> rusqlite::Result<u64> {
+    let mut st = c.prepare_cached("SELECT gid, sid FROM feed_suricata_signatures WHERE feed_id = ?1")?;
+    let mut n = listed.len() as u64;
+    let mut rows = st.query([feed])?;
+    while let Some(r) = rows.next()? {
+        n += u64::from(!listed.contains_key(&(r.get(0)?, r.get(1)?)));
+    }
+    Ok(n)
 }
 
 /// How many enabled original signatures a feed has.
@@ -720,6 +730,47 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    fn parse(text: impl AsRef<[u8]>, run_time: Timestamp) -> std::io::Result<BTreeMap<SigKey, StagedSig>> {
+        let max = picket_rules::formats::DEFAULT_MAX_LINE_LEN;
+        parse_from_reader(text.as_ref(), max, u64::MAX, run_time)
+    }
+
+    /// A feed that keeps adding has its stored signatures and the listed ones, each once, disabled
+    /// ones too.
+    #[test]
+    fn stored_and_listed_signatures_count_once() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+        let rule = |sid, off: &str| format!("{off}alert ip any any -> any any (sid:{sid}; rev:1;)\n");
+        let at = Timestamp::UNIX_EPOCH;
+        let stored = parse(rule(1, "") + &rule(2, "") + &rule(3, "#"), at).unwrap();
+        let listed = parse(rule(2, "") + &rule(4, "#"), at).unwrap();
+        assert_eq!(count_with(&c, "f", &listed).unwrap(), 2);
+        let tx = c.transaction().unwrap();
+        for feed in ["f", "other"] {
+            let times = ("2026-01-01T00:00:00Z", "2026-01-02T00:00:00Z");
+            apply_in(&tx, feed, 1, times, Mode::Aggregate, &stored).unwrap();
+        }
+        assert_eq!(count_with(&tx, "f", &listed).unwrap(), 4);
+    }
+
+    /// A file with more signatures than a feed may have is read as far as it takes to know that;
+    /// a signature listed twice counts once.
+    #[test]
+    fn reading_stops_past_the_most_signatures() {
+        let rule = |sid| format!("alert ip any any -> any any (sid:{sid}; rev:1;)\n");
+        let file: String = [1, 2, 2, 3, 3].into_iter().map(rule).collect();
+        let read = |max| {
+            let left = &mut file.as_bytes();
+            let n = parse_from_reader(&mut *left, 1000, max, Timestamp::UNIX_EPOCH)
+                .unwrap()
+                .len();
+            (n, left.is_empty())
+        };
+        assert_eq!(read(3), (3, true));
+        assert_eq!(read(2), (3, false), "one more, and no further");
+    }
+
     #[test]
     fn skips_invalid_utf8_and_overlong_lines_without_aborting() {
         let run_time: Timestamp = "2026-06-01T00:00:00Z".parse().unwrap();
@@ -737,7 +788,7 @@ mod tests {
         data.extend_from_slice(overlong.as_bytes());
         data.extend_from_slice(valid2);
 
-        let parsed = parse_from_reader_with_limit(Cursor::new(data), 160, run_time).unwrap();
+        let parsed = parse_from_reader(Cursor::new(data), 160, u64::MAX, run_time).unwrap();
         assert_eq!(parsed.len(), 2, "{parsed:?}");
         assert!(parsed.contains_key(&(1, 1001)));
         assert!(parsed.contains_key(&(1, 1004)));
@@ -797,7 +848,7 @@ mod tests {
             format!("# {}", rule(5, 1)),
         ]
         .join("\n");
-        let parsed = parse_from_reader(Cursor::new(text), Timestamp::UNIX_EPOCH).unwrap();
+        let parsed = parse(text, Timestamp::UNIX_EPOCH).unwrap();
         let got: Vec<_> = parsed
             .values()
             .map(|s| (s.sig.sid, s.sig.rev, s.disabled))
@@ -845,7 +896,7 @@ mod tests {
         let file = |a: &str, b: &str| {
             let rule = |sid, rest| format!("alert ip any any -> any any (sid:{sid}; {rest})\n");
             let text = format!("{a}{}{b}{}", rule(1, "rev:2;"), rule(2, "rev:2;"));
-            parse_from_reader(Cursor::new(text), Timestamp::UNIX_EPOCH).unwrap()
+            parse(text, Timestamp::UNIX_EPOCH).unwrap()
         };
         let (mut held, ours) = (file("#", ""), file("", "#"));
         held.values_mut().for_each(|s| s.sig.rev = 3);
@@ -866,7 +917,7 @@ mod tests {
             "# picket-first-seen: none\n",
             "alert http any any -> any any (msg:\"reset\"; http.uri; content:\"/c\"; sid:3003; rev:1;)\n",
         );
-        let parsed = parse_from_reader(Cursor::new(data.as_bytes()), run_time).unwrap();
+        let parsed = parse(data, run_time).unwrap();
         assert_eq!(parsed.len(), 3);
         let s1 = &parsed[&(1, 3001)];
         assert_eq!(s1.sig.rev, 2);

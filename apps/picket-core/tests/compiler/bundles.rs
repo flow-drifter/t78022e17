@@ -2772,7 +2772,7 @@ async fn a_failed_build_keeps_the_previous_version() {
 
 /// Conditional `$badfilter` rules copy their suppressors into every rule they target: a build that
 /// would copy more than `MAX_SUPPRESSOR_COPIES` is refused and the previous version stays, whether
-/// the million target × `$badfilter` pairs sit in one identity group or are split across keys.
+/// the target × `$badfilter` pairs sit in one identity group or are split across keys.
 /// Below the cap, a conditional `$badfilter` still removes its target only for its own queries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn too_many_suppressor_copies_refuse_the_build() {
@@ -2797,9 +2797,10 @@ async fn too_many_suppressor_copies_refuse_the_build() {
     let m = reference(&c, "sb").await;
     assert_eq!(decide_ref(&m, &Q::name("c.example")), "block");
     assert_ne!(decide_ref(&m, &aaaa), "block");
-    // A million pairs: (groups, targets and conditional `$badfilter` rules per group). Each of
-    // the hundred groups stays below the cap on its own.
-    for (groups, n) in [(1, 1_000), (100, 100)] {
+    // Far more pairs than the cap: (groups, targets and conditional `$badfilter` rules per group). One
+    // group holds as many rules as a feed may have at one name; each of the hundred stays below the
+    // cap on its own.
+    for (groups, n) in [(1, 500), (100, 100)] {
         let mut feed = String::new();
         for g in 0..groups {
             for t in 0..n {

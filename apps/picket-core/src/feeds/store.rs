@@ -1231,7 +1231,7 @@ pub struct RunRow {
     pub params: Option<IngestParams>,
     pub parse: Option<ParseSummary>,
     /// What `gate` names: `gate` for an update gate (`parse_errors`, `entries`, `drop`,
-    /// `change_ratio`), `outcome` for an end no gate judged (`superseded`, `discarded`,
+    /// `too_large`, `change_ratio`), `outcome` for an end no gate judged (`superseded`, `discarded`,
     /// `import_stale`, `import_dropped`); null without a gate.
     pub gate_kind: Option<String>,
     /// How a waiting run was resolved (#126): on a held or rejected row, how it ended; on a row
@@ -1332,7 +1332,13 @@ impl Resolution {
 /// The gates that judge a run's content; any other `gate` value is an outcome.
 pub fn gate_kind(gate: &str) -> &'static str {
     match gate {
-        "parse_errors" | "entries" | "drop" | "change_ratio" | "format_mismatch" | "parser_scope" => "gate",
+        "parse_errors"
+        | "entries"
+        | "drop"
+        | "change_ratio"
+        | "format_mismatch"
+        | "parser_scope"
+        | super::gates::TOO_LARGE => "gate",
         _ => "outcome",
     }
 }

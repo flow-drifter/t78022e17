@@ -49,19 +49,58 @@ pub fn has_dnsrewrite(value_json: &str) -> bool {
 /// True when a stored record's `value_json` carries a condition or an answer
 /// ([`picket_rules::rule::RuleSpec::is_rich`]).
 pub fn has_conditions(value_json: &str) -> bool {
+    conditions(value_json).is_some() || has_dnsrewrite(value_json) || value_json.contains("\"hosts_ip\":")
+}
+
+/// The part of a stored record's `value_json` with its conditions: `$dnstype`, `$client`, `$ctag` and
+/// `$denyallow`, which stand together ([`picket_rules::rule::RuleSpec`]), before an answer.
+fn conditions(value_json: &str) -> Option<&str> {
     // Nearly every record has an empty value or only its text.
-    value_json.len() > 2
-        && [
-            "\"dnstype\":",
-            "\"client\":",
-            "\"ctag\":",
-            "\"denyallow\":",
-            "\"denyallow_entities\":",
-            "\"dnsrewrite\":",
-            "\"hosts_ip\":",
-        ]
-        .iter()
-        .any(|field| value_json.contains(field))
+    if value_json.len() <= 2 {
+        return None;
+    }
+    let at = [
+        "\"dnstype\":",
+        "\"client\":",
+        "\"ctag\":",
+        "\"denyallow\":",
+        "\"denyallow_entities\":",
+    ]
+    .iter()
+    .find_map(|field| value_json.find(field))?;
+    let rest = value_json.get(at..)?;
+    rest.get(..rest.find("\"dnsrewrite\":").unwrap_or(rest.len()))
+}
+
+/// The bytes of what a stored record's conditions list: names, clients, tags and types, from the second
+/// one on with its quotes and comma. A single short condition so counts by its value alone, and a long
+/// list by about what it takes.
+pub fn condition_bytes(value_json: &str) -> usize {
+    let Some(text) = conditions(value_json) else {
+        return 0;
+    };
+    let (mut bytes, mut listed, mut len, mut quoted) = (0usize, 0usize, 0usize, false);
+    let mut rest = text.bytes().peekable();
+    while let Some(b) = rest.next() {
+        match b {
+            b'"' => {
+                // A text before a colon is a field's name.
+                if quoted && rest.peek() != Some(&b':') {
+                    bytes += len;
+                    listed += 1;
+                }
+                (quoted, len) = (!quoted, 0);
+            }
+            b'\\' => {
+                rest.next();
+                len += 1;
+            }
+            _ if quoted => len += 1,
+            // The number of a type.
+            _ => bytes += usize::from(b.is_ascii_digit()),
+        }
+    }
+    bytes + 3 * listed.saturating_sub(1)
 }
 
 /// True when a stored record is a DNS rewrite (`HostMapping` or `$dnsrewrite`).
@@ -1292,6 +1331,41 @@ pub(crate) mod tests {
         // Reject unknown template tags cleanly.
         let bad = [99u8];
         assert!(decode_raw(&mut Reader::new(&bad), Kind::Name, "com.example").is_err());
+    }
+
+    /// A rule's conditions count by what they list, without its own text and what it answers.
+    #[test]
+    fn conditions_count_by_what_they_list() {
+        for (line, bytes) in [
+            ("||a.example^", 0),
+            ("||a.example^$dnsrewrite=192.0.2.1", 0),
+            ("||a.example^$client=kids", 4),
+            ("||a.much.longer.example^$client=kids", 4),
+            ("||a.example^$client=kids,dnsrewrite=192.0.2.1", 4),
+            ("||a.example^$dnstype=A", 1),
+            ("||a.example^$denyallow=b.example", 9),
+            // `b.example","c.example`
+            ("||a.example^$denyallow=b.example|c.example", 21),
+            ("||a.example^$denyallow=b.example,client=kids", 16),
+            // Quotes within a client's name end nothing.
+            (r#"||a.example^$client='a"b":c'|kids"#, 13),
+        ] {
+            let items = picket_rules::classify::classify_adblock_line(line, false);
+            let picket_rules::classify::Line::Items(items) = items else {
+                panic!("{line}");
+            };
+            let value = items.iter().find_map(|i| match i {
+                picket_rules::classify::Item::Rule(r) => Some(r.value_json()),
+                _ => None,
+            });
+            let value = value.unwrap_or_else(|| panic!("{line} is no rule"));
+            assert_eq!(condition_bytes(&value), bytes, "{line}: {value}");
+            assert_eq!(
+                has_conditions(&value),
+                bytes > 0 || value.contains("dnsrewrite"),
+                "{value}"
+            );
+        }
     }
 
     #[test]
