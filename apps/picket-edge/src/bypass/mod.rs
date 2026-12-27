@@ -19,8 +19,9 @@
 //!   as `allow` records (`security` class). The firewall steps that need the helper's ack (new
 //!   and extended IP allows) come first and are undone to their previous expiries if anything
 //!   fails; shortenings and revocations follow the write.
-//! - **Bounded** (README §2; edge.md §16, §17): a `PUT`/`PATCH` is admitted by the device's
-//!   limits before its body is read (else 429), its body is charged to its source's and the total
+//! - **Bounded:** a request is admitted by the device's limits, a `PUT`/`PATCH` before its body is
+//!   read (else 429); a change may leave the device with at most [`MAX_PER_DEVICE`] live allows,
+//!   unless it adds none (else `503 limit`); a body is charged to its source's and the total
 //!   body budget as DoH bodies are (else 503), and at most [`MAX_WAITING`] changes
 //!   ([`MAX_WAITING_PER_DEVICE`] per device) wait for their turn (else 503). Once its body is
 //!   read a change runs to its end in its own task, so a request that goes away mid-change (a
@@ -92,6 +93,9 @@ pub const PATH: &str = "/v1/temporary-allows";
 pub const MAX_BODY: usize = 64 << 10;
 /// Most entries in one request.
 pub const MAX_ENTRIES: usize = 256;
+/// Most live allows one device can bring itself to. Those core granted it count too, but core may go
+/// above.
+pub const MAX_PER_DEVICE: usize = 256;
 /// Most allows returned in one `GET`, `PUT` or `PATCH` response (well under the extension's 1 MiB
 /// response cap and above `MAX_ENTRIES` so every newly changed entry fits in a `PUT`/`PATCH` reply).
 pub const PAGE_MAX: usize = 500;
@@ -1369,6 +1373,24 @@ impl Bypass {
         // A link-local peer is only itself on the link it came in on.
         let ingress = crate::dns::assigned::peer_ingress(&peer);
         let key = crate::dns::assigned::identity(edge, src, ingress).2;
+        // The device's limits, before a body is read as for DoH bodies.
+        let slot = match crate::dns::pipeline::admit_early(edge, peer) {
+            Ok(s) => s,
+            Err(_) => {
+                edge.metrics
+                    .rejected
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut r = refusal_response(&Refusal::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "busy",
+                    "over this device's limits",
+                    None,
+                ));
+                r.headers_mut()
+                    .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
+                return r;
+            }
+        };
         match *req.method() {
             Method::GET => {
                 let (limit, cursor) = match parse_list_query(req.uri().query()) {
@@ -1377,10 +1399,10 @@ impl Bypass {
                 };
                 let now = Timestamp::now();
                 let text = key.text();
-                let mut active: Vec<StoredAllow> = edge
+                let stored = edge.allows.snapshot();
+                let mut active: Vec<&StoredAllow> = stored
                     .allows
-                    .list()
-                    .into_iter()
+                    .iter()
                     .filter(|a| a.device == text && (!edge.clock.synced() || !a.over(now)))
                     .collect();
                 active.sort_by(|a, b| a.allow_id.cmp(&b.allow_id));
@@ -1394,7 +1416,7 @@ impl Bypass {
                         has_more = true;
                         break;
                     }
-                    page.push(view(&a, None));
+                    page.push(view(a, None));
                 }
                 let mut r = json_response(StatusCode::OK, &page);
                 if has_more
@@ -1414,24 +1436,6 @@ impl Bypass {
             }
             Method::PUT | Method::PATCH => {
                 let put = req.method() == Method::PUT;
-                // The device's limits before its body is read (edge.md §16), as for DoH bodies.
-                let slot = match crate::dns::pipeline::admit_early(edge, peer) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        edge.metrics
-                            .rejected
-                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let mut r = refusal_response(&Refusal::new(
-                            StatusCode::TOO_MANY_REQUESTS,
-                            "busy",
-                            "over this device's limits",
-                            None,
-                        ));
-                        r.headers_mut()
-                            .insert(header::RETRY_AFTER, header::HeaderValue::from_static("1"));
-                        return r;
-                    }
-                };
                 let charge = edge.dns.listeners.shares.body(key.clone());
                 let (body, charge) = match read_body(req, charge).await {
                     Ok(b) => b,
@@ -1604,39 +1608,51 @@ impl Bypass {
         Ok(())
     }
 
-    /// Checks that applying `plans` stays within the edge's shared active-allow capacity
-    /// (`MAX_ALLOWS`), failing with `503 limit` before issuing firewall grants or writing disk.
-    fn check_shared_capacity(
+    /// Checks that `plans` leave `device` within [`MAX_PER_DEVICE`], unless they add none, and the edge
+    /// within its shared capacity (`MAX_ALLOWS`), failing with `503 limit` before issuing firewall
+    /// grants or writing disk.
+    fn check_capacity(
         edge: &Edge,
+        device: &str,
         plans: &[Plan],
+        now: Timestamp,
         fallback_entry: Option<usize>,
     ) -> Result<(), Refusal> {
-        let live_ids: std::collections::HashSet<String> =
-            edge.allows.list().into_iter().map(|a| a.allow_id).collect();
-        let mut total_after = live_ids.len();
-        for p in plans {
-            match p {
-                Plan::Create(_) => total_after += 1,
-                Plan::Revoke(a) if live_ids.contains(&a.allow_id) => {
-                    total_after = total_after.saturating_sub(1);
-                }
-                _ => {}
-            }
-        }
-        if total_after > crate::allows::MAX_ALLOWS {
-            return Err(Refusal::new(
+        let stored = edge.allows.snapshot();
+        let own: std::collections::HashSet<&str> = stored
+            .allows
+            .iter()
+            .filter(|a| a.device == device && !a.over(now))
+            .map(|a| a.allow_id.as_str())
+            .collect();
+        let made = plans.iter().filter(|p| matches!(p, Plan::Create(_))).count();
+        let ended = plans
+            .iter()
+            .filter(|p| matches!(p, Plan::Revoke(a) if own.contains(a.allow_id.as_str())))
+            .count();
+        let full = |message| {
+            Err(Refusal::new(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "limit",
-                "the edge reached its temporary-allow capacity",
+                message,
                 fallback_entry,
+            ))
+        };
+        if made > ended && own.len() + made - ended > MAX_PER_DEVICE {
+            return full(format!(
+                "a device can have {MAX_PER_DEVICE} temporary allows at a time, and this one has {}",
+                own.len()
             ));
+        }
+        if (stored.allows.len() + made).saturating_sub(ended) > crate::allows::MAX_ALLOWS {
+            return full("the edge reached its temporary-allow capacity".into());
         }
         Ok(())
     }
 
     /// Re-checks live clock sync, active policy/limits (`max_duration`), DNS block hold
-    /// (`earliest_end`), IP destination locality/inventory, and shared edge capacity across every
-    /// non-revoke plan in a [`Self::change_paged`] batch right before a grant or commit.
+    /// (`earliest_end`) and IP destination locality/inventory across every non-revoke plan in a
+    /// [`Self::change_paged`] batch right before a grant or commit.
     #[expect(
         clippy::too_many_arguments,
         reason = "live batch re-check over the active change's plans and device context"
@@ -1696,7 +1712,6 @@ impl Bypass {
             )?;
             self.recheck_plan_target_and_expiry(edge, key, a, prev, granted, lim, check_now, entry)?;
         }
-        Self::check_shared_capacity(edge, plans, fallback_entry)?;
         if granted.iter().any(|g| !edge.fw.undo_still_held(&g.undo)) {
             return Err(Refusal::new(
                 StatusCode::FORBIDDEN,
@@ -2168,9 +2183,11 @@ impl Bypass {
         let addrs = device_addrs(&edge.neighbours, key, src);
         let mine: Vec<StoredAllow> = edge
             .allows
-            .list()
-            .into_iter()
+            .snapshot()
+            .allows
+            .iter()
             .filter(|a| a.device == text && !a.over(now))
+            .cloned()
             .collect();
         let gov_addrs = policy_addrs(&edge.neighbours.snapshot(), key, Some((src, ingress)));
         let gov = governing(
@@ -2216,7 +2233,8 @@ impl Bypass {
                 }
             }
         }
-        Self::check_shared_capacity(edge, &plans, entries.len().checked_sub(1))?;
+        // Once for the batch: everything else that adds allows waits for `ops`, held to its end.
+        Self::check_capacity(edge, &text, &plans, now, entries.len().checked_sub(1))?;
         let mut granted = self
             .apply_batch_ip_grants(edge, key, (src, ingress), &text, &mut plans, &plan_entries)
             .await?;
@@ -2257,9 +2275,11 @@ impl Bypass {
         let now = self.now();
         let mut active: Vec<StoredAllow> = edge
             .allows
-            .list()
-            .into_iter()
+            .snapshot()
+            .allows
+            .iter()
             .filter(|a| a.device == text && !a.over(now))
+            .cloned()
             .collect();
         active.sort_by(|a, b| a.allow_id.cmp(&b.allow_id));
         Ok(build_change_page(&active, &fresh, now))
@@ -3787,12 +3807,12 @@ impl Bypass {
                 | crate::neighbours::NeighbourEvent::LinkChanged { mac, ip },
             ) => {
                 let text = crate::neighbours::format_mac(&mac);
-                if edge.allows.list().iter().any(|a| a.device == text) {
+                if edge.allows.snapshot().allows.iter().any(|a| a.device == text) {
                     self.recheck_device(edge, &text).await;
                 }
                 // A device known by its address alone loses its allows to the device there now.
                 let addr = ip.to_canonical().to_string();
-                if edge.allows.list().iter().any(|a| a.device == addr) {
+                if edge.allows.snapshot().allows.iter().any(|a| a.device == addr) {
                     self.recheck_device(edge, &addr).await;
                 }
                 false
@@ -4846,26 +4866,39 @@ pub(crate) mod tests {
         assert!(check_min_duration(now, end(31), Some(&old), 0).is_err());
     }
 
-    /// The allows a batch would open count as one, less those it ends.
+    /// The allows a batch would open count as one, less those it ends, toward the edge's capacity and
+    /// the device's.
     #[tokio::test]
-    async fn the_edges_capacity_counts_what_a_batch_opens_and_ends() {
+    async fn the_capacities_count_what_a_batch_opens_and_ends() {
         let (_dir, edge, _bypass, _rt) = build_offline_test_edge(&test_bypass_cfg(true, false));
         let now = Timestamp::now();
         let ip: IpAddr = "192.0.2.1".parse().unwrap();
-        let allow = |id: String| test_ip_allow(&id, "aa:bb:cc:dd:ee:01", ip, ip, now, 3600);
-        let create = |id: &str| Plan::Create(Box::new(allow(id.into())));
-        let revoke = |id: &str| Plan::Revoke(Box::new(allow(id.into())));
+        let (own, other) = ("aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02");
+        let allow = |device: &str, id: String| test_ip_allow(&id, device, ip, ip, now, 3600);
+        let create = |id: &str| Plan::Create(Box::new(allow(own, id.into())));
+        let revoke = |id: &str| Plan::Revoke(Box::new(allow(own, id.into())));
         let code = |plans: &[Plan]| {
-            Bypass::check_shared_capacity(&edge, plans, Some(1)).map_err(|e| (e.code, e.index))
+            Bypass::check_capacity(&edge, own, plans, now, Some(1)).map_err(|e| (e.code, e.index))
         };
-        let max = crate::allows::MAX_ALLOWS;
-        crate::allows::tests::hold(&edge.allows, (1..max).map(|i| allow(format!("a{i}"))).collect());
-        assert_eq!(code(&[create("n1")]), Ok(()), "the last one that fits");
+        let hold = |device: &str, n: usize| {
+            let mut all: Vec<_> = (0..n).map(|i| allow(device, format!("o{i}"))).collect();
+            all.push(allow(own, "a1".into()));
+            crate::allows::tests::hold(&edge.allows, all);
+        };
         let over = Err(("limit", Some(1)));
-        assert_eq!(code(&[create("n1"), create("n2")]), over);
-        assert_eq!(code(&[revoke("a1"), create("n1"), create("n2")]), Ok(()));
-        // One that has ended already makes no room.
-        assert_eq!(code(&[revoke("gone"), create("n1"), create("n2")]), over);
+        for (device, others) in [(other, crate::allows::MAX_ALLOWS - 2), (own, MAX_PER_DEVICE - 2)] {
+            hold(device, others);
+            assert_eq!(code(&[create("n1")]), Ok(()), "the last one that fits");
+            assert_eq!(code(&[create("n1"), create("n2")]), over);
+            assert_eq!(code(&[revoke("a1"), create("n1"), create("n2")]), Ok(()));
+            // One that has ended already makes no room.
+            assert_eq!(code(&[revoke("gone"), create("n1"), create("n2")]), over);
+        }
+        // One past its end, not yet taken off the list, takes no room of the device's.
+        let mut all = edge.allows.list();
+        all[0].expires_at = now;
+        crate::allows::tests::hold(&edge.allows, all);
+        assert_eq!(code(&[create("n1"), create("n2")]), Ok(()));
     }
 
     /// A stored IP allow keeps listing an address its device still holds on a link of its own,
