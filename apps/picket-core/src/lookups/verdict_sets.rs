@@ -348,8 +348,9 @@ pub async fn run(state: SharedState) {
     }
 }
 
-/// Providers whose stored head blob fails to parse under the current bundle `FORMAT` or carries
-/// an outdated `hash_seed` (triggering a base rebuild on the first tick after a format cutover).
+/// Providers whose stored head blob fails to parse under the current bundle `FORMAT`, carries an
+/// outdated `hash_seed` or names a file that is lost (triggering a base rebuild), each head checked
+/// once: after a start, or when it is new.
 async fn stale_verdict_heads(
     state: &SharedState,
     model: &Model,
@@ -420,7 +421,21 @@ fn head_matches_seed(data_dir: &std::path::Path, head_id: &str, expected_seed: u
         .ok()
         .and_then(|path| std::fs::read(path).ok())
         .and_then(|bytes| VerdictHead::from_bytes(&bytes).ok())
-        .is_some_and(|h| h.hash_seed == expected_seed)
+        .is_some_and(|h| {
+            h.hash_seed == expected_seed && lost_file(data_dir, &h.manifest, &h.deltas).is_none()
+        })
+}
+
+/// A file of a set that the blob store no longer has, if any: every new head would name it again. One that
+/// can't be looked at now isn't lost.
+fn lost_file(data_dir: &std::path::Path, manifest: &VerdictManifest, deltas: &[DeltaRef]) -> Option<String> {
+    let base = [&manifest.base_pages.blake3, &manifest.base_idx.blake3];
+    let gone =
+        |b3: &&String| crate::blobs::path(data_dir, b3).is_ok_and(|p| matches!(p.try_exists(), Ok(false)));
+    base.into_iter()
+        .chain(deltas.iter().map(|d| &d.blake3))
+        .find(gone)
+        .cloned()
 }
 
 /// One planning pass (module docs).
