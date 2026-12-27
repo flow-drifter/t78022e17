@@ -541,20 +541,28 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
         symbol = "_RNvCsAb1_11picket_edge4main"
         for path, body in (
             (self.bin_dir / "rustc", f'echo "{self.root / "sysroot"}"'),
-            (self.bin_dir / "nm", f"echo {symbol}"),
+            (tools / "llvm-nm", f"echo {symbol}"),
             (
                 self.bin_dir / "cargo",
                 (
                     'case $PWD in\n'
                     '*/tools/workload) mkdir -p "$CARGO_TARGET_DIR/release"\n'
                     '  cp "$FAKE_LOAD" "$CARGO_TARGET_DIR/release/picket-workload" ;;\n'
-                    f'*) mkdir -p "$CARGO_TARGET_DIR/{arch}-unknown-linux-gnu/release"\n'
-                    f'  cd "$CARGO_TARGET_DIR/{arch}-unknown-linux-gnu/release"\n'
+                    '*) while [ "$1" != --target ]; do shift; done\n'
+                    '  mkdir -p "$CARGO_TARGET_DIR/$2/release"\n'
+                    '  cd "$CARGO_TARGET_DIR/$2/release"\n'
                     '  echo "$RUSTFLAGS" | tee picket-edge > picket-test-edge ;;\n'
                     "esac"
                 ),
             ),
-            (self.root / "load", 'echo counters > "$LLVM_PROFILE_FILE"'),
+            (
+                self.root / "load",
+                (
+                    'echo counters > "$LLVM_PROFILE_FILE"\n'
+                    'while [ "$1" != --edge-bin ]; do shift; done\n'
+                    'cat "$2" >> "$FAKE_EDGE"'
+                ),
+            ),
             (
                 tools / "llvm-profdata",
                 (
@@ -574,6 +582,7 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
                     "PICKET_PACKAGES_PGO": "1",
                     "RUSTFLAGS": "-Ccaller",
                     "FAKE_LOAD": str(self.root / "load"),
+                    "FAKE_EDGE": str(self.root / "trained"),
                     "FAKE_COUNT": count,
                 },
             )
@@ -583,6 +592,46 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
             self.assertEqual(sorted(p.name for p in target.iterdir()), ["pgo", "release"])
             self.assertTrue((target / "pgo" / "kept").exists())
         self.assertRegex(built.read_text(encoding="utf-8"), "^-Ccaller -Cprofile-use=")
+        self.assertNotIn("qemu", (self.root / "trained").read_text(encoding="utf-8"))
+
+        # An edge for the other architecture is trained under QEMU, with this machine's tools.
+        peer = "aarch64" if arch == "x86_64" else "x86_64"
+        res = self._run_helper(
+            f'cd "{checkout}"; root=$PWD; mkdir -p "{self.root}/peer"; arch={peer}; tdir="{self.root}/peer"; '
+            "build_edge_pgo",
+            {
+                "CARGO_TARGET_DIR": "target",
+                "FAKE_LOAD": str(self.root / "load"),
+                "FAKE_EDGE": str(self.root / "emulated"),
+                "FAKE_COUNT": "5000000",
+            },
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertRegex(
+            (self.root / "emulated").read_text(encoding="utf-8"),
+            f"exec qemu-{peer}-static -L /usr/{peer}-linux-gnu .*/{peer}-unknown-linux-gnu/release/picket-test-edge",
+        )
+        self.assertRegex((self.root / "peer" / "picket-edge").read_text(encoding="utf-8"), "-Cprofile-use=")
+
+    def test_every_arm64_edge_and_each_machines_own_have_a_profile(self) -> None:
+        for host, pgo, want in (
+            ("x86_64", "1", "x86_64 aarch64"),
+            ("aarch64", "1", "aarch64"),
+            ("x86_64", "0", ""),
+        ):
+            res = self._run_helper(
+                f"host_arch={host}; for a in x86_64 aarch64; do if edge_pgo $a; then printf '%s ' $a; fi; done",
+                {"PICKET_PACKAGES_PGO": pgo},
+            )
+            self.assertEqual((res.returncode, res.stdout.strip()), (0, want), res.stderr)
+
+    def test_a_release_without_a_profile_is_refused(self) -> None:
+        res = self._run_helper(
+            "assemble",
+            {"PICKET_REQUIRE_RELEASE_KEYS": "1", "PICKET_PACKAGES_ALLOW_DIRTY": "1", "PICKET_PACKAGES_PGO": "0"},
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("set PICKET_PACKAGES_PGO=1", res.stderr)
 
     def test_profile_must_be_of_this_build_and_recorded_under_load(self) -> None:
         profile = self.root / "profile.txt"
