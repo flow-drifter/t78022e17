@@ -274,8 +274,12 @@ pub mod autosi_opt {
 /// RFC 3339 date or date-time; UTC when no zone is given (feeds.md §4). Read as chrono read
 /// it: a date-time with an offset through [`parse`], the other forms with
 /// strptime ([`naive_utc`]). A real date past the end of the timestamp range (`9999-12-31`, a
-/// common "never") reads as [`Timestamp::MAX`], which the run's time then clamps, as before.
+/// common "never") reads as [`Timestamp::MAX`], which the run's time then clamps, as before. A text
+/// longer than any date is none, and isn't copied.
 pub fn parse_rfc3339(v: &str) -> Option<Timestamp> {
+    if v.len() > MAX_RFC3339 {
+        return None;
+    }
     if v.len() == 10 {
         return naive_utc(&format!("{v}T00:00:00"));
     }
@@ -299,6 +303,8 @@ pub fn parse_rfc3339(v: &str) -> Option<Timestamp> {
     naive_utc(&cut_fraction(&norm))
 }
 
+/// The longest text read as a date, well past one with nanoseconds and an offset (35 bytes).
+const MAX_RFC3339: usize = 64;
 /// strptime's form of a date-time without a zone.
 const NAIVE: &str = "%Y-%m-%dT%H:%M:%S%.f";
 /// The years chrono's dates held; a signed year outside them was refused.
