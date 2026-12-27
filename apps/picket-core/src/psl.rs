@@ -63,10 +63,11 @@ pub fn rules_list() -> &'static picket_rules::psl::PublicSuffixList {
 /// The registrable domain of `name` (its public suffix plus one label), lowercase, without a
 /// trailing dot; `None` for a name that is itself a public suffix (`co.uk`, `com`), an IP
 /// address, an invalid label, or empty. Unknown suffixes follow the list's implicit `*` rule
-/// (the last label).
+/// (the last label). `name` is log text, whose `\DDD` escapes make a name longer than 253 bytes; a dot
+/// inside a label is one of them.
 pub fn registrable_domain(name: &str) -> Option<String> {
     let n = name.trim().trim_end_matches('.').to_ascii_lowercase();
-    if n.is_empty() || n.len() > 253 || n.split('.').any(str::is_empty) {
+    if n.is_empty() || n.len() > crate::logs::decode::MAX_NAME || n.split('.').any(str::is_empty) {
         return None;
     }
     let suffix = rules_list().trie().public_suffix_match(&n).suffix;
@@ -172,6 +173,13 @@ mod tests {
         assert_eq!(registrable_domain("192.0.2.1"), None);
         assert_eq!(registrable_domain(".example.com"), None);
         assert_eq!(registrable_domain("a..example.com"), None);
+        // A name of bytes that logs escape: 240 of them in four labels, one of them a dot.
+        let label = "\\200".repeat(60);
+        let long = format!("{label}.{label}.{label}.{label}");
+        assert_eq!(grouping_key(&format!("{long}.example.com")), "example.com");
+        assert_eq!(grouping_key("a\\046b.example.com"), "example.com");
+        assert_eq!(grouping_key(r"x.a\046b.com"), r"a\046b.com");
+        assert_eq!(registrable_domain(&"a.".repeat(600)), None);
     }
 
     /// A block of a delegated top-level domain is broad, however the lists are refreshed.

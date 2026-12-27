@@ -73,7 +73,7 @@ pub enum AnsweredBy<'a> {
     Provider(&'a str),
 }
 
-/// Maximum byte length of the name/domain segment in a `category_answered` dedupe key before
+/// Maximum byte length of the name/domain segment in a `category_answered` or `category_blocked` dedupe key before
 /// hashing. Standard DNS names are at most 253 bytes; longer escaped binary-label names would
 /// otherwise push the dedupe key past [`MAX_KEY`] and cause the alert to be dropped.
 const MAX_CATEGORY_KEY_NAME: usize = 253;
@@ -123,7 +123,8 @@ pub fn category_answered_severity(security: bool) -> Severity {
 /// The dedupe key of a `category_blocked` alert (core.md §9 Grouping): on (device, registrable
 /// domain), the device being the record's `device`, else its client address.
 pub fn category_blocked_key(device: &str, name: &str) -> String {
-    format!("category_blocked:{device}:{}", crate::psl::grouping_key(name))
+    let domain = crate::psl::grouping_key(name);
+    format!("category_blocked:{device}:{}", category_key_segment(&domain))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -2629,8 +2630,19 @@ mod tests {
         let unrec_key = category_answered_key(AnsweredBy::Provider(&max_id), None, &long_name);
         assert!(dev_key.len() <= MAX_KEY, "len={}", dev_key.len());
         assert!(unrec_key.len() <= MAX_KEY, "len={}", unrec_key.len());
-        assert!(dev_key.contains("blake3:"));
+        assert!(dev_key.ends_with(":example.com"), "{dev_key}");
         assert!(unrec_key.contains("blake3:"));
+        // A device's blocks group on the domain too, and a domain that is long itself is hashed.
+        let device = format!("{}/{}", "e".repeat(64), "d".repeat(256));
+        assert_eq!(
+            category_blocked_key(&device, &long_name),
+            category_blocked_key(&device, "example.com")
+        );
+        let long_domain = category_blocked_key(&device, &format!("{}.com", "\\200".repeat(63)));
+        assert!(
+            long_domain.len() <= MAX_KEY && long_domain.contains("blake3:"),
+            "{long_domain}"
+        );
     }
 
     // An alert resolved by hand whose cause then clears can't be reopened: nothing would resolve
