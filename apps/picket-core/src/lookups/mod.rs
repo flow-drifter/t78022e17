@@ -1446,11 +1446,12 @@ impl crate::retention::RetentionHook for VerdictRetention {
             let cut_s = crate::util::ts(&cutoff);
             let trace_cut = crate::util::ts(&crate::logs::partition::hour_start(&cutoff));
             let holds = self.scan_holds.clone();
+            let wrong_after = cx.clock.wrong_after();
             let n = self
                 .db
                 .write(move |c| {
                     let tx = c.transaction()?;
-                    let n = store::sweep(&tx, now, cutoff, crate::retention::CHUNK)?;
+                    let n = store::sweep(&tx, now, wrong_after, cutoff, crate::retention::CHUNK)?;
                     tx.execute("DELETE FROM lookup_recheck_days WHERE day < ?1", [day_cut])?;
                     // Records older than the window are never resent (log ingest drops them).
                     tx.execute("DELETE FROM lookup_ingested WHERE updated_at < ?1", [&cut_s])?;

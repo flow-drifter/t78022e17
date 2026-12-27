@@ -435,6 +435,7 @@ pub fn get(c: &rusqlite::Connection, provider: &str, name: &str) -> rusqlite::Re
 pub fn sweep(
     tx: &Transaction<'_>,
     now: Timestamp,
+    wrong_after: Timestamp,
     window_cutoff: Timestamp,
     limit: i64,
 ) -> rusqlite::Result<usize> {
@@ -469,6 +470,35 @@ pub fn sweep(
             "DELETE FROM lookup_verdicts WHERE (provider_id, name) IN (SELECT provider_id, name FROM lookup_verdicts
                WHERE provider_id = ?1 AND generation <> ?2 LIMIT ?3)",
             params![id, generation, left],
+        )?;
+        let left = limit - crate::util::sat_i64(gone);
+        if left <= 0 {
+            break;
+        }
+        // One dated later than `wrong_after` ages from now on, in the published sets too: else it would
+        // live, and beat every newer one, until the clock reaches its date.
+        let ahead: Vec<String> = tx
+            .prepare_cached(
+                "SELECT name FROM lookup_verdicts WHERE provider_id = ?1 AND generation = ?2 AND obtained_at > ?3
+                 LIMIT ?4",
+            )?
+            .query_map(
+                params![id, generation, crate::util::ts(&wrong_after), left],
+                |r| r.get(0),
+            )?
+            .collect::<rusqlite::Result<_>>()?;
+        gone += ahead.len();
+        for name in ahead {
+            tx.execute(
+                "UPDATE lookup_verdicts SET obtained_at = ?3, changed_seq = ?4 WHERE provider_id = ?1 AND name = ?2",
+                params![id, name, crate::util::ts(&now), next_seq(tx, id)?],
+            )?;
+        }
+        // So is a Block kept for alerts: until its date the name would get no re-check.
+        gone += tx.execute(
+            "UPDATE OR IGNORE lookup_blocks SET obtained_at = ?2 WHERE id IN
+               (SELECT id FROM lookup_blocks WHERE provider_id = ?1 AND obtained_at > ?3 LIMIT ?4)",
+            params![id, crate::util::ts(&now), crate::util::ts(&wrong_after), left],
         )?;
         // TTLs that can't be read decide nothing.
         let Some(cache) = cache else { continue };
@@ -832,6 +862,57 @@ pub(super) mod tests {
         tx.commit().unwrap();
     }
 
+    /// A verdict dated while the clock ran ahead is dated now once that is known: a newer one replaces it,
+    /// it ages, and the published sets get it.
+    #[test]
+    fn a_verdict_dated_ahead_does_not_last_until_its_date() {
+        let (_d, mut c) = db();
+        let cache = VerdictCacheSettings::default();
+        let generation = "b71e4d09a2c63f58";
+        let p = ProviderView {
+            id: "q9",
+            generation,
+            cache: &cache,
+        };
+        let days = |n: i64| t(n * 86_400);
+        let tx = c.transaction().unwrap();
+        let put = |name: &'static str, v, at| {
+            let v = Incoming {
+                name,
+                ..inc(v, at, generation)
+            };
+            record(&tx, &p, &v, &clock(at, at)).unwrap()
+        };
+        let live = |name, now| live_entry(&tx, &p, name, now).unwrap();
+        for name in ["asked.example", "left.example"] {
+            assert!(put(name, VerdictKind::Block, days(365)).live);
+        }
+        let seq = last_seq(&tx, "q9").unwrap();
+        // The clock has just stepped: it may be the one that is wrong.
+        assert_eq!(sweep(&tx, days(2), Timestamp::MAX, days(-1), 1).unwrap(), 0);
+        assert_eq!(
+            live("left.example", days(2)),
+            Some((VerdictKind::Block, days(365)))
+        );
+        // Two verdicts, and the two Blocks kept for alerts.
+        assert_eq!(sweep(&tx, days(2), days(2), days(-1), 3).unwrap(), 4);
+        assert_eq!(sweep(&tx, days(2), days(2), days(-1), 3).unwrap(), 0);
+        let blocks = "SELECT count(*) FROM lookup_blocks WHERE obtained_at = ?1";
+        let dated = |at| {
+            tx.query_row(blocks, [crate::util::ts(&at)], |r| r.get::<_, i64>(0))
+                .unwrap()
+        };
+        assert_eq!((dated(days(2)), dated(days(365))), (2, 0));
+        assert_eq!(live("left.example", days(2)), Some((VerdictKind::Block, days(2))));
+        assert_eq!(last_seq(&tx, "q9").unwrap(), seq + 2, "the sets get both");
+        assert!(put("asked.example", VerdictKind::Clean, days(3)).changed);
+        assert_eq!(
+            live("asked.example", days(3)),
+            Some((VerdictKind::Clean, days(3)))
+        );
+        assert_eq!(live("left.example", days(60)), None, "expired as any other");
+    }
+
     /// storage.md §4: tombstones and expired verdicts go once their `obtained_at` is past the
     /// window; live ones stay; another generation's and unknown providers' go at once.
     #[test]
@@ -913,7 +994,7 @@ pub(super) mod tests {
             [serde_json::to_string(&long).unwrap()],
         )
         .unwrap();
-        let n = sweep(&tx, now, now - jiff::SignedDuration::from_hours(72), 1000).unwrap();
+        let n = sweep(&tx, now, now, now - jiff::SignedDuration::from_hours(72), 1000).unwrap();
         assert_eq!(n, 2);
         let left: Vec<String> = {
             let mut st = tx
@@ -953,7 +1034,7 @@ pub(super) mod tests {
         }
         let tx = c.transaction().unwrap();
         assert_eq!(
-            sweep(&tx, now, now - jiff::SignedDuration::from_hours(72), 1000).unwrap(),
+            sweep(&tx, now, now, now - jiff::SignedDuration::from_hours(72), 1000).unwrap(),
             1
         );
         let left: Vec<String> = {

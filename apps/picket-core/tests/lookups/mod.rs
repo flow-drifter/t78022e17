@@ -138,6 +138,12 @@ struct Setup {
     seq: std::sync::atomic::AtomicU64,
 }
 
+/// Core notices that the clock stepped, and that it then ran for an hour without a step.
+fn steady(c: &Core, time: &picket_core::clock::ManualTime) {
+    c.state.clock.wrong_after();
+    time.advance(Duration::from_secs(3600));
+}
+
 impl Setup {
     async fn new(provider: Value, profile: Value, module: Arc<ScriptedModule>) -> Setup {
         Self::with(vec![provider], profile, module).await
