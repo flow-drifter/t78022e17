@@ -334,6 +334,10 @@ async fn a_full_batch_of_large_escaped_bodies_is_nudged_before_delete() {
     })
     .await;
     assert_eq!(messages(&c).await, 10);
+    assert!(
+        nudged(&c).await,
+        "the clock stands still: no check used the nudge"
+    );
     {
         let q = q.lock().unwrap();
         let mut deleted = q.deleted.clone();
