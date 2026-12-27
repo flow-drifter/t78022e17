@@ -3217,6 +3217,22 @@ mod tests {
         }
         assert!(r.stored().is_empty());
         let cfg = r.client(Some((&ap1.certificate_pem, &ap1.key_pem)));
+        // Nor does a known one at another path, or by another method.
+        for line in [
+            format!("GET {REPORT_PATH}"),
+            format!("POST {REPORT_PATH}/x"),
+            "POST /".into(),
+        ] {
+            let mut tls = r.connect(&cfg).await;
+            let body = report_body().to_string();
+            let head = format!(
+                "{line} HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            tls.write_all((head + &body).as_bytes()).await.unwrap();
+            assert_eq!(read_status(&mut tls).await, "HTTP/1.1 404 Not Found", "{line}");
+        }
+        assert!(r.stored().is_empty());
         assert_eq!(report(r.connect(&cfg).await).await, "HTTP/1.1 200 OK");
     }
 
@@ -3437,13 +3453,22 @@ mod tests {
         /// An edge without a core or an active config, its own AP guard worker off so the test
         /// drives [`reconcile_once`].
         pub(super) async fn start() -> Self {
+            Self::start_trusting(None).await
+        }
+
+        /// [`Self::start`], trusting `release_key` for releases when given.
+        async fn start_trusting(release_key: Option<String>) -> Self {
+            let mut config = serde_json::json!({"ap_guard": {"enabled": false}});
+            if let Some(key) = release_key {
+                config["release_keys"] = serde_json::json!([key]);
+            }
             let dir = tempfile::tempdir().unwrap();
             let cfg_path = dir.path().join("edge.json");
             let data_dir = dir.path().join("data");
             let run_dir = dir.path().join("run");
             std::fs::create_dir_all(&data_dir).unwrap();
             std::fs::create_dir_all(&run_dir).unwrap();
-            std::fs::write(&cfg_path, br#"{"ap_guard": {"enabled": false}}"#).unwrap();
+            std::fs::write(&cfg_path, config.to_string()).unwrap();
             let running = crate::service::start(
                 crate::service::Options {
                     config: Some(cfg_path),
@@ -3612,6 +3637,127 @@ mod tests {
             binary_blake3: "b".into(),
             size: 1,
         }
+    }
+
+    /// What the edge would run as root on an access point is only what the trusted key signed for the
+    /// release that core offers. The files are taken from the cache here, and without a core there is no
+    /// other source for one that doesn't fit.
+    #[tokio::test]
+    async fn a_guard_release_is_taken_only_as_signed_and_offered() {
+        const VERSION: &str = "1.2.3";
+        let pair =
+            || minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
+        let (trusted, other) = (pair(), pair());
+        let h = Harness::start_trusting(Some(trusted.pk.to_base64())).await;
+        let binary = b"guard 1.2.3".as_slice();
+        let manifest = picket_release::generate_guard(VERSION, "aarch64", || Ok(binary)).unwrap();
+        let sign = |keys: &minisign::KeyPair, manifest: &[u8]| {
+            let comment = format!("picket-unifi-guard-manifest {VERSION} aarch64");
+            minisign::sign(Some(&keys.pk), &keys.sk, manifest, Some(&comment), None)
+                .unwrap()
+                .into_string()
+        };
+        let hash = |b: &[u8]| blake3::hash(b).to_hex().to_string();
+        let offer = GuardReleaseOffer {
+            version: VERSION.into(),
+            arch: "aarch64".into(),
+            manifest_blake3: hash(&manifest),
+            binary_blake3: hash(binary),
+            size: binary.len() as u64,
+        };
+        let fetch = async |offer: &GuardReleaseOffer, manifest: &[u8], signature: &str, binary: &[u8]| {
+            let dir = h.base_dir.join("bin").join(&offer.manifest_blake3);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+            std::fs::write(dir.join("manifest.json.minisig"), signature).unwrap();
+            std::fs::write(dir.join(GUARD_BINARY), binary).unwrap();
+            fetch_verified_guard_binary(h.edge(), &h.base_dir, offer)
+                .await
+                .map_err(|e| format!("{e:#}"))
+        };
+        let good = sign(&trusted, &manifest);
+        assert_eq!(fetch(&offer, &manifest, &good, binary).await.unwrap(), binary);
+
+        let refused = |r: Result<Vec<u8>, String>, what: &str, why: &str| {
+            let e = r.expect_err(what);
+            assert!(e.contains(why), "{what}: {e}");
+        };
+        let not_cached = "core client not ready";
+        let foreign = sign(&other, &manifest);
+        refused(
+            fetch(&offer, &manifest, &foreign, binary).await,
+            "another key",
+            not_cached,
+        );
+        refused(
+            fetch(&offer, &manifest, &good, b"guard 1.2.4").await,
+            "another binary",
+            not_cached,
+        );
+        let mut spaced = manifest.clone();
+        spaced.push(b' ');
+        let signed = sign(&trusted, &spaced);
+        refused(
+            fetch(&offer, &spaced, &signed, binary).await,
+            "another manifest",
+            not_cached,
+        );
+        for (what, offer) in [
+            (
+                "another version",
+                GuardReleaseOffer {
+                    version: "1.2.4".into(),
+                    ..offer.clone()
+                },
+            ),
+            (
+                "another size",
+                GuardReleaseOffer {
+                    size: offer.size + 1,
+                    ..offer.clone()
+                },
+            ),
+            (
+                "another binary's hash",
+                GuardReleaseOffer {
+                    binary_blake3: hash(b"x"),
+                    ..offer.clone()
+                },
+            ),
+        ] {
+            refused(fetch(&offer, &manifest, &good, binary).await, what, not_cached);
+        }
+        // Nor does an offer choose the folder, or a processor no access point has.
+        for (what, offer) in [
+            (
+                "another processor",
+                GuardReleaseOffer {
+                    arch: "x86_64".into(),
+                    ..offer.clone()
+                },
+            ),
+            (
+                "no manifest hash",
+                GuardReleaseOffer {
+                    manifest_blake3: "../x".into(),
+                    ..offer.clone()
+                },
+            ),
+            (
+                "no binary hash",
+                GuardReleaseOffer {
+                    binary_blake3: "b".into(),
+                    ..offer.clone()
+                },
+            ),
+        ] {
+            refused(
+                fetch(&offer, &manifest, &good, binary).await,
+                what,
+                "unsupported guard release offer",
+            );
+        }
+        h.running.shutdown().await;
     }
 
     #[tokio::test]
