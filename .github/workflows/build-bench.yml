@@ -26,6 +26,7 @@ jobs:
       builds: ${{ steps.plan.outputs.builds }}
       shards: ${{ steps.plan.outputs.shards }}
       reuse: ${{ steps.plan.outputs.reuse }}
+      holdout: ${{ steps.plan.outputs.holdout }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -37,6 +38,7 @@ jobs:
             echo "builds=$(jq -c '[("x86_64","aarch64") as $a | .[$a].builds[] | {arch: $a, runner: (if $a == "x86_64" then "ubuntu-24.04" else "ubuntu-24.04-arm" end), program: split(":")[0], settings: split(":")[1]}]' $p)"
             echo "shards=$(jq -c '[("x86_64","aarch64") as $a | select(.[$a].pairs | length > 0) | range(.shards) as $s | {arch: $a, shard: $s, runner: (if $a == "x86_64" then "ubuntu-24.04" else "ubuntu-24.04-arm" end), pairs: (.[$a].pairs | join(" "))}]' $p)"
             echo "reuse=$(jq -r '.reuse | join(" ")' $p)"
+            echo "holdout=$(jq -r '.holdout | join(" ")' $p)"
           } | tee -a "$GITHUB_OUTPUT"
 
   base:
@@ -107,6 +109,52 @@ jobs:
           name: bin-${{ matrix.arch }}-${{ matrix.program }}-${{ matrix.settings }}
           path: bins/
           retention-days: 7
+
+  holdout:
+    name: holdout ${{ matrix.arch }}
+    needs: [plan, build]
+    if: "!cancelled() && needs.plan.outputs.holdout != ''"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x86_64, runner: ubuntu-24.04}
+          - {arch: aarch64, runner: ubuntu-24.04-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REUSE: ${{ needs.plan.outputs.reuse }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p dl bins
+          # shellcheck disable=SC2086 # a list of run ids
+          for run in $REUSE "$GITHUB_RUN_ID"; do
+            rm -rf dl; mkdir dl
+            timeout --kill-after=10s 10m gh run download "$run" -D dl -p "base-$ARCH" -p "bin-$ARCH-*" || true
+            for d in dl/*/; do cp -R "$d". bins/; done
+          done
+          mv bins/picket-workload .
+          find bins picket-workload -type f -name 'picket-*' -exec chmod +x {} +
+          ls -R bins
+      - env:
+          CORES: ${{ needs.plan.outputs.holdout }}
+        run: |
+          dirs=(bins/core-base)
+          for c in $CORES; do dirs+=("bins/core-$c"); done
+          python3 tools/build-bench/holdout.py ./picket-workload bins/edge-base/picket-test-edge holdout.json "${dirs[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: holdout-${{ matrix.arch }}
+          path: holdout.json
+          retention-days: 30
 
   bench:
     name: bench ${{ matrix.arch }} ${{ matrix.shard }}
