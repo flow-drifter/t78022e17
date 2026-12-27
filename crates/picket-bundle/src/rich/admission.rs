@@ -405,9 +405,10 @@ mod tests {
     use super::super::RichError;
     use super::*;
     use picket_rules::Flags;
-    use picket_rules::entity::EntityExpander;
+    use picket_rules::entity::{EntityExpander, EntityExpansion};
     use picket_rules::name::RuleName;
     use picket_rules::psl::PublicSuffixList;
+    use picket_rules::rule::Suppressor;
 
     /// Rule `i` of a list of rewrites (`names` 0), or of blocks with `names` exclusions each.
     fn rule(i: u32, names: usize) -> RichRule {
@@ -635,6 +636,47 @@ mod tests {
             a.note(&i.to_string(), false, &rule(0, 0));
         }
         assert!(a.has_room_for(std::iter::empty(), MoreSets::of(8, 2)));
+    }
+
+    /// Once a name has more rules than are noted, room for its sets isn't certain any more, whatever is noted
+    /// after it.
+    #[test]
+    fn a_crowded_name_stays_so() {
+        let rules: Vec<RichRule> = (0..1_025).map(|i| rule(i, 0)).collect();
+        let as_set = |a: &mut RichAdmission<u32>, rules: &[RichRule]| a.note_set(rules.iter());
+        let at_name = |a: &mut RichAdmission<u32>, rules: &[RichRule]| {
+            rules.iter().for_each(|r| a.note("one", false, r));
+        };
+        for note in [as_set, at_name] {
+            let mut a = RichAdmission::default();
+            note(&mut a, &rules[..1_024]);
+            assert!(!a.needs_shared(), "as many as are noted");
+            note(&mut a, &rules);
+            assert!(a.needs_shared());
+            a.note("other", false, &rules[0]);
+            a.note_set(rules[..2].iter());
+            assert!(a.needs_shared());
+        }
+    }
+
+    /// An entity counts in a rule's own conditions and in those of its exceptions.
+    #[test]
+    fn a_rule_names_an_entity_in_any_of_its_conditions() {
+        let entity = || vec![EntityExpansion::unexpanded("tracker")];
+        assert!(!names_entity(&rule(0, 2)));
+        let own = RichRule {
+            denyallow_entities: entity(),
+            ..rule(0, 2)
+        };
+        assert!(names_entity(&own));
+        let mut excepted = rule(0, 2);
+        excepted.unless = vec![Suppressor::default()];
+        assert!(!names_entity(&excepted));
+        excepted.unless.push(Suppressor {
+            denyallow_entities: entity(),
+            ..Suppressor::default()
+        });
+        assert!(names_entity(&excepted));
     }
 
     #[test]
