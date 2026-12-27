@@ -1396,6 +1396,65 @@ mod tests {
         );
     }
 
+    /// What an edge says of its networks, health checks and last update is bounded and named once.
+    #[test]
+    fn networks_health_and_update_reports_are_bounded() {
+        let long = "x".repeat(400);
+        let family =
+            |f: &str| serde_json::json!({"family": f, "dns_reason": long, "destination_reason": long});
+        let network = |id: &str| {
+            serde_json::json!({"network": id, "generation": long, "interface": long, "ingress_reason": long,
+                "families": [family("ipv4"), family("ipv4"), family("ipv6")]})
+        };
+        let health = |name: &str, version: &str| serde_json::json!({"name": name, "status": "ok", "version": version, "summary": long});
+        let update = |id: &str| {
+            serde_json::json!({"result_id": id, "outcome": "failed", "version": long, "stage": long,
+                "at": "2026-11-13T10:00:00Z"})
+        };
+        let decoded = |update: serde_json::Value| {
+            let data = serde_json::json!({
+                "boot": "b1",
+                "unifi_networks": [network("n1"), network("not an id"), network("n1"), network("n2")],
+                "external_health": [health("a", "1"), health("", "2"), health("a", "3"), health(&long, &long)],
+                "update": update,
+            });
+            let beat = serde_json::json!({"type": "heartbeat", "data": data}).to_string();
+            let Ok(Incoming::Heartbeat(h)) = decode(&beat) else {
+                panic!("a heartbeat")
+            };
+            h
+        };
+        let h = decoded(update("r1"));
+        let networks: Vec<_> = h.unifi_networks.iter().map(|n| n.network.as_str()).collect();
+        assert_eq!(networks, ["n1", "n2"]);
+        for n in &h.unifi_networks {
+            assert_eq!(n.generation.len(), 64);
+            assert_eq!(n.interface.as_ref().map(String::len), Some(32));
+            assert_eq!(n.ingress_reason.as_ref().map(String::len), Some(256));
+            assert_eq!(n.families.len(), 2, "one for each family");
+            for f in &n.families {
+                let reasons = [&f.dns_reason, &f.destination_reason];
+                assert!(reasons.iter().all(|r| r.as_ref().is_some_and(|r| r.len() == 256)));
+            }
+        }
+        let checks: Vec<_> = h
+            .external_health
+            .iter()
+            .map(|e| (e.name.len(), e.version.as_deref()))
+            .collect();
+        assert_eq!(checks, [(1, Some("1")), (64, Some(&long[..64]))]);
+        assert!(
+            h.external_health
+                .iter()
+                .all(|e| e.summary.as_ref().is_some_and(|s| s.len() == 256))
+        );
+        let u = h.update.expect("a result with an id");
+        assert_eq!((u.version.len(), u.stage.map(|s| s.len())), (64, Some(64)));
+        for id in ["", &long] {
+            assert!(decoded(update(id)).update.is_none());
+        }
+    }
+
     #[test]
     fn heartbeat_labels_are_safe() {
         let mut up = serde_json::Map::new();
