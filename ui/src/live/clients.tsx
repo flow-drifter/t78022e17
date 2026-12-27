@@ -1919,6 +1919,16 @@ function ClientStateBadge({ client }: Readonly<{ client: UnifiClientView | undef
   return <State tone={client.active ? "green" : "gray"}>{client.active ? "Online" : "Offline"}</State>;
 }
 
+/**
+ * While a preset range that moved on is read, a client stays as it was: without it the panel, and what was chosen in
+ * it, would go away until the client is found again. One that is really gone, when nothing is read, is forgotten.
+ */
+function useLastFound<T>(found: T | undefined, reading: boolean): T | undefined {
+  const [lastFound, setLastFound] = useState(found);
+  if ((found || !reading) && found !== lastFound) setLastFound(found);
+  return reading ? lastFound : found;
+}
+
 function useResolvedClient(
   clientKey: string,
   parsed: { edge: string; key: string } | null,
@@ -1947,7 +1957,9 @@ function useResolvedClient(
   const seenRangeExpired = isRangeNotRetained(seenQuery.error);
   const baseReady = !clientsQuery.isPending && !seenQuery.isPending && Boolean(lookupKey);
 
-  const needRangeLookup = !baseRow && baseReady && !seenQuery.error && seenQuery.hasNextPage;
+  // From the pages shown: the query itself knows of no next page while it shows the earlier window's.
+  const moreSeen = Boolean(seenQuery.data?.pages.at(-1)?.next_cursor);
+  const needRangeLookup = !baseRow && baseReady && !seenQuery.error && moreSeen;
   const seenRangeLookup = useSeenDevices(
     { ...rangeParams, per_edge: true, clients_only: true, q: lookupKey, ...edgeParam, limit: 1000 },
     { enabled: needRangeLookup },
@@ -1962,7 +1974,9 @@ function useResolvedClient(
   );
   const rangeRow = findCombinedClient(rangeRows, clientKey, parsed);
 
-  const rangeSettled = !needRangeLookup || !seenRangeLookup.isPending;
+  // A failed lookup proves nothing while the window's own first page, which can hold the client, is still read.
+  const rangeSettled =
+    !needRangeLookup || seenRangeLookup.isSuccess || (seenRangeLookup.isError && !seenQuery.isPlaceholderData);
   const needRetentionLookup =
     !rangeRow && baseReady && (!seenQuery.error || seenRangeExpired) && rangeSettled;
   const seenRetentionLookup = useSeenDevices(
@@ -1978,14 +1992,18 @@ function useResolvedClient(
     [retentionItems, clientsQuery.data, baseSeenItems, rangeItems, rangeRows],
   );
 
-  const row = findCombinedClient(rows, clientKey, parsed);
-  const unifiDeviceMatch = row ? undefined : findKnownUnifiDeviceForClientKey(clientKey, parsed, unifiDevicesQuery.data);
   const queries = [
     clientsQuery,
     seenQuery,
     ...(needRangeLookup ? [seenRangeLookup] : []),
     ...(needRetentionLookup ? [seenRetentionLookup] : []),
   ];
+  const reading = !rangeSettled || queries.some((q) => q.isPending);
+
+  const found = findCombinedClient(rows, clientKey, parsed);
+  const lastFound = useLastFound(found, reading);
+  const row = found ?? (keepPrevious ? lastFound : undefined);
+  const unifiDeviceMatch = row ? undefined : findKnownUnifiDeviceForClientKey(clientKey, parsed, unifiDevicesQuery.data);
 
   return {
     row,
@@ -1993,7 +2011,7 @@ function useResolvedClient(
     firstPage: seenQuery.data?.pages[0],
     clientsQuery,
     unifiDevicesQuery,
-    loading: queries.some((q) => q.isPending) || (!row && unifiDevicesQuery.isPending),
+    loading: reading || (!row && unifiDevicesQuery.isPending),
     loadError: queries.find((q) => Boolean(q.error))?.error ?? null,
     retrying: queries.some((q) => q.isFetching),
     retry: () => {

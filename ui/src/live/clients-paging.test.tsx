@@ -335,3 +335,125 @@ it("lets go of a held window that expired when its range is reset to the same pr
   expect(screen.queryByText("Outside retained history")).not.toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Show newest devices" })).not.toBeInTheDocument();
 });
+
+it.each([
+  { slow: "the first page", held: (q: URLSearchParams) => !q.has("q") },
+  { slow: "the search for the client", held: (q: URLSearchParams) => q.has("q") },
+])("keeps an open client found beyond the first page while $slow of the next window is read", async ({ held }) => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const slow: { until?: Promise<void> } = {};
+  const api = mockApi(
+    makeClientRoutes({
+      seen: async ({ query }) => {
+        if (held(query)) await slow.until;
+        if (query.has("q")) return { items: [second], next_cursor: null, total: 1, complete: true };
+        return { items: [first], next_cursor: "devices-2", total: 2, complete: true };
+      },
+    }),
+  );
+  renderLive("/clients/e1%7C192.0.2.2");
+  const heading = await screen.findByRole("heading", { name: "Office printer" });
+
+  const next = deferred();
+  slow.until = next.promise;
+  await nextWindow(api, (c) => held(c.query));
+  // The same element: a panel that went away for a moment would have lost what was chosen in it.
+  expect(screen.getByRole("heading", { name: "Office printer" })).toBe(heading);
+  next.resolve();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1_000);
+  });
+  expect(screen.getByRole("heading", { name: "Office printer" })).toBe(heading);
+  // The client was in the range all the time, so the whole retained history was never searched.
+  expect(api.calls.filter((c) => c.path === "/devices" && !c.query.has("to"))).toEqual([]);
+});
+
+it("keeps an open client from the list's second page when the next window starts at the first", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const next = deferred();
+  const api = mockApi(
+    makeClientRoutes({
+      seen: async ({ query }) => {
+        if (query.has("q")) {
+          await next.promise;
+          return { items: [second], next_cursor: null, total: 1, complete: true };
+        }
+        if (query.has("cursor")) return { items: [second], next_cursor: null, total: 2, complete: true };
+        return { items: [first], next_cursor: "devices-2", total: 2, complete: true };
+      },
+    }),
+  );
+  renderLive("/clients");
+  fireEvent.click(await screen.findByRole("button", { name: "Load more devices" }));
+  fireEvent.click(await screen.findByRole("link", { name: "Office printer" }));
+  const heading = await screen.findByRole("heading", { name: "Office printer" });
+
+  await nextWindow(api);
+  await waitFor(() => expect(api.calls.some((c) => c.path === "/devices" && c.query.has("q"))).toBe(true));
+  expect(screen.getByRole("heading", { name: "Office printer" })).toBe(heading);
+  next.resolve();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1_000);
+  });
+  expect(screen.getByRole("heading", { name: "Office printer" })).toBe(heading);
+});
+
+it("doesn't bring back a client that is gone each time the next window is read", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const slow: { until?: Promise<void> } = {};
+  let gone = false;
+  const api = mockApi(
+    makeClientRoutes({
+      seen: async ({ query }) => {
+        if (!query.has("q")) return { items: [first], next_cursor: "devices-2", total: 2, complete: true };
+        await slow.until;
+        return { items: gone ? [] : [second], next_cursor: null, total: gone ? 0 : 1, complete: true };
+      },
+    }),
+  );
+  renderLive("/clients/e1%7C192.0.2.2");
+  await screen.findByRole("heading", { name: "Office printer" });
+
+  gone = true;
+  await nextWindow(api, (c) => c.query.has("q"));
+  await waitFor(() => expect(screen.queryByRole("heading", { name: "Office printer" })).not.toBeInTheDocument());
+  slow.until = new Promise(() => {});
+  await nextWindow(api, (c) => c.query.has("q"));
+  expect(screen.queryByRole("heading", { name: "Office printer" })).not.toBeInTheDocument();
+});
+
+it("waits for the next window's first page when the search for an open client fails before it", async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true });
+  const slow: { until?: Promise<void> } = {};
+  let moved = false;
+  const api = mockApi(
+    makeClientRoutes({
+      refuses: { seen: true },
+      seen: async ({ query }) => {
+        if (query.has("q")) {
+          if (moved) return reply(503, { error: { code: "unavailable", message: "Devices unavailable" } });
+          return { items: [second], next_cursor: null, total: 1, complete: true };
+        }
+        await slow.until;
+        return { items: [moved ? second : first], next_cursor: "devices-2", total: 2, complete: true };
+      },
+    }),
+  );
+  renderLive("/clients/e1%7C192.0.2.2");
+  const heading = await screen.findByRole("heading", { name: "Office printer" });
+
+  const next = deferred();
+  slow.until = next.promise;
+  moved = true;
+  await nextWindow(api);
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(5_000);
+  });
+  expect(screen.getByRole("heading", { name: "Office printer" })).toBe(heading);
+  expect(api.calls.filter((c) => c.path === "/devices" && !c.query.has("to"))).toEqual([]);
+  next.resolve();
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(1_000);
+  });
+  expect(screen.getByRole("heading", { name: "Office printer" })).toBe(heading);
+});
