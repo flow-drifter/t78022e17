@@ -82,6 +82,18 @@ These entries add up over the feeds of a bundle, so each rule with conditions co
 1,000,000 of them. A build of two feeds with 1,048,000 names with `$dnstype=A` each, on a GitHub runner, peaks at
 414 MiB and takes 38 s.
 
+Rewrites such as `||name^$dnsrewrite=NXDOMAIN;;` have such an entry too, and count towards no limit of a feed. A build with
+5,000,000 of them in each feed, on a GitHub runner, two rounds in turns, when each entry had room for a list of rules and
+since a name's single rule is held without one:
+
+| Feeds | Peak with lists | Peak now | Build with lists | Build now |
+|---|---:|---:|---:|---:|
+| 2 | 1,146 and 1,128 MiB | 757 and 698 MiB | 154 s, 156 s | 149 s, 151 s |
+| 3 | 1,929 and 1,943 MiB | 1,164 and 1,120 MiB | 238 s, 241 s | 228 s, 234 s |
+| 2 with the same names | 1,157 and 962 MiB | 1,146 and 949 MiB | 157 s, 157 s | 152 s, 152 s |
+
+The bundle holds the first 57,344 of these rewrites, and a warning tells how many of which feeds are left out.
+
 ## Method
 
 The development profile at optimisation level 2 with `MALLOC_ARENA_MAX=2`, on GitHub runners (x86-64), unless a
