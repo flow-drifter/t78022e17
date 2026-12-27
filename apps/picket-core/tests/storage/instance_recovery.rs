@@ -1002,6 +1002,19 @@ async fn invalid_backups_are_refused_and_change_nothing() {
         repack(&d, &m, |m| m.files[0].path.clone_from(&raw)),
         &shown,
     ));
+    // A file of another size or content than the manifest says.
+    let (d, m) = fresh("listed-size");
+    cases.push((
+        "listed size",
+        repack(&d, &m, |m| m.files[0].size += 1),
+        "doesn't match the manifest",
+    ));
+    let (d, m) = fresh("listed-content");
+    cases.push((
+        "listed content",
+        repack(&d, &m, |m| m.files[0].blake3 = "0".repeat(64)),
+        "doesn't match the manifest",
+    ));
     // Another release's schema.
     let (d, m) = fresh("schema");
     cases.push(("schema", repack(&d, &m, |m| m.core_schema += 1), "schema version"));
