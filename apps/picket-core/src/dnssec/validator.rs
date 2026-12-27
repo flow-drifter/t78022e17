@@ -59,7 +59,7 @@
 //! - Trust anchors: hickory's built-in root KSKs (tests inject their own); its other work limits
 //!   (KeyTrap) stay at their defaults.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
@@ -76,10 +76,10 @@ use hickory_net::proto::dnssec::{Proof, TrustAnchors};
 use hickory_net::proto::op::{
     DnsRequest, DnsRequestOptions, DnsResponse, Edns, Message, Query, ResponseCode,
 };
-use hickory_net::proto::rr::rdata::NS;
 use hickory_net::proto::rr::rdata::opt::EdnsCode;
+use hickory_net::proto::rr::rdata::{CNAME, NS, PTR};
 use hickory_net::proto::rr::{DNSClass, Name, RData, Record, RecordType, RecordTypeSet};
-use hickory_net::proto::serialize::binary::BinDecodable;
+use hickory_net::proto::serialize::binary::{BinDecodable, BinEncodable};
 use hickory_net::runtime::{
     RuntimeProvider, Time, TokioHandle, TokioRuntimeProvider, iocompat::AsyncIoTokioAsStd,
 };
@@ -1041,6 +1041,7 @@ impl Adapter {
             t.rcode = Some(rcode_text(resp.metadata.response_code));
         }
         lowercase_signed_names(&mut resp);
+        even_out_sets(&mut resp);
         if of == Of::Chain {
             let mut m = resp.into_message();
             without_unsigned_ds(&mut m, q);
@@ -1966,14 +1967,28 @@ fn authority_for(m: &Message, name: &Name, soa: bool) -> Vec<Record> {
         .collect()
 }
 
-/// Puts the names in `m`'s answers in lowercase where hickory doesn't: these types are signed over
-/// lowercase names (RFC 4034 §6.2), and hickory, which reads them as unknown types, would verify
-/// them as they came. A label's length (at most 63) is never a letter, but the number before the
-/// names of some types may look like one. No current server compresses them (RFC 3597 §4).
+/// Puts the names in the data of `m`'s records in lowercase, as they are signed (RFC 4034 §6.2). hickory
+/// verifies them so for the types it reads, but sorts a set by them as they came. The others it reads as
+/// unknown types, and would verify them as they came. A label's length (at most 63) is never a letter, but
+/// the number before the names of some types may look like one. No current server compresses them (RFC 3597
+/// §4).
 fn lowercase_signed_names(m: &mut Message) {
-    for r in &mut m.answers {
-        let RData::Unknown { code, rdata } = &mut r.data else {
-            continue;
+    let sections = m.answers.iter_mut().chain(&mut m.authorities);
+    for r in sections.chain(&mut m.additionals) {
+        let (code, rdata) = match &mut r.data {
+            RData::Unknown { code, rdata } => (code, rdata),
+            read => {
+                let names = match read {
+                    RData::NS(NS(n)) | RData::PTR(PTR(n)) | RData::CNAME(CNAME(n)) => vec![n],
+                    RData::SOA(d) => vec![&mut d.mname, &mut d.rname],
+                    RData::MX(d) => vec![&mut d.exchange],
+                    RData::SRV(d) => vec![&mut d.target],
+                    RData::NAPTR(d) => vec![&mut d.replacement],
+                    _ => vec![],
+                };
+                names.into_iter().for_each(|n| *n = n.to_lowercase());
+                continue;
+            }
         };
         let names_at = match u16::from(*code) {
             rtype::DNAME | rtype::RP => 0,
@@ -1983,6 +1998,30 @@ fn lowercase_signed_names(m: &mut Message) {
         if let Some(names) = rdata.anything.get_mut(names_at..) {
             names.make_ascii_lowercase();
         }
+    }
+}
+
+/// Gives the records of each set in `m` the set's lowest TTL and leaves out those that are there twice. A
+/// signature covers neither (RFC 4034 §6.3), but hickory sorts a set by its records' TTLs before their data
+/// (issue #2624) and verifies every copy. The lowest, so that no record counts for longer than it did.
+fn even_out_sets(m: &mut Message) {
+    let set = |r: &Record| (r.name.clone(), r.dns_class, r.record_type());
+    for section in [&mut m.answers, &mut m.authorities, &mut m.additionals] {
+        let mut lowest = HashMap::new();
+        for r in section.iter() {
+            let ttl = lowest.entry(set(r)).or_insert(r.ttl);
+            *ttl = r.ttl.min(*ttl);
+        }
+        let mut seen = HashSet::new();
+        section.retain_mut(|r| {
+            // Signatures aren't signed as a set.
+            if r.record_type() == RecordType::RRSIG {
+                return true;
+            }
+            let key = set(r);
+            r.ttl = lowest.get(&key).copied().unwrap_or(r.ttl);
+            r.data.to_bytes().map_or(true, |data| seen.insert((key, data)))
+        });
     }
 }
 
@@ -2810,7 +2849,6 @@ mod tests {
     use hickory_net::proto::op::{MessageType, OpCode};
     use hickory_net::proto::rr::SerialNumber;
     use hickory_net::proto::rr::rdata::{A, CNAME, NULL, SOA};
-    use hickory_net::proto::serialize::binary::BinEncodable;
 
     fn n(s: &str) -> Name {
         Name::from_ascii(s).unwrap()
@@ -3835,6 +3873,35 @@ mod tests {
         }
         // Any other data stays as it came.
         assert_eq!(lowercased(1234, b"AB"), b"AB");
+        // The types hickory reads, but for SVCB, whose name is signed as it is.
+        let read = |code: u16, data: &[u8]| {
+            let mut m = Message::new(0, MessageType::Response, OpCode::Query);
+            let mut wire = b"\x01x\0".to_vec();
+            wire.extend(
+                [code, 1, 0, 0, u16::try_from(data.len()).unwrap()]
+                    .map(u16::to_be_bytes)
+                    .concat(),
+            );
+            wire.extend(data);
+            m.additionals.push(Record::from_bytes(&wire).unwrap());
+            lowercase_signed_names(&mut m);
+            m.additionals[0].data.to_bytes().unwrap()
+        };
+        for code in [rtype::NS, rtype::PTR, rtype::CNAME] {
+            assert_eq!(read(code, b"\x02Ab\0"), b"\x02ab\0");
+        }
+        assert_eq!(read(rtype::MX, b"AB\x02Ab\0"), b"AB\x02ab\0");
+        assert_eq!(read(rtype::SRV, b"ABCDEF\x02Ab\0"), b"ABCDEF\x02ab\0");
+        assert_eq!(
+            read(rtype::NAPTR, b"ABCD\x01S\x01T\x01R\x02Ab\0"),
+            b"ABCD\x01S\x01T\x01R\x02ab\0"
+        );
+        let numbers = [b'A'; 20];
+        assert_eq!(
+            read(rtype::SOA, &[&b"\x02Ab\0\x02Cd\0"[..], &numbers].concat()),
+            [&b"\x02ab\0\x02cd\0"[..], &numbers].concat()
+        );
+        assert_eq!(read(rtype::SVCB, b"\0\0\x02Ab\0"), b"\0\0\x02Ab\0");
     }
 
     #[tokio::test]

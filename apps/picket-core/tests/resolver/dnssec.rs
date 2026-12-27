@@ -4839,6 +4839,155 @@ async fn names_in_capitals_keep_their_signature() {
     }
 }
 
+/// Issue #2624: a signature covers the content of a set in its canonical order. The TTLs the records came with,
+/// a record that came twice and the capitals of a name in the data are no part of that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signed_set_is_judged_by_its_content() {
+    use hickory_proto::rr::rdata::{MX, TXT};
+    let rec = |owner: &str, data: RData| Record::from_rdata(name(owner), 300, data);
+    let a = |n: u8| RData::A(A(Ipv4Addr::new(192, 0, 2, n)));
+    let mx = |to: &str| RData::MX(MX::new(10, name(to)));
+    let txt = |t: &str| RData::TXT(TXT::try_new([t.as_bytes()].into_iter()).unwrap());
+    let mut w = Arc::into_inner(World::standard()).unwrap();
+    for z in &mut w.zones {
+        // Each set in the order of its content.
+        if z.apex == name("test.") {
+            z.records.extend([10, 20].map(|n| rec("set.test.", a(n))));
+            z.records
+                .extend(["beta", "alpha", "gamma"].map(|t| rec("set.test.", txt(t))));
+            z.records
+                .extend(["beta.test.", "zeta.test."].map(|t| rec("set.test.", mx(t))));
+        } else if z.apex == name("past.test.") {
+            z.records.extend([10, 20].map(|n| rec("set.past.test.", a(n))));
+        } else if z.apex == name("other.test.") {
+            let mut keys = vec![z.key.clone().unwrap(), Key::generate()];
+            keys.sort_by_key(|k| {
+                RData::DNSSEC(hickory_proto::dnssec::rdata::DNSSECRData::DNSKEY(
+                    k.dnskey.clone(),
+                ))
+            });
+            z.published = Some(keys);
+        }
+    }
+    let w = Arc::new(w);
+    // The later a record comes in that order, the lower its TTL.
+    fn uneven(m: &mut Message) {
+        let mut ttl = 300;
+        for r in &mut m.answers {
+            if r.record_type() != RecordType::RRSIG {
+                r.ttl = ttl;
+                ttl -= 60;
+            }
+        }
+    }
+    type Change = fn(&mut Message);
+    let cases: [(&str, &str, RecordType, Change, &str); 10] = [
+        ("two addresses", "set.test", RecordType::A, uneven, "secure"),
+        ("three texts", "set.test", RecordType::TXT, uneven, "secure"),
+        (
+            "a changed address",
+            "set.test",
+            RecordType::A,
+            |m| {
+                uneven(m);
+                m.answers[1].data = RData::A(A(Ipv4Addr::new(192, 0, 2, 21)));
+            },
+            "bogus",
+        ),
+        (
+            "a missing text",
+            "set.test",
+            RecordType::TXT,
+            |m| {
+                uneven(m);
+                m.answers.remove(1);
+            },
+            "bogus",
+        ),
+        (
+            "an expired signature",
+            "set.past.test",
+            RecordType::A,
+            uneven,
+            "bogus",
+        ),
+        (
+            "a record twice",
+            "set.test",
+            RecordType::A,
+            |m| {
+                let mut again = m.answers[0].clone();
+                again.ttl = 60;
+                m.answers.push(again);
+            },
+            "secure",
+        ),
+        (
+            "capitals",
+            "set.test",
+            RecordType::MX,
+            |m| {
+                m.answers[1].data = RData::MX(MX::new(
+                    10,
+                    hickory_proto::rr::Name::from_ascii("ZETA.Test.").unwrap(),
+                ));
+            },
+            "secure",
+        ),
+        (
+            "an alias twice, once in capitals",
+            "alias-www.test",
+            RecordType::CNAME,
+            |m| {
+                let to = hickory_proto::rr::Name::from_ascii("WWW.Test.").unwrap();
+                m.answers.push(Record::from_rdata(
+                    name("alias-www.test."),
+                    60,
+                    RData::CNAME(CNAME(to)),
+                ));
+            },
+            "secure",
+        ),
+        (
+            "another exchange",
+            "set.test",
+            RecordType::MX,
+            |m| m.answers[1].data = RData::MX(MX::new(10, name("ZETB.Test."))),
+            "bogus",
+        ),
+        (
+            "the zone's keys",
+            "www.other.test",
+            RecordType::A,
+            |_| (),
+            "secure",
+        ),
+    ];
+    for (what, qname, qtype, change, want) in cases {
+        let s = Setup::new(None).await;
+        s.c.state.dnssec.set_trust_anchors(w.anchors());
+        let chain: Rewrite = Arc::new(|n, t, m| {
+            if *n == name("other.test.") && t == RecordType::DNSKEY {
+                uneven(m);
+            }
+        });
+        s.c.state
+            .dnssec
+            .set_resolver(Arc::new(Changed(ZoneResolver(w.clone()), chain)));
+        let mut m = w.answer_message(&name(&format!("{qname}.")), qtype);
+        change(&mut m);
+        s.post(s.logged(
+            qname,
+            &qtype.to_string(),
+            m.to_vec().unwrap(),
+            s.c.state.clock.now(),
+        ))
+        .await;
+        s.run().await;
+        assert_eq!(s.outcome(qname).await, want, "{what}");
+    }
+}
+
 /// Issue #270: an answer through a DNAME stands on the DNAME's signature and on its end's own
 /// proof, and every answer RRset off an alias chain counts in the verdict.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
