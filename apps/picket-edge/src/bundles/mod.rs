@@ -7105,13 +7105,16 @@ impl BundleManager {
     /// ([`PlacementRetry`]).
     async fn move_files(&self, edge: &LockedEdge<'_>) {
         let Some(root) = edge.storage.bundles_target() else {
-            // What the SSD holds is checked again when it is back.
+            // What the SSD holds is checked again when it is back. Until then `ssd_unavailable` says enough.
+            edge.conditions
+                .clear(condition_kind::BUNDLES_OFF_SSD, Some("copy"));
             return self.placement_incomplete();
         };
         let waits = |r: &PlacementRetry| r.at == root && Instant::now() < r.until;
         if self.placed_complete(&root) || self.retry_lock().as_ref().is_some_and(waits) {
             return;
         }
+        let to_ssd = root != edge.storage.data.bundles_dir();
         let ended = match self.place_files(edge, &root).await {
             Ok(()) => {
                 let settled = self.settle(edge, &root).await;
@@ -7138,8 +7141,13 @@ impl BundleManager {
         if let Err(e) = &ended {
             tracing::warn!("keeping the filter files on disk: {e}");
         }
+        let on_ssd = edge.storage.bundles_root() != Some(edge.storage.data.bundles_dir());
         let state = match ended {
-            _ if edge.storage.bundles_root() != Some(edge.storage.data.bundles_dir()) => None,
+            // Core raises an alert once it lasts.
+            Err(e) if on_ssd && e.stage == "store" => Some(("ssd_incomplete", e.stage.to_owned())),
+            _ if on_ssd => None,
+            // On the way back: the copy is still whole.
+            Err(_) if to_ssd => Some(("in_use", String::new())),
             Err(e) if e.stage == store::REFUSED => Some(("incomplete", e.reason)),
             Err(e) => Some(("incomplete", e.stage.to_owned())),
             // An edge without an SSD runs like this.

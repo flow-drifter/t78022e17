@@ -240,6 +240,8 @@ fn bundles_off_ssd_title(key: &str, detail: Option<&Value>) -> String {
         format!("a new configuration waits, as its lists don't fit on the gateway's own storage ({why})")
     } else if field("state") == Some("in_use") {
         "it keeps its lists on the gateway's own storage while its SSD is down".into()
+    } else if field("state") == Some("ssd_incomplete") {
+        format!("its newest lists aren't all on its SSD ({why})")
     } else {
         format!("its lists aren't all on the gateway's own storage yet ({why})")
     }
@@ -737,6 +739,13 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
              that a list in memory blocks, that a rule allows or that the edge answers itself work as ever. The \
              edge gets the files back from its SSD, or from core onto the gateway's own storage. If it lasts, \
              see whether the edge reaches core and has free space. Until then, allow a name that must work."
+                .into(),
+        ),
+        "bundles_off_ssd" if c.detail.as_ref().is_some_and(|d| d["state"] == "ssd_incomplete") => Some(
+            "The edge goes on filtering with the newest lists. But if it restarts while it can't reach core, it \
+             starts with the older configuration and lists it stored last, or with none if it has stored none, \
+             until core is back. The SSD passes its checks, so look at the drive: free space on it, or check it \
+             for errors. This ends by itself once the edge can write the files."
                 .into(),
         ),
         "bundles_off_ssd" if c.key.as_deref() == Some("update") => Some(
@@ -4028,6 +4037,23 @@ mod tests {
         assert!(!s.contains("monitor and off"), "{s}");
         let no_detail = condition_steps(&c("ipv4", None), &dns(5335)).unwrap();
         assert!(!no_detail.contains("()"), "{no_detail}");
+    }
+
+    #[test]
+    fn a_list_file_the_ssd_does_not_take_says_what_to_do() {
+        let c = |state: &str| Condition {
+            kind: "bundles_off_ssd".into(),
+            key: Some("copy".into()),
+            since: Timestamp::UNIX_EPOCH,
+            detail: Some(json!({"state": state, "reason": "store"})),
+        };
+        let title = bundles_off_ssd_title("copy", c("ssd_incomplete").detail.as_ref());
+        assert!(title.contains("aren't all on its SSD"), "{title}");
+        let steps = condition_steps(&c("ssd_incomplete"), &dns(5335)).unwrap();
+        for part in ["goes on filtering", "older configuration", "free space on it"] {
+            assert!(steps.contains(part), "{steps}");
+        }
+        assert!(condition_steps(&c("in_use"), &dns(5335)).is_none());
     }
 
     #[test]
