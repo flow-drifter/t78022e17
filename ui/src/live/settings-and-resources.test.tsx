@@ -684,7 +684,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     expect(screen.getByText(/sudo systemctl stop picket-core && \\/)).toBeInTheDocument();
     expect(screen.getByText(/If the archive is refused, leave Core stopped/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Docker" }));
-    expect(screen.getByText(/docker stop picket-core && \\/)).toBeInTheDocument();
+    expect(screen.getByText(/^docker stop picket-core\s+docker run .* recover /)).toBeInTheDocument();
     expect(screen.getByText(/docker start picket-core/)).toBeInTheDocument();
 
     // 409 busy error.
