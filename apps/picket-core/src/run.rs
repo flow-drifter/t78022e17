@@ -406,6 +406,7 @@ async fn open_after_recovery(
             unifi: crate::unifi::Runtime::default(),
             routes,
             disk_space: opts.disk_space,
+            logs_rested: Default::default(),
             write_fault: Default::default(),
             shutdown,
             metrics_db,

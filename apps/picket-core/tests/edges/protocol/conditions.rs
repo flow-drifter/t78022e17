@@ -2194,3 +2194,77 @@ async fn a_crash_loop_resolved_by_hand_is_not_reopened_once_the_edge_stays_up() 
         reqwest::StatusCode::CONFLICT
     );
 }
+
+fn repaired(at: Timestamp, seqs: std::ops::Range<u64>) -> Vec<Value> {
+    seqs.map(|seq| json!({"t": "event", "ts": ts(at), "boot": "b1", "seq": seq, "kind": "rules_repaired"}))
+        .collect()
+}
+
+/// While core takes no logs, and until the time an alert is judged by holds none of that pause, having no
+/// events ends neither `edge_fw_repairs` nor `edge_tls_version_refused`; nor does a late batch.
+#[tokio::test(flavor = "multi_thread")]
+async fn missing_logs_end_no_alert_of_an_edge() {
+    const HOUR: Duration = Duration::from_secs(3600);
+    let time = picket_core::clock::ManualTime::new();
+    let opts = picket_core::run::StartOptions {
+        time: Some(time.clone()),
+        disk_space: common::test_disk,
+        release_dir: "/nonexistent/picket-core/edge".into(),
+        ..Default::default()
+    };
+    let c = common::start_core_with(plain(), opts).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let mut events = repaired(time.now(), 1..12);
+    events.push(
+        json!({"t": "event", "ts": ts(time.now()), "boot": "b1", "seq": 12,
+        "kind": "tls_version_refused", "listener": "lan-dot", "transport": "dot", "source_addr": "192.0.2.50",
+        "device": "tv", "sni": "dns.home.arpa", "offered": "tls12", "refused": 1}),
+    );
+    assert_eq!(a.post_logs(&events).await.status(), 200);
+    let repairs = format!("edge_fw_repairs:{}", a.id);
+    let tls = format!("edge_tls_version_refused:{}:tv", a.id);
+    let open = async || {
+        picket_core::edges::status::watch_once(&c.state).await.unwrap();
+        (alert_open(&c, &repairs).await, alert_open(&c, &tls).await)
+    };
+    assert_eq!(open().await, (true, true));
+
+    common::set_free(c.dir.path(), 0);
+    time.advance(30 * HOUR);
+    assert_eq!(open().await, (true, true), "core takes no logs");
+    common::set_free(c.dir.path(), picket_core::logs::room::RESERVE);
+    let late = repaired(time.now() - jiff::SignedDuration::from_hours(2), 13..14);
+    assert_eq!(a.post_logs(&late).await.status(), 200);
+    assert_eq!(open().await, (true, true), "the last hour was in the pause");
+    time.advance(HOUR);
+    assert_eq!(open().await, (false, true), "an hour without repairs");
+    time.advance(23 * HOUR);
+    assert_eq!(open().await, (false, false), "a day without refusals");
+}
+
+/// A pause counts from the batch that met it, however short it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_batch_ends_no_alert_of_an_edge() {
+    let time = picket_core::clock::ManualTime::new();
+    let opts = picket_core::run::StartOptions {
+        time: Some(time.clone()),
+        disk_space: common::test_disk,
+        release_dir: "/nonexistent/picket-core/edge".into(),
+        ..Default::default()
+    };
+    let c = common::start_core_with(plain(), opts).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let first = time.now();
+    assert_eq!(a.post_logs(&repaired(first, 1..12)).await.status(), 200);
+    let key = format!("edge_fw_repairs:{}", a.id);
+    time.advance(Duration::from_secs(40 * 60));
+    common::set_free(c.dir.path(), 0);
+    let refused = a.post_logs_once(&repaired(time.now(), 12..13)).await;
+    assert_eq!(refused.status(), 503);
+    common::set_free(c.dir.path(), picket_core::logs::room::RESERVE);
+    for (minutes, open) in [(40, true), (30, false)] {
+        time.advance(Duration::from_secs(minutes * 60));
+        picket_core::edges::status::watch_once(&c.state).await.unwrap();
+        assert_eq!(alert_open(&c, &key).await, open, "{minutes}");
+    }
+}

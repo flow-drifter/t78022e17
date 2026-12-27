@@ -52,10 +52,13 @@ impl Setup {
         ) {
             p.extend(extra.clone());
         }
-        let c = match time {
-            Some(t) => common::start_core_at(Some(patch), t).await,
-            None => common::start_core(Some(patch)).await,
+        let opts = picket_core::run::StartOptions {
+            release_dir: "/nonexistent/picket-core/edge".into(),
+            time: time.cloned(),
+            disk_space: common::test_disk,
+            ..Default::default()
         };
+        let c = common::start_core_with(Some(patch), opts).await;
         common::wait::park_analysis(&c).await;
         c.state.dnssec.set_paused(true);
         // Validation waits for a synchronised clock (README §2 Clocks).
@@ -4069,6 +4072,24 @@ async fn one_failing_name_is_no_stalled_audit() {
     s.run().await;
     waiting_since(&s, "www.test", "-2 hours").await;
     assert_eq!(stalled(&s).await, 1, "no member of the group is reachable");
+}
+
+/// A queue that is empty as core takes no logs doesn't show that validation runs again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn missing_logs_end_no_stalled_audit() {
+    let s = Setup::new(None).await;
+    s.c.state.dnssec.set_resolver(Arc::new(Refusing));
+    s.c.state.edges.backdate_start(Duration::from_hours(12));
+    s.post(vec![fallback(&s, "www.test"), fallback(&s, "bits.test")])
+        .await;
+    s.run().await;
+    waiting_since(&s, "%", "-2 hours").await;
+    assert_eq!(stalled(&s).await, 1);
+    common::set_free(s.c.dir.path(), 0);
+    let empty =
+        |db: &mut rusqlite::Connection| Ok::<_, anyhow::Error>(db.execute("DELETE FROM dnssec_queue", [])?);
+    s.c.state.db.write(empty).await.unwrap();
+    assert_eq!(stalled(&s).await, 1);
 }
 
 /// Core's clock ran ahead and was corrected: a validation dated in the future neither holds

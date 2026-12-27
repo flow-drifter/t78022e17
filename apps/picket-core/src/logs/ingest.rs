@@ -270,8 +270,8 @@ impl Ingest {
             .map_err(|_| IngestError::Busy)?;
 
         // All of the batch waits: its events too are only acked with its queries.
-        let lacking = super::room::lacking(state, 0).await;
-        if let Some(why) = lacking.map_err(|e| unavailable(&e))? {
+        let paused = super::room::paused(state).await;
+        if let Some(why) = paused.map_err(|e| unavailable(&e))? {
             return Err(IngestError::Unavailable(format!("core takes no logs now: {why}")));
         }
 
@@ -1855,7 +1855,8 @@ fn window_effects_in(tx: &Transaction<'_>, ctx: &OthersCtx, fx: &mut Effects) ->
     Ok(())
 }
 
-/// `edge_fw_repairs`, when the records stored repairs.
+/// Raises `edge_fw_repairs`, when the records stored repairs. The edges' watcher resolves it: a batch that
+/// comes late, with old repairs only, doesn't show that they ended.
 fn repair_effects_in(tx: &Transaction<'_>, ctx: &OthersCtx, fx: &mut Effects) -> rusqlite::Result<()> {
     if fx.repairs == 0 {
         return Ok(());
@@ -1867,10 +1868,11 @@ fn repair_effects_in(tx: &Transaction<'_>, ctx: &OthersCtx, fx: &mut Effects) ->
         params![ctx.edge, hour_ago],
         |r| r.get(0),
     )?;
-    let spec = crate::edges::status::fw_repairs_spec(&ctx.edge, &ctx.name, n);
-    let since = (n > crate::edges::status::FW_REPAIRS_PER_HOUR).then_some(now);
-    ctx.alerts
-        .condition_in(tx, &spec, since, Duration::ZERO, now, &mut fx.alerts)?;
+    if n > crate::edges::status::FW_REPAIRS_PER_HOUR {
+        let spec = crate::edges::status::fw_repairs_spec(&ctx.edge, &ctx.name, n);
+        ctx.alerts
+            .condition_in(tx, &spec, Some(now), Duration::ZERO, now, &mut fx.alerts)?;
+    }
     Ok(())
 }
 

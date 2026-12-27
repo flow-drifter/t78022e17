@@ -158,6 +158,8 @@ pub struct AppState {
     pub routes: Arc<picket_proxy::RouteSelector>,
     /// (free, total) bytes on the file system holding a directory ([`crate::run::disk_space`]).
     pub disk_space: crate::run::DiskSpace,
+    /// When core last took no logs for want of free space ([`crate::logs::room::may_miss`]).
+    pub logs_rested: arc_swap::ArcSwapOption<tokio::time::Instant>,
     /// Why core can't write to its data directory, while it can't.
     pub write_fault: crate::write_fault::Current,
     pub shutdown: CancellationToken,
