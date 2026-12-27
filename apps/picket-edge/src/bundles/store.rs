@@ -482,6 +482,9 @@ async fn fetch_from_core(
     if let Some(p) = &dest {
         return cache_file(edge, tree, p, bytes).await;
     }
+    if tree == Tree::Hot {
+        edge.bundles.hot_write_failed();
+    }
     Ok(bytes)
 }
 

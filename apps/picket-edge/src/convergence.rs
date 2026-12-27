@@ -33,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 
 use picket_api::edge_api::keys;
 use picket_api::edge_config::{
@@ -877,6 +877,12 @@ async fn run_stored(edge: &Edge) -> Option<String> {
         let outcome = edge.hooks.activator().activate(edge, &target).await;
         let for_good = matches!(outcome, Activation::Failed { .. });
         let (Activation::Retry { reason, .. } | Activation::Failed { reason, .. }) = outcome else {
+            if runs_older_lists(edge, &sc.hash) {
+                tracing::warn!(
+                    "started with an older configuration or older filter lists than core named last: until core is reached, an allow \
+                     that was removed since may work again"
+                );
+            }
             return Some(sc.hash);
         };
         // Refused because a config already runs: nothing is wrong with this one, and there is
@@ -894,6 +900,20 @@ async fn run_stored(edge: &Edge) -> Option<String> {
         starts::cannot_run(edge, &reason, for_good).await;
         return None;
     }
+}
+
+/// Config `hash` with the list versions `bundles`.
+fn lists_key(hash: &str, bundles: &BTreeMap<String, String>) -> String {
+    crate::oom::target_key(hash, bundles, &BTreeMap::new())
+}
+
+/// Whether the stored config `hash` or its lists aren't those core named last: they didn't go live or
+/// couldn't be saved.
+pub fn runs_older_lists(edge: &Edge, hash: &str) -> bool {
+    let record = edge.bundles.record();
+    let ran = record.maps_for(hash).map(|m| lists_key(hash, &m.bundles));
+    let wanted = edge.state.get().wanted.clone();
+    ran.is_some() && wanted.is_some() && ran != wanted
 }
 
 /// The time `wait` after `now`, if it can be told.
@@ -1171,13 +1191,20 @@ impl Convergence {
             // An attempt is marked under way from before its config is fetched and parsed (a
             // parse can be what runs out of memory) until its status is out (#56).
             let mark = self.attempts(f).then(|| self.targets_key(f)).flatten();
+            let wanted = f.targets.as_ref().ok().map(|t| lists_key(&f.hash, &t.bundles));
             if let Some(key) = &mark {
                 let served = self.serves(f);
                 crate::oom::begin(
                     &self.edge,
                     crate::oom::AttemptMark::now(key, &f.id, &f.hash, served),
+                    wanted,
                 )
                 .await;
+            } else if wanted.is_some() && self.edge.state.get().wanted != wanted {
+                // Core went back to what runs.
+                if let Err(e) = self.edge.state.update_async(|s| s.wanted = wanted).await {
+                    tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
+                }
             }
             let (done, staged_failed) = self.fetch_and_converge(f).await;
             if let Some(key) = &mark {
@@ -2229,13 +2256,36 @@ impl Convergence {
     }
 }
 
+/// An error while the record of the bundles that the new config `hash` runs with isn't saved: a start
+/// couldn't run it, so the config stored before stays. A lease that is paired with the new one waits too.
+pub(crate) fn lists_stored(edge: &Edge, hash: &str) -> Result<()> {
+    let another = edge.state.get().configs.first().is_some_and(|c| c.hash != hash);
+    if another && edge.bundles.record_is_behind() {
+        bail!(
+            "the filter lists of config {} aren't stored yet",
+            picket_api::ids::short_id(hash)
+        );
+    }
+    Ok(())
+}
+
 /// Stores config `hash`: its file, then its name in `state.json`, then the file before it goes.
 pub(crate) async fn store_config(edge: &Edge, hash: &str, canonical: &Arc<Vec<u8>>) -> Result<()> {
+    lists_stored(edge, hash)?;
     let layout = edge.layout.clone();
     let (id, bytes) = (hash.to_owned(), Arc::clone(canonical));
     tokio::task::spawn_blocking(move || store_config_file(&layout, &id, &bytes)).await??;
     let id = hash.to_owned();
-    edge.state.update_async(move |s| push_config(s, &id)).await?;
+    let held = edge.assignment.held();
+    let update = move |s: &mut State| {
+        push_config(s, &id);
+        // The pairing with it may have waited too ([`lists_stored`]). A start with only one of them refuses.
+        // A longer lease isn't stored here: core may have ended it since.
+        if let Some(h) = held.filter(|h| s.unifi_assignment.as_ref().is_some_and(|l| l.id == h.lease.id)) {
+            s.unifi_assignment_paired = Some(h.paired.clone());
+        }
+    };
+    edge.state.update_async(update).await?;
     let layout = edge.layout.clone();
     let state = edge.state.get();
     tokio::task::spawn_blocking(move || delete_unreferenced_configs(&layout, &state)).await?;

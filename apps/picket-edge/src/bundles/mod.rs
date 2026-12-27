@@ -355,8 +355,10 @@ pub struct BundleManager {
     /// next config to go live has its own checked ([`Self::finish_activation`]): it may run from
     /// what an earlier attempt left in memory.
     file_unwritten: AtomicBool,
-    /// The last write of the record failed.
+    /// The record on disk isn't the one in memory, or that one names a file which is only in memory.
     record_unsaved: AtomicBool,
+    /// Every file that the record on disk names was there when this run saved it.
+    record_whole: AtomicBool,
     /// Set while a round's writes fail: when the next round may write again.
     placement_retry: Mutex<Option<PlacementRetry>>,
     /// What the mover ([`Self::move_files`]) put where the files belong, this run.
@@ -1279,6 +1281,7 @@ impl BundleManager {
             detached_revert: Mutex::new(None),
             file_unwritten: AtomicBool::new(false),
             record_unsaved: AtomicBool::new(false),
+            record_whole: AtomicBool::new(false),
             placement_retry: Mutex::new(None),
             placed: Mutex::new(Placed::default()),
             failed_at: Mutex::new(None),
@@ -2216,10 +2219,14 @@ impl BundleManager {
         if self.in_trial() {
             return;
         }
+        // A record that names a file which is only in memory would take the place of one that a start can
+        // run. The follower saves it with the files.
+        if self.record_is_behind() {
+            return;
+        }
         let Some(dir) = edge.storage.bundles_root() else {
             // The files weren't written either: all are checked once there is a place.
-            self.record_unsaved.store(true, Relaxed);
-            return;
+            return self.record_behind();
         };
         let first = edge.active().config.is_none();
         let (mut r, at) = (self.record(), dir.clone());
@@ -2238,29 +2245,42 @@ impl BundleManager {
             self.lock_record().configs = configs;
             saved
         });
-        match saved {
-            Ok(()) => {
-                // A later step that saves it makes an earlier failure good.
-                self.record_unsaved.store(false, Relaxed);
-            }
-            Err(e) => {
-                tracing::warn!("writing {}/active.json: {}", dir.display(), crate::diag::cap(e));
-                self.record_unsaved.store(true, Relaxed);
-                edge.storage.recheck();
-            }
+        if let Err(e) = saved {
+            tracing::warn!("writing {}/active.json: {}", dir.display(), crate::diag::cap(e));
+            self.record_behind();
+            edge.storage.recheck();
+        }
+    }
+
+    /// The record on disk stays as it is until the follower has checked every file and saved the one in
+    /// memory ([`Self::move_files`]). The files it names stay too.
+    fn record_behind(&self) {
+        self.record_unsaved.store(true, Relaxed);
+        self.placement_incomplete();
+    }
+
+    /// Whether an older record stays on disk, as it can be run and the one in memory can't yet.
+    pub(crate) fn record_is_behind(&self) -> bool {
+        self.record_unsaved.load(Relaxed) && self.record_whole.load(Relaxed)
+    }
+
+    /// A config went live. `loaded`: from the heads that its record names, not from others instead.
+    fn note_whole_record(&self, loaded: bool) {
+        if loaded && !self.record_unsaved.load(Relaxed) {
+            self.record_whole.store(true, Relaxed);
         }
     }
 
     /// The last attempt to write a hot file failed, and what runs goes on from memory.
     pub(super) fn hot_write_failed(&self) {
         self.file_unwritten.store(true, Relaxed);
-        self.placement_incomplete();
+        self.record_behind();
     }
 
     /// A config went live: its files are checked when one couldn't be written before it did.
     fn check_unwritten_files(&self) {
         if self.file_unwritten.swap(false, Relaxed) {
-            self.placement_incomplete();
+            self.record_behind();
         }
     }
 
@@ -3092,7 +3112,12 @@ impl BundleManager {
         let mut a = self.attempt(edge, t).await;
         note_held_back(edge, &a);
         let active = edge.active();
-        if active.config.is_some() && active.bundles.bundles.values().any(|b| b.cold_not_loaded()) {
+        if matches!(a, Activation::Active) && self.record_unsaved.load(Relaxed) {
+            // This change may have made good what failed before.
+            *self.retry_lock() = None;
+        }
+        let unloaded = || active.bundles.bundles.values().any(|b| b.cold_not_loaded());
+        if active.config.is_some() && (self.record_unsaved.load(Relaxed) || unloaded()) {
             self.follow_now.notify_one();
         }
         drop(active);
@@ -3693,6 +3718,7 @@ impl BundleManager {
         // `state.json` right below, so they are saved first: a stop between the two
         // still starts the running config, whose own heads and files the record keeps until the
         // config swap.
+        self.check_unwritten_files();
         let on_disk = edge.state.get();
         self.lock_record().push_config(
             ConfigMaps {
@@ -3729,7 +3755,6 @@ impl BundleManager {
             },
         );
         crate::starts::opened(edge);
-        self.check_unwritten_files();
         sync_cold(edge, &ab);
         drop(ab);
         drop(prev);
@@ -3776,6 +3801,7 @@ impl BundleManager {
         self.leftover.store(false, Relaxed);
         self.disk_leftover.store(!fallen.is_empty(), Relaxed);
         self.persist(edge).await;
+        self.note_whole_record(fallen.is_empty());
         self.lock_counts().completed(self.publications.load(Relaxed));
         // The swap ends a leftover's `reverting`.
         self.settle_reverting();
@@ -7078,9 +7104,6 @@ impl BundleManager {
     /// everything as it is for a later round, which waits longer after a failed write
     /// ([`PlacementRetry`]).
     async fn move_files(&self, edge: &LockedEdge<'_>) {
-        if self.record_unsaved.swap(false, Relaxed) {
-            self.placement_incomplete();
-        }
         let Some(root) = edge.storage.bundles_target() else {
             // What the SSD holds is checked again when it is back.
             return self.placement_incomplete();
@@ -7171,6 +7194,11 @@ impl BundleManager {
             self.recount(edge).await;
         }
         self.placed_lock().complete = true;
+        self.record_whole.store(true, Relaxed);
+        if self.record_unsaved.swap(false, Relaxed) {
+            // The config that waited for the record is stored in the next round.
+            edge.fetch_now.notify_one();
+        }
         Ok(())
     }
 
@@ -7490,12 +7518,25 @@ impl BundleManager {
         let cold_root = storage.bundles_root();
         let vroot = storage.verdict_root().map(|root| root.join("verdicts"));
         let me = Arc::clone(&edge.bundles);
+        let state = self.record_is_behind().then(|| edge.state.get());
         let (roots, cold, sets) = (hot_roots.clone(), cold_root.clone(), vroot.clone());
         let read = move |_: &Turn| {
             let mut keep = Keep {
                 in_use,
                 ..Keep::default()
             };
+            // What a start runs from the older record on disk stays too.
+            for root in roots.iter().filter(|_| state.is_some()) {
+                let Some(there) = Record::read(root)? else {
+                    continue;
+                };
+                let first = state.as_ref().and_then(|s| s.configs.first());
+                let maps = first.and_then(|c| there.maps_for(&c.hash));
+                let active = there.heads.iter().map(|(b, h)| (b, &h.active));
+                for (b, h) in active.chain(maps.iter().flat_map(|m| &m.bundles)) {
+                    kept.entry(b.clone()).or_default().push(h.clone());
+                }
+            }
             keep.bundles(&kept, &me, &roots, cold.as_slice());
             if let Some(vr) = &sets {
                 let recorded = r.sets.iter().flat_map(|(p, s)| {
@@ -7910,8 +7951,7 @@ impl BundleManager {
                 target.is_some() && !missing.cold.is_empty()
                     || sets && !missing.verdict_sets.is_empty()
                     || !sets && !self.sets.load().is_empty()
-            } || !target.is_some_and(|t| self.placed_complete(&t))
-                || self.record_unsaved.load(Relaxed);
+            } || !target.is_some_and(|t| self.placed_complete(&t));
             if pending {
                 self.follow_locations(&edge).await;
             }

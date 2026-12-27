@@ -73,6 +73,10 @@ pub struct State {
     /// process.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attempt: Option<crate::oom::AttemptMark>,
+    /// The config and list versions core named last, whether they went live or not (`lists_key` in
+    /// `convergence.rs`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wanted: Option<String>,
     /// Attempts on one set of targets the edge didn't live through (#56).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub killed: Option<crate::oom::KilledAttempts>,

@@ -2357,7 +2357,15 @@ async fn begin_another_config_when_closed(drive: Drive) {
     let away = drive == Drive::Away;
     let root = if away { &d.data } else { &s.root }.join("bundles");
     let record = || picket_edge::bundles::record::Record::load(&root).unwrap_or_default();
-    let begun = || record().heads.get("b").is_some_and(|h| h.active == next);
+    let begun = || {
+        let r = if drive == Drive::PassesLate {
+            // Its head came while the SSD wasn't there: the record on the drive stays as it is.
+            r.edge.bundles.record()
+        } else {
+            record()
+        };
+        r.heads.get("b").is_some_and(|h| h.active == next)
+    };
     assert!(wait_until(T, begun).await, "{:?}", r.edge.convergence.load());
     assert_eq!(record().maps_for(&old).is_some(), !away, "{:?}", record().configs);
     assert!(r.edge.active().config.is_none());
@@ -3730,6 +3738,219 @@ async fn a_failed_filter_file_is_written_again_on_the_ssd() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_record_is_written_again_on_the_ssd() {
     a_failed_write_is_made_good(true, true).await;
+}
+
+/// The power goes now: a start without core from a copy of `d`'s storage, and of `s`'s.
+async fn start_after_a_power_cut(d: &Dirs, s: Option<&Ssd>) -> (Dirs, Running) {
+    let cut = dirs();
+    let to = s.map(|_| ssd(&cut));
+    std::fs::create_dir_all(cut.data.parent().unwrap()).unwrap();
+    let mut copies = vec![(&d.data, &cut.data)];
+    if let (Some(s), Some(to)) = (s, &to) {
+        std::fs::remove_dir_all(&to.vol).unwrap();
+        copies.push((&s.vol, &to.vol));
+    }
+    for (from, to) in copies {
+        let cp = tokio::process::Command::new("cp")
+            .arg("-a")
+            .args([from, to])
+            .status()
+            .await;
+        assert!(cp.unwrap().success());
+    }
+    let mut t = tuning(&cut, true);
+    let mut local = json!({});
+    if let Some(to) = &to {
+        to.tune(&mut t);
+        local = json!({"ssd_dir": to.root});
+    }
+    write_edge_json(&cut.config, None, local);
+    let r = start(&cut, t).await;
+    assert!(
+        wait_until(T, || r.edge.active().config.is_some()).await,
+        "something to start from"
+    );
+    (cut, r)
+}
+
+/// #2756: two versions' heads can't be written, one after the other, and are only in memory when the
+/// power goes. A start without core runs the version before them, whose files are still there, while older
+/// ones go to make room. Once the disk takes writes, it runs the newest.
+async fn a_power_cut_before_a_file_is_written(another_config: bool) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let ids = [
+        "||zero.example^",
+        "||two.example^",
+        "||three.example^",
+        "||four.example^",
+    ]
+    .map(|line| {
+        let b = build_bundle("b", &["||one.example^", line], None);
+        publish(&core, &b.head, &b.blobs)
+    });
+    let at = |i: usize| {
+        let mut c = config(&up, json!({"b": ids[i]}));
+        if another_config {
+            c["logging"]["spool_after_s"] = json!(i + 1);
+        }
+        c
+    };
+    let run = async |r: &Running, i: usize| {
+        let cfg = core.set_config(&at(i));
+        core.changed(&cfg);
+        wait_live(r, &cfg).await;
+        activation_ended(r).await;
+    };
+    let r = start(&d, tuning(&d, true)).await;
+    run(&r, 0).await;
+    run(&r, 1).await;
+    r.shutdown().await;
+    // The follower has no round of its own before the next change ends.
+    let mut t = tuning(&d, true);
+    t.bundles.start_retry = Duration::from_secs(3600);
+    let r = start(&d, t).await;
+    assert!(wait_until(T, || r.edge.active().config.is_some()).await);
+
+    let head = |i: usize| d.data.join(format!("bundles/b/heads/{}.json", ids[i]));
+    let faults = [2, 3].map(|i| Unwritable::put(head(i)));
+    run(&r, 2).await;
+    assert!(!head(0).exists(), "makes room");
+    // A clean-up that can't read the record deletes nothing.
+    let record = d.data.join("bundles/active.json");
+    let mode = |m| std::fs::set_permissions(&record, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o000);
+    run(&r, 3).await;
+    mode(0o640);
+    assert!(blocked(&r, "four.example").await, "served from memory");
+    let (_cut, after) = start_after_a_power_cut(&d, None).await;
+    assert!(blocked(&after, "one.example").await);
+    assert!(blocked(&after, "two.example").await, "the version before");
+    let older = |r: &Running| {
+        let hash = r.edge.active().config_hash.clone().unwrap();
+        picket_edge::convergence::runs_older_lists(&r.edge, &hash)
+    };
+    assert!(older(&after));
+    after.shutdown().await;
+
+    faults.into_iter().for_each(Unwritable::end);
+    let stored = || {
+        let rec = picket_edge::bundles::record::Record::load(&d.data.join("bundles")).unwrap();
+        let state = r.edge.state.get();
+        let maps = state.configs.first().and_then(|c| rec.maps_for(&c.hash).cloned());
+        maps.is_some_and(|m| m.bundles.get("b") == Some(&ids[3]))
+    };
+    assert!(wait_until(T, stored).await, "saved");
+    let (_cut, after) = start_after_a_power_cut(&d, None).await;
+    assert!(blocked(&after, "four.example").await);
+    assert!(!older(&after));
+    after.shutdown().await;
+    r.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_power_cut_before_a_list_is_written_starts_the_one_before() {
+    a_power_cut_before_a_file_is_written(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_power_cut_before_a_configs_list_is_written_starts_the_config_before() {
+    a_power_cut_before_a_file_is_written(true).await;
+}
+
+/// #2756: the first list can't be written, so there is nothing older to keep: a later config is stored all
+/// the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_config_is_stored_when_no_list_ever_was() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let b = build_bundle("b", &["||one.example^"], None);
+    let id = publish(&core, &b.head, &b.blobs);
+    let _fault = Unwritable::put(d.data.join(format!("bundles/b/heads/{id}.json")));
+    let r = start(&d, tuning(&d, true)).await;
+    for spool_after in [1, 2] {
+        let mut c = config(&up, json!({"b": id}));
+        c["logging"]["spool_after_s"] = json!(spool_after);
+        let cfg = core.set_config(&c);
+        core.changed(&cfg);
+        wait_live(&r, &cfg).await;
+        activation_ended(&r).await;
+        let state = r.edge.state.get();
+        assert_eq!(state.configs[0].hash, core.config_id());
+    }
+    r.shutdown().await;
+}
+
+/// #2756: the SSD goes away between two files of a change, and is back before it goes live. No write
+/// failed, but the second list's files are only in memory: they are written as well.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_fetched_while_the_ssd_was_away_is_written() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let s = ssd(&d);
+    write_edge_json(&d.config, Some(&core), json!({"ssd_dir": s.root}));
+    let mut t = tuning(&d, true);
+    s.tune(&mut t);
+    t.bundles.wait_freed = T;
+    let r = start(&d, t).await;
+    let built = |name: &str, lines: &[&str]| {
+        let b = build_bundle(name, lines, None);
+        (publish(&core, &b.head, &b.blobs), b.blobs)
+    };
+    let both = |a: &str, b: &str| {
+        let mut c = config(&up, json!({"a": a, "b": b}));
+        c["profiles"]["default"]["block"] = json!(["a", "b"]);
+        c
+    };
+    let ((a1, _), (b1, before)) = (built("a", &["||a1.example^"]), built("b", &["||b1.example^"]));
+    let cfg = core.set_config(&both(&a1, &b1));
+    core.changed(&cfg);
+    wait_live(&r, &cfg).await;
+    activation_ended(&r).await;
+    r.edge.bundles.follow_locations(&r.edge).await;
+
+    let (a2, _) = built("a", &["||a1.example^", "||a2.example^"]);
+    let (b2, after) = built("b", &["||b1.example^", "||b2.example^"]);
+    let new: Vec<_> = after.into_keys().filter(|id| !before.contains_key(id)).collect();
+    let rest = Arc::new(tokio::sync::Notify::new());
+    core.with(|c| {
+        for id in &new {
+            c.object_stalls.insert(format!("blobs/{id}"), Arc::clone(&rest));
+        }
+    });
+    // As a query would, so that the change waits after its first step.
+    let held = r.edge.active();
+    let cfg = core.set_config(&both(&a2, &b2));
+    core.changed(&cfg);
+    assert!(
+        wait_until(T, || r
+            .edge
+            .active()
+            .bundles
+            .get("a")
+            .is_some_and(|a| a.head() == a2))
+        .await
+    );
+    s.set(false);
+    assert!(wait_until(T, || !r.edge.storage.ssd_passing()).await);
+    drop(held);
+    assert!(wait_until(T, || new.iter().any(|id| gets(&core, id) > 0)).await);
+    s.set(true);
+    assert!(wait_until(T, || r.edge.storage.ssd_passing()).await);
+    core.with(|c| c.object_stalls.clear());
+    rest.notify_waiters();
+    wait_live(&r, &cfg).await;
+    activation_ended(&r).await;
+    let there = |id: &String| s.root.join("bundles/b/blobs").join(id).is_file();
+    assert!(wait_until(T, || new.iter().all(there)).await, "written");
+    r.shutdown().await;
 }
 
 /// The head file of a new version can't be written, and core then fails the rest of the attempt.
