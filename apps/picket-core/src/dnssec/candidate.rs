@@ -265,7 +265,8 @@ pub fn classify(r: &Rec, parts: &ConfigParts, enabled: bool) -> Class {
     if r.rcode == "SERVFAIL" {
         return Class::Servfail;
     }
-    if r.answer_id.is_some() && !r.answer_missing && !r.truncated && r.answer_wire.is_some() {
+    // `truncated` says that the preview was cut, which holds four addresses: the answer may still be whole.
+    if r.answer_id.is_some() && !r.answer_missing && r.answer_wire.is_some() {
         Class::Answer
     } else {
         Class::Fallback

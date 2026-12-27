@@ -474,7 +474,7 @@ impl World {
         out
     }
 
-    fn sign(z: &Zone, owner: &Name, records: &[Record]) -> Option<Record> {
+    pub fn sign(z: &Zone, owner: &Name, records: &[Record]) -> Option<Record> {
         let key = z.key.as_ref()?;
         let first = records.first()?;
         let chain = matches!(
