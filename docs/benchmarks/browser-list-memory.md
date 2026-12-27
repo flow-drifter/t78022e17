@@ -37,5 +37,23 @@ one pair the new builder was slower, by 0.1 s.
 - **Same lists:** both builders gave the same lines, counts and warnings in all of those pairs, and for
   bundle lists.
 
-Not included: Core's own memory, reading the rules from the store, and a real compiled bundle of DNS
-names; the blocked names were simulated.
+Not included: Core's own memory and reading the rules from the store. The blocked names were
+simulated.
+
+## In a whole Core, beside five million DNS names
+
+A test process with a real Core took in 5,000,000 generated names, compiled them into a block bundle and
+built a profile's lists from 900,000 generated browser rules in one feed. The rules are for 150,000 hosts,
+half of them among the names. x86 GitHub runner, optimised build, each case built twice. The peak is that
+of the whole process, tests included:
+
+| Profile | Before | After |
+| --- | ---: | ---: |
+| The browser rules alone | 1,539 and 1,639 MiB | 771 and 750 MiB |
+| With the bundle of 5,000,000 names | 1,801 and 1,825 MiB | 760 and 783 MiB |
+
+- **The names cost next to nothing:** the build looks up the hosts of the browser rules in the bundle's
+  key set on disk and keeps only those answers.
+- **Same lists:** both builders wrote the same files. With the names, the pruned list has 540,000 of the
+  900,000 rules.
+- **Time:** 12.8 s with the names, before 14.5 to 14.6 s.
