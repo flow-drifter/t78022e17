@@ -730,9 +730,9 @@ mod tests {
         // More that start alike than a bundle holds, some twice, and exceptions among them.
         for i in 0..1100 {
             let exception = if i % 100 == 99 { "@@" } else { "" };
-            lines.push(format!("{exception}||banner{i:04}*.example^"));
+            lines.push(format!("{exception}||bannerad{i:04}*.example^"));
             if i % 90 == 0 {
-                lines.push(format!("||banner{:04}*.example^", 1099 - i));
+                lines.push(format!("||bannerad{:04}*.example^", 1099 - i));
             }
         }
         // Exceptions that start alike, which no limit leaves out.

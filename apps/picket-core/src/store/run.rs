@@ -2387,7 +2387,7 @@ mod tests {
             if (kind == Kind::Pattern || kind == Kind::Badfilter && spec.dnsrewrite.is_some())
                 && let Some(rule) = rule
             {
-                let start = key.strip_prefix("||").map(|text| &text[..5]);
+                let start = key.strip_prefix("||").map(|text| &text[..8]);
                 let group = alike.entry(start).or_default();
                 group.0 += listed;
                 group.1 += u64::from(rule.is_exception() && rule.is_rewrite());
@@ -2636,8 +2636,8 @@ mod tests {
             9 => entry(RuleType::Dns, Kind::Badfilter, &name, 3, "{}", now),
             12 => {
                 let text = [
-                    format!("||track{h}*^"),
-                    format!("||banner{h}*^"),
+                    format!("||trackers{h}*^"),
+                    format!("||bannerad{h}*^"),
                     format!("a*{h}*^"),
                 ];
                 let text = &text[usize::try_from(rng.below(3)).unwrap()];
@@ -2647,7 +2647,7 @@ mod tests {
             }
             15 => {
                 let cancels = ["", "badfilter,"][usize::try_from(rng.below(2)).unwrap()];
-                let text = ["||track", "a*"][usize::try_from(rng.below(2)).unwrap()];
+                let text = ["||trackers", "a*"][usize::try_from(rng.below(2)).unwrap()];
                 let line = format!("@@{text}{h}*^${cancels}dnsrewrite=NXDOMAIN;;");
                 let read = picket_rules::classify::classify_adblock_line(&line, false);
                 let picket_rules::classify::Line::Items(items) = read else {

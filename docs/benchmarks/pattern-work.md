@@ -29,7 +29,7 @@ default budget of 224 MiB, of which 168 MiB admit patterns.
 | Limit | Value | 114 lists | Pi-hole list |
 | --- | --- | --- | --- |
 | Patterns that nearly every name runs: no text of 3 bytes to search for first, or a piece of `http://www.` | 1,000 | 5 | 3 |
-| Patterns whose text to search for starts with the same 5 bytes | 1,000 | 84 | 102 |
+| Patterns whose text to search for starts with the same 8 bytes | 1,000 | 62 | 34 |
 | Separators in one text | 8 | 1 | 0 |
 
 - Rules for every name (`*$denyallow=…`) count among the first. They take nothing of the budget.
@@ -38,8 +38,7 @@ default budget of 224 MiB, of which 168 MiB admit patterns.
   ones that lookups run are those with `$dnsrewrite`, and Core refuses the update of a feed with too many of them
   (`docs/benchmarks/feed-update-limits.md`). What the rules of an allow bundle cost a lookup isn't limited.
 - The limits are for each start of a text. A list made for one name can hold 1,000 patterns for each of the
-  many starts in it: with those of 3, 4 and 5 bytes in `www.google.com`, a lookup of that name takes
-  0.8 / 1.0 ms, and other names cost nothing more.
+  many starts in it, and other names cost nothing more. See below.
 - The times are for stand-ins of the two real sets, with the same forms and lengths and other letters. The real
   ones have the same costs and lose nothing by the limits either.
 - A smaller budget bounds no time. With 16 MiB the Pi-hole list keeps about 1,000 regexes, and 46,260 of the
@@ -48,3 +47,20 @@ default budget of 224 MiB, of which 168 MiB admit patterns.
   the Pi-hole list is over the budget, with or without the limits.
 - Not limited: regexes that the edge has to compile itself. 241 made to be slow fill the budget, cost an
   ordinary name 0.1 ms and one of 240 bytes 1.6 s. The 114 lists have one or two such regexes.
+
+**How long a start**
+
+`||www.name` without `^`, `name^` and `||*.name^` are patterns, so a list of names written like that has many that start
+alike. No list is today. If the 45 of the 114 lists with 1,000 to 65,536 names were, this many would lose rules:
+
+| Start | `\|\|name` and `name^` | `\|\|*.name^` | `www.google.com`, a list made for it | `connectivitycheck.gstatic.com`, the same |
+| --- | --- | --- | --- | --- |
+| 5 bytes | 4 lists, 11,569 rules | 12 lists, 33,740 | 0.82 / 0.85 ms, 31,000 patterns run | 3.0 / 3.3 ms, 64,536 |
+| 6 | 3 lists, 4,443 | 4 lists, 11,569 | 1.06 / 1.09 ms, 40,000 | the same |
+| 7 | 2 lists, 2,556 | 3 lists, 4,443 | 1.27 / 1.27 ms, 48,000 | the same |
+| **8** | 2 lists, 1,575 | 2 lists, 2,556 | 1.46 / 1.50 ms, 55,000 | the same |
+
+- About 3 ms is the most for a name with these patterns (`text*a*b*c^`), whatever the start: a longer name has room for
+  more starts, but a bundle holds at most 65,536 patterns. Texts that nearly match for long can cost more each.
+- For other names the length hardly matters. A list with the best starts makes an average one of 47,746 public names
+  run about 7,600 patterns with 8 bytes and 7,200 with 5, which is about 0.2 ms (worked out, not timed).
