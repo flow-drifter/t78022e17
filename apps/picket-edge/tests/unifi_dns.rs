@@ -4195,6 +4195,81 @@ async fn ipv6_link_local_ownership_is_scoped_and_explain_accepts_ingress() {
     env.r.shutdown().await;
 }
 
+/// The clock was ahead for a moment, and the edge has no controller read of this boot for its assignment:
+/// it reads the controller as soon as the clock is right, not when the next read is due.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_clock_put_right_has_the_controller_read_at_once() {
+    use picket_edge::assignment::Now;
+    use picket_unifi::testkit::{KEY, Server, Site};
+
+    let site = Site {
+        id: "s1".into(),
+        name: "default".into(),
+        role: "admin".into(),
+        ..Default::default()
+    };
+    let controller = Server::start(vec![site], Duration::ZERO).await;
+    let env = start().await;
+    let env = env
+        .restart_with(
+            |_| {},
+            |d| {
+                let mut t = tuning(d);
+                t.controller.tick = Duration::from_millis(50);
+                t.controller.min_gap = Duration::from_millis(50);
+                t
+            },
+        )
+        .await;
+    let edge = Arc::clone(env.edge());
+    edge.neighbours
+        .replace_on(&[("192.168.10.5".parse().unwrap(), mac(1), LAN)]);
+    assert!(wait_until(T, || env.core.edge_secrets_key().is_some()).await);
+    // A new session asks for a read as well: this one is there before the controller is.
+    assert!(
+        wait_until(T, || edge.session.load().state
+            == picket_edge::edge::CoreState::Connected)
+        .await
+    );
+    let sealed = env
+        .core
+        .seal_secrets(&env.core.edge_secrets_key().unwrap(), &[("unifi_key", "r1", KEY)]);
+    let mut cfg = config(&env.up, None);
+    cfg["secrets"] = json!({"id": sealed});
+    cfg["unifi"]["controller"] = json!({
+        "generation": "g1", "url": controller.url(), "api_key": "${secret:unifi_key}",
+        "api_key_revision": "r1", "refresh_s": 3600,
+        "pin_sha256": controller.leaf_sha256.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+    });
+    // Its lease names no read of this boot, as one from before a reboot.
+    env.assign_with(&assignment(), 3600, cfg).await;
+    let ask = || env.ask("192.168.10.5", Some(LAN), Proto::Udp, None, "time.example");
+    let reads = || {
+        env.core
+            .with(|s| s.inventories.iter().filter(|i| i.complete).count())
+    };
+    assert!(wait_until(T, || reads() > 0).await);
+    assert_eq!(ask().await, Heard::Answered);
+
+    let before = reads();
+    // What a query judges by a clock that is two days ahead.
+    let now = Now::read();
+    let ahead = Now {
+        wall: now.wall + 2 * 86_400,
+        ..now
+    };
+    assert!(edge.assignment.usable_in(&edge.active(), true, ahead).is_err());
+    assert_eq!(ask().await, Heard::Refused);
+    // Its time servers put it right.
+    edge.clock.set(false);
+    edge.clock.set(true);
+    assert!(
+        wait_until(T, || reads() > before).await,
+        "no read before the next one due"
+    );
+    env.r.shutdown().await;
+}
+
 /// The edge's half of #1870: with its assignment expired it refuses DNS while core refuses its
 /// reads for core's unsynchronised clock, which it logs once however often it retries. Once core
 /// takes a read and issues the assignment again, DNS is answered.

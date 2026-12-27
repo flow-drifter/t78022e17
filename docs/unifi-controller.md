@@ -202,7 +202,9 @@ the alert says that the clock seems to be ahead. After a restart of the edge it
 only says that the assignment expired. Once the clock is right again, DNS comes
 back within 15 seconds. If the edge restarted or the access ended meanwhile, it
 comes back with the next complete read that reaches Core, or later if Core holds
-a new configuration back for the edge (see below).
+a new configuration back for the edge (see below). After a restart, if
+access hasn't ended by the corrected clock, the edge plans that read
+within about 15 seconds. If it fails, the usual retries follow.
 
 ### Sites with very many clients
 

@@ -26,8 +26,8 @@
 //!   and the clock is synchronised, no earlier than the read the lease rests on
 //!   ([`MAX_SKEW_S`] aside) and before the lease's `expires_at`. Time only moves forward for
 //!   a lease ([`Assignments::usable`]), unless a read of this boot shows that it ran ahead
-//!   ([`Assignments::correct`]): the latest synchronised time a lease was judged at,
-//!   carried forward by the boot clock
+//!   ([`Assignments::correct`]; without one, the edge asks for it: [`Assignments::wants_read`]):
+//!   the latest synchronised time a lease was judged at, carried forward by the boot clock
 //!   (`CLOCK_BOOTTIME`, which counts suspend), bounds the time it is judged by, so a clock set
 //!   back or a wake from suspend with a wrong clock never stretches it. That bound is stored in
 //!   `state.json` with the boot's id when a lease is taken, when it ends and every
@@ -524,6 +524,23 @@ impl Assignments {
                 base.abs_diff(right)
             );
         }
+    }
+
+    /// Whether to ask the controller for a read now instead of waiting for the next one due: `held` has
+    /// ended only by the time leases are judged by, not by the clock, which was ahead and is right again,
+    /// and only a read of this boot can correct that ([`Self::correct`]). Once for each lease (`asked`),
+    /// so a clock that jumps back and forth starts no burst: a read that fails is tried again as any other.
+    fn wants_read(&self, held: &Held, synced: bool, now: Now, asked: &mut Option<AssignmentLease>) -> bool {
+        let lease = &held.lease;
+        let wants = synced
+            && held.boot_expires.is_none()
+            && (lease.observed_at..lease.expires_at).contains(&now.wall)
+            && self.time(now) >= lease.expires_at
+            && asked.as_ref() != Some(lease);
+        if wants {
+            *asked = Some(lease.clone());
+        }
+        wants
     }
 
     /// The time leases are judged by at `now`: the wall clock's, but not before the latest
@@ -1317,6 +1334,7 @@ fn should_persist_floor(held: Option<&Held>, stored: i64, floor: i64) -> bool {
 pub async fn run(edge: Arc<Edge>) -> Result<()> {
     let mut clock = edge.clock.subscribe();
     let mut seen: Option<(AssignmentLease, bool)> = None;
+    let mut asked = None;
     loop {
         // Taken before the check, which notes it again while a lease grants: what is judged to grant
         // after this is seen by the next look.
@@ -1330,6 +1348,13 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
             }
             (check_active(&edge, &active), held)
         };
+        if let Some(h) = &held
+            && edge
+                .assignment
+                .wants_read(h, edge.clock.synced(), Now::read(), &mut asked)
+        {
+            edge.controller.hint();
+        }
         let now_seen = held.as_ref().map(|h| (h.lease.clone(), grants));
         if seen != now_seen {
             edge.heartbeat_now.notify_one();
@@ -2220,6 +2245,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Once the clock is right again, the edge asks for the read that corrects the time if none of this boot
+    /// has: once for a lease, however often the clock jumps, and not for one that has really ended.
+    #[test]
+    fn a_corrected_clock_asks_for_one_read() {
+        const LIFE: i64 = 86_400;
+        let mut g = Gateway::new(LIFE);
+        let mut a = g.start();
+        g.run(&a, 15, Some(0), 0);
+        let mut asked = None;
+        let mut wants = |g: &Gateway, a: &Assignments, synced| {
+            a.usable(Some("s1"), Some(C1), synced, g.now()).ok();
+            a.wants_read(&a.held().unwrap(), synced, g.now(), &mut asked)
+        };
+        g.ahead = 2 * LIFE;
+        assert!(!wants(&g, &a, true), "ahead");
+        g.ahead = 0;
+        assert!(!wants(&g, &a, true), "this boot's read corrects the time");
+
+        g.reboot(60, 45, true);
+        a = g.start();
+        assert!(!wants(&g, &a, true), "the stored lease grants");
+        for jump in 0..5 {
+            g.ahead = 2 * LIFE;
+            assert!(!wants(&g, &a, true), "ahead, jump {jump}");
+            g.ahead = 0;
+            assert!(!g.grants(&a), "jump {jump}");
+            assert!(!wants(&g, &a, false), "not known to be right, jump {jump}");
+            assert_eq!(wants(&g, &a, true), jump == 0, "jump {jump}");
+            g.real += CHECK_EVERY_S;
+        }
+        g.run(&a, 0, Some(0), 0);
+        assert!(g.grants(&a), "the read corrects it");
+        assert!(!wants(&g, &a, true));
+
+        // Another lease from before the boot, which then really ends.
+        g.reboot(60, 45, true);
+        a = g.start();
+        g.ahead = 2 * LIFE;
+        assert!(!wants(&g, &a, true));
+        g.ahead = 0;
+        g.real += LIFE;
+        assert!(!wants(&g, &a, true), "ended by the clock too");
     }
 
     /// The correction stretches nothing. The lease that shows it ends when its lifetime since the read is

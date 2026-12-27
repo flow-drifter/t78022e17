@@ -6,7 +6,8 @@
 //! nothing on the DNS path waits on it.
 //!
 //! - **Reads** ([`read`]): on start, after each core (re)connect, every `refresh_s` (5 minutes
-//!   by default), on core's `controller_refresh` request, on a webhook hint ([`webhook`]), and
+//!   by default), on core's `controller_refresh` request, on a webhook hint ([`webhook`]),
+//!   when only a read can show that a clock that was ahead is right again ([`crate::assignment`]), and
 //!   shortly after the neighbour table shows a MAC the last read didn't know, or an IPv4 address
 //!   for a known MAC that the last read didn't give it (a move, or an address reused); an IPv6
 //!   address the read didn't give a known MAC asks at most once a minute ([`hints::PACED_EVERY`]),
@@ -149,7 +150,7 @@ impl Controller {
         }
     }
 
-    /// A hint that the controller changed (a webhook): read soon.
+    /// A hint that the controller changed (a webhook), or that a read is needed: read soon.
     pub fn hint(&self) {
         self.hinted.store(true, SeqCst);
         self.wake.notify_one();
