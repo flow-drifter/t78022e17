@@ -418,6 +418,71 @@ async fn retro_match_checks_answer_addresses_with_their_record_type() {
     assert!(s.alert(&key).await.is_some());
 }
 
+/// An answer of `0.0.0.0` or `::` that a feed lists later raises no alert: the upstream blocked the
+/// name. A loopback or private address does, and so does the address the profile's own blocked replies
+/// give, but the evidence of an alert goes by the address only if it is a server's: the device's other
+/// queries have the same loopback or block address in their answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listed_address_that_is_no_server_brings_no_unrelated_evidence() {
+    let s = Setup::new(None).await;
+    let profile = json!({"id": "p1", "name": "p1", "block": ["b1"], "trial_bundles": ["trial-b"],
+                         "block_response": {"type": "custom_ip", "ipv4": "198.51.100.50",
+                                            "ipv6": "::ffff:198.51.100.51"}});
+    common::bundles::put_entity(&s.c, "profiles", "p1", profile).await;
+    let then = Timestamp::now() - jiff::SignedDuration::from_mins(150);
+    let cases = [
+        ("null", "A", "0.0.0.0", None),
+        ("null6", "AAAA", "::", None),
+        ("loopback", "A", "127.0.0.1", Some(json!(null))),
+        ("page", "A", "198.51.100.50", Some(json!(null))),
+        ("page6", "AAAA", "::ffff:198.51.100.51", Some(json!(null))),
+        ("private", "A", "10.9.9.9", Some(json!(["10.9.9.9"]))),
+    ];
+    let mut lines = Vec::new();
+    for (seq, (name, qtype, answer, _)) in (1..).zip(&cases) {
+        let mut r = s.q(
+            "b-null",
+            seq,
+            then,
+            &format!("{name}.example"),
+            "allow",
+            Value::Null,
+        );
+        r["qtype"] = json!(qtype);
+        r["answers"] = json!([answer]);
+        lines.push(r);
+    }
+    s.post(lines).await;
+    s.drain().await;
+    analysis::drain_retro(&s.c.state).await.unwrap();
+    save(
+        &s.c,
+        "f-sec",
+        "||ads.example^\n||tracker.example^\n||tracker.example^$badfilter\n||198.51.100.7^\n\
+         0.0.0.0/8\n::/128\n127.0.0.0/8\n10.0.0.0/8\n198.51.100.50/31\n",
+    )
+    .await;
+    let hits = analysis::drain_retro(&s.c.state).await.unwrap();
+    assert_eq!(hits, 6, "each counts as a match");
+    for (name, _, _, ips) in cases {
+        let key = picket_core::alerts::category_answered_key(
+            picket_core::alerts::AnsweredBy::Feed("f-sec"),
+            Some((&s.edge.id, "tablet")),
+            &format!("{name}.example"),
+        );
+        let alert = s.alert(&key).await;
+        assert_eq!(alert.is_some(), ips.is_some(), "{name}");
+        if let (Some(alert), Some(ips)) = (alert, ips) {
+            let sql = format!(
+                "SELECT rule_json FROM alert_evidence_rules WHERE alert_id = {}",
+                alert["id"]
+            );
+            let rule: Value = serde_json::from_str(&s.scalar_core::<String>(&sql).await).unwrap();
+            assert_eq!(rule["ips"], ips, "{name}: {rule}");
+        }
+    }
+}
+
 /// Retro-match checks a name that is both a CNAME chain name and an HTTPS/SVCB target with each
 /// stage's record type, and counts an added entry once per value: a rule for any type matches such
 /// a name at both stages but counts once, two names under one rule count twice, and an address
