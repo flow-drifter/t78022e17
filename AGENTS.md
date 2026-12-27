@@ -50,6 +50,11 @@ There are no users and no deployed databases.
   have the API return what the UI needs.
 - Do not add new mechanisms to guard against races that your own change introduced. Simplify
   the change instead.
+- A failed read isn't a missing file or row. Use `missing_as_none()` (`picket_api::files`) and
+  rusqlite's `.optional()`, not `.ok()`.
+- `scripts/check-semgrep.py` fails CI on a database error read as "no row" and on blocking file calls
+  in async code. Only where one is right, give the reason: `// semgrep-ok: <reason>`. When a kind of
+  mistake comes back and a rule can find it without noise, add one in `scripts/semgrep/`.
 - Record benchmark and measurement conclusions as concise Markdown under `docs/benchmarks/`. Do not
   commit raw `.json` or `.txt` benchmark runs or profiler dumps; attach them to the issue or CI run
   instead.

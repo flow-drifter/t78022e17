@@ -59,6 +59,30 @@ class Patterns(unittest.TestCase):
         self.assertEqual(lines("ui-clock", "const t = Date.now();"), [1])
         self.assertEqual(lines("ui-clock", "// not Date.now()\nconst t = new Date(0);"), [])
 
+    def test_a_fake_clock_that_still_runs(self):
+        install = "await page.clock.install();\n"
+        moved = "await page.clock.fastForward(3000);\n"
+        self.assertEqual(lines("ui-running-clock", install + moved), [2])
+        self.assertEqual(lines("ui-running-clock", install + "await page.clock.runFor(10);"), [2])
+        paused = "await page.clock.pauseAt(start);\n"
+        self.assertEqual(lines("ui-running-clock", install + paused + moved + moved), [])
+        resumed = install + paused + moved + "await page.clock.resume();\n" + moved
+        self.assertEqual(lines("ui-running-clock", resumed), [5])
+        self.assertEqual(lines("ui-running-clock", install + paused + "\n" + install + moved), [5])
+        other = "await phone.clock.pauseAt(start);\n"
+        self.assertEqual(lines("ui-running-clock", install + other + moved), [3])
+
+    def test_files_in_the_shared_output(self):
+        page = 'const file = new URL("../../target/console/Fixture.html", import.meta.url);\n'
+        self.assertEqual(lines("ui-shared-output", page + "await writeFile(file, html);"), [2])
+        self.assertEqual(lines("ui-shared-output", page + "await readFile(file);"), [])
+        own = 'const dir = await mkdtemp(join(tmpdir(), "picket-"));\nconst own = join(dir, "a.html");\n'
+        self.assertEqual(lines("ui-shared-output", page + own + "await writeFile(own, html);"), [])
+        name = 'const file = "../target/console/a.html";\nawait writeFile(file, html);'
+        self.assertEqual(lines("ui-shared-output", name), [2])
+        direct = 'writeFileSync("../target/console/a.html", html);'
+        self.assertEqual(lines("ui-shared-output", direct), [1])
+
     def test_a_reason_allows_a_use(self):
         self.assertEqual(lines("rust-sleep", "// flaky-ok: paces the load\nsleep(d);"), [])
         self.assertEqual(lines("rust-sleep", "sleep(d); // flaky-ok: paces the load"), [])

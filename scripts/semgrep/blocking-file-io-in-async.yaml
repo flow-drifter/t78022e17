@@ -1,0 +1,39 @@
+rules:
+  - id: blocking-file-io-in-async
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      Blocking file work on an async worker. The process's other tasks, in the edge also DNS, share
+      its few workers, so slow storage holds them up. Wrap the whole operation in `spawn_blocking` or
+      in the edge's `fsutil::blocking`, or use `tokio::fs`. Semgrep sees only calls written directly in the
+      async function, not those behind a function it calls.
+    paths:
+      exclude: ["**/tests/**", "**/tests.rs", "**/*_tests.rs", "**/examples/**", "/fuzz/", "/tools/"]
+    patterns:
+      - pattern-either:
+          - pattern: std::fs::$F(...)
+          - pattern: fs::$F(...)
+          - pattern: std::fs::File::$F(...)
+          - pattern: fsutil::$F(...)
+          - pattern: crate::fsutil::$F(...)
+          - pattern: util::$F(...)
+          - pattern: crate::util::$F(...)
+      - metavariable-regex:
+          metavariable: $F
+          regex: ^(read\w*|write\w*|open\w*|create\w*|remove_\w+|rename|copy|hard_link|metadata|symlink_metadata|canonicalize|set_permissions|atomic_write\w*|accounted_write|fsync_dir)$
+      - pattern-not: tokio::fs::$F(...)
+      - pattern-inside: async fn $FN(...) { ... }
+      - pattern-not-inside: tokio::task::spawn_blocking(...)
+      - pattern-not-inside: spawn_blocking(...)
+      - pattern-not-inside: tokio::task::block_in_place(...)
+      - pattern-not-inside: blocking(...)
+      - pattern-not-inside: fsutil::blocking(...)
+      - pattern-not-inside: crate::fsutil::blocking(...)
+      - pattern-not-inside: Self::blocking(...)
+      - pattern-not-inside: self.blocking(...)
+      # On the database's own threads.
+      - pattern-not-inside: $S.db.write(...)
+      - pattern-not-inside: $S.db.read(...)
+      # Test code: clippy refuses unwrap() elsewhere. Leaving out `mod tests { ... }` instead takes
+      # Semgrep over half a minute for the largest files.
+      - pattern-not-inside: $RESULT.unwrap()

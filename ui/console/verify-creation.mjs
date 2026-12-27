@@ -490,6 +490,8 @@ try {
   await page.goto(new URL("../../target/console/Picket.html#browser", import.meta.url).href);
   const copy = page.getByRole("button", { name: "Copy subscription URL" });
   const feedback = page.locator(".subscription:not(.extension-address)").getByRole("status");
+  await copy.waitFor();
+  await page.clock.pauseAt((await page.evaluate(() => Date.now())) + 1000);
   await copy.click();
   await feedback.getByText("Copied").waitFor();
   await page.clock.fastForward(3000);

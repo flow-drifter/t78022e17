@@ -48,6 +48,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use picket_api::files::MissingFile as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -426,11 +427,10 @@ pub fn remove_any(p: &Path) -> Result<()> {
 }
 
 pub(crate) fn exists(p: &Path) -> Result<bool> {
-    match fs::symlink_metadata(p) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e).with_context(|| format!("stat {}", p.display())),
-    }
+    let meta = fs::symlink_metadata(p)
+        .missing_as_none()
+        .with_context(|| format!("stat {}", p.display()))?;
+    Ok(meta.is_some())
 }
 
 /// A new operation id: `r-` and 16 hex digits.
@@ -1779,6 +1779,65 @@ mod tests {
         );
         at_start(d.path()).unwrap();
         assert_eq!(boots(&d.path().join("core.db")), ["e1/now", "e2/then"]);
+    }
+
+    /// Tables with an edge's id that come from the backup, as the rest of `core.db` does. A new
+    /// table goes here, or into [`install::EDGE_TABLES`] if the edge still holds what it says
+    /// whatever the backup holds (`docs/decisions/0240-instance-backup-and-restart-recovery.md`,
+    /// What stays local).
+    const EDGE_TABLES_OF_THE_BACKUP: &[&str] = &[
+        "activation_query_bounds",
+        "activation_windows",
+        "alert_device_context",
+        "alert_evidence",
+        "alerts",
+        "crosscheck_queue",
+        "dnssec_queue",
+        "edge_configs",
+        "edge_envelopes",
+        "edge_events",
+        "edge_manifests",
+        "edge_named",
+        "edge_pins",
+        "log_clamped",
+        "lookup_answers_counted",
+        "lookup_flushes",
+        "lookup_ingested",
+        "lookup_unrecorded",
+        "unifi_assignments",
+        "unifi_bindings",
+        "unifi_controllers",
+        "unifi_deletions",
+        "unifi_edge_state",
+        "unifi_nat_targets",
+        "unifi_network_approvals",
+        "unifi_reads",
+        "unifi_sites",
+        "unifi_writes",
+        "wire_examples",
+    ];
+
+    /// `edge_external_health` was added without a decision here, and a recovery lost it.
+    #[test]
+    fn each_table_with_an_edge_id_is_carried_or_comes_from_the_backup() {
+        let d = tempfile::tempdir().unwrap();
+        let id = accepted(d.path());
+        let c = rusqlite::Connection::open(candidate_dir(d.path(), &id).join(archive::DATA).join("core.db"))
+            .unwrap();
+        let mut st = c
+            .prepare(
+                "SELECT m.name FROM sqlite_schema m JOIN pragma_table_info(m.name) t
+                 WHERE m.type = 'table' AND t.name = 'edge_id' ORDER BY 1",
+            )
+            .unwrap();
+        let tables: Vec<String> = st
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut decided = [install::EDGE_TABLES, EDGE_TABLES_OF_THE_BACKUP].concat();
+        decided.sort_unstable();
+        assert_eq!(tables, decided);
     }
 
     /// A carried grant links only to its own refusal's alert: an id that is another alert's in the

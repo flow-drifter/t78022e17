@@ -77,7 +77,7 @@ elevated access only where needed (unselected jobs skip before allocating a runn
   `CI` gate job (`actions: read` only, to list jobs with a failed step).
 - `actions: write`: the jobs in `ci.yml` that use the fail-fast cancellation step, including the Rust, edge,
   `cargo deny`, fuzz, workload (`Workload harness` and `Workload Core API smoke`), UI, browser
-  extension, container, shell-lint and dependency-review jobs, use the shared
+  extension, container, shell-lint, semgrep and dependency-review jobs, use the shared
   `cancel-run-permissions` anchor (`contents: read`, `actions: write`). Because job permissions are
   static, those jobs receive `actions: write` for the whole job on every event (including pushes to
   `main`, weekly runs and manual dispatches):
@@ -175,6 +175,18 @@ Actix web framework and takes every function parameter as untrusted input: of 15
 2026, three lines were real faults (#2669, #2671).
 
 Dismiss an invalid alert in GitHub, with the reason. It stays dismissed while the flagged line does.
+
+### Our own rules
+
+The `Our Semgrep rules` job in `ci.yml` runs `scripts/check-semgrep.py` on every pull request and on
+`main`, and the `CI` gate requires it. Each rule in `scripts/semgrep/` stands for a mistake that has
+been made and fixed here more than once, and has a `.rs` file of what it must and must not find. The
+same image runs them, without a network. The job fails on a finding, and on a file that Semgrep gave
+up on or couldn't read. Only a reason beside the line allows a finding: `// semgrep-ok: <reason>`.
+To run it without a container: `python3 scripts/check-semgrep.py --local`.
+
+A rule belongs there when it finds the mistake again without flagging code that is right. Semgrep's
+free version sees one function at a time: it doesn't find blocking work behind a function call.
 
 ## Dependency updates and review
 
