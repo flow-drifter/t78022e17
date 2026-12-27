@@ -6611,8 +6611,8 @@ impl BundleManager {
     }
 
     /// The room verdict directories have during activation: the budget less every resident
-    /// bundle, running directory, earlier preparation, lingering part, and entity cache metadata;
-    /// `replaced`, the running directory the new one replaces (resident until the swap, #70).
+    /// bundle, also one built and not published yet, running directory, earlier preparation,
+    /// lingering part, and entity cache metadata; `replaced`, the running directory the new one replaces (resident until the swap, #70).
     fn directory_room(
         &self,
         edge: &Edge,
@@ -6621,16 +6621,17 @@ impl BundleManager {
         replaced: usize,
     ) -> verdicts::DirectoryRoom {
         let bundle_budget = (cfg.memory.bundle_budget_mib as usize).saturating_mul(MIB);
-        let mut active_seen = self.active_allocations(edge);
-        let cache_tables = self.entities.allocations(&mut active_seen);
-        let bundle_bytes = alloc_sum(&active_seen).saturating_add(cache_tables);
+        let mut seen = self.active_allocations(edge);
+        self.collect_staged_allocations(None, &mut seen);
+        let cache_tables = self.entities.allocations(&mut seen);
+        let bundle_bytes = alloc_sum(&seen).saturating_add(cache_tables);
         let running = self.sets.load();
         let running_bytes = running
             .values()
             .fold(0usize, |n, s| n.saturating_add(s.set.index_bytes()));
         let resident = bundle_bytes
             .saturating_add(running_bytes)
-            .saturating_add(self.lingering_bytes_beyond(&active_seen));
+            .saturating_add(self.lingering_bytes_beyond(&seen));
         let resident = prepared.iter().fold(resident, |n, p| {
             n.saturating_add(
                 p.active
