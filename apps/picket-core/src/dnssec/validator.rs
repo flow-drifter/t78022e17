@@ -64,7 +64,7 @@ use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -109,9 +109,17 @@ const MAX_UNPROVED_LEVELS: usize = 4;
 const SIGNATURE_TRIES: usize = 3;
 /// Requests one validation may make (hickory bounds its depth; this bounds the breadth).
 pub const MAX_REQUESTS_PER_VALIDATION: u32 = 64;
-/// The most records of a reply that is judged: a check with a larger one counts as failed. The largest
-/// among those for 1,349 real names (popular sites, reverse names, those of the audit's issues) had 30.
+/// The most records of a reply core fetched, its question and OPT included: a check with a larger one counts
+/// as failed ([`too_many_records`]). The largest among those for 1,349 real names (popular sites, reverse
+/// names, those of the audit's issues) had 31.
 pub const MAX_RECORDS: usize = 256;
+/// The signatures of one set that are judged; the others are left out ([`leave_out_surplus`]). No set for those
+/// names had more than 3.
+pub const MAX_SIGNATURES: usize = 16;
+/// The NSEC3 records of an answer that are judged. No reply for those names had more than 3.
+const MAX_NSEC3: usize = 16;
+/// The largest chain answer that is cached. The largest for those names had 3 KB.
+const MAX_CACHED: usize = 16 << 10;
 /// The stack of Core's threads, which run the validations.
 pub const STACK: usize = 8 << 20;
 /// The most NSEC3 iterations a proof may have (RFC 9276 §3.2 lets a validator choose): hickory's hard limit.
@@ -418,7 +426,7 @@ impl ChainCache {
 
     /// Caches an answer a validation fetched, with the member that gave it.
     fn put(&self, key: (String, u16), wire: Vec<u8>, by: Option<Answered>, ttl: u32) {
-        if ttl == 0 {
+        if ttl == 0 || wire.len() > MAX_CACHED {
             return;
         }
         let Ok(mut g) = self.inner.lock() else { return };
@@ -886,6 +894,9 @@ pub struct Adapter {
     part: Arc<Mutex<Option<Part>>>,
     trace: Arc<Mutex<Trace>>,
     waits: Arc<RateWaits>,
+    /// Set at each poll of the check: one lookup is answered in it, and the others wait for a later one. So
+    /// the check gives way after each answer, to other work and to its [`Limits`].
+    turn: Arc<AtomicBool>,
 }
 
 /// One part of an alias chain ([`parts`]): a question and the response the adapter answers it
@@ -945,6 +956,35 @@ fn only_keys_asked_for(m: &mut Message, q: &Query) {
     m.answers.retain(|r| {
         q.query_type() != RecordType::DNSKEY || r.record_type() != RecordType::DNSKEY || r.name == *q.name()
     });
+}
+
+/// Whether the header of the reply `wire` counts more than [`MAX_RECORDS`]. Read before the reply is parsed, as
+/// that alone is much work for a large one.
+pub(super) fn too_many_records(wire: &[u8]) -> bool {
+    let (counts, _) = wire.get(4..12).unwrap_or_default().as_chunks();
+    let records: usize = counts.iter().map(|c| usize::from(u16::from_be_bytes(*c))).sum();
+    records > MAX_RECORDS
+}
+
+/// Leaves the signatures of a set after the first [`MAX_SIGNATURES`] out of `m`, and the NSEC3 records after
+/// the first [`MAX_NSEC3`]. The rest is judged, so that no surplus holds back a verdict.
+fn leave_out_surplus(m: &mut Message) {
+    let mut signatures: HashMap<(Name, RecordType), usize> = HashMap::new();
+    let mut nsec3 = 0;
+    for section in [&mut m.answers, &mut m.authorities, &mut m.additionals] {
+        section.retain(|r| {
+            let (seen, most) = match &r.data {
+                RData::DNSSEC(DNSSECRData::RRSIG(g)) => {
+                    let set = (r.name.clone(), g.input().type_covered);
+                    (signatures.entry(set).or_default(), MAX_SIGNATURES)
+                }
+                RData::DNSSEC(DNSSECRData::NSEC3(_)) => (&mut nsec3, MAX_NSEC3),
+                _ => return true,
+            };
+            *seen += 1;
+            *seen <= most
+        });
+    }
 }
 
 /// What the reply `m` to an NS query for `name` says about a zone that starts there.
@@ -1089,10 +1129,7 @@ impl Adapter {
     fn respond(&self, q: &Query, wire: Vec<u8>, original: bool, of: Of) -> Result<DnsResponse, NetError> {
         let mut resp =
             DnsResponse::from_buffer(wire).map_err(|e| self.fail(format!("a malformed answer: {e}")))?;
-        let records = [&resp.answers, &resp.authorities, &resp.additionals].map(Vec::len);
-        if records.iter().sum::<usize>() > MAX_RECORDS {
-            return Err(self.fail(format!("{} {}: too many records", q.name(), q.query_type())));
-        }
+        leave_out_surplus(&mut resp);
         let now = || clock_secs(&self.shared.clock);
         let at = match of {
             Of::Logged => logged_time(),
@@ -1148,15 +1185,26 @@ impl Adapter {
         DnsError::from_response(resp).map_err(NetError::from)
     }
 
+    /// [`Self::respond`], when it is this lookup's turn.
+    async fn reply(&self, q: &Query, wire: Vec<u8>, original: bool, of: Of) -> Result<DnsResponse, NetError> {
+        while !self.turn.swap(false, Ordering::Relaxed) {
+            tokio::task::yield_now().await;
+        }
+        self.respond(q, wire, original, of)
+    }
+
     async fn answer(&self, q: Option<Query>) -> Result<DnsResponse, NetError> {
         let Some(q) = q else {
             return Err(NetError::from("no query in request"));
         };
-        // Each lookup counts. It gives way, to other work and for the check to end over its [`Limits`].
-        if let Ok(mut t) = self.trace.lock() {
+        let lookups = self.trace.lock().map_or(u32::MAX, |mut t| {
             t.lookups += 1;
+            t.lookups
+        });
+        if lookups > self.shared.limits.lookups {
+            // [`validate`] ends the check as soon as its other lookups wait too.
+            std::future::pending::<()>().await;
         }
-        tokio::task::yield_now().await;
         // Before the logged answer: a part may have its question ([`unverified_removed`]).
         let part = self
             .part
@@ -1169,7 +1217,7 @@ impl Adapter {
             } else {
                 Of::Fallback
             });
-            return self.respond(&q, p.wire, p.target, of);
+            return self.reply(&q, p.wire, p.target, of).await;
         }
         // Only the check's first request is for the answer itself. The search for a zone may ask the same later.
         let first = self.trace.lock().is_ok_and(|t| t.original.is_none());
@@ -1177,7 +1225,7 @@ impl Adapter {
             && first
             && same_question(&l.0, &q)
         {
-            return self.respond(&q, l.1.clone(), true, Of::Logged);
+            return self.reply(&q, l.1.clone(), true, Of::Logged).await;
         }
         let is_fallback = first && self.fallback.as_ref().is_some_and(|f| same_question(f, &q));
         let key = (q.name().to_lowercase().to_string(), u16::from(q.query_type()));
@@ -1185,7 +1233,7 @@ impl Adapter {
             self.note_answered(by.as_ref());
             self.record_chain(&q, &wire);
             let wire = self.with_cut_shown(&q, wire).await;
-            return self.respond(&q, wire, false, Of::Chain);
+            return self.reply(&q, wire, false, Of::Chain).await;
         }
         {
             let Ok(t) = self.trace.lock() else {
@@ -1235,10 +1283,10 @@ impl Adapter {
             self.record_chain(&q, &wire);
         }
         if is_fallback {
-            return self.respond(&q, wire, true, Of::Fallback);
+            return self.reply(&q, wire, true, Of::Fallback).await;
         }
         let wire = self.with_cut_shown(&q, wire).await;
-        self.respond(&q, wire, false, Of::Chain)
+        self.reply(&q, wire, false, Of::Chain).await
     }
 
     /// Sends `q`, and again while the reply to a DNSKEY or DS query is empty ([`is_empty_reply`]), at most
@@ -1290,10 +1338,16 @@ impl Adapter {
             limiter: &self.shared.limiter,
             waits: &self.waits,
         };
-        self.shared
+        let reply = self
+            .shared
             .resolver
             .answer(q.name(), q.query_type(), &charge)
-            .await
+            .await?;
+        if too_many_records(&reply.0) {
+            let why = format!("{} {}: too many records", q.name(), q.query_type());
+            return Err(ResolveError::Failed(why));
+        }
+        Ok(reply)
     }
 
     /// The chain answer `wire` to `q`, or for an NS query a reply with an NS record, where a zone starts at
@@ -2629,6 +2683,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
     let trace = Arc::new(Mutex::new(Trace::default()));
     let waits = Arc::new(RateWaits::default());
     let part: Arc<Mutex<Option<Part>>> = Arc::default();
+    let turn: Arc<AtomicBool> = Arc::default();
     let adapter = Adapter {
         shared: shared.clone(),
         logged,
@@ -2636,6 +2691,7 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
         part: part.clone(),
         trace: trace.clone(),
         waits: waits.clone(),
+        turn: turn.clone(),
     };
     // One validator, and so one validation cache, per lookup (issue #138): hickory's cache keys
     // a proof by its query, not by the time it was judged against, so a chain proof judged as of
@@ -2876,14 +2932,15 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
     let mut work = Duration::ZERO;
     let bounded = std::future::poll_fn(|cx| {
         let from = Instant::now();
-        let turn = fut.as_mut().poll(cx);
+        turn.store(true, Ordering::Relaxed);
+        let polled = fut.as_mut().poll(cx);
         work += from.elapsed();
         let lookups = trace.lock().map_or(u32::MAX, |t| t.lookups);
-        match turn {
+        match polled {
             Poll::Pending if work > shared.limits.work || lookups > shared.limits.lookups => {
                 Poll::Ready(None)
             }
-            turn => turn.map(Some),
+            polled => polled.map(Some),
         }
     });
     let ended = |why: &str| {
@@ -4078,6 +4135,76 @@ mod tests {
         };
         assert_eq!(kept(RecordType::DNSKEY), ["a.test.", "A.test."]);
         assert_eq!(kept(RecordType::A), ["a.test.", "A.test.", "b.test."]);
+    }
+
+    #[test]
+    fn surplus_signatures_and_nsec3_records_are_left_out() {
+        use hickory_net::proto::dnssec::Nsec3HashAlgorithm::SHA1;
+        let nsec3 = NSEC3::try_new(SHA1, false, 0, vec![], vec![0; 20], [RecordType::A]).unwrap();
+        let (_, mut m) = msg(
+            "a.test.",
+            RecordType::A,
+            ResponseCode::NoError,
+            vec![a("a.test.")],
+        );
+        let signature = sig("a.test.", RecordType::A, "test.", 2);
+        m.answers.extend(vec![signature; MAX_SIGNATURES + 1]);
+        m.answers.push(sig("b.test.", RecordType::A, "test.", 2));
+        m.authorities = vec![r("0.test.", RData::DNSSEC(DNSSECRData::NSEC3(nsec3))); MAX_NSEC3 + 1];
+        leave_out_surplus(&mut m);
+        assert_eq!(m.answers.len(), 1 + MAX_SIGNATURES + 1);
+        assert_eq!(m.authorities.len(), MAX_NSEC3);
+    }
+
+    /// However often a check's lookups are polled in one turn, one is answered. One over the limit never is.
+    #[test]
+    fn each_lookup_waits_its_turn() {
+        struct Unasked;
+        #[async_trait::async_trait]
+        impl ChainResolver for Unasked {
+            async fn query(&self, _: &Name, _: RecordType) -> Result<Vec<u8>, ResolveError> {
+                unreachable!("the answers are cached")
+            }
+        }
+        let cache = ChainCache::default();
+        let questions = ["a.test.", "b.test.", "c.test."].map(|owner| {
+            let (q, m) = msg(owner, RecordType::A, ResponseCode::NoError, vec![a(owner)]);
+            cache.put(
+                (owner.into(), RecordType::A.into()),
+                m.to_vec().unwrap(),
+                None,
+                300,
+            );
+            q
+        });
+        let adapter = Adapter {
+            shared: Shared {
+                resolver: Arc::new(Unasked),
+                cache: Arc::new(cache),
+                limiter: Arc::new(Limiter::new(60)),
+                anchors: Arc::new(TrustAnchors::empty()),
+                clock: Arc::new(Clock::new()),
+                limits: Limits {
+                    lookups: 2,
+                    ..Limits::default()
+                },
+            },
+            logged: None,
+            fallback: None,
+            part: Arc::default(),
+            trace: Arc::default(),
+            waits: Arc::default(),
+            turn: Arc::default(),
+        };
+        let mut waiting: Vec<_> = questions.map(|q| Box::pin(adapter.answer(Some(q)))).into();
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        for left in [2, 1, 1] {
+            adapter.turn.store(true, Ordering::Relaxed);
+            for _ in 0..5 {
+                waiting.retain_mut(|lookup| lookup.as_mut().poll(&mut cx).is_pending());
+            }
+            assert_eq!(waiting.len(), left);
+        }
     }
 
     #[test]
