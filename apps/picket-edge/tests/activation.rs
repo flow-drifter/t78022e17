@@ -1722,6 +1722,46 @@ async fn only_a_copy_with_wrong_bytes_is_removed() {
     r.shutdown().await;
 }
 
+/// A head whose bytes from core don't match its id is refused before it is used or written, both
+/// for an activation and for a move between locations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_head_with_wrong_bytes_is_neither_used_nor_written() {
+    use picket_edge::bundles::store::{self, Tree};
+
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let r = start(&d, tuning(&d, true)).await;
+    assert!(wait_until(T, || r.edge.core.load_full().is_some()).await);
+    let bytes = b"a head";
+    let id = picket_api::ids::object_id(bytes);
+    let key = picket_api::edge_api::keys::bundle_head("b", &id);
+    let roots = [d.data.join("one"), d.data.join("two")];
+    let kept = roots.each_ref().map(|root| store::head_path(root, "b", &id));
+    let fetch = |root| store::fetch_bytes(&r.edge, &[], root, Tree::Hot, "b", &id, &key, 1024);
+    let place = || store::place(&r.edge, &[], &kept[1], &id, &key, 1024, true);
+
+    core.with(|s| s.objects.insert(key.clone(), b"a heap".to_vec()));
+    for e in [
+        fetch(None).await.unwrap_err(),
+        fetch(Some(&roots[0])).await.unwrap_err(),
+        place().await.unwrap_err(),
+    ] {
+        assert_eq!((e.stage, e.permanent), ("verify", false), "{e}");
+        assert_eq!(e.reason, format!("{key}: blake3 mismatch"));
+    }
+    assert!(kept.iter().all(|p| !p.exists()));
+
+    core.with(|s| s.objects.insert(key.clone(), bytes.to_vec()));
+    assert_eq!(fetch(None).await.unwrap(), bytes);
+    assert_eq!(fetch(Some(&roots[0])).await.unwrap(), bytes);
+    place().await.unwrap();
+    for p in &kept {
+        assert_eq!(std::fs::read(p).unwrap(), bytes);
+    }
+    r.shutdown().await;
+}
+
 /// The next head needs a delta that is on disk but can't be read while core can't give it: the
 /// running head goes on, the status and the event say why, and the same file is used once it can
 /// be read.
