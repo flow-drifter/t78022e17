@@ -329,6 +329,50 @@ async fn a_waiting_record_of_a_long_trial_is_checked_after_the_trial_ended() {
     assert_eq!((waiting, s.part::<i64>(at, found)), (0, 1));
 }
 
+/// A waiting record from before a trial's last run isn't checked for it, however often its profile was
+/// changed during the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_waiting_record_from_before_a_trials_last_run_is_not_checked() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = trial_new_setup(&time).await;
+    let at = time.now();
+    s.post(vec![s.q(
+        "b-before-run",
+        1,
+        at,
+        "new.example",
+        "allow",
+        Value::Null,
+    )])
+    .await;
+    s.drain().await;
+    let waiting = async || s.scalar_core::<i64>("SELECT count(*) FROM trial_pending").await;
+    assert_eq!(waiting().await, 1);
+    let ts = |secs| common::logs::ts(at + jiff::SignedDuration::from_secs(secs));
+    let (joined, changed, left) = (ts(1), ts(2), ts(3));
+    let history = move |c: &mut rusqlite::Connection| {
+        c.execute("DELETE FROM profile_trials WHERE bundle_id = 'trial-new'", [])?;
+        let add = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?3)
+             INSERT INTO config_changes(at, entity, entity_id, diff_json) SELECT ?1, 'profile', 'p1', ?2 FROM n";
+        let trials = |before: &str, after: &str| {
+            format!(
+                r#"{{"op":"update","changes":{{"trial_bundles":{{"before":[{before}],"after":[{after}]}}}}}}"#
+            )
+        };
+        let new = r#""trial-new""#;
+        let other = r#"{"op":"update","changes":{"name":{"before":"a","after":"b"}}}"#;
+        c.execute(add, rusqlite::params![joined, trials("", new), 1])?;
+        c.execute(add, rusqlite::params![changed, other, 1_001])?;
+        c.execute(add, rusqlite::params![left, trials(new, ""), 1])?;
+        Ok::<_, anyhow::Error>(())
+    };
+    s.c.state.db.write(history).await.unwrap();
+    give_trial_new_a_head(&s).await;
+    picket_core::logs::trial::retry_pending(&s.c.state).await.unwrap();
+    let found = "SELECT count(*) FROM would_blocks WHERE boot = 'b-before-run'";
+    assert_eq!((waiting().await, s.part::<i64>(at, found)), (0, 0));
+}
+
 /// A record that waits for the bundle's own head, as the edge matched it with a deleted one's, is checked
 /// against that head once there is one, also when the trial has ended by then.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

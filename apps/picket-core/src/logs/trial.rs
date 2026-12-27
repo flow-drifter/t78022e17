@@ -87,7 +87,8 @@ pub struct CoverageRows {
     pub observing_until: Option<String>,
 }
 
-/// Journal rows read at most to find when a bundle joined or left a profile's trial bundles.
+/// Journal rows read at most, of those that name a profile's trial bundles, to find when a bundle joined or
+/// left them.
 const JOURNAL_ROWS: i64 = 1_000;
 
 /// Loads active trial start timestamps (`bundle_id -> started_at`) for `profile` from
@@ -120,7 +121,8 @@ fn ended_trial_window(
     let mut observing_since: Option<String> = None;
     let mut observing_until: Option<String> = None;
     let mut st = c.prepare_cached(
-        "SELECT at, diff_json FROM config_changes WHERE entity = 'profile' AND entity_id = ?1 ORDER BY id DESC LIMIT ?2",
+        "SELECT at, diff_json FROM config_changes WHERE entity = 'profile' AND entity_id = ?1
+           AND instr(diff_json, '\"trial_bundles\"') > 0 ORDER BY id DESC LIMIT ?2",
     )?;
     let mut rows = st.query(params![profile, JOURNAL_ROWS])?;
     while let Some(r) = rows.next()? {
