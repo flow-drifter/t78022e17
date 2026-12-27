@@ -5587,6 +5587,35 @@ mod nat_rules {
         assert!(out.tracked.iter().all(|t| !t.released));
     }
 
+    /// Two incomplete reads in a row: UniFi leaves out a zone twice, and at first its policies' zone too. The
+    /// redirected network's policy stays, as the edge still knows which networks it was made for.
+    #[tokio::test]
+    async fn two_incomplete_reads_dont_close_a_redirected_networks_way() {
+        let f = with_zone_firewall().await;
+        f.with(|s| s.sites[0].move_to_zone("s1n2", "zone-hotspot"));
+        let c = client(&f.config());
+        let kids = kids_redirected("192.168.20.1:5335", &[]);
+        let out = reconcile(&c, "default", &[], &kids, &AlwaysGate).await;
+        assert_eq!(out.redirects_blocked, Some(vec![]));
+        let policies = firewall_policies(&f);
+
+        f.with(|s| {
+            let s = &mut s.sites[0];
+            let zones = s.firewall_zones.as_mut().unwrap();
+            zones.retain(|z| z["id"] != "zone-hotspot");
+            for p in &mut s.firewall_policies {
+                if p["source"]["zoneId"] == "zone-hotspot" {
+                    p["source"].as_object_mut().unwrap().remove("zoneId");
+                }
+            }
+        });
+        let out = reconcile(&c, "default", &out.tracked, &kids, &AlwaysGate).await;
+        f.with(|s| s.sites[0].firewall_policies.clone_from(&policies));
+        let out = reconcile(&c, "default", &out.tracked, &kids, &AlwaysGate).await;
+        assert_eq!(firewall_policies(&f), policies);
+        assert_eq!(out.error, None);
+    }
+
     fn edit_policy(f: &Fixture, name: &str, change: impl FnOnce(&mut Value)) {
         f.with(|s| {
             let mut policies = s.sites[0].firewall_policies.iter_mut();

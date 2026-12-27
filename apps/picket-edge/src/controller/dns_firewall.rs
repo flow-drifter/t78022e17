@@ -1455,11 +1455,16 @@ impl<'a> ReconcileCtx<'a> {
     }
 
     /// Notes which networks each policy for redirected DNS has, but none that UniFi refused to add. A
-    /// policy that isn't wanted any more, and may outlast this pass, places none.
+    /// policy that isn't wanted any more, and may outlast this pass, places none. One without its zone keeps
+    /// its record: nothing shows that it isn't wanted.
     fn record_networks(&mut self) {
         for t in self.tracked.iter_mut().filter(|t| !t.released) {
+            let live = self.live_by_id.get(&t.unifi_id);
+            if live.is_some_and(|p| p.source.zone_id.is_empty()) {
+                continue;
+            }
             let wanted = self.redirected.iter().find(|z| z.key() == t.logical_key);
-            let (Some(z), Some(live)) = (wanted, self.live_by_id.get(&t.unifi_id)) else {
+            let (Some(z), Some(live)) = (wanted, live) else {
                 t.networks.clear();
                 continue;
             };
