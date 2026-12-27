@@ -421,9 +421,17 @@ impl Rec {
         }
     }
 
-    /// Only the preview is known (core.md §6: `truncated` or `answer_missing`).
+    /// Only the preview is known: core never got the answer the record names, can't read it, or the edge
+    /// left it out for its size. `truncated` alone doesn't say so: it is also set where the preview,
+    /// which holds four addresses, was cut and the whole answer came with the record.
     pub fn incomplete(&self) -> bool {
-        self.truncated || self.answer_missing
+        let whole = || match self.answer_values().source {
+            Some(ValueSource::Answer) => true,
+            // A block's reply says nothing of the answer it hides.
+            Some(ValueSource::Response) => self.edge_made(),
+            Some(ValueSource::Preview) | None => false,
+        };
+        self.answer_missing || (self.truncated && !whole())
     }
 
     /// A reply the edge made itself (rewrite with records, CNAME rewrite, local name).
@@ -626,6 +634,40 @@ mod tests {
             .map(|(s, v, t)| (s, v.to_string(), t));
             assert_eq!(got, want, "{qtype}");
             assert_eq!(r.checked_values(false).len(), 1, "the query name alone");
+        }
+    }
+
+    /// A cut preview alone doesn't make a record incomplete: the whole answer, or the edge's own reply,
+    /// may be there. One that can't be read is as good as none.
+    #[test]
+    fn a_record_is_incomplete_only_without_its_whole_answer() {
+        let wire = || {
+            Some(crate::logs::wire::tests::answer(
+                "www.example.com",
+                &[],
+                &[[192, 0, 2, 1]],
+            ))
+        };
+        let (none, unreadable) = (|| None, || Some(vec![1, 2, 3]));
+        for (decision, truncated, answer_wire, response, want) in [
+            ("allow", false, none(), none(), false),
+            ("allow", true, wire(), none(), false),
+            ("allow", true, unreadable(), none(), true),
+            ("allow", true, none(), none(), true),
+            ("rewrite", true, none(), wire(), false),
+            ("rewrite", true, none(), none(), true),
+            ("block", true, none(), wire(), true),
+        ] {
+            let mut r = Rec {
+                decision: decision.into(),
+                truncated,
+                answer_wire,
+                response,
+                ..Default::default()
+            };
+            assert_eq!(r.incomplete(), want, "{r:?}");
+            r.answer_missing = true;
+            assert!(r.incomplete());
         }
     }
 

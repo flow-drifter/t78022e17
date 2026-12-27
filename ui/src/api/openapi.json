@@ -7707,7 +7707,7 @@
             "type": "string"
           },
           "incomplete": {
-            "description": "Only the preview is known (`truncated` or `answer_missing`).",
+            "description": "Only the preview is known: core doesn't hold the answer whole.",
             "type": "boolean"
           },
           "listener": {
@@ -11727,7 +11727,7 @@
             "type": "string"
           },
           "incomplete": {
-            "description": "Only the preview is known (`truncated` or `answer_missing`).",
+            "description": "Only the preview is known: core doesn't hold the answer whole.",
             "type": "boolean"
           },
           "listener": {
@@ -12050,7 +12050,7 @@
             "type": "string"
           },
           "incomplete": {
-            "description": "Only the preview is known (`truncated` or `answer_missing`).",
+            "description": "Only the preview is known: core doesn't hold the answer whole.",
             "type": "boolean"
           },
           "listener": {
@@ -16329,7 +16329,7 @@
             "type": "string"
           },
           "reason": {
-            "description": "Why it is `inconclusive`: `not_reproduced` (the self-check isn't `ok`), `evidence` (the\nanswer is missing, truncated or not held as wire data), `temporary_allow` (a temporary\nallow decided one of the answer's values, and the record doesn't say which), `versions`\n(one of the record's bundles had parts from two versions) or `budget` (the answer has more values the\nfeed's rules concern than one comparison rebuilds matchers for).",
+            "description": "Why it is `inconclusive`: `not_reproduced` (the self-check isn't `ok`), `evidence` (the\nanswer is missing or not held whole as wire data), `temporary_allow` (a temporary\nallow decided one of the answer's values, and the record doesn't say which), `versions`\n(one of the record's bundles had parts from two versions) or `budget` (the answer has more values the\nfeed's rules concern than one comparison rebuilds matchers for).",
             "type": [
               "string",
               "null"
@@ -20677,7 +20677,7 @@
             "description": "The reply decoded (A-30), when `wire` holds one."
           },
           "incomplete": {
-            "description": "Only the preview is known (a reply the edge made whose `response` was left out for size,\nor a `truncated`/`answer_missing` record).",
+            "description": "Only the preview is known (a reply the edge made whose `response` was left out for size,\nor a record whose answer core doesn't hold whole).",
             "type": "boolean"
           },
           "rcode": {
