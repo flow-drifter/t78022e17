@@ -1264,6 +1264,7 @@ async fn finish_feeds(
             }
         }
     }
+    let cap = state.settings().feeds.max_per_provider;
     let files_delay = state
         .settings()
         .alerts
@@ -1323,7 +1324,9 @@ async fn finish_feeds(
                             listed = true;
                             Some(a)
                         }
-                        None if probed_detected => {
+                        None if probed_detected
+                            || !whole_failed && super::select::has_room(tx, &p, cap)? =>
+                        {
                             let mut model = crate::config::store::load_selected(
                                 tx,
                                 Some(crate::config::EntityKind::Feed),
