@@ -722,7 +722,10 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
         resolved = choose();
     }
     let (device, dkey) = (&resolved.device, &resolved.key);
+    // A query refused below takes no place among the devices: its source's address may be forged.
+    let refused = !inb.internal && !matches!(resolved.choice, Choice::Profile(_));
     let _slot = match inb.admitted {
+        Admitted::Here if refused => None,
         Admitted::Here => match dns.limiter.admit(
             dkey.clone(),
             rt.limits.client_qps,
@@ -763,6 +766,11 @@ async fn handle(edge: &Edge, inb: Inbound<'_>, buf: Vec<u8>, delivery: Option<&m
             let named = refused == Choice::NamedRefused;
             let stranger = resolved.refusal == Some(picket_api::logs::Refusal::UnknownNetwork);
             let out = profile_refusal(named, stranger, inb.proto, &to, &rb, trace);
+            // Past the budget a refusal is counted like a query over a device's limits, not logged.
+            if !dns.limiter.log_refusal(rt.limits.client_qps, Instant::now()) {
+                m.rejected.fetch_add(1, Relaxed);
+                return out;
+            }
             log.rec.decision = Decision::Refused;
             log.rcode = Some(rcode::REFUSED);
             finish(
