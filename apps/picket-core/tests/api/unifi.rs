@@ -4433,6 +4433,14 @@ async fn topology_dated_ahead_of_cores_clock_is_refused_until_the_clocks_agree()
             "{body}: {v}"
         );
     }
+    let mut replaced = batch("aaaaaaaaaaaaaaaa", event(now));
+    replaced["generation"] = json!("g-old");
+    let (st, v) = post(replaced).await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::CONFLICT, &json!("stale_generation")),
+        "read under a controller since replaced: {v}"
+    );
     assert_eq!(rows().await, before);
     for body in kinds(last) {
         let (st, v) = post(batch("aaaaaaaaaaaaaaaa", body.clone())).await;
