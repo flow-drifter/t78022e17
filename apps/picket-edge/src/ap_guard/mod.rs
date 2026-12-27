@@ -3905,6 +3905,121 @@ mod tests {
         h.running.shutdown().await;
     }
 
+    /// Before its first login to an access point the edge pins the device's host keys. It refuses, and
+    /// pins nothing, unless the scan gives keys, the neighbour table has the device's own MAC at the
+    /// address, and a real fingerprint from the controller fits one of the keys.
+    ///
+    /// `ssh-keyscan` is found through `PATH`: the test runs itself in a child process that finds a stand-in
+    /// there. The stand-in prints what the test put in `keys`, or fails without that file.
+    #[tokio::test]
+    async fn a_host_key_is_pinned_only_for_the_right_device() {
+        const DIR: &str = "PICKET_TEST_KEYSCAN_DIR";
+        const TEST: &str = "ap_guard::tests::a_host_key_is_pinned_only_for_the_right_device";
+        let Some(dir) = std::env::var_os(DIR).map(PathBuf::from) else {
+            let dir = tempfile::tempdir().unwrap();
+            let scan = dir.path().join("ssh-keyscan");
+            let script =
+                "#!/bin/sh\ncd \"$PICKET_TEST_KEYSCAN_DIR\" || exit 1\necho \"$*\" >> calls\ncat keys\n";
+            std::fs::write(&scan, script).unwrap();
+            std::fs::set_permissions(&scan, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+            let path = format!("{}:{}", dir.path().display(), std::env::var("PATH").unwrap());
+            let out = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(DIR, dir.path())
+                .env("PATH", path)
+                .output()
+                .await
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && text.contains("1 passed"),
+                "{text}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        };
+
+        const ED25519: &str =
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGxJpvYfmtC54BjjXmXVeq2bHraRmJgVtaktEvDRsTZa";
+        const ED25519_PRINT: &str = "SHA256:KimBA8/8rJ8d02stJKHLQHxzUQkcjPNrG021e/kydOE";
+        const ECDSA: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBM/+7OBA/aTlubvquRLG7jX2obw6zzosiMVLshsX9keLD+UHy6729gQdr5Cng2Db4FzmvevROCdiavEOvtOaGQo=";
+        const PLACEHOLDER: &str = "ba:d0:ba:d0:ba:d0:ba:d0:ba:d0:ba:d0:ba:d0:ba:d0";
+        let h = Harness::start().await;
+        let target = ap_target();
+        let alias = host_key_alias(&target.mac, target.device_id.as_deref());
+        let own = crate::neighbours::parse_mac(&target.mac).unwrap();
+        let other = crate::neighbours::parse_mac("02:00:00:00:00:09").unwrap();
+        let at_target = |mac| h.edge().neighbours.replace(&[(IpAddr::V4(target.ip), mac)]);
+        let scan_gives = |keys: &[&str]| {
+            let lines: String = keys.iter().map(|k| format!("{} {k}\n", target.ip)).collect();
+            std::fs::write(dir.join("keys"), format!("# {}:22 SSH-2.0\n{lines}", target.ip)).unwrap();
+        };
+        let scans = || {
+            let calls = std::fs::read_to_string(dir.join("calls")).unwrap();
+            let own = format!(" {}", target.ip);
+            assert!(
+                calls.lines().all(|c| c.ends_with(&own)),
+                "only its address: {calls}"
+            );
+            calls.lines().count()
+        };
+        let pins = || std::fs::read_to_string(&h.known_hosts).unwrap();
+        let ensure = async |fingerprint: Option<&str>| {
+            let device = serde_json::json!({"mac": target.mac, "x_ssh_hostkey_fingerprint": fingerprint});
+            let device: WDevice = serde_json::from_value(device).unwrap();
+            ensure_verified_host_key(h.edge(), &target, &device, &h.known_hosts, &alias)
+                .await
+                .map_err(|e| format!("{e:#}"))
+        };
+        // Another device's pin, which stays as it is throughout.
+        let others = "picket-ap-020000000009-dev-9 ssh-ed25519 AAAA9\n";
+        std::fs::write(&h.known_hosts, others).unwrap();
+        let refused = |r: Result<(), String>, why: &str| {
+            let e = r.expect_err(why);
+            assert!(e.contains(why), "{e}");
+            assert_eq!(pins(), others, "nothing is pinned: {why}");
+        };
+
+        // The scan fails, or gives no key.
+        at_target(own);
+        refused(ensure(None).await, "ssh-keyscan failed");
+        scan_gives(&[]);
+        refused(ensure(None).await, "returned no host keys");
+        // The address is another device's, or nobody's as far as the edge knows. A fitting fingerprint
+        // doesn't help.
+        scan_gives(&[ED25519, ECDSA]);
+        at_target(other);
+        refused(ensure(None).await, "neighbor table maps");
+        refused(ensure(Some(ED25519_PRINT)).await, "neighbor table maps");
+        h.edge().neighbours.replace(&[]);
+        refused(ensure(None).await, "unable to verify L2 neighbor MAC");
+        // None of the keys has the controller's fingerprint.
+        at_target(own);
+        scan_gives(&[ECDSA]);
+        refused(ensure(Some(ED25519_PRINT)).await, "does not match controller");
+
+        // The right device: of its keys the one with the fingerprint is pinned under its alias.
+        scan_gives(&[ED25519, ECDSA]);
+        ensure(Some(ED25519_PRINT)).await.unwrap();
+        assert_eq!(pins(), format!("{others}{alias} {ED25519}\n"));
+        // It isn't scanned again, whatever it would answer now.
+        let before = scans();
+        assert_eq!(before, 7);
+        scan_gives(&[ECDSA]);
+        ensure(None).await.unwrap();
+        assert_eq!(
+            (scans(), pins()),
+            (before, format!("{others}{alias} {ED25519}\n"))
+        );
+
+        // Without a real fingerprint, all of its keys.
+        std::fs::write(&h.known_hosts, others).unwrap();
+        scan_gives(&[ED25519, ECDSA]);
+        ensure(Some(PLACEHOLDER)).await.unwrap();
+        assert_eq!(pins(), format!("{others}{alias} {ED25519}\n{alias} {ECDSA}\n"));
+        h.running.shutdown().await;
+    }
+
     /// The fingerprint UniFi shows for an AP, in either form, matches its own key and no other.
     #[tokio::test]
     async fn a_host_key_is_told_by_its_fingerprint() {
