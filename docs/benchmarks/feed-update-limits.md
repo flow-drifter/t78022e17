@@ -15,7 +15,7 @@ once), and in the Emerging Threats Open rules as one feed:
 |---|---:|---:|
 | Rules at one name, address or pattern | 5 | 1,000 |
 | IP address rules (addresses and ranges) | 629 | 2,000,000 |
-| Bytes of patterns and regular expressions | 24,339 | 8,388,608, with their options |
+| Bytes of patterns and regular expressions with their options | 31,669 | 8,388,608 |
 | Bytes of what conditions list (`$denyallow`, `$client`, `$ctag`, `$dnstype`) | 0 | 8,388,608 |
 | Suricata signatures, with the disabled ones | 72,818 | 500,000 |
 | Names, record types, clients and tags in the conditions of rules for one name or address, or for patterns that run together | 1 | 10,000 |
@@ -63,7 +63,21 @@ A build with a feed at the limit of conditions, 690 rules of 2,010 names each:
 | all at one name | 251 MiB | 1.7 s |
 | each at a name of its own | 134 MiB | 0.5 s |
 
+Many short conditions, peak of the whole process, unoptimised and on another x86-64 machine:
+
+| Feed | Update | Build |
+|---|---:|---:|
+| 250,000 names with `$client=kids` | 214 MiB | 263 MiB |
+| 2,000,000 names with `$client=kids`, near the limit | 283 MiB | 525 MiB |
+| 2,000,000 names without a condition | 247 MiB | 281 MiB |
+| 139 patterns with answers of 60 KB, near the limit of patterns | 218 MiB | 297 MiB |
+
+Names with the same condition share one rule in the bundle, which holds at most 131,072 different ones, or fewer if they
+need more than 96 MiB. A build also keeps an entry for each name with a condition, which is most of the difference in the
+third column. By default a downloaded feed drops rules with `$client` or `$ctag`, and rewrites that answer with an address or
+a record; it keeps `$dnstype` and `$denyallow`.
+
 ## Method
 
-The development profile at optimisation level 2 with `MALLOC_ARENA_MAX=2`, on GitHub runners (x86-64). Core ran without its
-service's limit, which counts page cache too. One run each, but for the host names.
+The development profile at optimisation level 2 with `MALLOC_ARENA_MAX=2`, on GitHub runners (x86-64), unless a
+table says otherwise. Core ran without its service's limit, which counts page cache too. One run each, but for the host names.
