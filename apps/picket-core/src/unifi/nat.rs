@@ -22,7 +22,8 @@
 //!   controller it is on; one nothing wants ([`wanted_keys`]) is marked for removal, and the edge
 //!   removes it only once it proves the rule Picket's. A rule is forgotten only when its edge reads it back
 //!   as gone (in a heartbeat, or as `cleanup-unifi` tells [`gone`] during an uninstall), or a person dismisses one Picket can't prove gone ([`dismiss`]); either leaves a
-//!   tombstone, so no older report brings it back unless the controller shows it again.
+//!   tombstone, so no older report brings it back unless the controller shows it again. An edge keeps
+//!   its newest [`MAX_GONE_RULES`].
 //! - **Reports**: each edge's latest `unifi_networks` and `applied.controller_nat` come straight
 //!   from `edge_status` (`heartbeat_json`, `heartbeat_at`, `applied_json`, loaded into the hub's
 //!   live state at start); only proven redirect targets (`unifi_nat_targets`) are kept apart so
@@ -483,8 +484,12 @@ pub fn load_rules(c: &Connection) -> rusqlite::Result<Vec<RuleRow>> {
     st.query_map([], rule_row)?.collect()
 }
 
-/// Whether `marker` is a tombstone of one of `edge`'s rules. Asked per marker: tombstones stay, so
-/// an edge has more of them the longer it runs.
+/// The tombstones an edge keeps. An older report can only name rules that were live when the edge made
+/// it, at most [`MAX_NAT_RULES`], and as many again leave room for those that ended since.
+const MAX_GONE_RULES: usize = 2 * MAX_NAT_RULES;
+
+/// Whether `marker` is a tombstone of one of `edge`'s rules. Asked per marker: an edge may have more
+/// tombstones than rules.
 pub fn is_tombstone(c: &Connection, edge: &str, marker: &str) -> rusqlite::Result<bool> {
     c.prepare_cached(
         "SELECT 1 FROM unifi_nat_rules
@@ -596,7 +601,21 @@ pub fn note_rules(
             ],
         )?;
     }
+    if changed {
+        trim_tombstones(tx, edge, MAX_GONE_RULES)?;
+    }
     Ok(changed)
+}
+
+/// Drops all but `edge`'s newest `keep` tombstones.
+fn trim_tombstones(tx: &Transaction<'_>, edge: &str, keep: usize) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM unifi_nat_rules WHERE marker IN (SELECT marker FROM unifi_nat_rules
+             WHERE owner_edge = ?1 AND state IN ('removed', 'dismissed')
+             ORDER BY updated_at DESC, marker LIMIT -1 OFFSET ?2)",
+        params![edge, keep],
+    )?;
+    Ok(())
 }
 
 /// `POST /v1/unifi/nat-gone`: a stopped edge's `cleanup-unifi` read these rules back as gone. Taken
@@ -710,7 +729,8 @@ pub enum DismissError {
     StillOwned,
 }
 
-/// A person dismisses a rule Picket can't prove gone: it becomes a tombstone. Only a rule not
+/// A person dismisses a rule Picket can't prove gone: it becomes a tombstone, or goes with its deleted
+/// edge. Only a rule not
 /// proven Picket's under its edge's controller generation in force: one released, unproven, of
 /// another generation, or whose edge has no controller at all.
 pub fn dismiss(
@@ -729,6 +749,13 @@ pub fn dismiss(
         "UPDATE unifi_nat_rules SET state = ?2, updated_at = ?3 WHERE marker = ?1",
         params![marker, DISMISSED, now],
     )?;
+    // A deleted edge reports no more: its rule needs no tombstone.
+    let edge = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM edges WHERE id = ?1)",
+        [&r.owner_edge],
+        |r| r.get(0),
+    )?;
+    trim_tombstones(tx, &r.owner_edge, if edge { MAX_GONE_RULES } else { 0 })?;
     Ok(Ok(r))
 }
 
@@ -777,12 +804,12 @@ pub fn note_targets(
     Ok(load_targets_for(tx, Some(edge))? != before)
 }
 
-/// An edge is deleted: its stored targets and approvals go. The rules Picket created on its
-/// controller stay until a person dismisses them.
+/// An edge is deleted: its stored targets and approvals go, and its rules' tombstones, as it reports no
+/// more. The rules Picket created on its controller stay until a person dismisses them.
 pub fn forget_edge(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM unifi_nat_targets WHERE edge_id = ?1", [edge])?;
     tx.execute("DELETE FROM unifi_network_approvals WHERE edge_id = ?1", [edge])?;
-    Ok(())
+    trim_tombstones(tx, edge, 0)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1478,6 +1505,11 @@ mod tests {
             [],
         )
         .unwrap();
+        c.execute(
+            "INSERT INTO edges(id, name, key_sha256, settings_json, created_at) VALUES ('a', 'a', 'k', '{}', 't')",
+            [],
+        )
+        .unwrap();
         c
     }
 
@@ -1623,6 +1655,54 @@ mod tests {
             )
             .unwrap();
         assert!(plan.contains("unifi_nat_rules_live"), "{plan}");
+    }
+
+    /// Rules that come and go leave a bounded number of tombstones, the newest: one dismissed last stays
+    /// however old its rule is, and still keeps an old report from bringing the rule back. Those of a
+    /// deleted edge go, and its live rules stay.
+    #[test]
+    fn tombstones_are_bounded_and_go_with_their_edge() {
+        let mut c = db();
+        let tx = c.transaction().unwrap();
+        let k = nat_key("a", "n1", Family::Ipv4);
+        let m = |i: usize| format!("{i:016x}");
+        let report = |ids: std::ops::Range<usize>, state: RuleState| -> BTreeMap<String, NatRule> {
+            ids.map(|i| (m(i), rule(&m(i), &k, state, "g1"))).collect()
+        };
+        let gone = || -> usize {
+            let sql = "SELECT count(*) FROM unifi_nat_rules WHERE state IN ('removed', 'dismissed')";
+            tx.query_row(sql, [], |r| r.get(0)).unwrap()
+        };
+        // The oldest rule, and one that stays live.
+        note_rules(&tx, "a", &report(0..2, RuleState::Unproven), "t00").unwrap();
+        for round in 1..5 {
+            let ids = round * MAX_NAT_RULES..(round + 1) * MAX_NAT_RULES - 2;
+            note_rules(
+                &tx,
+                "a",
+                &report(ids.clone(), RuleState::Owned),
+                &format!("t{round}0"),
+            )
+            .unwrap();
+            if round == 4 {
+                assert!(dismiss(&tx, &m(0), "t41").unwrap().is_ok());
+                assert_eq!(gone(), MAX_GONE_RULES, "a dismissal makes no more either");
+            }
+            note_rules(&tx, "a", &report(ids, RuleState::Removed), &format!("t{round}2")).unwrap();
+        }
+        assert_eq!(gone(), MAX_GONE_RULES);
+        assert!(!is_tombstone(&tx, "a", &m(MAX_NAT_RULES)).unwrap(), "the oldest");
+        assert!(is_tombstone(&tx, "a", &m(0)).unwrap(), "dismissed just now");
+        assert!(!note_rules(&tx, "a", &report(0..1, RuleState::Unproven), "t50").unwrap());
+        assert_eq!(load_rules(&tx).unwrap().len(), 1);
+
+        forget_edge(&tx, "x").unwrap();
+        assert_eq!(gone(), MAX_GONE_RULES, "another edge's");
+        forget_edge(&tx, "a").unwrap();
+        tx.execute("DELETE FROM edges WHERE id = 'a'", []).unwrap();
+        assert_eq!((gone(), load_rules(&tx).unwrap().len()), (0, 1));
+        assert!(dismiss(&tx, &m(1), "t60").unwrap().is_ok());
+        assert_eq!((gone(), load_rules(&tx).unwrap().len()), (0, 0));
     }
 
     #[test]
