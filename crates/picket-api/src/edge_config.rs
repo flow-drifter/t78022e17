@@ -1316,8 +1316,11 @@ pub struct GrantedAllow {
     /// When the block was logged, Unix seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_time: Option<i64>,
-    /// When the allow ends, Unix seconds. A grant past it is not made.
+    /// When the allow ends, Unix seconds by core's clock. A grant past it is not made.
     pub expires_at: i64,
+    /// How long it was asked for, in seconds. It lasts no longer than that from when the edge makes it,
+    /// so it ends in time though core's clock was ahead when it was asked for.
+    pub duration_s: u64,
 }
 
 /// `applied.grants` values besides refusal codes: the edge made the allow.
@@ -1426,7 +1429,7 @@ mod tests {
             "revoked_allows": {"id": "9c41e7a02b5d83f6", "allows": ["a-19"]},
             "granted_allows": [{"id": "g-0123456789ab", "source_addr": "192.168.1.20", "device": "office-pc",
               "target": "ads.example", "subdomains": false, "block_id": "k3j9q2", "profile": "adults",
-              "block_time": 1764460800, "expires_at": 1764464400}]
+              "block_time": 1764460800, "expires_at": 1764464400, "duration_s": 3600}]
           },
           "unknown_future_field": 1
         }"#;
@@ -1435,6 +1438,7 @@ mod tests {
         assert!(m.release.as_ref().unwrap().install_now.is_none());
         assert_eq!(m.requests.install_now.as_ref().unwrap().version, "1.4.0");
         assert_eq!(m.requests.granted_allows[0].expires_at, 1_764_464_400);
+        assert_eq!(m.requests.granted_allows[0].duration_s, 3600);
         // Empty grants and an offer without a request are left out of the bytes.
         let none = serde_json::to_value(Manifest {
             release: Some(ReleaseOffer::default()),

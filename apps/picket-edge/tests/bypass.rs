@@ -656,7 +656,7 @@ async fn core_grants_are_made_once_and_refusals_are_reported() {
     assert_eq!(blocked.answers[0].3, vec![0, 0, 0, 0], "blocked first");
     let grant = |id: &str, target: &str, profile: &str, device: Option<&str>, expires: i64| {
         let mut g = json!({"id": id, "source_addr": "127.0.0.1", "target": target, "subdomains": false,
-            "block_id": "k3j9q2", "profile": profile, "block_time": now() - 30, "expires_at": expires});
+            "block_id": "k3j9q2", "profile": profile, "block_time": now() - 30, "expires_at": expires, "duration_s": 7200});
         if let Some(d) = device {
             g["device"] = json!(d);
         }
@@ -775,7 +775,7 @@ async fn a_core_grant_waits_for_a_device_that_is_away() {
     let grant = |id: &str, ip: &str| {
         json!({"id": id, "source_addr": ip, "target": "blocked.example", "subdomains": false,
             "block_id": "k3j9q2", "profile": "default", "block_time": end - 630,
-            "device": format_mac(&mac_of(ip)), "expires_at": end})
+            "device": format_mac(&mac_of(ip)), "expires_at": end, "duration_s": 600})
     };
     let waits = grant("g-000000000001", "127.0.0.1");
     let withdrawn = grant("g-000000000002", "127.0.0.1");
@@ -848,7 +848,7 @@ async fn a_grant_waits_for_the_config_that_permits_it() {
         let grant = |id: &str, target: &str, expires: i64| {
             json!({"id": id, "source_addr": "127.0.0.1", "target": target, "subdomains": false,
                 "block_id": "k3j9q2", "profile": "default", "block_time": now() - 30,
-                "expires_at": expires, "device": self_mac})
+                "expires_at": expires, "duration_s": 7200, "device": self_mac})
         };
         let permits = json!({"self_service": true, "max_duration": "2h"});
         let mut cfg = config(&e.up, &e.head, permits, None);
@@ -918,7 +918,7 @@ async fn a_core_grant_dropped_by_a_policy_change_is_revoked_by_the_config_rechec
     );
     cfg["granted_allows"] = json!([{"id": "g-000000001433", "source_addr": "127.0.0.1",
         "target": "blocked.example", "subdomains": false, "block_id": "k3j9q2", "profile": "default",
-        "block_time": now() - 30, "expires_at": now() + 600, "device": self_mac}]);
+        "block_time": now() - 30, "expires_at": now() + 600, "duration_s": 600, "device": self_mac}]);
     let id = e.core.set_config(&cfg);
     e.core.changed(&id);
     assert!(
@@ -2833,7 +2833,7 @@ async fn one_device_makes_at_most_256_allows() {
             .map(|i| {
                 serde_json::from_value(json!({"id": format!("g-{i:012}"), "source_addr": "127.0.0.1",
                     "device": template.device_name, "target": format!("g{i}.example"), "subdomains": false,
-                    "profile": "default", "expires_at": now() + 1800}))
+                    "profile": "default", "expires_at": now() + 1800, "duration_s": 1800}))
                 .unwrap()
             })
             .collect();

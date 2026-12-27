@@ -2516,7 +2516,7 @@ async fn a_grant_that_arrives_with_the_first_assignment_is_made_with_it() {
     cfg["granted_allows"] = json!([{
         "id": "g-1", "device": mac_text(1), "source_addr": "192.168.10.5", "link": LAN,
         "target": "blocked.example", "subdomains": false, "profile": "kids",
-        "expires_at": Timestamp::now().as_second() + 600,
+        "expires_at": Timestamp::now().as_second() + 600, "duration_s": 600,
     }]);
     let mut fetches = env.core.step_config_fetches();
     env.publish(&assignment(), 3600, cfg, None);
@@ -3962,7 +3962,8 @@ async fn granted_allow_arriving_with_renewed_lease_is_made_not_refused() {
         "subdomains": false,
         "profile": "kids",
         "block_time": now - 5,
-        "expires_at": now + 1800
+        "expires_at": now + 1800,
+        "duration_s": 1800
     }]);
     let (_, _, m2) = env.publish(&a, 3600, cfg, None);
     assert!(
