@@ -4200,6 +4200,49 @@ async fn dns_lookups_ask_their_servers_over_the_upstream_transports() {
     env.shutdown().await;
 }
 
+/// Names whose own data makes the filtering resolver's answers unusable (nine aliases in a row, one
+/// more than are followed) don't switch the lookup off for others: the next name is still blocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_domains_odd_answers_leave_a_lookup_working() {
+    let asked = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+    let names_asked = Arc::clone(&asked);
+    let filt = FakeUpstream::plain(move |m: &Msg, _q: &[u8]| {
+        if m.qname == "bad.example" {
+            return Act::Answer(Ans {
+                rcode: 3,
+                ede: vec![(15, "blocked".into())],
+                opt: true,
+                ..Default::default()
+            });
+        }
+        names_asked.lock().unwrap().insert(m.qname.clone());
+        let mut names = vec![m.qname.clone()];
+        names.extend((0..9).map(|i| format!("a{i}.example")));
+        let chain = names.windows(2).map(|w| cname(&w[0], &w[1], 60)).collect();
+        Act::Answer(Ans::records(chain))
+    })
+    .await;
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["profiles"]["default"]["lookup_providers"] = json!([{"provider": "q9", "timing": "before_answer"}]);
+    cfg["profiles"]["default"]["before_answer_budget_ms"] = 2000.into();
+    cfg["lookup_providers"] = json!({"q9": {"module": "dns", "cache_generation": "0123456789abcdef",
+        "config": {"transport": "udp",
+                   "servers": [{"ip": "127.0.0.1", "port": filt.addr.port()}],
+                   "rules": [{"id": "00000000000000000000000000000001", "when": {"ede": [15]}, "verdict": "block"}]},
+        "before_answer_timeout_ms": 2000, "after_answer_timeout_ms": 5000, "scope": {"exclude_bundles": []}}});
+    let env = start(cfg, |_| {}).await;
+    // More than the failures in a row that pause a provider.
+    for i in 0..8 {
+        let m = udp_q(env.dns(), &Q::new(&format!("odd{i}.example"), 1)).await;
+        assert_eq!(m.rcode, 0, "the provider's fail mode is open");
+    }
+    assert_eq!(asked.lock().unwrap().len(), 8, "each name was looked up");
+    let m = udp_q(env.dns(), &Q::new("bad.example", 1)).await;
+    assert_eq!(m.ede_codes(), vec![15, 4], "still blocked");
+    env.shutdown().await;
+}
+
 /// Parallel `before_answer` providers share the profile's `before_answer_budget_ms` from query
 /// receipt: a provider with `before_answer_timeout_ms` (5000 ms) larger than the profile budget
 /// (150 ms) is clamped to the budget while a fast parallel provider still finishes within budget.

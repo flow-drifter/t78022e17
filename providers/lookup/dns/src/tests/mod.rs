@@ -747,12 +747,86 @@ async fn truncated_answer_over_a_stream_is_invalid() {
             .collect();
         let expect = if t == "udp" { 3 } else { 2 };
         assert_eq!(sent.len(), expect, "{t}: {sent:?}");
-        // Only one server, still truncated: no valid answer.
+        // Only one server, still truncated: no verdict, but the server isn't at fault.
         let dns = answering(tc.clone());
         let cfg = json!({"transport": t, "servers": [{"ip": "192.0.2.1", "tls_host": "r.example"}]});
         match lookup(&cfg, dns, "x.example").await {
-            Err(LookupError::Failed(e)) => assert!(e.to_string().contains("truncated"), "{t}: {e}"),
+            Err(LookupError::Other(e)) => assert!(e.to_string().contains("truncated"), "{t}: {e}"),
             other => panic!("{t}: {other:?}"),
+        }
+    }
+}
+
+/// An answer the looked-up domain itself makes unusable (here nine aliases in a row, one more
+/// than are followed): the next server is asked and its verdict wins, and the server that gave
+/// it isn't skipped. Without a verdict the result is `Other`, which the provider's breaker
+/// doesn't count, whatever became of the other servers.
+#[tokio::test]
+async fn a_domains_own_odd_answer_is_not_the_servers_failure() {
+    let mut aliases = Msg::response(0, "x.example", 1, 0);
+    let mut owner = n("x.example");
+    for i in 0..9 {
+        let target = n(&format!("a{i}.example"));
+        aliases = aliases.rr(1, &owner, 5, 60, &target);
+        owner = target;
+    }
+    let odd = aliases.build();
+    let good = Msg::response(0, "x.example", 1, 0)
+        .rr(1, &ptr(12), 1, 60, &a("0.0.0.0"))
+        .build();
+    let refused = Msg::response(0, "x.example", 1, 5).build();
+    let blocked = uid(22);
+    let cfg = json!({"transport": "tcp", "servers": [{"ip": "192.0.2.1"}, {"ip": "192.0.2.2"}],
+                     "rules": [{"id": blocked, "when": {"answers_in": ["0.0.0.0"]}, "verdict": "block"}]});
+    let run = |second: Result<Vec<u8>, DnsClientError>, first_odd: bool| {
+        let odd = odd.clone();
+        let dns = MockDns::new(move |s: &DnsServer, q| {
+            if (s.ip.to_string() == "192.0.2.1") == first_odd {
+                Ok(with_id(&odd, q))
+            } else {
+                second.as_ref().map(|m| with_id(m, q)).map_err(Clone::clone)
+            }
+        });
+        let (c, cfg) = (ctx(dns.clone()), cfg.clone());
+        async move {
+            let r = Module.lookup(&c, &cfg, "x.example").await;
+            // Which server the next lookup asks first.
+            let before = dns.sent().len();
+            assert_eq!(before, 2, "both servers were asked");
+            drop(Module.lookup(&c, &cfg, "x.example").await);
+            (r, dns.sent()[before].0.ip.to_string())
+        }
+    };
+
+    let (r, next) = run(Ok(good.clone()), true).await;
+    assert_eq!(
+        verdict_and_rule(&r.unwrap()).0,
+        "block",
+        "the next server's verdict"
+    );
+    assert_eq!(next, "192.0.2.1", "the first server isn't skipped");
+
+    let failures: [(&str, Result<Vec<u8>, DnsClientError>); 5] = [
+        ("odd", Ok(odd.clone())),
+        ("refused", Ok(refused)),
+        ("timeout", Err(DnsClientError::Timeout)),
+        ("connect", Err(DnsClientError::Connect("down".into()))),
+        (
+            "no route",
+            Err(DnsClientError::RouteUnavailable("no route".into())),
+        ),
+    ];
+    for (what, second) in failures {
+        for first_odd in [true, false] {
+            let (r, next) = run(second.clone(), first_odd).await;
+            match r {
+                Err(LookupError::Other(e)) => assert!(e.to_string().contains("hops"), "{what}: {e}"),
+                other => panic!("{what}, odd first {first_odd}: {other:?}"),
+            }
+            // The other server's own failure still counts against that server.
+            let skipped = !first_odd && matches!(what, "refused" | "timeout" | "connect");
+            let expect = if skipped { "192.0.2.2" } else { "192.0.2.1" };
+            assert_eq!(next, expect, "{what}, odd first {first_odd}");
         }
     }
 }
