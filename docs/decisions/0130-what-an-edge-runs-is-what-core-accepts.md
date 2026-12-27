@@ -111,6 +111,31 @@ The edge page's Advanced tab shows the served configuration, the reason a newer 
 and the bundles kept back. Tests check the view against the served bytes, their BLAKE3 id
 and the stored body, during a budget hold and a missing-module hold, and after the hold ends.
 
+### What core reads of an edge
+
+The other direction is bounded too: a gateway somebody has taken over must not stop core for the other
+edges. Text alone doesn't bound memory. Three bytes of JSON (`{},`) become some 400 bytes of a client
+record, so an upload of a few kilobytes, compressed, could take gigabytes. Core therefore counts the JSON
+values, the objects and the nesting of whatever an edge sends in one pass before it parses any of it
+(`edge_limits::Shape`).
+
+| What | Most values | What an honest edge sends at most | Past it |
+|---|---|---|---|
+| Controller read | 2,097,152, of them 40,960 objects | about 1.8 million, 33,000 objects: the edge reads at most 8 MiB of groups and 8 MiB of tags | the edge applies the same bound, sends the read as incomplete (`truncated`), and says so |
+| Connection history | 655,360, of them 40,960 objects | 575,000, everything `Topology::check` takes | `413` |
+| Log batch | 393,216, of them 98,304 objects | about 300,000 for 1,000 queries with a whole waterfall each (4 MiB). A batch from the spool may be larger | `413`: the edge splits the batch and sends both halves, and a single record is always below the bound |
+| Session message | 163,840, of them 16,384 objects | 106,000 and 7,000 objects, every list at the most core keeps of it | a `hello` is refused with the reason, another message ignored with a warning |
+
+At these bounds the costliest message takes core about 100 MiB (a controller read), 75 MiB (a session
+message), 70 MiB (a log batch) and 50 MiB (a connection history) while it is parsed (`tests/alloc`).
+
+A bound an honest edge could pass would do more harm than the memory: a controller read that is refused
+each time ends in refused DNS when the assignment runs out. So each bound lies above what the edge's own
+limits let it send, but for a log batch, which it splits, and tests build those largest messages.
+
+Each edge also has one log batch and one UniFi upload in progress, from before core reads the body until
+it is stored, even when the edge hangs up meanwhile.
+
 ## Consequences
 
 - Core refuses a configuration that it used to accept and the edge cut. No installs exist,

@@ -27,7 +27,7 @@ use picket_api::session::{Changed, Hello, NatRepairAck, SessionMessage, Welcome}
 
 use super::EdgePeer;
 use crate::edges::hub::{Refused, Registered};
-use crate::edges::messages::{self, Incoming};
+use crate::edges::messages::{self, Incoming, MessageError};
 use crate::state::SharedState;
 
 /// How long core waits for `hello`.
@@ -64,7 +64,7 @@ pub async fn upgrade(
             // lives (README §2, Bounded): hyper ends the connection task at the upgrade.
             let _share = share;
             if let Err(e) = run(state, peer.clone(), socket).await {
-                tracing::info!(edge = %peer.edge_id, "edge session ended: {e}");
+                tracing::info!(edge = %peer.edge_id, "edge session ended: {e:#}");
             }
         })
 }
@@ -97,7 +97,7 @@ async fn send_json(sink: &mut Sink, msg: &SessionMessage) -> anyhow::Result<()> 
     send(sink, Message::Text(text.into())).await
 }
 
-async fn close(sink: &mut Sink, code: u16, reason: &'static str) {
+async fn close(sink: &mut Sink, code: u16, reason: &str) {
     #[expect(clippy::let_underscore_must_use, reason = "best-effort WebSocket close frame")]
     let _ = send(
         sink,
@@ -119,7 +119,7 @@ async fn wait_hello(
             Some(Ok(Message::Text(t))) => match messages::decode(t.as_str()) {
                 Ok(Incoming::Hello(h)) => return Ok(*h),
                 Ok(_) => continue,
-                Err(e) => anyhow::bail!("bad hello: {e}"),
+                Err(e) => return Err(anyhow::Error::new(e).context("bad hello")),
             },
             Some(Ok(Message::Ping(_))) => {
                 tokio::time::timeout(WRITE_TIMEOUT, sink.flush())
@@ -138,7 +138,11 @@ async fn run(state: SharedState, peer: EdgePeer, socket: WebSocket) -> anyhow::R
     let hello = match tokio::time::timeout(HELLO_WAIT, wait_hello(&mut sink, &mut stream)).await {
         Ok(Ok(h)) => h,
         Ok(Err(e)) => {
-            close(&mut sink, 1008, "hello expected").await;
+            // The edge would send the same hello again: it logs why that didn't do.
+            let reason = e
+                .downcast_ref::<MessageError>()
+                .map_or_else(|| "hello expected".into(), |m| format!("bad hello: {m}"));
+            close(&mut sink, 1008, &reason).await;
             return Err(e);
         }
         Err(_) => {
@@ -270,6 +274,7 @@ async fn session(
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_rx = tokio::time::Instant::now();
+    let mut told = false;
     loop {
         tokio::select! {
             _ = handle.close.cancelled() => {
@@ -326,6 +331,11 @@ async fn session(
                         }
                         // One hello per session; other types change nothing.
                         Ok(Incoming::Hello(_)) | Ok(Incoming::Other) => {}
+                        // Once a session: its heartbeats are lost for as long as they are like this.
+                        Err(e) if !told => {
+                            told = true;
+                            tracing::warn!(edge = %reg.id, "ignoring what the edge reports in its session: {e}");
+                        }
                         Err(e) => tracing::debug!(edge = %reg.id, "ignoring a bad session message: {e}"),
                     },
                     Some(Ok(Message::Ping(_))) => {

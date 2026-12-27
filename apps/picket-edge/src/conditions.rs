@@ -17,7 +17,7 @@ use std::time::Instant;
 use arc_swap::ArcSwap;
 
 use picket_api::logs::{ConditionChange, ConditionRecord, LogRecord};
-use picket_api::session::Condition;
+use picket_api::session::{Condition, MAX_CONDITIONS};
 use picket_api::time::Timestamp;
 
 use crate::logs::{LogProducer, placeholder_header};
@@ -191,13 +191,26 @@ impl Conditions {
         }
     }
 
+    /// [`Conditions::snapshot_at`] as a report (`hello`, a heartbeat) carries it: of each kind at most
+    /// one more than core keeps of all, which tells it that there are more. Thousands of devices may
+    /// have a conflict, and core takes only so large a message.
+    pub fn report_at(&self, now: Timestamp) -> Vec<Condition> {
+        let mut list = self.snapshot_at(now);
+        let mut sent: BTreeMap<String, usize> = BTreeMap::new();
+        list.retain(|c| {
+            let n = sent.entry(c.kind.clone()).or_default();
+            *n += 1;
+            *n <= MAX_CONDITIONS + 1
+        });
+        list
+    }
+
     /// Every condition holding now, each `since` dated now less how long it has held.
     pub fn snapshot(&self) -> Vec<Condition> {
         self.snapshot_at(Timestamp::now())
     }
 
-    /// [`Conditions::snapshot`] dated from `now`, the time of the report it goes in (`hello`
-    /// and heartbeats), so a clock stepped while the report is built moves both alike.
+    /// [`Conditions::snapshot`] dated from `now`, the time of the report it goes in, so a clock stepped while the report is built moves both alike.
     pub fn snapshot_at(&self, now: Timestamp) -> Vec<Condition> {
         let at = Instant::now();
         self.map
@@ -288,6 +301,26 @@ mod tests {
             since <= report && report.duration_since(since) < jiff::SignedDuration::from_secs(5),
             "{since}"
         );
+    }
+
+    /// A site where thousands of devices have a conflict doesn't cost the edge its session: core refuses
+    /// a hello over its size, and the edge would send the same one again.
+    #[test]
+    fn a_report_names_only_so_many_conditions_of_a_kind() {
+        let (p, _rx) = LogProducer::new("b".into(), Arc::default());
+        let c = Conditions::new(p);
+        for i in 0..MAX_CONDITIONS + 50 {
+            c.set(UNIFI_ASSIGNMENT_CONFLICT, Some(&format!("group:{i:04}")), None);
+        }
+        c.set(UPSTREAM_DOWN, Some("cloudflare"), None);
+        let now = Timestamp::UNIX_EPOCH;
+        let report = c.report_at(now);
+        let of = |kind: &str| report.iter().filter(|c| c.kind == kind).count();
+        assert_eq!(of(UNIFI_ASSIGNMENT_CONFLICT), MAX_CONDITIONS + 1);
+        assert_eq!(of(UPSTREAM_DOWN), 1);
+        let keys = |list: &[Condition]| list.iter().map(|c| c.key.clone()).collect::<Vec<_>>();
+        assert_eq!(keys(&report), keys(&c.report_at(now)), "the same ones each time");
+        assert_eq!(c.snapshot().len(), MAX_CONDITIONS + 51, "the edge knows them all");
     }
 
     #[test]

@@ -10,14 +10,14 @@
 
 use std::collections::BTreeMap;
 
+use picket_api::edge_limits::ShapeError;
 use picket_api::session::{
     ActivationFailure, ActivationStatus, Applied, ColdMetrics, Condition, DiagDestination, FwStats, Have,
     Heartbeat, Hello, InProgress, LogsInfo, LookupMetrics, Metrics, NotLoadedPart, SessionMessage,
     UpdateOutcome, UpstreamMetrics,
 };
 
-/// Largest session message core reads (a hello with long `have` lists is a few KiB).
-pub const MAX_MESSAGE: usize = 1 << 20;
+pub use picket_api::session::{MAX_MESSAGE, MESSAGE_SHAPE};
 
 /// Bounds on what one message may carry (README §2, Bounded).
 pub const MAX_HAVE_IDS: usize = 8;
@@ -51,8 +51,10 @@ pub enum Incoming {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum MessageError {
-    #[error("the message is too large")]
+    #[error("the message is over {MAX_MESSAGE} bytes")]
     TooLarge,
+    #[error("the message holds {0}")]
+    Shape(ShapeError),
     #[error("the message isn't a session message")]
     Malformed,
     #[error("the message's boot id is malformed")]
@@ -65,6 +67,9 @@ pub fn decode(text: &str) -> Result<Incoming, MessageError> {
     if text.len() > MAX_MESSAGE {
         return Err(MessageError::TooLarge);
     }
+    MESSAGE_SHAPE
+        .check(text.as_bytes())
+        .map_err(MessageError::Shape)?;
     let msg: SessionMessage = serde_json::from_str(text).map_err(|_| MessageError::Malformed)?;
     Ok(match msg {
         SessionMessage::Hello(mut h) => {
@@ -790,6 +795,367 @@ pub fn sanitize_heartbeat(hb: &mut Heartbeat) -> Result<(), MessageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An edge can't send less than it has to report, so a message with every list at the most core
+    /// keeps of it must be within the bound. Each struct is written out: a new field that holds a list
+    /// has to be counted here.
+    #[test]
+    fn a_message_with_every_list_full_is_within_the_bound() {
+        use picket_api::Histogram;
+        use picket_api::logs::{BundleParts, BundleVersion, NotLoaded, Versions};
+        use picket_api::session as s;
+        use picket_api::unifi::{ControllerError, WriteResult};
+        use picket_api::unifi_nat as nat;
+
+        fn map<V>(n: usize, v: impl Fn() -> V) -> BTreeMap<String, V> {
+            (0..n).map(|i| (format!("k{i}"), v())).collect()
+        }
+        fn list<V: Clone>(n: usize, v: V) -> Vec<V> {
+            vec![v; n]
+        }
+        let id = || "0123456789abcdef".to_owned();
+        let some = || Some(id());
+        let now = picket_api::time::Timestamp::UNIX_EPOCH;
+        let hist = || Histogram {
+            buckets: list(picket_api::histogram::BUCKETS, 1),
+            sum: 1,
+            count: 1,
+        };
+        let error = || {
+            Some(ControllerError {
+                code: id(),
+                detail: id(),
+            })
+        };
+        let target = || Some("192.0.2.1:53".parse().unwrap());
+        let have = || Have {
+            config: list(MAX_HAVE_IDS, id()),
+            bundles: map(MAX_HAVE_TARGETS, || list(MAX_HAVE_IDS, id())),
+            verdict_sets: map(MAX_HAVE_TARGETS, || list(MAX_HAVE_IDS, id())),
+            release: some(),
+            in_progress: InProgress {
+                config: some(),
+                bundles: map(MAX_HAVE_TARGETS, || list(MAX_HAVE_IDS, id())),
+                verdict_sets: map(MAX_HAVE_TARGETS, || list(MAX_HAVE_IDS, id())),
+                secrets: some(),
+            },
+            fetched: some(),
+            release_receipt: Some(1),
+            activation: Some(ActivationStatus {
+                target: some(),
+                state: s::ActivationState::Retrying,
+                since: now,
+                steps: Some(s::ActivationSteps::default()),
+                failure: Some(ActivationFailure {
+                    id: some(),
+                    head: some(),
+                    part: some(),
+                    retry_at: Some(now),
+                    ..Default::default()
+                }),
+                not_loaded: list(MAX_NOT_LOADED, NotLoadedPart::default()),
+            }),
+            unfinished_attempt: true,
+            secrets: list(MAX_HAVE_IDS, id()),
+            secrets_key: Some(s::EdgeSecretsKey::default()),
+            assignment: Some(picket_api::unifi::AssignmentLease {
+                read_id: some(),
+                ..Default::default()
+            }),
+        };
+        let conditions = || {
+            // As much detail as any condition carries.
+            let blocked = serde_json::json!({"networks": ["a", "b"], "ports": [53], "zone": "z", "why": "w"});
+            let detail = serde_json::json!({"count": 9, "blocked": vec![blocked; 3]});
+            list(
+                s::MAX_CONDITIONS,
+                Condition {
+                    kind: id(),
+                    key: some(),
+                    since: now,
+                    detail: Some(detail),
+                },
+            )
+        };
+        let applied = || Applied {
+            flush_dns: some(),
+            flush_lookups: map(MAX_FLUSH_LOOKUPS, id),
+            install_now: some(),
+            revoked_allows: some(),
+            grants: map(picket_api::edge_config::MAX_GRANTED_ALLOWS, id),
+            controller_writes: map(picket_api::unifi::MAX_CONTROLLER_WRITES, || WriteResult {
+                error: error(),
+                created: some(),
+                ..Default::default()
+            }),
+            controller_refresh: some(),
+            controller_nat: map(nat::MAX_NAT_RESULTS, || nat::NatResult {
+                target: target(),
+                state: nat::NatState::Conflict,
+                key: id(),
+                generation: id(),
+                family: nat::Family::Ipv4,
+                network: some(),
+                rule_description: some(),
+                rule_id: some(),
+                marker: some(),
+                conflicts: list(nat::MAX_NAT_CONFLICTS, id()),
+                drift: true,
+                repaired: Some(nat::NatRepair {
+                    generation: id(),
+                    detected_at: id(),
+                    verified_at: some(),
+                    unprotected_from: some(),
+                    protected_at: some(),
+                    uninterrupted_protection: true,
+                    fully_verified: true,
+                }),
+                error: error(),
+                at: 1,
+            }),
+            controller_nat_rules: map(nat::MAX_NAT_RULES, || nat::NatRule {
+                marker: id(),
+                key: id(),
+                generation: id(),
+                edge: id(),
+                network: id(),
+                family: nat::Family::Ipv4,
+                rule_id: some(),
+                target: target(),
+                remove: true,
+                state: nat::RuleState::Owned,
+                error: error(),
+                at: 1,
+            }),
+            ap_guard: map(picket_api::edge_config::MAX_AP_GUARD_TARGETS, || {
+                picket_api::session::ApGuardResult {
+                    error: some(),
+                    ..Default::default()
+                }
+            }),
+        };
+        let interfaces = || {
+            let addresses = s::MAX_REPORT_ADDRESSES / s::MAX_INTERFACES;
+            Some(s::InterfaceReport {
+                since: now,
+                available: true,
+                items: list(
+                    s::MAX_INTERFACES,
+                    s::Interface {
+                        name: id(),
+                        index: 1,
+                        up: true,
+                        carrier: true,
+                        kind: id(),
+                        mac: some(),
+                        addresses: list(addresses, id()),
+                    },
+                ),
+                truncated: true,
+            })
+        };
+        let external_health = || {
+            list(
+                s::MAX_EXTERNAL_HEALTH,
+                s::ExternalHealthEntry {
+                    version: some(),
+                    summary: some(),
+                    max_age_secs: Some(1),
+                    ..Default::default()
+                },
+            )
+        };
+        let update = || {
+            Some(UpdateOutcome {
+                stage: some(),
+                ..Default::default()
+            })
+        };
+        let hello = SessionMessage::Hello(Box::new(Hello {
+            ts: now,
+            edge_version: id(),
+            arch: id(),
+            os: id(),
+            kernel: id(),
+            firmware: some(),
+            mem_total: Some(1),
+            mem_available: Some(1),
+            lookup_modules: list(MAX_LOOKUP_PROVIDERS, id()),
+            updates_enabled: true,
+            have: have(),
+            boot: id(),
+            starts: 1,
+            conditions: conditions(),
+            applied: applied(),
+            update: update(),
+            blocked_release: some(),
+            cert_roots: map(MAX_CERT_ROOTS, id),
+            interfaces: interfaces(),
+            external_health: external_health(),
+        }));
+        let heartbeat = SessionMessage::Heartbeat(Box::new(Heartbeat {
+            ts: now,
+            boot: id(),
+            up_ms: 1,
+            metrics: Metrics {
+                latency_us: hist(),
+                fw_servfail: map(MAX_REASONS, || 1),
+                upstream: map(MAX_UPSTREAMS, || UpstreamMetrics {
+                    queries: 1,
+                    hedges: 1,
+                    rtt_ms: hist(),
+                    errors: 1,
+                    invalid: map(MAX_REASONS, || 1),
+                    scrubbed: map(MAX_REASONS, || 1),
+                    skipped_reason: some(),
+                }),
+                lookups: map(MAX_LOOKUP_PROVIDERS, || LookupMetrics {
+                    call_ms: hist(),
+                    inflight: Some(1),
+                    retry_after_s: Some(1),
+                    cache_generation: some(),
+                    ..Default::default()
+                }),
+                cold: map(MAX_COLD_BUNDLES, ColdMetrics::default),
+                ..Default::default()
+            },
+            spool: s::SpoolInfo {
+                bytes: 1,
+                oldest_ts: Some(now),
+            },
+            logs: LogsInfo {
+                dropped: map(MAX_REASONS, || 1),
+            },
+            rss: Some(1),
+            bundle_mem: Some(1),
+            mem_available: Some(1),
+            cpu_ms: s::CpuMs::default(),
+            cgroup_mem: s::CgroupMem::default(),
+            disk: s::Disk {
+                data_dir: Some(s::DiskUse::default()),
+                ssd_dir: Some(s::DiskUse::default()),
+                ssd_parts: Some(s::SsdParts::default()),
+            },
+            fw: Some(FwStats {
+                sets: map(MAX_FW_SETS, s::FwSetStats::default),
+                rejects: 1,
+                mon_rejects: 1,
+            }),
+            // Core takes versions of at most 256 KiB, with some 25 bytes to a part.
+            versions: Some(Versions {
+                config: id(),
+                bundles: map(512, || {
+                    BundleVersion::Parts(BundleParts {
+                        head: id(),
+                        shards: map(20, id),
+                        ..Default::default()
+                    })
+                }),
+                not_loaded: NotLoaded {
+                    cold: list(512, id()),
+                    verdict_sets: list(512, id()),
+                },
+                transitional: BTreeMap::new(),
+            }),
+            ready_version: some(),
+            have: have(),
+            conditions: conditions(),
+            applied: applied(),
+            update: update(),
+            blocked_release: some(),
+            cert_roots: map(MAX_CERT_ROOTS, id),
+            interfaces: interfaces(),
+            host: Some(s::HostInfo::default()),
+            diag_log: Some(s::DiagLog::default()),
+            unifi_networks: list(
+                nat::MAX_APPLIED_NETWORKS,
+                nat::NetworkStatus {
+                    interface: some(),
+                    ingress_reason: some(),
+                    families: list(
+                        2,
+                        nat::FamilyStatus {
+                            dns_reason: some(),
+                            target: target(),
+                            destination_reason: some(),
+                            ..Default::default()
+                        },
+                    ),
+                    ..Default::default()
+                },
+            ),
+            external_health: external_health(),
+            guard: Some(s::GuardStatus {
+                repaired_issues: list(8, id()),
+                failures: list(8, id()),
+                ..Default::default()
+            }),
+            dns_endpoints: list(
+                64,
+                s::DnsEndpoint {
+                    id: id(),
+                    proto: picket_api::edge_config::ListenerProto::default(),
+                    bind: id(),
+                    addresses: list(16, id()),
+                    bound: true,
+                },
+            ),
+            sensor: Some(s::SensorStats {
+                uncertain: map(MAX_REASONS, || 1),
+                ..Default::default()
+            }),
+            name_reader: Some(s::NameReaderStatus::default()),
+        }));
+        for (what, message) in [("hello", hello), ("heartbeat", heartbeat)] {
+            let json = serde_json::to_vec(&message).unwrap();
+            let held = MESSAGE_SHAPE.check(&json);
+            eprintln!("{what}: {held:?} in {} bytes", json.len());
+            assert!(held.is_ok(), "{what}: {held:?}");
+        }
+    }
+
+    /// The most numerous conditions are those of devices whose groups disagree. However many of them a
+    /// message has, it passes its size before it passes the shape.
+    #[test]
+    fn a_message_full_of_conflicts_is_within_the_bound() {
+        let conflict = serde_json::json!({
+            "kind": "unifi_assignment_conflict", "key": "group:aa:bb:cc:dd:ee:01",
+            "since": "2026-11-13T10:22:01.123456Z",
+            "detail": {"assignment": "0".repeat(64), "profiles": vec!["ab"; 16], "profile_count": 250},
+        })
+        .to_string();
+        let n = MAX_MESSAGE / (conflict.len() + 1) - 1;
+        let list = vec![conflict; n].join(",");
+        let message = format!(r#"{{"type":"heartbeat","data":{{"boot":"b1","conditions":[{list}]}}}}"#);
+        assert!(matches!(decode(&message), Ok(Incoming::Heartbeat(_))));
+    }
+
+    /// What takes far more memory than its text is refused before it is parsed.
+    #[test]
+    fn a_message_is_refused_by_its_shape() {
+        let head = r#"{"type":"heartbeat","data":{"boot":"b1","versions":{"bundles":{"b":"#;
+        let nested = |n: usize| {
+            format!(
+                "{head}{}\"x\"{}}}}}}}}}",
+                r#"{"previous":"#.repeat(n),
+                "}".repeat(n)
+            )
+        };
+        assert!(matches!(decode(&nested(4)), Ok(Incoming::Heartbeat(_))));
+        assert_eq!(
+            decode(&nested(40)),
+            Err(MessageError::Shape(ShapeError::Depth(16)))
+        );
+        let conditions = |n: usize| {
+            format!(
+                r#"{{"type":"heartbeat","data":{{"boot":"b1","conditions":[],"x":[0{}]}}}}"#,
+                ",0".repeat(n)
+            )
+        };
+        assert!(decode(&conditions(1000)).is_ok());
+        let e = decode(&conditions(MESSAGE_SHAPE.values)).unwrap_err();
+        assert_eq!(e.to_string(), "the message holds more than 163840 values");
+    }
 
     /// Every intent's result fits beside that of a removed one whose repair isn't acknowledged yet.
     #[test]

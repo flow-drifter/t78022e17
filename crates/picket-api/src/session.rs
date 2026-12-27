@@ -6,9 +6,20 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::edge_limits::Shape;
 use crate::histogram::Histogram;
 use crate::logs::Versions;
 use crate::time::Timestamp;
+
+/// Largest session message core reads, in bytes.
+pub const MAX_MESSAGE: usize = 1 << 20;
+/// The JSON of a session message. One with every list at the most core keeps of it has some 106,000
+/// values and 7,000 objects, in at most 9 levels.
+pub const MESSAGE_SHAPE: Shape = Shape {
+    values: 160 << 10,
+    objects: 16 << 10,
+    depth: 16,
+};
 
 /// A session message envelope. Unknown types are kept as `Unknown` so newer peers don't break
 /// older ones.
