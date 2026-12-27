@@ -32,7 +32,7 @@ async fn off_the_worker(path: PathBuf) -> Result<()> {
     .await??;
     state
         .db
-        .write(move |c| {
+        .write(move |_c| {
             // ok: blocking-file-io-in-async
             std::fs::remove_file(&path) // NOSONAR: an example
         })

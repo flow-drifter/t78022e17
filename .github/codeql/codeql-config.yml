@@ -5,3 +5,4 @@ queries:
 # took minutes of each Rust analysis, and their code runs only under the fuzzer.
 paths-ignore:
   - fuzz
+  - scripts/semgrep  # example code with the mistakes that our own rules must find
