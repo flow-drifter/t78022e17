@@ -2060,7 +2060,7 @@ async fn a_chain_expired_by_cores_clock_is_judged_again() {
     time.step_wall(jiff::SignedDuration::from_hours(2));
     let chain = || [("test.", "DNSKEY"), ("test.", "DS"), (".", "DNSKEY")].map(|(n, t)| w.asked(n, t));
     let asked = chain();
-    s.post(vec![a, q(received(7200 + 30))]).await;
+    s.post(vec![a.clone(), q(received(7200 + 30))]).await;
     s.run().await;
     let r = s.results("www.test").await;
     assert_eq!(r.len(), 2, "{r:?}");
@@ -2068,7 +2068,14 @@ async fn a_chain_expired_by_cores_clock_is_judged_again() {
     assert_eq!(r[1].0, "bogus", "the chain is judged as of core's clock: {r:?}");
     assert_eq!(r[1].1["ede"], json!(7), "Signature Expired: {r:?}");
     assert_eq!(asked, [1, 1, 1]);
-    assert_eq!(chain(), asked, "the chain came from the cache: {r:?}");
+    let again = chain();
+    assert_eq!(again, [1, 2, 2], "what the root signed is asked for again: {r:?}");
+    // It had expired as it came: until its TTL ends no check asks for it once more.
+    s.c.state.dnssec.memo.clear();
+    s.post(vec![a, q(received(7200 + 20))]).await;
+    s.run().await;
+    assert_eq!(s.results("www.test").await.len(), 3);
+    assert_eq!(chain(), again);
 }
 
 /// Issue #2503: `island.test.` is signed. Where its parent has no DS for it, nothing in it can be
@@ -8741,4 +8748,47 @@ async fn a_crosscheck_pause_resolved_by_hand_is_not_reopened_once_it_ends() {
     assert_eq!(a.state, AlertState::Resolved, "{a:?}");
     assert!(!a.resolved_by_hand, "{a:?}");
     assert_eq!(post(id, "reopen").await, StatusCode::CONFLICT);
+}
+
+/// A cached chain answer isn't used past its signature's end (RFC 4035 §5.3.3): the zone has
+/// signed again by then, and a new query would validate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cached_chain_answer_is_not_used_past_its_signature() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::with_time(None, Some(&time)).await;
+    let t = u32::try_from(time.now().as_second()).unwrap();
+    let (root, test) = (Key::generate(), Key::generate());
+    // The root's signatures (over `test.`'s DS) end in two minutes; the records' TTL is 300 s.
+    const { assert!(common::zones::TTL >= 300) };
+    let w = two_zones(&root, &test, (t - 86_400, t + 30 * 86_400), (t - 86_400, t + 120));
+    s.c.state.dnssec.set_trust_anchors(w.anchors());
+    s.c.state.dnssec.set_resolver(Arc::new(ZoneResolver(w.clone())));
+    let wire = w.answer(&name("www.test."), RecordType::A);
+    let (a, id) = s.answer(&wire);
+    let received = |ago: i64| time.now() - jiff::SignedDuration::from_secs(ago);
+    let q = |at| {
+        s.q(
+            "www.test",
+            "A",
+            "NOERROR",
+            "allow",
+            Some((&id, at)),
+            &["192.0.2.1"],
+            json!({}),
+        )
+    };
+    s.post(vec![a.clone(), q(received(10))]).await;
+    s.run().await;
+    let r = s.results("www.test").await;
+    assert_eq!(r.len(), 1, "{r:?}");
+    assert_eq!(r[0].0, "secure", "{r:?}");
+    // Three minutes on, within the TTL: the root has signed again, and the resolver has it.
+    time.step_wall(jiff::SignedDuration::from_secs(180));
+    let w2 = two_zones(&root, &test, (t - 86_400, t + 30 * 86_400), (t, t + 30 * 86_400));
+    s.c.state.dnssec.set_resolver(Arc::new(ZoneResolver(w2.clone())));
+    s.post(vec![a, q(received(5))]).await;
+    s.run().await;
+    let r = s.results("www.test").await;
+    assert_eq!(r.len(), 2, "{r:?}");
+    assert_eq!(r[1].0, "secure", "{r:?}");
 }

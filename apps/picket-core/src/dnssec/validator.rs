@@ -4,7 +4,7 @@
 //! - **The adapter** answers the original question of a logged answer from the logged wire, and
 //!   sends every other query (DNSKEY, DS and NS lookups, and fallback queries) through a
 //!   [`ChainResolver`] (in production `dnssec.group`'s members, from core: `super::resolver`).
-//!   Chain answers are cached per their TTLs ([`ChainCache`], shared by all validations); each
+//!   Chain answers are cached per their TTLs and signatures ([`ChainCache`], shared by all validations); each
 //!   network request takes a token from the `dnssec.max_per_minute` limiter first ([`Limiter`]),
 //!   so work beyond it waits instead of being skipped. The resolver sets DO=1 and CD=1 on every
 //!   query, overriding hickory's CD=0, so the upstream returns signatures and data even when it
@@ -413,9 +413,13 @@ impl Limiter {
 }
 
 type ChainKey = (String, u16);
-type ChainMap = HashMap<ChainKey, (Vec<u8>, Option<Answered>, Instant)>;
+type ChainMap = HashMap<ChainKey, (Vec<u8>, Option<Answered>, Until)>;
 
-/// Chain answers cached per their TTLs, shared by every validation (core.md §8).
+/// How long a chain answer may be used: its TTL, by the monotonic clock, and until the first of its
+/// signatures ends, in Unix seconds by core's clock. One that had ended before counts only by its TTL.
+type Until = (Instant, Option<u64>);
+
+/// Chain answers cached per their TTLs and signatures, shared by every validation.
 #[derive(Default)]
 pub struct ChainCache {
     inner: Mutex<ChainInner>,
@@ -428,19 +432,22 @@ struct ChainInner {
 }
 
 impl ChainCache {
-    fn get(&self, key: &(String, u16)) -> Option<(Vec<u8>, Option<Answered>)> {
+    fn get(&self, key: &(String, u16), now: u64) -> Option<(Vec<u8>, Option<Answered>)> {
         let g = self.inner.lock().ok()?;
-        let (wire, by, until) = g.map.get(key)?;
-        (Instant::now() < *until).then(|| (wire.clone(), by.clone()))
+        let (wire, by, (until, signed)) = g.map.get(key)?;
+        let holds = Instant::now() < *until && signed.is_none_or(|end| now <= end);
+        holds.then(|| (wire.clone(), by.clone()))
     }
 
-    /// Caches an answer a validation fetched, with the member that gave it.
-    fn put(&self, key: (String, u16), wire: Vec<u8>, by: Option<Answered>, ttl: u32) {
+    /// Caches an answer `m` that a validation fetched at `now`, with the member that gave it.
+    fn put(&self, key: (String, u16), wire: Vec<u8>, by: Option<Answered>, m: &Message, now: u64) {
+        let ttl = cache_ttl(m);
         if ttl == 0 || wire.len() > MAX_CACHED {
             return;
         }
         let Ok(mut g) = self.inner.lock() else { return };
         let until = Instant::now() + Duration::from_secs(u64::from(ttl.min(CHAIN_CACHE_MAX_TTL)));
+        let until = (until, signed_until(m, now));
         if g.map.insert(key.clone(), (wire, by, until)).is_none() {
             g.order.push_back(key);
         }
@@ -498,6 +505,19 @@ fn cache_ttl(m: &Message) -> u32 {
         ttl = Some(ttl.map_or(t, |x| x.min(t)));
     }
     ttl.unwrap_or(0).min(CHAIN_CACHE_MAX_TTL)
+}
+
+/// When the first of `m`'s signatures ends that hold at `now`.
+fn signed_until(m: &Message, now: u64) -> Option<u64> {
+    let ends = m
+        .answers
+        .iter()
+        .chain(&m.authorities)
+        .filter_map(|r| match &r.data {
+            RData::DNSSEC(DNSSECRData::RRSIG(sig)) => Some(u64::from(sig.input().sig_expiration.get())),
+            _ => None,
+        });
+    ends.filter(|end| *end >= now).min()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1272,7 +1292,8 @@ impl Adapter {
         }
         let is_fallback = first && self.fallback.as_ref().is_some_and(|f| same_question(f, &q));
         let key = (q.name().to_lowercase().to_string(), u16::from(q.query_type()));
-        if !is_fallback && let Some((wire, by)) = self.shared.cache.get(&key) {
+        let now = clock_secs(&self.shared.clock);
+        if !is_fallback && let Some((wire, by)) = self.shared.cache.get(&key, now) {
             self.note_answered(by.as_ref());
             self.record_chain(&q, &wire);
             let wire = self.with_cut_shown(&q, wire).await;
@@ -1325,7 +1346,8 @@ impl Adapter {
             // Without its signatures it is cached only when the check ends Insecure ([`validate`]): the next check
             // may get them.
             if !lacks_signatures(&msg) {
-                self.shared.cache.put(key, wire.clone(), by, cache_ttl(&msg));
+                let now = clock_secs(&self.shared.clock);
+                self.shared.cache.put(key, wire.clone(), by, &msg, now);
             }
             self.record_chain(&q, &wire);
         }
@@ -1459,7 +1481,8 @@ impl Adapter {
     async fn unsigned_delegation(&self, name: &Name, silent: bool) -> bool {
         let ds = Query::query(name.clone(), RecordType::DS);
         let key = (name.to_lowercase().to_string(), u16::from(RecordType::DS));
-        if let Some((w, by)) = self.shared.cache.get(&key) {
+        let now = clock_secs(&self.shared.clock);
+        if let Some((w, by)) = self.shared.cache.get(&key, now) {
             self.note_answered(by.as_ref());
             return Message::from_vec(&w).is_ok_and(|m| delegation_claimed(&m, name));
         }
@@ -1490,7 +1513,8 @@ impl Adapter {
             return false;
         };
         if !lacks_signatures(&m) {
-            self.shared.cache.put(key, wire, by, cache_ttl(&m));
+            let now = clock_secs(&self.shared.clock);
+            self.shared.cache.put(key, wire, by, &m, now);
         }
         delegation_claimed(&m, name)
     }
@@ -3237,8 +3261,9 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
     // Below an unsigned zone a DS never has a signature, so it needn't be asked for again and again.
     if outcome == Some(Outcome::Insecure) && t.failed.is_none() {
         for (key, (_, (wire, by))) in std::mem::take(&mut t.empty) {
-            let ttl = Message::from_vec(&wire).map_or(0, |m| cache_ttl(&m));
-            shared.cache.put(key, wire, by, ttl);
+            if let Ok(m) = Message::from_vec(&wire) {
+                shared.cache.put(key, wire, by, &m, clock_secs(&shared.clock));
+            }
         }
     }
     // The deciding lookup's proof errors, response and signatures; else whatever the validation
@@ -4644,7 +4669,8 @@ mod tests {
                 (owner.into(), RecordType::A.into()),
                 m.to_vec().unwrap(),
                 None,
-                300,
+                &m,
+                0,
             );
             q
         });
