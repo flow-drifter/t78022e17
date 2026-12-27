@@ -855,3 +855,44 @@ async fn an_existing_entry_with_nothing_out_at_the_move_is_compared_if_its_grant
         assert_eq!(d.shortenings, expected, "{left}");
     }
 }
+
+/// An address moves from a to b, which is given an IP allow a had there, and is back with a before
+/// the helper has answered. b's grant is taken back, and a's allow doesn't return with the address:
+/// it ended there with the move, so nothing would end the entry when that allow is revoked.
+#[tokio::test]
+async fn a_grant_taken_back_gives_no_other_device_its_ended_allow() {
+    for res in [OpResult::Ok, OpResult::Failed("permission".into())] {
+        let (c, mut rx, _d) = super::confirm::manual();
+        let k = pkey("192.168.1.50", "100.64.1.14");
+        let ip = k.src.unwrap();
+        let there = [ip];
+        let text = |mac: &Mac| crate::neighbours::format_mac(mac);
+        let (a, b) = (text(&MAC), text(&B));
+        c.neighbours.replace(&[(ip, MAC)]);
+        c.neighbour_event(NeighbourEvent::Gained { mac: MAC, ip });
+        let mut first = Box::pin(c.grant_allow(&a, &there, k.dst, 3600));
+        assert!((&mut first).now_or_never().is_none());
+        c.complete(rx.try_recv().unwrap(), &OpResult::Ok);
+        first.await.unwrap();
+
+        c.neighbours.replace(&[(ip, B)]);
+        let mut second = Box::pin(c.grant_allow(&b, &there, k.dst, 1200));
+        assert!((&mut second).now_or_never().is_none());
+        c.neighbour_event(NeighbourEvent::Gained { mac: B, ip });
+        c.revoke_allow(&a, &[k]);
+        c.neighbours.replace(&[(ip, MAC)]);
+        let mut last = None;
+        let mut take = |rx: &mut mpsc::Receiver<Op>, res: &OpResult| {
+            while let Ok(op) = rx.try_recv() {
+                last = Some(op.kind);
+                c.complete(op, res);
+            }
+        };
+        take(&mut rx, &res);
+        assert_eq!(second.await.is_err(), res != OpResult::Ok);
+        c.neighbour_event(NeighbourEvent::Gained { mac: MAC, ip });
+        take(&mut rx, &OpResult::Ok);
+        assert_eq!(c.live_exp(&k), None, "{res:?}");
+        assert_eq!(last, Some(OpKind::Delete), "{res:?}");
+    }
+}

@@ -473,6 +473,8 @@ impl World {
 #[tokio::test(start_paused = true)]
 async fn any_order_of_changes_leaves_the_kernel_as_the_map() {
     all(0..400, false).await;
+    // An address comes back while the grant of the device that had it meanwhile is under way.
+    all(1832..1833, false).await;
 }
 
 /// With them, the reconcile that follows at once closes what must be closed and opens what is
