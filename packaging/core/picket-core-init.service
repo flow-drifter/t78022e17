@@ -5,6 +5,8 @@
 [Unit]
 Description=Create the picket-core instance on first start
 Before=picket-core.service
+# Stopping picket-core ends the tries below too.
+PartOf=picket-core.service
 # Roughly right local time where the platform provides it; init never waits for network time
 # (docs/clocks-and-lan-ca.md), so no time-sync.target here.
 After=time-set.target
@@ -16,14 +18,21 @@ Type=oneshot
 User=picket-core
 Group=picket-core
 ExecStart=/usr/bin/picket-core init --data-dir /var/lib/picket-core
-# init takes seconds, but a oneshot has no limit of its own and picket-core waits for it. If init is
-# ended here before the instance is complete, picket-core exits 78, which systemd doesn't restart. Its
-# next start, at boot or by hand, runs init again, which starts over. So the limit is generous.
+# If init fails, picket-core starts all the same, finds no instance and exits 78, which systemd doesn't
+# restart. So init is tried again (Restart= below) and starts picket-core once it has worked: as root
+# (+), without waiting for it, as it waits for this unit. OnSuccess= would do so after a stop too.
+ExecStartPost=-+/usr/bin/systemctl --no-block start picket-core.service
+# init takes seconds, but a oneshot has no limit of its own and picket-core waits for it. An init that is
+# ended here starts over at its next try, so the limit is generous.
 TimeoutStartSec=5min
+# After a read or write that failed, or on a full disk. Another try can't change a refusal (78: the
+# directory holds something else) or a wrong option (2).
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2 78
 StandardOutput=null
 Environment=MALLOC_ARENA_MAX=2
 Environment=SQLITE_TMPDIR=/var/lib/picket-core/tmp
-RestartPreventExitStatus=78
 UMask=0027
 
 NoNewPrivileges=yes

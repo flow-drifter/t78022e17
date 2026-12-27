@@ -498,6 +498,14 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
                         )));
                     }
                     Ok(Some(why)) => Err(anyhow::anyhow!("the backup's {why}")),
+                    // A failed read says nothing about the backup.
+                    Err(e) if e.code != crate::error::EXIT_CONFIG => {
+                        return Err(ExitError::failed(format!(
+                            "cannot read the accepted backup: {e}. The next start tries again. To give the \
+                             restore up instead, stop core, remove {} and start core",
+                            candidate.display()
+                        )));
+                    }
                     Err(e) => Err(e.into()),
                 };
                 match installed {
@@ -1250,6 +1258,45 @@ mod tests {
         write_state(dir, &st).unwrap();
         refuse_writes(dir);
         assert_eq!(at_start(dir).unwrap_err().code, 1);
+    }
+
+    /// A read of the backup's marker that failed changes nothing, before the switch and during it, and the
+    /// next start goes on.
+    #[test]
+    fn a_failed_read_of_the_candidate_marker_leaves_the_restore() {
+        for switching in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let dir = d.path();
+            let id = accepted(dir);
+            if switching {
+                let mut op = read_state(dir).unwrap().current.unwrap();
+                install::install(dir, &mut op, &mut |o| {
+                    write_op(dir, o)?;
+                    anyhow::ensure!(o.step != Some(Step::Place), "stopped");
+                    Ok(())
+                })
+                .unwrap_err();
+            }
+            let before = read_state(dir).unwrap();
+            let marker = candidate_dir(dir, &id)
+                .join(archive::DATA)
+                .join(crate::instance::MARKER);
+            let bytes = fs::read(&marker).unwrap();
+            // A folder can't be read as a file.
+            fs::remove_file(&marker).unwrap();
+            fs::create_dir(&marker).unwrap();
+            for _ in 0..2 {
+                let e = upgrade::prepare(dir).unwrap_err();
+                assert_eq!(e.code, 1, "{e}");
+                assert!(e.message.contains("cannot read the accepted backup"), "{e}");
+                assert_eq!(read_state(dir).unwrap(), before);
+            }
+            fs::remove_dir(&marker).unwrap();
+            fs::write(&marker, bytes).unwrap();
+            let at = upgrade::prepare(dir).unwrap();
+            assert_eq!(at.unconfirmed.as_deref(), Some(id.as_str()));
+            assert_eq!(file(dir, "feeds/x"), "new");
+        }
     }
 
     #[test]
