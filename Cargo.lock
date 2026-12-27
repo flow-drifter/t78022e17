@@ -2106,6 +2106,7 @@ dependencies = [
  "jiff",
  "minisign",
  "minisign-verify",
+ "miniz_oxide",
  "percent-encoding",
  "picket-api",
  "picket-bundle",

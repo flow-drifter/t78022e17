@@ -392,6 +392,36 @@ mod tests {
         assert_eq!(framed[0], TAG_STORED);
     }
 
+    /// Core compresses with zlib-rs and the edge with miniz_oxide: each reads what the other wrote.
+    #[test]
+    fn parts_of_another_deflate_implementation_are_read_and_the_other_way_round() {
+        let names: String = (0..40_000)
+            .map(|i| format!("a{}.ads{i}.example\n", i % 97))
+            .collect();
+        for raw in [
+            &b"com.example.ads com.example.ads2 com.example.ads3"[..],
+            names.as_bytes(),
+        ] {
+            let mut framed = Vec::new();
+            pack(raw, true, &mut framed).unwrap();
+            assert_eq!(framed[0], TAG_DEFLATE);
+            let mut part = Reader::new(&framed[1..framed.len() - 4]);
+            assert_eq!(part.var_usize().unwrap(), raw.len());
+            let stream = part.bytes(part.remaining()).unwrap();
+            assert_eq!(miniz_oxide::inflate::decompress_to_vec(stream).unwrap(), raw);
+
+            for level in [1, 3, 9] {
+                let mut body = vec![TAG_DEFLATE];
+                put_var(&mut body, raw.len() as u64);
+                body.extend_from_slice(&miniz_oxide::deflate::compress_to_vec(raw, level));
+                body.extend_from_slice(&crc32(&body).to_le_bytes());
+                let mut back = Vec::new();
+                unpack(&body, &mut back).unwrap();
+                assert_eq!(back, raw);
+            }
+        }
+    }
+
     #[test]
     fn a_damaged_part_fails_its_check() {
         let mut framed = Vec::new();

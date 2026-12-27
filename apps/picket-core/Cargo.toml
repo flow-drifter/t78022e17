@@ -105,7 +105,9 @@ argon2.workspace = true
 aws-lc-rs.workspace = true
 picket-release.workspace = true
 minisign-verify.workspace = true
-flate2.workspace = true
+# Core compresses a lot (lists, bundles, stored feeds): zlib-rs takes less CPU than the default. The edge
+# gains nothing from it.
+flate2 = { workspace = true, features = ["zlib-rs", "runtime_detection"] }
 # Instance backups (docs/decisions/0240-instance-backup-and-restart-recovery.md): USTAR + zstd, pure Rust.
 ruzstd.workspace = true
 # HTTPS feed downloads and provider URLs
@@ -129,6 +131,8 @@ sha1.workspace = true
 # The patterns the API document states, checked against the parsers.
 regex.workspace = true
 allocation-counter.workspace = true
+# The other implementation of DEFLATE, which the edge has.
+miniz_oxide.workspace = true
 # Let integration tests force hash collisions across worker threads.
 picket-bundle = { workspace = true, features = ["testkit"] }
 aws-sigv4.workspace = true
