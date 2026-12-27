@@ -227,16 +227,19 @@ async fn replayed(c: &Core, bundle: &'static str, head: &str, qs: &[Q]) -> Vec<S
         .unwrap()
 }
 
-/// Whether a lookup provider limited to `bundle` is asked for each of the names.
-async fn in_scope(c: &Core, bundle: &'static str, names: Vec<String>) -> Vec<bool> {
+/// Whether a lookup provider limited to `bundle` is asked for each of the names; `None`: undecided.
+async fn in_scope(c: &Core, bundle: &'static str, names: Vec<String>) -> Vec<Option<bool>> {
     let entries = c.state.entries.clone();
     let model = c.state.config.model().await.unwrap();
     c.state
         .db
         .read(move |db| {
             let hit = |n: &String| {
-                picket_core::lookups::scope::in_bundle(db, &entries, &model, bundle, n, true)
-                    .map_err(anyhow::Error::from)
+                let ask = |undecided| {
+                    picket_core::lookups::scope::in_bundle(db, &entries, &model, bundle, n, undecided)
+                };
+                let held = ask(true)?;
+                Ok((held == ask(false)?).then_some(held))
             };
             names.iter().map(hit).collect::<anyhow::Result<_>>()
         })
@@ -253,25 +256,27 @@ async fn scope_agrees(
     edge: &[String],
 ) {
     // Which of two rewrites counts depends on every rule before them. The scope check reads one name's
-    // rules and doesn't take the order the build stored, so it can answer otherwise than the edge
-    // (#2666 item 12).
-    let ordered = |i: usize| {
+    // rules and doesn't take the order the build stored, so it may be undecided there, and only there.
+    let rewrites = |i: usize| {
         let of = i * GROUPS / qs.len();
         let lines = text.iter().flat_map(|groups| &groups[of]);
-        lines.filter(|l| l.contains("dnsrewrite")).count() > 1
+        lines.filter(|l| l.contains("dnsrewrite")).count()
     };
     let mut names = Vec::new();
     let mut in_edge = Vec::new();
     for (i, (q, answer)) in qs.iter().zip(edge).enumerate() {
         let plain = q.qtype == 1 && q.client_ip.is_none() && q.ip.is_none();
-        if plain && !ordered(i) {
+        if plain {
             names.extend(q.name.clone());
-            in_edge.push(answer == "in-scope");
+            in_edge.push((answer == "in-scope", rewrites(i) > 1));
         }
     }
     let scope = in_scope(c, bundle, names.clone()).await;
-    for ((n, scope), edge) in names.iter().zip(scope).zip(in_edge) {
-        assert_eq!(scope, edge, "scope: {n}: {text:#?}");
+    for ((n, scope), (edge, may_differ)) in names.iter().zip(scope).zip(in_edge) {
+        assert!(
+            scope == Some(edge) || scope.is_none() && may_differ,
+            "scope: {n}: {scope:?}, edge {edge}: {text:#?}"
+        );
     }
 }
 

@@ -1256,11 +1256,7 @@ impl<'a> ExplainRules<'a> {
         ask: impl Fn(&picket_rules::BundleMatcher) -> picket_rules::MatchResult,
     ) -> anyhow::Result<(picket_rules::MatchResult, bool)> {
         let r = ask(&self.matcher);
-        let applied = r
-            .matches
-            .iter()
-            .filter(|m| m.role != Role::Overridden(OverriddenBy::Badfilter));
-        if self.ordered == Some(true) || !self.matcher.rewrite_order_matters(applied.map(|m| m.rule)) {
+        if self.ordered == Some(true) || !super::source::rewrite_order_decides(&self.matcher, &r) {
             return Ok((r, false));
         }
         if self.ordered.is_none() {

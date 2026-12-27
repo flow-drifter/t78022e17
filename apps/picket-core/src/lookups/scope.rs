@@ -28,7 +28,7 @@ use picket_api::edge_config::LookupAttachment;
 use picket_rules::{BundleMatcher, Outcome, QueryCtx, Rule};
 
 use crate::compiler::compile::LeftOutRules;
-use crate::compiler::source::{LocalByFeed, Row, View, cuts, matcher_by_feed};
+use crate::compiler::source::{LocalByFeed, Row, View, cuts, matcher_by_feed, rewrite_order_decides};
 use crate::compiler::spec::{self, Runs, Spec};
 use crate::compiler::store;
 use crate::config::Model;
@@ -159,7 +159,8 @@ pub fn in_forward_zone(model: &Model, profile: &ProfileDef, name: &str) -> bool 
 /// True when `name` is in `bundle` (module docs). An unknown bundle holds nothing. A bundle with more
 /// than [`MAX_PATTERNS`] pattern rules, a block bundle before its first version, or one whose
 /// published version can no longer be read (a rebuild of a feed's store ended its runs, or another
-/// compiler version built it) until its next build, can't be decided and answers `undecided`: each
+/// compiler version built it) until its next build, can't be decided and answers `undecided`. So does a
+/// name for which the order of several `$dnsrewrite` rules decides, which isn't read here. Each
 /// caller passes the answer that makes no call (a name may be in an exclude or allow bundle, and may
 /// be outside an include bundle).
 pub fn in_bundle(
@@ -274,7 +275,7 @@ pub fn in_bundle(
         client_tags: &[],
     };
     // No key rule at any suffix of the name: the patterns alone decide (the cached matcher).
-    let r = if keyed.is_empty() {
+    let (r, ordered) = if keyed.is_empty() {
         let Some(m) = &patterns.matcher else {
             return Ok(false);
         };
@@ -285,7 +286,8 @@ pub fn in_bundle(
         {
             trim(&mut q, &key, CACHED_BYTES);
         }
-        r
+        let ordered = order_decides(m, &r, name);
+        (r, ordered)
     } else {
         let mut left_out = patterns.past.left_out(spec.purpose, &keyed);
         let mut cut = patterns
@@ -301,17 +303,50 @@ pub fn in_bundle(
             keyed.into_iter().map(|r| (r.order.position, r.rule)).unzip();
         rules.extend(patterns.rules.iter().cloned());
         feeds.extend(patterns.feeds.iter());
-        matcher_by_feed(spec.purpose, rules, &feeds)
+        let m = matcher_by_feed(spec.purpose, rules, &feeds)
             .with_regex_budget(spec.pattern_budget)
             .with_rules_left_out(left_out)
             .with_cuts(cut)
-            .with_public_suffix_list(crate::psl::rules_list())
-            .match_dotted(name, &ctx)
+            .with_public_suffix_list(crate::psl::rules_list());
+        let r = m.match_dotted(name, &ctx);
+        let ordered = order_decides(&m, &r, name);
+        (r, ordered)
     };
+    if ordered {
+        return Ok(undecided);
+    }
     Ok(matches!(
         r.outcome,
         Outcome::Block | Outcome::Rewrite(_) | Outcome::HostMapping(_) | Outcome::Allow | Outcome::InScope
     ))
+}
+
+/// True when only the bundle's order of its `$dnsrewrite` rules says whether `r`, `m`'s answer for `name`,
+/// holds the name. Any rewrite that answers does, whichever it is, but one of the name to itself. And
+/// one of two different exceptions can cancel the other, so that a rewrite stays.
+fn order_decides(m: &BundleMatcher, r: &picket_rules::MatchResult, name: &str) -> bool {
+    // As the matcher reads it: a record can name it with its last dot.
+    let name = name.trim_end_matches('.');
+    let (mut exceptions, mut rewritten, mut to_itself) = (HashSet::new(), false, false);
+    for matched in &r.matches {
+        let Some(rule) = m.rules().get(matched.rule) else {
+            continue;
+        };
+        match &rule.spec.dnsrewrite {
+            Some(rewrite) if rule.is_exception() => {
+                exceptions.insert((rule.is_important(), rewrite));
+            }
+            Some(rewrite) => {
+                rewritten = true;
+                to_itself |= rewrite
+                    .cname
+                    .as_deref()
+                    .is_some_and(|to| to.eq_ignore_ascii_case(name));
+            }
+            None => {}
+        }
+    }
+    (to_itself || rewritten && exceptions.len() > 1) && rewrite_order_decides(m, r)
 }
 
 /// Each exclusion of a block bundle: the entity (`lookup_provider` or `profile`), its id, the field

@@ -151,6 +151,57 @@ async fn a_lookup_scopes_rewrites_are_ordered_too() {
     check(&c, "sb", &head, &["abc.com"], true).await;
 }
 
+/// A lookup scope can't tell which of several rewrites, or of their exceptions, comes first in the bundle.
+/// Where that decides whether the name is held, it answers what makes no lookup: a name may be in an
+/// exclusion, and may be outside an inclusion.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lookup_scope_is_undecided_where_the_order_of_rewrites_decides() {
+    let c = start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    block_bundle(&c, "xb", &["xf"]).await;
+    let rules = "@@||ads.shop.g11.test^$dnsrewrite\n\
+                 ||x.ads.shop.g11.test^$dnsrewrite=NXDOMAIN\n\
+                 @@||x.ads.shop.g11.test^$dnsrewrite=NXDOMAIN\n\
+                 ||one.test^$dnsrewrite=NXDOMAIN\n\
+                 ||lifted.test^$dnsrewrite=NXDOMAIN\n@@||lifted.test^$dnsrewrite=NXDOMAIN\n\
+                 ||two.test^$dnsrewrite=NXDOMAIN\n||two.test^$dnsrewrite=REFUSED\n\
+                 ||self.test^$dnsrewrite=self.test\n||self.test^$dnsrewrite=REFUSED\n\
+                 ||w*de.test^$dnsrewrite=NXDOMAIN\n@@||w*de.test^$dnsrewrite\n\
+                 @@||w*de.test^$dnsrewrite=NXDOMAIN\n";
+    save(&c, "xf", rules).await;
+    build(&c, "xb").await.unwrap();
+    let (entries, model) = (c.state.entries.clone(), c.state.config.model().await.unwrap());
+    let held = move |db: &rusqlite::Connection, name: &str, undecided| {
+        picket_core::lookups::scope::in_bundle(db, &entries, &model, "xb", name, undecided)
+            .map_err(anyhow::Error::from)
+    };
+    c.state
+        .db
+        .read(move |db| {
+            for (name, decided) in [
+                ("x.ads.shop.g11.test", None),
+                ("wide.test", None),
+                ("self.test", None),
+                ("self.test.", None),
+                ("two.test", Some(true)),
+                ("one.test", Some(true)),
+                ("lifted.test", Some(false)),
+                ("other.test", Some(false)),
+            ] {
+                for undecided in [true, false] {
+                    let got = held(db, name, undecided)?;
+                    assert_eq!(
+                        got,
+                        decided.unwrap_or(undecided),
+                        "{name}, {undecided} if undecided"
+                    );
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+}
+
 /// A build after a bundle's feeds are reordered can publish the version it had.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn explain_orders_rewrites_after_the_feeds_are_reordered() {
