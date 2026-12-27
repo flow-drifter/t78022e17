@@ -419,9 +419,9 @@ pub fn history_start(cursor: Option<crate::state::HistoryCursor>, now_ms: i64) -
         ),
         Some(c) if c.caught_up => {
             let from = (c.through_ms - TOPOLOGY_OVERLAP_MS).max(floor);
-            (c.resume_ms.map_or(from, |r| r.max(from)), None)
+            (c.resume_ms.map_or(from, |r| r.max(from)).min(now_ms), None)
         }
-        Some(c) => (c.through_ms, None),
+        Some(c) => (c.through_ms.min(now_ms), None),
     }
 }
 
@@ -808,6 +808,45 @@ mod tests {
             through_ms,
             caught_up: true,
             resume_ms: None,
+        }
+    }
+
+    /// Two hours, two days, a year: a history end stored while the clock was ahead holds no later
+    /// read back, and the first right one replaces it.
+    #[test]
+    fn a_history_end_ahead_of_the_clock_is_read_again() {
+        use crate::state::{HistoryCursor, TopologyCursor};
+        let hour = 3_600_000;
+        let now = 1_800_000_000_000;
+        for ahead in [2 * hour, 48 * hour, 8760 * hour] {
+            for caught_up in [true, false] {
+                let wrong = HistoryCursor {
+                    through_ms: now + ahead,
+                    caught_up,
+                    resume_ms: None,
+                };
+                let mut c = None;
+                TopologyCursor::advance(&mut c, "g", "s", complete(now));
+                assert!(!TopologyCursor::forget_ahead(&mut c, now), "a right one stays");
+                TopologyCursor::advance(&mut c, "g", "s", wrong);
+                let t = now + 60_000;
+                assert!(TopologyCursor::forget_ahead(&mut c, t), "{ahead}");
+                let stored = TopologyCursor::get(c.as_ref(), "g", "s");
+                assert_eq!(history_start(stored, t), (t - TOPOLOGY_BACKFILL_MS, None));
+                TopologyCursor::advance(&mut c, "g", "s", complete(t));
+                assert_eq!(TopologyCursor::get(c.as_ref(), "g", "s"), Some(complete(t)));
+            }
+        }
+        // A step within the overlap: nothing is read twice for it, and no read starts after now.
+        for caught_up in [true, false] {
+            let near = HistoryCursor {
+                through_ms: now + 60_000,
+                caught_up,
+                resume_ms: None,
+            };
+            assert!(!near.ahead(now));
+            let from = history_start(Some(near), now).0;
+            assert!((now - TOPOLOGY_OVERLAP_MS..=now).contains(&from), "{from}");
         }
     }
 

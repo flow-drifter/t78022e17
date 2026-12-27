@@ -157,11 +157,28 @@ pub struct TopologyCursor {
     pub sites: std::collections::BTreeMap<String, HistoryCursor>,
 }
 
+impl HistoryCursor {
+    /// Whether it was read while the clock was ahead: it ends later than `now_ms`, by more than
+    /// the next read overlaps it.
+    pub fn ahead(&self, now_ms: i64) -> bool {
+        self.through_ms.saturating_sub(now_ms) > picket_api::unifi::TOPOLOGY_OVERLAP_MS
+    }
+}
+
 impl TopologyCursor {
     /// `site`'s cursor under `generation`; none under another generation.
     pub fn get(c: Option<&Self>, generation: &str, site: &str) -> Option<HistoryCursor> {
         c.filter(|c| c.generation == generation)
             .and_then(|c| c.sites.get(site).copied())
+    }
+
+    /// Forgets each cursor [ahead](HistoryCursor::ahead) of the synchronised clock, `now_ms`:
+    /// it doesn't say what was read, and no later read would replace it. Whether there was one.
+    pub fn forget_ahead(c: &mut Option<Self>, now_ms: i64) -> bool {
+        let Some(c) = c else { return false };
+        let had = c.sites.len();
+        c.sites.retain(|_, v| !v.ahead(now_ms));
+        c.sites.len() < had
     }
 
     /// Moves `site`'s cursor under `generation` to `to` (never back: one short of its end is

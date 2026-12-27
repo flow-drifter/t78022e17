@@ -2259,10 +2259,16 @@ impl Worker {
     /// The site's topology batch from a complete read (module docs of [`topology`]), with what
     /// core's acknowledgement moves; and whether the site's port timeline could be read.
     async fn topology_batches(&mut self, client: &ControllerClient, inv: &Inventory) -> (Vec<Batch>, bool) {
-        let cursors = self.edge.state.get().unifi_topology_cursor.clone();
+        let mut cursors = self.edge.state.get().unifi_topology_cursor.clone();
         let generation = inv.generation.as_str();
         let at_ms = inv.observed_at.as_millisecond();
         let now_ms = jiff::Timestamp::now().as_millisecond().max(at_ms);
+        if self.edge.clock.synced() && crate::state::TopologyCursor::forget_ahead(&mut cursors, now_ms) {
+            self.save_state(move |s| {
+                crate::state::TopologyCursor::forget_ahead(&mut s.unifi_topology_cursor, now_ms);
+            })
+            .await;
+        }
         let mut supported = inv.site.is_some();
         let mut out = Vec::new();
         // History is optional. A slow controller must not delay a completed inventory
