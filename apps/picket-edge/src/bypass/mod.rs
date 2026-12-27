@@ -2371,10 +2371,11 @@ impl Bypass {
             return Some(Ok(None));
         }
         let expires = Timestamp::from_second(g.expires_at).ok().filter(|t| *t > now)?;
+        // Core's clock may have been ahead when it was asked for.
+        let expires = expires.min(ends_by(now, g.duration_s));
+        let named = !g.id.is_empty() && g.id.len() <= 64 && WireName::from_text(&g.target).is_ok();
         let src = match g.source_addr.parse::<IpAddr>() {
-            Ok(ip) if !g.id.is_empty() && g.id.len() <= 64 && WireName::from_text(&g.target).is_ok() => {
-                ip.to_canonical()
-            }
+            Ok(ip) if named && g.duration_s > 0 => ip.to_canonical(),
             _ => return Some(Err("invalid")),
         };
         // By its MAC, as stored allows are kept: another device may have the address by now.
@@ -10129,6 +10130,7 @@ pub(crate) mod tests {
             profile: Some("lan".into()),
             block_time: Some(now - 5),
             expires_at: now + 1800,
+            duration_s: 1800,
         };
 
         let err = bypass
@@ -11001,6 +11003,7 @@ pub(crate) mod tests {
             profile: Some(profile.into()),
             block_time: Some(now - 5),
             expires_at: now + 1800,
+            duration_s: 1800,
             ..Default::default()
         };
         let (_dir, edge, bypass) = overlapping_networks();
@@ -11045,6 +11048,44 @@ pub(crate) mod tests {
         }
     }
 
+    /// An allow lasts no longer than it was asked for, though core's clock was hours ahead then: made at
+    /// once, or later when its device is back. One made late with right clocks keeps its end.
+    #[tokio::test]
+    async fn a_grant_lasts_no_longer_than_it_was_asked_for() {
+        use picket_api::edge_config::GrantedAllow;
+        let mac = crate::neighbours::parse_mac("aa:bb:cc:dd:ee:21").unwrap();
+        let src: IpAddr = "192.168.1.10".parse().unwrap();
+        for (what, away, left) in [
+            ("ahead", false, 10 * 3600 + 900),
+            ("ahead, the device away at first", true, 10 * 3600 + 900),
+            ("right", false, 900),
+            ("right, made after ten of its minutes", true, 300),
+        ] {
+            let (_dir, edge, bypass) = overlapping_networks();
+            let from = Timestamp::now().as_second();
+            let g = GrantedAllow {
+                id: "g-000000000001".into(),
+                source_addr: src.to_string(),
+                device: Some(crate::neighbours::format_mac(&mac)),
+                target: "ads.example".into(),
+                profile: Some("lan".into()),
+                expires_at: from + left,
+                duration_s: 900,
+                ..Default::default()
+            };
+            if away {
+                let done = bypass.grant(&edge, std::slice::from_ref(&g), None).await.unwrap();
+                assert!(done.is_empty() && edge.allows.list().is_empty(), "{what}");
+            }
+            edge.neighbours.replace_on(&[(src, mac, 2)]);
+            bypass.grant(&edge, &[g], None).await.unwrap();
+            let to = Timestamp::now().as_second();
+            let end = edge.allows.list()[0].expires_at.as_second();
+            let want = (from + left).min(from + 900)..=(from + left).min(to + 900);
+            assert!(want.contains(&end), "{what}: {end} not in {want:?}");
+        }
+    }
+
     #[tokio::test]
     async fn grant_lifts_block_for_link_local_and_overlapping_subnet_using_recorded_link() {
         use picket_api::edge_config::GrantedAllow;
@@ -11073,6 +11114,7 @@ pub(crate) mod tests {
             profile: Some("lan".into()),
             block_time: Some(now - 5),
             expires_at: now + 1800,
+            duration_s: 1800,
         };
         let g_overlap = GrantedAllow {
             id: "g-000000000011".into(),
@@ -11085,6 +11127,7 @@ pub(crate) mod tests {
             profile: Some("guest".into()),
             block_time: Some(now - 5),
             expires_at: now + 1800,
+            duration_s: 1800,
         };
         let g_no_link = GrantedAllow {
             id: "g-000000000012".into(),
@@ -11097,6 +11140,7 @@ pub(crate) mod tests {
             profile: Some("lan".into()),
             block_time: Some(now - 5),
             expires_at: now + 1800,
+            duration_s: 1800,
         };
 
         let res = bypass
@@ -11462,6 +11506,7 @@ pub(crate) mod tests {
                 target: a.target.clone(),
                 profile: a.profile.clone(),
                 expires_at: a.expires_at.as_second(),
+                duration_s: 1800,
                 ..Default::default()
             };
             bypass.grant(&edge, &[g], None).await.unwrap();

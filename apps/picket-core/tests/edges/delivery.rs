@@ -1659,6 +1659,7 @@ async fn revoke_capacity_is_atomic_and_a_full_list_fits_the_manifest() {
             device: Some("d".repeat(128)),
             block_id: Some("0".repeat(64)),
             profile: Some("p".repeat(63)),
+            duration_s: u64::MAX,
             ..Default::default()
         })
         .collect();

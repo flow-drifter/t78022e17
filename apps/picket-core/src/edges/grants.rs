@@ -375,7 +375,8 @@ pub async fn create(
                     "configuration changed while authorising this temporary allow; retry".into(),
                 ));
             }
-            // The edge ends the allow at a time of core's clock, however far ahead that is.
+            // The end is a time of core's clock: with one that is behind, the edge ends the allow early or
+            // doesn't make it.
             if !clock.synced() {
                 return Err(CoreError::Unavailable(
                     "core's clock isn't synchronised yet, so it can't tell when a temporary allow \
@@ -502,13 +503,19 @@ fn unix(ts: &str) -> Option<i64> {
 pub fn listed(c: &rusqlite::Connection, edge: &str, now: &str) -> rusqlite::Result<Vec<GrantedAllow>> {
     let mut st = c.prepare(&format!(
         "SELECT g.grant_id, g.client, g.link, g.device, g.target, g.subdomains, g.block_id, g.profile, g.block_time,
-                g.expires_at
+                g.expires_at, g.requested_at
          FROM edge_grants g WHERE g.edge_id = ?1 AND {} ORDER BY g.requested_at, g.grant_id LIMIT ?3",
         LISTED_SQL.replace("?now", "?2")
     ))?;
     let rows = st.query_map(
         params![edge, now, crate::util::sat_i64(MAX_GRANTED_ALLOWS)],
         |r| {
+            let ends = crate::util::parse_ts(&r.get::<_, String>(9)?);
+            // Both by one clock, so right also where that was ahead.
+            let asked = crate::util::parse_ts(&r.get::<_, String>(10)?);
+            let duration = ends
+                .zip(asked)
+                .map(|(to, from)| to.duration_since(from).as_secs());
             Ok(GrantedAllow {
                 id: r.get(0)?,
                 source_addr: r.get(1)?,
@@ -522,7 +529,8 @@ pub fn listed(c: &rusqlite::Connection, edge: &str, now: &str) -> rusqlite::Resu
                 block_id: r.get(6)?,
                 profile: r.get(7)?,
                 block_time: r.get::<_, Option<String>>(8)?.as_deref().and_then(unix),
-                expires_at: unix(&r.get::<_, String>(9)?).unwrap_or(0),
+                expires_at: ends.map_or(0, |t| t.as_second()),
+                duration_s: duration.and_then(|s| u64::try_from(s).ok()).unwrap_or(0),
             })
         },
     )?;

@@ -1838,10 +1838,11 @@ async fn refused_temporary_allow_grants_raise_correlated_alerts_without_duplicat
     assert_eq!(grant_of(g3.clone()).await["alert_id"], json!(alert3_id));
 }
 
-/// An allow asked for in a moment in which core's clock ran ahead still waits for its edge once the clock is
-/// right, though nothing had looked at the clock in between.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_allow_asked_for_with_the_clock_ahead_waits_once_it_is_right() {
+/// A core whose clock was `step` ahead at the moment in which an allow for 10 minutes was asked for, and
+/// is right again.
+async fn asked_with_the_clock_ahead(
+    step: jiff::SignedDuration,
+) -> (picket_core::clock::ManualTime, common::logs::Setup) {
     let time = picket_core::clock::ManualTime::new();
     let s = common::logs::Setup::new_at(None, &time).await;
     let c = &s.c;
@@ -1860,7 +1861,6 @@ async fn an_allow_asked_for_with_the_clock_ahead_waits_once_it_is_right() {
     let profile = json!({"id": "p1", "name": "p1", "block": ["b1"], "trial_bundles": ["trial-b"],
         "ttl": {"min": 30, "max": 120}, "temporary_allows": {"self_service": true, "max_duration": "1h"}});
     common::bundles::put_entity(c, "profiles", "p1", profile).await;
-    let step = jiff::SignedDuration::from_mins(2);
     time.step_wall(step);
     let r = ui(c, Method::POST, &format!("/edges/{}/allows", s.edge.id))
         .json(&json!({"record": record, "duration_s": 600}))
@@ -1869,11 +1869,58 @@ async fn an_allow_asked_for_with_the_clock_ahead_waits_once_it_is_right() {
         .unwrap();
     assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
     time.step_wall(-step);
+    (time, s)
+}
+
+/// An allow asked for in a moment in which core's clock ran ahead still waits for its edge once the clock is
+/// right, though nothing had looked at the clock in between.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_allow_asked_for_with_the_clock_ahead_waits_once_it_is_right() {
+    let (time, s) = asked_with_the_clock_ahead(jiff::SignedDuration::from_mins(2)).await;
+    let c = &s.c;
     for (after, state) in [(0, "requested"), (599, "requested"), (122, "expired")] {
         time.advance(std::time::Duration::from_secs(after));
         picket_core::edges::status::watch_once(&c.state).await.unwrap();
         let (_, list) = get(c, "/allow-grants").await;
         assert_eq!(list["items"][0]["state"], state, "{after}: {list}");
+    }
+}
+
+/// The edge is told how long an allow was asked for, whatever core's clock said then, and core shows the
+/// end that the edge gave it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_allow_asked_for_with_the_clock_ahead_ends_when_its_edge_says() {
+    use common::edge::{heartbeat, hello, send};
+    for hours in [0, 10] {
+        let (time, s) = asked_with_the_clock_ahead(jiff::SignedDuration::from_hours(hours)).await;
+        let c = &s.c;
+        c.state.edges.publisher.render(&c.state, None).await.unwrap();
+        let (_, _, manifest) = s.edge.manifest(None).await;
+        let sent = &manifest["requests"]["granted_allows"][0];
+        assert_eq!(sent["duration_s"], 600, "{hours}: {sent}");
+        let ahead = sent["expires_at"].as_i64().unwrap() - time.now().as_second();
+        assert_eq!((ahead + 1800) / 3600, hours, "{sent}");
+
+        let id = sent["id"].as_str().unwrap();
+        let end = time.now() + jiff::SignedDuration::from_secs(600);
+        s.post(vec![
+            json!({"t": "allow", "ts": picket_core::util::ts(&time.now()), "boot": "b1", "seq": 9,
+            "action": "created", "allow_id": id, "source_addr": "192.0.2.10", "kind": "dns",
+            "target": "ads.example", "expires_at": picket_core::util::ts(&end), "via": "core"}),
+        ])
+        .await;
+        let (mut ws, _) = s.edge.session(hello("b1")).await;
+        let mut hb = heartbeat("b1", time.now(), 3000, 0);
+        hb["applied"] = json!({"grants": {id: "made"}});
+        send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+        let grant = || async { get(c, "/allow-grants").await.1["items"][0].clone() };
+        until("the allow made", || async { grant().await["state"] == "made" }).await;
+        let g = grant().await;
+        assert_eq!(g["allow_state"], "active", "{hours}: {g}");
+        assert_eq!(g["allow_expires_at"], picket_core::util::ts(&end), "{hours}: {g}");
+        time.advance(std::time::Duration::from_secs(601));
+        let g = grant().await;
+        assert_eq!(g["allow_state"], "expired", "{hours}: {g}");
     }
 }
 
