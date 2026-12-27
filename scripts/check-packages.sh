@@ -1471,6 +1471,50 @@ core_lifecycle() {
 	check "reinstall over kept data: sign in with initial password" sign_in https://127.0.0.1:8443 /var/lib/picket-core/initial-password
 	check "reinstall over kept data: lists and serves both browser extension builds" \
 		verify_served_browser_extensions https://127.0.0.1:8443 https://127.0.0.1:8444 "$work/cookies" "$out/extension" "$v"
+
+	# init on a directory its user can't write to yet, in place of a disk that fails for a while.
+	new_data_dir root
+	as_root systemctl start picket-core.service
+	check "init fails: core finds no instance" wait_unit picket-core.service ExecMainStatus 78
+	check "init fails: it is tried again" wait_unit picket-core-init.service NRestarts '[1-9][0-9]*'
+	as_root systemctl stop picket-core.service
+	check "stopping core ends init's tries" wait_unit picket-core-init.service ActiveState 'inactive|failed'
+	as_root systemctl start picket-core.service
+	as_root chown picket-core:picket-core /var/lib/picket-core
+	check "init works again: it starts core" wait_core 60
+	# A directory that holds something else.
+	new_data_dir picket-core
+	as_root touch /var/lib/picket-core/something-else
+	as_root systemctl start picket-core.service
+	check "init refuses: core finds no instance" wait_unit picket-core.service ExecMainStatus 78
+	check "init refuses: exit 78" wait_unit picket-core-init.service ExecMainStatus 78
+	sleep 7
+	check "init refuses: neither is started again" sh -c "
+		systemctl is-failed --quiet picket-core.service && systemctl is-failed --quiet picket-core-init.service &&
+		[ \"\$(systemctl show -P NRestarts picket-core-init.service)\" = 0 ]"
+}
+
+# Stops core and puts an empty data directory of this owner in place of the one there.
+new_data_dir() { # owner
+	data_owner=$1
+	as_root systemctl stop picket-core.service picket-core-init.service
+	as_root systemctl reset-failed picket-core.service picket-core-init.service 2>/dev/null || true
+	as_root rm -rf /var/lib/picket-core
+	as_root install -d -o "$data_owner" -g "$data_owner" -m 0755 /var/lib/picket-core
+}
+
+wait_unit() { # unit, property, the value it takes within 30 s (an extended regular expression)
+	waited_unit=$1
+	waited_property=$2
+	waited_value=$3
+	i=0
+	while [ "$i" -lt 30 ]; do
+		if systemctl show -P "$waited_property" "$waited_unit" | grep -Eqx "$waited_value"; then return 0; fi
+		i=$((i + 1))
+		sleep 1
+	done
+	systemctl show "$waited_unit" >&2
+	return 1
 }
 
 # --- D: edge install -----------------------------------------------------------------------------

@@ -168,8 +168,14 @@ pub const INIT_STEPS: &[InitStep] = &[
     InitStep::MarkerWritten,
 ];
 
+/// A failure of `init` that another try may not meet: its service tries again.
 fn fail(msg: impl Into<String>) -> ExitError {
-    ExitError::new(1, msg)
+    ExitError::failed(msg)
+}
+
+/// A refusal of `init`, for what it was asked or what the directory holds: its service doesn't try again.
+fn refuse(msg: impl Into<String>) -> ExitError {
+    ExitError::config(msg)
 }
 
 fn validate_init_settings(opts: &InitOptions) -> Result<crate::settings::Settings, ExitError> {
@@ -179,7 +185,7 @@ fn validate_init_settings(opts: &InitOptions) -> Result<crate::settings::Setting
     }
     if let Some(addresses) = &opts.web_addresses {
         settings.web.addresses = crate::settings::normalize_web_addresses(addresses)
-            .map_err(|e| fail(format!("--web-addresses: {e}")))?;
+            .map_err(|e| refuse(format!("--web-addresses: {e}")))?;
     }
     if let Some(p) = opts.downloads_port {
         settings.downloads.port = p;
@@ -192,12 +198,13 @@ fn validate_init_settings(opts: &InitOptions) -> Result<crate::settings::Setting
         settings.edge_api.port = p;
     }
     if let Some(z) = &opts.lanca_zones {
-        settings.lanca.zones = lanca::normalize_zones(z).map_err(|e| fail(format!("--lanca-zones: {e}")))?;
+        settings.lanca.zones =
+            lanca::normalize_zones(z).map_err(|e| refuse(format!("--lanca-zones: {e}")))?;
         settings.edge_dns.name = crate::settings::EdgeDnsSettings::default_name(&settings.lanca.zones);
     }
     let issues = crate::settings::validate(&settings);
     if let Some((k, m)) = issues.first() {
-        return Err(fail(format!("{k}: {m}")));
+        return Err(refuse(format!("{k}: {m}")));
     }
     Ok(settings)
 }
@@ -205,7 +212,7 @@ fn validate_init_settings(opts: &InitOptions) -> Result<crate::settings::Setting
 fn ensure_init_dir(dir: &Path) -> Result<(), ExitError> {
     match fs::metadata(dir) {
         Ok(m) if m.is_dir() => Ok(()),
-        Ok(_) => Err(fail(format!("{} is not a directory", dir.display()))),
+        Ok(_) => Err(refuse(format!("{} is not a directory", dir.display()))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             fs::create_dir_all(dir).map_err(|e| fail(format!("cannot create {}: {e}", dir.display())))?;
             // 0750, whatever the umask (storage.md §2); an existing directory keeps its mode.
@@ -226,43 +233,39 @@ struct PreparedInitDir {
 
 fn prepare_init_contents(dir: &Path) -> Result<PreparedInitDir, ExitError> {
     // What's there?
+    let cannot_read = |e: std::io::Error| fail(format!("cannot read {}: {e}", dir.display()));
     let mut entries: Vec<String> = fs::read_dir(dir)
-        .map_err(|e| fail(format!("cannot read {}: {e}", dir.display())))?
-        .filter_map(Result::ok)
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
+        .map_err(cannot_read)?
+        .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<_>>()
+        .map_err(cannot_read)?;
     entries.sort();
     if entries.iter().any(|e| e == MARKER) {
-        return Err(fail(format!(
+        return Err(refuse(format!(
             "{} already holds a picket-core instance ({MARKER}); nothing was changed",
             dir.display()
         )));
     }
     let interrupted = entries.iter().any(|e| e == INIT_FILE);
     let prev_state: Option<InitState> = if interrupted {
-        fs::read(dir.join(INIT_FILE))
-            .ok()
-            .and_then(|b| serde_json::from_slice(&b).ok())
+        let bytes = fs::read(dir.join(INIT_FILE)).map_err(cannot_read)?;
+        serde_json::from_slice(&bytes).ok()
     } else {
         None
     };
-    let is_dir = |name: &str| {
-        fs::symlink_metadata(dir.join(name))
-            .map(|m| m.is_dir())
-            .unwrap_or(false)
-    };
-    let refused: Vec<&String> = entries
-        .iter()
-        .filter(|e| {
-            let allowed = (e.as_str() == "lost+found" && is_dir(e))
-                || (e.as_str() == identity::IDENTITY_DIR && is_dir(e))
-                || e.as_str() == INIT_FILE
-                || (interrupted && (INIT_CREATES.contains(&e.as_str()) || is_init_temp(e)));
-            !allowed
-        })
-        .collect();
+    let mut refused = Vec::new();
+    for e in &entries {
+        let allowed = if matches!(e.as_str(), "lost+found" | identity::IDENTITY_DIR) {
+            fs::symlink_metadata(dir.join(e)).map_err(cannot_read)?.is_dir()
+        } else {
+            e == INIT_FILE || (interrupted && (INIT_CREATES.contains(&e.as_str()) || is_init_temp(e)))
+        };
+        if !allowed {
+            refused.push(e);
+        }
+    }
     if !refused.is_empty() {
-        return Err(fail(format!(
+        return Err(refuse(format!(
             "{} is not empty: it holds {}; init accepts only an empty directory (or lost+found, a pre-placed \
              identity/, or an interrupted init's {INIT_FILE}); nothing was changed",
             dir.display(),
@@ -280,8 +283,8 @@ fn prepare_init_contents(dir: &Path) -> Result<PreparedInitDir, ExitError> {
     let id_dir = identity::identity_dir(dir);
     let id_present = match fs::metadata(&id_dir) {
         Ok(m) if m.is_dir() => fs::read_dir(&id_dir)
+            .and_then(|mut entries| entries.next().transpose())
             .map_err(|e| fail(format!("cannot read {}: {e}", id_dir.display())))?
-            .next()
             .is_some(),
         Ok(_) => false,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
@@ -294,7 +297,12 @@ fn prepare_init_contents(dir: &Path) -> Result<PreparedInitDir, ExitError> {
     };
     if preplaced {
         identity::check_preplaced(&id_dir).map_err(|e| {
-            fail(format!(
+            // Text that isn't UTF-8 is in the file, not a failed read.
+            let unread = e
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() != std::io::ErrorKind::InvalidData);
+            let end = if unread { fail } else { refuse };
+            end(format!(
                 "the pre-placed {} is unusable ({e:#}); it needs core.key (Ed25519), with or without its core.crt; nothing was changed",
                 id_dir.display()
             ))
@@ -416,8 +424,10 @@ pub fn init(opts: &InitOptions) -> Result<InitOutcome, ExitError> {
     #[cfg(feature = "testkit")]
     opts.stop_at(InitStep::MarkerWritten)?;
 
-    // 9. Done: the init file goes.
-    fs::remove_file(dir.join(INIT_FILE)).map_err(|e| io(e.into()))?;
+    // 9. Done: the init file goes. The instance is complete without that too, and `run` removes it.
+    if let Err(e) = fs::remove_file(dir.join(INIT_FILE)) {
+        tracing::warn!("cannot remove {INIT_FILE}: {e}");
+    }
     crate::util::fsync_dir(dir).map_err(io)?;
 
     Ok(InitOutcome {
@@ -657,6 +667,23 @@ mod tests {
         let file = d.path().join("file");
         fs::write(&file, "x").unwrap();
         assert_eq!(schema::check_core(&file).unwrap_err().code, 1);
+    }
+
+    /// `init`'s service tries again after a failed read, which says nothing about what the directory
+    /// holds: here a name it can't look into, for a file an interrupted `init` left.
+    #[test]
+    fn a_failed_read_lets_init_be_tried_again() {
+        let d = tempfile::tempdir().unwrap();
+        fs::create_dir(d.path().join(INIT_FILE)).unwrap();
+        fs::write(d.path().join("core.db"), "x").unwrap();
+        assert_eq!(init(&opts(d.path())).unwrap_err().code, 1);
+        assert_eq!(fs::read(d.path().join("core.db")).unwrap(), b"x");
+        let zones = Some(vec!["not a zone".into()]);
+        let refused = init(&InitOptions {
+            lanca_zones: zones,
+            ..opts(d.path())
+        });
+        assert_eq!(refused.unwrap_err().code, crate::error::EXIT_CONFIG);
     }
 
     #[test]

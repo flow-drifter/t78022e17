@@ -156,7 +156,7 @@ fn refusals_name_what_they_found_and_change_nothing() {
         setup(d.path());
         let before = listing(d.path());
         let o = run_init(d.path(), w, e);
-        assert_ne!(o.status.code(), Some(0), "{name}");
+        assert_eq!(o.status.code(), Some(78), "{name}: not tried again");
         assert!(stderr(&o).contains(name), "{name}: {}", stderr(&o));
         assert_eq!(listing(d.path()), before, "{name}: nothing changed");
     }
@@ -165,7 +165,7 @@ fn refusals_name_what_they_found_and_change_nothing() {
     fs::create_dir(d.path().join("identity")).unwrap();
     fs::write(d.path().join("identity/core.key"), b"garbage").unwrap();
     let o = run_init(d.path(), w, e);
-    assert_ne!(o.status.code(), Some(0));
+    assert_eq!(o.status.code(), Some(78));
     assert!(stderr(&o).contains("identity"));
     assert_eq!(listing(d.path()), vec!["identity"]);
     // A complete instance (marker included) is refused.
@@ -174,7 +174,7 @@ fn refusals_name_what_they_found_and_change_nothing() {
     let before = listing(d.path());
     let core_db = fs::read(d.path().join("core.db")).unwrap();
     let o = run_init(d.path(), w, e);
-    assert_ne!(o.status.code(), Some(0));
+    assert_eq!(o.status.code(), Some(78));
     assert!(stderr(&o).contains(MARKER));
     assert_eq!(listing(d.path()), before);
     assert_eq!(fs::read(d.path().join("core.db")).unwrap(), core_db);
