@@ -31,6 +31,8 @@ rules:
       - pattern-not-inside: crate::fsutil::blocking(...)
       - pattern-not-inside: Self::blocking(...)
       - pattern-not-inside: self.blocking(...)
+      # Work for the edge's `Storage::on_disk`, which runs it in a blocking thread.
+      - pattern-not-inside: "move |$TURN: &Turn| $WORK"
       # On the database's own threads.
       - pattern-not-inside: $S.db.write(...)
       - pattern-not-inside: $S.db.read(...)

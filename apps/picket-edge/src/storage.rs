@@ -565,6 +565,10 @@ pub struct Storage {
     checking: Arc<tokio::sync::Mutex<()>>,
     /// That thread is past the checks and counts the files on the drive.
     counting: std::sync::atomic::AtomicBool,
+    /// Work on the SSD's files that nobody waits for any more.
+    pub(crate) given_up: std::sync::Mutex<crate::ssd_jobs::GivenUp>,
+    /// The SSD's room at its last check: asking a drive that hangs would hold the caller.
+    ssd_use: std::sync::Mutex<DiskUse>,
     #[cfg(feature = "testkit")]
     check_override: std::sync::Mutex<Option<SsdCheckFn>>,
     /// Why the diagnostic writer's lines go to stderr, as it last said ([`crate::diag_log::Target::off_ssd`]).
@@ -611,6 +615,8 @@ impl Storage {
             check_limit: std::sync::Mutex::new(CHECK_LIMIT),
             checking: Arc::default(),
             counting: std::sync::atomic::AtomicBool::new(false),
+            given_up: Default::default(),
+            ssd_use: Default::default(),
             #[cfg(feature = "testkit")]
             check_override: std::sync::Mutex::new(None),
             diag_failure: std::sync::Mutex::new(None),
@@ -732,7 +738,7 @@ impl Storage {
         if self.checker.is_none() {
             return;
         }
-        let limit = *self.check_limit.lock().unwrap_or_else(PoisonError::into_inner);
+        let limit = self.check_limit();
         let (tx, checked) = tokio::sync::oneshot::channel();
         let me = Arc::clone(self);
         let run = async move {
@@ -776,17 +782,31 @@ impl Storage {
     fn checked(&self) -> SsdState {
         match self.checker.as_ref().map(|c| self.run_checks(c)) {
             None => SsdState::NotConfigured,
-            Some(Ok(())) => SsdState::Passing,
+            Some(Ok(())) => {
+                self.look_at_room();
+                SsdState::Passing
+            }
             Some(Err(f)) => SsdState::Failing(f),
         }
     }
 
-    fn publish_check(&self, st: SsdState) {
+    fn look_at_room(&self) {
+        if let Some(s) = &self.ssd {
+            *self.ssd_use.lock().unwrap_or_else(PoisonError::into_inner) = fs_use(&s.root);
+        }
+    }
+
+    /// The longest an SSD check may take ([`CHECK_LIMIT`]).
+    pub(crate) fn check_limit(&self) -> Duration {
+        *self.check_limit.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn publish_check(&self, st: SsdState) {
         if st == SsdState::NotConfigured {
             return;
         }
         self.last_check.store(Arc::new(Some(Instant::now())));
-        self.apply(st);
+        let st = self.apply(st);
         if st != SsdState::Passing {
             // The spool's writes to `data_dir` are the SSD's failure now. Every check, not only
             // on the change: a fallback that raced it may have set the condition after.
@@ -877,7 +897,9 @@ impl Storage {
     }
 
     /// Publishes a check result: the condition, the state, and what follows a change.
-    fn apply(&self, st: SsdState) {
+    /// A drive that passes while work that was given up may still write there counts as `stalled`; the
+    /// work asks for another check when it ends. Returns the state.
+    fn apply(&self, st: SsdState) -> SsdState {
         let prev = self.ssd_state();
         if st == SsdState::Passing && prev != st {
             let first = !self.ever_passed.swap(true, Relaxed);
@@ -893,6 +915,13 @@ impl Storage {
                 self.recount_ssd();
             }
         }
+        // Held until the state is out, so that work can't be given up in between.
+        let given_up = self.given_up();
+        let st = if st == SsdState::Passing && given_up.jobs > 0 {
+            SsdState::Failing(SsdFailure::Stalled)
+        } else {
+            st
+        };
         self.place().0.ssd(st == SsdState::Passing, Instant::now());
         if prev != st {
             match st {
@@ -904,6 +933,7 @@ impl Storage {
             }
             self.state.send_replace(st);
         }
+        st
     }
 
     /// Recounts Picket's disk use (at start, then periodically to correct drift).
@@ -947,7 +977,7 @@ impl Storage {
                 used: counted.then(|| self.disk.get(Loc::DataDir)),
                 ..fs_use(&self.data.root)
             }),
-            ssd_dir: self.ssd.as_ref().map(|s| DiskUse {
+            ssd_dir: self.ssd.as_ref().map(|_| DiskUse {
                 // The parts' sum, from the same reading as `ssd_parts`.
                 used: parts.map(|p| {
                     p.bundles
@@ -956,7 +986,7 @@ impl Storage {
                         .saturating_add(p.logs)
                 }),
                 ..if self.ssd_passing() {
-                    fs_use(&s.root)
+                    *self.ssd_use.lock().unwrap_or_else(PoisonError::into_inner)
                 } else {
                     DiskUse::default()
                 }
@@ -1692,6 +1722,7 @@ mod tests {
         assert!(s.disk.get(Loc::Ssd) >= 20_000);
         // The heartbeat splits the total by part and gives each file system's floor.
         s.recount();
+        s.look_at_room();
         let disk = s.disk_snapshot();
         let ssd = disk.ssd_dir.unwrap();
         let parts = disk.ssd_parts.unwrap();

@@ -1786,66 +1786,19 @@ async fn downloads_verify_blake3_and_size_and_csr_posts() {
         s.objects.insert(format!("blobs/{good_id}"), good.clone());
         s.objects.insert(format!("blobs/{bad_id}"), good.clone());
     });
-    let dir = d.data.join("bundles");
-    std::fs::create_dir_all(&dir).unwrap();
-    let (send, charge) = tokio::sync::oneshot::channel();
-    let p = client
-        .download_object(
-            &format!("blobs/{good_id}"),
-            &dir,
-            &good_id,
-            1 << 20,
-            &|_| Ok(()),
-            move |delta| {
-                send.send((std::thread::current().id(), delta)).unwrap();
-            },
-        )
-        .await
-        .unwrap();
-    assert_eq!(std::fs::read(&p).unwrap(), good);
-    let (installer, delta) = charge.await.unwrap();
-    assert_ne!(installer, std::thread::current().id());
-    assert_eq!(
-        delta,
-        picket_edge::fsutil::allocated_bytes(&std::fs::metadata(&p).unwrap()) as i64
-    );
-    let e = client
-        .download_object(
-            &format!("blobs/{bad_id}"),
-            &dir,
-            &bad_id,
-            1 << 20,
-            &|_| Ok(()),
-            |_| {},
-        )
-        .await
-        .unwrap_err();
+    let download = async |id: &str, max: u64| {
+        let mut out = Vec::new();
+        let key = format!("blobs/{id}");
+        let object = client.object(&key, id, max).await?;
+        object.stream(&mut out).await.map(|()| out)
+    };
+    assert_eq!(download(&good_id, 1 << 20).await.unwrap(), good);
+    let e = download(&bad_id, 1 << 20).await.unwrap_err();
     assert!(e.to_string().contains("blake3"), "{e}");
-    let e = client
-        .download_object(
-            &format!("blobs/{good_id}"),
-            &dir,
-            &good_id,
-            1000,
-            &|_| Ok(()),
-            |_| {},
-        )
-        .await
-        .unwrap_err();
+    let e = download(&good_id, 1000).await.unwrap_err();
     assert!(e.to_string().contains("over"), "{e}");
-    let names: Vec<String> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|e| e.unwrap().file_name().into_string().unwrap())
-        .collect();
-    assert_eq!(
-        names,
-        vec![good_id.clone()],
-        "no temporary file or bad blob left behind"
-    );
     assert!(matches!(
-        client
-            .download_object("blobs/missing", &dir, &good_id, 1 << 20, &|_| Ok(()), |_| {})
-            .await,
+        download(&picket_api::ids::object_id(b"missing"), 1 << 20).await,
         Err(picket_edge::core_client::ClientError::NotFound)
     ));
     assert!(client.get_object("../etc/passwd", None, 10).await.is_err());

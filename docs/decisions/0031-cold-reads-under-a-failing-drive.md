@@ -142,6 +142,35 @@ too. Rejected: keeping all bundle files there always.
 thread in the kernel. After 20 s the SSD fails as `stalled`; one that wakes up takes 15 s at most. No second check starts until the first
 returns, so such a drive holds one thread. The late result is not used; a new check follows it.
 
+**Work on a drive that hangs is given up (#2722).** Reading, checking, copying and downloading list
+files on the SSD happens in a thread that the kernel holds for as long as the drive hangs. Nobody waits for
+it without a limit:
+
+- *When:* once the drive is `stalled` or fails its checks otherwise, or when the work got no further for 2
+  minutes. Work that takes over 5 s asks for a check. Each block or page that is read, hashed or copied
+  counts as getting on, and a copy is synced every 64 MiB, so a slow drive with a page file of 16 GiB, the
+  largest there can be, isn't given up. Waiting for a free thread doesn't count. The 2 minutes are for file
+  systems that answer the checks from memory.
+- *What the caller gets* is an I/O error, as from a drive that fails: it takes the next copy, asks core, keeps
+  the file in memory or tries the attempt again. An activation isn't cancelled, so its undo is the usual one.
+- *Until the thread ends* the SSD doesn't pass its checks again. So nothing new is written there while an old
+  write is still due.
+- *A late thread does no harm.* It only returns what it found. A copy that was given up removes its temporary
+  file. One that is at its rename just then still puts the whole file in its place, named by its content and
+  checked before it is used.
+- *What it read or built in memory* counts against the bundle budget until it ends.
+- *A download's work on disk* is all done by one such thread, which removes its temporary file if the download
+  ends early.
+- A task of its own keeps the time, so a caller that was cancelled changes nothing.
+
+*Known until the rest of #2722 is done:* a file that the drive fails to read only after a long wait (minutes,
+then EIO) while the rest of it answers. The list goes live from core sooner than before. But each later try to
+keep the file on the SSD is given up again, and the drive counts as `stalled` until that try has ended.
+
+Applying an update to a cold part only reads it, so that goes on with a drive that is full or read-only.
+Installing a file is locked by its path, so a repair that hangs on the SSD doesn't hold up the same file on
+internal storage. The heartbeat's figures for the drive's room come from the last check.
+
 **A missing file is fetched again; an I/O error is not.** The reader reports `NotFound` and
 `UnexpectedEof` only for a registered file that is gone or short on disk. A file that isn't
 registered, or is held back during its own refetch, fails with another kind, so nothing is

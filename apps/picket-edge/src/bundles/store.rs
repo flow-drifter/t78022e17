@@ -34,6 +34,7 @@ use picket_api::edge_api::keys;
 use crate::core_client::{ClientError, ObjectReply};
 use crate::edge::Edge;
 use crate::fsutil::{self, WriteOpts};
+use crate::ssd_jobs::{self, Turn};
 use crate::storage::{Place, SsdPart, Storage};
 
 /// Largest head (`head.json`, verdict-set head) accepted (picket-bundle's own limit).
@@ -44,6 +45,10 @@ pub const MAX_MANIFEST: u64 = 1 << 20;
 pub const MAX_BLOB: u64 = 1 << 30;
 /// Largest page file (cold shard base, verdict-set base): never read into memory.
 pub const MAX_PAGE_FILE: u64 = 16 << 30;
+/// How much of a copy is written before it is synced.
+const SYNC_EVERY: u64 = 64 << 20;
+/// Between a download and the thread that writes it.
+const DOWNLOAD_BUFFER: usize = 256 << 10;
 
 /// The largest object of each kind the edge reads into memory, from its budgets (edge.md §17).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -219,33 +224,29 @@ fn place_of(edge: &Edge, p: &Path) -> Place {
 }
 
 // A cancelled caller can leave a blocking unlink or rename running. Keep the page install
-// lock through that operation and its disk accounting.
+// lock through that operation and its disk accounting ([`Storage::on_disk`]'s `held`).
 pub(super) type Install = Arc<tokio::sync::OwnedMutexGuard<()>>;
 
-fn charge(edge: &Edge, path: &Path, install: Option<Install>) -> impl FnOnce(i64) + Send + 'static {
+fn charge(edge: &Edge, path: &Path) -> impl FnOnce(i64) + Send + 'static {
     let storage = Arc::clone(&edge.storage);
     let place = place_of(edge, path);
-    move |delta| {
-        storage.disk.add(place, delta);
-        drop(install);
-    }
+    move |delta| storage.disk.add(place, delta)
 }
 
 /// Remove a corrupt file outside trials and release its disk charge on success.
 pub(super) async fn remove(edge: &Edge, path: &Path, install: Option<Install>) {
     let bundles = Arc::clone(&edge.bundles);
-    let charge = charge(edge, path, install);
-    let path = path.to_owned();
-    if let Err(e) = tokio::task::spawn_blocking(move || {
+    let charge = charge(edge, path);
+    let file = path.to_owned();
+    let remove = move |_: &Turn| {
         if !bundles.in_trial()
-            && let Ok(m) = std::fs::symlink_metadata(&path)
-            && std::fs::remove_file(path).is_ok()
+            && let Ok(m) = std::fs::symlink_metadata(&file) // NOSONAR: in a blocking thread
+            && std::fs::remove_file(/* NOSONAR: in a blocking thread */ file).is_ok()
         {
             charge(fsutil::byte_delta(0, fsutil::allocated_bytes(&m)));
         }
-    })
-    .await
-    {
+    };
+    if let Err(e) = edge.storage.on_disk(&[path], install, remove).await {
         tracing::warn!("removing a bundle file: {}", crate::diag::cap(e));
     }
 }
@@ -270,37 +271,37 @@ fn goes_to_memory(edge: &Edge, e: &StepError) -> bool {
     refused || e.stage == "store"
 }
 
-async fn create_dir(dir: &Path) -> io::Result<()> {
-    let dir = dir.to_owned();
-    tokio::task::spawn_blocking(move || fsutil::create_dir_all_mode(&dir, 0o750))
-        .await
-        .map_err(io::Error::other)?
+async fn create_dir(edge: &Edge, dir: &Path) -> io::Result<()> {
+    let d = dir.to_owned();
+    let make = move |_: &Turn| fsutil::create_dir_all_mode(&d, 0o750);
+    edge.storage.on_disk(&[dir], (), make).await?
 }
 
-/// Move the buffer into the blocking job and return it even on a disk error. Only a move
-/// between storage locations requires the write itself to succeed.
-async fn write_file<B: AsRef<[u8]> + Send + 'static>(
-    edge: &Edge,
-    path: &Path,
-    bytes: B,
-) -> Result<(B, io::Result<()>), StepError> {
-    let charge = charge(edge, path, None);
-    let path = path.to_owned();
-    tokio::task::spawn_blocking(move || {
-        let result = fsutil::accounted_write(
-            &path,
+/// Whether there is something at `path` that can be looked at.
+pub(super) async fn exists(edge: &Edge, path: &Path) -> bool {
+    let p = path.to_owned();
+    let look = move |_: &Turn| std::fs::metadata(p).is_ok(); // NOSONAR: in a blocking thread
+    edge.storage.on_disk(&[path], (), look).await.unwrap_or(false)
+}
+
+/// Writes `bytes` at `path`. Only a move between storage locations requires that to succeed.
+async fn write_file(edge: &Edge, path: &Path, bytes: Arc<Vec<u8>>) -> io::Result<()> {
+    let charge = charge(edge, path);
+    let file = path.to_owned();
+    let write = move |turn: &Turn| {
+        turn.holds(bytes.len());
+        fsutil::accounted_write(
+            &file,
             || {
-                if let Some(dir) = path.parent() {
+                if let Some(dir) = file.parent() {
                     fsutil::create_dir_all_mode(dir, 0o750)?;
                 }
-                fsutil::atomic_write(&path, bytes.as_ref(), WriteOpts::mode(0o640))
+                fsutil::atomic_write(&file, &bytes, WriteOpts::mode(0o640))
             },
             charge,
-        );
-        (bytes, result)
-    })
-    .await
-    .map_err(|e| StepError::retry("store", crate::diag::cap(e)))
+        )
+    };
+    edge.storage.on_disk(&[path], (), write).await?
 }
 
 fn client_error(stage: &'static str, key: &str, e: ClientError) -> StepError {
@@ -321,6 +322,15 @@ fn client_error(stage: &'static str, key: &str, e: ClientError) -> StepError {
 pub enum Local {
     Path(PathBuf),
     Bytes(Vec<u8>),
+}
+
+impl Local {
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Path(p) => Some(p),
+            Self::Bytes(_) => None,
+        }
+    }
 }
 
 /// Makes blob `id` local without reading it into memory where it can be kept on disk (#153 §5.3,
@@ -344,7 +354,7 @@ pub async fn fetch_local(
     let mut unreadable = Unreadable::default();
     for root in read_roots {
         let p = blob_path(root, tree, scope, id);
-        match verifies(&p, id, max).await {
+        match verifies(edge, &p, id, max).await {
             Ok(true) => return Ok(Local::Path(p)),
             Ok(false) => {
                 tracing::warn!("{} fails its BLAKE3 check; fetching it again", p.display());
@@ -417,7 +427,7 @@ pub async fn fetch_bytes(
                 && w != root.as_path()
             {
                 let dst = path_for(w);
-                if tokio::fs::metadata(&dst).await.is_err() {
+                if !exists(edge, &dst).await {
                     return cache_file(edge, tree, &dst, b).await;
                 }
             }
@@ -450,16 +460,13 @@ async fn fetch_from_core(
         && !is_head
     {
         match download_to(edge, &core, p, id, key, max, None).await {
-            Ok(()) => {
-                let p2 = p.clone();
-                match tokio::task::spawn_blocking(move || fsutil::read_nofollow_bounded(&p2, max)).await {
-                    Ok(Ok(b)) => return Ok(b),
-                    _ => {
-                        tracing::warn!("reading back {}", p.display());
-                        edge.storage.recheck();
-                    }
+            Ok(()) => match read_file(edge, p, max).await {
+                Ok(b) => return Ok(b),
+                _ => {
+                    tracing::warn!("reading back {}", p.display());
+                    edge.storage.recheck();
                 }
-            }
+            },
             // The SSD may have just gone away: fetch into memory for this activation
             // (edge-unifi.md §1: retried where it would go after a failed check).
             Err(e) if goes_to_memory(edge, &e) => {}
@@ -500,15 +507,16 @@ async fn cache_file(edge: &Edge, tree: Tree, path: &Path, bytes: Vec<u8>) -> Res
         Err(e) if goes_to_memory(edge, &e) => return Ok(bytes),
         r => r?,
     }
-    let (bytes, result) = write_file(edge, path, bytes).await?;
-    if let Err(e) = result {
+    let bytes = Arc::new(bytes);
+    if let Err(e) = write_file(edge, path, Arc::clone(&bytes)).await {
         tracing::warn!("writing {}: {}", path.display(), crate::diag::cap(e));
         edge.storage.recheck();
         if tree == Tree::Hot {
             edge.bundles.hot_write_failed();
         }
     }
-    Ok(bytes)
+    // Work that was given up still holds them.
+    Ok(Arc::unwrap_or_clone(bytes))
 }
 
 /// Downloads object `id` from core straight to `path` (streamed, BLAKE3-checked as it arrives,
@@ -525,24 +533,91 @@ async fn download_to(
     let dir = path
         .parent()
         .ok_or_else(|| StepError::retry("store", "a file with no directory"))?;
-    if let Err(e) = create_dir(dir).await {
+    if let Err(e) = create_dir(edge, dir).await {
         return Err(StepError::retry("store", format!("{}: {e}", dir.display())));
     }
-    match core
-        .download_object(
-            key,
-            dir,
-            id,
-            max,
-            &|n| edge.storage.admit(path, n),
-            charge(edge, path, install),
-        )
-        .await
-    {
-        Ok(_) => Ok(()),
+    match download(edge, core, path, id, key, max, install).await {
         Err(ClientError::Io(m)) => Err(StepError::retry("store", format!("{key}: {m}"))),
-        Err(e) => Err(client_error("fetch", key, e)),
+        r => r.map_err(|e| client_error("fetch", key, e)),
     }
+}
+
+/// Streams object `id` from core to `path`. One thread does all of it on disk, so that nothing of it
+/// goes on unseen, however the download ends.
+async fn download(
+    edge: &Edge,
+    core: &crate::core_client::CoreClient,
+    path: &Path,
+    id: &str,
+    key: &str,
+    max: u64,
+    install: Option<Install>,
+) -> Result<(), ClientError> {
+    let object = core.object(key, id, max).await?;
+    admit_size(edge, path, object.size)?;
+    let (mut to_disk, from_core) = tokio::io::duplex(DOWNLOAD_BUFFER);
+    let (whole, verified) = tokio::sync::oneshot::channel();
+    let (dest, charge) = (path.to_owned(), charge(edge, path));
+    let store = move |turn: &Turn| {
+        let from = tokio_util::io::SyncIoBridge::new(from_core);
+        let tmp = write_beside(&dest, from, turn)?;
+        // Nobody says so after an error, or once the caller has gone.
+        if verified.blocking_recv().is_err() || turn.given_up() {
+            discard(&tmp);
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the download didn't end",
+            ));
+        }
+        install_file(&tmp, &dest, charge)
+    };
+    let paths = [path];
+    let mut stored = Box::pin(edge.storage.on_disk(&paths, install, store));
+    // On the heap: an activation's future is deep on the stack already.
+    let mut streamed = Box::pin(async move {
+        object.stream(&mut to_disk).await?;
+        // Before the end of the bytes.
+        whole
+            .send(())
+            .map_err(|()| ClientError::Io("the file's writer is gone".into()))
+    });
+    let ended = tokio::select! {
+        biased;
+        r = &mut stored => Err(r),
+        r = &mut streamed => Ok(r),
+    };
+    drop(streamed);
+    let on_disk = match ended {
+        // An I/O error here is the writer's, which knows more.
+        Ok(Ok(()) | Err(ClientError::Io(_))) => stored.await,
+        Ok(Err(e)) => return Err(e),
+        Err(r) => r,
+    };
+    on_disk
+        .flatten()
+        .map_err(|e| ClientError::Io(crate::diag::cap(e)))
+}
+
+fn admit_size(edge: &Edge, path: &Path, bytes: u64) -> Result<(), ClientError> {
+    edge.storage.admit(path, bytes).map_err(ClientError::Refused)
+}
+
+/// Renames the synced file `tmp` to `dest`, beside it, then syncs the directory.
+fn install_file(tmp: &Path, dest: &Path, charge: impl FnOnce(i64)) -> io::Result<()> {
+    let rename = || {
+        std::fs::rename(tmp, dest)?;
+        dest.parent().map_or(Ok(()), fsutil::fsync_dir)
+    };
+    let r = fsutil::accounted_write(dest, rename, charge);
+    if r.is_err() {
+        discard(tmp);
+    }
+    r
+}
+
+fn discard(tmp: &Path) {
+    #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+    let _ = std::fs::remove_file(tmp);
 }
 
 /// Puts object `id` at `dest` for a move between locations (edge-unifi.md §1): kept when the file
@@ -606,19 +681,19 @@ pub(super) async fn copy_or_download(
     // The follower can find the same missing page file as a read-triggered repair.
     // Lock before verifying so the second installer sees the first one's replacement.
     let install = if dest.parent().is_some_and(|dir| dir.ends_with(COLD_DIR)) {
-        Some(Arc::new(edge.bundles.pages.lock_install(id).await))
+        Some(Arc::new(edge.bundles.pages.lock_install(dest).await))
     } else {
         None
     };
     // Hashes and copies stream (64 KiB at a time): a move never holds a file in RAM.
     let mut unreadable = Unreadable::default();
-    match verifies(dest, id, max).await {
+    match verifies(edge, dest, id, max).await {
         Ok(true) => return Ok(()),
         Ok(false) => {}
         Err(e) => unreadable.note(&e),
     }
     for src in sources {
-        match verifies(src, id, max).await {
+        match verifies(edge, src, id, max).await {
             Ok(true) => {}
             Ok(false) => continue,
             Err(e) => {
@@ -626,20 +701,18 @@ pub(super) async fn copy_or_download(
                 continue;
             }
         }
-        admit(
-            edge,
-            dest,
-            tokio::fs::metadata(src).await.map_or(max, |m| m.len()),
-        )?;
-        let charge = charge(edge, dest, install.clone());
-        let (src, dst) = (src.clone(), dest.to_owned());
-        let copied = tokio::task::spawn_blocking(move || {
-            fsutil::accounted_write(&dst, || copy_file(&src, &dst), charge)
-        })
-        .await
-        .unwrap_or_else(|e| Err(io::Error::other(e)));
-        match copied {
-            Ok(()) => match verifies(dest, id, max).await {
+        let from = src.clone();
+        let len = move |_: &Turn| std::fs::metadata(from).map(|m| m.len()); // NOSONAR: in a blocking thread
+        let len = edge.storage.on_disk(&[src], (), len).await.flatten();
+        admit(edge, dest, len.unwrap_or(max))?;
+        let (from, to, charge) = (src.clone(), dest.to_owned(), charge(edge, dest));
+        let copy = move |turn: &Turn| {
+            let tmp = copy_file(&from, &to, turn)?;
+            install_file(&tmp, &to, charge)
+        };
+        let copied = edge.storage.on_disk(&[src, dest], install.clone(), copy).await;
+        match copied.flatten() {
+            Ok(()) => match verifies(edge, dest, id, max).await {
                 Ok(true) => return Ok(()),
                 Ok(false) => {
                     remove(edge, dest, install).await;
@@ -679,46 +752,61 @@ async fn download_copy(
     if is_head {
         let bytes = fetch_verified(&core, id, key, max).await?;
         admit(edge, dest, u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
-        return write_file(edge, dest, bytes)
-            .await?
-            .1
+        return write_file(edge, dest, Arc::new(Vec::from(bytes)))
+            .await
             .map_err(|e| StepError::retry("store", format!("{}: {e}", dest.display())));
     }
     download_to(edge, &core, dest, id, key, max, install).await
 }
 
-/// Copies `src` to `dest` (tmp → fsync → rename, 0640, then the directory synced), streaming.
-fn copy_file(src: &Path, dest: &Path) -> std::io::Result<()> {
+/// Copies `src` to a synced temporary file beside `dest`, and returns that.
+fn copy_file(src: &Path, dest: &Path, turn: &Turn) -> io::Result<PathBuf> {
+    if let Some(dir) = dest.parent() {
+        fsutil::create_dir_all_mode(dir, 0o750)?;
+    }
+    write_beside(dest, std::fs::File::open(src)?, turn)
+}
+
+/// Writes all of `from` to a synced temporary file beside `dest` (0640), streaming, and returns that.
+/// Makes no directory: a drive that went away since leaves its mount point on the internal flash.
+fn write_beside(dest: &Path, from: impl Read, turn: &Turn) -> io::Result<PathBuf> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
     let dir = dest
         .parent()
-        .ok_or_else(|| std::io::Error::other("a file with no directory"))?;
-    fsutil::create_dir_all_mode(dir, 0o750)?;
+        .ok_or_else(|| io::Error::other("a file with no directory"))?;
     let name = dest
         .file_name()
         .and_then(std::ffi::OsStr::to_str)
-        .ok_or_else(|| std::io::Error::other("a file with no name"))?;
+        .ok_or_else(|| io::Error::other("a file with no name"))?;
     let tmp = dir.join(fsutil::tmp_name(name));
+    let mut from = ssd_jobs::reading(from);
     let r = (|| {
-        let mut from = std::fs::File::open(src)?;
         let mut to = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o640)
             .custom_flags(fsutil::o_nofollow())
             .open(&tmp)?;
-        std::io::copy(&mut from, &mut to)?;
-        to.flush()?;
-        to.sync_all()?;
-        std::fs::rename(&tmp, dest)?;
-        fsutil::fsync_dir(dir)
+        // Synced in steps, each of which a slow drive ends well within the time without progress.
+        while !turn.given_up() && io::copy(&mut from.by_ref().take(SYNC_EVERY), &mut to)? > 0 {
+            to.flush()?;
+            to.sync_all()?;
+            ssd_jobs::got_on();
+        }
+        Ok(())
     })();
-    if r.is_err() {
-        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
-        let _ = std::fs::remove_file(&tmp);
+    if r.is_err() || turn.given_up() {
+        discard(&tmp);
     }
-    r
+    r.map(|()| tmp)
+}
+
+/// The file at `path`, read whole.
+pub(super) async fn read_file(edge: &Edge, path: &Path, max: u64) -> io::Result<Vec<u8>> {
+    let p = path.to_owned();
+    let read = move |_: &Turn| fsutil::read_nofollow_bounded(&p, max);
+    edge.storage.on_disk(&[path], (), read).await?
 }
 
 async fn read_local(
@@ -729,13 +817,11 @@ async fn read_local(
     unreadable: &mut Unreadable,
 ) -> Option<Vec<u8>> {
     let (p, id) = (path.to_path_buf(), id.to_owned());
-    let read = tokio::task::spawn_blocking(move || {
+    let read = move |_: &Turn| {
         let b = fsutil::read_nofollow_bounded(&p, max)?;
         Ok((picket_api::ids::object_id(&b) == id).then_some(b))
-    })
-    .await
-    .unwrap_or_else(|e| Err(io::Error::other(e)));
-    match read {
+    };
+    match edge.storage.on_disk(&[path], (), read).await.flatten() {
         Ok(Some(b)) => Some(b),
         Ok(None) => {
             tracing::warn!("{} fails its BLAKE3 check; fetching it again", path.display());
@@ -751,14 +837,13 @@ async fn read_local(
 
 /// Whether the file at `path` is object `id`, hashed as it streams (never read whole). An error
 /// says nothing about its bytes: it isn't there, can't be read, or is over `max`.
-async fn verifies(path: &Path, id: &str, max: u64) -> io::Result<bool> {
-    let (path, id) = (path.to_owned(), id.to_owned());
-    tokio::task::spawn_blocking(move || {
-        let (f, _) = fsutil::open_nofollow_bounded(&path, max)?;
-        Ok(hash_file(f).map_err(|e| fsutil::annotate(e, &path))? == id)
-    })
-    .await
-    .map_err(io::Error::other)?
+async fn verifies(edge: &Edge, path: &Path, id: &str, max: u64) -> io::Result<bool> {
+    let (p, id) = (path.to_owned(), id.to_owned());
+    let hash = move |_: &Turn| {
+        let (f, _) = fsutil::open_nofollow_bounded(&p, max)?;
+        Ok(hash_file(ssd_jobs::reading(f)).map_err(|e| fsutil::annotate(e, &p))? == id)
+    };
+    edge.storage.on_disk(&[path], (), hash).await?
 }
 
 /// Makes sure the page file `id` is at `path` and verified (streaming BLAKE3, never read into
@@ -772,15 +857,11 @@ pub async fn ensure_page_file(
     size: Option<u64>,
     already_verified: bool,
 ) -> Result<(), StepError> {
-    let install = Arc::new(edge.bundles.pages.lock_install(id).await);
-    if already_verified && tokio::fs::metadata(path).await.is_ok() {
+    let install = Arc::new(edge.bundles.pages.lock_install(path).await);
+    if already_verified && exists(edge, path).await {
         return Ok(());
     }
-    let p = path.to_path_buf();
-    let id2 = id.to_owned();
-    let local = tokio::task::spawn_blocking(move || page_file_state(&p, &id2, None))
-        .await
-        .map_err(|e| StepError::retry("verify", crate::diag::cap(e)))?;
+    let local = page_file_state(edge, path, id, None).await;
     let mut unreadable = Unreadable::default();
     match local {
         PageFileState::Intact => return Ok(()),
@@ -811,7 +892,7 @@ async fn fetch_page_file(
     let dir = path
         .parent()
         .ok_or_else(|| StepError::retry("fetch", "page file has no directory"))?;
-    if let Err(e) = create_dir(dir).await {
+    if let Err(e) = create_dir(edge, dir).await {
         edge.storage.recheck();
         return Err(StepError::retry("fetch", format!("{}: {}", dir.display(), e)));
     }
@@ -836,15 +917,6 @@ pub(super) async fn refetch_page_file_locked(
     let dir = path
         .parent()
         .ok_or_else(|| StepError::retry("fetch", format!("{key}: no parent directory")))?;
-    let meta = tokio::fs::metadata(dir)
-        .await
-        .map_err(|e| StepError::retry("fetch", format!("{key}: {}: {e}", dir.display())))?;
-    if !meta.is_dir() {
-        return Err(StepError::retry(
-            "fetch",
-            format!("{key}: {} is not a directory", dir.display()),
-        ));
-    }
     let max = size.unwrap_or(MAX_PAGE_FILE).min(MAX_PAGE_FILE);
     download_page_file(edge, &core, dir, id, &key, max, install).await
 }
@@ -858,16 +930,12 @@ async fn download_page_file(
     max: u64,
     install: Install,
 ) -> Result<(), StepError> {
-    let path = dir.join(id);
-    let charge = charge(edge, &path, Some(install));
-    let admit = |n| edge.storage.admit(&path, n);
-    match core.download_object(key, dir, id, max, &admit, charge).await {
-        Ok(_) => Ok(()),
+    match download(edge, core, &dir.join(id), id, key, max, Some(install)).await {
         Err(ClientError::Io(m)) => {
             edge.storage.recheck();
             Err(StepError::retry("fetch", format!("{key}: {m}")))
         }
-        Err(e) => Err(client_error("fetch", key, e)),
+        r => r.map_err(|e| client_error("fetch", key, e)),
     }
 }
 
@@ -879,14 +947,31 @@ pub(super) enum PageFileState {
     Unreadable(io::Error),
 }
 
-pub(super) fn page_file_state(path: &Path, id: &str, size: Option<u64>) -> PageFileState {
+impl PageFileState {
+    /// The file couldn't be looked for, as its drive was away or didn't answer.
+    pub(super) fn away(&self) -> bool {
+        use io::ErrorKind::{ResourceBusy, TimedOut};
+        matches!(self, Self::Missing)
+            || matches!(self, Self::Unreadable(e) if matches!(e.kind(), ResourceBusy | TimedOut))
+    }
+}
+
+/// The state of page file `id` at `path`, which its manifest or an earlier look says has `size` bytes.
+pub(super) async fn page_file_state(edge: &Edge, path: &Path, id: &str, size: Option<u64>) -> PageFileState {
+    let (p, id) = (path.to_owned(), id.to_owned());
+    let look = move |_: &Turn| state_of(&p, &id, size);
+    let r = edge.storage.on_disk(&[path], (), look).await;
+    r.unwrap_or_else(PageFileState::Unreadable)
+}
+
+fn state_of(path: &Path, id: &str, size: Option<u64>) -> PageFileState {
     match std::fs::metadata(path) {
         Ok(m) if size.is_some_and(|n| m.len() < n) => return PageFileState::Short,
         Ok(_) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => return PageFileState::Missing,
         Err(e) => return PageFileState::Unreadable(fsutil::annotate(e, path)),
     }
-    match std::fs::File::open(path).and_then(hash_file) {
+    match std::fs::File::open(path).and_then(|f| hash_file(ssd_jobs::reading(f))) {
         Ok(hash) if hash == id => PageFileState::Intact,
         Ok(_) => PageFileState::Corrupt,
         Err(e) => PageFileState::Unreadable(fsutil::annotate(e, path)),
@@ -894,7 +979,7 @@ pub(super) fn page_file_state(path: &Path, id: &str, size: Option<u64>) -> PageF
 }
 
 /// The BLAKE3 of a file, streamed.
-fn hash_file(mut f: std::fs::File) -> io::Result<String> {
+fn hash_file(mut f: impl Read) -> io::Result<String> {
     let mut h = blake3::Hasher::new();
     let mut buf = vec![0u8; 64 << 10];
     loop {

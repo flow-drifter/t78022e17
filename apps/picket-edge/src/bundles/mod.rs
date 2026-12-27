@@ -112,6 +112,7 @@ use crate::dns::runtime::DnsRuntime;
 use crate::edge::{ActiveState, Edge};
 use crate::hooks::{Activation, ActivationTarget, Activator, Component, HaveProvider};
 use crate::logs::fields;
+use crate::ssd_jobs::Turn;
 use crate::storage::Storage;
 use load::{HeadInfo, Loader};
 use pages::{FilePages, Owner};
@@ -1464,6 +1465,7 @@ impl BundleManager {
     /// ([`Self::reload_record`]).
     pub fn load_record(&self, edge: &Edge) {
         *self.lock_record() = Self::disk_record(&edge.storage);
+        self.count_stuck(&edge.storage);
     }
 
     /// The record of the eMMC copy, or of `data_dir` on an edge without an SSD; else the SSD's, while
@@ -1486,10 +1488,21 @@ impl BundleManager {
     /// progress of attempts that never went live, which the next one redoes.
     async fn reload_record(&self, edge: &Edge) {
         let storage = Arc::clone(&edge.storage);
-        match tokio::task::spawn_blocking(move || Self::disk_record(&storage)).await {
-            Ok(r) if !r.configs.is_empty() || !r.heads.is_empty() => *self.lock_record() = r,
-            Ok(_) => {}
-            Err(e) => tracing::warn!("reading activation record: {e}"),
+        let at = edge.storage.data.bundles_dir();
+        let copy = Arc::clone(&storage);
+        // Apart from the SSD's, so that a drive that hangs doesn't take it along.
+        let own = move |_: &Turn| Record::load(&copy.data.bundles_dir());
+        let own = edge.storage.on_disk(&[&at], (), own).await.ok().flatten();
+        let ssd = edge.storage.ssd.as_ref().map(|s| s.bundles_dir());
+        let read = move |_: &Turn| Self::disk_record(&storage);
+        let r = match ssd.filter(|_| own.as_ref().is_none_or(|r| r.configs.is_empty())) {
+            Some(at) => edge.storage.on_disk(&[&at], (), read).await.ok().or(own),
+            None => own,
+        };
+        if let Some(r) = r
+            && (!r.configs.is_empty() || !r.heads.is_empty())
+        {
+            *self.lock_record() = r;
         }
     }
 
@@ -1896,6 +1909,21 @@ impl BundleManager {
             (l.collect)(&mut seen);
         }
         seen
+    }
+
+    /// Counts what work that was given up holds ([`Storage::stuck_bytes`]) as a part that is freed later.
+    fn count_stuck(&self, storage: &Arc<Storage>) {
+        let storage = Arc::clone(storage);
+        let mut g = self.lingering.lock().unwrap_or_else(PoisonError::into_inner);
+        g.push(Lingering {
+            held: Box::new(|| true),
+            collect: Arc::new(move |seen| {
+                let bytes = usize::try_from(storage.stuck_bytes()).unwrap_or(usize::MAX);
+                if bytes > 0 {
+                    seen.insert(Arc::as_ptr(&storage).cast(), bytes);
+                }
+            }),
+        });
     }
 
     /// Bytes of replaced parts still held past their deadline that are not already in `base`
@@ -2480,7 +2508,8 @@ impl BundleManager {
             return HashMap::new();
         };
         let p = self.progress.load_full();
-        tokio::task::spawn_blocking(move || {
+        let at = root.clone();
+        let read = move |_: &Turn| {
             let mut out = HashMap::new();
             for (provider, heads) in &p.verdict_sets {
                 let Some(h) = heads.first() else { continue };
@@ -2495,9 +2524,9 @@ impl BundleManager {
                 }
             }
             out
-        })
-        .await
-        .unwrap_or_else(|e| {
+        };
+        let heads = edge.storage.on_disk(&[&at], (), read).await;
+        heads.unwrap_or_else(|e| {
             tracing::warn!("reading stored verdict heads: {e}");
             HashMap::new()
         })
@@ -7257,14 +7286,13 @@ impl BundleManager {
         let cold = head.cold_shards.iter().filter(|_| cold).map(|s| (Tree::Cold, s));
         for (tree, s) in hot.chain(cold) {
             let path = put(tree, &s.base, store::MAX_MANIFEST).await?;
-            let m = tokio::task::spawn_blocking(move || {
-                let bytes = crate::fsutil::read_nofollow_bounded(&path, store::MAX_MANIFEST).ok()?;
-                picket_bundle::head::Manifest::from_bytes(&bytes).ok()
-            })
-            .await
-            .ok()
-            .flatten()
-            .ok_or_else(|| StepError::retry("verify", format!("{k}: shard manifest {}", short(&s.base))))?;
+            let bytes = store::read_file(edge, &path, store::MAX_MANIFEST).await;
+            let m = bytes
+                .ok()
+                .and_then(|b| picket_bundle::head::Manifest::from_bytes(&b).ok());
+            let m = m.ok_or_else(|| {
+                StepError::retry("verify", format!("{k}: shard manifest {}", short(&s.base)))
+            })?;
             for (name, f) in &m.files {
                 let pages = name == picket_bundle::head::COLD_PAGES;
                 let most = if pages { store::MAX_PAGE_FILE } else { caps.file };
@@ -7651,24 +7679,24 @@ impl BundleManager {
             }
             other => other,
         };
-        let install = Arc::new(self.pages.lock_install(id).await);
         let Some(f) = self.pages.get(id) else {
             again.remove(id);
             return None;
         };
+        let install = Arc::new(self.pages.lock_install(&f.path).await);
+        if self.pages.get(id).is_none_or(|now| now.path != f.path) {
+            // It moved or went meanwhile.
+            again.remove(id);
+            return None;
+        }
         let (k, v) = match &f.owner {
             Owner::Bundle(b) => ("bundle", b.to_string()),
             Owner::Provider(p) => ("provider", p.to_string()),
         };
         // What is on disk now: intact (its BLAKE3), absent or shorter than it was, or other
         // bytes. A file that is too short is never hashed: it is fetched again whatever it holds.
-        let (path, want, size) = (f.path.clone(), id.to_owned(), f.size);
         use store::PageFileState;
-        let Ok(local) =
-            tokio::task::spawn_blocking(move || store::page_file_state(&path, &want, Some(size))).await
-        else {
-            return None;
-        };
+        let local = store::page_file_state(edge, &f.path, id, Some(f.size)).await;
         if let PageFileState::Unreadable(e) = &local {
             tracing::warn!("page file {} can't be read: {}", short(id), crate::diag::cap(e));
         }
@@ -7717,14 +7745,12 @@ impl BundleManager {
         // away leaves its mount point on the internal flash, and a refetch must never fill that.
         // No directory is made here either: the file's directory was made when the file was
         // first placed, on storage that had passed its checks.
-        let (edge2, path) = (Arc::clone(edge), f.path.clone());
         edge.storage.check().await;
-        let (on_storage, directory, there) = tokio::task::spawn_blocking(move || {
+        let roots = [edge.storage.bundles_root(), edge.storage.verdict_root()];
+        let on_storage = roots.iter().flatten().any(|root| f.path.starts_with(root));
+        let path = f.path.clone();
+        let look = move |_: &Turn| {
             (
-                [edge2.storage.bundles_root(), edge2.storage.verdict_root()]
-                    .iter()
-                    .flatten()
-                    .any(|root| path.starts_with(root)),
                 path.parent()
                     .map(std::fs::metadata)
                     .transpose()
@@ -7732,10 +7758,12 @@ impl BundleManager {
                     .map_err(|e| e.kind()),
                 matches!(path.try_exists(), Ok(true)),
             )
-        })
-        .await
-        .unwrap_or((false, Ok(false), false));
-        if on_storage && there && matches!(local, PageFileState::Missing) {
+        };
+        let (on_storage, directory, there) = match edge.storage.on_disk(&[&f.path], (), look).await {
+            Ok((directory, there)) => (on_storage, directory, there),
+            Err(_) => (false, Ok(false), false),
+        };
+        if on_storage && there && local.away() {
             // The drive was away when the file was looked for, and is back.
             again.remove(id);
             return None;

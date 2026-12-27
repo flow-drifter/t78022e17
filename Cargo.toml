@@ -113,7 +113,7 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 # Avoid locking unused Quinn via reqwest's weak rustls feature (Cargo #10801, revert in #679).
 # Production clients supply their own rustls configuration with AWS-LC.
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "gzip", "stream", "http2"] }
-tokio-util = { version = "0.7.20", features = ["codec", "io", "rt"] }
+tokio-util = { version = "0.7.20", features = ["codec", "io", "io-util", "rt"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 futures-util = { version = "0.3.34", features = ["sink"] }
 bytes = "1.12"

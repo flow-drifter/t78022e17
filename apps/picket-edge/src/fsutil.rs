@@ -277,9 +277,10 @@ fn bounded_meta(f: &File, max: u64) -> io::Result<std::fs::Metadata> {
 
 fn read_fd_bounded(f: File, max: u64) -> io::Result<(Vec<u8>, std::fs::Metadata)> {
     let meta = bounded_meta(&f, max)?;
+    crate::ssd_jobs::reads_whole(meta.len());
     let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     // Bound the read itself too: the file may grow between fstat and read.
-    f.take(max + 1).read_to_end(&mut buf)?;
+    crate::ssd_jobs::reading(f).take(max + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 > max {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
