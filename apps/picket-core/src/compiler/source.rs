@@ -331,20 +331,7 @@ impl<'a> View<'a> {
         key: &str,
         bad: &mut u64,
     ) -> entries::Result<Vec<Row>> {
-        let mut out = Vec::new();
-        let alt = ip_literal_text(key);
-        for k in std::iter::once(key).chain(alt.as_deref()) {
-            src.at_key(&self.pairs, k, false, &mut |_, e| {
-                if let Some(row) = self.row(e, bad)
-                    && domain_key(&row.rule).as_deref() == Some(key)
-                {
-                    out.push(row);
-                }
-                ControlFlow::Continue(())
-            })?;
-        }
-        out.sort_by(|a, b| a.order.cmp(&b.order));
-        Ok(out)
+        self.key_rules_by(key, bad, |k, f| src.at_key(&self.pairs, k, false, f))
     }
 
     /// [`Self::key_rules`] using a persistent [`crate::entries::seg::OrderedEntries`] reader.
@@ -354,10 +341,20 @@ impl<'a> View<'a> {
         key: &str,
         bad: &mut u64,
     ) -> entries::Result<Vec<Row>> {
+        self.key_rules_by(key, bad, |k, f| src.at_key(k, false, f))
+    }
+
+    /// [`Self::key_rules`] with `at_key` reading the entries at one stored key.
+    fn key_rules_by(
+        &self,
+        key: &str,
+        bad: &mut u64,
+        mut at_key: impl FnMut(&str, &mut dyn FnMut(usize, Entry) -> ControlFlow<()>) -> entries::Result<()>,
+    ) -> entries::Result<Vec<Row>> {
         let mut out = Vec::new();
         let alt = ip_literal_text(key);
         for k in std::iter::once(key).chain(alt.as_deref()) {
-            src.at_key(k, false, &mut |_, e| {
+            at_key(k, &mut |_, e| {
                 if let Some(row) = self.row(e, bad)
                     && domain_key(&row.rule).as_deref() == Some(key)
                 {
