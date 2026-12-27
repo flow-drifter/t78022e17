@@ -418,14 +418,14 @@ impl Parser {
     // ---- The parse stack (Go `push`, `maybeConcat`, `literal`, `op`) -----------------------
 
     fn push(&mut self, id: usize) -> PResult<Option<usize>> {
-        let node = self.n(id).clone();
+        let node = self.n(id);
         if node.op == Op::CharClass && !node.class.opaque {
-            let r = &node.class.ranges;
-            if let [(lo, hi)] = r.as_slice()
+            let ranges = node.class.ranges.as_slice();
+            if let &[(lo, hi)] = ranges
                 && lo == hi
             {
                 // A single rune: a literal.
-                let c = char::from_u32(*lo).unwrap_or('\u{0}');
+                let c = char::from_u32(lo).unwrap_or('\u{0}');
                 if self.maybe_concat(Some((c, self.flags & !FOLD_CASE))) {
                     return Ok(None);
                 }
@@ -437,13 +437,13 @@ impl Parser {
                 }
                 return self.push_node(id);
             }
-            if let [(a, b), (c, d)] = r.as_slice()
+            if let &[(a, b), (c, d)] = ranges
                 && a == b
                 && c == d
-                && fold_pair(*a, *c)
+                && fold_pair(a, c)
             {
                 // A case-insensitive rune like `[Aa]`: a folded literal.
-                let ch = char::from_u32(*a).unwrap_or('\u{0}');
+                let ch = char::from_u32(a).unwrap_or('\u{0}');
                 if self.maybe_concat(Some((ch, self.flags | FOLD_CASE))) {
                     return Ok(None);
                 }
@@ -475,7 +475,11 @@ impl Parser {
         if a.op != Op::Literal || b.op != Op::Literal || (a.flags & FOLD_CASE) != (b.flags & FOLD_CASE) {
             return false;
         }
-        let moved = a.runes.clone();
+        // The node goes, or gets other runes below.
+        let moved = self
+            .nm(re1)
+            .map(|n| std::mem::take(&mut n.runes))
+            .unwrap_or_default();
         if let Some(n2) = self.nm(re2) {
             n2.runes.extend(moved);
         }
@@ -847,12 +851,18 @@ impl Parser {
         Ok(id)
     }
 
-    /// `subs`, with the subs of those that are `op` themselves in their place.
+    /// `subs`, with the subs of those that are `op` themselves in their place. Nothing refers to such a
+    /// node afterwards, so its list moves: each of many nested groups would keep a copy of it.
     fn flatten(&mut self, subs: Vec<usize>, op: Op) -> Vec<usize> {
         let mut all = Vec::with_capacity(subs.len());
         for s in subs {
             if self.op(s) == op {
-                all.extend(self.n(s).sub.clone());
+                let inner = self.nm(s).map(|n| std::mem::take(&mut n.sub)).unwrap_or_default();
+                if all.is_empty() {
+                    all = inner;
+                } else {
+                    all.extend(inner);
+                }
                 self.reuse(s);
             } else {
                 all.push(s);
