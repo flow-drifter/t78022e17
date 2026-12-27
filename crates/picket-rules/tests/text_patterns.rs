@@ -138,6 +138,83 @@ fn generated_rules_decide_as_their_regexes() {
     assert!(hits > 10_000, "{hits}");
 }
 
+/// A regex rule that is only a text, anchored or not, is read as one. Any other stays a regex.
+#[test]
+fn regexes_that_are_a_text_decide_as_their_regexes() {
+    const RULE: &[&str] = &["a", "b", "ab", "A", "K", "s", "\\.", "\\.", "-", "\\-", "_", "1"];
+    const OTHER: &[&str] = &[
+        ".", "^", "$", "|", "*", "a+", "b?", "(a)", "[ab]", "\\\\", "\\d", "\\b", "\\$", "/", " ", "é",
+        "\u{212a}", "a{2}", "(?i)",
+    ];
+    const NAME: &[&str] = &["a", "b", "ab", ".", ".", "-", "_", "1", "s", "k", "!", "|"];
+    let mut numbers = Numbers(0x9e37_79b9_7f4a_7c15);
+    let mut hits = 0;
+    for _ in 0..3_000 {
+        let start = numbers.pick(&["", "^"]);
+        let end = numbers.pick(&["", "$", "$"]);
+        let body = format!("a{}", numbers.text(RULE, 5));
+        let mut texts = vec![String::new(), body.replace('\\', "").to_lowercase()];
+        texts.extend((0..40).map(|_| numbers.text(NAME, 12)));
+        hits += compare(&format!("/{start}{body}{end}/"), &texts);
+        let other = numbers.pick(OTHER);
+        let rest = numbers.text(RULE, 5);
+        assert!(
+            TextPattern::new(&format!("/{start}{body}{other}{rest}a{end}/")).is_none(),
+            "{body}{other}{rest}"
+        );
+    }
+    assert!(hits > 3_000, "{hits}");
+    for regex in ["//", "/^/", "/$/", "/^$/", "/a\\/", "/$a/", "/a^/"] {
+        assert!(TextPattern::new(regex).is_none(), "{regex}");
+    }
+}
+
+/// The regexes of a Pi-hole user's list are of these two forms. On names as a query can have them.
+#[test]
+fn regexes_of_a_name_decide_as_their_regexes() {
+    let long = format!("{}example.com", "a.".repeat(121));
+    assert_eq!(long.len(), 253);
+    let names = [
+        "Example.COM",
+        "example.com",
+        "example.com.",
+        "www.example.com",
+        "notexample.com",
+        "example.com.org",
+        "examplexcom",
+        "xn--mnchen-3ya.example",
+        "m\u{fc}nchen.example",
+        "xn--mnchen-3ya.example.",
+        "a b.example.com",
+        "example\\.com",
+        "com",
+        "",
+        ".",
+        "192.0.2.1",
+        "2001:db8::1",
+        &long,
+    ];
+    let texts: Vec<String> = names.iter().map(|n| common_text(n)).collect();
+    let mut hits = 0;
+    for name in names
+        .iter()
+        .filter(|n| n.is_ascii() && !n.contains([' ', '\\', ':']))
+    {
+        let text = name.replace('.', "\\.");
+        for regex in [
+            format!("/{text}$/"),
+            format!("/^{text}/"),
+            format!("/^{text}$/"),
+            format!("/{text}/"),
+        ] {
+            if TextPattern::new(&regex).is_some() {
+                hits += compare(&regex, &texts);
+            }
+        }
+    }
+    assert!(hits > 60, "{hits}");
+}
+
 /// The longest names: 253 bytes, of ordinary bytes, of dots and of bytes written `\DDD`.
 fn longest_names() -> Vec<String> {
     let labels = |b: u8, len: usize| -> Vec<Vec<u8>> {
@@ -167,6 +244,7 @@ fn rules_and_names_at_the_limits() {
         format!("||{}b", "a*".repeat(100)),
         format!("{}|", "a.".repeat(120)),
         format!("{}|", "^".repeat(300)),
+        format!("/{}$/", "a\\.".repeat(120)),
         format!("|{}a", "^".repeat(300)),
         format!("\\000{}\\000|", "*".repeat(50)),
         "||a|".to_string(),

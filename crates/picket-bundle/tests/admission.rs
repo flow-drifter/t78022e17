@@ -84,6 +84,32 @@ fn many_patterns_at_the_default_budget() {
     );
 }
 
+/// A list of 20,000 regexes that are only a text, as Pi-hole users have them, fits: each is charged as a text.
+#[test]
+fn regexes_that_are_a_text_are_charged_as_one() {
+    let ls: Vec<String> = (0..20_000)
+        .map(|i| format!("/^ads{i:05}\\.example$/"))
+        .chain(["/tracker\\.example$/".to_string(), "/^metrics-/".to_string()])
+        .collect();
+    let (b, r, c) = at_budget(&ls, DEFAULT_BUDGET);
+    assert!(r.patterns_over_budget().is_empty());
+    assert!(c.pattern_admission.over_budget.is_empty());
+    assert_eq!(b.patterns().patterns.len(), ls.len());
+    for (name, blocked) in [
+        ("ads00000.example", true),
+        ("ads19999.example", true),
+        ("x.ads19999.example", false),
+        ("ads19999.example.org", false),
+        ("x.tracker.example", true),
+        ("trackerxexample", false),
+        ("metrics-1.example", true),
+        ("x.metrics-1.example", false),
+    ] {
+        let want = if blocked { Outcome::Block } else { Outcome::None };
+        assert_eq!(outcome_both(&b, &r, name), (want.clone(), want), "{name}");
+    }
+}
+
 /// Budgets that cut at assorted points, with badfiltered and catch-all patterns in the list (they
 /// take places in the reference's order): every path agrees on every name, and the fates list
 /// what was dropped.

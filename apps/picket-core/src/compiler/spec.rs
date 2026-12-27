@@ -39,8 +39,9 @@ use crate::entries::{Entries, Snapshot};
 /// ASCII text alone, and writes one star for a run of them in an exclusion; version 19 keeps no sets of
 /// conditions for bundles without an edge bundle; version 20 limits the patterns that one text makes a
 /// lookup run; version 21 counts them by a longer start, and none in a lookup scope;
-/// version 22 leaves out those past the most that a bundle holds.
-pub const COMPILER_VERSION: u32 = 22;
+/// version 22 leaves out those past the most that a bundle holds; version 23 charges a regex that is only a text
+/// as one, and builds no lookup scope that loses rules.
+pub const COMPILER_VERSION: u32 = 23;
 
 /// One feed of a bundle, as the compiler reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
