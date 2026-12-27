@@ -1753,7 +1753,7 @@ pub fn detail(
                 params![edge, boot, seq],
                 |row| Ok((row.get::<_, Option<String>>(0)?, row.get::<_, String>(1)?)),
             )
-            .ok()
+            .optional()?
             .map(|(j, status)| {
                 let a: Attribution = j.and_then(|j| serde_json::from_str(&j).ok()).unwrap_or_default();
                 AttributionView {

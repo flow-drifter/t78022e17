@@ -204,7 +204,7 @@ async fn status_of(s: &SharedState, def: &FeedDef) -> ApiResult<FeedStatus> {
                     [&f],
                     store::row_to_run,
                 )
-                .ok();
+                .optional()?;
             let change = store::latest_change(c, &f)?;
             let mut parsed = store::file_parse(c, &f)?.unwrap_or_default();
             parsed.nothing_for_dns &= wants_dns && store::blocks_in_dns(c, &f)?;

@@ -214,8 +214,7 @@ impl Lists {
         }
         let (mut to_rebuild, untracked) = self.select_dns_rebuilds(eligible, changed_keys, segments_changed);
         if !untracked.is_empty() {
-            let published = published_profile_lists(state).await;
-            to_rebuild.extend(untracked.into_iter().filter(|p| published.contains(p)));
+            to_rebuild.extend(published_of(untracked, published_profile_lists(state).await));
         }
         for p in to_rebuild {
             self.dns_changed(state, &p);
@@ -452,8 +451,20 @@ fn changed_profiles(state: &SharedState, model: &Model) -> Vec<String> {
     out
 }
 
+/// The profiles of `untracked` with a published list. All of them if that can't be read: a list built
+/// for nothing costs less than one that stays out of date.
+fn published_of(mut untracked: Vec<String>, published: anyhow::Result<HashSet<String>>) -> Vec<String> {
+    match published {
+        Ok(published) => untracked.retain(|p| published.contains(p)),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "cannot read which profiles have a browser list; building all that may have changed");
+        }
+    }
+    untracked
+}
+
 /// Profiles that currently have a published pruned browser list in storage.
-async fn published_profile_lists(state: &SharedState) -> HashSet<String> {
+async fn published_profile_lists(state: &SharedState) -> anyhow::Result<HashSet<String>> {
     state
         .db
         .read(|c| {
@@ -465,7 +476,6 @@ async fn published_profile_lists(state: &SharedState) -> HashSet<String> {
             Ok::<_, anyhow::Error>(v)
         })
         .await
-        .unwrap_or_default()
 }
 
 /// Profile lists whose profile no longer exists in configuration.
@@ -1726,6 +1736,18 @@ pub async fn views(state: &SharedState) -> Result<Vec<ListView>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Not knowing which lists are published, all that may have changed are built.
+    #[test]
+    fn a_failed_read_of_the_published_lists_builds_every_candidate() {
+        let candidates = || vec!["a".to_owned(), "b".to_owned()];
+        let published = HashSet::from(["b".to_owned(), "c".to_owned()]);
+        assert_eq!(published_of(candidates(), Ok(published)), ["b"]);
+        assert_eq!(
+            published_of(candidates(), Err(anyhow::anyhow!("disk I/O error"))),
+            candidates()
+        );
+    }
 
     #[test]
     fn ip_hosts_are_never_resolved() {
