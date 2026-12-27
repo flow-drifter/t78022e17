@@ -85,7 +85,7 @@ const UDP_RESEND: [Duration; 2] = [Duration::from_millis(500), Duration::from_mi
 /// a socket is never reused across queries.
 pub struct UdpTransport {
     addr: SocketAddr,
-    tcp: StreamTransport,
+    tcp: Arc<StreamTransport>,
     sem: Semaphore,
 }
 
@@ -93,7 +93,7 @@ impl UdpTransport {
     pub fn new(addr: SocketAddr) -> Self {
         Self {
             addr,
-            tcp: StreamTransport::new(addr, None),
+            tcp: Arc::new(StreamTransport::new(addr, None)),
             sem: Semaphore::new(MAX_UDP_INFLIGHT),
         }
     }
@@ -166,9 +166,9 @@ impl UdpTransport {
 /// One server, by IP plus TLS name, over its protocol.
 pub enum Transport {
     Udp(UdpTransport),
-    Tcp(StreamTransport),
-    Dot(StreamTransport),
-    Doh(DohTransport),
+    Tcp(Arc<StreamTransport>),
+    Dot(Arc<StreamTransport>),
+    Doh(Arc<DohTransport>),
 }
 
 /// Where a server is and how to reach it.
@@ -200,16 +200,16 @@ impl Transport {
         }
         Ok(Arc::new(match ep.protocol {
             UpstreamProtocol::Udp => Transport::Udp(UdpTransport::new(addr)),
-            UpstreamProtocol::Tcp => Transport::Tcp(StreamTransport::new(addr, None)),
+            UpstreamProtocol::Tcp => Transport::Tcp(Arc::new(StreamTransport::new(addr, None))),
             UpstreamProtocol::Dot => {
                 let config =
                     super::tls::client_config(ep.trust_store.as_deref(), ep.mozilla_roots, &[], true)?;
                 let name = super::tls::server_name(ep.tls_host.as_deref(), ep.ip)?;
-                Transport::Dot(StreamTransport::routed(
+                Transport::Dot(Arc::new(StreamTransport::routed(
                     addr,
                     Some(TlsTarget { config, name }),
                     route,
-                ))
+                )))
             }
             UpstreamProtocol::Doh => Transport::Doh(
                 DohTransport::new(
@@ -219,7 +219,8 @@ impl Transport {
                     ep.trust_store.as_deref(),
                     ep.mozilla_roots,
                 )?
-                .routed(route),
+                .routed(route)
+                .into(),
             ),
         }))
     }

@@ -74,7 +74,7 @@ pub struct DohTransport {
     /// The last generation made, and the open connection.
     conn: Mutex<(u64, Option<Cached>)>,
     /// One connect at a time.
-    connect_lock: tokio::sync::Mutex<()>,
+    connect_lock: Arc<tokio::sync::Mutex<()>>,
     backoff: Mutex<Backoff>,
 }
 
@@ -124,7 +124,7 @@ impl DohTransport {
             keep_alive,
             route: None,
             conn: Mutex::new((0, None)),
-            connect_lock: tokio::sync::Mutex::new(()),
+            connect_lock: Arc::default(),
             backoff: Mutex::new(Backoff {
                 next_allowed: None,
                 delay: BACKOFF_MIN,
@@ -132,19 +132,14 @@ impl DohTransport {
         })
     }
 
-    /// Until `deadline` at most. A connect cut off there counts as failed: what waits for it fails
-    /// at once, and the next one, after the pause, has a query's whole time.
-    async fn connect(
-        &self,
-        deadline: Instant,
-    ) -> Result<(SendRequest<Full<Bytes>>, Option<Opened>), TxError> {
+    async fn connect(&self) -> Result<(SendRequest<Full<Bytes>>, Option<Opened>), TxError> {
         {
             let b = self.backoff.lock().unwrap_or_else(PoisonError::into_inner);
             if b.next_allowed.is_some_and(|t| Instant::now() < t) {
                 return Err(TxError::BackingOff);
             }
         }
-        let limit = deadline.min(Instant::now() + CONNECT_TIMEOUT);
+        let limit = Instant::now() + CONNECT_TIMEOUT;
         let fut = async {
             let (tcp, opened) = match &self.route {
                 None => {
@@ -206,23 +201,37 @@ impl DohTransport {
 
     /// The open connection, or a fresh one when there is none, it closed, or it is `failed` (the
     /// generation a query found dead; a connection another query already replaced it with is
-    /// kept).
+    /// kept). The connect runs in a task of its own with its whole time: a query that gives up first
+    /// leaves it to those that wait for it.
     async fn sender(
-        &self,
+        self: &Arc<Self>,
         failed: Option<u64>,
         deadline: Instant,
     ) -> Result<(u64, SendRequest<Full<Bytes>>), TxError> {
         if let Some(c) = self.current(failed) {
             return Ok(c);
         }
-        let _one = tokio::time::timeout_at(deadline.into(), self.connect_lock.lock())
+        let one = tokio::time::timeout_at(deadline.into(), Arc::clone(&self.connect_lock).lock_owned())
             .await
             .map_err(|_| TxError::Timeout)?;
         // Another query may have connected meanwhile.
         if let Some(c) = self.current(failed) {
             return Ok(c);
         }
-        let (s, opened) = self.connect(deadline).await?;
+        let me = Arc::clone(self);
+        let connect = tokio::spawn(async move {
+            let _one = one;
+            me.open().await
+        });
+        tokio::time::timeout_at(deadline.into(), connect)
+            .await
+            .map_err(|_| TxError::Timeout)?
+            .unwrap_or_else(|e| Err(TxError::Connect(crate::diag::cap(e))))
+    }
+
+    /// Makes a new connection the open one.
+    async fn open(&self) -> Result<(u64, SendRequest<Full<Bytes>>), TxError> {
+        let (s, opened) = self.connect().await?;
         let mut g = self.conn.lock().unwrap_or_else(PoisonError::into_inner);
         g.0 += 1;
         let generation = g.0;
@@ -256,7 +265,7 @@ impl DohTransport {
         }
     }
 
-    pub async fn query(&self, msg: &[u8], timeout: Duration) -> Result<Vec<u8>, TxError> {
+    pub async fn query(self: &Arc<Self>, msg: &[u8], timeout: Duration) -> Result<Vec<u8>, TxError> {
         if msg.len() < 12 {
             return Err(TxError::Transport("query size".into()));
         }
@@ -472,7 +481,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_timed_out_connection_is_replaced() {
         let (addr, pem, accepts) = server(|n| n > 0).await;
-        let t = DohTransport::new(addr, Some(NAME), "/dns-query", Some(&pem), false).unwrap();
+        let t = Arc::new(DohTransport::new(addr, Some(NAME), "/dns-query", Some(&pem), false).unwrap());
         let q = query();
         let first = t.query(&q, Duration::from_millis(500)).await;
         assert_eq!(first, Err(TxError::Timeout));
@@ -540,7 +549,9 @@ mod tests {
             interval: Duration::from_millis(300),
             timeout: Duration::from_millis(200),
         };
-        let t = DohTransport::with_keep_alive(via, Some(NAME), "/dns-query", Some(&pem), false, ka).unwrap();
+        let t = Arc::new(
+            DohTransport::with_keep_alive(via, Some(NAME), "/dns-query", Some(&pem), false, ka).unwrap(),
+        );
         let q = query();
         assert!(t.query(&q, Duration::from_secs(2)).await.is_ok());
         epoch.fetch_add(1, SeqCst);
