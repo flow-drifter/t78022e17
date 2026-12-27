@@ -824,6 +824,58 @@ async fn a_scope_bundle_past_the_pattern_cap_answers_toward_no_call() {
     }
 }
 
+/// A scope keeps every name its bundle lists, however alike they are written: none goes to a provider that excludes
+/// them, and all go to one that takes only them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_scope_leaves_out_none_of_its_names() {
+    use picket_api::edge_config::LookupAttachment;
+    let s = Setup::new(
+        http_json(json!({})),
+        json!({"id": "kids", "name": "Kids"}),
+        by_name(),
+    )
+    .await;
+    common::bundles::manual_feed(&s.c, "alike", json!({})).await;
+    // Without `^` at the end these are patterns.
+    let list: String = (0..1_500).map(|i| format!("||www.a{i:05}.example\n")).collect();
+    common::bundles::save(&s.c, "alike", &list).await;
+    let def =
+        json!({"id": "alike", "name": "alike", "purpose": "lookup_scope", "feeds": [{"feed": "alike"}]});
+    common::bundles::put_entity(&s.c, "bundles", "alike", def).await;
+    wait_for("the runtime to see the bundle", 10, || async {
+        s.c.state.lookups.model().bundles.contains_key("alike")
+    })
+    .await;
+    for (list, listed) in [("include_bundles", true), ("exclude_bundles", false)] {
+        for (name, in_list) in [
+            ("www.a00000.example", true),
+            ("www.a01499.example", true),
+            ("www.a01500.example", false),
+        ] {
+            let (entries, model) = (s.c.state.entries.clone(), s.c.state.lookups.model());
+            let attachment = json!({"provider": "q9", "timing": "after_answer", (list): ["alike"]});
+            let attachment: LookupAttachment = serde_json::from_value(attachment).unwrap();
+            let called =
+                s.c.state
+                    .db
+                    .read(move |c| {
+                        let provider = &model.lookup_providers["q9"];
+                        Ok::<_, anyhow::Error>(picket_core::lookups::scope::in_scope(
+                            c,
+                            &entries,
+                            &model,
+                            provider,
+                            &attachment,
+                            name,
+                        )?)
+                    })
+                    .await
+                    .unwrap();
+            assert_eq!(called, in_list == listed, "{list}: {name}");
+        }
+    }
+}
+
 /// L3 — core.md §7 category_answered ("checked when either arrives"); README §2 Bounded: answers
 /// in one batch are grouped by name, so many answers for one known-bad name don't hide another's;
 /// the alert says how many answers the batch held, and (U9, core.md §9) its count goes up by
