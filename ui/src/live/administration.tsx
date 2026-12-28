@@ -32,7 +32,7 @@ import type { Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
-import { Loading } from "./loading";
+import { Loading, LoadingPageCards } from "./loading";
 import { OfflineCommand } from "./offline-command";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
@@ -691,10 +691,7 @@ function SessionLimitsEditor({
         <Clock size={16} />
         Session limits
       </h2>
-      <p>
-        Sign out at the first limit reached. Defaults: {sessionLimitDefaults.idle} idle (5m–7d) and{" "}
-        {sessionLimitDefaults.lifetime} maximum (idle–30d). Changes apply immediately to open sessions.
-      </p>
+      <p>{LIMITS_TEXT}</p>
       {refreshError != null && (
         <ReadErrorNote title="Could not refresh settings" error={refreshError} onRetry={onRetryRefresh} />
       )}
@@ -743,13 +740,18 @@ function SessionLimitsSection() {
   const settingsQuery = useSettings();
   if (settingsQuery.isPending) {
     return (
-      <section data-settings-loading="true">
-        <h2>
-          <Clock size={16} />
-          Session limits
-        </h2>
-        <Loading layout="fields">Loading settings from Core…</Loading>
-      </section>
+      <LoadingPageCards
+        cards={[
+          {
+            title: "Session limits",
+            icon: Clock,
+            text: LIMITS_TEXT,
+            fields: [{ label: "Idle timeout" }, { label: "Maximum session" }],
+          },
+        ]}
+      >
+        Loading settings from Core…
+      </LoadingPageCards>
     );
   }
   if (settingsQuery.isError && !settingsQuery.data) {
@@ -777,6 +779,14 @@ function SessionLimitsSection() {
     />
   );
 }
+
+const LIMITS_TEXT = `Sign out at the first limit reached. Defaults: ${sessionLimitDefaults.idle} idle (5m–7d) and ${sessionLimitDefaults.lifetime} maximum (idle–30d). Changes apply immediately to open sessions.`;
+const ACCESS_TEXT =
+  "Configure Core's HTTPS certificate, console hostnames, advertised IP addresses and shared encrypted DNS hostname.";
+const PORTS_TEXT =
+  "Each active Core service needs its own port. Listener port and bind changes are saved now and take effect after Core restarts (advertised addresses above are separate).";
+const EDGE_DNS_PORTS_TEXT =
+  "Every gateway answers DNS on these ports. A change needs no restart. Choose ports that nothing else on the gateway uses: UniFi itself holds 53 and 443. The ports for DNS over TLS and HTTPS are open only while an encrypted DNS hostname is set.";
 
 export const ADMIN_ACCESS_FIELDS = [
   "HTTPS certificate",
@@ -1560,10 +1570,7 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
         <Server size={16} />
         HTTPS and DNS
       </h2>
-      <p>
-        Configure Core's HTTPS certificate, console hostnames, advertised IP addresses and shared encrypted DNS
-        hostname.
-      </p>
+      <p>{ACCESS_TEXT}</p>
       <AccessRestartBanners
         immediateHostUrl={pendingRestart.immediateHostUrl}
         showImmediateHost={!namesDirty}
@@ -2269,10 +2276,7 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
         <Server size={16} />
         Core ports and binds
       </h2>
-      <p>
-        Each active Core service needs its own port. Listener port and bind changes are saved now and take effect after
-        Core restarts (advertised addresses above are separate).
-      </p>
+      <p>{PORTS_TEXT}</p>
       <CorePortsRestartBanners pendingRestart={pendingRestart} />
       <InlineEdit
         dirty={dirty}
@@ -2426,11 +2430,7 @@ function EdgeDnsPortsEditor({ view }: Readonly<{ view: SettingsView }>) {
         <Server size={16} />
         Gateway DNS ports
       </h2>
-      <p>
-        Every gateway answers DNS on these ports. A change needs no restart. Choose ports that nothing else on the
-        gateway uses: UniFi itself holds 53 and 443. The ports for DNS over TLS and HTTPS are open only while an encrypted
-        DNS hostname is set.
-      </p>
+      <p>{EDGE_DNS_PORTS_TEXT}</p>
       <InlineEdit
         noValidate
         dirty={changed.length > 0}
@@ -2495,13 +2495,37 @@ function CoreAccessAndPortsSection() {
   const settingsQuery = useSettings();
   if (settingsQuery.isPending) {
     return (
-      <section data-settings-loading="true">
-        <h2>
-          <Server size={16} />
-          HTTPS, DNS and Core ports
-        </h2>
-        <Loading layout="fields">Loading Core settings…</Loading>
-      </section>
+      <LoadingPageCards
+        cards={[
+          {
+            title: "HTTPS and DNS",
+            icon: Server,
+            text: ACCESS_TEXT,
+            fields: ADMIN_ACCESS_FIELDS.map((label, i) => ({ label, control: i === 0 ? "choice" : undefined })),
+          },
+          {
+            title: "Core ports and binds",
+            icon: Server,
+            text: PORTS_TEXT,
+            fields: ADMIN_CORE_PORTS.flatMap(([key, label]) => [
+              { label },
+              ...CORE_BIND_SPECS.filter(({ service }) => service === key),
+              ...(key === "downloads" ? [{ label: ADMIN_CORE_BIND_FIELDS[2] }] : []),
+            ]),
+          },
+          {
+            title: "Gateway DNS ports",
+            icon: Server,
+            text: EDGE_DNS_PORTS_TEXT,
+            fields: ADMIN_EDGE_DNS_PORTS.map(([key, label]) => ({
+              label,
+              description: `Default: ${edgeDnsPortDefaults[key]}`,
+            })),
+          },
+        ]}
+      >
+        Loading Core settings…
+      </LoadingPageCards>
     );
   }
   if (settingsQuery.isError && !settingsQuery.data) {

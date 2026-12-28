@@ -89,7 +89,7 @@ export function FeedUsesSummary({ feed, go }: Readonly<{ feed: FeedDef & { id: s
           meta="Feed provider"
         />
       )}
-      {query.isPending && <Loading>Loading what uses this feed…</Loading>}
+      {query.isPending && <Loading rows={6}>Loading what uses this feed…</Loading>}
       {query.error && (
         <ReadErrorNote
           title={uses ? "Could not refresh what uses this feed" : "Could not load what uses this feed"}

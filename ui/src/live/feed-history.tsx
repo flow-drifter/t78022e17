@@ -633,7 +633,7 @@ export function DailySummariesSection({ feedId }: Readonly<{ feedId: string }>) 
       <p className="under">
         Daily summaries stay on long-term retention after short-term run details expire.
       </p>
-      {summariesQuery.isPending && <Loading>Loading daily summaries…</Loading>}
+      {summariesQuery.isPending && <Loading rows={6}>Loading daily summaries…</Loading>}
       {summariesQuery.error && (
         <ReadErrorNote
           title="Could not load daily summaries"
@@ -825,7 +825,7 @@ export function FeedHistoryTab({
   return (
     <>
       <Section title="Update history">
-        {runsQuery.isPending && <Loading>Loading update history…</Loading>}
+        {runsQuery.isPending && <Loading rows={6}>Loading update history…</Loading>}
         {runsQuery.error && (
           <ReadErrorNote
             title="Could not load update history"

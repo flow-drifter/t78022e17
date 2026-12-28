@@ -60,7 +60,7 @@ import { bundlePurpose, fmt, type Go, type LinkProps, type LiveFilters, type Sel
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
-import { Loading } from "./loading";
+import { Loading, loadingFacts, loadingPanels } from "./loading";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
 import {
   classifyBundleCheck,
@@ -441,6 +441,7 @@ export function LiveBundlesPage({
         const id = b.id ?? "";
         const st = statuses.get(id);
         const badge = bundleBuildBadge(st);
+        const unread = statusesQuery.isPending ? <Loading layout="text">Loading bundle status…</Loading> : "—";
         return (
           <ListRow
             key={id}
@@ -458,9 +459,11 @@ export function LiveBundlesPage({
           >
             <td className="col-secondary">{BUNDLE_PURPOSE[b.purpose ?? "block"]?.label ?? escapeControl(b.purpose ?? "block")}</td>
             <td>
-              <State tone={badge.tone}>{badge.label}</State>
+              {!st && statusesQuery.isPending ? unread : <State tone={badge.tone}>{badge.label}</State>}
             </td>
-            <td className="col-secondary">{st ? fmt(compiledTotalSum(st.compiled_totals)) : "—"}</td>
+            <td className="col-secondary">
+              {st ? fmt(compiledTotalSum(st.compiled_totals)) : unread}
+            </td>
             <td className="col-secondary">{fmt(b.feeds?.length ?? 0)}</td>
           </ListRow>
         );
@@ -604,19 +607,35 @@ function explainMatchSummary(
   return `No rule in this bundle matches ${escapeControl(checkedName)}.`;
 }
 
-function CompiledTotalsSection({ totals }: Readonly<{ totals: CompiledTotals }>) {
-  const rows: FactRow[] = [
-    {
-      label: "DNS keys",
-      value: `${fmt(totals.dns_keys)} (${fmt(totals.hot_keys)} hot · ${fmt(totals.cold_keys)} cold)`,
-    },
-    { label: "Wildcard patterns", value: fmt(totals.wildcard_patterns) },
-    { label: "Regex patterns", value: fmt(totals.regex_patterns) },
-    { label: "Rich DNS rules", value: fmt(totals.rich_rules) },
-    { label: "IP runs", value: fmt(totals.ip_runs) },
-    { label: "Browser rules", value: fmt(totals.browser_rules) },
-    { label: "Original Suricata signatures", value: fmt(totals.suricata_signatures) },
+const COMPILED_LABELS = [
+  "DNS keys",
+  "Wildcard patterns",
+  "Regex patterns",
+  "Rich DNS rules",
+  "IP runs",
+  "Browser rules",
+  "Original Suricata signatures",
+];
+
+/** `totals` is left out while they load. */
+function CompiledTotalsSection({ totals }: Readonly<{ totals: CompiledTotals | undefined }>) {
+  if (!totals) {
+    return (
+      <Section title="Compiled totals">
+        <FactList rows={loadingFacts(COMPILED_LABELS)} />
+      </Section>
+    );
+  }
+  const values = [
+    `${fmt(totals.dns_keys)} (${fmt(totals.hot_keys)} hot · ${fmt(totals.cold_keys)} cold)`,
+    fmt(totals.wildcard_patterns),
+    fmt(totals.regex_patterns),
+    fmt(totals.rich_rules),
+    fmt(totals.ip_runs),
+    fmt(totals.browser_rules),
+    fmt(totals.suricata_signatures),
   ];
+  const rows: FactRow[] = COMPILED_LABELS.map((label, i) => ({ label, value: values[i] }));
   return (
     <Section title="Compiled totals">
       <FactList rows={rows} />
@@ -650,7 +669,11 @@ function BundleVersionsPanel({
           </p>
         </Note>
       )}
-      {versionsQuery.isPending && versions.length === 0 && <Loading>Loading build history…</Loading>}
+      {versionsQuery.isPending && versions.length === 0 && (
+        <Section title="Published builds">
+          <Loading>Loading build history…</Loading>
+        </Section>
+      )}
       {versionsQuery.error && versions.length === 0 && (
         <ReadErrorNote
           title="Could not load build history"
@@ -1267,11 +1290,16 @@ function buildBundleDetailRows(
   effectiveStatus: BundleStatus | undefined,
   storage: ReturnType<typeof computeBundleStorage>,
   isBlock: boolean,
+  detailPending: boolean,
 ): FactRow[] {
   const rows: FactRow[] = [
     { label: "ID", value: escapeControl(bundle.id) },
-    { label: "Version", value: formatBundleVersionLabel(bundle.purpose, effectiveStatus?.head) },
-    { label: "Last built", value: effectiveStatus?.built_at ? relativeTime(effectiveStatus.built_at) : "—" },
+    ...(detailPending && !effectiveStatus
+      ? loadingFacts(["Version", "Last built"])
+      : [
+          { label: "Version", value: formatBundleVersionLabel(bundle.purpose, effectiveStatus?.head) },
+          { label: "Last built", value: effectiveStatus?.built_at ? relativeTime(effectiveStatus.built_at) : "—" },
+        ]),
   ];
   if (effectiveStatus?.failed_at) {
     rows.push({ label: "Last failed", value: timestamp(effectiveStatus.failed_at) });
@@ -1281,6 +1309,9 @@ function buildBundleDetailRows(
   }
   if (isBlock && storage) {
     rows.push({ label: "Storage breakdown", value: formatStorageLine(storage) });
+  }
+  if (detailPending && !storage) {
+    rows.push(...loadingFacts(["Memory per gateway", ...(isBlock ? ["Storage breakdown"] : [])]));
   }
   if (bundle.revision) {
     rows.push({ label: "Revision", value: escapeControl(bundle.revision.slice(0, 16)) });
@@ -1380,17 +1411,22 @@ function BundleOverviewTab({
   const checkedPage = useListPage(refSummary?.checked_feeds ?? [], "feeds");
   const showLastBuildError = Boolean(effectiveStatus?.error) && build.progress?.state !== "failed";
   const showSuricataLink = bundle.purpose === "ids" || Boolean(effectiveStatus?.rules_file);
-  const detailRows = buildBundleDetailRows(bundle, effectiveStatus, storage, isBlock);
+  const detailPending = build.detailQuery.isPending;
+  const statusPending = detailPending && !effectiveStatus;
+  const detailRows = buildBundleDetailRows(bundle, effectiveStatus, storage, isBlock, detailPending);
 
   return (
     <>
       <Identity icon={<Layers size={22} />} title={`${bundlePurpose(bundle.purpose)} bundle`}>
-        <State tone={badge.tone}>{badge.label}</State>
+        {statusPending && !build.progress ? (
+          <Loading layout="text">Loading bundle status…</Loading>
+        ) : (
+          <State tone={badge.tone}>{badge.label}</State>
+        )}
         <span> · {escapeControl(bundle.name || bundle.id)}</span>
         {effectiveStatus?.built_at && <span> · {relativeTime(effectiveStatus.built_at)}</span>}
       </Identity>
 
-      {build.detailQuery.isPending && !effectiveStatus && <Loading>Loading bundle status…</Loading>}
       {effectiveStatus?.pattern_notice && (
         <PatternNotice bundle={bundle} notice={effectiveStatus.pattern_notice} alertId={detail?.pattern_alert_id}
           building={effectiveStatus.building} go={go} />
@@ -1468,7 +1504,7 @@ function BundleOverviewTab({
         )}
       </Section>
 
-      {effectiveStatus && <CompiledTotalsSection totals={effectiveStatus.compiled_totals} />}
+      {(effectiveStatus || statusPending) && <CompiledTotalsSection totals={effectiveStatus?.compiled_totals} />}
 
       {!isReference && (
         <QuickActions>
@@ -1591,7 +1627,7 @@ export function LiveBundleInspector({
   const status = statusesQuery.data?.find((s) => s.bundle === bundleId);
   const detail = detailQuery.data;
   function renderContent() {
-    if (bundlesQuery.isPending) return <div className="tab-body"><Loading data-settings-loading="true">Loading bundle…</Loading></div>;
+    if (bundlesQuery.isPending) return <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Safety", "History", "Settings"], tab, "Loading bundle…")} />;
     if (bundlesQuery.isError && !bundle) {
       return (
         <div className="tab-body">

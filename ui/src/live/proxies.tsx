@@ -34,7 +34,7 @@ import {
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
-import { Loading } from "./loading";
+import { Loading, loadingPanels } from "./loading";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { probeLabel, probeTone } from "./helpers";
@@ -508,14 +508,16 @@ function ProxyGatewayAccessFields({
 }>) {
   const edges = edgesQuery.data ?? [];
   const knownEdgeIds = new Set(edges.map((e) => e.id).filter((id): id is string => Boolean(id)));
-  const missingSuffix = edgesQuery.isError ? "(unavailable)" : "(missing)";
+  let missingSuffix = " (missing)";
+  if (edgesQuery.isError) missingSuffix = " (unavailable)";
+  else if (edgesQuery.isPending) missingSuffix = "";
   const edgeOptions = [
     ...edges.flatMap((e) =>
       e.id ? [{ value: e.id, label: escapeControl(e.name || e.id), search: [e.name, e.id].join(" ") }] : [],
     ),
     ...draft.selectedEdges
       .filter((id) => !knownEdgeIds.has(id))
-      .map((id) => ({ value: id, label: `${escapeControl(id)} ${missingSuffix}` })),
+      .map((id) => ({ value: id, label: `${escapeControl(id)}${missingSuffix}` })),
   ];
 
   return (
@@ -1135,7 +1137,7 @@ export function LiveProxyInspector({
   }
 
   function renderBody() {
-    if (proxiesQuery.isPending && !proxy) return <Loading>Loading proxy…</Loading>;
+    if (proxiesQuery.isPending && !proxy) return <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Settings"], tab, "Loading proxy…")} />;
     if (proxiesQuery.isError && !proxy) {
       return (
         <ReadErrorNote

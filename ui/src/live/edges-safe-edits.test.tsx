@@ -620,11 +620,11 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     ]);
 
     renderLive("/unifi/e1/settings");
-    let gwSection = (await screen.findByRole("heading", { name: "Gateway settings" })).closest("section") as HTMLElement;
+    let gwSection = (await screen.findByLabelText("Gateway name")).closest("section") as HTMLElement;
     let nameInput = within(gwSection).getByLabelText("Gateway name");
     let keyInput = within(gwSection).getByLabelText("Key fingerprint");
     const findGateway = async () => {
-      gwSection = (await screen.findByRole("heading", { name: "Gateway settings" })).closest("section") as HTMLElement;
+      gwSection = (await screen.findByLabelText("Gateway name")).closest("section") as HTMLElement;
       nameInput = within(gwSection).getByLabelText("Gateway name");
       keyInput = within(gwSection).getByLabelText("Key fingerprint");
     };
@@ -1094,7 +1094,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       ]);
 
       renderLive("/unifi/e1/settings");
-      const gwSection = (await screen.findByRole("heading", { name: "Gateway settings" })).closest("section") as HTMLElement;
+      const gwSection = (await screen.findByLabelText("Gateway name")).closest("section") as HTMLElement;
       const gwName = within(gwSection).getByLabelText("Gateway name");
 
       // Trigger initial conflict via changed revision before Apply Changes.

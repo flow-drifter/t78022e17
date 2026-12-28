@@ -309,12 +309,13 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     fireEvent.click(await screen.findByText("Storage"));
     const threshold = await screen.findByText("Core low-disk threshold");
     expect(threshold.nextElementSibling).toHaveTextContent(/free/);
-    expect(screen.getByText("Loading storage metrics…")).toBeInTheDocument();
-    expect(screen.queryByText("Disk capacity")).not.toBeInTheDocument();
+    const capacity = screen.getByText("Disk capacity").nextElementSibling;
+    expect(capacity).toHaveTextContent("Loading…");
+    expect(screen.getByText("Low-disk alert threshold").nextElementSibling).toHaveTextContent(/free/);
 
     answer(reply(400, { error: { code: "invalid", message: "Metrics unavailable." } }));
     expect(await screen.findByText("Storage metrics are unavailable for this range.")).toBeInTheDocument();
-    expect(screen.queryByText("Loading storage metrics…")).not.toBeInTheDocument();
+    expect(screen.queryByText("Disk capacity")).not.toBeInTheDocument();
     expect(threshold).toBeInTheDocument();
   });
 

@@ -293,7 +293,7 @@ function resolveCopyCheckSpec(alert: Alert, item: EvidenceRecord): CopyCheckSpec
 
 type CheckAvailability =
   | { available: true; qname: string; profile: ProfileDef }
-  | { available: false; reason: string; retry?: () => void };
+  | { available: false; reason: string; retry?: () => void; loading?: boolean };
 
 function getCheckAvailability(spec: CopyCheckSpec, catalog: LiveCheckCatalog): CheckAvailability {
   if (!spec.qname.trim()) {
@@ -321,7 +321,7 @@ function getCheckAvailability(spec: CopyCheckSpec, catalog: LiveCheckCatalog): C
     };
   }
   if (catalog.profilesPending) {
-    return { available: false, reason: "Loading current profile configuration from Core…" };
+    return { available: false, reason: "Loading current profile configuration from Core…", loading: true };
   }
   const profile = catalog.profiles.find((p) => p.id === spec.profileId);
   if (!profile) {
@@ -342,6 +342,7 @@ function getCheckAvailability(spec: CopyCheckSpec, catalog: LiveCheckCatalog): C
       available: false,
       reason: prereq,
       retry: catalog.zonesError || catalog.providersError ? catalog.retryPrereqs : undefined,
+      loading: !catalog.zonesError && !catalog.providersError && (catalog.zonesPending || catalog.providersPending),
     };
   }
   return { available: true, qname: spec.normalizedQname, profile };
@@ -663,18 +664,22 @@ function EvidenceCurrentFeedCheck({
             <SearchCheck size={15} /> Check current feeds
           </UnavailableAction>
         </div>
-        <Note
-          title="Current feed check unavailable"
-          action={
-            availability.retry ? (
-              <button type="button" className="text-link" onClick={availability.retry}>
-                Retry
-              </button>
-            ) : undefined
-          }
-        >
-          <p>{availability.reason}</p>
-        </Note>
+        {availability.loading ? (
+          <output className="sr">{availability.reason}</output>
+        ) : (
+          <Note
+            title="Current feed check unavailable"
+            action={
+              availability.retry ? (
+                <button type="button" className="text-link" onClick={availability.retry}>
+                  Retry
+                </button>
+              ) : undefined
+            }
+          >
+            <p>{availability.reason}</p>
+          </Note>
+        )}
       </Section>
     );
   }

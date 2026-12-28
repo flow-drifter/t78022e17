@@ -30,7 +30,7 @@ import { relativeTime } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
-import { Loading } from "./loading";
+import { Loading, loadingFacts, loadingPanels } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
 import { describeQueueActivity, type QueueActivitySummary } from "./queue-activity";
@@ -181,9 +181,13 @@ export function LiveQueuesPage({
           >
             <td>{route}</td>
             <td>
-              <State tone={badge.tone} attention={badge.attention}>
-                {badge.label}
-              </State>
+              {!st && statusesQuery.isPending ? (
+                <Loading layout="text">Loading queue status…</Loading>
+              ) : (
+                <State tone={badge.tone} attention={badge.attention}>
+                  {badge.label}
+                </State>
+              )}
               {statusesQuery.isError && st && (
                 <>
                   {" "}
@@ -325,7 +329,8 @@ function DependencyReadNotice({
   onRetry: () => void;
 }>) {
   if (state === "ready") return null;
-  if (state === "loading") return <Loading layout="text">Loading {noun}…</Loading>;
+  // The saved reference already shows in the control below, so a visible line would only move it.
+  if (state === "loading") return <output className="sr">Loading {noun}…</output>;
   const title = state === "error" ? `Could not load ${noun}` : `Could not refresh ${noun}`;
   const detail =
     state === "error"
@@ -768,7 +773,9 @@ function QueueActivitySection({
         (isError ? (
           <ReadErrorNote title="Could not load queue activity" error={error} inCard onRetry={onRetry} />
         ) : (
-          <Loading>Loading queue status…</Loading>
+          <FactList
+            rows={loadingFacts(["State", "Last poll", "Last message", "Received", "Matched", "Unmatched"])}
+          />
         ))}
       {status && (
         <>
@@ -809,8 +816,6 @@ function QueueActivitySection({
 
 function subscriberCheckBadge(
   pStatus: ProviderStatus | undefined,
-  statusesPending: boolean,
-  statusesError: boolean,
 ): { label: string; tone: "green" | "red" | "blue" | "amber" | "gray"; detail?: ReactNode } {
   if (pStatus?.checking) return { label: "Checking", tone: "blue" };
   if (pStatus?.failing_since) {
@@ -824,8 +829,6 @@ function subscriberCheckBadge(
     };
   }
   if (pStatus) return { label: "Not checked yet", tone: "gray" };
-  if (statusesError) return { label: "Check status unavailable", tone: "amber" };
-  if (statusesPending) return { label: "Loading check status…", tone: "gray" };
   return { label: "Check status unavailable", tone: "amber" };
 }
 
@@ -875,7 +878,8 @@ function QueueSubscribersSection({
           {subscriberIds.map((subId) => {
             const provider = providerById.get(subId);
             const pStatus = statusByProvider.get(subId);
-            const check = subscriberCheckBadge(pStatus, providerStatusesPending, Boolean(providerStatusesError));
+            const checkPending = !pStatus && providerStatusesPending && !providerStatusesError;
+            const check = subscriberCheckBadge(pStatus);
             const disabled = provider?.enabled === false;
             return (
               <li key={subId}>
@@ -891,8 +895,13 @@ function QueueSubscribersSection({
                       </>
                     )}
                   </span>
-                  <State tone={check.tone}>{check.label}</State>
+                  {checkPending ? (
+                    <Loading layout="text">Loading check status…</Loading>
+                  ) : (
+                    <State tone={check.tone}>{check.label}</State>
+                  )}
                 </div>
+                {checkPending && <div className="under" aria-hidden="true"><span className="placeholder">&nbsp;</span></div>}
                 {check.detail && <div className="under">Checked {check.detail}</div>}
               </li>
             );
@@ -964,7 +973,7 @@ export function LiveQueueInspector({
   }
 
   function renderBody() {
-    if (queuesQuery.isPending && !queue) return <Loading>Loading SQS queue…</Loading>;
+    if (queuesQuery.isPending && !queue) return <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Settings"], tab, "Loading SQS queue…")} />;
     if (queuesQuery.isError && !queue) {
       return (
         <ReadErrorNote
@@ -989,9 +998,13 @@ export function LiveQueueInspector({
     const overview = (
       <>
         <Identity icon={<Inbox size={22} />} title={escapeControl(queue.name || queue.id)}>
-          <State tone={activity.badgeTone} attention={activity.badgeAttention}>
-            {activity.badgeLabel}
-          </State>
+          {!status && statusQuery.isPending ? (
+            <Loading layout="text">Loading queue status…</Loading>
+          ) : (
+            <State tone={activity.badgeTone} attention={activity.badgeAttention}>
+              {activity.badgeLabel}
+            </State>
+          )}
           <span>
             · <code>{escapeControl(queue.id)}</code>
           </span>

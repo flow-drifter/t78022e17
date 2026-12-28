@@ -71,7 +71,7 @@ import { rangeLabel, windowTime, type RangeAnswered, type TimeSpan } from "../..
 import { Field } from "./field";
 import { InspectorShell } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
-import { Loading } from "./loading";
+import { Loading, loadingFacts, loadingPanels } from "./loading";
 import { ChartLoading } from "./chart-loading";
 import {
   buildClientInspectorNotices,
@@ -194,10 +194,16 @@ function EffectiveProfiles({
   return <ProfileNames ids={effective.profileIds} profiles={profiles} />;
 }
 
+function queriesText(row: CombinedClientRow): string {
+  return row.seen ? `${fmt(row.seen.queries)} (${fmt(row.seen.blocked)} blocked)` : "—";
+}
+
 function ClientsTableRow({
   ctx,
   profiles,
   selected,
+  networksPending,
+  seenPending,
   allowsCell,
   rowLink,
   selectRow,
@@ -205,6 +211,8 @@ function ClientsTableRow({
   ctx: ClientRowContext;
   profiles: readonly ProfileDef[];
   selected: boolean;
+  networksPending: boolean;
+  seenPending: boolean;
   allowsCell: ReactNode;
   rowLink: (id: string) => LinkProps;
   selectRow: (id: string) => void;
@@ -227,7 +235,9 @@ function ClientsTableRow({
       </td>
       <td className="col-secondary">{connText}</td>
       <td className="col-secondary">{escapeControl(edgeName)}</td>
-      <td className="col-secondary">{escapeControl(netName)}</td>
+      <td className="col-secondary">
+        {row.networkId && networksPending ? <Loading layout="text">Loading network…</Loading> : escapeControl(netName)}
+      </td>
       <td className="col-secondary">
         {effective.hasGroupConflict ? (
           <State tone="amber">{effective.tableText}</State>
@@ -236,7 +246,7 @@ function ClientsTableRow({
         )}
       </td>
       <td className="col-secondary">
-        {row.seen ? `${fmt(row.seen.queries)} (${fmt(row.seen.blocked)} blocked)` : "—"}
+        {!row.seen && seenPending ? <Loading layout="text">Loading query count…</Loading> : queriesText(row)}
       </td>
       <td className="col-secondary wrap">{allowsCell}</td>
     </ListRow>
@@ -249,6 +259,7 @@ function ClientFilterToolbar({
   filters,
   onFiltersChange,
   profiles,
+  profilesPending,
   edges,
 }: Readonly<{
   search: string;
@@ -256,6 +267,7 @@ function ClientFilterToolbar({
   filters: ClientFilterState;
   onFiltersChange: (next: ClientFilterState) => void;
   profiles: readonly ProfileDef[];
+  profilesPending: boolean;
   edges: readonly EdgeView[];
 }>) {
   const profileOptions = [
@@ -313,7 +325,7 @@ function ClientFilterToolbar({
         ]}
         onChange={(v) => onFiltersChange({ ...filters, tempAccess: v as ClientFilterState["tempAccess"] })}
       />
-      {profiles.length > 0 && (
+      {(profiles.length > 0 || profilesPending) && (
         <Choice
           label="Profile filter"
           value={filters.profile}
@@ -397,7 +409,6 @@ function ClientsPageAlerts({
   inventoryIncomplete,
   onRetryUnifiDevices,
   seenError,
-  seenPendingWithClients,
   onRetrySeen,
   onRangeChange,
   allowsError,
@@ -422,7 +433,6 @@ function ClientsPageAlerts({
   inventoryIncomplete: boolean;
   onRetryUnifiDevices: () => void;
   seenError: unknown;
-  seenPendingWithClients: boolean;
   onRetrySeen: () => void;
   onRangeChange: (next: TimeSpan) => void;
   allowsError: unknown;
@@ -471,11 +481,6 @@ function ClientsPageAlerts({
               switches, or gateways may appear as observed clients and the active count may include them.
             </p>
           </Note>
-        </div>
-      )}
-      {seenPendingWithClients && !seenError && (
-        <div className="log-gap">
-          <Loading layout="text">Loading observed DNS query activity…</Loading>
         </div>
       )}
       <PageReadGap error={seenError}>
@@ -634,7 +639,10 @@ export function LiveClientsPage({
     [rows, edgeNames, netNames, profiles, profilesQuery.data, unifiDevicesQuery.data, edges, allows, grants, edgeOfflineMap, asOfMs],
   );
 
+  // Until UniFi's own list is read, a listed client would look like one that is only seen in the logs.
+  const clientsPending = clientsQuery.isPending;
   const visibleContexts = useMemo(() => {
+    if (clientsPending) return [];
     const matched = contexts.filter(
       (ctx) =>
         matchesClientFilters(ctx, filters) &&
@@ -645,7 +653,7 @@ export function LiveClientsPage({
         }),
     );
     return matched.sort((a, b) => compareClientRows(a, b, sort));
-  }, [contexts, filters, needle, edgeNames, netNames, profiles, sort]);
+  }, [clientsPending, contexts, filters, needle, edgeNames, netNames, profiles, sort]);
 
   const failedReads = (searchOffPage ? [seenQuery, seenSearchQuery] : [seenQuery]).filter((query) => query.error);
   const seenError = failedReads[0]?.error;
@@ -701,6 +709,7 @@ export function LiveClientsPage({
           filters={filters}
           onFiltersChange={setFilters}
           profiles={profiles}
+          profilesPending={profilesQuery.isPending}
           edges={edges}
         />
       }
@@ -716,7 +725,6 @@ export function LiveClientsPage({
           inventoryIncomplete={!inventoryComplete}
           onRetryUnifiDevices={() => void unifiDevicesQuery.refetch()}
           seenError={seenError}
-          seenPendingWithClients={seenQuery.isPending && (clientsQuery.data?.length ?? 0) > 0}
           onRetrySeen={() => {
             for (const query of failedReads) {
               if (query.isFetching) continue;
@@ -794,6 +802,8 @@ export function LiveClientsPage({
           ctx={ctx}
           profiles={profiles}
           selected={selectedId === ctx.row.rowId}
+          networksPending={networksQuery.isPending}
+          seenPending={seenQuery.isPending}
           allowsCell={formatClientRowAllows({
             allowsPending: allowsQuery.isPending,
             grantsPending: grantsQuery.isPending,
@@ -1549,11 +1559,8 @@ function ClientActivityTab({
         go={go}
       />
 
-      {logFilter && totals?.most && (
-        <LiveTopDomainsSection
-          requested={totals.most.names}
-          blocked={totals.most.blocked_names}
-        />
+      {logFilter && !totalsError && (
+        <LiveTopDomainsSection totals={totals} />
       )}
     </>
   );
@@ -1596,6 +1603,7 @@ function ClientRelatedSection({
   network,
   networksLoaded,
   connection,
+  uplinkPending,
   go,
 }: Readonly<{
   row: CombinedClientRow;
@@ -1603,6 +1611,7 @@ function ClientRelatedSection({
   network: NetworkView | undefined;
   networksLoaded: boolean;
   connection: ReturnType<typeof describeClientConnection>;
+  uplinkPending: boolean;
   go: Go;
 }>) {
   return (
@@ -1635,7 +1644,8 @@ function ClientRelatedSection({
           </div>
         )
       )}
-      {connection.uplinkTarget && connection.uplinkLabel && (
+      {uplinkPending && connection.uplinkLabel && <Loading rows={1}>Loading uplink…</Loading>}
+      {!uplinkPending && connection.uplinkTarget && connection.uplinkLabel && (
         <LinkRow
           go={go}
           page={connection.uplinkTarget.page}
@@ -1654,7 +1664,6 @@ function resolveKnownEdge(edge: string | undefined): string | undefined {
 }
 
 function ClientNotFoundPanel({
-  loading,
   error,
   retrying,
   onRetry,
@@ -1664,7 +1673,6 @@ function ClientNotFoundPanel({
   go,
   dismiss,
 }: Readonly<{
-  loading: boolean;
   error: unknown;
   retrying: boolean;
   onRetry: () => void;
@@ -1680,10 +1688,7 @@ function ClientNotFoundPanel({
       <p>Picket couldn&apos;t match this identifier to a listed client or to recent query records.</p>
     </Note>
   );
-  if (loading) {
-    heading = "Client details";
-    body = <Loading data-settings-loading="true">Loading client…</Loading>;
-  } else if (unifiDeviceMatch) {
+  if (unifiDeviceMatch) {
     const dest = unifiDeviceDestination(unifiDeviceMatch, edges);
     const label = escapeControl(unifiDeviceMatch.name || unifiDeviceMatch.model || unifiDeviceMatch.mac || dest.id);
     heading = "UniFi device";
@@ -1814,7 +1819,8 @@ function useResolvedClient(
   ];
   const reading = !rangeSettled || queries.some((q) => q.isPending);
 
-  const found = findCombinedClient(rows, clientKey, parsed);
+  // Until UniFi's own list is read, a listed client would look like one that is only seen in the logs.
+  const found = clientsQuery.isPending ? undefined : findCombinedClient(rows, clientKey, parsed);
   const lastFound = useLastFound(found, reading);
   const row = found ?? (keepPrevious ? lastFound : undefined);
   const unifiDeviceMatch = row ? undefined : findKnownUnifiDeviceForClientKey(clientKey, parsed, unifiDevicesQuery.data);
@@ -1823,6 +1829,7 @@ function useResolvedClient(
     row,
     unifiDeviceMatch,
     clientsQuery,
+    seenPending: seenQuery.isPending,
     unifiDevicesQuery,
     loading: reading || (!row && unifiDevicesQuery.isPending),
     loadError: queries.find((q) => Boolean(q.error))?.error ?? null,
@@ -1873,6 +1880,7 @@ function ClientSettingsTab({
   writesRetrying,
   onRetryWrites,
   edgeUnifi,
+  statusLoading,
   statusError,
   statusRetrying,
   onRetryStatus,
@@ -1896,6 +1904,7 @@ function ClientSettingsTab({
   writesRetrying: boolean;
   onRetryWrites: () => void;
   edgeUnifi: UnifiEdgeStatus | undefined;
+  statusLoading: boolean;
   statusError: unknown;
   statusRetrying: boolean;
   onRetryStatus: () => void;
@@ -1930,6 +1939,7 @@ function ClientSettingsTab({
         writesRetrying={writesRetrying}
         onRetryWrites={onRetryWrites}
         edgeUnifi={edgeUnifi}
+        statusLoading={statusLoading}
         statusError={statusError}
         statusRetrying={statusRetrying}
         onRetryStatus={onRetryStatus}
@@ -1951,6 +1961,8 @@ function ClientInspectorOverview({
   edgeOffline,
   edgeUnifi,
   connection,
+  seenPending,
+  uplinkPending,
   effective,
   network,
   networksLoaded,
@@ -1986,6 +1998,8 @@ function ClientInspectorOverview({
   edgeOffline: boolean;
   edgeUnifi: UnifiEdgeStatus | undefined;
   connection: ReturnType<typeof describeClientConnection>;
+  seenPending: boolean;
+  uplinkPending: boolean;
   effective: ClientEffectiveSummary;
   network: NetworkView | undefined;
   networksLoaded: boolean;
@@ -2014,7 +2028,8 @@ function ClientInspectorOverview({
   go: Go;
 }>) {
   const client = row.client;
-  const facts = buildClientFacts(row, connection, range);
+  const facts = buildClientFacts(row, uplinkPending ? { ...connection, uplinkLabel: null } : connection, range);
+  if (!row.seen && seenPending) facts.push(...loadingFacts([`DNS activity (${rangeLabel(range)})`]));
   const statusNotices = buildClientInspectorNotices(edgeUnifi, edgeOnline);
   const aliasedSubtitle =
     client?.name && client.hostname && client.name !== client.hostname ? escapeControl(client.hostname) : null;
@@ -2111,6 +2126,7 @@ function ClientInspectorOverview({
         network={network}
         networksLoaded={networksLoaded}
         connection={connection}
+        uplinkPending={uplinkPending}
         go={go}
       />
     </>
@@ -2142,6 +2158,7 @@ export function LiveClientInspector({
     row,
     unifiDeviceMatch,
     clientsQuery,
+    seenPending,
     unifiDevicesQuery,
     loading,
     loadError,
@@ -2202,14 +2219,25 @@ export function LiveClientInspector({
     writesLoading: writesQuery.isPending,
     writesError: writesQuery.error,
     edgeUnifi,
+    statusLoading: statusQuery.isPending,
     statusError: statusQuery.error,
     edgeOnline,
   });
 
+  if (!row && loading) {
+    return (
+      <InspectorShell title="Client details" dismiss={dismiss}>
+        <Panels
+          tab={tab}
+          setTab={setTab}
+          items={loadingPanels(["Overview", "Activity", "Settings"], tab, "Loading client…")}
+        />
+      </InspectorShell>
+    );
+  }
   if (!row) {
     return (
       <ClientNotFoundPanel
-        loading={loading}
         error={loadError}
         retrying={retrying}
         onRetry={retry}
@@ -2261,6 +2289,8 @@ export function LiveClientInspector({
                 edgeOffline={edgeOffline}
                 edgeUnifi={edgeUnifi}
                 connection={connection}
+                seenPending={seenPending}
+                uplinkPending={unifiDevicesQuery.isPending}
                 effective={effective}
                 network={network}
                 networksLoaded={networksQuery.data !== undefined}
@@ -2337,6 +2367,7 @@ export function LiveClientInspector({
                 writesRetrying={writesQuery.isFetching}
                 onRetryWrites={() => void writesQuery.refetch()}
                 edgeUnifi={edgeUnifi}
+                statusLoading={statusQuery.isPending}
                 statusError={statusQuery.error}
                 statusRetrying={statusQuery.isFetching}
                 onRetryStatus={() => void statusQuery.refetch()}

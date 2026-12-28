@@ -135,7 +135,7 @@ import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { InspectorShell } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
-import { Loading } from "./loading";
+import { Loading, LoadingCards, loadingFacts, loadingPanels } from "./loading";
 import { corePortDefaults } from "./defaults";
 import { ConnectionNamesSection } from "./connection-names";
 import { connectedClientsForDevice } from "./client-model";
@@ -394,7 +394,7 @@ export function LiveUnifiPage({
   const deviceNoun = visibleDevices.length === 1 ? "device" : "devices";
   const deviceSummary = visibleDevices.length > 0 ? ` and ${fmt(visibleDevices.length)} UniFi ${deviceNoun}` : "";
   const listLoading =
-    (edgesQuery.isPending || devicesQuery.isPending) && visibleEdges.length === 0 && visibleDevices.length === 0;
+    edgesQuery.isPending || (devicesQuery.isPending && visibleEdges.length === 0 && visibleDevices.length === 0);
   // Without a complete read of both, an empty list proves nothing.
   const readsComplete =
     !edgesQuery.isPending && !devicesQuery.isPending && !edgesQuery.error && !devicesQuery.error;
@@ -456,6 +456,7 @@ export function LiveUnifiPage({
       ]}
       query={{ isPending: listLoading, error: emptyText ? null : (edgesQuery.error ?? devicesQuery.error) }}
       loading="Loading UniFi devices…"
+      countPending={edgesQuery.isPending || devicesQuery.isPending}
       empty={emptyText}
       count={`Showing ${fmt(visibleEdges.length)} ${gatewayNoun}${deviceSummary}`}
     >
@@ -493,7 +494,7 @@ export function LiveUnifiPage({
           </ListRow>
         );
       })}
-      {visibleDevices.map((d) => {
+      {!edgesQuery.isPending && visibleDevices.map((d) => {
         const devKey = unifiDeviceKey(d);
         const rowId = unifiDeviceRowId(d);
         const label = escapeControl(d.name || d.model || d.mac || devKey);
@@ -1154,9 +1155,19 @@ function buildAssignmentRows(unifiStatus: UnifiEdgeStatus): FactRow[] {
   return rows;
 }
 
+const CONTROLLER_FACTS = [
+  "Site",
+  "Site data freshness",
+  "Last complete read",
+  "Assignment state",
+  "Issued assignment",
+  "Applied assignment",
+];
+
 function buildControllerSummaryRows(
   controller: ControllerView | undefined,
   unifiStatus: UnifiEdgeStatus | undefined,
+  statusPending: boolean,
 ): FactRow[] {
   const rows: FactRow[] = [];
   const consoleUrl = controller?.url ?? unifiStatus?.controller.url;
@@ -1168,7 +1179,7 @@ function buildControllerSummaryRows(
         : "";
     rows.push({ label: "Site", value: `${escapeControl(unifiStatus.site.name)}${desc}` });
   }
-  if (!unifiStatus) return rows;
+  if (!unifiStatus) return statusPending ? [...rows, ...loadingFacts(CONTROLLER_FACTS)] : rows;
 
   const freshness = unifiStatus.site.freshness;
   rows.push(
@@ -1220,7 +1231,7 @@ function ControllerSummaryUnavailable({
   if (controllersQuery.isPending || unifiStatusQuery.isPending) {
     return (
       <Section title="UniFi controller">
-        <Loading>Loading UniFi controller status…</Loading>
+        <Loading rows={6}>Loading UniFi controller status…</Loading>
       </Section>
     );
   }
@@ -1281,7 +1292,7 @@ function EdgeControllerSummarySection({
   }
   const ctlError = controllersQuery.error;
   const statusError = unifiStatusQuery.error;
-  const rows = buildControllerSummaryRows(controller, unifiStatus);
+  const rows = buildControllerSummaryRows(controller, unifiStatus, unifiStatusQuery.isPending);
   const waiting = unifiStatus?.waiting ?? null;
   const hasStatusData = unifiStatusQuery.data !== undefined;
   return (
@@ -3353,6 +3364,7 @@ function DeviceProtectionSection({
     statusError,
     profiles,
   });
+  const assignmentPending = Boolean(statusLoading) && !edgeUnifi;
   const ordinaryValue = summary.ordinarySource
     ? `${escapeControl(summary.ordinaryLabel)} (${escapeControl(summary.ordinarySource)})`
     : escapeControl(summary.ordinaryLabel);
@@ -3362,11 +3374,12 @@ function DeviceProtectionSection({
       value: <State tone={summary.adoptionTone}>{summary.adoptionLabel}</State>,
     },
     {
-      label: summary.isActiveOnGateway ? "Default profile" : "Issued default profile",
+      label: summary.isActiveOnGateway || assignmentPending ? "Default profile" : "Issued default profile",
       value: ordinaryValue,
     },
     {
-      label: summary.isActiveOnGateway ? "Named DoH / DoT profiles" : "Issued named DoH / DoT profiles",
+      label:
+        summary.isActiveOnGateway || assignmentPending ? "Named DoH / DoT profiles" : "Issued named DoH / DoT profiles",
       value: summary.namedLabels.length > 0 ? summary.namedLabels.map(escapeControl).join(", ") : "None",
     },
     ...(summary.namedRefusal
@@ -3376,7 +3389,16 @@ function DeviceProtectionSection({
   ];
 
   return (
-    <Section title="Protection" action={<State tone={summary.statusTone}>{summary.statusLabel}</State>}>
+    <Section
+      title="Protection"
+      action={
+        assignmentPending ? (
+          <Loading layout="text">Checking assignment…</Loading>
+        ) : (
+          <State tone={summary.statusTone}>{summary.statusLabel}</State>
+        )
+      }
+    >
       {Boolean(statusError) && onRetryStatus && (
         <ReadErrorNote
           title={
@@ -3412,12 +3434,14 @@ function EdgeOverviewBody({
   controller,
   controllersQuery,
   unifiStatusQuery,
+  devicesPending,
   gatewayDevice,
   gatewayWrites,
   allEdgeWrites,
   profiles,
   go,
 }: Readonly<{
+  devicesPending: boolean;
   edgeId: string;
   displayName: string;
   online: boolean;
@@ -3467,6 +3491,17 @@ function EdgeOverviewBody({
         profiles={profiles}
         go={go}
       />
+      {devicesPending && (
+        <>
+          <Section title="Protection">
+            <FactList rows={loadingFacts(["Adoption", "Default profile", "Named DoH / DoT profiles"])} />
+            <p>{GATEWAY_OWN_TRAFFIC_NOTE}</p>
+          </Section>
+          <Section title="Connected clients">
+            <Loading>Loading connected clients…</Loading>
+          </Section>
+        </>
+      )}
       {gatewayDevice && (
         <DeviceProtectionSection
           device={gatewayDevice}
@@ -3526,6 +3561,10 @@ function EdgeOverviewBody({
   );
 }
 
+function GatewaySettingsLoading() {
+  return <LoadingCards cards={[["Gateway settings", 12]]}>Loading gateway settings…</LoadingCards>;
+}
+
 function EdgeGatewaySettingsSlot({
   edgeId,
   edge,
@@ -3543,7 +3582,7 @@ function EdgeGatewaySettingsSlot({
 }>) {
   if (!edge) {
     if (edgesQuery.isPending || (!edgesQuery.error && !resolvedQuery.error)) {
-      return <Loading layout="fields" data-settings-loading="true">Loading gateway settings…</Loading>;
+      return <GatewaySettingsLoading />;
     }
     if (edgesQuery.error) {
       return (
@@ -3568,9 +3607,7 @@ function EdgeGatewaySettingsSlot({
       />
     );
   }
-  if (resolvedQuery.isPending) {
-    return <Loading layout="fields" data-settings-loading="true">Loading gateway settings…</Loading>;
-  }
+  if (resolvedQuery.isPending) return <GatewaySettingsLoading />;
   if (resolvedQuery.error && resolvedQuery.data === undefined) {
     return (
       <ReadErrorNote
@@ -3616,7 +3653,7 @@ function EdgeControllerSettingsSlot({
   if (controllersQuery.isPending) {
     return (
       <Section title="UniFi controller">
-        <Loading layout="fields" data-settings-loading="true">Loading UniFi controller…</Loading>
+        <Loading layout="fields" rows={7} data-settings-loading="true">Loading UniFi controller…</Loading>
       </Section>
     );
   }
@@ -3672,10 +3709,20 @@ function useSyncMissingEdge(
   }, [edgeId, edge, confirmedMissing, edgesQuery, statusQuery, resolvedQuery]);
 }
 
+const STATUS_FACTS = [
+  "Running release",
+  "Offered release",
+  "Core serves config",
+  "Gateway active config",
+  "Activation",
+  "Last software update",
+];
+
 function EdgeInspectorOverviewTab({
   edgeId,
   displayName,
   conn,
+  statusLoading,
   online,
   edgeOnline,
   hasReported,
@@ -3697,6 +3744,7 @@ function EdgeInspectorOverviewTab({
   edgeId: string;
   displayName: string;
   conn: ReturnType<typeof connectionWords>;
+  statusLoading: boolean;
   online: boolean;
   edgeOnline: boolean | undefined;
   hasReported: boolean;
@@ -3729,7 +3777,11 @@ function EdgeInspectorOverviewTab({
         }
         title={displayName}
       >
-        <State tone={connectionBadgeTone(conn.tone)}>{conn.word}</State>
+        {statusLoading ? (
+          <Loading layout="text">Loading gateway status…</Loading>
+        ) : (
+          <State tone={connectionBadgeTone(conn.tone)}>{conn.word}</State>
+        )}
         {status?.last_seen && <> · {relativeTime(status.last_seen)}</>}
       </Identity>
       {edgesQuery.error && (
@@ -3762,7 +3814,21 @@ function EdgeInspectorOverviewTab({
           onRetry={() => void devicesQuery.refetch()}
         />
       )}
-      {statusQuery.isPending && !status && <Loading>Loading gateway status…</Loading>}
+      {statusQuery.isPending && !status && (
+        <>
+          <Section title="Status">
+            <FactList
+              rows={[{ label: "Gateway ID", value: <code>{escapeControl(edgeId)}</code> }, ...loadingFacts(STATUS_FACTS)]}
+            />
+          </Section>
+          <Section title="Configuration & rollout">
+            <Loading>Loading gateway configuration…</Loading>
+          </Section>
+          <Section title="Picket Guard">
+            <FactList rows={loadingFacts(["Installation check", "Mode", "Version", "Last self-test", "Repairs"])} />
+          </Section>
+        </>
+      )}
       {status && (
         <EdgeOverviewBody
           edgeId={edgeId}
@@ -3775,6 +3841,9 @@ function EdgeInspectorOverviewTab({
           controller={controller}
           controllersQuery={controllersQuery}
           unifiStatusQuery={unifiStatusQuery}
+          devicesPending={
+            !gatewayDevice && (edgesQuery.isPending || (devicesQuery.isPending && Boolean(edge?.gateway_id)))
+          }
           gatewayDevice={gatewayDevice}
           gatewayWrites={gatewayWrites}
           allEdgeWrites={allEdgeWrites}
@@ -3794,6 +3863,7 @@ function EdgeInspectorSettingsTab({
   unifiStatus,
   gatewayDevice,
   profiles,
+  profilesPending,
   allEdgeWrites,
   edgesQuery,
   resolvedQuery,
@@ -3814,6 +3884,7 @@ function EdgeInspectorSettingsTab({
   unifiStatus: UnifiEdgeStatus | undefined;
   gatewayDevice: UnifiDeviceView | undefined;
   profiles: readonly ProfileDef[];
+  profilesPending: boolean;
   allEdgeWrites: readonly WriteView[];
   edgesQuery: UseQueryResult<EdgeView[]>;
   resolvedQuery: UseQueryResult<ResolvedView>;
@@ -3832,6 +3903,7 @@ function EdgeInspectorSettingsTab({
     target: gatewayDevice,
     writes: allEdgeWrites,
     edgeUnifi: unifiStatus,
+    statusLoading: unifiStatusQuery.isPending,
     statusError: unifiStatusQuery.error,
     edgeOnline,
   });
@@ -3867,14 +3939,21 @@ function EdgeInspectorSettingsTab({
           />
         </Section>
       )}
+      {edge?.gateway_id && devicesQuery.isPending && (
+        <LoadingCards cards={[["UniFi device", 1], ["Gateway’s own profiles", 2]]}>
+          Loading UniFi device settings…
+        </LoadingCards>
+      )}
       {edge && gatewayDevice && (
         <UnifiMemberSettings
           rename={gatewayRename}
           member={gatewayDevice}
           isGateway
           profiles={profiles}
+          profilesLoading={profilesPending}
           writes={allEdgeWrites}
           edgeUnifi={unifiStatus}
+          statusLoading={unifiStatusQuery.isPending}
           statusError={unifiStatusQuery.error}
           edgeOnline={edgeOnline}
         />
@@ -3962,6 +4041,7 @@ function LiveEdgeInspector({
   useReadAgainWhenSilent(freshnessTarget, { refreshList: true });
   const conn = connectionWords(edgeOnline, lastSeen);
   const hasReported = Boolean(lastSeen || online || status?.hello);
+  const statusLoading = !hasReported && (statusQuery.isPending || edgesQuery.isPending);
   const displayName = escapeControl(edge?.name || status?.name || edgeId);
 
   const confirmedMissing = isNotFoundError(statusQuery.error) || isNotFoundError(resolvedQuery.error);
@@ -4039,6 +4119,7 @@ function LiveEdgeInspector({
                 edgeId={edgeId}
                 displayName={displayName}
                 conn={conn}
+                statusLoading={statusLoading}
                 online={online}
                 edgeOnline={edgeOnline}
                 hasReported={hasReported}
@@ -4081,6 +4162,7 @@ function LiveEdgeInspector({
                 edgeId={edgeId}
                 online={online}
                 lastSeen={lastSeen}
+                statusLoading={statusLoading}
                 hasReported={hasReported}
                 range={range}
                 onRangeChange={onRangeChange}
@@ -4098,6 +4180,7 @@ function LiveEdgeInspector({
                 unifiStatus={unifiStatus}
                 gatewayDevice={gatewayDevice}
                 profiles={profiles}
+                profilesPending={profilesQuery.isPending}
                 allEdgeWrites={allEdgeWrites}
                 edgesQuery={edgesQuery}
                 resolvedQuery={resolvedQuery}
@@ -4124,6 +4207,7 @@ function UnifiDeviceSettingsTab({
   rename,
   isGateway,
   profiles,
+  profilesPending,
   allEdgeWrites,
   edgeUnifi,
   edgeOnline,
@@ -4134,6 +4218,7 @@ function UnifiDeviceSettingsTab({
   rename: UnifiRename;
   isGateway: boolean;
   profiles: readonly ProfileDef[];
+  profilesPending: boolean;
   allEdgeWrites: readonly WriteView[];
   edgeUnifi: UnifiEdgeStatus | undefined;
   edgeOnline: boolean | undefined;
@@ -4172,8 +4257,10 @@ function UnifiDeviceSettingsTab({
         member={device}
         isGateway={isGateway}
         profiles={profiles}
+        profilesLoading={profilesPending}
         writes={allEdgeWrites}
         edgeUnifi={edgeUnifi}
+        statusLoading={unifiStatusQuery.isPending}
         statusError={unifiStatusQuery.error}
         edgeOnline={edgeOnline}
       />
@@ -4224,6 +4311,7 @@ function LiveUnifiDeviceInspector({
     shownName,
     writes: allEdgeWrites,
     edgeUnifi,
+    statusLoading: unifiStatusQuery.isPending,
     statusError: unifiStatusQuery.error,
     edgeOnline,
   });
@@ -4231,9 +4319,7 @@ function LiveUnifiDeviceInspector({
   if (devicesQuery.isPending) {
     return (
       <InspectorShell title={title} dismiss={dismiss}>
-        <div className="tab-body">
-          <Loading data-settings-loading="true">Loading UniFi device…</Loading>
-        </div>
+        <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Settings"], tab, "Loading UniFi device…")} />
       </InspectorShell>
     );
   }
@@ -4351,6 +4437,7 @@ function LiveUnifiDeviceInspector({
       rename={rename}
       isGateway={isGateway}
       profiles={profiles}
+      profilesPending={profilesQuery.isPending}
       allEdgeWrites={allEdgeWrites}
       edgeUnifi={edgeUnifi}
       edgeOnline={edgeOnline}

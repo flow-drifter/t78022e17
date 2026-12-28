@@ -68,7 +68,7 @@ import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
-import { Loading } from "./loading";
+import { Loading, LoadingCards, loadingPanels } from "./loading";
 import { isLookupProviderSync } from "./dns-groups";
 import { lookupDnsRuleIds } from "./finder-index";
 import {
@@ -826,7 +826,7 @@ function RecentVerdictsSection({
           retention are not included in background results.
         </small>
       </p>
-      {logsQuery.isPending && <Loading>Loading recent provider activity…</Loading>}
+      {logsQuery.isPending && <Loading rows={6}>Loading recent provider activity…</Loading>}
       {logsQuery.error && (
         <ReadErrorNote
           title="Could not load recent queries"
@@ -1747,9 +1747,7 @@ export function LiveLookupInspector({
   function renderBody() {
     if (providersQuery.isPending) {
       return (
-        <div className="tab-body">
-          <Loading data-settings-loading="true">Loading lookup provider…</Loading>
-        </div>
+        <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Settings"], tab, "Loading lookup provider…")} />
       );
     }
     if (providersQuery.isError && !provider) {
@@ -1783,8 +1781,21 @@ export function LiveLookupInspector({
               <State tone={lookupStateTone(status.state)}>{lookupStateLabel(status.state)}</State>
             </>
           )}
+          {statusQuery.isPending && <> · <Loading layout="text">Loading provider state…</Loading></>}
         </Identity>
-        {statusQuery.isPending && <Loading>Loading provider status…</Loading>}
+        {statusQuery.isPending && (
+          <>
+            <Section title="Self-test">
+              <Loading rows={6}>Loading provider status…</Loading>
+            </Section>
+            <Section title="Verdict cache & clearing">
+              <Loading rows={6}>Loading verdict cache…</Loading>
+            </Section>
+            <Section title="Sender activity">
+              <Loading rows={6}>Loading sender activity…</Loading>
+            </Section>
+          </>
+        )}
         {statusQuery.error && (
           <ReadErrorNote
             title="Could not load provider status"
@@ -1839,7 +1850,9 @@ export function LiveLookupInspector({
     );
 
     let settings: ReactNode;
-    if (resolvedQuery.data) {
+    // Until the groups and what they use are read, the saved one would look missing.
+    const choicesPending = groupsQuery.isPending || upstreamsQuery.isPending || proxiesQuery.isPending;
+    if (resolvedQuery.data && !choicesPending) {
       settings = (
         <LookupSettingsForm
           provider={provider}
@@ -1871,7 +1884,18 @@ export function LiveLookupInspector({
         />
       );
     } else {
-      settings = <Loading layout="fields" data-settings-loading="true">Loading provider settings…</Loading>;
+      settings = (
+        <LoadingCards
+          cards={[
+            ["Lookup provider settings", 2],
+            ["Timeouts & failure handling", 5],
+            ["Verdict cache lifetimes", 4],
+            ["Scope", 3],
+          ]}
+        >
+          Loading provider settings…
+        </LoadingCards>
+      );
     }
 
     const deleteSection = (

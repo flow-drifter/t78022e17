@@ -18,7 +18,7 @@ import {
   shouldWarnHttpDownloads,
   unavailableDownloadsMessage,
 } from "./download-url";
-import { Loading } from "./loading";
+import { Loading, LoadingCopy } from "./loading";
 import { profileChoice } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
@@ -117,7 +117,9 @@ function ExtensionDownloadsSection({ identity, children }: Readonly<{ identity: 
   const hasAnyBuild = rows.some((r) => r.build !== undefined);
   const hasAnyDownload = rows.some((r) => r.href !== null);
   const missingDownloadsUrl = hasAnyBuild && !hasAnyDownload;
-  const warnHttp = hasAnyDownload && shouldWarnHttpDownloads(identity);
+  // Core publishes builds, so the warning keeps its place while they are read.
+  const loadingDownloads = buildsQuery.isPending && Boolean(identity?.services.downloads);
+  const warnHttp = (hasAnyDownload || loadingDownloads) && shouldWarnHttpDownloads(identity);
 
   return (
     <section>
@@ -138,7 +140,19 @@ function ExtensionDownloadsSection({ identity, children }: Readonly<{ identity: 
           Someone could change both the extension and its checksum over HTTP. Reopen Picket over HTTPS before downloading.
         </Note>
       )}
-      {buildsQuery.isPending && !hasBuildsData && <Loading>Loading extension builds…</Loading>}
+      {buildsQuery.isPending &&
+        !hasBuildsData &&
+        BROWSER_META.map(({ browser, name }) => (
+          <div className="extension-build" key={browser}>
+            <div>
+              <strong>{name}</strong>
+              <Loading layout="text">Loading extension build…</Loading>
+            </div>
+            <div aria-hidden="true">
+              <small className="placeholder">&nbsp;</small>
+            </div>
+          </div>
+        ))}
       {hasBuildsData &&
         rows.map((row) => (
           <ExtensionBuildRow
@@ -198,7 +212,15 @@ function ProfileSubscriptionOutput({
   variant: BrowserListVariant;
 }>) {
   if (listsPending && lists === undefined) {
-    return <Loading>Loading browser lists…</Loading>;
+    return (
+      <div className="subscription">
+        <p>
+          {variant.who} {BROWSER_LIST_NOTE}
+        </p>
+        <output className="sr">Loading browser lists…</output>
+        <LoadingCopy />
+      </div>
+    );
   }
   if (lists === undefined) {
     return listsError ? (
@@ -237,6 +259,7 @@ function ProfileSubscriptions({
   onSelectVariant,
   identity,
   dns,
+  dnsPending,
 }: Readonly<{
   profiles: readonly ProfileDef[];
   lists: readonly BrowserListView[] | undefined;
@@ -248,6 +271,7 @@ function ProfileSubscriptions({
   onSelectVariant: (variant: BrowserListVariant) => void;
   identity: IdentityInfo | undefined;
   dns: ReturnType<typeof encryptedDns>;
+  dnsPending: boolean;
 }>) {
   const byProfile = useMemo(() => profileListMap(lists), [lists]);
 
@@ -275,8 +299,8 @@ function ProfileSubscriptions({
           options={profiles.map(profileChoice)}
           onChange={onSelectProfile}
         />
-        {profileLists && (
-          <fieldset className="segments" aria-label="Browser list">
+        {(profileLists || (listsPending && lists === undefined)) && (
+          <fieldset className="segments" aria-label="Browser list" disabled={!profileLists}>
             {BROWSER_LIST_VARIANTS.map((v) => (
               <button
                 type="button"
@@ -300,15 +324,19 @@ function ProfileSubscriptions({
         url={url}
         variant={variant}
       />
-      {dns && (
+      {(dns || dnsPending) && (
         <div className="subscription extension-address">
           <strong>Profile DoH URL</strong>
           <p>Use this DoH URL in a browser to pin DNS queries to {escapeControl(profile.name || profile.id)}.</p>
-          <CopyValue
-            key={dohUrl(dns, profileDnsName)}
-            label="Copy profile DoH URL"
-            value={dohUrl(dns, profileDnsName)}
-          />
+          {dns ? (
+            <CopyValue
+              key={dohUrl(dns, profileDnsName)}
+              label="Copy profile DoH URL"
+              value={dohUrl(dns, profileDnsName)}
+            />
+          ) : (
+            <LoadingCopy />
+          )}
         </div>
       )}
     </>
@@ -331,7 +359,12 @@ export function LiveBrowserPage({ go }: Readonly<{ go: Go }>) {
     <div className="live-scroll">
       <div className="browser-integration">
         <ExtensionDownloadsSection identity={identity}>
-          {settingsQuery.isPending && !hasSettings && <Loading>Loading Edge address…</Loading>}
+          {settingsQuery.isPending && !hasSettings && (
+            <>
+              <output className="sr">Loading Edge address…</output>
+              <EdgeAddresses loading={<LoadingCopy />} />
+            </>
+          )}
           {settingsQuery.error && (
             <ReadErrorNote
               title={hasSettings ? "Could not refresh encrypted DNS settings" : "Edge address unavailable"}
@@ -376,7 +409,7 @@ export function LiveBrowserPage({ go }: Readonly<{ go: Go }>) {
               onRetry={() => void listsQuery.refetch()}
             />
           )}
-          {profilesQuery.isPending && <Loading>Loading profiles…</Loading>}
+          {profilesQuery.isPending && <Loading rows={6}>Loading profiles…</Loading>}
           {profilesQuery.data && (
             <ProfileSubscriptions
               profiles={profilesQuery.data}
@@ -389,6 +422,7 @@ export function LiveBrowserPage({ go }: Readonly<{ go: Go }>) {
               onSelectVariant={setVariant}
               identity={identity}
               dns={dns}
+              dnsPending={settingsQuery.isPending && !hasSettings}
             />
           )}
         </section>

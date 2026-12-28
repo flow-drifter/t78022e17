@@ -12,7 +12,7 @@ import type {
 } from "@/api/types";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
-import { Loading } from "./loading";
+import { loadingFacts } from "./loading";
 import { OrderedRow, useOrderedRows, type KeepFocus } from "./ordered-row";
 import { lookupProviderRouteProblem } from "./dns-groups";
 import { scopeRefusal } from "@/features/lookup-providers/policy";
@@ -79,7 +79,8 @@ export function ResourceReadNote({
 }>) {
   if (!status) return null;
   if (status.pending && !status.hasData) {
-    return <Loading layout="text">Loading {label}…</Loading>;
+    // The ids already show in the controls below, so a visible line would only move them.
+    return <output className="sr">Loading {label}…</output>;
   }
   if (status.error && !status.hasData) {
     return (
@@ -473,6 +474,14 @@ function renderSharedProfilesValue(
   );
 }
 
+export function LookupScopeLoading() {
+  return (
+    <div className="field">
+      <FactList rows={loadingFacts(["Effective include", "Effective exclude", "Query types", "Shared with profiles"])} />
+    </div>
+  );
+}
+
 export function EffectiveLookupScopeSummary({
   item,
   bundles,
@@ -557,6 +566,7 @@ function LookupAttachmentRow({
   isUnavailable,
   routeProblem,
   scopeItem,
+  scopePending,
   isDirtyAttachment,
   isUnsavedAttachment,
   bundles,
@@ -576,6 +586,7 @@ function LookupAttachmentRow({
   isUnavailable: boolean;
   routeProblem?: string | null;
   scopeItem?: LookupScopeItem;
+  scopePending?: boolean;
   isDirtyAttachment?: boolean;
   isUnsavedAttachment?: boolean;
   bundles: readonly BundleDef[];
@@ -626,6 +637,7 @@ function LookupAttachmentRow({
           go={go}
         />
       )}
+      {!scopeItem && scopePending && !isUnsavedAttachment && <LookupScopeLoading />}
       {!scopeItem && isUnsavedAttachment && (
         <small>Effective scope will be calculated by Core after you save this attachment.</small>
       )}
@@ -773,6 +785,7 @@ export function ProfileLookupProvidersField({
               isUnavailable={isUnavailable}
               routeProblem={routeProblem}
               scopeItem={scopeItem}
+              scopePending={lookupScopesCtx?.isPending}
               isDirtyAttachment={isDirtyAttachment}
               isUnsavedAttachment={isUnsavedAttachment}
               bundles={bundles}

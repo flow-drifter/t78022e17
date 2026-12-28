@@ -580,7 +580,8 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     mockApi(makeGatewayRoutes({ status: () => status, alerts: () => [apGuardAlert] }));
 
     const view = renderLive("/unifi/e1");
-    const guardHeading = await screen.findByRole("heading", { name: "Picket Guard" });
+    await screen.findByRole("heading", { name: "Diagnostics" });
+    const guardHeading = screen.getByRole("heading", { name: "Picket Guard" });
     const guardSection = guardHeading.closest("section");
     expect(guardSection).not.toBeNull();
     // AP Guard alert must NOT be linked as the gateway's own Guard alert; it remains in Recorded open alerts.

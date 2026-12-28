@@ -87,7 +87,7 @@ import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "
 import { CursorPagination } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
-import { Loading } from "./loading";
+import { Loading, loadingFacts, loadingPanels } from "./loading";
 import { feedFormatLabel } from "./download-url";
 import {
   acceptOutcomeMessage,
@@ -999,6 +999,7 @@ export function LiveFeedsPage({
         const total = st ? sum(st.totals) : null;
         const sigs = st?.original_signatures ?? 0;
         const updated = st?.last_change;
+        const unread = statusesQuery.isPending ? <Loading layout="text">Loading feed status…</Loading> : "—";
         return (
           <ListRow
             key={id}
@@ -1010,7 +1011,7 @@ export function LiveFeedsPage({
             name={escapeControl(f.name || id)}
           >
             <td>
-              <State tone={stateToneForFeed(state)}>{state ? FEED_STATE[state].label : "—"}</State>
+              <FeedStateLabel state={state} pending={statusesQuery.isPending} />
             </td>
             <td className="col-secondary">{f.provider ? escapeControl(f.provider) : "Manual"}</td>
             <td className="col-secondary">{CATEGORY[f.category ?? "mixed"]?.label ?? escapeControl(f.category ?? "mixed")}</td>
@@ -1021,10 +1022,10 @@ export function LiveFeedsPage({
                   {sigs > 0 && <small className="muted"> (+{fmt(sigs)} IDS)</small>}
                 </>
               ) : (
-                "—"
+                unread
               )}
             </td>
-            <td>{updated ? relativeTime(updated, undefined, { inline: true }) : "—"}</td>
+            <td>{updated ? relativeTime(updated, undefined, { inline: true }) : unread}</td>
           </ListRow>
         );
       })}
@@ -1032,13 +1033,34 @@ export function LiveFeedsPage({
   );
 }
 
+function FeedStateLabel({ state, pending }: Readonly<{ state: ReturnType<typeof feedState>; pending: boolean }>) {
+  if (!state && pending) return <Loading layout="text">Loading feed status…</Loading>;
+  return <State tone={stateToneForFeed(state)}>{state ? FEED_STATE[state].label : "—"}</State>;
+}
+
+const NO_MATCHES: MatchKindCounts = {
+  dns_exact: 0,
+  dns_subdomains: 0,
+  dns_pattern: 0,
+  dns_regex: 0,
+  dns_rewrite: 0,
+  dns_exception: 0,
+  ip_literal: 0,
+  ip_range: 0,
+  browser_network: 0,
+  browser_cosmetic: 0,
+  browser_other: 0,
+};
+
 function ActiveMatchKindsSection({
-  counts,
-  originalSignatures,
+  counts: read,
+  originalSignatures = 0,
 }: Readonly<{
-  counts: MatchKindCounts;
-  originalSignatures: number;
+  /** Left out while they load. */
+  counts?: MatchKindCounts;
+  originalSignatures?: number;
 }>) {
+  const counts = read ?? NO_MATCHES;
   const rows: FactRow[] = [
     { label: "Exact domains", value: fmt(counts.dns_exact) },
     { label: "Domain suffixes", value: fmt(counts.dns_subdomains) },
@@ -1057,7 +1079,7 @@ function ActiveMatchKindsSection({
   ];
   return (
     <Section title="Active entries by match kind">
-      <FactList rows={rows} />
+      <FactList rows={read ? rows : loadingFacts(rows.map(({ label }) => label))} />
     </Section>
   );
 }
@@ -1084,8 +1106,24 @@ function activeEntriesLabel(status: FeedStatus | undefined): string {
   return sigs > 0 ? `${total} (+${fmt(sigs)} IDS)` : total;
 }
 
-function buildFeedDetailRows(feed: FeedDef & { id: string }, status: FeedStatus | undefined): FactRow[] {
+function buildFeedDetailRows(
+  feed: FeedDef & { id: string },
+  status: FeedStatus | undefined,
+  pending: boolean,
+): FactRow[] {
   const isManual = !feed.provider;
+  if (!status && pending) {
+    return [
+      { label: "ID", value: escapeControl(feed.id) },
+      ...(feed.provider && feed.file ? [{ label: "Provider file", value: escapeControl(feed.file) }] : []),
+      ...loadingFacts([
+        ...(isManual ? ["Saved file"] : ["Last check", "Last download", "Next check"]),
+        "Active entries",
+        "Last change",
+        "24h decided / also matched",
+      ]),
+    ];
+  }
   const sourceRows: FactRow[] = isManual
     ? [{ label: "Saved file", value: manualSavedFileValue(status) }]
     : [
@@ -1336,19 +1374,18 @@ function FeedOverviewTab({
     enabled: Boolean(pending?.accept),
     refetchInterval: pending?.accept ? 2000 : false,
   });
-  const detailRows = buildFeedDetailRows(feed, status);
+  const detailRows = buildFeedDetailRows(feed, status, statusPending);
 
   return (
     <>
       <Identity icon={<List size={22} />} title={escapeControl(feed.name || feed.id)}>
-        <State tone={stateToneForFeed(state)}>{state ? FEED_STATE[state].label : "—"}</State>
+        <FeedStateLabel state={state} pending={statusPending} />
         <span>
           · {feedFormatLabel(feed.format)}
           {isManual && " · Manual"}
         </span>
       </Identity>
 
-      {statusPending && <Loading>Loading feed status…</Loading>}
       {statusError != null && (
         <ReadErrorNote
           title={status ? "Could not refresh feed status" : "Could not load feed status"}
@@ -1402,6 +1439,7 @@ function FeedOverviewTab({
       {status && (
         <ActiveMatchKindsSection counts={status.active_by_kind} originalSignatures={status.original_signatures} />
       )}
+      {!status && statusPending && <ActiveMatchKindsSection />}
 
       <FeedUsesSummary feed={feed} go={go} />
 
@@ -1987,7 +2025,7 @@ export function LiveFeedInspector({
   const activeTrackedSave = trackedSave?.feedId === feedId ? trackedSave.save : null;
 
   function renderContent() {
-    if (feedsQuery.isPending) return <div className="tab-body"><Loading data-settings-loading="true">Loading feed…</Loading></div>;
+    if (feedsQuery.isPending) return <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Records", "History", "Settings"], tab, "Loading feed…")} />;
     if (feedsQuery.isError && !feed) {
       return (
         <div className="tab-body">

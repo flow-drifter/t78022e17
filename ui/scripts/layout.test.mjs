@@ -957,6 +957,32 @@ function buildDefaultLiveFixtures(populated) {
   };
 }
 
+const LOW_DISK_ALERT_KIND = {
+  kind: "core_disk_low",
+  title: "Core disk space low",
+  description: "Free space dropped below the low-disk threshold.",
+  area: "health",
+  from_query_records: false,
+  keeps_evidence: false,
+  resolves: { how: "condition", condition: null, when: null },
+  boundary: {
+    kind: "alert_boundary",
+    direction: "below",
+    value: 20 * 1024 ** 3,
+    unit: "bytes",
+    source: "disk_size",
+  },
+  delay: {
+    applicable: false,
+    default_s: null,
+    effective_s: null,
+    overridden: false,
+    min_s: null,
+    max_s: null,
+    measures: null,
+  },
+};
+
 /** Installs realistic Core HTTP & WebSocket handlers on a Playwright page for testing live ui/dist. */
 async function installLiveCoreStub(
   page,
@@ -2487,6 +2513,76 @@ test("startup, alert rows and inspector reserve space while requests are pending
       session.resolve();
       list.resolve();
       details.resolve();
+    }
+  }
+});
+
+test("System status and gateway Performance keep their place when metrics arrive", async (t) => {
+  const MIB = 1024 * 1024;
+  const GIB = 1024 * MIB;
+  const core = {
+    core_host_cpu_busy_ratio: 0.2, core_host_cpu_count: 4, core_cpu_ms: 60_000, core_host_mem_size: 4096 * MIB,
+    core_host_mem_available: 2048 * MIB, core_rss: 256 * MIB, core_cgroup_mem_limit: 512 * MIB,
+    core_disk_size: 100 * GIB, core_disk_free: 40 * GIB, core_disk_used: 15 * GIB,
+  };
+  const gateway = {
+    cache_hits: 90, cache_misses: 10, "latency_us.p50": 4000, "latency_us.p99": 9000, host_cpu_busy_ratio: 0.2,
+    host_cpu_count: 4, host_mem_size: 4096 * MIB, mem_available: 2048 * MIB, cgroup_mem_limit: 512 * MIB,
+    "cpu_ms.edge": 30_000, "cpu_ms.helper": 3000, rss: 128 * MIB, "cgroup_mem.helper_rss": 16 * MIB,
+  };
+  const metrics = (url) => {
+    const step_s = 300;
+    const end = Math.floor(Date.parse(url.searchParams.get("to")) / (step_s * 1000)) * step_s;
+    const edge = url.searchParams.get("edge") === "each" ? null : url.searchParams.get("edge");
+    const line = ([name, value]) => ({
+      name, labels: {}, edge, points: [[end - 2 * step_s, value], [end - step_s, value]],
+    });
+    return {
+      step_s,
+      series: Object.entries(edge ? gateway : core).map(line),
+      range: {
+        from: url.searchParams.get("from"), to: url.searchParams.get("to"), step_s,
+        retained_from: null, clipped: false, complete: true, incomplete_reason: null,
+      },
+    };
+  };
+  for (const width of [1280, 430]) {
+    const page = await browser.newPage({ viewport: { width, height: 1600 }, reducedMotion: "reduce" });
+    t.after(() => page.close());
+    await installLiveCoreStub(page, { startSignedIn: true, fixtures: { metrics, alertKinds: [LOW_DISK_ALERT_KIND] } });
+    let arrival = Promise.withResolvers();
+    await page.route("**/api/ui/v1/metrics?*", async (route) => {
+      await arrival.promise;
+      await route.fallback();
+    });
+    for (const [path, scope, slider, charts] of [
+      ["/health", ".system-status details[open]", "Host Disk used", 3],
+      ["/unifi/gw-1/performance", "aside.inspector .tab-body:visible", "Router Memory", 4],
+    ]) {
+      arrival = Promise.withResolvers();
+      const card = page.locator(scope);
+      const boxes = () => card.locator(".facts > div, .resource-key, .edge-metric, .edge-metric .bars").evaluateAll(
+        (els) => els.map((el) => {
+          const { x, y, width: w, height } = el.getBoundingClientRect();
+          return [x, y, w, height].map(Math.round);
+        }),
+      );
+      try {
+        await page.goto(liveURL + path);
+        await card.getByText("Loading memory…").waitFor();
+        await page.evaluate(() => document.fonts.ready);
+        assert.equal(await card.locator(".chart-loading").count(), charts);
+        // The legend says what is coming, and no reading is shown before there is one.
+        assert.equal(await card.getByRole("button", { name: "Other" }).isDisabled(), true);
+        assert.equal(await card.getByText(/^(0|—|None)$/).count(), 0);
+        const pending = await boxes();
+        arrival.resolve();
+        await card.getByRole("slider", { name: slider }).waitFor();
+        assert.equal(await card.locator(".placeholder").count(), 0);
+        assert.deepEqual(await boxes(), pending, `${path} at ${width}px`);
+      } finally {
+        arrival.resolve();
+      }
     }
   }
 });
@@ -4029,33 +4125,7 @@ test("live ui/dist renders both amber and blue chart threshold lines in both the
   await installLiveCoreStub(page, {
     startSignedIn: true,
     fixtures: {
-      alertKinds: [
-        {
-          kind: "core_disk_low",
-          title: "Core disk space low",
-          description: "Free space dropped below the low-disk threshold.",
-          area: "health",
-          from_query_records: false,
-          keeps_evidence: false,
-          resolves: { how: "condition", condition: null, when: null },
-          boundary: {
-            kind: "alert_boundary",
-            direction: "below",
-            value: 20 * GIB,
-            unit: "bytes",
-            source: "disk_size",
-          },
-          delay: {
-            applicable: false,
-            default_s: null,
-            effective_s: null,
-            overridden: false,
-            min_s: null,
-            max_s: null,
-            measures: null,
-          },
-        },
-      ],
+      alertKinds: [LOW_DISK_ALERT_KIND],
       metrics: (url) => {
         const toMs = Date.parse(url.searchParams.get("to") ?? new Date().toISOString());
         const stepS = 300;

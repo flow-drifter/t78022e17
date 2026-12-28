@@ -27,7 +27,7 @@ import {
 import { fmt, type Go } from "../../console/routes";
 import { SettingsConflictBanner, useSettingsConflictReload } from "./administration";
 import { FieldError } from "./field-error";
-import { Loading } from "./loading";
+import { Loading, LoadingFields, type LoadingField } from "./loading";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
@@ -37,6 +37,16 @@ export type SafetyCategory = (typeof CATEGORIES)[number];
 export type SafetyDraft = Partial<Record<SafetyCategory, string[] | null>> & { major_sites?: boolean | null };
 
 const MAJOR_SITES = "safety_checks.major_sites";
+const MAJOR_SITES_TEXT =
+  "Warn when a feed in a block bundle blocks a major site or a domain many sites rely on. This check does not change DNS answers.";
+const LOADING_FIELDS: readonly LoadingField[] = [
+  ...CATEGORIES.map((cat) => ({
+    label: CATEGORY[cat]?.label ?? cat,
+    description: CATEGORY[cat]?.help,
+    control: "choice" as const,
+  })),
+  { label: "Major sites", description: MAJOR_SITES_TEXT, control: "switch" },
+];
 
 const DEFAULT_SAFETY: Record<SafetyCategory, readonly string[]> = {
   security: ["warn-common"],
@@ -129,7 +139,14 @@ function CategoryReferenceSelector({
   const baseline = categoryBaselineLabel(category, references);
   let emptyBody: React.ReactNode = null;
   if (options.length === 0) {
-    if (bundlesPending) emptyBody = <Loading layout="text">Loading reference bundles…</Loading>;
+    if (bundlesPending) {
+      emptyBody = (
+        <>
+          <output className="sr">Loading reference bundles…</output>
+          <span className="placeholder choice" aria-hidden="true" />
+        </>
+      );
+    }
     else if (bundlesError) emptyBody = <p className="muted">Reference bundles unavailable.</p>;
     else emptyBody = <p className="muted">No reference bundles available.</p>;
   }
@@ -220,14 +237,12 @@ function buildSafetySettingsPatch(
 
 function SafetyLoadStatusNotes({
   hasSettings,
-  settingsPending,
   settingsError,
   bundlesError,
   onRetrySettings,
   onRetryBundles,
 }: Readonly<{
   hasSettings: boolean;
-  settingsPending: boolean;
   settingsError: unknown;
   bundlesError: unknown;
   onRetrySettings: () => void;
@@ -246,12 +261,18 @@ function SafetyLoadStatusNotes({
       {bundlesError != null && (
         <ReadErrorNote title="Could not load reference bundles" error={bundlesError} onRetry={onRetryBundles} />
       )}
-      {settingsPending && !hasSettings && <Loading layout="fields">Loading safety settings…</Loading>}
     </>
   );
 }
 
-export function LiveSafetySettingsSection({ go }: Readonly<{ go: Go }>) {
+export function LiveSafetySettingsSection({
+  go,
+  settingsLoading,
+}: Readonly<{
+  go: Go;
+  /** The page still reads the settings, and says so if it can't. */
+  settingsLoading: boolean;
+}>) {
   const { notify } = useLiveSession();
   const settingsQuery = useSettings();
   const bundlesQuery = useEntities("bundles");
@@ -401,75 +422,78 @@ export function LiveSafetySettingsSection({ go }: Readonly<{ go: Go }>) {
 
       <SafetyLoadStatusNotes
         hasSettings={hasSettings}
-        settingsPending={settingsQuery.isPending}
-        settingsError={settingsQuery.isError ? settingsQuery.error : null}
+        settingsError={settingsQuery.isError && !settingsLoading ? settingsQuery.error : null}
         bundlesError={bundlesQuery.isError ? bundlesQuery.error : null}
         onRetrySettings={() => void settingsQuery.refetch()}
         onRetryBundles={() => void bundlesQuery.refetch()}
       />
 
-      <InlineEdit
-        dirty={dirty}
-        error={saveError}
-        saving={!hasSettings || saveSettings.isPending || conflictReload.reloading}
-        cancel={resetAllDraft}
-        apply={() => save(false)}
-        footerNote={
-          staleConflict && (
-            <SettingsConflictBanner
-              conflict={staleConflict}
-              saving={saveSettings.isPending}
-              reloading={conflictReload.reloading}
-              reloadError={conflictReload.reloadError}
-              onReload={() => void conflictReload.reloadSettings()}
-              onOverwrite={handleOverwrite}
-            />
-          )
-        }
-      >
-        {CATEGORIES.map((cat) => {
-          const isReset = draft[cat] === null;
-          const catDirty = isDirty(cat);
-          const canReset = !isReset && (stored.has(`safety_checks.${cat}`) || catDirty);
-          return (
-            <CategoryReferenceSelector
-              key={cat}
-              category={cat}
-              references={references}
-              bundlesPending={bundlesQuery.isPending && !bundlesQuery.data}
-              bundlesError={bundlesQuery.isError}
-              selected={currentFor(cat)}
-              isReset={isReset}
-              isDirty={catDirty}
-              canReset={canReset}
-              disabled={!hasSettings}
-              fieldError={fieldErrors[`safety_checks.${cat}`]}
-              onReset={() => resetCategory(cat)}
-              onChange={(ids) => updateCategoryDraft(cat, ids.toSorted((x, y) => x.localeCompare(y)))}
-            />
-          );
-        })}
-        <InheritedField
-          inline
-          label="Major sites"
-          description="Warn when a feed in a block bundle blocks a major site or a domain many sites rely on. This check does not change DNS answers."
-          help="Checks names, wildcards and regular expressions for matches such as google.com and subdomains of gstatic.com."
-          baseline="On"
-          reset={
-            draft.major_sites !== null && (stored.has(MAJOR_SITES) || majorDirty) ? () => updateMajorSites(null) : undefined
+      {settingsLoading || settingsQuery.isPending ? (
+        <LoadingFields fields={LOADING_FIELDS}>Loading safety settings…</LoadingFields>
+      ) : (
+        <InlineEdit
+          dirty={dirty}
+          error={saveError}
+          saving={!hasSettings || saveSettings.isPending || conflictReload.reloading}
+          cancel={resetAllDraft}
+          apply={() => save(false)}
+          footerNote={
+            staleConflict && (
+              <SettingsConflictBanner
+                conflict={staleConflict}
+                saving={saveSettings.isPending}
+                reloading={conflictReload.reloading}
+                reloadError={conflictReload.reloadError}
+                onReload={() => void conflictReload.reloadSettings()}
+                onOverwrite={handleOverwrite}
+              />
+            )
           }
         >
-          <Toggle
+          {CATEGORIES.map((cat) => {
+            const isReset = draft[cat] === null;
+            const catDirty = isDirty(cat);
+            const canReset = !isReset && (stored.has(`safety_checks.${cat}`) || catDirty);
+            return (
+              <CategoryReferenceSelector
+                key={cat}
+                category={cat}
+                references={references}
+                bundlesPending={bundlesQuery.isPending && !bundlesQuery.data}
+                bundlesError={bundlesQuery.isError}
+                selected={currentFor(cat)}
+                isReset={isReset}
+                isDirty={catDirty}
+                canReset={canReset}
+                disabled={!hasSettings}
+                fieldError={fieldErrors[`safety_checks.${cat}`]}
+                onReset={() => resetCategory(cat)}
+                onChange={(ids) => updateCategoryDraft(cat, ids.toSorted((x, y) => x.localeCompare(y)))}
+              />
+            );
+          })}
+          <InheritedField
             inline
-            label="Warn when a feed blocks a major site"
-            value={majorOn}
-            edited={majorDirty}
-            onChange={updateMajorSites}
-          />
-          {draft.major_sites === null && <small className="muted">Resetting to Picket default (On)</small>}
-          <FieldError message={fieldErrors[MAJOR_SITES]} />
-        </InheritedField>
-      </InlineEdit>
+            label="Major sites"
+            description={MAJOR_SITES_TEXT}
+            help="Checks names, wildcards and regular expressions for matches such as google.com and subdomains of gstatic.com."
+            baseline="On"
+            reset={
+              draft.major_sites !== null && (stored.has(MAJOR_SITES) || majorDirty) ? () => updateMajorSites(null) : undefined
+            }
+          >
+            <Toggle
+              inline
+              label="Warn when a feed blocks a major site"
+              value={majorOn}
+              edited={majorDirty}
+              onChange={updateMajorSites}
+            />
+            {draft.major_sites === null && <small className="muted">Resetting to Picket default (On)</small>}
+            <FieldError message={fieldErrors[MAJOR_SITES]} />
+          </InheritedField>
+        </InlineEdit>
+      )}
 
       <ReferenceFindingsSection
         go={go}

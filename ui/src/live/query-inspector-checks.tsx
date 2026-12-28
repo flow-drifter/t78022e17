@@ -69,7 +69,7 @@ export interface QueryCheckCatalog {
 
 type CheckAvailability =
   | { available: true; qname: string; profile: ProfileDef }
-  | { available: false; severity: "info" | "warning"; reason: string; retry?: () => void };
+  | { available: false; severity: "info" | "warning"; reason: string; retry?: () => void; loading?: boolean };
 
 function stageNoun(target: QueryAnswerTarget): string {
   if (target.stage === "cname") return "CNAME target";
@@ -192,7 +192,7 @@ function resolveCatalogAvailability(
     (!catalog.bundles && catalog.bundlesPending) ||
     (!catalog.feeds && catalog.feedsPending)
   ) {
-    return { available: false, severity: "info", reason: "Loading current profile configuration from Core…" };
+    return { available: false, severity: "info", reason: "Loading current profile configuration from Core…", loading: true };
   }
   const profile = (catalog.profiles ?? []).find((p) => p.id === profileId);
   if (!profile) {
@@ -218,6 +218,7 @@ function resolveCatalogAvailability(
       severity: isErr ? "warning" : "info",
       reason: prereq,
       retry: isErr ? catalog.retryPrereqs : undefined,
+      loading: !isErr && ((!catalog.zones && catalog.zonesPending) || (!catalog.providers && catalog.providersPending)),
     };
   }
   return { available: true, qname: normalizedQname, profile };
@@ -547,6 +548,18 @@ export function QueryCurrentProfileCheck({
   flagged: ReadonlySet<string>;
 }>) {
   const availability = resolveCheckAvailability(detail, catalog);
+  if (!availability.available && availability.loading) {
+    return (
+      <Section title="Current profile lists">
+        <output className="sr">{availability.reason}</output>
+        <div className="live-banner-actions">
+          <button type="button" className="action secondary" disabled>
+            <SearchCheck size={15} /> Check current profile lists
+          </button>
+        </div>
+      </Section>
+    );
+  }
   if (!availability.available) {
     return (
       <Section title="Current profile lists">

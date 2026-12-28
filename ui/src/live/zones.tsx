@@ -25,7 +25,7 @@ import { CREATE_ID, countLabel, lowerLabel, pages, type Go, type LinkProps, type
 import { InspectorShell } from "./inspector-shell";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
-import { Loading } from "./loading";
+import { Loading, loadingPanels } from "./loading";
 import { classifyLiveDnsGroups } from "./dns-groups";
 import { omitKey } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
@@ -589,7 +589,7 @@ export function LiveForwardZoneInspector({
   }
 
   function renderBody() {
-    if (zonesQuery.isPending && !zone) return <Loading>Loading forward zone…</Loading>;
+    if (zonesQuery.isPending && !zone) return <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Settings"], tab, "Loading forward zone…")} />;
     if (zonesQuery.isError && !zone) {
       return (
         <InspectorErrorState

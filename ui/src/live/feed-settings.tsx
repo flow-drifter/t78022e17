@@ -37,7 +37,7 @@ import {
   editMark,
 } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
-import { Loading } from "./loading";
+import { LoadingCards } from "./loading";
 import { feedFormatLabel } from "./download-url";
 import { allRulesText } from "./feed-history";
 import { Field } from "./field";
@@ -1817,7 +1817,13 @@ export function FeedSettingsTab({
 
   return (
     <>
-      {resolvedQuery.isPending && <Loading layout="fields" data-settings-loading="true">Loading feed settings…</Loading>}
+      {resolvedQuery.isPending && (
+        <LoadingCards
+          cards={[["General", 4], ["Format options", 5], ["Rule policy", 0], ["Update thresholds", 0], ["Rule handling", 0]]}
+        >
+          Loading feed settings…
+        </LoadingCards>
+      )}
       {resolvedQuery.error && (
         <ReadErrorNote
           title="Could not load feed settings"

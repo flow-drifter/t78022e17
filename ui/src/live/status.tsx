@@ -41,6 +41,7 @@ import {
   buildStorageFacts,
   deliveryLineKey,
   deliveryLineLabel,
+  QUEUE_LANE_KEYS,
   formatLostCount,
   QueueDepthHistory,
   QueueRowsList,
@@ -50,9 +51,9 @@ import {
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { isHistoricalRange, rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
-import { ChartLoading } from "./chart-loading";
+import { ChartFilterLoading, ChartLoading, ResourceChartsLoading } from "./chart-loading";
 import { DnssecAuditRow } from "./dnssec-results";
-import { Loading } from "./loading";
+import { Loading, loadingFacts } from "./loading";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote, useAlreadyShown, useLastRead } from "./read-note";
 import { PartialResultsNote, RangeErrorNote } from "./time-range";
@@ -188,6 +189,21 @@ function LiveDeliveryRow({
   );
 }
 
+function QueueDepthLoading({ range }: Readonly<{ range: TimeSpan }>) {
+  return (
+    <>
+      <div className="section-title">
+        <strong>
+          Highest sampled · <Loading layout="text">Loading queue depth…</Loading>
+        </strong>
+        <small>{rangeLabel(range)}</small>
+      </div>
+      <ChartFilterLoading label="Filter queue lanes" items={QUEUE_LANE_KEYS} />
+      <ChartLoading layout="bars" message="Loading queue depth history…" />
+    </>
+  );
+}
+
 function LiveBackgroundJobsRow({
   queueSummary,
   chart,
@@ -214,7 +230,7 @@ function LiveBackgroundJobsRow({
   onResetRange: (next: TimeSpan) => void;
 }>) {
   const needsAttention = queueSummary.attentionRows.length > 0 || queueSummary.relatedAlerts.length > 0;
-  const rows = buildQueueFacts(queueSummary, { historical, loading: queuesLoading });
+  const rows = buildQueueFacts(queueSummary, { historical, loading: queuesLoading ? loadingValue : undefined });
 
   let summary: ReactNode;
   if (queuesError) {
@@ -251,7 +267,7 @@ function LiveBackgroundJobsRow({
         />
       ) : (
         <>
-          <FactList rows={queuesLoading ? rows.map((row) => ({ ...row, value: loadingValue })) : rows} />
+          <FactList rows={rows} />
           {needsAttention && (
             <div className="status-alerts">
               {queueSummary.relatedAlerts.map((alert) => (
@@ -282,7 +298,7 @@ function LiveBackgroundJobsRow({
       {Boolean(metricsError) && (
         <p><Missing error={metricsError}>Queue depth history is unavailable for this range.</Missing></p>
       )}
-      {!metricsError && !chart && <ChartLoading layout="bars" message="Loading queue depth history…" />}
+      {!metricsError && !chart && <QueueDepthLoading range={range} />}
       {!metricsError && chart && (
         <QueueDepthHistory chart={chart} intervals={intervals} range={range} headingPrefix="Highest sampled" />
       )}
@@ -331,7 +347,11 @@ function LiveStorageRow({
     summary = freeText + freeSuffix;
   }
 
-  const rows = buildStorageFacts(coreResources, diskAlert, chart, intervals, { historical, thresholdPending });
+  const rows = buildStorageFacts(coreResources, diskAlert, chart, intervals, {
+    historical,
+    metricsPending: coreResources ? undefined : loadingValue,
+    thresholdPending: thresholdPending ? loadingValue : undefined,
+  });
 
   return (
     <StatusRow icon={HardDrive} title="Storage" summary={summary}>
@@ -357,11 +377,10 @@ function LiveStorageRow({
           </Note>
         </div>
       )}
-      {coreResources && <FactList rows={rows} />}
+      {(coreResources || !metricsError) && <FactList rows={rows} />}
       {!coreResources && Boolean(metricsError) && (
         <p><Missing error={metricsError}>Storage metrics are unavailable for this range.</Missing></p>
       )}
-      {!coreResources && !metricsError && <Loading>Loading storage metrics…</Loading>}
     </StatusRow>
   );
 }
@@ -413,7 +432,7 @@ function LiveCatalogueThresholdsRow({
   if (error) {
     body = <RangeErrorNote error={error} title="Could not load alert catalogue" inCard onRetry={onRetry} />;
   } else if (loading) {
-    body = <Loading>Loading alert catalogue…</Loading>;
+    body = <Loading rows={8}>Loading alert catalogue…</Loading>;
   } else {
     body = (
       <>
@@ -523,9 +542,11 @@ export function LiveSystemStatus({
     [queues, openAlerts],
   );
 
+  const metricsLoading = !coreResources && !metricsError;
   const rssLabel = historical ? "Core resident memory (at range end)" : "Core resident memory";
   const coreFacts: FactRow[] = [
     ...(identity?.started_at ? [{ label: "Started", value: relativeTime(identity.started_at) }] : []),
+    ...(metricsLoading ? loadingFacts(["Processor cores", rssLabel, "Container memory limit"]) : []),
     ...(coreResources?.cpuCount != null ? [{ label: "Processor cores", value: fmt(coreResources.cpuCount) }] : []),
     ...(coreResources?.coreRssBytes != null
       ? [{ label: rssLabel, value: formatBytes(coreResources.coreRssBytes) }]
@@ -542,10 +563,10 @@ export function LiveSystemStatus({
     coreResourceBody = (
       <p><Missing error={metricsError}>Core resource metrics are unavailable for this range.</Missing></p>
     );
-  } else if (metricsQuery.isPending || !coreResources) {
-    coreResourceBody = <ChartLoading layout="bars" message="Loading Core resource metrics…" />;
+  } else if (!coreResources) {
+    coreResourceBody = <ResourceChartsLoading host="Host" />;
   } else {
-    coreResourceBody = <CorePerformance summary={coreResources} diskAlert={diskAlert} range={range} />;
+    coreResourceBody = <CorePerformance summary={coreResources} diskAlert={alertKindsQuery.isPending ? undefined : diskAlert} range={range} />;
   }
 
   return (

@@ -862,8 +862,8 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     expect(await within(settings).findByText("Gateway’s own profiles")).toBeInTheDocument();
     expect(within(settings).getByLabelText("UniFi device name")).toHaveValue("UDM-Pro");
     expect(within(settings).getByLabelText("UniFi device name")).toBeDisabled();
-    // Said once, not again above the profiles.
-    expect(within(settings).getAllByText("UniFi changes unavailable")).toHaveLength(1);
+    // Nothing is known to be wrong yet.
+    expect(within(settings).queryByText("UniFi changes unavailable")).not.toBeInTheDocument();
 
     fireEvent.change(await within(settings).findByLabelText("Gateway name"), { target: { value: "Primary gateway" } });
     fireEvent.click(within(settings).getByRole("button", { name: "Apply Changes" }));
