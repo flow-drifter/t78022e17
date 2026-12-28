@@ -16,7 +16,7 @@ use picket_edge::service::{self, Running, Tuning};
 use picket_unifi::api::{Legacy, WClient};
 use picket_unifi::testkit::{KEY, Server as Fixture, Site};
 
-use crate::support::{Dirs, MockCore, dirs, wait_until, write_edge_json};
+use crate::support::{Dirs, Lines, MockCore, dirs, wait_until, write_edge_json};
 
 const T: Duration = Duration::from_secs(10);
 
@@ -2682,6 +2682,51 @@ async fn the_edge_fetches_the_pictures_core_asks_for() {
     assert_eq!(at, failed, "nothing was sent of the failures");
     assert_eq!(sent(at).await, none(&["TEST-GW"]));
     f.with(|s| assert_eq!(s.picture_checks.len(), 6, "the first refusal ended it"));
+    r.shutdown().await;
+}
+
+/// A list of models the edge can't read is said once in the log, however often core asks again.
+///
+/// On one thread, so the log lines of the edge's tasks reach this test's subscriber.
+#[tokio::test]
+async fn a_list_of_models_that_cant_be_read_is_logged_once() {
+    let lines = Lines::default();
+    let l = lines.clone();
+    let _log = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || l.clone())
+            .finish(),
+    );
+    let warnings = || lines.containing("list of device models can't be read").len();
+    let core = MockCore::start().await;
+    let d = dirs();
+    let mut s1 = site("s1", "default", "admin");
+    s1.models = Some(vec![json!("TEST-GW")]);
+    let f = Fixture::start(vec![s1], Duration::ZERO).await;
+    let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+    let ask = async |n: usize| {
+        core.with(|s| {
+            s.wanted_pictures = vec![picket_api::unifi::WantedPicture {
+                model: "TEST-GW".into(),
+                held: None,
+            }];
+        });
+        core.changed(&core.set_config(&doc(json!({
+            "secrets": {"id": env}, "unifi": {"controller": f.config()},
+            "controller_refresh": format!("{n:016x}"), "controller_authority": grant("gen1"),
+        }))));
+        assert!(wait_until(T, || f.reads_of("/models") == n).await);
+    };
+    ask(1).await;
+    assert!(wait_until(T, || warnings() == 1).await);
+    ask(2).await;
+    // Read again, the list is there: what core gets shows that the second try is over.
+    f.with(|s| s.sites[0].models = Some(Vec::new()));
+    ask(3).await;
+    assert!(wait_until(T, || core.with(|s| s.pictures.len() == 1)).await);
+    assert_eq!(warnings(), 1);
     r.shutdown().await;
 }
 

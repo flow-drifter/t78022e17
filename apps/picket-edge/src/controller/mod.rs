@@ -476,6 +476,8 @@ pub struct Worker {
     interrupted_recovered: bool,
     /// The fetch of the pictures core asked for, one at a time and never waited for.
     pictures: tokio::task::JoinSet<()>,
+    /// The log says that the console's list of device models can't be read.
+    pictures_unreadable: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Wakes `heartbeat_now` once when dropped if any controller write result was persisted.
@@ -554,6 +556,7 @@ impl Worker {
             unstarted: BTreeSet::new(),
             interrupted_recovered: false,
             pictures: tokio::task::JoinSet::new(),
+            pictures_unreadable: Arc::default(),
         }
     }
 
@@ -2321,8 +2324,9 @@ impl Worker {
         }
         let (client, core, site) = (client.separate(), Arc::clone(core), site.name.clone());
         let generation = inv.generation.clone();
+        let unreadable = Arc::clone(&self.pictures_unreadable);
         self.pictures.spawn(async move {
-            let found = pictures::fetch(&client, generation, &site, wanted).await;
+            let found = pictures::fetch(&client, generation, &site, wanted, &unreadable).await;
             if found.pictures.is_empty() {
                 return;
             }

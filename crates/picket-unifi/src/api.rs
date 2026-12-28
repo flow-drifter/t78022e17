@@ -253,7 +253,13 @@ pub struct WNetwork {
     pub wan_sla: Option<String>,
 }
 
-/// A device model, from [`models_path`].
+/// The answer to [`models_path`]. Without its list it is no such answer.
+#[derive(Debug, Deserialize)]
+pub struct WModels {
+    pub model_list: Vec<WModel>,
+}
+
+/// A device model.
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct WModel {

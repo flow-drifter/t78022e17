@@ -3,6 +3,7 @@
 //! here of checked ids. Without a picture the devices show a drawing, so a failure is no fault: it
 //! is left out of the answer, and core asks again later.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -11,31 +12,43 @@ use picket_api::unifi::{
     ControllerError, FoundPicture, MAX_PICTURE_BYTES, MAX_TEXT, PictureReport, PictureVersion, Pictures,
     WantedPicture,
 };
-use picket_unifi::api::{WModel, model_picture_path, models_path};
+use picket_unifi::api::{WModel, WModels, model_picture_path, models_path};
 
 use super::client::{ControllerClient, code};
 use super::read::{MAX_META_BYTES, optional};
 
 const EACH: Duration = Duration::from_secs(5);
 
-/// Asks the console for `wanted`. Stops when it refuses the API key.
+/// Asks the console for `wanted`. Stops when it refuses the API key. `unreadable`: the log says that
+/// the list of models can't be read. Once is enough, as core asks again and again.
 pub(super) async fn fetch(
     client: &ControllerClient,
     generation: String,
     site: &str,
     wanted: Vec<WantedPicture>,
+    unreadable: &AtomicBool,
 ) -> Pictures {
     let mut found = Pictures {
         generation,
         pictures: Vec::new(),
     };
     let path = models_path(site);
-    let listed = optional::<Vec<WModel>>(client, &path, MAX_META_BYTES);
+    let listed = optional::<WModels>(client, &path, MAX_META_BYTES);
     let models = match tokio::time::timeout(EACH, listed).await {
         // An older console has no such list, and so no pictures.
-        Ok(Ok(models)) => models.unwrap_or_default(),
+        Ok(Ok(listed)) => {
+            unreadable.store(false, Ordering::Relaxed);
+            listed.map(|l| l.model_list).unwrap_or_default()
+        }
         Ok(Err(e)) => {
-            tracing::debug!("the console's list of device models: {}", e.code);
+            if e.code == code::INCOMPATIBLE && !unreadable.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    "UniFi devices show no pictures: the console's list of device models can't be read: {}",
+                    e.detail
+                );
+            } else {
+                tracing::debug!("the console's list of device models: {}", e.code);
+            }
             return found;
         }
         Err(_) => return found,
