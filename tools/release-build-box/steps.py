@@ -12,7 +12,8 @@ Differences from the workflows, all because it is one machine:
 - The UI's checks have a checkout of their own (/work/ui, and /work/ext for the extension), as Core's tests are built without the UI.
 - The other architecture is cross-compiled with gcc, and its programs run under QEMU's user mode for the training,
   which asks the console's pages 10 times instead of 40.
-- Every test that changes a system has a container of its own.
+- Every test that changes a system has a container of its own. So have the browser tests: Chromium stops loading when
+  another step starts a Docker container in the same network.
 """
 from __future__ import annotations
 
@@ -94,7 +95,7 @@ t actionlint
 git ls-files -z '*Dockerfile*' | xargs -0 -r hadolint || t false
 t ruff check
 exit $status""", est=25)
-    ci("semgrep", "Our Semgrep rules", "python3 -B -m unittest scripts/test_check_semgrep.py\npython3 -B scripts/check-semgrep.py", mem=2, est=30)
+    ci("semgrep", "Our Semgrep rules", "python3 -B -m unittest scripts/test_check_semgrep.py\npython3 -B scripts/check-semgrep.py", mem=2, est=60, kind="test")
     ci("deny", "cargo deny and the updater's dependencies",
        "scripts/check-deny.sh\npython3 -B -m unittest scripts/test_check_updater_deps.py\nscripts/check-updater-deps.sh", est=15)
     ci("rustfmt", "rustfmt", "cargo fmt --all --check\nfind fuzz -name '*.rs' -exec rustfmt --edition 2024 --check {} +\n"
@@ -138,11 +139,11 @@ HELPER_KERNEL_EVIDENCE_DIR=/tmp/helper-kernel HELPER_KERNEL_TEST_BIN=$bin script
     ui("ui-layout", "UI: layout and console tests", "cd ui\n" + junit +
        "status=0\n../scripts/ci-repeat.sh layout node --test \"${junit[@]}\" scripts/layout.test.mjs || status=1\nnpm run build:console\n"
        "for check in console/verify*.mjs; do ../scripts/ci-repeat.sh \"console-$(basename \"$check\" .mjs)\" node --test \"${junit[@]}\" \"$check\" || status=1; done\n"
-       "exit $status", ["ui-build"], mem=2, est=250, kind="test")
+       "exit $status", ["ui-build"], mem=2, est=500, kind="test", machine="browser")
     ui("ui-core-build", "Core with the UI embedded", "CARGO_TARGET_DIR=/work/t/ui cargo build --profile ci --locked -p picket-core --bin picket-core",
        ["ui-build"], mem=7, est=110)
     ui("ui-live-core", "UI against a live Core", "cd ui\n" + junit + "PICKET_CORE_BIN=/work/t/ui/ci/picket-core ../scripts/ci-repeat.sh live-core "
-       "node --test --test-timeout=180000 \"${junit[@]}\" scripts/live-core.test.mjs", ["ui-core-build"], mem=2, est=100, kind="test")
+       "node --test --test-timeout=180000 \"${junit[@]}\" scripts/live-core.test.mjs", ["ui-core-build"], mem=2, est=100, kind="test", machine="browser")
     ci("workload", "Workload harness: clippy, tests, release build", "cd tools/workload\nexport CARGO_TARGET_DIR=/work/t/workload\n"
        "cargo clippy --all-targets --locked -- -D warnings\ncargo test --profile ci --locked\ncargo build --release --locked", mem=2, est=80)
     ci("workload-smoke", "Workload harness against Core", "CARGO_TARGET_DIR=/work/t/workload PICKET_CORE_BIN=/work/t/ui/ci/picket-core "
