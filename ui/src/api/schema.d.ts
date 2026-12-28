@@ -5863,6 +5863,10 @@ export type ListingPage = {
      * Pass as `source_version` to `/files/apply`, `/files/probe`, `/files`, or `/discoveries/review`.
      */
     source_version: string;
+    /**
+     * Number of matching files and common prefixes before pagination.
+     */
+    total: number;
 };
 
 /**

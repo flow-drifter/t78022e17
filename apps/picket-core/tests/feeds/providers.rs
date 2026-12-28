@@ -2055,12 +2055,14 @@ async fn a_providers_listing_lists_like_s3_and_pages_through_listing_changes() {
     assert_eq!(root["listing"], json!({"files": 110, "whole": true}));
     // Prefixes and files merge in key order and both count toward the limit.
     let (_, r1) = get("?delimiter=/&limit=2".into()).await;
+    assert_eq!(r1["total"], 4);
     assert_eq!(
         (files(&r1), prefixes(&r1)),
         (vec!["README.md".into()], vec!["adblock/".into()])
     );
     let cur = r1["next_cursor"].as_str().unwrap();
     let (_, r2) = get(format!("?delimiter=/&limit=2&cursor={cur}")).await;
+    assert_eq!(r2["total"], 4);
     assert_eq!(
         (files(&r2), prefixes(&r2)),
         (vec!["hosts.txt".into()], vec!["big/".into()])
@@ -2115,6 +2117,7 @@ async fn a_providers_listing_lists_like_s3_and_pages_through_listing_changes() {
     );
     let (st, none) = get("?prefix=nope/&delimiter=/".into()).await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(none["total"], 0);
     assert_eq!(
         (none["items"].clone(), none["prefixes"].clone()),
         (json!([]), json!([]))
@@ -2227,11 +2230,13 @@ async fn a_providers_listing_lists_like_s3_and_pages_through_listing_changes() {
         "no grouping"
     );
     let (_, v) = get("?q=txt&prefix=adblock/".into()).await;
+    assert_eq!(v["total"], 3);
     assert_eq!(files(&v).len(), 3);
     let (_, s1) = get("?q=F1&limit=3".into()).await;
     assert_eq!(files(&s1), [big(100), big(101), big(102)]);
     let cur = s1["next_cursor"].as_str().unwrap();
     let (_, s2) = get(format!("?q=F1&limit=3&cursor={cur}")).await;
+    assert_eq!(s2["total"], 5);
     assert_eq!(files(&s2), [big(103), big(104)]);
     assert_eq!(s2["next_cursor"], Value::Null);
     let (st, v) = get(format!("?q={}", "x".repeat(256))).await;
