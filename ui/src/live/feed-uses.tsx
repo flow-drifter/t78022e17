@@ -1,110 +1,83 @@
+import { Layers, Radar, ShieldCheck } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useEntities } from "@/api/queries/entities";
 import { useFeedUses } from "@/api/queries/lists";
 import type { FeedDef, FeedUses } from "@/api/types";
 import { escapeControl } from "@/lib/text";
-import { FactList, Note, Section, type FactRow } from "../../console/primitives";
+import { LinkRow, Note, Section } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
+import { useListPage } from "../../console/table";
 import { Loading } from "./loading";
 import { ProfileLabel } from "./profile-label";
 
-type Kind = "bundles" | "lookup-providers";
-const PAGE = { bundles: "bundles", "lookup-providers": "lookups" } as const;
-/** Links a row shows of each kind before it counts the rest. */
-const SHOWN = 4;
+const related = {
+  profiles: { icon: ShieldCheck, meta: "Profile" },
+  lookups: { icon: Radar, meta: "Lookup provider" },
+  bundles: { icon: Layers, meta: "Bundle" },
+} as const;
 
-/**
- * What uses a feed, by effect: for whoever reads or edits it, what an edit reaches. Core works it
- * out (`GET feeds/{id}/uses`), so rule types, trials and lookup scopes count as they take effect.
- */
-export function FeedUsesSummary({ feed, go }: Readonly<{ feed: FeedDef & { id: string }; go: Go }>) {
-  const query = useFeedUses(feed.id);
-  const entities = {
-    bundles: useEntities("bundles").data,
-    profiles: useEntities("profiles").data,
-    "lookup-providers": useEntities("lookup-providers").data,
-  };
+type Relation = {
+  page: keyof typeof related;
+  id: string;
+  effects: string[];
+};
 
-  function links(kind: Kind, ids: readonly string[]) {
-    const list: readonly { id?: string; name?: string }[] | undefined = entities[kind];
-    const rest = ids.length - SHOWN;
-    return (
-      <>
-        {ids.slice(0, SHOWN).map((id, i) => (
-          <span key={id}>
-            {i > 0 && ", "}
-            <a className="text-link" {...go.link(PAGE[kind], id)}>
-              {escapeControl(list?.find((e) => e.id === id)?.name || id)}
-            </a>
-          </span>
-        ))}
-        {rest > 0 && ` and ${fmt(rest)} more`}
-      </>
-    );
+function scopeNames(ids: readonly string[], name: (id: string) => string) {
+  const shown = ids.slice(0, 3).map(name);
+  const more = ids.length - shown.length;
+  return shown.join(", ") + (more ? ` +${fmt(more)} more` : "");
+}
+
+// Core reports the effects and their scope. Group them by destination so each link appears once.
+function feedRelations(uses: FeedUses, profileName: (id: string) => string, bundleName: (id: string) => string) {
+  const rows = new Map<string, Relation>();
+  const bundles = new Set<string>();
+  function relation(page: Relation["page"], id: string) {
+    const key = `${page}/${id}`;
+    const row: Relation = rows.get(key) ?? { page, id, effects: [] };
+    rows.set(key, row);
+    return row;
   }
-
-  function usage(profiles: readonly string[], bundles: readonly string[], provider?: string) {
-    const through = [...new Set(bundles)];
-    return (
-      <div className="feed-use">
-        {provider && (
-          <div>{links("lookup-providers", [provider])} <small>{profiles.length === 1 ? "for profile" : "for profiles"}</small></div>
-        )}
-        <div className="chips">
-          {profiles.slice(0, SHOWN).map((id) => {
-            const profile = entities.profiles?.find((p) => p.id === id);
-            return (
-              <a key={id} {...go.link("profiles", id)}>
-                <ProfileLabel profile={profile ?? { id }} />
-              </a>
-            );
-          })}
-          {profiles.length > SHOWN && <small>+{fmt(profiles.length - SHOWN)} more</small>}
-        </div>
-        {through.length > 0 && (
-          <div>
-            <small>{through.length === 1 ? "Bundle" : "Bundles"}</small> {links("bundles", through)}
-          </div>
-        )}
-      </div>
-    );
+  function via(ids: string[]) {
+    for (const id of ids) bundles.add(id);
+    return ids.length ? " via " + scopeNames(ids, bundleName) : "";
   }
-
-  const uses = query.data;
-  const rows: FactRow[] = [];
-  function addProfiles(label: string, list: FeedUses["blocks"]) {
-    if (!list.length) return;
-    rows.push({ label, value: usage(list.map((u) => u.profile), list.flatMap((u) => u.bundles)) });
-  }
-
-  if (uses) {
-    addProfiles("Blocks for profiles", uses.blocks);
-    addProfiles("On trial for profiles", uses.trials);
-    addProfiles("Allows for profiles", uses.allows);
-    for (const [label, list] of [
-      ["Names it matches can be sent to", uses.sent_to],
-      ["Names it matches are not looked up by", uses.kept_from],
-    ] as const) {
-      // A provider can be limited for some profiles only, so each says for whom.
-      for (const u of list.slice(0, SHOWN)) {
-        rows.push({
-          key: `${label}-${u.provider}`,
-          label,
-          value: usage(u.profiles, u.bundles, u.provider),
-        });
-      }
-      if (list.length > SHOWN) {
-        rows.push({ key: `${label}-more`, label, value: `${fmt(list.length - SHOWN)} more lookup providers` });
-      }
+  function profiles(effect: string, list: FeedUses["blocks"]) {
+    for (const item of list) {
+      relation("profiles", item.profile).effects.push(effect + via(item.bundles));
     }
   }
-  const effective = rows.length > 0;
-  if (uses && uses.other_bundles.length > 0) {
-    rows.push({ label: "Also in bundles", value: links("bundles", uses.other_bundles) });
+  function providers(effect: string, list: FeedUses["sent_to"]) {
+    for (const item of list) {
+      const row = relation("lookups", item.provider);
+      for (const id of item.profiles) relation("profiles", id);
+      row.effects.push(effect + scopeNames(item.profiles, profileName) + via(item.bundles));
+    }
   }
+  profiles("Blocks", uses.blocks);
+  profiles("On trial", uses.trials);
+  profiles("Allows", uses.allows);
+  providers("May receive matches for ", uses.sent_to);
+  providers("Excluded for ", uses.kept_from);
+  const effective = rows.size > 0;
+  for (const id of bundles) relation("bundles", id);
+  for (const id of uses.other_bundles) relation("bundles", id);
+  return { rows: [...rows.values()], effective };
+}
+
+export function FeedUsesSummary({ feed, go }: Readonly<{ feed: FeedDef & { id: string }; go: Go }>) {
+  const query = useFeedUses(feed.id);
+  const profiles = new Map(useEntities("profiles").data?.map((p) => [p.id, p]));
+  const bundles = new Map(useEntities("bundles").data?.map((b) => [b.id, b.name]));
+  const providers = new Map(useEntities("lookup-providers").data?.map((p) => [p.id, p.name]));
+  const uses = query.data;
+  const { rows, effective } = uses
+    ? feedRelations(uses, (id) => profiles.get(id)?.name || id, (id) => bundles.get(id) || id)
+    : { rows: [], effective: false };
+  const { items, pager } = useListPage(rows, "related items");
 
   return (
-    <Section title="What uses this feed">
+    <Section title="Related">
       {query.isPending && <Loading>Loading what uses this feed…</Loading>}
       {query.error && (
         <Note
@@ -124,7 +97,27 @@ export function FeedUsesSummary({ feed, go }: Readonly<{ feed: FeedDef & { id: s
           {uses.other_bundles.length > 0 ? "No profile or lookup provider uses this feed." : "Nothing uses this feed."}
         </p>
       )}
-      {rows.length > 0 && <div className="feed-uses"><FactList rows={rows} /></div>}
+      {items.map(({ page, id, effects }) => {
+        const { icon: Icon, meta } = related[page];
+        const names = page === "bundles" ? bundles : providers;
+        return (
+          <LinkRow
+            key={`${page}/${id}`}
+            go={go}
+            page={page}
+            id={id}
+            icon={<Icon size={16} />}
+            meta={meta}
+            label={
+              <span className="related-name">
+                {page === "profiles" ? <ProfileLabel profile={profiles.get(id) ?? { id }} /> : escapeControl(names.get(id) || id)}
+                {effects.map((effect) => <small key={effect}>{escapeControl(effect)}</small>)}
+              </span>
+            }
+          />
+        );
+      })}
+      {pager}
       {effective && feed.enabled === false && (
         <p className="muted">The feed is off, but the entries it has stay in effect.</p>
       )}
