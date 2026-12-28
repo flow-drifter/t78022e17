@@ -1,5 +1,4 @@
 """Samples the machine and each step's cgroup once a second. Reads only /proc, /sys/fs/cgroup and statvfs."""
-import gzip
 import json
 import os
 import re
@@ -85,12 +84,12 @@ def cgroup(path):
 
 
 class Sampler(threading.Thread):
-    """Writes samples.jsonl.gz, and keeps each running step's highest memory."""
+    """Writes samples.jsonl, and keeps each running step's memory, now and at its highest."""
 
     def __init__(self, path, spaces):
         super().__init__(daemon=True)
-        self.out = gzip.open(path, "at", encoding="utf-8")
-        self.spaces, self.steps, self.peak, self.usage = spaces, {}, {}, {}
+        self.out = open(path, "a", buffering=1, encoding="utf-8")
+        self.spaces, self.steps, self.peak, self.now = spaces, {}, {}, {}
         self.busy, self.phase, self.done = [], "", threading.Event()
 
     def run(self):
@@ -102,6 +101,7 @@ class Sampler(threading.Thread):
                 c = cgroup(path)
                 if c["cpu"] or c["mem"]:
                     steps[name] = [c["cpu"], c["mem"], c["io"][0], c["io"][1]]
+                    self.now[name] = c["mem"]
                     self.peak[name] = max(self.peak.get(name, 0), c["mem"])
             if last:
                 self.busy = [*self.busy[-9:], (cpu[0][0] - last[1]) / max(now - last[0], 0.01)]

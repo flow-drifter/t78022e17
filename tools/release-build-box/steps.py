@@ -8,7 +8,7 @@ and what only a machine of the other architecture can do (LEFT_OUT).
 Differences from the workflows, all because it is one machine:
 - One throwaway signing key for both edges, made at the start, so that the four profile-guided builds (edge and
   Core for both architectures) can run side by side. They are trained beside one plain Core and one test edge.
-- The UI's checks have a checkout of their own (/work/ui), as Core's tests are built without the UI.
+- The UI's checks have a checkout of their own (/work/ui, and /work/ext for the extension), as Core's tests are built without the UI.
 - The other architecture is cross-compiled with gcc, and its programs run under QEMU's user mode for the training.
 - Every test that changes a system has a container of its own.
 """
@@ -116,7 +116,7 @@ HELPER_KERNEL_EVIDENCE_DIR=/tmp/helper-kernel HELPER_KERNEL_TEST_BIN=$bin script
     node = 'export PATH="$PWD/node_modules/.bin:$PATH"\n'
     ui("ui-build", "UI: install and build", "cd ui\n../scripts/npm-ci.sh\nnpm run build", mem=2, est=25)
     ui("ui-lint", "UI: schema, lint, unused", "cd ui\nnpm run gen:api\ngit diff --exit-code -- src/api/schema.d.ts\n"
-       "node --test scripts/build-guards.test.mjs\nnpm run lint\nnpm run unused", ["ui-build"], mem=3, est=50)
+       "node --test scripts/build-guards.test.mjs\nnpm run lint\nnpm run unused", ["ui-build"], mem=4, est=240)
     ui("ui-unit", "UI: unit tests", "cd ui\n" + node + "../scripts/ci-repeat.sh unit npm test -- --reporter=default --reporter=junit "
        "'--outputFile.junit={junit}'", ["ui-build"], mem=1 + 0.35 * cpus, est=70, kind="test")
     junit = "junit=(--test-reporter=spec --test-reporter-destination=stdout --test-reporter=junit '--test-reporter-destination={junit}')\n"
@@ -132,7 +132,7 @@ HELPER_KERNEL_EVIDENCE_DIR=/tmp/helper-kernel HELPER_KERNEL_TEST_BIN=$bin script
        "cargo clippy --all-targets --locked -- -D warnings\ncargo test --profile ci --locked\ncargo build --release --locked", mem=2, est=80)
     ci("workload-smoke", "Workload harness against Core", "CARGO_TARGET_DIR=/work/t/workload PICKET_CORE_BIN=/work/t/ui/ci/picket-core "
        "scripts/check-workload-smoke.sh", ["workload", "ui-core-build"], est=10, kind="test", clean=["t/workload"])
-    ui("browser-extension", "Browser extension: build, tests in Chromium and Firefox", r"""
+    ui("browser-extension", "Browser extension: build, tests in Chromium and Firefox", r"""cd /work/ext
 . scripts/ci-versions.env
 docker run --rm --ipc=host -v "$PWD:/w" -v /work/node:/node:ro -v /work/npm-root:/root/.npm -w /w/browser-extension -e CI=true -e CI_REPEATS=1 \
   -e HOME=/root -e PATH=/node/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "$PLAYWRIGHT_IMAGE" bash -euc '
@@ -148,14 +148,14 @@ docker run --rm --ipc=host -v "$PWD:/w" -v /work/node:/node:ro -v /work/npm-root
   command -v openssl >/dev/null || ../scripts/apt-install.sh openssl
   npm run test:browser -- --project=chromium --project=firefox --reporter=list'""", mem=3, est=90, kind="test")
     ci("container", "Core's container image: smoke test", "scripts/check-container.sh", mem=1, est=20, kind="light")
-    ci("edge-aarch64", "Edge for the gateways' glibc (release, zig)", "CARGO_TARGET_DIR=/work/t/zig scripts/check-edge-aarch64.sh", mem=7, est=230,
+    ci("edge-zig", "Edge for the gateways' glibc (release, zig)", "CARGO_TARGET_DIR=/work/t/zig scripts/check-edge-aarch64.sh", mem=7, est=230,
        clean=["t/zig"])
     fuzz = {"core": ["core"], "edge": ["edge"], "other": ["bundle", "download", "helper", "lookup", "rules", "update", "wire"]}
     for name, spaces in fuzz.items():
-        # Cargo links as many targets at once as there are CPUs, with about 1.4 GB for each of Core's.
+        # Cargo links as many targets at once as there are CPUs, up to 1.4 GB for each of Core's.
         env = (f"export CARGO_TARGET_DIR=/work/t/fuzz-{name} FUZZ_OUT=/work/t/fuzz-{name}/out FUZZ_SINGLE_WORKSPACE={name}\n")
         ci(f"fuzz-{name}-build", f"Fuzz targets, {name}: build", env + "scripts/fuzz.sh canary\nscripts/fuzz.sh build " + " ".join(spaces),
-           mem={"core": max(8, 2 + 1.4 * min(cpus, 19)), "edge": max(5, 0.7 * min(cpus, 15)), "other": max(3, 0.4 * cpus)}[name],
+           mem={"core": max(8, 2 + 0.8 * min(cpus, 19)), "edge": max(5, 0.7 * min(cpus, 15)), "other": max(3, 0.4 * cpus)}[name],
            est={"core": 420, "edge": 200, "other": 200}[name])
         ci(f"fuzz-{name}", f"Fuzz targets, {name}: a short run of each", env + "scripts/fuzz.sh check " + " ".join(spaces) +
            ("\nscripts/fuzz.sh lockcheck" if name == "other" else ""), [f"fuzz-{name}-build"], mem=2, est=130, kind="test", clean=[f"t/fuzz-{name}"])
@@ -176,7 +176,7 @@ docker run --rm --ipc=host -v "$PWD:/w" -v /work/node:/node:ro -v /work/npm-root
         cross = "" if a == host else f"export PICKET_PACKAGES_CROSS=1 PICKET_PACKAGES_ARCH={a}\n"
         slower = 1 if a == host else 1.5
         pk(f"suricata-{a}", f"Suricata for {a}", f"SURICATA_CACHE=/work/suricata SURICATA_JOBS={cpus} scripts/build-suricata.sh {a} /work/t/edge-{a}/suricata/out/{a}",
-           mem=2, est=130)
+           mem=2, est=170)
         pk(f"edge-{a}", f"Edge for {a}, with a profile, signed" + (", and the guard" if a == "aarch64" else ""), pgo + cross +
            f"export CARGO_TARGET_DIR=/work/t/edge-{a} PICKET_PACKAGES_OUT=/work/edges/{a} SURICATA_CACHE=/work/suricata\n" + check + "assemble-edge",
            ["partners", "package-ui", f"suricata-{a}"], mem=6.5, est=int(420 * slower), clean=[f"t/edge-{a}"])
@@ -207,4 +207,5 @@ docker run --rm --ipc=host -v "$PWD:/w" -v /work/node:/node:ro -v /work/npm-root
     pk("edge-uninstall", "Edge: uninstall", first + check + "edge-uninstall", ["edge-update"], est=10, kind="light", machine="edge")
     pk("core-offline", "Core updated while an enrolled edge is offline", native + check + "core-offline", [f"assemble-{host}"], est=120, kind="light", machine="transitions")
     pk("core-rollback", "Core rolled back", native + check + "core-rollback", ["core-offline"], est=45, kind="light", machine="transitions")
+    assert len({x.id for x in s}) == len(s), "two steps have the same name"
     return s

@@ -239,14 +239,15 @@ class Box:
             once("bench images", lambda: self.inside("main", "root", "bash /box/prepare.sh bench"))
         if full:
             self.binfmt()
-            once(f"source {SOURCE[:12]}", lambda: self.inside("main", "build", f"rm -rf /work/ci /work/ui /work/pkg; bash /box/prepare.sh checkout {SOURCE}"))
+            once(f"source {SOURCE[:12]}", lambda: (self.inside("main", "root", "rm -rf /work/{ci,ui,ext,pkg}"),
+                                                     self.inside("main", "build", f"bash /box/prepare.sh checkout {SOURCE}")))
             once("toolchains and tools", lambda: self.inside("main", "build", "bash /box/prepare.sh tools"))
             once(f"downloads {SOURCE[:12]}", lambda: self.inside(
                 "main", "build", "export PATH=$(paste -sd: /work/path.txt):$PATH; bash /box/prepare.sh sources"))
             say("Clearing what an earlier build left ...")  # each run is a cold one
             self.inside("main", "root", "rm -rf /work/t /work/edges /work/out /work/keys /work/suricata/zig /work/suricata/build-* /home/build/.cache/zig "
                         "/home/build/.cache/cargo-zigbuild; docker builder prune -af >/dev/null; docker image rm -f picket-provider-run:ci >/dev/null 2>&1 || true\n"
-                        "for d in ci ui pkg; do git -c safe.directory='*' -C /work/$d clean -qfdx; done\n"
+                        "for d in ci ui ext pkg; do git -c safe.directory='*' -C /work/$d clean -qfdx; done\n"
                         "install -d -o build -g build /work/t /work/edges /work/out /work/steps")
         return times
 
@@ -333,7 +334,10 @@ class Box:
                     del running[name]
                     over[name] = box
                     self.finish(by_id[name], box, over, todo, sampler)
-            in_use, reserved = sum(by_id[n].mem for n in running), 0.0
+            # What the running steps have, and part of what they may still take: their peaks seldom meet. A machine
+            # with little RAM gets no such credit.
+            part = 1 if self.memory < 30 else 0.6
+            in_use, reserved = sum(max(sampler.now.get(n, 0) / 2**30, part * by_id[n].mem) for n in running), 0.0
             for s in sorted((s for s in todo if s.id not in over and s.id not in running), key=lambda s: -ahead[s.id]):
                 if bad := [d for d in s.deps if d in over and over[d]["result"] != "passed" and
                            (by_id[d].kind != "test" or over[d]["result"] == "not run")]:
@@ -356,7 +360,7 @@ class Box:
                 thread = threading.Thread(target=self.step, args=(s, results / "logs" / f"{s.id}.log", box), daemon=True)
                 thread.start()
                 running[s.id] = (thread, box)
-                in_use += s.mem
+                in_use += part * s.mem
                 if s.kind != "light":
                     launched = time.time()
                 say(f"  start: {s.id} ({s.what}); {len(running)} running, {len(over)} of {len(todo)} done")
@@ -451,7 +455,7 @@ def main():
 
 
 def run(box, a):
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M")
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
     kind = "bench" if a.bench_only else "build"
     results = box.dir / "results" / f"{stamp}-{kind}{f'-{box.cpus}cpus' if box.cpus < box.online else ''}{'-ramdisk' if a.ramdisk else ''}"
     (results / "logs").mkdir(parents=True)
@@ -478,7 +482,7 @@ def run(box, a):
             box.boot("main")
         sh("sync")
         Path("/proc/sys/vm/drop_caches").write_text("3")
-        sampler = Sampler(results / "samples.jsonl.gz", [box.dir, *([box.dir / "ram"] if a.ramdisk else [])])
+        sampler = Sampler(results / "samples.jsonl", [box.dir, *([box.dir / "ram"] if a.ramdisk else [])])
         sampler.phase = "build"
         sampler.start()
         time.sleep(3)
@@ -489,6 +493,7 @@ def run(box, a):
         sh("sync")
         time.sleep(2)
         sampler.stop()
+        sh("gzip", results / "samples.jsonl")
         state["seconds"], state["sync_seconds"] = round(seconds, 1), round(time.time() - t - 2, 1)
         state["steps"] = {s.id: {"group": s.group, "what": s.what, "kind": s.kind, "deps": s.deps, "machine": s.machine, "mem_planned": round(s.mem, 1),
                                  **over[s.id]} for s in todo}

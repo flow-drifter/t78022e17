@@ -108,8 +108,9 @@ tools)
 	echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 	;;
 checkout)
-	# Three copies: Core's tests are built without the UI, and the packages want a clean tree.
-	for d in ci ui pkg; do
+	# Four copies: Core's tests are built without the UI, the extension's container writes as root, and the
+	# packages want a clean tree.
+	for d in ci ui ext pkg; do
 		[ ! -d "$W/$d/.git" ] || continue
 		git init -q "$W/$d"
 		cd "$W/$d"
