@@ -632,7 +632,7 @@ async fn failing_receives_raise_queue_down_and_a_second_object_for_the_url_is_re
         .unwrap()
         .unwrap();
     assert_eq!(a.details["failing"], json!(["receive"]), "{}", a.details);
-    assert_eq!(a.title, "SQS queue q: it can't be read");
+    assert_eq!(a.title, "SQS queue Q: it can't be read");
     assert!(a.details["last_error"].as_str().unwrap().contains("AccessDenied"));
     assert!(
         !a.details.to_string().contains("123456789012"),
@@ -769,7 +769,7 @@ async fn failing_deletes_never_stop_receives() {
     .await;
     let a = c.state.alerts.get_by_key(key).await.unwrap().unwrap();
     assert_eq!(a.details["failing"], json!(["delete"]), "{}", a.details);
-    assert_eq!(a.title, "SQS queue q: its messages can't be deleted");
+    assert_eq!(a.title, "SQS queue Q: its messages can't be deleted");
     serve_nudge(&c).await;
     q.lock().unwrap().push("m4");
     wait_until("m4's nudge while m3's delete is retried", || async {

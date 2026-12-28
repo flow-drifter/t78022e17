@@ -1234,7 +1234,7 @@ async fn findings_by_feed_and_kind_and_whether_checks_ran() {
                 "allow_override",
                 picket_core::alerts::Severity::Info,
                 "allow_override:allow-common:wb",
-                "Allow bundle allow-common overrides blocks of bundle wb",
+                "Allow bundle Common overrides blocks of bundle wb",
                 json!({
                     "by_bundle": "allow-common",
                     "pair": "wb",

@@ -1498,14 +1498,15 @@ pub fn update_alert_in(
     let key = format!("edge_update_failed:{edge}");
     if rec.outcome == "failed" {
         let version = crate::util::sanitize_for_message(&rec.version, 64);
+        let named = names::edge(edge);
         let message = if rec.stage.as_deref() == Some(picket_api::update::stage::INTERRUPTED) {
             format!(
-                "Edge {edge}: the update to {version} was interrupted twice, so {version} is blocked on this \
+                "Edge {named}: the update to {version} was interrupted twice, so {version} is blocked on this \
                  edge until core offers another release. To install it anyway, install it directly on the \
                  device"
             )
         } else {
-            format!("Edge {edge}: the update to {version} failed")
+            format!("Edge {named}: the update to {version} failed")
         };
         let spec = RaiseSpec::new(
             "edge_update_failed",
