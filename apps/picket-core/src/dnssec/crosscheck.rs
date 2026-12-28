@@ -4,7 +4,7 @@
 //! a second resolver about answers that look like an upstream blocking a name:
 //!
 //! - **Negative check** (`crosscheck.negative`): a DNSSEC candidate whose upstream answered
-//!   NXDOMAIN or SERVFAIL (any type), or NODATA to an A query, and whose outcome is Insecure
+//!   NXDOMAIN (any type), or NODATA to an A query, and whose outcome is Insecure
 //!   ([`admit_negative_in`], from the DNSSEC results). The resolver disagrees only when it returns
 //!   data: a usable RRset of the requested type at the question name or at the end of its CNAME
 //!   chain ([`has_data`]).
@@ -183,7 +183,7 @@ fn record(gc: &super::group::GroupClient, asking: Asking, member: &CoreMember, a
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Context {
     /// Each upstream group's rcode, from its first flagged record (`""` keys the records without
-    /// a group): groups can answer one name differently, NXDOMAIN from one and SERVFAIL from
+    /// a group): groups can answer one name differently, NXDOMAIN from one and NODATA from
     /// another, and each group's alert names its own.
     #[serde(default)]
     pub rcodes: BTreeMap<String, String>,
@@ -1268,7 +1268,7 @@ pub struct CrosscheckQueueItem {
     /// The name the resolver is asked about.
     pub qname: String,
     pub qtype: String,
-    /// The check that queued it: `negative` (an Insecure NXDOMAIN, SERVFAIL or A NODATA, after
+    /// The check that queued it: `negative` (an Insecure NXDOMAIN or A NODATA, after
     /// its DNSSEC result) or `sinkhole` (an allowed answer holding a sinkhole address, flagged at
     /// ingest).
     pub kind: String,

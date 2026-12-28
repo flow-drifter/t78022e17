@@ -1845,9 +1845,8 @@ CREATE TABLE verdict_sets (
     PRIMARY KEY (provider_id, head_id)
 ) STRICT, WITHOUT ROWID;
 
--- kind: `answer` (a logged answer), `fallback` (core's own query) or `servfail` (an upstream
--- SERVFAIL's query, never retried); edge_id: the edge whose record admitted it (its share of the
--- queue's cap, README §2 Bounded).
+-- kind: `answer` (a logged answer) or `fallback` (core's own query); edge_id: the edge whose record
+-- admitted it (its share of the queue's cap).
 CREATE TABLE dnssec_queue (
     id INTEGER PRIMARY KEY,
     answer_id TEXT,

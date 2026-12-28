@@ -4912,6 +4912,11 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   flex: none;
   width: auto;
 }
+.grid.queries td .state {
+  padding-block: 4px;
+  text-align: left;
+  white-space: normal;
+}
 /* Fold marked secondary columns in live tables on phone-width workspaces so row links,
    status badges, and timestamps stay legible without clipping or horizontal scroll. */
 @container workspace (max-width: 600px) {

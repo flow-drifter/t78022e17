@@ -9,7 +9,7 @@ describe("why a query got its decision", () => {
     expect(block.short).toBe("Block bundle");
     expect(block.subject).toEqual({ kind: "bundle", id: "b1" });
     expect(block.sentence).toBe("The block bundle b1 matched on the entry ads.example, and the profile kids uses that bundle, so the query was blocked.");
-    expect(reasonWords("allow", { step: 2, bundle: "ok" }).sentence).toBe("The allow bundle ok matched, so the query was answered even if a block bundle lists the name.");
+    expect(reasonWords("allow", { step: 2, bundle: "ok" }).sentence).toBe("The allow bundle ok matched, so the query was allowed even if a block bundle lists the name.");
     expect(reasonWords("rewrite", { bundle: "b1" }).short).toBe("Rewrite rule");
   });
 
@@ -18,7 +18,7 @@ describe("why a query got its decision", () => {
     const r = reasonWords("allow", { step: 3, bundle: "b1", key: "ads.example" }, "kids");
     expect(r.short).toBe("Exception rule");
     expect(r.subject).toEqual({ kind: "bundle", id: "b1" });
-    expect(r.sentence).toBe("An exception rule in the block bundle b1 matched on the entry ads.example, which passes the name over that bundle only. No other block bundle of the profile kids blocked it, so the query was answered.");
+    expect(r.sentence).toBe("An exception rule in the block bundle b1 matched on the entry ads.example, which passes the name over that bundle only. No other block bundle of the profile kids blocked it, so the query was allowed.");
     expect(reasonWords("allow", { step: 2, bundle: "b1" }).short).toBe("Allow bundle");
   });
 
@@ -65,7 +65,7 @@ describe("why a query got its decision", () => {
 
   it("says what is known when no reason was reported, and never invents a rule", () => {
     expect(reasonWords("allow", null).short).toBe("No rule matched");
-    expect(reasonWords("allow", { step: 6 }, "kids").sentence).toBe("No rule of the bundles the profile kids uses matched, so the query was answered normally.");
+    expect(reasonWords("allow", { step: 6 }, "kids").sentence).toBe("No rule of the bundles the profile kids uses matched, so the query was allowed.");
     expect(reasonWords("refused", undefined).short).toBe("Not admitted");
     expect(reasonWords("servfail", null).short).toBe("No answer");
     expect(reasonWords("block", null).short).toBe("Not reported");

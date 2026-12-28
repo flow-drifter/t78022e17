@@ -739,6 +739,11 @@ export type AnswerView = {
      * The answer decoded (A-30).
      */
     decoded?: DecodedMessage | null;
+    /**
+     * The Extended DNS Errors (RFC 8914) the upstream gave with it, at most eight: what the upstream says,
+     * which Picket hasn't checked.
+     */
+    errors: Array<UpstreamError>;
     id: string;
     received_at?: string | null;
     /**
@@ -2214,7 +2219,7 @@ export type Crosscheck = {
     group?: string | null;
     max_per_minute?: number;
     /**
-     * Check unsigned NXDOMAIN, SERVFAIL and NODATA answers. The DNSSEC audit tells which answers are
+     * Check unsigned NXDOMAIN and NODATA answers. The DNSSEC audit tells which answers are
      * unsigned: with `dnssec.audit.enabled` off nothing is checked.
      */
     negative?: boolean;
@@ -2245,7 +2250,7 @@ export type CrosscheckQueueItem = {
      */
     attempts: number;
     /**
-     * The check that queued it: `negative` (an Insecure NXDOMAIN, SERVFAIL or A NODATA, after
+     * The check that queued it: `negative` (an Insecure NXDOMAIN or A NODATA, after
      * its DNSSEC result) or `sinkhole` (an allowed answer holding a sinkhole address, flagged at
      * ingest).
      */
@@ -2818,8 +2823,7 @@ export type DnssecQueueItem = {
     edges: Array<string>;
     groups: Array<string>;
     /**
-     * `answer` (a logged answer), `fallback` (core's own query) or `servfail` (an upstream
-     * SERVFAIL's query, never retried).
+     * `answer` (a logged answer) or `fallback` (core's own query).
      */
     kind: string;
     next_at?: string | null;
@@ -2910,7 +2914,7 @@ export type DnssecResult = {
     groups: Array<string>;
     id: number;
     /**
-     * `answer`, `fallback` or `servfail`.
+     * `answer` or `fallback`.
      */
     kind?: string | null;
     /**
@@ -2945,8 +2949,8 @@ export type DnssecResultPage = {
 export type DnssecSettings = {
     audit?: DnssecAudit;
     /**
-     * How long a result is reused for a name core has to look up again, as its answer wasn't logged or
-     * was a SERVFAIL. `retention.short_term` limits it. Logged answers are each validated.
+     * How long a result is reused for a name core has to look up again, as its answer wasn't logged.
+     * `retention.short_term` limits it. Logged answers are each validated.
      */
     dedupe_window?: Duration;
     /**
@@ -10745,7 +10749,7 @@ export type SettingsPatch = {
         group?: string | null | null;
         max_per_minute?: number | null;
         /**
-         * Check unsigned NXDOMAIN, SERVFAIL and NODATA answers. The DNSSEC audit tells which answers are
+         * Check unsigned NXDOMAIN and NODATA answers. The DNSSEC audit tells which answers are
          * unsigned: with `dnssec.audit.enabled` off nothing is checked.
          */
         negative?: boolean | null;
@@ -12032,6 +12036,21 @@ export type UpstreamDefPage = {
  */
 export type UpstreamDraft = {
     [key: string]: unknown;
+};
+
+/**
+ * An Extended DNS Error an upstream gave with its answer.
+ */
+export type UpstreamError = {
+    code: number;
+    /**
+     * The code's registered name; null for one this release doesn't know.
+     */
+    name?: string | null;
+    /**
+     * The upstream's own text, cut at 256 characters, with spaces for control characters; empty when it gave none.
+     */
+    text: string;
 };
 
 export type UpstreamGroupDef = {
@@ -23303,6 +23322,7 @@ export interface components {
     UpstreamDef: UpstreamDef;
     UpstreamDefPage: UpstreamDefPage;
     UpstreamDraft: UpstreamDraft;
+    UpstreamError: UpstreamError;
     UpstreamGroupDef: UpstreamGroupDef;
     UpstreamGroupDefPage: UpstreamGroupDefPage;
     UpstreamGroupDraft: UpstreamGroupDraft;

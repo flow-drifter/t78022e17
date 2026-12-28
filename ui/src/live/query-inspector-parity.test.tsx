@@ -722,7 +722,7 @@ describe("Firewall & upstream outcomes, verified related links, and DNSSEC separ
                   name: "broken-zone.example",
                   qtype: "A",
                   outcome: "bogus",
-                  kind: "servfail",
+                  kind: "fallback",
                   zone: "broken-zone.example",
                   group: "cloudflare",
                   edges: ["e-home"],
@@ -766,10 +766,10 @@ describe("Firewall & upstream outcomes, verified related links, and DNSSEC separ
     const dnssec = screen.getByRole("heading", { name: "DNSSEC validation" }).closest("section")!;
     expect(within(dnssec).getByText(/No answer ID was recorded for this query/i)).toBeInTheDocument();
     expect(within(dnssec).getByText("secure")).toBeInTheDocument();
-    expect(within(dnssec).getByRole("link", { name: /Fallback DNSSEC failure/i })).toHaveAttribute("href", "/alerts/801");
+    expect(within(dnssec).queryByRole("link", { name: /Fallback DNSSEC failure/i })).not.toBeInTheDocument();
     view1.unmount();
 
-    // Unrelated bogus result hours later on a SERVFAIL without answer_id must NOT link the alert.
+    // Unrelated bogus result hours later on a query without answer_id must NOT link the alert.
     const unrelatedSfId = "2026112401_e-home_boot1_204";
     mockApi(
       inspectorRoutes(
@@ -777,8 +777,8 @@ describe("Firewall & upstream outcomes, verified related links, and DNSSEC separ
           id: unrelatedSfId,
           ts: "2026-11-24T01:30:00Z",
           qname: "later-bogus.example",
-          decision: "servfail",
-          rcode: "SERVFAIL",
+          decision: "allow",
+          rcode: "NOERROR",
           answer_id: null,
         }),
         [
@@ -794,7 +794,7 @@ describe("Firewall & upstream outcomes, verified related links, and DNSSEC separ
                   name: "later-bogus.example",
                   qtype: "A",
                   outcome: "bogus",
-                  kind: "servfail",
+                  kind: "fallback",
                   zone: "later-bogus.example",
                   group: "cloudflare",
                   edges: ["e-home"],
@@ -826,7 +826,7 @@ describe("Firewall & upstream outcomes, verified related links, and DNSSEC separ
     );
     const viewUnrelated = renderLive(`/queries/${unrelatedSfId}`);
     const unrelatedDnssec = (await screen.findByRole("heading", { name: "DNSSEC validation" })).closest("section")!;
-    expect(within(unrelatedDnssec).getByText("SERVFAIL validator query")).toBeInTheDocument();
+    expect(within(unrelatedDnssec).getByText("Fallback validator query")).toBeInTheDocument();
     expect(within(unrelatedDnssec).queryByText("Unrelated hours-later DNSSEC failure")).not.toBeInTheDocument();
     viewUnrelated.unmount();
 
@@ -926,13 +926,41 @@ describe("Firewall & upstream outcomes, verified related links, and DNSSEC separ
   });
 });
 
+describe("an upstream's SERVFAIL", () => {
+  const answer = (errors: unknown[]) => ({
+    id: "ans-1", received_at: "2026-11-24T01:30:00Z", age_s: 0, wire: "", records: [], decoded: null, errors,
+  });
+  it.each([
+    [
+      answer([{ code: 9, name: "DNSKEY Missing", text: "no SEP matching the DS found\u202e" }]),
+      String.raw`The upstream answered SERVFAIL and gave as its reason: DNSKEY Missing (EDE 9), “no SEP matching the DS found\u{202e}”. Picket has not checked this.`,
+    ],
+    [answer([]), "The upstream answered SERVFAIL and gave no reason."],
+    [null, "The upstream answered SERVFAIL. Its reply is not kept, so any reason it gave is not known."],
+  ])("gives the upstream's reason (%#)", async (given, sentence) => {
+    const id = "2026112401_e-home_boot1_207";
+    mockApi(
+      inspectorRoutes(
+        makeDetail({ id, qname: "broken.example", decision: "allow", rcode: "SERVFAIL", answer_id: given ? "ans-1" : null, answer: given }),
+        [{ path: "/dnssec/results", body: { items: [], next_cursor: null } }],
+      ),
+    );
+    renderLive("/queries/" + id);
+    const decision = (await screen.findByRole("heading", { name: "Recorded decision" })).closest("section")!;
+    expect(within(decision).getByText(sentence)).toBeInTheDocument();
+    expect(screen.getAllByText("Allowed, failed upstream").length).toBeGreaterThan(0);
+    const dnssec = screen.getByRole("heading", { name: "DNSSEC validation" }).closest("section")!;
+    expect(within(dnssec).getByText(/the device got no answer that Core could validate/)).toBeInTheDocument();
+  });
+});
+
 describe("bounded related-alert verification", () => {
   const detail = makeDetail({
-    id: "2026112401_e-home_boot1_206", qname: "broken.example", decision: "servfail", rcode: "SERVFAIL", answer_id: null,
+    id: "2026112401_e-home_boot1_206", qname: "broken.example", decision: "allow", rcode: "NOERROR", answer_id: null,
   });
   const match = {
     id: 1, answer_id: null, at: "2026-11-24T01:31:00Z", name: detail.qname, qtype: "A",
-    outcome: "bogus", kind: "servfail", zone: detail.qname, group: "cloudflare",
+    outcome: "bogus", kind: "fallback", zone: detail.qname, group: "cloudflare",
     edges: ["e-home"], clients: ["192.0.2.15"], groups: ["cloudflare"],
   };
   const alert = makeDnssecBogusAlert({

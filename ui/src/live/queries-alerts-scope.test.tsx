@@ -10,6 +10,19 @@ afterEach(() => {
 });
 
 describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering, and direct links (#1060)", () => {
+  it("shows an allowed query that failed at its upstream as failed", async () => {
+    const items = [
+      makeLog({ id: "q-up", qname: "broken.example", decision: "allow", rcode: "SERVFAIL", seq: 2 }),
+      makeLog({ id: "q-ok", qname: "ok.example", decision: "allow", seq: 1 }),
+    ];
+    mockApi(baseQueryRoutes([{ method: "GET", path: "/logs", body: { items, next_cursor: null } }]));
+    renderLive("/queries?from=2026-11-24T00:00:00Z&to=2026-11-24T02:00:00Z");
+    const row = (name: string) => screen.getByText(name).closest("tr")!;
+    await screen.findByText("ok.example");
+    expect(within(row("broken.example")).getByText("Allowed, failed upstream")).toBeInTheDocument();
+    expect(within(row("ok.example")).getByText("Allowed")).toBeInTheDocument();
+  });
+
   it("supports multi-decision selection consistently across totals, chart, pagination, and export", async () => {
     const savedBlobs: { name: string; text: string }[] = [];
     vi.spyOn(http, "saveBlob").mockImplementation((blob, name) => {
