@@ -305,7 +305,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     let answer!: (value: unknown) => void;
     const metrics = new Promise((resolve) => { answer = resolve; });
     mockApi([{ method: "GET", path: "/metrics", body: () => metrics }]);
-    renderLive("/health");
+    renderLive("/status");
     fireEvent.click(await screen.findByText("Storage"));
     const threshold = await screen.findByText("Core low-disk threshold");
     expect(threshold.nextElementSibling).toHaveTextContent(/free/);
@@ -333,7 +333,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
         },
       },
     ]);
-    renderLive("/health");
+    renderLive("/status");
     const fact = (name: string) => screen.getByText(name).nextElementSibling;
     fireEvent.click(await screen.findByText("Background jobs"));
     for (const lane of ["Light lane waiting", "Light lane running", "Heavy lane waiting", "Heavy worker"])
@@ -457,7 +457,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
       { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
     ]);
 
-    renderLive(`/health?from=${encodeURIComponent(histFrom)}&to=${encodeURIComponent(histTo)}`);
+    renderLive(`/status?from=${encodeURIComponent(histFrom)}&to=${encodeURIComponent(histTo)}`);
     await screen.findByRole("heading", { name: "System status" });
     openSocket();
 
@@ -1084,7 +1084,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
       },
     ]);
 
-    renderLive("/health");
+    renderLive("/status");
     await screen.findByRole("heading", { name: "System status" });
     expect(await screen.findByText("Core ingest (Home gateway) · too old")).toBeInTheDocument();
     expect(screen.getByText("Home gateway · too old")).toBeInTheDocument();
@@ -1298,7 +1298,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
       },
     ]);
 
-    renderLive("/health");
+    renderLive("/status");
     expect(await screen.findByText("No losses in 24h")).toBeInTheDocument();
 
     // Advance 31s past the 09:00 boundary while the second /metrics request is still pending.
@@ -1502,7 +1502,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     overview.unmount();
 
     // System status shares one concise partial-results banner and avoids claiming "No losses" from truncated metrics.
-    const statusView = renderLive("/health");
+    const statusView = renderLive("/status");
     expect(await screen.findAllByText("Partial results")).toHaveLength(1);
     expect(screen.queryByText("Showing retained range")).not.toBeInTheDocument();
     expect(screen.queryByText(/No losses in/i)).not.toBeInTheDocument();
@@ -1510,7 +1510,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
 
     // Complete data after refresh clears the partial-results banner.
     complete = true;
-    renderLive("/health");
+    renderLive("/status");
     expect(await screen.findByText("No losses in 24h")).toBeInTheDocument();
     expect(screen.queryByText("Partial results")).not.toBeInTheDocument();
   });
@@ -1701,10 +1701,10 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     // 1. Waiting work + watched conditions with 0 open alerts.
     const view1 = renderLive("/");
     expect(await screen.findByText("No open alerts")).toBeInTheDocument();
-    expect(await screen.findByRole("link", { name: /Core clock is not synchronised/i })).toHaveAttribute("href", "/health");
-    expect(screen.getByRole("link", { name: /Core can't write to its disk.*read-only/i })).toHaveAttribute("href", "/health");
+    expect(await screen.findByRole("link", { name: /Core clock is not synchronised/i })).toHaveAttribute("href", "/status");
+    expect(screen.getByRole("link", { name: /Core can't write to its disk.*read-only/i })).toHaveAttribute("href", "/status");
     expect(screen.getByRole("link", { name: /1 configuration error, 2 warnings/i })).toHaveAttribute("href", "/settings");
-    expect(screen.getByRole("link", { name: /2 gateways awaiting enrollment/i })).toHaveAttribute("href", "/new/unifi");
+    expect(screen.getByRole("link", { name: /2 gateways awaiting enrollment/i })).toHaveAttribute("href", "/new/gateway");
     expect(screen.getByRole("link", { name: /1 secret has no value/i })).toHaveAttribute("href", "/secrets");
     expect(screen.getByText("Pending alerts")).toBeInTheDocument();
     expect(await screen.findByRole("link", { name: /Gateway offline · Home gateway/i })).toHaveAttribute("href", "/unifi/e-home");
@@ -1719,7 +1719,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect(await screen.findByText("Partial alert grouping")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /New files found in Threat Feed \(4 files awaiting review\)/i })).toHaveAttribute(
       "href",
-      "/providers/prov-1/files",
+      "/feed-providers/prov-1/files",
     );
     expect(screen.getByRole("link", { name: /Gateway gw-1 is offline \(×3\)/i })).toHaveAttribute("href", "/alerts/101");
     expect(screen.getByText("Showing 6 of 7 grouped causes.")).toBeInTheDocument();
@@ -1833,7 +1833,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
       { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
     ]);
 
-    renderLive(`/health?from=${encodeURIComponent(histFrom)}&to=${encodeURIComponent(histTo)}`);
+    renderLive(`/status?from=${encodeURIComponent(histFrom)}&to=${encodeURIComponent(histTo)}`);
     expect(await screen.findByText(/Needs attention/i)).toBeInTheDocument();
     fireEvent.click(screen.getByText("Background jobs"));
     expect((await screen.findAllByText(/Invalid credentials/i)).length).toBeGreaterThanOrEqual(1);

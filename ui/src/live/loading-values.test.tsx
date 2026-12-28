@@ -36,7 +36,7 @@ describe("a value that still loads is shown as loading", () => {
   });
 
   it("not as an unknown or missing upstream", async () => {
-    const answer = renderHolding(`/groups/${group.id}/settings`, "/upstreams");
+    const answer = renderHolding(`/upstream-groups/${group.id}/settings`, "/upstreams");
     const settings = await screen.findByRole("tabpanel", { name: "Settings" });
     expect(await within(settings).findByText("Loading upstream group settings…")).toBeInTheDocument();
     expect(await screen.findByText("Loading upstreams…")).toBeInTheDocument();

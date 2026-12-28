@@ -101,7 +101,7 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
       },
     ]);
 
-    renderLive("/providers");
+    renderLive("/feed-providers");
     fireEvent.click(await screen.findByRole("button", { name: "New provider" }));
     const parentDialog = await screen.findByRole("dialog", { name: "New feed provider" });
 
@@ -261,7 +261,7 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
       },
     ]);
 
-    const { unmount } = renderLive("/providers/existing-p/settings");
+    const { unmount } = renderLive("/feed-providers/existing-p/settings");
 
     // Make parent draft dirty.
     const urlInput = await screen.findByLabelText<HTMLInputElement>("Download URL");
@@ -330,7 +330,7 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
     expect((savedProvider.config as Record<string, unknown>).url).toBe("https://lists.example/v2.txt");
 
     unmount();
-    renderLive("/providers/existing-p/settings");
+    renderLive("/feed-providers/existing-p/settings");
     expect(await screen.findByRole("combobox", { name: "SQS queue" })).toHaveTextContent("Active Queue");
   });
 });

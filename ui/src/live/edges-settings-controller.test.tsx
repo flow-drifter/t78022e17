@@ -365,7 +365,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
 
     // 1. New gateway form picks up Core's changed default (45 ms) and omits untouched firewall wait.
     mockApi(routes);
-    const createView = renderLive("/new/unifi");
+    const createView = renderLive("/new/gateway");
     const ackCreate = await screen.findByLabelText("Firewall acknowledgement wait (ms)");
     await waitFor(() => expect(ackCreate).toHaveValue("45"));
     expect(screen.getByRole("group", { name: "Firewall acknowledgement wait (ms) · Picket default" })).toBeInTheDocument();
@@ -380,7 +380,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
 
     // 2. Invalid values (blank, whitespace, fractional, negative, >2000) fail cleanly; 0 and 2000 pass.
     mockApi(routes);
-    const createInvalidView = renderLive("/new/unifi");
+    const createInvalidView = renderLive("/new/gateway");
     const ack2 = await screen.findByLabelText("Firewall acknowledgement wait (ms)");
     await waitFor(() => expect(ack2).toHaveValue("45"));
     fireEvent.change(screen.getByLabelText("Gateway name"), { target: { value: "Zero gateway" } });

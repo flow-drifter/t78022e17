@@ -309,7 +309,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
       createEntityRoute("/upstream-groups", createdGroups),
     ]);
 
-    renderLive("/groups");
+    renderLive("/upstream-groups");
     fireEvent.click(await screen.findByRole("button", { name: /New upstream group/i }));
 
     const parentDialog = await screen.findByRole("dialog", { name: "New upstream group" });
@@ -425,7 +425,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
       createEntityRoute("/lookup-providers", createdProviders),
     ]);
 
-    renderLive("/lookups");
+    renderLive("/lookup-providers");
     fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
 
     const parentDialog = await screen.findByRole("dialog", { name: "New lookup provider" });
@@ -699,7 +699,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
       { method: "GET", path: "/forward-zones", body: { items: [], next_cursor: null } },
     ]);
 
-    renderLive("/lookups");
+    renderLive("/lookup-providers");
     fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
     const lookupDialog = await screen.findByRole("dialog", { name: "New lookup provider" });
     await chooseOption("Module", "HTTP JSON API (http_json)", lookupDialog);
@@ -742,7 +742,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
       { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
     ]);
 
-    renderLive("/new/zones");
+    renderLive("/new/forward-zones");
     const zoneInput = await screen.findByLabelText("DNS zone");
     fireEvent.change(zoneInput, { target: { value: "corp.internal" } });
 
@@ -790,7 +790,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
       createEntityRoute("/upstream-groups", groups),
     ]);
 
-    renderLive("/lookups");
+    renderLive("/lookup-providers");
     fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
     const parentDialog = await screen.findByRole("dialog", { name: "New lookup provider" });
     fireEvent.change(within(parentDialog).getByLabelText("Name"), { target: { value: "Intel API" } });
@@ -1007,7 +1007,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
       },
     ]);
 
-    renderLive("/lookups/sync-http/settings");
+    renderLive("/lookup-providers/sync-http/settings");
     await screen.findByRole("combobox", { name: "Outbound proxy" });
 
     // Open nested proxy creation for a sync lookup provider (coreRequired + edgesRequired).
@@ -1165,7 +1165,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     first.unmount();
 
     // 2. Nested Create proxy dialog inside New SQS queue.
-    renderLive("/new/queues");
+    renderLive("/new/sqs-queues");
     await screen.findByRole("combobox", { name: "Proxy" });
     await chooseOption("Proxy", "+ Create proxy");
     const nestedProxyDialog = await screen.findByRole("dialog", { name: "New proxy" });
@@ -1478,7 +1478,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
     expect(await within(inspector).findByRole("link", { name: /Real Feed/i })).toHaveAttribute(
       "href",
-      "/providers/fp-real",
+      "/feed-providers/fp-real",
     );
     expect(within(inspector).getByText("Deleted Group")).toBeInTheDocument();
     expect(within(inspector).queryByRole("link", { name: /Deleted Group/i })).not.toBeInTheDocument();
@@ -1513,7 +1513,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
     expect(await within(inspector).findByRole("link", { name: /Live Group/i })).toHaveAttribute(
       "href",
-      "/groups/live-group",
+      "/upstream-groups/live-group",
     );
   });
 

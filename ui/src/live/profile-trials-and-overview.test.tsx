@@ -528,7 +528,7 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
     expect(within(table).getByText("Quad9 Encrypted")).toBeInTheDocument();
 
     const inspector = await screen.findByRole("complementary", { name: "Details" });
-    expect(within(inspector).getByRole("link", { name: /Quad9 Encrypted.*Upstream group/ }).getAttribute("href")).toContain("/groups/grp-quad9");
+    expect(within(inspector).getByRole("link", { name: /Quad9 Encrypted.*Upstream group/ }).getAttribute("href")).toContain("/upstream-groups/grp-quad9");
     const filteringSection = within(inspector).getByRole("heading", { name: "Filtering bundles" }).closest("section")!;
     expect(within(filteringSection).getByRole("link", { name: /School Allow/i }).getAttribute("href")).toContain("/bundles/a-school");
     expect(within(filteringSection).getByRole("link", { name: /Social Block/i }).getAttribute("href")).toContain("/bundles/b-social");

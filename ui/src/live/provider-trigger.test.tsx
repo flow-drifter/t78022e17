@@ -144,7 +144,7 @@ describe("provider trigger live editor (#1278)", () => {
       },
     ]);
 
-    window.history.replaceState(null, "", "/providers/sched-p/settings");
+    window.history.replaceState(null, "", "/feed-providers/sched-p/settings");
     const first = render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
 
     const cronInput = await screen.findByLabelText("Cron expression");
@@ -184,7 +184,7 @@ describe("provider trigger live editor (#1278)", () => {
     first.unmount();
 
     // Reload verifies persisted settings from Core.
-    window.history.replaceState(null, "", "/providers/sched-p/settings");
+    window.history.replaceState(null, "", "/feed-providers/sched-p/settings");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
     expect(await screen.findByLabelText("Cron expression")).toHaveValue("0 0 * * FRI-SUN");
     expect(screen.getByLabelText("Jitter")).toHaveValue("5m");
@@ -252,7 +252,7 @@ describe("provider trigger live editor (#1278)", () => {
     ]);
 
     // 1. Switch SQS queue -> preserves match, backstop, and min_interval.
-    window.history.replaceState(null, "", "/providers/sqs-p/settings");
+    window.history.replaceState(null, "", "/feed-providers/sqs-p/settings");
     const first = render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
     expect(await screen.findByLabelText("Backstop interval")).toHaveValue("6h");
     expect(screen.getByLabelText("Condition 1 path")).toHaveValue("$.list");
@@ -280,7 +280,7 @@ describe("provider trigger live editor (#1278)", () => {
     first.unmount();
 
     // 2. Unrelated rename on a preset provider preserves inherited trigger (trigger stays omitted from stored intent).
-    window.history.replaceState(null, "", "/providers/preset-p/settings");
+    window.history.replaceState(null, "", "/feed-providers/preset-p/settings");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
     const nameInput = await screen.findByLabelText("Name");
     expect(screen.getByLabelText("Minimum interval")).toHaveValue("1h");

@@ -20,7 +20,7 @@ function editProvider(module: string, config: object, inherited = {}, extra = {}
         : body,
     },
   ]);
-  window.history.replaceState(null, "", "/providers/lists/settings");
+  window.history.replaceState(null, "", "/feed-providers/lists/settings");
   render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
   return { stored, puts: () => api.calls.filter((c) => c.method === "PUT").map((c) => c.body) };
 }

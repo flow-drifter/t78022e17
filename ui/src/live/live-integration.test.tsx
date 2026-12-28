@@ -483,7 +483,7 @@ describe("live in-flight Load more guard and API error isolation", () => {
       ["/alerts", "Alerts"],
       ["/unifi", "UniFi Devices"],
       ["/bundles", "Bundles"],
-      ["/lookups", "Lookup providers"],
+      ["/lookup-providers", "Lookup providers"],
       ["/diagnostics/core", "Diagnostics"],
       ["/admin", "Administration"],
     ] as const) {

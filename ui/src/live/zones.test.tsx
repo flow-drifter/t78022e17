@@ -124,7 +124,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
       },
     ]);
 
-    renderLive("/zones");
+    renderLive("/forward-zones");
     expect(await screen.findByRole("heading", { name: "Forward zones", level: 1 })).toBeInTheDocument();
     expect(await screen.findByText("corp.internal")).toBeInTheDocument();
     expect(screen.getByText("Local Router")).toBeInTheDocument();
@@ -139,7 +139,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
 
     // Click New forward zone -> /new/zones; invalid uppercase zone & missing group are caught inline.
     fireEvent.click(screen.getByRole("link", { name: /New forward zone/i }));
-    await waitFor(() => expect(window.location.pathname).toBe("/new/zones"));
+    await waitFor(() => expect(window.location.pathname).toBe("/new/forward-zones"));
 
     const zoneInput = await screen.findByLabelText("DNS zone");
     fireEvent.change(zoneInput, { target: { value: "Home.Arpa" } });
@@ -155,7 +155,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Create forward zone" }));
     expect(await screen.findByText("Forward zone created")).toBeInTheDocument();
-    await waitFor(() => expect(window.location.pathname).toBe("/zones/home-arpa"));
+    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/home-arpa"));
     expect(zones.find((z) => z.id === "home-arpa")).toEqual({
       id: "home-arpa",
       zone: "home.arpa",
@@ -170,7 +170,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
     expect(within(overviewPanel).queryByText("Fail the query")).toBeNull();
     expect(within(overviewPanel).getByRole("link", { name: /Local Router.*Upstream group/i })).toHaveAttribute(
       "href",
-      "/groups/g-local",
+      "/upstream-groups/g-local",
     );
 
     // Edit zone in Settings tab: switching fallback to default warns about private names, and concurrent edit triggers conflict banner.
@@ -209,7 +209,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
     expect(within(dialog).getByText("lan.home.arpa")).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: "Confirm delete" }));
     expect(await screen.findByText("Forward zone deleted")).toBeInTheDocument();
-    await waitFor(() => expect(window.location.pathname).toBe("/zones"));
+    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones"));
     expect(zones.some((z) => z.id === "home-arpa")).toBe(false);
   });
 
@@ -319,7 +319,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
     ]);
 
     // 1. Core 422 unknown_group when submitting a stale/deleted upstream group maps inline to the Upstream group field.
-    renderLive("/new/zones");
+    renderLive("/new/forward-zones");
     fireEvent.change(await screen.findByLabelText("DNS zone"), { target: { value: "bad.internal" } });
     await pickChoice("Upstream group", "Recently Deleted Group");
     fireEvent.click(screen.getByRole("button", { name: "Create forward zone" }));
@@ -327,11 +327,11 @@ describe("live Forward zones and profile routing (#1057)", () => {
       await screen.findByText('no upstream group "g-deleted"', { selector: ".field-error" }),
     ).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(window.location.pathname).toBe("/zones"));
+    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones"));
 
     // 2. Open an in-use zone whose referenced group is missing in Core's /references response.
     fireEvent.click(screen.getByRole("link", { name: /home\.arpa/i }));
-    await waitFor(() => expect(window.location.pathname).toBe("/zones/in-use"));
+    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/in-use"));
     const inspector = screen.getByRole("complementary", { name: "Details" });
     expect(await within(inspector).findByText("Missing referenced resource")).toBeInTheDocument();
     expect(within(inspector).getByRole("link", { name: /Kids/i })).toHaveAttribute("href", "/profiles/kids");
@@ -345,7 +345,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
 
     // 3. Concurrent server-side 422 delete refusal surfaces error cleanly without closing inspector.
     fireEvent.click(screen.getByRole("link", { name: /lab\.internal/i }));
-    await waitFor(() => expect(window.location.pathname).toBe("/zones/race-zone"));
+    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/race-zone"));
     fireEvent.click(await within(inspector).findByRole("tab", { name: "Settings" }));
     await waitFor(() => {
       const btn = within(inspector).getByRole("button", { name: /Delete forward zone/i });
@@ -355,7 +355,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Confirm delete" }));
     expect(await within(inspector).findByText("Could not delete forward zone")).toBeInTheDocument();
     expect(within(inspector).getByText(/no forward zone "race-zone"/i)).toBeInTheDocument();
-    expect(window.location.pathname).toBe("/zones/race-zone/settings");
+    expect(window.location.pathname).toBe("/forward-zones/race-zone/settings");
   });
 
   it("restores profile forward-zone selection, surfaces Core 422 duplicate_zone, persists across reload, and links bidirectionally", async () => {
@@ -511,11 +511,11 @@ describe("live Forward zones and profile routing (#1057)", () => {
     const reloaded = renderLive("/profiles/home");
     const inspector = await screen.findByRole("complementary", { name: "Details" });
     const zoneLink = await within(inspector).findByRole("link", { name: /home\.arpa/i });
-    expect(zoneLink).toHaveAttribute("href", "/zones/home-a");
+    expect(zoneLink).toHaveAttribute("href", "/forward-zones/home-a");
 
     // Navigate Profile -> Forward zone -> Profile, and verify zone ID "new" opens the saved zone (not creation).
     fireEvent.click(zoneLink);
-    await waitFor(() => expect(window.location.pathname).toBe("/zones/home-a"));
+    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/home-a"));
     const backToProfile = await within(screen.getByRole("complementary", { name: "Details" })).findByRole("link", {
       name: /Home/i,
     });
@@ -525,7 +525,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
 
     reloaded.unmount();
     mockApi(routes);
-    renderLive("/zones/new");
+    renderLive("/forward-zones/new");
     const newIdInspector = await screen.findByRole("complementary", { name: "Details" });
     expect(await within(newIdInspector).findByRole("heading", { name: "new.internal" })).toBeInTheDocument();
     expect(within(newIdInspector).queryByText("New forward zone")).not.toBeInTheDocument();
@@ -568,7 +568,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
       { method: "GET", path: "/references", body: { used_by: [], uses: [] } },
     ]);
 
-    renderLive("/new/zones");
+    renderLive("/new/forward-zones");
     const zoneInput = await screen.findByLabelText("DNS zone");
     fireEvent.change(zoneInput, { target: { value: "home.arpa" } });
 
@@ -597,9 +597,9 @@ describe("live Forward zones and profile routing (#1057)", () => {
     const finderInput = await screen.findByLabelText("Search everywhere");
     fireEvent.change(finderInput, { target: { value: "office.internal" } });
     const match = await screen.findByRole("link", { name: /^office\.internal/i });
-    expect(match).toHaveAttribute("href", "/zones/office-lan");
+    expect(match).toHaveAttribute("href", "/forward-zones/office-lan");
     fireEvent.click(match);
-    await waitFor(() => expect(window.location.pathname).toBe("/zones/office-lan"));
+    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/office-lan"));
   });
 });
 
@@ -705,7 +705,7 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
       },
     ]);
 
-    renderLive("/zones/corp-lan/settings");
+    renderLive("/forward-zones/corp-lan/settings");
     const groupCombo = await screen.findByRole("combobox", { name: "Upstream group" });
     expect(await screen.findByText("Could not load upstream groups")).toBeInTheDocument();
     expect(groupCombo).toHaveTextContent("g-saved (unavailable — choices failed to load)");
@@ -741,12 +741,12 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
 
     // Creating a new forward zone with Core warnings preserves the warning banner across inspector remount.
     fireEvent.click(screen.getByRole("link", { name: /New forward zone/i }));
-    await waitFor(() => expect(window.location.pathname).toBe("/new/zones"));
+    await waitFor(() => expect(window.location.pathname).toBe("/new/forward-zones"));
     fireEvent.change(await screen.findByLabelText("DNS zone"), { target: { value: "warn.internal" } });
     await pickChoice("Upstream group", "Cloudflare");
     await pickChoice("While the group is down", "Use the profile's upstream group");
     fireEvent.click(screen.getByRole("button", { name: "Create forward zone" }));
-    await waitFor(() => expect(window.location.pathname).toBe("/zones/warn-internal"));
+    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/warn-internal"));
     expect(await screen.findByText('Forward zone "warn.internal" saved with a warning')).toBeInTheDocument();
     expect(screen.getByText("Created private zone falls back to default upstream when down.")).toBeInTheDocument();
     // The zone saved before keeps its own warning.
@@ -828,7 +828,7 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
     ]);
 
     // 1. Assigned zone requires edge reachability: Core-only proxied group is disabled.
-    renderLive("/zones/assigned-zone/settings");
+    renderLive("/forward-zones/assigned-zone/settings");
     const assignedCombo = await screen.findByRole("combobox", { name: "Upstream group" });
     fireEvent.click(assignedCombo);
     expect(
@@ -839,7 +839,7 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
 
     // 2. Unused zone does NOT require edge reachability: Core-only proxied group stays selectable.
     fireEvent.click(screen.getByRole("link", { name: /lab\.internal/i }));
-    await waitFor(() => expect(window.location.pathname).toBe("/zones/unused-zone"));
+    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/unused-zone"));
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     const unusedCombo = await screen.findByRole("combobox", { name: "Upstream group" });
     fireEvent.click(unusedCombo);
@@ -848,7 +848,7 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
 
     // 3. Start nested group creation in /new/zones, switch to /zones/unused-zone before POST settles: late response does not mutate newer draft.
     fireEvent.click(screen.getByRole("link", { name: /New forward zone/i }));
-    await waitFor(() => expect(window.location.pathname).toBe("/new/zones"));
+    await waitFor(() => expect(window.location.pathname).toBe("/new/forward-zones"));
     await pickChoice("Upstream group", /\+ Create upstream group/i);
     const dialog = await screen.findByRole("dialog", { name: "New upstream group" });
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Late Group" } });
@@ -865,7 +865,7 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
     fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "New upstream group" })).not.toBeInTheDocument());
     fireEvent.click(screen.getByRole("link", { name: /lab\.internal/i }));
-    await waitFor(() => expect(window.location.pathname).toBe("/zones/unused-zone"));
+    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/unused-zone"));
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     const newerCombo = await screen.findByRole("combobox", { name: "Upstream group" });
     expect(newerCombo).toHaveTextContent("Gateway Reachable Group");

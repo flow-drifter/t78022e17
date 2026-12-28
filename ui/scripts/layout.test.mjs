@@ -1769,8 +1769,8 @@ test("live ui/dist checks 26 routes, unavailable pages, prototype safety, stubbe
 
   // Verify Forward zones inspector, creation route, and profile forward-zone editor at desktop width.
   for (const [routePath, heading] of [
-    ["/zones/home-lan", "Forward zones"],
-    ["/new/zones", "Forward zones"],
+    ["/forward-zones/home-lan", "Forward zones"],
+    ["/new/forward-zones", "Forward zones"],
     ["/profiles/default/settings", "Profiles"],
   ]) {
     await page.goto(liveURL + routePath);
@@ -1895,7 +1895,7 @@ async function assertPopulatedLiveRow(page, { rowText, statusText, requireTime =
 async function verifyLiveProviderPhoneFlow(page, width, { navigate = true, timeout } = {}) {
   const waitOpts = timeout ? { state: "visible", timeout } : { state: "visible" };
   if (navigate) {
-    await page.goto(liveURL + "/providers");
+    await page.goto(liveURL + "/feed-providers");
   }
   await page.getByRole("heading", { name: "Feed providers", level: 1 }).waitFor(waitOpts);
   const providerRow = await assertPopulatedLiveRow(page, {
@@ -2058,9 +2058,9 @@ async function verifyPopulatedLivePhoneViewport(page, width, live) {
     ["/unifi", "UniFi Devices", "Workshop Gateway", "Online", true],
     ["/bundles", "Bundles", "Core Blocklist", "Built", false],
     ["/upstreams", "Upstreams", "Cloudflare DoT", null, false],
-    ["/groups", "Upstream groups", "Cloudflare", null, false],
+    ["/upstream-groups", "Upstream groups", "Cloudflare", null, false],
     ["/proxies", "Proxies", "Lab Proxy", null, false],
-    ["/lookups", "Lookup providers", "DNSBL Check", null, false],
+    ["/lookup-providers", "Lookup providers", "DNSBL Check", null, false],
     ["/diagnostics/core", "Diagnostics", "live admin endpoint ready", null, true],
   ]) {
     await page.goto(liveURL + routePath);
@@ -2088,7 +2088,7 @@ async function verifyPopulatedLivePhoneViewport(page, width, live) {
   await inspector.getByRole("button", { name: "Close details" }).tap();
   await inspector.waitFor({ state: "detached" });
 
-  await page.goto(liveURL + "/zones");
+  await page.goto(liveURL + "/forward-zones");
   await page.getByRole("heading", { name: "Forward zones", level: 1 }).waitFor();
   const zoneRow = await assertPopulatedLiveRow(page, {
     rowText: "home.arpa",
@@ -2100,11 +2100,11 @@ async function verifyPopulatedLivePhoneViewport(page, width, live) {
   await inspector.getByRole("button", { name: "Close details" }).tap();
   await inspector.waitFor({ state: "detached" });
 
-  await page.goto(liveURL + "/new/zones");
+  await page.goto(liveURL + "/new/forward-zones");
   await inspector.getByText("New forward zone", { exact: true }).first().waitFor({ state: "visible" });
   assert.deepEqual(await layoutBoundsViolations(page), [], `live /new/zones at ${width}px`);
 
-  await page.goto(liveURL + "/health");
+  await page.goto(liveURL + "/status");
   await page.getByRole("heading", { name: "System status", level: 1 }).waitFor();
   await page.getByText("Background jobs").first().waitFor({ state: "visible" });
   await page.getByText("v0.2.0").first().waitFor({ state: "visible" });
@@ -2142,7 +2142,7 @@ test("inspector controls stand out against both settings cards and the bare pane
       assert.equal(box.width, bounds.width);
       assert.notEqual(await input.evaluate((el) => getComputedStyle(el).backgroundColor), background);
     }
-    await page.goto(liveURL + "/zones/home-lan/settings");
+    await page.goto(liveURL + "/forward-zones/home-lan/settings");
     await page.locator(`html[data-theme="${theme}"]`).waitFor();
     const panel = page.locator("aside.inspector");
     const surface = await panel.evaluate((el) => getComputedStyle(el).backgroundColor);
@@ -2173,7 +2173,7 @@ test("live inspector tabs and scrolling match Query details", async (t) => {
     await page.setViewportSize({ width, height: 380 });
     let reference;
     for (const path of [
-      "/queries/" + LIVE_QUERY_ID, "/zones/home-lan", "/proxies/px-1", "/stores/roots", "/secrets/sample", "/queues/updates",
+      "/queries/" + LIVE_QUERY_ID, "/forward-zones/home-lan", "/proxies/px-1", "/trust-stores/roots", "/secrets/sample", "/sqs-queues/updates",
     ]) {
       await page.goto(liveURL + path);
       const panel = inspector.getByRole("tabpanel", { name: "Overview" });
@@ -2435,7 +2435,7 @@ test("Import PEM is in the keyboard path for standalone and nested trust stores"
   const choosers = [];
   page.on("filechooser", (chooser) => choosers.push(chooser));
   for (const nested of [false, true]) {
-    await page.goto(liveURL + (nested ? "/upstreams" : "/stores"));
+    await page.goto(liveURL + (nested ? "/upstreams" : "/trust-stores"));
     await page.getByRole(nested ? "button" : "link", { name: nested ? "New upstream" : "New trust store" }).click();
     const parent = page.getByRole("dialog", { name: "New upstream" });
     if (nested) {
@@ -2556,7 +2556,7 @@ test("System status and gateway Performance keep their place when metrics arrive
       await route.fallback();
     });
     for (const [path, scope, slider, charts] of [
-      ["/health", ".system-status details[open]", "Host Disk used", 3],
+      ["/status", ".system-status details[open]", "Host Disk used", 3],
       ["/unifi/gw-1/performance", "aside.inspector .tab-body:visible", "Router Memory", 4],
     ]) {
       arrival = Promise.withResolvers();
@@ -2598,7 +2598,7 @@ test("the DNSSEC outcome filter keeps its icons and full selection on narrow scr
       next_cursor: null,
     },
   }));
-  await page.goto(liveURL + "/health");
+  await page.goto(liveURL + "/status");
   await page.locator("summary", { hasText: "DNSSEC audit" }).click();
   const filter = page.getByRole("combobox", { name: "Filter DNSSEC outcomes" });
   await filter.getByText("All outcomes").waitFor();
@@ -2838,11 +2838,11 @@ test("Queries reserves space for the chart when rows arrive before totals", asyn
 const NEW_HEADER_LINKS = [
   ["unifi", "New gateway"],
   ["profiles", "New profile"],
-  ["zones", "New forward zone"],
+  ["forward-zones", "New forward zone"],
   ["proxies", "New proxy"],
-  ["queues", "New SQS queue"],
+  ["sqs-queues", "New SQS queue"],
   ["secrets", "New secret"],
-  ["stores", "New trust store"],
+  ["trust-stores", "New trust store"],
 ];
 
 test("live New header links open creation routes by click, Enter and new tab, keep Back, and fit the toolbar", async (t) => {
@@ -2853,7 +2853,7 @@ test("live New header links open creation routes by click, Enter and new tab, ke
   await installLiveCoreStub(page, { startSignedIn: true });
   for (const [slug, name] of NEW_HEADER_LINKS) {
     const listURL = liveURL + "/" + slug;
-    const createURL = liveURL + "/new/" + slug;
+    const createURL = liveURL + "/new/" + (slug === "unifi" ? "gateway" : slug);
     for (const width of [1280, 320]) {
       await page.setViewportSize({ width, height: 800 });
       await page.goto(listURL);
@@ -3050,7 +3050,7 @@ test("live ui/dist empty states fit 320px and 390px phone viewports separately f
   const emptyScreens = [
     ["/queries", "Queries", "No matching queries in this interval.", true],
     ["/feeds", "Feeds", "No feeds found.", true],
-    ["/providers", "Feed providers", "No feed providers configured.", true],
+    ["/feed-providers", "Feed providers", "No feed providers configured.", true],
     ["/alerts", "Alerts", "No alerts.", true],
     ["/clients", "Client Devices", "No client devices seen yet.", true],
     ["/networks", "Networks", "No UniFi networks reported yet. Connect a UniFi controller on a gateway.", true],
@@ -3115,7 +3115,7 @@ test("layoutBoundsViolations fails on clipped status labels and populated live c
   await selfClipStyle.evaluate((el) => el.remove());
 
   // Also verify clipping a failed-check status label inside the provider inspector fails.
-  await clipPage.goto(liveURL + "/providers");
+  await clipPage.goto(liveURL + "/feed-providers");
   const clipProviderRow = await assertPopulatedLiveRow(clipPage, {
     rowText: "GitHub Lists",
     statusText: "Failing",
@@ -3193,7 +3193,7 @@ test("New provider guards dirty Escape and Close details, including after a fail
   t.after(() => page.close());
   page.setDefaultTimeout(5_000);
   const live = await installLiveCoreStub(page, { startSignedIn: true });
-  await page.goto(liveURL + "/providers");
+  await page.goto(liveURL + "/feed-providers");
   const opener = page.getByRole("button", { name: "New provider" });
   const parent = page.getByRole("dialog", { name: "New feed provider" });
   const prompt = page.getByRole("alertdialog");
@@ -3262,7 +3262,7 @@ async function lateProviderSave(t, accepted) {
   t.after(() => page.close());
   page.setDefaultTimeout(5_000);
   const live = await installLiveCoreStub(page, { startSignedIn: true });
-  await page.goto(liveURL + "/providers");
+  await page.goto(liveURL + "/feed-providers");
   await page.getByRole("button", { name: "New provider" }).click();
   const parent = page.getByRole("dialog", { name: "New feed provider" });
   const name = parent.getByLabel("Name", { exact: true });
@@ -3299,7 +3299,7 @@ async function lateProviderSave(t, accepted) {
   await name.press("Escape");
   await page.getByRole("alertdialog").getByRole("button", { name: "Keep editing" }).click();
   assert.equal(await name.inputValue(), "Resumed draft");
-  assert.equal(new URL(page.url()).pathname, "/providers");
+  assert.equal(new URL(page.url()).pathname, "/feed-providers");
   assert.equal(posts, 1);
 }
 
@@ -3309,7 +3309,7 @@ for (const boundary of ["account change", "dataset replacement", "explicit logou
     t.after(() => page.close());
     page.setDefaultTimeout(5_000);
     const live = await installLiveCoreStub(page, { startSignedIn: true });
-    await page.goto(liveURL + "/providers");
+    await page.goto(liveURL + "/feed-providers");
     const opener = page.getByRole("button", { name: "New provider" });
     const parent = page.getByRole("dialog", { name: "New feed provider" });
     const name = parent.getByLabel("Name", { exact: true });
@@ -3345,7 +3345,7 @@ for (const boundary of ["account change", "dataset replacement", "explicit logou
       // Waiting for identity verification must not leave the hidden draft unguarded.
       await page.getByRole("link", { name: "Overview", exact: true }).click();
       await page.getByRole("alertdialog").getByRole("button", { name: "Keep editing" }).click();
-      assert.equal(new URL(page.url()).pathname, "/providers");
+      assert.equal(new URL(page.url()).pathname, "/feed-providers");
       await page.getByRole("button", { name: "Account menu" }).click();
       await page.getByRole("menuitem", { name: "Log out" }).click();
       await page.getByRole("alertdialog").getByRole("button", { name: "Discard changes" }).click();
@@ -4160,7 +4160,7 @@ test("live ui/dist renders both amber and blue chart threshold lines in both the
   });
 
   await page.emulateMedia({ colorScheme: "dark" });
-  await page.goto(liveURL + "/health");
+  await page.goto(liveURL + "/status");
   await page.getByRole("heading", { name: "System status", level: 1 }).waitFor();
 
   const readThresholdStyle = (selector, tokenVar) =>
@@ -4348,7 +4348,7 @@ test("provider Files keeps selections across pages and tabs after a failed save"
     attempts.push(route.request().postDataJSON());
     return route.fulfill({ status: 503, json: { error: { code: "unavailable", message: "Test save refused" } } });
   });
-  await page.goto(liveURL + "/providers/gh-lists/files");
+  await page.goto(liveURL + "/feed-providers/gh-lists/files");
   const box = (file) => page.getByRole("checkbox", { name: "Select " + file, exact: true });
   const search = page.getByRole("searchbox", { name: "Search files" });
   await search.fill("list-0");
@@ -4519,7 +4519,7 @@ test("touch sign-in restores the provider draft without restoring the nested sec
     const live = await installLiveCoreStub(page, { startSignedIn: true });
     for (const theme of ["light", "dark"]) {
       live.savedTheme = theme;
-      await page.goto(liveURL + "/providers");
+      await page.goto(liveURL + "/feed-providers");
       await page.locator(`html[data-theme="${theme}"]`).waitFor();
       await page.getByRole("button", { name: "New provider" }).tap();
       const parent = page.getByRole("dialog", { name: "New feed provider" });
@@ -4926,7 +4926,7 @@ test("provider file paths and feed links share the row width above status and fo
   const page = await browser.newPage();
   t.after(() => page.close());
   await installRecordTableFixtures(page);
-  await page.goto(liveURL + "/providers/gh-lists/files");
+  await page.goto(liveURL + "/feed-providers/gh-lists/files");
   const table = page.getByRole("table", { name: "Provider files" });
   const row = table.getByRole("row", { name: /compromised-domains-and-hosts/ });
   const feed = row.getByRole("link", { name: "regional-threat-data-compromised-hosts" });
@@ -4970,7 +4970,7 @@ test("live record tables keep row 1 interactive and headers sticky across themes
       const tag = `${cfg.name}/${theme}`;
 
       // 1. Provider files: real pointer click/tap on row-1 checkbox.
-      await page.goto(liveURL + "/providers/gh-lists/files");
+      await page.goto(liveURL + "/feed-providers/gh-lists/files");
       await page.locator(`html[data-theme="${theme}"]`).waitFor();
       await assertRecordTableHeaderAndScroll(page, { tableName: "Provider files", expectTools: true, label: `${tag} Provider files` });
       const firstFileBox = page.getByRole("checkbox", { name: "Select dir/list-01.txt", exact: true });
@@ -5066,7 +5066,7 @@ test("feed relationships use aligned, navigable rows only on Overview", async (t
   const related = page.locator("aside.inspector section").filter({ has: heading });
   await page.goto(liveURL + "/feeds/manual-block");
   await related.locator('a[href="/profiles/default"] .profile').waitFor();
-  await related.locator('a[href="/lookups/domain-reputation"]').waitFor();
+  await related.locator('a[href="/lookup-providers/domain-reputation"]').waitFor();
   const bundle = related.locator('a[href="/bundles/core-block"]');
   await bundle.getByText("Core Blocklist", { exact: true }).waitFor();
   await page.evaluate(() => document.fonts.ready);

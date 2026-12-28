@@ -14,13 +14,13 @@ function renderLive(path: string) {
 }
 
 const CREATE_LINKS = [
-  ["/unifi", "New gateway", "/new/unifi"],
+  ["/unifi", "New gateway", "/new/gateway"],
   ["/profiles", "New profile", "/new/profiles"],
-  ["/zones", "New forward zone", "/new/zones"],
+  ["/forward-zones", "New forward zone", "/new/forward-zones"],
   ["/proxies", "New proxy", "/new/proxies"],
-  ["/queues", "New SQS queue", "/new/queues"],
+  ["/sqs-queues", "New SQS queue", "/new/sqs-queues"],
   ["/secrets", "New secret", "/new/secrets"],
-  ["/stores", "New trust store", "/new/stores"],
+  ["/trust-stores", "New trust store", "/new/trust-stores"],
 ] as const;
 
 const details = () => screen.queryByRole("complementary", { name: "Details" });

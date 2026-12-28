@@ -434,7 +434,7 @@ describe("Controller impact warnings, gateway delivery details, and trust store 
       },
     ]);
 
-    renderLive("/stores/internal-ca");
+    renderLive("/trust-stores/internal-ca");
     fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     const nameInput = await screen.findByLabelText<HTMLInputElement>("Name");
 

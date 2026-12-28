@@ -134,7 +134,7 @@ describe("LiveSettingsPage configuration issues banner", () => {
     expect(within(note).getByRole("link", { name: /Profile kids/ })).toHaveAttribute("href", "/profiles/kids");
     expect(within(note).getByRole("link", { name: /Proxy corp-proxy/ })).toHaveAttribute("href", "/proxies/corp-proxy");
     expect(within(note).getByRole("link", { name: /Settings web\.port/ })).toHaveAttribute("href", "/admin");
-    expect(within(note).getByRole("link", { name: /Settings lanca\.zones/ })).toHaveAttribute("href", "/ca");
+    expect(within(note).getByRole("link", { name: /Settings lanca\.zones/ })).toHaveAttribute("href", "/lan-ca");
     expect(within(note).getByRole("link", { name: /Settings dnssec\.group/ })).toHaveAttribute(
       "href",
       "/settings/dnssec",

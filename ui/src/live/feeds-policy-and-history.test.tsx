@@ -1348,7 +1348,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
       { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
     ]);
 
-    renderLive("/providers/gh-capped");
+    renderLive("/feed-providers/gh-capped");
 
     // Overview surfaces skipped-file limit warnings and exact counts.
     expect(await screen.findByText(/3 selected files skipped due to feed limits/i)).toBeInTheDocument();
@@ -1406,7 +1406,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
       { method: "POST", path: "/feed-providers/gh-paused/check", body: { accepted: true } },
     ]);
 
-    renderLive("/providers/gh-paused");
+    renderLive("/feed-providers/gh-paused");
 
     const checkBtn = await screen.findByRole("button", { name: "Check now" });
     expect(checkBtn).not.toBeDisabled();
@@ -1740,7 +1740,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     feedView.unmount();
 
     // 2. Provider delete is blocked when referenced by a feed.
-    const provView = renderLive("/providers/prov-1/settings");
+    const provView = renderLive("/feed-providers/prov-1/settings");
     const delProvBtn = await screen.findByRole("button", { name: "Delete provider" });
     await waitFor(() => expect(delProvBtn).toHaveAttribute("aria-disabled", "true"));
     act(() => delProvBtn.focus());

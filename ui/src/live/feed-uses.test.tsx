@@ -45,9 +45,9 @@ describe("what uses a feed (#1771)", () => {
     expect(within(adults).getByText("Adults")).toHaveClass("profile");
     expect(links.getAllByRole("link")).toHaveLength(8);
     expect(await links.findByRole("link", { name: /Reputation.*May receive matches for Kids via Scope/ }))
-      .toHaveAttribute("href", "/lookups/reputation");
+      .toHaveAttribute("href", "/lookup-providers/reputation");
     expect(links.getByRole("link", { name: /Threats.*Excluded for Kids via Skips/ }))
-      .toHaveAttribute("href", "/lookups/threats");
+      .toHaveAttribute("href", "/lookup-providers/threats");
     fireEvent.click(links.getByRole("button", { name: "Next page" }));
     expect(links.getAllByRole("link").map((a) => a.getAttribute("href"))).toEqual([
       "/bundles/base", "/bundles/scope", "/bundles/skips", "/bundles/spare",

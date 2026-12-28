@@ -254,11 +254,11 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     expect(within(overviewPanel).queryByText("Blocked and problem queries")).toBeNull();
     expect(within(overviewPanel).getByRole("link", { name: /Cloudflare Security.*1 · Before answering/i })).toHaveAttribute(
       "href",
-      "/lookups/cf-sec",
+      "/lookup-providers/cf-sec",
     );
     expect(within(overviewPanel).getByRole("link", { name: /Quad9 Threat.*2 · After answering/i })).toHaveAttribute(
       "href",
-      "/lookups/q9",
+      "/lookup-providers/q9",
     );
 
     // Switch back to Settings: Reset Query log to default & switch Block response away from custom_ip (strips custom IPs).

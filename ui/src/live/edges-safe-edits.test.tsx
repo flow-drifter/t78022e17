@@ -256,7 +256,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       },
     ]);
 
-    const { qc } = renderLive("/new/unifi");
+    const { qc } = renderLive("/new/gateway");
 
     // Sidebar nav badge shows pending count without creating an alert.
     const unifiNav = await screen.findByRole("link", { name: "UniFi Devices, 2 pending keys" });

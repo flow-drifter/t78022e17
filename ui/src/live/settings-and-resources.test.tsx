@@ -340,7 +340,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
       },
     ]);
 
-    const { unmount } = renderLive("/ca");
+    const { unmount } = renderLive("/lan-ca");
     await screen.findByRole("heading", { name: "LAN CA" });
 
     // When Core provides lanca.pem, both Download PEM and Download CRT serve the exact same
@@ -423,7 +423,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
         },
       },
     ]);
-    const fallbackView = renderLive("/ca");
+    const fallbackView = renderLive("/lan-ca");
     const fallbackCrtLink = await screen.findByRole("link", { name: "Download CRT" });
     expect(fallbackCrtLink.getAttribute("href")).toBe("https://192.0.2.10:8444/lanca/ca.crt");
     expect(screen.getByRole("link", { name: "Download PEM" }).getAttribute("href")).toBe(
@@ -446,7 +446,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
         },
       },
     ]);
-    renderLive("/ca");
+    renderLive("/lan-ca");
     expect(await screen.findByText("Root certificate verification failed")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Download PEM" })).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Download CRT" })).not.toBeInTheDocument();
@@ -498,7 +498,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
       { method: "GET", path: "/unifi/controllers", pure: true, body: [] },
     ]);
 
-    const { unmount } = renderLive("/ca");
+    const { unmount } = renderLive("/lan-ca");
     const zonesInput = await screen.findByLabelText("Permitted zones");
     // Changing home.arpa -> single-label zone "lan" must be allowed when edge_dns.name is not stored.
     fireEvent.change(zonesInput, { target: { value: "lan" } });
@@ -903,7 +903,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     ]);
 
     // 1. Live SQS queue activity from GET /sqs-queues/feed-q/status.
-    renderLive("/queues/feed-q");
+    renderLive("/sqs-queues/feed-q");
     expect(await screen.findByText("Polling", { selector: "dd" })).toBeInTheDocument();
     expect(screen.getByText("42")).toBeInTheDocument();
 

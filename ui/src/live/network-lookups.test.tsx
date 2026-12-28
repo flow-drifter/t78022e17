@@ -731,7 +731,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
     ]);
 
-    renderLive("/lookups/rep-http");
+    renderLive("/lookup-providers/rep-http");
     expect(await screen.findByText("Provider refusing requests")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Open alert/i })).toHaveAttribute("href", "/alerts/91");
     const phishLink = screen.getByRole("link", { name: /phish\.example/i });
@@ -892,7 +892,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
     ]);
 
-    renderLive("/lookups/q9/settings");
+    renderLive("/lookup-providers/q9/settings");
     const nameInput = await screen.findByLabelText("Name");
     fireEvent.change(nameInput, { target: { value: "Quad9 Renamed" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
@@ -1006,7 +1006,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
     ]);
 
-    renderLive("/lookups");
+    renderLive("/lookup-providers");
     fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
     fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Quad9 Live" } });
 
@@ -1185,7 +1185,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     ]);
 
     // 1. Flush receipt stays pending when only one scope in flush_history is confirmed.
-    renderLive("/lookups/dns-custom");
+    renderLive("/lookup-providers/dns-custom");
     fireEvent.click(await screen.findByRole("button", { name: /Clear cache/i }));
     const confirmDnsFlush = await screen.findByRole("dialog", { name: /Clear all cached verdicts for Custom DNS/i });
     fireEvent.click(within(confirmDnsFlush).getByRole("button", { name: "Clear all caches" }));
@@ -1530,7 +1530,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       { method: "GET", path: "/unifi/known-devices", body: [] },
     ]);
 
-    renderLive("/lookups/prov-a");
+    renderLive("/lookup-providers/prov-a");
     const dualLink = await screen.findByRole("link", { name: /dual\.example/i });
     expect(dualLink).toHaveAttribute("href", "/queries/q-dual");
     const dualCard = dualLink.closest(".live-subcard") as HTMLElement;
@@ -1672,7 +1672,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
     ]);
 
-    const firstRender = renderLive("/lookups/dns-overlap/settings");
+    const firstRender = renderLive("/lookup-providers/dns-overlap/settings");
 
     // All saved conditions including EDE text and CNAME suffix are visibly exposed.
     expect(await screen.findByLabelText("Rule 1 EDE text")).toHaveValue("blocked by policy");
@@ -1777,7 +1777,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
 
     // Simulate a full page reload and verify persisted rule order, verdicts, and conditions.
     firstRender.unmount();
-    renderLive("/lookups/dns-overlap/settings");
+    renderLive("/lookup-providers/dns-overlap/settings");
 
     expect(await screen.findByLabelText("Rule 1 reason")).toHaveValue("Policy exception");
     expect(screen.getByLabelText("Rule 1 ede")).toHaveValue("0, 15, 65535");
@@ -1858,7 +1858,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
     ]);
 
-    renderLive("/lookups/dns-val/settings");
+    renderLive("/lookup-providers/dns-val/settings");
     const edeInput = await screen.findByLabelText("Rule 1 ede");
     // Single rule hides move buttons until a second rule exists.
     expect(screen.queryByRole("button", { name: "Move rule 1 up" })).not.toBeInTheDocument();
@@ -2090,7 +2090,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
     ]);
 
-    renderLive("/lookups/q9-rules/settings");
+    renderLive("/lookup-providers/q9-rules/settings");
     const ede1 = await screen.findByLabelText("Rule 1 ede");
     expect(ede1).toHaveValue("15");
 
@@ -2223,7 +2223,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
     ]);
 
-    renderLive("/lookups");
+    renderLive("/lookup-providers");
     fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
     const dialog = await screen.findByRole("dialog");
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "My NextDNS" } });
@@ -2342,7 +2342,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
     ]);
 
-    renderLive("/lookups");
+    renderLive("/lookup-providers");
     fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
     const dialog = await screen.findByRole("dialog");
 
@@ -2441,7 +2441,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
     ]);
 
-    renderLive("/lookups/dns-bounds/settings");
+    renderLive("/lookup-providers/dns-bounds/settings");
     await screen.findByLabelText("Before-answer timeout (ms)");
 
     // Self-test expectation offers Block and Clean only (no Unknown), while DNS rules preserve Unknown.
@@ -2502,7 +2502,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       ...dnsLookupSupportRoutes("dns-marks", { cacheGeneration: "gen-m1", withGroup: true }),
       { method: "GET", path: "/lookup-providers/dns-marks/resolved", pure: true, body: defaultResolvedLookupView("dns", stored) },
     ]);
-    renderLive("/lookups/dns-marks/settings");
+    renderLive("/lookup-providers/dns-marks/settings");
     const timeout = await screen.findByLabelText("Before-answer timeout (ms)");
     const qtypes = screen.getByLabelText("Scope query types");
     const category = screen.getByRole("combobox", { name: "Category" });
@@ -2588,7 +2588,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
     ]);
 
-    renderLive("/lookups/http-strict/settings");
+    renderLive("/lookup-providers/http-strict/settings");
     await screen.findByLabelText("URL template");
 
     // Add a value without header name (must fail without echoing sensitive value), plus a completely blank unused row.
@@ -2729,7 +2729,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
     ]);
 
-    renderLive("/lookups/dns-saved-group/settings");
+    renderLive("/lookup-providers/dns-saved-group/settings");
     // Failed resolved config read offers Retry.
     expect(await screen.findByText("Could not load provider settings")).toBeInTheDocument();
     failResolved = false;
@@ -2874,7 +2874,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     ]);
 
     // 1. Before-answer HTTP provider with partial proxy flags missing HQ GW and explains inactive dns_group.
-    const view1 = renderLive("/lookups/http-sync/settings");
+    const view1 = renderLive("/lookup-providers/http-sync/settings");
     expect(await screen.findByText(/Proxy unavailable to gateway \(HQ GW\)/i)).toBeInTheDocument();
     expect(screen.getByText(/Direct DNS group is inactive while using a proxy/i)).toBeInTheDocument();
 
@@ -2893,7 +2893,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     view1.unmount();
 
     // 2. Core-only proxy is valid on an after_answer (background) HTTP provider even with 2 gateways.
-    const view2 = renderLive("/lookups/http-bg/settings");
+    const view2 = renderLive("/lookup-providers/http-bg/settings");
     await screen.findByLabelText("Name");
     expect(screen.queryByText(/Proxy unavailable/i)).not.toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Background HTTP v2" } });
@@ -2903,7 +2903,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     view2.unmount();
 
     // 3. Permitted plain DNS lookup group warns clearly yet still allows saving.
-    renderLive("/lookups/dns-plain/settings");
+    renderLive("/lookup-providers/dns-plain/settings");
     expect(await screen.findByText("Plain DNS lookup group")).toBeInTheDocument();
     fireEvent.change(screen.getByLabelText("Name"), { target: { value: "LAN DNS Lookup v2" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
@@ -3037,7 +3037,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
     ]);
 
-    renderLive("/lookups/q9-conc");
+    renderLive("/lookup-providers/q9-conc");
 
     // 1. Overview shows Core Used by / Uses references and blocks Delete while attached to Work profile.
     expect(await screen.findByText("Used by")).toBeInTheDocument();
@@ -3048,7 +3048,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     );
     expect(within(inspector).getByRole("link", { name: /DNS Group.*Upstream group/i })).toHaveAttribute(
       "href",
-      "/groups/g-dns",
+      "/upstream-groups/g-dns",
     );
     fireEvent.click(await within(inspector).findByRole("tab", { name: "Settings" }));
     const deleteBtn = within(inspector).getByRole("button", { name: /Delete lookup provider/i });
@@ -3383,7 +3383,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
     ]);
 
-    const { qc } = renderLive("/lookups");
+    const { qc } = renderLive("/lookup-providers");
     // 1. Failed batch status read shows explicit Unknown states and warning with Retry, with zero per-row /status fan-out.
     expect(await screen.findByText("Could not load lookup provider status")).toBeInTheDocument();
     expect(screen.getAllByText("Unknown").length).toBeGreaterThanOrEqual(4);
@@ -3536,7 +3536,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
     ]);
 
-    renderLive("/lookups");
+    renderLive("/lookup-providers");
     expect(await screen.findByRole("link", { name: "Quad9 Primary" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Quad9 Secondary" })).toBeInTheDocument();
 

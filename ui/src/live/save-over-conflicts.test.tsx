@@ -85,7 +85,7 @@ describe("Save mine over it (#2138)", () => {
     const pem = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n";
     const store: TrustStoreDef = { id: "lan-ca", name: "LAN CA", mozilla_roots: true, pem };
     const core = serve("trust-stores", store);
-    await renameThenSaveOver("/stores/lan-ca/settings", core, { mozilla_roots: false }, "Trust store changed elsewhere");
+    await renameThenSaveOver("/trust-stores/lan-ca/settings", core, { mozilla_roots: false }, "Trust store changed elsewhere");
     expect(core.saved).toEqual({ ...store, mozilla_roots: false, name: "Renamed here" });
   });
 });

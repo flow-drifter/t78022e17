@@ -65,7 +65,7 @@ it("shows a feed provider's warnings after its creation and after a save, until 
       },
     },
   ]);
-  renderLive("/providers");
+  renderLive("/feed-providers");
   // The live region is there before any warning, so screen readers announce what is added to it.
   await screen.findByRole("button", { name: "New provider" });
   expect(region()).toHaveAttribute("aria-live", "polite");
@@ -76,7 +76,7 @@ it("shows a feed provider's warnings after its creation and after a save, until 
   fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Lists" } });
   fireEvent.change(within(dialog).getByLabelText("Download URL"), { target: { value: "https://lists.example/a.txt" } });
   fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
-  await waitFor(() => expect(window.location.pathname).toMatch(/^\/providers\/.+/));
+  await waitFor(() => expect(window.location.pathname).toMatch(/^\/feed-providers\/.+/));
   expect(await within(region()).findByText('Feed provider "Lists" saved with a warning')).toBeInTheDocument();
   expect(screen.getAllByText(/3 selected files got no feed/)).toHaveLength(1);
 

@@ -20,7 +20,7 @@ const BASE_IDENTITY = {
   version: "0.2.0",
   lanca_zones: ["home.arpa"],
   lanca_fingerprint: "SHA256:ca",
-  lanca_download: "/ca/root.crt",
+  lanca_download: "/lan-ca/root.crt",
   suricata_rules: "/lists/suricata/all.rules",
   services: { downloads: "https://picket.home.arpa:8444" },
   ui_embedded: true,
@@ -853,7 +853,7 @@ describe("Unread status states and URL-persisted filters on Feeds, Bundles, and 
     expect(screen.queryByText("Block Bundle")).not.toBeInTheDocument();
 
     cleanup();
-    renderLive("/providers");
+    renderLive("/feed-providers");
     expect(await screen.findByText("Could not load provider status")).toBeInTheDocument();
     const provTable = screen.getByRole("table", { name: "Feed providers" });
     const activeRow = within(provTable).getByText("Active Provider").closest("tr")!;
@@ -899,7 +899,7 @@ describe("Unread status states and URL-persisted filters on Feeds, Bundles, and 
       },
     ]);
 
-    renderLive("/providers/prov-del/settings");
+    renderLive("/feed-providers/prov-del/settings");
     const retryBtn = await screen.findByRole("button", { name: "Retry" });
     expect(screen.getByRole("button", { name: "Delete provider" })).toHaveAttribute("aria-disabled", "true");
 
@@ -910,7 +910,7 @@ describe("Unread status states and URL-persisted filters on Feeds, Bundles, and 
     });
 
     cleanup();
-    renderLive("/providers/prov-sys/settings");
+    renderLive("/feed-providers/prov-sys/settings");
     expect(await screen.findByRole("button", { name: "Delete provider" })).toHaveAttribute("aria-disabled", "true");
     expect(screen.queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();
   });

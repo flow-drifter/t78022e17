@@ -97,7 +97,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       { path: "/bundles", body: { items: bundles } },
     ]);
 
-    window.history.replaceState(null, "", "/providers/gh/files");
+    window.history.replaceState(null, "", "/feed-providers/gh/files");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
 
     // 1. Existing unprobed feed + new probed file: omits format on the existing feed so Core
@@ -167,7 +167,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       { path: "/feeds", body: { items: [] } },
       { path: "/bundles", body: { items: [] } },
     ]);
-    window.history.replaceState(null, "", "/providers/gh/files");
+    window.history.replaceState(null, "", "/feed-providers/gh/files");
     const queryClient = makeQueryClient({ retry: false });
     render(<LiveApp queryClient={queryClient} />);
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select rules.txt" }));
@@ -228,7 +228,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       { path: "/feeds", body: { items: [] } },
       { path: "/bundles", body: { items: [] } },
     ]);
-    window.history.replaceState(null, "", "/providers/gh/files");
+    window.history.replaceState(null, "", "/feed-providers/gh/files");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
     for (const f of files) fireEvent.click(await screen.findByRole("checkbox", { name: `Select ${f.file}` }));
     fireEvent.click(screen.getByRole("button", { name: "Add as feeds" }));
@@ -302,7 +302,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       { path: "/feeds", body: { items: [] } },
       { path: "/bundles", body: { items: [] } },
     ]);
-    window.history.replaceState(null, "", "/providers/gh/files");
+    window.history.replaceState(null, "", "/feed-providers/gh/files");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
     for (const f of files) fireEvent.click(await screen.findByRole("checkbox", { name: `Select ${f.file}` }));
     expect(screen.getByText("Not supported: it is a dnsmasq configuration")).toBeInTheDocument();
@@ -405,7 +405,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       { path: "/bundles", body: { items: bundles } },
     ]);
 
-    window.history.replaceState(null, "", "/providers/ex/files");
+    window.history.replaceState(null, "", "/feed-providers/ex/files");
     const first = render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
 
     // 1. Excluded paths show "Excluded" + matching pattern, never "Available".
@@ -499,7 +499,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
         { match: "rules/*.rules", feed: { format: "suricata" } },
       ],
     };
-    window.history.replaceState(null, "", "/providers/ex/settings");
+    window.history.replaceState(null, "", "/feed-providers/ex/settings");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
     expect(await screen.findByText(/match one of these patterns/)).toBeVisible();
     expect(screen.queryByLabelText("Files to add")).toBeNull();
@@ -595,7 +595,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       { path: "/trust-stores", body: { items: [] } },
     ]);
 
-    window.history.replaceState(null, "", "/providers/src/files");
+    window.history.replaceState(null, "", "/feed-providers/src/files");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
 
     // 1. Select a Source 1 file, then switch URL in Settings and save.
@@ -716,7 +716,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       },
     ]);
 
-    window.history.replaceState(null, "", "/providers/ghost/files");
+    window.history.replaceState(null, "", "/feed-providers/ghost/files");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
 
     // Select both files and set manual formats.
@@ -808,7 +808,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       },
     ]);
 
-    window.history.replaceState(null, "", "/providers/paged/files");
+    window.history.replaceState(null, "", "/feed-providers/paged/files");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
 
     // Select p1/keep.txt on page 1, go to page 2, select p2/vanish.txt, return to page 1.
@@ -902,7 +902,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     ]);
 
     const qc = makeQueryClient({ retry: false });
-    window.history.replaceState(null, "", "/providers/rebind/files");
+    window.history.replaceState(null, "", "/feed-providers/rebind/files");
     render(<LiveApp queryClient={qc} />);
 
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select v1.txt" }));
@@ -968,7 +968,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     ]);
     const applyCalls = () => api.calls.filter((c) => c.method === "POST" && c.path === "/feed-providers/slow/files/apply");
 
-    window.history.replaceState(null, "", "/providers/slow/files");
+    window.history.replaceState(null, "", "/feed-providers/slow/files");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
 
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select first.txt" }));

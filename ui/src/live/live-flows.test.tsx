@@ -379,7 +379,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     expect(await screen.findByText("No alerts.")).toBeInTheDocument();
 
     // Connected Forward zones route renders live page (no unavailable placeholder).
-    window.history.pushState(null, "", "/zones");
+    window.history.pushState(null, "", "/forward-zones");
     act(() => {
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
@@ -539,7 +539,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]!);
     expect(await screen.findByText("Bundle not found")).toBeInTheDocument();
 
-    // Gateway diagnostics export hits Core's /diagnostics/edges/{id}/export endpoint.
+    // Gateway diagnostics export hits Core's /diagnostics/gateways/{id}/export endpoint.
     window.history.pushState(null, "", "/diagnostics/e-home");
     act(() => {
       window.dispatchEvent(new PopStateEvent("popstate"));
@@ -1012,7 +1012,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
       const view = await renderInspector(id, "Related items");
       expect(within(view.inspector).getByRole("link", { name: new RegExp(`${provider}.*Feed provider`, "i") })).toHaveAttribute(
         "href",
-        `/providers/${provider}`,
+        `/feed-providers/${provider}`,
       );
       if (feed) {
         expect(within(view.inspector).getByRole("link", { name: new RegExp(`${feed}.*Feed$`, "i") })).toHaveAttribute(
@@ -1021,7 +1021,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
         );
       }
       expect(within(view.inspector).queryByRole("link", { name: /Lookup provider/i })).not.toBeInTheDocument();
-      expect(view.inspector.querySelector('a[href^="/lookups/"]')).toBeNull();
+      expect(view.inspector.querySelector('a[href^="/lookup-providers/"]')).toBeNull();
       view.rendered.unmount();
     }
 
@@ -1029,7 +1029,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
       const view = await renderInspector(id, "Related lookup provider");
       expect(within(view.inspector).getByRole("link", { name: /q9.*Lookup provider/i })).toHaveAttribute(
         "href",
-        "/lookups/q9",
+        "/lookup-providers/q9",
       );
       expect(within(view.inspector).queryByRole("link", { name: /Feed provider/i })).not.toBeInTheDocument();
       view.rendered.unmount();

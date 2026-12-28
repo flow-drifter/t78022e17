@@ -297,7 +297,7 @@ describe("trust store certificate health consistency", () => {
       },
     ]);
 
-    renderLive("/stores");
+    renderLive("/trust-stores");
     const table = await screen.findByRole("table", { name: "Trust stores" });
     await within(table).findByRole("link", { name: "Future CA" });
 
@@ -446,7 +446,7 @@ describe("trust store save warnings and validation separation", () => {
       },
     ]);
 
-    renderLive("/stores");
+    renderLive("/trust-stores");
     fireEvent.click(await screen.findByRole("link", { name: /New trust store/i }));
 
     // 1. Client-side invalid PEM on creation shows a validation error and never creates the store.
@@ -622,7 +622,7 @@ describe("trust store lookup by certificate subject", () => {
       },
     ]);
 
-    renderLive("/stores");
+    renderLive("/trust-stores");
     const search = await screen.findByPlaceholderText("Filter trust stores by name, ID, or certificate subject");
     const table = screen.getByRole("table", { name: "Trust stores" });
 
@@ -645,7 +645,7 @@ describe("trust store lookup by certificate subject", () => {
     fireEvent.change(finderInput, { target: { value: "Globex" } });
     const finderDialog = screen.getByRole("dialog");
     const resultLink = await within(finderDialog).findByRole("link", { name: /Corporate Roots/i });
-    expect(resultLink).toHaveAttribute("href", "/stores/corp-roots");
+    expect(resultLink).toHaveAttribute("href", "/trust-stores/corp-roots");
     fireEvent.click(resultLink);
     expect(await screen.findByRole("heading", { name: "Corporate Roots", level: 2 })).toBeInTheDocument();
   });
