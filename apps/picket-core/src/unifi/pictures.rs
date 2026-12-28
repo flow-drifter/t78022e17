@@ -413,3 +413,111 @@ impl crate::retention::RetentionHook for Cleanup {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The parts of a PNG that core looks at, `len` bytes in all.
+    fn png(width: u32, height: u32, len: usize) -> Vec<u8> {
+        let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+        b.extend(width.to_be_bytes());
+        b.extend(height.to_be_bytes());
+        b.resize(len - 12, 7);
+        b.extend(b"\0\0\0\0IEND\xaeB`\x82");
+        b
+    }
+
+    fn version(file: usize, etag: usize) -> PictureVersion {
+        PictureVersion {
+            file: "f".repeat(file),
+            etag: "e".repeat(etag),
+        }
+    }
+
+    /// Only a whole small PNG within the limits is taken from an edge.
+    #[test]
+    fn a_picture_past_a_limit_isnt_used() {
+        let base64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let small = png(64, 64, 100);
+        let takes = |v: &PictureVersion, png: &[u8]| usable(v, &base64(png)).is_some();
+        assert_eq!(
+            usable(&version(MAX_TEXT, MAX_TEXT), &base64(&small)),
+            Some(small.clone())
+        );
+        assert!(!takes(&version(MAX_TEXT + 1, 1), &small));
+        assert!(!takes(&version(1, MAX_TEXT + 1), &small));
+
+        let v = version(1, 1);
+        for (width, height, ok) in [
+            (1, 1, true),
+            (129, 129, true),
+            (130, 1, false),
+            (1, 130, false),
+            (0, 1, false),
+            (1, 0, false),
+        ] {
+            assert_eq!(takes(&v, &png(width, height, 100)), ok, "{width} x {height}");
+        }
+        assert!(takes(&v, &png(64, 64, MAX_PICTURE_BYTES)));
+        assert!(!takes(&v, &png(64, 64, MAX_PICTURE_BYTES + 1)));
+        assert!(!takes(&v, &small[1..]), "another start");
+        assert!(!takes(&v, &small[..small.len() - 1]), "cut short");
+        assert_eq!(usable(&v, "not base64!"), None);
+    }
+
+    /// The images together stay within their number and size; one that is there already needs no room.
+    #[test]
+    fn images_stay_within_their_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, other) = (png(64, 64, 100), png(65, 64, 100));
+        let mut images = BTreeMap::new();
+        let digest = keep(dir.path(), &mut images, &one).unwrap().unwrap();
+        assert_eq!(files(dir.path()).unwrap(), images);
+        assert_eq!(images, BTreeMap::from([(image(dir.path(), &digest), 100)]));
+
+        // Room for exactly one more of that size, then for none.
+        images.insert("large".into(), MAX_TOTAL - 200);
+        let mut full = images.clone();
+        full.insert("one more byte".into(), 1);
+        assert_eq!(keep(dir.path(), &mut full, &other).unwrap(), None);
+        assert_eq!(keep(dir.path(), &mut full, &one).unwrap(), Some(digest));
+        assert_eq!(files(dir.path()).unwrap().len(), 1);
+        assert!(keep(dir.path(), &mut images, &other).unwrap().is_some());
+
+        let mut many: BTreeMap<PathBuf, u64> = (1..MAX_IMAGES).map(|i| (i.to_string().into(), 1)).collect();
+        assert!(keep(dir.path(), &mut many, &one).unwrap().is_some());
+        assert_eq!(many.len(), MAX_IMAGES);
+        assert_eq!(keep(dir.path(), &mut many, &other).unwrap(), None);
+    }
+
+    /// A known picture is checked again after a day at the latest, and up to four hours before that.
+    #[test]
+    fn a_picture_is_checked_again_within_a_day() {
+        let needs = Needs {
+            generation: "g".into(),
+            network: Some("11".into()),
+            models: BTreeSet::new(),
+        };
+        let now: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
+        let held = Some(Held {
+            version: version(1, 1),
+            digest: String::new(),
+        });
+        let mut earliest = BTreeSet::new();
+        for i in 0..50 {
+            let at = |ago: i64| {
+                let known = Known {
+                    generation: "g".into(),
+                    network: Some("11".into()),
+                    checked: now.as_second() - ago,
+                    held: held.clone(),
+                };
+                due("e", &format!("model {i}"), &known, &needs, now)
+            };
+            assert!(at(CHECK_EVERY_S) && at(-1) && !at(0) && !at(CHECK_EVERY_S - SPREAD_S));
+            earliest.insert((0..=SPREAD_S / 600).find(|n| at(CHECK_EVERY_S - SPREAD_S + n * 600)));
+        }
+        assert!(earliest.len() > 5, "not all at once: {earliest:?}");
+    }
+}
