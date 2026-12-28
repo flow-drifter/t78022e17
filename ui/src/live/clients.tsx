@@ -41,6 +41,7 @@ import type {
   UnifiDeviceView,
   UnifiEdgeStatus,
   WriteView,
+  LogTotals,
 } from "@/api/types";
 import { metricsRangeParams } from "@/features/status/metrics";
 import { assignmentReason } from "@/features/unifi/reasons";
@@ -1309,7 +1310,6 @@ function observedProfiles(
 function ProfilesUsedSection({
   protection,
   totals,
-  totalsRead,
   isPending,
   error,
   profiles,
@@ -1321,9 +1321,7 @@ function ProfilesUsedSection({
   go,
 }: Readonly<{
   protection: DeviceProtection | undefined;
-  totals: ReadonlyArray<{ key: string; count: number }>;
-  /** Without the totals, no rows don't mean that there were no queries. */
-  totalsRead: boolean;
+  totals: LogTotals | undefined;
   isPending: boolean;
   error: unknown;
   profiles: readonly ProfileDef[];
@@ -1335,9 +1333,21 @@ function ProfilesUsedSection({
   go: Go;
 }>) {
   const byId = new Map(profiles.map((p) => [p.id, p]));
-  const { items, pager } = useListPage(observedProfiles(protection, totals, edgeNames), "profiles");
+  const { items, pager } = useListPage(
+    observedProfiles(protection, totals?.most?.profiles ?? [], edgeNames),
+    "profiles",
+  );
+  // Without a protection history, the rows come from the totals, which can start later than asked.
+  const counted = protection?.observed.length
+    ? protection.range
+    : totals && { clipped: Date.parse(totals.from) - range.from > totals.step_s * 1000, from: totals.from };
+  // The totals' ranking leaves out queries that no profile answered, so no rows alone don't mean no queries.
+  const queries = totals?.total;
+  let emptyText = "Not available";
+  if (queries === 0) emptyText = "No queries in this time range.";
+  else if (queries) emptyText = `No profile answered the ${fmt(queries)} ${queries === 1 ? "query" : "queries"} in this time range.`;
   return (
-    <Section title="Profiles used" action={<small>{rangeLabel(range, protection?.range)}</small>}>
+    <Section title="Profiles used" action={<small>{rangeLabel(range, counted)}</small>}>
       {Boolean(error) && (
         <RangeErrorNote
           error={error}
@@ -1353,9 +1363,7 @@ function ProfilesUsedSection({
         </Note>
       )}
       {items.length === 0 && isPending && <Loading>Loading profiles used…</Loading>}
-      {items.length === 0 && !isPending && !error && (
-        <p>{totalsRead ? "No queries in this time range." : "Not available"}</p>
-      )}
+      {items.length === 0 && !isPending && !error && <p>{emptyText}</p>}
       {items.map(({ key, profile, queries, detail }) => {
         const known = profile !== null && (!profilesLoaded || byId.has(profile));
         const name = (
@@ -1466,7 +1474,6 @@ function ClientActivityTab({
 
   const { data: protection, error: protectionError } = useLastRead(protectionQuery, range, [controllerId, resolvedEdge]);
 
-  const profilesUsed = totals?.most?.profiles ?? [];
 
   let summaryBody = <ChartLoading message="Loading device DNS activity…" />;
   if (!logFilter) {
@@ -1515,8 +1522,7 @@ function ClientActivityTab({
 
       <ProfilesUsedSection
         protection={protection}
-        totals={profilesUsed}
-        totalsRead={totals !== undefined}
+        totals={totals}
         isPending={(protectionQuery.isPending && Boolean(controllerId)) || (totalsQuery.isPending && Boolean(logFilter))}
         error={controllerId ? protectionError : null}
         profiles={profiles}
