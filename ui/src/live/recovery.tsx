@@ -20,6 +20,7 @@ import {
 } from "@/api/queries/core";
 import { qk } from "@/api/queries/keys";
 import type { ListenerCertState, ListenerCertView, SettingsView } from "@/api/types";
+import { normalizeDomain } from "@/lib/defang";
 import { isDnsLabel } from "@/lib/ids";
 import { isIpAddress } from "@/lib/ip";
 import { derFingerprint, rootCertificate, type RootCertificate } from "@/lib/pem";
@@ -35,14 +36,10 @@ import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
-function normalizeDnsHost(raw: string): string {
-  return raw.trim().toLowerCase().replace(/\.$/, "");
-}
-
 function normalizeZonesArray(zones: readonly string[]): string[] {
   const out: string[] = [];
   for (const part of zones) {
-    const z = normalizeDnsHost(part);
+    const z = normalizeDomain(part);
     if (z && !out.includes(z)) out.push(z);
   }
   return out;
@@ -59,10 +56,6 @@ function sameZonesList(a: readonly string[], b: readonly string[]): boolean {
   return sa.every((v, i) => v === sb[i]);
 }
 
-function sameOrderedZones(a: readonly string[], b: readonly string[]): boolean {
-  return a.length === b.length && a.every((v, i) => v === b[i]);
-}
-
 function isUnderZone(name: string, zone: string): boolean {
   return name === zone || name.endsWith(`.${zone}`);
 }
@@ -77,9 +70,9 @@ function validateZonesDraft(proposed: readonly string[], view: SettingsView): st
     }
   }
   const stored = new Set(view.stored);
-  const webNames = (view.settings.web?.names ?? []).map(normalizeDnsHost).filter(Boolean);
+  const webNames = (view.settings.web?.names ?? []).map(normalizeDomain).filter(Boolean);
   const edgeDnsStored = stored.has("edge_dns.name");
-  const edgeDns = edgeDnsStored ? normalizeDnsHost(view.settings.edge_dns?.name ?? "") : "";
+  const edgeDns = edgeDnsStored ? normalizeDomain(view.settings.edge_dns?.name ?? "") : "";
   const inUse = [...webNames, ...(edgeDns ? [edgeDns] : [])];
   const orphan = inUse.find((n) => !proposed.some((z) => isUnderZone(n, z)));
   if (orphan) {
@@ -172,7 +165,7 @@ function computeZoneHostImpact(
   const currentPrimary = currentZones[0] ?? null;
   if (!nextPrimary || nextPrimary === currentPrimary) return empty;
 
-  const explicitWebNames = (view.settings.web?.names ?? []).map(normalizeDnsHost).filter(Boolean);
+  const explicitWebNames = (view.settings.web?.names ?? []).map(normalizeDomain).filter(Boolean);
   const webWillChange = explicitWebNames.length === 0;
   const currentHost = webWillChange && currentPrimary ? `picket.${currentPrimary}` : null;
   const nextHost = webWillChange ? `picket.${nextPrimary}` : null;
@@ -1027,8 +1020,7 @@ function LanCaRotationSection({
           : "Gateways renew their managed DoH and DoT certificates."}
       </p>
       <SavingFields saving={pending || lostAnswerPending}>
-        <label className="field">
-          <span>Permitted zones</span>
+        <Field label="Permitted zones">
           <input
             data-unsaved={zonesEdited || undefined}
             aria-label="Permitted zones"
@@ -1036,7 +1028,7 @@ function LanCaRotationSection({
             value={displayedZones}
             onChange={(e) => onZonesChange(e.target.value)}
           />
-        </label>
+        </Field>
       </SavingFields>
       {zoneIssue && (
         <div role="alert">
@@ -1242,7 +1234,7 @@ function LanCaEditor({
   const displayedZones = zonesText ?? currentZones.join(", ");
   const proposed = normalizeZonesInput(displayedZones);
   const zonesSetChanged = !sameZonesList(proposed, currentZones);
-  const zonesOrderChanged = !sameOrderedZones(proposed, currentZones);
+  const zonesOrderChanged = !sameStringList(proposed, currentZones);
   const zonesEdited = zonesSetChanged || zonesOrderChanged;
   const zoneIssue = validateZonesDraft(proposed, view);
   const reviewing = reviewSnapshot !== null;
@@ -1512,4 +1504,6 @@ export function LiveLanCaPage({
 }
 
 export { LiveBackupPage } from "./backup";
+import { Field } from "./field";
+import { sameStringList } from "./helpers";
 import { NoteRetry, ReadErrorNote, useAlreadyShown } from "./read-note";

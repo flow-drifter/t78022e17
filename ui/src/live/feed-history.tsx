@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { ArrowLeft, ArrowRight, Check, ChevronDown, Clock3 } from "lucide-react";
+import { Check, ChevronDown, Clock3 } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import {
   useAcceptFeedRun,
@@ -25,7 +25,7 @@ import { RULE_TYPE, UPDATE_GATE, UPDATE_KIND, UPDATE_STATUS } from "@/lib/terms"
 import { escapeControl } from "@/lib/text";
 import { Action, Choice, FactList, HeaderLink, Note, Section, State, type FactRow } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
-import { useListPage } from "../../console/table";
+import { CursorPagination, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
@@ -893,32 +893,13 @@ export function FeedHistoryTab({
                   );
                 })}
               </ol>
+              <CursorPagination
+                noun="history"
+                stack={cursorStack}
+                nextCursor={runsQuery.data?.next_cursor}
+                onChange={setCursorStack}
+              />
             </div>
-            {(cursorStack.length > 0 || runsQuery.data?.next_cursor) && (
-              <div className="pager">
-                <button
-                  type="button"
-                  className="icon"
-                  aria-label="Previous history page"
-                  disabled={cursorStack.length === 0}
-                  onClick={() => setCursorStack((prev) => prev.slice(0, -1))}
-                >
-                  <ArrowLeft size={15} />
-                </button>
-                <button
-                  type="button"
-                  className="icon"
-                  aria-label="Next history page"
-                  disabled={!runsQuery.data?.next_cursor}
-                  onClick={() => {
-                    const nextCursor = runsQuery.data?.next_cursor;
-                    if (nextCursor) setCursorStack((prev) => [...prev, nextCursor]);
-                  }}
-                >
-                  <ArrowRight size={15} />
-                </button>
-              </div>
-            )}
           </>
         )}
       </Section>

@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { ArrowLeft, ArrowRight, ArrowUpRight, ShieldAlert } from "lucide-react";
+import { ShieldAlert } from "lucide-react";
 import {
   StaleSettings,
   usePinnedSettingsVersion,
@@ -18,10 +18,23 @@ import {
   SAFETY_FINDING,
 } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Choice, FactList, InheritedField, InlineEdit, LinkRow, Note, Section, State, Toggle } from "../../console/primitives";
+import {
+  Choice,
+  FactList,
+  HeaderLink,
+  InheritedField,
+  InlineEdit,
+  LinkRow,
+  Note,
+  Section,
+  State,
+  Toggle,
+} from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
+import { CursorPagination } from "../../console/table";
 import { relativeTime } from "../../console/time";
 import { SettingsConflictBanner, useSettingsConflictReload } from "./administration";
+import { FieldError } from "./field-error";
 import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
@@ -171,11 +184,7 @@ function CategoryReferenceSelector({
         )}
         {isReset && <small className="muted">Resetting to Picket default ({baseline})</small>}
       </InheritedField>
-      {fieldError && (
-        <span className="field-error" role="alert">
-          {fieldError}
-        </span>
-      )}
+      <FieldError message={fieldError} />
     </div>
   );
 }
@@ -432,9 +441,7 @@ export function LiveSafetySettingsSection({
           severity="warning"
           title={escapeControl(alert.title)}
           action={
-            <a className="text-link" {...go.link("alerts", String(alert.id))}>
-              View alert <ArrowUpRight size={14} />
-            </a>
+            <HeaderLink link={go.link("alerts", String(alert.id))} label="View alert" />
           }
         >
           <p>One or more safety checks were skipped because a reference bundle exceeded the matcher limit.</p>
@@ -510,11 +517,7 @@ export function LiveSafetySettingsSection({
               onChange={updateMajorSites}
             />
             {draft.major_sites === null && <small className="muted">Resetting to Picket default (On)</small>}
-            {fieldErrors[MAJOR_SITES] && (
-              <span className="field-error" role="alert">
-                {fieldErrors[MAJOR_SITES]}
-              </span>
-            )}
+            <FieldError message={fieldErrors[MAJOR_SITES]} />
           </InheritedField>
         )}
       </InlineEdit>
@@ -766,9 +769,7 @@ export function LiveBundleSafetySection({
     <Section
       title="Safety checks"
       action={
-        <a className="text-link" {...go.link("settings", "safety")}>
-          Safety settings <ArrowUpRight size={14} />
-        </a>
+        <HeaderLink link={go.link("settings", "safety")} label="Safety settings" />
       }
     >
       {(hasSkipped || incompleteAlert) && (
@@ -777,9 +778,7 @@ export function LiveBundleSafetySection({
           title="Safety check incomplete"
           action={
             incompleteAlert && (
-              <a className="text-link" {...go.link("alerts", String(incompleteAlert.id))}>
-                View alert <ArrowUpRight size={14} />
-              </a>
+              <HeaderLink link={go.link("alerts", String(incompleteAlert.id))} label="View alert" />
             )
           }
         >
@@ -865,32 +864,14 @@ export function LiveBundleSafetySection({
               </tbody>
             </table>
           </div>
-          {(cursorStack.length > 0 || findings.findings.next_cursor) && (
-            <div className="pager">
-              <button
-                type="button"
-                className="icon"
-                aria-label="Previous findings page"
-                disabled={cursorStack.length === 0}
-                onClick={() => setCursorStack((prev) => prev.slice(0, -1))}
-              >
-                <ArrowLeft size={15} />
-              </button>
-              <button
-                type="button"
-                className="icon"
-                aria-label="Next findings page"
-                disabled={!findings.findings.next_cursor}
-                onClick={() => {
-                  if (findings.findings.next_cursor) {
-                    setCursorStack((prev) => [...prev, findings.findings.next_cursor ?? ""]);
-                  }
-                }}
-              >
-                <ArrowRight size={15} />
-              </button>
-            </div>
-          )}
+          <div className="check-history">
+            <CursorPagination
+              noun="findings"
+              stack={cursorStack}
+              nextCursor={findings.findings.next_cursor}
+              onChange={setCursorStack}
+            />
+          </div>
         </>
       )}
     </Section>

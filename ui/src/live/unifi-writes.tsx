@@ -6,7 +6,16 @@ import {
   usePostUnifiWrite,
   useUnifiWrites,
 } from "@/api/queries/unifi";
-import type { Alert, EdgeView, ProfileDef, UnifiEdgeStatus, WriteBody, WriteView } from "@/api/types";
+import type {
+  Alert,
+  EdgeView,
+  ProfileDef,
+  UnifiClientView,
+  UnifiDeviceView,
+  UnifiEdgeStatus,
+  WriteBody,
+  WriteView,
+} from "@/api/types";
 import {
   classifyUnifiWrite,
   describeWriteOp,
@@ -20,8 +29,10 @@ import {
 } from "@/features/unifi/writes";
 import { escapeControl } from "@/lib/text";
 import { UnreachableShown } from "../../console/overlay-context";
-import { Action, Choice, type ChoiceOption, FactList, InlineEdit, Note, SearchableMultiChoice, Section, SettingInput, SettingLabel, State } from "../../console/primitives";
+import { Action, Choice, type ChoiceOption, FactList, InlineEdit, Note, SearchableMultiChoice, Section, SettingInput, State } from "../../console/primitives";
 import { relativeTime } from "../../console/time";
+import { Field } from "./field";
+import type { Rename } from "./inspector-shell";
 import { Loading } from "./loading";
 import { sameStringList } from "./helpers";
 import { profileChoice } from "./profile-label";
@@ -266,7 +277,12 @@ export function useTrackedWriteReceipt(
     });
   }
 
-  return { resolved, record, refreshing, refreshError, retryRefresh, reconcileRefreshError };
+  const forget = useCallback(() => {
+    setTracked(null);
+    setRefreshState(IDLE_REFRESH);
+  }, []);
+
+  return { resolved, record, forget, refreshing, refreshError, retryRefresh, reconcileRefreshError };
 }
 
 function pickActiveReceipt(
@@ -630,6 +646,18 @@ function resolveRenameBaseline(
   return savedName;
 }
 
+/** Why a change can't be sent now. */
+function writeRefusal(
+  guard: WriteGuard,
+  inFlight: boolean,
+  inFlightMessage: string,
+  refreshBlocked = false,
+): string | undefined {
+  if (guard.blocked && guard.reason) return guard.reason;
+  if (inFlight) return inFlightMessage;
+  return refreshBlocked ? "Refresh controller inventory before submitting another change." : undefined;
+}
+
 function assertWriteReady(
   guard: WriteGuard,
   inFlight: boolean,
@@ -637,15 +665,8 @@ function assertWriteReady(
   refreshBlocked = false,
   splitSnapshotBlocked = false,
 ): void {
-  if (guard.blocked && guard.reason) {
-    throw new Error(guard.reason);
-  }
-  if (inFlight) {
-    throw new Error(inFlightMessage);
-  }
-  if (refreshBlocked) {
-    throw new Error("Refresh controller inventory before submitting another change.");
-  }
+  const refusal = writeRefusal(guard, inFlight, inFlightMessage, refreshBlocked);
+  if (refusal) throw new Error(refusal);
   if (splitSnapshotBlocked) {
     throw new Error("Refresh inventory and profiles before changing assignments.");
   }
@@ -953,11 +974,10 @@ function ProfileAllowedChoice({
     .filter((p) => p.id && p.id !== NONE_PROFILE && p.id !== selectedProfile)
     .map(profileChoice);
   return (
-    <div className="field">
-      <SettingLabel
-        label={label}
-        help="Allow this device to use the selected profiles by naming one in the DoH URL or DoT server name. The default profile stays the same."
-      />
+    <Field
+      label={label}
+      help="Allow this device to use the selected profiles by naming one in the DoH URL or DoT server name. The default profile stays the same."
+    >
       <SearchableMultiChoice
         noun="profiles"
         label={label}
@@ -966,7 +986,7 @@ function ProfileAllowedChoice({
         disabled={!canEdit || options.length === 0}
         onChange={onChange}
       />
-    </div>
+    </Field>
   );
 }
 
@@ -1375,46 +1395,44 @@ interface AcceptedRenameTarget {
   name: string;
 }
 
-export function UnifiRenameSection({
+export type UnifiRename = ReturnType<typeof useUnifiRename>;
+
+/**
+ * Renaming one UniFi client or device. The inspector's title and its settings section share one of
+ * these, so either one shows and respects a rename the other has queued.
+ */
+export function useUnifiRename({
   kind,
-  edge,
-  generation,
-  mac,
-  savedName,
+  target,
+  shownName,
   writes,
   writesLoading = false,
   writesError,
-  writesRetrying = false,
-  onRetryWrites,
   edgeUnifi,
   statusError,
-  statusRetrying = false,
-  onRetryStatus,
   edgeOnline,
-  hiddenWhenUnedited = false,
 }: Readonly<{
   kind: "client" | "device";
-  edge: string;
-  generation: string;
-  mac: string | null | undefined;
-  savedName: string;
+  /** Undefined until its inventory record is loaded; nothing can be renamed then. */
+  target: Pick<UnifiClientView | UnifiDeviceView, "edge" | "generation" | "mac" | "name"> | undefined;
+  /** What the title shows for an object without a name of its own. */
+  shownName?: string;
   writes: readonly WriteView[] | undefined;
   writesLoading?: boolean;
   writesError?: unknown;
-  writesRetrying?: boolean;
-  onRetryWrites?: () => void;
   edgeUnifi?: UnifiEdgeStatus;
   statusError?: unknown;
-  statusRetrying?: boolean;
-  onRetryStatus?: () => void;
   edgeOnline?: boolean;
-  hiddenWhenUnedited?: boolean;
 }>) {
   const { notify } = useLiveSession();
   const postWrite = usePostUnifiWrite();
-  const copy = RENAME_COPY[kind];
+  const edge = target?.edge ?? "";
+  const generation = target?.generation ?? "";
+  const mac = target?.mac;
+  const savedName = target?.name ?? "";
 
-  const sourceKey = `${generation}|${savedName}`;
+  const scope = `${edge}:${mac ?? ""}`;
+  const [prevScope, setPrevScope] = useState(scope);
   const [draftName, setDraftName] = useState<string | null>(null);
   const [accepted, setAccepted] = useState<AcceptedRenameTarget | null>(null);
   const [inventoryNotice, setInventoryNotice] = useState("");
@@ -1429,7 +1447,7 @@ export function UnifiRenameSection({
   const inFlight = Boolean(activeReceipt?.classified.inFlight);
 
   useInventoryChangeSync({
-    sourceKey,
+    sourceKey: `${generation}|${savedName}`,
     matchesAccepted: isRenameAcceptedMatch(accepted, kind, generation, savedName),
     hasDraft: draftName !== null,
     inFlight,
@@ -1451,54 +1469,112 @@ export function UnifiRenameSection({
     onClearAccepted: () => setAccepted(null),
   });
 
+  // The record can load later, or an address can move to another device: none of this applies to that one.
+  if (scope !== prevScope) {
+    setPrevScope(scope);
+    setDraftName(null);
+    setAccepted(null);
+    setInventoryNotice("");
+    setFieldError("");
+    tracked.forget();
+  }
+
   const acceptedActive = isAcceptedReceiptActive(accepted?.generation, generation, tracked.resolved);
   const refreshingWrite = tracked.refreshing || tracked.refreshError ? tracked.resolved?.write : undefined;
   const baselineName = resolveRenameBaseline(savedName, accepted, acceptedActive, existingInFlight, refreshingWrite);
   const value = draftName ?? baselineName;
-  const trimmed = value.trim();
-  const guard = checkWriteGuard({
-    edgeUnifi,
-    statusError,
-    writesLoading,
-    writesError,
-    generation,
-  });
+  const guard = checkWriteGuard({ edgeUnifi, statusError, writesLoading, writesError, generation });
   const refreshBlocked = tracked.refreshing || Boolean(tracked.refreshError);
   const canEdit = Boolean(mac) && !guard.blocked && !inFlight && !refreshBlocked;
-  const dirty = draftName !== null && trimmed !== baselineName;
+  const saving = postWrite.isPending;
+  const refusal = writeRefusal(
+    guard,
+    inFlight || saving,
+    "A rename request is already waiting on the UniFi controller.",
+    refreshBlocked,
+  );
 
-  if (hiddenWhenUnedited && !dirty && !inFlight && !tracked.refreshError) {
-    return null;
-  }
-
-  async function submitRename() {
-    setFieldError("");
+  async function send(name: string, onFieldError: (message: string) => void = () => {}) {
     if (!mac) return;
-    assertWriteReady(
-      guard,
-      inFlight,
-      "A rename request is already waiting on the UniFi controller.",
-      refreshBlocked,
-    );
-    const validationError = validateUnifiName(trimmed);
+    if (refusal) throw new Error(refusal);
+    const validationError = validateUnifiName(name);
     if (validationError) {
-      setFieldError(validationError);
+      onFieldError(validationError);
       throw new Error(validationError);
     }
     const listSnapshot = writes;
-    const body = buildRenameWriteBody({ kind, edge, generation, mac, name: trimmed });
     try {
-      const receipt = await postWrite.mutateAsync(body);
+      const receipt = await postWrite.mutateAsync(buildRenameWriteBody({ kind, edge, generation, mac, name }));
       setInventoryNotice("");
-      setAccepted({ generation, name: trimmed });
-      setDraftName(trimmed);
+      setAccepted({ generation, name });
+      setDraftName(name);
       tracked.record(receipt, listSnapshot);
-      notify(copy.queuedNotice);
+      notify(RENAME_COPY[kind].queuedNotice);
     } catch (e) {
       const fb = mapWriteError(e);
-      setFieldError(fb.fields["op.name"] ?? "");
+      onFieldError(fb.fields["op.name"] ?? "");
       throw new Error(fb.message, { cause: e });
     }
+  }
+
+  const title: Rename | undefined = mac
+    ? { id: scope, name: baselineName || shownName || "", save: (name) => send(name), queued: true, refusal }
+    : undefined;
+
+  return {
+    kind,
+    title,
+    value,
+    dirty: draftName !== null && value.trim() !== baselineName,
+    canEdit,
+    saving,
+    inFlight,
+    guard,
+    activeReceipt,
+    tracked,
+    inventoryNotice,
+    fieldError,
+    change: (name: string) => {
+      setInventoryNotice("");
+      setFieldError("");
+      setDraftName(name);
+    },
+    cancel: () => {
+      setDraftName(null);
+      setFieldError("");
+      setInventoryNotice("");
+    },
+    submit: () => {
+      setFieldError("");
+      return send(value.trim(), setFieldError);
+    },
+  };
+}
+
+export function UnifiRenameSection({
+  rename,
+  writesError,
+  writesRetrying = false,
+  onRetryWrites,
+  statusError,
+  statusRetrying = false,
+  onRetryStatus,
+  hiddenWhenUnedited = false,
+}: Readonly<{
+  rename: UnifiRename;
+  writesError?: unknown;
+  writesRetrying?: boolean;
+  onRetryWrites?: () => void;
+  statusError?: unknown;
+  statusRetrying?: boolean;
+  onRetryStatus?: () => void;
+  hiddenWhenUnedited?: boolean;
+}>) {
+  const { guard, activeReceipt, tracked } = rename;
+  const copy = RENAME_COPY[rename.kind];
+
+  if (hiddenWhenUnedited && !rename.dirty && !rename.inFlight && !tracked.refreshError) {
+    return null;
   }
 
   return (
@@ -1514,7 +1590,7 @@ export function UnifiRenameSection({
       <WriteGuardAndInventoryNotices
         guard={guard}
         guardTitle="UniFi rename unavailable"
-        inventoryNotice={inventoryNotice}
+        inventoryNotice={rename.inventoryNotice}
         hideGuardForErrorNote={hasDedicatedErrorNote(guard, { onRetryStatus, onRetryWrites })}
       />
       <p>{copy.help}</p>
@@ -1527,33 +1603,23 @@ export function UnifiRenameSection({
         onRetry={tracked.retryRefresh}
       />
       <InlineEdit
-        dirty={dirty}
-        submitDisabled={!canEdit}
-        saving={postWrite.isPending}
-        cancel={() => {
-          setDraftName(null);
-          setFieldError("");
-          setInventoryNotice("");
-        }}
-        apply={submitRename}
+        dirty={rename.dirty}
+        submitDisabled={!rename.canEdit}
+        saving={rename.saving}
+        cancel={rename.cancel}
+        apply={rename.submit}
         submit="Rename in UniFi"
       >
-        <label className="field">
-          {copy.label}
+        <Field label={copy.label} error={rename.fieldError}>
           <SettingInput
             aria-label={copy.label}
-            value={value}
+            value={rename.value}
             maxLength={MAX_UNIFI_NAME_BYTES}
-            disabled={!canEdit}
+            disabled={!rename.canEdit}
             placeholder={copy.placeholder}
-            onChange={(e) => {
-              setInventoryNotice("");
-              setFieldError("");
-              setDraftName(e.target.value);
-            }}
+            onChange={(e) => rename.change(e.target.value)}
           />
-          {fieldError && <span className="field-error">{fieldError}</span>}
-        </label>
+        </Field>
       </InlineEdit>
     </Section>
   );

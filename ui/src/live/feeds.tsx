@@ -87,7 +87,7 @@ import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "
 import { CursorPagination } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
-import { ListCount, Loading } from "./loading";
+import { Loading } from "./loading";
 import { feedFormatLabel } from "./download-url";
 import {
   acceptOutcomeMessage,
@@ -101,7 +101,9 @@ import {
 } from "./feed-history";
 import { applicableModesForFeed, type FeedModeKey, FeedSettingsTab, MODE_LABELS } from "./feed-settings";
 import { FeedUsesSummary } from "./feed-uses";
+import { Field } from "./field";
 import { asRecord, decisionTone } from "./helpers";
+import { ListPage, ListRow } from "./list-page";
 import { confirmDiscardLineEdits, type TrackedManualSave } from "./manual-file";
 import { ManualFileEditorPanel, ManualLinesEditor, ManualSaveOutcomeBanner, type ManualRuleTarget } from "./manual-lines";
 import { bundleTakesFeedRuleType, LivePermanentRule, type PermanentRuleType } from "./permanent-rule";
@@ -113,7 +115,6 @@ import {
   type PresetInstallOutcome,
 } from "./provider-presets";
 import { PageReadNote, ReadErrorNote } from "./read-note";
-import { shouldSelectLiveRow } from "./resources";
 import { LiveStartTrial } from "./trials";
 import { RecordRow, RecordTable } from "./record-table";
 import { mapWriteError } from "./write-feedback";
@@ -187,17 +188,14 @@ function CreateManualFeedPanel({ go }: Readonly<{ go: Go }>) {
       }}
       apply={handleCreate}
     >
-      <label className="field">
-        <span>Name</span>
+      <Field label="Name">
         <input value={name} maxLength={100} onChange={(e) => setName(e.target.value)} placeholder="My manual list" />
-      </label>
-      <div className="field">
-        <span>Format</span>
+      </Field>
+      <Field label="Format">
         <Choice label="Format" value={format} options={FORMAT_OPTIONS} onChange={(v) => setFormat(v as FeedFormat)} />
-      </div>
+      </Field>
       {formatOptionKeys(format).includes("domains_as") && (
-        <div className="field">
-          <span>Domain matching</span>
+        <Field label="Domain matching">
           <Choice
             label="Domain matching"
             value={domainsAs}
@@ -207,7 +205,7 @@ function CreateManualFeedPanel({ go }: Readonly<{ go: Go }>) {
             ]}
             onChange={(v) => setDomainsAs(v as "exact" | "subdomains")}
           />
-        </div>
+        </Field>
       )}
       <Toggle
         label="Strict hostnames"
@@ -215,15 +213,14 @@ function CreateManualFeedPanel({ go }: Readonly<{ go: Go }>) {
         value={strictHostnames}
         onChange={setStrictHostnames}
       />
-      <div className="field">
-        <span>Category</span>
+      <Field label="Category">
         <Choice
           label="Category"
           value={category}
           options={CATEGORY_OPTIONS}
           onChange={(v) => setCategory(v as Category)}
         />
-      </div>
+      </Field>
     </PanelAction>
   );
 }
@@ -334,18 +331,16 @@ function BareListImportOptions({
 }>) {
   return (
     <>
-      <div className="field">
-        <span>Format (for plain list files)</span>
+      <Field label="Format (for plain list files)">
         <Choice
           label="Import format"
           value={format}
           options={FORMAT_OPTIONS}
           onChange={(v) => onFormatChange(v as FeedFormat)}
         />
-      </div>
+      </Field>
       {formatOptionKeys(format).includes("domains_as") && (
-        <div className="field">
-          <span>Domain matching</span>
+        <Field label="Domain matching">
           <Choice
             label="Import domain matching"
             value={domainsAs}
@@ -355,7 +350,7 @@ function BareListImportOptions({
             ]}
             onChange={(v) => onDomainsAsChange(v as "exact" | "subdomains")}
           />
-        </div>
+        </Field>
       )}
       <Toggle
         label="Strict hostnames"
@@ -364,37 +359,34 @@ function BareListImportOptions({
         onChange={onStrictHostnamesChange}
       />
       {supportedPolicyOptions.includes("redirects") && (
-        <div className="field">
-          <span>Redirects</span>
+        <Field label="Redirects">
           <Choice
             label="Import redirects policy"
             value={redirects}
             options={IMPORT_POLICY_CHOICES}
             onChange={(v) => onRedirectsChange(v as PolicyOption)}
           />
-        </div>
+        </Field>
       )}
       {supportedPolicyOptions.includes("client_rules") && (
-        <div className="field">
-          <span>Client-specific rules</span>
+        <Field label="Client-specific rules">
           <Choice
             label="Import client-specific rules policy"
             value={clientRules}
             options={IMPORT_POLICY_CHOICES}
             onChange={(v) => onClientRulesChange(v as PolicyOption)}
           />
-        </div>
+        </Field>
       )}
       {supportedPolicyOptions.includes("browser_changes") && (
-        <div className="field">
-          <span>Browser scriptlets and changes</span>
+        <Field label="Browser scriptlets and changes">
           <Choice
             label="Import browser changes policy"
             value={browserChanges}
             options={IMPORT_POLICY_CHOICES}
             onChange={(v) => onBrowserChangesChange(v as PolicyOption)}
           />
-        </div>
+        </Field>
       )}
     </>
   );
@@ -685,14 +677,15 @@ function ImportFeedPanel({
       )}
       {!feed && (
         <>
-          <label className="field">
-            <span>
-              {source.info?.declared?.id
+          <Field
+            label={
+              source.info?.declared?.id
                 ? `Feed name (optional; export declares "${escapeControl(source.info.declared.name || source.info.declared.id)}")`
-                : "Feed name (optional for Picket exports)"}
-            </span>
+                : "Feed name (optional for Picket exports)"
+            }
+          >
             <input value={name} maxLength={100} onChange={(e) => setName(e.target.value)} placeholder="Imported list" />
-          </label>
+          </Field>
           {showBareListOptions && (
             <BareListImportOptions
               format={format}
@@ -711,8 +704,7 @@ function ImportFeedPanel({
             />
           )}
           {showCategoryChoice && (
-            <div className="field">
-              <span>Category</span>
+            <Field label="Category">
               <Choice
                 label="Import category"
                 value={category}
@@ -722,7 +714,7 @@ function ImportFeedPanel({
                   setCategoryTouched(true);
                 }}
               />
-            </div>
+            </Field>
           )}
         </>
       )}
@@ -738,8 +730,7 @@ function ImportFeedPanel({
           )}
         </>
       )}
-      <label className="field">
-        <span>Choose file</span>
+      <Field label="Choose file">
         <input
           ref={fileInputRef}
           type="file"
@@ -749,9 +740,8 @@ function ImportFeedPanel({
             void handleFileSelect(e.target.files?.[0]);
           }}
         />
-      </label>
-      <label className="field">
-        <span>Or paste content (list, Picket export, or MISP warninglist JSON)</span>
+      </Field>
+      <Field label="Or paste content (list, Picket export, or MISP warninglist JSON)">
         <textarea
           rows={8}
           aria-label="Import content"
@@ -760,7 +750,7 @@ function ImportFeedPanel({
           onChange={(e) => handleTextChange(e.target.value)}
           placeholder="||example.org^"
         />
-      </label>
+      </Field>
       <ImportModesNote info={source.info} feed={feed} formats={formatsQuery.data} />
       {Boolean(source.info?.declared?.left_out) && (
         <Note severity="warning">
@@ -808,7 +798,8 @@ function feedNeedsAttention(feed: FeedDef, status: FeedStatus | undefined): bool
   return tone === "red" || tone === "amber";
 }
 
-function feedEmptyListMessage(params: {
+/** What a filter that needs another read says in place of the list, until that read answers. */
+function feedFilterStatus(params: {
   showFilter: FeedShowFilter;
   statusesPending: boolean;
   statusesError: unknown;
@@ -816,16 +807,16 @@ function feedEmptyListMessage(params: {
   bundlesPending: boolean;
   bundlesError: unknown;
   bundlesLoaded: boolean;
-}): ReactNode {
+}): { loading?: string; empty: string } {
   if ((params.showFilter === "held" || params.showFilter === "attention") && !params.statusesLoaded) {
-    if (params.statusesPending) return <Loading layout="list">Loading feed statuses…</Loading>;
-    if (params.statusesError) return <p className="log-empty">Feed statuses could not be loaded. Retry above to filter by status.</p>;
+    if (params.statusesPending) return { loading: "Loading feed statuses…", empty: "" };
+    if (params.statusesError) return { empty: "Feed statuses could not be loaded. Retry above to filter by status." };
   }
   if (params.showFilter === "unused" && !params.bundlesLoaded) {
-    if (params.bundlesPending) return <Loading layout="list">Loading bundle membership…</Loading>;
-    if (params.bundlesError) return <p className="log-empty">Bundle membership could not be loaded. Retry above to filter unused feeds.</p>;
+    if (params.bundlesPending) return { loading: "Loading bundle membership…", empty: "" };
+    if (params.bundlesError) return { empty: "Bundle membership could not be loaded. Retry above to filter unused feeds." };
   }
-  return <p className="log-empty">No feeds found.</p>;
+  return { empty: "No feeds found." };
 }
 
 export function LiveFeedsPage({
@@ -915,7 +906,7 @@ export function LiveFeedsPage({
           );
         });
 
-  const emptyMessage = feedEmptyListMessage({
+  const filterStatus = feedFilterStatus({
     showFilter,
     statusesPending: statusesQuery.isPending,
     statusesError: statusesQuery.error,
@@ -926,121 +917,118 @@ export function LiveFeedsPage({
   });
 
   return (
-    <>
-      <PageReadNote query={feedsQuery} severity="critical" title="Could not load feeds" />
-      {!feedsQuery.error && (
-        <PageReadNote
-          query={statusesQuery}
-          title={statusesLoaded ? "Could not refresh feed statuses — showing last loaded values" : "Could not load feed statuses"}
-        />
-      )}
-      {showFilter === "unused" && !feedsQuery.error && (
-        <PageReadNote
-          query={bundlesQuery}
-          title={bundlesLoaded ? "Could not refresh bundle membership — showing last loaded values" : "Could not load bundle membership"}
-        />
-      )}
-      <div className="log-tools">
-        <ListSearch label="Search feeds" value={search} onChange={(e) => onSearchChange(e.target.value)} />
-        <Choice
-          label="Filter feeds"
-          value={showFilter}
-          onChange={(v) => updateFeedFilter("show", v)}
-          options={[
-            { value: "all", label: "All feeds" },
-            { value: "provider", label: "Provider" },
-            { value: "manual", label: "Manual" },
-            { value: "unused", label: "Unused" },
-            { value: "attention", label: "Needs attention" },
-            { value: "held", label: "Held / rejected" },
-          ]}
-        />
-        <Choice
-          label="Filter by category"
-          value={categoryFilter}
-          onChange={(v) => updateFeedFilter("category", v)}
-          options={[{ value: "", label: "All categories" }, ...CATEGORY_OPTIONS]}
-        />
-        <InstallPresetPanel
-          onInstalled={(outcome) => {
-            setPresetOutcome(outcome);
-            notify(presetInstallToastMessage(outcome));
-          }}
-        />
-        <CreateManualFeedPanel go={go} />
-        <ImportFeedPanel go={go} />
-      </div>
-      {presetOutcome && (
-        <PresetInstallOutcomeBanner
-          outcome={presetOutcome}
-          go={go}
-          onDismiss={() => setPresetOutcome(null)}
-        />
-      )}
-      <div className="grid-scroll">
-        <table aria-label="Feeds" className="grid feeds">
-          <thead>
-            <tr>
-              <th>Feed</th>
-              <th className="col-status">Status</th>
-              <th className="col-secondary">Source</th>
-              <th className="col-secondary">Category</th>
-              <th className="col-secondary">Records</th>
-              <th className="col-time">Updated</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map((f) => {
-              const id = f.id ?? "";
-              const st = statuses.get(id);
-              const state = feedState(f, st);
-              const total = st ? sum(st.totals) : null;
-              const sigs = st?.original_signatures ?? 0;
-              const updated = st?.last_change;
-              return (
-                <tr
-                  key={id}
-                  aria-selected={selectedId === id || undefined}
-                  onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(id);
-                  }}
-                >
-                  <td>
-                    <a className="row-link" {...rowLink(id)}>
-                      <List size={16} />
-                      <span>{escapeControl(f.name || id)}</span>
-                    </a>
-                  </td>
-                  <td>
-                    <State tone={stateToneForFeed(state)}>{state ? FEED_STATE[state].label : "—"}</State>
-                  </td>
-                  <td className="col-secondary">{f.provider ? escapeControl(f.provider) : "Manual"}</td>
-                  <td className="col-secondary">{CATEGORY[f.category ?? "mixed"]?.label ?? escapeControl(f.category ?? "mixed")}</td>
-                  <td className="col-secondary">
-                    {total !== null ? (
-                      <>
-                        {fmt(total)}
-                        {sigs > 0 && <small className="muted"> (+{fmt(sigs)} IDS)</small>}
-                      </>
-                    ) : (
-                      "—"
-                    )}
-                  </td>
-                  <td>{updated ? relativeTime(updated, undefined, { inline: true }) : "—"}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        {feedsQuery.isPending && <Loading layout="list">Loading feeds…</Loading>}
-        {!feedsQuery.isPending && !feedsQuery.error && visible.length === 0 && emptyMessage}
-      </div>
-      <footer className="live-pager">
-        <ListCount pending={feedsQuery.isPending || (statusBlocked && statusesQuery.isPending) || (bundlesBlocked && bundlesQuery.isPending)}>
-          Showing {fmt(visible.length)} of {fmt(feeds.length)} {feeds.length === 1 ? "feed" : "feeds"}
-        </ListCount>
-      </footer>
-    </>
+    <ListPage
+      label="Feeds"
+      className="feeds"
+      tools={
+        <>
+          <ListSearch label="Search feeds" value={search} onChange={(e) => onSearchChange(e.target.value)} />
+          <Choice
+            label="Filter feeds"
+            value={showFilter}
+            onChange={(v) => updateFeedFilter("show", v)}
+            options={[
+              { value: "all", label: "All feeds" },
+              { value: "provider", label: "Provider" },
+              { value: "manual", label: "Manual" },
+              { value: "unused", label: "Unused" },
+              { value: "attention", label: "Needs attention" },
+              { value: "held", label: "Held / rejected" },
+            ]}
+          />
+          <Choice
+            label="Filter by category"
+            value={categoryFilter}
+            onChange={(v) => updateFeedFilter("category", v)}
+            options={[{ value: "", label: "All categories" }, ...CATEGORY_OPTIONS]}
+          />
+          <InstallPresetPanel
+            onInstalled={(outcome) => {
+              setPresetOutcome(outcome);
+              notify(presetInstallToastMessage(outcome));
+            }}
+          />
+          <CreateManualFeedPanel go={go} />
+          <ImportFeedPanel go={go} />
+        </>
+      }
+      notes={
+        <>
+          <PageReadNote query={feedsQuery} severity="critical" title="Could not load feeds" />
+          {!feedsQuery.error && (
+            <PageReadNote
+              query={statusesQuery}
+              title={statusesLoaded ? "Could not refresh feed statuses — showing last loaded values" : "Could not load feed statuses"}
+            />
+          )}
+          {showFilter === "unused" && !feedsQuery.error && (
+            <PageReadNote
+              query={bundlesQuery}
+              title={bundlesLoaded ? "Could not refresh bundle membership — showing last loaded values" : "Could not load bundle membership"}
+            />
+          )}
+          {presetOutcome && (
+            <PresetInstallOutcomeBanner
+              outcome={presetOutcome}
+              go={go}
+              onDismiss={() => setPresetOutcome(null)}
+            />
+          )}
+        </>
+      }
+      columns={[
+        "Feed",
+        { name: "Status", className: "col-status" },
+        { name: "Source", className: "col-secondary" },
+        { name: "Category", className: "col-secondary" },
+        { name: "Records", className: "col-secondary" },
+        { name: "Updated", className: "col-time" },
+      ]}
+      query={{
+        isPending: feedsQuery.isPending || (!feedsQuery.error && filterStatus.loading !== undefined),
+        error: feedsQuery.error,
+      }}
+      loading={feedsQuery.isPending ? "Loading feeds…" : (filterStatus.loading ?? "")}
+      empty={visible.length === 0 && filterStatus.empty}
+      count={`Showing ${fmt(visible.length)} of ${fmt(feeds.length)} ${feeds.length === 1 ? "feed" : "feeds"}`}
+    >
+      {visible.map((f) => {
+        const id = f.id ?? "";
+        const st = statuses.get(id);
+        const state = feedState(f, st);
+        const total = st ? sum(st.totals) : null;
+        const sigs = st?.original_signatures ?? 0;
+        const updated = st?.last_change;
+        return (
+          <ListRow
+            key={id}
+            id={id}
+            selected={selectedId === id}
+            link={rowLink(id)}
+            select={selectRow}
+            icon={List}
+            name={escapeControl(f.name || id)}
+          >
+            <td>
+              <State tone={stateToneForFeed(state)}>{state ? FEED_STATE[state].label : "—"}</State>
+            </td>
+            <td className="col-secondary">{f.provider ? escapeControl(f.provider) : "Manual"}</td>
+            <td className="col-secondary">{CATEGORY[f.category ?? "mixed"]?.label ?? escapeControl(f.category ?? "mixed")}</td>
+            <td className="col-secondary">
+              {total !== null ? (
+                <>
+                  {fmt(total)}
+                  {sigs > 0 && <small className="muted"> (+{fmt(sigs)} IDS)</small>}
+                </>
+              ) : (
+                "—"
+              )}
+            </td>
+            <td>{updated ? relativeTime(updated, undefined, { inline: true }) : "—"}</td>
+          </ListRow>
+        );
+      })}
+    </ListPage>
   );
 }
 

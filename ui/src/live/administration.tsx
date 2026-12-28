@@ -26,11 +26,12 @@ import {
   InlineEdit,
   Note,
   SettingInput,
-  SettingLabel,
   editMark,
 } from "../../console/primitives";
 import type { Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
+import { Field } from "./field";
+import { FieldError } from "./field-error";
 import { Loading } from "./loading";
 import { OfflineCommand } from "./offline-command";
 import { useLiveSession } from "./provider";
@@ -82,8 +83,7 @@ function PasswordFieldRow({
   onChange: (value: string) => void;
 }>) {
   return (
-    <label className="field">
-      {label}
+    <Field label={label}>
       <input
         type="password"
         autoComplete={autoComplete}
@@ -96,7 +96,7 @@ function PasswordFieldRow({
         }}
         onChange={(e) => onChange(e.target.value)}
       />
-    </label>
+    </Field>
   );
 }
 
@@ -474,11 +474,7 @@ function SessionLimitFieldRow({
           onChange={(e) => onChange(e.target.value)}
         />
       </InheritedField>
-      {fieldError && (
-        <span className="field-error" role="alert">
-          {fieldError}
-        </span>
-      )}
+      <FieldError message={fieldError} />
     </div>
   );
 }
@@ -1270,8 +1266,11 @@ function AccessTlsFileFields({
 }>) {
   return (
     <>
-      <div className="field">
-        <SettingLabel label="Certificate file" help="Absolute path to the PEM certificate chain on Core." />
+      <Field
+        label="Certificate file"
+        help="Absolute path to the PEM certificate chain on Core."
+        error={fieldErrors["web.cert_file"]}
+      >
         <input
           aria-label="Certificate file"
           required
@@ -1281,17 +1280,12 @@ function AccessTlsFileFields({
           {...editMark(certDirty)}
           onChange={(e) => onChangeCert(e.target.value)}
         />
-        {fieldErrors["web.cert_file"] && (
-          <span className="field-error" role="alert">
-            {fieldErrors["web.cert_file"]}
-          </span>
-        )}
-      </div>
-      <div className="field">
-        <SettingLabel
-          label="Private key file"
-          help="Absolute path on Core. Never paste private key contents here."
-        />
+      </Field>
+      <Field
+        label="Private key file"
+        help="Absolute path on Core. Never paste private key contents here."
+        error={fieldErrors["web.key_file"]}
+      >
         <input
           aria-label="Private key file"
           required
@@ -1301,12 +1295,7 @@ function AccessTlsFileFields({
           {...editMark(keyDirty)}
           onChange={(e) => onChangeKey(e.target.value)}
         />
-        {fieldErrors["web.key_file"] && (
-          <span className="field-error" role="alert">
-            {fieldErrors["web.key_file"]}
-          </span>
-        )}
-      </div>
+      </Field>
     </>
   );
 }
@@ -1386,11 +1375,7 @@ function AccessHostAndDnsFields({
             onChange={(e) => onUpdateDraft({ names: e.target.value }, ["web.names"])}
           />
         </InheritedField>
-        {fieldErrors["web.names"] && (
-          <span className="field-error" role="alert">
-            {fieldErrors["web.names"]}
-          </span>
-        )}
+        <FieldError message={fieldErrors["web.names"]} />
       </div>
       <div>
         <InheritedField
@@ -1409,11 +1394,7 @@ function AccessHostAndDnsFields({
             onChange={(e) => onUpdateDraft({ addresses: e.target.value }, ["web.addresses"])}
           />
         </InheritedField>
-        {fieldErrors["web.addresses"] && (
-          <span className="field-error" role="alert">
-            {fieldErrors["web.addresses"]}
-          </span>
-        )}
+        <FieldError message={fieldErrors["web.addresses"]} />
       </div>
       <div>
         <InheritedField
@@ -1432,11 +1413,7 @@ function AccessHostAndDnsFields({
             onChange={(e) => onUpdateDraft({ dns: e.target.value }, ["edge_dns.name"])}
           />
         </InheritedField>
-        {fieldErrors["edge_dns.name"] && (
-          <span className="field-error" role="alert">
-            {fieldErrors["edge_dns.name"]}
-          </span>
-        )}
+        <FieldError message={fieldErrors["edge_dns.name"]} />
       </div>
     </>
   );
@@ -1642,11 +1619,7 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
               }}
             />
           </InheritedField>
-          {fieldErrors["web.tls"] && (
-            <span className="field-error" role="alert">
-              {fieldErrors["web.tls"]}
-            </span>
-          )}
+          <FieldError message={fieldErrors["web.tls"]} />
         </div>
         {currentTls === "file" && (
           <AccessTlsFileFields
@@ -2040,11 +2013,7 @@ function CoreServicePortRow({
             onChange={(e) => onUpdateField(serviceKey, path, e.target.value, savedPort)}
           />
         </InheritedField>
-        {fieldErrors[path] && (
-          <span className="field-error" role="alert">
-            {fieldErrors[path]}
-          </span>
-        )}
+        <FieldError message={fieldErrors[path]} />
       </div>
       {bindSpec && (
         <div>
@@ -2069,11 +2038,7 @@ function CoreServicePortRow({
               onChange={(e) => onUpdateField(bindSpec.draftKey, bindSpec.path, e.target.value, savedBind)}
             />
           </InheritedField>
-          {fieldErrors[bindSpec.path] && (
-            <span className="field-error" role="alert">
-              {fieldErrors[bindSpec.path]}
-            </span>
-          )}
+          <FieldError message={fieldErrors[bindSpec.path]} />
         </div>
       )}
       {serviceKey === "downloads" && (
@@ -2106,11 +2071,7 @@ function CoreServicePortRow({
               onChange={(e) => onUpdateField("downloadsHttp", "downloads.http_port", e.target.value, savedHttpPort)}
             />
           </InheritedField>
-          {fieldErrors["downloads.http_port"] && (
-            <span className="field-error" role="alert">
-              {fieldErrors["downloads.http_port"]}
-            </span>
-          )}
+          <FieldError message={fieldErrors["downloads.http_port"]} />
         </div>
       )}
     </Fragment>
@@ -2521,11 +2482,7 @@ function EdgeDnsPortsEditor({ view }: Readonly<{ view: SettingsView }>) {
                 onChange={(e) => updateField(key, e.target.value, saved)}
               />
             </InheritedField>
-            {fieldErrors[path] && (
-              <span className="field-error" role="alert">
-                {fieldErrors[path]}
-              </span>
-            )}
+            <FieldError message={fieldErrors[path]} />
           </div>
         ))}
         {warnings}

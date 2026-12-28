@@ -1,6 +1,6 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowUpRight, Check, Gauge, Layers, Plus, RefreshCw, Search, X } from "lucide-react";
+import { Check, Gauge, Layers, Plus, RefreshCw, Search, X } from "lucide-react";
 import { getEntity } from "@/api/entities";
 import { errorMessage, StaleEntity } from "@/api/errors";
 import { JOB_KIND, useConnection, useJobReports, type JobReport } from "@/api/events";
@@ -38,28 +38,29 @@ import {
   ActionHint,
   Choice,
   FactList,
+  type FactRow,
+  HeaderLink,
   Identity,
   InlineEdit,
   LinkRow,
   ListSearch,
-  SearchableMultiChoice,
   Note,
   PanelAction,
+  type PanelItem,
   Panels,
   QuickActions,
+  SearchableMultiChoice,
   Section,
   SettingInput,
   SettingLabel,
   SettingsGroup,
   State,
-  type FactRow,
-  type PanelItem,
 } from "../../console/primitives";
 import { bundlePurpose, fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
-import { ListCount, Loading } from "./loading";
+import { Loading } from "./loading";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
 import {
   classifyBundleCheck,
@@ -76,12 +77,13 @@ import {
   type BundleTier,
 } from "./bundle-helpers";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
+import { Field } from "./field";
 import { formatConflictMessage, isIntentChangedError } from "./intent-conflict";
+import { ListPage, ListRow } from "./list-page";
 import { availableFeedRuleTypes, effectiveMemberRuleTypes } from "./permanent-rule";
 import { useLiveSession } from "./provider";
 import { PageReadNote, ReadErrorNote } from "./read-note";
 import { EntityConflictBanner, LiveDeleteSection } from "./references";
-import { shouldSelectLiveRow } from "./resources";
 import { LiveBundleSafetySection } from "./safety";
 import { LiveBundleTrialCard } from "./trials";
 import { mapWriteError } from "./write-feedback";
@@ -317,19 +319,17 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
       }}
       apply={handleCreate}
     >
-      <label className="field">
-        <span>Name</span>
+      <Field label="Name">
         <input value={name} maxLength={128} onChange={(e) => setName(e.target.value)} placeholder="My block bundle" />
-      </label>
-      <div className="field">
-        <span>Purpose</span>
+      </Field>
+      <Field label="Purpose">
         <Choice
           label="Purpose"
           value={purpose}
           options={PURPOSE_OPTIONS}
           onChange={(v) => setPurpose(v as BundlePurpose)}
         />
-      </div>
+      </Field>
     </PanelAction>
   );
 }
@@ -398,78 +398,73 @@ export function LiveBundlesPage({
   });
 
   return (
-    <>
-      <PageReadNote query={bundlesQuery} severity="critical" title="Could not load bundles" />
-      {!bundlesQuery.error && (
-        <PageReadNote
-          query={statusesQuery}
-          title={statusesQuery.data ? "Could not refresh bundle statuses — showing last loaded values" : "Could not load bundle statuses"}
-        />
-      )}
-      <div className="log-tools">
-        <ListSearch label="Search bundles" value={search} onChange={(e) => onSearchChange(e.target.value)} />
-        <Choice
-          label="Filter by purpose"
-          value={purposeFilter}
-          onChange={setPurposeFilter}
-          options={[{ value: "", label: "All purposes" }, ...PURPOSE_OPTIONS]}
-        />
-        <CreateBundlePanel go={go} />
-      </div>
-      <div className="grid-scroll">
-        <table aria-label="Bundles" className="grid bundles">
-          <thead>
-            <tr>
-              <th>Bundle</th>
-              <th className="col-secondary">Purpose</th>
-              <th className="col-status">Status</th>
-              <th className="col-secondary">Compiled</th>
-              <th className="col-secondary">Feeds</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map((b) => {
-              const id = b.id ?? "";
-              const st = statuses.get(id);
-              const badge = bundleBuildBadge(st);
-              const total = compiledTotalSum(st?.compiled_totals);
-              return (
-                <tr
-                  key={id}
-                  aria-selected={selectedId === id || undefined}
-                  onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(id);
-                  }}
-                >
-                  <td>
-                    <a className="row-link" {...rowLink(id)}>
-                      <Layers size={16} />
-                      <span>{escapeControl(b.name || id)}</span>
-                      {b.trial_profile && <State tone="blue">Trial</State>}
-                    </a>
-                  </td>
-                  <td className="col-secondary">{BUNDLE_PURPOSE[b.purpose ?? "block"]?.label ?? escapeControl(b.purpose ?? "block")}</td>
-                  <td>
-                    <State tone={badge.tone}>{badge.label}</State>
-                  </td>
-                  <td className="col-secondary">{st ? fmt(total) : "—"}</td>
-                  <td className="col-secondary">{fmt(b.feeds?.length ?? 0)}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        {bundlesQuery.isPending && <Loading layout="list">Loading bundles…</Loading>}
-        {!bundlesQuery.isPending && !bundlesQuery.error && visible.length === 0 && (
-          <p className="log-empty">No matching bundles.</p>
-        )}
-      </div>
-      <footer className="live-pager">
-        <ListCount pending={bundlesQuery.isPending}>
-          Showing {fmt(visible.length)} of {fmt(bundles.length)} {bundles.length === 1 ? "bundle" : "bundles"}
-        </ListCount>
-      </footer>
-    </>
+    <ListPage
+      label="Bundles"
+      className="bundles"
+      tools={
+        <>
+          <ListSearch label="Search bundles" value={search} onChange={(e) => onSearchChange(e.target.value)} />
+          <Choice
+            label="Filter by purpose"
+            value={purposeFilter}
+            onChange={setPurposeFilter}
+            options={[{ value: "", label: "All purposes" }, ...PURPOSE_OPTIONS]}
+          />
+          <CreateBundlePanel go={go} />
+        </>
+      }
+      notes={
+        <>
+          <PageReadNote query={bundlesQuery} severity="critical" title="Could not load bundles" />
+          {!bundlesQuery.error && (
+            <PageReadNote
+              query={statusesQuery}
+              title={statusesQuery.data ? "Could not refresh bundle statuses — showing last loaded values" : "Could not load bundle statuses"}
+            />
+          )}
+        </>
+      }
+      columns={[
+        "Bundle",
+        { name: "Purpose", className: "col-secondary" },
+        { name: "Status", className: "col-status" },
+        { name: "Compiled", className: "col-secondary" },
+        { name: "Feeds", className: "col-secondary" },
+      ]}
+      query={bundlesQuery}
+      loading="Loading bundles…"
+      empty={visible.length === 0 && "No matching bundles."}
+      count={`Showing ${fmt(visible.length)} of ${fmt(bundles.length)} ${bundles.length === 1 ? "bundle" : "bundles"}`}
+    >
+      {visible.map((b) => {
+        const id = b.id ?? "";
+        const st = statuses.get(id);
+        const badge = bundleBuildBadge(st);
+        return (
+          <ListRow
+            key={id}
+            id={id}
+            selected={selectedId === id}
+            link={rowLink(id)}
+            select={selectRow}
+            icon={Layers}
+            name={
+              <>
+                <span>{escapeControl(b.name || id)}</span>
+                {b.trial_profile && <State tone="blue">Trial</State>}
+              </>
+            }
+          >
+            <td className="col-secondary">{BUNDLE_PURPOSE[b.purpose ?? "block"]?.label ?? escapeControl(b.purpose ?? "block")}</td>
+            <td>
+              <State tone={badge.tone}>{badge.label}</State>
+            </td>
+            <td className="col-secondary">{st ? fmt(compiledTotalSum(st.compiled_totals)) : "—"}</td>
+            <td className="col-secondary">{fmt(b.feeds?.length ?? 0)}</td>
+          </ListRow>
+        );
+      })}
+    </ListPage>
   );
 }
 
@@ -1158,15 +1153,14 @@ function BundleSettingsPanel({
         }
       >
         <Section title="Bundle settings">
-          <label className="field">
-            Name
+          <Field label="Name">
             <SettingInput
               aria-label="Name"
               value={name}
               maxLength={128}
               onChange={(e) => patchDraft((d) => ({ ...d, name: e.target.value }))}
             />
-          </label>
+          </Field>
           {supportsMemoryCap && (
             <label className="field">
               <SettingLabel label="Memory cap (MiB)" />
@@ -1332,7 +1326,7 @@ function PatternNotice({
   }
   return (
     <Note severity={notice.dropped ? "critical" : "warning"} title={title}
-      action={alertId != null && <a className="text-link" {...go.link("alerts", String(alertId))}>View alert <ArrowUpRight size={14} /></a>}>
+      action={alertId != null && <HeaderLink link={go.link("alerts", String(alertId))} label="View alert" />}>
       <p>{notice.dropped ? "These rules can’t match." : "If feeds grow, some rules may be left out."}</p>
       {pending && <p>Budget changed. Waiting for the next build.</p>}
       {!pending && budget == null && (
@@ -1478,9 +1472,7 @@ function BundleOverviewTab({
       <Section title="Bundle details">
         <FactList rows={detailRows} />
         {showSuricataLink && (
-          <a className="text-link" {...go.link("ids", bundle.id)}>
-            IDS integration <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("ids", bundle.id)} label="IDS integration" />
         )}
       </Section>
 

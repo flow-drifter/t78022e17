@@ -1,8 +1,7 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { UseQueryResult } from "@tanstack/react-query";
 import { Dialog } from "@base-ui/react/dialog";
 import {
-  ArrowUpRight,
   ChevronDown,
   MonitorSmartphone,
   Plus,
@@ -92,7 +91,7 @@ import { useReadAgainWhenSilent } from "@/features/network/freshness";
 import { NEW_KEY, keyRefused } from "@/features/unifi/reasons";
 import { filterEdgeDeviceWrites } from "@/features/unifi/writes";
 import { wholeFailures } from "@/lib/guard-failures";
-import { deepEqual } from "@/lib/merge";
+import { deepEqual, isPlainObject } from "@/lib/merge";
 import { NEW_GATEWAY_NOTE, NO_CONTROLLER_NOTE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt, deviceKind } from "../../console/art";
@@ -114,7 +113,6 @@ import {
   Section,
   SavingFields,
   SettingInput,
-  SettingLabel,
   State,
   Toggle,
   type Dependency,
@@ -133,8 +131,11 @@ import {
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import type { TimeSpan } from "../../console/time-span";
+import { Field } from "./field";
+import { FieldError } from "./field-error";
 import { InspectorShell } from "./inspector-shell";
-import { ListCount, Loading } from "./loading";
+import { ListPage, ListRow } from "./list-page";
+import { Loading } from "./loading";
 import { corePortDefaults } from "./defaults";
 import { ConnectionNamesSection } from "./connection-names";
 import { connectedClientsForDevice } from "./client-model";
@@ -149,7 +150,6 @@ import { EquipmentTemporaryAccessSection } from "./equipment-temp-access";
 import { NestedCreateDialog } from "./nested-create";
 import { cleanupOwnershipKind, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
-import { shouldSelectLiveRow } from "./helpers";
 import { ClientsLeftOutNote } from "./clients-left-out";
 import { NoteRetry, PageReadNote, ReadErrorNote } from "./read-note";
 import { isSelectableSecret, LiveReferences, secretDisplayName } from "./references";
@@ -166,12 +166,10 @@ import {
   UnifiProfileAssignmentSection,
   UnifiRenameSection,
   UnifiWriteHistorySection,
+  useUnifiRename,
+  type UnifiRename,
 } from "./unifi-writes";
 import { isResourceConflict, mapWriteError } from "./write-feedback";
-
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return v !== null && typeof v === "object" && !Array.isArray(v);
-}
 
 function isNotFoundError(err: unknown): boolean {
   return err instanceof ApiError && err.status === 404;
@@ -390,167 +388,148 @@ export function LiveUnifiPage({
   const deviceSummary = visibleDevices.length > 0 ? ` and ${fmt(visibleDevices.length)} UniFi ${deviceNoun}` : "";
   const listLoading =
     (edgesQuery.isPending || devicesQuery.isPending) && visibleEdges.length === 0 && visibleDevices.length === 0;
-  const canConfirmEmpty =
-    !edgesQuery.isPending &&
-    !devicesQuery.isPending &&
-    !edgesQuery.error &&
-    !devicesQuery.error &&
-    visibleEdges.length === 0 &&
-    visibleDevices.length === 0;
-  const noSearchMatches =
-    !listLoading &&
-    visibleEdges.length === 0 &&
-    visibleDevices.length === 0 &&
-    (edges.length > 0 || nonGatewayDevices.length > 0);
+  // Without a complete read of both, an empty list proves nothing.
+  const readsComplete =
+    !edgesQuery.isPending && !devicesQuery.isPending && !edgesQuery.error && !devicesQuery.error;
+  let emptyText: string | undefined;
+  if (visibleEdges.length === 0 && visibleDevices.length === 0) {
+    if (edges.length > 0 || nonGatewayDevices.length > 0) emptyText = "No matching gateways or UniFi devices.";
+    else if (readsComplete) emptyText = "No gateways or UniFi devices registered.";
+  }
 
   return (
-    <>
-      <div className="log-tools">
-        <ListSearch
-          label={"Search " + lowerLabel(pages.unifi)}
-          value={search}
-          onChange={(e) => onSearchChange(e.target.value)}
-        />
-        <a className="action primary" {...go.link("unifi", CREATE_ID)}>
-          <Plus size={15} /> New gateway
-        </a>
-      </div>
-
-      <PageReadNote
-        query={pendingQuery}
-        title={pendingQuery.data !== undefined ? "Showing last loaded pending gateway keys" : "Could not load pending gateway keys"}
-        prefix={pendingQuery.data !== undefined ? "Could not refresh pending gateway keys: " : ""}
-      />
-
-      <PendingKeysBanner pending={pending} onOpenNew={() => go("unifi", CREATE_ID)} />
-
-      <PageReadNote
-        query={edgesQuery}
-        severity={edgesQuery.data !== undefined ? "warning" : "critical"}
-        title={edgesQuery.data !== undefined ? "Showing last loaded gateways" : "Could not load gateways"}
-        prefix={edgesQuery.data !== undefined ? "Could not refresh gateways: " : ""}
-      />
-
-      <PageReadNote
-        query={devicesQuery}
-        title={devicesQuery.data !== undefined ? "Showing last loaded UniFi devices" : "Could not load UniFi devices"}
-        prefix={devicesQuery.data !== undefined ? "Could not refresh UniFi devices: " : ""}
-      />
-
-      <div className="grid-scroll">
-        <table aria-label="UniFi Devices" className="grid unifi">
-          <thead>
-            <tr>
-              <th>Device</th>
-              <th className="col-secondary">Type</th>
-              <th className="col-status">Status</th>
-              <th className="col-secondary">Guard</th>
-              <th className="col-time">Last seen</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visibleEdges.map((e) => {
-              const id = e.id ?? "";
-              const conn = connectionWords(e.status?.online, e.status?.last_seen);
-              const guard = guardDisplay(e.status?.guard);
-              return (
-                <tr
-                  key={id}
-                  aria-selected={selectedId === id || undefined}
-                  onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(id);
-                  }}
-                >
-                  <td>
-                    <a className="row-link" {...rowLink(id)}>
-                      <DeviceArt
-                        device={{ name: e.name || id, is_gateway: true }}
-                        thumbnail={findGatewayDevice(allDevices, id, e.gateway_id)?.icon}
-                        size={20}
-                        fallback={<Router size={16} />}
-                      />
-                      <span>{escapeControl(e.name || id)}</span>
-                    </a>
-                  </td>
-                  <td className="col-secondary">Gateway</td>
-                  <td>
-                    <State tone={connectionBadgeTone(conn.tone)}>{conn.word}</State>
-                  </td>
-                  <td className="col-secondary">
-                    <State tone={guard.tone} attention={guard.attention}>
-                      {guard.label}
-                    </State>
-                  </td>
-                  <td>{relativeTime(e.status?.last_seen, undefined, { inline: true })}</td>
-                </tr>
-              );
-            })}
-            {visibleDevices.map((d) => {
-              const devKey = unifiDeviceKey(d);
-              const rowId = unifiDeviceRowId(d);
-              const label = escapeControl(d.name || d.model || d.mac || devKey);
-              return (
-                <tr
-                  key={rowId}
-                  aria-selected={selectedId === rowId || undefined}
-                  onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(rowId);
-                  }}
-                >
-                  <td>
-                    <a className="row-link" {...rowLink(rowId)}>
-                      <DeviceArt
-                        device={{ name: label, model: d.model, is_gateway: Boolean(d.is_gateway) }}
-                        thumbnail={d.icon}
-                        size={20}
-                      />
-                      <span>{label}</span>
-                    </a>
-                  </td>
-                  <td className="col-secondary">{escapeControl(deviceKind({ name: label, model: d.model, is_gateway: Boolean(d.is_gateway) }))}</td>
-                  <td>
-                    <State tone={d.connected ? "green" : "gray"}>
-                      {d.connected ? "Online" : "Offline"}
-                    </State>
-                    {d.adoption === "pending" && (
-                      <>
-                        {" "}
-                        <State tone="amber">Pending adoption</State>
-                      </>
-                    )}
-                    {d.adoption === "unknown" && (
-                      <>
-                        {" "}
-                        <State tone="amber">Adoption unverified</State>
-                      </>
-                    )}
-                  </td>
-                  <td className="col-secondary">—</td>
-                  <td>{relativeTime(d.last_seen, undefined, { inline: true })}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        {listLoading && <Loading layout="list">Loading UniFi devices…</Loading>}
-        {canConfirmEmpty && (
-          <p className="log-empty">
-            {edges.length === 0 && nonGatewayDevices.length === 0
-              ? "No gateways or UniFi devices registered."
-              : "No matching gateways or UniFi devices."}
-          </p>
-        )}
-        {!canConfirmEmpty && noSearchMatches && (
-          <p className="log-empty">No matching gateways or UniFi devices.</p>
-        )}
-      </div>
-      <footer className="live-pager">
-        <ListCount pending={listLoading}>
-          Showing {fmt(visibleEdges.length)} {gatewayNoun}
-          {deviceSummary}
-        </ListCount>
-      </footer>
-    </>
+    <ListPage
+      label="UniFi Devices"
+      className="unifi"
+      tools={
+        <>
+          <ListSearch
+            label={"Search " + lowerLabel(pages.unifi)}
+            value={search}
+            onChange={(e) => onSearchChange(e.target.value)}
+          />
+          <a className="action primary" {...go.link("unifi", CREATE_ID)}>
+            <Plus size={15} /> New gateway
+          </a>
+        </>
+      }
+      notes={
+        <>
+          <PageReadNote
+            query={pendingQuery}
+            title={
+              pendingQuery.data !== undefined
+                ? "Showing last loaded pending gateway keys"
+                : "Could not load pending gateway keys"
+            }
+            prefix={pendingQuery.data !== undefined ? "Could not refresh pending gateway keys: " : ""}
+          />
+          <PendingKeysBanner pending={pending} onOpenNew={() => go("unifi", CREATE_ID)} />
+          <PageReadNote
+            query={edgesQuery}
+            severity={edgesQuery.data !== undefined ? "warning" : "critical"}
+            title={edgesQuery.data !== undefined ? "Showing last loaded gateways" : "Could not load gateways"}
+            prefix={edgesQuery.data !== undefined ? "Could not refresh gateways: " : ""}
+          />
+          <PageReadNote
+            query={devicesQuery}
+            title={
+              devicesQuery.data !== undefined ? "Showing last loaded UniFi devices" : "Could not load UniFi devices"
+            }
+            prefix={devicesQuery.data !== undefined ? "Could not refresh UniFi devices: " : ""}
+          />
+        </>
+      }
+      columns={[
+        "Device",
+        { name: "Type", className: "col-secondary" },
+        { name: "Status", className: "col-status" },
+        { name: "Guard", className: "col-secondary" },
+        { name: "Last seen", className: "col-time" },
+      ]}
+      query={{ isPending: listLoading, error: null }}
+      loading="Loading UniFi devices…"
+      empty={emptyText}
+      count={`Showing ${fmt(visibleEdges.length)} ${gatewayNoun}${deviceSummary}`}
+    >
+      {visibleEdges.map((e) => {
+        const id = e.id ?? "";
+        const conn = connectionWords(e.status?.online, e.status?.last_seen);
+        const guard = guardDisplay(e.status?.guard);
+        return (
+          <ListRow
+            key={id}
+            id={id}
+            selected={selectedId === id}
+            link={rowLink(id)}
+            select={selectRow}
+            icon={
+              <DeviceArt
+                device={{ name: e.name || id, is_gateway: true }}
+                thumbnail={findGatewayDevice(allDevices, id, e.gateway_id)?.icon}
+                size={20}
+                fallback={<Router size={16} />}
+              />
+            }
+            name={escapeControl(e.name || id)}
+          >
+            <td className="col-secondary">Gateway</td>
+            <td>
+              <State tone={connectionBadgeTone(conn.tone)}>{conn.word}</State>
+            </td>
+            <td className="col-secondary">
+              <State tone={guard.tone} attention={guard.attention}>
+                {guard.label}
+              </State>
+            </td>
+            <td>{relativeTime(e.status?.last_seen, undefined, { inline: true })}</td>
+          </ListRow>
+        );
+      })}
+      {visibleDevices.map((d) => {
+        const devKey = unifiDeviceKey(d);
+        const rowId = unifiDeviceRowId(d);
+        const label = escapeControl(d.name || d.model || d.mac || devKey);
+        return (
+          <ListRow
+            key={rowId}
+            id={rowId}
+            selected={selectedId === rowId}
+            link={rowLink(rowId)}
+            select={selectRow}
+            icon={
+              <DeviceArt
+                device={{ name: label, model: d.model, is_gateway: Boolean(d.is_gateway) }}
+                thumbnail={d.icon}
+                size={20}
+              />
+            }
+            name={label}
+          >
+            <td className="col-secondary">
+              {escapeControl(deviceKind({ name: label, model: d.model, is_gateway: Boolean(d.is_gateway) }))}
+            </td>
+            <td>
+              <State tone={d.connected ? "green" : "gray"}>{d.connected ? "Online" : "Offline"}</State>
+              {d.adoption === "pending" && (
+                <>
+                  {" "}
+                  <State tone="amber">Pending adoption</State>
+                </>
+              )}
+              {d.adoption === "unknown" && (
+                <>
+                  {" "}
+                  <State tone="amber">Adoption unverified</State>
+                </>
+              )}
+            </td>
+            <td className="col-secondary">—</td>
+            <td>{relativeTime(d.last_seen, undefined, { inline: true })}</td>
+          </ListRow>
+        );
+      })}
+    </ListPage>
   );
 }
 
@@ -626,8 +605,7 @@ function PendingKeyRow({
         ]}
       />
       <SavingFields saving={busy}>
-        <label className="field">
-          Gateway name
+        <Field label="Gateway name">
           <SettingInput
             aria-label={`Name for ${item.key}`}
             value={name}
@@ -637,7 +615,7 @@ function PendingKeyRow({
               setName(e.target.value);
             }}
           />
-        </label>
+        </Field>
       </SavingFields>
       {err && (
         <p className="field-error" role="alert">
@@ -808,26 +786,22 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
             apply={handleCreate}
             submit="Register gateway"
           >
-            <label className="field">
-              Name
+            <Field label="Name" error={fieldErrors.name}>
               <SettingInput
                 aria-label="Gateway name"
                 value={name}
                 placeholder="Home gateway"
                 onChange={(e) => setName(e.target.value)}
               />
-              {fieldErrors.name && <span className="field-error">{fieldErrors.name}</span>}
-            </label>
-            <label className="field">
-              Key fingerprint
+            </Field>
+            <Field label="Key fingerprint" error={fieldErrors.key}>
               <SettingInput
                 aria-label="Key fingerprint"
                 value={key}
                 placeholder="SHA256:…"
                 onChange={(e) => setKey(e.target.value)}
               />
-              {fieldErrors.key && <span className="field-error">{fieldErrors.key}</span>}
-            </label>
+            </Field>
             <InheritedField
               inline
               label="Firewall acknowledgement wait (ms)"
@@ -860,9 +834,7 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
                   });
                 }}
               />
-              {fieldErrors["firewall.ack_wait_ms"] && (
-                <span className="field-error">{fieldErrors["firewall.ack_wait_ms"]}</span>
-              )}
+              <FieldError message={fieldErrors["firewall.ack_wait_ms"]} />
             </InheritedField>
           </InlineEdit>
         </Section>
@@ -967,9 +939,7 @@ function GuardOverviewSection({
           title="Picket Guard · Not installed"
           action={
             guardAlert ? (
-              <a className="text-link" {...go.link("alerts", String(guardAlert.id))}>
-                Open alert <ArrowUpRight size={14} />
-              </a>
+              <HeaderLink label="Open alert" link={go.link("alerts", String(guardAlert.id))} />
             ) : undefined
           }
         >
@@ -1077,9 +1047,7 @@ function ControllerReadFeedbackNotes({
               {secretName && (
                 <>
                   Update secret <code>{escapeControl(secretName)}</code>{" "}
-                  <a className="text-link" {...go.link("secrets", secretName, "", "Settings")}>
-                    in Secrets <ArrowUpRight size={14} />
-                  </a>
+                  <HeaderLink label="in Secrets" link={go.link("secrets", secretName, "", "Settings")} />
                   .
                 </>
               )}
@@ -1706,7 +1674,6 @@ function EdgeSettingsForm({
   );
   const initName = effective.name || "";
   const initKey = effective.key || "";
-  const fingerprintId = useId();
   const initOverrides = useMemo(() => extractStoredOverrides(loadedStored), [loadedStored]);
 
   const [draft, setDraft] = useState<EdgeDraft | null>(null);
@@ -2068,7 +2035,7 @@ function EdgeSettingsForm({
             onChange={(e) => setSettingOverride(def.path, e.target.value)}
           />
         )}
-        {err && <span className="field-error">{err}</span>}
+        <FieldError message={err} />
       </InheritedField>
     );
   }
@@ -2104,25 +2071,20 @@ function EdgeSettingsForm({
         apply={() => requestSave(false)}
         submit="Apply Changes"
       >
-        <label className="field">
-          Name
+        <Field label="Name" error={fieldErrors.name}>
           <SettingInput aria-label="Gateway name" value={name} onChange={(e) => patchIdentity({ name: e.target.value })} />
-          {fieldErrors.name && <span className="field-error">{fieldErrors.name}</span>}
-        </label>
-        <div className="field">
-          <SettingLabel
-            label="Key fingerprint"
-            htmlFor={fingerprintId}
-            help="Change this only when the gateway gets a new key. Verify the fingerprint on the gateway with /data/picket/bin/current/picket-edge key. Once you confirm, Core disconnects the old session and rejects the old key."
-          />
+        </Field>
+        <Field
+          label="Key fingerprint"
+          help="Change this only when the gateway gets a new key. Verify the fingerprint on the gateway with /data/picket/bin/current/picket-edge key. Once you confirm, Core disconnects the old session and rejects the old key."
+          error={fieldErrors.key}
+        >
           <SettingInput
-            id={fingerprintId}
             aria-label="Key fingerprint"
             value={key}
             onChange={(e) => patchIdentity({ key: e.target.value })}
           />
-          {fieldErrors.key && <span className="field-error">{fieldErrors.key}</span>}
-        </div>
+        </Field>
         {EDGE_SETTING_GROUPS.map((group) => {
           const groupHasError = group.settings.some((s) => Boolean(fieldErrors[s.path]));
           const isOpen = Boolean(openGroups[group.title]) || groupHasError;
@@ -2798,18 +2760,15 @@ function ControllerSettingsForm({
         apply={() => requestSave(false)}
         submit="Save controller"
       >
-        <label className="field">
-          Console URL
+        <Field label="Console URL" error={fieldErrors.url}>
           <SettingInput
             aria-label="Console URL"
             value={url}
             placeholder="https://192.168.1.1"
             onChange={(e) => patchDraft({ url: e.target.value })}
           />
-          {fieldErrors.url && <span className="field-error">{fieldErrors.url}</span>}
-        </label>
-        <div className="field">
-          <span>API key secret name</span>
+        </Field>
+        <Field label="API key secret name" error={fieldErrors.api_key_secret}>
           <Choice
             label="API key secret name"
             value={secretName}
@@ -2825,10 +2784,8 @@ function ControllerSettingsForm({
               onRetry={() => void secretsQuery.refetch()}
             />
           )}
-          {fieldErrors.api_key_secret && <span className="field-error">{fieldErrors.api_key_secret}</span>}
-        </div>
-        <div className="field">
-          <span>Trust store</span>
+        </Field>
+        <Field label="Trust store">
           <Choice
             label="Trust store"
             value={trustStore}
@@ -2853,7 +2810,7 @@ function ControllerSettingsForm({
               </p>
             </Note>
           )}
-        </div>
+        </Field>
         <label className="field">
           <span>Certificate SHA-256 pin</span>
           <textarea
@@ -2868,10 +2825,7 @@ function ControllerSettingsForm({
               Computed SHA-256 pin: <code>{activePemPreview.pin}</code>
             </small>
           )}
-          {activePemPreview?.error && !fieldErrors.pin_sha256 && (
-            <span className="field-error">{activePemPreview.error}</span>
-          )}
-          {fieldErrors.pin_sha256 && <span className="field-error">{fieldErrors.pin_sha256}</span>}
+          <FieldError message={fieldErrors.pin_sha256 || activePemPreview?.error || undefined} />
         </label>
         <p className="muted">
           {hasCustomTimings && controller
@@ -3867,6 +3821,14 @@ function EdgeInspectorSettingsTab({
   go: Go;
 }>) {
   const gatewayScopeKey = gatewayDevice ? `${gatewayDevice.edge}:${gatewayDevice.mac ?? gatewayDevice.id ?? ""}` : "";
+  const gatewayRename = useUnifiRename({
+    kind: "device",
+    target: gatewayDevice,
+    writes: allEdgeWrites,
+    edgeUnifi: unifiStatus,
+    statusError: unifiStatusQuery.error,
+    edgeOnline,
+  });
   const gatewayWritesLoading = unifiStatusQuery.isPending || writesQuery.isPending;
   const hasDevices = devicesQuery.data !== undefined;
   return (
@@ -3916,18 +3878,7 @@ function EdgeInspectorSettingsTab({
             statusError={unifiStatusQuery.error}
             edgeOnline={edgeOnline}
           />
-          <UnifiRenameSection
-            key={`gw-rename:${gatewayScopeKey}`}
-            kind="device"
-            edge={gatewayDevice.edge}
-            generation={gatewayDevice.generation}
-            mac={gatewayDevice.mac}
-            savedName={gatewayDevice.name ?? ""}
-            writes={allEdgeWrites}
-            edgeUnifi={unifiStatus}
-            statusError={unifiStatusQuery.error}
-            edgeOnline={edgeOnline}
-          />
+          <UnifiRenameSection rename={gatewayRename} statusError={unifiStatusQuery.error} />
         </>
       )}
       {edge && (
@@ -4172,6 +4123,7 @@ function LiveEdgeInspector({
 
 function UnifiDeviceSettingsTab({
   device,
+  rename,
   isGateway,
   profiles,
   allEdgeWrites,
@@ -4181,6 +4133,7 @@ function UnifiDeviceSettingsTab({
   unifiStatusQuery,
 }: Readonly<{
   device: UnifiDeviceView;
+  rename: UnifiRename;
   isGateway: boolean;
   profiles: readonly ProfileDef[];
   allEdgeWrites: readonly WriteView[];
@@ -4232,18 +4185,7 @@ function UnifiDeviceSettingsTab({
         statusError={unifiStatusQuery.error}
         edgeOnline={edgeOnline}
       />
-      <UnifiRenameSection
-        key={`dev-rename:${deviceScopeKey}`}
-        kind="device"
-        edge={device.edge}
-        generation={device.generation}
-        mac={device.mac}
-        savedName={device.name ?? ""}
-        writes={allEdgeWrites}
-        edgeUnifi={edgeUnifi}
-        statusError={unifiStatusQuery.error}
-        edgeOnline={edgeOnline}
-      />
+      <UnifiRenameSection rename={rename} statusError={unifiStatusQuery.error} />
     </div>
   );
 }
@@ -4283,7 +4225,17 @@ function LiveUnifiDeviceInspector({
     [allEdgeWrites, edgeId, device?.mac],
   );
 
-  const title = escapeControl(device?.name || device?.model || device?.mac || deviceId);
+  const shownName = device?.name || device?.model || device?.mac || deviceId;
+  const title = escapeControl(shownName);
+  const rename = useUnifiRename({
+    kind: "device",
+    target: device,
+    shownName,
+    writes: allEdgeWrites,
+    edgeUnifi,
+    statusError: unifiStatusQuery.error,
+    edgeOnline,
+  });
 
   if (devicesQuery.isPending) {
     return (
@@ -4405,6 +4357,7 @@ function LiveUnifiDeviceInspector({
   const settings = (
     <UnifiDeviceSettingsTab
       device={device}
+      rename={rename}
       isGateway={isGateway}
       profiles={profiles}
       allEdgeWrites={allEdgeWrites}
@@ -4416,7 +4369,7 @@ function LiveUnifiDeviceInspector({
   );
 
   return (
-    <InspectorShell title={title} dismiss={dismiss}>
+    <InspectorShell title={title} rename={rename.title} dismiss={dismiss}>
       <Panels
         tab={tab}
         setTab={setTab}

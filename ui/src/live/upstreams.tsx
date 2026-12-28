@@ -1,7 +1,7 @@
 import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
 import { Autocomplete } from "@base-ui/react/autocomplete";
 import { Dialog } from "@base-ui/react/dialog";
-import { ArrowDown, ArrowUp, ChevronDown, Globe, Plus, Server, X } from "lucide-react";
+import { ChevronDown, Globe, Plus, Server, X } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useReferences, useSettings } from "@/api/queries/core";
@@ -30,6 +30,7 @@ import type {
 } from "@/api/types";
 import { UPSTREAM_GROUP_LAYERS, UPSTREAM_LAYERS, overIntent, sameJson } from "@/features/lists/inherit";
 import { groupTransport } from "@/features/network/references";
+import { moved } from "@/features/profiles/model";
 import { isSlug } from "@/lib/ids";
 import { GROUP_STRATEGY, label, options, UPSTREAM_PROTOCOL } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -68,8 +69,12 @@ import {
   type ProposedGroupRequirements,
   type ProxyReachRequirement,
 } from "./dns-groups";
-import { ListCount, Loading } from "./loading";
+import { Field } from "./field";
+import { FieldError } from "./field-error";
+import { ListPage, ListRow } from "./list-page";
+import { Loading } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
+import { OrderedRow, useOrderedRows } from "./ordered-row";
 import {
   asRecord,
   asString,
@@ -80,9 +85,10 @@ import {
   liveListCount,
   normalizeOperator,
   omitKey,
+  parsePresetRef,
+  type PresetRef,
   protocolLabel,
   senderOptions,
-  shouldSelectLiveRow,
   slugify,
   useLatestAsync,
 } from "./helpers";
@@ -115,18 +121,6 @@ function validatePort(raw: unknown): string | null {
   if (raw === undefined) return null;
   if (typeof raw === "number" && Number.isInteger(raw) && raw >= 1 && raw <= 65535) return null;
   return "Enter a port from 1 to 65535.";
-}
-
-interface PresetRef {
-  id: string;
-  params: Record<string, unknown>;
-}
-
-function parsePresetRef(raw: unknown): PresetRef | null {
-  const rec = asRecord(raw);
-  const id = asString(rec.id);
-  if (!id) return null;
-  return { id, params: asRecord(rec.params) };
 }
 
 function knownOperators(upstreams: UpstreamDef[]): string[] {
@@ -491,7 +485,6 @@ function PresetParamControls({
   onRetryPreview?: () => void;
   onChange: (next: PresetRef | null) => void;
 }>) {
-  const paramIdPrefix = useId();
   const presetOptions = [
     { value: "", label: "Custom (no preset)" },
     ...presets.map((p) => ({ value: p.id, label: escapeControl(p.title) })),
@@ -513,50 +506,41 @@ function PresetParamControls({
 
   return (
     <>
-      <div className="field">
-        <span>Preset</span>
+      <Field label="Preset" error={presetError}>
         <Choice
           label="Preset"
           value={preset?.id ?? ""}
           options={presetOptions}
           onChange={handlePresetSelect}
         />
-        {presetError && (
-          <span className="field-error" role="alert">
-            {presetError}
-          </span>
-        )}
-      </div>
+      </Field>
       {preset &&
         paramSpecs.map((spec) => {
           if (spec.options) {
             const current = asString(preset.params[spec.key]) || (spec.defaultValue ?? "");
             return (
-              <div className="field" key={spec.key}>
-                <span>{spec.label}</span>
+              <Field key={spec.key} label={spec.label}>
                 <Choice
                   label={spec.label}
                   value={current}
                   options={spec.options}
                   onChange={(v) => onChange({ ...preset, params: { ...preset.params, [spec.key]: v } })}
                 />
-              </div>
+              </Field>
             );
           }
           const textValue = Object.hasOwn(preset.params, spec.key)
             ? asString(preset.params[spec.key])
             : (spec.defaultValue ?? "");
           return (
-            <div className="field" key={spec.key}>
-              <label htmlFor={`${paramIdPrefix}-${spec.key}`}>{spec.label}</label>
+            <Field key={spec.key} label={spec.label}>
               <input
-                id={`${paramIdPrefix}-${spec.key}`}
                 aria-label={spec.label}
                 placeholder={spec.description}
                 value={textValue}
                 onChange={(e) => onChange({ ...preset, params: { ...preset.params, [spec.key]: e.target.value } })}
               />
-            </div>
+            </Field>
           );
         })}
       {presetProblem && presetProblem !== presetError && (
@@ -629,7 +613,7 @@ function UpstreamTlsFields({
           onChange={(e) => onPatchOverrides({ tls_host: e.target.value })}
         />
       </InheritedField>
-      {fieldErrors.tls_host && <span className="field-error" role="alert">{fieldErrors.tls_host}</span>}
+      <FieldError message={fieldErrors.tls_host} />
 
       {protocol === "doh" && (
         <>
@@ -648,7 +632,7 @@ function UpstreamTlsFields({
               onChange={(e) => onPatchOverrides({ path: e.target.value })}
             />
           </InheritedField>
-          {fieldErrors.path && <span className="field-error" role="alert">{fieldErrors.path}</span>}
+          <FieldError message={fieldErrors.path} />
         </>
       )}
 
@@ -667,11 +651,7 @@ function UpstreamTlsFields({
           onChange={(v) => onPatchOverrides({ trust_store: v || null })}
         />
       </InheritedField>
-      {fieldErrors.trust_store && (
-        <span className="field-error" role="alert">
-          {fieldErrors.trust_store}
-        </span>
-      )}
+      <FieldError message={fieldErrors.trust_store} />
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </>
   );
@@ -749,11 +729,7 @@ function OperatorFieldControl({
         </Autocomplete.Portal>
       </Autocomplete.Root>
       <small aria-hidden="true">{hint}</small>
-      {error && (
-        <span className="field-error" role="alert">
-          {error}
-        </span>
-      )}
+      <FieldError message={error} />
     </div>
   );
 }
@@ -892,7 +868,7 @@ function UpstreamFields({
       {UPSTREAM_PROTOCOL[protocol]?.help && (
         <small className="field-description">{UPSTREAM_PROTOCOL[protocol].help}</small>
       )}
-      {fieldErrors.protocol && <span className="field-error" role="alert">{fieldErrors.protocol}</span>}
+      <FieldError message={fieldErrors.protocol} />
 
       <InheritedField
         inline
@@ -908,7 +884,7 @@ function UpstreamFields({
           onChange={(e) => onPatchOverrides({ ip: e.target.value })}
         />
       </InheritedField>
-      {fieldErrors.ip && <span className="field-error" role="alert">{fieldErrors.ip}</span>}
+      <FieldError message={fieldErrors.ip} />
 
       <InheritedField
         inline
@@ -929,7 +905,7 @@ function UpstreamFields({
           }}
         />
       </InheritedField>
-      {fieldErrors.port && <span className="field-error" role="alert">{fieldErrors.port}</span>}
+      <FieldError message={fieldErrors.port} />
 
       <UpstreamTlsFields
         protocol={protocol}
@@ -1179,10 +1155,8 @@ function UpstreamSettingsForm({
       }
     >
       <Section title="Upstream settings">
-        <div className="field">
-          <label htmlFor="upstream-name">Name</label>
+        <Field label="Name" error={fieldErrors.name}>
           <input
-            id="upstream-name"
             aria-label="Name"
             required
             value={draft.name}
@@ -1193,12 +1167,7 @@ function UpstreamSettingsForm({
               setDraftOverride({ ...draft, name: e.target.value });
             }}
           />
-          {fieldErrors.name && (
-            <span className="field-error" role="alert">
-              {fieldErrors.name}
-            </span>
-          )}
-        </div>
+        </Field>
         <PresetParamControls
           preset={draft.preset}
           presets={presets}
@@ -1389,10 +1358,8 @@ function NewUpstreamDialog({
             </div>
             <form noValidate onSubmit={(e) => void handleSubmit(e)}>
               <SavingFields saving={saveUpstream.isPending}>
-                <div className="field">
-                  <label htmlFor="new-upstream-name">Name</label>
+                <Field label="Name" error={fieldErrors.name}>
                   <input
-                    id="new-upstream-name"
                     aria-label="Name"
                     required
                     placeholder="e.g. Quad9 primary"
@@ -1403,16 +1370,9 @@ function NewUpstreamDialog({
                       setFieldErrors((prev) => clearErrorKeys(prev, ["name", "id"]));
                     }}
                   />
-                  {fieldErrors.name && (
-                    <span className="field-error" role="alert">
-                      {fieldErrors.name}
-                    </span>
-                  )}
-                </div>
-                <div className="field">
-                  <label htmlFor="new-upstream-id">ID</label>
+                </Field>
+                <Field label="ID" error={fieldErrors.id}>
                   <input
-                    id="new-upstream-id"
                     aria-label="ID"
                     placeholder={computedId}
                     value={idOverride}
@@ -1422,12 +1382,7 @@ function NewUpstreamDialog({
                       setFieldErrors((prev) => clearErrorKeys(prev, ["id"]));
                     }}
                   />
-                  {fieldErrors.id && (
-                    <span className="field-error" role="alert">
-                      {fieldErrors.id}
-                    </span>
-                  )}
-                </div>
+                </Field>
                 <PresetParamControls
                   preset={preset}
                   presets={presets}
@@ -1511,66 +1466,56 @@ export function LiveUpstreamsPage({
 
   return (
     <>
-      <div className="log-tools">
-        <ListSearch
-          label={"Search " + lowerLabel(pages.upstreams)}
-          value={search}
-          onChange={(e) => onSearchChange(e.target.value)}
-        />
-        <button type="button" className="action primary" onClick={() => setCreating(true)}>
-          <Plus size={14} /> New upstream
-        </button>
-      </div>
-      <PageReadNote query={upstreamsQuery} severity="critical" title="Could not load upstreams" />
-      <div className="grid-scroll">
-        <table aria-label="Upstreams" className="grid upstreams">
-          <thead>
-            <tr>
-              <th>Upstream</th>
-              <th>Endpoint</th>
-              <th className="col-secondary">Provider</th>
-              <th className="col-secondary">Source</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map((u) => {
-              const id = u.id ?? "";
-              const preset = parsePresetRef(u.preset);
-              let sourceText = "Custom";
-              if (u.owner) sourceText = `Group · ${escapeControl(u.owner)}`;
-              else if (preset) sourceText = `Preset · ${escapeControl(preset.id)}`;
-              return (
-                <tr
-                  key={id}
-                  aria-selected={selectedId === id || undefined}
-                  onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(id);
-                  }}
-                >
-                  <td>
-                    <a className="row-link" {...rowLink(id)}>
-                      <Server size={16} />
-                      <span>{escapeControl(u.name || id)}</span>
-                    </a>
-                  </td>
-                  <td>{formatEndpoint(u.protocol, u.ip, u.port)}</td>
-                  <td className="col-secondary">{u.operator ? escapeControl(u.operator) : "—"}</td>
-                  <td className="col-secondary">{sourceText}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        {upstreamsQuery.isPending && <Loading layout="list">Loading upstreams…</Loading>}
-        {!upstreamsQuery.isPending && !upstreamsQuery.error && visible.length === 0 && (
-          <p className="log-empty">
-            {upstreams.length > 0 ? "No matching upstreams." : "No upstreams configured."}
-          </p>
-        )}
-      </div>
-      <footer className="live-pager">
-        <ListCount pending={upstreamsQuery.isPending}>{liveListCount(visible.length, upstreams.length, "upstream", "upstreams")}</ListCount>
-      </footer>
+      <ListPage
+        label="Upstreams"
+        className="upstreams"
+        tools={
+          <>
+            <ListSearch
+              label={"Search " + lowerLabel(pages.upstreams)}
+              value={search}
+              onChange={(e) => onSearchChange(e.target.value)}
+            />
+            <button type="button" className="action primary" onClick={() => setCreating(true)}>
+              <Plus size={14} /> New upstream
+            </button>
+          </>
+        }
+        notes={<PageReadNote query={upstreamsQuery} severity="critical" title="Could not load upstreams" />}
+        columns={[
+          "Upstream",
+          "Endpoint",
+          { name: "Provider", className: "col-secondary" },
+          { name: "Source", className: "col-secondary" },
+        ]}
+        query={upstreamsQuery}
+        loading="Loading upstreams…"
+        empty={visible.length === 0 && (upstreams.length > 0 ? "No matching upstreams." : "No upstreams configured.")}
+        count={liveListCount(visible.length, upstreams.length, "upstream", "upstreams")}
+      >
+        {visible.map((u) => {
+          const id = u.id ?? "";
+          const preset = parsePresetRef(u.preset);
+          let sourceText = "Custom";
+          if (u.owner) sourceText = `Group · ${escapeControl(u.owner)}`;
+          else if (preset) sourceText = `Preset · ${escapeControl(preset.id)}`;
+          return (
+            <ListRow
+              key={id}
+              id={id}
+              selected={selectedId === id}
+              link={rowLink(id)}
+              select={selectRow}
+              icon={Server}
+              name={escapeControl(u.name || id)}
+            >
+              <td>{formatEndpoint(u.protocol, u.ip, u.port)}</td>
+              <td className="col-secondary">{u.operator ? escapeControl(u.operator) : "—"}</td>
+              <td className="col-secondary">{sourceText}</td>
+            </ListRow>
+          );
+        })}
+      </ListPage>
       <NewUpstreamDialog
         open={creating}
         onOpenChange={setCreating}
@@ -1883,13 +1828,6 @@ function buildGroupPayload(id: string, draft: GroupDraftState): Record<string, u
   return body;
 }
 
-function moveItem(items: string[], from: number, to: number): string[] {
-  const copy = [...items];
-  const [item] = copy.splice(from, 1);
-  if (item !== undefined) copy.splice(to, 0, item);
-  return copy;
-}
-
 function pruneExcludedSlots(
   exclude: string[],
   effective: Record<string, unknown>,
@@ -1957,42 +1895,6 @@ function mergeLiveGroupErrors(params: {
   return out;
 }
 
-type MembershipFocusTarget =
-  | { kind: "remove"; id: string }
-  | { kind: "moveUp"; id: string }
-  | { kind: "moveDown"; id: string }
-  | { kind: "add" };
-
-function focusButtonIfEnabled(el: HTMLElement | null | undefined): boolean {
-  if (!el || (el instanceof HTMLButtonElement && el.disabled)) return false;
-  el.focus();
-  return true;
-}
-
-function restoreMembershipFocus(
-  target: MembershipFocusTarget,
-  refs: {
-    moveUp: Map<string, HTMLButtonElement>;
-    moveDown: Map<string, HTMLButtonElement>;
-    remove: Map<string, HTMLButtonElement>;
-    addWrapper: HTMLDivElement | null;
-    container: HTMLDivElement | null;
-  },
-) {
-  const candidates: (HTMLElement | null | undefined)[] = [];
-  if (target.kind === "moveUp") {
-    candidates.push(refs.moveUp.get(target.id), refs.moveDown.get(target.id), refs.remove.get(target.id));
-  } else if (target.kind === "moveDown") {
-    candidates.push(refs.moveDown.get(target.id), refs.moveUp.get(target.id), refs.remove.get(target.id));
-  } else if (target.kind === "remove") {
-    candidates.push(refs.remove.get(target.id));
-  }
-  candidates.push(refs.addWrapper?.querySelector<HTMLElement>('[role="combobox"], button'), refs.container);
-  for (const candidate of candidates) {
-    if (focusButtonIfEnabled(candidate)) return;
-  }
-}
-
 function GroupMembershipControls({
   upstreams,
   activePresetCount,
@@ -2006,110 +1908,40 @@ function GroupMembershipControls({
   standaloneUpstreams: UpstreamDef[];
   onChangeUpstreams: (next: string[]) => void;
 }>) {
-  const membershipRef = useRef<HTMLDivElement | null>(null);
-  const addWrapperRef = useRef<HTMLDivElement | null>(null);
-  const removeBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
-  const moveUpBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
-  const moveDownBtnRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
-  const pendingFocusRef = useRef<MembershipFocusTarget | null>(null);
-
+  const { listRef, addRef, keepFocus } = useOrderedRows<HTMLDivElement>();
   const availableToAdd = standaloneUpstreams.filter((u) => u.id && !upstreams.includes(u.id));
-
-  useEffect(() => {
-    const target = pendingFocusRef.current;
-    if (!target) return;
-    pendingFocusRef.current = null;
-    restoreMembershipFocus(target, {
-      moveUp: moveUpBtnRefs.current,
-      moveDown: moveDownBtnRefs.current,
-      remove: removeBtnRefs.current,
-      addWrapper: addWrapperRef.current,
-      container: membershipRef.current,
-    });
-  }, [upstreams]);
-
-  function handleMove(id: string, from: number, to: number, direction: "up" | "down") {
-    const next = moveItem(upstreams, from, to);
-    if (direction === "up") {
-      pendingFocusRef.current = to === 0 ? { kind: "moveDown", id } : { kind: "moveUp", id };
-    } else {
-      pendingFocusRef.current = to === next.length - 1 ? { kind: "moveUp", id } : { kind: "moveDown", id };
-    }
-    onChangeUpstreams(next);
-  }
-
-  function handleRemove(id: string, index: number) {
-    const next = upstreams.filter((x) => x !== id);
-    const neighbor = next[index] ?? next[index - 1];
-    pendingFocusRef.current = neighbor ? { kind: "remove", id: neighbor } : { kind: "add" };
-    onChangeUpstreams(next);
-  }
 
   function handleAdd(id: string) {
     if (!id) return;
     if (availableToAdd.length <= 1) {
-      pendingFocusRef.current = { kind: "remove", id };
+      keepFocus("remove", upstreams.length);
     }
     onChangeUpstreams([...upstreams, id]);
   }
 
-  function setMapRef(map: Map<string, HTMLButtonElement>, key: string, el: HTMLButtonElement | null) {
-    if (el) map.set(key, el);
-    else map.delete(key);
-  }
-
   return (
-    <div ref={membershipRef} tabIndex={-1}>
+    <div ref={listRef} tabIndex={-1}>
       {upstreams.length === 0 ? (
         <p>No extra standalone upstreams added.</p>
       ) : (
         upstreams.map((id, i) => {
           const u = standaloneUpstreams.find((x) => x.id === id);
           return (
-            <div key={id} className="provider-order">
-              <span>
-                {effStrategy === "failover" ? `${activePresetCount + i + 1}. ` : ""}
-                {escapeControl(u?.name || id)}
-              </span>
-              {upstreams.length > 1 && (
-                <>
-                  <button
-                    ref={(el) => setMapRef(moveUpBtnRefs.current, id, el)}
-                    type="button"
-                    className="icon"
-                    aria-label={`Move ${u?.name || id} up`}
-                    disabled={i === 0}
-                    onClick={() => handleMove(id, i, i - 1, "up")}
-                  >
-                    <ArrowUp size={14} />
-                  </button>
-                  <button
-                    ref={(el) => setMapRef(moveDownBtnRefs.current, id, el)}
-                    type="button"
-                    className="icon"
-                    aria-label={`Move ${u?.name || id} down`}
-                    disabled={i === upstreams.length - 1}
-                    onClick={() => handleMove(id, i, i + 1, "down")}
-                  >
-                    <ArrowDown size={14} />
-                  </button>
-                </>
-              )}
-              <button
-                ref={(el) => setMapRef(removeBtnRefs.current, id, el)}
-                type="button"
-                className="icon"
-                aria-label={`Remove ${u?.name || id}`}
-                onClick={() => handleRemove(id, i)}
-              >
-                <X size={14} />
-              </button>
-            </div>
+            <OrderedRow
+              key={id}
+              name={u?.name || id}
+              position={effStrategy === "failover" ? activePresetCount + i + 1 : undefined}
+              index={i}
+              total={upstreams.length}
+              keepFocus={keepFocus}
+              onMove={(step) => onChangeUpstreams(moved(upstreams, i, step))}
+              onRemove={() => onChangeUpstreams(upstreams.filter((x) => x !== id))}
+            />
           );
         })
       )}
       {availableToAdd.length > 0 && (
-        <div ref={addWrapperRef}>
+        <div ref={addRef}>
           <Choice
             label="Add upstream"
             inherited="Add standalone upstream…"
@@ -2285,11 +2117,7 @@ function GroupEditorFields({
           standaloneUpstreams={standaloneUpstreams}
           onChangeUpstreams={(next) => onChange({ upstreams: next })}
         />
-        {fieldErrors.upstreams && (
-          <span className="field-error" role="alert">
-            {fieldErrors.upstreams}
-          </span>
-        )}
+        <FieldError message={fieldErrors.upstreams} />
       </Section>
 
       <InheritedField
@@ -2353,11 +2181,7 @@ function GroupEditorFields({
           onChange={(v) => onChange({ proxy: v || null })}
         />
       </InheritedField>
-      {fieldErrors.proxy && (
-        <span className="field-error" role="alert">
-          {fieldErrors.proxy}
-        </span>
-      )}
+      <FieldError message={fieldErrors.proxy} />
       {routeErrors.length > 0 && (
         <div role="alert">
           <Note severity="critical" title="Invalid route">
@@ -2740,21 +2564,14 @@ function GroupSettingsForm({
       }
     >
       <Section title="Upstream group settings">
-        <div className="field">
-          <label htmlFor="group-name">Name</label>
+        <Field label="Name" error={fieldErrors.name}>
           <input
-            id="group-name"
             aria-label="Name"
             required
             value={draft.name}
             onChange={(e) => updateDraft({ name: e.target.value })}
           />
-          {fieldErrors.name && (
-            <span className="field-error" role="alert">
-              {fieldErrors.name}
-            </span>
-          )}
-        </div>
+        </Field>
         <GroupEditorFields
           draft={draft}
           saved={initialDraft}
@@ -2838,7 +2655,6 @@ export function UpstreamGroupCreateForm({
   onCancel: () => void;
 }>) {
   const { notify } = useLiveSession();
-  const fieldPrefix = useId();
   const submittingRef = useRef(false);
   const [submitting, setSubmitting] = useState(false);
   const coreRequired = Boolean(requirements?.encrypted || requirements?.lookup || requirements?.requireCore);
@@ -3043,10 +2859,8 @@ export function UpstreamGroupCreateForm({
   return (
     <form className={formClassName} data-unsaved={dirty || undefined} noValidate onSubmit={(e) => void handleSubmit(e)}>
       <SavingFields saving={submitting}>
-        <div className="field">
-          <label htmlFor={`${fieldPrefix}-name`}>Name</label>
+        <Field label="Name" error={fieldErrors.name}>
           <input
-            id={`${fieldPrefix}-name`}
             aria-label="Name"
             required
             placeholder="e.g. Quad9 encrypted"
@@ -3057,16 +2871,9 @@ export function UpstreamGroupCreateForm({
               setDraft((prev) => ({ ...prev, name: e.target.value }));
             }}
           />
-          {fieldErrors.name && (
-            <span className="field-error" role="alert">
-              {fieldErrors.name}
-            </span>
-          )}
-        </div>
-        <div className="field">
-          <label htmlFor={`${fieldPrefix}-id`}>ID</label>
+        </Field>
+        <Field label="ID" error={fieldErrors.id}>
           <input
-            id={`${fieldPrefix}-id`}
             aria-label="ID"
             placeholder={computedId}
             value={idOverride}
@@ -3076,12 +2883,7 @@ export function UpstreamGroupCreateForm({
               setFieldErrors((prev) => clearErrorKeys(prev, ["id"]));
             }}
           />
-          {fieldErrors.id && (
-            <span className="field-error" role="alert">
-              {fieldErrors.id}
-            </span>
-          )}
-        </div>
+        </Field>
         <GroupEditorFields
           draft={draft}
           effective={effective}
@@ -3270,69 +3072,59 @@ export function LiveUpstreamGroupsPage({
 
   return (
     <>
-      <div className="log-tools">
-        <ListSearch
-          label={"Search " + lowerLabel(pages.groups)}
-          value={search}
-          onChange={(e) => onSearchChange(e.target.value)}
-        />
-        <button type="button" className="action primary" onClick={() => setCreating(true)}>
-          <Plus size={14} /> New upstream group
-        </button>
-      </div>
-      <PageReadNote query={groupsQuery} severity="critical" title="Could not load upstream groups" />
-      <div className="grid-scroll">
-        <table aria-label="Upstream groups" className="grid groups">
-          <thead>
-            <tr>
-              <th>Group</th>
-              <th>Members</th>
-              <th className="col-secondary">Strategy</th>
-              <th className="col-secondary">Route</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map((g) => {
-              const id = g.id ?? "";
-              const proxy = proxies.find((p) => p.id === g.proxy);
-              const kind = groupTransport(g.upstreams ?? [], upstreams);
-              const routeLabel = g.proxy
-                ? `Via ${escapeControl(proxy?.name || proxy?.id || g.proxy)}`
-                : "Direct";
-              return (
-                <tr
-                  key={id}
-                  aria-selected={selectedId === id || undefined}
-                  onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(id);
-                  }}
-                >
-                  <td>
-                    <a className="row-link" {...rowLink(id)}>
-                      <Globe size={16} />
-                      <span>{escapeControl(g.name || id)}</span>
-                    </a>
-                  </td>
-                  <td>
-                    {fmt(g.upstreams?.length ?? 0)} ({kind})
-                  </td>
-                  <td className="col-secondary">{strategyLabel(g.strategy)}</td>
-                  <td className="col-secondary">{routeLabel}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        {groupsQuery.isPending && <Loading layout="list">Loading upstream groups…</Loading>}
-        {!groupsQuery.isPending && !groupsQuery.error && visible.length === 0 && (
-          <p className="log-empty">
-            {groups.length > 0 ? "No matching upstream groups." : "No upstream groups configured."}
-          </p>
-        )}
-      </div>
-      <footer className="live-pager">
-        <ListCount pending={groupsQuery.isPending}>{liveListCount(visible.length, groups.length, "group", "groups")}</ListCount>
-      </footer>
+      <ListPage
+        label="Upstream groups"
+        className="groups"
+        tools={
+          <>
+            <ListSearch
+              label={"Search " + lowerLabel(pages.groups)}
+              value={search}
+              onChange={(e) => onSearchChange(e.target.value)}
+            />
+            <button type="button" className="action primary" onClick={() => setCreating(true)}>
+              <Plus size={14} /> New upstream group
+            </button>
+          </>
+        }
+        notes={<PageReadNote query={groupsQuery} severity="critical" title="Could not load upstream groups" />}
+        columns={[
+          "Group",
+          "Members",
+          { name: "Strategy", className: "col-secondary" },
+          { name: "Route", className: "col-secondary" },
+        ]}
+        query={groupsQuery}
+        loading="Loading upstream groups…"
+        empty={visible.length === 0 && (groups.length > 0 ? "No matching upstream groups." : "No upstream groups configured.")}
+        count={liveListCount(visible.length, groups.length, "group", "groups")}
+      >
+        {visible.map((g) => {
+          const id = g.id ?? "";
+          const proxy = proxies.find((p) => p.id === g.proxy);
+          const kind = groupTransport(g.upstreams ?? [], upstreams);
+          const routeLabel = g.proxy
+            ? `Via ${escapeControl(proxy?.name || proxy?.id || g.proxy)}`
+            : "Direct";
+          return (
+            <ListRow
+              key={id}
+              id={id}
+              selected={selectedId === id}
+              link={rowLink(id)}
+              select={selectRow}
+              icon={Globe}
+              name={escapeControl(g.name || id)}
+            >
+              <td>
+                {fmt(g.upstreams?.length ?? 0)} ({kind})
+              </td>
+              <td className="col-secondary">{strategyLabel(g.strategy)}</td>
+              <td className="col-secondary">{routeLabel}</td>
+            </ListRow>
+          );
+        })}
+      </ListPage>
       <NewUpstreamGroupDialog
         open={creating}
         onOpenChange={setCreating}

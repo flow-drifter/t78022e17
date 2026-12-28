@@ -67,9 +67,11 @@ import {
 } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { Field } from "./field";
 import { InspectorShell } from "./inspector-shell";
-import { ListCount, Loading } from "./loading";
-import { liveListCount, shouldSelectLiveRow } from "./helpers";
+import { ListPage, ListRow } from "./list-page";
+import { Loading } from "./loading";
+import { liveListCount } from "./helpers";
 import { isIntentChangedError } from "./intent-conflict";
 import {
   additionalBindingsOf,
@@ -104,7 +106,6 @@ import { profileChoice } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { PageReadNote, ReadErrorNote } from "./read-note";
 import { EntityConflictBanner } from "./references";
-import { sortAriaValue, SortIcon } from "./sorting";
 import { unifiClientRowId } from "./unifi-identity";
 import { mapWriteError } from "./write-feedback";
 
@@ -171,30 +172,13 @@ function bindingChangesFingerprint(
   return JSON.stringify({ generation, saved, del, upsert });
 }
 
-function SortableHeader({
-  column,
-  label,
-  sort,
-  onSort,
-}: Readonly<{
-  column: NetworkSortColumn;
-  label: string;
-  sort: NetworkSortState;
-  onSort: (col: NetworkSortColumn) => void;
-}>) {
-  const active = sort.column === column;
-  return (
-    <th
-      aria-sort={sortAriaValue(active, sort.desc)}
-      className={column === "network" || column === "gateway" ? undefined : "col-secondary"}
-    >
-      <button type="button" onClick={() => onSort(column)}>
-        {label}
-        <SortIcon active={active} desc={sort.desc} />
-      </button>
-    </th>
-  );
-}
+const NETWORK_COLUMNS: readonly { column: NetworkSortColumn; name: string; className?: string }[] = [
+  { column: "network", name: "Network" },
+  { column: "gateway", name: "Gateway" },
+  { column: "profile", name: "Default profile", className: "col-secondary" },
+  { column: "firewall", name: "Firewall", className: "col-secondary" },
+  { column: "redirect", name: "Redirect", className: "col-secondary" },
+];
 
 function tableProfileText(
   profiles: readonly ProfileDef[],
@@ -238,33 +222,31 @@ function NetworksTableRow({
   const firewallText = displayedFirewallText(row.policyRow, policyState);
 
   return (
-    <tr
-      aria-selected={selected || undefined}
-      onClick={(event) => {
-        if (shouldSelectLiveRow(event)) selectRow(row.key);
-      }}
+    <ListRow
+      id={row.key}
+      selected={selected}
+      link={rowLink(row.key)}
+      select={selectRow}
+      icon={Network}
+      name={
+        <span>
+          {escapeControl(row.name)}
+          {row.network?.vlan != null ? ` · VLAN ${row.network.vlan}` : ""}
+          {row.renamed && (
+            <>
+              {" "}
+              <State tone="gray">Renamed</State>
+            </>
+          )}
+          {(row.gatewayRemoved || row.networkAbsent) && (
+            <>
+              {" "}
+              <State tone="amber">{row.gatewayRemoved ? "Gateway removed" : "Not in inventory"}</State>
+            </>
+          )}
+        </span>
+      }
     >
-      <td>
-        <a className="row-link" {...rowLink(row.key)}>
-          <Network size={16} />
-          <span>
-            {escapeControl(row.name)}
-            {row.network?.vlan != null ? ` · VLAN ${row.network.vlan}` : ""}
-            {row.renamed && (
-              <>
-                {" "}
-                <State tone="gray">Renamed</State>
-              </>
-            )}
-            {(row.gatewayRemoved || row.networkAbsent) && (
-              <>
-                {" "}
-                <State tone="amber">{row.gatewayRemoved ? "Gateway removed" : "Not in inventory"}</State>
-              </>
-            )}
-          </span>
-        </a>
-      </td>
       <td>
         {escapeControl(row.gatewayLabel)}
         {row.gatewayRemoved && (
@@ -288,7 +270,7 @@ function NetworksTableRow({
       <td className="col-secondary">
         <State tone={protection.tone}>{protection.label}</State>
       </td>
-    </tr>
+    </ListRow>
   );
 }
 
@@ -458,106 +440,108 @@ export function LiveNetworksPage({
   const anyHardError = Boolean(networksQuery.error) && allRows.length === 0;
 
   return (
-    <>
-      <div className="log-tools">
-        <ListSearch
-          label={"Search " + lowerLabel(pages.networks)}
-          value={search}
-          onChange={(e) => onSearchChange(e.target.value)}
-        />
-        <fieldset className="segments" aria-label="Filter networks by state">
-          {[
-            { value: "", label: "All" },
-            { value: "assigned", label: "Assigned" },
-            { value: "unassigned", label: "Unassigned" },
-            { value: "attention", label: "Needs attention" },
-          ].map((opt) => (
-            <button
-              key={opt.value || "all"}
-              type="button"
-              aria-pressed={stateFilter === opt.value}
-              onClick={() => setFilter("state", opt.value)}
-            >
-              {opt.label}
-            </button>
-          ))}
-        </fieldset>
-        {gatewayOptions.length > 2 && (
-          <Choice
-            label="Gateway filter"
-            value={edgeFilter}
-            options={gatewayOptions}
-            onChange={(v) => setFilter("edge", v)}
+    <ListPage
+      label="Networks"
+      className="networks"
+      tools={
+        <>
+          <ListSearch
+            label={"Search " + lowerLabel(pages.networks)}
+            value={search}
+            onChange={(e) => onSearchChange(e.target.value)}
           />
-        )}
-        {profileFilterOptions.length > 2 && (
-          <Choice
-            label="Profile filter"
-            value={profileFilter}
-            options={profileFilterOptions}
-            onChange={(v) => setFilter("profile", v)}
-          />
-        )}
-      </div>
-
-      <PageReadNote
-        query={networksQuery}
-        title={networksQuery.data !== undefined ? "Showing last loaded networks" : "Could not load networks"}
-        prefix={networksQuery.data !== undefined ? "Could not refresh networks: " : undefined}
-      />
-      <PageReadNote
-        query={bindingsQuery}
-        title={bindingsQuery.data !== undefined ? "Showing last loaded network assignments" : "Could not load network assignments"}
-        prefix={bindingsQuery.data !== undefined ? "Could not refresh network assignments: " : undefined}
-      />
-      <PageReadNote
-        query={policiesQuery}
-        title={policiesQuery.data !== undefined ? "Showing last loaded network policies" : "Could not load network policies"}
-        prefix={policiesQuery.data !== undefined ? "Could not refresh network policies: " : undefined}
-      />
-
-      <div className="grid-scroll">
-        <table aria-label="Networks" className="grid networks">
-          <thead>
-            <tr>
-              <SortableHeader column="network" label="Network" sort={sort} onSort={toggleSort} />
-              <SortableHeader column="gateway" label="Gateway" sort={sort} onSort={toggleSort} />
-              <SortableHeader column="profile" label="Default profile" sort={sort} onSort={toggleSort} />
-              <SortableHeader column="firewall" label="Firewall" sort={sort} onSort={toggleSort} />
-              <SortableHeader column="redirect" label="Redirect" sort={sort} onSort={toggleSort} />
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map((row) => (
-              <NetworksTableRow
-                key={row.key}
-                row={row}
-                selected={selectedId === row.key}
-                profiles={profiles}
-                bindingsPending={bindingsQuery.isPending}
-                bindingsError={Boolean(bindingsQuery.error)}
-                bindingsHasData={bindingsQuery.data !== undefined}
-                policyState={policyState}
-                protection={protections.get(row.key) ?? protectionOf(row)}
-                rowLink={rowLink}
-                selectRow={selectRow}
-              />
+          <fieldset className="segments" aria-label="Filter networks by state">
+            {[
+              { value: "", label: "All" },
+              { value: "assigned", label: "Assigned" },
+              { value: "unassigned", label: "Unassigned" },
+              { value: "attention", label: "Needs attention" },
+            ].map((opt) => (
+              <button
+                key={opt.value || "all"}
+                type="button"
+                aria-pressed={stateFilter === opt.value}
+                onClick={() => setFilter("state", opt.value)}
+              >
+                {opt.label}
+              </button>
             ))}
-          </tbody>
-        </table>
-        {initialLoading && <Loading layout="list">Loading networks…</Loading>}
-        {!initialLoading && !anyHardError && visible.length === 0 && (
-          <p className="log-empty">
-            {allRows.length === 0
-              ? "No UniFi networks reported yet. Connect a UniFi controller on a gateway."
-              : "No matching networks."}
-          </p>
-        )}
-      </div>
-      <footer className="live-pager">
-        <ListCount pending={initialLoading}>{liveListCount(visible.length, allRows.length, "network", "networks")}</ListCount>
-      </footer>
-    </>
+          </fieldset>
+          {gatewayOptions.length > 2 && (
+            <Choice
+              label="Gateway filter"
+              value={edgeFilter}
+              options={gatewayOptions}
+              onChange={(v) => setFilter("edge", v)}
+            />
+          )}
+          {profileFilterOptions.length > 2 && (
+            <Choice
+              label="Profile filter"
+              value={profileFilter}
+              options={profileFilterOptions}
+              onChange={(v) => setFilter("profile", v)}
+            />
+          )}
+        </>
+      }
+      notes={
+        <>
+          <PageReadNote
+            query={networksQuery}
+            title={networksQuery.data !== undefined ? "Showing last loaded networks" : "Could not load networks"}
+            prefix={networksQuery.data !== undefined ? "Could not refresh networks: " : undefined}
+          />
+          <PageReadNote
+            query={bindingsQuery}
+            title={
+              bindingsQuery.data !== undefined
+                ? "Showing last loaded network assignments"
+                : "Could not load network assignments"
+            }
+            prefix={bindingsQuery.data !== undefined ? "Could not refresh network assignments: " : undefined}
+          />
+          <PageReadNote
+            query={policiesQuery}
+            title={
+              policiesQuery.data !== undefined
+                ? "Showing last loaded network policies"
+                : "Could not load network policies"
+            }
+            prefix={policiesQuery.data !== undefined ? "Could not refresh network policies: " : undefined}
+          />
+        </>
+      }
+      columns={NETWORK_COLUMNS.map(({ column, ...rest }) => ({
+        ...rest,
+        sort: { active: sort.column === column, desc: sort.desc, toggle: () => toggleSort(column) },
+      }))}
+      query={{ isPending: initialLoading, error: anyHardError }}
+      loading="Loading networks…"
+      empty={
+        visible.length === 0 &&
+        (allRows.length === 0
+          ? "No UniFi networks reported yet. Connect a UniFi controller on a gateway."
+          : "No matching networks.")
+      }
+      count={liveListCount(visible.length, allRows.length, "network", "networks")}
+    >
+      {visible.map((row) => (
+        <NetworksTableRow
+          key={row.key}
+          row={row}
+          selected={selectedId === row.key}
+          profiles={profiles}
+          bindingsPending={bindingsQuery.isPending}
+          bindingsError={Boolean(bindingsQuery.error)}
+          bindingsHasData={bindingsQuery.data !== undefined}
+          policyState={policyState}
+          protection={protections.get(row.key) ?? protectionOf(row)}
+          rowLink={rowLink}
+          selectRow={selectRow}
+        />
+      ))}
+    </ListPage>
   );
 }
 
@@ -1178,8 +1162,7 @@ function NetworkAdditionalProfiles({
 
   if (!choices.length) return null;
   return (
-    <div className="field">
-      <span>{label}</span>
+    <Field label={label}>
       {orphaned && (
         <p>
           These additional profiles are inactive until a default profile is assigned. Deselect a profile to remove it,
@@ -1194,7 +1177,7 @@ function NetworkAdditionalProfiles({
         // Keep the hidden selection in the draft in case the default change is undone.
         onChange={(ids) => onChange(draftAdditional.includes(draftPrimary) ? [...ids, draftPrimary] : ids)}
       />
-    </div>
+    </Field>
   );
 }
 
@@ -1488,8 +1471,7 @@ function NetworkAssignmentEditor({
         )}
         {profilesStatus === "pending" && <Loading layout="text" data-settings-loading="true">Loading profiles…</Loading>}
         <SavingFields saving={saveMutation.isPending}>
-          <div className="field">
-            Default profile
+          <Field label="Default profile">
             <Choice
               label="Default profile"
               value={draftPrimary}
@@ -1502,7 +1484,7 @@ function NetworkAssignmentEditor({
                 editDraft(v, v || primary ? draftAdditional : []);
               }}
             />
-          </div>
+          </Field>
 
           <NetworkAssignmentImpactHelp
             draftPrimary={draftPrimary}
@@ -1871,8 +1853,7 @@ function NetworkPolicyEditor({
         submit={needsReconfirm ? "Save and confirm policy" : "Save policy"}
       >
         <fieldset disabled={!canFullEdit}>
-          <div className="field">
-            Destination firewall
+          <Field label="Destination firewall">
             <Choice
               label="Destination firewall"
               value={destination}
@@ -1881,7 +1862,7 @@ function NetworkPolicyEditor({
               onChange={(v) => patchDraft({ destination: v === "enforce" || v === "monitor" ? v : "off" })}
             />
             {policyRow.enforce_warning && <small>{policyRow.enforce_warning}</small>}
-          </div>
+          </Field>
           {destination !== "off" && (
             <>
               <Toggle
@@ -1891,8 +1872,7 @@ function NetworkPolicyEditor({
               />
               {addEntries ? (
                 <>
-                  <div className="field">
-                    Scope
+                  <Field label="Scope">
                     <Choice
                       label="Firewall scope"
                       value={granularity}
@@ -1905,7 +1885,7 @@ function NetworkPolicyEditor({
                         ? "Shared across all devices on this gateway: any device can reach an address once one device resolves it."
                         : "Limits access to the requesting device’s known addresses."}
                     </small>
-                  </div>
+                  </Field>
                   {destination === "enforce" && (
                     <>
                       <Toggle
@@ -1916,8 +1896,7 @@ function NetworkPolicyEditor({
                       {confirmBeforeAnswer ? (
                         <p>Returns SERVFAIL if any address cannot be confirmed, including when the set is full.</p>
                       ) : (
-                        <div className="field">
-                          When set is full
+                        <Field label="When set is full">
                           <Choice
                             label="When set is full"
                             value={onFull}
@@ -1925,7 +1904,7 @@ function NetworkPolicyEditor({
                             options={options(FW_ON_FULL)}
                             onChange={(v) => patchDraft({ on_full: v === "servfail" ? "servfail" : "reply_anyway" })}
                           />
-                        </div>
+                        </Field>
                       )}
                     </>
                   )}

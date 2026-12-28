@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowUpRight, Layers, Radar, RefreshCw } from "lucide-react";
+import { AlertTriangle, Layers, Radar, RefreshCw } from "lucide-react";
 import { useFlushEdgeCache } from "@/api/queries/edges";
 import type { ActivationFailure, Alert, EdgeStatusView } from "@/api/types";
 import {
@@ -24,7 +24,7 @@ import {
 } from "@/features/edges/rollout";
 import { REQUEST_RETIRED, alertKindLabel, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Action, FactList, LinkRow, Note, QuickActions, Section, State, type FactRow } from "../../console/primitives";
+import { Action, FactList, HeaderLink, LinkRow, Note, QuickActions, Section, State, type FactRow } from "../../console/primitives";
 import { diagEdgeRouteId, fmt, type Go } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
@@ -305,9 +305,7 @@ function RecoveryUnavailableNote({
   const triesSuffix = recovery.tries == null ? "" : ` Recorded attempts: ${fmt(recovery.tries)}.`;
   const alertAction =
     recovery.alertId == null ? undefined : (
-      <a className="text-link" {...go.link("alerts", String(recovery.alertId))}>
-        Open alert <ArrowUpRight size={14} />
-      </a>
+      <HeaderLink label="Open alert" link={go.link("alerts", String(recovery.alertId))} />
     );
   return (
     <Note severity="critical" title="Recovery unavailable" action={alertAction}>
@@ -448,9 +446,7 @@ export function EdgeStatusAndRolloutSections({
       <Section
         title="Status"
         action={
-          <a className="text-link" {...go.link("diagnostics", online ? diagEdgeRouteId(edgeId) : "core", online ? "" : edgeId)}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink label="View logs" link={go.link("diagnostics", online ? diagEdgeRouteId(edgeId) : "core", online ? "" : edgeId)} />
         }
       >
         <FactList rows={statusRows} />
@@ -627,9 +623,7 @@ export function EdgeConditionsAndAlertsSection({
                 }
                 action={
                   matchedAlert ? (
-                    <a className="text-link" {...go.link("alerts", String(matchedAlert.id))}>
-                      Open alert #{matchedAlert.id} <ArrowUpRight size={14} />
-                    </a>
+                    <HeaderLink label={`Open alert #${matchedAlert.id}`} link={go.link("alerts", String(matchedAlert.id))} />
                   ) : undefined
                 }
               >
@@ -651,12 +645,7 @@ export function EdgeConditionsAndAlertsSection({
         <Section
           title={`Recorded open alerts (${fmt(unlinkedAlerts.length)})`}
           action={unlinkedAlerts.length > ALERT_PREVIEW_SIZE && (
-            <a
-              className="text-link"
-              {...go.link("alerts", undefined, "", undefined, undefined, { state: "open", edge: edgeId })}
-            >
-              All gateway alerts <ArrowUpRight size={14} />
-            </a>
+            <HeaderLink label="All gateway alerts" link={go.link("alerts", undefined, "", undefined, undefined, { state: "open", edge: edgeId })} />
           )}
         >
           <p>Recorded by Core as alert evidence, separate from the gateway’s current heartbeat conditions.</p>

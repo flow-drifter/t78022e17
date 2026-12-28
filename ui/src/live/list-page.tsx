@@ -1,10 +1,36 @@
-import type { ReactNode } from "react";
+import { isValidElement, type ReactElement, type ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import type { LinkProps } from "../../console/routes";
 import { shouldSelectLiveRow } from "./helpers";
 import { ListCount, Loading } from "./loading";
+import { sortAriaValue, SortIcon } from "./sorting";
 
-export type ListColumn = string | { name: string; label?: ReactNode; className?: string };
+export type ListColumn =
+  | string
+  | {
+      name: string;
+      label?: ReactNode;
+      className?: string;
+      /** For a column that sorts the list. */
+      sort?: { active: boolean; desc: boolean; toggle: () => void };
+    };
+
+function ColumnHeader({ column }: Readonly<{ column: Exclude<ListColumn, string> }>) {
+  const { sort } = column;
+  const label = column.label ?? column.name;
+  return (
+    <th className={column.className} aria-sort={sort && sortAriaValue(sort.active, sort.desc)}>
+      {sort ? (
+        <button type="button" onClick={sort.toggle}>
+          {label}
+          <SortIcon active={sort.active} desc={sort.desc} />
+        </button>
+      ) : (
+        label
+      )}
+    </th>
+  );
+}
 
 /** The parts every list page shares: tools, notices, table, loading and empty states, count. */
 export function ListPage({
@@ -17,6 +43,7 @@ export function ListPage({
   loading,
   empty,
   count,
+  countPending = query.isPending,
   more,
   children,
 }: Readonly<{
@@ -31,6 +58,8 @@ export function ListPage({
   /** What to say without rows. Leave it out while there are rows. */
   empty?: ReactNode;
   count: ReactNode;
+  /** When the count needs more than the rows do. */
+  countPending?: boolean;
   /** Beside the count, such as Load more. */
   more?: ReactNode;
   children: ReactNode;
@@ -47,9 +76,7 @@ export function ListPage({
                 typeof column === "string" ? (
                   <th key={column}>{column}</th>
                 ) : (
-                  <th key={column.name} className={column.className}>
-                    {column.label ?? column.name}
-                  </th>
+                  <ColumnHeader key={column.name} column={column} />
                 ),
               )}
             </tr>
@@ -60,7 +87,7 @@ export function ListPage({
         {!query.isPending && !query.error && empty && <p className="log-empty">{empty}</p>}
       </div>
       <footer className="live-pager">
-        <ListCount pending={query.isPending}>{count}</ListCount>
+        <ListCount pending={countPending}>{count}</ListCount>
         {more}
       </footer>
     </>
@@ -73,7 +100,7 @@ export function ListRow({
   selected,
   link,
   select,
-  icon: Icon,
+  icon,
   name,
   children,
 }: Readonly<{
@@ -81,10 +108,11 @@ export function ListRow({
   selected: boolean;
   link: LinkProps;
   select: (id: string) => void;
-  icon: LucideIcon;
+  icon: LucideIcon | ReactElement;
   name: ReactNode;
   children: ReactNode;
 }>) {
+  const Icon = isValidElement(icon) ? undefined : (icon);
   return (
     <tr
       aria-selected={selected || undefined}
@@ -94,7 +122,7 @@ export function ListRow({
     >
       <td>
         <a className="row-link" {...link}>
-          <Icon size={16} />
+          {Icon ? <Icon size={16} /> : (icon as ReactElement)}
           {typeof name === "string" ? <span>{name}</span> : name}
         </a>
       </td>

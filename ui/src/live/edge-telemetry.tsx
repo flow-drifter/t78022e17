@@ -1,5 +1,4 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { ArrowUpRight } from "lucide-react";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEntities } from "@/api/queries/entities";
 import { useMetricsRange } from "@/api/queries/metrics";
@@ -16,7 +15,7 @@ import { DECISION, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { ChartBars, expiredChartPoints, type ChartPart, type ChartPoint } from "../../console/charts";
-import { FactList, LinkRow, Note, Section, State } from "../../console/primitives";
+import { FactList, HeaderLink, LinkRow, Note, Section, State } from "../../console/primitives";
 import { EdgePerformanceView } from "../../console/resource-charts";
 import { cleanLiveFilters, fmt, names, type Go, type LiveFilters } from "../../console/routes";
 import { useListPage } from "../../console/table";
@@ -581,9 +580,7 @@ export function LiveEdgeActivity({
           <span className="row">
             <small>{rangeLabel(range)}</small>
             {queriesFilters && (
-              <a className="text-link" {...go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)}>
-                Open in Queries <ArrowUpRight size={14} />
-              </a>
+              <HeaderLink label="Open in Queries" link={go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)} />
             )}
           </span>
         }

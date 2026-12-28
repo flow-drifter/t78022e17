@@ -3,7 +3,7 @@ import { escapeControl } from "./text";
 
 const DOMAIN_TOKEN = /(?<![\w-])[\w-]+(?:\.[\w-]+)+/g;
 
-function normalizeDomain(value: string): string {
+export function normalizeDomain(value: string): string {
   return value.trim().toLowerCase().replace(/\.$/, "");
 }
 

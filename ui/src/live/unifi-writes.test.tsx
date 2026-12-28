@@ -255,6 +255,71 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     expect(screen.getByLabelText("UniFi client alias")).toBeDisabled();
   });
 
+  it.each([
+    { kind: "client", path: "/clients/e1%7Cc1", name: "Family tablet", field: "UniFi client alias", op: "rename_client", mac: "aa:bb:cc:dd:ee:10" },
+    { kind: "device", path: "/unifi/dev%3Ae1%3Aap-1", name: "Hallway AP", field: "UniFi device name", op: "rename_device", mac: "aa:bb:cc:dd:ee:20" },
+  ])("queues a $kind rename from the title once and shows it in Settings", async ({ path, name, field, op, mac }) => {
+    let writes: WriteView[] = [];
+    let answer: "refuse" | "accept" = "refuse";
+    const api = mockApi([
+      ...makeClientBaseRoutes({ getClients: () => [makeClient()], getEdgeStatus: () => makeEdgeStatus(), getWrites: () => writes }),
+      { method: "GET", path: "/unifi/devices", body: [makeDevice()] },
+      {
+        method: "POST",
+        path: "/unifi/writes",
+        refuses: true,
+        body: (c: Call) => {
+          if (answer === "refuse") return reply(409, { error: { code: "controller_changed", message: "The controller changed." } });
+          const receipt = makeWriteReceipt("w-1", c.body as Parameters<typeof makeWriteReceipt>[1]);
+          writes = [receipt];
+          return reply(202, receipt);
+        },
+      },
+    ]);
+    const { qc } = renderLive(path);
+    const details = await screen.findByRole("complementary", { name: "Details" });
+    const renameButton = () => within(details).queryByRole("button", { name: `Rename ${name}` });
+    await waitFor(() => expect(renameButton()).toBeInTheDocument());
+
+    // A refused rename keeps the text, and leaves the Settings field as it was.
+    fireEvent.click(renameButton()!);
+    const title = within(details).getByRole("textbox", { name: "Rename" });
+    fireEvent.change(title, { target: { value: "Study" } });
+    fireEvent.keyDown(title, { key: "Enter" });
+    expect(await within(details).findByText(/controller changed/i)).toBeInTheDocument();
+    expect(title).toHaveValue("Study");
+    const input = within(panel("Settings")).getByLabelText(field);
+    expect(input).toHaveValue(name);
+    expect(input).toBeEnabled();
+
+    // Queued: Settings shows it, and neither place takes another until the controller is done.
+    answer = "accept";
+    fireEvent.keyDown(title, { key: "Enter" });
+    fireEvent.blur(title);
+    expect(await screen.findByText(/^UniFi (client|device) rename queued$/)).toBeInTheDocument();
+    expect(screen.queryByText("Renamed to Study")).not.toBeInTheDocument();
+    expect(within(panel("Settings")).getByText("Queued for gateway")).toBeInTheDocument();
+    expect(input).toHaveValue("Study");
+    expect(input).toBeDisabled();
+    fireEvent.click(within(details).getByRole("button", { name: /^Rename / }));
+    expect(within(details).getByText("A rename request is already waiting on the UniFi controller.")).toBeInTheDocument();
+    expect(within(details).queryByRole("textbox", { name: "Rename" })).not.toBeInTheDocument();
+    expect(within(details).getAllByText(name).length).toBeGreaterThan(0);
+    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/unifi/writes").map((c) => c.body)).toEqual(
+      [1, 2].map(() => ({ edge: "e1", generation: "g1", op: { [op]: { mac, name: "Study" } } })),
+    );
+
+    // The write fails: both places can rename again.
+    writes = [{ ...writes[0]!, state: "failed", error: { code: "timeout", detail: "The controller did not answer." } }];
+    await qc.invalidateQueries({ queryKey: ["unifi", "writes"] });
+    await waitFor(() => expect(renameButton()).toBeInTheDocument());
+    expect(input).toBeEnabled();
+
+    // With the kept text unsaved in Settings, the title waits for it.
+    fireEvent.click(renameButton()!);
+    expect(within(details).getByText("Save or cancel your changes first.")).toBeInTheDocument();
+  });
+
   it("distinguishes expired and rejected device writes, isolates gateways, renames devices, and ignores stale pre-POST 200-write lists", async () => {
     const apDevice = makeDevice();
     const olderWrites: WriteView[] = Array.from({ length: 198 }, (_, i): WriteView => ({

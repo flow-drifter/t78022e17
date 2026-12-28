@@ -2,7 +2,7 @@ import type { BundleDef, LookupProviderDef, ProfileDef, ResolvedView } from "@/a
 import { parseCoreDuration } from "@/lib/duration";
 import { formatNumber } from "@/lib/format";
 import { isDnsLabel, isProfileId, profileIdFromName } from "@/lib/ids";
-import { deepEqual } from "@/lib/merge";
+import { deepEqual, isPlainObject } from "@/lib/merge";
 import { schemaDefault } from "@/lib/provenance";
 import { BLOCK_RESPONSE, CATEGORY, LOOKUP_TIMING, PRIVATE_REVERSE, PROFILE_COLOUR, QUERY_LOG, RESPONSE_CHECKS, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -95,7 +95,6 @@ export function overrideKey(path: string): string | null {
   return path;
 }
 
-const isPlainObject = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 
 /** The paths a stored intent sets (core's `stored`), in the form's terms: a leaf whole, managed fields left out. */
 export function overridesOf(stored: unknown): string[] {

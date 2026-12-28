@@ -1,5 +1,4 @@
 import { Fragment, useMemo, type ReactNode } from "react";
-import { ArrowDown, ArrowUp, Trash2 } from "lucide-react";
 import type {
   BundleDef,
   EdgeView,
@@ -11,7 +10,10 @@ import type {
   UpstreamDef,
   UpstreamGroupDef,
 } from "@/api/types";
+import { Field } from "./field";
+import { FieldError } from "./field-error";
 import { Loading } from "./loading";
+import { OrderedRow, useOrderedRows, type KeepFocus } from "./ordered-row";
 import { lookupProviderRouteProblem } from "./dns-groups";
 import { scopeRefusal } from "@/features/lookup-providers/policy";
 import {
@@ -180,6 +182,7 @@ export function OrderedBundleField({
     [bundles, selected],
   );
   const blockedSet = useMemo(() => new Set(blockedIds), [blockedIds]);
+  const { listRef, keepFocus } = useOrderedRows<HTMLDivElement>();
   const confirmed = isResourceConfirmed(bundlesStatus);
 
   return (
@@ -199,43 +202,22 @@ export function OrderedBundleField({
         onChange={onChange}
       />
       {selected.length > 1 && (
-        <div className="field" aria-label={`${legend} order`}>
+        <div ref={listRef} className="field" aria-label={`${legend} order`}>
           <small>Evaluation order (first match wins)</small>
-          {selected.map((bid, idx) => {
-            const label = byId.get(bid)?.name || bid;
-            return (
-              <div key={bid} className="provider-order">
-                <span>
-                  {idx + 1}. {escapeControl(label)}
-                </span>
-                <button
-                  type="button"
-                  className="icon"
-                  aria-label={`Move ${label} up`}
-                  disabled={idx === 0}
-                  onClick={() => onChange(moved([...selected], idx, -1))}
-                >
-                  <ArrowUp size={14} />
-                </button>
-                <button
-                  type="button"
-                  className="icon"
-                  aria-label={`Move ${label} down`}
-                  disabled={idx === selected.length - 1}
-                  onClick={() => onChange(moved([...selected], idx, 1))}
-                >
-                  <ArrowDown size={14} />
-                </button>
-              </div>
-            );
-          })}
+          {selected.map((bid, idx) => (
+            <OrderedRow
+              key={bid}
+              name={byId.get(bid)?.name || bid}
+              position={idx + 1}
+              index={idx}
+              total={selected.length}
+              keepFocus={keepFocus}
+              onMove={(step) => onChange(moved([...selected], idx, step))}
+            />
+          ))}
         </div>
       )}
-      {fieldError && (
-        <span className="field-error" role="alert">
-          {fieldError}
-        </span>
-      )}
+      <FieldError message={fieldError} />
     </fieldset>
   );
 }
@@ -357,11 +339,7 @@ export function ProfileTrialBundlesField({
       {selected.length > 0 && values.query_log !== "all" && (
         <small>{trialCoverage(values.query_log).text}</small>
       )}
-      {fieldError && (
-        <span className="field-error" role="alert">
-          {fieldError}
-        </span>
-      )}
+      <FieldError message={fieldError} />
     </fieldset>
   );
 }
@@ -589,6 +567,7 @@ function LookupAttachmentRow({
   profiles,
   trialBundles,
   go,
+  keepFocus,
   onMove,
   onRemove,
   onUpdate,
@@ -607,6 +586,7 @@ function LookupAttachmentRow({
   profiles?: readonly ProfileDef[];
   trialBundles: readonly string[];
   go: Go;
+  keepFocus: KeepFocus;
   onMove: (step: -1 | 1) => void;
   onRemove: () => void;
   onUpdate: (next: Attachment) => void;
@@ -616,44 +596,17 @@ function LookupAttachmentRow({
 
   return (
     <div className="verdict-rule">
-      <div className="provider-order">
-        <span>
-          {index + 1}. {escapeControl(displayName)}
-          {isUnavailable && <small> · Unavailable</small>}
-        </span>
-        {total > 1 && (
-          <>
-            <button
-              type="button"
-              className="icon"
-              aria-label={`Move ${displayName} up`}
-              disabled={index === 0}
-              onClick={() => onMove(-1)}
-            >
-              <ArrowUp size={14} />
-            </button>
-            <button
-              type="button"
-              className="icon"
-              aria-label={`Move ${displayName} down`}
-              disabled={index === total - 1}
-              onClick={() => onMove(1)}
-            >
-              <ArrowDown size={14} />
-            </button>
-          </>
-        )}
-        <button
-          type="button"
-          className="icon"
-          aria-label={`Remove ${displayName}`}
-          onClick={onRemove}
-        >
-          <Trash2 size={14} />
-        </button>
-      </div>
-      <div className="field">
-        Phase
+      <OrderedRow
+        name={displayName}
+        meta={isUnavailable && <small> · Unavailable</small>}
+        position={index + 1}
+        index={index}
+        total={total}
+        keepFocus={keepFocus}
+        onMove={onMove}
+        onRemove={onRemove}
+      />
+      <Field label="Phase">
         <Choice
           label={`Phase for ${displayName}`}
           value={attachment.timing}
@@ -661,7 +614,7 @@ function LookupAttachmentRow({
           onChange={(nextTiming) => onUpdate({ ...attachment, timing: nextTiming as LookupTiming })}
         />
         {LOOKUP_TIMING[attachment.timing].help && <small>{LOOKUP_TIMING[attachment.timing].help}</small>}
-      </div>
+      </Field>
       {routeProblem && (
         <Note severity="warning" title="Route unavailable for this timing">
           <p>{routeProblem}</p>
@@ -730,6 +683,7 @@ export function ProfileLookupProvidersField({
   onResetBudget: () => void;
   go: Go;
 }>) {
+  const { listRef, addRef, keepFocus } = useOrderedRows<HTMLFieldSetElement>();
   const providersConfirmed = isResourceConfirmed(providersStatus);
   const byId = useMemo(() => new Map(providers.map((p) => [p.id ?? "", p])), [providers]);
   const scopeByProvider = useMemo(
@@ -772,7 +726,7 @@ export function ProfileLookupProvidersField({
 
   return (
     <>
-      <fieldset className="field">
+      <fieldset ref={listRef} tabIndex={-1} className="field">
         <legend>
           <SettingLabel
             label="Lookup providers"
@@ -829,6 +783,7 @@ export function ProfileLookupProvidersField({
               profiles={profiles}
               trialBundles={values.trial_bundles}
               go={go}
+              keepFocus={keepFocus}
               onMove={(step) => onChangeAttachments(moved(values.lookup_providers, idx, step))}
               onRemove={() =>
                 onChangeAttachments(values.lookup_providers.filter((_, i) => i !== idx))
@@ -840,28 +795,26 @@ export function ProfileLookupProvidersField({
           );
         })}
         {availableToAdd.length > 0 && (
-          <div className="field">
-            Add lookup provider
-            <Choice
-              label="Add lookup provider"
-              inherited="Attach a lookup provider…"
-              value=""
-              options={availableToAdd}
-              onChange={(pid) => {
-                if (!pid || attachedIds.has(pid)) return;
-                onChangeAttachments([
-                  ...values.lookup_providers,
-                  { provider: pid, timing: "before_answer", include_bundles: [], exclude_bundles: [] },
-                ]);
-              }}
-            />
+          <div ref={addRef}>
+            <Field label="Add lookup provider">
+              <Choice
+                label="Add lookup provider"
+                inherited="Attach a lookup provider…"
+                value=""
+                options={availableToAdd}
+                onChange={(pid) => {
+                  if (!pid || attachedIds.has(pid)) return;
+                  if (availableToAdd.length === 1) keepFocus("remove", values.lookup_providers.length);
+                  onChangeAttachments([
+                    ...values.lookup_providers,
+                    { provider: pid, timing: "before_answer", include_bundles: [], exclude_bundles: [] },
+                  ]);
+                }}
+              />
+            </Field>
           </div>
         )}
-        {lookupError && (
-          <span className="field-error" role="alert">
-            {lookupError}
-          </span>
-        )}
+        <FieldError message={lookupError} />
       </fieldset>
 
       {hasBeforeAnswer && (
@@ -879,11 +832,7 @@ export function ProfileLookupProvidersField({
               value={values.before_answer_budget_ms ?? ""}
               onChange={(e) => onEditBudget(e.target.value === "" ? null : Number(e.target.value))}
             />
-            {fieldErrors.before_answer_budget_ms && (
-              <span className="field-error" role="alert">
-                {fieldErrors.before_answer_budget_ms}
-              </span>
-            )}
+            <FieldError message={fieldErrors.before_answer_budget_ms} />
             {cappedProviders.length > 0 && (
               <Note severity="warning">
                 <p>
@@ -973,11 +922,7 @@ function TrafficAlertsLookupField({
           {selected.length === 0 && <small>No lookup providers will raise traffic alerts.</small>}
         </div>
       )}
-      {fieldError && (
-        <span className="field-error" role="alert">
-          {fieldError}
-        </span>
-      )}
+      <FieldError message={fieldError} />
     </InheritedField>
   );
 }
@@ -1030,13 +975,31 @@ function TemporaryAllowsPolicyField({
           </Note>
         </div>
       )}
-      {fieldError && (
-        <span className="field-error" role="alert">
-          {fieldError}
-        </span>
-      )}
+      <FieldError message={fieldError} />
     </InheritedField>
   );
+}
+
+/**
+ * Core inherits or stores a block response as a whole. The response and its lifetime still read and
+ * reset on their own: one that is reset takes the default value while the other stays, and once
+ * both have it, the profile inherits the whole again.
+ */
+function blockResponseResets(
+  values: ProfileValues,
+  defaults: ProfileValues,
+  onEdit: (path: string, next: unknown) => void,
+  onReset: (path: string) => void,
+): { response?: () => void; ttl?: () => void } {
+  if (!isSet("block_response", values)) return {};
+  const inherit = () => onReset("block_response");
+  const { type, ttl } = values.block_response;
+  if (ttl === defaults.block_response.ttl) return { response: inherit };
+  if (type === defaults.block_response.type) return { ttl: inherit };
+  return {
+    response: () => onEdit("block_response", { ...defaults.block_response, ttl }),
+    ttl: () => onEdit("block_response.ttl", defaults.block_response.ttl),
+  };
 }
 
 export function ProfileDnsPolicySections({
@@ -1060,6 +1023,7 @@ export function ProfileDnsPolicySections({
 }>) {
   const warnings = useMemo(() => profileWarnings(values), [values]);
   const blockedWarnings = useMemo(() => profileBlockedWarnings(values), [values]);
+  const blockReset = blockResponseResets(values, defaults, onEdit, onReset);
   const queryLogOptions = useMemo(() => asChoiceOptions(QUERY_LOG), []);
   const blockResponseOptions = useMemo(() => asChoiceOptions(BLOCK_RESPONSE), []);
   const responseChecksOptions = useMemo(() => asChoiceOptions(RESPONSE_CHECKS), []);
@@ -1104,20 +1068,16 @@ export function ProfileDnsPolicySections({
               </Note>
             </div>
           )}
-          {fieldErrors.query_log && (
-            <span className="field-error" role="alert">
-              {fieldErrors.query_log}
-            </span>
-          )}
+          <FieldError message={fieldErrors.query_log} />
         </InheritedField>
       </Section>
 
       <Section title="Blocked replies & temporary allows">
         <InheritedField
           label="Block response"
-          help="What devices receive for a blocked name and how long they can cache that blocked answer."
-          baseline={`${termLabel(BLOCK_RESPONSE, defaults.block_response.type)}, ${defaults.block_response.ttl ?? 10}s`}
-          reset={isSet("block_response", values) ? () => onReset("block_response") : undefined}
+          help="What devices receive for a blocked name."
+          baseline={termLabel(BLOCK_RESPONSE, defaults.block_response.type)}
+          reset={blockReset.response}
         >
           <Choice
             label="Block response"
@@ -1128,68 +1088,49 @@ export function ProfileDnsPolicySections({
           {values.block_response.type === "custom_ip" && (
             <div className="field">
               <small>Enter an IPv4 address, an IPv6 address, or both.</small>
-              <label className="field">
-                Custom block IPv4 address
+              <Field label="Custom block IPv4 address" error={fieldErrors["block_response.ipv4"]}>
                 <SettingInput
                   aria-label="Custom block IPv4 address"
                   placeholder="192.0.2.1"
                   value={values.block_response.ipv4 ?? ""}
                   onChange={(e) => onEdit("block_response.ipv4", e.target.value.trim() || null)}
                 />
-                {fieldErrors["block_response.ipv4"] && (
-                  <span className="field-error" role="alert">
-                    {fieldErrors["block_response.ipv4"]}
-                  </span>
-                )}
-              </label>
-              <label className="field">
-                Custom block IPv6 address
+              </Field>
+              <Field label="Custom block IPv6 address" error={fieldErrors["block_response.ipv6"]}>
                 <SettingInput
                   aria-label="Custom block IPv6 address"
                   placeholder="2001:db8::1"
                   value={values.block_response.ipv6 ?? ""}
                   onChange={(e) => onEdit("block_response.ipv6", e.target.value.trim() || null)}
                 />
-                {fieldErrors["block_response.ipv6"] && (
-                  <span className="field-error" role="alert">
-                    {fieldErrors["block_response.ipv6"]}
-                  </span>
-                )}
-              </label>
+              </Field>
             </div>
           )}
-          <label className="field">
-            Blocked reply lifetime
-            <SettingInput
-              aria-label="Blocked reply lifetime (seconds)"
-              type="number"
-              step="any"
-              value={values.block_response.ttl ?? ""}
-              onChange={(e) =>
-                onEdit("block_response.ttl", e.target.value === "" ? null : Number(e.target.value))
-              }
-            />
-            {fieldErrors["block_response.ttl"] && (
-              <span className="field-error" role="alert">
-                {fieldErrors["block_response.ttl"]}
-              </span>
-            )}
-          </label>
-          {fieldErrors.block_response && (
-            <span className="field-error" role="alert">
-              {fieldErrors.block_response}
-            </span>
-          )}
-          {blockedWarnings.length > 0 && (
-            <div className="field">
-              <Note severity="warning">
-                {blockedWarnings.map((w) => (
-                  <p key={w}>{w}</p>
-                ))}
-              </Note>
-            </div>
-          )}
+          <FieldError message={fieldErrors.block_response} />
         </InheritedField>
+
+        <InheritedField
+          label="Blocked reply lifetime (seconds)"
+          help="How long devices can cache a blocked answer."
+          baseline={String(defaults.block_response.ttl ?? 10)}
+          reset={blockReset.ttl}
+        >
+          <SettingInput
+            aria-label="Blocked reply lifetime (seconds)"
+            type="number"
+            step="any"
+            value={values.block_response.ttl ?? ""}
+            onChange={(e) => onEdit("block_response.ttl", e.target.value === "" ? null : Number(e.target.value))}
+          />
+          <FieldError message={fieldErrors["block_response.ttl"]} />
+        </InheritedField>
+        {blockedWarnings.length > 0 && (
+          <Note severity="warning">
+            {blockedWarnings.map((w) => (
+              <p key={w}>{w}</p>
+            ))}
+          </Note>
+        )}
 
         <TemporaryAllowsPolicyField
           values={values}
@@ -1207,8 +1148,7 @@ export function ProfileDnsPolicySections({
           reset={isSet("ttl", values) ? () => onReset("ttl") : undefined}
         >
           <div className="ttl-fields">
-            <label className="field">
-              Minimum
+            <Field label="Minimum" error={fieldErrors["ttl.min"]}>
               <SettingInput
                 aria-label="Minimum answer TTL (seconds)"
                 type="number"
@@ -1216,14 +1156,8 @@ export function ProfileDnsPolicySections({
                 value={values.ttl.min ?? ""}
                 onChange={(e) => onEdit("ttl.min", e.target.value === "" ? null : Number(e.target.value))}
               />
-              {fieldErrors["ttl.min"] && (
-                <span className="field-error" role="alert">
-                  {fieldErrors["ttl.min"]}
-                </span>
-              )}
-            </label>
-            <label className="field">
-              Maximum
+            </Field>
+            <Field label="Maximum" error={fieldErrors["ttl.max"]}>
               <SettingInput
                 aria-label="Maximum answer TTL (seconds)"
                 type="number"
@@ -1231,18 +1165,9 @@ export function ProfileDnsPolicySections({
                 value={values.ttl.max ?? ""}
                 onChange={(e) => onEdit("ttl.max", e.target.value === "" ? null : Number(e.target.value))}
               />
-              {fieldErrors["ttl.max"] && (
-                <span className="field-error" role="alert">
-                  {fieldErrors["ttl.max"]}
-                </span>
-              )}
-            </label>
+            </Field>
           </div>
-          {fieldErrors.ttl && (
-            <span className="field-error" role="alert">
-              {fieldErrors.ttl}
-            </span>
-          )}
+          <FieldError message={fieldErrors.ttl} />
         </InheritedField>
 
         <InheritedField
@@ -1257,11 +1182,7 @@ export function ProfileDnsPolicySections({
             options={responseChecksOptions}
             onChange={(val) => onEdit("response_checks", val)}
           />
-          {fieldErrors.response_checks && (
-            <span className="field-error" role="alert">
-              {fieldErrors.response_checks}
-            </span>
-          )}
+          <FieldError message={fieldErrors.response_checks} />
         </InheritedField>
 
         <InheritedField
@@ -1276,11 +1197,7 @@ export function ProfileDnsPolicySections({
             options={privateReverseOptions}
             onChange={(val) => onEdit("private_reverse", val)}
           />
-          {fieldErrors.private_reverse && (
-            <span className="field-error" role="alert">
-              {fieldErrors.private_reverse}
-            </span>
-          )}
+          <FieldError message={fieldErrors.private_reverse} />
         </InheritedField>
       </Section>
 
@@ -1318,11 +1235,7 @@ export function ProfileDnsPolicySections({
             {values.traffic_alerts.feed_categories.length === 0 && (
               <small>No feed categories will raise traffic alerts.</small>
             )}
-            {fieldErrors["traffic_alerts.feed_categories"] && (
-              <span className="field-error" role="alert">
-                {fieldErrors["traffic_alerts.feed_categories"]}
-              </span>
-            )}
+            <FieldError message={fieldErrors["traffic_alerts.feed_categories"]} />
           </div>
         </InheritedField>
 

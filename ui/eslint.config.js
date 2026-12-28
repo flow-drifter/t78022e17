@@ -46,6 +46,26 @@ const compositionBan = [
   },
 ];
 
+// Live pages use the shared component for these, so that they look and behave the same everywhere.
+const sharedParts = [
+  {
+    selector: "JSXAttribute[name.name='className'][value.value='row-link']",
+    message: "Use ListRow (src/live/list-page.tsx).",
+  },
+  {
+    selector: "JSXAttribute[name.name='className'][value.value='live-pager']",
+    message: "Use ListPage (src/live/list-page.tsx), or CursorPagination (console/table.tsx) in an inspector.",
+  },
+  {
+    selector: "JSXOpeningElement[name.name='span'] > JSXAttribute[name.name='className'][value.value='field-error']",
+    message: "Use Field with its error, or FieldError (src/live/field-error.tsx).",
+  },
+  {
+    selector: "ImportSpecifier[imported.name='ArrowUpRight']",
+    message: "Use HeaderLink (console/primitives.tsx) for a link to another page.",
+  },
+];
+
 export default tseslint.config(
   { ignores: ["dist", "dist-demo", "node_modules", "src/api/schema.d.ts", "coverage"] },
   {
@@ -74,6 +94,11 @@ export default tseslint.config(
       "@typescript-eslint/no-confusing-void-expression": ["error", { ignoreArrowShorthand: true }],
       "@typescript-eslint/restrict-template-expressions": ["error", { allowNumber: true }],
     },
+  },
+  {
+    files: ["src/live/**/*.tsx"],
+    ignores: ["src/live/list-page.tsx", "src/live/field-error.tsx"],
+    rules: { "no-restricted-syntax": ["error", ...htmlSinks, ...safetyBans, ...compositionBan, ...sharedParts] },
   },
   {
     files: ["*.config.{js,ts}", "build/**/*.ts", "demo/**/*.{ts,tsx}", "dev/**/*.ts", "console/**/*.{ts,tsx}"],

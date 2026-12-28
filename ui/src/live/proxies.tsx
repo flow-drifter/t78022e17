@@ -25,7 +25,6 @@ import {
   QuickActions,
   SearchableMultiChoice,
   Section,
-  SettingLabel,
   State,
   Toggle,
   editMark,
@@ -36,6 +35,7 @@ import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../consol
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
 import { Loading } from "./loading";
+import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { probeLabel, probeTone } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
@@ -520,8 +520,7 @@ function ProxyGatewayAccessFields({
 
   return (
     <>
-      <div className="field">
-        <SettingLabel label="Gateway access" help="Which gateways can route traffic through this proxy." />
+      <Field label="Gateway access" help="Which gateways can route traffic through this proxy.">
         <Choice
           label="Gateway access"
           value={draft.edgeMode}
@@ -539,10 +538,9 @@ function ProxyGatewayAccessFields({
           <p className="hint">Gateways need access for this route (defaulted to all gateways).</p>
         )}
         {draft.edgeMode !== "selected" && <FieldError message={fieldErrors["reachable_from.edges"]} />}
-      </div>
+      </Field>
       {draft.edgeMode === "selected" && (
-        <div className="field">
-          <SettingLabel label="Gateways" />
+        <Field label="Gateways" error={fieldErrors["reachable_from.edges"]}>
           {edgesQuery.isError && (
             <ReadErrorNote
               title="Could not load gateways"
@@ -563,8 +561,7 @@ function ProxyGatewayAccessFields({
           {!edgesQuery.isPending && !edgesQuery.isError && edgeOptions.length === 0 && (
             <p>No gateways registered yet.</p>
           )}
-          <FieldError message={fieldErrors["reachable_from.edges"]} />
-        </div>
+        </Field>
       )}
     </>
   );
@@ -587,23 +584,24 @@ function ProxyAuthFields({
     return (
       <>
         <FieldError message={fieldErrors.authentication} />
-        <div className="field">
-          <SettingLabel
-            label="Client certificate (PEM)"
-            help="PEM client certificate chain presented to the mTLS relay."
-          />
+        <Field
+          label="Client certificate (PEM)"
+          help="PEM client certificate chain presented to the mTLS relay."
+          error={fieldErrors["authentication.client_certificate"]}
+        >
           <textarea
             aria-label="Client certificate (PEM)"
-            aria-invalid={Boolean(fieldErrors["authentication.client_certificate"]) || undefined}
             rows={5}
             spellCheck={false}
             value={draft.clientCert}
             onChange={(e) => onPatch({ clientCert: e.target.value })}
           />
-          <FieldError message={fieldErrors["authentication.client_certificate"]} />
-        </div>
-        <div className="field">
-          <SettingLabel label="Client private key" help="Stored secret containing the matching private key PEM." />
+        </Field>
+        <Field
+          label="Client private key"
+          help="Stored secret containing the matching private key PEM."
+          error={fieldErrors["authentication.client_key_secret"]}
+        >
           <Choice
             label="Client private key"
             value={draft.clientKeySecret}
@@ -611,8 +609,7 @@ function ProxyAuthFields({
             create={{ page: "secrets", open: onOpenNested }}
             onChange={(clientKeySecret) => onPatch({ clientKeySecret })}
           />
-          <FieldError message={fieldErrors["authentication.client_key_secret"]} />
-        </div>
+        </Field>
       </>
     );
   }
@@ -622,8 +619,7 @@ function ProxyAuthFields({
 
   return (
     <>
-      <div className="field">
-        <SettingLabel label="Authentication" />
+      <Field label="Authentication" error={fieldErrors.authentication}>
         <Choice
           label="Authentication"
           value={draft.userMode}
@@ -636,8 +632,7 @@ function ProxyAuthFields({
             if (v === "none" || v === "plain" || v === "secret") onPatch({ userMode: v });
           }}
         />
-        <FieldError message={fieldErrors.authentication} />
-      </div>
+      </Field>
       {showPlainAuthWarning && (
         <Note severity="warning" title="Unencrypted proxy credentials">
           <p>
@@ -647,22 +642,18 @@ function ProxyAuthFields({
         </Note>
       )}
       {draft.userMode === "plain" && (
-        <label className="field">
-          <span>Username</span>
+        <Field label="Username" error={fieldErrors["authentication.username"]}>
           <input
             aria-label="Username"
-            aria-invalid={Boolean(fieldErrors["authentication.username"]) || undefined}
             required
             spellCheck={false}
             value={draft.username}
             onChange={(e) => onPatch({ username: e.target.value })}
           />
-          <FieldError message={fieldErrors["authentication.username"]} />
-        </label>
+        </Field>
       )}
       {draft.userMode === "secret" && (
-        <div className="field">
-          <SettingLabel label="Username secret" />
+        <Field label="Username secret" error={fieldErrors["authentication.username_secret"]}>
           <Choice
             label="Username secret"
             value={draft.usernameSecret}
@@ -670,12 +661,10 @@ function ProxyAuthFields({
             create={{ page: "secrets", open: onOpenNested }}
             onChange={(usernameSecret) => onPatch({ usernameSecret })}
           />
-          <FieldError message={fieldErrors["authentication.username_secret"]} />
-        </div>
+        </Field>
       )}
       {draft.userMode !== "none" && (
-        <div className="field">
-          <SettingLabel label="Password secret" />
+        <Field label="Password secret" error={fieldErrors["authentication.password_secret"]}>
           <Choice
             label="Password secret"
             value={draft.passwordSecret}
@@ -683,8 +672,7 @@ function ProxyAuthFields({
             create={{ page: "secrets", open: onOpenNested }}
             onChange={(passwordSecret) => onPatch({ passwordSecret })}
           />
-          <FieldError message={fieldErrors["authentication.password_secret"]} />
-        </div>
+        </Field>
       )}
     </>
   );
@@ -852,11 +840,9 @@ export function ProxyForm({
 
   const fields = (
     <>
-      <label className="field">
-        <span>Name</span>
+      <Field label="Name" error={fieldErrors.name}>
         <input
           aria-label="Name"
-          aria-invalid={Boolean(fieldErrors.name) || undefined}
           required
           placeholder={isNew ? "e.g. Egress proxy" : undefined}
           value={draft.name}
@@ -869,14 +855,11 @@ export function ProxyForm({
             });
           }}
         />
-        <FieldError message={fieldErrors.name} />
-      </label>
+      </Field>
       {isNew && (
-        <label className="field">
-          <span>ID</span>
+        <Field label="ID" error={fieldErrors.id}>
           <input
             aria-label="ID"
-            aria-invalid={Boolean(fieldErrors.id) || undefined}
             required
             spellCheck={false}
             value={draft.id}
@@ -886,14 +869,13 @@ export function ProxyForm({
               patchDraft({ id: e.target.value });
             }}
           />
-          <FieldError message={fieldErrors.id} />
-        </label>
+        </Field>
       )}
-      <div className="field">
-        <SettingLabel
-          label="Protocol"
-          help="Choose how Picket connects to the proxy. HTTPS and mTLS encrypt this connection. An mTLS tunnel also requires a client certificate."
-        />
+      <Field
+        label="Protocol"
+        help="Choose how Picket connects to the proxy. HTTPS and mTLS encrypt this connection. An mTLS tunnel also requires a client certificate."
+        error={fieldErrors.protocol}
+      >
         <Choice
           label="Protocol"
           value={draft.protocol}
@@ -903,16 +885,14 @@ export function ProxyForm({
             if (isProtocol(v)) patchDraft({ protocol: v });
           }}
         />
-        <FieldError message={fieldErrors.protocol} />
-      </div>
-      <div className="field">
-        <SettingLabel
-          label="IP address and port"
-          help="Literal IPv4 or bracketed IPv6 address and TCP port (never DNS names)."
-        />
+      </Field>
+      <Field
+        label="IP address and port"
+        help="Literal IPv4 or bracketed IPv6 address and TCP port (never DNS names)."
+        error={fieldErrors.address}
+      >
         <input
           aria-label="IP address and port"
-          aria-invalid={Boolean(fieldErrors.address) || undefined}
           required
           spellCheck={false}
           placeholder="192.0.2.10:3128"
@@ -920,15 +900,13 @@ export function ProxyForm({
           {...editMark(!isNew && draft.address !== initial.address)}
           onChange={(e) => patchDraft({ address: e.target.value })}
         />
-        <FieldError message={fieldErrors.address} />
-      </div>
+      </Field>
       {coreRequired ? (
-        <div className="field">
-          <SettingLabel label="Reachable from Core" help={CORE_REACH_HELP} />
+        <Field label="Reachable from Core" help={CORE_REACH_HELP}>
           <p className="hint">
             <strong>Enabled</strong> — required because Picket Core uses this route.
           </p>
-        </div>
+        </Field>
       ) : (
         <Toggle
           label="Reachable from Core"
@@ -958,26 +936,24 @@ export function ProxyForm({
       />
       {tlsCapable && (
         <>
-          <div className="field">
-            <SettingLabel
-              label="TLS server name"
-              help="Optional DNS name expected on the proxy certificate (SNI only, never looked up via DNS)."
-            />
+          <Field
+            label="TLS server name"
+            help="Optional DNS name expected on the proxy certificate (SNI only, never looked up via DNS)."
+            error={fieldErrors.tls_server_name}
+          >
             <input
               aria-label="TLS server name"
-              aria-invalid={Boolean(fieldErrors.tls_server_name) || undefined}
               spellCheck={false}
               placeholder="Verify IP address"
               value={draft.tlsServerName}
               onChange={(e) => patchDraft({ tlsServerName: e.target.value })}
             />
-            <FieldError message={fieldErrors.tls_server_name} />
-          </div>
-          <div className="field">
-            <SettingLabel
-              label="Trust store"
-              help="Trust store verifying the proxy's own TLS certificate (not destinations inside the tunnel)."
-            />
+          </Field>
+          <Field
+            label="Trust store"
+            help="Trust store verifying the proxy's own TLS certificate (not destinations inside the tunnel)."
+            error={fieldErrors.trust_store}
+          >
             <Choice
               label="Trust store"
               value={draft.trustStore}
@@ -985,8 +961,7 @@ export function ProxyForm({
               create={{ page: "stores", open: setNestedReq }}
               onChange={(trustStore) => patchDraft({ trustStore })}
             />
-            <FieldError message={fieldErrors.trust_store} />
-          </div>
+          </Field>
         </>
       )}
     </>

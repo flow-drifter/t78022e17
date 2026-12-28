@@ -37,7 +37,8 @@ import {
 } from "../../console/time-span";
 import { ListCount, Loading } from "./loading";
 import { ChartLoading } from "./chart-loading";
-import { decisionTone, shouldSelectLiveRow } from "./helpers";
+import { decisionTone, toQueryInstant } from "./helpers";
+import { ListRow } from "./list-page";
 import { useLiveSession } from "./provider";
 import { PageReadGap, ReadErrorNote, useAlreadyShown } from "./read-note";
 
@@ -142,10 +143,6 @@ interface LiveQueryFilters {
 
 export function snapToSecond(ms: number): number {
   return Math.floor(ms / 1000) * 1000;
-}
-
-function toQueryInstant(ms: number): string {
-  return new Date(ms).toISOString().replace(/\.000Z$/, "Z");
 }
 
 function isRfc3339Instant(value: string): boolean {
@@ -1566,21 +1563,21 @@ function QueriesResultsTable({
               escapeControl(r.device || r.source_addr);
             const lookupTag = formatRowLookupTag(r, showUntraced);
             return (
-              <tr
+              <ListRow
                 key={r.id}
-                aria-selected={selectedId === r.id || undefined}
-                onClick={(event) => {
-                  if (shouldSelectLiveRow(event)) selectRow(r.id);
-                }}
-              >
-                <td>
-                  <a className="row-link" {...rowLink(r.id)}>
-                    <Globe size={16} />
+                id={r.id}
+                selected={selectedId === r.id}
+                link={rowLink(r.id)}
+                select={selectRow}
+                icon={Globe}
+                name={
+                  <>
                     <span>{displayText(r.qname, flagged)}</span>
                     <small>{escapeControl(r.qtype)}</small>
                     {lookupTag && <small>· {lookupTag}</small>}
-                  </a>
-                </td>
+                  </>
+                }
+              >
                 <td>
                   {failedUpstream(r) ? (
                     <State tone="amber">Allowed, failed upstream</State>
@@ -1591,7 +1588,7 @@ function QueriesResultsTable({
                 <td className="col-secondary">{clientLabel}</td>
                 <td className="col-secondary">{edgeMap.get(r.edge) ?? escapeControl(r.edge)}</td>
                 <td>{relativeTime(r.ts, undefined, { inline: true })}</td>
-              </tr>
+              </ListRow>
             );
           })}
         </tbody>
@@ -1933,6 +1930,7 @@ function QueriesPagerFooter({
 }>) {
   const showMore = !usingFollowFallback && hasNextPage;
   return (
+    // eslint-disable-next-line no-restricted-syntax -- the page has a chart and Follow around its scroll frame, which ListPage has no room for
     <footer className="live-pager">
       <ListCount pending={pending}>
         Showing {fmt(rowCount)} {usingFollowFallback ? "stale " : ""}

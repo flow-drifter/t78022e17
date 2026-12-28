@@ -25,7 +25,6 @@ import {
   Note,
   Panels,
   Section,
-  SettingLabel,
   State,
   UnavailableAction,
   editMark,
@@ -33,7 +32,9 @@ import {
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell } from "./inspector-shell";
-import { ListCount, Loading } from "./loading";
+import { Field } from "./field";
+import { ListPage, ListRow } from "./list-page";
+import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
 import { PageReadNote, ReadErrorNote } from "./read-note";
 import {
@@ -44,7 +45,6 @@ import {
   UniFiControllerImpactNote,
   liveCountText,
   secretDisplayName,
-  shouldSelectLiveRow,
   useEntityConflictReload,
   type UniFiControllerImpact,
 } from "./references";
@@ -127,74 +127,63 @@ export function LiveSecretsPage({
   }, [secretsQuery.data, needle]);
 
   return (
-    <>
-      <div className="log-tools">
-        <ListSearch
-          label="Filter secrets"
-          placeholder="Filter by display name, key, or source"
-          value={search}
-          onChange={(e) => onSearchChange(e.target.value)}
-        />
-        <a className="action primary" {...go.link("secrets", CREATE_ID)}>
-          <Plus size={15} />
-          New secret
-        </a>
-      </div>
-      <PageReadNote query={secretsQuery} severity="critical" title="Could not load secrets" />
-      <div className="grid-scroll">
-        <table aria-label="Secrets" className="grid">
-          <thead>
-            <tr>
-              <th>Secret</th>
-              <th className="col-secondary">Source</th>
-              <th>Delivery</th>
-              <th className="col-secondary">Updated</th>
-            </tr>
-          </thead>
-          <tbody>
-            {secrets.map((s) => {
-              const delivery = edgeDeliverySummary(s);
-              const label = secretDisplayName(s);
-              return (
-                <tr
-                  key={s.name}
-                  aria-selected={selectedId === s.name || undefined}
-                  onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(s.name);
-                  }}
-                >
-                  <td>
-                    <a className="row-link" {...rowLink(s.name)}>
-                      {s.writable ? <KeyRound size={16} /> : <Lock size={16} />}
-                      <span>
-                        {escapeControl(label)}
-                        {s.display_name && <small className="muted"> · {escapeControl(s.name)}</small>}
-                      </span>
-                    </a>
-                  </td>
-                  <td className="col-secondary">
-                    <State tone={secretSourceBadge(s).tone}>{secretSourceBadge(s).label}</State>
-                  </td>
-                  <td>
-                    <State tone={delivery.tone}>{delivery.label}</State>
-                  </td>
-                  <td className="col-secondary">{s.updated_at ? relativeTime(s.updated_at, undefined, { inline: true }) : "—"}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        {secretsQuery.isPending && <Loading layout="list">Loading secrets…</Loading>}
-        {!secretsQuery.isPending && !secretsQuery.error && secrets.length === 0 && (
-          <p className="log-empty">
-            {needle ? "No secrets match this filter." : "No secrets stored in Core yet."}
-          </p>
-        )}
-      </div>
-      <footer className="live-pager">
-        <ListCount pending={secretsQuery.isPending}>{liveCountText(secrets.length, total, "secret", "secrets")}</ListCount>
-      </footer>
-    </>
+    <ListPage
+      label="Secrets"
+      tools={
+        <>
+          <ListSearch
+            label="Filter secrets"
+            placeholder="Filter by display name, key, or source"
+            value={search}
+            onChange={(e) => onSearchChange(e.target.value)}
+          />
+          <a className="action primary" {...go.link("secrets", CREATE_ID)}>
+            <Plus size={15} />
+            New secret
+          </a>
+        </>
+      }
+      notes={<PageReadNote query={secretsQuery} severity="critical" title="Could not load secrets" />}
+      columns={[
+        "Secret",
+        { name: "Source", className: "col-secondary" },
+        "Delivery",
+        { name: "Updated", className: "col-secondary" },
+      ]}
+      query={secretsQuery}
+      loading="Loading secrets…"
+      empty={secrets.length === 0 && (needle ? "No secrets match this filter." : "No secrets stored in Core yet.")}
+      count={liveCountText(secrets.length, total, "secret", "secrets")}
+    >
+      {secrets.map((s) => {
+        const delivery = edgeDeliverySummary(s);
+        const label = secretDisplayName(s);
+        return (
+          <ListRow
+            key={s.name}
+            id={s.name}
+            selected={selectedId === s.name}
+            link={rowLink(s.name)}
+            select={selectRow}
+            icon={s.writable ? KeyRound : Lock}
+            name={
+              <span>
+                {escapeControl(label)}
+                {s.display_name && <small className="muted"> · {escapeControl(s.name)}</small>}
+              </span>
+            }
+          >
+            <td className="col-secondary">
+              <State tone={secretSourceBadge(s).tone}>{secretSourceBadge(s).label}</State>
+            </td>
+            <td>
+              <State tone={delivery.tone}>{delivery.label}</State>
+            </td>
+            <td className="col-secondary">{s.updated_at ? relativeTime(s.updated_at, undefined, { inline: true }) : "—"}</td>
+          </ListRow>
+        );
+      })}
+    </ListPage>
   );
 }
 
@@ -255,11 +244,10 @@ function CreateSecretPanel({ go, dismiss }: Readonly<{ go: Go; dismiss: () => vo
           apply={submitCreate}
         >
           <Section title="Secret settings">
-            <div className="field">
-              <SettingLabel
-                label="Display name"
-                help="Optional human-readable label (1–128 characters). References still use the secret key below."
-              />
+            <Field
+              label="Display name"
+              help="Optional human-readable label (1–128 characters). References still use the secret key below."
+            >
               <input
                 aria-label="Display name"
                 placeholder="e.g. Partner feed token"
@@ -270,12 +258,11 @@ function CreateSecretPanel({ go, dismiss }: Readonly<{ go: Go; dismiss: () => vo
                   if (!nameEdited) setName(slugFromName(next));
                 }}
               />
-            </div>
-            <div className="field">
-              <SettingLabel
-                label="Secret key"
-                help="Permanent reference key used in ${secret:name} across providers, proxies, queues and controllers."
-              />
+            </Field>
+            <Field
+              label="Secret key"
+              help="Permanent reference key used in ${secret:name} across providers, proxies, queues and controllers."
+            >
               <input
                 aria-label="Secret key"
                 required
@@ -287,9 +274,8 @@ function CreateSecretPanel({ go, dismiss }: Readonly<{ go: Go; dismiss: () => vo
                   setName(e.target.value);
                 }}
               />
-            </div>
-            <div className="field">
-              <SettingLabel label="Secret value" help="Stored encrypted on Core; never readable again." />
+            </Field>
+            <Field label="Secret value" help="Stored encrypted on Core; never readable again.">
               <input
                 aria-label="Secret value"
                 type="password"
@@ -298,7 +284,7 @@ function CreateSecretPanel({ go, dismiss }: Readonly<{ go: Go; dismiss: () => vo
                 value={value}
                 onChange={(e) => setValue(e.target.value)}
               />
-            </div>
+            </Field>
           </Section>
         </InlineEdit>
       </div>
@@ -480,11 +466,10 @@ function SecretSettingsTab({
             </p>
           </Note>
         )}
-        <div className="field">
-          <SettingLabel
-            label="Display name"
-            help={`Optional label shown across the console. Updating only the display name keeps the stored value, revision and all \${secret:name} references unchanged.`}
-          />
+        <Field
+          label="Display name"
+          help={`Optional label shown across the console. Updating only the display name keeps the stored value, revision and all \${secret:name} references unchanged.`}
+        >
           <input
             aria-label="Display name"
             placeholder={secret.name}
@@ -492,16 +477,15 @@ function SecretSettingsTab({
             {...editMark(labelChanged)}
             onChange={(e) => handleDisplayNameChange(e.target.value)}
           />
-        </div>
-        <div className="field">
-          <SettingLabel
-            label={isMissingPlaceholder ? "Secret value" : "Rotate secret value"}
-            help={
-              isMissingPlaceholder
-                ? "Stored encrypted on Core; never readable again."
-                : "Leave blank to keep the current encrypted value and revision unchanged."
-            }
-          />
+        </Field>
+        <Field
+          label={isMissingPlaceholder ? "Secret value" : "Rotate secret value"}
+          help={
+            isMissingPlaceholder
+              ? "Stored encrypted on Core; never readable again."
+              : "Leave blank to keep the current encrypted value and revision unchanged."
+          }
+        >
           <input
             aria-label={isMissingPlaceholder ? "Secret value" : "Rotate secret value"}
             type="password"
@@ -517,7 +501,7 @@ function SecretSettingsTab({
               proxy. Otherwise the old service can receive it too.
             </p>
           )}
-        </div>
+        </Field>
         {valueChanged && (
           <UniFiControllerImpactNote
             impact={controllerImpact}

@@ -1,5 +1,5 @@
 import { useMemo, useState, type ComponentProps, type ReactNode } from "react";
-import { ArrowUpRight, Monitor, Shield } from "lucide-react";
+import { Monitor, Shield } from "lucide-react";
 import { retainedFromOf } from "@/api/errors";
 import { useAlertKinds, useAttention } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
@@ -41,6 +41,7 @@ import { relativeTime, timestamp } from "../../console/time";
 import { DEFAULT_PRESET_HOURS, presetRange, rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
 import { edgeName } from "./alerts";
 import { ChartLoading } from "./chart-loading";
+import { asSeverity } from "./helpers";
 import { Loading } from "./loading";
 import { ReadErrorNote, useLastRead } from "./read-note";
 import { PartialResultsNote, RangeErrorNote } from "./time-range";
@@ -76,11 +77,6 @@ const DNS_DECISIONS = [
   { id: "Failed", colour: "violet", bar: "violet", field: "failed" },
   { id: "Rewritten", colour: "teal", bar: "teal", field: "rewritten" },
 ] as const;
-
-function asSeverity(s: string): AlertSeverity {
-  if (s === "critical" || s === "warning" || s === "info") return s;
-  return "info";
-}
 
 function buildDnsChartPoint(p: OverviewDnsBucket, selected: readonly string[]): ChartPoint {
   if (p.total === null) {
@@ -221,9 +217,7 @@ function DnsActivityCard({
       action={
         <span className="row">
           <small>{rangeLabel(range)}</small>
-          <a className="text-link" {...go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)}>
-            View in Queries <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)} label="View in Queries" />
         </span>
       }
     >
@@ -348,9 +342,7 @@ function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
   else if (attentionQuery.error && !attention) action = <small>Status unavailable</small>;
   else if (totalOpen > 0) {
     action = (
-      <a className="text-link" {...go.link("alerts")}>
-        {alertLinkLabel} <ArrowUpRight />
-      </a>
+      <HeaderLink link={go.link("alerts")} label={alertLinkLabel} />
     );
   }
 
@@ -531,9 +523,7 @@ function RecordChangesCard({
       action={
         <span className="row">
           <small>{rangeLabel(range)}</small>
-          <a className="text-link" {...go.link("feeds")}>
-            All feeds <ArrowUpRight />
-          </a>
+          <HeaderLink link={go.link("feeds")} label="All feeds" />
         </span>
       }
     >

@@ -17,7 +17,6 @@ import {
   Note,
   Panels,
   Section,
-  SettingLabel,
   State,
   Toggle,
   editMark,
@@ -25,7 +24,9 @@ import {
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
-import { ListCount, Loading } from "./loading";
+import { Field } from "./field";
+import { ListPage, ListRow } from "./list-page";
+import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
 import { PageReadNote, ReadErrorNote } from "./read-note";
 import {
@@ -36,7 +37,6 @@ import {
   UniFiControllerImpactNote,
   alertDetailString,
   liveCountText,
-  shouldSelectLiveRow,
   useEntityConflictReload,
   type UniFiControllerImpact,
 } from "./references";
@@ -178,67 +178,50 @@ export function LiveTrustStoresPage({
   const openAlerts = openAlertsQuery.data ?? [];
 
   return (
-    <>
-      <div className="log-tools">
-        <ListSearch
-          label="Filter trust stores"
-          placeholder="Filter trust stores by name, ID, or certificate subject"
-          value={search}
-          onChange={(e) => onSearchChange(e.target.value)}
-        />
-        <a className="action primary" {...go.link("stores", CREATE_ID)}>
-          <Plus size={15} />
-          New trust store
-        </a>
-      </div>
-      <PageReadNote query={storesQuery} severity="critical" title="Could not load trust stores" />
-      <div className="grid-scroll">
-        <table aria-label="Trust stores" className="grid">
-          <thead>
-            <tr>
-              <th>Trust store</th>
-              <th>Mozilla roots</th>
-              <th>Certificates</th>
-            </tr>
-          </thead>
-          <tbody>
-            {stores.map((s) => {
-              const matchingAlerts = alertsForTrustStore(openAlerts, s.id);
-              const badge = storeSummaryBadge(s, matchingAlerts, nowMs);
-              return (
-                <tr
-                  key={s.id}
-                  aria-selected={selectedId === s.id || undefined}
-                  onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(s.id);
-                  }}
-                >
-                  <td>
-                    <a className="row-link" {...rowLink(s.id)}>
-                      <ShieldCheck size={16} />
-                      <span>{escapeControl(s.name || s.id)}</span>
-                    </a>
-                  </td>
-                  <td>{s.mozilla_roots !== false ? "Included" : "Custom only"}</td>
-                  <td>
-                    <State tone={badge.tone}>{badge.label}</State>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        {storesQuery.isPending && <Loading layout="list">Loading trust stores…</Loading>}
-        {!storesQuery.isPending && !storesQuery.error && stores.length === 0 && (
-          <p className="log-empty">
-            {needle ? "No trust stores match this filter." : "No custom trust stores configured."}
-          </p>
-        )}
-      </div>
-      <footer className="live-pager">
-        <ListCount pending={storesQuery.isPending}>{liveCountText(stores.length, total, "trust store", "trust stores")}</ListCount>
-      </footer>
-    </>
+    <ListPage
+      label="Trust stores"
+      tools={
+        <>
+          <ListSearch
+            label="Filter trust stores"
+            placeholder="Filter trust stores by name, ID, or certificate subject"
+            value={search}
+            onChange={(e) => onSearchChange(e.target.value)}
+          />
+          <a className="action primary" {...go.link("stores", CREATE_ID)}>
+            <Plus size={15} />
+            New trust store
+          </a>
+        </>
+      }
+      notes={<PageReadNote query={storesQuery} severity="critical" title="Could not load trust stores" />}
+      columns={["Trust store", "Mozilla roots", "Certificates"]}
+      query={storesQuery}
+      loading="Loading trust stores…"
+      empty={stores.length === 0 && (needle ? "No trust stores match this filter." : "No custom trust stores configured.")}
+      count={liveCountText(stores.length, total, "trust store", "trust stores")}
+    >
+      {stores.map((s) => {
+        const matchingAlerts = alertsForTrustStore(openAlerts, s.id);
+        const badge = storeSummaryBadge(s, matchingAlerts, nowMs);
+        return (
+          <ListRow
+            key={s.id}
+            id={s.id}
+            selected={selectedId === s.id}
+            link={rowLink(s.id)}
+            select={selectRow}
+            icon={ShieldCheck}
+            name={escapeControl(s.name || s.id)}
+          >
+            <td>{s.mozilla_roots !== false ? "Included" : "Custom only"}</td>
+            <td>
+              <State tone={badge.tone}>{badge.label}</State>
+            </td>
+          </ListRow>
+        );
+      })}
+    </ListPage>
   );
 }
 
@@ -430,8 +413,7 @@ function TrustStoreForm({
       }
     >
       <Section title="Trust store settings">
-        <label className="field">
-          <span>Name</span>
+        <Field label="Name">
           <input
             aria-label="Name"
             required
@@ -442,10 +424,9 @@ function TrustStoreForm({
               patchDraft(isNew && !idEdited ? { name: next, id: slugFromName(next) } : { name: next });
             }}
           />
-        </label>
+        </Field>
         {isNew && (
-          <label className="field">
-            <span>ID</span>
+          <Field label="ID">
             <input
               aria-label="ID"
               required
@@ -457,7 +438,7 @@ function TrustStoreForm({
                 patchDraft({ id: e.target.value });
               }}
             />
-          </label>
+          </Field>
         )}
         <Toggle
           label="Include Mozilla roots"
@@ -466,18 +447,18 @@ function TrustStoreForm({
           edited={!isNew && mozillaRoots !== baseDraft.mozillaRoots}
           onChange={(v) => patchDraft({ mozillaRoots: v })}
         />
-        <div className="field">
-          <div className="source-heading">
-            <SettingLabel
-              label="Additional CA certificates (PEM)"
-              help="Paste one or more PEM certificate blocks. Core validates each certificate and computes summaries on save."
-            />
+        <Field
+          label="Additional CA certificates (PEM)"
+          help="Paste one or more PEM certificate blocks. Core validates each certificate and computes summaries on save."
+          error={fieldErrors.pem}
+          action={
             <PemFileImportButton
               onStart={() => setSaveError("")}
               onImport={(text) => patchDraft({ pem: appendPemText(pem, text) })}
               onError={(err) => setSaveError(errorMessage(err))}
             />
-          </div>
+          }
+        >
           <textarea
             aria-label="Additional CA certificates (PEM)"
             rows={8}
@@ -487,12 +468,7 @@ function TrustStoreForm({
             {...editMark(!isNew && pem !== baseDraft.pem)}
             onChange={(e) => patchDraft({ pem: e.target.value })}
           />
-          {fieldErrors.pem && (
-            <span className="field-error" role="alert">
-              {fieldErrors.pem}
-            </span>
-          )}
-        </div>
+        </Field>
         {trustChanged && (
           <UniFiControllerImpactNote
             impact={unifiImpact}

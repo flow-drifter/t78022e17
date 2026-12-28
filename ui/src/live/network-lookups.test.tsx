@@ -1733,6 +1733,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
 
     // Cancel discards reordered rules, verdict changes, and condition edits without saving.
     fireEvent.click(screen.getByRole("button", { name: "Move rule 2 up" }));
+    expect(screen.getByRole("button", { name: "Move rule 1 down" })).toHaveFocus();
     expect(screen.getByLabelText("Rule 1 EDE text")).toHaveValue("allowlist override");
     expect(screen.getByLabelText("Rule 2 EDE text")).toHaveValue("blocked by policy");
     await selectChoiceOption("Rule 1 verdict", "Block");

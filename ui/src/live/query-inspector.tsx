@@ -1,7 +1,6 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
-  ArrowUpRight,
   Download,
   Globe,
   Layers,
@@ -38,6 +37,8 @@ import { DeviceArt } from "../../console/art";
 import {
   ActionHint,
   FactList,
+  type FactRow,
+  HeaderLink,
   Identity,
   LinkRow,
   Note,
@@ -45,14 +46,13 @@ import {
   QuickActions,
   Section,
   State,
-  type FactRow,
 } from "../../console/primitives";
 import { fmt, names, type Go, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell } from "./inspector-shell";
 import { Loading } from "./loading";
 import { DecodedMessageSection } from "./dns-message";
-import { decisionTone, protocolLabel } from "./helpers";
+import { decisionTone, deviceContextLine, protocolLabel } from "./helpers";
 import { LivePermanentRule } from "./permanent-rule";
 import { stageValueType } from "./profile-check";
 import { QueryCurrentProfileCheck, type QueryCheckCatalog } from "./query-inspector-checks";
@@ -674,19 +674,6 @@ function ExplainResultView({ data }: Readonly<{ data: Explanation }>) {
   );
 }
 
-function formatQueryDeviceContext(ctx: NonNullable<LogDetail["device_context"]>): string {
-  return escapeControl(
-    [
-      ctx.name ?? ctx.mac,
-      ctx.network,
-      ctx.essid ?? ctx.port_name,
-      typeof ctx.location === "string" ? ctx.location : null,
-    ]
-      .filter(Boolean)
-      .join(" · "),
-  );
-}
-
 function buildQueryContextFacts(
   detail: LogDetail,
   edge: { id?: string; name?: string } | undefined,
@@ -714,7 +701,7 @@ function buildQueryContextFacts(
       value: (
         <span className="context-device">
           <DeviceArt device={{ name: detail.device_context.name ?? "" }} thumbnail={detail.device_context.icon} size={20} />
-          {formatQueryDeviceContext(detail.device_context)}
+          {deviceContextLine(detail.device_context)}
         </span>
       ),
     });
@@ -1304,12 +1291,7 @@ function QueryOverviewContent({
       <Section
         title="Recorded decision"
         action={
-          <a
-            className="text-link"
-            {...go.link("queries", undefined, undefined, undefined, undefined, sameNameFilters)}
-          >
-            Same name <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("queries", undefined, undefined, undefined, undefined, sameNameFilters)} label="Same name" />
         }
       >
         {failedUpstream(detail) && <p>{displayText(upstreamFailureText(detail.answer?.errors), flagged)}</p>}

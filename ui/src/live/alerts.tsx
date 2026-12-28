@@ -1,7 +1,6 @@
 import { useMemo, useState } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import {
-  ArrowUpRight,
   Check,
   FileText,
   FolderGit2,
@@ -85,7 +84,7 @@ import {
 import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell } from "./inspector-shell";
-import { ListCount, Loading } from "./loading";
+import { Loading } from "./loading";
 import { formatSafeLookupDetail, LiveAlertEvidence } from "./alert-evidence";
 import {
   CrosscheckPausedSection,
@@ -100,13 +99,14 @@ import {
   BroadRuleSection,
   BundleBuildFailedSection,
   BundleGuardrailSection,
-  PossibleOverblockSection,
   EdgeKeyMismatchSection,
   FeedAddedSection,
   FeedHeldAlertSection,
   FeedRedirectAddedSection,
   FeedRulesDroppedSection,
   formatZoneDisplay,
+  PossibleOverblockSection,
+  ResolutionHint,
   SafetyCheckIncompleteSection,
   SafetyFindingSection,
   TrafficAlertPolicyActions,
@@ -115,7 +115,17 @@ import {
   UiAuthFailuresSection,
   UpstreamInvalidSpikeSection,
 } from "./alert-findings";
-import { asRecord, lookupStateLabel, shouldSelectLiveRow, strField } from "./helpers";
+import {
+  asRecord,
+  asSeverity,
+  deviceContextLine,
+  lookupStateLabel,
+  numField,
+  strArrayField,
+  strField,
+  toQueryInstant,
+} from "./helpers";
+import { ListPage, ListRow } from "./list-page";
 import { alertNetworkId, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
 import { PageReadGap, PageReadNote, ReadErrorNote, useAlreadyShown } from "./read-note";
@@ -147,25 +157,10 @@ const LOOKUP_PROVIDER_KINDS = new Set([
   "lookup_self_test_failed",
 ]);
 
-function asSeverity(severity: string): AlertSeverity {
-  if (severity === "critical" || severity === "warning" || severity === "info") return severity;
-  return "info";
-}
-
 export function edgeName(edges: readonly EdgeView[] | undefined, edgeId: string | null | undefined): string {
   if (!edgeId) return "—";
   const found = edges?.find((e) => e.id === edgeId);
   return escapeControl(found?.name || edgeId);
-}
-
-function numField(obj: Record<string, unknown>, key: string): number | undefined {
-  const v = obj[key];
-  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
-}
-
-function strArrayField(obj: Record<string, unknown>, key: string): string[] {
-  const v = obj[key];
-  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
 }
 
 function logsLinkArgs(edge: EdgeView | undefined, alert: Alert, fallbackEdgeId?: string): Parameters<Go> {
@@ -331,10 +326,6 @@ interface ReplayWindow {
   retainedFrom?: string;
 }
 
-function formatReplayInstant(ms: number): string {
-  return new Date(ms).toISOString().replace(/\.000Z$/, "Z");
-}
-
 function replayPaddingMs(pointCount: number, rawSpan: number, retentionMs: number | null): number {
   if (pointCount === 0) return 0;
   if (retentionMs === null) return 60_000;
@@ -376,7 +367,7 @@ function resolveReplayFloor(
   }
   if (retentionMs !== null) {
     const floorMs = nowMs - retentionMs;
-    return { floorMs, retainedFrom: formatReplayInstant(floorMs) };
+    return { floorMs, retainedFrom: toQueryInstant(floorMs) };
   }
   return { floorMs: null, retainedFrom: undefined };
 }
@@ -404,8 +395,8 @@ function clampReplayWindow(
     // A start past the first occurrence's millisecond may omit it, whether the retained floor or the
     // length limit moved it.
     status: startMs > rawStartMs ? "partial" : "retained",
-    from: formatReplayInstant(startMs),
-    to: formatReplayInstant(endMs),
+    from: toQueryInstant(startMs),
+    to: toQueryInstant(endMs),
     retainedFrom,
   };
 }
@@ -491,17 +482,6 @@ function keyedHistoryItems(entries: readonly AlertDetail["history"][number][]) {
     counts.set(base, seen + 1);
     return { entry, key: seen === 0 ? base : `${base}#${seen}` };
   });
-}
-
-function ResolutionNote({ kindInfo }: Readonly<{ kindInfo: AlertKindView | undefined }>) {
-  if (!kindInfo) return null;
-  if (kindInfo.resolves.how === "by_hand") {
-    return <p>Resolves manually after review. A later matching event can reopen it.</p>;
-  }
-  if (kindInfo.resolves.when) {
-    return <p>Automatic recovery: {escapeControl(kindInfo.resolves.when)}</p>;
-  }
-  return null;
 }
 
 function HistoryRecordLinks({
@@ -645,9 +625,7 @@ function AlertHistoryPanel({
     <Section
       title="History"
       action={
-        <a className="text-link" {...go.link(...logsLinkArgs(edge, alert))}>
-          View logs <ArrowUpRight size={14} />
-        </a>
+        <HeaderLink link={go.link(...logsLinkArgs(edge, alert))} label="View logs" />
       }
     >
       <FactList
@@ -751,9 +729,7 @@ function ActivationFailureSection({
       <Section
         title="Activation failure"
         action={
-          <a className="text-link" {...go.link(...logsLinkArgs(edge, alert, edgeId))}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link(...logsLinkArgs(edge, alert, edgeId))} label="View logs" />
         }
       >
         {d.reason && <p>{escapeControl(d.reason)}</p>}
@@ -1183,9 +1159,7 @@ function RefusedAllowSection({
       <Section
         title="Refused temporary allow"
         action={
-          <a className="text-link" {...go.link(...logsLinkArgs(edge, alert, edgeId))}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link(...logsLinkArgs(edge, alert, edgeId))} label="View logs" />
         }
       >
         {reason && <p>{escapeControl(reason)}</p>}
@@ -1413,9 +1387,7 @@ function LookupProviderDownSection({
       <Section
         title="Lookup provider outage (recorded when alert fired)"
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", providerId ?? "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", providerId ?? "")} label="View logs" />
         }
       >
         {rows.length > 0 ? (
@@ -1423,7 +1395,7 @@ function LookupProviderDownSection({
         ) : (
           <p>No structured outage details were recorded with this alert.</p>
         )}
-        <ResolutionNote kindInfo={kindInfo} />
+        <ResolutionHint kindInfo={kindInfo} />
       </Section>
 
       <LiveLookupSenderStatusSection
@@ -1484,9 +1456,7 @@ function LookupProviderAuthFailedSection({
       <Section
         title="Authentication failure (recorded when alert fired)"
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", providerId ?? "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", providerId ?? "")} label="View logs" />
         }
       >
         {rows.length > 0 ? (
@@ -1494,7 +1464,7 @@ function LookupProviderAuthFailedSection({
         ) : (
           <p>No structured authentication details were recorded with this alert.</p>
         )}
-        <ResolutionNote kindInfo={kindInfo} />
+        <ResolutionHint kindInfo={kindInfo} />
       </Section>
 
       <LiveLookupSenderStatusSection
@@ -1656,9 +1626,7 @@ function LookupSelfTestFailedSection({
       <Section
         title="Self-test failure (recorded when alert fired)"
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", providerId ?? "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", providerId ?? "")} label="View logs" />
         }
       >
         {rows.length > 0 ? (
@@ -1666,7 +1634,7 @@ function LookupSelfTestFailedSection({
         ) : (
           <p>No structured self-test details were recorded with this alert.</p>
         )}
-        <ResolutionNote kindInfo={kindInfo} />
+        <ResolutionHint kindInfo={kindInfo} />
       </Section>
 
       <Section title="Recovery action">
@@ -1788,19 +1756,14 @@ function FwAckLateSection({
       <Section
         title="Late firewall confirmations"
         action={
-          <a
-            className="text-link"
-            {...go.link(
+          <HeaderLink link={go.link(
               "diagnostics",
               edgeOnline && edgeId ? diagEdgeRouteId(edgeId) : "core",
               edgeOnline ? "" : (edgeId ?? ""),
               undefined,
               undefined,
               edgeOnline ? { process: "helper" } : undefined,
-            )}
-          >
-            View logs <ArrowUpRight size={14} />
-          </a>
+            )} label="View logs" />
         }
       >
         <FactList rows={rows} />
@@ -1837,19 +1800,6 @@ function FwAckLateSection({
         />
       </Section>
     </>
-  );
-}
-
-function formatDeviceContextLine(ctx: NonNullable<AlertDetail["device_context"]>): string {
-  return escapeControl(
-    [
-      ctx.name ?? ctx.mac,
-      ctx.network,
-      ctx.essid ?? ctx.port_name,
-      typeof ctx.location === "string" ? ctx.location : null,
-    ]
-      .filter(Boolean)
-      .join(" · "),
   );
 }
 
@@ -1891,7 +1841,7 @@ function buildSecurityAlertFacts(
       value: (
         <span className="context-device">
           <DeviceArt device={{ name: detail.device_context.name ?? "" }} thumbnail={detail.device_context.icon} size={20} />
-          {formatDeviceContextLine(detail.device_context)}
+          {deviceContextLine(detail.device_context)}
         </span>
       ),
     });
@@ -2185,7 +2135,7 @@ function SecurityAlertSection({
           unrecordedAnswers={unrecordedAnswers}
           keepsEvidence={keepsEvidence}
         />
-        <ResolutionNote kindInfo={kindInfo} />
+        <ResolutionHint kindInfo={kindInfo} />
       </Section>
 
       <TrafficAlertPolicyActions
@@ -2486,13 +2436,11 @@ function GenericAlertSummary({
       <Section
         title="Alert summary"
         action={
-          <a className="text-link" {...go.link(...logsLinkArgs(edge, alert))}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link(...logsLinkArgs(edge, alert))} label="View logs" />
         }
       >
         <FactList rows={rows} />
-        <ResolutionNote kindInfo={kindInfo} />
+        <ResolutionHint kindInfo={kindInfo} />
       </Section>
       {!omitSteps && <AlertStepsSection steps={d.steps} />}
       <AlertRelatedItems
@@ -3095,7 +3043,7 @@ function AlertsFilterBar({
   onSearchChange: (v: string) => void;
 }>) {
   return (
-    <div className="log-tools">
+    <>
       <ListSearch label="Filter loaded alerts" value={search} onChange={(e) => onSearchChange(e.target.value)} />
       <Choice
         label="Alert state"
@@ -3133,7 +3081,7 @@ function AlertsFilterBar({
         ]}
         onChange={(v) => onAreaChange(v as AlertAreaFilter)}
       />
-    </div>
+    </>
   );
 }
 
@@ -3258,18 +3206,14 @@ function AlertListRow({
   const id = String(alert.id);
   const open = alert.state === "open";
   return (
-    <tr
-      aria-selected={selected || undefined}
-      onClick={(event) => {
-        if (shouldSelectLiveRow(event)) selectRow(id);
-      }}
+    <ListRow
+      id={id}
+      selected={selected}
+      link={rowLink(id)}
+      select={selectRow}
+      icon={<AlertIcon severity={sev} state={alert.state} size={16} />}
+      name={displayText(alert.title, flagged)}
     >
-      <td>
-        <a className="row-link" {...rowLink(id)}>
-          <AlertIcon severity={sev} state={alert.state} size={16} />
-          <span>{displayText(alert.title, flagged)}</span>
-        </a>
-      </td>
       <td>
         <State tone={open ? "amber" : "green"}>{alertStateLabel(open, alert.resolved_by_hand, true)}</State>
         {alert.omitted_since && <State tone="amber">More left out</State>}
@@ -3277,7 +3221,7 @@ function AlertListRow({
       <td className="col-secondary">{fmt(alert.count)}</td>
       <td className="col-secondary">{edgeName(edges, alert.edge)}</td>
       <td>{relativeTime(alert.last_seen, undefined, { inline: true })}</td>
-    </tr>
+    </ListRow>
   );
 }
 
@@ -3338,76 +3282,61 @@ export function LiveAlertsPage({
   const hasSearch = needle.length > 0;
   const emptyMessage = alertListEmptyMessage(allItems.length, hasSearch, alertsQuery.hasNextPage);
   const pagerSummary = alertListPagerSummary(visible.length, allItems.length, hasSearch, alertsQuery.hasNextPage);
-  const showEmpty = !alertsQuery.isPending && !alertsQuery.error && visible.length === 0;
 
   return (
-    <>
-      <AlertsFilterBar
-        stateFilter={stateFilter}
-        typeFilter={typeFilter}
-        severityFilter={severityFilter}
-        areaFilter={areaFilter}
-        search={search}
-        onStateChange={(v) => setFilterKey("state", v)}
-        onTypeChange={(v) => setFilterKey("type", v)}
-        onSeverityChange={(v) => setFilterKey("severity", v)}
-        onAreaChange={(v) => setFilterKey("area", v)}
-        onSearchChange={(next) => onRouteChange({ search: next })}
-      />
-
-      {edge && (
-        <div className="filter-chips">
-          <button
-            type="button"
-            className="clear-filter"
-            aria-label={`Clear gateway filter for ${edgeName(edgesQuery.data, edge)}`}
-            onClick={() => setFilterKey("edge", "all")}
-          >
-            Gateway: {edgeName(edgesQuery.data, edge)} <X size={13} />
-          </button>
-        </div>
-      )}
-      <AlertCountsBar
-        counts={countsQuery.data}
-        isError={countsQuery.isError}
-        error={countsQuery.error}
-        onRetry={() => void countsQuery.refetch()}
-        stateFilter={stateFilter}
-      />
-
-      <PageReadNote query={alertsQuery} severity="critical" title="Could not load alerts" />
-
-      <div className="grid-scroll">
-        <table aria-label="Alerts" className="grid alerts">
-          <thead>
-            <tr>
-              <th>Alert</th>
-              <th className="col-status">State</th>
-              <th className="col-secondary">Occurrences</th>
-              <th className="col-secondary">Gateway</th>
-              <th className="col-time">Last seen</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map((a) => (
-              <AlertListRow
-                key={a.id}
-                alert={a}
-                selected={selectedId === String(a.id)}
-                flagged={flagged}
-                edges={edgesQuery.data}
-                rowLink={rowLink}
-                selectRow={selectRow}
-              />
-            ))}
-          </tbody>
-        </table>
-        {showEmpty && <p className="log-empty">{emptyMessage}</p>}
-        {alertsQuery.isPending && <Loading layout="list">Loading alerts…</Loading>}
-      </div>
-
-      <footer className="live-pager">
-        <ListCount pending={alertsQuery.isPending}>{pagerSummary}</ListCount>
+    <ListPage
+      label="Alerts"
+      className="alerts"
+      tools={
+        <AlertsFilterBar
+          stateFilter={stateFilter}
+          typeFilter={typeFilter}
+          severityFilter={severityFilter}
+          areaFilter={areaFilter}
+          search={search}
+          onStateChange={(v) => setFilterKey("state", v)}
+          onTypeChange={(v) => setFilterKey("type", v)}
+          onSeverityChange={(v) => setFilterKey("severity", v)}
+          onAreaChange={(v) => setFilterKey("area", v)}
+          onSearchChange={(next) => onRouteChange({ search: next })}
+        />
+      }
+      notes={
+        <>
+          {edge && (
+            <div className="filter-chips">
+              <button
+                type="button"
+                className="clear-filter"
+                aria-label={`Clear gateway filter for ${edgeName(edgesQuery.data, edge)}`}
+                onClick={() => setFilterKey("edge", "all")}
+              >
+                Gateway: {edgeName(edgesQuery.data, edge)} <X size={13} />
+              </button>
+            </div>
+          )}
+          <AlertCountsBar
+            counts={countsQuery.data}
+            isError={countsQuery.isError}
+            error={countsQuery.error}
+            onRetry={() => void countsQuery.refetch()}
+            stateFilter={stateFilter}
+          />
+          <PageReadNote query={alertsQuery} severity="critical" title="Could not load alerts" />
+        </>
+      }
+      columns={[
+        "Alert",
+        { name: "State", className: "col-status" },
+        { name: "Occurrences", className: "col-secondary" },
+        { name: "Gateway", className: "col-secondary" },
+        { name: "Last seen", className: "col-time" },
+      ]}
+      query={alertsQuery}
+      loading="Loading alerts…"
+      empty={visible.length === 0 && emptyMessage}
+      count={pagerSummary}
+      more={
         <div className="live-banner-actions">
           {alertsQuery.hasNextPage && (
             <button
@@ -3420,7 +3349,19 @@ export function LiveAlertsPage({
             </button>
           )}
         </div>
-      </footer>
-    </>
+      }
+    >
+      {visible.map((a) => (
+        <AlertListRow
+          key={a.id}
+          alert={a}
+          selected={selectedId === String(a.id)}
+          flagged={flagged}
+          edges={edgesQuery.data}
+          rowLink={rowLink}
+          selectRow={selectRow}
+        />
+      ))}
+    </ListPage>
   );
 }
