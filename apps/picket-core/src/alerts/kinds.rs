@@ -101,6 +101,10 @@ delayed_kinds! {
         "How long the edge must go without a heartbeat, counted from its last one (or from when it was added, \
          or from core's start, whichever is latest), before the alert is raised.";
     EDGE_UPSTREAM_DOWN = "edge_upstream_down", 120, EDGE_CONDITION;
+    // A download that fails and works seconds later raises nothing.
+    EDGE_ACTIVATION_FAILED = "edge_activation_failed", 60,
+        "How long the edge must fail to put the same version into service, counted from the first failure since it started, \
+         before the alert is raised.";
     EDGE_REDIRECT_MISSING = "edge_redirect_missing", 120,
         "How long the edge must report the condition, counted from when it began on the edge, before the alert is raised. \
         A redirect rule that went missing unexpectedly raises it at once, whatever the delay, until the edge verifies the redirect again.";
@@ -480,10 +484,11 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "Edge activation failed",
-        "An edge couldn't put a new configuration, bundle or verdict set version into service; the alert names that version, the step that failed and the edge's reason. What the edge serves now is in its rollout status: if part of the version was already live, the edge undoes it, which ends in an activation_reverted event or, when the undo can't finish, a recovery_unavailable warning.",
-        EVENT,
-        Event(
-            "Resolved when the edge runs that version after all or fully runs the one core named instead, or when it no longer needs the bundle or verdict set.",
+        "An edge can't put a new configuration, bundle, verdict set version or UniFi assignment into service; the alert names it, the step that failed and the edge's reason. The settings before it stay in use, access that the change takes away included. If the change comes with another UniFi assignment, that lasts until the old one's lease ends, which the alert names; then DNS on the edge's UniFi networks is refused. Another UniFi controller ends the old assignment at once. What the edge serves now is in its rollout status: if part of the version was already live, the edge undoes it, which ends in an activation_reverted event or, when the undo can't finish, a recovery_unavailable warning.",
+        Waits(delayed::EDGE_ACTIVATION_FAILED),
+        Condition(
+            None,
+            "Resolved when the edge runs that version after all or fully runs the one core named instead, or when it no longer needs the bundle, verdict set or assignment.",
         ),
         NotRaised,
     ),
@@ -1802,10 +1807,11 @@ mod tests {
         // `edge_external_health_repaired` (at once), #991's `edge_ap_guard_deploy_failed`
         // and #1895's `edge_ap_guard_left_behind` (at once), #2152's `feed_files_failing` (60 min), and
         // #2337's `edge_bundles_off_ssd` (10 min), #2465's `edge_name_reader_down` (2 min) and
-        // #2587's `edge_state_not_saved` and `edge_update_result_unread` (1 min).
+        // #2587's `edge_state_not_saved` and `edge_update_result_unread` (1 min), and #2870's
+        // `edge_activation_failed` (1 min).
         let (stated, immediate): (Vec<&Delayed>, Vec<&Delayed>) =
             delayed::ALL.iter().partition(|w| w.default_s() > 0);
-        assert_eq!((stated.len(), immediate.len()), (26, 18));
+        assert_eq!((stated.len(), immediate.len()), (27, 18));
     }
 
     /// A kind resolves by its condition exactly when an edge's condition or core's watch raises

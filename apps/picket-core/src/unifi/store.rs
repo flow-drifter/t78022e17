@@ -205,11 +205,22 @@ pub fn set_proven(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Forgets what `edge`'s controller said: its snapshot and reads. Bindings and writes stay, under
-/// their generation (they no longer apply), and so do issued assignments (replay evidence).
+/// Forgets what `edge`'s controller said: its snapshot and reads, and that an assignment is current. Bindings
+/// and writes stay, under their generation (they no longer apply), and so do issued assignments (replay
+/// evidence).
 fn forget_controller(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<()> {
     tx.execute("DELETE FROM unifi_sites WHERE edge_id = ?1", [edge])?;
     tx.execute("DELETE FROM unifi_reads WHERE edge_id = ?1", [edge])?;
+    keep_none(tx, edge)
+}
+
+/// `edge` has no current assignment: its manifest names none.
+pub fn keep_none(c: &Connection, edge: &str) -> rusqlite::Result<()> {
+    c.execute(
+        "UPDATE unifi_edge_state SET assignment_id = NULL, read_id = NULL, observed_at = NULL, issued_at = NULL
+          WHERE edge_id = ?1 AND assignment_id IS NOT NULL",
+        [edge],
+    )?;
     Ok(())
 }
 

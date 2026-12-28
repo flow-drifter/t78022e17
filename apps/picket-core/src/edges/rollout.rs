@@ -198,6 +198,7 @@ fn failure_name(f: &ActivationFailure) -> String {
         (Some(id), "bundle") => format!("bundle {id}"),
         (Some(id), "verdict_set") => format!("verdict set {id}"),
         (_, "firewall") => "the firewall".to_owned(),
+        (_, "assignment") => "the UniFi assignment".to_owned(),
         _ => "the config".to_owned(),
     }
 }

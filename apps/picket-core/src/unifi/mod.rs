@@ -974,17 +974,22 @@ pub fn authority(inputs: &Inputs, def: &EdgeDef) -> Option<picket_api::unifi::Co
 }
 
 /// Keeps `issued` as `edge`'s current assignment (`unifi_assignments`, `unifi_edge_state`), before
-/// any manifest names it.
-pub async fn keep_issued(state: &AppState, edge: &str, issued: &Issued) -> CoreResult<()> {
-    let key = (issued.lease.id.clone(), issued.read_id.clone());
+/// any manifest names it, or that it has none.
+pub async fn keep_issued(state: &AppState, edge: &str, issued: Option<&Issued>) -> CoreResult<()> {
+    let key = issued
+        .map(|i| (i.lease.id.clone(), i.read_id.clone()))
+        .unwrap_or_default();
     if state.unifi.kept.lock().is_ok_and(|k| k.get(edge) == Some(&key)) {
         return Ok(());
     }
-    let (e, i) = (edge.to_owned(), issued.clone());
+    let (e, i) = (edge.to_owned(), issued.cloned());
     let now = state.clock.now_ts();
     state
         .db
-        .write(move |c| store::keep_issued(c, &e, &i, &now))
+        .write(move |c| match &i {
+            Some(i) => store::keep_issued(c, &e, i, &now),
+            None => Ok(store::keep_none(c, &e)?),
+        })
         .await?;
     if let Ok(mut k) = state.unifi.kept.lock() {
         k.insert(edge.to_owned(), key);

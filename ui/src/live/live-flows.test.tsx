@@ -177,6 +177,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
         part: "shards/0",
         stage: "verify",
         reason: "bundle shard checksum mismatch",
+        dns_ends: "2026-11-25T00:58:00Z",
       },
     });
 
@@ -283,6 +284,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     expect(screen.getByText("verify")).toBeInTheDocument();
     expect(screen.getByText("shards/0")).toBeInTheDocument();
     expect(screen.getByText(/Bundle · block-common/)).toBeInTheDocument();
+    expect(screen.getByText("DNS on UniFi networks stops")).toBeInTheDocument();
 
     // Gateway confirmed activation -> Core resolves alert and emits WS alert frame.
     alertState = "resolved";
@@ -295,6 +297,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     });
 
     expect(await screen.findByText("Cleared automatically")).toBeInTheDocument();
+    expect(screen.queryByText("DNS on UniFi networks stops")).not.toBeInTheDocument();
     expect(
       screen.getByText(/ran this version or its replacement.*Core resolved this alert automatically/i),
     ).toBeInTheDocument();

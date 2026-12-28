@@ -335,24 +335,24 @@
  {
   "kind": "edge_activation_failed",
   "title": "Edge activation failed",
-  "description": "An edge couldn't put a new configuration, bundle or verdict set version into service; the alert names that version, the step that failed and the edge's reason. What the edge serves now is in its rollout status: if part of the version was already live, the edge undoes it, which ends in an activation_reverted event or, when the undo can't finish, a recovery_unavailable warning.",
+  "description": "An edge can't put a new configuration, bundle, verdict set version or UniFi assignment into service; the alert names it, the step that failed and the edge's reason. The settings before it stay in use, access that the change takes away included. If the change comes with another UniFi assignment, that lasts until the old one's lease ends, which the alert names; then DNS on the edge's UniFi networks is refused. Another UniFi controller ends the old assignment at once. What the edge serves now is in its rollout status: if part of the version was already live, the edge undoes it, which ends in an activation_reverted event or, when the undo can't finish, a recovery_unavailable warning.",
   "area": "health",
   "type": "operational",
   "delay": {
-   "applicable": false,
-   "default_s": null,
-   "effective_s": null,
+   "applicable": true,
+   "default_s": 60,
+   "effective_s": 60,
    "overridden": false,
-   "min_s": null,
-   "max_s": null,
-   "measures": null,
-   "reason": "Raised when it happens; there is no ongoing condition to wait on."
+   "min_s": 0,
+   "max_s": 604800,
+   "measures": "How long the edge must fail to put the same version into service, counted from the first failure since it started, before the alert is raised.",
+   "reason": null
   },
   "boundary": null,
   "resolves": {
-   "how": "event",
+   "how": "condition",
    "condition": null,
-   "when": "Resolved when the edge runs that version after all or fully runs the one core named instead, or when it no longer needs the bundle or verdict set."
+   "when": "Resolved when the edge runs that version after all or fully runs the one core named instead, or when it no longer needs the bundle, verdict set or assignment."
   },
   "from_query_records": false,
   "keeps_evidence": false
