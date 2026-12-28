@@ -5070,22 +5070,16 @@ input[type="number"]::-webkit-outer-spin-button {
   background: var(--surface2);
   border-radius: 8px;
 }
-.file-actions-options {
-  display: grid;
-  gap: 10px;
-  max-height: 55dvh;
-  overflow: auto;
-}
-.file-actions-options ol {
+.chosen-files {
   margin: 0;
   padding: 0;
   list-style: none;
 }
-.file-actions-options li {
+.chosen-files li {
   display: flex;
   justify-content: space-between;
   gap: 12px;
-  padding: 4px 0;
+  padding: 5px 0;
   overflow-wrap: anywhere;
 }
 .file-actions-bar {

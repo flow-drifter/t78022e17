@@ -1198,7 +1198,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
       {
         method: "POST",
         path: "/feed-providers/gh-lists/files/apply",
-        body: { applied: true },
+        body: { added: [], removed: [], ignored: [], unignored: [], bundles_updated: [], outcome: { revision: 2, warnings: [], effects: [] } },
       },
       {
         method: "POST",
@@ -1242,6 +1242,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     });
 
     // 2. Editing a provider name preserves stored intent and does NOT freeze inherited fields like max_feeds.
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     const nameInput = await screen.findByDisplayValue("GitHub Lists");
     fireEvent.change(nameInput, { target: { value: "Renamed Lists" } });
