@@ -2243,6 +2243,50 @@ test("network settings link to the global grace period in one row at phone width
   }
 });
 
+test("system switches have one clickable label and space for controls, explanations and reset", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5_000);
+  await installLiveCoreStub(page, { startSignedIn: true });
+  await page.goto(liveURL + "/settings");
+  const settings = page.locator(".system-settings");
+  const toggle = (name) => settings.getByRole("switch", { name, exact: true });
+  const clickLabel = async (name) => {
+    const label = settings.getByText(name, { exact: true });
+    const before = await toggle(name).getAttribute("aria-checked");
+    assert.equal(await label.count(), 1, name);
+    await label.click();
+    assert.notEqual(await toggle(name).getAttribute("aria-checked"), before, name);
+  };
+  const audit = "Enable DNSSEC audit";
+  const negative = "Check negative answers";
+  const controls = ["Cross-check unsigned answers", negative, "Check sinkhole answers", "Enable metrics endpoint"];
+  for (const name of controls) await clickLabel(name);
+  await page.evaluate(() => document.fonts.ready);
+  for (const width of [1280, 320]) {
+    await page.setViewportSize({ width, height: 820 });
+    for (const name of [...controls, audit]) {
+      if (name === audit) await clickLabel(audit);
+      const row = settings.getByRole("group", { name: name + " · Overridden" });
+      const caption = await row.locator(".field-source").boundingBox();
+      const control = await toggle(name).boundingBox();
+      const reset = await row.getByRole("button", { name: "Reset " + name + " to default" }).boundingBox();
+      const box = await row.boundingBox();
+      assert.ok(caption.x + caption.width <= control.x && control.x + control.width <= reset.x, name);
+      assert.ok(reset.x + reset.width <= box.x + box.width + 1, name);
+    }
+    const status = settings.getByText("Unavailable: the DNSSEC audit is off");
+    const note = await status.boundingBox();
+    const field = settings.getByRole("group", { name: negative + " · Overridden" });
+    const title = await field.locator(".field-source").boundingBox();
+    const reset = await field.locator(".reset-field").boundingBox();
+    assert.ok(note.y >= title.y + title.height || note.x >= title.x + title.width);
+    assert.ok(note.y >= reset.y + reset.height || note.x + note.width <= reset.x);
+    await settings.getByRole("button", { name: "Reset " + audit + " to default" }).click();
+    await toggle(negative).waitFor();
+  }
+});
+
 test("Safety checks keep descriptions, overrides and controls separate on desktop and phone", async (t) => {
   const page = await browser.newPage();
   t.after(() => page.close());

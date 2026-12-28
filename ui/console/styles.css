@@ -2578,7 +2578,8 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   padding-right: 27px;
   line-height: 18px;
 }
-.setting-label label {
+.setting-label label,
+.field-source label[for] {
   cursor: pointer;
 }
 .setting-help {
@@ -4311,11 +4312,12 @@ input[type="number"]::-webkit-outer-spin-button {
   grid-template-columns: minmax(0, 1fr) min(60%, 310px) 24px;
 }
 @container workspace (max-width: 500px) {
-  .system-settings .edge-field:has(.choice) .field-source,
+  .system-settings .edge-field:has(.choice, > .state) .field-source,
   #settings-safety .edge-field:has(> p) .field-source {
     grid-column: 1/3;
   }
   .system-settings .edge-field .choice,
+  .system-settings .edge-field > .state,
   #settings-safety .edge-field > p {
     grid-area: 2/1/3/-1;
   }
