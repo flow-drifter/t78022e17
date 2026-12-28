@@ -5,7 +5,7 @@ import { ListSearch, MultiCheck } from "./primitives";
 import { fmt } from "./routes";
 
 export const filterKinds = [
-  "status", "access", "preset", "guard", "lookup", "trial", "device", "gateway", "profile", "category", "type", "area", "severity", "component", "feed", "bundle",
+  "status", "access", "preset", "guard", "lookup", "trial", "device", "gateway", "network", "profile", "category", "type", "area", "severity", "component", "feed", "bundle",
 ] as const;
 export type FilterKind = (typeof filterKinds)[number];
 type FilterOption = { id: string; text: string; label: ReactNode; chip?: ReactNode };
@@ -19,7 +19,7 @@ const PLURALS: Partial<Record<FilterKind, string>> = {
   severity: "severities",
 };
 const pluralOf = (kind: FilterKind) => PLURALS[kind] ?? kind + "s";
-const PLURAL_HEADINGS = new Set<FilterKind>(["device", "gateway", "profile", "trial", "bundle", "feed"]);
+const PLURAL_HEADINGS = new Set<FilterKind>(["device", "gateway", "network", "profile", "trial", "bundle", "feed"]);
 const groupHeading = (kind: FilterKind) => capitalise(PLURAL_HEADINGS.has(kind) ? pluralOf(kind) : kind);
 export { toggle } from "./chart-filters";
 export function SelectPage<T extends string | number>({

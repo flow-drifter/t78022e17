@@ -83,6 +83,7 @@ export const LIVE_FILTER_KEYS = [
   "qname",
   "match",
   "decision",
+  "network",
   "profile",
   "bundle",
   "would_block",

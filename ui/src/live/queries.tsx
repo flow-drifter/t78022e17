@@ -16,6 +16,7 @@ import type {
   LogRecord,
   LogTotals,
   LookupProviderDef,
+  NetworkView,
   ProfileDef,
 } from "@/api/types";
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
@@ -130,6 +131,7 @@ interface LiveQueryFilters {
   qname?: string;
   match?: MatchMode;
   decision?: string;
+  network?: string;
   profile?: string;
   bundle?: string;
   would_block?: string;
@@ -311,6 +313,7 @@ function buildLogApiQuery(f: LiveQueryFilters, cursor?: string) {
     ...(f.source_addr ? { source_addr: f.source_addr } : {}),
     ...(f.qname ? { qname: f.qname, match: f.match ?? "suffix" } : {}),
     ...(f.decision ? { decision: f.decision } : {}),
+    ...(f.network ? { network: f.network } : {}),
     ...(f.profile ? { profile: f.profile } : {}),
     ...(f.bundle ? { bundle: f.bundle } : {}),
     ...(f.would_block ? { would_block: f.would_block } : {}),
@@ -328,6 +331,7 @@ function buildScopeFilters(params: {
   sourceAddr: string;
   normalizedQname: string | undefined;
   match: MatchMode;
+  network: string;
   profile: string;
   bundle: string;
   wouldBlock: string;
@@ -343,6 +347,7 @@ function buildScopeFilters(params: {
     out.qname = params.normalizedQname;
     out.match = params.match;
   }
+  if (params.network) out.network = params.network;
   if (params.profile) out.profile = params.profile;
   if (params.bundle) out.bundle = params.bundle;
   if (params.wouldBlock) out.would_block = params.wouldBlock;
@@ -469,6 +474,7 @@ function nonTimeFilterSignature(filter: Partial<LiveQueryFilters> | undefined): 
     qname: filter.qname ?? "",
     match: filter.match ?? "",
     decision: filter.decision ?? "",
+    network: filter.network ?? "",
     profile: filter.profile ?? "",
     bundle: filter.bundle ?? "",
     would_block: filter.would_block ?? "",
@@ -626,6 +632,26 @@ function clientsOnlyOption(
   ];
 }
 
+/** The networks by their UniFi ID, which the log records. One ID on two gateways is one choice and finds both. */
+function networkFilterOptions(
+  networks: readonly NetworkView[] | undefined,
+  gateways: ReadonlyMap<string, string> | undefined,
+  active: readonly string[],
+): FilterGroup["options"] {
+  const byId = new Map<string, NetworkView[]>();
+  // No query comes from an internet connection.
+  for (const n of networks ?? []) if (n.id && n.purpose !== "wan") byId.set(n.id, [...(byId.get(n.id) ?? []), n]);
+  return collectFilterOptions(
+    [...byId],
+    ([id, same]) => {
+      const names = [...new Set(same.map((n) => n.name || id))].join(", ");
+      const at = gateways ? ` (${same.map((n) => gateways.get(n.edge) ?? escapeControl(n.edge)).join(", ")})` : "";
+      return { id, text: `${names} ${id}${at}`, label: escapeControl(names) + at };
+    },
+    active,
+  );
+}
+
 function buildFilterGroups(params: {
   deviceIndex: DeviceInventoryIndex;
   edgeMap: ReadonlyMap<string, string>;
@@ -635,6 +661,8 @@ function buildFilterGroups(params: {
   edges: readonly EdgeView[] | undefined;
   activeDeviceKeys: readonly string[];
   activeEdge: string;
+  networks: readonly NetworkView[] | undefined;
+  activeNetworks: readonly string[];
   activeProfiles: readonly string[];
   activeLookups: readonly string[];
   activeTrial: string;
@@ -693,6 +721,10 @@ function buildFilterGroups(params: {
           },
         ]
       : []),
+    {
+      kind: "network",
+      options: networkFilterOptions(params.networks, severalGateways ? params.edgeMap : undefined, params.activeNetworks),
+    },
     {
       kind: "profile",
       options: collectFilterOptions(
@@ -790,6 +822,7 @@ function resolveDeviceChipLabel(
 function buildActiveChips(params: {
   device: string;
   excludeDevice: string;
+  network: string;
   profile: string;
   lookupProvider: string;
   wouldBlock: string;
@@ -801,6 +834,7 @@ function buildActiveChips(params: {
   flagged: ReadonlySet<string>;
   gatewayIds: ReadonlySet<string>;
   deviceIndex: DeviceInventoryIndex;
+  networkLabelById: ReadonlyMap<string, string>;
   profileLabelById: ReadonlyMap<string, string>;
   lookupLabelById: ReadonlyMap<string, string>;
   bundleLabelById: ReadonlyMap<string, string>;
@@ -826,6 +860,14 @@ function buildActiveChips(params: {
     });
     return chip && { ...chip, label: <>Profile: <ProfileName id={id} /></> };
   });
+  const networkChips = filterValues(params.network).map((id) =>
+    makeNamedChip(id, params.networkLabelById, {
+      keyPrefix: "network",
+      labelPrefix: "Network",
+      ariaPrefix: "network",
+      clear: () => params.onPatch({ network: toggledValues(params.network, id) }),
+    }),
+  );
   const lookupChips = filterValues(params.lookupProvider).map((id) =>
     makeNamedChip(id, params.lookupLabelById, {
       keyPrefix: "lookup",
@@ -837,6 +879,7 @@ function buildActiveChips(params: {
 
   const primaryCandidates: (FilterChipItem | null)[] = [
     ...deviceChips,
+    ...networkChips,
     ...profileChips,
     ...lookupChips,
     makeNamedChip(params.wouldBlock, params.bundleLabelById, {
@@ -1158,6 +1201,7 @@ function buildPopoverFilterPatch(params: {
   edge: string;
   edges: readonly EdgeView[] | undefined;
   ambiguousIds: ReadonlySet<string>;
+  network: string;
   profile: string;
   lookupProvider: string;
   wouldBlock: string;
@@ -1172,6 +1216,8 @@ function buildPopoverFilterPatch(params: {
     case "gateway":
       // Devices were chosen on the gateway there was.
       return { edge: !params.id || params.id === params.edge ? undefined : params.id, device: undefined, exclude_device: undefined };
+    case "network":
+      return { network: toggledValues(params.network, params.id) };
     case "profile":
       return { profile: toggledValues(params.profile, params.id) };
     case "lookup":
@@ -1657,6 +1703,7 @@ function buildPopoverSelected(
   activeDeviceKeys: readonly string[],
   excludeDevice: string,
   edge: string,
+  network: string,
   profile: string,
   lookupProvider: string,
   wouldBlock: string,
@@ -1665,6 +1712,7 @@ function buildPopoverSelected(
   if (activeDeviceKeys.length > 0) selected.device = [...activeDeviceKeys];
   else if (excludeDevice) selected.device = [CLIENTS_ONLY + excludeDevice];
   if (edge) selected.gateway = [edge];
+  if (network) selected.network = filterValues(network);
   if (profile) selected.profile = filterValues(profile);
   if (lookupProvider) selected.lookup = filterValues(lookupProvider);
   if (wouldBlock) selected.trial = [wouldBlock];
@@ -2171,6 +2219,7 @@ export function LiveQueriesPage({
   const match = parseMatchParam(filters?.match);
   const selectedDecisions = useMemo(() => parseDecisionList(filters?.decision), [filters?.decision]);
   const serializedDecision = useMemo(() => serializeDecisionList(selectedDecisions), [selectedDecisions]);
+  const network = filters?.network ?? "";
   const profile = filters?.profile ?? "";
   const bundle = filters?.bundle ?? "";
   const wouldBlock = filters?.would_block ?? "";
@@ -2199,6 +2248,7 @@ export function LiveQueriesPage({
         sourceAddr,
         normalizedQname,
         match,
+        network,
         profile,
         bundle,
         wouldBlock,
@@ -2213,6 +2263,7 @@ export function LiveQueriesPage({
       sourceAddr,
       normalizedQname,
       match,
+      network,
       profile,
       bundle,
       wouldBlock,
@@ -2365,6 +2416,8 @@ export function LiveQueriesPage({
   const networksQuery = useUnifiNetworks();
   const networks = useMemo(() => networkNames(networksQuery.data), [networksQuery.data]);
 
+  const networkLabelById = useMemo(() => namedLabelMap(networksQuery.data), [networksQuery.data]);
+
   const filterGroups = useMemo(
     () =>
       buildFilterGroups({
@@ -2376,6 +2429,8 @@ export function LiveQueriesPage({
         edges: edgesQuery.data,
         activeDeviceKeys,
         activeEdge: edge,
+        networks: networksQuery.data,
+        activeNetworks: filterValues(network),
         activeProfiles: filterValues(profile),
         activeLookups: filterValues(lookupProvider),
         activeTrial: wouldBlock,
@@ -2389,6 +2444,8 @@ export function LiveQueriesPage({
       edgesQuery.data,
       activeDeviceKeys,
       edge,
+      networksQuery.data,
+      network,
       profile,
       lookupProvider,
       wouldBlock,
@@ -2396,8 +2453,8 @@ export function LiveQueriesPage({
   );
 
   const popoverSelected = useMemo(
-    () => buildPopoverSelected(activeDeviceKeys, excludeDevice, edge, profile, lookupProvider, wouldBlock),
-    [activeDeviceKeys, excludeDevice, edge, profile, lookupProvider, wouldBlock],
+    () => buildPopoverSelected(activeDeviceKeys, excludeDevice, edge, network, profile, lookupProvider, wouldBlock),
+    [activeDeviceKeys, excludeDevice, edge, network, profile, lookupProvider, wouldBlock],
   );
 
   function handlePopoverFilterChange(kind: FilterKind, id: string) {
@@ -2409,6 +2466,7 @@ export function LiveQueriesPage({
       edge,
       edges: edgesQuery.data,
       ambiguousIds: deviceIndex.ambiguousIds,
+      network,
       profile,
       lookupProvider,
       wouldBlock,
@@ -2430,6 +2488,7 @@ export function LiveQueriesPage({
         source_addr: undefined,
         qname: undefined,
         match: undefined,
+        network: undefined,
         profile: undefined,
         bundle: undefined,
         would_block: undefined,
@@ -2442,6 +2501,7 @@ export function LiveQueriesPage({
   const { popoverScopeChips, allChips } = buildActiveChips({
     device,
     excludeDevice,
+    network,
     profile,
     lookupProvider,
     wouldBlock,
@@ -2453,6 +2513,7 @@ export function LiveQueriesPage({
     flagged,
     gatewayIds,
     deviceIndex,
+    networkLabelById,
     profileLabelById,
     lookupLabelById,
     bundleLabelById,
