@@ -2128,6 +2128,51 @@ test("inspector controls stand out against both settings cards and the bare pane
   }
 });
 
+test("network preview changes align with the note heading and wrap long names", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  const live = await installLiveCoreStub(page, { startSignedIn: true });
+  const ordinary = { profile: "default", selected: "network_profile", refusal: null };
+  const before = { ordinary, named: { profiles: ["default"], refusal: null } };
+  const after = { ordinary, named: { profiles: ["default", "work"], refusal: null } };
+  const changes = [
+    { kind: "network", id: "net-lan", name: "Main Workshop Office Network", before, after },
+    { kind: "client", id: "workstation", name: "Workstation" + "0123456789".repeat(6), before, after },
+  ];
+  await page.route("**/api/ui/v1/unifi/preview", (route) => route.fulfill({
+    json: { bindings: [], edges: [{ edge: "gw-1", token: "", changes, truncated: false }] },
+  }));
+
+  for (const theme of ["light", "dark"]) {
+    live.savedTheme = theme;
+    await page.goto(liveURL + "/networks/gw-1%3Anet-lan/settings");
+    await page.locator(`html[data-theme="${theme}"]`).waitFor();
+    await page.getByRole("combobox", { name: "Additional profiles (named DoH / DoT)" }).click();
+    await page.getByRole("option", { name: "Work", exact: true }).click();
+    await page.getByRole("button", { name: "Done", exact: true }).click();
+    await page.getByRole("button", { name: "Preview changes" }).click();
+    const heading = page.getByText("Preview ready · 2 affected");
+    await heading.waitFor();
+    const note = page.locator(".note").filter({ has: heading });
+    await page.evaluate(() => document.fonts.ready);
+    for (const width of [320, 399, 1280]) {
+      await page.setViewportSize({ width, height: 844 });
+      const title = await heading.boundingBox();
+      const items = await note.getByRole("listitem").all();
+      assert.equal(items.length, 2);
+      let bottom = title.y + title.height;
+      for (const item of items) {
+        const box = await item.boundingBox();
+        assert.equal((await item.locator("strong").boundingBox()).x, title.x);
+        assert.ok(box.y >= bottom + 5);
+        assert.ok(await item.evaluate((el) => el.scrollWidth <= el.clientWidth));
+        bottom = box.y + box.height;
+      }
+      assert.ok(await note.evaluate((el) => el.scrollWidth <= el.clientWidth));
+    }
+  }
+});
+
 test("network settings link to the global grace period in one row at phone width", async (t) => {
   const page = await browser.newPage({ viewport: { width: 320, height: 844 } });
   t.after(() => page.close());

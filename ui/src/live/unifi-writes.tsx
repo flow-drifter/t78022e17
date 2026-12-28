@@ -1782,7 +1782,7 @@ export function UnifiLeftBehindMemberships({
       {groups.length === 0 ? (
         <p>No left-behind client groups recorded on this alert.</p>
       ) : (
-        <ul>
+        <ul className="plain-list">
           {groups.map((g) => (
             <LeftBehindGroupRow
               key={g.id}
