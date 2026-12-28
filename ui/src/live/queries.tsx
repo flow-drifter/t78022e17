@@ -780,7 +780,7 @@ function buildActiveChips(params: {
 
   const primaryCandidates = [
     deviceChip,
-    profileChip && { ...profileChip, label: <ProfileName id={params.profile} /> },
+    profileChip && { ...profileChip, label: <>Profile: <ProfileName id={params.profile} /></> },
     makeNamedChip(params.lookupProvider, params.lookupLabelById, {
       keyPrefix: "lookup",
       labelPrefix: "Lookup",

@@ -193,12 +193,7 @@ function EffectiveProfiles({
   profiles,
 }: Readonly<{ effective: ClientRowContext["effective"]; profiles: readonly ProfileDef[] }>) {
   if (effective.profileIds.length === 0) return effective.tableText;
-  return (
-    <>
-      <ProfileNames ids={effective.profileIds} profiles={profiles} />
-      {effective.namedOnly && " (named only)"}
-    </>
-  );
+  return <ProfileNames ids={effective.profileIds} profiles={profiles} />;
 }
 
 function ClientsTableRow({

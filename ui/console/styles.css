@@ -4019,9 +4019,11 @@ input[type="number"]::-webkit-outer-spin-button {
 .chips .profile + .profile {
   margin-left: 0;
 }
-.clear-filter:has(.profile) {
-  background: transparent;
-  padding: 0;
+/* The label keeps its colour inside the chip, which stays as high as the others. */
+.clear-filter .profile {
+  padding-block: 0;
+  font-size: inherit;
+  font-weight: inherit;
 }
 @container workspace (max-width: 505px) {
   .compact .grid:is(.clients, .unifi) td {
