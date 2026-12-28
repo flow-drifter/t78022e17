@@ -36,7 +36,7 @@ import {
   Section,
   type AlertSeverity,
 } from "../../console/primitives";
-import { CREATE_ID, fmt, type Go, type LinkProps } from "../../console/routes";
+import { CREATE_ID, fmt, windowTime, type Go, type LinkProps } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
 import { edgeName } from "./alerts";
@@ -646,6 +646,9 @@ function ActivityCards({
   const error = seenQuery.error ?? profilesQuery.error ?? totalsQuery.error ?? unifiClientsQuery.error;
   const rankingReady = !logsExpired && Boolean(totalsQuery.data?.most);
   const clientsReady = rankingReady && Boolean(unifiClientsQuery.data);
+  const seenRange = seenQuery.data?.range;
+  const since = seenRange?.clipped && !logsExpired ? Date.parse(seenRange.from) : null;
+  const activityRange = since === null ? rangeLabel(range) : timestamp(since, `Since ${windowTime(since)}`);
 
   return (
     <div className="activity-cards">
@@ -662,7 +665,7 @@ function ActivityCards({
           onResetRange={onRangeChange}
         />
       )}
-      <ClippedRangeNote range={seenQuery.data?.range} />
+      <ClippedRangeNote range={seenRange} hideClipped />
       {logsExpired && (
         <Note severity="warning" title="Query logs outside retention">
           <p>Query log activity for this range is no longer retained.</p>
@@ -680,7 +683,7 @@ function ActivityCards({
         icon={Monitor}
         action={
           <div className="row">
-            <small>{rangeLabel(range)}</small>
+            <small>{activityRange}</small>
             <HeaderLink link={go.link("clients")} label="Clients" />
           </div>
         }
@@ -714,7 +717,7 @@ function ActivityCards({
         icon={Shield}
         action={
           <div className="row">
-            <small>{rangeLabel(range)}</small>
+            <small>{activityRange}</small>
             <HeaderLink link={go.link("profiles")} label="All profiles" />
           </div>
         }
@@ -751,7 +754,6 @@ function ActivityCards({
           );
         })}
       </DashboardCard>
-      {seenQuery.data?.range?.clipped && <small className="muted">Rankings use retained query logs. Online status is current.</small>}
     </div>
   );
 }

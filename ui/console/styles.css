@@ -2777,6 +2777,10 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   .dash-card {
     padding-inline: 10px;
   }
+  .activity-cards .section-title,
+  .activity-cards .section-title > .row {
+    column-gap: 6px;
+  }
   .attention-list h3 {
     font-size: 13px;
   }
