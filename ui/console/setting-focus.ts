@@ -5,7 +5,7 @@ export const fieldPath = (name: string): string =>
     .replace(/^-/, "")
     .replace(/-$/, "");
 
-const REVEAL_CONTROLS = "input:not([type=hidden]),textarea,select,button:not(.setting-help)";
+const REVEAL_CONTROLS = "input:not([type=hidden]),textarea,select,button:not(.setting-help, .reset-field)";
 
 // Use the editor's accessible names for both native controls and composite fields.
 export function revealSetting(root: Element, field: string, fallback?: string): boolean {

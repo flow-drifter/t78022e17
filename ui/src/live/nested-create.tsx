@@ -11,7 +11,7 @@ import { pemProblem } from "@/lib/pem";
 import { SECRET_NAME } from "@/lib/secret-refs";
 import { Note, SavingFields, SettingLabel, Toggle, type Dependency } from "../../console/primitives";
 import { useScopedDiscardDialog } from "../../console/drafts";
-import { useShellOverlay } from "../../console/overlay-context";
+import { UnreachableShown, useShellOverlay } from "../../console/overlay-context";
 import { useLiveSession } from "./provider";
 import { ProxyForm } from "./proxies";
 import { QueueForm } from "./queues";
@@ -234,10 +234,7 @@ function NestedTrustStoreForm({
             }}
           />
         </label>
-        <div className="field">
-          <SettingLabel label="Include Mozilla roots" />
-          <Toggle label="Include Mozilla roots" value={mozillaRoots} onChange={setMozillaRoots} />
-        </div>
+        <Toggle label="Include Mozilla roots" value={mozillaRoots} onChange={setMozillaRoots} />
         <div className="field">
           <div className="row">
             <SettingLabel
@@ -383,67 +380,69 @@ function NestedCreateDialogContent({
       }}
     >
       <Dialog.Portal keepMounted={!isSecret}>
-        <Dialog.Backdrop forceRender className="scrim nested-create-scrim" />
-        <Dialog.Popup
-          ref={popupRef}
-          className="popup nested-create-dialog"
-          aria-label={DIALOG_TITLES[request.page]}
-          inert={!dialogOpen || undefined}
-          finalFocus={dialogOpen ? request.trigger : false}
-          onFocusCapture={onFocusCapture}
-        >
-          <div className="panel-head">
-            <Dialog.Title>{DIALOG_TITLES[request.page]}</Dialog.Title>
-            <Dialog.Close className="icon" aria-label="Close">
-              <X />
-            </Dialog.Close>
-          </div>
-          <div ref={bodyRef} className="nested-create-body" onChange={(e) => e.stopPropagation()}>
-            {request.page === "secrets" && (
-              <NestedSecretForm isActive={isActive} onCreated={(id) => finish(id)} onCancel={() => finish()} />
-            )}
-            {request.page === "stores" && (
-              <NestedTrustStoreForm
-                isActive={isActive}
-                onCreated={(id) => finish(id)}
-                onCancel={() => finish()}
-              />
-            )}
-            {request.page === "proxies" && (
-              <ProxyForm
-                coreRequired={request.coreRequired}
-                edgesRequired={request.edgesRequired}
-                formClassName="nested-create-form"
-                isActive={isActive}
-                onSaved={(id) => finish(id)}
-                onCancel={() => finish()}
-              />
-            )}
-            {request.page === "groups" && (
-              <UpstreamGroupCreateForm
-                requirements={{
-                  encrypted: request.encrypted,
-                  independent: request.independent,
-                  lookup: request.lookup,
-                  requireCore: request.coreRequired,
-                  requireEdges: request.edgesRequired,
-                }}
-                formClassName="nested-create-form"
-                isActive={isActive}
-                onCreated={(id) => finish(id)}
-                onCancel={() => finish()}
-              />
-            )}
-            {request.page === "queues" && (
-              <QueueForm
-                formClassName="nested-create-form"
-                isActive={isActive}
-                onSaved={(id) => finish(id)}
-                onCancel={() => finish()}
-              />
-            )}
-          </div>
-        </Dialog.Popup>
+        <UnreachableShown.Provider value={false}>
+          <Dialog.Backdrop forceRender className="scrim nested-create-scrim" />
+          <Dialog.Popup
+            ref={popupRef}
+            className="popup nested-create-dialog"
+            aria-label={DIALOG_TITLES[request.page]}
+            inert={!dialogOpen || undefined}
+            finalFocus={dialogOpen ? request.trigger : false}
+            onFocusCapture={onFocusCapture}
+          >
+            <div className="panel-head">
+              <Dialog.Title>{DIALOG_TITLES[request.page]}</Dialog.Title>
+              <Dialog.Close className="icon" aria-label="Close">
+                <X />
+              </Dialog.Close>
+            </div>
+            <div ref={bodyRef} className="nested-create-body" onChange={(e) => e.stopPropagation()}>
+              {request.page === "secrets" && (
+                <NestedSecretForm isActive={isActive} onCreated={(id) => finish(id)} onCancel={() => finish()} />
+              )}
+              {request.page === "stores" && (
+                <NestedTrustStoreForm
+                  isActive={isActive}
+                  onCreated={(id) => finish(id)}
+                  onCancel={() => finish()}
+                />
+              )}
+              {request.page === "proxies" && (
+                <ProxyForm
+                  coreRequired={request.coreRequired}
+                  edgesRequired={request.edgesRequired}
+                  formClassName="nested-create-form"
+                  isActive={isActive}
+                  onSaved={(id) => finish(id)}
+                  onCancel={() => finish()}
+                />
+              )}
+              {request.page === "groups" && (
+                <UpstreamGroupCreateForm
+                  requirements={{
+                    encrypted: request.encrypted,
+                    independent: request.independent,
+                    lookup: request.lookup,
+                    requireCore: request.coreRequired,
+                    requireEdges: request.edgesRequired,
+                  }}
+                  formClassName="nested-create-form"
+                  isActive={isActive}
+                  onCreated={(id) => finish(id)}
+                  onCancel={() => finish()}
+                />
+              )}
+              {request.page === "queues" && (
+                <QueueForm
+                  formClassName="nested-create-form"
+                  isActive={isActive}
+                  onSaved={(id) => finish(id)}
+                  onCancel={() => finish()}
+                />
+              )}
+            </div>
+          </Dialog.Popup>
+        </UnreachableShown.Provider>
       </Dialog.Portal>
       {discardDialog}
     </Dialog.Root>

@@ -1,4 +1,4 @@
-import { useContext, useMemo, useState } from "react";
+import { useContext, useMemo, useState, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, Plus, Trash2, X } from "lucide-react";
 import type {
   BundleDef,
@@ -12,6 +12,7 @@ import type {
   UpstreamDef,
   UpstreamGroupDef,
 } from "@/api/types";
+import { sameJson } from "@/features/lists/inherit";
 import { scopeRefusal } from "@/features/lookup-providers/policy";
 import { matchesPattern } from "@/lib/schema";
 import { LOOKUP_FAIL_MODE, options } from "@/lib/terms";
@@ -449,8 +450,17 @@ function cleanHttpVerdictNulls(stored: Record<string, unknown>): Record<string, 
   return next;
 }
 
+function storedWithQtypes({ stored, qtypesDraft }: LookupIntentDraft): Record<string, unknown> {
+  if (qtypesDraft === undefined) return stored;
+  return setNested(
+    stored,
+    ["scope", "qtypes"],
+    parseCsv(qtypesDraft).map((s) => s.toUpperCase()),
+  );
+}
+
 export function buildLookupPayload(id: string, draft: LookupIntentDraft): LookupProviderDef {
-  let stored = draft.stored;
+  let stored = storedWithQtypes(draft);
   if (draft.module === "http_json") {
     stored = cleanHttpVerdictNulls(stored);
   }
@@ -459,13 +469,6 @@ export function buildLookupPayload(id: string, draft: LookupIntentDraft): Lookup
   }
   if (draft.headersDraft !== undefined) {
     stored = setNested(stored, ["config", "headers"], serializeHeaders(draft.headersDraft));
-  }
-  if (draft.qtypesDraft !== undefined) {
-    stored = setNested(
-      stored,
-      ["scope", "qtypes"],
-      parseCsv(draft.qtypesDraft).map((s) => s.toUpperCase()),
-    );
   }
   if (draft.selfTestDraft !== undefined) {
     if (draft.selfTestDraft.enabled) {
@@ -1105,6 +1108,11 @@ function readEffectiveValue(
   path: readonly string[],
 ): unknown {
   return hasNested(stored, path) ? getNested(stored, path) : getNested(effective, path);
+}
+
+/** Whether the setting at `path` differs from the saved draft. A new provider has none, so nothing in it is marked. */
+function isEdited(saved: LookupIntentDraft | undefined, draft: LookupIntentDraft, path: readonly string[]): boolean {
+  return saved !== undefined && !sameJson(getNested(storedWithQtypes(draft), path), getNested(saved.stored, path));
 }
 
 function stringList(v: unknown): string[] {
@@ -1799,6 +1807,7 @@ function ScopeBundlePicker({
   title,
   selected,
   overridden,
+  edited,
   source,
   disabled,
   bundles,
@@ -1810,6 +1819,7 @@ function ScopeBundlePicker({
   title: string;
   selected: string[];
   overridden: boolean;
+  edited: boolean;
   source: string;
   disabled: boolean;
   bundles: BundleDef[];
@@ -1864,7 +1874,7 @@ function ScopeBundlePicker({
           inherited="Add bundle…"
           value=""
           disabled={disabled}
-          edited={overridden}
+          edited={edited}
           options={available.map((b) => ({
             value: b.id ?? "",
             label: escapeControl(b.name || b.id || ""),
@@ -2315,6 +2325,7 @@ function resolveQtypesDisplayText(qtypesDraft: string | undefined, qtypesRaw: un
 
 function LookupPolicySections({
   draft,
+  saved,
   effective,
   defaultsReady,
   defaultsLoading,
@@ -2327,6 +2338,7 @@ function LookupPolicySections({
   onPatchDraft,
 }: Readonly<{
   draft: LookupIntentDraft;
+  saved?: LookupIntentDraft;
   effective: Record<string, unknown>;
   defaultsReady: boolean;
   defaultsLoading: boolean;
@@ -2359,6 +2371,7 @@ function LookupPolicySections({
   const scopeError = fieldErrors["settings.scope"] ?? fieldErrors.scope;
   const qtypesError = fieldErrors["scope.qtypes"];
   const defaultSource = draft.preset ? "Preset" : "Picket default";
+  const edited = (path: readonly string[]) => isEdited(saved, draft, path);
   const resetFor = (path: readonly string[]) => (hasNested(draft.stored, path) ? () => onResetStored(path) : undefined);
 
   return (
@@ -2380,7 +2393,7 @@ function LookupPolicySections({
             max={BEFORE_TIMEOUT_MAX}
             step={1}
             value={beforeMs}
-            {...editMark(hasNested(draft.stored, ["before_answer_timeout_ms"]))}
+            {...editMark(edited(["before_answer_timeout_ms"]))}
             onChange={(e) => onSetStored(["before_answer_timeout_ms"], numberValue(e.target.value))}
           />
         </InheritedField>
@@ -2404,7 +2417,7 @@ function LookupPolicySections({
             max={AFTER_TIMEOUT_MAX}
             step={1}
             value={afterMs}
-            {...editMark(hasNested(draft.stored, ["after_answer_timeout_ms"]))}
+            {...editMark(edited(["after_answer_timeout_ms"]))}
             onChange={(e) => onSetStored(["after_answer_timeout_ms"], numberValue(e.target.value))}
           />
         </InheritedField>
@@ -2422,7 +2435,7 @@ function LookupPolicySections({
           <Choice
             label="Failure mode"
             value={failMode}
-            edited={hasNested(draft.stored, ["fail_mode"])}
+            edited={edited(["fail_mode"])}
             options={options(LOOKUP_FAIL_MODE)}
             onChange={(v) => onSetStored(["fail_mode"], v)}
           />
@@ -2436,7 +2449,7 @@ function LookupPolicySections({
             inline
             label="Retry failed before-answer checks"
             value={retries}
-            edited={hasNested(draft.stored, ["retries"])}
+            edited={edited(["retries"])}
             onChange={(v) => onSetStored(["retries"], v)}
           />
         </InheritedField>
@@ -2467,7 +2480,7 @@ function LookupPolicySections({
                   max={CACHE_TTL_MAX}
                   step={1}
                   value={val}
-                  {...editMark(hasNested(draft.stored, ["cache", key]))}
+                  {...editMark(edited(["cache", key]))}
                   onChange={(e) => onSetStored(["cache", key], numberValue(e.target.value))}
                 />
               </InheritedField>
@@ -2511,6 +2524,7 @@ function LookupPolicySections({
           title="Only check names in (include bundles)"
           selected={includeBundles}
           overridden={includeOverridden}
+          edited={edited(["scope", "include_bundles"])}
           source={defaultSource}
           disabled={!defaultsReady && !includeOverridden}
           bundles={bundles}
@@ -2523,6 +2537,7 @@ function LookupPolicySections({
           title="Never send names in (exclude bundles)"
           selected={excludeBundles}
           overridden={excludeOverridden}
+          edited={edited(["scope", "exclude_bundles"])}
           source={defaultSource}
           disabled={!defaultsReady && !excludeOverridden}
           bundles={bundles}
@@ -2545,7 +2560,7 @@ function LookupPolicySections({
             disabled={!defaultsReady && !qtypesOverridden}
             placeholder={!defaultsReady && !qtypesOverridden ? "Loading defaults…" : "A, AAAA, HTTPS, CNAME"}
             value={qtypesText}
-            {...editMark(qtypesOverridden)}
+            {...editMark(edited(["scope", "qtypes"]))}
             onChange={(e) => onPatchDraft({ qtypesDraft: e.target.value })}
           />
         </InheritedField>
@@ -2565,6 +2580,8 @@ function LookupPolicySections({
 
 export function LookupFormFields({
   draft,
+  saved,
+  nameField,
   effective,
   isNew,
   defaultsReady = true,
@@ -2594,6 +2611,9 @@ export function LookupFormFields({
   onClearCachedChange,
 }: Readonly<{
   draft: LookupIntentDraft;
+  saved?: LookupIntentDraft;
+  /** The name, for the settings card it shares with the category. */
+  nameField?: ReactNode;
   effective: Record<string, unknown>;
   isNew: boolean;
   defaultsReady?: boolean;
@@ -2625,6 +2645,27 @@ export function LookupFormFields({
   const dnsPresets = modules.find((m) => m.id === "dns")?.presets ?? [];
   const category = asString(readEffectiveValue(draft.stored, effective, ["category"])) || "security";
 
+  const categoryField = (
+    <InheritedField
+      inline
+      label="Category"
+      source={draft.preset ? "Preset" : "Picket default"}
+      reset={hasNested(draft.stored, ["category"]) ? () => onResetStored(["category"]) : undefined}
+    >
+      <Choice
+        label="Category"
+        value={category}
+        edited={isEdited(saved, draft, ["category"])}
+        options={[
+          { value: "security", label: "Security" },
+          { value: "privacy", label: "Privacy" },
+          { value: "mixed", label: "Mixed" },
+        ]}
+        onChange={(v) => onSetStored(["category"], v)}
+      />
+    </InheritedField>
+  );
+
   return (
     <>
       {isNew && (
@@ -2642,24 +2683,14 @@ export function LookupFormFields({
         </div>
       )}
 
-      <InheritedField
-        inline
-        label="Category"
-        source={draft.preset ? "Preset" : "Picket default"}
-        reset={hasNested(draft.stored, ["category"]) ? () => onResetStored(["category"]) : undefined}
-      >
-        <Choice
-          label="Category"
-          value={category}
-          edited={hasNested(draft.stored, ["category"])}
-          options={[
-            { value: "security", label: "Security" },
-            { value: "privacy", label: "Privacy" },
-            { value: "mixed", label: "Mixed" },
-          ]}
-          onChange={(v) => onSetStored(["category"], v)}
-        />
-      </InheritedField>
+      {isNew ? (
+        categoryField
+      ) : (
+        <Section title="Lookup provider settings">
+          {nameField}
+          {categoryField}
+        </Section>
+      )}
 
       {draft.module === "dns" ? (
         <DnsLookupSection
@@ -2711,6 +2742,7 @@ export function LookupFormFields({
 
       <LookupPolicySections
         draft={draft}
+        saved={saved}
         effective={effective}
         defaultsReady={defaultsReady}
         defaultsLoading={defaultsLoading}
@@ -2724,12 +2756,14 @@ export function LookupFormFields({
       />
 
       {!isNew && (
-        <Toggle
-          label="Clear cached verdicts on save"
-          help="Advance the cache generation so Core and gateways re-evaluate names under the updated configuration."
-          value={draft.clearCachedOnSave}
-          onChange={onClearCachedChange}
-        />
+        <Section title="Cached verdicts">
+          <Toggle
+            label="Clear cached verdicts on save"
+            help="Advance the cache generation so Core and gateways re-evaluate names under the updated configuration."
+            value={draft.clearCachedOnSave}
+            onChange={onClearCachedChange}
+          />
+        </Section>
       )}
     </>
   );

@@ -5,13 +5,13 @@
 // block bundle's unsupported exceptions, every exception that leaves blocks of its own feed in place, with the cause.
 import type { ReactNode } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { ALERT_PAGES_GAP_MS, useLoadedPagesRefresh } from "@/api/queries";
 import type { Alert, CancellerItem } from "@/api/types";
 import { escapeControl } from "@/lib/text";
-import { Note, Section } from "../../console/primitives";
+import { Section } from "../../console/primitives";
 import { Loading } from "./loading";
+import { ReadErrorNote } from "./read-note";
 import { fmt } from "../../console/routes";
 
 /** Cancelling rules one page reads. */
@@ -125,28 +125,19 @@ export function BundleCancellations({
       )}
       {query.error && (
         <div role="alert">
-          <Note
-            severity="warning"
+          <ReadErrorNote
             title={items.length > 0 ? `Could not refresh or load more ${noun}` : `Could not load the ${noun}`}
-            action={
-              <button
-                type="button"
-                className="text-link"
-                disabled={query.isFetching}
-                onClick={() => {
-                  if (query.isFetchNextPageError) {
-                    void query.fetchNextPage();
-                  } else {
-                    void query.refetch();
-                  }
-                }}
-              >
-                Retry
-              </button>
-            }
-          >
-            <p>{escapeControl(errorMessage(query.error))}</p>
-          </Note>
+            error={query.error}
+            inCard={items.length === 0}
+            retrying={query.isFetching}
+            onRetry={() => {
+              if (query.isFetchNextPageError) {
+                void query.fetchNextPage();
+              } else {
+                void query.refetch();
+              }
+            }}
+          />
         </div>
       )}
       {body}

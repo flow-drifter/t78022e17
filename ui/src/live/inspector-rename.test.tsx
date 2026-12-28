@@ -1,0 +1,78 @@
+import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { mockApi, reply, type Call } from "@/test/mock-api";
+import { renderLive } from "./clients-test-fixtures";
+
+const PROXY = { id: "px-1", name: "Lab Proxy", protocol: "socks5", address: "192.0.2.10:1080", reachable_from: { core: true, edges: "all" } };
+
+function serve(put?: (body: Record<string, unknown>) => unknown) {
+  let saved: Record<string, unknown> = { ...PROXY };
+  const puts: Record<string, unknown>[] = [];
+  mockApi([
+    { method: "GET", path: "/proxies", body: () => ({ items: [saved], next_cursor: null }) },
+    { method: "GET", path: "/proxies/px-1", body: () => saved },
+    {
+      method: "PUT",
+      path: "/proxies/px-1",
+      body: (call: Call) => {
+        const body = call.body as Record<string, unknown>;
+        puts.push(body);
+        const refused = put?.(body);
+        if (refused) return refused;
+        saved = body;
+        return { ok: true };
+      },
+    },
+  ]);
+  return {
+    puts,
+    changeElsewhere: (patch: Record<string, unknown>) => {
+      saved = { ...saved, ...patch };
+    },
+  };
+}
+
+async function openTitle(name = "Lab Proxy") {
+  const panel = await screen.findByRole("complementary", { name: "Details" });
+  fireEvent.click(await within(panel).findByRole("button", { name: `Rename ${name}` }));
+  return within(panel).getByRole("textbox", { name: "Rename" });
+}
+
+describe("renaming from the inspector title", () => {
+  it("saves only the name, on what Core has by then", async () => {
+    const api = serve();
+    renderLive("/proxies/px-1");
+    const input = await openTitle();
+    api.changeElsewhere({ address: "192.0.2.99:1080" });
+    fireEvent.change(input, { target: { value: " Egress " } });
+    fireEvent.keyDown(input, { key: "Enter" });
+
+    expect(await screen.findByRole("button", { name: "Rename Egress" })).toBeInTheDocument();
+    expect(screen.getByText("Renamed to Egress")).toBeInTheDocument();
+    expect(api.puts).toEqual([{ ...PROXY, name: "Egress", address: "192.0.2.99:1080" }]);
+  });
+
+  it("keeps the text with Core's reason when the save fails, and Escape cancels", async () => {
+    const api = serve(() => reply(422, { error: { code: "invalid", message: "That name is taken." } }));
+    renderLive("/proxies/px-1");
+    const input = await openTitle();
+    fireEvent.change(input, { target: { value: "Taken" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(await screen.findByText("That name is taken.")).toBeInTheDocument();
+    expect(input).toHaveValue("Taken");
+
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(await screen.findByRole("button", { name: "Rename Lab Proxy" })).toBeInTheDocument();
+    expect(api.puts).toHaveLength(1);
+  });
+
+  it("asks to finish unsaved settings first", async () => {
+    const api = serve();
+    renderLive("/proxies/px-1/settings");
+    fireEvent.change(await screen.findByRole("textbox", { name: "Name" }), { target: { value: "Draft" } });
+    fireEvent.click(screen.getByRole("button", { name: "Rename Lab Proxy" }));
+    expect(screen.getByText("Save or cancel your changes first.")).toBeInTheDocument();
+    expect(screen.queryByRole("textbox", { name: "Rename" })).toBeNull();
+    await waitFor(() => expect(api.puts).toEqual([]));
+  });
+});

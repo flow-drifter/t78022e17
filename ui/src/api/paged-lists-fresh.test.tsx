@@ -35,7 +35,8 @@ describe("every paged list guards Load more against in-flight refreshes", () => 
         const queryVar = match[1]!;
         const idx = match.index;
         const context = src.slice(Math.max(0, idx - 260), Math.min(src.length, idx + 260));
-        const inlineGuarded = new RegExp(`disabled=\\{${queryVar}\\.isFetching\\}`).test(context);
+        // `retrying` disables the Retry of a ReadErrorNote.
+        const inlineGuarded = new RegExp(`(?:disabled|retrying)=\\{${queryVar}\\.isFetching\\}`).test(context);
         const propGuarded =
           new RegExp(`isFetching=\\{${queryVar}\\.isFetching\\}`).test(context) &&
           /disabled=\{isFetching\}/.test(src);

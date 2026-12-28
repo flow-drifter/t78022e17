@@ -1,9 +1,8 @@
-import { isComposingKey } from "./keyboard";
-import { useEffect, useRef, useState, type ReactNode } from "react";
-import { Pencil } from "lucide-react";
+import type { ReactNode } from "react";
 import { isArea, newKind } from "./catalog";
 import type { DetailProps } from "./inventory";
 import type { List } from "./model";
+import { TitleEditor } from "./title-editor";
 
 // A title edit saves just the name, leaving unrelated Settings drafts untouched.
 function renameAction(page: List, id: string, { data, demo }: DetailProps) {
@@ -38,84 +37,25 @@ export function RecordTitle({
 }>) {
   const rename = renameAction(page, id, ctx);
   const [name, setName] = ctx.nameDraft;
-  const [text, setText] = useState<string>();
-  const [error, setError] = useState("");
-  const trigger = useRef<HTMLButtonElement>(null);
-  const input = useRef<HTMLInputElement>(null);
-  const editing = text !== undefined;
-  useEffect(() => {
-    if (editing) input.current?.focus();
-  }, [editing]);
   if (!rename)
     return (
       <strong className={page === "queries" ? "query-title" : undefined} title={saved}>
         {children}
       </strong>
     );
-  function finish(restoreFocus: boolean) {
-    setText(undefined);
-    setError("");
-    if (restoreFocus) requestAnimationFrame(() => trigger.current?.focus({ preventScroll: true }));
-  }
-  if (text === undefined)
-    return (
-      <button
-        type="button"
-        ref={trigger}
-        className="title-rename"
-        aria-label={"Rename " + saved}
-        title={"Rename " + saved}
-        onClick={() => setText(name)}
-      >
-        <Pencil aria-hidden size={13} />
-        <strong>{children}</strong>
-      </button>
-    );
-  function save(enter: boolean) {
-    if (!rename || text == null) return;
-    const next = text.trim();
-    if (!next) {
-      if (enter) setError("Enter a name.");
-      else finish(false);
-      return;
-    }
-    if (next !== saved && (enter || text !== name)) {
-      try {
-        rename(next);
-      } catch (e) {
-        setError((e as Error).message);
-        return;
-      }
-      ctx.changed("Renamed to " + next);
-    }
-    if (enter || text !== name) setName(next);
-    finish(enter);
-  }
   return (
-    <div className="title-edit">
-      <Pencil aria-hidden size={13} />
-      <input
-        ref={input}
-        aria-label="Rename"
-        maxLength={100}
-        value={text}
-        onFocus={(e) => e.currentTarget.select()}
-        aria-invalid={!!error}
-        onChange={(e) => {
-          setText(e.target.value);
-          setError("");
-        }}
-        onBlur={() => save(false)}
-        onKeyDown={(e) => {
-          if (isComposingKey(e.nativeEvent)) return;
-          if (e.key === "Escape" || e.key === "Enter") {
-            e.preventDefault();
-            if (e.key === "Escape") finish(true);
-            else save(true);
-          }
-        }}
-      />
-      {error && <span role="alert">{error}</span>}
-    </div>
+    <TitleEditor
+      saved={saved}
+      draft={name}
+      rename={(next) => {
+        if (next !== saved) {
+          rename(next);
+          ctx.changed("Renamed to " + next);
+        }
+        setName(next);
+      }}
+    >
+      {children}
+    </TitleEditor>
   );
 }

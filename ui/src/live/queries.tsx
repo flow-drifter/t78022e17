@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { hashKey, useInfiniteQuery, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Download, Funnel, Globe, X } from "lucide-react";
-import { ApiError, errorMessage, isRangeNotRetained, retainedFromOf } from "@/api/errors";
+import { ApiError, errorMessage, isRangeNotRetained, isUnreachable, retainedFromOf } from "@/api/errors";
 import { client, saveBlob, unwrap } from "@/api/http";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
@@ -39,6 +39,7 @@ import { ListCount, Loading } from "./loading";
 import { ChartLoading } from "./chart-loading";
 import { decisionTone, shouldSelectLiveRow } from "./helpers";
 import { useLiveSession } from "./provider";
+import { PageReadGap, ReadErrorNote, useAlreadyShown } from "./read-note";
 
 const DECISION_ITEMS = [
   { id: "allow", label: label(DECISION, "allow"), colour: "blue", barColour: "blue-fill" },
@@ -1037,6 +1038,7 @@ function QueriesNotices({
     from: string;
     to: string;
     detail: string;
+    error: unknown;
     offline: boolean;
     retrying: boolean;
     onRetry: () => void;
@@ -1044,6 +1046,7 @@ function QueriesNotices({
   lookupProvider: string;
   lookupTiming: LookupTimingFilter | "";
 }>) {
+  const staleShown = useAlreadyShown(staleFollow?.error);
   return (
     <>
       {!validBounds && (
@@ -1056,7 +1059,7 @@ function QueriesNotices({
         </div>
       )}
 
-      {validBounds && staleFollow && (
+      {validBounds && staleFollow && !staleShown && (
         <div className="log-gap" role="alert">
           <Note
             severity="warning"
@@ -1079,21 +1082,11 @@ function QueriesNotices({
         </div>
       )}
 
-      {validBounds && !staleFollow && totalsError ? (
-        <div className="log-gap" role="alert">
-          <Note
-            severity="warning"
-            title="Could not load query totals"
-            action={
-              <button type="button" className="text-link" onClick={onRetryTotals}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(totalsError)}</p>
-          </Note>
-        </div>
-      ) : null}
+      {validBounds && !staleFollow && (
+        <PageReadGap error={totalsError}>
+          <ReadErrorNote title="Could not load query totals" error={totalsError} onRetry={onRetryTotals} />
+        </PageReadGap>
+      )}
 
       {validBounds && totals && !totals.complete && (
         <div className="log-gap">
@@ -1331,8 +1324,17 @@ function buildStaleFollowNotice(params: {
   retrying: boolean;
   onRefetchLogs: () => void;
   onRefetchTotals: () => void;
-}): { from: string; to: string; detail: string; offline: boolean; retrying: boolean; onRetry: () => void } | null {
+}): {
+  from: string;
+  to: string;
+  detail: string;
+  error: unknown;
+  offline: boolean;
+  retrying: boolean;
+  onRetry: () => void;
+} | null {
   if (!params.snapshot) return null;
+  const errors = [params.logsError, params.totalsError].filter(Boolean);
   const parts: string[] = [];
   if (params.logsError) parts.push(`Queries: ${errorMessage(params.logsError)}`);
   if (params.totalsError) parts.push(`Totals: ${errorMessage(params.totalsError)}`);
@@ -1341,6 +1343,7 @@ function buildStaleFollowNotice(params: {
     from: params.snapshot.from,
     to: params.snapshot.to,
     detail: parts.join(" · "),
+    error: errors.find((e) => !isUnreachable(e)) ?? errors[0],
     offline: params.offline,
     retrying: params.retrying,
     onRetry: () => {
@@ -1899,21 +1902,17 @@ function QueriesLogsErrorBanner({
   isFetching: boolean;
   onRetry: () => void;
 }>) {
-  if (!error || usingFollowFallback) return null;
+  if (usingFollowFallback) return null;
   return (
-    <div className="log-gap" role="alert">
-      <Note
+    <PageReadGap error={error}>
+      <ReadErrorNote
         severity="critical"
         title={isFetchNextPageError ? "Could not load more queries" : "Could not load queries"}
-      >
-        <p>{errorMessage(error)}</p>
-        <div className="live-banner-actions">
-          <button type="button" className="action secondary" disabled={isFetching} onClick={onRetry}>
-            Retry
-          </button>
-        </div>
-      </Note>
-    </div>
+        error={error}
+        retrying={isFetching}
+        onRetry={onRetry}
+      />
+    </PageReadGap>
   );
 }
 

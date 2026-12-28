@@ -1,7 +1,6 @@
 import { useMemo, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { AlertTriangle, FileText, Layers, MonitorSmartphone, Router, ShieldAlert } from "lucide-react";
-import { errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import type { useAllAlerts } from "@/api/queries/alerts";
 import { qk } from "@/api/queries/keys";
@@ -25,6 +24,7 @@ import { FactList, LinkRow, Note, Section, type FactRow } from "../../console/pr
 import { fmt, type Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { Loading } from "./loading";
+import { ReadErrorNote } from "./read-note";
 import { resolveVerifiedDeviceTarget, unifiClientRowId } from "./unifi-identity";
 
 interface ParsedFwInfo {
@@ -551,17 +551,12 @@ function ExactDnssecBlock({
   if (evidence.exactPending) return <Loading layout="text">Checking exact DNSSEC validation result…</Loading>;
   if (evidence.exactError) {
     return (
-      <Note
-        severity="warning"
+      <ReadErrorNote
         title="Could not load exact DNSSEC validation"
-        action={
-          <button type="button" className="text-link" onClick={evidence.retryExact}>
-            Retry
-          </button>
-        }
-      >
-        <p>{errorMessage(evidence.exactError)}</p>
-      </Note>
+        error={evidence.exactError}
+        inCard
+        onRetry={evidence.retryExact}
+      />
     );
   }
   if (evidence.exactResult) return <FactList rows={buildDnssecResultRows(evidence.exactResult, flagged)} />;
@@ -593,17 +588,12 @@ function LatestDnssecBlock({
   if (evidence.latestPending) return <Loading layout="text">Checking latest DNSSEC validation for this name and type…</Loading>;
   if (evidence.latestError) {
     return (
-      <Note
-        severity="warning"
+      <ReadErrorNote
         title="Could not load latest DNSSEC check"
-        action={
-          <button type="button" className="text-link" onClick={evidence.retryLatest}>
-            Retry
-          </button>
-        }
-      >
-        <p>{errorMessage(evidence.latestError)}</p>
-      </Note>
+        error={evidence.latestError}
+        inCard
+        onRetry={evidence.retryLatest}
+      />
     );
   }
   const latest = evidence.latestResult;
@@ -802,13 +792,11 @@ function RelatedAlertStatus({
 }: Readonly<{ search: AlertSearch; dnssec: QueryDnssecEvidence; hasLinks: boolean; go: Go }>) {
   if (search.error) {
     return (
-      <Note
-        severity="warning"
+      <ReadErrorNote
         title="Could not load related alerts"
-        action={<button type="button" className="text-link" onClick={() => void search.refetch()}>Retry</button>}
-      >
-        <p>{errorMessage(search.error)}</p>
-      </Note>
+        error={search.error}
+        onRetry={() => void search.refetch()}
+      />
     );
   }
   if (search.data?.truncated || dnssec.latestTruncated || dnssec.exactTruncatedAt !== null) {

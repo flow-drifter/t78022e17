@@ -35,6 +35,7 @@ import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell } from "./inspector-shell";
 import { ListCount, Loading } from "./loading";
 import { useLiveSession } from "./provider";
+import { PageReadNote, ReadErrorNote } from "./read-note";
 import {
   EntityConflictBanner,
   InspectorErrorState,
@@ -65,7 +66,7 @@ function edgeDeliveryBadge(state: SecretView["edges"][number]["state"]): { label
 }
 
 function secretSourceBadge(secret: SecretView, verbose = false): { tone: string; label: string } {
-  if (secret.writable) return { tone: "blue", label: verbose ? "Local secret" : "Local" };
+  if (secret.writable) return { tone: "gray", label: verbose ? "Local secret" : "Local" };
   if (secret.source) {
     return {
       tone: "gray",
@@ -127,7 +128,7 @@ export function LiveSecretsPage({
 
   return (
     <>
-      <div className="list-toolbar">
+      <div className="log-tools">
         <ListSearch
           label="Filter secrets"
           placeholder="Filter by display name, key, or source"
@@ -139,18 +140,7 @@ export function LiveSecretsPage({
           New secret
         </a>
       </div>
-      {secretsQuery.error && (
-        <div className="log-gap" role="alert">
-          <Note severity="critical" title="Could not load secrets">
-            <p>{errorMessage(secretsQuery.error)}</p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={() => void secretsQuery.refetch()}>
-                Retry
-              </button>
-            </div>
-          </Note>
-        </div>
-      )}
+      <PageReadNote query={secretsQuery} severity="critical" title="Could not load secrets" />
       <div className="grid-scroll">
         <table aria-label="Secrets" className="grid">
           <thead>
@@ -264,50 +254,52 @@ function CreateSecretPanel({ go, dismiss }: Readonly<{ go: Go; dismiss: () => vo
           cancel={dismiss}
           apply={submitCreate}
         >
-          <div className="field">
-            <SettingLabel
-              label="Display name"
-              help="Optional human-readable label (1–128 characters). References still use the secret key below."
-            />
-            <input
-              aria-label="Display name"
-              placeholder="e.g. Partner feed token"
-              value={displayName}
-              onChange={(e) => {
-                const next = e.target.value;
-                setDisplayName(next);
-                if (!nameEdited) setName(slugFromName(next));
-              }}
-            />
-          </div>
-          <div className="field">
-            <SettingLabel
-              label="Secret key"
-              help="Permanent reference key used in ${secret:name} across providers, proxies, queues and controllers."
-            />
-            <input
-              aria-label="Secret key"
-              required
-              spellCheck={false}
-              placeholder="partner-feed-token"
-              value={name}
-              onChange={(e) => {
-                setNameEdited(true);
-                setName(e.target.value);
-              }}
-            />
-          </div>
-          <div className="field">
-            <SettingLabel label="Secret value" help="Stored encrypted on Core; never readable again." />
-            <input
-              aria-label="Secret value"
-              type="password"
-              autoComplete="new-password"
-              required
-              value={value}
-              onChange={(e) => setValue(e.target.value)}
-            />
-          </div>
+          <Section title="Secret settings">
+            <div className="field">
+              <SettingLabel
+                label="Display name"
+                help="Optional human-readable label (1–128 characters). References still use the secret key below."
+              />
+              <input
+                aria-label="Display name"
+                placeholder="e.g. Partner feed token"
+                value={displayName}
+                onChange={(e) => {
+                  const next = e.target.value;
+                  setDisplayName(next);
+                  if (!nameEdited) setName(slugFromName(next));
+                }}
+              />
+            </div>
+            <div className="field">
+              <SettingLabel
+                label="Secret key"
+                help="Permanent reference key used in ${secret:name} across providers, proxies, queues and controllers."
+              />
+              <input
+                aria-label="Secret key"
+                required
+                spellCheck={false}
+                placeholder="partner-feed-token"
+                value={name}
+                onChange={(e) => {
+                  setNameEdited(true);
+                  setName(e.target.value);
+                }}
+              />
+            </div>
+            <div className="field">
+              <SettingLabel label="Secret value" help="Stored encrypted on Core; never readable again." />
+              <input
+                aria-label="Secret value"
+                type="password"
+                autoComplete="new-password"
+                required
+                value={value}
+                onChange={(e) => setValue(e.target.value)}
+              />
+            </div>
+          </Section>
         </InlineEdit>
       </div>
     </InspectorShell>
@@ -479,60 +471,62 @@ function SecretSettingsTab({
         )
       }
     >
-      {isMissingPlaceholder && (
-        <Note severity="warning" title="Referenced secret is missing">
-          <p>
-            Configuration references <code>{`\${secret:${escapeControl(secret.name)}}`}</code>, but no source
-            provides a value yet. Enter a value below to store it locally in Core.
-          </p>
-        </Note>
-      )}
-      <div className="field">
-        <SettingLabel
-          label="Display name"
-          help={`Optional label shown across the console. Updating only the display name keeps the stored value, revision and all \${secret:name} references unchanged.`}
-        />
-        <input
-          aria-label="Display name"
-          placeholder={secret.name}
-          value={displayName}
-          {...editMark(labelChanged)}
-          onChange={(e) => handleDisplayNameChange(e.target.value)}
-        />
-      </div>
-      <div className="field">
-        <SettingLabel
-          label={isMissingPlaceholder ? "Secret value" : "Rotate secret value"}
-          help={
-            isMissingPlaceholder
-              ? "Stored encrypted on Core; never readable again."
-              : "Leave blank to keep the current encrypted value and revision unchanged."
-          }
-        />
-        <input
-          aria-label={isMissingPlaceholder ? "Secret value" : "Rotate secret value"}
-          type="password"
-          autoComplete="new-password"
-          placeholder={isMissingPlaceholder ? "Enter secret value" : "Leave blank to keep current value"}
-          value={newValue}
-          {...editMark(valueChanged)}
-          onChange={(e) => handleValueChange(e.target.value)}
-        />
-        {valueChanged && (
-          <p className="hint">
-            If this is the key of another service, store it as a new secret and choose that one in the provider or
-            proxy. Otherwise the old service can receive it too.
-          </p>
+      <Section title="Secret settings">
+        {isMissingPlaceholder && (
+          <Note severity="warning" title="Referenced secret is missing">
+            <p>
+              Configuration references <code>{`\${secret:${escapeControl(secret.name)}}`}</code>, but no source
+              provides a value yet. Enter a value below to store it locally in Core.
+            </p>
+          </Note>
         )}
-      </div>
-      {valueChanged && (
-        <UniFiControllerImpactNote
-          impact={controllerImpact}
-          actionDescription="Rotating this secret's value"
-          confirmedDetail="Changing only the display name leaves controller generations untouched."
-          onRetry={onRetryUsage}
-        />
-      )}
+        <div className="field">
+          <SettingLabel
+            label="Display name"
+            help={`Optional label shown across the console. Updating only the display name keeps the stored value, revision and all \${secret:name} references unchanged.`}
+          />
+          <input
+            aria-label="Display name"
+            placeholder={secret.name}
+            value={displayName}
+            {...editMark(labelChanged)}
+            onChange={(e) => handleDisplayNameChange(e.target.value)}
+          />
+        </div>
+        <div className="field">
+          <SettingLabel
+            label={isMissingPlaceholder ? "Secret value" : "Rotate secret value"}
+            help={
+              isMissingPlaceholder
+                ? "Stored encrypted on Core; never readable again."
+                : "Leave blank to keep the current encrypted value and revision unchanged."
+            }
+          />
+          <input
+            aria-label={isMissingPlaceholder ? "Secret value" : "Rotate secret value"}
+            type="password"
+            autoComplete="new-password"
+            placeholder={isMissingPlaceholder ? "Enter secret value" : "Leave blank to keep current value"}
+            value={newValue}
+            {...editMark(valueChanged)}
+            onChange={(e) => handleValueChange(e.target.value)}
+          />
+          {valueChanged && (
+            <p className="hint">
+              If this is the key of another service, store it as a new secret and choose that one in the provider or
+              proxy. Otherwise the old service can receive it too.
+            </p>
+          )}
+        </div>
+        {valueChanged && (
+          <UniFiControllerImpactNote
+            impact={controllerImpact}
+            actionDescription="Rotating this secret's value"
+            confirmedDetail="Changing only the display name leaves controller generations untouched."
+            onRetry={onRetryUsage}
+          />
+        )}
+      </Section>
     </InlineEdit>
   );
 }
@@ -698,7 +692,6 @@ function SecretOverviewTab({
         <FactList
           rows={[
             { label: "Reference key", value: <CopyValue label="Copy secret reference" value={`\${secret:${secret.name}}`} /> },
-            { label: "Display name", value: secret.display_name ? escapeControl(secret.display_name) : "—" },
             { label: "Source", value: sourceLabel },
             { label: "Value stored", value: secret.has_value ? "Yes (write-only)" : "No" },
             { label: "Revision", value: secret.revision ? <code>{escapeControl(secret.revision)}</code> : "—" },
@@ -710,17 +703,11 @@ function SecretOverviewTab({
       <SecretEdgeDeliverySection edges={secret.edges} go={go} />
 
       {controllersError != null && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not check UniFi controllers"
-          action={
-            <button type="button" className="text-link" onClick={onRetryControllers}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(controllersError)}</p>
-        </Note>
+          error={controllersError}
+          onRetry={onRetryControllers}
+        />
       )}
 
       {controllers.length > 0 && (
@@ -771,6 +758,7 @@ export function LiveSecretInspector({
   const controllersQuery = useControllers();
   const edgesQuery = useEdges();
   const deleteSecret = useDeleteSecret();
+  const saveSecret = useSaveSecret();
 
   if (secretName === CREATE_ID) {
     return <CreateSecretPanel go={go} dismiss={dismiss} />;
@@ -894,7 +882,24 @@ export function LiveSecretInspector({
   }
 
   return (
-    <InspectorShell title={escapeControl(secret ? secretDisplayName(secret) : secretName)} dismiss={dismiss}>
+    <InspectorShell
+      title={escapeControl(secret ? secretDisplayName(secret) : secretName)}
+      rename={
+        secret?.writable && secret.source
+          ? {
+              id: secret.name,
+              name: secretDisplayName(secret),
+              save: (name) =>
+                saveSecret.mutateAsync({
+                  name: secret.name,
+                  display_name: name,
+                  ...secretWritePrecondition(false, false, secret),
+                }),
+            }
+          : undefined
+      }
+      dismiss={dismiss}
+    >
       {renderBody()}
     </InspectorShell>
   );

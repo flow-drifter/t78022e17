@@ -24,7 +24,7 @@ import { offlineCommand } from "@/lib/recovery";
 import { isComposingKey } from "../../console/keyboard";
 import { Note } from "../../console/primitives";
 import { SignedOutFrame } from "../../console/shell";
-import { CommandBlock, InstallationSelector, OfflineCommand } from "./offline-command";
+import { CommandBlock, InstallationSelector } from "./offline-command";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
@@ -55,10 +55,12 @@ function RemotePlainHttpWarning() {
 
 export function OfflineRecoveryGuidance() {
   return (
-    <p className="hint">
-      Forgot the password? Stop Picket Core and run this on its host:{" "}
-      <OfflineCommand command={(container) => offlineCommand(container, "passwd")} />. Then start Core again.
-    </p>
+    <details className="password-help">
+      <summary>Forgot the password?</summary>
+      <p>Stop Picket Core, run the command for your installation on its host, then start Core again.</p>
+      <CommandBlock caption="Systemd" label="Copy password reset command" value={offlineCommand(false, "passwd")} />
+      <CommandBlock caption="Docker" label="Copy Docker command template" value={offlineCommand(true, "passwd")} />
+    </details>
   );
 }
 

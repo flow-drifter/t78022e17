@@ -24,6 +24,7 @@ import {
   tickTime,
   type TimeSpan,
 } from "../../console/time-span";
+import { ReadErrorNote } from "./read-note";
 
 function validateCustomRange(from: number, to: number, checkedAt: number): string | null {
   if (!Number.isFinite(from) || !Number.isFinite(to)) {
@@ -271,11 +272,13 @@ export function LiveTimePicker({
 export function RangeErrorNote({
   error,
   title,
+  inCard,
   onRetry,
   onResetRange,
 }: Readonly<{
   error: unknown;
   title: string;
+  inCard?: boolean;
   onRetry: () => void;
   onResetRange?: (next: TimeSpan) => void;
 }>) {
@@ -308,14 +311,7 @@ export function RangeErrorNote({
   }
   return (
     <div role="alert">
-      <Note severity="critical" title={title}>
-        <p>{errorMessage(error)}</p>
-        <div className="live-banner-actions">
-          <button type="button" className="action secondary" onClick={onRetry}>
-            Retry
-          </button>
-        </div>
-      </Note>
+      <ReadErrorNote severity="critical" title={title} error={error} inCard={inCard} onRetry={onRetry} />
     </div>
   );
 }

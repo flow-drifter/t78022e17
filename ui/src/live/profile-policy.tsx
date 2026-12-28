@@ -1,6 +1,5 @@
 import { Fragment, useMemo, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, Trash2 } from "lucide-react";
-import { errorMessage } from "@/api/errors";
 import type {
   BundleDef,
   EdgeView,
@@ -49,6 +48,7 @@ import {
   SettingLabel,
   Toggle,
   type FactRow,
+  SearchableMultiChoice,
 } from "../../console/primitives";
 import type { Go } from "../../console/routes";
 import { ReadErrorNote } from "./read-note";
@@ -83,6 +83,7 @@ export function ResourceReadNote({
       <ReadErrorNote
         title={`Could not load ${label}`}
         error={status.error}
+        inCard
         retrying={status.fetching}
         onRetry={status.onRetry}
       />
@@ -780,17 +781,11 @@ export function ProfileLookupProvidersField({
         </legend>
         <ResourceReadNote label="lookup providers" status={providersStatus} />
         {Boolean(lookupScopesCtx?.error) && values.lookup_providers.length > 0 && (
-          <Note
-            severity="warning"
+          <ReadErrorNote
             title="Could not load effective lookup scopes"
-            action={
-              <button type="button" className="text-link" onClick={lookupScopesCtx?.onRetry}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(lookupScopesCtx?.error)}</p>
-          </Note>
+            error={lookupScopesCtx?.error}
+            onRetry={lookupScopesCtx?.onRetry}
+          />
         )}
         {providersConfirmed && providers.length === 0 && values.lookup_providers.length === 0 && (
           <p>
@@ -957,39 +952,24 @@ function TrafficAlertsLookupField({
       {selected !== null && (
         <div className="field">
           <ResourceReadNote label="lookup providers" status={providersStatus} />
-          {providers.map((p) => {
-            const pid = p.id ?? "";
-            if (!pid) return null;
-            const checked = selected.includes(pid);
-            return (
-              <label key={pid} className="row">
-                <input
-                  type="checkbox"
-                  checked={checked}
-                  aria-label={`Alert for lookup provider ${p.name || pid}`}
-                  onChange={(e) => onEdit(toggleStringId(selected, pid, e.target.checked))}
-                />
-                <span>
-                  {escapeControl(p.name || pid)}
-                  {p.category && <small> · {termLabel(CATEGORY, p.category)}</small>}
-                </span>
-              </label>
-            );
-          })}
-          {missingSelected.map((pid) => (
-            <label key={`missing-${pid}`} className="row">
-              <input
-                type="checkbox"
-                checked
-                aria-label={`Alert for lookup provider ${pid}`}
-                onChange={() => onEdit(selected.filter((x) => x !== pid))}
-              />
-              <span>
-                {escapeControl(pid)}
-                {confirmed && <small> · Unavailable</small>}
-              </span>
-            </label>
-          ))}
+          <SearchableMultiChoice
+            label="Alert for lookup providers"
+            noun="lookup providers"
+            value={selected}
+            onChange={onEdit}
+            options={[
+              ...providers.flatMap((p) => p.id ? [{
+                value: p.id,
+                label: escapeControl(p.name || p.id),
+                search: `${p.name} ${p.id}`,
+                detail: p.category && <small>{termLabel(CATEGORY, p.category)}</small>,
+              }] : []),
+              ...missingSelected.map((pid) => ({
+                value: pid,
+                label: `${escapeControl(pid)}${confirmed ? " (unavailable)" : ""}`,
+              })),
+            ]}
+          />
           {selected.length === 0 && <small>No lookup providers will raise traffic alerts.</small>}
         </div>
       )}

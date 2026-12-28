@@ -1,14 +1,14 @@
-import { Layers, Radar, ShieldCheck } from "lucide-react";
-import { errorMessage } from "@/api/errors";
+import { CloudDownload, Layers, Radar, ShieldCheck } from "lucide-react";
 import { useEntities } from "@/api/queries/entities";
 import { useFeedUses } from "@/api/queries/lists";
 import type { FeedDef, FeedUses } from "@/api/types";
 import { escapeControl } from "@/lib/text";
-import { LinkRow, Note, Section } from "../../console/primitives";
+import { LinkRow, Section } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { Loading } from "./loading";
 import { ProfileLabel } from "./profile-label";
+import { ReadErrorNote } from "./read-note";
 
 const related = {
   profiles: { icon: ShieldCheck, meta: "Profile" },
@@ -70,6 +70,7 @@ export function FeedUsesSummary({ feed, go }: Readonly<{ feed: FeedDef & { id: s
   const profiles = new Map(useEntities("profiles").data?.map((p) => [p.id, p]));
   const bundles = new Map(useEntities("bundles").data?.map((b) => [b.id, b.name]));
   const providers = new Map(useEntities("lookup-providers").data?.map((p) => [p.id, p.name]));
+  const sources = new Map(useEntities("feed-providers").data?.map((p) => [p.id, p.name]));
   const uses = query.data;
   const { rows, effective } = uses
     ? feedRelations(uses, (id) => profiles.get(id)?.name || id, (id) => bundles.get(id) || id)
@@ -78,19 +79,24 @@ export function FeedUsesSummary({ feed, go }: Readonly<{ feed: FeedDef & { id: s
 
   return (
     <Section title="Related">
+      {feed.provider && (
+        <LinkRow
+          go={go}
+          page="providers"
+          id={feed.provider}
+          icon={<CloudDownload size={16} />}
+          label={escapeControl(sources.get(feed.provider) || feed.provider)}
+          meta="Feed provider"
+        />
+      )}
       {query.isPending && <Loading>Loading what uses this feed…</Loading>}
       {query.error && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title={uses ? "Could not refresh what uses this feed" : "Could not load what uses this feed"}
-          action={
-            <button type="button" className="text-link" onClick={() => void query.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(query.error)}</p>
-        </Note>
+          error={query.error}
+          inCard={!uses}
+          onRetry={() => void query.refetch()}
+        />
       )}
       {uses && !effective && (
         <p className="muted">

@@ -24,9 +24,10 @@ import {
 } from "../../console/primitives";
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { timestamp } from "../../console/time";
-import { InspectorShell } from "./inspector-shell";
+import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListCount, Loading } from "./loading";
 import { useLiveSession } from "./provider";
+import { PageReadNote, ReadErrorNote } from "./read-note";
 import {
   EntityConflictBanner,
   LiveDeleteSection,
@@ -178,7 +179,7 @@ export function LiveTrustStoresPage({
 
   return (
     <>
-      <div className="list-toolbar">
+      <div className="log-tools">
         <ListSearch
           label="Filter trust stores"
           placeholder="Filter trust stores by name, ID, or certificate subject"
@@ -190,18 +191,7 @@ export function LiveTrustStoresPage({
           New trust store
         </a>
       </div>
-      {storesQuery.error && (
-        <div className="log-gap" role="alert">
-          <Note severity="critical" title="Could not load trust stores">
-            <p>{errorMessage(storesQuery.error)}</p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={() => void storesQuery.refetch()}>
-                Retry
-              </button>
-            </div>
-          </Note>
-        </div>
-      )}
+      <PageReadNote query={storesQuery} severity="critical" title="Could not load trust stores" />
       <div className="grid-scroll">
         <table aria-label="Trust stores" className="grid">
           <thead>
@@ -439,81 +429,78 @@ function TrustStoreForm({
         )
       }
     >
-      <label className="field">
-        <span>Name</span>
-        <input
-          aria-label="Name"
-          required
-          value={name}
-          {...editMark(!isNew && name !== baseDraft.name)}
-          onChange={(e) => {
-            const next = e.target.value;
-            patchDraft(isNew && !idEdited ? { name: next, id: slugFromName(next) } : { name: next });
-          }}
-        />
-      </label>
-      {isNew && (
+      <Section title="Trust store settings">
         <label className="field">
-          <span>ID</span>
+          <span>Name</span>
           <input
-            aria-label="ID"
+            aria-label="Name"
             required
-            spellCheck={false}
-            value={id}
-            placeholder="internal-ca"
+            value={name}
+            {...editMark(!isNew && name !== baseDraft.name)}
             onChange={(e) => {
-              setIdEdited(true);
-              patchDraft({ id: e.target.value });
+              const next = e.target.value;
+              patchDraft(isNew && !idEdited ? { name: next, id: slugFromName(next) } : { name: next });
             }}
           />
         </label>
-      )}
-      <div className="field">
-        <SettingLabel
-          label="Include Mozilla roots"
-          help="Trust standard public certificate authorities alongside any custom CA certificates below."
-        />
+        {isNew && (
+          <label className="field">
+            <span>ID</span>
+            <input
+              aria-label="ID"
+              required
+              spellCheck={false}
+              value={id}
+              placeholder="internal-ca"
+              onChange={(e) => {
+                setIdEdited(true);
+                patchDraft({ id: e.target.value });
+              }}
+            />
+          </label>
+        )}
         <Toggle
           label="Include Mozilla roots"
+          help="Trust standard public certificate authorities alongside any custom CA certificates below."
           value={mozillaRoots}
           edited={!isNew && mozillaRoots !== baseDraft.mozillaRoots}
           onChange={(v) => patchDraft({ mozillaRoots: v })}
         />
-      </div>
-      <div className="field">
-        <div className="row">
-          <SettingLabel
-            label="Additional CA certificates (PEM)"
-            help="Paste one or more PEM certificate blocks. Core validates each certificate and computes summaries on save."
+        <div className="field">
+          <div className="source-heading">
+            <SettingLabel
+              label="Additional CA certificates (PEM)"
+              help="Paste one or more PEM certificate blocks. Core validates each certificate and computes summaries on save."
+            />
+            <PemFileImportButton
+              onStart={() => setSaveError("")}
+              onImport={(text) => patchDraft({ pem: appendPemText(pem, text) })}
+              onError={(err) => setSaveError(errorMessage(err))}
+            />
+          </div>
+          <textarea
+            aria-label="Additional CA certificates (PEM)"
+            rows={8}
+            spellCheck={false}
+            placeholder="-----BEGIN CERTIFICATE-----"
+            value={pem}
+            {...editMark(!isNew && pem !== baseDraft.pem)}
+            onChange={(e) => patchDraft({ pem: e.target.value })}
           />
-          <PemFileImportButton
-            onStart={() => setSaveError("")}
-            onImport={(text) => patchDraft({ pem: appendPemText(pem, text) })}
-            onError={(err) => setSaveError(errorMessage(err))}
-          />
+          {fieldErrors.pem && (
+            <span className="field-error" role="alert">
+              {fieldErrors.pem}
+            </span>
+          )}
         </div>
-        <textarea
-          aria-label="Additional CA certificates (PEM)"
-          rows={8}
-          spellCheck={false}
-          placeholder="-----BEGIN CERTIFICATE-----"
-          value={pem}
-          {...editMark(!isNew && pem !== baseDraft.pem)}
-          onChange={(e) => patchDraft({ pem: e.target.value })}
-        />
-        {fieldErrors.pem && (
-          <span className="field-error" role="alert">
-            {fieldErrors.pem}
-          </span>
+        {trustChanged && (
+          <UniFiControllerImpactNote
+            impact={unifiImpact}
+            actionDescription="Changing this trust store's certificates or Mozilla roots"
+            onRetry={onRetryUsage}
+          />
         )}
-      </div>
-      {trustChanged && (
-        <UniFiControllerImpactNote
-          impact={unifiImpact}
-          actionDescription="Changing this trust store's certificates or Mozilla roots"
-          onRetry={onRetryUsage}
-        />
-      )}
+      </Section>
     </InlineEdit>
   );
 }
@@ -531,6 +518,7 @@ export function LiveTrustStoreInspector({
   go: Go;
   dismiss: () => void;
 }>) {
+  const saveName = useRenameEntity("trust-stores", storeId);
   const { notify } = useLiveSession();
   const storesQuery = useEntities("trust-stores");
   const openAlertsQuery = useOpenAlerts();
@@ -572,14 +560,13 @@ export function LiveTrustStoreInspector({
     if (storesQuery.isPending && !store) return <Loading>Loading trust store…</Loading>;
     if (storesQuery.isError && !store) {
       return (
-        <Note severity="critical" title="Could not load trust store">
-          <p>{errorMessage(storesQuery.error)}</p>
-          <div className="live-banner-actions">
-            <button type="button" className="action secondary" onClick={() => void storesQuery.refetch()}>
-              Retry
-            </button>
-          </div>
-        </Note>
+        <ReadErrorNote
+          severity="critical"
+          title="Could not load trust store"
+          error={storesQuery.error}
+          inCard
+          onRetry={() => void storesQuery.refetch()}
+        />
       );
     }
     if (!store) {
@@ -613,7 +600,7 @@ export function LiveTrustStoreInspector({
               const badge = certExpiryState(cert, nowMs, matchingAlerts);
               return (
                 <div key={`${cert.subject}:${cert.not_after}:${idx}`} className="cert-card">
-                  <div className="admin-line">
+                  <div className="section-title">
                     <strong>{escapeControl(cert.subject || `Certificate ${idx + 1}`)}</strong>
                     <State tone={badge.tone}>{badge.label}</State>
                   </div>
@@ -670,7 +657,11 @@ export function LiveTrustStoreInspector({
   }
 
   return (
-    <InspectorShell title={escapeControl(store?.name || storeId)} dismiss={dismiss}>
+    <InspectorShell
+      title={escapeControl(store?.name || storeId)}
+      rename={store ? { id: storeId, name: store.name || storeId, save: saveName } : undefined}
+      dismiss={dismiss}
+    >
       {renderBody()}
     </InspectorShell>
   );

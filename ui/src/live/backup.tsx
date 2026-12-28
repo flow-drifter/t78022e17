@@ -1,6 +1,5 @@
 import { useState, type ReactNode } from "react";
 import { ArchiveArrowUp, Download, History, Terminal } from "lucide-react";
-import { errorMessage } from "@/api/errors";
 import { useInstanceRecovery } from "@/api/queries/core";
 import type { RecoveryOperation } from "@/api/types";
 import { formatBytes, formatNumber } from "@/lib/format";
@@ -28,6 +27,7 @@ import {
 import { Loading } from "./loading";
 import { CommandBlock, InstallationSelector } from "./offline-command";
 import { useLiveSession } from "./provider";
+import { ReadErrorNote } from "./read-note";
 
 function isUpgradeOperation(op: RecoveryOperation): boolean {
   return op.source === "upgrade" || Boolean(op.upgrade_to);
@@ -466,39 +466,24 @@ function RecoveryHistorySection({
       {recoveryQuery.isPending && !recovery && <Loading>Loading recovery history…</Loading>}
       {recoveryQuery.isError && !recovery && (
         <div role="alert">
-          <Note
-            severity="warning"
+          <ReadErrorNote
             title="Could not load recovery history"
-            action={
-              <button type="button" className="text-link" onClick={() => void recoveryQuery.refetch()}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(recoveryQuery.error)}</p>
-          </Note>
+            error={recoveryQuery.error}
+            inCard
+            onRetry={() => void recoveryQuery.refetch()}
+          />
         </div>
       )}
       {recoveryQuery.isError && recovery && (
         <div role="alert">
-          <Note
-            severity="warning"
+          <ReadErrorNote
             title="Recovery history may be out of date"
-            action={
-              <button
-                type="button"
-                className="text-link"
-                disabled={recoveryQuery.isFetching}
-                onClick={() => void recoveryQuery.refetch()}
-              >
-                Retry
-              </button>
-            }
-          >
-            <p>
-              Could not refresh recovery history: {errorMessage(recoveryQuery.error)}. Showing the last cached state.
-            </p>
-          </Note>
+            prefix="Could not refresh recovery history: "
+            error={recoveryQuery.error}
+            detail="Showing the last cached state."
+            retrying={recoveryQuery.isFetching}
+            onRetry={() => void recoveryQuery.refetch()}
+          />
         </div>
       )}
       {recovery && (

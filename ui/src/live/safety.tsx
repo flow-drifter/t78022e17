@@ -1,6 +1,5 @@
 import { useMemo, useState } from "react";
 import { ArrowLeft, ArrowRight, ArrowUpRight, ShieldAlert } from "lucide-react";
-import { errorMessage } from "@/api/errors";
 import {
   StaleSettings,
   usePinnedSettingsVersion,
@@ -25,6 +24,7 @@ import { relativeTime } from "../../console/time";
 import { SettingsConflictBanner, useSettingsConflictReload } from "./administration";
 import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
+import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
 
 const CATEGORIES = ["security", "privacy", "mixed"] as const;
@@ -205,17 +205,7 @@ function ReferenceFindingsSection({
     <Section title="Reference bundles">
       {isPending && items.length === 0 && <Loading>Loading reference bundle findings…</Loading>}
       {error != null && (
-        <Note
-          severity="warning"
-          title="Could not load reference bundle findings"
-          action={
-            <button type="button" className="text-link" onClick={onRetry}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(error)}</p>
-        </Note>
+        <ReadErrorNote title="Could not load reference bundle findings" error={error} onRetry={onRetry} />
       )}
       {items.map((item) => (
         <LinkRow
@@ -264,30 +254,15 @@ function SafetyLoadStatusNotes({
   return (
     <>
       {settingsError != null && (
-        <Note
+        <ReadErrorNote
           severity={hasSettings ? "warning" : "critical"}
           title={hasSettings ? "Could not refresh settings" : "Could not load settings"}
-          action={
-            <button type="button" className="text-link" onClick={onRetrySettings}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(settingsError)}</p>
-        </Note>
+          error={settingsError}
+          onRetry={onRetrySettings}
+        />
       )}
       {bundlesError != null && (
-        <Note
-          severity="warning"
-          title="Could not load reference bundles"
-          action={
-            <button type="button" className="text-link" onClick={onRetryBundles}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(bundlesError)}</p>
-        </Note>
+        <ReadErrorNote title="Could not load reference bundles" error={bundlesError} onRetry={onRetryBundles} />
       )}
       {settingsPending && !hasSettings && <Loading layout="fields">Loading safety settings…</Loading>}
     </>
@@ -654,9 +629,8 @@ function SafetyCheckRow({
   const overLabel = check.over ? SAFETY_CHECK_OVER[check.over]?.label ?? check.over : null;
   const isAllow = check.kind === "allow";
   return (
-    <div className="row">
-      <span>
-        <State tone={isAllow ? "blue" : "amber"}>{isAllow ? "Allow override" : "Warning check"}</State>{" "}
+    <div className="safety-check">
+      <div>
         {check.unassigned || !check.bundle ? (
           <strong>Unassigned feeds</strong>
         ) : (
@@ -667,15 +641,18 @@ function SafetyCheckRow({
         against{" "}
         <strong>
           <BundleEntityRef id={check.reference} bundlesById={bundlesById} bundlesLoaded={bundlesLoaded} go={go} />
-        </strong>{" "}
+        </strong>
+      </div>
+      <div className="under">
+        <State tone={isAllow ? "blue" : "amber"}>{isAllow ? "Allow override" : "Warning check"}</State>
         <State tone={checkStateTone(check.state)}>{stateLabel}</State>
-      </span>
-      <small>
-        {check.state === "checked" && check.checked_at && relativeTime(check.checked_at)}
-        {check.state === "pending" && (pendingReason ?? "Waiting")}
-        {check.state === "skipped" &&
-          (overLabel ? `Over ${overLabel} limit (${fmt(check.limit ?? 0)})` : escapeControl(check.reason ?? "Skipped"))}
-      </small>
+        <small>
+          {check.state === "checked" && check.checked_at && relativeTime(check.checked_at)}
+          {check.state === "pending" && (pendingReason ?? "Waiting")}
+          {check.state === "skipped" &&
+            (overLabel ? `Over ${overLabel} limit (${fmt(check.limit ?? 0)})` : escapeControl(check.reason ?? "Skipped"))}
+        </small>
+      </div>
     </div>
   );
 }
@@ -832,17 +809,11 @@ export function LiveBundleSafetySection({
 
       {bundleId && findingsQuery.isPending && <Loading>Loading safety findings…</Loading>}
       {findingsQuery.error && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not load safety findings"
-          action={
-            <button type="button" className="text-link" onClick={() => void findingsQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(findingsQuery.error)}</p>
-        </Note>
+          error={findingsQuery.error}
+          onRetry={() => void findingsQuery.refetch()}
+        />
       )}
 
       {findings && findings.alerts.length > 0 && (
@@ -870,7 +841,7 @@ export function LiveBundleSafetySection({
             ]}
           />
           <div className="grid-scroll">
-            <table aria-label="Safety findings" className="grid records">
+            <table aria-label="Safety findings" className="grid records safety-findings">
               <thead>
                 <tr>
                   <th>Name and rule</th>

@@ -19,6 +19,7 @@ import {
   type ClassifiedUnifiWrite,
 } from "@/features/unifi/writes";
 import { escapeControl } from "@/lib/text";
+import { UnreachableShown } from "../../console/overlay-context";
 import { Action, Choice, type ChoiceOption, FactList, InlineEdit, Note, SearchableMultiChoice, Section, SettingInput, SettingLabel, State } from "../../console/primitives";
 import { relativeTime } from "../../console/time";
 import { Loading } from "./loading";
@@ -447,14 +448,17 @@ function InventoryRefreshErrorNote({
   onRetry: () => void;
 }>) {
   if (!error) return null;
+  // The outcome of a change: it stays beside a notice that Core can't be reached.
   return (
-    <ReadErrorNote
-      title="Could not refresh controller inventory"
-      prefix="The change was confirmed on the controller, but refreshing inventory failed: "
-      error={error}
-      retrying={retrying}
-      onRetry={onRetry}
-    />
+    <UnreachableShown.Provider value={false}>
+      <ReadErrorNote
+        title="Could not refresh controller inventory"
+        prefix="The change was confirmed on the controller, but refreshing inventory failed: "
+        error={error}
+        retrying={retrying}
+        onRetry={onRetry}
+      />
+    </UnreachableShown.Provider>
   );
 }
 

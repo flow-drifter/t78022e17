@@ -1,6 +1,5 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { ChevronDown, Download, ListFilter, Puzzle } from "lucide-react";
-import { errorMessage } from "@/api/errors";
 import { useSettings } from "@/api/queries/core";
 import { useEntities } from "@/api/queries/entities";
 import { useBrowserExtensionBuilds, useBrowserLists } from "@/api/queries/lists";
@@ -22,6 +21,7 @@ import {
 import { Loading } from "./loading";
 import { profileChoice } from "./profile-label";
 import { useLiveSession } from "./provider";
+import { ReadErrorNote } from "./read-note";
 
 type BrowserKind = "brave" | "firefox";
 type BrowserListVariant = (typeof BROWSER_LIST_VARIANTS)[number];
@@ -122,21 +122,16 @@ function ExtensionDownloadsSection({ identity, children }: Readonly<{ identity: 
   return (
     <section>
       <h2>
-        <Puzzle /> Picket extension
+        <Puzzle size={16} /> Picket extension
       </h2>
       <p>Shows why a page was blocked and lets you request temporary access. Browser lists work without it.</p>
       {buildsQuery.error && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title={hasBuildsData ? "Could not refresh extension builds" : "Could not load extension builds"}
-          action={
-            <button type="button" className="text-link" onClick={() => void buildsQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(buildsQuery.error)}</p>
-        </Note>
+          error={buildsQuery.error}
+          inCard={!hasBuildsData}
+          onRetry={() => void buildsQuery.refetch()}
+        />
       )}
       {warnHttp && (
         <Note severity="warning" title="Use HTTPS for downloads">
@@ -338,21 +333,16 @@ export function LiveBrowserPage({ go }: Readonly<{ go: Go }>) {
         <ExtensionDownloadsSection identity={identity}>
           {settingsQuery.isPending && !hasSettings && <Loading>Loading Edge address…</Loading>}
           {settingsQuery.error && (
-            <Note
-              severity="warning"
+            <ReadErrorNote
               title={hasSettings ? "Could not refresh encrypted DNS settings" : "Edge address unavailable"}
-              action={
-                <button type="button" className="text-link" onClick={() => void settingsQuery.refetch()}>
-                  Retry
-                </button>
+              prefix={
+                hasSettings
+                  ? "Showing last loaded DNS addresses. "
+                  : "Could not read encrypted DNS settings from Core. "
               }
-            >
-              <p>
-                {hasSettings
-                  ? `Showing last loaded DNS addresses. ${errorMessage(settingsQuery.error)}`
-                  : `Could not read encrypted DNS settings from Core. ${errorMessage(settingsQuery.error)}`}
-              </p>
-            </Note>
+              error={settingsQuery.error}
+              onRetry={() => void settingsQuery.refetch()}
+            />
           )}
           {!settingsQuery.isPending && !settingsQuery.error && hasSettings && settings.edge_dns?.name == null && (
             <Note severity="warning" title="Edge address unavailable">
@@ -369,33 +359,22 @@ export function LiveBrowserPage({ go }: Readonly<{ go: Go }>) {
         </ExtensionDownloadsSection>
         <section>
           <h2>
-            <ListFilter /> Browser lists
+            <ListFilter size={16} /> Browser lists
           </h2>
           {profilesQuery.error && (
-            <Note
-              severity="warning"
+            <ReadErrorNote
               title={profilesQuery.data ? "Could not refresh profiles" : "Could not load profiles"}
-              action={
-                <button type="button" className="text-link" onClick={() => void profilesQuery.refetch()}>
-                  Retry
-                </button>
-              }
-            >
-              <p>{errorMessage(profilesQuery.error)}</p>
-            </Note>
+              error={profilesQuery.error}
+              inCard={!profilesQuery.data}
+              onRetry={() => void profilesQuery.refetch()}
+            />
           )}
           {listsQuery.error && (
-            <Note
-              severity="warning"
+            <ReadErrorNote
               title={listsQuery.data ? "Could not refresh browser lists" : "Could not load browser lists"}
-              action={
-                <button type="button" className="text-link" onClick={() => void listsQuery.refetch()}>
-                  Retry
-                </button>
-              }
-            >
-              <p>{errorMessage(listsQuery.error)}</p>
-            </Note>
+              error={listsQuery.error}
+              onRetry={() => void listsQuery.refetch()}
+            />
           )}
           {profilesQuery.isPending && <Loading>Loading profiles…</Loading>}
           {profilesQuery.data && (

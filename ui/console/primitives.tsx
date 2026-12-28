@@ -1,4 +1,5 @@
 import {
+  Children,
   cloneElement,
   createContext,
   Fragment,
@@ -13,6 +14,7 @@ import {
   type ChangeEvent,
   type ComponentProps,
   type CompositionEvent,
+  type ReactElement,
   type ReactNode,
 } from "react";
 import { Combobox } from "@base-ui/react/combobox";
@@ -48,7 +50,7 @@ import {
 } from "lucide-react";
 import { ActionHint } from "./hint";
 import { hasDraft, useScopedDiscardDialog } from "./drafts";
-import { useShellOverlay } from "./overlay-context";
+import { UnreachableShown, useShellOverlay } from "./overlay-context";
 import { alertTone, fmt, navigationIndex, newKind, type Go, type LinkProps, type LiveFilters, type Page, type SelectTab } from "./routes";
 
 export { ActionHint, alertTone };
@@ -121,6 +123,10 @@ function formatResetTitle(source: string, baseline: string | undefined, unit: st
   return "Reset to " + source + " · " + baseline + suffix;
 }
 
+function isToggle(child: ReactNode): child is ReactElement<ComponentProps<typeof Toggle>> {
+  return isValidElement(child) && child.type === Toggle;
+}
+
 export function InheritedField({
   label,
   headingIcon: Icon,
@@ -146,14 +152,15 @@ export function InheritedField({
 }>) {
   const status = reset ? "Overridden" : source;
   // The field already supplies the caption. Link it to the switch instead of
-  // rendering a second label in the narrow control column.
+  // rendering a second label. A switch always sits beside its caption.
   const id = useId();
-  const toggle = inline && isValidElement<ComponentProps<typeof Toggle>>(children) && children.type === Toggle;
+  const items = Children.toArray(children);
+  const toggle = items.some(isToggle);
   const caption = <SettingLabel label={label} help={help} htmlFor={toggle ? id : undefined} />;
   const { unit } = settingCaption(label);
   const resetTitle = formatResetTitle(source, baseline, unit);
   return (
-    <fieldset className={"inherited-field" + (inline ? " edge-field" : "")} aria-label={label + " · " + status}>
+    <fieldset className={"inherited-field" + (inline || toggle ? " edge-field" : "")} aria-label={label + " · " + status}>
       <div className={Icon ? "field-source section-title" : "field-source"}>
         {Icon ? (
           <h3>
@@ -164,22 +171,24 @@ export function InheritedField({
           caption
         )}
         {description && <small className="field-description">{description}</small>}
-        <small className={reset ? "blue" : "muted"} title={status}>
-          {status}
-        </small>
+        <span className="field-status">
+          <small className={reset ? "blue" : "muted"} title={status}>
+            {status}
+          </small>
+          {reset && (
+            <button
+              type="button"
+              className="icon reset-field"
+              title={resetTitle}
+              aria-label={resetLabel ?? "Reset " + label + " to default"}
+              onClick={reset}
+            >
+              <RotateCcw size={14} />
+            </button>
+          )}
+        </span>
       </div>
-      {toggle ? cloneElement(children, { inline: true, controlId: id }) : children}
-      {reset && (
-        <button
-          type="button"
-          className="icon reset-field"
-          title={resetTitle}
-          aria-label={resetLabel ?? "Reset " + label + " to default"}
-          onClick={reset}
-        >
-          <RotateCcw size={14} />
-        </button>
-      )}
+      {items.map((item) => (isToggle(item) ? cloneElement(item, { inline: true, controlId: id }) : item))}
     </fieldset>
   );
 }
@@ -571,6 +580,11 @@ export function State({ tone = "gray", attention, children }: Readonly<{ tone?: 
   );
 }
 
+/** A short status or kind shown as a label. Never write it into an object's name. */
+export function Tag({ tone = "gray", children }: Readonly<{ tone?: string; children: ReactNode }>) {
+  return <span className={"profile " + tone}>{children}</span>;
+}
+
 export type ListSearchChangeEvent = {
   target: HTMLInputElement;
   currentTarget: HTMLInputElement;
@@ -751,8 +765,8 @@ export function SettingsGroup({
       <summary>
         <Icon size={16} />
         <span className="group-heading">{title}</span>
-        <ChevronDown size={15} />
         {summary && <small>{summary}</small>}
+        <ChevronDown size={15} />
       </summary>
       {children}
     </details>
@@ -1428,7 +1442,9 @@ export function PanelAction({
                 }
               }}
             >
-              <div className="section">{children}</div>
+              <UnreachableShown.Provider value={false}>
+                <div className="section">{children}</div>
+              </UnreachableShown.Provider>
             </InlineEdit>
           </div>
         </Dialog.Popup>

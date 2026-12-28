@@ -14,6 +14,7 @@ import { FactList, Note, Section, State, type FactRow } from "../../console/prim
 import { fmt } from "../../console/routes";
 import { Loading } from "./loading";
 import { strField } from "./helpers";
+import { useAlreadyShown } from "./read-note";
 
 const SUFFIXES_PAGE = 50;
 const RULES_PAGE = 50;
@@ -89,6 +90,7 @@ function PublicSuffixMoreRules({
   });
 
   const extra = rulesQuery.data?.pages.flatMap((p) => p.items) ?? [];
+  const alreadyShown = useAlreadyShown(rulesQuery.error);
   const notFound = rulesQuery.error instanceof ApiError && rulesQuery.error.status === 404;
   const shown = initialCount + extra.length;
 
@@ -98,7 +100,7 @@ function PublicSuffixMoreRules({
         <RuleEntry key={`${r.line ?? "none"}:${r.rule ?? "gone"}:${i}`} rule={r} index={i} flagged={flagged} />
       ))}
       {rulesQuery.isPending && <Loading layout="text">Loading remaining rules…</Loading>}
-      {rulesQuery.error && (
+      {rulesQuery.error && !alreadyShown && (
         <Note
           severity="warning"
           title={notFound ? "Matching rules no longer available" : "Could not load remaining rules"}
@@ -320,6 +322,7 @@ export function PublicSuffixGuardrail({
   // since it was created): an empty list is not a clean scan.
   const unscanned = suffixesQuery.data?.pages[0]?.scanned === false;
   const liveTotal = unscanned ? undefined : suffixesQuery.data?.pages[0]?.total;
+  const alreadyShown = useAlreadyShown(suffixesQuery.error);
   const notFound = suffixesQuery.error instanceof ApiError && suffixesQuery.error.status === 404;
   const recordedFacts = buildRecordedFacts(bundleLabel, feedLabel, section, recordedSuffixes, recordedRules, addedCount);
 
@@ -372,7 +375,7 @@ export function PublicSuffixGuardrail({
           <strong>{bundleLabel}</strong>. Changes since the alert was recorded appear here without rewriting the
           recorded snapshot above.
         </p>
-        {suffixesQuery.error && (
+        {suffixesQuery.error && !alreadyShown && (
           <div role="alert">
             <Note
               severity="warning"

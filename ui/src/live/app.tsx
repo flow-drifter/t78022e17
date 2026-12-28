@@ -14,7 +14,7 @@ import { flushSync } from "react-dom";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Dialog } from "@base-ui/react/dialog";
 import { ArrowLeft, MonitorSmartphone, Router, Search, X } from "lucide-react";
-import { ApiError, errorMessage } from "@/api/errors";
+import { ApiError, errorMessage, isUnreachable } from "@/api/errors";
 import type { ConnectionState } from "@/api/events";
 import { useAlertCounts, useAllAlerts, useAttention } from "@/api/queries/alerts";
 import { useSecrets, useSettings } from "@/api/queries/core";
@@ -34,7 +34,7 @@ import { hasDraft, useDiscardPrompt } from "../../console/drafts";
 import { handleFinderInputKey } from "../../console/finder-input";
 import { isComposingKey } from "../../console/keyboard";
 import { icons } from "../../console/icons";
-import { ShellOverlayContext, useShellOverlay } from "../../console/overlay-context";
+import { ShellOverlayContext, UnreachableShown, useShellOverlay } from "../../console/overlay-context";
 import { AlertIcon, HeaderLink, LinkRow, Note, Section, Toggle } from "../../console/primitives";
 import {
   cleanLiveFilters,
@@ -95,7 +95,7 @@ import {
 import { LiveQueryInspector } from "./query-inspector";
 import { LiveQueueInspector, LiveQueuesPage } from "./queues";
 import { LiveBackupPage, LiveLanCaPage } from "./recovery";
-import { ReadErrorNote } from "./read-note";
+import { PageReadNote, ReadErrorNote, UnreachableNote, useCoreUnreachable } from "./read-note";
 import { NotFoundPage } from "./resources";
 import { SaveWarnings } from "./save-warnings";
 import { LiveSecretInspector, LiveSecretsPage } from "./secrets";
@@ -395,12 +395,14 @@ function LiveBanners({
   skippedInitialPassword,
   dismissedHttpWarning,
   onDismissHttpWarning,
+  unreachable,
 }: Readonly<{
   page: Page;
   go: Go;
   skippedInitialPassword: boolean;
   dismissedHttpWarning: boolean;
   onDismissHttpWarning: () => void;
+  unreachable: boolean;
 }>) {
   const {
     account,
@@ -414,22 +416,31 @@ function LiveBanners({
   } = useLiveSession();
   const backupTransfer = useBackupTransfer();
 
+  const accountError = unreachable && isUnreachable(accountQuery.error) ? null : accountQuery.error;
   const plainHttp = !dismissedHttpWarning && Boolean(identity?.plain_http);
   const showInitialReminder = Boolean(account?.initial_password && skippedInitialPassword && page !== "admin");
   const showBackupBanner = hasVisibleBackupBanner(page, backupTransfer);
   const hasBanners =
+    unreachable ||
     plainHttp ||
     Boolean(coreUpdated) ||
     showInitialReminder ||
     showBackupBanner ||
     Boolean(themeError) ||
     Boolean(compactRowsError) ||
-    Boolean(accountQuery.error);
+    Boolean(accountError);
 
   if (!hasBanners) return null;
 
   return (
     <div className="live-banners">
+      {unreachable && (
+        <div role="alert">
+          <UnreachableNote>
+            Check the network or whether picket-core is running. This page may be out of date.
+          </UnreachableNote>
+        </div>
+      )}
       <BackupTransferBanner page={page} go={go} />
       {coreUpdated && (
         <div aria-live="polite">
@@ -495,19 +506,13 @@ function LiveBanners({
           </Note>
         </div>
       )}
-      {accountQuery.error && (
+      {accountError && (
         <div role="alert">
-          <Note
-            severity="warning"
+          <ReadErrorNote
             title="Account preferences unavailable"
-            action={
-              <button type="button" className="text-link" onClick={() => void accountQuery.refetch()}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(accountQuery.error)}</p>
-          </Note>
+            error={accountError}
+            onRetry={() => void accountQuery.refetch()}
+          />
         </div>
       )}
     </div>
@@ -548,14 +553,7 @@ function LiveDeviceResolver({
 
   if (knownQuery.error) {
     return (
-      <div className="log-gap">
-        <ReadErrorNote
-          title="Could not resolve device link"
-          error={knownQuery.error}
-          retrying={knownQuery.isFetching}
-          onRetry={() => void knownQuery.refetch()}
-        />
-      </div>
+      <PageReadNote query={knownQuery} title="Could not resolve device link" />
     );
   }
 
@@ -1173,6 +1171,7 @@ function sameQueryWindow(a: LiveFilters | undefined, b: LiveFilters | undefined)
 
 function useLiveRouter(
   active: boolean,
+  unreachable: boolean,
   guard: (fn: () => void, nextPage?: Page) => void,
   hasPendingRoot: () => boolean,
   onClearDiscard: () => void,
@@ -1232,11 +1231,12 @@ function useLiveRouter(
     if (index === undefined) history.replaceState({ picketIndex: liveHistoryIndex }, "");
   }, []);
 
-  // Advance relative preset windows ("Last N hours") periodically so live views do not freeze at initial load time.
+  // Advance relative preset windows ("Last N hours") periodically so live views do not freeze at initial load time,
+  // but not while Core can't be reached: the page keeps the window it could read.
   const presetHours = range.hours;
   const windowOverdue = useEffectEvent(() => Date.now() - range.to >= PRESET_REFRESH_MS);
   useEffect(() => {
-    if (!active || presetHours === undefined) return;
+    if (!active || unreachable || presetHours === undefined) return;
     const move = () => {
       const next = presetRange(presetHours, Date.now());
       setActiveRange(next);
@@ -1244,7 +1244,7 @@ function useLiveRouter(
     };
     let timer: number | undefined = window.setInterval(move, PRESET_REFRESH_MS);
     let pause: number | undefined;
-    // After a new sign-in the page is still there, with the window it had.
+    // After a new sign-in or an outage the page is still there, with the window it had.
     if (windowOverdue()) move();
     const onVisibility = () => {
       window.clearTimeout(pause);
@@ -1269,7 +1269,7 @@ function useLiveRouter(
       window.clearTimeout(pause);
       window.clearInterval(timer);
     };
-  }, [active, presetHours]);
+  }, [active, unreachable, presetHours]);
 
   const syncRangeForRoute = useCallback((cur: LiveRoute, next: LiveRoute, nextFallback: TimeSpan) => {
     if (next.page === "queries") {
@@ -1756,6 +1756,7 @@ function LiveAuthenticatedShell({
     clearToast,
   } = useLiveSession();
 
+  const unreachable = useCoreUnreachable();
   const [finder, setFinder] = useState(false);
   const [mobileNav, setMobileNav] = useState(false);
   const closeFinder = useCallback(() => setFinder(false), []);
@@ -1812,6 +1813,7 @@ function LiveAuthenticatedShell({
     replaceDeviceTarget,
   } = useLiveRouter(
     active,
+    unreachable,
     guardNavigation,
     hasPendingRoot,
     clearGuards,
@@ -1880,23 +1882,30 @@ function LiveAuthenticatedShell({
   const inspector =
     inspecting && id ? (
       <aside className="inspector" tabIndex={-1} ref={panel} aria-label="Details">
-        <LiveInspectorContent
-          page={page}
-          id={id}
-          tab={tab}
-          copy={route.copy}
-          field={route.field}
-          revealSeq={revealSeq}
-          filters={route.filters}
-          setTab={setTab}
-          selectCopy={selectCopy}
-          range={range}
-          onRangeChange={setRange}
-          go={go}
-          dismiss={dismissInspector}
-          onAlertDeleted={onAlertDeleted}
-          guard={guard}
-        />
+        {unreachable && (
+          <output className="inspector-notice">
+            <UnreachableNote>These details may be out of date.</UnreachableNote>
+          </output>
+        )}
+        <UnreachableShown.Provider value={unreachable}>
+          <LiveInspectorContent
+            page={page}
+            id={id}
+            tab={tab}
+            copy={route.copy}
+            field={route.field}
+            revealSeq={revealSeq}
+            filters={route.filters}
+            setTab={setTab}
+            selectCopy={selectCopy}
+            range={range}
+            onRangeChange={setRange}
+            go={go}
+            dismiss={dismissInspector}
+            onAlertDeleted={onAlertDeleted}
+            guard={guard}
+          />
+        </UnreachableShown.Provider>
       </aside>
     ) : null;
 
@@ -1932,6 +1941,7 @@ function LiveAuthenticatedShell({
           skippedInitialPassword={skippedInitialPassword}
           dismissedHttpWarning={dismissedHttpWarning}
           onDismissHttpWarning={() => setDismissedHttpWarning(true)}
+          unreachable={unreachable}
         />
       }
       sessionBanners={<LiveSessionBanners />}
@@ -1945,35 +1955,37 @@ function LiveAuthenticatedShell({
         </>
       }
     >
-      <div className="page-heading">
-        <h1>{notFound ? "Page not found" : pages[page]}</h1>
-        {!notFound && page === "queries" && (
-          <>
-            <Toggle label="Follow" value={queriesFollowing} onChange={setQueriesFollowEnabled} />
-            <LiveTimePicker
-              source="query_logs"
-              range={queryWindow?.activeSpan ?? queriesFallbackSpan}
-              onChange={setQueriesRange}
-            />
-          </>
-        )}
-        {!notFound && TIME_SCOPED_PAGES.has(page) && <LiveTimePicker range={range} onChange={setRange} />}
-      </div>
-      <LivePageContent
-        route={route}
-        revealSeq={revealSeq}
-        range={range}
-        queriesFallbackSpan={queriesFallbackSpan}
-        queriesFollowing={queriesFollowing}
-        onPauseQueriesFollow={pauseQueriesFollow}
-        onRangeChange={setRange}
-        onPendingRootChange={onPendingRootChange}
-        go={go}
-        rowLink={rowLink}
-        selectRow={selectRow}
-        updateRoute={updateRoute}
-        replaceDeviceTarget={replaceDeviceTarget}
-      />
+      <UnreachableShown.Provider value={unreachable}>
+        <div className="page-heading">
+          <h1>{notFound ? "Page not found" : pages[page]}</h1>
+          {!notFound && page === "queries" && (
+            <>
+              <Toggle label="Follow" value={queriesFollowing} onChange={setQueriesFollowEnabled} />
+              <LiveTimePicker
+                source="query_logs"
+                range={queryWindow?.activeSpan ?? queriesFallbackSpan}
+                onChange={setQueriesRange}
+              />
+            </>
+          )}
+          {!notFound && TIME_SCOPED_PAGES.has(page) && <LiveTimePicker range={range} onChange={setRange} />}
+        </div>
+        <LivePageContent
+          route={route}
+          revealSeq={revealSeq}
+          range={range}
+          queriesFallbackSpan={queriesFallbackSpan}
+          queriesFollowing={queriesFollowing}
+          onPauseQueriesFollow={pauseQueriesFollow}
+          onRangeChange={setRange}
+          onPendingRootChange={onPendingRootChange}
+          go={go}
+          rowLink={rowLink}
+          selectRow={selectRow}
+          updateRoute={updateRoute}
+          replaceDeviceTarget={replaceDeviceTarget}
+        />
+      </UnreachableShown.Provider>
     </ConsoleShell>
   );
 }

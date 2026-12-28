@@ -1,4 +1,3 @@
-import { errorMessage } from "@/api/errors";
 import { useEntities } from "@/api/queries/entities";
 import { useBundleDetail, useBundleStatuses } from "@/api/queries/lists";
 import type { BundleDetail } from "@/api/types";
@@ -6,11 +5,12 @@ import { BUNDLE_PURPOSE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
 import { icons } from "../../console/icons";
-import { Choice, Note } from "../../console/primitives";
+import { Choice } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { resolveListDownloadUrl, unavailableDownloadsMessage } from "./download-url";
 import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
+import { ReadErrorNote } from "./read-note";
 
 function OriginalSignaturesSection({
   detail,
@@ -74,46 +74,30 @@ export function LiveIdsPage({ selectedId, go }: Readonly<{ selectedId?: string; 
       <div className="browser-integration">
         <section>
           <h2>
-            <icons.ids /> Suricata rules
+            <icons.ids size={16} /> Suricata rules
           </h2>
           {bundlesQuery.error && (
-            <Note
+            <ReadErrorNote
               severity="critical"
               title={bundlesQuery.data ? "Could not refresh bundles" : "Could not load bundles"}
-              action={
-                <button type="button" className="text-link" onClick={() => void bundlesQuery.refetch()}>
-                  Retry
-                </button>
-              }
-            >
-              <p>{errorMessage(bundlesQuery.error)}</p>
-            </Note>
+              error={bundlesQuery.error}
+              inCard={!bundlesQuery.data}
+              onRetry={() => void bundlesQuery.refetch()}
+            />
           )}
           {statusesQuery.error && (
-            <Note
-              severity="warning"
+            <ReadErrorNote
               title="Could not load bundle statuses"
-              action={
-                <button type="button" className="text-link" onClick={() => void statusesQuery.refetch()}>
-                  Retry
-                </button>
-              }
-            >
-              <p>{errorMessage(statusesQuery.error)}</p>
-            </Note>
+              error={statusesQuery.error}
+              onRetry={() => void statusesQuery.refetch()}
+            />
           )}
           {detailQuery.error && (
-            <Note
-              severity="warning"
+            <ReadErrorNote
               title={detail ? "Could not refresh bundle details" : "Could not load bundle details"}
-              action={
-                <button type="button" className="text-link" onClick={() => void detailQuery.refetch()}>
-                  Retry
-                </button>
-              }
-            >
-              <p>{errorMessage(detailQuery.error)}</p>
-            </Note>
+              error={detailQuery.error}
+              onRetry={() => void detailQuery.refetch()}
+            />
           )}
           {(bundlesQuery.isPending || statusesQuery.isPending) && <Loading>Loading bundles…</Loading>}
           {bundlesQuery.data && !statusesQuery.isPending && eligible.length > 0 && (

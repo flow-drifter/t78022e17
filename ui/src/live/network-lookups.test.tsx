@@ -2522,6 +2522,45 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     });
   });
 
+  it("marks only settings that differ from the saved lookup provider, until the change is cancelled", async () => {
+    const stored = {
+      id: "dns-marks",
+      name: "Marks DNS",
+      module: "dns",
+      category: "privacy",
+      before_answer_timeout_ms: 200,
+      scope: { qtypes: ["A"] },
+      config: { servers: { group: "g-dns" }, rules: [] },
+    };
+    mockApi([
+      {
+        method: "GET",
+        path: "/lookup-providers",
+        pure: true,
+        body: { items: [{ ...stored, cache_generation: "gen-m1" }], next_cursor: null },
+      },
+      ...dnsLookupSupportRoutes("dns-marks", { cacheGeneration: "gen-m1", withGroup: true }),
+      { method: "GET", path: "/lookup-providers/dns-marks/resolved", pure: true, body: defaultResolvedLookupView("dns", stored) },
+    ]);
+    renderLive("/lookups/dns-marks/settings");
+    const timeout = await screen.findByLabelText("Before-answer timeout (ms)");
+    const qtypes = screen.getByLabelText("Scope query types");
+    const category = screen.getByRole("combobox", { name: "Category" });
+    const marked = () => [timeout, qtypes, category].map((control) => control.hasAttribute("data-edited"));
+    expect(marked()).toEqual([false, false, false]);
+
+    fireEvent.change(timeout, { target: { value: "250" } });
+    fireEvent.change(qtypes, { target: { value: "A, AAAA" } });
+    fireEvent.click(screen.getByRole("button", { name: "Reset Category to default" }));
+    expect(marked()).toEqual([true, true, true]);
+    fireEvent.change(timeout, { target: { value: "200" } });
+    fireEvent.change(qtypes, { target: { value: "a" } });
+    expect(marked()).toEqual([false, false, true]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(marked()).toEqual([false, false, false]);
+  });
+
   it("prevents silent loss of HTTP headers, rejects case-insensitive duplicates and reserved headers, and locates Core config errors (#1185)", async () => {
     const putBodies: Record<string, unknown>[] = [];
     let rejectServerConfig = false;

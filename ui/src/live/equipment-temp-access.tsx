@@ -1,16 +1,22 @@
 import { useMemo } from "react";
-import { AlertTriangle, ArrowUpRight, Globe } from "lucide-react";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useAllowGrants, useTempAllows } from "@/api/queries/unifi";
 import type { AllowGrant, TempAllowView, UnifiDeviceView } from "@/api/types";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
+import { ALLOW_STATE, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { FactList, LinkRow, Note, Section, State, type FactRow } from "../../console/primitives";
+import { Section } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { Loading } from "./loading";
 import { ReadErrorNote } from "./read-note";
-import { describeGrantState, RevokeTemporaryAllowAction, type GrantStateDescription } from "./temporary-allow";
+import {
+  describeGrantState,
+  grantLink,
+  RevokeTemporaryAllowAction,
+  TemporaryAllowCard,
+  type GrantStateDescription,
+} from "./temporary-allow";
 
 const MAX_VISIBLE_GRANTS = 50;
 
@@ -72,13 +78,6 @@ function formatDeviceIdentity(
   return parts.join(" · ");
 }
 
-function grantNoteTitle(status: GrantStateDescription): string {
-  if (status.kind === "refused") return "Temporary allow refused";
-  if (status.kind === "revoke_pending") return "Temporary allow revoke pending";
-  if (status.kind === "acknowledged") return "Temporary allow acknowledged";
-  return "Temporary allow pending";
-}
-
 function ActiveAllowCard({
   allow,
   gatewayLabel,
@@ -94,44 +93,40 @@ function ActiveAllowCard({
   deviceIdentity: string;
   flagged: ReadonlySet<string>;
 }>) {
-  const rows: FactRow[] = [
-    { label: "Target", value: <code>{displayText(allow.target || allow.allow_id, flagged)}</code> },
-    { label: "Gateway", value: gatewayIdentity },
-    { label: "Device", value: deviceIdentity },
-    { label: "Kind", value: escapeControl(allow.kind || "dns") },
-    ...(allow.profile ? [{ label: "Profile", value: escapeControl(allow.profile) }] : []),
-    {
-      label: "Status",
-      value: allow.revoke_pending ? (
-        <State tone="amber">Revoke pending</State>
-      ) : (
-        <State tone="green">{escapeControl(allow.state)}</State>
-      ),
-    },
-    ...(allow.expires_at ? [{ label: "Expires", value: timestamp(allow.expires_at) }] : []),
-  ];
+  const active = allow.state === "active" && !allow.revoke_pending;
   return (
-    <div className="live-card">
-      <FactList rows={rows} />
-      {allow.state === "active" && !allow.revoke_pending && (
-        <div className="live-banner-actions">
-          <RevokeTemporaryAllowAction
-            edge={allow.edge}
-            edgeName={gatewayLabel}
-            edgeOffline={edgeOffline}
-            allowId={allow.allow_id}
-            target={allow.target || allow.allow_id}
-            flagged={flagged}
-            subdomains={allow.subdomains}
-            kind={allow.kind === "ip" ? "ip" : "dns"}
-            clientLabel={deviceIdentity}
-            pendingRequest={false}
-            profileLabel={allow.profile}
-            expiresAt={allow.expires_at}
-          />
-        </div>
+    <TemporaryAllowCard
+      target={displayText(allow.target || allow.allow_id, flagged)}
+      status={
+        allow.revoke_pending
+          ? { label: "Revoke pending", tone: "amber" }
+          : { label: escapeControl(label(ALLOW_STATE, allow.state)), tone: "green" }
+      }
+      scope={allow.kind === "ip" ? "IP address" : "DNS"}
+      rows={[
+        { label: "Gateway", value: gatewayIdentity },
+        { label: "Device", value: deviceIdentity },
+        ...(allow.profile ? [{ label: "Profile", value: escapeControl(allow.profile) }] : []),
+        ...(allow.expires_at ? [{ label: "Expires", value: timestamp(allow.expires_at) }] : []),
+      ]}
+    >
+      {active && (
+        <RevokeTemporaryAllowAction
+          edge={allow.edge}
+          edgeName={gatewayLabel}
+          edgeOffline={edgeOffline}
+          allowId={allow.allow_id}
+          target={allow.target || allow.allow_id}
+          flagged={flagged}
+          subdomains={allow.subdomains}
+          kind={allow.kind === "ip" ? "ip" : "dns"}
+          clientLabel={deviceIdentity}
+          pendingRequest={false}
+          profileLabel={allow.profile}
+          expiresAt={allow.expires_at}
+        />
       )}
-    </div>
+    </TemporaryAllowCard>
   );
 }
 
@@ -154,82 +149,39 @@ function GrantCard({
   flagged: ReadonlySet<string>;
   go: Go;
 }>) {
-  const displayTarget = displayText(grant.target, flagged);
-  const rows: FactRow[] = [
-    { label: "Request", value: escapeControl(grant.id) },
-    { label: "Gateway", value: gatewayIdentity },
-    { label: "Device", value: deviceIdentity },
-    {
-      label: "Target",
-      value: (
-        <>
-          <code>{displayTarget}</code>
-          {grant.subdomains ? " (and subdomains)" : ""}
-        </>
-      ),
-    },
-    { label: "Status", value: <State tone={status.tone}>{status.label}</State> },
-    { label: "Detail", value: status.detail },
-    {
-      label: grant.reported_at ? "Reported" : "Requested",
-      value: timestamp(grant.reported_at || grant.requested_at),
-    },
-  ];
   return (
-    <div className="live-card">
-      <Note
-        severity={status.kind === "refused" ? "warning" : undefined}
-        title={grantNoteTitle(status)}
-        action={
-          grant.alert_id != null ? (
-            <a className="text-link" {...go.link("alerts", String(grant.alert_id))}>
-              Open alert <ArrowUpRight size={14} />
-            </a>
-          ) : (
-            <a className="text-link" {...go.link("queries", grant.record)}>
-              View query <ArrowUpRight size={14} />
-            </a>
-          )
-        }
-      >
-        <FactList rows={rows} />
-        {status.canRevoke && (
-          <div className="live-banner-actions">
-            <RevokeTemporaryAllowAction
-              edge={grant.edge}
-              edgeName={gatewayLabel}
-              edgeOffline={edgeOffline}
-              allowId={grant.id}
-              target={grant.target}
-              flagged={flagged}
-              subdomains={grant.subdomains}
-              clientLabel={deviceIdentity}
-              pendingRequest={status.kind === "pending"}
-              profileLabel={grant.profile}
-              expiresAt={status.effectiveExpiresAt}
-            />
-          </div>
-        )}
-      </Note>
-      {grant.alert_id != null && (
-        <LinkRow
-          go={go}
-          page="alerts"
-          id={String(grant.alert_id)}
-          label={`Refusal alert #${grant.alert_id}`}
-          meta="Alert"
-          icon={<AlertTriangle size={16} />}
+    <TemporaryAllowCard
+      target={displayText(grant.target, flagged)}
+      status={status}
+      scope={grant.subdomains ? "Name and subdomains" : "This name only"}
+      link={grantLink(grant, go)}
+      detail={status.detail}
+      rows={[
+        { label: "Gateway", value: gatewayIdentity },
+        { label: "Device", value: deviceIdentity },
+        {
+          label: grant.reported_at ? "Reported" : "Requested",
+          value: timestamp(grant.reported_at || grant.requested_at),
+        },
+        { label: "Request", value: escapeControl(grant.id) },
+      ]}
+    >
+      {status.canRevoke && (
+        <RevokeTemporaryAllowAction
+          edge={grant.edge}
+          edgeName={gatewayLabel}
+          edgeOffline={edgeOffline}
+          allowId={grant.id}
+          target={grant.target}
+          flagged={flagged}
+          subdomains={grant.subdomains}
+          clientLabel={deviceIdentity}
+          pendingRequest={status.kind === "pending"}
+          profileLabel={grant.profile}
+          expiresAt={status.effectiveExpiresAt}
         />
       )}
-      <LinkRow
-        go={go}
-        page="queries"
-        id={grant.record}
-        label={`Blocked query · ${displayTarget}`}
-        meta="Query record"
-        icon={<Globe size={16} />}
-      />
-    </div>
+    </TemporaryAllowCard>
   );
 }
 

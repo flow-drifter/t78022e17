@@ -49,6 +49,7 @@ import { Loading } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
 import { OverridesFilter } from "./overrides-filter";
 import { useLiveSession } from "./provider";
+import { NoteRetry, ReadErrorNote, useAlreadyShown } from "./read-note";
 import {
   computePendingRestartSummary,
   recordSavedRestartGuidance,
@@ -860,9 +861,12 @@ function DnssecActivityCard({
         />
       )}
       {queueQuery.error && (
-        <Note severity="warning" title="Could not load DNSSEC queue">
-          <p>{errorMessage(queueQuery.error)}</p>
-        </Note>
+        <ReadErrorNote
+          title="Could not load DNSSEC queue"
+          error={queueQuery.error}
+          inCard={!q}
+          onRetry={() => void queueQuery.refetch()}
+        />
       )}
       <Section
         title="Recent validation results"
@@ -884,9 +888,12 @@ function DnssecActivityCard({
         }
       >
         {resultsQuery.error && (
-          <Note severity="warning" title="Could not load DNSSEC results">
-            <p>{errorMessage(resultsQuery.error)}</p>
-          </Note>
+          <ReadErrorNote
+            title="Could not load DNSSEC results"
+            error={resultsQuery.error}
+            inCard={results.length === 0}
+            onRetry={() => void resultsQuery.refetch()}
+          />
         )}
         {!resultsQuery.isPending && !resultsQuery.error && results.length === 0 && (
           <p>No DNSSEC validation results in the current short-term retention window.</p>
@@ -1629,20 +1636,15 @@ function ConfigIssuesBanner({
   go: Go;
 }>) {
   const issues = query.data ?? [];
+  const refreshError = useAlreadyShown(query.error) ? null : query.error;
   if (issues.length === 0) {
     if (!query.error) return null;
     return (
-      <Note
-        severity="warning"
+      <ReadErrorNote
         title="Could not load configuration issues"
-        action={
-          <button type="button" className="text-link" onClick={() => void query.refetch()}>
-            Retry
-          </button>
-        }
-      >
-        <p>{errorMessage(query.error)}</p>
-      </Note>
+        error={query.error}
+        onRetry={() => void query.refetch()}
+      />
     );
   }
 
@@ -1658,15 +1660,11 @@ function ConfigIssuesBanner({
       severity={errorCount > 0 ? "critical" : "warning"}
       title="Configuration issues"
       action={
-        query.error ? (
-          <button type="button" className="text-link" onClick={() => void query.refetch()}>
-            Retry
-          </button>
-        ) : undefined
+        refreshError && <NoteRetry onRetry={() => void query.refetch()} />
       }
     >
       <p>{formatIssueSummary(errorCount, warningCount)}</p>
-      {query.error && <p>Could not refresh configuration issues: {errorMessage(query.error)}</p>}
+      {refreshError && <p>Could not refresh configuration issues: {errorMessage(refreshError)}</p>}
       <ul className="plain-list">
         {sorted.slice(0, MAX_CONFIG_ISSUES).map((issue, idx) => {
           const dest = issueDestination(issue);
@@ -1725,14 +1723,13 @@ export function LiveSettingsPage({
     return (
       <div className="live-scroll admin-scroll">
         <ConfigIssuesBanner query={issuesQuery} go={go} />
-        <Note severity="critical" title="Could not load settings">
-          <p>{errorMessage(settingsQuery.error)}</p>
-          <div className="live-banner-actions">
-            <button type="button" className="action secondary" onClick={() => void settingsQuery.refetch()}>
-              Retry
-            </button>
-          </div>
-        </Note>
+        <ReadErrorNote
+          severity="critical"
+          title="Could not load settings"
+          error={settingsQuery.error}
+          inCard
+          onRetry={() => void settingsQuery.refetch()}
+        />
       </div>
     );
   }

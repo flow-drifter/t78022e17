@@ -58,6 +58,10 @@ export class StaleEntity<T = unknown> extends Error {
   }
 }
 
+/** True when no answer came from core at all: it is down, or the network is. */
+export const isUnreachable = (e: unknown): boolean =>
+  e instanceof ApiError && e.status === 0 && e.code === "network";
+
 /** True for core's `501`: asking again gives the same answer. */
 export const isNotAvailable = (e: unknown): boolean => e instanceof ApiError && e.status === 501;
 

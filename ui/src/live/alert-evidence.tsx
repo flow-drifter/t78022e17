@@ -70,6 +70,7 @@ import {
   type ProfileCheckResult,
   type ResponseStage,
 } from "./profile-check";
+import { ReadErrorNote } from "./read-note";
 import { resolveVerifiedDeviceTarget } from "./unifi-identity";
 
 const SELECTION_LABELS: Record<string, string> = {
@@ -1101,35 +1102,24 @@ function SelectedEvidenceCopy({
           </Note>
         )}
         {copyError && !resolvedCopy && (
-          <Note
-            severity="warning"
+          <ReadErrorNote
             title="Could not load evidence copy"
-            action={
-              <button type="button" className="text-link" onClick={() => void copyQuery.refetch()}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(copyError)}</p>
-          </Note>
+            error={copyError}
+            inCard
+            onRetry={() => void copyQuery.refetch()}
+          />
         )}
         {copyError && resolvedCopy && (
-          <Note
-            severity="warning"
+          <ReadErrorNote
             title="Could not refresh evidence copy"
-            action={
-              <button type="button" className="text-link" onClick={() => void copyQuery.refetch()}>
-                Retry
-              </button>
-            }
-          >
-            <p>
-              {showingCachedCopy
+            prefix={
+              showingCachedCopy
                 ? "Showing cached page data because Core could not load the full evidence copy: "
-                : "Showing previously loaded copy data because refreshing from Core failed: "}
-              {errorMessage(copyError)}
-            </p>
-          </Note>
+                : "Showing previously loaded copy data because refreshing from Core failed: "
+            }
+            error={copyError}
+            onRetry={() => void copyQuery.refetch()}
+          />
         )}
         {!copyGone && resolvedCopy && (
           <EvidenceCopyDetails
@@ -1199,20 +1189,13 @@ function EvidenceCopyDetails({
         </Note>
       )}
       {logStatus === "error" && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not check original query log"
-          action={
-            <button type="button" className="text-link" onClick={onRetryLog}>
-              Retry
-            </button>
-          }
-        >
-          <p>
-            Could not verify whether the original query is still in the query log ({errorMessage(logError)}). This
-            preserved evidence copy remains readable below.
-          </p>
-        </Note>
+          prefix="Could not verify whether the original query is still in the query log: "
+          error={logError}
+          detail="This preserved evidence copy remains readable below."
+          onRetry={onRetryLog}
+        />
       )}
       {logStatus === "available" && (
         <p>
@@ -1797,28 +1780,18 @@ function EvidenceRefreshError({
 }>) {
   return (
     <div role="alert">
-      <Note
-        severity="warning"
+      <ReadErrorNote
         title="Could not refresh or load more evidence"
-        action={
-          <button
-            type="button"
-            className="text-link"
-            disabled={isFetching}
-            onClick={() => {
-              if (isFetchNextPageError) {
-                onFetchNextPage();
-              } else {
-                onRefetch();
-              }
-            }}
-          >
-            Retry
-          </button>
-        }
-      >
-        <p>{errorMessage(error)}</p>
-      </Note>
+        error={error}
+        retrying={isFetching}
+        onRetry={() => {
+          if (isFetchNextPageError) {
+            onFetchNextPage();
+          } else {
+            onRefetch();
+          }
+        }}
+      />
     </div>
   );
 }
@@ -2077,14 +2050,13 @@ export function LiveAlertEvidence({
 
   if (evidenceQuery.error && !firstPage) {
     return (
-      <Note severity="critical" title="Could not load alert evidence">
-        <p>{errorMessage(evidenceQuery.error)}</p>
-        <div className="live-banner-actions">
-          <button type="button" className="action secondary" onClick={() => void evidenceQuery.refetch()}>
-            Retry
-          </button>
-        </div>
-      </Note>
+      <ReadErrorNote
+        severity="critical"
+        title="Could not load alert evidence"
+        error={evidenceQuery.error}
+        inCard
+        onRetry={() => void evidenceQuery.refetch()}
+      />
     );
   }
 

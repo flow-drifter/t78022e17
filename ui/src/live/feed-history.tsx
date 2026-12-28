@@ -29,6 +29,7 @@ import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
+import { ReadErrorNote, useAlreadyShown } from "./read-note";
 import { mapWriteError } from "./write-feedback";
 
 const RUNS_PAGE_LIMIT = 30;
@@ -633,8 +634,15 @@ export function DailySummariesSection({ feedId }: Readonly<{ feedId: string }>) 
         Daily summaries stay on long-term retention after short-term run details expire.
       </p>
       {summariesQuery.isPending && <Loading>Loading daily summaries…</Loading>}
-      {summariesQuery.error && <Note severity="warning">{errorMessage(summariesQuery.error)}</Note>}
-      {!summariesQuery.isPending && sorted.length === 0 && (
+      {summariesQuery.error && (
+        <ReadErrorNote
+          title="Could not load daily summaries"
+          error={summariesQuery.error}
+          inCard={!summariesQuery.data}
+          onRetry={() => void summariesQuery.refetch()}
+        />
+      )}
+      {!summariesQuery.isPending && !summariesQuery.error && sorted.length === 0 && (
         <p className="muted">No daily summaries recorded in this window yet.</p>
       )}
       {items.length > 0 && (
@@ -718,6 +726,7 @@ function FeedRunDetailPanel({
   onClose: () => void;
 }>) {
   const detailQuery = useFeedRun(feedId, runId);
+  const alreadyShown = useAlreadyShown(detailQuery.error);
 
   if (detailQuery.isPending) {
     return (
@@ -727,7 +736,7 @@ function FeedRunDetailPanel({
     );
   }
 
-  if (detailQuery.error) {
+  if (detailQuery.error && !alreadyShown) {
     const expired = detailQuery.error instanceof ApiError && detailQuery.error.status === 404;
     return (
       <div className="run-detail">
@@ -749,6 +758,8 @@ function FeedRunDetailPanel({
       </div>
     );
   }
+
+  if (!detailQuery.data) return <p className="muted">Not available</p>;
 
   const { run, policy_drops } = detailQuery.data;
   const gateHelp = run.gate ? UPDATE_GATE[run.gate]?.help : undefined;
@@ -816,9 +827,12 @@ export function FeedHistoryTab({
       <Section title="Update history">
         {runsQuery.isPending && <Loading>Loading update history…</Loading>}
         {runsQuery.error && (
-          <Note severity="warning" title="Could not load update history">
-            <p>{errorMessage(runsQuery.error)}</p>
-          </Note>
+          <ReadErrorNote
+            title="Could not load update history"
+            error={runsQuery.error}
+            inCard={runs.length === 0}
+            onRetry={() => void runsQuery.refetch()}
+          />
         )}
         {selectedRunId !== null && !selectedInPage && !runsQuery.isPending && (
           <FeedRunDetailPanel feedId={feedId} runId={selectedRunId} onClose={() => onSelectRun(null)} />

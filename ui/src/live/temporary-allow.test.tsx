@@ -274,7 +274,7 @@ describe("live temporary allows from blocked queries (#1059)", () => {
       expect(screen.getByText(label)).toBeInTheDocument();
     }
     expect(screen.getAllByText("Home Profile").length).toBeGreaterThan(0);
-    expect(screen.getByRole("link", { name: /Refused temporary allow alert #412/i })).toHaveAttribute(
+    expect(screen.getByRole("link", { name: "View alert" })).toHaveAttribute(
       "href",
       "/alerts/412",
     );
@@ -462,9 +462,9 @@ describe("live temporary allows from blocked queries (#1059)", () => {
     ]);
 
     renderLive("/clients/e-off%7Cc1");
-    expect(await screen.findByText("Temporary allow pending")).toBeInTheDocument();
+    expect(await screen.findByText("Pending")).toBeInTheDocument();
     expect(screen.getByText(/Queued on Core while this gateway is offline/i)).toBeInTheDocument();
-    expect(screen.getByText("Temporary allow revoke pending")).toBeInTheDocument();
+    expect(screen.getByText("Acknowledged · Revoke pending")).toBeInTheDocument();
     expect(screen.queryByText("already-revoked.example")).not.toBeInTheDocument();
     expect(screen.queryByText("already-ended.example")).not.toBeInTheDocument();
     expect(screen.getAllByRole("button", { name: "Cancel request" })).toHaveLength(1);
@@ -790,7 +790,7 @@ describe("live temporary allows from blocked queries (#1059)", () => {
     });
 
     expect(await screen.findByText("Refused")).toBeInTheDocument();
-    expect(await screen.findByRole("link", { name: /Refused temporary allow alert #777/i })).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "View alert" })).toBeInTheDocument();
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Allow temporarily" })).toHaveAttribute("aria-disabled", "true"),
     );
@@ -804,7 +804,7 @@ describe("live temporary allows from blocked queries (#1059)", () => {
       });
     });
     await waitFor(() =>
-      expect(screen.queryByRole("link", { name: /Refused temporary allow alert #777/i })).not.toBeInTheDocument(),
+      expect(screen.queryByRole("link", { name: "View alert" })).not.toBeInTheDocument(),
     );
   });
 
@@ -872,12 +872,12 @@ describe("live temporary allows from blocked queries (#1059)", () => {
 
       renderLive(`/clients/${encodeURIComponent(unifiClientRowId({ edge: "e-off", id: "cli-1", mac: "aa:bb:cc:dd:ee:01" }))}`);
       expect(await screen.findByRole("heading", { name: "Living Room TV" })).toBeInTheDocument();
-      expect(await screen.findByText("Temporary allow pending")).toBeInTheDocument();
+      expect(await screen.findByText("Pending")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Cancel request" })).toBeInTheDocument();
 
       await vi.advanceTimersByTimeAsync(4_500);
 
-      await waitFor(() => expect(screen.queryByText("Temporary allow pending")).not.toBeInTheDocument());
+      await waitFor(() => expect(screen.queryByText("Pending")).not.toBeInTheDocument());
       expect(screen.queryByRole("button", { name: "Cancel request" })).not.toBeInTheDocument();
     } finally {
       vi.useRealTimers();

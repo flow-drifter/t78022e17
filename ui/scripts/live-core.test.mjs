@@ -965,7 +965,8 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   assert.equal(await page.getByLabel("Maximum answer TTL (seconds)", { exact: true }).inputValue(), "120");
 
   // Assign real forward zone via reused #1057 selector.
-  await page.getByLabel(/lab\.example.*Lab Resolver/i).check();
+  await pickChoice(page, "Forward zones", /lab\.example.*Lab Resolver/i);
+  await page.keyboard.press("Escape");
 
   // Attach, reorder, and set phases for lookup providers + budget.
   await pickChoice(page, "Add lookup provider", "Alpha Lookup");
@@ -1007,7 +1008,9 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
 
   await page.getByRole("checkbox", { name: "Alert on Privacy feeds" }).check();
   await pickChoice(page, "Lookup alert scope", "Selected lookup providers");
-  await page.getByRole("checkbox", { name: "Alert for lookup provider Alpha Lookup" }).uncheck();
+  await page.getByRole("combobox", { name: "Alert for lookup providers" }).click();
+  await page.getByRole("option", { name: /Alpha Lookup/, selected: true }).click();
+  await page.getByRole("button", { name: "Done", exact: true }).click();
 
   const saveRes = page.waitForResponse(
     (res) =>
@@ -5542,9 +5545,9 @@ test("populated Client Devices exercises inventory, Activity, related links, wri
     return !active.items.some((a) => a.allow_id === "a-e2e-1");
   });
 
-  // Follow Activity tab: verify observed protection history and queried domains from real Core.
+  // Follow Activity tab: verify the profiles used and queried domains from real Core.
   await inspector.getByRole("tab", { name: "Activity" }).click();
-  await inspector.getByText("Observed protection history").first().waitFor({ state: "visible" });
+  await inspector.getByText("Profiles used").first().waitFor({ state: "visible" });
   await inspector.getByText("docs.example").first().waitFor({ state: "visible" });
 
   // Follow related links (Uplink AP and Network) from Overview and return to Studio Laptop.

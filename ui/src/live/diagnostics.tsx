@@ -34,6 +34,7 @@ import {
 import { capitalise } from "../../console/table";
 import { nextTimeRowIndex, relativeTime, timestamp } from "../../console/time";
 import { ListCount, Loading } from "./loading";
+import { NoteRetry, ReadErrorNote, useAlreadyShown } from "./read-note";
 
 const SEARCH_DEBOUNCE_MS = 300;
 
@@ -390,17 +391,11 @@ function SourceStatusStrip({
         names, or file paths — review before sharing.
       </p>
       {sourcesError != null && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not load diagnostic sources"
-          action={
-            <button type="button" className="text-link" onClick={onRetrySources}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(sourcesError)}</p>
-        </Note>
+          error={sourcesError}
+          onRetry={onRetrySources}
+        />
       )}
       {storage?.tone === "attention" && (
         <Note severity="warning" title="Gateway diagnostic storage notice">
@@ -429,31 +424,23 @@ function rowTargetOf(row: DiagRow): string | null {
 function DiagnosticsErrorActions({
   sourceRef,
   gatewayExists,
-  retryDisabled,
-  onRetry,
   go,
 }: Readonly<{
   sourceRef: DiagSourceRef;
   gatewayExists: boolean;
-  retryDisabled?: boolean;
-  onRetry: () => void;
   go: Go;
 }>) {
+  if (sourceRef.kind !== "edge") return null;
   return (
     <div className="live-banner-actions">
-      <button type="button" className="action secondary" disabled={retryDisabled} onClick={onRetry}>
-        Retry
-      </button>
-      {sourceRef.kind === "edge" && gatewayExists && (
+      {gatewayExists && (
         <a className="action secondary" {...go.link("unifi", sourceRef.id)}>
           Open gateway
         </a>
       )}
-      {sourceRef.kind === "edge" && (
-        <a className="action secondary" {...go.link("diagnostics", "core", sourceRef.id)}>
-          Search Core logs
-        </a>
-      )}
+      <a className="action secondary" {...go.link("diagnostics", "core", sourceRef.id)}>
+        Search Core logs
+      </a>
     </div>
   );
 }
@@ -529,16 +516,14 @@ function DiagnosticsPagerFooter({
       <ListCount pending={initialLoading}>{pagerSummaryText(rowCount, hasNextPage)}</ListCount>
       {nextPageError ? (
         <div className="log-gap" role="alert">
-          <Note severity={nextPageError.severity} title={nextPageError.title}>
+          <Note
+            severity={nextPageError.severity}
+            title={nextPageError.title}
+            action={<NoteRetry retrying={isFetching} onRetry={onLoadMore} />}
+          >
             <p>{nextPageError.body}</p>
             {follow && <p>Live updates pause until this older page is retried.</p>}
-            <DiagnosticsErrorActions
-              sourceRef={sourceRef}
-              gatewayExists={gatewayExists}
-              retryDisabled={isFetching}
-              onRetry={onLoadMore}
-              go={go}
-            />
+            <DiagnosticsErrorActions sourceRef={sourceRef} gatewayExists={gatewayExists} go={go} />
           </Note>
         </div>
       ) : (
@@ -585,8 +570,9 @@ function DiagnosticsLogTable({
 }>) {
   const [activeTimeRow, setActiveTimeRow] = useState(0);
   const focusedTimeRow = rows.length > 0 ? Math.min(activeTimeRow, rows.length - 1) : 0;
-  const topError = error != null && !isFetchNextPageError ? diagnosticErrorCopy(error, false) : null;
-  const nextPageError = error != null && isFetchNextPageError ? diagnosticErrorCopy(error, true) : null;
+  const errorCopy = useAlreadyShown(error) || error == null ? null : diagnosticErrorCopy(error, isFetchNextPageError);
+  const topError = isFetchNextPageError ? null : errorCopy;
+  const nextPageError = isFetchNextPageError ? errorCopy : null;
   const emptyMessage = hasNextPage
     ? "No matches in the newest scanned log slice. Load more to search older logs."
     : "No matching log entries.";
@@ -605,15 +591,13 @@ function DiagnosticsLogTable({
 
       {topError && (
         <div className="log-gap" role="alert">
-          <Note severity={topError.severity} title={topError.title}>
+          <Note
+            severity={topError.severity}
+            title={topError.title}
+            action={<NoteRetry retrying={isFetching} onRetry={onRetry} />}
+          >
             <p>{topError.body}</p>
-            <DiagnosticsErrorActions
-              sourceRef={sourceRef}
-              gatewayExists={gatewayExists}
-              retryDisabled={isFetching}
-              onRetry={onRetry}
-              go={go}
-            />
+            <DiagnosticsErrorActions sourceRef={sourceRef} gatewayExists={gatewayExists} go={go} />
           </Note>
         </div>
       )}
@@ -1066,13 +1050,12 @@ function ExportFeedbackBanner({
   }
   return (
     <div className="log-gap" role="alert">
-      <Note severity="warning" title="Could not export logs">
+      <Note
+        severity="warning"
+        title="Could not export logs"
+        action={<NoteRetry label="Retry download" onRetry={onRetry} />}
+      >
         <p>{feedback.error}</p>
-        <div className="live-banner-actions">
-          <button type="button" className="action secondary" onClick={onRetry}>
-            Retry download
-          </button>
-        </div>
       </Note>
     </div>
   );

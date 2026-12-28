@@ -8,8 +8,8 @@ import { ARCHIVE_FORMATS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { Choice, InheritedField, Note, Toggle, type Dependency } from "../../console/primitives";
 import { asRecord, asString, generateRuleUuidHex, omitKey } from "./helpers";
+import { ReadErrorNote } from "./read-note";
 import {
-  RetryNote,
   buildCoreProxyOptions,
   buildSecretOptions,
   buildStoreOptions,
@@ -690,7 +690,7 @@ function ProviderRouteSection({
   return (
     <>
       {proxiesQuery.isError && (
-        <RetryNote
+        <ReadErrorNote
           title="Could not load proxies"
           error={proxiesQuery.error}
           detail="Existing proxy references are preserved."

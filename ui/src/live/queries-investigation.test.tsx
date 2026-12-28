@@ -528,14 +528,14 @@ describe("Queries pagination retry and transient Follow coherence (#1243)", () =
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3_000);
     });
-    const connAlert = (await screen.findByText("Follow refresh failed — showing stale results")).closest(
-      '[role="alert"]',
-    ) as HTMLElement;
-    expect(connAlert).toHaveTextContent(/Totals:/i);
+    // Core gave no answer: the shell's notice says so, and the page adds none of its own.
+    expect(await screen.findByText("Picket Core can't be reached")).toBeInTheDocument();
+    expect(screen.queryByText("Follow refresh failed — showing stale results")).not.toBeInTheDocument();
     expect(screen.getByText("retry-totals.example")).toBeInTheDocument();
     expect(screen.queryByText("unmatched-tick.example")).not.toBeInTheDocument();
     expect(chartTotal()).toHaveTextContent("21");
-    expect(totalCalls - totalsBeforeConn).toBe(1);
+    // The rows were answered, so the failed totals are read once more at most.
+    expect(totalCalls - totalsBeforeConn).toBeLessThanOrEqual(2);
 
     logsMode = "ok-auto";
     totalsMode = "ok-15";
@@ -552,7 +552,7 @@ describe("Queries pagination retry and transient Follow coherence (#1243)", () =
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3_000);
     });
-    expect(await screen.findByText("Follow refresh failed — showing stale results")).toBeInTheDocument();
+    expect(await screen.findByText("Picket Core can't be reached")).toBeInTheDocument();
     expect(screen.getByText("auto-recovered.example")).toBeInTheDocument();
     expect(chartTotal()).toHaveTextContent("15");
 

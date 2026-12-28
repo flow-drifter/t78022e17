@@ -8,7 +8,6 @@ import {
   ScrollText,
   TriangleExclamationPoint,
 } from "lucide-react";
-import { errorMessage } from "@/api/errors";
 import { useAlertKinds, useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useMetricsRange, useQueues } from "@/api/queries/metrics";
@@ -54,6 +53,7 @@ import { isHistoricalRange, rangeLabel, tickTime, type TimeSpan } from "../../co
 import { ChartLoading } from "./chart-loading";
 import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
+import { ReadErrorNote, useAlreadyShown, useLastRead } from "./read-note";
 import { PartialResultsNote, RangeErrorNote } from "./time-range";
 
 const loadingValue = <Loading layout="text">Loading…</Loading>;
@@ -77,6 +77,15 @@ function humanizeThresholdSource(source: string): string {
   if (source === "configured") return "Configured setting";
   if (source === "fallback") return "Fallback default";
   return humanize(escapeControl(source));
+}
+
+/** In place of a reading that failed: quiet while the shell's notice says that Core can't be reached. */
+function Missing({ error, children = "Unavailable" }: Readonly<{ error: unknown; children?: ReactNode }>) {
+  return useAlreadyShown(error) ? (
+    <span className="muted">Not available</span>
+  ) : (
+    <span className="amber">{children}</span>
+  );
 }
 
 function LiveDeliveryRow({
@@ -103,7 +112,7 @@ function LiveDeliveryRow({
 
   let summary: ReactNode = loading ? loadingValue : `No losses in ${suffix}`;
   if (unavailable) {
-    summary = <span className="amber">Unavailable</span>;
+    summary = <Missing error={edgesError ?? metricsError} />;
   } else if (deliveryResult?.gap) {
     summary = <span className="amber">{deliveryResult.gap}</span>;
   } else if (deliveryResult?.lost) {
@@ -121,9 +130,9 @@ function LiveDeliveryRow({
 
   let body: ReactNode;
   if (edgesError) {
-    body = <RangeErrorNote error={edgesError} title="Could not load gateway inventory" onRetry={onRetryEdges} />;
+    body = <RangeErrorNote error={edgesError} title="Could not load gateway inventory" inCard onRetry={onRetryEdges} />;
   } else if (metricsError) {
-    body = <p className="amber">Query log delivery metrics are unavailable for this range.</p>;
+    body = <p><Missing error={metricsError}>Query log delivery metrics are unavailable for this range.</Missing></p>;
   } else if (loading || !deliveryResult) {
     body = <Loading>Loading query log delivery metrics…</Loading>;
   } else {
@@ -209,7 +218,7 @@ function LiveBackgroundJobsRow({
 
   let summary: ReactNode;
   if (queuesError) {
-    summary = <span className="amber">Unavailable</span>;
+    summary = <Missing error={queuesError} />;
   } else if (queuesLoading) {
     summary = loadingValue;
   } else if (needsAttention) {
@@ -236,6 +245,7 @@ function LiveBackgroundJobsRow({
         <RangeErrorNote
           error={queuesError}
           title="Could not load background queues"
+          inCard
           onRetry={onRetryQueues}
           onResetRange={onResetRange}
         />
@@ -269,11 +279,11 @@ function LiveBackgroundJobsRow({
           )}
         </>
       )}
-      {metricsError ? (
-        <p className="amber">Queue depth history is unavailable for this range.</p>
-      ) : !chart ? (
-        <ChartLoading layout="bars" message="Loading queue depth history…" />
-      ) : (
+      {Boolean(metricsError) && (
+        <p><Missing error={metricsError}>Queue depth history is unavailable for this range.</Missing></p>
+      )}
+      {!metricsError && !chart && <ChartLoading layout="bars" message="Loading queue depth history…" />}
+      {!metricsError && chart && (
         <QueueDepthHistory chart={chart} intervals={intervals} range={range} headingPrefix="Highest sampled" />
       )}
       {!queuesError && <QueueRowsList rows={queueSummary.rows} />}
@@ -308,7 +318,7 @@ function LiveStorageRow({
 
   let summary: ReactNode;
   if (metricsError && !coreResources) {
-    summary = <span className="amber">Unavailable</span>;
+    summary = <Missing error={metricsError} />;
   } else if (diskAlert.openAlert) {
     summary = (
       <State attention tone={diskAlert.openAlert.severity === "critical" ? "red" : "amber"}>
@@ -347,13 +357,11 @@ function LiveStorageRow({
           </Note>
         </div>
       )}
-      {metricsError && !coreResources ? (
-        <p className="amber">Storage metrics are unavailable for this range.</p>
-      ) : !coreResources ? (
-        <Loading>Loading storage metrics…</Loading>
-      ) : (
-        <FactList rows={rows} />
+      {coreResources && <FactList rows={rows} />}
+      {!coreResources && Boolean(metricsError) && (
+        <p><Missing error={metricsError}>Storage metrics are unavailable for this range.</Missing></p>
       )}
+      {!coreResources && !metricsError && <Loading>Loading storage metrics…</Loading>}
     </StatusRow>
   );
 }
@@ -391,7 +399,7 @@ function LiveCatalogueThresholdsRow({
       : "Low-disk threshold unavailable";
 
   let summary: ReactNode;
-  if (error) summary = <span className="amber">Unavailable</span>;
+  if (error) summary = <Missing error={error} />;
   else if (loading) summary = loadingValue;
   else if (overrideCount > 0) {
     summary = `${fmt(overrideCount)} override${overrideCount === 1 ? "" : "s"} · ${thresholdLabel}`;
@@ -403,7 +411,7 @@ function LiveCatalogueThresholdsRow({
 
   let body: ReactNode;
   if (error) {
-    body = <RangeErrorNote error={error} title="Could not load alert catalogue" onRetry={onRetry} />;
+    body = <RangeErrorNote error={error} title="Could not load alert catalogue" inCard onRetry={onRetry} />;
   } else if (loading) {
     body = <Loading>Loading alert catalogue…</Loading>;
   } else {
@@ -467,15 +475,18 @@ export function LiveSystemStatus({
   const historical = isHistoricalRange(range, nowMs);
 
   const metricsQuery = useMetricsRange(CORE_STATUS_SERIES, rangeParams, "each", { keepPrevious });
+  const { data: chart, error: metricsError } = useLastRead(metricsQuery, range);
   const queuesQuery = useQueues(rangeParams, {
     keepPrevious,
     refetchInterval: range.hours ? undefined : QUEUE_LIVE_REFRESH_MS,
   });
+  const { data: queues, error: queuesError } = useLastRead(queuesQuery, range);
   const alertKindsQuery = useAlertKinds();
+  const { error: alertKindsError } = useLastRead(alertKindsQuery);
   const openAlertsQuery = useOpenAlerts();
   const edgesQuery = useEdges();
+  const { error: edgesError } = useLastRead(edgesQuery);
 
-  const chart = metricsQuery.data;
   const openAlerts = useMemo(() => openAlertsQuery.data ?? [], [openAlertsQuery.data]);
   const edges = useMemo(() => edgesQuery.data ?? [], [edgesQuery.data]);
 
@@ -488,7 +499,7 @@ export function LiveSystemStatus({
     [chart, intervals],
   );
   const deliveryResult = useMemo(() => {
-    if (!chart || edgesQuery.isPending || edgesQuery.error) return null;
+    if (!chart || edgesQuery.isPending || edgesError) return null;
     const expectedEdges: ExpectedDeliveryEdge[] = edges
       .filter((e): e is EdgeView & { id: string } => Boolean(e.id && (e.status?.last_seen || e.status?.online)))
       .map((e) => ({
@@ -497,7 +508,7 @@ export function LiveSystemStatus({
         lastSeen: e.status?.last_seen ?? undefined,
       }));
     return summarizeLogDelivery(chart, intervals, expectedEdges);
-  }, [chart, intervals, edges, edgesQuery.isPending, edgesQuery.error]);
+  }, [chart, intervals, edges, edgesQuery.isPending, edgesError]);
 
   const diskAlert = useMemo(
     () => diskAlertSummary(alertKindsQuery.data, openAlerts, coreResources?.diskSizeBytes ?? null),
@@ -508,8 +519,8 @@ export function LiveSystemStatus({
     [alertKindsQuery.data],
   );
   const queueSummary = useMemo(
-    () => summarizeBackgroundQueues(queuesQuery.data, openAlerts),
-    [queuesQuery.data, openAlerts],
+    () => summarizeBackgroundQueues(queues, openAlerts),
+    [queues, openAlerts],
   );
 
   const rssLabel = historical ? "Core resident memory (at range end)" : "Core resident memory";
@@ -527,8 +538,10 @@ export function LiveSystemStatus({
   const versionSummary = identity?.version ? `v${escapeControl(identity.version)}` : "Picket Core";
 
   let coreResourceBody: ReactNode;
-  if (metricsQuery.error) {
-    coreResourceBody = <p className="amber">Core resource metrics are unavailable for this range.</p>;
+  if (metricsError) {
+    coreResourceBody = (
+      <p><Missing error={metricsError}>Core resource metrics are unavailable for this range.</Missing></p>
+    );
   } else if (metricsQuery.isPending || !coreResources) {
     coreResourceBody = <ChartLoading layout="bars" message="Loading Core resource metrics…" />;
   } else {
@@ -538,9 +551,9 @@ export function LiveSystemStatus({
   return (
     <div className="system-status">
       <div>
-        {metricsQuery.error && (
+        {Boolean(metricsError) && (
           <RangeErrorNote
-            error={metricsQuery.error}
+            error={metricsError}
             title="Could not load Core metrics"
             onRetry={() => void metricsQuery.refetch()}
             onResetRange={onRangeChange}
@@ -548,17 +561,11 @@ export function LiveSystemStatus({
         )}
         {openAlertsQuery.error && (
           <div role="alert">
-            <Note
-              severity="warning"
+            <ReadErrorNote
               title="Open alert status unavailable"
-              action={
-                <button type="button" className="text-link" onClick={() => void openAlertsQuery.refetch()}>
-                  Retry
-                </button>
-              }
-            >
-              <p>{errorMessage(openAlertsQuery.error)}</p>
-            </Note>
+              error={openAlertsQuery.error}
+              onRetry={() => void openAlertsQuery.refetch()}
+            />
           </div>
         )}
         <PartialResultsNote range={chart?.range} />
@@ -580,8 +587,8 @@ export function LiveSystemStatus({
           edges={edges}
           range={range}
           loading={metricsQuery.isPending || edgesQuery.isPending}
-          metricsError={metricsQuery.error}
-          edgesError={edgesQuery.error}
+          metricsError={metricsError}
+          edgesError={edgesError}
           onRetryEdges={() => void edgesQuery.refetch()}
         />
         <LiveBackgroundJobsRow
@@ -592,9 +599,9 @@ export function LiveSystemStatus({
           historical={historical}
           go={go}
           queuesLoading={queuesQuery.isPending}
-          queuesError={queuesQuery.error}
+          queuesError={queuesError}
           onRetryQueues={() => void queuesQuery.refetch()}
-          metricsError={metricsQuery.error}
+          metricsError={metricsError}
           onResetRange={onRangeChange}
         />
         <LiveStorageRow
@@ -606,13 +613,13 @@ export function LiveSystemStatus({
           historical={historical}
           thresholdPending={alertKindsQuery.isPending}
           go={go}
-          metricsError={metricsQuery.error}
+          metricsError={metricsError}
         />
         <LiveCatalogueThresholdsRow
           delays={catalogueDelays}
           diskAlert={diskAlert}
           loading={alertKindsQuery.isPending}
-          error={alertKindsQuery.error}
+          error={alertKindsError}
           onRetry={() => void alertKindsQuery.refetch()}
         />
       </div>

@@ -147,7 +147,9 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     fireEvent.click(screen.getByRole("button", { name: "Move Extra blocks up" }));
 
     // Assign forward zone.
-    fireEvent.click(await screen.findByLabelText(/lab\.internal.*Local Router/i));
+    fireEvent.click(await screen.findByRole("combobox", { name: "Forward zones" }));
+    fireEvent.click(await screen.findByRole("option", { name: /lab\.internal.*Local Router/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
 
     // Attach two lookup providers, reorder so Cloudflare Security is first, set Quad9 Threat to After answering,
     // configure per-profile scope, and set before_answer_budget_ms.
@@ -201,8 +203,10 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     // Traffic alerts: toggle feed categories & select specific lookup providers.
     fireEvent.click(screen.getByRole("checkbox", { name: "Alert on Privacy feeds" }));
     await pickChoice("Lookup alert scope", "Selected lookup providers");
-    expect(screen.getByRole("checkbox", { name: "Alert for lookup provider Quad9 Threat" })).toBeChecked();
-    fireEvent.click(screen.getByRole("checkbox", { name: "Alert for lookup provider Cloudflare Security" }));
+    fireEvent.click(screen.getByRole("combobox", { name: "Alert for lookup providers" }));
+    expect(await screen.findByRole("option", { name: /Quad9 Threat/ })).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(screen.getByRole("option", { name: /Cloudflare Security/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
 
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Profile saved")).toBeInTheDocument();
@@ -236,17 +240,15 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     // Preserves unrelated stored fields (trial_bundles, allow) and leaves untouched inherited temporary_allows out of stored intent.
     expect(sent?.temporary_allows).toBeUndefined();
 
-    // Reload on Overview & verify saved policy summary + ordered lookup links.
+    // Reload on Overview & verify ordered lookup links.
     first.unmount();
     mockApi(routes);
     const reloaded = renderLive("/profiles/kids");
     const inspector = await screen.findByRole("complementary", { name: "Details" });
     const overviewPanel = await within(inspector).findByRole("tabpanel");
-    expect(await within(overviewPanel).findByText("Blocked and problem queries")).toBeInTheDocument();
-    expect(within(overviewPanel).getByText(/Custom address \(192\.0\.2\.53, 2001:db8::53\) · 45s/)).toBeInTheDocument();
-    expect(within(overviewPanel).getByText("60–900 s")).toBeInTheDocument();
-    expect(within(overviewPanel).getByText("Check every answer")).toBeInTheDocument();
-    expect(within(overviewPanel).getByText("Send to the upstream group")).toBeInTheDocument();
+    // Overview links what the profile uses. Its settings are on Settings only.
+    expect(await within(overviewPanel).findByRole("link", { name: /Upstream group/ })).toBeInTheDocument();
+    expect(within(overviewPanel).queryByText("Blocked and problem queries")).toBeNull();
     expect(within(overviewPanel).getByRole("link", { name: /Cloudflare Security.*1 · Before answering/i })).toHaveAttribute(
       "href",
       "/lookups/cf-sec",
@@ -556,7 +558,10 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
 
     // Unsaved draft change in Settings does not alter saved-profile Check a name.
     fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
-    fireEvent.click(await within(inspector).findByLabelText(/lab\.internal.*Local Router/i));
+    fireEvent.click(await within(inspector).findByRole("combobox", { name: "Forward zones" }));
+    fireEvent.click(await screen.findByRole("option", { name: /lab\.internal.*Local Router/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(within(inspector).getByRole("combobox", { name: "Forward zones" })).toHaveTextContent("None");
     fireEvent.click(within(inspector).getByRole("tab", { name: "Overview" }));
     fireEvent.change(within(inspector).getByLabelText("Domain name"), { target: { value: "printer.lab.internal" } });
     fireEvent.click(within(inspector).getByRole("button", { name: "Check" }));
@@ -726,8 +731,6 @@ describe("live profile named encrypted DNS endpoints (#1068)", () => {
     const inspector = await screen.findByRole("complementary", { name: "Details" });
     const overviewPanel = await within(inspector).findByRole("tabpanel");
 
-    expect(within(overviewPanel).getByText("DNS name").nextElementSibling).toHaveTextContent("children");
-
     const expectedDoh = "https://resolver.home.arpa/dns-query/children";
     const expectedDot = "children.resolver.home.arpa:8853";
     expect(await within(overviewPanel).findByText(expectedDoh)).toBeInTheDocument();
@@ -810,7 +813,6 @@ describe("live profile named encrypted DNS endpoints (#1068)", () => {
     const overviewPanel = await within(inspector).findByRole("tabpanel");
 
     // Default profile uses its named endpoints (/dns-query/default and default.dns.home.arpa) and flags missing permissions.
-    expect(within(overviewPanel).getByText("DNS name").nextElementSibling).toHaveTextContent("default");
     expect(await within(overviewPanel).findByText("https://dns.home.arpa:9853/dns-query/default")).toBeInTheDocument();
     expect(within(overviewPanel).getByText("default.dns.home.arpa")).toBeInTheDocument();
     const unassignedHeading = within(overviewPanel).getByText("No devices permitted yet");
@@ -859,7 +861,6 @@ describe("live profile named encrypted DNS endpoints (#1068)", () => {
     // Overview reflects the newly saved DNS name and endpoints as well.
     fireEvent.click(within(inspector).getByRole("tab", { name: "Overview" }));
     const updatedOverview = await within(inspector).findByRole("tabpanel", { name: "Overview" });
-    expect(within(updatedOverview).getByText("DNS name").nextElementSibling).toHaveTextContent("home");
     expect(within(updatedOverview).getByText("https://dns.home.arpa:9853/dns-query/home")).toBeInTheDocument();
     expect(within(updatedOverview).getByText("home.dns.home.arpa")).toBeInTheDocument();
 
@@ -1086,9 +1087,7 @@ describe("live profile creation routes and legal ID 'new' (#1064)", () => {
     inspector = await screen.findByRole("complementary", { name: "Details" });
     const overviewPanel = await within(inspector).findByRole("tabpanel", { name: "Overview" });
     expect(within(overviewPanel).getByRole("heading", { name: "New" })).toBeInTheDocument();
-    expect(within(overviewPanel).getByText("UniFi default group/tag").nextElementSibling).toHaveTextContent(
-      "Picket:Default:new",
-    );
+    expect(within(overviewPanel).getByText("new", { selector: ".identity code" })).toBeInTheDocument();
     expect(within(inspector).queryByRole("button", { name: "Create profile" })).not.toBeInTheDocument();
 
     // The saved row links to /profiles/new and is selected.
@@ -1150,9 +1149,7 @@ describe("live profile creation routes and legal ID 'new' (#1064)", () => {
     inspector = await screen.findByRole("complementary", { name: "Details" });
     const backOverview = await within(inspector).findByRole("tabpanel", { name: "Overview" });
     expect(within(backOverview).getByRole("heading", { name: "New Renamed" })).toBeInTheDocument();
-    expect(within(backOverview).getByText("UniFi default group/tag").nextElementSibling).toHaveTextContent(
-      "Picket:Default:new",
-    );
+    expect(within(backOverview).getByText("new", { selector: ".identity code" })).toBeInTheDocument();
     expect(within(inspector).queryByLabelText("Profile ID")).not.toBeInTheDocument();
 
     window.history.back();
@@ -1166,9 +1163,7 @@ describe("live profile creation routes and legal ID 'new' (#1064)", () => {
     inspector = await screen.findByRole("complementary", { name: "Details" });
     const reloadedOverviewPanel = await within(inspector).findByRole("tabpanel", { name: "Overview" });
     expect(within(reloadedOverviewPanel).getByRole("heading", { name: "New Renamed" })).toBeInTheDocument();
-    expect(within(reloadedOverviewPanel).getByText("UniFi default group/tag").nextElementSibling).toHaveTextContent(
-      "Picket:Default:new",
-    );
+    expect(within(reloadedOverviewPanel).getByText("new", { selector: ".identity code" })).toBeInTheDocument();
     expect(within(inspector).queryByRole("button", { name: "Create profile" })).not.toBeInTheDocument();
     reloadedOverview.unmount();
 

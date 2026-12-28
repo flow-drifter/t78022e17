@@ -14,7 +14,7 @@ import {
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { DECISION, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { ChartFilters, ChartTotal, decisionColours } from "../../console/chart-filters";
+import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { ChartBars, expiredChartPoints, type ChartPart, type ChartPoint } from "../../console/charts";
 import { FactList, LinkRow, Note, Section, State } from "../../console/primitives";
 import { EdgePerformanceView } from "../../console/resource-charts";
@@ -22,9 +22,11 @@ import { cleanLiveFilters, fmt, names, type Go, type LiveFilters } from "../../c
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
+import { decisionTone } from "./helpers";
 import { Loading } from "./loading";
 import { ChartLoading, RecentQueriesLoading } from "./chart-loading";
 import { buildQueryWindowFilters } from "./queries";
+import { useLastRead } from "./read-note";
 import { PartialResultsNote, RangeErrorNote } from "./time-range";
 
 const DECISION_ORDER = [
@@ -238,8 +240,7 @@ export function LiveDecisionSummary({
 
 function decisionLabelAndTone(decision: string): { label: string; tone: string } {
   const label = names[decision] ?? decision;
-  const tone = decisionColours[label] ?? "gray";
-  return { label, tone };
+  return { label, tone: decisionTone(decision) };
 }
 
 export interface RecentQueriesPaging {
@@ -266,7 +267,8 @@ export function useRecentQueries(scope: LogsScope | null, range: TimeSpan, query
     limit: 25,
     keepPrevious: Boolean(range.hours),
   });
-  const pages = query.data?.pages;
+  const { data, error } = useLastRead(query, range, scope);
+  const pages = data?.pages;
   const records = useMemo(() => (pages ?? []).flatMap((p) => p.items), [pages]);
   const paging: RecentQueriesPaging = {
     // From the pages shown: the query itself knows of none while it shows the earlier window's.
@@ -283,7 +285,7 @@ export function useRecentQueries(scope: LogsScope | null, range: TimeSpan, query
   return {
     records,
     isPending: query.isPending,
-    error: query.error,
+    error,
     paging,
     onRetry: () => void query.refetch(),
     // Keep the list's window even when the chart above it has advanced.
@@ -325,6 +327,7 @@ export function LiveRecentQueriesSection({
       <RangeErrorNote
         error={error}
         title="Could not load recent queries"
+        inCard
         onRetry={onRetry}
         onResetRange={resetRange}
       />
@@ -499,7 +502,7 @@ export function LiveEdgeActivity({
     return map;
   }, [profilesQuery.data]);
 
-  const totals = totalsQuery.data;
+  const { data: totals, error: totalsError } = useLastRead(totalsQuery, range, scopeFilter);
   const most = totals?.most ?? null;
   const profilesUsed = most?.profiles ?? [];
 
@@ -517,6 +520,7 @@ export function LiveEdgeActivity({
         <RangeErrorNote
           error={edgesError}
           title="Could not load gateway details"
+          inCard
           onRetry={() => onRetryEdges?.()}
           onResetRange={onRangeChange}
         />
@@ -528,11 +532,12 @@ export function LiveEdgeActivity({
     ? { loading: "Loading client requests…", summary: "Client DNS requests" }
     : { loading: "Loading gateway DNS activity…", summary: "Gateway DNS activity" };
   let activityBody: ReactNode;
-  if (totalsQuery.error) {
+  if (totalsError) {
     activityBody = (
       <RangeErrorNote
-        error={totalsQuery.error}
+        error={totalsError}
         title="Could not load gateway DNS activity"
+        inCard
         onRetry={() => void totalsQuery.refetch()}
         onResetRange={onRangeChange}
       />
@@ -630,7 +635,7 @@ export function LiveEdgePerformance({
     enabled: hasReported,
     keepPrevious: Boolean(range.hours),
   });
-  const chart = metricsQuery.data;
+  const { data: chart, error } = useLastRead(metricsQuery, range, edgeId);
 
   const intervals = useMemo(
     () => (chart ? chartIntervals(chart, range, { completedOnly: true, now: range.to }) : []),
@@ -655,14 +660,17 @@ export function LiveEdgePerformance({
       </Section>
     );
   }
-  if (metricsQuery.error) {
+  if (error) {
     return (
-      <RangeErrorNote
-        error={metricsQuery.error}
-        title="Could not load gateway performance"
-        onRetry={() => void metricsQuery.refetch()}
-        onResetRange={onRangeChange}
-      />
+      <Section title="DNS performance">
+        <RangeErrorNote
+          error={error}
+          title="Could not load gateway performance"
+          inCard
+          onRetry={() => void metricsQuery.refetch()}
+          onResetRange={onRangeChange}
+        />
+      </Section>
     );
   }
   if (metricsQuery.isPending || !chart || !perf) {

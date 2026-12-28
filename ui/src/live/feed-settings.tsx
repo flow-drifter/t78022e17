@@ -53,6 +53,7 @@ import {
 import { FieldError } from "./field-error";
 import { confirmDiscardLineEdits } from "./manual-file";
 import { useLiveSession } from "./provider";
+import { ReadErrorNote } from "./read-note";
 import { EntityConflictBanner } from "./references";
 import { mapWriteError } from "./write-feedback";
 
@@ -1584,22 +1585,19 @@ function FeedSettingsForm({
               baseline={inherited ? "On" : "Off"}
               reset={fieldIsOverridden(fieldDraft, stored, edited) ? () => setFlag(stored ? RESET_FIELD : undefined) : undefined}
             >
-              <div className="field">
-                <Toggle
-                  inline
-                  label={label}
-                  value={resolveFieldValue(fieldDraft, eff, inherited)}
-                  edited={edited}
-                  onChange={(v) => setFlag(!stored && v === eff ? undefined : v)}
-                />
-                {reach && (
-                  <p className="muted">
-                    In the last update: {reach}. Each covers the name, everything below it and names whose CNAME leads there.
-                  </p>
-                )}
-                {skipped > 0 && <p className="muted">The last update skipped {fmt(skipped)} such names. They are not blocked.</p>}
-                <FieldError message={fieldErrors[path]} />
-              </div>
+              <Toggle
+                label={label}
+                value={resolveFieldValue(fieldDraft, eff, inherited)}
+                edited={edited}
+                onChange={(v) => setFlag(!stored && v === eff ? undefined : v)}
+              />
+              {reach && (
+                <p className="muted">
+                  In the last update: {reach}. Each covers the name, everything below it and names whose CNAME leads there.
+                </p>
+              )}
+              {skipped > 0 && <p className="muted">The last update skipped {fmt(skipped)} such names. They are not blocked.</p>}
+              <FieldError message={fieldErrors[path]} />
             </InheritedField>
           );
         })}
@@ -1751,17 +1749,11 @@ function FeedDeleteSection({
   if (refsError) {
     return (
       <>
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not check affected bundles"
-          action={
-            <button type="button" className="text-link" onClick={() => void refsQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(refsQuery.error)}</p>
-        </Note>
+          error={refsQuery.error}
+          onRetry={() => void refsQuery.refetch()}
+        />
         {unavailableFeedDelete("Could not check references. Retry loading references before deleting.")}
       </>
     );
@@ -1824,17 +1816,12 @@ export function FeedSettingsTab({
     <>
       {resolvedQuery.isPending && <Loading layout="fields" data-settings-loading="true">Loading feed settings…</Loading>}
       {resolvedQuery.error && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not load feed settings"
-          action={
-            <button type="button" className="text-link" onClick={() => void resolvedQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(resolvedQuery.error)}</p>
-        </Note>
+          error={resolvedQuery.error}
+          inCard={!resolvedQuery.data}
+          onRetry={() => void resolvedQuery.refetch()}
+        />
       )}
       {resolvedQuery.data && (
         <FeedSettingsForm

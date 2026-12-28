@@ -1968,7 +1968,7 @@ async function verifyLiveClientPhoneFlow(page, width, { live, timeout } = {}) {
   assert.deepEqual(await layoutBoundsViolations(page), [], `live /clients/c-long overview at ${width}px`);
 
   await inspector.getByRole("tab", { name: "Activity" }).tap();
-  await inspector.getByText("Observed protection history").first().waitFor(waitOpts);
+  await inspector.getByText("Profiles used").first().waitFor(waitOpts);
   assert.deepEqual(await layoutBoundsViolations(page), [], `live /clients/c-long activity at ${width}px`);
 
   await inspector.getByRole("tab", { name: "Settings" }).tap();
@@ -2272,8 +2272,9 @@ test("system switches have one clickable label and space for controls, explanati
       const control = await toggle(name).boundingBox();
       const reset = await row.getByRole("button", { name: "Reset " + name + " to default" }).boundingBox();
       const box = await row.boundingBox();
-      assert.ok(caption.x + caption.width <= control.x && control.x + control.width <= reset.x, name);
-      assert.ok(reset.x + reset.width <= box.x + box.width + 1, name);
+      assert.ok(caption.x + caption.width <= control.x, name);
+      assert.ok(reset.x >= caption.x && reset.x + reset.width <= control.x, name);
+      assert.ok(Math.abs(control.x + control.width - box.x - box.width) <= 1, `${name} ends with its row`);
     }
     const status = settings.getByText("Unavailable: the DNSSEC audit is off");
     const note = await status.boundingBox();
@@ -2281,7 +2282,7 @@ test("system switches have one clickable label and space for controls, explanati
     const title = await field.locator(".field-source").boundingBox();
     const reset = await field.locator(".reset-field").boundingBox();
     assert.ok(note.y >= title.y + title.height || note.x >= title.x + title.width);
-    assert.ok(note.y >= reset.y + reset.height || note.x + note.width <= reset.x);
+    assert.ok(note.y >= reset.y + reset.height || note.x >= reset.x + reset.width);
     await settings.getByRole("button", { name: "Reset " + audit + " to default" }).click();
     await toggle(negative).waitFor();
   }
@@ -2312,12 +2313,12 @@ test("Safety checks keep descriptions, overrides and controls separate on deskto
       assert.equal(description.x, status.x);
       assert.ok(description.y + description.height <= status.y);
       assert.ok(control.x >= status.x + status.width || control.y >= status.y + status.height);
-      assert.ok(reset.x >= control.x + control.width || reset.y + reset.height <= control.y);
+      assert.ok(reset.x + reset.width <= control.x || reset.y + reset.height <= control.y);
     }
   }
 });
 
-test("profile limit notices span the inspector field below the switch and reset button", async (t) => {
+test("profile limit notices span the inspector field below the switch and its status", async (t) => {
   const { profiles } = buildDefaultLiveFixtures(true);
   profiles[0].temporary_allows = { self_service: true, ips: false, max_duration: "1h" };
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
@@ -2336,8 +2337,8 @@ test("profile limit notices span the inspector field below the switch and reset 
     const reset = await field.getByRole("button", { name: "Reset Temporary allows to default" }).boundingBox();
     assert.equal(notice.width, bounds.width);
     assert.ok(notice.y >= Math.max(toggle.y + toggle.height, reset.y + reset.height));
-    assert.ok(reset.x >= toggle.x + toggle.width);
-    assert.equal(reset.y + reset.height / 2, toggle.y + toggle.height / 2);
+    assert.ok(reset.x + reset.width <= toggle.x);
+    assert.ok(Math.abs(toggle.x + toggle.width - bounds.x - bounds.width) <= 1);
   }
 });
 
@@ -2643,6 +2644,7 @@ test("additional profile search keeps multiple choices on networks, clients and 
     }
     await page.keyboard.press("Escape");
     await search.waitFor({ state: "hidden" });
+    assert.equal(await picker.locator(".profile.pink").innerText(), "Guest devices");
     await inspector.getByRole("button", { name: "Cancel", exact: true }).click();
   }
 });
@@ -4952,10 +4954,15 @@ test("live record tables keep row 1 interactive and headers sticky across themes
       await page.getByRole("textbox", { name: "Line 1 text" }).waitFor();
       await press(page.getByRole("button", { name: "Cancel edit" }));
 
-      // 4. Safety findings: no .record-tools, sticks at scroller top, row-1 link clickable.
+      // 4. Safety findings: the rule takes a line of its own. Headers stay available to screen readers.
       await page.goto(liveURL + "/bundles/core-block");
-      await assertRecordTableHeaderAndScroll(page, { tableName: "Safety findings", expectTools: false, label: `${tag} Safety findings` });
-      const firstFindingLink = page.getByRole("table", { name: "Safety findings" }).locator("tbody tr").first().getByRole("link").first();
+      const findings = page.getByRole("table", { name: "Safety findings" });
+      await findings.locator("tbody tr").first().waitFor();
+      assert.deepEqual(await findings.getByRole("columnheader").allInnerTexts(), ["Name and rule", "Source", "Match"]);
+      const [rule, source, match] = await findings.locator("tbody tr").first().locator("td").evaluateAll((cells) =>
+        cells.map((el) => el.getBoundingClientRect().toJSON()));
+      assert.ok(source.top >= rule.bottom && source.top === match.top && source.right <= match.left, `${tag} Safety findings`);
+      const firstFindingLink = findings.locator("tbody tr").first().getByRole("link").first();
       await press(firstFindingLink);
       await page.waitForURL(liveURL + "/feeds/manual-block/records");
     }

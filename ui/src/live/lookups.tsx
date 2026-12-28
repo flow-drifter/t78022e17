@@ -45,7 +45,7 @@ import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { generateEntityId } from "@/lib/ids";
 import { label, SELF_TEST_RESULT } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { useShellOverlay } from "../../console/overlay-context";
+import { UnreachableShown, useShellOverlay } from "../../console/overlay-context";
 import {
   Action,
   FactList,
@@ -65,6 +65,7 @@ import {
 } from "../../console/primitives";
 import { fmt, lowerLabel, names, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListCount, Loading } from "./loading";
 import { isLookupProviderSync } from "./dns-groups";
 import { lookupDnsRuleIds } from "./finder-index";
@@ -95,6 +96,7 @@ import {
   type LookupPresetRef,
 } from "./lookup-editor";
 import { useLiveSession } from "./provider";
+import { PageReadNote, ReadErrorNote } from "./read-note";
 import {
   EntityConflictBanner,
   InspectorErrorState,
@@ -844,9 +846,12 @@ function RecentVerdictsSection({
       </p>
       {logsQuery.isPending && <Loading>Loading recent provider activity…</Loading>}
       {logsQuery.error && (
-        <Note severity="warning" title="Could not load recent queries">
-          <p>{errorMessage(logsQuery.error)}</p>
-        </Note>
+        <ReadErrorNote
+          title="Could not load recent queries"
+          error={logsQuery.error}
+          inCard={logs.length === 0}
+          onRetry={() => void logsQuery.refetch()}
+        />
       )}
       {!logsQuery.isPending && !logsQuery.error && logs.length === 0 && (
         <p>No logged queries matched this lookup provider yet.</p>
@@ -1153,25 +1158,28 @@ function LookupSettingsForm({
         )
       }
     >
-      <div className="field">
-        <label htmlFor="lookup-name">Name</label>
-        <input
-          id="lookup-name"
-          aria-label="Name"
-          aria-invalid={fieldErrors.name ? true : undefined}
-          aria-describedby={fieldErrors.name ? "lookup-name-error" : undefined}
-          required
-          value={draft.name}
-          onChange={(e) => mutateDraft((cur) => ({ ...cur, name: e.target.value }))}
-        />
-        {fieldErrors.name && (
-          <span id="lookup-name-error" className="field-error" role="alert">
-            {fieldErrors.name}
-          </span>
-        )}
-      </div>
       <LookupFormFields
         draft={draft}
+        saved={initialDraft}
+        nameField={
+          <div className="field">
+            <label htmlFor="lookup-name">Name</label>
+            <input
+              id="lookup-name"
+              aria-label="Name"
+              aria-invalid={fieldErrors.name ? true : undefined}
+              aria-describedby={fieldErrors.name ? "lookup-name-error" : undefined}
+              required
+              value={draft.name}
+              onChange={(e) => mutateDraft((cur) => ({ ...cur, name: e.target.value }))}
+            />
+            {fieldErrors.name && (
+              <span id="lookup-name-error" className="field-error" role="alert">
+                {fieldErrors.name}
+              </span>
+            )}
+          </div>
+        }
         effective={effective}
         isNew={false}
         defaultsReady={preview.status !== "loading" && preview.status !== "error"}
@@ -1340,101 +1348,103 @@ function NewLookupProviderDialog({
       }}
     >
       <Dialog.Portal keepMounted={open}>
-        <Dialog.Backdrop className="scrim" />
-        <Dialog.Popup className="popup editor" inert={!active || undefined} finalFocus={active ? undefined : false}>
-          <div className="editor-head">
-            <Dialog.Title>New lookup provider</Dialog.Title>
-            <Dialog.Close className="icon" aria-label="Close dialog">
-              <X />
-            </Dialog.Close>
-          </div>
-          <form noValidate onSubmit={(e) => void handleSubmit(e)}>
-            <SavingFields saving={saveProvider.isPending}>
-              <div className="field">
-                <label htmlFor="new-lookup-name">Name</label>
-                <input
-                  id="new-lookup-name"
-                  aria-label="Name"
-                  aria-invalid={fieldErrors.name ? true : undefined}
-                  aria-describedby={fieldErrors.name ? "new-lookup-name-error" : undefined}
-                  required
-                  placeholder="e.g. Quad9 threat lookup"
-                  value={draft.name}
-                  onChange={(e) => {
-                    clearErrors();
-                    setDraft((prev) => ({ ...prev, name: e.target.value }));
-                  }}
-                />
-                {fieldErrors.name && (
-                  <span id="new-lookup-name-error" className="field-error" role="alert">
-                    {fieldErrors.name}
-                  </span>
-                )}
-              </div>
-              <LookupFormFields
-                draft={draft}
-                effective={effective}
-                isNew
-                defaultsReady={defaultsReady}
-                defaultsLoading={preview.status === "loading"}
-                defaultsError={preview.status === "error" ? preview.error : ""}
-                onRetryDefaults={preview.retry}
-                presetProblem={presetProblem}
-                modules={modules}
-                modulesState={modulesState}
-                groups={groups}
-                groupsState={groupsState}
-                upstreams={upstreams}
-                proxies={proxies}
-                proxiesState={proxiesState}
-                bundles={bundles}
-                secrets={secrets}
-                trustStores={trustStores}
-                fieldErrors={fieldErrors}
-                onModuleChange={(mod) => {
-                  preview.cancel(true);
-                  clearErrors();
-                  const next: LookupIntentDraft = { ...emptyLookupIntent(mod), name: draft.name };
-                  setDraft(next);
-                  scheduleForDraft(next);
-                }}
-                onPresetChange={handlePresetChange}
-                onSetStored={(path, value) => {
-                  clearErrors();
-                  setDraft((prev) => ({ ...prev, stored: setNested(prev.stored, path, value) }));
-                }}
-                onResetStored={(path) => {
-                  const next = resetIntentPath(draft, path);
-                  clearErrors();
-                  setDraft(next);
-                  scheduleForDraft(next);
-                }}
-                onPatchDraft={(patch) => {
-                  clearErrors();
-                  setDraft((prev) => ({ ...prev, ...patch }));
-                }}
-                onTrustStoreChange={(trustStore) => {
-                  clearErrors();
-                  setDraft((prev) => ({ ...prev, trustStore }));
-                }}
-                onClearCachedChange={() => {}}
-              />
-            </SavingFields>
-            {error && (
-              <div role="alert">
-                <Note severity="warning" title="Could not create lookup provider">
-                  <p>{error}</p>
-                </Note>
-              </div>
-            )}
-            <div className="editor-footer">
-              <Dialog.Close className="secondary action">Cancel</Dialog.Close>
-              <button type="submit" className="primary action" disabled={saveProvider.isPending}>
-                Create provider
-              </button>
+        <UnreachableShown.Provider value={false}>
+          <Dialog.Backdrop className="scrim" />
+          <Dialog.Popup className="popup editor" inert={!active || undefined} finalFocus={active ? undefined : false}>
+            <div className="editor-head">
+              <Dialog.Title>New lookup provider</Dialog.Title>
+              <Dialog.Close className="icon" aria-label="Close dialog">
+                <X />
+              </Dialog.Close>
             </div>
-          </form>
-        </Dialog.Popup>
+            <form noValidate onSubmit={(e) => void handleSubmit(e)}>
+              <SavingFields saving={saveProvider.isPending}>
+                <div className="field">
+                  <label htmlFor="new-lookup-name">Name</label>
+                  <input
+                    id="new-lookup-name"
+                    aria-label="Name"
+                    aria-invalid={fieldErrors.name ? true : undefined}
+                    aria-describedby={fieldErrors.name ? "new-lookup-name-error" : undefined}
+                    required
+                    placeholder="e.g. Quad9 threat lookup"
+                    value={draft.name}
+                    onChange={(e) => {
+                      clearErrors();
+                      setDraft((prev) => ({ ...prev, name: e.target.value }));
+                    }}
+                  />
+                  {fieldErrors.name && (
+                    <span id="new-lookup-name-error" className="field-error" role="alert">
+                      {fieldErrors.name}
+                    </span>
+                  )}
+                </div>
+                <LookupFormFields
+                  draft={draft}
+                  effective={effective}
+                  isNew
+                  defaultsReady={defaultsReady}
+                  defaultsLoading={preview.status === "loading"}
+                  defaultsError={preview.status === "error" ? preview.error : ""}
+                  onRetryDefaults={preview.retry}
+                  presetProblem={presetProblem}
+                  modules={modules}
+                  modulesState={modulesState}
+                  groups={groups}
+                  groupsState={groupsState}
+                  upstreams={upstreams}
+                  proxies={proxies}
+                  proxiesState={proxiesState}
+                  bundles={bundles}
+                  secrets={secrets}
+                  trustStores={trustStores}
+                  fieldErrors={fieldErrors}
+                  onModuleChange={(mod) => {
+                    preview.cancel(true);
+                    clearErrors();
+                    const next: LookupIntentDraft = { ...emptyLookupIntent(mod), name: draft.name };
+                    setDraft(next);
+                    scheduleForDraft(next);
+                  }}
+                  onPresetChange={handlePresetChange}
+                  onSetStored={(path, value) => {
+                    clearErrors();
+                    setDraft((prev) => ({ ...prev, stored: setNested(prev.stored, path, value) }));
+                  }}
+                  onResetStored={(path) => {
+                    const next = resetIntentPath(draft, path);
+                    clearErrors();
+                    setDraft(next);
+                    scheduleForDraft(next);
+                  }}
+                  onPatchDraft={(patch) => {
+                    clearErrors();
+                    setDraft((prev) => ({ ...prev, ...patch }));
+                  }}
+                  onTrustStoreChange={(trustStore) => {
+                    clearErrors();
+                    setDraft((prev) => ({ ...prev, trustStore }));
+                  }}
+                  onClearCachedChange={() => {}}
+                />
+              </SavingFields>
+              {error && (
+                <div role="alert">
+                  <Note severity="warning" title="Could not create lookup provider">
+                    <p>{error}</p>
+                  </Note>
+                </div>
+              )}
+              <div className="editor-footer">
+                <Dialog.Close className="secondary action">Cancel</Dialog.Close>
+                <button type="submit" className="primary action" disabled={saveProvider.isPending}>
+                  Create provider
+                </button>
+              </div>
+            </form>
+          </Dialog.Popup>
+        </UnreachableShown.Provider>
       </Dialog.Portal>
     </Dialog.Root>
   );
@@ -1594,32 +1604,9 @@ export function LiveLookupsPage({
           <Plus size={14} /> New lookup provider
         </button>
       </div>
-      {providersQuery.error && (
-        <div className="log-gap" role="alert">
-          <Note severity="critical" title="Could not load lookup providers">
-            <p>{errorMessage(providersQuery.error)}</p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={() => void providersQuery.refetch()}>
-                Retry
-              </button>
-            </div>
-          </Note>
-        </div>
-      )}
-      {statusesQuery.error && !providersQuery.error && (
-        <div className="log-gap">
-          <Note
-            severity="warning"
-            title="Could not load lookup provider status"
-            action={
-              <button type="button" className="text-link" onClick={() => void statusesQuery.refetch()}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(statusesQuery.error)}</p>
-          </Note>
-        </div>
+      <PageReadNote query={providersQuery} severity="critical" title="Could not load lookup providers" />
+      {!providersQuery.error && (
+        <PageReadNote query={statusesQuery} title="Could not load lookup provider status" />
       )}
       <div className="grid-scroll">
         <table aria-label="Lookup providers" className="grid lookups">
@@ -1706,6 +1693,7 @@ export function LiveLookupInspector({
   go: Go;
   dismiss: () => void;
 }>) {
+  const saveName = useRenameEntity("lookup-providers", providerId);
   const { notify } = useLiveSession();
   const providersQuery = useEntities("lookup-providers");
   const statusQuery = useLookupProviderStatus(providerId);
@@ -1840,17 +1828,12 @@ export function LiveLookupInspector({
         </Identity>
         {statusQuery.isPending && <Loading>Loading provider status…</Loading>}
         {statusQuery.error && (
-          <Note
-            severity="warning"
+          <ReadErrorNote
             title="Could not load provider status"
-            action={
-              <button type="button" className="text-link" onClick={() => void statusQuery.refetch()}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(statusQuery.error)}</p>
-          </Note>
+            error={statusQuery.error}
+            inCard={!status}
+            onRetry={() => void statusQuery.refetch()}
+          />
         )}
         {status && (
           <>
@@ -1961,14 +1944,12 @@ export function LiveLookupInspector({
   }
 
   return (
-    <>
-      <div className="panel-head">
-        <strong>{escapeControl(provider?.name || providerId)}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">{renderBody()}</div>
-    </>
+    <InspectorShell
+      title={escapeControl(provider?.name || providerId)}
+      rename={provider ? { id: providerId, name: provider.name || providerId, save: saveName } : undefined}
+      dismiss={dismiss}
+    >
+      {renderBody()}
+    </InspectorShell>
   );
 }

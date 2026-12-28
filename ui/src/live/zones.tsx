@@ -12,7 +12,6 @@ import { ZONE_FALLBACK, label as termLabel, options as termOptions } from "@/lib
 import { escapeControl } from "@/lib/text";
 import {
   Choice,
-  FactList,
   Identity,
   InlineEdit,
   ListSearch,
@@ -30,6 +29,7 @@ import { classifyLiveDnsGroups } from "./dns-groups";
 import { omitKey } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
+import { PageReadNote, ReadErrorNote } from "./read-note";
 import {
   EntityConflictBanner,
   InspectorErrorState,
@@ -129,7 +129,7 @@ export function LiveForwardZonesPage({
 
   return (
     <>
-      <div className="list-toolbar">
+      <div className="log-tools">
         <ListSearch
           label={"Search " + lowerLabel(pages.zones)}
           placeholder="Filter forward zones by domain, ID, or group"
@@ -141,18 +141,7 @@ export function LiveForwardZonesPage({
           New forward zone
         </a>
       </div>
-      {zonesQuery.error && (
-        <div className="log-gap" role="alert">
-          <Note severity="critical" title="Could not load forward zones">
-            <p>{errorMessage(zonesQuery.error)}</p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={() => void zonesQuery.refetch()}>
-                Retry
-              </button>
-            </div>
-          </Note>
-        </div>
-      )}
+      <PageReadNote query={zonesQuery} severity="critical" title="Could not load forward zones" />
       <div className="grid-scroll">
         <table aria-label="Forward zones" className="grid">
           <thead>
@@ -461,133 +450,129 @@ function ForwardZoneForm({
           )
         }
       >
-        <div className="field">
-          <SettingLabel
-            label="DNS zone"
-            htmlFor="forward-zone-domain"
-            help="Lowercase DNS zone, such as home.arpa, localdomain, or 2.0.192.in-addr.arpa. Matches the zone and all subdomains; trailing dots are stripped."
-          />
-          <input
-            id="forward-zone-domain"
-            aria-label="DNS zone"
-            spellCheck={false}
-            autoComplete="off"
-            placeholder="home.arpa"
-            value={zone}
-            {...editMark(!isNew && zone !== baseDraft.zone)}
-            onChange={(e) => {
-              const next = e.target.value;
-              patchDraft(isNew && !idEdited ? { zone: next, id: slugFromName(next) } : { zone: next });
-            }}
-          />
-          {fieldErrors.zone && (
-            <span className="field-error" role="alert">
-              {fieldErrors.zone}
-            </span>
-          )}
-        </div>
-
-        {isNew && (
+        <Section title="Forward zone settings">
           <div className="field">
             <SettingLabel
-              label="ID"
-              htmlFor="forward-zone-id"
-              help="Unique identifier for this forward zone (lowercase letters, digits, hyphens, or underscores)."
+              label="DNS zone"
+              htmlFor="forward-zone-domain"
+              help="Lowercase DNS zone, such as home.arpa, localdomain, or 2.0.192.in-addr.arpa. Matches the zone and all subdomains; trailing dots are stripped."
             />
             <input
-              id="forward-zone-id"
-              aria-label="ID"
+              id="forward-zone-domain"
+              aria-label="DNS zone"
               spellCheck={false}
               autoComplete="off"
-              placeholder="home-arpa"
-              value={id}
+              placeholder="home.arpa"
+              value={zone}
+              {...editMark(!isNew && zone !== baseDraft.zone)}
               onChange={(e) => {
-                setIdEdited(true);
-                patchDraft({ id: e.target.value });
+                const next = e.target.value;
+                patchDraft(isNew && !idEdited ? { zone: next, id: slugFromName(next) } : { zone: next });
               }}
             />
-            {fieldErrors.id && (
+            {fieldErrors.zone && (
               <span className="field-error" role="alert">
-                {fieldErrors.id}
+                {fieldErrors.zone}
               </span>
             )}
           </div>
-        )}
 
-        <div className="field">
-          <SettingLabel
-            label="Upstream group"
-            help="The upstream group that answers queries for this zone. Both plain DNS and encrypted groups are accepted."
-          />
-          {groupsQuery.isError && (
-            <Note
-              severity="warning"
-              title="Could not load upstream groups"
-              action={
-                <button type="button" className="text-link" onClick={() => void groupsQuery.refetch()}>
-                  Retry
-                </button>
-              }
-            >
-              <p>{errorMessage(groupsQuery.error)}</p>
+          {isNew && (
+            <div className="field">
+              <SettingLabel
+                label="ID"
+                htmlFor="forward-zone-id"
+                help="Unique identifier for this forward zone (lowercase letters, digits, hyphens, or underscores)."
+              />
+              <input
+                id="forward-zone-id"
+                aria-label="ID"
+                spellCheck={false}
+                autoComplete="off"
+                placeholder="home-arpa"
+                value={id}
+                onChange={(e) => {
+                  setIdEdited(true);
+                  patchDraft({ id: e.target.value });
+                }}
+              />
+              {fieldErrors.id && (
+                <span className="field-error" role="alert">
+                  {fieldErrors.id}
+                </span>
+              )}
+            </div>
+          )}
+
+          <div className="field">
+            <SettingLabel
+              label="Upstream group"
+              help="The upstream group that answers queries for this zone. Both plain DNS and encrypted groups are accepted."
+            />
+            {groupsQuery.isError && (
+              <ReadErrorNote
+                title="Could not load upstream groups"
+                error={groupsQuery.error}
+                onRetry={() => void groupsQuery.refetch()}
+              />
+            )}
+            <Choice
+              label="Upstream group"
+              value={group}
+              inherited="Select an upstream group"
+              options={groupOptions}
+              unavailable={groupUnavailable}
+              edited={!isNew && group !== baseDraft.group}
+              create={{
+                page: "groups",
+                open: setGroupCreateReq,
+                ...(edgesRequired ? { edgesRequired: true } : {}),
+              }}
+              onChange={(v) => patchDraft({ group: v })}
+            />
+            {fieldErrors.group && (
+              <span className="field-error" role="alert">
+                {fieldErrors.group}
+              </span>
+            )}
+          </div>
+
+          <div className="field">
+            <SettingLabel
+              label="While the group is down"
+              help="Choose whether queries fail with SERVFAIL or fall back to the profile's upstream group when every upstream in this zone's group is unreachable."
+            />
+            <Choice
+              label="While the group is down"
+              value={fallback}
+              options={fallbackOptions}
+              edited={!isNew && fallback !== baseDraft.fallback}
+              onChange={(v) => {
+                if (isZoneFallback(v)) patchDraft({ fallback: v });
+              }}
+            />
+            <small className="field-description">{ZONE_FALLBACK[fallback]?.help}</small>
+          </div>
+
+          {fallback === "default" && (
+            <Note severity="warning" title="Private names may reach the profile's usual upstreams">
+              <p>
+                If this zone's upstream group is unreachable, queries for{" "}
+                <code>{escapeControl(normalizeZoneInput(zone) || "this zone")}</code> will be sent to the profile's
+                default upstream group.
+              </p>
             </Note>
           )}
-          <Choice
-            label="Upstream group"
-            value={group}
-            inherited="Select an upstream group"
-            options={groupOptions}
-            unavailable={groupUnavailable}
-            edited={!isNew && group !== baseDraft.group}
-            create={{
-              page: "groups",
-              open: setGroupCreateReq,
-              ...(edgesRequired ? { edgesRequired: true } : {}),
-            }}
-            onChange={(v) => patchDraft({ group: v })}
-          />
-          {fieldErrors.group && (
-            <span className="field-error" role="alert">
-              {fieldErrors.group}
-            </span>
+
+          {isNew && (
+            <Note title="Assign to profiles after creating">
+              <p>
+                A new forward zone routes nothing until at least one profile selects it in Profile settings. Names in a
+                forward zone bypass bundles, lookup providers, and response checks.
+              </p>
+            </Note>
           )}
-        </div>
-
-        <div className="field">
-          <SettingLabel
-            label="While the group is down"
-            help="Choose whether queries fail with SERVFAIL or fall back to the profile's upstream group when every upstream in this zone's group is unreachable."
-          />
-          <Choice
-            label="While the group is down"
-            value={fallback}
-            options={fallbackOptions}
-            edited={!isNew && fallback !== baseDraft.fallback}
-            onChange={(v) => {
-              if (isZoneFallback(v)) patchDraft({ fallback: v });
-            }}
-          />
-          <small className="field-description">{ZONE_FALLBACK[fallback]?.help}</small>
-        </div>
-
-        {fallback === "default" && (
-          <Note severity="warning" title="Private names may reach the profile's usual upstreams">
-            <p>
-              If this zone's upstream group is unreachable, queries for{" "}
-              <code>{escapeControl(normalizeZoneInput(zone) || "this zone")}</code> will be sent to the profile's
-              default upstream group.
-            </p>
-          </Note>
-        )}
-
-        {isNew && (
-          <Note title="Assign to profiles after creating">
-            <p>
-              A new forward zone routes nothing until at least one profile selects it in Profile settings. Names in a
-              forward zone bypass bundles, lookup providers, and response checks.
-            </p>
-          </Note>
-        )}
+        </Section>
       </InlineEdit>
 
       <NestedCreateDialog request={groupCreateReq} onClose={() => setGroupCreateReq(null)} />
@@ -658,14 +643,6 @@ export function LiveForwardZoneInspector({
     const id = zone.id ?? zoneId;
     const groupId = zone.group ?? "";
     const group = groups?.find((g) => g.id === groupId);
-    const fallback = zoneFallbackOf(zone);
-    const groupValue = groupId ? (
-      <a className="text-link" {...go.link("groups", groupId)}>
-        {escapeControl(group?.name || groupId)}
-      </a>
-    ) : (
-      "—"
-    );
 
     const overview = (
       <>
@@ -679,23 +656,12 @@ export function LiveForwardZoneInspector({
           )}
         </Identity>
 
-        <Section title="Routing">
-          <FactList
-            rows={[
-              { label: "DNS zone", value: <code>{escapeControl(zone.zone || "—")}</code> },
-              { label: "ID", value: <code>{escapeControl(id)}</code> },
-              { label: "Upstream group", value: groupValue },
-              { label: "While the group is down", value: termLabel(ZONE_FALLBACK, fallback) },
-            ]}
-          />
-          <p>{ZONE_FALLBACK[fallback]?.help}</p>
-          <Note>
-            <p>
-              Names in a forward zone are not filtered: they bypass block and allow bundles, lookup providers, and
-              response checks for profiles that list this zone.
-            </p>
-          </Note>
-        </Section>
+        <Note>
+          <p>
+            Names in a forward zone are not filtered: they bypass block and allow bundles, lookup providers, and
+            response checks for profiles that list this zone.
+          </p>
+        </Note>
 
         <LiveReferences
           kind="forward_zone"

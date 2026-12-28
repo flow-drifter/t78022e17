@@ -1,6 +1,6 @@
 import { type ReactNode, type SyntheticEvent, useEffect, useMemo, useRef, useState } from "react";
 import { Inbox, Plus } from "lucide-react";
-import { StaleEntity, errorMessage } from "@/api/errors";
+import { StaleEntity } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useReferences, useSecrets, useSqsQueueStatus, useSqsQueueStatuses } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
@@ -28,17 +28,17 @@ import {
 } from "../../console/primitives";
 import { CREATE_ID, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime } from "../../console/time";
-import { InspectorShell } from "./inspector-shell";
+import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListCount, Loading } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
 import { describeQueueActivity, type QueueActivitySummary } from "./queue-activity";
+import { PageReadNote, ReadErrorNote } from "./read-note";
 import {
   EntityConflictBanner,
   LiveDeleteSection,
   LiveReferences,
   ResourceAlertsSection,
-  RetryNote,
   alertDetailString,
   buildCoreProxyOptions,
   buildSecretOptions,
@@ -131,7 +131,7 @@ export function LiveQueuesPage({
 
   return (
     <>
-      <div className="list-toolbar">
+      <div className="log-tools">
         <ListSearch
           label="Filter SQS queues"
           placeholder="Filter queues by name, ID, or URL"
@@ -143,36 +143,14 @@ export function LiveQueuesPage({
           New SQS queue
         </a>
       </div>
-      {queuesQuery.error && (
-        <div className="log-gap" role="alert">
-          <Note severity="critical" title="Could not load SQS queues">
-            <p>{errorMessage(queuesQuery.error)}</p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={() => void queuesQuery.refetch()}>
-                Retry
-              </button>
-            </div>
-          </Note>
-        </div>
+      <PageReadNote query={queuesQuery} severity="critical" title="Could not load SQS queues" />
+      {!queuesQuery.error && (
+        <PageReadNote
+          query={statusesQuery}
+          title={statusesQuery.data ? "Could not refresh SQS polling status" : "Could not load SQS polling status"}
+        />
       )}
-      {statusesQuery.isError && !queuesQuery.error && (
-        <div className="log-gap" role="alert">
-          <RetryNote
-            title={statusesQuery.data ? "Could not refresh SQS polling status" : "Could not load SQS polling status"}
-            error={statusesQuery.error}
-            onRetry={() => void statusesQuery.refetch()}
-          />
-        </div>
-      )}
-      {openAlertsQuery.isError && !queuesQuery.error && (
-        <div className="log-gap" role="alert">
-          <RetryNote
-            title="Could not load SQS alerts"
-            error={openAlertsQuery.error}
-            onRetry={() => void openAlertsQuery.refetch()}
-          />
-        </div>
-      )}
+      {!queuesQuery.error && <PageReadNote query={openAlertsQuery} title="Could not load SQS alerts" />}
       <div className="grid-scroll">
         <table aria-label="SQS queues" className="grid">
           <thead>
@@ -366,7 +344,7 @@ function DependencyReadNotice({
     state === "error"
       ? `Existing ${noun} references are preserved and unrelated edits can still be saved.`
       : `Showing previously loaded ${noun}.`;
-  return <RetryNote title={title} error={error} detail={detail} onRetry={onRetry} />;
+  return <ReadErrorNote title={title} error={error} detail={detail} onRetry={onRetry} />;
 }
 
 function QueueAccessKeyFields({
@@ -768,7 +746,7 @@ export function QueueForm({
           )
         }
       >
-        {fields}
+        <Section title="Queue settings">{fields}</Section>
       </InlineEdit>
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </>
@@ -824,29 +802,23 @@ function QueueActivitySection({
   error: unknown;
   onRetry: () => void;
 }>) {
-  const retryButton = (
-    <button type="button" className="text-link" onClick={onRetry}>
-      Retry
-    </button>
-  );
-
   return (
     <Section title="Queue activity">
       {!status &&
         (isError ? (
-          <Note severity="warning" title="Could not load queue activity" action={retryButton}>
-            <p>{errorMessage(error)}</p>
-          </Note>
+          <ReadErrorNote title="Could not load queue activity" error={error} inCard onRetry={onRetry} />
         ) : (
           <Loading>Loading queue status…</Loading>
         ))}
       {status && (
         <>
           {isError && (
-            <Note severity="warning" title="Could not refresh queue activity" action={retryButton}>
-              <p>{errorMessage(error)}</p>
-              <p>Showing the last read status.</p>
-            </Note>
+            <ReadErrorNote
+              title="Could not refresh queue activity"
+              error={error}
+              detail="Showing the last read status."
+              onRetry={onRetry}
+            />
           )}
           {activity.skippedReason && (
             <Note severity="warning" title="Polling skipped">
@@ -974,10 +946,10 @@ function QueueSubscribersSection({
     <Section title="Subscribed providers">
       <p className="under">Each subscriber’s provider check outcome is tracked separately from SQS polling.</p>
       {Boolean(providersError) && (
-        <RetryNote title="Could not load feed providers" error={providersError} onRetry={onRetryProviders} />
+        <ReadErrorNote title="Could not load feed providers" error={providersError} onRetry={onRetryProviders} />
       )}
       {Boolean(providerStatusesError) && (
-        <RetryNote
+        <ReadErrorNote
           title="Could not load subscriber check status"
           error={providerStatusesError}
           onRetry={onRetryProviderStatuses}
@@ -986,17 +958,6 @@ function QueueSubscribersSection({
       {body}
     </Section>
   );
-}
-
-function queueProxyDisplay(
-  proxyId: string | null | undefined,
-  proxies: readonly ProxyDef[] | undefined,
-  proxiesConfirmed: boolean,
-): string {
-  if (!proxyId) return "Direct HTTPS";
-  const found = proxies?.find((p) => p.id === proxyId);
-  if (found) return escapeControl(found.name || found.id);
-  return proxiesConfirmed ? `${escapeControl(proxyId)} (deleted)` : escapeControl(proxyId);
 }
 
 export function LiveQueueInspector({
@@ -1012,9 +973,9 @@ export function LiveQueueInspector({
   go: Go;
   dismiss: () => void;
 }>) {
+  const saveName = useRenameEntity("sqs-queues", queueId);
   const { notify } = useLiveSession();
   const queuesQuery = useEntities("sqs-queues");
-  const proxiesQuery = useEntities("proxies");
   const providersQuery = useEntities("feed-providers");
   const providerStatusesQuery = useProviderStatuses();
   const statusQuery = useSqsQueueStatus(queueId, queueId !== CREATE_ID);
@@ -1035,7 +996,6 @@ export function LiveQueueInspector({
   const queue = queuesQuery.data?.find((q) => q.id === queueId);
   const status = statusQuery.data;
   const matchingAlerts = alertsForQueue(openAlertsQuery.data ?? [], queueId);
-  const proxiesConfirmed = dependencyReadState(proxiesQuery) === "ready";
 
   async function handleDelete() {
     await deleteQueue.mutateAsync(queueId);
@@ -1047,14 +1007,13 @@ export function LiveQueueInspector({
     if (queuesQuery.isPending && !queue) return <Loading>Loading SQS queue…</Loading>;
     if (queuesQuery.isError && !queue) {
       return (
-        <Note severity="critical" title="Could not load SQS queue">
-          <p>{errorMessage(queuesQuery.error)}</p>
-          <div className="live-banner-actions">
-            <button type="button" className="action secondary" onClick={() => void queuesQuery.refetch()}>
-              Retry
-            </button>
-          </div>
-        </Note>
+        <ReadErrorNote
+          severity="critical"
+          title="Could not load SQS queue"
+          error={queuesQuery.error}
+          inCard
+          onRetry={() => void queuesQuery.refetch()}
+        />
       );
     }
     if (!queue) {
@@ -1073,11 +1032,14 @@ export function LiveQueueInspector({
           <State tone={activity.badgeTone} attention={activity.badgeAttention}>
             {activity.badgeLabel}
           </State>
+          <span>
+            · <code>{escapeControl(queue.id)}</code>
+          </span>
           {statusQuery.isError && status && <State tone="amber">Refresh failed</State>}
         </Identity>
 
         {openAlertsQuery.isError && (
-          <RetryNote
+          <ReadErrorNote
             title="Could not load queue alerts"
             error={openAlertsQuery.error}
             onRetry={() => void openAlertsQuery.refetch()}
@@ -1093,16 +1055,6 @@ export function LiveQueueInspector({
           error={statusQuery.error}
           onRetry={() => void statusQuery.refetch()}
         />
-
-        <Section title="Queue details">
-          <FactList
-            rows={[
-              { label: "ID", value: escapeControl(queue.id) },
-              { label: "Queue URL", value: <code>{escapeControl(queue.queue_url)}</code> },
-              { label: "Proxy", value: queueProxyDisplay(queue.proxy, proxiesQuery.data, proxiesConfirmed) },
-            ]}
-          />
-        </Section>
 
         <QueueSubscribersSection
           status={status}
@@ -1155,7 +1107,11 @@ export function LiveQueueInspector({
   }
 
   return (
-    <InspectorShell title={escapeControl(queue?.name || queueId)} dismiss={dismiss}>
+    <InspectorShell
+      title={escapeControl(queue?.name || queueId)}
+      rename={queue ? { id: queueId, name: queue.name || queueId, save: saveName } : undefined}
+      dismiss={dismiss}
+    >
       {renderBody()}
     </InspectorShell>
   );
