@@ -2084,6 +2084,38 @@ async function verifyPopulatedLivePhoneViewport(page, width, live) {
   assert.deepEqual(await layoutBoundsViolations(page), [], `live /admin at ${width}px`);
 }
 
+test("inspector controls stand out against both settings cards and the bare panel", async (t) => {
+  const page = await browser.newPage({ viewport: { width: 320, height: 844 } });
+  t.after(() => page.close());
+  const live = await installLiveCoreStub(page, { startSignedIn: true });
+  for (const theme of ["dark", "light"]) {
+    live.savedTheme = theme;
+    await page.goto(liveURL + "/bundles/core-block/settings");
+    await page.locator(`html[data-theme="${theme}"]`).waitFor();
+    const card = page.locator("section").filter({ has: page.getByRole("heading", { name: "Bundle settings" }) });
+    await card.getByText("Pattern budget", { exact: true }).click();
+    const background = await card.evaluate((el) => getComputedStyle(el).backgroundColor);
+    const name = card.getByRole("textbox", { name: "Name" });
+    const bounds = await name.boundingBox();
+    assert.notEqual(await name.evaluate((el) => getComputedStyle(el).backgroundColor), background);
+    for (const label of ["Memory cap (MiB)", "Pattern budget (MiB)"]) {
+      const input = card.getByRole("spinbutton", { name: label });
+      const box = await input.boundingBox();
+      assert.equal(box.x, bounds.x);
+      assert.equal(box.width, bounds.width);
+      assert.notEqual(await input.evaluate((el) => getComputedStyle(el).backgroundColor), background);
+    }
+    await page.goto(liveURL + "/zones/home-lan/settings");
+    await page.locator(`html[data-theme="${theme}"]`).waitFor();
+    const panel = page.locator("aside.inspector");
+    const surface = await panel.evaluate((el) => getComputedStyle(el).backgroundColor);
+    for (const label of ["DNS zone", "Upstream group"]) {
+      const input = panel.getByLabel(label, { exact: true });
+      assert.notEqual(await input.evaluate((el) => getComputedStyle(el).backgroundColor), surface);
+    }
+  }
+});
+
 test("profile limit notices span the inspector field below the switch and reset button", async (t) => {
   const { profiles } = buildDefaultLiveFixtures(true);
   profiles[0].temporary_allows = { self_service: true, ips: false, max_duration: "1h" };
