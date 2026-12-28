@@ -16,8 +16,9 @@ on:
       jobs:
         description: Jobs to run
         type: choice
-        default: all
+        default: affected
         options:
+          - affected  # what the branch's changes against main reach, as on a PR
           - all
           - rust
           - edge
@@ -100,13 +101,14 @@ jobs:
           . scripts/ci-versions.env
           echo "playwright_image=$PLAYWRIGHT_IMAGE" >> "$GITHUB_OUTPUT"
 
-      # Only PRs select jobs from their diff. Main builds run the full suite.
+      # PRs and manual runs of a branch select jobs from their diff. Main builds run the full suite.
       - name: Select jobs by changed paths
         id: filter
-        if: github.event_name == 'pull_request'
+        if: &by-diff github.event_name == 'pull_request' || (inputs.jobs == 'affected' && github.ref != 'refs/heads/main')
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           token: ''  # git diff, not the GitHub API
+          base: main  # for a manual run
           predicate-quantifier: some-with-excludes
           list-files: json
           # This file is in none of the lists: the next step finds the jobs a change to it reaches.
@@ -293,10 +295,12 @@ jobs:
 
       - name: Select the jobs that a change to this workflow reaches
         id: workflow
-        if: github.event_name == 'pull_request'
+        if: *by-diff
         run: |
-          # HEAD is the merge commit, its first parent the base branch.
-          groups=$(scripts/ci-changed-jobs.py HEAD^1)
+          # A PR's HEAD is the merge commit, its first parent the base branch.
+          base=HEAD^1
+          [ "$GITHUB_EVENT_NAME" = pull_request ] || base=$(git merge-base HEAD origin/main)
+          groups=$(scripts/ci-changed-jobs.py "$base")
           echo "groups=$groups" | tee -a "$GITHUB_OUTPUT"
 
       - name: Selected jobs
@@ -327,6 +331,9 @@ jobs:
             workflow_dispatch) mode=${PICKED:-all} ;;
             *) mode=all ;;
           esac
+          if [ "$mode" = affected ]; then
+            if [ "$GITHUB_REF" = refs/heads/main ]; then mode=all; else mode=paths; fi
+          fi
           if [ "$mode" = draft ]; then echo full=false; else echo full=true; fi >> "$GITHUB_OUTPUT"
           for pair in rust:"$RUST":rust edge:"$EDGE":edge oracle:"$ORACLE":edge deny:"$DENY":deny fuzz:"$FUZZ":fuzz \
             workload:"$WORKLOAD":workload workload_smoke:"$WORKLOAD_SMOKE":workload ui:"$UI":ui ui_live_core:"$UI_LIVE_CORE":ui \
@@ -401,7 +408,7 @@ jobs:
     name: Lint
     # Scoped dispatches execute only their requested group.
     if: >-
-      (github.event_name != 'workflow_dispatch' || inputs.jobs == 'all') &&
+      (github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || inputs.jobs == 'affected') &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     # The cheap checks. Beside the change selection, not before it: no build waits for them, and on a PR a
     # mistake still cancels the run within a minute. A lint failure can't suppress the security scans.
@@ -533,7 +540,7 @@ jobs:
     name: Our Semgrep rules
     # A job of its own, on every run: it needs no build, and holds none up.
     if: >-
-      (github.event_name != 'workflow_dispatch' || inputs.jobs == 'all') &&
+      (github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || inputs.jobs == 'affected') &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-26.04
     timeout-minutes: 10
@@ -1250,21 +1257,20 @@ jobs:
         id: affected
         env:
           GROUP: ${{ matrix.group }}
-          EVENT: ${{ github.event_name }}
           FUZZ_FILES: ${{ needs.changes.outputs.fuzz_files }}
           CACHE_PREFIX: ${{ needs.changes.outputs.fuzz_cache_prefix }}
         run: |
-          # An unrestricted list selects every workspace for pushes, weekly and manual runs.
+          # An unrestricted list selects every workspace for pushes, weekly and full manual runs.
           list=-
-          if [ "$EVENT" = pull_request ]; then
+          if [ -n "$FUZZ_FILES" ]; then
             list="$RUNNER_TEMP/changed.txt"
-            printf '%s' "${FUZZ_FILES:-[]}" | jq -r '.[]' > "$list"
+            printf '%s' "$FUZZ_FILES" | jq -r '.[]' > "$list"
           fi
           affected=$(scripts/fuzz.sh affected "$list")
           # Nearly every Rust change reaches fuzz/core through the code it builds. A PR that reaches
           # it no other way only compiles it; the push to main and the nightly campaign run it.
           compile_core=false
-          if [ "$EVENT" = pull_request ] && grep -Fxq core <<< "$affected"; then
+          if [ -n "$FUZZ_FILES" ] && grep -Fxq core <<< "$affected"; then
             rest="$RUNNER_TEMP/changed-outside-code.txt"
             grep -vE '^(apps|crates|providers)/' "$list" > "$rest" || true
             affected_by_rest=$(scripts/fuzz.sh affected "$rest")

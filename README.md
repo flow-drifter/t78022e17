@@ -367,7 +367,8 @@ pushes. `ci` can run different commits in parallel. For pushes to `main`, `packa
 A new push to a PR cancels that PR's older run.
 The **Lint** job runs typos, zizmor and the scripts' tests beside the first builds. On a PR its failure cancels the run.
 Weekly runs also select every build.
-Manual runs (**Actions → ci → Run workflow**) pick every job or a single group such as `rust`,
+Manual runs (**Actions → ci → Run workflow**) run what the branch's changes reach, as a PR does. They can also
+pick every job or a single group such as `rust`,
 `edge`, `deny`, `fuzz`, `workload`, `ui`, `browser-extension` or `container`.
 CodeQL also runs weekly and on demand (**Actions → codeql → Run workflow**).
 
