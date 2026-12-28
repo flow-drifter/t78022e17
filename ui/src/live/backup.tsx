@@ -395,9 +395,8 @@ function BackupDownloadSection({
             Query logs (<code>logs/</code>) and log-progress tables, metrics (<code>metrics.db</code>), generated
             browser lists (<code>lists/</code>, rebuilt automatically at start),
             temporary/staged/recovery files (<code>tmp/</code>, <code>staging/</code>, <code>recovery/</code>),{" "}
-            <code>initial-password</code>, and the separate local UniFi icon catalogue (<code>unifi-icons/</code>;
-            repopulate on a fresh host with <code>scripts/unifi-icons.py</code> per{" "}
-            <code>docs/unifi-controller.md</code>).
+            <code>initial-password</code>, and the pictures of UniFi devices (<code>unifi-icons/</code>,
+            read from your UniFi console again).
           </p>
         </div>
         <div>

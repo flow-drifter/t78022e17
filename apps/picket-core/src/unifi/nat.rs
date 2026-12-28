@@ -627,7 +627,7 @@ pub async fn gone(
     body: Body,
 ) -> Response {
     let take = take_gone(state.clone(), peer.clone(), headers, body);
-    super::ingest::one_upload(&state, &peer, take).await
+    super::ingest::one_upload(&state, "unifi", &peer, take).await
 }
 
 async fn take_gone(state: SharedState, peer: EdgePeer, headers: HeaderMap, body: Body) -> Response {

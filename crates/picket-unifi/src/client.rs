@@ -301,7 +301,15 @@ impl std::fmt::Debug for ApiKey {
 #[derive(Debug)]
 pub struct Reply {
     pub status: StatusCode,
+    pub etag: Option<String>,
     pub body: Result<Bytes, Error>,
+}
+
+/// What a request carries besides its method and path.
+#[derive(Clone, Copy, Default)]
+struct Extra<'a> {
+    body: Option<&'a serde_json::Value>,
+    if_none_match: Option<&'a str>,
 }
 
 /// A client for one controller or pinned HTTP endpoint, with at most one connection: calls wait
@@ -390,6 +398,19 @@ impl Client {
         &self.origin
     }
 
+    /// A client like this one, with a connection of its own.
+    #[must_use]
+    pub fn separate(&self) -> Self {
+        Self {
+            origin: self.origin.clone(),
+            api_key: self.api_key.clone(),
+            tls: Arc::clone(&self.tls),
+            user_agent: self.user_agent.clone(),
+            conn: tokio::sync::Mutex::new(None),
+            timeouts: self.timeouts,
+        }
+    }
+
     async fn connect(&self) -> Result<SendRequest<Full<Bytes>>, Error> {
         let deadline = tokio::time::Instant::now() + self.timeouts.connect;
         let timeout = || Error::new(code::TIMEOUT, "connecting to the controller timed out");
@@ -476,12 +497,7 @@ impl Client {
         http1(TokioIo::new(tls), deadline).await
     }
 
-    fn request(
-        &self,
-        method: &Method,
-        path: &str,
-        body: Option<&serde_json::Value>,
-    ) -> Result<Request<Full<Bytes>>, Error> {
+    fn request(&self, method: &Method, path: &str, extra: Extra<'_>) -> Result<Request<Full<Bytes>>, Error> {
         let invalid = |e: &dyn std::fmt::Display| Error::new(code::INVALID, e);
         let mut b = Request::builder()
             .method(method.clone())
@@ -492,7 +508,10 @@ impl Client {
         if let Some(key) = &self.api_key {
             b = b.header(API_KEY_HEADER, key.0.clone());
         }
-        let bytes = match body {
+        if let Some(etag) = extra.if_none_match {
+            b = b.header(header::IF_NONE_MATCH, etag);
+        }
+        let bytes = match extra.body {
             Some(v) => {
                 b = b.header(header::CONTENT_TYPE, "application/json");
                 Bytes::from(serde_json::to_vec(v).map_err(|e| invalid(&e))?)
@@ -528,6 +547,32 @@ impl Client {
         max: u64,
         go: &(dyn Fn() -> bool + Sync),
     ) -> Result<Option<Reply>, Error> {
+        let extra = Extra {
+            body,
+            ..Extra::default()
+        };
+        self.exchange(method, path, extra, max, go).await
+    }
+
+    /// GET `path`, at most `max` bytes, unless it is still the version `etag` names: `304` then.
+    pub async fn get_if_changed(&self, path: &str, etag: Option<&str>, max: u64) -> Result<Reply, Error> {
+        let extra = Extra {
+            if_none_match: etag,
+            ..Extra::default()
+        };
+        self.exchange(Method::GET, path, extra, max, &|| true)
+            .await?
+            .ok_or_else(|| Error::new(code::INVALID, "the request wasn't sent"))
+    }
+
+    async fn exchange(
+        &self,
+        method: Method,
+        path: &str,
+        extra: Extra<'_>,
+        max: u64,
+        go: &(dyn Fn() -> bool + Sync),
+    ) -> Result<Option<Reply>, Error> {
         let mut slot = self.conn.lock().await;
         if !go() {
             return Ok(None);
@@ -535,7 +580,7 @@ impl Client {
         let reused = slot.take().filter(|s| !s.is_closed() && s.is_ready());
         let retry = method == Method::GET;
         if let Some(sender) = reused {
-            match self.send_once(sender, &method, path, body, max, retry).await {
+            match self.send_once(sender, &method, path, extra, max, retry).await {
                 Ok((reply, keep)) => {
                     let body_lost = reply
                         .body
@@ -556,7 +601,7 @@ impl Client {
             *slot = Some(sender);
             return Ok(None);
         }
-        let (reply, keep) = self.send_once(sender, &method, path, body, max, retry).await?;
+        let (reply, keep) = self.send_once(sender, &method, path, extra, max, retry).await?;
         *slot = keep;
         Ok(Some(reply))
     }
@@ -571,7 +616,7 @@ impl Client {
         mut sender: SendRequest<Full<Bytes>>,
         method: &Method,
         path: &str,
-        body: Option<&serde_json::Value>,
+        extra: Extra<'_>,
         max: u64,
         retry: bool,
     ) -> Result<(Reply, Option<SendRequest<Full<Bytes>>>), Error> {
@@ -587,7 +632,7 @@ impl Client {
         };
         let resp = match tokio::time::timeout(
             self.timeouts.response,
-            sender.send_request(self.request(method, path, body)?),
+            sender.send_request(self.request(method, path, extra)?),
         )
         .await
         {
@@ -596,6 +641,10 @@ impl Client {
             Err(_) => return Err(lost(Error::new(code::TIMEOUT, "no reply in time"))),
         };
         let status = resp.status();
+        let etag = resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| Some(v.to_str().ok()?.to_owned()));
         let limit = if status.is_success() { max } else { MAX_SMALL };
         let declared = resp
             .headers()
@@ -605,6 +654,7 @@ impl Client {
             return Ok((
                 Reply {
                     status,
+                    etag,
                     body: Err(over(path, limit)),
                 },
                 None,
@@ -612,7 +662,7 @@ impl Client {
         }
         let body = self.read_body(resp.into_body(), path, limit).await;
         let keep = body.is_ok().then_some(sender);
-        Ok((Reply { status, body }, keep))
+        Ok((Reply { status, etag, body }, keep))
     }
 
     /// A body of at most `limit` bytes, with an idle timeout between chunks and an overall
@@ -906,9 +956,15 @@ mod tests {
     #[test]
     fn a_malformed_path_is_refused_instead_of_replaced() {
         let client = Client::new("http://127.0.0.1", "k", Trust::Loopback, "test/1").unwrap();
-        let refused = client.request(&Method::DELETE, "/group/a b", None).unwrap_err();
+        let refused = client
+            .request(&Method::DELETE, "/group/a b", Extra::default())
+            .unwrap_err();
         assert_eq!(refused.code, code::INVALID);
-        assert!(client.request(&Method::DELETE, "/group/a", None).is_ok());
+        assert!(
+            client
+                .request(&Method::DELETE, "/group/a", Extra::default())
+                .is_ok()
+        );
     }
 
     #[test]
@@ -945,6 +1001,7 @@ mod tests {
     fn decode_classifies_empty_and_html_replies_as_unavailable_and_bad_json_as_incompatible() {
         let reply = |body: &'static [u8]| Reply {
             status: StatusCode::OK,
+            etag: None,
             body: Ok(Bytes::from_static(body)),
         };
         let path = "/proxy/network/api/s/default/stat/sta";

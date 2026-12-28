@@ -705,7 +705,7 @@ function ActivityCards({
             page="clients"
             id={row.rowId}
             label={escapeControl(row.name)}
-            icon={<DeviceArt device={{ name: row.name }} thumbnail={row.client?.icon} size={20} />}
+            icon={<DeviceArt device={{ name: row.name }} size={20} />}
             meta={<>{fmt(count)} <span className="sr">queries</span></>}
           />
         ))}

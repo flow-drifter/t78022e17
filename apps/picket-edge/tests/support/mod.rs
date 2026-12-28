@@ -188,6 +188,10 @@ pub struct MockState {
     pub nat_left_next: Option<u32>,
     /// Controller reads the edge sent (`POST /v1/unifi/inventory`, #729).
     pub inventories: Vec<picket_api::unifi::Inventory>,
+    /// The pictures the answer to the next complete read asks for.
+    pub wanted_pictures: Vec<picket_api::unifi::WantedPicture>,
+    /// The pictures it sent (`POST /v1/unifi/pictures`).
+    pub pictures: Vec<picket_api::unifi::Pictures>,
     /// Answer the next complete reads as not stored (core kept the snapshot it had).
     pub keep_snapshot: u32,
     /// Refuse the next reads as a core whose clock isn't synchronised does.
@@ -748,6 +752,7 @@ async fn handle(
     if path == picket_api::edge_api::paths::UNIFI_INVENTORY
         || path == picket_api::edge_api::paths::UNIFI_TOPOLOGY
         || path == picket_api::edge_api::paths::UNIFI_NAT_GONE
+        || path == picket_api::edge_api::paths::UNIFI_PICTURES
     {
         if req.method() != http::Method::POST {
             return Ok(resp(405, ""));
@@ -797,6 +802,13 @@ async fn handle(
             s.nat_left = s.nat_left_next.take().unwrap_or(left);
             return Ok(resp(200, serde_json::json!({ "left": left }).to_string()));
         }
+        if path == picket_api::edge_api::paths::UNIFI_PICTURES {
+            let Ok(found) = serde_json::from_slice(&raw) else {
+                return Ok(resp(400, ""));
+            };
+            st.lock().unwrap().pictures.push(found);
+            return Ok(resp(200, "{}"));
+        }
         if path == picket_api::edge_api::paths::UNIFI_INVENTORY {
             if picket_api::unifi::inventory_fits(&raw).is_err() {
                 return Ok(resp(413, ""));
@@ -818,7 +830,10 @@ async fn handle(
             }
             let kept = inv.complete && s.keep_snapshot > 0;
             s.keep_snapshot -= u32::from(kept);
-            let ack = serde_json::json!({"read_id": inv.read_id, "stored": inv.complete && !kept});
+            let mut ack = serde_json::json!({"read_id": inv.read_id, "stored": inv.complete && !kept});
+            if inv.complete {
+                ack["pictures"] = serde_json::json!(std::mem::take(&mut s.wanted_pictures));
+            }
             s.inventories.push(inv);
             return Ok(resp(200, ack.to_string()));
         }

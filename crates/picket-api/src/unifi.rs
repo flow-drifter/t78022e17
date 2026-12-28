@@ -274,6 +274,63 @@ pub struct InventoryAck {
     /// The read replaced the edge's snapshot: not for an incomplete read, a read core already
     /// had, or when the snapshot is as new already.
     pub stored: bool,
+    /// The pictures core would like from the console, at most [`MAX_WANTED_PICTURES`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<WantedPicture>,
+}
+
+/// Most pictures core asks for at once.
+pub const MAX_WANTED_PICTURES: usize = 20;
+/// Most bytes of a picture.
+pub const MAX_PICTURE_BYTES: usize = 96 << 10;
+
+/// A picture core has none of, or wants checked again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct WantedPicture {
+    /// The device model it is of.
+    pub model: String,
+    /// The one core has.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<PictureVersion>,
+}
+
+/// Which picture it is on the console.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PictureVersion {
+    /// The console's file, whose name changes with the picture.
+    pub file: String,
+    pub etag: String,
+}
+
+/// What the edge found of the pictures core asked for (`POST /v1/unifi/pictures`). One the edge
+/// couldn't ask the console for is left out.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct Pictures {
+    /// The controller generation they were asked for and fetched under.
+    pub generation: String,
+    pub pictures: Vec<PictureReport>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PictureReport {
+    /// [`WantedPicture::model`]
+    pub model: String,
+    pub found: FoundPicture,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FoundPicture {
+    Png {
+        version: PictureVersion,
+        /// Base64.
+        data: String,
+    },
+    /// The one core has is still the console's.
+    Unchanged,
+    /// The console has none.
+    None,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -339,30 +396,10 @@ pub struct Uplink {
     pub port_name: Option<String>,
 }
 
-/// Which icon a client or device shows, as the edge reads it from the controller. Inventory
-/// metadata only: it never selects an assignment, and Core requests no image.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Artwork {
-    /// Keys into Core's local image catalogue, the preferred first (`picket_unifi::icons`).
-    pub keys: Vec<String>,
-    /// Where the icon an operator uploaded is, when `keys` starts with one (`custom/<id>`). Core
-    /// only lists it for the importer an operator runs.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub custom_url: Option<String>,
-}
-
 /// A client (active, or known and saved).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct ClientInfo {
-    /// Controller artwork selectors. Core replaces them with a local content digest.
-    #[schemars(skip)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub artwork: Option<Artwork>,
-    /// SHA-256 of the local thumbnail, when available.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub icon: Option<String>,
     /// The controller's `_id` of its record, which addresses its page; `None` when the controller
     /// gave none. Everything else keys by MAC.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -410,10 +447,6 @@ pub enum Adoption {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct DeviceInfo {
-    /// Controller artwork selectors. Core replaces them with a local content digest.
-    #[schemars(skip)]
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub artwork: Option<Artwork>,
     /// SHA-256 of the local thumbnail, when available.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub icon: Option<String>,

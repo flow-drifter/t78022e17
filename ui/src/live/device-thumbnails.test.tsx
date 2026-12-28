@@ -6,7 +6,6 @@ import { mockApi } from "@/test/mock-api";
 import { makeClient, makeClientRoutes, makeDevice, renderLive } from "./clients-test-fixtures";
 
 const ICONS = "/api/ui/v1/unifi/icons/";
-const CLIENT_HASH = "1".repeat(64);
 const DEVICE_HASH = "2".repeat(64);
 const SAVED_HASH = "3".repeat(64);
 const GATEWAY_HASH = "4".repeat(64);
@@ -19,25 +18,9 @@ describe("cached UniFi thumbnails", () => {
   it("shows a record's cached thumbnail on inventory rows and the device inspector, and generic art otherwise", async () => {
     mockApi(
       makeClientRoutes({
-        clients: () => [
-          makeClient({ id: "c1", mac: "02:00:00:00:10:01", name: "Studio Mac", icon: CLIENT_HASH }),
-          makeClient({ id: "c2", mac: "02:00:00:00:10:02", name: "Guest Phone", icon: "https://controller.example/phone.png" }),
-          makeClient({ id: "c3", mac: "02:00:00:00:10:03", name: "Kitchen Speaker", icon: null }),
-        ],
         unifiDevices: () => [makeDevice({ icon: DEVICE_HASH }), makeDevice({ id: "sw-1", mac: "02:00:00:00:00:03", name: "Core Switch", type: "usw", icon: null })],
       }),
     );
-
-    const clients = renderLive("/clients");
-    const studio = await screen.findByRole("link", { name: "Studio Mac" });
-    expect(thumbnailIn(studio)).toHaveAttribute("src", ICONS + CLIENT_HASH);
-    for (const name of ["Guest Phone", "Kitchen Speaker"]) {
-      const link = screen.getByRole("link", { name });
-      expect(link.querySelector("img")).toBeNull();
-      expect(link.querySelector("svg.device-art")).toBeInTheDocument();
-    }
-    expect(document.querySelector('img[src^="http"], img[src^="//"]')).toBeNull();
-    clients.unmount();
 
     const devices = renderLive("/unifi");
     const ap = await screen.findByRole("link", { name: "Hallway AP" });
@@ -52,34 +35,6 @@ describe("cached UniFi thumbnails", () => {
     const identity = heading.closest<HTMLElement>(".identity")!;
     expect(thumbnailIn(identity)).toHaveAttribute("src", ICONS + DEVICE_HASH);
     expect(thumbnailIn(identity)).toHaveAttribute("width", "36");
-  });
-
-  it("shows the client's cached thumbnail in the Client Devices inspector header, and the generic glyph otherwise", async () => {
-    mockApi(
-      makeClientRoutes({
-        clients: () => [
-          makeClient({ id: "c1", mac: "02:00:00:00:10:01", name: "Studio Mac", icon: CLIENT_HASH }),
-          makeClient({ id: "c2", mac: "02:00:00:00:10:02", name: "Guest Phone", icon: "https://controller.example/phone.png" }),
-        ],
-      }),
-    );
-    const cached = renderLive("/clients/e1%7Cc1");
-    const identity = (await screen.findByRole("heading", { name: "Studio Mac" })).closest<HTMLElement>(".identity")!;
-    const img = thumbnailIn(identity)!;
-    expect(img).toHaveAttribute("src", ICONS + CLIENT_HASH);
-    expect(img).toHaveAttribute("alt", "");
-    expect(img).toHaveAttribute("referrerpolicy", "no-referrer");
-    // A thumbnail that fails to load falls back to the same glyph as a client without one.
-    fireEvent.error(img);
-    expect(identity.querySelector("img")).toBeNull();
-    expect(identity.querySelector("svg.lucide-monitor-smartphone")).toBeInTheDocument();
-    cached.unmount();
-
-    renderLive("/clients/e1%7Cc2");
-    const external = (await screen.findByRole("heading", { name: "Guest Phone" })).closest<HTMLElement>(".identity")!;
-    expect(external.querySelector("img")).toBeNull();
-    expect(external.querySelector("svg.lucide-monitor-smartphone")).toBeInTheDocument();
-    expect(document.querySelector('img[src^="http"], img[src^="//"]')).toBeNull();
   });
 
   it("shows a primary gateway's cached thumbnail on its UniFi Devices row and inspector, and the router glyph otherwise", async () => {
@@ -163,7 +118,7 @@ describe("cached UniFi thumbnails", () => {
     };
     const routes = (icon: string | null) =>
       makeClientRoutes({
-        clients: () => [makeClient({ id: "c1", mac: "02:00:00:00:10:01", name: "Studio Mac", icon: CLIENT_HASH })],
+        clients: () => [makeClient({ id: "c1", mac: "02:00:00:00:10:01", name: "Studio Mac" })],
         extra: [
           {
             method: "GET",

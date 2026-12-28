@@ -206,7 +206,7 @@ function ClientsTableRow({
       selected={selected}
       link={rowLink(row.rowId)}
       select={selectRow}
-      icon={<DeviceArt device={{ name: row.name }} thumbnail={row.client?.icon} size={20} />}
+      icon={<DeviceArt device={{ name: row.name }} size={20} />}
       name={escapeControl(row.name)}
     >
       <td className="col-status">
@@ -2074,14 +2074,7 @@ function ClientInspectorOverview({
   return (
     <>
       <Identity
-        icon={
-          <DeviceArt
-            device={{ name: row.name }}
-            thumbnail={client?.icon}
-            size={36}
-            fallback={<MonitorSmartphone size={22} />}
-          />
-        }
+        icon={<MonitorSmartphone size={22} />}
         title={title}
       >
         <ClientStateBadge client={client} />

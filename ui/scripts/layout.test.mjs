@@ -2806,13 +2806,11 @@ test("live cached thumbnails fit primary gateway rows and inspector headers and 
   const errors = attachPageErrorListeners(page);
   const base = buildDefaultLiveFixtures(true);
   const gatewayHash = "a".repeat(64);
-  const clientHash = "b".repeat(64);
   await installLiveCoreStub(page, {
     startSignedIn: true,
     fixtures: {
       edges: base.edges.map((e) => (e.id === "gw-1" ? { ...e, gateway_id: "gw-dev-1" } : e)),
       unifiDevices: base.unifiDevices.map((d) => (d.id === "gw-dev-1" ? { ...d, icon: gatewayHash } : d)),
-      unifiClients: base.unifiClients.map((c) => (c.id === "c-long" ? { ...c, icon: clientHash } : c)),
     },
   });
   const icons = [];
@@ -2842,19 +2840,10 @@ test("live cached thumbnails fit primary gateway rows and inspector headers and 
     await loaded(gatewayArt);
     assert.equal(await gatewayArt.getAttribute("alt"), "");
     assert.deepEqual(await layoutBoundsViolations(page), [], `live /unifi/gw-1 at ${width}px`);
-
-    await page.goto(liveURL + "/clients");
-    await page
-      .locator("main.workspace")
-      .getByRole("link", { name: "Engineering Architecture Workstation Primary Display", exact: true })
-      .click();
-    const clientArt = page.locator("aside.inspector .identity img.device-art");
-    await loaded(clientArt);
-    assert.deepEqual(await layoutBoundsViolations(page), [], `live client inspector at ${width}px`);
   }
   assert.deepEqual(
-    [...new Set(icons)].sort(),
-    ["/api/ui/v1/unifi/icons/" + gatewayHash, "/api/ui/v1/unifi/icons/" + clientHash].sort(),
+    [...new Set(icons)],
+    ["/api/ui/v1/unifi/icons/" + gatewayHash],
   );
   assert.deepEqual(foreign, []);
   assert.deepEqual(errors, []);

@@ -550,6 +550,13 @@ impl CoreClient {
         serde_json::from_slice(&body).map_err(|e| ClientError::Invalid(crate::diag::cap(e)))
     }
 
+    /// `POST /v1/unifi/pictures`: the device pictures core asked for, gzip JSON.
+    pub async fn post_unifi_pictures(&self, gz_body: Bytes) -> Result<(), ClientError> {
+        self.post_gzip_json(paths::UNIFI_PICTURES, gz_body)
+            .await
+            .map(drop)
+    }
+
     /// `POST /v1/csr`: core signs a TLS listener's key.
     pub async fn post_csr(&self, req: &CsrRequest) -> Result<CsrResponse, ClientError> {
         let body =

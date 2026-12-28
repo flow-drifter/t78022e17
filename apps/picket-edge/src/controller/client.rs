@@ -86,6 +86,21 @@ impl ControllerClient {
         self.0.origin()
     }
 
+    /// [`picket_unifi::Client::separate`].
+    pub fn separate(&self) -> Self {
+        Self(self.0.separate())
+    }
+
+    /// [`picket_unifi::Client::get_if_changed`].
+    pub async fn get_if_changed(
+        &self,
+        path: &str,
+        etag: Option<&str>,
+        max: u64,
+    ) -> Result<Reply, ControllerError> {
+        self.0.get_if_changed(path, etag, max).await.map_err(error)
+    }
+
     /// [`picket_unifi::Client::call`].
     pub async fn call(
         &self,

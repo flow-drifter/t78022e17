@@ -388,67 +388,26 @@ gain an identity from this history.
 
 ## Local device images
 
-Importing images populates Core's authenticated thumbnail API. Client
-Devices, UniFi Devices and the UniFi device inspector show a record's cached
-thumbnail. Alert and query details show the thumbnail saved with their device
-context, not the device's current one. The console loads images only from
-Core by content hash, never from a controller URL. A device without a cached
-image, or whose image fails to load, keeps the generic artwork. A missing
-image has no effect on policy. The edge sends artwork hints with
-inventory and never fetches an image while processing a query.
+UniFi devices show the picture that your UniFi console has of their model. Picket
+asks no server on the Internet for one, and neither does your browser. After a
+complete read, Core tells the gateway which pictures it needs. The gateway asks
+the console it already reads, with the same API key, and sends them to Core. A new
+device shows its picture after the next read. Core asks about each picture once a
+day, and takes a changed one. [Decision 0350](decisions/0350-unifi-device-pictures.md)
+has the reasons.
 
-`DATA/unifi-icons` is separate from Core's instance backups and is excluded
-from backup archives. After restoring a backup onto a fresh host, repopulate
-it with `scripts/unifi-icons.py` (or restore your own copy of `unifi-icons/`
-if you need earlier cached artwork for historical alerts, owned by the
-`picket-core` service user or container UID/GID `7443:7443`).
+A device shows a drawing when the console has no picture of its model or runs an
+older Network version without the list of models. This is no fault: it raises no
+alert and has no effect on policy. While the console can't be reached, the
+pictures Core has stay. Clients, such as phones and printers, always show a
+drawing: their pictures are not on the console.
 
-Run the optional importer as the Core service user with `uv` (using the
-locked `Pillow` dependency in `pyproject.toml` / `uv.lock`). Create Core's
-`unifi-icons` directory by running it once. Use Core's data directory in place
-of `DATA`.
+UniFi Devices and the UniFi device inspector show a device's current picture.
+Alert and query details show the one saved with their device context. The browser
+loads pictures only from Core, by content hash, and only for a signed-in
+administrator.
 
-```sh
-uv run --locked scripts/unifi-icons.py DATA/unifi-icons --products --uploads
-```
-
-`scripts/unifi-icons.py` is not bundled in the `.deb` package or the container
-image. On packaged or container installations, obtain `scripts/unifi-icons.py`
-from the matching Picket source release (together with `pyproject.toml` and
-`uv.lock` for `uv run --locked`, or run it directly with Python 3.11+ and
-`Pillow` installed) and run it on the host against Core's data directory:
-`/var/lib/picket-core/unifi-icons` as the `picket-core` user for a `.deb`
-install, or the host-mounted data directory for a container (ensuring
-`unifi-icons` and its files are owned by the container's `picket-core` UID/GID,
-`7443:7443` by default, since the importer creates the directory with mode
-`0700`).
-
-| Option | Icons | Requests |
-| --- | --- | --- |
-| `--products` | UniFi devices, such as a gateway or switch, by model. Also UniFi products that appear as clients. | Every icon in the [public product catalogue](https://static.ui.com/fingerprint/ui/public.json), about 700. |
-| `--fingerprints` | The built-in icons of other clients. | Every icon in the [public fingerprint catalogue](https://static.ui.com/fingerprint/0/devicelist.json), several thousand. |
-| `--uploads` | Icons an operator uploaded to the controller. | Only the uploaded icons, from `ui.com`, where UniFi keeps them. |
-| `--import-dir SOURCE` | Your own files. | None. Use it on isolated systems. |
-
-The requests of `--products` and `--fingerprints` follow from the public
-catalogues alone. They disclose nothing about the local inventory. Core
-lists the uploaded icons of each edge's last complete read in
-`DATA/unifi-icons/uploads.json` and requests none of them itself. Run
-`--uploads` again after uploading an icon, and after the first run: Core
-starts the list on the next complete read once the directory exists.
-
-Name your own files by what they replace: `model/<model>.png`,
-`product/<icon id>.png`, `fingerprint/<number>.png` or
-`custom/<icon id>.png`. JPEG works too. The importer accepts still images
-up to 256 KiB and 1024 pixels per side, strips metadata and creates PNG
-files up to 129 pixels per side.
-
-On the next complete read, Core chooses the first available client image
-in this order. It tries the uploaded icon, the UniFi product icon, the
-fingerprint an operator chose and finally the detected fingerprint.
-For an adopted UniFi device, Core uses its model's icon.
-
-Core saves the content hash for historical queries and alerts. Keep earlier
-images in the private cache with the database for as long as those alerts
-may be needed. Replacing a file in the source directory and running the
-import again changes future observations only.
+`DATA/unifi-icons` holds the pictures and is not part of backups. On a fresh host
+Core gets them again after the first reads; alerts from before the backup may then
+show a drawing. Core deletes a picture once no console, current read, alert or
+history uses it. It keeps at most 2,000 pictures and 32 MiB.

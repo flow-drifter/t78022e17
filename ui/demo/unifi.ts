@@ -189,7 +189,7 @@ export function captureQueries(s: DemoState) {
       .map(other => ({ name: other.name, mac: other.mac, device: isDevice(other) }));
     u.contexts.set(r.id, {
       ...facts, ...link, site: required(sites[d.edge], "site").id, edge: r.edge, record: r.id, at: r.ts, source_addr: r.source_addr, profile: r.profile,
-      name: d.name, icon: client?.icon, device: !client, wired: !!link?.switch_mac, identity: "observed", location: located, confidence: located,
+      name: d.name, device: !client, wired: !!link?.switch_mac, identity: "observed", location: located, confidence: located,
       located_at: link ? r.ts : null, resolved_at: r.ts, membership: [...d.profiles, ...d.allowed], membership_at: r.ts, flags: [], neighbours,
       parents: parentsOf(u, link),
     });

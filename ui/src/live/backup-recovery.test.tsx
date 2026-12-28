@@ -140,8 +140,7 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
     expect(screen.getByText(/rebuilt automatically at start/i)).toBeInTheDocument();
     expect(screen.getByText("initial-password")).toBeInTheDocument();
     expect(screen.getByText("unifi-icons/")).toBeInTheDocument();
-    expect(screen.getByText("scripts/unifi-icons.py")).toBeInTheDocument();
-    expect(screen.getByText("docs/unifi-controller.md")).toBeInTheDocument();
+    expect(screen.getByText(/read from your UniFi console again/i)).toBeInTheDocument();
 
     // Large-instance buffering and offline CLI option.
     expect(screen.getByText(/buffer the archive/i)).toBeInTheDocument();

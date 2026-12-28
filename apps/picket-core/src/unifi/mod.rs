@@ -44,6 +44,7 @@ pub mod ingest;
 pub mod nat;
 pub mod objects;
 mod orphans;
+pub(crate) mod pictures;
 pub mod store;
 pub mod topology;
 
@@ -298,6 +299,7 @@ pub struct Runtime {
     known: std::sync::Mutex<Arc<KnownDevices>>,
     /// The edges whose last read core refused because its own clock isn't synchronised.
     clock_refused: std::sync::Mutex<BTreeSet<String>>,
+    pictures: Arc<pictures::Asked>,
 }
 
 impl Runtime {

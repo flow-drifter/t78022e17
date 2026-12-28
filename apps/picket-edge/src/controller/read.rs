@@ -37,17 +37,15 @@ use std::net::IpAddr;
 
 use picket_api::time::Timestamp;
 use picket_api::unifi::{
-    Adoption, Artwork, Capabilities, ClientInfo, ControllerConfig, ControllerError, DeviceInfo, Group,
-    Inventory, MAX_ADDRESSES, MAX_GROUP_MEMBERS, MAX_SITE_CLIENTS, MAX_SITE_DEVICES, MAX_SITE_GROUPS,
-    MAX_SITE_NETWORKS, MAX_SUBNETS, MAX_TEXT, MULTI_SITE, Network, SiteInventory, Uplink, is_mac,
-    is_object_id,
+    Adoption, Capabilities, ClientInfo, ControllerConfig, ControllerError, DeviceInfo, Group, Inventory,
+    MAX_ADDRESSES, MAX_GROUP_MEMBERS, MAX_SITE_CLIENTS, MAX_SITE_DEVICES, MAX_SITE_GROUPS, MAX_SITE_NETWORKS,
+    MAX_SUBNETS, MAX_TEXT, MULTI_SITE, Network, SiteInventory, Uplink, is_mac, is_object_id,
 };
 
 use picket_unifi::api::{
     CLIENTS, Legacy, WClient, WDevice, WGroup, WNetwork, WSite, WSysinfo, WTag, groups_path, legacy,
     nat_path, networks_path, sites_path, tags_path,
 };
-use picket_unifi::icons::{self, ClientIcon};
 use picket_unifi::ledger::LedgerConsole;
 
 use super::client::{ControllerClient, code};
@@ -224,10 +222,6 @@ pub(super) fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), Con
         }
         adoption_reported &= d.adopted.is_some();
         devices.push(DeviceInfo {
-            artwork: icons::device_key(&d.model).map(|key| Artwork {
-                keys: vec![key],
-                custom_url: None,
-            }),
             icon: None,
             id: record_id(d.id.as_deref()),
             mac: m,
@@ -438,30 +432,17 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
     }
     // Clients: known ones, then the active list over them (it has the live location).
     let mut clients: BTreeMap<String, ClientInfo> = BTreeMap::new();
-    let mut client_icons: BTreeMap<String, ClientIcon> = BTreeMap::new();
     for (list, active) in [(&l.known, false), (&l.active, true)] {
         for c in list {
             let m = need_mac("client", &c.mac)?;
             if !listed.contains(&m) {
                 continue;
             }
-            client_icons.entry(m.clone()).or_default().update(c);
             let e = clients.entry(m.clone()).or_insert_with(|| ClientInfo {
                 mac: m,
                 ..Default::default()
             });
             merge_client(e, c, active)?;
-        }
-    }
-    for (m, icon) in client_icons {
-        let keys = icon.keys();
-        if let Some(c) = clients.get_mut(&m)
-            && !keys.is_empty()
-        {
-            c.artwork = Some(Artwork {
-                keys,
-                custom_url: icon.custom.map(|i| i.url),
-            });
         }
     }
     for (m, gs) in &memberships {
@@ -575,7 +556,7 @@ fn merge_client(e: &mut ClientInfo, c: &WClient, active: bool) -> Result<(), Con
 }
 
 /// Reads one optional list: a 404 means the controller hasn't got it.
-async fn optional<T: serde::de::DeserializeOwned>(
+pub(super) async fn optional<T: serde::de::DeserializeOwned>(
     client: &ControllerClient,
     path: &str,
     max: u64,
@@ -758,32 +739,6 @@ mod tests {
         .unwrap();
         assert!(site.networks[0].ipv6_pd);
         assert_eq!(site.networks[0].subnets, ["192.0.2.1/24"]);
-    }
-
-    #[test]
-    fn icons_come_from_every_record_of_a_client_and_from_a_devices_model() {
-        fn json<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> T {
-            serde_json::from_value(v).unwrap()
-        }
-        let (site, _) = assemble(SiteLists {
-            site: json(serde_json::json!({"_id": "site", "name": "default"})),
-            known: json(serde_json::json!([
-                {"mac": "02:00:00:00:00:01", "dev_id_override": "7", "ai_icon": {"icon_id": "up-1",
-                    "assets": [{"url": "https://ui.com/up-1.png", "width": 129, "height": 129}]}},
-                {"mac": "02:00:00:00:00:02"},
-            ])),
-            active: json(serde_json::json!([{"mac": "02:00:00:00:00:01", "dev_id": 8}])),
-            devices: json(
-                serde_json::json!([{"mac": "02:00:00:00:00:11", "type": "udm", "model": "UDMA6A8"}]),
-            ),
-            ..Default::default()
-        })
-        .unwrap();
-        let a = site.clients[0].artwork.as_ref().unwrap();
-        assert_eq!(a.keys, ["custom/up-1", "fingerprint/7", "fingerprint/8"]);
-        assert_eq!(a.custom_url.as_deref(), Some("https://ui.com/up-1.png"));
-        assert!(site.clients[0].groups.is_empty() && site.clients[1].artwork.is_none());
-        assert_eq!(site.devices[0].artwork.as_ref().unwrap().keys, ["model/UDMA6A8"]);
     }
 
     use super::*;
