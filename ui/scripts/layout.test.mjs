@@ -2502,7 +2502,8 @@ test("the DNSSEC outcome filter keeps its icons and full selection on narrow scr
       next_cursor: null,
     },
   }));
-  await page.goto(liveURL + "/settings");
+  await page.goto(liveURL + "/health");
+  await page.locator("summary", { hasText: "DNSSEC audit" }).click();
   const filter = page.getByRole("combobox", { name: "Filter DNSSEC outcomes" });
   await filter.getByText("All outcomes").waitFor();
   await filter.press("Enter");

@@ -175,7 +175,6 @@ export type ProfileMember = S["ProfileMember"];
 export type ProfileUsage = S["ProfileUsage"];
 export type DeviceProtection = S["Protection"];
 export type BrowserExtensionBuild = S["BrowserExtensionBuild"];
-export type DnssecQueue = S["DnssecQueue"];
 export type DnssecResult = S["DnssecResult"];
 // Instance backup and recovery (decision record 0240).
 export type RecoveryOperation = S["Operation"];

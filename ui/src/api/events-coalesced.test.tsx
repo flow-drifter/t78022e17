@@ -131,8 +131,8 @@ describe("coalesced alert events", () => {
     }
   });
 
-  it("marks alert views and dependent lists stale without invalidating the DNSSEC queue", () => {
-    const keys = [["alerts", "list"], qk.providerStatus, qk.feedStatus, qk.config("feeds"), qk.config("feed-providers"), qk.dnssecQueue];
+  it("marks alert views and dependent lists stale", () => {
+    const keys = [["alerts", "list"], qk.providerStatus, qk.feedStatus, qk.config("feeds"), qk.config("feed-providers")];
     for (const frame of [
       alertFrame([
         { id: 1, kind: "dnssec_bogus" },
@@ -145,7 +145,7 @@ describe("coalesced alert events", () => {
       const qc = new QueryClient();
       for (const k of keys) qc.setQueryData(k, {});
       applyEvent(qc, frame);
-      expect(staleOf(qc, keys)).toEqual(keys.slice(0, -1).map((k) => k.join("/")));
+      expect(staleOf(qc, keys)).toEqual(keys.map((k) => k.join("/")));
     }
   });
 

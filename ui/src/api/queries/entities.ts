@@ -237,7 +237,6 @@ export function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: Enti
     void qc.invalidateQueries({ queryKey: ["upstreams"] });
     void qc.invalidateQueries({ queryKey: ["upstream-groups"] });
     void qc.invalidateQueries({ queryKey: qk.settings });
-    void qc.invalidateQueries({ queryKey: qk.dnssecQueue });
     if (kind !== "proxies") {
       invalidateAlerts(qc);
     }

@@ -4362,6 +4362,12 @@ input[type="number"]::-webkit-outer-spin-button {
   font-size: 15px;
   padding: 0 0 14px;
 }
+.system-settings .section-title:has(> h2) {
+  margin: 0 0 14px;
+}
+.system-settings .section-title > h2 {
+  padding: 0;
+}
 .system-settings > .inline-edit {
   overflow: auto;
   padding: 0 var(--pad) 16px;

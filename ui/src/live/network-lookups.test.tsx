@@ -462,46 +462,6 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
       {
         method: "GET",
-        path: "/dnssec/queue",
-        body: {
-          items: [],
-          depth: 3,
-          crosscheck_depth: 1,
-          crosscheck_items: [],
-          crosscheck_paused: true,
-          crosscheck_conflicts: [],
-        },
-      },
-      {
-        method: "GET",
-        path: "/dnssec/results",
-        body: {
-          items: [
-            {
-              id: 1,
-              name: "signed.example",
-              qtype: "A",
-              outcome: "secure",
-              kind: "answer",
-              zone: null,
-              ede: null,
-              ede_text: null,
-              proof: null,
-              group: "g-cf",
-              edges: [],
-              clients: [],
-              groups: [],
-              answer_id: null,
-              received_at: null,
-              at: "2026-11-24T01:00:00Z",
-            },
-          ],
-          next_cursor: null,
-          range: null,
-        },
-      },
-      {
-        method: "GET",
         path: "/upstream-groups",
         body: {
           items: [{ id: "g-cf", name: "Cloudflare", upstreams: ["u-cf"], strategy: "fastest", optimistic: true, exclude: [], members: [] }],
@@ -522,7 +482,6 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(await screen.findByText("Independent checks paused")).toBeInTheDocument();
     expect(screen.getByText("Both use operator cloudflare")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Open alert/i })).toHaveAttribute("href", "/alerts/88");
-    expect(screen.getByText("signed.example")).toBeInTheDocument();
     expect(screen.getByLabelText<HTMLInputElement>("Short-term storage").value).toBe("7d");
 
     // Unrelated DNSSEC edit still saves cleanly while crosscheck is paused.

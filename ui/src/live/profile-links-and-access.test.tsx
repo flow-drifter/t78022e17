@@ -581,14 +581,15 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     }
     expect(await screen.findByText("allowed.example")).toBeInTheDocument();
     expect(await screen.findByText("refused.example")).toBeInTheDocument();
-    expect(within(clientRow).getByText("1 active · 1 refused")).toBeInTheDocument();
+    expect(clientRow).toHaveTextContent("1 active · 1 refused");
+    expect(within(clientRow).getByText("1 refused")).toHaveClass("red");
 
     // 4. Failed refresh on active allows keeps stale allow visible + marks both table and inspector stale.
     allowsMode = "fail";
     await qc.invalidateQueries({ queryKey: ["temp-allows"] });
     expect(await screen.findByText("Could not refresh temporary allows")).toBeInTheDocument();
     expect(await screen.findByText("Showing last loaded active temporary allows")).toBeInTheDocument();
-    expect(within(clientRow).getByText("1 active · 1 refused (stale)")).toBeInTheDocument();
+    expect(clientRow).toHaveTextContent("1 active · 1 refused (stale)");
     expect(screen.getByText("allowed.example")).toBeInTheDocument();
 
     // 5. Retry alone recovers the failed active-allows refresh without needing manual invalidation,

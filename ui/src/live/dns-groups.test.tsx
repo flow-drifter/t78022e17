@@ -96,13 +96,6 @@ function makeEmptyDnssecRoutes(): Route[] {
   return [
     { method: "GET", path: "/forward-zones", pure: true, body: { items: [], next_cursor: null } },
     { method: "GET", path: "/alerts", pure: true, body: { items: [], next_cursor: null } },
-    {
-      method: "GET",
-      path: "/dnssec/queue",
-      pure: true,
-      body: { items: [], depth: 0, crosscheck_depth: 0, crosscheck_items: [], crosscheck_paused: false, crosscheck_conflicts: [] },
-    },
-    { method: "GET", path: "/dnssec/results", pure: true, body: { items: [], next_cursor: null, range: null } },
   ];
 }
 
@@ -317,20 +310,6 @@ function makeCrosscheckScenario(initial?: {
         };
       },
     },
-    {
-      method: "GET",
-      path: "/dnssec/queue",
-      pure: true,
-      body: () => ({
-        items: [],
-        depth: 0,
-        crosscheck_depth: 0,
-        crosscheck_items: [],
-        crosscheck_paused: isConflicting(),
-        crosscheck_conflicts: [],
-      }),
-    },
-    { method: "GET", path: "/dnssec/results", pure: true, body: { items: [], next_cursor: null, range: null } },
   ]);
 
   return {

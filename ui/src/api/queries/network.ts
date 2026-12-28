@@ -2,7 +2,6 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { client, request, unwrap } from "../http";
 import type {
-  DnssecQueue,
   DnssecResult,
   Page,
   ProxyTestResult,
@@ -91,15 +90,6 @@ export function useTestProxy() {
   return useMutation({
     mutationFn: (id: string): Promise<ProxyTestResult> =>
       unwrap(client.POST("/api/ui/v1/proxies/{id}/test", { params: { path: { id } } })),
-  });
-}
-
-export function useDnssecQueue(enabled = true) {
-  return useQuery({
-    queryKey: qk.dnssecQueue,
-    queryFn: ({ signal }): Promise<DnssecQueue> =>
-      unwrap(client.GET("/api/ui/v1/dnssec/queue", { params: { query: { limit: 50 } }, signal })),
-    enabled,
   });
 }
 
