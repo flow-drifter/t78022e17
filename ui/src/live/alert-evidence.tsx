@@ -995,7 +995,7 @@ function CopyHeaderActions({
 }>) {
   const showPager = copyIndex >= 0 && loadedCount > 1;
   return (
-    <div className="live-banner-actions">
+    <div className="row">
       {showPager && (
         <>
           <small>

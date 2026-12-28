@@ -1783,7 +1783,8 @@ test("live alert evidence restores the implicit copy and Close copy through Back
   page.setDefaultTimeout(5_000);
   const fixtures = buildDefaultLiveFixtures(true);
   const copy = (id) => ({ ...fixtures.logs[0], id, qname: id + ".example", lookups: [] });
-  const items = [copy("original"), copy("second")];
+  const originalId = "sample".repeat(15);
+  const items = [{ ...copy("original"), id: originalId }, copy("second")];
   const live = await installLiveCoreStub(page, { startSignedIn: true, fixtures });
   Object.assign(live.alerts[0], { kind: "category_blocked", area: "traffic", count: 2 });
   await page.route("**/api/ui/v1/alerts/1/evidence**", (route) => {
@@ -1800,7 +1801,17 @@ test("live alert evidence restores the implicit copy and Close copy through Back
   const selected = (id) => page.getByRole("heading", { name: "Evidence copy · " + id, exact: true });
   const closed = () => page.getByRole("button", { name: "Close copy" }).waitFor({ state: "hidden" });
   await page.goto(liveURL + "/alerts/1/evidence");
-  await selected("original").waitFor();
+  await selected(originalId).waitFor();
+  for (const width of [320, 1280]) {
+    await page.setViewportSize({ width, height: 800 });
+    const fits = await selected(originalId).evaluate((heading) => {
+      const header = heading.parentElement;
+      const actions = header.querySelector("button").parentElement;
+      return header.scrollWidth <= header.clientWidth + 1 &&
+        actions.getBoundingClientRect().top >= heading.getBoundingClientRect().bottom;
+    });
+    assert.ok(fits, `Evidence ID and controls fit on separate lines at ${width}px`);
+  }
   await page.getByRole("link", { name: /second.*example/ }).click();
   await selected("second").waitFor();
   await page.getByRole("button", { name: "Close copy" }).click();
@@ -1815,7 +1826,7 @@ test("live alert evidence restores the implicit copy and Close copy through Back
   await page.goBack();
   await selected("second").waitFor();
   await page.goBack();
-  await selected("original").waitFor();
+  await selected(originalId).waitFor();
   await page.goForward();
   await selected("second").waitFor();
   await page.goForward();
