@@ -4,9 +4,7 @@
 with 50,000 records each (60 devices, 8 profiles, 1.4 GB) on GitHub's runners, two x86-64 and two
 arm64, before and after in turns.
 
-- **One value is as fast as before**, for the first page, page 20 and the totals. The first version
-  took 3 to 7 % longer for the totals of one lookup provider; one provider now has its old
-  condition back, word for word, and wasn't measured again.
+- **One value is as fast as before**, for the first page, page 20 and the totals.
 - **Several values cost what their records cost.** No list took over 25 ms.
 - **One device's blocked queries with the top lists are three times as fast** (592 → 195 ms): the
   blocked names were read by decision, not by device.
@@ -33,3 +31,24 @@ Median ms on one of the x86-64 runners:
 records in the hour, two devices with `decision=allow` took 20 ms that way and 2 ms by the device index.
 So these three conditions don't offer their index (`+e.decision`) in an hour that has the device index.
 The current hour doesn't have it yet, and keeps the others.
+
+## Networks (#2864)
+
+The same log with a UniFi network on each record, and an edge trace on every fourth (2 GB). `network` has
+no index, and doesn't need one: it costs what a filter by profile does.
+
+Median ms on one of the x86-64 runners:
+
+| filter | records | first page | page 20 | totals |
+|---|---:|---:|---:|---:|
+| one profile | 509,983 | 1.7 | 6.1 | 1,074 |
+| one network | 509,684 | 1.7 | 6.2 | 1,078 |
+| two networks | 967,634 | 1.6 | 4.0 | 1,347 |
+| 32 networks | 3,598,217 | 1.5 | 2.3 | 2,816 |
+| a quiet network (one query in 2,000) | 1,783 | 71 | 66 | 789 |
+| a network no record names | 0 | 1,166 | 1,171 | 789 |
+| one network, one device | 30,573 | 5.2 | 2.1 | 102 |
+
+- **A network without records is the slowest list**, as the whole log is read to find none: 1.2 to 1.5 s
+  for 72 hours, on all runners.
+- **The totals without a filter take 27 to 31 % less** since they don't count the traced records.

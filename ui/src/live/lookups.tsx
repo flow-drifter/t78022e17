@@ -814,26 +814,10 @@ function RecentVerdictsSection({
     <Section
       title="Recent provider activity"
       action={
-        <span className="row">
-          <HeaderLink
-            label="Inline"
-            link={go.link("queries", undefined, undefined, undefined, undefined, {
-              lookup_provider: providerId,
-              lookup_timing: "inline",
-            })}
-          />
-          <HeaderLink
-            label="Background"
-            link={go.link("queries", undefined, undefined, undefined, undefined, {
-              lookup_provider: providerId,
-              lookup_timing: "background",
-            })}
-          />
-          <HeaderLink
-            label="View queries"
-            link={go.link("queries", undefined, undefined, undefined, undefined, { lookup_provider: providerId })}
-          />
-        </span>
+        <HeaderLink
+          label="View queries"
+          link={go.link("queries", undefined, undefined, undefined, undefined, { lookup_provider: providerId })}
+        />
       }
     >
       <p>

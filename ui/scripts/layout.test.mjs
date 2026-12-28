@@ -1235,7 +1235,6 @@ async function installLiveCoreStub(
     }
     if (apiPath === "/logs/totals" && req.method() === "GET") {
       return json(200, {
-        traced: data.logs.filter((l) => Boolean(l.has_trace)).length,
         ...data.logTotals,
         from: url.searchParams.get("from") ?? relativeIso(-1440),
         to: url.searchParams.get("to") ?? relativeIso(0),

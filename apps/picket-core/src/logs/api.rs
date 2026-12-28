@@ -184,7 +184,7 @@ async fn search(
     let store = s.logs.writer().store().clone();
     let retention = s.settings().retention.short_term.as_duration();
     let now = s.clock.now();
-    let bg = if q.filters.lookup_provider.is_some() || q.filters.lookup_timing.is_some() {
+    let bg = if q.filters.lookup_provider.is_some() {
         let q_bg = q.filters.clone();
         s.db.read(move |c| query::load_bg_traces(c, &q_bg, retention, now))
             .await
@@ -222,7 +222,7 @@ async fn totals(
     let mut q = q.filters;
     resolve_device_filters(&s, &mut q).await?;
     let now = s.clock.now();
-    let bg = if q.lookup_provider.is_some() || q.lookup_timing.is_some() {
+    let bg = if q.lookup_provider.is_some() {
         let q_bg = q.clone();
         s.db.read(move |c| query::load_bg_traces(c, &q_bg, retention, now))
             .await

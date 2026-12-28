@@ -298,28 +298,6 @@ fn parse_decisions(raw: Option<&str>) -> Result<Vec<LogDecision>> {
     Ok(out)
 }
 
-/// Lookup timing filter accepted by query-log search and totals endpoints.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LogLookupTiming {
-    /// Queries with at least one recorded inline lookup (`before_answer`).
-    Inline,
-    /// Queries with at least one recorded background lookup trace (`after_answer`).
-    Background,
-    /// Queries with no recorded inline lookup and no recorded background lookup trace.
-    None,
-}
-
-impl LogLookupTiming {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "inline" => Some(Self::Inline),
-            "background" => Some(Self::Background),
-            "none" => Some(Self::None),
-            _ => None,
-        }
-    }
-}
-
 /// The longest values the query-log filters take.
 const MAX_EDGE_ID: usize = 256;
 const MAX_SOURCE_ADDR: usize = 64;
@@ -327,7 +305,7 @@ const MAX_QNAME: usize = 253;
 /// Of a profile, bundle or lookup provider id.
 pub const MAX_ID: usize = 128;
 const MAX_DEVICE: usize = 256;
-/// The most values `profile`, `device` and `lookup_provider` take each; their descriptions state it.
+/// The most values `profile`, `device`, `network` and `lookup_provider` take each; their descriptions state it.
 const MAX_VALUES: usize = 32;
 /// The longest comma-separated list of ids.
 const MAX_IDS: usize = MAX_VALUES * (MAX_ID + 1) - 1;
@@ -369,6 +347,11 @@ pub struct LogFilters {
     /// Comma-separated profile ids, at most 32: the records of any of them.
     #[schemars(length(max = MAX_IDS))]
     pub profile: Option<String>,
+    /// Comma-separated controller's IDs of UniFi networks, at most 32: the records of queries that
+    /// arrived from any of them, as recorded. Without `edge`, on every gateway that uses the ID. One
+    /// that no controller lists (any more) isn't refused.
+    #[schemars(length(max = MAX_IDS))]
+    pub network: Option<String>,
     /// The deciding bundle.
     #[schemars(length(max = MAX_ID))]
     pub bundle: Option<String>,
@@ -380,10 +363,6 @@ pub struct LogFilters {
     /// any of them (inline or background trace).
     #[schemars(length(max = MAX_IDS))]
     pub lookup_provider: Option<String>,
-    /// Filter by recorded lookup timing: `inline` (`before_answer`), `background` (recorded
-    /// `after_answer` trace), or `none` (no recorded inline or background lookup).
-    #[schemars(extend("enum" = ["inline", "background", "none"]))]
-    pub lookup_timing: Option<String>,
 }
 
 impl LogFilters {
@@ -424,10 +403,10 @@ struct Filters {
     mode: String,
     decisions: Vec<LogDecision>,
     profiles: Vec<String>,
+    networks: Vec<String>,
     bundle: Option<String>,
     would_block: Option<String>,
     lookup_providers: Vec<String>,
-    lookup_timing: Option<LogLookupTiming>,
 }
 
 /// Matching background lookup trace keys (`edge\x1fboot\x1fseq`) grouped by partition hour.
@@ -453,7 +432,7 @@ fn has_bg_trace_row(core: &Connection, edge: &str, boot: &str, seq: i64) -> Resu
 }
 
 /// Loads matching background lookup trace keys from `core.db` for `q`, grouped by partition hour.
-/// Returns `Ok(None)` when the filter does not depend on background lookup traces.
+/// Returns `Ok(None)` without a `lookup_provider` filter.
 pub fn load_bg_traces(
     core: &Connection,
     q: &LogFilters,
@@ -461,27 +440,20 @@ pub fn load_bg_traces(
     now: Timestamp,
 ) -> Result<Option<BgTraceIndex>> {
     let f = Filters::of(q, retention, now)?;
-    let needs_bg = match f.lookup_timing {
-        Some(LogLookupTiming::Inline) => false,
-        Some(LogLookupTiming::Background | LogLookupTiming::None) => true,
-        None => !f.lookup_providers.is_empty(),
-    };
-    if !needs_bg {
+    if f.lookup_providers.is_empty() {
         return Ok(None);
     }
     let sql_from = crate::util::ts(&hour_start(&f.from));
     let sql_to = crate::util::ts(&(f.to.checked_add(SignedDuration::from_secs(1)).unwrap_or(f.to)));
     let mut args: Vec<Box<dyn rusqlite::ToSql>> =
         vec![Box::new(sql_from), Box::new(sql_to), Box::new(f.edge.clone())];
-    let provider = match f.lookup_providers.as_slice() {
-        [] => String::new(),
-        ids => format!(" AND provider IN ({})", places(ids, &mut args)),
-    };
+    let providers = places(&f.lookup_providers, &mut args);
     let mut st = core.prepare(&format!(
         "SELECT DISTINCT query_ts, edge || char(31) || boot || char(31) || seq
          FROM lookup_trace_queries
          WHERE query_ts >= ?1 AND query_ts < ?2
-           AND (?3 IS NULL OR edge = ?3){provider}"
+           AND (?3 IS NULL OR edge = ?3)
+           AND provider IN ({providers})"
     ))?;
     let mut by_hour: HashMap<Timestamp, Vec<String>> = HashMap::new();
     let mut rows = st.query(rusqlite::params_from_iter(args))?;
@@ -567,13 +539,6 @@ impl Filters {
         if !devices.is_empty() && exclude_device.is_some() {
             return Err(bad("send either device or exclude_device, not both"));
         }
-        let lookup_timing = match q.lookup_timing.as_deref() {
-            None => None,
-            Some(raw) => Some(
-                LogLookupTiming::parse(raw)
-                    .ok_or_else(|| bad("lookup_timing: inline, background or none"))?,
-            ),
-        };
         let from = time("from", &q.from)?;
         let f = Self {
             from: from.unwrap_or(oldest).max(oldest),
@@ -586,10 +551,10 @@ impl Filters {
             mode,
             decisions,
             profiles: list("profile", &q.profile, MAX_ID)?,
+            networks: list("network", &q.network, MAX_ID)?,
             bundle: short("bundle", &q.bundle, MAX_ID)?,
             would_block: short("would_block", &q.would_block, MAX_ID)?,
             lookup_providers: q.lookup_providers()?,
-            lookup_timing,
         };
         // Half-open `[from, to)`: an explicit range must not be empty or reversed, and one that
         // ends at or before the oldest record kept has nothing to read (decision 0070, A-1).
@@ -614,8 +579,7 @@ impl Filters {
     }
 
     /// The `WHERE` clause of these filters on partition `p` and its arguments; `None` when no
-    /// record of `p` can match (a would-block filter on a partition without would-blocks, or a
-    /// background-lookup filter on an hour with no recorded background traces).
+    /// record of `p` can match (a would-block filter on a partition without would-blocks).
     fn clause(
         &self,
         p: &super::partition::Partition,
@@ -674,6 +638,7 @@ impl Filters {
         let decisions: Vec<String> = self.decisions.iter().map(|d| d.as_str().to_owned()).collect();
         any_of(&format!("{wide}e.decision"), &decisions, &mut add, &mut clause);
         any_of("e.profile", &self.profiles, &mut add, &mut clause);
+        any_of("e.network", &self.networks, &mut add, &mut clause);
         if let Some(b) = &self.bundle {
             add(
                 &format!(" AND {wide}e.bundle = ?"),
@@ -688,12 +653,12 @@ impl Filters {
                 &mut clause,
             );
         }
-        if !self.append_lookup_clause(p, hour, bg, &mut clause, &mut args) {
-            return None;
-        }
+        self.append_lookup_clause(p, hour, bg, &mut clause, &mut args);
         Some((clause, args))
     }
 
+    /// Adds the condition that one of the lookup providers decided or checked the record, inline or
+    /// in the background.
     fn append_lookup_clause(
         &self,
         p: &super::partition::Partition,
@@ -701,64 +666,27 @@ impl Filters {
         bg: Option<&BgTraceIndex>,
         clause: &mut String,
         args: &mut Vec<Box<dyn rusqlite::ToSql>>,
-    ) -> bool {
-        if self.lookup_providers.is_empty() && self.lookup_timing.is_none() {
-            return true;
+    ) {
+        if self.lookup_providers.is_empty() {
+            return;
         }
-        let bg_keys = bg.and_then(|idx| idx.keys_for(hour));
-        let trace_sql = record::trace_present_sql(p, "events");
-        let inline_sql = match self.lookup_providers.as_slice() {
-            ids @ [_, ..] => {
-                let places = places(ids, args);
-                // Never NULL, as `lookup_timing=none` negates it: no provider reads as an empty id.
-                // One id is compared with `IS`, which is a few percent faster.
-                let is_named = |provider: &str| match ids {
-                    [_] => format!("{provider} IS {places}"),
-                    _ => format!("coalesce({provider}, '') IN ({places})"),
-                };
-                format!(
-                    "((e.reason_json IS NOT NULL AND json_valid(e.reason_json) AND {}) \
-                     OR (e.lookups_json IS NOT NULL AND json_valid(e.lookups_json) AND json_type(e.lookups_json) = 'array' \
-                         AND EXISTS (SELECT 1 FROM json_each(e.lookups_json) j WHERE {})))",
-                    is_named("json_extract(e.reason_json, '$.provider')"),
-                    is_named("json_extract(j.value, '$.provider')"),
-                )
-            }
-            [] => String::from(
-                "((e.reason_json IS NOT NULL AND json_valid(e.reason_json) AND json_extract(e.reason_json, '$.provider') IS NOT NULL) \
-                 OR (e.lookups_json IS NOT NULL AND json_valid(e.lookups_json) AND json_type(e.lookups_json) = 'array' \
-                     AND coalesce(json_array_length(e.lookups_json), 0) > 0))",
-            ),
-        };
-        let push_bg = |args: &mut Vec<Box<dyn rusqlite::ToSql>>| -> Option<String> {
-            let keys = bg_keys?;
-            let json = serde_json::to_string(keys).ok()?;
-            args.push(Box::new(json));
-            let n = args.len();
-            Some(format!(
-                "({trace_sql} AND (e.edge_id || char(31) || e.boot || char(31) || e.seq) IN (SELECT value FROM json_each(?{n})))"
-            ))
-        };
-        match self.lookup_timing {
-            None => match push_bg(args) {
-                Some(bg_sql) => clause.push_str(&format!(" AND ({inline_sql} OR {bg_sql})")),
-                None => clause.push_str(&format!(" AND {inline_sql}")),
-            },
-            Some(LogLookupTiming::Inline) => clause.push_str(&format!(" AND {inline_sql}")),
-            Some(LogLookupTiming::Background) => {
-                let Some(bg_sql) = push_bg(args) else {
-                    return false;
-                };
-                clause.push_str(&format!(" AND {bg_sql}"));
-            }
-            Some(LogLookupTiming::None) => {
-                clause.push_str(&format!(" AND NOT {inline_sql}"));
-                if let Some(bg_sql) = push_bg(args) {
-                    clause.push_str(&format!(" AND NOT {bg_sql}"));
-                }
-            }
+        let ids = places(&self.lookup_providers, args);
+        clause.push_str(&format!(
+            " AND ((e.reason_json IS NOT NULL AND json_valid(e.reason_json) AND json_extract(e.reason_json, '$.provider') IN ({ids})) \
+             OR (e.lookups_json IS NOT NULL AND json_valid(e.lookups_json) AND json_type(e.lookups_json) = 'array' \
+                 AND EXISTS (SELECT 1 FROM json_each(e.lookups_json) j WHERE json_extract(j.value, '$.provider') IN ({ids})))"
+        ));
+        if let Some(keys) = bg.and_then(|idx| idx.keys_for(hour))
+            && let Ok(keys) = serde_json::to_string(keys)
+        {
+            args.push(Box::new(keys));
+            clause.push_str(&format!(
+                " OR ({} AND (e.edge_id || char(31) || e.boot || char(31) || e.seq) IN (SELECT value FROM json_each(?{})))",
+                record::trace_present_sql(p, "events"),
+                args.len()
+            ));
         }
-        true
+        clause.push(')');
     }
 }
 
@@ -779,9 +707,6 @@ pub struct MostOf {
 #[derive(Clone, Debug, Default, Serialize, JsonSchema)]
 pub struct LogTotals {
     pub total: u64,
-    /// Matched records that retained an edge request trace (`has_trace`). Helps distinguish a
-    /// traced absence of lookups from queries without trace evidence.
-    pub traced: u64,
     /// Every decision is present.
     pub by_decision: BTreeMap<String, u64>,
     /// False when the range spans more than 74 hourly partitions (the default 72 h retention's,
@@ -842,7 +767,6 @@ pub fn totals_with_bg(
         .map(|d| (d.as_str().to_string(), 0))
         .collect();
     let mut total = 0u64;
-    let mut traced = 0u64;
     // An hour starting at `to` holds no record of the range: it takes no partition's place.
     let hours: Vec<Timestamp> = partitions_between(store, f.from, f.to)?
         .into_iter()
@@ -870,23 +794,20 @@ pub fn totals_with_bg(
         let Some((clause, args)) = f.clause(&p, &hour, bg) else {
             continue;
         };
-        let trace_sql = record::trace_present_sql(&p, "events");
         let refs: Vec<&dyn rusqlite::ToSql> = args.iter().map(|b| b.as_ref()).collect();
         // Not `AS step`: GROUP BY would take the column of that name, the rule step.
         let mut st = p.conn.prepare(&format!(
-            "SELECT e.decision, count(*), sum(CASE WHEN {trace_sql} THEN 1 ELSE 0 END), CAST(strftime('%s', substr(e.ts, 1, 19)) AS INTEGER) / {step_s} AS time_step
+            "SELECT e.decision, count(*), CAST(strftime('%s', substr(e.ts, 1, 19)) AS INTEGER) / {step_s} AS time_step
              FROM events e {clause} GROUP BY e.decision, time_step"
         ))?;
         let mut rows = st.query(refs.as_slice())?;
         while let Some(r) = rows.next()? {
             let d: Option<String> = r.get(0)?;
             let n = crate::util::nonneg(r.get(1)?);
-            let tr = crate::util::nonneg(r.get::<_, Option<i64>>(2)?.unwrap_or(0));
             total += n;
-            traced += tr;
             if let Some(d) = d {
                 *by.entry(d.clone()).or_default() += n;
-                *steps.entry((d, r.get(3)?)).or_default() += n;
+                *steps.entry((d, r.get(2)?)).or_default() += n;
             }
         }
         if let Some([names, blocked, devices, profiles]) = &tmp {
@@ -935,7 +856,6 @@ pub fn totals_with_bg(
     };
     Ok(LogTotals {
         total,
-        traced,
         by_decision: by,
         complete,
         from: crate::util::ts(&from),
@@ -4574,8 +4494,8 @@ mod totals_tests {
         }
     }
 
-    /// `profile`, `device` and `lookup_provider` take several values: any of them matches, and the
-    /// filters still narrow each other. The pages and the totals hold the same records.
+    /// `profile`, `device`, `network` and `lookup_provider` take several values: any of them matches,
+    /// and the filters still narrow each other. The pages and the totals hold the same records.
     #[test]
     fn list_filters_match_any_of_their_values() {
         let d = tempfile::tempdir().unwrap();
@@ -4586,28 +4506,43 @@ mod totals_tests {
         let by = |p: &str| format!(r#"{{"stage":"lookup","provider":"{p}"}}"#);
         let checked = |p: &str| format!(r#"[{{"provider":"other"}},{{"provider":"{p}"}}]"#);
         let rows = [
-            ("kids", Some("d1"), "block", Some(by("lp-a")), None),
-            ("guests", Some("d2"), "allow", None, Some(checked("lp-b"))),
+            ("kids", Some("d1"), "block", Some(by("lp-a")), None, Some("n1")),
+            (
+                "guests",
+                Some("d2"),
+                "allow",
+                None,
+                Some(checked("lp-b")),
+                Some("n2"),
+            ),
             (
                 "adults",
                 Some("d3"),
                 "block",
                 Some(r#"{"stage":"default"}"#.into()),
                 None,
+                Some("n1"),
             ),
-            ("kids", None, "allow", None, None),
-            ("guests", Some("d1"), "block", None, Some(checked("lp-c"))),
+            ("kids", None, "allow", None, None, None),
+            (
+                "guests",
+                Some("d1"),
+                "block",
+                None,
+                Some(checked("lp-c")),
+                Some("n3"),
+            ),
         ];
         // The same five records in two hours.
         for (h, hour) in [now - SignedDuration::from_hours(1), now].into_iter().enumerate() {
             let p = store.open(&hour, true).unwrap().unwrap();
-            for (i, (profile, device, decision, reason, lookups)) in rows.iter().enumerate() {
+            for (i, (profile, device, decision, reason, lookups, network)) in rows.iter().enumerate() {
                 let ts = crate::util::ts(&(hour + SignedDuration::from_secs(10 * (i as i64 + 1))));
                 p.conn
                     .execute(
-                        "INSERT INTO events(edge_id, boot, seq, ts, qname, profile, device, decision, reason_json, lookups_json)
-                         VALUES ('e', 'b', ?1, ?2, 'a.example', ?3, ?4, ?5, ?6, ?7)",
-                        params![h * 10 + i + 1, ts, profile, device, decision, reason, lookups],
+                        "INSERT INTO events(edge_id, boot, seq, ts, qname, profile, device, decision, reason_json, lookups_json, network)
+                         VALUES ('e', 'b', ?1, ?2, 'a.example', ?3, ?4, ?5, ?6, ?7, ?8)",
+                        params![h * 10 + i + 1, ts, profile, device, decision, reason, lookups, network],
                     )
                     .unwrap();
             }
@@ -4697,28 +4632,18 @@ mod totals_tests {
             ),
             (
                 LogFilters {
-                    lookup_provider: some("lp-a,lp-b"),
-                    lookup_timing: some("inline"),
+                    network: some("n1,n2"),
                     ..none()
                 },
-                vec![12, 11, 2, 1],
+                vec![13, 12, 11, 3, 2, 1],
             ),
             (
                 LogFilters {
-                    lookup_provider: some("lp-a"),
-                    lookup_timing: some("none"),
+                    network: some("n1"),
+                    profile: some("guests,adults"),
                     ..none()
                 },
-                vec![15, 14, 13, 12, 5, 4, 3, 2],
-            ),
-            // A record whose reason names no provider was checked by neither.
-            (
-                LogFilters {
-                    lookup_provider: some("lp-a,lp-b"),
-                    lookup_timing: some("none"),
-                    ..none()
-                },
-                vec![15, 14, 13, 5, 4, 3],
+                vec![13, 3],
             ),
         ];
         for (filters, expected) in cases {
@@ -4825,7 +4750,11 @@ mod totals_tests {
                     ..LogFilters::default()
                 },
                 LogFilters {
-                    lookup_provider: v,
+                    lookup_provider: v.clone(),
+                    ..LogFilters::default()
+                },
+                LogFilters {
+                    network: v,
                     ..LogFilters::default()
                 },
             ]

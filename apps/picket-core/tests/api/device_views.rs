@@ -652,3 +652,71 @@ async fn clients_only_leaves_out_equipment_before_counting_and_paging() {
         "{v}"
     );
 }
+
+/// `network=` finds the records of any of the networks named, as the edge recorded them: also one no
+/// controller lists, and on every gateway that uses the ID, unless `edge` names one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queries_are_filtered_by_their_networks() {
+    let c = core().await;
+    let e1 = FakeEdge::registered(&c, "e1").await;
+    let e2 = FakeEdge::registered(&c, "e2").await;
+    let on = |seq: u64, name: &str, network: Option<&str>, profile: &str| {
+        let mut r = q_rec(seq, name, "192.0.2.10", None, profile);
+        r["network"] = json!(network);
+        r
+    };
+    post(
+        &e1,
+        &[
+            on(1, "lan.example", Some("net-lan"), "kids"),
+            on(2, "vpn.example", Some("net-vpn"), "adults"),
+            on(3, "gone.example", Some("net-deleted"), "kids"),
+            on(4, "none.example", None, "kids"),
+        ],
+    )
+    .await;
+    post(&e2, &[on(1, "other.example", Some("net-lan"), "adults")]).await;
+    let at_e1 = format!("network=net-lan&edge={}", e1.id);
+    for (query, expected) in [
+        ("network=net-vpn", vec!["vpn.example"]),
+        ("network=net-deleted", vec!["gone.example"]),
+        ("network=net-unknown", vec![]),
+        ("network=net-lan", vec!["lan.example", "other.example"]),
+        (at_e1.as_str(), vec!["lan.example"]),
+        ("network=net-vpn,net-deleted", vec!["gone.example", "vpn.example"]),
+        (
+            "network=net-lan,net-vpn&profile=adults",
+            vec!["other.example", "vpn.example"],
+        ),
+        (
+            "network=",
+            vec![
+                "gone.example",
+                "lan.example",
+                "none.example",
+                "other.example",
+                "vpn.example",
+            ],
+        ),
+    ] {
+        let (st, v) = get(&c, &format!("/logs?{query}")).await;
+        assert_eq!(st, StatusCode::OK, "{query}: {v}");
+        let mut names: Vec<&str> = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["qname"].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, expected, "{query}");
+        let (_, v) = get(&c, &format!("/logs/totals?{query}")).await;
+        assert_eq!(v["total"], expected.len(), "{query}: {v}");
+    }
+    let too_many = vec!["net-lan"; 33].join(",");
+    for bad in ["net-lan,", &too_many, &"x".repeat(129)] {
+        for path in ["/logs", "/logs/totals"] {
+            let (st, v) = get(&c, &format!("{path}?network={bad}")).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{path}?network={bad}: {v}");
+        }
+    }
+}
