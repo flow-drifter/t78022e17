@@ -312,7 +312,7 @@ function LiveStorageRow({
   } else if (diskAlert.openAlert) {
     summary = (
       <State attention tone={diskAlert.openAlert.severity === "critical" ? "red" : "amber"}>
-        {freeText} free · Low disk
+        {coreResources && `${freeText} free · `}Low disk
       </State>
     );
   } else if (!coreResources) {
@@ -349,7 +349,7 @@ function LiveStorageRow({
       )}
       {metricsError && !coreResources ? (
         <p className="amber">Storage metrics are unavailable for this range.</p>
-      ) : !coreResources && thresholdPending ? (
+      ) : !coreResources ? (
         <Loading>Loading storage metrics…</Loading>
       ) : (
         <FactList rows={rows} />
