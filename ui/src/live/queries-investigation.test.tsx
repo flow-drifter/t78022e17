@@ -1619,7 +1619,7 @@ describe("Queries export cancellation, partial reporting, and click-time stabili
 });
 
 describe("Queries gateway-disambiguated devices, single-choice fields, and trial-only filter (#1245)", () => {
-  it("preserves gateway identity for colliding device IDs, distinguishes single-choice controls, and limits Trials to active trials", async () => {
+  it("preserves gateway identity for colliding device IDs, takes several devices and one trial, and limits Trials to active trials", async () => {
     const saveSpy = vi.spyOn(http, "saveBlob").mockImplementation(() => undefined);
     const api = mockApi(
       baseRoutes([
@@ -1651,9 +1651,8 @@ describe("Queries gateway-disambiguated devices, single-choice fields, and trial
 
     fireEvent.click(screen.getByRole("button", { name: /^Filter/i }));
     const deviceGroup = await screen.findByLabelText("Filter by device");
-    expect(within(deviceGroup).getByText("Choose one")).toBeInTheDocument();
-    expect(deviceGroup.querySelector(".single-check")).not.toBeNull();
-    expect(deviceGroup.querySelector(".multi-check")).toBeNull();
+    expect(within(deviceGroup).queryByText("Choose one")).toBeNull();
+    expect(deviceGroup.querySelector(".multi-check")).not.toBeNull();
 
     // Same-device duplicate on e-home is deduplicated, while colliding dev-shared on both gateways stays distinct.
     expect(within(deviceGroup).getAllByRole("button", { name: "Apple TV (Home gateway)" })).toHaveLength(1);
@@ -1725,7 +1724,7 @@ describe("Queries gateway-disambiguated devices, single-choice fields, and trial
       expect(p.get("device")).toBeNull();
     });
 
-    // Switching from an explicit gateway to a device on another gateway updates edge consistently.
+    // One request names one gateway. A device whose ID another gateway uses too can't stay beside one of another gateway.
     fireEvent.click(screen.getByRole("button", { name: /^Filter/i }));
     const deviceGroup2 = await screen.findByLabelText("Filter by device");
     fireEvent.click(within(deviceGroup2).getByRole("button", { name: "Conference TV (Office gateway)" }));
@@ -1733,17 +1732,29 @@ describe("Queries gateway-disambiguated devices, single-choice fields, and trial
     fireEvent.click(within(deviceGroup2).getByRole("button", { name: "Family tablet" }));
     await waitFor(() => {
       const p = new URLSearchParams(window.location.search);
-      expect(p.get("edge")).toBe("e-home");
-      expect(p.get("device")).toBe("dev-tablet");
-    });
-
-    // Clearing Gateway while an unambiguous device is active keeps the unambiguous device.
-    fireEvent.click(screen.getAllByRole("button", { name: /Clear gateway filter Home gateway/i })[0]!);
-    await waitFor(() => {
-      const p = new URLSearchParams(window.location.search);
       expect(p.get("edge")).toBeNull();
       expect(p.get("device")).toBe("dev-tablet");
     });
+
+    // Several profiles go to Core as one list, and each has a chip of its own.
+    const values = (name: string) => new URLSearchParams(window.location.search).get(name);
+    fireEvent.click(screen.getByRole("button", { name: /^Profiles/ }));
+    const profiles = within(await screen.findByLabelText("Filter by profile")).getAllByRole("button").slice(1, 3);
+    for (const option of profiles) fireEvent.click(option);
+    await waitFor(() => expect(values("profile")?.split(",")).toHaveLength(2));
+    const both = values("profile");
+    await waitFor(() => expect(api.calls.some((c) => c.path === "/logs" && c.query.get("profile") === both)).toBe(true));
+    const chips = screen.getAllByRole("button", { name: /Clear profile filter/ });
+    expect(chips).toHaveLength(2);
+    fireEvent.click(chips[0]!);
+    await waitFor(() => expect(values("profile")).toBe(both?.split(",")[1]));
+
+    // The gateway is a choice of its own, and ends what was chosen on another one.
+    fireEvent.click(screen.getByRole("button", { name: /^Filter/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Gateways/ }));
+    fireEvent.click(within(await screen.findByLabelText("Filter by gateway")).getByRole("button", { name: "Office gateway" }));
+    await waitFor(() => expect(values("edge")).toBe("e-office"));
+    expect(values("device")).toBeNull();
   });
 
   it("supports retained ended-trial links and missing device inventory fallbacks", async () => {

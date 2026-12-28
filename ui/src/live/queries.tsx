@@ -9,6 +9,7 @@ import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import { session, type SessionMark } from "@/api/session";
 import type {
+  EdgeView,
   BundleDef,
   KnownDevice,
   LogRecord,
@@ -17,6 +18,7 @@ import type {
   ProfileDef,
 } from "@/api/types";
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
+import { isIpAddress } from "@/lib/ip";
 import { escapeControl } from "@/lib/text";
 import { ChartBars, expiredChartPoints, type ChartPart, type ChartPoint } from "../../console/charts";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
@@ -98,6 +100,22 @@ interface FollowFailure {
 interface PartialExportNotice {
   exportedCount: number;
   nextCursor: string;
+}
+
+/** Core reads at most this many values of one filter. */
+const MAX_FILTER_VALUES = 32;
+
+/** The values of a filter that takes several, as the address and the API write them. */
+function filterValues(raw: string): string[] {
+  return [...new Set(raw.split(",").filter(Boolean))];
+}
+
+/** Adds or takes out one value. An empty `id` is "All". */
+function toggledValues(raw: string, id: string): string | undefined {
+  if (!id) return undefined;
+  const values = filterValues(raw);
+  const next = values.includes(id) ? values.filter((v) => v !== id) : [...values, id];
+  return next.join(",") || undefined;
 }
 
 interface LiveQueryFilters {
@@ -571,8 +589,9 @@ function namedFilterOption(
 function collectFilterOptions<T>(
   items: readonly T[] | undefined,
   toOption: (item: T) => FilterGroup["options"][number] | null,
-  activeId: string,
-  activeFallback?: FilterGroup["options"][number],
+  activeIds: readonly string[],
+  /** How a value shows that is chosen but not among the items, such as one from an old link. */
+  fallback: (id: string) => FilterGroup["options"][number] = (id) => ({ id, text: id, label: escapeControl(id) }),
 ): FilterGroup["options"] {
   const options: FilterGroup["options"] = [];
   const seen = new Set<string>();
@@ -582,10 +601,27 @@ function collectFilterOptions<T>(
     seen.add(option.id);
     options.push(option);
   }
-  if (activeId && !seen.has(activeId)) {
-    options.push(activeFallback ?? { id: activeId, text: activeId, label: escapeControl(activeId) });
-  }
+  for (const id of activeIds) if (!seen.has(id)) options.push(fallback(id));
   return options;
+}
+
+const CLIENTS_ONLY = "clients-only:";
+
+/** What a gateway's page shows as client traffic: everything but what the gateway itself asks. */
+function clientsOnlyOption(
+  edge: EdgeView,
+  severalGateways: boolean,
+  edgeMap: ReadonlyMap<string, string>,
+): FilterGroup["options"] {
+  if (!edge.id || !edge.gateway_id) return [];
+  const name = edgeMap.get(edge.id) ?? escapeControl(edge.id);
+  return [
+    {
+      id: CLIENTS_ONLY + edge.gateway_id,
+      text: `clients only without gateway ${edge.name ?? ""}`,
+      label: severalGateways ? `Clients of ${name} only` : "Clients only, not the gateway itself",
+    },
+  ];
 }
 
 function buildFilterGroups(params: {
@@ -594,11 +630,12 @@ function buildFilterGroups(params: {
   profiles: ProfileDef[] | undefined;
   lookups: LookupProviderDef[] | undefined;
   bundles: BundleDef[] | undefined;
-  activeDeviceKey: string;
-  activeDevice: string;
+  edges: readonly EdgeView[] | undefined;
+  activeDeviceKeys: readonly string[];
+  excludeDevice: string;
   activeEdge: string;
-  activeProfile: string;
-  activeLookup: string;
+  activeProfiles: readonly string[];
+  activeLookups: readonly string[];
   activeTrial: string;
 }): FilterGroup[] {
   const activeTrialIds = collectActiveTrialIds(params.profiles, params.bundles);
@@ -606,29 +643,25 @@ function buildFilterGroups(params: {
   const activeBundle = params.activeTrial
     ? (params.bundles ?? []).find((b) => b.id === params.activeTrial)
     : undefined;
-  const endedTrialFallback = params.activeTrial
-    ? {
-        id: params.activeTrial,
-        text: `${activeBundle?.name ?? ""} ${params.activeTrial}`,
-        label: `${escapeControl(activeBundle?.name || params.activeTrial)} (ended)`,
-      }
-    : undefined;
-
-  const activeDeviceFallback = params.activeDeviceKey
-    ? {
-        id: params.activeDeviceKey,
-        text: `${params.activeDevice} ${params.activeEdge}`.trim(),
-        label: params.activeEdge
-          ? `${escapeControl(params.activeDevice)} (${params.edgeMap.get(params.activeEdge) ?? escapeControl(params.activeEdge)})`
-          : escapeControl(params.activeDevice),
-      }
-    : undefined;
+  const endedTrial = (id: string) => ({
+    id,
+    text: `${activeBundle?.name ?? ""} ${id}`,
+    label: `${escapeControl(activeBundle?.name || id)} (ended)`,
+  });
+  const unlistedDevice = (key: string) => {
+    const { edge, id } = decodeDeviceOptionId(key);
+    const at = edge ? ` (${params.edgeMap.get(edge) ?? escapeControl(edge)})` : "";
+    return { id: key, text: `${id} ${edge ?? ""}`.trim(), label: escapeControl(id) + at };
+  };
+  const edges = params.edges ?? [];
+  const severalGateways = edges.length > 1;
 
   return [
     {
       kind: "device",
-      mode: "single",
-      options: collectFilterOptions(
+      options: [
+        ...edges.flatMap((e) => clientsOnlyOption(e, severalGateways, params.edgeMap)),
+        ...collectFilterOptions(
         params.deviceIndex.deduped,
         (d) => {
           const optId = encodeDeviceOptionId(d.edge, d.id);
@@ -640,29 +673,42 @@ function buildFilterGroups(params: {
             label,
           };
         },
-        params.activeDeviceKey,
-        activeDeviceFallback,
-      ),
+        params.activeDeviceKeys,
+        unlistedDevice,
+        ),
+      ],
     },
+    // With one gateway there is nothing to choose.
+    ...(severalGateways
+      ? [
+          {
+            kind: "gateway" as const,
+            mode: "single" as const,
+            options: collectFilterOptions(
+              params.edges,
+              (e) => namedFilterOption(e.id ?? undefined, e.name),
+              params.activeEdge ? [params.activeEdge] : [],
+            ),
+          },
+        ]
+      : []),
     {
       kind: "profile",
-      mode: "single",
       options: collectFilterOptions(
         params.profiles,
         (p) => {
           const option = namedFilterOption(p.id, p.name);
           return option && { ...option, label: <ProfileLabel profile={p} /> };
         },
-        params.activeProfile,
+        params.activeProfiles,
       ),
     },
     {
       kind: "lookup",
-      mode: "single",
       options: collectFilterOptions(
         params.lookups,
         (p) => namedFilterOption(p.id, p.name, p.module),
-        params.activeLookup,
+        params.activeLookups,
       ),
     },
     {
@@ -671,8 +717,8 @@ function buildFilterGroups(params: {
       options: collectFilterOptions(
         trialBundles,
         (b) => namedFilterOption(b.id, b.name),
-        params.activeTrial,
-        endedTrialFallback,
+        params.activeTrial ? [params.activeTrial] : [],
+        endedTrial,
       ),
     },
   ];
@@ -752,6 +798,7 @@ function buildActiveChips(params: {
   qname: string;
   match: MatchMode;
   flagged: ReadonlySet<string>;
+  gatewayIds: ReadonlySet<string>;
   deviceIndex: DeviceInventoryIndex;
   profileLabelById: ReadonlyMap<string, string>;
   lookupLabelById: ReadonlyMap<string, string>;
@@ -759,34 +806,38 @@ function buildActiveChips(params: {
   edgeLabelById: ReadonlyMap<string, string>;
   onPatch: (patch: Partial<LiveFilters>, clearSearch?: boolean) => void;
 }): { popoverScopeChips: FilterChipItem[]; allChips: FilterChipItem[] } {
-  const deviceChip = params.device
-    ? (() => {
-        const name = resolveDeviceChipLabel(params.device, params.edge, params.deviceIndex);
-        return {
-          key: `device:${params.edge}:${params.device}`,
-          label: `Device: ${name}`,
-          ariaLabel: `Clear device filter ${name}`,
-          onClear: () => params.onPatch({ device: undefined }),
-        };
-      })()
-    : null;
-
-  const profileChip = makeNamedChip(params.profile, params.profileLabelById, {
-    keyPrefix: "profile",
-    labelPrefix: "Profile",
-    ariaPrefix: "profile",
-    clear: () => params.onPatch({ profile: undefined }),
+  // One chip for each value, so that each can go on its own.
+  const deviceChips = filterValues(params.device).map((id) => {
+    const name = resolveDeviceChipLabel(id, params.edge, params.deviceIndex);
+    return {
+      key: `device:${params.edge}:${id}`,
+      label: `Device: ${name}`,
+      ariaLabel: `Clear device filter ${name}`,
+      onClear: () => params.onPatch({ device: toggledValues(params.device, id) }),
+    };
   });
-
-  const primaryCandidates = [
-    deviceChip,
-    profileChip && { ...profileChip, label: <>Profile: <ProfileName id={params.profile} /></> },
-    makeNamedChip(params.lookupProvider, params.lookupLabelById, {
+  const profileChips = filterValues(params.profile).map((id) => {
+    const chip = makeNamedChip(id, params.profileLabelById, {
+      keyPrefix: "profile",
+      labelPrefix: "Profile",
+      ariaPrefix: "profile",
+      clear: () => params.onPatch({ profile: toggledValues(params.profile, id) }),
+    });
+    return chip && { ...chip, label: <>Profile: <ProfileName id={id} /></> };
+  });
+  const lookupChips = filterValues(params.lookupProvider).map((id) =>
+    makeNamedChip(id, params.lookupLabelById, {
       keyPrefix: "lookup",
       labelPrefix: "Lookup",
       ariaPrefix: "lookup",
-      clear: () => params.onPatch({ lookup_provider: undefined }),
+      clear: () => params.onPatch({ lookup_provider: toggledValues(params.lookupProvider, id) }),
     }),
+  );
+
+  const primaryCandidates: (FilterChipItem | null)[] = [
+    ...deviceChips,
+    ...profileChips,
+    ...lookupChips,
     makeNamedChip(params.wouldBlock, params.bundleLabelById, {
       keyPrefix: "trial",
       labelPrefix: "Trial",
@@ -798,7 +849,7 @@ function buildActiveChips(params: {
   const escapedSource = params.sourceAddr.trim() ? escapeControl(params.sourceAddr.trim()) : "";
   const clearGatewayPatch = (): Partial<LiveFilters> => ({
     edge: undefined,
-    ...(params.device && params.deviceIndex.ambiguousIds.has(params.device) ? { device: undefined } : {}),
+    ...(filterValues(params.device).some((id) => params.deviceIndex.ambiguousIds.has(id)) ? { device: undefined } : {}),
     ...(params.excludeDevice && params.deviceIndex.ambiguousIds.has(params.excludeDevice)
       ? { exclude_device: undefined }
       : {}),
@@ -807,31 +858,37 @@ function buildActiveChips(params: {
     !params.device && params.excludeDevice
       ? (() => {
           const name = resolveDeviceChipLabel(params.excludeDevice, params.edge, params.deviceIndex);
+          const gateway = params.gatewayIds.has(params.excludeDevice);
           return {
             key: `exclude_device:${params.edge}:${params.excludeDevice}`,
-            label: `Excluding device: ${name}`,
+            label: gateway ? "Clients only" : `Excluding device: ${name}`,
             ariaLabel: `Clear excluded device filter ${name}`,
             onClear: () => params.onPatch({ exclude_device: undefined }),
           };
         })()
       : null;
 
+  const edgeChip = makeNamedChip(params.edge, params.edgeLabelById, {
+    keyPrefix: "edge",
+    labelPrefix: "Gateway",
+    ariaPrefix: "gateway",
+    clear: () => params.onPatch(clearGatewayPatch()),
+  });
+  const sourceChip = escapedSource
+    ? {
+        key: `source_addr:${escapedSource}`,
+        label: `Source IP: ${escapedSource}`,
+        ariaLabel: `Clear source address filter ${escapedSource}`,
+        onClear: () => params.onPatch({ source_addr: undefined }),
+      }
+    : null;
+  // The panel repeats what is set but has no control of its own there.
+  const gatewayTab = params.edgeLabelById.size > 1;
+  primaryCandidates.push(gatewayTab ? edgeChip : null, excludeDeviceChip, params.qname.trim() ? null : sourceChip);
+
   const popoverCandidates: (FilterChipItem | null)[] = [
-    makeNamedChip(params.edge, params.edgeLabelById, {
-      keyPrefix: "edge",
-      labelPrefix: "Gateway",
-      ariaPrefix: "gateway",
-      clear: () => params.onPatch(clearGatewayPatch()),
-    }),
-    excludeDeviceChip,
-    escapedSource
-      ? {
-          key: `source_addr:${escapedSource}`,
-          label: `Source IP: ${escapedSource}`,
-          ariaLabel: `Clear source address filter ${escapedSource}`,
-          onClear: () => params.onPatch({ source_addr: undefined }),
-        }
-      : null,
+    gatewayTab ? null : edgeChip,
+    params.qname.trim() ? sourceChip : null,
     makeNamedChip(params.bundle, params.bundleLabelById, {
       keyPrefix: "bundle",
       labelPrefix: "Bundle",
@@ -1060,29 +1117,44 @@ function QueriesNotices({
   );
 }
 
-function buildDeviceFilterPatch(
-  id: string,
-  activeDeviceKey: string,
-  edge: string,
-  ambiguousIds: ReadonlySet<string>,
-): Partial<LiveFilters> {
-  if (!id || id === activeDeviceKey) {
-    return { device: undefined };
+function buildDeviceFilterPatch(params: {
+  id: string;
+  device: string;
+  excludeDevice: string;
+  edge: string;
+  severalGateways: boolean;
+  edgeOfGateway: ReadonlyMap<string, string>;
+  ambiguousIds: ReadonlySet<string>;
+}): Partial<LiveFilters> {
+  const { id, device, edge, ambiguousIds } = params;
+  if (!id) return { device: undefined, exclude_device: undefined };
+  if (id.startsWith(CLIENTS_ONLY)) {
+    const gateway = id.slice(CLIENTS_ONLY.length);
+    if (gateway === params.excludeDevice) return { exclude_device: undefined };
+    const scope = params.severalGateways ? { edge: params.edgeOfGateway.get(gateway) } : {};
+    return { device: undefined, exclude_device: gateway, ...scope };
   }
-  const decoded = decodeDeviceOptionId(id);
-  const needsEdge = Boolean(decoded.edge) && (ambiguousIds.has(decoded.id) || (Boolean(edge) && edge !== decoded.edge));
-  return {
-    device: decoded.id,
-    exclude_device: undefined,
-    ...(needsEdge && decoded.edge ? { edge: decoded.edge } : {}),
-  };
+  const chosen = decodeDeviceOptionId(id);
+  const next = toggledValues(device, chosen.id);
+  const removed = filterValues(device).includes(chosen.id);
+  const patch = { device: next, exclude_device: undefined };
+  if (removed || !chosen.edge) return patch;
+  // An ID that two gateways use means a device only together with its gateway, and a request names one gateway.
+  if (ambiguousIds.has(chosen.id)) return edge === chosen.edge ? patch : { ...patch, device: chosen.id, edge: chosen.edge };
+  if (!edge || edge === chosen.edge) return patch;
+  const others = filterValues(device);
+  return others.some((other) => ambiguousIds.has(other))
+    ? { ...patch, device: chosen.id, edge: undefined }
+    : { ...patch, edge: undefined };
 }
 
 function buildPopoverFilterPatch(params: {
   kind: FilterKind;
   id: string;
-  activeDeviceKey: string;
+  device: string;
+  excludeDevice: string;
   edge: string;
+  edges: readonly EdgeView[] | undefined;
   ambiguousIds: ReadonlySet<string>;
   profile: string;
   lookupProvider: string;
@@ -1090,11 +1162,18 @@ function buildPopoverFilterPatch(params: {
 }): Partial<LiveFilters> | null {
   switch (params.kind) {
     case "device":
-      return buildDeviceFilterPatch(params.id, params.activeDeviceKey, params.edge, params.ambiguousIds);
+      return buildDeviceFilterPatch({
+        ...params,
+        severalGateways: (params.edges?.length ?? 0) > 1,
+        edgeOfGateway: new Map((params.edges ?? []).map((e) => [e.gateway_id ?? "", e.id ?? ""])),
+      });
+    case "gateway":
+      // Devices were chosen on the gateway there was.
+      return { edge: !params.id || params.id === params.edge ? undefined : params.id, device: undefined, exclude_device: undefined };
     case "profile":
-      return { profile: !params.id || params.id === params.profile ? undefined : params.id };
+      return { profile: toggledValues(params.profile, params.id) };
     case "lookup":
-      return { lookup_provider: !params.id || params.id === params.lookupProvider ? undefined : params.id };
+      return { lookup_provider: toggledValues(params.lookupProvider, params.id) };
     case "trial":
       return { would_block: !params.id || params.id === params.wouldBlock ? undefined : params.id };
     default:
@@ -1340,8 +1419,8 @@ function QueriesToolbar({
   popoverSelected,
   onPopoverChange,
   onClearPopover,
-  qname,
-  onQnameChange,
+  text,
+  onTextChange,
   exportDisabled,
   onExport,
 }: Readonly<{
@@ -1360,8 +1439,9 @@ function QueriesToolbar({
   popoverSelected: Selections;
   onPopoverChange: (kind: FilterKind, id: string) => void;
   onClearPopover: () => void;
-  qname: string;
-  onQnameChange: (value: string) => void;
+  /** The domain, or the source address in its place. */
+  text: string;
+  onTextChange: (value: string) => void;
   exportDisabled: boolean;
   onExport: () => void;
 }>) {
@@ -1411,10 +1491,10 @@ function QueriesToolbar({
             search={
               <ListSearch
                 className="table-search"
-                label="Filter by domain"
-                placeholder="Filter by domain (e.g. ads.example)"
-                value={qname}
-                onChange={(e) => onQnameChange(e.target.value)}
+                label="Filter by domain or client IP"
+                placeholder="Domain or client IP address"
+                value={text}
+                onChange={(e) => onTextChange(e.target.value)}
               />
             }
           />
@@ -1549,15 +1629,19 @@ function buildDeviceByMacEdge(devices: readonly KnownDevice[] | undefined): Map<
 }
 
 function buildPopoverSelected(
-  activeDeviceKey: string,
+  activeDeviceKeys: readonly string[],
+  excludeDevice: string,
+  edge: string,
   profile: string,
   lookupProvider: string,
   wouldBlock: string,
 ): Selections {
   const selected: Selections = {};
-  if (activeDeviceKey) selected.device = [activeDeviceKey];
-  if (profile) selected.profile = [profile];
-  if (lookupProvider) selected.lookup = [lookupProvider];
+  if (activeDeviceKeys.length > 0) selected.device = [...activeDeviceKeys];
+  else if (excludeDevice) selected.device = [CLIENTS_ONLY + excludeDevice];
+  if (edge) selected.gateway = [edge];
+  if (profile) selected.profile = filterValues(profile);
+  if (lookupProvider) selected.lookup = filterValues(lookupProvider);
   if (wouldBlock) selected.trial = [wouldBlock];
   return selected;
 }
@@ -2244,9 +2328,13 @@ export function LiveQueriesPage({
 
   const edgeMap = useMemo(() => namedLabelMap(edgesQuery.data), [edgesQuery.data]);
   const deviceIndex = useMemo(() => indexKnownDevices(devicesQuery.data, edgeMap), [devicesQuery.data, edgeMap]);
-  const activeDeviceKey = useMemo(
-    () => resolveActiveDeviceKey(device, edge, deviceIndex),
+  const activeDeviceKeys = useMemo(
+    () => filterValues(device).map((id) => resolveActiveDeviceKey(id, edge, deviceIndex)),
     [device, edge, deviceIndex],
+  );
+  const gatewayIds = useMemo(
+    () => new Set((edgesQuery.data ?? []).flatMap((e) => e.gateway_id ?? [])),
+    [edgesQuery.data],
   );
   const profileLabelById = useMemo(() => namedLabelMap(profilesQuery.data), [profilesQuery.data]);
   const lookupLabelById = useMemo(() => namedLabelMap(lookupsQuery.data), [lookupsQuery.data]);
@@ -2261,11 +2349,12 @@ export function LiveQueriesPage({
         profiles: profilesQuery.data,
         lookups: lookupsQuery.data,
         bundles: bundlesQuery.data,
-        activeDeviceKey,
-        activeDevice: device,
+        edges: edgesQuery.data,
+        activeDeviceKeys,
+        excludeDevice,
         activeEdge: edge,
-        activeProfile: profile,
-        activeLookup: lookupProvider,
+        activeProfiles: filterValues(profile),
+        activeLookups: filterValues(lookupProvider),
         activeTrial: wouldBlock,
       }),
     [
@@ -2274,8 +2363,9 @@ export function LiveQueriesPage({
       profilesQuery.data,
       lookupsQuery.data,
       bundlesQuery.data,
-      activeDeviceKey,
-      device,
+      edgesQuery.data,
+      activeDeviceKeys,
+      excludeDevice,
       edge,
       profile,
       lookupProvider,
@@ -2284,22 +2374,29 @@ export function LiveQueriesPage({
   );
 
   const popoverSelected = useMemo(
-    () => buildPopoverSelected(activeDeviceKey, profile, lookupProvider, wouldBlock),
-    [activeDeviceKey, profile, lookupProvider, wouldBlock],
+    () => buildPopoverSelected(activeDeviceKeys, excludeDevice, edge, profile, lookupProvider, wouldBlock),
+    [activeDeviceKeys, excludeDevice, edge, profile, lookupProvider, wouldBlock],
   );
 
   function handlePopoverFilterChange(kind: FilterKind, id: string) {
     const patch = buildPopoverFilterPatch({
       kind,
       id,
-      activeDeviceKey,
+      device,
+      excludeDevice,
       edge,
+      edges: edgesQuery.data,
       ambiguousIds: deviceIndex.ambiguousIds,
       profile,
       lookupProvider,
       wouldBlock,
     });
-    if (patch) updateFilters(patch);
+    if (!patch) return;
+    if (Object.values(patch).some((value) => value && filterValues(value).length > MAX_FILTER_VALUES)) {
+      notify(`Choose at most ${MAX_FILTER_VALUES}`);
+      return;
+    }
+    updateFilters(patch);
   }
 
   function handleClearPopover() {
@@ -2332,6 +2429,7 @@ export function LiveQueriesPage({
     qname,
     match,
     flagged,
+    gatewayIds,
     deviceIndex,
     profileLabelById,
     lookupLabelById,
@@ -2373,9 +2471,16 @@ export function LiveQueriesPage({
         popoverSelected={popoverSelected}
         onPopoverChange={handlePopoverFilterChange}
         onClearPopover={handleClearPopover}
-        qname={qname}
-        onQnameChange={(value) => {
-          updateFilters({ qname: trimUnfang(value), match: undefined }, { clearSearch: true, replace: true });
+        text={qname || sourceAddr}
+        onTextChange={(value) => {
+          const text = trimUnfang(value);
+          const address = text !== undefined && isIpAddress(text);
+          // The box shows one of the two. A source address that a link set beside a domain stays.
+          const source = address || !qname ? { source_addr: address ? text : undefined } : {};
+          updateFilters(
+            { qname: address ? undefined : text, match: undefined, ...source },
+            { clearSearch: true, replace: true },
+          );
         }}
         exportDisabled={exporting || !validBounds}
         onExport={startExport}
