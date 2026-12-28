@@ -6146,7 +6146,7 @@ test("provider files reject stale source writes across concurrent sessions and r
   await pageA.getByText("Not in listing", { exact: true }).waitFor();
   await pageA.getByRole("button", { name: "Unselect dir/vanish.txt" }).click();
 
-  await pageA.getByText("1 selected", { exact: true }).waitFor();
+  await pageA.getByRole("dialog", { name: "Add 1 feed" }).waitFor();
   assert.match(await pageA.getByRole("combobox", { name: "Format for dir/keep.txt" }).innerText(), /Adblock/);
 
   const applyOkPromise = pageA.waitForResponse(
