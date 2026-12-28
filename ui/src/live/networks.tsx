@@ -2391,6 +2391,8 @@ export function LiveNetworkInspector({
       profilesQuery={profilesQuery}
     />
   );
+  // Another gateway can have a network of the same ID.
+  const queriesFilters = { network: parsed.networkId, ...((edgesQuery.data?.length ?? 0) > 1 ? { edge: parsed.edge } : {}) };
   const overview = (
     <>
       <Identity icon={<Network size={22} />} title={title}>
@@ -2412,7 +2414,10 @@ export function LiveNetworkInspector({
         policyRow={policyRow}
         profiles={profiles}
       />
-      <Section title="Network details">
+      <Section
+        title="Network details"
+        action={<HeaderLink label="View in Queries" link={go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)} />}
+      >
         <FactList rows={facts} />
       </Section>
       {/* A network with a profile normally sends its DNS to the gateway, and these say how that stands. */}

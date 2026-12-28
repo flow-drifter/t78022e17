@@ -1758,6 +1758,39 @@ describe("Queries gateway-disambiguated devices, single-choice fields, and trial
     expect(values("device")).toBeNull();
   });
 
+  it("filters by several networks, keeps one that UniFi no longer lists, and clears each on its own", async () => {
+    const api = mockApi(
+      baseRoutes([
+        {
+          method: "GET",
+          path: "/unifi/networks",
+          body: [
+            { purpose: "corporate", enabled: true, id: "net-kids", edge: "e-home", name: "Kids" },
+            { purpose: "corporate", enabled: true, id: "net-shared", edge: "e-home", name: "Guests" },
+            { purpose: "corporate", enabled: true, id: "net-shared", edge: "e-office", name: "Visitors" },
+          ],
+        },
+        { method: "GET", path: "/logs", body: { items: [makeLog({ id: "q-net", qname: "net.example", decision: "allow" })], next_cursor: null } },
+        { method: "GET", path: "/logs/totals", body: (c: Call) => makeTotals(c.query.get("from") ?? "", c.query.get("to") ?? "") },
+      ]),
+    );
+    renderLive("/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z&network=net-gone");
+    expect(await screen.findByText("net.example")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Clear network filter net-gone" })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /^Filter/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Networks/ }));
+    const group = within(await screen.findByLabelText("Filter by network"));
+    expect(group.getByRole("button", { name: "net-gone" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(group.getByRole("button", { name: "Guests, Visitors (Home gateway, Office gateway)" }));
+    await waitFor(() => expect(shownFilters().get("network")).toBe("net-gone,net-shared"));
+    for (const path of ["/logs", "/logs/totals"]) {
+      await waitFor(() => expect(api.calls.some((c) => c.path === path && c.query.get("network") === "net-gone,net-shared")).toBe(true));
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Clear network filter net-gone" }));
+    await waitFor(() => expect(shownFilters().get("network")).toBe("net-shared"));
+  });
+
   it("supports retained ended-trial links and missing device inventory fallbacks", async () => {
     mockApi(
       baseRoutes([
