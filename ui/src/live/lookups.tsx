@@ -1851,21 +1851,6 @@ export function LiveLookupInspector({
           go={go}
           emptyUsedBy="Not attached to any saved profile."
         />
-        <LiveDeleteSection
-          noun="lookup provider"
-          name={provider.name || providerId}
-          references={refsQuery.data}
-          referencesPending={refsQuery.isPending}
-          referencesError={refsQuery.isError}
-          onRetryReferences={() => {
-            void refsQuery.refetch();
-          }}
-          onDelete={async () => {
-            await deleteProvider.mutateAsync(providerId);
-            go("lookups");
-            notify("Lookup provider deleted");
-          }}
-        />
       </>
     );
 
@@ -1905,13 +1890,31 @@ export function LiveLookupInspector({
       settings = <Loading layout="fields" data-settings-loading="true">Loading provider settings…</Loading>;
     }
 
+    const deleteSection = (
+      <LiveDeleteSection
+        noun="lookup provider"
+        name={provider.name || providerId}
+        references={refsQuery.data}
+        referencesPending={refsQuery.isPending}
+        referencesError={refsQuery.isError}
+        onRetryReferences={() => {
+          void refsQuery.refetch();
+        }}
+        onDelete={async () => {
+          await deleteProvider.mutateAsync(providerId);
+          go("lookups");
+          notify("Lookup provider deleted");
+        }}
+      />
+    );
+
     return (
       <Panels
         tab={tab}
         setTab={setTab}
         items={[
           { label: "Overview", content: overview },
-          { label: "Settings", content: settings },
+          { label: "Settings", content: <>{settings}{deleteSection}</> },
         ]}
       />
     );

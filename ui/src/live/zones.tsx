@@ -636,16 +636,6 @@ export function LiveForwardZoneInspector({
           go={go}
           emptyUsedBy="No profile lists this forward zone, so it routes nothing yet."
         />
-
-        <LiveDeleteSection
-          noun="forward zone"
-          name={zone.zone || id}
-          references={refsQuery.data}
-          referencesPending={refsQuery.isPending}
-          referencesError={refsQuery.isError}
-          onRetryReferences={() => void refsQuery.refetch()}
-          onDelete={handleDelete}
-        />
       </>
     );
 
@@ -658,11 +648,22 @@ export function LiveForwardZoneInspector({
           {
             label: "Settings",
             content: (
-              <ForwardZoneForm
-                key={id}
-                existing={zone}
-                onCancel={dismiss}
-              />
+              <>
+                <ForwardZoneForm
+                  key={id}
+                  existing={zone}
+                  onCancel={dismiss}
+                />
+                <LiveDeleteSection
+                  noun="forward zone"
+                  name={zone.zone || id}
+                  references={refsQuery.data}
+                  referencesPending={refsQuery.isPending}
+                  referencesError={refsQuery.isError}
+                  onRetryReferences={() => void refsQuery.refetch()}
+                  onDelete={handleDelete}
+                />
+              </>
             ),
           },
         ]}

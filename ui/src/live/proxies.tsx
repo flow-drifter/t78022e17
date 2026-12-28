@@ -1171,17 +1171,6 @@ export function LiveProxyInspector({
         <ProxyReachabilityTestSection key={`probe-${proxy.id}`} proxyId={proxy.id} />
 
         <LiveReferences kind="proxy" id={proxy.id} go={go} />
-
-        <LiveDeleteSection
-          key={`delete-${proxy.id}`}
-          noun="proxy"
-          name={proxy.name || proxy.id}
-          references={refsQuery.data}
-          referencesPending={refsQuery.isPending}
-          referencesError={refsQuery.isError}
-          onRetryReferences={() => void refsQuery.refetch()}
-          onDelete={handleDelete}
-        />
       </>
     );
 
@@ -1194,11 +1183,23 @@ export function LiveProxyInspector({
           {
             label: "Settings",
             content: (
-              <ProxyForm
-                key={proxy.id}
-                existing={proxy}
-                onCancel={dismiss}
-              />
+              <>
+                <ProxyForm
+                  key={proxy.id}
+                  existing={proxy}
+                  onCancel={dismiss}
+                />
+                <LiveDeleteSection
+                  key={`delete-${proxy.id}`}
+                  noun="proxy"
+                  name={proxy.name || proxy.id}
+                  references={refsQuery.data}
+                  referencesPending={refsQuery.isPending}
+                  referencesError={refsQuery.isError}
+                  onRetryReferences={() => void refsQuery.refetch()}
+                  onDelete={handleDelete}
+                />
+              </>
             ),
           },
         ]}

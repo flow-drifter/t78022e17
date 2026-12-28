@@ -1376,6 +1376,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
 
     // 3. Open destructive Delete confirmation; expire -> confirmation closes and delete never auto-resumes on reauth.
     fireEvent.click(screen.getByRole("link", { name: /Quad9 DoT/i }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     await waitFor(() =>
       expect(screen.getByRole("button", { name: /Delete upstream/i })).not.toHaveAttribute("aria-disabled", "true"),
     );

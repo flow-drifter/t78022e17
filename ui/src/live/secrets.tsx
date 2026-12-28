@@ -603,25 +603,21 @@ function SecretOverviewTab({
   matchingControllers,
   controllersError,
   edgeNames,
-  refsQuery,
   refsNotFound,
   go,
   onOpenSettings,
   onRetrySecrets,
   onRetryControllers,
-  onDelete,
 }: Readonly<{
   secret: SecretView;
   matchingControllers: ReturnType<typeof useControllers>["data"];
   controllersError: unknown;
   edgeNames: Map<string, string>;
-  refsQuery: ReturnType<typeof useReferences>;
   refsNotFound: boolean;
   go: Go;
   onOpenSettings: () => void;
   onRetrySecrets: () => void;
   onRetryControllers: () => void;
-  onDelete: () => Promise<void>;
 }>) {
   const title = secretDisplayName(secret);
   const badge = secretSourceBadge(secret, true);
@@ -717,8 +713,6 @@ function SecretOverviewTab({
       ) : (
         <LiveReferences kind="secret" id={secret.name} go={go} showUses={false} />
       )}
-
-      <SecretDeleteControl secret={secret} title={title} refsQuery={refsQuery} onDelete={onDelete} />
     </>
   );
 }
@@ -838,26 +832,32 @@ export function LiveSecretInspector({
                 matchingControllers={matchingControllers}
                 controllersError={controllersQuery.isError && !controllersQuery.data ? controllersQuery.error : null}
                 edgeNames={edgeNames}
-                refsQuery={refsQuery}
                 refsNotFound={refsNotFound}
                 go={go}
                 onOpenSettings={() => setTab("Settings")}
                 onRetrySecrets={() => void secretsQuery.refetch()}
                 onRetryControllers={() => void controllersQuery.refetch()}
-                onDelete={handleDelete}
               />
             ),
           },
           {
             label: "Settings",
             content: (
-              <SecretSettingsTab
-                key={resolvedSecret.name}
-                secret={resolvedSecret}
-                controllerImpact={controllerImpact}
-                onReloadSecrets={() => secretsQuery.refetch()}
-                onRetryUsage={retryUsageChecks}
-              />
+              <>
+                <SecretSettingsTab
+                  key={resolvedSecret.name}
+                  secret={resolvedSecret}
+                  controllerImpact={controllerImpact}
+                  onReloadSecrets={() => secretsQuery.refetch()}
+                  onRetryUsage={retryUsageChecks}
+                />
+                <SecretDeleteControl
+                  secret={resolvedSecret}
+                  title={secretDisplayName(resolvedSecret)}
+                  refsQuery={refsQuery}
+                  onDelete={handleDelete}
+                />
+              </>
             ),
           },
         ]}

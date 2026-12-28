@@ -754,6 +754,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
 
     // Deletion is blocked while queue is used by a provider.
     expect(await screen.findByRole("heading", { level: 3, name: "Used by" })).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     expect(screen.getByRole("button", { name: "Delete SQS queue" })).toHaveAttribute("aria-disabled", "true");
 
     // Switch to Settings during outage.

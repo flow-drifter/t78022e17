@@ -1531,6 +1531,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     expect(await within(inspector).findByRole("heading", { name: "Ref Proxy" })).toBeInTheDocument();
 
     // While /references is pending, Delete stays unavailable and sends no DELETE.
+    fireEvent.click(await within(inspector).findByRole("tab", { name: "Settings" }));
     const deleteBtn = within(inspector).getByRole("button", { name: /Delete proxy/i });
     expect(deleteBtn).toHaveAttribute("aria-disabled", "true");
     fireEvent.click(deleteBtn);
@@ -1541,17 +1542,12 @@ describe("nested dependency creation isolates child forms from parent forms", ()
       firstRefs.resolve(reply(500, { error: { code: "internal", message: "reference graph unavailable" } }));
       await Promise.resolve();
     });
-    expect(await within(inspector).findByText("Could not check references")).toBeInTheDocument();
-    const deleteSection = within(inspector).getByRole("button", { name: "Delete proxy" }).closest<HTMLElement>(".delete-row");
-    expect(deleteSection).not.toBeNull();
-    expect(within(deleteSection!).getByRole("button", { name: /Delete proxy/i })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
-    const deleteRetry = within(deleteSection!).getByRole("button", { name: "Retry" });
+    const deleteRetry = await within(inspector).findByRole("button", { name: "Retry" });
+    expect(within(inspector).getByRole("button", { name: /Delete proxy/i })).toHaveAttribute("aria-disabled", "true");
 
     // Retrying resolves references: real consumer is a link, missing consumer & dependency are safe non-links.
     fireEvent.click(deleteRetry);
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
     expect(await within(inspector).findByRole("link", { name: /Real Feed/i })).toHaveAttribute(
       "href",
       "/providers/fp-real",
@@ -1560,14 +1556,13 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     expect(within(inspector).queryByRole("link", { name: /Deleted Group/i })).not.toBeInTheDocument();
     expect(within(inspector).getByText("sec-missing")).toBeInTheDocument();
     expect(within(inspector).queryByRole("link", { name: /sec-missing/i })).not.toBeInTheDocument();
-    expect(within(deleteSection!).getByRole("button", { name: /Delete proxy/i })).toHaveAttribute(
-      "aria-disabled",
-      "true",
-    );
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    expect(within(inspector).getByRole("button", { name: /Delete proxy/i })).toHaveAttribute("aria-disabled", "true");
 
     // Switch to Race Proxy: initial references empty -> Delete enabled; concurrent 422 in_use refetches references!
     fireEvent.click(screen.getByRole("link", { name: "Race Proxy" }));
-    expect(await within(inspector).findByRole("heading", { name: "Race Proxy" })).toBeInTheDocument();
+    expect(await within(inspector).findByRole("button", { name: "Rename Race Proxy" })).toBeInTheDocument();
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
     await waitFor(() => {
       expect(within(inspector).getByRole("button", { name: /Delete proxy/i })).not.toHaveAttribute(
         "aria-disabled",
@@ -1580,17 +1575,18 @@ describe("nested dependency creation isolates child forms from parent forms", ()
 
     expect(await within(inspector).findByText("Could not delete proxy")).toBeInTheDocument();
     expect(within(inspector).getByText(/still referenced by upstream group "live-group"/i)).toBeInTheDocument();
-    // References were immediately refetched, showing Live Group and disabling Delete!
-    expect(await within(inspector).findByRole("link", { name: /Live Group/i })).toHaveAttribute(
-      "href",
-      "/groups/live-group",
-    );
+    // References were immediately refetched, disabling Delete and showing Live Group.
     await waitFor(() => {
       expect(within(inspector).getByRole("button", { name: /Delete proxy/i })).toHaveAttribute(
         "aria-disabled",
         "true",
       );
     });
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    expect(await within(inspector).findByRole("link", { name: /Live Group/i })).toHaveAttribute(
+      "href",
+      "/groups/live-group",
+    );
   });
 
   it("supports PEM import, preserves parent draft on invalid PEM or cancel, and shows Core warnings on nested trust store creation", async () => {

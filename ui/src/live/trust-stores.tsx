@@ -595,16 +595,6 @@ export function LiveTrustStoreInspector({
         </Section>
 
         <LiveReferences kind="trust_store" id={store.id} go={go} showUses={false} />
-
-        <LiveDeleteSection
-          noun="trust store"
-          name={store.name || store.id}
-          references={refsQuery.data}
-          referencesPending={refsQuery.isPending}
-          referencesError={refsQuery.isError}
-          onRetryReferences={() => void refsQuery.refetch()}
-          onDelete={handleDelete}
-        />
       </>
     );
 
@@ -617,14 +607,25 @@ export function LiveTrustStoreInspector({
           {
             label: "Settings",
             content: (
-              <TrustStoreForm
-                key={store.id}
-                existing={store}
-                unifiImpact={unifiImpact}
-                onRetryUsage={() => void refsQuery.refetch()}
-                onReloadStores={() => storesQuery.refetch()}
-                onCancel={dismiss}
-              />
+              <>
+                <TrustStoreForm
+                  key={store.id}
+                  existing={store}
+                  unifiImpact={unifiImpact}
+                  onRetryUsage={() => void refsQuery.refetch()}
+                  onReloadStores={() => storesQuery.refetch()}
+                  onCancel={dismiss}
+                />
+                <LiveDeleteSection
+                  noun="trust store"
+                  name={store.name || store.id}
+                  references={refsQuery.data}
+                  referencesPending={refsQuery.isPending}
+                  referencesError={refsQuery.isError}
+                  onRetryReferences={() => void refsQuery.refetch()}
+                  onDelete={handleDelete}
+                />
+              </>
             ),
           },
         ]}
