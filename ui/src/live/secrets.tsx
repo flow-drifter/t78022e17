@@ -34,7 +34,7 @@ import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell } from "./inspector-shell";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
-import { Loading } from "./loading";
+import { loadingPanels } from "./loading";
 import { useLiveSession } from "./provider";
 import { PageReadNote, ReadErrorNote } from "./read-note";
 import {
@@ -775,7 +775,7 @@ export function LiveSecretInspector({
   }
 
   function renderBody() {
-    if (secretsQuery.isPending && !secret) return <Loading>Loading secret…</Loading>;
+    if (secretsQuery.isPending && !secret) return <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Settings"], tab, "Loading secret…")} />;
     if (secretsQuery.isError && !secret) {
       return (
         <InspectorErrorState
@@ -798,7 +798,7 @@ export function LiveSecretInspector({
           </Note>
         );
       }
-      if (refsQuery.isPending) return <Loading>Checking secret references…</Loading>;
+      if (refsQuery.isPending) return <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Settings"], tab, "Checking secret references…")} />;
       if (refsFailed) {
         return (
           <InspectorErrorState

@@ -14,14 +14,14 @@ import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { ChartBars, expiredChartPoints, type ChartPart, type ChartPoint } from "../../console/charts";
 import { DECISIONS } from "../../console/decisions";
 import { FactList, HeaderLink, LinkRow, Note, Section } from "../../console/primitives";
-import { EdgePerformanceView } from "../../console/resource-charts";
+import { EdgePerformanceView, EdgeResourceTitle, LatencyChoice } from "../../console/resource-charts";
 import { cleanLiveFilters, fmt, type Go, type LiveFilters } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
 import { QueryResult } from "./query-result";
 import { Loading } from "./loading";
-import { ChartLoading, RecentQueriesLoading } from "./chart-loading";
+import { ChartLoading, LatencyLoading, MetricLoading, RecentQueriesLoading, ResourceChartsLoading } from "./chart-loading";
 import { buildQueryWindowFilters } from "./queries";
 import { useLastRead } from "./read-note";
 import { PartialResultsNote, RangeErrorNote } from "./time-range";
@@ -341,16 +341,13 @@ export function RecentQueries({
 }
 
 export function LiveTopDomainsSection({
-  requested,
-  blocked,
-}: Readonly<{
-  requested: readonly TopItem[];
-  blocked: readonly TopItem[];
-}>) {
+  totals,
+}: Readonly<{ totals: Pick<LogTotalsView, "most"> | undefined }>) {
   const [showBlocked, setShowBlocked] = useState(false);
   const openAlerts = useOpenAlerts().data;
   const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
-  const items = showBlocked ? blocked : requested;
+  if (totals && !totals.most) return null;
+  const items: readonly TopItem[] = (showBlocked ? totals?.most?.blocked_names : totals?.most?.names) ?? [];
   const emptyLabel = showBlocked ? "No blocked queries" : "No queries";
   return (
     <Section
@@ -375,9 +372,24 @@ export function LiveTopDomainsSection({
           }))}
         />
       ) : (
-        <p>{emptyLabel} in this time range.</p>
+        totals && <p>{emptyLabel} in this time range.</p>
       )}
+      {!totals && <Loading rows={6}>Loading top domains…</Loading>}
     </Section>
+  );
+}
+
+/** Nothing can be chosen until the gateway itself is read. */
+function TrafficScope({ clients = false, onChange }: Readonly<{ clients?: boolean; onChange?: (clients: boolean) => void }>) {
+  return (
+    <fieldset className="segments traffic-scope" aria-label="DNS traffic" disabled={!onChange}>
+      <button type="button" aria-pressed={!clients} onClick={() => onChange?.(false)}>
+        Gateway’s own
+      </button>
+      <button type="button" aria-pressed={clients} onClick={() => onChange?.(true)}>
+        Client requests
+      </button>
+    </fieldset>
   );
 }
 
@@ -435,9 +447,17 @@ export function LiveEdgeActivity({
   const profilePage = useListPage(profilesUsed, "profiles");
   if (edgesLoading && !edge) {
     return (
-      <Section title="DNS activity" action={<small>{rangeLabel(range)}</small>}>
-        <Loading>Loading gateway details…</Loading>
-      </Section>
+      <>
+        <TrafficScope />
+        <Section title="DNS activity" action={<small>{rangeLabel(range)}</small>}>
+          <ChartLoading message="Loading gateway details…" />
+          <div className="recent-queries">
+            <h4>Recent queries</h4>
+            <RecentQueriesLoading />
+          </div>
+        </Section>
+        <LiveTopDomainsSection totals={undefined} />
+      </>
     );
   }
   if (edgesError && !edge) {
@@ -485,14 +505,7 @@ export function LiveEdgeActivity({
   return (
     <>
       {gatewayId ? (
-        <fieldset className="segments traffic-scope" aria-label="DNS traffic">
-          <button type="button" aria-pressed={!clientTraffic} onClick={() => setClientTraffic(false)}>
-            Gateway’s own
-          </button>
-          <button type="button" aria-pressed={clientTraffic} onClick={() => setClientTraffic(true)}>
-            Client requests
-          </button>
-        </fieldset>
+        <TrafficScope clients={clientTraffic} onChange={setClientTraffic} />
       ) : (
         <Note title="Combined gateway traffic">
           <p>
@@ -515,7 +528,7 @@ export function LiveEdgeActivity({
         {activityBody}
         <RecentQueries {...recentQueries} onResetRange={onRangeChange} go={go} />
       </Section>
-      {most && <LiveTopDomainsSection requested={most.names} blocked={most.blocked_names} />}
+      {!totalsError && <LiveTopDomainsSection totals={totals} />}
       {profilesUsed.length > 0 && (
         <Section
           title="Profiles used"
@@ -542,6 +555,7 @@ export function LiveEdgePerformance({
   edgeId,
   online,
   lastSeen,
+  statusLoading = false,
   hasReported,
   range,
   onRangeChange,
@@ -549,6 +563,8 @@ export function LiveEdgePerformance({
   edgeId: string;
   online: boolean;
   lastSeen?: string | null;
+  /** Until the gateway's status is read, it isn't known whether it has reported. */
+  statusLoading?: boolean;
   hasReported: boolean;
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
@@ -577,7 +593,7 @@ export function LiveEdgePerformance({
     [chart, edgeId, intervals, tail, lastSeenMs],
   );
 
-  if (!hasReported) {
+  if (!hasReported && !statusLoading) {
     return (
       <Section title="DNS performance">
         <p>Waiting for the first gateway report.</p>
@@ -599,9 +615,17 @@ export function LiveEdgePerformance({
   }
   if (metricsQuery.isPending || !chart || !perf) {
     return (
-      <Section title="DNS performance">
-        <ChartLoading layout="bars" message="Loading gateway performance…" />
-      </Section>
+      <>
+        <Section title="DNS performance" action={<small>{rangeLabel(range)}</small>}>
+          <p>All requests handled by this gateway.</p>
+          {!range.hours && <Loading layout="text">Loading gateway performance…</Loading>}
+          <MetricLoading label="Cache hit rate" />
+          <LatencyLoading action={<LatencyChoice tail={tail} onTailChange={setTail} />} />
+        </Section>
+        <Section title={<EdgeResourceTitle />} action={<small>{rangeLabel(range)}</small>}>
+          <ResourceChartsLoading host="Router" />
+        </Section>
+      </>
     );
   }
   return (

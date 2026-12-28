@@ -70,7 +70,7 @@ import { relativeTime, timestamp } from "../../console/time";
 import { Field } from "./field";
 import { InspectorShell } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
-import { Loading } from "./loading";
+import { Loading, LoadingCards, loadingFacts, loadingPanels } from "./loading";
 import { liveListCount } from "./helpers";
 import { isIntentChangedError } from "./intent-conflict";
 import {
@@ -192,6 +192,11 @@ function tableProfileText(
   return primary ? <ProfileNames ids={[primary.profile]} profiles={profiles} /> : profileDisplayName(profiles, undefined);
 }
 
+function ProtectionState({ summary }: Readonly<{ summary: NetworkProtectionSummary }>) {
+  if (summary.loading) return <Loading layout="text">Loading verification…</Loading>;
+  return <State tone={summary.tone}>{summary.label}</State>;
+}
+
 function NetworksTableRow({
   row,
   selected,
@@ -266,9 +271,11 @@ function NetworksTableRow({
           </>
         )}
       </td>
-      <td className="col-secondary">{escapeControl(firewallText)}</td>
       <td className="col-secondary">
-        <State tone={protection.tone}>{protection.label}</State>
+        {protection.loading ? <Loading layout="text">Loading firewall mode…</Loading> : escapeControl(firewallText)}
+      </td>
+      <td className="col-secondary">
+        <ProtectionState summary={protection} />
       </td>
     </ListRow>
   );
@@ -475,7 +482,7 @@ export function LiveNetworksPage({
               onChange={(v) => setFilter("edge", v)}
             />
           )}
-          {profileFilterOptions.length > 2 && (
+          {(profileFilterOptions.length > 2 || profilesQuery.isPending) && (
             <Choice
               label="Profile filter"
               value={profileFilter}
@@ -1481,7 +1488,7 @@ function NetworkAssignmentEditor({
         {!upsertsBlocked && missingUpsert && (
           <p role="alert">Replace or remove missing profiles before previewing this assignment.</p>
         )}
-        {profilesStatus === "pending" && <Loading layout="text" data-settings-loading="true">Loading profiles…</Loading>}
+        {profilesStatus === "pending" && <output className="sr" data-settings-loading="true">Loading profiles…</output>}
         <SavingFields saving={saveMutation.isPending}>
           <Field
             label="Default profile"
@@ -1509,6 +1516,9 @@ function NetworkAssignmentEditor({
             profiles={profiles}
           />
 
+          {profilesStatus === "pending" && draftPrimary && !isWan && !isDisabled && (
+            <Loading layout="fields" rows={1}>Loading additional profiles…</Loading>
+          )}
           {(canClearOrphanedAdditional || (draftPrimary && !isWan && !isDisabled && profilesStatus !== "pending")) && (
             <NetworkAdditionalProfiles
               profiles={profiles}
@@ -2169,7 +2179,9 @@ function NetworkRelatedSection({
         />
       )}
 
-      {assignedProfiles.length > 0 && profilesStatus === "pending" && <Loading layout="text">Loading profiles…</Loading>}
+      {assignedProfiles.length > 0 && profilesStatus === "pending" && (
+        <Loading rows={assignedProfiles.length}>Loading profiles…</Loading>
+      )}
       {assignedProfiles.length > 0 && profilesStatus === "error" && profiles.length === 0 && <p>Profiles unavailable.</p>}
       {assignedProfiles.map((binding) => {
         const role = binding.additional ? "Additional profile" : "Default profile";
@@ -2334,6 +2346,7 @@ function formatGraceFact(
 function buildNetworkInspectorFacts(params: {
   networkId: string;
   network: NetworkView | undefined;
+  networksPending: boolean;
   primary: BindingView | undefined;
   additional: readonly BindingView[];
   policyRow: PolicyRow | undefined;
@@ -2349,6 +2362,7 @@ function buildNetworkInspectorFacts(params: {
   const {
     networkId,
     network,
+    networksPending,
     primary,
     additional,
     policyRow,
@@ -2368,6 +2382,7 @@ function buildNetworkInspectorFacts(params: {
   return [
     { label: "Network ID", value: <code>{escapeControl(networkId)}</code> },
     ...(network?.purpose ? [{ label: "Purpose", value: escapeControl(network.purpose) }] : []),
+    ...(!network && networksPending ? loadingFacts(["Purpose", "VLAN", "Subnets"]) : []),
     ...(network ? [{ label: "VLAN", value: network.vlan != null ? String(network.vlan) : "Default" }] : []),
     ...(network ? [{ label: "Subnets", value: netSubnets.length > 0 ? netSubnets.join(", ") : "—" }] : []),
     { label: "Default profile", value: formatDefaultProfileFact(profiles, primary, statusBadge, bindingsState) },
@@ -2376,7 +2391,7 @@ function buildNetworkInspectorFacts(params: {
       label: "Destination firewall",
       value: formatPolicyFact(policyRow, (p) => formatFirewallSummary(p), policiesState),
     },
-    { label: "Redirect verification", value: <State tone={protection.tone}>{protection.label}</State> },
+    { label: "Redirect verification", value: <ProtectionState summary={protection} /> },
     { label: "DNS expiry grace (global)", value: formatGraceFact(graceS, graceOverridden, settingsState) },
   ];
 }
@@ -2615,7 +2630,7 @@ function NetworkInspectorAssignmentPanel({
   if (bindingsQuery.status === "pending") {
     return (
       <Section title="Profiles">
-        <Loading layout="fields" data-settings-loading="true">Loading network assignments…</Loading>
+        <Loading layout="fields" rows={2} data-settings-loading="true">Loading network assignments…</Loading>
       </Section>
     );
   }
@@ -2639,7 +2654,7 @@ function NetworkInspectorAssignmentPanel({
   if (networksQuery.status === "pending") {
     return (
       <Section title="Profiles">
-        <Loading layout="fields" data-settings-loading="true">Loading network inventory…</Loading>
+        <Loading layout="fields" rows={2} data-settings-loading="true">Loading network inventory…</Loading>
       </Section>
     );
   }
@@ -2717,27 +2732,16 @@ function lookupNetworkRecords(
 }
 
 function NetworkInspectorEmptyState({
-  title,
   dismiss,
   networksQuery,
   bindingsQuery,
   policiesQuery,
 }: Readonly<{
-  title: string;
   dismiss: () => void;
   networksQuery: { isPending: boolean; error: unknown; isFetching: boolean; refetch: () => Promise<unknown> };
   bindingsQuery: { isPending: boolean; error: unknown; isFetching: boolean; refetch: () => Promise<unknown> };
   policiesQuery: { isPending: boolean; error: unknown; isFetching: boolean; refetch: () => Promise<unknown> };
 }>) {
-  if (networksQuery.isPending || bindingsQuery.isPending || policiesQuery.isPending) {
-    return (
-      <InspectorShell title={title} dismiss={dismiss}>
-        <div className="tab-body">
-          <Loading data-settings-loading="true">Loading network…</Loading>
-        </div>
-      </InspectorShell>
-    );
-  }
   const firstCoreError = networksQuery.error ?? bindingsQuery.error ?? policiesQuery.error;
   if (firstCoreError) {
     return (
@@ -2851,10 +2855,16 @@ export function LiveNetworkInspector({
   }
 
   const hasAnyRecord = Boolean(network || policyRow || primary || additional.length > 0);
+  if (!hasAnyRecord && (networksQuery.isPending || bindingsQuery.isPending || policiesQuery.isPending)) {
+    return (
+      <InspectorShell title={title} dismiss={dismiss}>
+        <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Settings"], tab, "Loading network…")} />
+      </InspectorShell>
+    );
+  }
   if (!hasAnyRecord) {
     return (
       <NetworkInspectorEmptyState
-        title={title}
         dismiss={dismiss}
         networksQuery={networksQuery}
         bindingsQuery={bindingsQuery}
@@ -2878,6 +2888,7 @@ export function LiveNetworkInspector({
   const facts = buildNetworkInspectorFacts({
     networkId: parsed.networkId,
     network,
+    networksPending: networksQuery.isPending,
     primary,
     additional,
     policyRow,
@@ -2935,6 +2946,17 @@ export function LiveNetworkInspector({
       <Section title="Network details">
         <FactList rows={facts} />
       </Section>
+      {/* A network with a profile normally sends its DNS to the gateway, and these say how that stands. */}
+      {policiesQuery.isPending && primary && (
+        <>
+          <Section title="Gateway helper verification">
+            <Loading rows={10}>Loading gateway verification…</Loading>
+          </Section>
+          <Section title="UniFi controller NAT rules">
+            <Loading rows={6}>Loading NAT rules…</Loading>
+          </Section>
+        </>
+      )}
       {policyRow && <HelperVerificationSection policyRow={policyRow} protection={protection} />}
       {policyRow && policyRow.nat.length > 0 && (
         <Section title="UniFi controller NAT rules">
@@ -2977,6 +2999,9 @@ export function LiveNetworkInspector({
         bindingsQuery={bindingsQuery}
         profilesQuery={profilesQuery}
       />
+      {policiesQuery.isPending && (
+        <LoadingCards cards={[["Destination firewall", 2]]}>Loading network policy…</LoadingCards>
+      )}
       {policyRow && (
         <NetworkPolicyEditor
           key={`policy:${policyRow.edge}:${policyRow.network}:${policyRow.generation ?? ""}`}

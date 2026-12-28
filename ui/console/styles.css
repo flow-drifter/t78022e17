@@ -2082,9 +2082,14 @@ a.primary:hover,
   height: .75em;
   width: 100%;
 }
+.identity > .placeholder {
+  width: 22px;
+  height: 22px;
+}
 .edge-field > .placeholder {
   justify-self: end;
   width: 100%;
+  background: var(--edge);
   opacity: .6;
   pointer-events: none;
 }
@@ -2097,9 +2102,17 @@ a.primary:hover,
 .field-status .placeholder {
   height: 11px;
 }
-.edge-metric > .placeholder {
-  display: block;
-  width: min(26em, 90%);
+.edge-field:has(> .placeholder) .field-source > span:first-child {
+  line-height: 18px;
+}
+.copy-space {
+  height: 32px;
+}
+.placeholder.prose {
+  display: inline;
+  width: auto;
+  color: transparent;
+  user-select: none;
 }
 .startup-rail {
   display: flex;
@@ -2245,6 +2258,7 @@ a.primary:hover,
 .chart-total {font-size:12px;font-weight:450;white-space:nowrap;font-variant-numeric:tabular-nums}
 h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:center}
 .decisions .chart-total {align-self:center;margin-right:6px}
+.chart-total .loading-text { width: 14ch; }
 .decisions .chart-total .loading-text { width: 9ch; }
 .decisions button .loading-text { width: 2ch; }
 .live-pager > .loading-text { width: 14ch; }

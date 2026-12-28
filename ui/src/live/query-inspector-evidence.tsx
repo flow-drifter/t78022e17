@@ -545,7 +545,7 @@ function ExactDnssecBlock({
       </p>
     );
   }
-  if (evidence.exactPending) return <Loading layout="text">Checking exact DNSSEC validation result…</Loading>;
+  if (evidence.exactPending) return <Loading>Checking exact DNSSEC validation result…</Loading>;
   if (evidence.exactError) {
     return (
       <ReadErrorNote
@@ -582,7 +582,7 @@ function LatestDnssecBlock({
   evidence: QueryDnssecEvidence;
   flagged: ReadonlySet<string>;
 }>) {
-  if (evidence.latestPending) return <Loading layout="text">Checking latest DNSSEC validation for this name and type…</Loading>;
+  if (evidence.latestPending) return <Loading rows={1}>Checking latest DNSSEC validation for this name and type…</Loading>;
   if (evidence.latestError) {
     return (
       <ReadErrorNote

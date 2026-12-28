@@ -217,6 +217,31 @@ export function CorePerformance({
   );
 }
 
+export function EdgeResourceTitle() {
+  return (
+    <SettingLabel
+      label="Resource usage"
+      help="Select one label to isolate it on both charts. Select it again to show all, or select another to compare. CPU is a share of all cores. Memory shares are estimates because processes can share memory. Grey bars show totals or remainders without a full breakdown."
+    />
+  );
+}
+
+export function LatencyChoice({
+  tail,
+  onTailChange,
+}: Readonly<{ tail: boolean; onTailChange: (tail: boolean) => void }>) {
+  return (
+    <fieldset className="segments" aria-label="DNS latency">
+      <button type="button" aria-pressed={!tail} onClick={() => onTailChange(false)}>
+        Median
+      </button>
+      <button type="button" aria-pressed={tail} onClick={() => onTailChange(true)}>
+        99th percentile
+      </button>
+    </fieldset>
+  );
+}
+
 export function EdgePerformanceView({
   perf,
   stepS,
@@ -317,14 +342,7 @@ export function EdgePerformanceView({
         <div className="edge-metric">
           <div className="section-title">
             <strong>DNS latency</strong>
-            <fieldset className="segments" aria-label="DNS latency">
-              <button type="button" aria-pressed={!tail} onClick={() => onTailChange(false)}>
-                Median
-              </button>
-              <button type="button" aria-pressed={tail} onClick={() => onTailChange(true)}>
-                99th percentile
-              </button>
-            </fieldset>
+            <LatencyChoice tail={tail} onTailChange={onTailChange} />
           </div>
           {perf.lastLatency !== null ? (
             <>
@@ -350,12 +368,7 @@ export function EdgePerformanceView({
         </div>
       </Section>
       <Section
-        title={
-          <SettingLabel
-            label="Resource usage"
-            help="Select one label to isolate it on both charts. Select it again to show all, or select another to compare. CPU is a share of all cores. Memory shares are estimates because processes can share memory. Grey bars show totals or remainders without a full breakdown."
-          />
-        }
+        title={<EdgeResourceTitle />}
         action={<small>{rangeLabel(range, used)}</small>}
       >
         <ResourceCharts

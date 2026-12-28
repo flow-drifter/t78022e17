@@ -1,6 +1,6 @@
 import { useLayoutEffect, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ChartNoAxesCombined, Database, FileCheck, Globe, Network, Radar, ShieldCheck } from "lucide-react";
+import { ChartNoAxesCombined, Database, FileCheck, Globe, Network, Radar, ShieldCheck, type LucideIcon } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import {
@@ -40,7 +40,7 @@ import { countLabel, fmt, type Go, type Page } from "../../console/routes";
 import { SettingsConflictBanner, useSettingsConflictReload } from "./administration";
 import { classifyLiveDnsGroups } from "./dns-groups";
 import { FieldError } from "./field-error";
-import { Loading } from "./loading";
+import { LoadingPageCards, type LoadingField, type LoadingPageCard } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
 import { NoteRetry, ReadErrorNote, useAlreadyShown } from "./read-note";
@@ -59,6 +59,7 @@ export interface LiveSettingFieldMeta {
   path: string;
   label: string;
   aliases: string;
+  description?: string;
 }
 
 export const LIVE_SETTINGS_FIELDS: readonly LiveSettingFieldMeta[] = [
@@ -68,6 +69,8 @@ export const LIVE_SETTINGS_FIELDS: readonly LiveSettingFieldMeta[] = [
     path: "retention.short_term",
     label: "Short-term storage",
     aliases: "query logs edge spools metrics trial matches feed runs lookup blocks dnssec temp allows 72h 3d",
+    description:
+      "Query logs, edge spools, trial matches, metrics, feed runs, lookup blocks, DNSSEC results, ended temporary allows and configuration history.",
   },
   {
     section: "retention",
@@ -75,6 +78,8 @@ export const LIVE_SETTINGS_FIELDS: readonly LiveSettingFieldMeta[] = [
     path: "retention.long_term",
     label: "Long-term storage",
     aliases: "feed checks change summaries daily summaries resolved alerts 60d",
+    description:
+      "Feed provider checks, feed checks, change summaries and resolved alerts (aged from resolution time). Open, reopened, live and pinned data are protected.",
   },
   {
     section: "feeds",
@@ -96,6 +101,8 @@ export const LIVE_SETTINGS_FIELDS: readonly LiveSettingFieldMeta[] = [
     path: "firewall.grace_s",
     label: "Grace after DNS expiry (seconds)",
     aliases: "network firewall grace dns expiry global",
+    description:
+      "Keep addresses admitted from DNS answers allowed for this many extra seconds after the answer's TTL expires. Set 0 for no extra time.",
   },
   {
     section: "dnssec",
@@ -173,6 +180,8 @@ export const LIVE_SETTINGS_FIELDS: readonly LiveSettingFieldMeta[] = [
     path: "resolver",
     label: "Resolve service hostnames",
     aliases: "core resolver system dns upstream group",
+    description:
+      "Applies to direct Core connections (feed downloads, SQS queues and HTTP lookup providers). Proxied connections resolve through the proxy.",
   },
   {
     section: "metrics",
@@ -204,6 +213,46 @@ const CROSSCHECK_SUB_FIELDS = [
   "crosscheck.dedupe_window",
   "crosscheck.max_per_minute",
 ] as const;
+
+/** A saved group that isn't among the options. Before the groups are read, that says nothing. */
+function missingLabel(id: string, groupsRead: boolean): string {
+  return groupsRead ? `${escapeControl(id)} (missing)` : escapeControl(id);
+}
+
+function settingDescription(path: string): string | undefined {
+  return LIVE_SETTINGS_FIELDS.find((field) => field.path === path)?.description;
+}
+
+const RETENTION_TEXT =
+  "Shared retention windows govern stored history. Technical limits (previous raw download counts, temporary grant lifetimes and pending edge registration expiry) remain separate at their system defaults.";
+
+const SECTION_ICONS: Record<string, LucideIcon> = {
+  retention: Database,
+  feeds: ShieldCheck,
+  firewall: Network,
+  dnssec: FileCheck,
+  crosscheck: Radar,
+  resolver: Globe,
+  metrics: ChartNoAxesCombined,
+};
+
+function settingControl(path: string): LoadingField["control"] {
+  if (path.endsWith(".enabled")) return "switch";
+  return path === "resolver" || path.endsWith(".group") ? "choice" : undefined;
+}
+
+/** What the page shows for sure: the options of a check that may be off come with the settings. */
+const LOADING_CARDS: readonly LoadingPageCard[] = Object.entries(SECTION_ICONS).map(([section, icon]) => {
+  const fields = LIVE_SETTINGS_FIELDS.filter(
+    (field) => field.section === section && !CROSSCHECK_SUB_FIELDS.some((path) => path === field.path),
+  );
+  return {
+    icon,
+    title: fields[0]?.sectionTitle ?? section,
+    text: section === "retention" ? RETENTION_TEXT : undefined,
+    fields: fields.map((field) => ({ ...field, control: settingControl(field.path) })),
+  };
+});
 
 type EditValue = string | boolean | null;
 
@@ -537,7 +586,6 @@ function TypedSettingField({
   ctx,
   path,
   label,
-  description,
   help,
   baseline,
   min,
@@ -549,7 +597,6 @@ function TypedSettingField({
   ctx: SettingsFormCtx;
   path: string;
   label: string;
-  description?: string;
   help: string;
   baseline: string;
   min?: number;
@@ -566,7 +613,7 @@ function TypedSettingField({
       <InheritedField
         inline
         label={label}
-        description={description}
+        description={settingDescription(path)}
         help={help}
         baseline={baseline}
         reset={ctx.resetAction(path)}
@@ -596,15 +643,11 @@ function RetentionSettingsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
         <Database size={16} aria-hidden />
         Data retention
       </h2>
-      <p>
-        Shared retention windows govern stored history. Technical limits (previous raw download counts, temporary grant
-        lifetimes and pending edge registration expiry) remain separate at their system defaults.
-      </p>
+      <p>{RETENTION_TEXT}</p>
       <TypedSettingField
         ctx={ctx}
         path="retention.short_term"
         label="Short-term storage"
-        description="Query logs, edge spools, trial matches, metrics, feed runs, lookup blocks, DNSSEC results, ended temporary allows and configuration history."
         help="Enter a duration from 1h to 366d (for example 72h or 3d), or a whole number of days. Default: 3d (72h)."
         baseline="3d (72h)"
         example="3d"
@@ -613,7 +656,6 @@ function RetentionSettingsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
         ctx={ctx}
         path="retention.long_term"
         label="Long-term storage"
-        description="Feed provider checks, feed checks, change summaries and resolved alerts (aged from resolution time). Open, reopened, live and pinned data are protected."
         help="Enter a duration from 1h to 366d (for example 60d), or a whole number of days. Default: 60d."
         baseline="60d"
         example="60d"
@@ -662,7 +704,6 @@ function FirewallSettingsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
         ctx={ctx}
         path="firewall.grace_s"
         label="Grace after DNS expiry (seconds)"
-        description="Keep addresses admitted from DNS answers allowed for this many extra seconds after the answer's TTL expires. Set 0 for no extra time."
         help="Applies across all gateways and networks (0 to 86,400 seconds)."
         baseline="120"
         min={0}
@@ -675,11 +716,13 @@ function FirewallSettingsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
 function DnssecSettingsSection({
   ctx,
   groupOptions,
+  groupsRead,
   unavailable,
   onCreateGroup,
   go,
 }: Readonly<{
   ctx: SettingsFormCtx;
+  groupsRead: boolean;
   groupOptions: { value: string; label: string }[];
   unavailable: (id: string) => string | undefined;
   onCreateGroup: (req: Dependency) => void;
@@ -689,7 +732,7 @@ function DnssecSettingsSection({
   const options =
     groupOptions.some((o) => o.value === dnssecGroup)
       ? groupOptions
-      : [...groupOptions, { value: dnssecGroup, label: `${escapeControl(dnssecGroup)} (missing)` }];
+      : [...groupOptions, { value: dnssecGroup, label: missingLabel(dnssecGroup, groupsRead) }];
   return (
     <section id="settings-dnssec">
       <div className="section-title">
@@ -1237,6 +1280,7 @@ function SettingsEditor({
     }
   }
 
+  const groupsRead = groupsQuery.data !== undefined;
   const allGroupOptions = (groupsQuery.data ?? [])
     .filter((g) => Boolean(g.id))
     .map((g) => ({
@@ -1248,14 +1292,14 @@ function SettingsEditor({
     { value: SYSTEM_RESOLVER_SENTINEL, label: "System DNS" },
     ...allGroupOptions,
     ...(resolverValue !== SYSTEM_RESOLVER_SENTINEL && !allGroupOptions.some((o) => o.value === resolverValue)
-      ? [{ value: resolverValue, label: `${escapeControl(resolverValue)} (missing)` }]
+      ? [{ value: resolverValue, label: missingLabel(resolverValue, groupsRead) }]
       : []),
   ];
   const crosscheckGroup = String(effectiveValue("crosscheck.group"));
   const crosscheckOptions = [
     ...allGroupOptions,
     ...(crosscheckGroup && !allGroupOptions.some((o) => o.value === crosscheckGroup)
-      ? [{ value: crosscheckGroup, label: `${escapeControl(crosscheckGroup)} (missing)` }]
+      ? [{ value: crosscheckGroup, label: missingLabel(crosscheckGroup, groupsRead) }]
       : []),
   ];
   const allowPausedGroup = savedCrosscheckEnabled && view.crosscheck_paused ? savedCrosscheckGroup : undefined;
@@ -1267,7 +1311,7 @@ function SettingsEditor({
   };
 
   return (
-    <div className="system-settings">
+    <>
       <InlineEdit
         dirty={dirty}
         error={saveError}
@@ -1294,6 +1338,7 @@ function SettingsEditor({
         <DnssecSettingsSection
           ctx={ctx}
           groupOptions={allGroupOptions}
+          groupsRead={groupsRead}
           unavailable={(id) => (groupsReady ? dnsGroups.unavailable(id) : undefined)}
           onCreateGroup={setNestedReq}
           go={go}
@@ -1324,7 +1369,7 @@ function SettingsEditor({
             <InheritedField
               inline
               label="Resolve service hostnames"
-              description="Applies to direct Core connections (feed downloads, SQS queues and HTTP lookup providers). Proxied connections resolve through the proxy."
+              description={settingDescription("resolver")}
               help="Core does not fall back to system DNS if an encrypted group fails."
               baseline="System DNS"
               reset={resetAction("resolver")}
@@ -1354,8 +1399,7 @@ function SettingsEditor({
         />
       </InlineEdit>
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
-      <LiveSafetySettingsSection go={go} />
-    </div>
+    </>
   );
 }
 
@@ -1508,15 +1552,9 @@ export function LiveSettingsPage({
   go: Go;
 }>) {
   const settingsQuery = useSettings();
+  const view = settingsQuery.data;
   const issuesQuery = useConfigIssues();
-  if (settingsQuery.isPending) {
-    return (
-      <div className="live-scroll admin-scroll" data-settings-loading="true">
-        <Loading layout="fields">Loading settings from Core…</Loading>
-      </div>
-    );
-  }
-  if (settingsQuery.isError && !settingsQuery.data) {
+  if (settingsQuery.isError && !view) {
     return (
       <div className="live-scroll admin-scroll">
         <ConfigIssuesBanner query={issuesQuery} go={go} />
@@ -1532,8 +1570,18 @@ export function LiveSettingsPage({
   }
   return (
     <div className="live-scroll admin-scroll">
-      <ConfigIssuesBanner query={issuesQuery} go={go} />
-      <SettingsEditor view={settingsQuery.data} section={section} field={field} go={go} />
+      {view && <ConfigIssuesBanner query={issuesQuery} go={go} />}
+      <div className="system-settings">
+        {view ? (
+          <SettingsEditor view={view} section={section} field={field} go={go} />
+        ) : (
+          <div className="inline-edit">
+            <LoadingPageCards cards={LOADING_CARDS}>Loading settings from Core…</LoadingPageCards>
+          </div>
+        )}
+        {/* It reads for itself, so it stays in place when the rest arrives. */}
+        <LiveSafetySettingsSection go={go} settingsLoading={!view} />
+      </div>
     </div>
   );
 }

@@ -250,7 +250,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
     ]);
 
     renderLive("/unifi/e1/settings");
-    const gwSection = (await screen.findByRole("heading", { name: "Gateway settings" })).closest("section") as HTMLElement;
+    const gwSection = (await screen.findByLabelText("Gateway name")).closest("section") as HTMLElement;
 
     // Read-only retention and verdict memory impact warning (24 MiB sync providers > 16 MiB budget).
     expect(within(gwSection).getByText("Retention set by Core")).toBeInTheDocument();
@@ -404,7 +404,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
     // 3. Edit form: blank does NOT become 0; explicit 0 persists distinct from inheritance; unrelated edit preserves inheritance.
     mockApi(routes);
     renderLive("/unifi/e1/settings");
-    const gwSection = (await screen.findByRole("heading", { name: "Gateway settings" })).closest("section") as HTMLElement;
+    const gwSection = (await screen.findByLabelText("Gateway name")).closest("section") as HTMLElement;
     const ackEdit = within(gwSection).getByLabelText("Firewall acknowledgement wait (ms)");
     expect(ackEdit).toHaveValue("45");
 

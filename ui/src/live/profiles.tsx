@@ -78,7 +78,7 @@ import { rangeLabel, type TimeSpan } from "../../console/time-span";
 import { Field } from "./field";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
-import { Loading } from "./loading";
+import { Loading, LoadingCards, loadingPanels } from "./loading";
 import { ChartLoading } from "./chart-loading";
 import { LiveDecisionSummary, LiveTopDomainsSection, scopedQueriesFilters } from "./edge-telemetry";
 import { NestedCreateDialog } from "./nested-create";
@@ -91,6 +91,7 @@ import {
 } from "./profile-encrypted-dns";
 import {
   EffectiveLookupScopeSummary,
+  LookupScopeLoading,
   OrderedBundleField,
   ProfileDnsPolicySections,
   ProfileLookupProvidersField,
@@ -1794,17 +1795,20 @@ function ProfileObservedDevicesSection({
   reach,
   range,
   knownDevices,
+  namesPending,
   edges,
   go,
 }: Readonly<{
-  reach: NonNullable<ReturnType<typeof useProfileReach>["data"]>;
+  namesPending: boolean;
+  /** Left out while it loads. */
+  reach: ReturnType<typeof useProfileReach>["data"];
   range: TimeSpan;
   knownDevices: ReturnType<typeof useKnownDevices>["data"];
   edges: ReturnType<typeof useEdges>["data"];
   go: Go;
 }>) {
-  const suffix = reach.complete ? "" : "+";
-  const reasonRows = useMemo(() => observedReasonRows(reach.by_reason, suffix), [reach.by_reason, suffix]);
+  const suffix = reach?.complete === false ? "+" : "";
+  const reasonRows = useMemo(() => observedReasonRows(reach?.by_reason ?? {}, suffix), [reach?.by_reason, suffix]);
   const devicesByMac = useMemo(() => indexKnownDevicesByMac(knownDevices), [knownDevices]);
 
   return (
@@ -1814,21 +1818,24 @@ function ProfileObservedDevicesSection({
         UniFi assignments (including devices later reassigned).
       </p>
       {reasonRows.length > 0 && <FactList rows={reasonRows} />}
-      {reach.devices.length === 0 ? (
-        <p>No devices were observed using this profile in this range.</p>
-      ) : (
-        <div className="field">
-          {reach.devices.map((r) => (
-            <ObservedDeviceRow
-              key={`${r.device}:${r.selected ?? "not_recorded"}`}
-              row={r}
-              devicesByMac={devicesByMac}
-              edges={edges}
-              go={go}
-            />
-          ))}
-        </div>
-      )}
+      {(!reach || (namesPending && reach.devices.length > 0)) && <Loading rows={6}>Loading observed devices…</Loading>}
+      {reach &&
+        !(namesPending && reach.devices.length > 0) &&
+        (reach.devices.length === 0 ? (
+          <p>No devices were observed using this profile in this range.</p>
+        ) : (
+          <div className="field">
+            {reach.devices.map((r) => (
+              <ObservedDeviceRow
+                key={`${r.device}:${r.selected ?? "not_recorded"}`}
+                row={r}
+                devicesByMac={devicesByMac}
+                edges={edges}
+                go={go}
+              />
+            ))}
+          </div>
+        ))}
     </Section>
   );
 }
@@ -1923,11 +1930,12 @@ function ProfileActivitySection({
           </Note>
         )}
       </Section>
-      {reach && (
+      {(reach || !reachError) && (
         <ProfileObservedDevicesSection
           reach={reach}
           range={range}
           knownDevices={knownDevicesQuery.data}
+          namesPending={knownDevicesQuery.isPending || edgesQuery.isPending}
           edges={edgesQuery.data}
           go={go}
         />
@@ -1943,9 +1951,7 @@ function ProfileActivitySection({
       >
         {activityContent}
       </Section>
-      {totals?.most && (
-        <LiveTopDomainsSection requested={totals.most.names} blocked={totals.most.blocked_names} />
-      )}
+      {(totals || !totalsError) && <LiveTopDomainsSection totals={totals} />}
     </>
   );
 }
@@ -1988,7 +1994,22 @@ function ProfileSettingsTabContent({
   dismiss: () => void;
 }>) {
   if (resolvedQuery.isPending) {
-    return <Loading layout="fields" data-settings-loading="true">Loading profile settings…</Loading>;
+    return (
+      <LoadingCards
+        cards={[
+          ["Profile settings", 4],
+          ["DNS routing & lookups", 5],
+          ["Filtering bundles", 3],
+          ["Query logging", 1],
+          ["Blocked replies & temporary allows", 4],
+          ["DNS answers & cache", 3],
+          ["Traffic alerts", 2],
+          ["Encrypted DNS", 3],
+        ]}
+      >
+        Loading profile settings…
+      </LoadingCards>
+    );
   }
   if (resolvedQuery.error && !resolvedQuery.data) {
     return (
@@ -2129,7 +2150,6 @@ function ProfileLookupProvidersSection({
           onRetry={lookupScopesCtx.onRetry}
         />
       )}
-      {lookupScopesCtx.isPending && !lookupScopesCtx.data && <Loading layout="text">Loading effective lookup scopes…</Loading>}
       {attachments.map((a, idx) => {
         const pid = a.provider ?? "";
         if (!pid) return null;
@@ -2156,6 +2176,7 @@ function ProfileLookupProvidersSection({
                 icon={<Radar size={16} />}
               />
             )}
+            {!scopeItem && lookupScopesCtx.isPending && <LookupScopeLoading />}
             {scopeItem && (
               <EffectiveLookupScopeSummary
                 item={scopeItem}
@@ -2204,22 +2225,21 @@ function ProfileFilteringBundlesSection({
         bundle?.trial_profile === profileId ? "Trial · Generated single-feed trial" : "Trial";
     }
     const icon = role === "trial" ? <FlaskConical size={16} /> : <Layers size={16} />;
-    if (bundle) {
+    if (bundle || (bundlesStatus.pending && !bundlesStatus.hasData)) {
       return (
         <LinkRow
           key={`${role}:${bid}:${idx}`}
           go={go}
           page="bundles"
           id={bid}
-          label={escapeControl(bundle.name || bid)}
+          label={escapeControl(bundle?.name || bid)}
           meta={roleMeta}
           icon={icon}
         />
       );
     }
     let stateSuffix = "";
-    if (bundlesStatus.pending && !bundlesStatus.hasData) stateSuffix = " · Loading…";
-    else if (confirmed) stateSuffix = " · Unavailable";
+    if (confirmed) stateSuffix = " · Unavailable";
     return (
       <div key={`${role}:${bid}:${idx}`} className="row">
         {icon}
@@ -2600,9 +2620,7 @@ export function LiveProfileInspector({
   if (profilesQuery.isPending) {
     return (
       <InspectorShell title={escapeControl(profileId)} dismiss={dismiss}>
-        <div className="tab-body">
-          <Loading data-settings-loading="true">Loading profile…</Loading>
-        </div>
+        <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Settings", "Assignments"], tab, "Loading profile…")} />
       </InspectorShell>
     );
   }

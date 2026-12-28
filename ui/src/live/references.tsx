@@ -10,6 +10,7 @@ import { Action, AlertIcon, LinkRow, Note, Section, State, UnavailableAction } f
 import type { Go, Page } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime } from "../../console/time";
+import { Loading } from "./loading";
 import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
 
@@ -153,7 +154,7 @@ export function LiveReferences({
   if (query.isPending) {
     return (
       <Section title={showUsedBy ? "Used by" : "Uses"}>
-        <p>Checking references…</p>
+        <Loading>Checking references…</Loading>
       </Section>
     );
   }
@@ -472,7 +473,7 @@ export function buildStoreOptions(
     { value: "", label: defaultLabel },
     ...known.map((t) => ({ value: t.id, label: escapeControl(t.name || t.id) })),
     ...(currentStore && !known.some((t) => t.id === currentStore)
-      ? [{ value: currentStore, label: `${escapeControl(currentStore)} (missing)` }]
+      ? [{ value: currentStore, label: `${escapeControl(currentStore)}${stores ? " (missing)" : ""}` }]
       : []),
   ];
 }

@@ -1,9 +1,14 @@
 import { dohUrl, edgeOrigin, type EncryptedDns } from "../src/features/network/edge-dns";
+import type { ReactNode } from "react";
 import { CopyValue } from "./copy";
 
-export function EdgeAddresses({ dns, example = false }: Readonly<{ dns: EncryptedDns; example?: boolean }>) {
-  const origin = edgeOrigin(dns);
-  const url = dohUrl(dns);
+export function EdgeAddresses({
+  dns,
+  loading,
+  example = false,
+}: Readonly<{ example?: boolean } & ({ dns: EncryptedDns; loading?: undefined } | { dns?: undefined; loading: ReactNode })>) {
+  const origin = dns && edgeOrigin(dns);
+  const url = dns && dohUrl(dns);
   return (
     <>
       <div className="subscription extension-address">
@@ -13,12 +18,12 @@ export function EdgeAddresses({ dns, example = false }: Readonly<{ dns: Encrypte
             ? "These examples use demo settings. Get your addresses from the live console."
             : "Paste this address into the Picket extension’s Edge API URL field."}
         </p>
-        <CopyValue key={origin} label="Copy Edge API URL" value={origin} />
+        {origin ? <CopyValue key={origin} label="Copy Edge API URL" value={origin} /> : loading}
       </div>
       <div className="subscription extension-address">
         <strong>{example ? "Example DoH URL" : "DoH URL"}</strong>
         <p>For DNS over HTTPS in browsers and other DNS clients.</p>
-        <CopyValue key={url} label="Copy DoH URL" value={url} />
+        {url ? <CopyValue key={url} label="Copy DoH URL" value={url} /> : loading}
       </div>
     </>
   );

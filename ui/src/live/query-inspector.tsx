@@ -49,7 +49,7 @@ import {
 import { fmt, type Go, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell } from "./inspector-shell";
-import { Loading } from "./loading";
+import { loadingPanels } from "./loading";
 import { DecodedMessageSection } from "./dns-message";
 import { deviceContextLine, protocolLabel } from "./helpers";
 import { QueryResult, queryResult } from "./query-result";
@@ -1509,9 +1509,7 @@ export function LiveQueryInspector({
   function renderBody() {
     if (detailQuery.isPending) {
       return (
-        <div className="tab-body">
-          <Loading>Loading query record…</Loading>
-        </div>
+        <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Timeline"], tab, "Loading query record…")} />
       );
     }
     if (notFound) {

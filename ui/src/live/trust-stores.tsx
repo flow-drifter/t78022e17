@@ -26,7 +26,7 @@ import { timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
-import { Loading } from "./loading";
+import { loadingPanels } from "./loading";
 import { useLiveSession } from "./provider";
 import { PageReadNote, ReadErrorNote } from "./read-note";
 import {
@@ -533,7 +533,7 @@ export function LiveTrustStoreInspector({
   }
 
   function renderBody() {
-    if (storesQuery.isPending && !store) return <Loading>Loading trust store…</Loading>;
+    if (storesQuery.isPending && !store) return <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Settings"], tab, "Loading trust store…")} />;
     if (storesQuery.isError && !store) {
       return (
         <ReadErrorNote

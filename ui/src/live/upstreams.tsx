@@ -72,7 +72,7 @@ import {
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { ListPage, ListRow } from "./list-page";
-import { Loading } from "./loading";
+import { Loading, LoadingCards, loadingPanels } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
 import { OrderedRow, useOrderedRows } from "./ordered-row";
 import {
@@ -1555,7 +1555,7 @@ export function LiveUpstreamInspector({
   const upstream = upstreams.find((u) => u.id === upstreamId);
 
   function renderBody() {
-    if (upstreamsQuery.isPending) return <div className="tab-body"><Loading>Loading upstream…</Loading></div>;
+    if (upstreamsQuery.isPending) return <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Settings"], tab, "Loading upstream…")} />;
     if (upstreamsQuery.isError && !upstream) {
       return (
         <div className="tab-body">
@@ -1632,7 +1632,7 @@ export function LiveUpstreamInspector({
         />
       );
     } else {
-      settings = <Loading layout="fields">Loading upstream settings…</Loading>;
+      settings = <LoadingCards cards={[["Upstream settings", 7]]}>Loading upstream settings…</LoadingCards>;
     }
 
     const deleteSection = !upstream.owner && (
@@ -3118,7 +3118,8 @@ export function LiveUpstreamGroupsPage({
               name={escapeControl(g.name || id)}
             >
               <td>
-                {fmt(g.upstreams?.length ?? 0)} ({kind})
+                {fmt(g.upstreams?.length ?? 0)}{" "}
+                {upstreamsQuery.isPending ? <Loading layout="text">Loading upstreams…</Loading> : `(${kind})`}
               </td>
               <td className="col-secondary">{strategyLabel(g.strategy)}</td>
               <td className="col-secondary">{routeLabel}</td>
@@ -3182,7 +3183,7 @@ export function LiveUpstreamGroupInspector({
   );
 
   function renderBody() {
-    if (groupsQuery.isPending) return <div className="tab-body"><Loading>Loading upstream group…</Loading></div>;
+    if (groupsQuery.isPending) return <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Settings"], tab, "Loading upstream group…")} />;
     if (groupsQuery.isError && !group) {
       return (
         <div className="tab-body">
@@ -3222,7 +3223,8 @@ export function LiveUpstreamGroupInspector({
     );
 
     let settings: ReactNode;
-    if (resolvedQuery.data) {
+    // Until the members and proxies are read, a saved one would look missing.
+    if (resolvedQuery.data && !upstreamsQuery.isPending && !proxiesQuery.isPending) {
       settings = (
         <GroupSettingsForm
           key={groupId}
@@ -3250,7 +3252,7 @@ export function LiveUpstreamGroupInspector({
         />
       );
     } else {
-      settings = <Loading layout="fields">Loading upstream group settings…</Loading>;
+      settings = <LoadingCards cards={[["Upstream group settings", 5]]}>Loading upstream group settings…</LoadingCards>;
     }
 
     const deleteSection = (

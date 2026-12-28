@@ -84,7 +84,7 @@ import {
 import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell } from "./inspector-shell";
-import { Loading } from "./loading";
+import { Loading, loadingPanels } from "./loading";
 import { formatSafeLookupDetail, LiveAlertEvidence } from "./alert-evidence";
 import {
   CrosscheckPausedSection,
@@ -2732,9 +2732,7 @@ function AlertInspectorBody({
   }
   if (isPending) {
     return (
-      <div className="tab-body">
-        <Loading>Loading alert details…</Loading>
-      </div>
+      <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "History"], tab, "Loading alert details…")} />
     );
   }
   if (!detail) {
@@ -3099,8 +3097,17 @@ function AlertCountsBar({
   onRetry: () => void;
   stateFilter: AlertStateFilter;
 }>) {
+  let scopeLabel = "alerts";
+  if (stateFilter === "open") scopeLabel = "open alerts";
+  else if (stateFilter === "resolved") scopeLabel = "resolved alerts";
+  if (!counts && !isError) {
+    return (
+      <div className="log-gap">
+        All {scopeLabel}: <Loading layout="text">Loading alert counts…</Loading>
+      </div>
+    );
+  }
   if (!counts) {
-    if (!isError) return null;
     return (
       <PageReadGap error={error}>
         <ReadErrorNote title="Exact alert counts unavailable" error={error} onRetry={onRetry} />
@@ -3110,9 +3117,6 @@ function AlertCountsBar({
   const crit = counts.by_severity.critical ?? 0;
   const warn = counts.by_severity.warning ?? 0;
   const info = counts.by_severity.info ?? 0;
-  let scopeLabel = "alerts";
-  if (stateFilter === "open") scopeLabel = "open alerts";
-  else if (stateFilter === "resolved") scopeLabel = "resolved alerts";
   return (
     <div className="log-gap">
       <output aria-label="Alert counts">

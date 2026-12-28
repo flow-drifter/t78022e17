@@ -76,7 +76,7 @@ describe("Core can't be reached", () => {
 
   it("says it once in a gateway's inspector, its hidden Settings tab included", async () => {
     const { core, readAgain } = await renderLive("/unifi/e-cacc845b");
-    expect(await inspector().findByRole("heading", { name: "Status" })).toBeInTheDocument();
+    expect(await inspector().findByRole("heading", { name: "Diagnostics" })).toBeInTheDocument();
     core.down = true;
     await readAgain();
     expect(await inspector().findByText(BANNER)).toBeInTheDocument();

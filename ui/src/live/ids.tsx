@@ -8,7 +8,7 @@ import { icons } from "../../console/icons";
 import { Choice } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { resolveListDownloadUrl, unavailableDownloadsMessage } from "./download-url";
-import { Loading } from "./loading";
+import { Loading, LoadingCopy } from "./loading";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
 
@@ -24,7 +24,14 @@ function OriginalSignaturesSection({
   rulesUrl: string | null;
 }>) {
   if (detailPending && !detail) {
-    return <Loading>Loading original Suricata signatures…</Loading>;
+    return (
+      <div className="suricata-download subscription">
+        <strong>Original Suricata signatures (.rules)</strong>
+        <p>Rules supplied directly by this bundle’s Suricata feeds.</p>
+        <output className="sr">Loading original Suricata signatures…</output>
+        <LoadingCopy />
+      </div>
+    );
   }
   if (detailError && !detail) return null;
   if (rulesUrl) {
@@ -99,7 +106,9 @@ export function LiveIdsPage({ selectedId, go }: Readonly<{ selectedId?: string; 
               onRetry={() => void detailQuery.refetch()}
             />
           )}
-          {(bundlesQuery.isPending || statusesQuery.isPending) && <Loading>Loading bundles…</Loading>}
+          {(bundlesQuery.isPending || statusesQuery.isPending) && (
+            <Loading layout="fields" rows={4}>Loading bundles…</Loading>
+          )}
           {bundlesQuery.data && !statusesQuery.isPending && eligible.length > 0 && (
             <>
               <div className="browser-controls">

@@ -590,7 +590,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
     const { qc, unmount } = renderLive("/admin/downloads-port");
     expect(await screen.findByRole("heading", { name: "Administration", level: 1 })).toBeInTheDocument();
     const loading = await screen.findByText("Loading Core settings…");
-    expect(loading.closest("output")).toHaveClass("loading-fields");
+    expect(within(loading.closest("section")!).getByText("Core hostnames")).toBeInTheDocument();
     expect(loading.closest('[data-settings-loading="true"]')).toBeInTheDocument();
 
     // Wait a frame while /settings is still pending: must NOT prematurely announce unavailable.

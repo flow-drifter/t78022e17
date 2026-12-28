@@ -205,6 +205,9 @@ function DnsActivityCard({
       title={
         <>
           DNS activity {summary?.hasSamples && <ChartTotal total={summary.totals.total} visible={visible} />}
+          {!summary && !error && (
+            <small className="chart-total"><Loading layout="text">Loading query total…</Loading></small>
+          )}
         </>
       }
       action={

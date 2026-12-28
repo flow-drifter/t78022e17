@@ -24,7 +24,7 @@ import {
   useBackupTransferShellLifecycle,
   type BackupTransferSnapshot,
 } from "./backup-transfer";
-import { Loading } from "./loading";
+import { Loading, loadingFacts } from "./loading";
 import { CommandBlock, InstallationSelector } from "./offline-command";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
@@ -462,7 +462,12 @@ function RecoveryHistorySection({
         <History size={16} />
         Recovery history
       </h2>
-      {recoveryQuery.isPending && !recovery && <Loading>Loading recovery history…</Loading>}
+      {recoveryQuery.isPending && !recovery && (
+        <>
+          <FactList rows={loadingFacts(["Active dataset", "Active operation"])} />
+          <Loading rows={1}>Loading recovery history…</Loading>
+        </>
+      )}
       {recoveryQuery.isError && !recovery && (
         <div role="alert">
           <ReadErrorNote

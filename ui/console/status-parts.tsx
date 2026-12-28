@@ -229,11 +229,11 @@ export function QueueRowsList({ rows }: Readonly<{ rows: QueueHealthRow[] }>) {
 
 export function buildQueueFacts(
   queueSummary: BackgroundQueuesSummary,
-  opts: { historical?: boolean; loading?: boolean } = {},
+  opts: { historical?: boolean; loading?: ReactNode } = {},
 ): FactRow[] {
   const suffix = opts.historical ? " (current)" : "";
   // Until the queues are read, a count would read as an empty queue.
-  const known = (value: string) => (opts.loading ? "Loading…" : value);
+  const known = (value: string) => opts.loading ?? value;
   const rows: FactRow[] = [
     { label: `Light lane waiting${suffix}`, value: known(fmt(queueSummary.lightWaiting)) },
     { label: `Light lane running${suffix}`, value: known(fmt(queueSummary.lightInFlight)) },
@@ -254,20 +254,28 @@ export function buildStorageFacts(
   diskAlert: DiskAlertSummary,
   chart: Chart | undefined,
   intervals: readonly StepInterval[],
-  opts: { historical?: boolean; thresholdPending?: boolean } = {},
+  /** What to show for the metrics or the threshold until they are read. */
+  opts: { historical?: boolean; metricsPending?: ReactNode; thresholdPending?: ReactNode } = {},
 ): FactRow[] {
   const suffix = opts.historical ? " (at range end)" : "";
-  const diskDelayNote = diskAlert.delay ? describeDelayTiming(diskAlert.delay) : null;
-  let thresholdText: string;
+  const diskDelayNote = opts.thresholdPending ?? (diskAlert.delay ? describeDelayTiming(diskAlert.delay) : null);
+  const reading = (bytes: number | null | undefined) => opts.metricsPending ?? formatBytes(bytes);
+  let thresholdText: ReactNode;
   if (opts.thresholdPending) {
-    thresholdText = "Loading…";
+    thresholdText = opts.thresholdPending;
   } else if (diskAlert.freeThresholdBytes !== null) {
     thresholdText = `${formatBytes(diskAlert.freeThresholdBytes)} free`;
   } else {
     thresholdText = "Unavailable";
   }
 
-  const dbRows: FactRow[] = (chart?.series ?? [])
+  // Core always reports these three.
+  const pendingRows = ["core", "metrics", "logs"].map((db) => ({
+    key: `db:${db}`,
+    label: `Database · ${db}${suffix}`,
+    value: opts.metricsPending,
+  }));
+  const dbRows: FactRow[] = opts.metricsPending ? pendingRows : (chart?.series ?? [])
     .filter((s) => s.name === "db_bytes")
     .map((s) => {
       const dbName = escapeControl(s.labels.db ?? "Unknown");
@@ -279,9 +287,9 @@ export function buildStorageFacts(
     });
 
   return [
-    { label: `Free space${suffix}`, value: formatBytes(coreResources?.diskFreeBytes) },
-    { label: `Disk capacity${suffix}`, value: formatBytes(coreResources?.diskSizeBytes) },
-    { label: `Core data directory${suffix}`, value: formatBytes(coreResources?.diskUsedBytes) },
+    { label: `Free space${suffix}`, value: reading(coreResources?.diskFreeBytes) },
+    { label: `Disk capacity${suffix}`, value: reading(coreResources?.diskSizeBytes) },
+    { label: `Core data directory${suffix}`, value: reading(coreResources?.diskUsedBytes) },
     { label: "Low-disk alert threshold", value: thresholdText },
     ...(diskDelayNote ? [{ label: "Low-disk alert timing", value: diskDelayNote }] : []),
     ...dbRows,

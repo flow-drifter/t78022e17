@@ -34,7 +34,7 @@ import { SettingsConflictBanner, computeNextConsoleOrigin, normalizeBrowserHost 
 import { corePortDefaults } from "./defaults";
 import { Field } from "./field";
 import { sameStringList } from "./helpers";
-import { Loading } from "./loading";
+import { LoadingPageCards } from "./loading";
 import { useLiveSession } from "./provider";
 import { NoteRetry, ReadErrorNote, useAlreadyShown } from "./read-note";
 import { mapWriteError } from "./write-feedback";
@@ -1472,7 +1472,17 @@ export function LiveLanCaPage({
   if (settingsQuery.isPending) {
     return (
       <div className="live-scroll admin-scroll" data-settings-loading="true">
-        <Loading layout="fields">Loading LAN CA state from Core…</Loading>
+        <div className="browser-integration admin-page">
+          <LoadingPageCards
+            cards={[
+              { title: "Root certificate", icon: FingerprintPattern, rows: 5 },
+              { title: "Gateway certificates", icon: Router, rows: 2 },
+              { title: "Permitted zones and rotation", icon: Globe, rows: 2, fields: [{ label: "Permitted zones" }] },
+            ]}
+          >
+            Loading LAN CA state from Core…
+          </LoadingPageCards>
+        </div>
       </div>
     );
   }

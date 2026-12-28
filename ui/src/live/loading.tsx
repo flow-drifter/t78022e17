@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import type { LucideIcon } from "lucide-react";
 import { Brand } from "../../console/art";
 import { Identity, Panels, Section, settingCaption, type FactRow, type PanelItem } from "../../console/primitives";
 import type { SelectTab } from "../../console/routes";
@@ -33,10 +34,10 @@ function LoadingRows({ layout, rows }: Readonly<{ layout: keyof typeof ROWS; row
 export type LoadingField = Readonly<{ label: string; description?: string; control?: "choice" | "switch" }>;
 
 /** The rows of a form whose values still load: their real labels, and the shape of each control. */
-export function LoadingFields({ fields, children }: Readonly<{ fields: readonly LoadingField[]; children: ReactNode }>) {
+export function LoadingFields({ fields, children }: Readonly<{ fields: readonly LoadingField[]; children?: ReactNode }>) {
   return (
-    <>
-      <output className="sr">{children}</output>
+    <div className="inline-edit">
+      {children && <output className="sr">{children}</output>}
       {fields.map(({ label, description, control = "input" }) => (
         <div className="inherited-field edge-field" key={label}>
           <div className="field-source">
@@ -47,8 +48,42 @@ export function LoadingFields({ fields, children }: Readonly<{ fields: readonly 
           <span className={`placeholder ${control}`} aria-hidden="true" />
         </div>
       ))}
-    </>
+    </div>
   );
+}
+
+/** An address to copy that still loads. */
+export function LoadingCopy() {
+  return (
+    <span aria-hidden="true">
+      <code><span className="placeholder">&nbsp;</span></code>
+      <span className="copy-space" />
+    </span>
+  );
+}
+
+export type LoadingPageCard = Readonly<{
+  title: string;
+  icon: LucideIcon;
+  text?: ReactNode;
+  fields?: readonly LoadingField[];
+  rows?: number;
+}>;
+
+/** The cards of a settings page while their values load: their real headings, texts and labels. */
+export function LoadingPageCards({ cards, children }: Readonly<{ cards: readonly LoadingPageCard[]; children: ReactNode }>) {
+  return cards.map(({ title, icon: Icon, text, fields = [], rows = 0 }, card) => (
+    <section key={title} data-settings-loading="true">
+      {card === 0 && <output className="sr">{children}</output>}
+      <h2>
+        <Icon size={16} aria-hidden />
+        {title}
+      </h2>
+      {text && <p>{text}</p>}
+      <LoadingRows layout="panel" rows={rows} />
+      <LoadingFields fields={fields} />
+    </section>
+  ));
 }
 
 /** A settings form's cards while its values load: their real headings, and a shape for each field. */
@@ -61,20 +96,22 @@ export function LoadingCards({
       <output className="sr">{children}</output>
       {cards.map(([title, fields]) => (
         <Section title={title} key={title}>
-          <LoadingRows layout="fields" rows={fields} />
+          {fields > 0 && (
+            <div className="loading loading-fields">
+              <LoadingRows layout="fields" rows={fields} />
+            </div>
+          )}
         </Section>
       ))}
     </div>
   );
 }
 
-/** An inspector whose record still loads. Its tabs are already known. */
-export function LoadingPanels({
-  tabs,
-  tab,
-  setTab,
-  children,
-}: Readonly<{ tabs: readonly PanelItem["label"][]; tab: string; setTab: SelectTab; children: ReactNode }>) {
+/**
+ * The panels of an inspector whose record still loads. Its tabs are already known, and given to the same `Panels`
+ * they stay as they are when the record arrives.
+ */
+export function loadingPanels(tabs: readonly PanelItem["label"][], tab: string, message: string): PanelItem[] {
   const shown = tabs.find((label) => label === tab) ?? tabs[0];
   const content = (label: PanelItem["label"]) => {
     if (label !== shown) return null;
@@ -90,13 +127,22 @@ export function LoadingPanels({
         )}
         <section className="section">
           <Loading layout={settings ? "fields" : "panel"} rows={6} data-settings-loading={settings ? "true" : undefined}>
-            {children}
+            {message}
           </Loading>
         </section>
       </>
     );
   };
-  return <Panels tab={tab} setTab={setTab} items={tabs.map((label) => ({ label, content: content(label) }))} />;
+  return tabs.map((label) => ({ label, content: content(label) }));
+}
+
+export function LoadingPanels({
+  tabs,
+  tab,
+  setTab,
+  children,
+}: Readonly<{ tabs: readonly PanelItem["label"][]; tab: string; setTab: SelectTab; children: string }>) {
+  return <Panels tab={tab} setTab={setTab} items={loadingPanels(tabs, tab, children)} />;
 }
 
 /** The facts of a card whose values still load. */

@@ -444,14 +444,11 @@ describe("live SQS queue polling status (#1089)", () => {
     const { qc } = renderLiveQueue();
 
     // 1. Initial load pending: header and activity both report loading, never Idle.
-    await waitFor(() => {
-      expect(getHeaderState()).toHaveTextContent("Loading status…");
-    });
-    expect(getHeaderState()).toHaveClass("gray");
+    const heading = await screen.findByRole("heading", { level: 2, name: "Partner events" });
+    expect(heading.closest(".identity")).toHaveTextContent("Loading queue status…");
     const activity = getActivitySection();
-    const loading = within(activity).getByRole("status");
-    expect(loading).toHaveTextContent("Loading queue status…");
-    expect(loading).toHaveClass("loading-panel");
+    const loading = within(factValue(activity, "State")).getByRole("status");
+    expect(loading).toHaveTextContent("Loading State…");
     expect(screen.queryByText("Idle")).not.toBeInTheDocument();
 
     // 2. Initial load fails: header shows Status unavailable (amber), never Idle.

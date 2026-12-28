@@ -28,6 +28,8 @@ export interface NetworkProtectionSummary {
   missingNatFamilies: readonly "ipv4"[];
   missingHelperFamilies: readonly ("ipv4" | "ipv6")[];
   helperIssue: string | null;
+  /** The policy isn't read yet, so the label says nothing about the network. */
+  loading?: boolean;
 }
 
 export interface UnifiedNetworkRow {
@@ -357,6 +359,7 @@ function makeProtectionSummary(
     missingNatFamilies: opts.missingNatFamilies ?? [],
     missingHelperFamilies: opts.missingHelperFamilies ?? [],
     helperIssue: opts.helperIssue ?? null,
+    ...(opts.loading && { loading: true }),
   };
 }
 
@@ -438,7 +441,7 @@ export function networkProtectionSummary(
   policyRow: PolicyRow | undefined,
   opts: { loading: boolean; error: boolean; hasData: boolean; edgeOffline: boolean },
 ): NetworkProtectionSummary {
-  if (opts.loading && !opts.hasData) return makeProtectionSummary("Loading…", "gray");
+  if (opts.loading && !opts.hasData) return makeProtectionSummary("Loading…", "gray", { loading: true });
   if (opts.error && !opts.hasData) {
     return makeProtectionSummary("Unavailable", "red", {
       needsAttention: true,

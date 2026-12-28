@@ -306,6 +306,8 @@ export interface WriteGuard {
   reason: string | null;
   /** Identifies which prerequisite read failed, when a dedicated Retry banner is already shown. */
   errorSource?: "status" | "writes" | "profiles";
+  /** Only a first read is missing, so there is nothing to warn about yet. */
+  loading?: boolean;
 }
 
 function checkCapabilityGuard(
@@ -331,6 +333,7 @@ function checkCapabilityGuard(
 
 export function checkWriteGuard(opts: {
   edgeUnifi?: UnifiEdgeStatus;
+  statusLoading?: boolean;
   statusError?: unknown;
   writesLoading?: boolean;
   writesError?: unknown;
@@ -361,14 +364,17 @@ export function checkWriteGuard(opts: {
     };
   }
   const { edgeUnifi } = opts;
+  if (!edgeUnifi && opts.statusLoading) {
+    return { blocked: true, reason: "Loading the controller status before enabling changes…", loading: true };
+  }
   if (!edgeUnifi?.ready) {
     return { blocked: true, reason: "Changes are off until Picket has a recent complete read of this controller." };
   }
   if (opts.writesLoading) {
-    return { blocked: true, reason: "Loading recent UniFi writes before enabling changes…" };
+    return { blocked: true, reason: "Loading recent UniFi writes before enabling changes…", loading: true };
   }
   if (opts.profilesLoading) {
-    return { blocked: true, reason: "Loading available profiles before enabling changes…" };
+    return { blocked: true, reason: "Loading available profiles before enabling changes…", loading: true };
   }
   if (edgeUnifi.controller.generation !== opts.generation) {
     return {
@@ -873,6 +879,7 @@ function DefaultProfileField({
   options,
   inherited,
   disabled,
+  loading,
   onChange,
 }: Readonly<{
   kind: "client" | "device";
@@ -881,6 +888,7 @@ function DefaultProfileField({
   options: readonly ChoiceOption[];
   inherited: ReturnType<typeof inheritedProfiles>;
   disabled: boolean;
+  loading?: boolean;
   onChange: (next: string) => void;
 }>) {
   const label = "Default profile";
@@ -906,7 +914,7 @@ function DefaultProfileField({
     <InheritedField
       label={label}
       help={help}
-      source={noneDefaultLabel}
+      source={value && loading ? "Loading…" : noneDefaultLabel}
       baseline={inherited?.name}
       reset={value && !disabled ? () => onChange("") : undefined}
     >
@@ -928,7 +936,7 @@ function WriteGuardAndInventoryNotices({
 }>) {
   return (
     <>
-      {guard.blocked && guard.reason && !hideGuardForErrorNote && (
+      {guard.blocked && guard.reason && !guard.loading && !hideGuardForErrorNote && (
         <Note severity="warning" title={guardTitle}>
           <p>{guard.reason}</p>
         </Note>
@@ -1080,6 +1088,7 @@ function UnifiProfileAssignmentSection({
   writesLoading = false,
   writesError,
   edgeUnifi,
+  statusLoading,
   statusError,
   onRefreshInventory,
   inventoryRefreshing = false,
@@ -1104,6 +1113,7 @@ function UnifiProfileAssignmentSection({
   writesLoading?: boolean;
   writesError?: unknown;
   edgeUnifi?: UnifiEdgeStatus;
+  statusLoading?: boolean;
   statusError?: unknown;
   onRefreshInventory?: () => void;
   inventoryRefreshing?: boolean;
@@ -1180,6 +1190,7 @@ function UnifiProfileAssignmentSection({
 
   const guard = checkWriteGuard({
     edgeUnifi,
+    statusLoading,
     statusError,
     writesLoading,
     writesError,
@@ -1313,6 +1324,7 @@ function UnifiProfileAssignmentSection({
             options={profileOptions}
             inherited={inherited}
             disabled={!canEdit}
+            loading={guard.loading}
             onChange={handleDefaultProfileChange}
           />
           <ProfileAllowedChoice
@@ -1348,6 +1360,7 @@ export function useUnifiRename({
   writesLoading = false,
   writesError,
   edgeUnifi,
+  statusLoading,
   statusError,
   edgeOnline,
 }: Readonly<{
@@ -1360,6 +1373,7 @@ export function useUnifiRename({
   writesLoading?: boolean;
   writesError?: unknown;
   edgeUnifi?: UnifiEdgeStatus;
+  statusLoading?: boolean;
   statusError?: unknown;
   edgeOnline?: boolean;
 }>) {
@@ -1422,7 +1436,7 @@ export function useUnifiRename({
   const refreshingWrite = tracked.refreshing || tracked.refreshError ? tracked.resolved?.write : undefined;
   const baselineName = resolveRenameBaseline(savedName, accepted, acceptedActive, existingInFlight, refreshingWrite);
   const value = draftName ?? baselineName;
-  const guard = checkWriteGuard({ edgeUnifi, statusError, writesLoading, writesError, generation });
+  const guard = checkWriteGuard({ edgeUnifi, statusLoading, statusError, writesLoading, writesError, generation });
   const refreshBlocked = tracked.refreshing || Boolean(tracked.refreshError);
   const canEdit = Boolean(mac) && !guard.blocked && !inFlight && !refreshBlocked;
   const saving = postWrite.isPending;
@@ -1789,6 +1803,7 @@ export function UnifiLeftBehindMemberships({
 
   const guard = checkWriteGuard({
     edgeUnifi,
+    statusLoading: statusQuery.isPending,
     statusError: statusQuery.error,
     writesLoading: writesQuery.isPending,
     writesError: writesQuery.error,
@@ -1804,7 +1819,7 @@ export function UnifiLeftBehindMemberships({
     );
   }
 
-  const showGenericGuard = alertOpen && guard.blocked && guard.reason && !hasDedicatedErrorNote(guard, { onRetryStatus, onRetryWrites });
+  const showGenericGuard = alertOpen && guard.blocked && guard.reason && !guard.loading && !hasDedicatedErrorNote(guard, { onRetryStatus, onRetryWrites });
 
   return (
     <Section title="Left-behind client memberships">
