@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
-import { FlaskConical, Network, Plus, X } from "lucide-react";
+import { FlaskConical, Network, Plus } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useReferences, useSecrets } from "@/api/queries/core";
@@ -32,6 +32,7 @@ import {
   SavingFields,
 } from "../../console/primitives";
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { InspectorShell } from "./inspector-shell";
 import { ListCount, Loading } from "./loading";
 import { FieldError } from "./field-error";
 import { probeLabel, probeTone } from "./helpers";
@@ -1192,22 +1193,14 @@ export function LiveProxyInspector({
   const deleteProxy = useDeleteEntity("proxies");
   if (proxyId === CREATE_ID) {
     return (
-      <>
-        <div className="panel-head">
-          <strong>New proxy</strong>
-          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-            <X />
-          </button>
+      <InspectorShell title="New proxy" dismiss={dismiss}>
+        <div className="tab-body">
+          <ProxyForm
+            onSaved={(id) => go("proxies", id)}
+            onCancel={dismiss}
+          />
         </div>
-        <div className="panel-body">
-          <div className="tab-body">
-            <ProxyForm
-              onSaved={(id) => go("proxies", id)}
-              onCancel={dismiss}
-            />
-          </div>
-        </div>
-      </>
+      </InspectorShell>
     );
   }
 
@@ -1307,16 +1300,8 @@ export function LiveProxyInspector({
   }
 
   return (
-    <>
-      <div className="panel-head">
-        <strong>{escapeControl(proxy?.name || proxyId)}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">
-        <div className="tab-body">{renderBody()}</div>
-      </div>
-    </>
+    <InspectorShell title={escapeControl(proxy?.name || proxyId)} dismiss={dismiss}>
+      {renderBody()}
+    </InspectorShell>
   );
 }

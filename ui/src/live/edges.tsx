@@ -133,6 +133,7 @@ import {
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import type { TimeSpan } from "../../console/time-span";
+import { InspectorShell } from "./inspector-shell";
 import { ListCount, Loading } from "./loading";
 import { corePortDefaults } from "./defaults";
 import { ConnectionNamesSection } from "./connection-names";
@@ -3592,28 +3593,6 @@ function EdgeOverviewBody({
       </Section>
 
       <EdgeDnsFlushControls edgeId={edgeId} displayName={displayName} online={online} status={status} />
-    </>
-  );
-}
-
-function InspectorShell({
-  title,
-  dismiss,
-  children,
-}: Readonly<{
-  title: string;
-  dismiss: () => void;
-  children: ReactNode;
-}>) {
-  return (
-    <>
-      <div className="panel-head">
-        <strong>{title}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">{children}</div>
     </>
   );
 }

@@ -1,5 +1,5 @@
 import { useMemo, useState, type ChangeEvent } from "react";
-import { Plus, ShieldCheck, Upload, X } from "lucide-react";
+import { Plus, ShieldCheck, Upload } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useReferences } from "@/api/queries/core";
@@ -24,6 +24,7 @@ import {
 } from "../../console/primitives";
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { timestamp } from "../../console/time";
+import { InspectorShell } from "./inspector-shell";
 import { ListCount, Loading } from "./loading";
 import { useLiveSession } from "./provider";
 import {
@@ -538,23 +539,15 @@ export function LiveTrustStoreInspector({
   const [nowMs] = useState(() => Date.now());
   if (storeId === CREATE_ID) {
     return (
-      <>
-        <div className="panel-head">
-          <strong>New trust store</strong>
-          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-            <X />
-          </button>
+      <InspectorShell title="New trust store" dismiss={dismiss}>
+        <div className="tab-body">
+          <TrustStoreForm
+            unifiImpact={{ gateways: [], pending: false, error: null }}
+            onSaved={(id) => go("stores", id)}
+            onCancel={dismiss}
+          />
         </div>
-        <div className="panel-body">
-          <div className="tab-body">
-            <TrustStoreForm
-              unifiImpact={{ gateways: [], pending: false, error: null }}
-              onSaved={(id) => go("stores", id)}
-              onCancel={dismiss}
-            />
-          </div>
-        </div>
-      </>
+      </InspectorShell>
     );
   }
 
@@ -677,16 +670,8 @@ export function LiveTrustStoreInspector({
   }
 
   return (
-    <>
-      <div className="panel-head">
-        <strong>{escapeControl(store?.name || storeId)}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">
-        <div className="tab-body">{renderBody()}</div>
-      </div>
-    </>
+    <InspectorShell title={escapeControl(store?.name || storeId)} dismiss={dismiss}>
+      {renderBody()}
+    </InspectorShell>
   );
 }

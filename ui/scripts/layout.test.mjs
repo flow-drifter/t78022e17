@@ -2128,6 +2128,52 @@ test("inspector controls stand out against both settings cards and the bare pane
   }
 });
 
+test("live inspector tabs and scrolling match Query details", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  page.setDefaultTimeout(5_000);
+  const fixtures = buildDefaultLiveFixtures(true);
+  fixtures.secrets = [{ name: "sample", display_name: "Sample", source: "local", writable: true, has_value: true, edges: [] }];
+  await installLiveCoreStub(page, { startSignedIn: true, fixtures });
+  const store = { id: "roots", name: "Default roots", mozilla_roots: true, certificates: [] };
+  const queue = { id: "updates", name: "Updates", queue_url: "https://queue.example/updates" };
+  for (const [api, item] of [["trust-stores", store], ["sqs-queues", queue]]) {
+    await page.route("**/api/ui/v1/" + api + "?*", (route) => route.fulfill({ json: { items: [item], next_cursor: null } }));
+  }
+  await page.route("**/api/ui/v1/sqs-queues/updates/status", (route) => route.fulfill({
+    json: { queue: "updates", polled: true, subscribers: [], received: 0, matched: 0, unmatched: 0, unreadable: 0 },
+  }));
+  const inspector = page.locator("aside.inspector");
+  for (const width of [320, 1280]) {
+    await page.setViewportSize({ width, height: 380 });
+    let reference;
+    for (const path of [
+      "/queries/" + LIVE_QUERY_ID, "/zones/home-lan", "/proxies/px-1", "/stores/roots", "/secrets/sample", "/queues/updates",
+    ]) {
+      await page.goto(liveURL + path);
+      const panel = inspector.getByRole("tabpanel", { name: "Overview" });
+      await panel.waitFor();
+      await page.evaluate(() => document.fonts.ready);
+      const geometry = await panel.evaluate((el) => {
+        const tabs = el.closest(".detail-tabs").querySelector(".tabs");
+        const parent = el.closest("aside").getBoundingClientRect();
+        const tabBox = tabs.getBoundingClientRect();
+        const style = getComputedStyle(el);
+        const inset = el.getBoundingClientRect().left - parent.left + el.clientLeft + parseFloat(style.paddingLeft);
+        el.scrollTop = el.scrollHeight;
+        return {
+          tabLeft: tabBox.left - parent.left, tabRight: parent.right - tabBox.right, inset,
+          scroll: el.scrollTop > 0, fixed: tabs.getBoundingClientRect().top === tabBox.top,
+          extraScroller: !!el.parentElement.closest(".tab-body"),
+        };
+      });
+      reference ??= geometry;
+      assert.ok(geometry.scroll && geometry.fixed && !geometry.extraScroller, path);
+      assert.deepEqual(geometry, reference, path);
+    }
+  }
+});
+
 test("network preview changes align with the note heading and wrap long names", async (t) => {
   const page = await browser.newPage();
   t.after(() => page.close());

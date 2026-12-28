@@ -1,5 +1,5 @@
 import { type ReactNode, type SyntheticEvent, useEffect, useMemo, useRef, useState } from "react";
-import { Inbox, Plus, X } from "lucide-react";
+import { Inbox, Plus } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useReferences, useSecrets, useSqsQueueStatus, useSqsQueueStatuses } from "@/api/queries/core";
@@ -28,6 +28,7 @@ import {
 } from "../../console/primitives";
 import { CREATE_ID, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime } from "../../console/time";
+import { InspectorShell } from "./inspector-shell";
 import { ListCount, Loading } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
@@ -1023,19 +1024,11 @@ export function LiveQueueInspector({
 
   if (queueId === CREATE_ID) {
     return (
-      <>
-        <div className="panel-head">
-          <strong>New SQS queue</strong>
-          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-            <X />
-          </button>
+      <InspectorShell title="New SQS queue" dismiss={dismiss}>
+        <div className="tab-body">
+          <QueueForm onSaved={(id) => go("queues", id)} onCancel={dismiss} />
         </div>
-        <div className="panel-body">
-          <div className="tab-body">
-            <QueueForm onSaved={(id) => go("queues", id)} onCancel={dismiss} />
-          </div>
-        </div>
-      </>
+      </InspectorShell>
     );
   }
 
@@ -1162,16 +1155,8 @@ export function LiveQueueInspector({
   }
 
   return (
-    <>
-      <div className="panel-head">
-        <strong>{escapeControl(queue?.name || queueId)}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">
-        <div className="tab-body">{renderBody()}</div>
-      </div>
-    </>
+    <InspectorShell title={escapeControl(queue?.name || queueId)} dismiss={dismiss}>
+      {renderBody()}
+    </InspectorShell>
   );
 }

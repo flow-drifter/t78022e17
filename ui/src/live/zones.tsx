@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { Plus, Route, X } from "lucide-react";
+import { Plus, Route } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { useReferences } from "@/api/queries/core";
 import { useEdges } from "@/api/queries/edges";
@@ -24,6 +24,7 @@ import {
   type Dependency,
 } from "../../console/primitives";
 import { CREATE_ID, countLabel, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { InspectorShell } from "./inspector-shell";
 import { ListCount, Loading } from "./loading";
 import { classifyLiveDnsGroups } from "./dns-groups";
 import { omitKey } from "./helpers";
@@ -615,22 +616,14 @@ export function LiveForwardZoneInspector({
   const deleteZone = useDeleteEntity("forward-zones");
   if (isCreate) {
     return (
-      <>
-        <div className="panel-head">
-          <strong>New forward zone</strong>
-          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-            <X />
-          </button>
+      <InspectorShell title="New forward zone" dismiss={dismiss}>
+        <div className="tab-body">
+          <ForwardZoneForm
+            onSaved={(id) => go("zones", id)}
+            onCancel={dismiss}
+          />
         </div>
-        <div className="panel-body">
-          <div className="tab-body">
-            <ForwardZoneForm
-              onSaved={(id) => go("zones", id)}
-              onCancel={dismiss}
-            />
-          </div>
-        </div>
-      </>
+      </InspectorShell>
     );
   }
 
@@ -745,16 +738,8 @@ export function LiveForwardZoneInspector({
   }
 
   return (
-    <>
-      <div className="panel-head">
-        <strong>{escapeControl(zone?.zone || zoneId)}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">
-        <div className="tab-body">{renderBody()}</div>
-      </div>
-    </>
+    <InspectorShell title={escapeControl(zone?.zone || zoneId)} dismiss={dismiss}>
+      {renderBody()}
+    </InspectorShell>
   );
 }

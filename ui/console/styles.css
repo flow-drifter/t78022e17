@@ -1361,24 +1361,25 @@ a:hover .profile {
 .panel-head svg {
   width: 16px;
 }
-.panel-body,
+.panel-body {
+  min-height: 0;
+  overflow: hidden;
+  flex: 1;
+}
+.panel-body > .tab-body,
+.detail-tabs {
+  height: 100%;
+}
+.detail-tabs {
+  display: flex;
+  flex-direction: column;
+}
+/* A standalone loading or error state has no inner scroll pane. */
+.panel-body:not(:has(> .tab-body, .detail-tabs)),
 .tab-body {
   overflow: auto;
   min-height: 0;
   overscroll-behavior: contain;
-  padding: 0 16px 24px;
-}
-.panel-body:has(.detail-tabs) {
-  padding: 0;
-  overflow: hidden;
-  flex: 1;
-}
-.detail-tabs {
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-}
-.tab-body {
   /* Bare inspector fields sit directly on --surface. Only cards can use it as an input fill. */
   --field-fill: var(--canvas);
   --field-border: var(--edge);
@@ -2891,9 +2892,6 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   }
   .brand svg {
     width: 23px;
-  }
-  .panel-body {
-    padding-inline: 16px;
   }
   .identity {
     gap: 10px;
