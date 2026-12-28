@@ -258,7 +258,10 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     expect(
       await within(settings).findByText("Profile catalogue and controller inventory are out of sync"),
     ).toBeInTheDocument();
-    expect(within(settings).getByText(/ghost-profile/)).toBeInTheDocument();
+    expect(within(settings).getByText(/not present in the loaded profile list .*ghost-profile/)).toBeInTheDocument();
+    const allowed = within(settings).getByRole("combobox", { name: "Additional named DoH / DoT profiles" });
+    expect(allowed).toBeDisabled();
+    expect(allowed).toHaveTextContent("ghost-profile");
     expect(within(settings).getByRole("combobox", { name: /Default profile/i })).toBeDisabled();
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/unifi/writes")).toHaveLength(0);
 
@@ -454,7 +457,21 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     expect(within(settings).getByRole("button", { name: "Overrides only (0)" })).toBeInTheDocument();
 
     // Add explicit additional profile (Kids) while keeping Network default (inherit).
-    fireEvent.click(within(settings).getByRole("checkbox", { name: /Kids/i }));
+    function toggleProfile(option: HTMLElement) {
+      fireEvent.pointerDown(option);
+      fireEvent.click(option);
+    }
+    const additional = () => within(settings).getByRole("combobox", { name: "Additional named DoH / DoT profiles" });
+    expect(additional()).toHaveTextContent("None");
+    fireEvent.click(additional());
+    const kids = await screen.findByRole("option", { name: /Kids.*Picket:Allow:kids/ });
+    toggleProfile(kids);
+    const work = screen.getByRole("option", { name: /Work.*Picket:Allow:work/ });
+    toggleProfile(work);
+    expect(additional()).toHaveTextContent("Kids, Work");
+    expect(kids).toHaveAttribute("aria-selected", "true");
+    toggleProfile(work);
+    fireEvent.keyDown(work, { key: "Escape" });
     expect(within(settings).getByRole("button", { name: "Overrides only (1)" })).toBeInTheDocument();
     fireEvent.click(within(settings).getByRole("button", { name: "Queue UniFi change" }));
     await waitFor(() => expect(within(settings).getByRole("button", { name: "Overrides only (1)" })).toBeInTheDocument());
@@ -464,19 +481,22 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     expect(within(settings).getByRole("button", { name: "Showing overrides (1)" })).toBeInTheDocument();
     expect(within(settings).queryByRole("combobox", { name: /Default profile/i })).not.toBeInTheDocument();
     expect(within(settings).queryByLabelText("UniFi client alias")).not.toBeInTheDocument();
-    expect(within(settings).getByRole("checkbox", { name: /Kids/i })).toBeChecked();
+    expect(additional()).toHaveTextContent("Kids");
 
     // Unchecking Kids keeps pending removal visible until Apply or Cancel (count drops to 0, no premature "No profile overrides").
-    fireEvent.click(within(settings).getByRole("checkbox", { name: /Kids/i }));
+    fireEvent.click(additional());
+    const savedKids = await screen.findByRole("option", { name: /Kids.*Picket:Allow:kids/, selected: true });
+    toggleProfile(savedKids);
+    fireEvent.keyDown(savedKids, { key: "Escape" });
     expect(within(settings).getByRole("button", { name: "Showing overrides (0)" })).toBeInTheDocument();
     expect(within(settings).queryByText("No profile overrides")).not.toBeInTheDocument();
-    expect(within(settings).getByRole("checkbox", { name: /Kids/i })).not.toBeChecked();
+    expect(additional()).toHaveTextContent("None");
     expect(within(settings).getByRole("button", { name: "Queue UniFi change" })).toBeInTheDocument();
 
     // Cancel restores Kids override.
     fireEvent.click(within(settings).getByRole("button", { name: "Cancel" }));
     expect(within(settings).getByRole("button", { name: "Showing overrides (1)" })).toBeInTheDocument();
-    expect(within(settings).getByRole("checkbox", { name: /Kids/i })).toBeChecked();
+    expect(additional()).toHaveTextContent("Kids");
 
     // Reloading preserves exact override count (1) and filtered rows.
     inheritView.unmount();

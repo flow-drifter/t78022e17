@@ -190,9 +190,31 @@ export type Dependency = {
   independent?: boolean;
 };
 
-export type ChoiceOption = { value: string; label: ReactNode };
+export type ChoiceOption = { value: string; label: ReactNode; detail?: ReactNode };
+
+type MultiChoiceOption = ChoiceOption & { label: string };
+
+function selectionLabel(options: readonly MultiChoiceOption[], value: readonly string[]) {
+  const names = new Map(options.map((opt) => [opt.value, opt.label]));
+  return value.map((id) => names.get(id) ?? id).join(", ") || "None";
+}
+
+type ChoiceMode = {
+  multiple?: false;
+  value: string;
+  options: readonly ChoiceOption[];
+  onChange: (id: string) => void;
+  create?: Omit<Dependency, "select" | "trigger"> & { open: (request: Dependency) => void };
+} | {
+  multiple: true;
+  value: readonly string[];
+  options: readonly MultiChoiceOption[];
+  onChange: (ids: string[]) => void;
+  create?: never;
+};
 
 export function Choice({
+  multiple,
   value,
   options,
   label,
@@ -203,14 +225,10 @@ export function Choice({
   inherited,
   edited,
   disabled = false,
-}: Readonly<{
-  value: string;
-  options: readonly ChoiceOption[];
+}: Readonly<ChoiceMode & {
   label: string;
-  onChange: (id: string) => void;
   small?: boolean;
   unavailable?: (id: string) => string | undefined;
-  create?: Omit<Dependency, "select" | "trigger"> & { open: (request: Dependency) => void };
   inherited?: ReactNode;
   edited?: boolean;
   disabled?: boolean;
@@ -222,16 +240,72 @@ export function Choice({
   useEffect(() => {
     if (!shellActive) setOpen(false);
   }, [shellActive]);
-  const selected = options.find((opt) => opt.value === value)?.label;
+  const selected = multiple
+    ? selectionLabel(options, value)
+    : options.find((opt) => opt.value === value)?.label;
   const items: ChoiceOption[] = create
     ? [...options, { value: "$create", label: <span className="blue">+ Create {newKind(create.page)}</span> }]
     : [...options];
+  const root = {
+    items,
+    modal: false,
+    disabled,
+    open: shellActive && open,
+    onOpenChange: (next: boolean) => setOpen(shellActive && next),
+  };
+  const inheritedLabel = value === "" ? inherited : undefined;
+  const controls = (
+    <>
+      <Select.Trigger ref={trigger} {...editMark(edited)} className={"choice" + (small ? " small" : "")} aria-label={label}>
+        <Select.Value className="choice-value" title={typeof selected === "string" ? selected : undefined} placeholder={inherited}>
+          {multiple ? selected : inheritedLabel}
+        </Select.Value>
+        <Select.Icon>
+          <ChevronDown size={14} />
+        </Select.Icon>
+      </Select.Trigger>
+      <Select.Portal>
+        <Select.Positioner className="floating" sideOffset={6} align="start" alignItemWithTrigger={false}>
+          <Select.Popup className={multiple ? "popup choices multi-options" : "popup choices"}>
+            <Select.List>
+              {items.map((opt) => {
+                const reason = opt.value === "$create" ? undefined : unavailable?.(opt.value);
+                return (
+                  <Select.Item className="option" key={opt.value} value={opt.value} disabled={!!reason}>
+                    {multiple && <MultiCheck />}
+                    <Select.ItemText>
+                      {opt.label}
+                      {opt.detail && <><br /><small>{opt.detail}</small></>}
+                    </Select.ItemText>
+                    {reason && <small>{reason}</small>}
+                    {!multiple && !reason && <Check className="single-check" aria-hidden size={14} />}
+                  </Select.Item>
+                );
+              })}
+            </Select.List>
+          </Select.Popup>
+        </Select.Positioner>
+      </Select.Portal>
+    </>
+  );
+  if (multiple) {
+    return (
+      <Select.Root<string, true>
+        {...root}
+        multiple
+        value={value}
+        onValueChange={(ids) => {
+          clearError?.();
+          onChange(ids);
+        }}
+      >
+        {controls}
+      </Select.Root>
+    );
+  }
   return (
     <Select.Root
-      modal={false}
-      disabled={disabled}
-      open={shellActive && open}
-      onOpenChange={(next) => setOpen(shellActive && next)}
+      {...root}
       value={inherited !== undefined && selected === undefined ? null : value}
       onValueChange={(v) => {
         clearError?.();
@@ -240,33 +314,8 @@ export function Choice({
           open({ ...request, select: onChange, trigger });
         } else if (v !== null) onChange(v);
       }}
-      items={items}
     >
-      <Select.Trigger ref={trigger} {...editMark(edited)} className={"choice" + (small ? " small" : "")} aria-label={label}>
-        <Select.Value className="choice-value" title={typeof selected === "string" ? selected : undefined} placeholder={inherited}>
-          {value === "" ? inherited : undefined}
-        </Select.Value>
-        <Select.Icon>
-          <ChevronDown size={14} />
-        </Select.Icon>
-      </Select.Trigger>
-      <Select.Portal>
-        <Select.Positioner className="floating" sideOffset={6} align="start" alignItemWithTrigger={false}>
-          <Select.Popup className="popup choices">
-            <Select.List>
-              {items.map((opt) => {
-                const reason = opt.value === "$create" ? undefined : unavailable?.(opt.value);
-                return (
-                  <Select.Item className="option" key={opt.value} value={opt.value} disabled={!!reason}>
-                    <Select.ItemText>{opt.label}</Select.ItemText>
-                    {reason ? <small>{reason}</small> : <Check className="single-check" aria-hidden size={14} />}
-                  </Select.Item>
-                );
-              })}
-            </Select.List>
-          </Select.Popup>
-        </Select.Positioner>
-      </Select.Portal>
+      {controls}
     </Select.Root>
   );
 }
