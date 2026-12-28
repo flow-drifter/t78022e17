@@ -50,7 +50,7 @@ jobs:
           fi
           read -ra arguments <<< "$ARGUMENTS"
           status=0
-          sudo PICKET_BOX_DISK=60 timeout --signal=INT 338m bash tools/release-build-box/run.sh "${arguments[@]}" || status=$?
+          sudo PICKET_BOX_DISK=60 timeout --signal=INT 342m bash tools/release-build-box/run.sh "${arguments[@]}" || status=$?
           sudo systemctl stop picket-build-box || true
           exit $status
       - name: The results
