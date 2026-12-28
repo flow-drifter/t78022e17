@@ -755,8 +755,26 @@ async fn dns_goes_on_while_unifi_gives_everything_new_ids() {
         gateway(false);
         read_shows("console_unproven").await;
         unchanged().await;
+        // No old ids either: core can't tell the console, and the edge holds the reason until a read does.
+        let held = || async {
+            edge.conditions
+                .is_set("unifi_controller", Some("console_unproven"))
+        };
+        assert!(eventually_long(held).await);
+        let (site, networks) = console.with(|s| {
+            let networks = s.sites[0].networks.clone();
+            for n in &mut s.sites[0].networks {
+                n.as_object_mut().unwrap().remove("legacy_id");
+            }
+            (s.sites[0].legacy_id.replace(String::new()), networks)
+        });
+        // The first of the two may have begun before.
+        read_shows("console_unproven").await;
+        read_shows("console_unproven").await;
+        unchanged().await;
+        assert!(held().await);
         // A read lacks the site's old id, but has those of the networks.
-        let site = console.with(|s| s.sites[0].legacy_id.replace(String::new()));
+        console.with(|s| s.sites[0].networks = networks);
         gateway(true);
         read_shows("inconsistent").await;
         unchanged().await;

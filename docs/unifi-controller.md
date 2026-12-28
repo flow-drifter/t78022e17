@@ -177,11 +177,12 @@ network policies, redirect rules and firewall policies stay in force, and DNS go
 - **Until then,** the edge changes nothing in UniFi, and the last snapshot keeps its ordinary
   lifetime: if no read proves the console before the maximum age, DNS is refused as it is when
   the console can't be reached.
-- **Another site or gateway** is another console. It starts a new generation, as above.
+- **Another site or gateway,** with a gateway connected, is another console. It starts a new generation, as above.
 - **New ids:** when UniFi calls the same site by another id, as after the update to Network 11, Core asks for the same
   proof.
-- **No gateway connected** in that read tells nothing (`console_unproven` in the last read's
-  error). The edge reads again until one is.
+- **No gateway connected** in that read tells nothing, even if it shows another site. The last snapshot stays, and
+  the edge reads again until a gateway is connected. Until then the alert "UniFi controller request failed" names the
+  reason, as does the last read's error (`console_unproven`). If it lasts beyond the maximum age, DNS is refused.
 - **No gateway recorded,** because no read ever showed exactly one connected: the change starts a
   new generation at once.
 - **Back to the old address** before the new one is proven costs nothing.

@@ -2128,6 +2128,25 @@ impl Worker {
         self.set_nat_condition(&st.applied.controller_nat, &st.applied.controller_nat_rules);
     }
 
+    /// Writes, redirects and firewall policies wait for the next complete read.
+    fn forget_site(&mut self) {
+        self.last = None;
+        self.last_at = None;
+        self.nat_due = None;
+        self.dns_fw_due = None;
+    }
+
+    /// A read that Core found unclear may be another console's: nothing is done by it, and the edge holds the
+    /// reason.
+    fn drop_unclear(&mut self, inv: &mut Inventory, ack: Option<&mut picket_api::unifi::InventoryAck>) {
+        if let Some(e) = ack.and_then(|a| a.unclear.take()) {
+            self.set_condition(Some(&e));
+            inv.complete = false;
+            inv.error = Some(e);
+            self.forget_site();
+        }
+    }
+
     async fn read_and_send(&mut self) {
         let (Some(client), Some((cfg, _))) = (self.client.clone(), self.built.clone()) else {
             self.next_read = None;
@@ -2194,10 +2213,7 @@ impl Worker {
         {
             // A controller reporting multiple sites invalidates any cached single-site state
             // immediately so writes, NAT and DNS firewall passes cannot act on stale site info.
-            self.last = None;
-            self.last_at = None;
-            self.nat_due = None;
-            self.dns_fw_due = None;
+            self.forget_site();
         }
         if inv.complete {
             self.edge.assignment.record_boot_read(&inv.read_id, started_boot);
@@ -2217,11 +2233,8 @@ impl Worker {
             }
             // The redirects are checked after each complete read, whatever asked for it.
             self.nat_due = Some(Instant::now());
-            if let Some(ref nat_rules) = found.nat {
-                self.reconcile_live_nat_after_read(&cfg, &inv, nat_rules).await;
-            }
         }
-        let ack = match body {
+        let mut ack = match body {
             Ok(body) => self.post_inventory(&core, body).await,
             Err(e) => {
                 tracing::warn!("encoding the controller read: {}", crate::diag::cap(e));
@@ -2229,6 +2242,12 @@ impl Worker {
             }
         };
         let (sent, stored) = (ack.is_some(), ack.as_ref().is_some_and(|a| a.stored));
+        self.drop_unclear(&mut inv, ack.as_mut());
+        if inv.complete
+            && let Some(ref nat_rules) = found.nat
+        {
+            self.reconcile_live_nat_after_read(&cfg, &inv, nat_rules).await;
+        }
         self.fetch_pictures(&client, &core, &inv, ack);
         if inv.error.is_none() {
             let refused = self.refused.clone();

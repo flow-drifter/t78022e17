@@ -4855,6 +4855,39 @@ mod nat_rules {
         assert_eq!(rules(&f).len(), 1);
     }
 
+    /// Core can't tell whose console the reads are of: the edge holds the reason until it can, and says nothing of
+    /// the rules it saw there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_read_of_an_unclear_console_holds_a_condition() {
+        let left_over = json!({
+            "_id": "left-over", "type": "DNAT", "enabled": true, "description": "PicketEdge:DNS:Guest:IPv4",
+            "in_interface": "s1n1", "ip_version": "IPV4", "protocol": "tcp_udp", "ip_address": "192.168.1.53",
+            "port": "53", "destination_filter": {"port": "53"}, "source_filter": {"filter_type": "NONE"}
+        });
+        let core = MockCore::start().await;
+        let d = dirs();
+        let f = with_nat(vec![left_over]).await;
+        let why = ControllerError::new("console_unproven", "no connected gateway");
+        core.with(|s| s.unclear = Some(why));
+        let (r, _) = integrated(&core, &d, &f, tuning(&d)).await;
+        let edge = Arc::clone(&r.edge);
+        let condition = |kind: &str| {
+            let all = edge.conditions.snapshot();
+            all.into_iter().find(|c| c.kind == kind)
+        };
+        assert!(wait_until(T, || condition("unifi_controller").is_some()).await);
+        let more = core.with(|s| s.inventories.len()) + 2;
+        assert!(wait_until(T, || core.with(|s| s.inventories.len()) >= more).await);
+        let c = condition("unifi_controller").unwrap();
+        assert_eq!(c.key.as_deref(), Some("console_unproven"));
+        assert_eq!(c.detail.unwrap()["detail"], "no connected gateway");
+        assert!(condition("unifi_nat").is_none());
+        core.with(|s| s.unclear = None);
+        let clear = || condition("unifi_controller").is_none() && condition("unifi_nat").is_some();
+        assert!(wait_until(T, clear).await, "{:?}", edge.conditions.snapshot());
+        r.shutdown().await;
+    }
+
     /// Pass 2 raises `unifi_nat:untracked` for untracked `PicketEdge:` NAT rules even when no NAT
     /// intents are active (without auto-deleting them or flagging `PicketGuard:` rules), and live
     /// NAT passes persist tracked NAT IDs to `unifi-state.json` without wiping them on transient
