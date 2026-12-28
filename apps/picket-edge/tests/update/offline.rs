@@ -350,7 +350,8 @@ async fn wait_saved(source: &Running) {
     assert!(
         wait_until(T, || {
             let state = source.edge.state.get();
-            !state.configs.is_empty() && state.attempt.is_none()
+            // The session with core stores that the edge has started (`starts`) before it takes a message.
+            !state.configs.is_empty() && state.attempt.is_none() && state.starts == 0
         })
         .await
     );
