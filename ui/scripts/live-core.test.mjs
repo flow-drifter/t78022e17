@@ -1026,17 +1026,28 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   await page.goto(core.adminUrl + "/profiles/work");
   await page.reload();
   const inspector = page.locator(".inspector");
-  const overviewPanel = inspector.locator('[role="tabpanel"]:not([hidden])');
-  await overviewPanel.getByText("Blocked and problem queries").waitFor();
-  await overviewPanel.getByText(/Custom address \(192\.0\.2\.60, 2001:db8::60\) · 45s/).waitFor();
-  await overviewPanel.getByText("60–900 s").waitFor();
-  await overviewPanel.getByText("Check every answer").waitFor();
-  await overviewPanel.getByText("Send to the upstream group").waitFor();
-  await overviewPanel.getByRole("link", { name: /Beta Lookup.*1 · Before answering/i }).waitFor();
-  await overviewPanel.getByRole("link", { name: /Alpha Lookup.*2 · After answering/i }).waitFor();
+  const openPanel = inspector.locator('[role="tabpanel"]:not([hidden])');
+  await openPanel.getByRole("link", { name: /Beta Lookup.*1 · Before answering/i }).waitFor();
+  await openPanel.getByRole("link", { name: /Alpha Lookup.*2 · After answering/i }).waitFor();
 
-  const zoneLink = overviewPanel.getByRole("link", { name: /lab\.example.*Lab Resolver/i });
+  const zoneLink = openPanel.getByRole("link", { name: /lab\.example.*Lab Resolver/i });
   await zoneLink.waitFor();
+
+  // The saved values themselves are in Settings.
+  await inspector.getByRole("tab", { name: "Settings" }).click();
+  for (const value of ["Blocked and problem queries", "Custom address", "Check every answer", "Send to the upstream group"]) {
+    await openPanel.getByText(value, { exact: true }).first().waitFor();
+  }
+  for (const [label, value] of [
+    ["Custom block IPv4 address", "192.0.2.60"],
+    ["Custom block IPv6 address", "2001:db8::60"],
+    ["Blocked reply lifetime (seconds)", "45"],
+    ["Minimum answer TTL (seconds)", "60"],
+    ["Maximum answer TTL (seconds)", "900"],
+  ]) {
+    assert.equal(await openPanel.getByLabel(label).inputValue(), value, label);
+  }
+  await inspector.getByRole("tab", { name: "Overview" }).click();
   await zoneLink.click();
   await page.waitForURL(/\/zones\/lab-example$/);
   const backToProfile = page.locator(".inspector").getByRole("link", { name: /Work/i });
@@ -1069,33 +1080,33 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   assert.equal(resolvedWork.stored.temporary_allows, undefined);
 
   // 6. Saved-profile Check a name: malformed input, forward-zone routing to expected group, and one Core check a name.
-  const domainInput = overviewPanel.getByLabel("Domain name");
-  const checkBtn = overviewPanel.getByRole("button", { name: "Check" });
+  const domainInput = openPanel.getByLabel("Domain name");
+  const checkBtn = openPanel.getByRole("button", { name: "Check" });
 
   await domainInput.fill("www..example.net");
   await checkBtn.click();
-  await overviewPanel.getByText(/Enter a valid domain name/i).waitFor();
+  await openPanel.getByText(/Enter a valid domain name/i).waitFor();
   await domainInput.fill("192.0.2.1");
   await checkBtn.click();
-  await overviewPanel.getByText(/Enter a valid domain name/i).waitFor();
+  await openPanel.getByText(/Enter a valid domain name/i).waitFor();
   assert.deepEqual(checkRequests, []);
 
   await domainInput.fill("app.lab.example");
   await checkBtn.click();
-  await overviewPanel.locator(".check-result .state", { hasText: "Forwarded" }).waitFor();
-  await overviewPanel
+  await openPanel.locator(".check-result .state", { hasText: "Forwarded" }).waitFor();
+  await openPanel
     .locator(".check-result", { hasText: /Matches forward zone lab\.example and routes to Lab Resolver\./ })
     .waitFor();
 
   await domainInput.fill("blocked.example");
   await checkBtn.click();
-  await overviewPanel.locator(".check-result .state", { hasText: "Blocked" }).waitFor();
-  await overviewPanel.locator(".check-result", { hasText: /Prof block/ }).waitFor();
+  await openPanel.locator(".check-result .state", { hasText: "Blocked" }).waitFor();
+  await openPanel.locator(".check-result", { hasText: /Prof block/ }).waitFor();
 
   await domainInput.fill("allowed.example");
   await checkBtn.click();
-  await overviewPanel.locator(".check-result .state", { hasText: "Allowed" }).waitFor();
-  await overviewPanel.locator(".check-result", { hasText: /Prof allow/ }).waitFor();
+  await openPanel.locator(".check-result .state", { hasText: "Allowed" }).waitFor();
+  await openPanel.locator(".check-result", { hasText: /Prof allow/ }).waitFor();
   assert.deepEqual(checkRequests, [200, 200, 200]);
   assert.deepEqual(explainRequests, []);
 
@@ -3939,7 +3950,8 @@ async function verifyQueriesOutOfOrderGrants(
   assert.equal(refused?.state, "refused");
   assert.equal(refused?.refusal, "bypass_off");
   assert.equal(typeof refused?.alert_id, "number");
-  await inspector.getByText(`Refused temporary allow alert #${refused.alert_id}`).waitFor();
+  const alertHref = await inspector.getByRole("link", { name: "View alert" }).getAttribute("href");
+  assert.match(alertHref ?? "", new RegExp(`/alerts/${refused.alert_id}(?:[?#]|$)`));
   const refusalAlertsUrl = `${adminUrl}/api/ui/v1/alerts?kind=temporary_allow_refused`;
   const refusalKey = `temporary_allow_refused:e-queries-e2e:${flightGrant.id}`;
   assert.ok((await apiJson(page, "GET", refusalAlertsUrl)).items.some((a) => a.dedupe_key === refusalKey));
