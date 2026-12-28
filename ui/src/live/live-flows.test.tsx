@@ -334,9 +334,12 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
       { method: "GET", path: "/edges", body: { items: [], next_cursor: null } },
     ]);
 
-    renderLive("/overview");
-    await screen.findByText("0.2.0");
+    const { qc } = renderLive("/overview");
+    await screen.findByRole("heading", { name: "Overview", level: 1 });
     openSocket();
+    // The first socket open rereads the startup identity. Only the reconnect should see the replacement.
+    await waitFor(() => expect(qc.getQueryState(qk.identity)?.dataUpdateCount).toBeGreaterThan(1));
+    expect(qc.getQueryData(qk.identity)).toMatchObject({ dataset, version });
 
     await reconnect(() => {
       dataset = "d-0002";
