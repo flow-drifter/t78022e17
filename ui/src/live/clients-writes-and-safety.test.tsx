@@ -83,7 +83,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
 
     const first = renderLive("/clients/e1%7Cc1/settings");
     const settings = await findPanel("Settings");
-    const aliasInput = await within(settings).findByLabelText("UniFi client alias");
+    const aliasInput = await within(settings).findByLabelText("Client name");
     expect(aliasInput).toHaveValue("Studio Laptop");
     expect(aliasInput).toBeDisabled();
     expect(within(settings).getByText("Queued for gateway")).toBeInTheDocument();
@@ -140,8 +140,8 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     failClientRefresh = false;
     const errNote = within(settings).getByText("Could not refresh controller inventory").closest<HTMLElement>(".note")!;
     fireEvent.click(within(errNote).getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(within(settings).getByLabelText("UniFi client alias")).toBeEnabled());
-    expect(within(settings).getByLabelText("UniFi client alias")).toHaveValue("Studio Laptop");
+    await waitFor(() => expect(within(settings).getByLabelText("Client name")).toBeEnabled());
+    expect(within(settings).getByLabelText("Client name")).toHaveValue("Studio Laptop");
     expect(within(settings).getByRole("button", { name: "Queue UniFi change" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Studio Laptop" })).toBeInTheDocument();
 
@@ -173,7 +173,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     const readsAtRemount = api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients").length;
     const second = renderLive("/clients/e1%7Cc1/settings");
     const secondSettings = await findPanel("Settings");
-    expect(await within(secondSettings).findByLabelText("UniFi client alias")).toHaveValue("Studio Laptop");
+    expect(await within(secondSettings).findByLabelText("Client name")).toHaveValue("Studio Laptop");
     await waitFor(() =>
       expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients")).toHaveLength(
         readsAtRemount + 2,
@@ -196,7 +196,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     // Second client on another gateway (e2) remains completely unaffected.
     const otherGw = renderLive("/clients/e2%7Cc2/settings");
     const otherSettings = await findPanel("Settings");
-    expect(await within(otherSettings).findByLabelText("UniFi client alias")).toHaveValue("Cabin Phone");
+    expect(await within(otherSettings).findByLabelText("Client name")).toHaveValue("Cabin Phone");
     otherGw.unmount();
   });
 
@@ -238,7 +238,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
 
     // 1. Failed /unifi/writes blocks both Rename and Profile Assignment with Retry while read-only Overview stays usable.
     expect((await within(settings).findAllByText("Could not read recent UniFi writes")).length).toBeGreaterThanOrEqual(1);
-    expect(within(settings).getByLabelText("UniFi client alias")).toBeDisabled();
+    expect(within(settings).getByLabelText("Client name")).toBeDisabled();
     expect(within(settings).getByRole("combobox", { name: /Default profile/i })).toBeDisabled();
     expect(screen.getByRole("link", { name: "Desk Laptop" })).toBeInTheDocument();
 
@@ -249,7 +249,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     for (const btn of within(settings).getAllByRole("button", { name: "Retry" })) {
       fireEvent.click(btn);
     }
-    await waitFor(() => expect(within(settings).getByLabelText("UniFi client alias")).toBeEnabled());
+    await waitFor(() => expect(within(settings).getByLabelText("Client name")).toBeEnabled());
     expect(await within(settings).findByText("Could not load profile catalogue")).toBeInTheDocument();
     expect(within(settings).getByRole("combobox", { name: /Default profile/i })).toBeDisabled();
 
@@ -261,7 +261,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
       await within(settings).findByText("Profile catalogue and controller inventory are out of sync"),
     ).toBeInTheDocument();
     expect(within(settings).getByText(/not present in the loaded profile list .*ghost-profile/)).toBeInTheDocument();
-    const allowed = within(settings).getByRole("combobox", { name: "Additional named DoH / DoT profiles" });
+    const allowed = within(settings).getByRole("combobox", { name: "Additional profiles" });
     expect(allowed).toBeDisabled();
     expect(allowed).toHaveTextContent("ghost-profile");
     expect(within(settings).getByRole("combobox", { name: /Default profile/i })).toBeDisabled();
@@ -317,7 +317,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     alertView.unmount();
   });
 
-  it("shows named-only access, network inheritance, conflicts, removed targets, and Overrides only lifecycle (#1257)", async () => {
+  it("shows named-only access, network inheritance, conflicts, removed targets, and the reset to the network default (#1257)", async () => {
     const networks: NetworkView[] = [
       { edge: "e1", generation: "g1", id: "net-lan", name: "Main LAN", purpose: "corporate", enabled: true, bindings: [] },
     ];
@@ -452,22 +452,31 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     expect(within(conflictOv).getByText(/Refused — Several profiles of its own/)).toBeInTheDocument();
     conflictView.unmount();
 
-    // 2. Settings shows inherited network default/additional profiles and Overrides only lifecycle.
+    // 2. Settings starts with the name, as on other resources, then shows what comes from the network.
     const inheritView = renderLive("/clients/e1%7Cc-inherit/settings");
     const settings = await findPanel("Settings");
-    expect(await within(settings).findByText("Inherited from Main LAN")).toBeInTheDocument();
-    const help = within(settings).getByRole("button", { name: "Help for Client profile overrides" });
-    fireEvent.click(help);
-    expect(await screen.findByText(/Each field counts once.*hides inherited fields/)).toBeInTheDocument();
-    expect(within(settings).getByRole("button", { name: "Overrides only (0)" })).toHaveAttribute("aria-pressed", "false");
-    fireEvent.click(help);
+    const defaultProfile = () => within(settings).getByRole("combobox", { name: "Default profile" });
+    await waitFor(() => expect(within(defaultProfile()).getByText("Home")).toHaveClass("profile"));
+    expect(within(settings).getByRole("group", { name: "Default profile · Network default" })).toBeInTheDocument();
+    expect(within(settings).getByText(/Also from the network/)).toHaveTextContent("Also from the network: Work");
+    expect(within(settings).getAllByRole("heading").map((h) => h.textContent)).toEqual(["Client settings", "Profiles"]);
+
+    // A profile of its own replaces the network’s; the reset brings those back without sending anything.
+    await selectChoiceOption(settings, /Default profile/, "Kids");
+    const own = within(settings).getByRole("group", { name: "Default profile · Overridden" });
+    expect(within(settings).queryByText(/Also from the network/)).not.toBeInTheDocument();
+    const reset = within(own).getByRole("button", { name: "Reset Default profile to default" });
+    expect(reset).toHaveAttribute("title", "Reset to Network default · Home");
+    fireEvent.click(reset);
+    expect(within(defaultProfile()).getByText("Home")).toBeInTheDocument();
+    expect(within(settings).queryByRole("button", { name: "Queue UniFi change" })).not.toBeInTheDocument();
 
     // Add explicit additional profile (Kids) while keeping Network default (inherit).
     function toggleProfile(option: HTMLElement) {
       fireEvent.pointerDown(option);
       fireEvent.click(option);
     }
-    const additional = () => within(settings).getByRole("combobox", { name: "Additional named DoH / DoT profiles" });
+    const additional = () => within(settings).getByRole("combobox", { name: "Additional profiles" });
     expect(additional()).toHaveTextContent("None");
     fireEvent.click(additional());
     const kids = await screen.findByRole("option", { name: "Kids" });
@@ -484,37 +493,18 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     toggleProfile(home);
     toggleProfile(work);
     fireEvent.keyDown(work, { key: "Escape" });
-    expect(within(settings).getByRole("button", { name: "Overrides only (1)" })).toBeInTheDocument();
     fireEvent.click(within(settings).getByRole("button", { name: "Queue UniFi change" }));
-    await waitFor(() => expect(within(settings).getByRole("button", { name: "Overrides only (1)" })).toBeInTheDocument());
+    await waitFor(() => expect(writes).toHaveLength(1));
+    await waitFor(() => expect(additional()).toBeEnabled());
 
-    // Enable Overrides only: Default profile & alias hide while explicit additional profile stays visible.
-    fireEvent.click(within(settings).getByRole("button", { name: "Overrides only (1)" }));
-    expect(within(settings).getByRole("button", { name: "Showing overrides (1)" })).toBeInTheDocument();
-    expect(within(settings).queryByRole("combobox", { name: /Default profile/i })).not.toBeInTheDocument();
-    expect(within(settings).queryByLabelText("UniFi client alias")).not.toBeInTheDocument();
-    expect(additional()).toHaveTextContent("Kids");
-
-    // Unchecking Kids keeps pending removal visible until Apply or Cancel (count drops to 0, no premature "No profile overrides").
+    // Cancel brings a removed profile back.
     fireEvent.click(additional());
     const savedKids = await screen.findByRole("option", { name: "Kids", selected: true });
     toggleProfile(savedKids);
     fireEvent.keyDown(savedKids, { key: "Escape" });
-    expect(within(settings).getByRole("button", { name: "Showing overrides (0)" })).toBeInTheDocument();
-    expect(within(settings).queryByText("No profile overrides")).not.toBeInTheDocument();
     expect(additional()).toHaveTextContent("None");
-    expect(within(settings).getByRole("button", { name: "Queue UniFi change" })).toBeInTheDocument();
-
-    // Cancel restores Kids override.
     fireEvent.click(within(settings).getByRole("button", { name: "Cancel" }));
-    expect(within(settings).getByRole("button", { name: "Showing overrides (1)" })).toBeInTheDocument();
     expect(additional()).toHaveTextContent("Kids");
-
-    // Reloading preserves exact override count (1) and filtered rows.
     inheritView.unmount();
-    const reloaded = renderLive("/clients/e1%7Cc-inherit/settings");
-    const relSettings = await findPanel("Settings");
-    expect(await within(relSettings).findByRole("button", { name: "Overrides only (1)" })).toBeInTheDocument();
-    reloaded.unmount();
   });
 });

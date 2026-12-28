@@ -49,7 +49,6 @@ import { classifyLiveDnsGroups } from "./dns-groups";
 import { FieldError } from "./field-error";
 import { Loading } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
-import { OverridesFilter } from "./overrides-filter";
 import { useLiveSession } from "./provider";
 import { NoteRetry, ReadErrorNote, useAlreadyShown } from "./read-note";
 import {
@@ -58,7 +57,7 @@ import {
   settingRequiresRestart,
   useRecordedRestartGuidance,
 } from "./restart-guidance";
-import { LiveSafetySettingsSection, countSafetyOverrides, type SafetyDraft } from "./safety";
+import { LiveSafetySettingsSection } from "./safety";
 import { mapWriteError } from "./write-feedback";
 
 export interface LiveSettingFieldMeta {
@@ -537,8 +536,6 @@ interface SettingsFormCtx {
   effectiveValue: (path: string) => string | boolean;
   isDirty: (path: string) => boolean;
   isOverridden: (path: string) => boolean;
-  showField: (path: string) => boolean;
-  showSection: (paths: readonly string[]) => boolean;
   resetAction: (path: string) => (() => void) | undefined;
   updateField: (path: string, nextVal: EditValue | undefined) => void;
   updateFields: (changes: ReadonlyArray<[string, EditValue | undefined]>) => void;
@@ -575,7 +572,6 @@ function TypedSettingField({
   example?: string;
   blank?: string;
 }>) {
-  if (!ctx.showField(path)) return null;
   const cleared = ctx.edits[path] === null;
   const clearedText = example ? `Picket default (${example})` : "Picket default";
   const number = max !== undefined;
@@ -608,7 +604,6 @@ function TypedSettingField({
 }
 
 function RetentionSettingsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
-  if (!ctx.showSection(["retention.short_term", "retention.long_term"])) return null;
   return (
     <section id="settings-retention">
       <h2>
@@ -642,7 +637,6 @@ function RetentionSettingsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
 }
 
 function FeedLimitsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
-  if (!ctx.showSection(["feeds.max_download_mib", "feeds.max_per_provider"])) return null;
   return (
     <section id="settings-feeds">
       <h2>
@@ -672,7 +666,6 @@ function FeedLimitsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
 }
 
 function FirewallSettingsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
-  if (!ctx.showSection(["firewall.grace_s"])) return null;
   return (
     <section id="settings-firewall">
       <h2>
@@ -704,9 +697,6 @@ function DnssecSettingsSection({
   unavailable: (id: string) => string | undefined;
   onCreateGroup: (req: Dependency) => void;
 }>) {
-  if (!ctx.showSection(["dnssec.audit.enabled", "dnssec.group", "dnssec.dedupe_window", "dnssec.max_per_minute"])) {
-    return null;
-  }
   const dnssecGroup = String(ctx.effectiveValue("dnssec.group") || "cloudflare");
   const options =
     groupOptions.some((o) => o.value === dnssecGroup)
@@ -718,44 +708,40 @@ function DnssecSettingsSection({
         <FileCheck size={16} aria-hidden />
         DNSSEC audit
       </h2>
-      {ctx.showField("dnssec.audit.enabled") && (
+      <InheritedField
+        inline
+        label="Enable DNSSEC audit"
+        help="Core verifies DNSSEC signatures in the background and raises alerts without delaying client replies."
+        baseline="Enabled"
+        reset={ctx.resetAction("dnssec.audit.enabled")}
+      >
+        <Toggle
+          label="Enable DNSSEC audit"
+          value={Boolean(ctx.effectiveValue("dnssec.audit.enabled"))}
+          edited={ctx.isDirty("dnssec.audit.enabled")}
+          onChange={(v) => ctx.updateField("dnssec.audit.enabled", v)}
+        />
+      </InheritedField>
+      <div>
         <InheritedField
           inline
-          label="Enable DNSSEC audit"
-          help="Core verifies DNSSEC signatures in the background and raises alerts without delaying client replies."
-          baseline="Enabled"
-          reset={ctx.resetAction("dnssec.audit.enabled")}
+          label="DNSSEC upstream group"
+          help="Encrypted upstream group Core asks for DNSSEC keys."
+          baseline="cloudflare"
+          reset={ctx.resetAction("dnssec.group")}
         >
-          <Toggle
-            label="Enable DNSSEC audit"
-            value={Boolean(ctx.effectiveValue("dnssec.audit.enabled"))}
-            edited={ctx.isDirty("dnssec.audit.enabled")}
-            onChange={(v) => ctx.updateField("dnssec.audit.enabled", v)}
+          <Choice
+            label="DNSSEC upstream group"
+            value={dnssecGroup}
+            edited={ctx.isDirty("dnssec.group")}
+            options={options}
+            unavailable={unavailable}
+            create={{ page: "groups", open: onCreateGroup, encrypted: true }}
+            onChange={(v) => ctx.updateField("dnssec.group", v)}
           />
         </InheritedField>
-      )}
-      {ctx.showField("dnssec.group") && (
-        <div>
-          <InheritedField
-            inline
-            label="DNSSEC upstream group"
-            help="Encrypted upstream group Core asks for DNSSEC keys."
-            baseline="cloudflare"
-            reset={ctx.resetAction("dnssec.group")}
-          >
-            <Choice
-              label="DNSSEC upstream group"
-              value={dnssecGroup}
-              edited={ctx.isDirty("dnssec.group")}
-              options={options}
-              unavailable={unavailable}
-              create={{ page: "groups", open: onCreateGroup, encrypted: true }}
-              onChange={(v) => ctx.updateField("dnssec.group", v)}
-            />
-          </InheritedField>
-          <FieldError message={ctx.fieldErrors["dnssec.group"]} />
-        </div>
-      )}
+        <FieldError message={ctx.fieldErrors["dnssec.group"]} />
+      </div>
       <TypedSettingField
         ctx={ctx}
         path="dnssec.dedupe_window"
@@ -934,64 +920,58 @@ function CrosscheckOptionFields({
 }>) {
   return (
     <>
-      {ctx.showField("crosscheck.group") && (
-        <div>
-          <InheritedField
-            inline
+      <div>
+        <InheritedField
+          inline
+          label="Independent upstream group"
+          description="Choose an encrypted group independent of every device forwarding path."
+          reset={ctx.resetAction("crosscheck.group")}
+        >
+          <Choice
             label="Independent upstream group"
-            description="Choose an encrypted group independent of every device forwarding path."
-            reset={ctx.resetAction("crosscheck.group")}
-          >
-            <Choice
-              label="Independent upstream group"
-              inherited="Select a group"
-              value={crosscheckGroup}
-              edited={ctx.isDirty("crosscheck.group")}
-              options={crosscheckOptions}
-              unavailable={unavailable}
-              create={{ page: "groups", open: onCreateGroup, encrypted: true, independent: true }}
-              onChange={(v) => ctx.updateField("crosscheck.group", v)}
-            />
-          </InheritedField>
-          <FieldError message={ctx.fieldErrors["crosscheck.group"]} />
-        </div>
-      )}
-      {ctx.showField("crosscheck.negative") && (
-        <InheritedField
-          inline
-          label="Check negative answers"
-          help="Cross-check unsigned NXDOMAIN and NODATA replies with the independent group. The DNSSEC audit finds out which replies are unsigned, so it must be on."
-          baseline="Enabled"
-          reset={ctx.resetAction("crosscheck.negative")}
-        >
-          {ctx.effectiveValue("dnssec.audit.enabled") ? (
-            <Toggle
-              label="Check negative answers"
-              value={Boolean(ctx.effectiveValue("crosscheck.negative"))}
-              edited={ctx.isDirty("crosscheck.negative")}
-              onChange={(v) => ctx.updateField("crosscheck.negative", v)}
-            />
-          ) : (
-            <State tone="amber">Unavailable: the DNSSEC audit is off</State>
-          )}
-        </InheritedField>
-      )}
-      {ctx.showField("crosscheck.sinkhole") && (
-        <InheritedField
-          inline
-          label="Check sinkhole answers"
-          help="Cross-check unsigned replies that point to an unspecified or sinkhole address."
-          baseline="Enabled"
-          reset={ctx.resetAction("crosscheck.sinkhole")}
-        >
-          <Toggle
-            label="Check sinkhole answers"
-            value={Boolean(ctx.effectiveValue("crosscheck.sinkhole"))}
-            edited={ctx.isDirty("crosscheck.sinkhole")}
-            onChange={(v) => ctx.updateField("crosscheck.sinkhole", v)}
+            inherited="Select a group"
+            value={crosscheckGroup}
+            edited={ctx.isDirty("crosscheck.group")}
+            options={crosscheckOptions}
+            unavailable={unavailable}
+            create={{ page: "groups", open: onCreateGroup, encrypted: true, independent: true }}
+            onChange={(v) => ctx.updateField("crosscheck.group", v)}
           />
         </InheritedField>
-      )}
+        <FieldError message={ctx.fieldErrors["crosscheck.group"]} />
+      </div>
+      <InheritedField
+        inline
+        label="Check negative answers"
+        help="Cross-check unsigned NXDOMAIN and NODATA replies with the independent group. The DNSSEC audit finds out which replies are unsigned, so it must be on."
+        baseline="Enabled"
+        reset={ctx.resetAction("crosscheck.negative")}
+      >
+        {ctx.effectiveValue("dnssec.audit.enabled") ? (
+          <Toggle
+            label="Check negative answers"
+            value={Boolean(ctx.effectiveValue("crosscheck.negative"))}
+            edited={ctx.isDirty("crosscheck.negative")}
+            onChange={(v) => ctx.updateField("crosscheck.negative", v)}
+          />
+        ) : (
+          <State tone="amber">Unavailable: the DNSSEC audit is off</State>
+        )}
+      </InheritedField>
+      <InheritedField
+        inline
+        label="Check sinkhole answers"
+        help="Cross-check unsigned replies that point to an unspecified or sinkhole address."
+        baseline="Enabled"
+        reset={ctx.resetAction("crosscheck.sinkhole")}
+      >
+        <Toggle
+          label="Check sinkhole answers"
+          value={Boolean(ctx.effectiveValue("crosscheck.sinkhole"))}
+          edited={ctx.isDirty("crosscheck.sinkhole")}
+          onChange={(v) => ctx.updateField("crosscheck.sinkhole", v)}
+        />
+      </InheritedField>
       <TypedSettingField
         ctx={ctx}
         path="crosscheck.dedupe_window"
@@ -1015,7 +995,6 @@ function CrosscheckOptionFields({
 
 function CrosscheckSettingsSection({
   ctx,
-  overridesOnly,
   crosscheckEnabled,
   savedCrosscheckEnabled,
   crosscheckGroup,
@@ -1028,7 +1007,6 @@ function CrosscheckSettingsSection({
   go,
 }: Readonly<{
   ctx: SettingsFormCtx;
-  overridesOnly: boolean;
   crosscheckEnabled: boolean;
   savedCrosscheckEnabled: boolean;
   crosscheckGroup: string;
@@ -1040,10 +1018,8 @@ function CrosscheckSettingsSection({
   pausedAlert: { id: number; title: string } | undefined;
   go: Go;
 }>) {
-  if (!ctx.showSection(["crosscheck.enabled", ...CROSSCHECK_SUB_FIELDS])) return null;
-  const showOptions = crosscheckEnabled || overridesOnly;
   const hasHiddenStored =
-    !showOptions && CROSSCHECK_SUB_FIELDS.some((p) => ctx.isOverridden(p) || ctx.isDirty(p));
+    !crosscheckEnabled && CROSSCHECK_SUB_FIELDS.some((p) => ctx.isOverridden(p) || ctx.isDirty(p));
   return (
     <section id="settings-crosscheck">
       <h2>
@@ -1053,41 +1029,38 @@ function CrosscheckSettingsSection({
       {(crosscheckPaused || pausedAlert) && crosscheckEnabled && (
         <CrosscheckPausedBanner conflicts={crosscheckServerConflicts} pausedAlert={pausedAlert} go={go} />
       )}
-      {ctx.showField("crosscheck.enabled") && (
-        <InheritedField
-          inline
+      <InheritedField
+        inline
+        label="Cross-check unsigned answers"
+        help="Ask a second, independent encrypted provider when an unsigned reply is missing or sinkholed."
+        baseline="Off"
+        reset={ctx.resetAction("crosscheck.enabled")}
+      >
+        <Toggle
           label="Cross-check unsigned answers"
-          help="Ask a second, independent encrypted provider when an unsigned reply is missing or sinkholed."
-          baseline="Off"
-          reset={ctx.resetAction("crosscheck.enabled")}
-        >
-          <Toggle
-            label="Cross-check unsigned answers"
-            value={crosscheckEnabled}
-            edited={ctx.isDirty("crosscheck.enabled")}
-            onChange={(v) => {
-              if (!v) {
-                const changes: Array<[string, EditValue | undefined]> = [
-                  ["crosscheck.enabled", savedCrosscheckEnabled && ctx.stored.has("crosscheck.enabled") ? null : false],
-                ];
-                if (!savedCrosscheckEnabled && !overridesOnly) {
-                  for (const sub of CROSSCHECK_SUB_FIELDS) changes.push([sub, undefined]);
-                }
-                ctx.updateFields(changes);
-              } else {
-                ctx.updateField("crosscheck.enabled", true);
+          value={crosscheckEnabled}
+          edited={ctx.isDirty("crosscheck.enabled")}
+          onChange={(v) => {
+            if (!v) {
+              const changes: Array<[string, EditValue | undefined]> = [
+                ["crosscheck.enabled", savedCrosscheckEnabled && ctx.stored.has("crosscheck.enabled") ? null : false],
+              ];
+              if (!savedCrosscheckEnabled) {
+                for (const sub of CROSSCHECK_SUB_FIELDS) changes.push([sub, undefined]);
               }
-            }}
-          />
-        </InheritedField>
-      )}
+              ctx.updateFields(changes);
+            } else {
+              ctx.updateField("crosscheck.enabled", true);
+            }
+          }}
+        />
+      </InheritedField>
       {hasHiddenStored && (
         <p className="muted">
-          Stored independent check options are preserved while off. Re-enable or switch to Overrides only to edit or
-          reset them.
+          The options below this check are kept while it is off. Turn it on to edit or reset them.
         </p>
       )}
-      {showOptions && (
+      {crosscheckEnabled && (
         <CrosscheckOptionFields
           ctx={ctx}
           crosscheckGroup={crosscheckGroup}
@@ -1113,7 +1086,6 @@ function MetricsSettingsSection({
   pendingRestart: boolean;
   restartWarning: ReactNode;
 }>) {
-  if (!ctx.showSection(["metrics.enabled", "metrics.port", "metrics.bind"])) return null;
   return (
     <section id="settings-metrics">
       <h2>
@@ -1125,25 +1097,23 @@ function MetricsSettingsSection({
           <p>Saved metrics listener settings are not active yet. Restart Core to apply them.</p>
         </Note>
       )}
-      {ctx.showField("metrics.enabled") && (
-        <InheritedField
-          inline
+      <InheritedField
+        inline
+        label="Enable metrics endpoint"
+        help="Exposes Prometheus metrics at /metrics without authentication. Only expose to trusted networks."
+        baseline="Off"
+        reset={ctx.resetAction("metrics.enabled")}
+      >
+        <Toggle
           label="Enable metrics endpoint"
-          help="Exposes Prometheus metrics at /metrics without authentication. Only expose to trusted networks."
-          baseline="Off"
-          reset={ctx.resetAction("metrics.enabled")}
-        >
-          <Toggle
-            label="Enable metrics endpoint"
-            value={metricsEnabled}
-            edited={ctx.isDirty("metrics.enabled")}
-            onChange={(v) => {
-              ctx.updateField("metrics.enabled", v);
-              if (!v) ctx.clearError("metrics.port");
-            }}
-          />
-        </InheritedField>
-      )}
+          value={metricsEnabled}
+          edited={ctx.isDirty("metrics.enabled")}
+          onChange={(v) => {
+            ctx.updateField("metrics.enabled", v);
+            if (!v) ctx.clearError("metrics.port");
+          }}
+        />
+      </InheritedField>
       <TypedSettingField
         ctx={ctx}
         path="metrics.port"
@@ -1173,27 +1143,15 @@ function MetricsSettingsSection({
   );
 }
 
-function useOverridesOnly(field: string | undefined, revealSeq: number | undefined) {
-  const [overridesOnly, setOverridesOnly] = useState(false);
-  const [lastRevealSeq, setLastRevealSeq] = useState(revealSeq ?? 0);
-  if (field && revealSeq !== undefined && revealSeq !== lastRevealSeq) {
-    setLastRevealSeq(revealSeq);
-    if (overridesOnly) setOverridesOnly(false);
-  }
-  return [overridesOnly, setOverridesOnly] as const;
-}
-
 function SettingsEditor({
   view,
   section,
   field,
-  revealSeq,
   go,
 }: Readonly<{
   view: SettingsView;
   section?: string;
   field?: string;
-  revealSeq?: number;
   go: Go;
 }>) {
   const qc = useQueryClient();
@@ -1209,12 +1167,10 @@ function SettingsEditor({
 
   const [edits, setEdits] = useState<Record<string, EditValue>>({});
   const [editBaseVersion, setEditBaseVersion] = usePinnedSettingsVersion();
-  const [overridesOnly, setOverridesOnly] = useOverridesOnly(field, revealSeq);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [saveError, setSaveError] = useState("");
   const [conflict, setConflict] = useState<StaleSettings | null>(null);
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
-  const [safetyDraft, setSafetyDraft] = useState<SafetyDraft>({});
 
   useLayoutEffect(() => {
     if (!section || field) return;
@@ -1273,9 +1229,6 @@ function SettingsEditor({
     ((savedMetricsEnabled || metricsEnabled) && (metricsPortEffectiveChanged || metricsBindEffectiveChanged));
   const pendingRestart = computePendingRestartSummary(view, identity, recordedRestart);
 
-  const safetyDirty = Object.keys(safetyDraft).length > 0;
-  const overrideCount =
-    LIVE_SETTINGS_FIELDS.filter((f) => isOverridden(f.path)).length + countSafetyOverrides(safetyDraft, stored);
   const dirty = Object.keys(edits).some((k) => isDirty(k));
 
   function clearEditState() {
@@ -1319,8 +1272,6 @@ function SettingsEditor({
   }
 
   const updateField = (path: string, nextVal: EditValue | undefined) => updateFields([[path, nextVal]]);
-  const showField = (path: string) => !overridesOnly || isOverridden(path) || isDirty(path);
-  const showSection = (paths: readonly string[]) => paths.some((p) => showField(p));
   const resetAction = (path: string) =>
     edits[path] !== null && (stored.has(path) || isDirty(path))
       ? () => updateField(path, stored.has(path) ? null : undefined)
@@ -1334,8 +1285,6 @@ function SettingsEditor({
     effectiveValue,
     isDirty,
     isOverridden,
-    showField,
-    showSection,
     resetAction,
     updateField,
     updateFields,
@@ -1434,13 +1383,6 @@ function SettingsEditor({
 
   return (
     <div className="system-settings">
-      <OverridesFilter
-        scope="system"
-        enabled={overridesOnly}
-        count={overrideCount}
-        onToggle={() => setOverridesOnly((v) => !v)}
-      />
-
       <InlineEdit
         dirty={dirty}
         error={saveError}
@@ -1461,17 +1403,6 @@ function SettingsEditor({
           )
         }
       >
-        {overridesOnly && overrideCount === 0 && !dirty && !safetyDirty && (
-          <Note title="All settings are using Core defaults">
-            <p>No overrides are currently stored.</p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={() => setOverridesOnly(false)}>
-                Show all settings
-              </button>
-            </div>
-          </Note>
-        )}
-
         <RetentionSettingsSection ctx={ctx} />
         <FeedLimitsSection ctx={ctx} />
         <FirewallSettingsSection ctx={ctx} />
@@ -1483,7 +1414,6 @@ function SettingsEditor({
         />
         <CrosscheckSettingsSection
           ctx={ctx}
-          overridesOnly={overridesOnly}
           crosscheckEnabled={crosscheckEnabled}
           savedCrosscheckEnabled={savedCrosscheckEnabled}
           crosscheckGroup={crosscheckGroup}
@@ -1499,37 +1429,35 @@ function SettingsEditor({
           go={go}
         />
 
-        {showField("resolver") && (
-          <section id="settings-resolver">
-            <h2>
-              <Globe size={16} aria-hidden />
-              Core DNS
-            </h2>
-            <div>
-              <InheritedField
-                inline
+        <section id="settings-resolver">
+          <h2>
+            <Globe size={16} aria-hidden />
+            Core DNS
+          </h2>
+          <div>
+            <InheritedField
+              inline
+              label="Resolve service hostnames"
+              description="Applies to direct Core connections (feed downloads, SQS queues and HTTP lookup providers). Proxied connections resolve through the proxy."
+              help="Core does not fall back to system DNS if an encrypted group fails."
+              baseline="System DNS"
+              reset={resetAction("resolver")}
+            >
+              <Choice
                 label="Resolve service hostnames"
-                description="Applies to direct Core connections (feed downloads, SQS queues and HTTP lookup providers). Proxied connections resolve through the proxy."
-                help="Core does not fall back to system DNS if an encrypted group fails."
-                baseline="System DNS"
-                reset={resetAction("resolver")}
-              >
-                <Choice
-                  label="Resolve service hostnames"
-                  value={resolverValue}
-                  edited={isDirty("resolver")}
-                  options={resolverOptions}
-                  unavailable={(id) =>
-                    id === SYSTEM_RESOLVER_SENTINEL || !groupsReady ? undefined : dnsGroups.unavailable(id)
-                  }
-                  create={{ page: "groups", open: setNestedReq, encrypted: true }}
-                  onChange={(v) => updateField("resolver", v)}
-                />
-              </InheritedField>
-              <FieldError message={fieldErrors.resolver} />
-            </div>
-          </section>
-        )}
+                value={resolverValue}
+                edited={isDirty("resolver")}
+                options={resolverOptions}
+                unavailable={(id) =>
+                  id === SYSTEM_RESOLVER_SENTINEL || !groupsReady ? undefined : dnsGroups.unavailable(id)
+                }
+                create={{ page: "groups", open: setNestedReq, encrypted: true }}
+                onChange={(v) => updateField("resolver", v)}
+              />
+            </InheritedField>
+            <FieldError message={fieldErrors.resolver} />
+          </div>
+        </section>
 
         <MetricsSettingsSection
           ctx={ctx}
@@ -1544,7 +1472,7 @@ function SettingsEditor({
         crosscheckEnabled={savedCrosscheckEnabled}
         crosscheckPaused={view.crosscheck_paused}
       />
-      <LiveSafetySettingsSection go={go} overridesOnly={overridesOnly} onDraftChange={setSafetyDraft} />
+      <LiveSafetySettingsSection go={go} />
     </div>
   );
 }
@@ -1691,12 +1619,10 @@ function ConfigIssuesBanner({
 export function LiveSettingsPage({
   section,
   field,
-  revealSeq,
   go,
 }: Readonly<{
   section?: string;
   field?: string;
-  revealSeq?: number;
   go: Go;
 }>) {
   const settingsQuery = useSettings();
@@ -1725,7 +1651,7 @@ export function LiveSettingsPage({
   return (
     <div className="live-scroll admin-scroll">
       <ConfigIssuesBanner query={issuesQuery} go={go} />
-      <SettingsEditor view={settingsQuery.data} section={section} field={field} revealSeq={revealSeq} go={go} />
+      <SettingsEditor view={settingsQuery.data} section={section} field={field} go={go} />
     </div>
   );
 }

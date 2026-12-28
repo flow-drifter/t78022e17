@@ -3894,12 +3894,15 @@ input[type="number"]::-webkit-outer-spin-button {
 .tab-body .identity {
   padding: 10px 6px 18px;
 }
-.inline-edit .field {
+/* A field looks the same in every panel, whether or not it sits in a form with Apply. */
+:is(.inline-edit, .tab-body) .field {
   font-size: 12px;
   font-weight: 480;
+  color: var(--text);
+}
+.inline-edit .field {
   margin: 0;
   gap: 6px;
-  color: var(--text);
 }
 .inline-edit .facts + .field,
 .inline-edit .provider-order + .field,
@@ -5421,9 +5424,6 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   border: 1px solid var(--line);
   background: var(--canvas);
   font-size: 12px;
-}
-.settings-toolbar {
-  margin-bottom: 14px;
 }
 .nested-create-scrim {
   z-index: 60;

@@ -19,7 +19,7 @@ async function selectChoice(label: RegExp | string, optionName: RegExp | string)
   fireEvent.click(option);
 }
 
-const additionalLabel = "Additional profiles (named DoH / DoT)";
+const additionalLabel = "Additional profiles";
 const inactiveLabel = "Saved additional profiles (inactive without default profile)";
 
 function additionalPicker() {
@@ -628,7 +628,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     );
 
     renderLive("/networks/e1%3Alan/settings");
-    expect(await screen.findByText("Network profile assignment")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Profiles" })).toBeInTheDocument();
 
     // Option never promises "leave DNS to UniFi".
     const combo = screen.getByRole("combobox", { name: "Default profile" });
@@ -1257,7 +1257,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     );
 
     const { qc } = renderLive("/networks/e1%3Alan/settings");
-    expect(await screen.findByText("Network profile assignment")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Profiles" })).toBeInTheDocument();
 
     // Start preview for "Home Safe", then edit draft to "Kids Strict" before first preview finishes.
     await selectChoice("Default profile", "Home Safe");
@@ -1378,7 +1378,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     );
 
     const view = renderLive("/networks/e1%3Alan/settings");
-    expect(await screen.findByText("Network profile assignment")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Profiles" })).toBeInTheDocument();
 
     // Add only additional profile "Kids Strict" (no ordinary change).
     await toggleAdditional("Kids Strict");

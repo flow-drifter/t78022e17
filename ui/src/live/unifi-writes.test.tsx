@@ -174,7 +174,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     ]);
 
     const { qc } = renderLive("/clients/e1%7Cc1/settings");
-    const nameInput = await screen.findByLabelText("UniFi client alias");
+    const nameInput = await screen.findByLabelText("Client name");
     expect(nameInput).toHaveValue("Family tablet");
 
     // Rename client and verify duplicate submission is prevented immediately upon acceptance.
@@ -199,7 +199,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     clientRecord = makeClient({ name: "Study tablet" });
     await qc.invalidateQueries({ queryKey: ["unifi"] });
     expect(await screen.findByText("Awaiting gateway activation")).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByLabelText("UniFi client alias")).toBeEnabled());
+    await waitFor(() => expect(screen.getByLabelText("Client name")).toBeEnabled());
 
     edgeStatus = makeEdgeStatus({ state: "active" });
     writes = [{ ...writes[0]!, activation: [{ edge: "e1", active: true }] }];
@@ -223,9 +223,9 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     };
     writes = [otherSessionWrite, ...writes];
     await qc.invalidateQueries({ queryKey: ["unifi", "writes"] });
-    const renameSection = screen.getByRole("heading", { name: "UniFi client alias" }).closest("section")!;
+    const renameSection = screen.getByRole("heading", { name: "Client settings" }).closest("section")!;
     expect(await within(renameSection).findByText("Queued for gateway")).toBeInTheDocument();
-    expect(screen.getByLabelText("UniFi client alias")).toBeDisabled();
+    expect(screen.getByLabelText("Client name")).toBeDisabled();
 
     // Once that external write finishes, editing resumes and external inventory changes refresh unsaved drafts.
     writes = [
@@ -233,17 +233,17 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       writes[1]!,
     ];
     await qc.invalidateQueries({ queryKey: ["unifi", "writes"] });
-    await waitFor(() => expect(screen.getByLabelText("UniFi client alias")).toBeEnabled());
+    await waitFor(() => expect(screen.getByLabelText("Client name")).toBeEnabled());
 
-    fireEvent.change(screen.getByLabelText("UniFi client alias"), { target: { value: "Unsaved draft" } });
+    fireEvent.change(screen.getByLabelText("Client name"), { target: { value: "Unsaved draft" } });
     clientRecord = makeClient({ name: "Renamed elsewhere" });
     await qc.invalidateQueries({ queryKey: ["unifi", "clients"] });
     expect(await within(renameSection).findByText("Inventory updated")).toBeInTheDocument();
-    expect(screen.getByLabelText("UniFi client alias")).toHaveValue("Renamed elsewhere");
+    expect(screen.getByLabelText("Client name")).toHaveValue("Renamed elsewhere");
 
     // Clearing the alias sends empty string, and immediate 409 rejection keeps the form actionable with the error.
     rejectNext = true;
-    fireEvent.change(screen.getByLabelText("UniFi client alias"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("Client name"), { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "Rename in UniFi" }));
     expect(await screen.findByText(/controller changed/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Rename in UniFi" })).toBeEnabled();
@@ -252,11 +252,11 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     edgeStatus = makeEdgeStatus({ controller: { ...edgeStatus.controller, generation: "g2" } });
     await qc.invalidateQueries({ queryKey: ["unifi", "status"] });
     expect(await within(renameSection).findByText(/controller generation changed/i)).toBeInTheDocument();
-    expect(screen.getByLabelText("UniFi client alias")).toBeDisabled();
+    expect(screen.getByLabelText("Client name")).toBeDisabled();
   });
 
   it.each([
-    { kind: "client", path: "/clients/e1%7Cc1", name: "Family tablet", field: "UniFi client alias", op: "rename_client", mac: "aa:bb:cc:dd:ee:10" },
+    { kind: "client", path: "/clients/e1%7Cc1", name: "Family tablet", field: "Client name", op: "rename_client", mac: "aa:bb:cc:dd:ee:10" },
     { kind: "device", path: "/unifi/dev%3Ae1%3Aap-1", name: "Hallway AP", field: "UniFi device name", op: "rename_device", mac: "aa:bb:cc:dd:ee:20" },
   ])("queues a $kind rename from the title once and shows it in Settings", async ({ path, name, field, op, mac }) => {
     let writes: WriteView[] = [];
@@ -655,9 +655,9 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     ]);
 
     const first = renderLive("/clients/e1%7Cc1/settings");
-    const help = await screen.findByRole("button", { name: "Help for Additional named DoH / DoT profiles" });
+    const help = await screen.findByRole("button", { name: "Help for Additional profiles" });
     fireEvent.click(help);
-    expect(await screen.findByText(/DoH URL or DoT server name.*default profile stays the same/)).toBeInTheDocument();
+    expect(await screen.findByText(/DoH URL or the DoT server name.*default profile stays the same/)).toBeInTheDocument();
     fireEvent.click(help);
     await selectChoiceOption(document.body, /Default profile/i, "Kids");
     fireEvent.click(screen.getByRole("button", { name: "Queue UniFi change" }));
@@ -685,10 +685,10 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     expect(within(panel("Overview")).queryByText("Awaiting gateway activation")).not.toBeInTheDocument();
     expect(within(panel("Overview")).queryByText("Active on gateway")).not.toBeInTheDocument();
 
-    // Later reversal: revert back to Network default (inherit); w2 becomes active while w1 becomes Superseded.
+    // Later reversal: revert back to Network default; w2 becomes active while w1 becomes Superseded.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     const settings2 = panel("Settings");
-    await selectChoiceOption(document.body, /Default profile/i, "Network default (inherit)");
+    await selectChoiceOption(document.body, /Default profile/i, "Network default");
     fireEvent.click(within(settings2).getByRole("button", { name: "Queue UniFi change" }));
     expect(await within(settings2).findByText("Queued for gateway")).toBeInTheDocument();
 
@@ -859,10 +859,11 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     await waitFor(() => expect(statusCalls).toBe(1));
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     const settings = panel("Settings");
-    expect(await within(settings).findByText("Gateway profile tags")).toBeInTheDocument();
+    expect(await within(settings).findByText("Gateway’s own profiles")).toBeInTheDocument();
     expect(within(settings).getByLabelText("UniFi device name")).toHaveValue("UDM-Pro");
     expect(within(settings).getByLabelText("UniFi device name")).toBeDisabled();
-    expect(within(settings).getAllByText(/Changes are off until Picket has a recent complete read/i).length).toBeGreaterThanOrEqual(2);
+    // Said once, not again above the profiles.
+    expect(within(settings).getAllByText("UniFi changes unavailable")).toHaveLength(1);
 
     fireEvent.change(await within(settings).findByLabelText("Gateway name"), { target: { value: "Primary gateway" } });
     fireEvent.click(within(settings).getByRole("button", { name: "Apply Changes" }));
@@ -883,7 +884,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     await waitFor(() =>
       expect(within(panel("Overview")).queryByText("Edge-verified gateway-originated traffic only")).not.toBeInTheDocument(),
     );
-    expect(within(panel("Settings")).queryByText("Gateway profile tags")).not.toBeInTheDocument();
+    expect(within(panel("Settings")).queryByText("Gateway’s own profiles")).not.toBeInTheDocument();
     unmount();
 
     // In LiveUnifiDeviceInspector, only the edge's configured gateway_id gets gateway-scoped copy,
@@ -895,15 +896,15 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
       within(panel("Overview")).queryByText("Edge-verified gateway-originated traffic only"),
     ).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
-    expect(await within(panel("Settings")).findByText("Device profile tags")).toBeInTheDocument();
-    expect(within(panel("Settings")).queryByText("Gateway profile tags")).not.toBeInTheDocument();
+    expect(await within(panel("Settings")).findByText("Device settings")).toBeInTheDocument();
+    expect(within(panel("Settings")).queryByText("Gateway’s own profiles")).not.toBeInTheDocument();
     secondaryView.unmount();
 
     const primaryView = renderLive(`/unifi/${encodeURIComponent("dev:e1:gw-1")}`);
     expect(await screen.findByRole("heading", { name: "UDM-Pro" })).toBeInTheDocument();
     expect(await within(panel("Overview")).findByText("Edge-verified gateway-originated traffic only")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
-    expect(await within(panel("Settings")).findByText("Gateway profile tags")).toBeInTheDocument();
+    expect(await within(panel("Settings")).findByText("Gateway’s own profiles")).toBeInTheDocument();
     primaryView.unmount();
 
     // Verify edge_status WS event invalidates unifi status and ONLY the named edge's writes (plus "all").
@@ -990,9 +991,9 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     ]);
 
     const { qc } = renderLive("/clients/e1%7Cc1/settings");
-    const renameInput = await screen.findByLabelText("UniFi client alias");
-    const renameSection = screen.getByRole("heading", { name: "UniFi client alias" }).closest("section")!;
-    const profileSection = screen.getByRole("heading", { name: "Client profile assignment" }).closest("section")!;
+    const renameInput = await screen.findByLabelText("Client name");
+    const renameSection = screen.getByRole("heading", { name: "Client settings" }).closest("section")!;
+    const profileSection = screen.getByRole("heading", { name: "Profiles" }).closest("section")!;
     const writesQuery = qc.getQueryCache().find<WriteView[]>({ queryKey: ["unifi", "writes", "e1"] });
     const intervalFn = writesQuery?.observers[0]?.options.refetchInterval;
     expect(typeof intervalFn).toBe("function");
@@ -1035,8 +1036,8 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     await waitFor(() =>
       expect(api.calls.filter((c) => c.method === "GET" && c.path === "/unifi/clients").length).toBeGreaterThan(clientGetsBeforeReadback),
     );
-    await waitFor(() => expect(screen.getByLabelText("UniFi client alias")).toBeEnabled());
-    expect(screen.getByLabelText("UniFi client alias")).toHaveValue("Study speaker");
+    await waitFor(() => expect(screen.getByLabelText("Client name")).toBeEnabled());
+    expect(screen.getByLabelText("Client name")).toHaveValue("Study speaker");
     if (typeof intervalFn === "function" && writesQuery) {
       expect(intervalFn(writesQuery)).toBe(30_000);
     }
@@ -1126,8 +1127,8 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     expect(await screen.findByRole("heading", { name: "Hallway AP" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     const settings = panel("Settings");
-    const renameSection = within(settings).getByRole("heading", { name: "UniFi device name" }).closest("section")!;
-    const profileSection = within(settings).getByRole("heading", { name: "Device profile tags" }).closest("section")!;
+    const renameSection = within(settings).getByRole("heading", { name: "Device settings" }).closest("section")!;
+    const profileSection = within(settings).getByRole("heading", { name: "Profiles" }).closest("section")!;
     const writesQuery = qc.getQueryCache().find<WriteView[]>({ queryKey: ["unifi", "writes", "e1"] });
     const intervalFn = writesQuery?.observers[0]?.options.refetchInterval;
 
@@ -1341,15 +1342,15 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     ]);
 
     const { qc } = renderLive("/clients/e1%7Cc1/settings");
-    const renameSection = (await screen.findByRole("heading", { name: "UniFi client alias" })).closest("section")!;
-    const profileSection = screen.getByRole("heading", { name: "Client profile assignment" }).closest("section")!;
+    const renameSection = (await screen.findByRole("heading", { name: "Client settings" })).closest("section")!;
+    const profileSection = screen.getByRole("heading", { name: "Profiles" }).closest("section")!;
 
     // 1. Complete read already confirmed immediately on the receipt -> refreshes inventory at once.
-    fireEvent.change(within(renameSection).getByLabelText("UniFi client alias"), { target: { value: "Fast tablet" } });
+    fireEvent.change(within(renameSection).getByLabelText("Client name"), { target: { value: "Fast tablet" } });
     fireEvent.click(within(renameSection).getByRole("button", { name: "Rename in UniFi" }));
     expect(await within(renameSection).findByText("Active on gateway")).toBeInTheDocument();
-    await waitFor(() => expect(within(renameSection).getByLabelText("UniFi client alias")).toBeEnabled());
-    expect(within(renameSection).getByLabelText("UniFi client alias")).toHaveValue("Fast tablet");
+    await waitFor(() => expect(within(renameSection).getByLabelText("Client name")).toBeEnabled());
+    expect(within(renameSection).getByLabelText("Client name")).toHaveValue("Fast tablet");
 
     // 2. Profile write confirms with verified_read, but inventory refresh fails -> error surfaced, controls stay blocked, Retry recovers.
     await selectChoiceOption(document.body, /Default profile/i, "Kids");
@@ -1415,8 +1416,8 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     ]);
 
     const { qc } = renderLive("/clients/e1%7Cc1/settings");
-    const renameSection = (await screen.findByRole("heading", { name: "UniFi client alias" })).closest("section")!;
-    const renameInput = within(renameSection).getByLabelText("UniFi client alias");
+    const renameSection = (await screen.findByRole("heading", { name: "Client settings" })).closest("section")!;
+    const renameInput = within(renameSection).getByLabelText("Client name");
     const writesQuery = qc.getQueryCache().find<WriteView[]>({ queryKey: ["unifi", "writes", "e1"] });
     const intervalFn = writesQuery?.observers[0]?.options.refetchInterval;
 
@@ -1437,15 +1438,15 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     applyEvent(qc, { type: "edge_status", data: { edge: "e1", event: "heartbeat" } });
 
     expect(await within(renameSection).findByText("Superseded")).toBeInTheDocument();
-    await waitFor(() => expect(within(renameSection).getByLabelText("UniFi client alias")).toHaveValue("Gen2 tablet"));
-    await waitFor(() => expect(within(renameSection).getByLabelText("UniFi client alias")).toBeEnabled());
+    await waitFor(() => expect(within(renameSection).getByLabelText("Client name")).toHaveValue("Gen2 tablet"));
+    await waitFor(() => expect(within(renameSection).getByLabelText("Client name")).toBeEnabled());
     if (typeof intervalFn === "function" && writesQuery) {
       expect(intervalFn(writesQuery)).toBe(30_000);
     }
 
     // 2. With NO tracked write on g2, user types an unsaved draft and controller is replaced (g2 -> g3):
     // open inventory reconciles and clears the draft instead of moving it to g3.
-    fireEvent.change(within(renameSection).getByLabelText("UniFi client alias"), { target: { value: "Unsaved g2 draft" } });
+    fireEvent.change(within(renameSection).getByLabelText("Client name"), { target: { value: "Unsaved g2 draft" } });
     clientRecord = makeClient({ mac, generation: "g3", name: "Gen3 tablet", ips: ["192.0.2.25"] });
     edgeStatus = makeEdgeStatus({
       controller: { ...edgeStatus.controller, generation: "g3" },
@@ -1454,7 +1455,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     applyEvent(qc, { type: "edge_status", data: { edge: "e1", event: "heartbeat" } });
 
     expect(await within(renameSection).findByText("Inventory updated")).toBeInTheDocument();
-    await waitFor(() => expect(within(renameSection).getByLabelText("UniFi client alias")).toHaveValue("Gen3 tablet"));
+    await waitFor(() => expect(within(renameSection).getByLabelText("Client name")).toHaveValue("Gen3 tablet"));
 
     // 3. External complete read (new read_id r3 -> r4) with NO tracked write refreshes open inspector inventory.
     clientRecord = makeClient({ mac, generation: "g3", name: "External rename", ips: ["192.0.2.25"] });
@@ -1464,7 +1465,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     });
     applyEvent(qc, { type: "edge_status", data: { edge: "e1", event: "heartbeat" } });
 
-    await waitFor(() => expect(within(renameSection).getByLabelText("UniFi client alias")).toHaveValue("External rename"));
+    await waitFor(() => expect(within(renameSection).getByLabelText("Client name")).toHaveValue("External rename"));
   });
 
   it("scopes status-driven inventory reconciliation per edge, handles first-observation stale generation, and skips routine heartbeats (#1328)", () => {
@@ -1632,7 +1633,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
 
     // Settings tab also locks controls for the cross-session readback write and shows its target profile.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
-    const profileSection = within(panel("Settings")).getByRole("heading", { name: "Client profile assignment" }).closest("section")!;
+    const profileSection = within(panel("Settings")).getByRole("heading", { name: "Profiles" }).closest("section")!;
     expect(within(profileSection).getByText("Read back on controller")).toBeInTheDocument();
     expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toBeDisabled();
     expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toHaveTextContent("Kids");
@@ -1658,7 +1659,7 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     await qc.invalidateQueries({ queryKey: ["unifi", "clients"] });
 
     await waitFor(() => expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toBeEnabled());
-    expect(within(profileSection).getByRole("combobox", { name: /Default profile/i })).toHaveTextContent("Network default");
+    expect(within(profileSection).getByRole("group", { name: "Default profile · Network default" })).toBeInTheDocument();
 
     const writesQuery = qc.getQueryCache().find<WriteView[]>({ queryKey: ["unifi", "writes", "e1"] });
     const intervalFn = writesQuery?.observers[0]?.options.refetchInterval;

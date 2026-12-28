@@ -620,8 +620,6 @@ function LiveInspectorContent({
   id,
   tab,
   copy,
-  field,
-  revealSeq,
   filters,
   setTab,
   selectCopy,
@@ -636,8 +634,6 @@ function LiveInspectorContent({
   id: string;
   tab: string;
   copy?: string | null;
-  field?: string;
-  revealSeq: number;
   filters?: LiveFilters;
   setTab: SelectTab;
   selectCopy: SelectCopy;
@@ -696,8 +692,6 @@ function LiveInspectorContent({
           key={id}
           clientKey={id}
           tab={tab}
-          field={field}
-          revealSeq={revealSeq}
           setTab={setTab}
           range={range}
           onRangeChange={onRangeChange}
@@ -746,7 +740,6 @@ function LiveInspectorContent({
 
 function LivePageContent({
   route,
-  revealSeq,
   range,
   queriesFallbackSpan,
   queriesFollowing,
@@ -760,7 +753,6 @@ function LivePageContent({
   replaceDeviceTarget,
 }: Readonly<{
   route: LiveRoute;
-  revealSeq: number;
   range: TimeSpan;
   queriesFallbackSpan: TimeSpan;
   queriesFollowing: boolean;
@@ -795,7 +787,7 @@ function LivePageContent({
     case "admin":
       return <LiveAdministration go={go} />;
     case "settings":
-      return <LiveSettingsPage section={id} field={field} revealSeq={revealSeq} go={go} />;
+      return <LiveSettingsPage section={id} field={field} go={go} />;
     case "ca":
       return <LiveLanCaPage go={go} onPendingRootChange={onPendingRootChange} />;
     case "backup":
@@ -1893,8 +1885,6 @@ function LiveAuthenticatedShell({
             id={id}
             tab={tab}
             copy={route.copy}
-            field={route.field}
-            revealSeq={revealSeq}
             filters={route.filters}
             setTab={setTab}
             selectCopy={selectCopy}
@@ -1972,7 +1962,6 @@ function LiveAuthenticatedShell({
         </div>
         <LivePageContent
           route={route}
-          revealSeq={revealSeq}
           range={range}
           queriesFallbackSpan={queriesFallbackSpan}
           queriesFollowing={queriesFollowing}

@@ -1042,19 +1042,13 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     return { api, state };
   }
 
-  it("validates firewall grace strictly, saves explicit 0 across reload, supports Cancel, and preserves Overrides only reset flow", async () => {
+  it("validates firewall grace strictly, saves explicit 0 across reload, supports Cancel, and resets to the default", async () => {
     const { api, state } = setupFirewallGraceApi();
 
     const firstRender = renderLive("/settings");
     const graceInput = await screen.findByLabelText<HTMLInputElement>("Grace after DNS expiry (seconds)");
     const form = graceInput.closest("form")!;
     expect(graceInput.value).toBe("120");
-    const help = screen.getByRole("button", { name: "Help for System overrides" });
-    fireEvent.click(help);
-    expect(await screen.findByText(/hides fields using Core defaults.*show all settings/)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Overrides only (0)" })).toHaveAttribute("aria-pressed", "false");
-    fireEvent.click(help);
-
     // Blank, negative, out-of-range, and decimal inputs are rejected and never coerced to 0 or sent to Core.
     for (const invalid of ["", "-1", "86401", "12.5"]) {
       fireEvent.change(graceInput, { target: { value: invalid } });
@@ -1091,25 +1085,17 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     expect(reloadedInput.value).toBe("0");
     const overriddenGroup = screen.getByRole("group", { name: "Grace after DNS expiry (seconds) · Overridden" });
     expect(within(overriddenGroup).getByText("Overridden")).toBeInTheDocument();
-    const overridesBtn = screen.getByRole("button", { name: "Overrides only (1)" });
 
-    // Enable Overrides only: firewall grace stays visible while non-overridden fields hide.
-    fireEvent.click(overridesBtn);
-    expect(screen.getByRole("button", { name: "Showing overrides (1)" })).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByLabelText("Grace after DNS expiry (seconds)")).toBeInTheDocument();
-    expect(screen.queryByLabelText("Short-term storage")).not.toBeInTheDocument();
-
-    // Clicking Reset keeps the pending reset visible under Overrides only.
+    // Reset leaves the field empty until it is saved.
     fireEvent.click(screen.getByRole("button", { name: "Reset Grace after DNS expiry (seconds) to default" }));
     const pendingResetInput = screen.getByLabelText<HTMLInputElement>("Grace after DNS expiry (seconds)");
     expect(pendingResetInput.value).toBe("");
     expect(pendingResetInput.placeholder).toBe("Picket default");
     expect(pendingResetInput).toHaveAttribute("data-edited", "true");
-    expect(screen.queryByText("All settings are using Core defaults")).not.toBeInTheDocument();
 
     // Saving the reset sends { firewall: { grace_s: null } } and restores inheritance.
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    expect(await screen.findByText("All settings are using Core defaults")).toBeInTheDocument();
+    expect(await screen.findByText("Changes saved")).toBeInTheDocument();
     const putCalls = api.calls.filter((c) => c.method === "PUT" && c.path === "/settings");
     expect(putCalls).toHaveLength(2);
     expect(putCalls[1]?.query.get("base_version")).toBe("v2");
@@ -1117,8 +1103,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     expect(state.stored).toEqual([]);
     expect(state.graceS).toBe(120);
 
-    // Show all settings confirms restored default state and accepts the upper bound 86400.
-    fireEvent.click(screen.getByRole("button", { name: "Show all settings" }));
+    // The default is back, and the field accepts the upper bound 86400.
     const restoredInput = screen.getByLabelText<HTMLInputElement>("Grace after DNS expiry (seconds)");
     expect(restoredInput.value).toBe("120");
     expect(screen.getByRole("group", { name: "Grace after DNS expiry (seconds) · Picket default" })).toBeInTheDocument();

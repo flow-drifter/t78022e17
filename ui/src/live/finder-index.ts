@@ -334,7 +334,7 @@ const EDGE_SETTINGS: readonly ResourceSettingSpec[] = [
 
 const DEVICE_ASSIGNMENT_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "clients", field: "Default profile", aliases: "client dns profile assignment" },
-  { page: "clients", field: "UniFi client alias", aliases: "client rename name unifi" },
+  { page: "clients", field: "Client name", aliases: "client rename alias unifi" },
   { page: "unifi", field: "Default profile", aliases: "device dns profile assignment" },
   { page: "unifi", field: "UniFi device name", aliases: "device rename unifi" },
 ];

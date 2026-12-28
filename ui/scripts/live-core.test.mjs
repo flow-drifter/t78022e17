@@ -5580,7 +5580,7 @@ test("populated Client Devices exercises inventory, Activity, related links, wri
 
   // 3. Edit client alias, reload during pending write, verify controller readback then complete-read confirmation.
   await inspector.getByRole("tab", { name: "Settings" }).click();
-  const aliasInput = inspector.getByLabel("UniFi client alias");
+  const aliasInput = inspector.getByLabel("Client name");
   await aliasInput.waitFor({ state: "visible" });
   await aliasInput.fill("Desk Laptop");
   await inspector.getByRole("button", { name: "Rename in UniFi" }).click();
@@ -5590,8 +5590,8 @@ test("populated Client Devices exercises inventory, Activity, related links, wri
   await page.reload();
   await inspector.waitFor({ state: "visible" });
   await inspector.getByText("Queued for gateway").first().waitFor({ state: "visible" });
-  assert.equal(await inspector.getByLabel("UniFi client alias").inputValue(), "Desk Laptop");
-  assert.equal(await inspector.getByLabel("UniFi client alias").isDisabled(), true);
+  assert.equal(await inspector.getByLabel("Client name").inputValue(), "Desk Laptop");
+  assert.equal(await inspector.getByLabel("Client name").isDisabled(), true);
 
   const renameWriteId = await waitUntil("rename write in Core", async () => {
     const ws = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/unifi/writes?edge=${encodeURIComponent(edge.id)}`);
@@ -5606,7 +5606,7 @@ test("populated Client Devices exercises inventory, Activity, related links, wri
     },
   });
   await inspector.getByText("Read back on controller").first().waitFor({ state: "visible" });
-  assert.equal(await inspector.getByLabel("UniFi client alias").isDisabled(), true);
+  assert.equal(await inspector.getByLabel("Client name").isDisabled(), true);
 
   // Step B: Edge posts complete inventory read confirming Desk Laptop -> UI refreshes inventory & unlocks editor.
   await edge.postInventory(
@@ -5621,7 +5621,7 @@ test("populated Client Devices exercises inventory, Activity, related links, wri
   await page.locator("main.workspace tbody tr", { hasText: "Desk Laptop" }).first().waitFor({ state: "visible" });
   await page.waitForFunction(
     () => {
-      const input = document.querySelector('aside.inspector input[aria-label="UniFi client alias"]');
+      const input = document.querySelector('aside.inspector input[aria-label="Client name"]');
       return Boolean(input && !input.hasAttribute("disabled"));
     },
     null,
@@ -5632,7 +5632,7 @@ test("populated Client Devices exercises inventory, Activity, related links, wri
   //    then verify readback -> controller confirmation (Awaiting gateway activation) -> gateway activation separately.
   await inspector.getByRole("combobox", { name: "Default profile" }).click();
   await page.getByRole("option", { name: "Work Profile" }).click();
-  await inspector.getByRole("combobox", { name: "Additional named DoH / DoT profiles" }).click();
+  await inspector.getByRole("combobox", { name: "Additional profiles" }).click();
   await page.getByRole("option", { name: /Kids Profile/ }).waitFor();
   assert.equal(await page.getByRole("option", { name: /Work Profile/ }).count(), 0);
   await page.getByRole("option", { name: /Kids Profile/ }).click();

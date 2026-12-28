@@ -72,25 +72,6 @@ function isSafetyCategoryDirty(
   return !sameList(val, readCategoryRefs(savedCfg, cat));
 }
 
-export function isSafetyCategoryOverridden(
-  draft: SafetyDraft,
-  stored: ReadonlySet<string>,
-  cat: SafetyCategory,
-): boolean {
-  if (Object.hasOwn(draft, cat)) return draft[cat] !== null;
-  return stored.has(`safety_checks.${cat}`);
-}
-
-/** Whether `safety_checks.major_sites` has a value of its own, with the draft applied. */
-function isMajorSitesOverridden(draft: SafetyDraft, stored: ReadonlySet<string>): boolean {
-  return draft.major_sites === undefined ? stored.has(MAJOR_SITES) : draft.major_sites !== null;
-}
-
-export function countSafetyOverrides(draft: SafetyDraft, stored: ReadonlySet<string>): number {
-  const major = isMajorSitesOverridden(draft, stored) ? 1 : 0;
-  return CATEGORIES.filter((cat) => isSafetyCategoryOverridden(draft, stored, cat)).length + major;
-}
-
 function categoryBaselineLabel(cat: SafetyCategory, references: readonly BundleDef[]): string {
   const defaults = DEFAULT_SAFETY[cat];
   if (defaults.length === 0) return "None";
@@ -270,15 +251,7 @@ function SafetyLoadStatusNotes({
   );
 }
 
-export function LiveSafetySettingsSection({
-  go,
-  overridesOnly = false,
-  onDraftChange,
-}: Readonly<{
-  go: Go;
-  overridesOnly?: boolean;
-  onDraftChange?: (next: SafetyDraft) => void;
-}>) {
+export function LiveSafetySettingsSection({ go }: Readonly<{ go: Go }>) {
   const { notify } = useLiveSession();
   const settingsQuery = useSettings();
   const bundlesQuery = useEntities("bundles");
@@ -292,13 +265,8 @@ export function LiveSafetySettingsSection({
   const [saveError, setSaveError] = useState("");
   const [staleConflict, setStaleConflict] = useState<StaleSettings | null>(null);
 
-  function replaceDraft(next: SafetyDraft) {
-    setDraft(next);
-    onDraftChange?.(next);
-  }
-
   function clearDraftState() {
-    replaceDraft({});
+    setDraft({});
     setPinnedVersion(null);
     setFieldErrors({});
     setSaveError("");
@@ -325,13 +293,10 @@ export function LiveSafetySettingsSection({
     return val ?? readCategoryRefs(savedCfg, cat);
   };
   const isDirty = (cat: SafetyCategory) => hasSettings && isSafetyCategoryDirty(draft, savedCfg, stored, cat);
-  const isOverridden = (cat: SafetyCategory) => isSafetyCategoryOverridden(draft, stored, cat);
   // The draft holds it only while it differs from what is saved.
   const majorDirty = hasSettings && draft.major_sites !== undefined;
   const majorOn = draft.major_sites === undefined ? (savedCfg?.major_sites ?? true) : (draft.major_sites ?? true);
-  const majorVisible = !overridesOnly || isMajorSitesOverridden(draft, stored) || majorDirty;
   const dirty = majorDirty || CATEGORIES.some((cat) => isDirty(cat));
-  const visibleCategories = CATEGORIES.filter((cat) => !overridesOnly || isOverridden(cat) || isDirty(cat));
 
   function clearErrors(fieldKey: string) {
     conflictReload.clearReloadError();
@@ -343,7 +308,7 @@ export function LiveSafetySettingsSection({
   }
 
   function putDraft(next: SafetyDraft) {
-    replaceDraft(next);
+    setDraft(next);
     if (Object.keys(next).length === 0) setPinnedVersion(null);
     else if (pinnedVersion === null && settingsQuery.data?.version) setPinnedVersion(settingsQuery.data.version);
   }
@@ -408,12 +373,6 @@ export function LiveSafetySettingsSection({
     });
   };
 
-  const hasAlertsOrErrors =
-    incompleteAlerts.length > 0 || settingsQuery.isError || bundlesQuery.isError || refFindingsQuery.isError;
-  if (overridesOnly && visibleCategories.length === 0 && !majorVisible && !dirty && !hasAlertsOrErrors) {
-    return null;
-  }
-
   return (
     <section
       id="settings-safety"
@@ -468,7 +427,7 @@ export function LiveSafetySettingsSection({
           )
         }
       >
-        {visibleCategories.map((cat) => {
+        {CATEGORIES.map((cat) => {
           const isReset = draft[cat] === null;
           const catDirty = isDirty(cat);
           const canReset = !isReset && (stored.has(`safety_checks.${cat}`) || catDirty);
@@ -490,28 +449,26 @@ export function LiveSafetySettingsSection({
             />
           );
         })}
-        {majorVisible && (
-          <InheritedField
+        <InheritedField
+          inline
+          label="Major sites"
+          description="Warn when a feed in a block bundle blocks a major site or a domain many sites rely on. This check does not change DNS answers."
+          help="Checks names, wildcards and regular expressions for matches such as google.com and subdomains of gstatic.com."
+          baseline="On"
+          reset={
+            draft.major_sites !== null && (stored.has(MAJOR_SITES) || majorDirty) ? () => updateMajorSites(null) : undefined
+          }
+        >
+          <Toggle
             inline
-            label="Major sites"
-            description="Warn when a feed in a block bundle blocks a major site or a domain many sites rely on. This check does not change DNS answers."
-            help="Checks names, wildcards and regular expressions for matches such as google.com and subdomains of gstatic.com."
-            baseline="On"
-            reset={
-              draft.major_sites !== null && (stored.has(MAJOR_SITES) || majorDirty) ? () => updateMajorSites(null) : undefined
-            }
-          >
-            <Toggle
-              inline
-              label="Warn when a feed blocks a major site"
-              value={majorOn}
-              edited={majorDirty}
-              onChange={updateMajorSites}
-            />
-            {draft.major_sites === null && <small className="muted">Resetting to Picket default (On)</small>}
-            <FieldError message={fieldErrors[MAJOR_SITES]} />
-          </InheritedField>
-        )}
+            label="Warn when a feed blocks a major site"
+            value={majorOn}
+            edited={majorDirty}
+            onChange={updateMajorSites}
+          />
+          {draft.major_sites === null && <small className="muted">Resetting to Picket default (On)</small>}
+          <FieldError message={fieldErrors[MAJOR_SITES]} />
+        </InheritedField>
       </InlineEdit>
 
       <ReferenceFindingsSection

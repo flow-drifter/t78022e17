@@ -29,13 +29,12 @@ import {
 } from "@/features/unifi/writes";
 import { escapeControl } from "@/lib/text";
 import { UnreachableShown } from "../../console/overlay-context";
-import { Action, Choice, type ChoiceOption, FactList, InlineEdit, Note, SearchableMultiChoice, Section, SettingInput, State } from "../../console/primitives";
+import { Action, Choice, type ChoiceOption, InheritedField, InlineEdit, Note, SearchableMultiChoice, Section, SettingInput, State } from "../../console/primitives";
 import { relativeTime } from "../../console/time";
 import { Field } from "./field";
 import type { Rename } from "./inspector-shell";
-import { Loading } from "./loading";
 import { sameStringList } from "./helpers";
-import { profileChoice, ProfileName } from "./profile-label";
+import { profileChoice, ProfileLabel, ProfileName, ProfileNames } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
@@ -479,7 +478,6 @@ function InventoryRefreshErrorNote({
 }
 
 export interface ClientNetworkInheritanceContext {
-  networkName: string;
   defaultProfile: string | null;
   additionalProfiles: readonly string[];
   loading?: boolean;
@@ -505,7 +503,7 @@ const PROFILE_COPY = {
     noun: "device",
     collection: "tags",
     noneDefaultLabel: "No default tag",
-    defaultOptionLabel: "No default tag",
+    help: "Stored in UniFi as the tag Picket:Default:<id>. A change applies once UniFi confirms it and the gateway uses it.",
     conflictError: "Choose a single default profile (or none / no default tag) to resolve the conflict before saving.",
     queuedNotice: "Profile change queued for UniFi controller",
   },
@@ -514,7 +512,7 @@ const PROFILE_COPY = {
     noun: "client",
     collection: "groups",
     noneDefaultLabel: "Network default",
-    defaultOptionLabel: "Network default (inherit)",
+    help: "Choosing a profile or None replaces the network’s default and additional profiles. Stored in UniFi as the group Picket:Default:<id>. A change applies once UniFi confirms it and the gateway uses it.",
     conflictError: "Choose a single default profile (or inherit/none) to resolve the conflict before saving.",
     queuedNotice: "Client profile change queued for UniFi controller",
   },
@@ -522,23 +520,20 @@ const PROFILE_COPY = {
 
 const RENAME_COPY = {
   device: {
-    label: "UniFi device name",
-    placeholder: "Leave blank to use model name",
+    title: "Device settings",
+    accessibleName: "UniFi device name",
+    placeholder: "Model name",
     queuedNotice: "UniFi device rename queued",
-    help: "Updates this device’s name on its gateway’s UniFi controller (leave blank to clear the custom name). The device may briefly re-provision.",
+    help: "The device’s name in UniFi. Clear it to use the model name. A new name may re-provision the device briefly.",
   },
   client: {
-    label: "UniFi client alias",
-    placeholder: "Leave blank to clear alias",
+    title: "Client settings",
+    accessibleName: "Client name",
+    placeholder: "No name in UniFi",
     queuedNotice: "UniFi client rename queued",
-    help: "Updates this client’s alias on its gateway’s UniFi controller (leave blank to clear the alias).",
+    help: "The client’s name in UniFi. Clear it to use the name the client reports.",
   },
 } as const;
-
-function profileSectionTitle(kind: "client" | "device", isGateway: boolean): string {
-  if (isGateway) return "Gateway profile tags";
-  return kind === "device" ? "Device profile tags" : "Client profile assignment";
-}
 
 function resolveProfileDefault(value: string): string | null {
   return value === CONFLICT_PROFILE || !value ? null : value;
@@ -599,7 +594,7 @@ function buildProfileOptions(
     options.push({ value: CONFLICT_PROFILE, label: "Conflicting defaults (choose one)" });
   }
   options.push(
-    { value: "", label: PROFILE_COPY[kind].defaultOptionLabel },
+    { value: "", label: PROFILE_COPY[kind].noneDefaultLabel },
     { value: NONE_PROFILE, label: "None (refuse ordinary DNS)" },
   );
   for (const p of profiles) {
@@ -750,24 +745,6 @@ function buildRenameWriteBody(opts: {
   };
 }
 
-function ProfileAssignmentHelp({ kind }: Readonly<{ kind: "client" | "device" }>) {
-  if (kind === "device") {
-    return (
-      <p>
-        Assign <code>Picket:Default:&lt;id&gt;</code> and <code>Picket:Allow:&lt;id&gt;</code> tags on this gateway’s
-        UniFi controller. Changes stay pending until confirmed by a complete read and activated on the gateway.
-      </p>
-    );
-  }
-  return (
-    <p>
-      Choosing a direct profile or <strong>None</strong> replaces the network’s inherited default and additional
-      profiles with <code>Picket:Default:&lt;id&gt;</code> on this gateway’s controller. Changes stay pending until
-      confirmed by the controller and activated on the gateway.
-    </p>
-  );
-}
-
 function formatProfileDisplayName(profiles: readonly ProfileDef[], id: string | null | undefined): string {
   if (!id) return "Unassigned";
   if (id === NONE_PROFILE) return "None";
@@ -877,55 +854,64 @@ function SplitSnapshotNotice({
   );
 }
 
-function ClientNetworkInheritanceNote({
-  context,
-  profiles,
-  selectedProfile,
+/** What a client without a default profile of its own gets. Nothing is claimed until the network’s profiles are known. */
+function inheritedProfiles(context: ClientNetworkInheritanceContext | undefined, profiles: readonly ProfileDef[]) {
+  if (!context || context.loading || context.error) return undefined;
+  const id = context.defaultProfile;
+  const profile = profiles.find((p) => p.id === id);
+  return {
+    name: formatProfileDisplayName(profiles, id),
+    label: profile && <ProfileLabel profile={profile} />,
+    additional: context.additionalProfiles,
+  };
+}
+
+function DefaultProfileField({
+  kind,
+  isGateway,
+  value,
+  options,
+  inherited,
+  disabled,
+  onChange,
 }: Readonly<{
-  context: ClientNetworkInheritanceContext | undefined;
-  profiles: readonly ProfileDef[];
-  selectedProfile: string;
+  kind: "client" | "device";
+  isGateway: boolean;
+  value: string;
+  options: readonly ChoiceOption[];
+  inherited: ReturnType<typeof inheritedProfiles>;
+  disabled: boolean;
+  onChange: (next: string) => void;
 }>) {
-  if (!context) return null;
-  if (context.error && context.onRetry) {
+  const label = "Default profile";
+  const choice = (
+    <Choice
+      label={label}
+      value={value}
+      options={options}
+      inherited={inherited?.label ?? inherited?.name}
+      disabled={disabled}
+      onChange={onChange}
+    />
+  );
+  const { help, noneDefaultLabel } = PROFILE_COPY[kind];
+  if (kind === "device") {
     return (
-      <ReadErrorNote
-        title="Could not load inherited network profiles"
-        error={context.error}
-        retrying={Boolean(context.retrying)}
-        onRetry={context.onRetry}
-      />
+      <Field label={label} help={isGateway ? `${GATEWAY_OWN_TRAFFIC_NOTE} ${help}` : help}>
+        {choice}
+      </Field>
     );
   }
-  if (context.loading) {
-    return <Loading layout="text">Loading inherited network profiles…</Loading>;
-  }
-  const defaultLabel = formatProfileDisplayName(profiles, context.defaultProfile);
-  const additionalLabel =
-    context.additionalProfiles.length > 0
-      ? context.additionalProfiles.map((id) => formatProfileDisplayName(profiles, id)).join(", ")
-      : "None";
-  const isConflict = selectedProfile === CONFLICT_PROFILE;
-  const directOverride = Boolean(selectedProfile && !isConflict);
-  let inheritanceDetail =
-    "While inheriting Network default, any selected Picket:Allow:* profiles below are added on top of the network’s permitted named profiles. Choosing a direct profile or None replaces both the network default and network additional profiles.";
-  if (isConflict) {
-    inheritanceDetail =
-      "Conflicting direct default groups currently prevent inheriting the network’s default and additional named profiles. Choose one default profile, None, or Network default to resolve.";
-  } else if (directOverride) {
-    inheritanceDetail =
-      "This direct client override replaces the network’s default profile and the network’s additional named profiles. Only the direct default and explicit client Picket:Allow:* permissions below apply.";
-  }
   return (
-    <Note title={`Inherited from ${escapeControl(context.networkName)}`}>
-      <FactList
-        rows={[
-          { label: "Network default", value: defaultLabel },
-          { label: "Network additional named profiles", value: additionalLabel },
-        ]}
-      />
-      <p>{inheritanceDetail}</p>
-    </Note>
+    <InheritedField
+      label={label}
+      help={help}
+      source={noneDefaultLabel}
+      baseline={inherited?.name}
+      reset={value && !disabled ? () => onChange("") : undefined}
+    >
+      {choice}
+    </InheritedField>
   );
 }
 
@@ -960,23 +946,26 @@ function ProfileAllowedChoice({
   profiles,
   selectedProfile,
   selectedAllowed,
+  inherited,
   canEdit,
   onChange,
 }: Readonly<{
   profiles: readonly ProfileDef[];
   selectedProfile: string;
   selectedAllowed: readonly string[];
+  /** The network’s own, which also apply while the default profile is the network’s. */
+  inherited: readonly string[];
   canEdit: boolean;
   onChange: (nextAllowed: string[]) => void;
 }>) {
-  const label = "Additional named DoH / DoT profiles";
+  const label = "Additional profiles";
   const options = profiles
     .filter((p) => p.id && p.id !== NONE_PROFILE && p.id !== selectedProfile)
     .map(profileChoice);
   return (
     <Field
       label={label}
-      help="Allow this device to use the selected profiles by naming one in the DoH URL or DoT server name. The default profile stays the same."
+      help="Other profiles this device can request by name, in the DoH URL or the DoT server name. The default profile stays the same."
     >
       <SearchableMultiChoice
         noun="profiles"
@@ -986,6 +975,11 @@ function ProfileAllowedChoice({
         disabled={!canEdit || options.length === 0}
         onChange={onChange}
       />
+      {inherited.length > 0 && (
+        <small className="muted">
+          Also from the network: <ProfileNames ids={inherited} profiles={profiles} />
+        </small>
+      )}
     </Field>
   );
 }
@@ -1068,7 +1062,7 @@ function hasDedicatedErrorNote(
   return false;
 }
 
-export function UnifiProfileAssignmentSection({
+function UnifiProfileAssignmentSection({
   kind,
   isGateway = false,
   edge,
@@ -1085,19 +1079,13 @@ export function UnifiProfileAssignmentSection({
   writes,
   writesLoading = false,
   writesError,
-  writesRetrying = false,
-  onRetryWrites,
   edgeUnifi,
   statusError,
-  statusRetrying = false,
-  onRetryStatus,
   onRefreshInventory,
   inventoryRefreshing = false,
   edgeOnline,
   networkContext,
-  overridesOnly = false,
-  onOverrideCountChange,
-  onShowAllSettings,
+  shownReason,
 }: Readonly<{
   kind: "client" | "device";
   isGateway?: boolean;
@@ -1115,19 +1103,14 @@ export function UnifiProfileAssignmentSection({
   writes: readonly WriteView[] | undefined;
   writesLoading?: boolean;
   writesError?: unknown;
-  writesRetrying?: boolean;
-  onRetryWrites?: () => void;
   edgeUnifi?: UnifiEdgeStatus;
   statusError?: unknown;
-  statusRetrying?: boolean;
-  onRetryStatus?: () => void;
   onRefreshInventory?: () => void;
   inventoryRefreshing?: boolean;
   edgeOnline?: boolean;
   networkContext?: ClientNetworkInheritanceContext;
-  overridesOnly?: boolean;
-  onOverrideCountChange?: (count: number) => void;
-  onShowAllSettings?: () => void;
+  /** Why nothing can be changed, when the name’s section above already says so. */
+  shownReason?: string | null;
 }>) {
   const qc = useQueryClient();
   const { notify } = useLiveSession();
@@ -1210,16 +1193,7 @@ export function UnifiProfileAssignmentSection({
   const dirty = isProfileDraftDirty(draft, selectedProfile, selectedAllowed, baseline);
   const profileOptions = buildProfileOptions(kind, selectedProfile, profiles);
 
-  const hasDefaultOverride = selectedProfile !== "" || baseline.profile !== "" || hasDefaultConflict;
-  const hasAllowedOverride = selectedAllowed.length > 0 || baseline.allowed.length > 0;
-  const overrideCount = (selectedProfile !== "" ? 1 : 0) + (selectedAllowed.length > 0 ? 1 : 0);
-  const showDefaultField = !overridesOnly || hasDefaultOverride;
-  const showAllowedField = !overridesOnly || hasAllowedOverride;
-  const hideAllOverrideRows = overridesOnly && !showDefaultField && !showAllowedField && !dirty;
-
-  useEffect(() => {
-    onOverrideCountChange?.(overrideCount);
-  }, [overrideCount, onOverrideCountChange]);
+  const inherited = inheritedProfiles(networkContext, profiles);
 
   function handleRefreshSync() {
     if (onRetryProfiles) onRetryProfiles();
@@ -1276,7 +1250,7 @@ export function UnifiProfileAssignmentSection({
   }
 
   return (
-    <Section title={profileSectionTitle(kind, isGateway)}>
+    <Section title={isGateway ? "Gateway’s own profiles" : "Profiles"}>
       <ConflictingDefaultProfilesNote
         savedProfiles={savedProfiles}
         noun={copy.noun}
@@ -1284,12 +1258,6 @@ export function UnifiProfileAssignmentSection({
         noneDefaultLabel={copy.noneDefaultLabel}
       />
       <PrerequisiteReadNotices
-        statusError={statusError}
-        statusRetrying={statusRetrying}
-        onRetryStatus={onRetryStatus}
-        writesError={writesError}
-        writesRetrying={writesRetrying}
-        onRetryWrites={onRetryWrites}
         profilesError={profilesError}
         profilesRetrying={profilesRetrying}
         onRetryProfiles={onRetryProfiles}
@@ -1302,17 +1270,16 @@ export function UnifiProfileAssignmentSection({
       />
       <WriteGuardAndInventoryNotices
         guard={guard}
-        guardTitle="UniFi writes unavailable"
+        guardTitle="UniFi changes unavailable"
         inventoryNotice={inventoryNotice}
-        hideGuardForErrorNote={hasDedicatedErrorNote(guard, { onRetryStatus, onRetryWrites, onRetryProfiles })}
+        hideGuardForErrorNote={guard.reason === shownReason || hasDedicatedErrorNote(guard, { onRetryProfiles })}
       />
-      {isGateway && <p>{GATEWAY_OWN_TRAFFIC_NOTE}</p>}
-      {!hideAllOverrideRows && <ProfileAssignmentHelp kind={kind} />}
-      {!hideAllOverrideRows && (
-        <ClientNetworkInheritanceNote
-          context={networkContext}
-          profiles={profiles}
-          selectedProfile={selectedProfile}
+      {Boolean(networkContext?.error) && networkContext?.onRetry && (
+        <ReadErrorNote
+          title="Could not load inherited network profiles"
+          error={networkContext.error}
+          retrying={Boolean(networkContext.retrying)}
+          onRetry={networkContext.onRetry}
         />
       )}
       {activeReceipt && (
@@ -1327,65 +1294,37 @@ export function UnifiProfileAssignmentSection({
         retrying={tracked.refreshing}
         onRetry={tracked.retryRefresh}
       />
-      {hideAllOverrideRows ? (
-        <Note title="No profile overrides">
-          <p>This client currently inherits all DNS profile settings from its network.</p>
-          {onShowAllSettings && (
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={onShowAllSettings}>
-                Show all settings
-              </button>
-            </div>
-          )}
-        </Note>
-      ) : (
-        <InlineEdit
-          dirty={dirty}
-          submitDisabled={!canEdit}
-          saving={postWrite.isPending}
-          cancel={() => {
-            setDraft(null);
-            setInventoryNotice("");
-          }}
-          apply={saveProfiles}
-          submit="Queue UniFi change"
-        >
-          <fieldset disabled={!canEdit}>
-            {showDefaultField && (
-              <div className="field">
-                <div className="row">
-                  <span>Default profile</span>
-                  {kind === "client" && selectedProfile !== "" && canEdit && (
-                    <button
-                      type="button"
-                      className="text-link"
-                      onClick={() => handleDefaultProfileChange("")}
-                    >
-                      Use network default
-                    </button>
-                  )}
-                </div>
-                <Choice
-                  label="Default profile"
-                  value={selectedProfile}
-                  options={profileOptions}
-                  disabled={!canEdit}
-                  onChange={handleDefaultProfileChange}
-                />
-              </div>
-            )}
-            {showAllowedField && (
-              <ProfileAllowedChoice
-                profiles={profiles}
-                selectedProfile={selectedProfile}
-                selectedAllowed={selectedAllowed}
-                canEdit={canEdit}
-                onChange={handleAllowedChange}
-              />
-            )}
-          </fieldset>
-        </InlineEdit>
-      )}
+      <InlineEdit
+        dirty={dirty}
+        submitDisabled={!canEdit}
+        saving={postWrite.isPending}
+        cancel={() => {
+          setDraft(null);
+          setInventoryNotice("");
+        }}
+        apply={saveProfiles}
+        submit="Queue UniFi change"
+      >
+        <fieldset disabled={!canEdit}>
+          <DefaultProfileField
+            kind={kind}
+            isGateway={isGateway}
+            value={selectedProfile}
+            options={profileOptions}
+            inherited={inherited}
+            disabled={!canEdit}
+            onChange={handleDefaultProfileChange}
+          />
+          <ProfileAllowedChoice
+            profiles={profiles}
+            selectedProfile={selectedProfile}
+            selectedAllowed={selectedAllowed}
+            inherited={selectedProfile === "" ? (inherited?.additional ?? []) : []}
+            canEdit={canEdit}
+            onChange={handleAllowedChange}
+          />
+        </fieldset>
+      </InlineEdit>
     </Section>
   );
 }
@@ -1551,34 +1490,30 @@ export function useUnifiRename({
   };
 }
 
-export function UnifiRenameSection({
+function UnifiRenameSection({
   rename,
+  isGateway,
   writesError,
-  writesRetrying = false,
+  writesRetrying,
   onRetryWrites,
   statusError,
-  statusRetrying = false,
+  statusRetrying,
   onRetryStatus,
-  hiddenWhenUnedited = false,
 }: Readonly<{
   rename: UnifiRename;
+  isGateway?: boolean;
   writesError?: unknown;
   writesRetrying?: boolean;
   onRetryWrites?: () => void;
   statusError?: unknown;
   statusRetrying?: boolean;
   onRetryStatus?: () => void;
-  hiddenWhenUnedited?: boolean;
 }>) {
   const { guard, activeReceipt, tracked } = rename;
   const copy = RENAME_COPY[rename.kind];
 
-  if (hiddenWhenUnedited && !rename.dirty && !rename.inFlight && !tracked.refreshError) {
-    return null;
-  }
-
   return (
-    <Section title={copy.label}>
+    <Section title={isGateway ? "UniFi device" : copy.title}>
       <PrerequisiteReadNotices
         statusError={statusError}
         statusRetrying={statusRetrying}
@@ -1589,11 +1524,10 @@ export function UnifiRenameSection({
       />
       <WriteGuardAndInventoryNotices
         guard={guard}
-        guardTitle="UniFi rename unavailable"
+        guardTitle="UniFi changes unavailable"
         inventoryNotice={rename.inventoryNotice}
         hideGuardForErrorNote={hasDedicatedErrorNote(guard, { onRetryStatus, onRetryWrites })}
       />
-      <p>{copy.help}</p>
       {activeReceipt && (
         <UnifiWriteStatusNote write={activeReceipt.write} classified={activeReceipt.classified} />
       )}
@@ -1610,9 +1544,10 @@ export function UnifiRenameSection({
         apply={rename.submit}
         submit="Rename in UniFi"
       >
-        <Field label={copy.label} error={rename.fieldError}>
+        {/* A gateway has a name of its own in Picket, in the settings above. */}
+        <Field label={isGateway ? copy.accessibleName : "Name"} help={copy.help} error={rename.fieldError}>
           <SettingInput
-            aria-label={copy.label}
+            aria-label={copy.accessibleName}
             value={rename.value}
             maxLength={MAX_UNIFI_NAME_BYTES}
             disabled={!rename.canEdit}
@@ -1622,6 +1557,55 @@ export function UnifiRenameSection({
         </Field>
       </InlineEdit>
     </Section>
+  );
+}
+
+/** The settings of one UniFi client or device: its name first, as on every other resource, then its profiles. */
+export function UnifiMemberSettings({
+  rename,
+  member,
+  writesRetrying,
+  onRetryWrites,
+  statusRetrying,
+  onRetryStatus,
+  ...reads
+}: Readonly<
+  {
+    rename: UnifiRename;
+    member: UnifiClientView | UnifiDeviceView;
+    writesRetrying?: boolean;
+    onRetryWrites?: () => void;
+    statusRetrying?: boolean;
+    onRetryStatus?: () => void;
+  } & Omit<
+    Parameters<typeof UnifiProfileAssignmentSection>[0],
+    "kind" | "edge" | "generation" | "mac" | "savedProfiles" | "savedAllowed" | "shownReason"
+  >
+>) {
+  return (
+    <>
+      <UnifiRenameSection
+        rename={rename}
+        isGateway={reads.isGateway}
+        writesError={reads.writesError}
+        writesRetrying={writesRetrying}
+        onRetryWrites={onRetryWrites}
+        statusError={reads.statusError}
+        statusRetrying={statusRetrying}
+        onRetryStatus={onRetryStatus}
+      />
+      <UnifiProfileAssignmentSection
+        key={`${member.edge}:${member.mac ?? member.id ?? ""}`}
+        {...reads}
+        kind={rename.kind}
+        edge={member.edge}
+        generation={member.generation}
+        mac={member.mac}
+        savedProfiles={member.profiles}
+        savedAllowed={member.allowed}
+        shownReason={rename.guard.reason}
+      />
+    </>
   );
 }
 

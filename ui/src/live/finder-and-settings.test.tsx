@@ -427,7 +427,7 @@ describe("live device inventory search (#1061)", () => {
 });
 
 describe("live setting navigation, focus, collapsed sections, drafts, deep links, and Back (#1061)", () => {
-  it("focuses the exact Settings field, preserves draft and focus across refreshes, handles repeated selection, Overrides only, crosscheck fallback, and Back", async () => {
+  it("focuses the exact Settings field, preserves draft and focus across refreshes, handles repeated selection, crosscheck fallback, and Back", async () => {
     let settingsVersion = "v1";
     let maxDownloadMib = 256;
 
@@ -516,10 +516,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
     expect(checksInput.value).toBe("77");
     expect(checksInput).toHaveFocus();
 
-    // Even with Overrides only enabled, repeatedly selecting the exact same setting reveals & focuses it without discarding the draft.
-    fireEvent.click(screen.getByRole("button", { name: /Overrides only/i }));
-    expect(screen.queryByLabelText("Long-term storage")).not.toBeInTheDocument();
-
+    // Repeatedly selecting the exact same setting focuses it without discarding the draft.
     await openFinder("resolved alerts");
     fireEvent.click(await screen.findByRole("link", { name: /Long-term storage/i }));
     expect(screen.queryByText("Discard unsaved changes?")).not.toBeInTheDocument();
@@ -860,8 +857,8 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
       { method: "GET", path: "/allow-grants", body: { items: [], next_cursor: null } },
     ]);
 
-    const { unmount } = renderLive("/clients/e1%7Cc-1/settings/unifi-client-alias");
-    expect(await screen.findByLabelText("UniFi client alias")).toBeDisabled();
+    const { unmount } = renderLive("/clients/e1%7Cc-1/settings/client-name");
+    expect(await screen.findByLabelText("Client name")).toBeDisabled();
 
     // While /unifi/status is pending, must NOT prematurely report unavailable.
     await act(async () => {
@@ -871,7 +868,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
 
     releaseStatus();
     await waitFor(() => {
-      const aliasInput = screen.getByLabelText("UniFi client alias");
+      const aliasInput = screen.getByLabelText("Client name");
       expect(aliasInput).toBeEnabled();
       expect(aliasInput).toHaveFocus();
     });
