@@ -19,7 +19,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 # The commit of the sources, the same for every machine. It is on this branch: main plus the cross-build.
-SOURCE = "c73fa1232b988153737d8a929706c4d41c657f39"
+SOURCE = "936cbf4eee4713ae3116443cda8859b66d91a2f2"
 
 
 @dataclass
