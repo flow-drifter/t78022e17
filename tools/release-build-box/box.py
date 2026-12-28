@@ -247,6 +247,8 @@ class Box:
         units = self.root / "etc/systemd/system"
         for s in steps(HOST, self.cpus):  # a slice for each step, to measure it and to share the CPU
             weight = {"test": 10000, "light": 10000}.get(s.kind, 600 if s.group == "packages" else 100)
+            if s.id in (f"edge-{OTHER}", f"core-{OTHER}"):
+                weight = 3000  # their training runs through QEMU against the clock
             name = summary.slice_of(s.id)
             (units / name).write_text(f"[Slice]\nCPUWeight={weight}\nCPUAccounting=yes\nMemoryAccounting=yes\nIOAccounting=yes\nTasksMax=infinity\n")
             wants = units / "multi-user.target.wants" / name

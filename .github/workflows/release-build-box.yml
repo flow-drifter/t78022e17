@@ -50,12 +50,13 @@ jobs:
           fi
           read -ra arguments <<< "$ARGUMENTS"
           status=0
-          sudo PICKET_BOX_DISK=60 timeout --signal=INT 342m bash tools/release-build-box/run.sh "${arguments[@]}" || status=$?
+          sudo PICKET_BOX_DISK=60 timeout --signal=INT 347m bash tools/release-build-box/run.sh "${arguments[@]}" || status=$?
           sudo systemctl stop picket-build-box || true
           exit $status
       - name: The results
         if: always()
         run: |
+          sudo systemctl stop picket-build-box || true
           cat /var/lib/picket-build-box/results/*/summary.md >> "$GITHUB_STEP_SUMMARY" || true
           sudo chmod -R a+rX /var/lib/picket-build-box/results || true
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
