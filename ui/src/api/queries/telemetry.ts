@@ -31,7 +31,11 @@ export function useLogTotals(
       return unwrap(client.GET("/api/ui/v1/logs/totals", { params: { query: filter }, signal }));
     },
     enabled: (opts.enabled ?? true) && filter !== null,
-    placeholderData: opts.keepPrevious ? keepPreviousData : undefined,
+    placeholderData: (previous, previousQuery) => {
+      const shown = previousQuery?.queryKey[2];
+      if (!opts.keepPrevious || !filter || typeof shown !== "object") return undefined;
+      return logsScopeKey(shown) === logsScopeKey(filter) ? previous : undefined;
+    },
   });
 }
 

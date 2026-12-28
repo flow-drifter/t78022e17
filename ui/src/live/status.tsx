@@ -51,6 +51,7 @@ import {
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { isHistoricalRange, rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
+import { ChartLoading } from "./chart-loading";
 import { useLiveSession } from "./provider";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 
@@ -520,7 +521,7 @@ export function LiveSystemStatus({
   if (metricsQuery.error) {
     coreResourceBody = <p className="amber">Core resource metrics are unavailable for this range.</p>;
   } else if (metricsQuery.isPending || !coreResources) {
-    coreResourceBody = <p>Loading Core resource metrics…</p>;
+    coreResourceBody = <ChartLoading layout="bars" message="Loading Core resource metrics…" />;
   } else {
     coreResourceBody = <CorePerformance summary={coreResources} diskAlert={diskAlert} range={range} />;
   }

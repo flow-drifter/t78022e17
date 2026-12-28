@@ -19,8 +19,10 @@ import { ChartBars, type ChartPart, type ChartPoint } from "../../console/charts
 import { FactList, LinkRow, Note, Section, State } from "../../console/primitives";
 import { EdgePerformanceView } from "../../console/resource-charts";
 import { cleanLiveFilters, fmt, names, type Go, type LiveFilters } from "../../console/routes";
+import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
+import { ChartLoading, RecentQueriesLoading } from "./chart-loading";
 import { buildQueryWindowFilters } from "./queries";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 
@@ -332,7 +334,7 @@ export function LiveRecentQueriesSection({
       />
     );
   } else if (isPending && records.length === 0) {
-    body = <p>Loading recent queries…</p>;
+    body = <RecentQueriesLoading />;
   } else if (records.length === 0) {
     body = <p>No queries recorded in this time range.</p>;
   } else {
@@ -399,7 +401,7 @@ export function LiveRecentQueriesSection({
     <Section
       title="Recent queries"
       action={
-        onShowNewest && (
+        isPending ? <small role="status">Loading recent queries…</small> : onShowNewest && (
           <button type="button" className="text-link" onClick={onShowNewest}>
             Show newest queries
           </button>
@@ -512,6 +514,7 @@ export function LiveEdgeActivity({
   const most = totals?.most ?? null;
   const profilesUsed = most?.profiles ?? [];
 
+  const profilePage = useListPage(profilesUsed, "profiles");
   if (edgesLoading && !edge) {
     return (
       <Section title="DNS activity" action={<small>{rangeLabel(range)}</small>}>
@@ -543,7 +546,9 @@ export function LiveEdgeActivity({
       />
     );
   } else if (totalsQuery.isPending || !totals) {
-    activityBody = <p>Loading gateway DNS activity…</p>;
+    activityBody = (
+      <ChartLoading message={clientTraffic ? "Loading client requests…" : "Loading gateway DNS activity…"} />
+    );
   } else {
     activityBody = (
       <LiveDecisionSummary
@@ -578,17 +583,14 @@ export function LiveEdgeActivity({
       <Section
         title="DNS activity"
         action={
-          <>
+          <span className="row">
             <small>{rangeLabel(range)}</small>
             {queriesFilters && (
-              <>
-                {" · "}
-                <a className="text-link" {...go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)}>
-                  Open in Queries <ArrowUpRight size={14} />
-                </a>
-              </>
+              <a className="text-link" {...go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)}>
+                Open in Queries <ArrowUpRight size={14} />
+              </a>
             )}
-          </>
+          </span>
         }
       >
         {activityBody}
@@ -605,7 +607,7 @@ export function LiveEdgeActivity({
           title="Profiles used"
           action={<small>{profilesUsed.length >= 100 ? "Top 100 profiles" : "Queries"}</small>}
         >
-          {profilesUsed.map((item) => (
+          {profilePage.items.map((item) => (
             <LinkRow
               key={item.key}
               go={go}
@@ -615,6 +617,7 @@ export function LiveEdgeActivity({
               meta={fmt(item.count)}
             />
           ))}
+          {profilePage.pager}
         </Section>
       )}
     </>
@@ -680,7 +683,7 @@ export function LiveEdgePerformance({
   if (metricsQuery.isPending || !chart || !perf) {
     return (
       <Section title="DNS performance">
-        <p>Loading gateway performance…</p>
+        <ChartLoading layout="bars" message="Loading gateway performance…" />
       </Section>
     );
   }
