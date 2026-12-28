@@ -49,6 +49,8 @@ pub const VERSION: &str = "11.1.65";
 #[derive(Clone, Debug, Default)]
 pub struct Site {
     pub id: String,
+    /// Its id before [`Site::to_network_11`].
+    pub legacy_id: Option<String>,
     pub name: String,
     pub role: String,
     pub networks: Vec<Value>,
@@ -103,6 +105,35 @@ fn add_policy_defaults(more: Option<&str>, policy: &mut Value) {
         if policy.get(field).is_none() {
             policy[field] = true.into();
         }
+    }
+}
+
+/// The id UniFi Network 11 gives the object that had `old` before, here made of its last 16 digits. The first
+/// 8 have to be zeros for the way back.
+pub fn new_id(old: &str) -> String {
+    let h: String = old[8..].bytes().map(|b| format!("{b:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
+}
+
+fn old_id(new: &str) -> String {
+    let hex: Vec<char> = new.chars().filter(|c| *c != '-').collect();
+    let digits = hex.chunks(2).filter_map(|p| {
+        let byte = p.iter().collect::<String>();
+        u8::from_str_radix(&byte, 16).ok().map(char::from)
+    });
+    format!("00000000{}", digits.collect::<String>())
+}
+
+fn rename(object: &mut Value, field: &str, ids: &BTreeMap<String, String>) {
+    if let Some(new) = object[field].as_str().and_then(|id| ids.get(id)) {
+        object[field] = new.as_str().into();
     }
 }
 
@@ -260,6 +291,58 @@ impl Site {
         }
         if !self.settings.iter().any(|s| s["key"] == "dpi") {
             self.settings.push(json!({"key": "dpi", "enabled": true}));
+        }
+    }
+
+    /// What the update from UniFi Network 10 does to the ids: the site, networks, NAT rules and client groups get
+    /// new ones, and the site and networks name their old one. The Integration API's stay.
+    pub fn to_network_11(&mut self) {
+        let old = std::mem::take(&mut self.id);
+        self.id = new_id(&old);
+        self.legacy_id = Some(old);
+        for n in &mut self.networks {
+            n["legacy_id"] = n["_id"].clone();
+        }
+        self.renumber(new_id);
+    }
+
+    /// The way back: Network 10 with a backup from before.
+    pub fn to_network_10(&mut self) {
+        self.renumber(old_id);
+        for n in &mut self.networks {
+            n.as_object_mut().map(|n| n.remove("legacy_id"));
+        }
+        self.id = self.legacy_id.take().unwrap_or_default();
+    }
+
+    fn renumber(&mut self, new: impl Fn(&str) -> String) {
+        let mut ids = BTreeMap::new();
+        let own_id = self.networks.iter_mut().chain(self.nat.iter_mut().flatten());
+        for o in own_id {
+            let id = o["_id"].as_str().unwrap_or_default().to_owned();
+            o["_id"] = new(&id).into();
+            ids.insert(id.clone(), new(&id));
+        }
+        for g in &mut self.groups {
+            let id = g["id"].as_str().unwrap_or_default().to_owned();
+            g["id"] = new(&id).into();
+            ids.insert(id.clone(), new(&id));
+        }
+        for c in self.sta.iter_mut().chain(&mut self.users) {
+            rename(c, "network_id", &ids);
+            rename(c, "last_connection_network_id", &ids);
+            for g in c["network_members_group_ids"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+            {
+                if let Some(new) = g.as_str().and_then(|id| ids.get(id)) {
+                    *g = new.as_str().into();
+                }
+            }
+        }
+        for rule in self.nat.iter_mut().flatten() {
+            rename(rule, "in_interface", &ids);
         }
     }
 
@@ -657,6 +740,14 @@ impl Site {
                 _ => {}
             }
         }
+        // The check of a real controller isn't known: this one finds an id from before the update.
+        let ingress = rule["in_interface"].as_str().unwrap_or_default();
+        if self.legacy_id.is_some()
+            && !ingress.is_empty()
+            && !self.networks.iter().any(|n| n["_id"] == ingress)
+        {
+            return Some("Invalid interface");
+        }
         // Two rules without an index collide too.
         let index = |r: &Value| r["rule_index"].as_i64();
         self.nat
@@ -901,7 +992,13 @@ impl State {
             let data: Vec<Value> = self
                 .sites
                 .iter()
-                .map(|x| json!({"_id": x.id, "name": x.name, "desc": format!("Site {}", x.name), "role": x.role}))
+                .map(|x| {
+                    let mut site = json!({"_id": x.id, "name": x.name, "desc": format!("Site {}", x.name), "role": x.role});
+                    if let Some(id) = &x.legacy_id {
+                        site["legacy_id"] = id.as_str().into();
+                    }
+                    site
+                })
                 .collect();
             legacy(&data)
         })
@@ -1045,7 +1142,12 @@ impl State {
             return self.integration_v1(method, rest, query, &body);
         }
         self.next_id += 1;
-        let new_id = format!("{:024x}", 0xa000 + self.next_id);
+        let new_form = self.sites.iter().any(|s| s.legacy_id.is_some());
+        let mut id = format!("{:024x}", 0xa000 + self.next_id);
+        if new_form {
+            id = new_id(&id);
+        }
+        let new_id = id;
         let copy_id = self
             .copy_nat_create
             .then(|| format!("{:024x}", 0xb000 + self.next_id));

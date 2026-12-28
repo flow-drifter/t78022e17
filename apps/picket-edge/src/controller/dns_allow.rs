@@ -8,17 +8,22 @@
 //! a redirected network, limited to those networks and to the ports redirects go to.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use picket_api::unifi_nat::{NatIntent, NatRule, RuleState};
 use picket_unifi::api::{FirewallPolicy, FirewallZone, WNetwork};
 use serde_json::Value;
 
+use super::ids::Ids;
+
 /// The networks Picket redirects and the ports their DNS arrives on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Redirects {
-    /// By the network's `_id`: its name, when known.
+    /// By the network's kept id: its name, when known.
     pub networks: BTreeMap<String, Option<String>>,
     pub ports: BTreeSet<u16>,
+    /// The ids of the read these are matched with.
+    pub ids: Arc<Ids>,
 }
 
 impl Redirects {
@@ -107,7 +112,7 @@ impl ZoneRedirects {
     }
 }
 
-/// Finds each redirected network's zone. The NAT rules name a network by its `_id`, the zones and
+/// Finds each redirected network's zone. Picket's intents name a network by its kept id, the zones and
 /// policies by its Integration API id, which `rest/networkconf` gives as `external_id`, and `own`,
 /// the networks Picket's policy names in each zone (by its id), once it did. The second value names the
 /// networks that no zone names.
@@ -124,10 +129,11 @@ pub fn by_zone(
     let mut lost = redirects.clone();
     let mut unnamed = Vec::new();
     for id in redirects.networks.keys() {
-        let live = listed.iter().find(|n| n.id == *id);
+        let current = redirects.ids.live(id);
+        let live = listed.iter().find(|n| n.id == current);
         // An id that UniFi gives to several networks, or that is recorded for another, isn't this one's.
         let others = |x: &str| {
-            let listed = listed.iter().filter(|n| n.id != *id);
+            let listed = listed.iter().filter(|n| n.id != current);
             let recorded = own.values().flatten().filter(|(n, _)| *n != id);
             listed.filter_map(|n| n.external_id.as_deref()).any(|n| n == x)
                 || recorded.map(|(_, n)| n).any(|n| n == x)
@@ -136,7 +142,7 @@ pub fn by_zone(
         let listed_id = live
             .and_then(|n| n.external_id.as_deref())
             .filter(|x| !x.is_empty() && !others(x));
-        let ids = [Some(id.as_str()), listed_id.or_else(recorded)];
+        let ids = [Some(current.as_live()), listed_id.or_else(recorded)];
         let named = zones.iter().find_map(|z| {
             let hit = z.network_ids.iter().find(|n| ids.contains(&Some(n.as_str())))?;
             Some((z, hit))

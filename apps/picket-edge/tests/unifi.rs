@@ -2003,9 +2003,16 @@ async fn a_refused_event_list_is_a_gap() {
     ] {
         f.with(|s| s.fail.insert("system-log/all".into(), status));
         let later = tokio::time::Instant::now() + Duration::from_secs(60);
-        let read =
-            picket_edge::controller::topology::read_history(&c, "default", 1_000, 2_000, later, &mut None)
-                .await;
+        let read = picket_edge::controller::topology::read_history(
+            &c,
+            "default",
+            1_000,
+            2_000,
+            later,
+            &Default::default(),
+            &mut None,
+        )
+        .await;
         match reason {
             Some(reason) => {
                 let h = read.unwrap();
@@ -2043,9 +2050,16 @@ async fn a_slow_history_read_of_days_keeps_the_pages_it_got() {
         f.with(|s| s.stall_events_from = Some(stalled));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let since = now - hours * HOUR;
-        let read =
-            picket_edge::controller::topology::read_history(&c, "default", since, now, deadline, &mut warned)
-                .await;
+        let read = picket_edge::controller::topology::read_history(
+            &c,
+            "default",
+            since,
+            now,
+            deadline,
+            &Default::default(),
+            &mut warned,
+        )
+        .await;
         assert!(
             warned.is_some() && (before.is_none() || before == warned),
             "logged once"
@@ -2990,6 +3004,7 @@ mod nat_rules {
             boot: 1_000,
             absent: BTreeMap::new(),
             stuck: BTreeMap::new(),
+            ids: Arc::default(),
         }
     }
 

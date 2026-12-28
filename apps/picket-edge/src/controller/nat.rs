@@ -46,6 +46,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use http::Method;
@@ -57,13 +58,14 @@ use picket_api::unifi_nat::{
     RuleState, nat_description,
 };
 
-use picket_unifi::api::{Meta, nat_path};
+use picket_unifi::api::{LiveId, Meta, nat_path};
 use picket_unifi::ledger::{
     LiveResource, ManagedOwner, ResourceKind, TrackedResource, UntrackedResource, find_untracked_resources,
 };
 
 use super::client::{ControllerClient, MAX_SMALL, code, decode, error};
 use super::dns_firewall::added_field;
+use super::ids::Ids;
 use super::read::MAX_META_BYTES;
 
 /// Where the rules core hasn't acknowledged are kept between passes and restarts. A save must
@@ -98,6 +100,8 @@ pub struct Context {
     pub absent: BTreeMap<String, i64>,
     /// [`Outcome::stuck`] of the last pass that read the rules.
     pub stuck: Stuck,
+    /// The ids of the last complete read.
+    pub ids: Arc<Ids>,
 }
 
 /// The rules whose filters kept a field Picket doesn't set through its last write, by `_id`: each as
@@ -205,7 +209,11 @@ fn port_of(v: &Value) -> Option<u16> {
 }
 
 impl Rule {
-    fn of(raw: Value) -> Option<Self> {
+    /// The rule `raw`, with its network's kept id.
+    fn of(mut raw: Value, ids: &Ids) -> Option<Self> {
+        if let Some(Value::String(network)) = raw.get_mut("in_interface") {
+            *network = ids.kept(&LiveId(std::mem::take(network)));
+        }
         let id = s(&raw, "_id").or_else(|| s(&raw, "id"))?.to_string();
         picket_api::unifi::is_object_id(&id).then_some(Self { id, raw })
     }
@@ -345,13 +353,17 @@ impl Rule {
 }
 
 /// Reads a site's NAT rules. `None`: the controller has no NAT endpoint (404).
-async fn list(client: &ControllerClient, site: &str) -> Result<Option<Vec<Rule>>, ControllerError> {
+async fn list(
+    client: &ControllerClient,
+    site: &str,
+    ids: &Ids,
+) -> Result<Option<Vec<Rule>>, ControllerError> {
     let p = nat_path(site, None);
     let r = client.call(Method::GET, &p, None, MAX_META_BYTES).await?;
     if r.status == http::StatusCode::NOT_FOUND {
         return Ok(None);
     }
-    parse_list(&p, decode(&p, &r)?).map(Some)
+    parse_list(&p, decode(&p, &r)?, ids).map(Some)
 }
 
 /// The rules in a NAT list reply: a bare array, or an object wrapping one in `data` whose
@@ -359,7 +371,7 @@ async fn list(client: &ControllerClient, site: &str) -> Result<Option<Vec<Rule>>
 /// without an id the API could have issued, or an id listed twice, fails it. Leaving a rule out
 /// could hide an administrator's conflicting rule, or Picket's own one that a create would
 /// then duplicate.
-pub(super) fn parse_list(p: &str, v: Value) -> Result<Vec<Rule>, ControllerError> {
+pub(super) fn parse_list(p: &str, v: Value, ids: &Ids) -> Result<Vec<Rule>, ControllerError> {
     let incompatible = |what: String| {
         ControllerError::new(
             code::INCOMPATIBLE,
@@ -389,11 +401,11 @@ pub(super) fn parse_list(p: &str, v: Value) -> Result<Vec<Rule>, ControllerError
         }
         _ => return Err(not_a_list()),
     };
-    let mut ids = BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut out = Vec::with_capacity(arr.len());
     for (i, raw) in arr.into_iter().enumerate() {
-        let r = Rule::of(raw).ok_or_else(|| incompatible(format!("NAT rule {i} has no valid id")))?;
-        if !ids.insert(r.id.clone()) {
+        let r = Rule::of(raw, ids).ok_or_else(|| incompatible(format!("NAT rule {i} has no valid id")))?;
+        if !seen.insert(r.id.clone()) {
             return Err(incompatible(format!(
                 "NAT rule {} is listed twice",
                 crate::diag::cap(&r.id)
@@ -405,17 +417,23 @@ pub(super) fn parse_list(p: &str, v: Value) -> Result<Vec<Rule>, ControllerError
 }
 
 /// Sends one write, once the store allows it ([`Store::may_write`]) and while it does
-/// ([`Store::still_open`]); any 2xx is acceptance.
+/// ([`Store::still_open`]); any 2xx is acceptance. UniFi gets the id its network has now.
 async fn send(
     client: &ControllerClient,
     store: &dyn Store,
     method: Method,
     path: &str,
-    body: Option<&Value>,
+    mut body: Option<Value>,
+    ids: &Ids,
 ) -> Result<Value, ControllerError> {
+    if let Some(Value::String(network)) = body.as_mut().and_then(|b| b.get_mut("in_interface")) {
+        *network = ids.live(network).0;
+    }
     store.may_write().await?;
     let still = || store.still_open();
-    let r = client.call_while(method, path, body, MAX_SMALL, &still).await?;
+    let r = client
+        .call_while(method, path, body.as_ref(), MAX_SMALL, &still)
+        .await?;
     // A successful response head is acceptance. If the body was cut, empty or malformed,
     // require independent read-back and never infer the new object's id.
     if !r.status.is_success() {
@@ -682,7 +700,7 @@ pub async fn reconcile(
             out.retry |= !intents.is_empty();
             break 'site;
         };
-        let mut rules = match list(client, &name).await {
+        let mut rules = match list(client, &name, &ctx.ids).await {
             Ok(Some(r)) => {
                 out.read_ok = true;
                 r
@@ -957,7 +975,7 @@ async fn still_kept(
     rules: &mut Vec<Rule>,
     out: &mut Outcome,
 ) -> bool {
-    let Ok(Some(now)) = list(client, name).await else {
+    let Ok(Some(now)) = list(client, name, &ctx.ids).await else {
         return false;
     };
     reprove(ctx, intents, &now, &mut out.rules, &mut out.absent, "");
@@ -1039,6 +1057,7 @@ async fn remove(pass: &PassCtx<'_>, marker: &str, rules: &mut Vec<Rule>, out: &m
         Method::DELETE,
         &nat_path(pass.site, Some(&id)),
         None,
+        &pass.ctx.ids,
     )
     .await
     {
@@ -1051,7 +1070,7 @@ async fn remove(pass: &PassCtx<'_>, marker: &str, rules: &mut Vec<Rule>, out: &m
         }
     }
     // Read back: the deletion counts only once the rule is no longer listed.
-    match list(pass.client, pass.site).await {
+    match list(pass.client, pass.site, &pass.ctx.ids).await {
         Ok(Some(after)) if !after.iter().any(|r| r.id == id) => {
             reprove(
                 pass.ctx,
@@ -1181,7 +1200,8 @@ async fn write_nat_rule(
                 pass.store,
                 Method::PUT,
                 &nat_path(pass.site, Some(&id)),
-                Some(&r.updated(intent, target)),
+                Some(r.updated(intent, target)),
+                &pass.ctx.ids,
             )
             .await
             .map(|_| id);
@@ -1219,7 +1239,8 @@ async fn write_nat_rule(
                 pass.store,
                 Method::POST,
                 &nat_path(pass.site, None),
-                Some(&body),
+                Some(body),
+                &pass.ctx.ids,
             )
             .await
             .map(|v| {
@@ -1273,7 +1294,7 @@ async fn verify_written_nat_rule(
     out: &mut Outcome,
     res: &mut NatResult,
 ) {
-    let after = match list(pass.client, pass.site).await {
+    let after = match list(pass.client, pass.site, &pass.ctx.ids).await {
         Ok(Some(a)) => a,
         Ok(None) => {
             res.state = NatState::Accepted;
@@ -1505,7 +1526,7 @@ mod tests {
     }
 
     fn rule(v: Value) -> Rule {
-        Rule::of(v).unwrap()
+        Rule::of(v, &Ids::default()).unwrap()
     }
 
     /// A NAT list is taken whole or not at all: an entry without a valid id, an id listed twice,
@@ -1516,7 +1537,7 @@ mod tests {
         let a = json!({"_id": "a1", "type": "DNAT"});
         let b = json!({"_id": "b2", "type": "DNAT"});
         let ids = |v: Value| -> Result<Vec<String>, String> {
-            parse_list(&p, v)
+            parse_list(&p, v, &Ids::default())
                 .map(|r| r.into_iter().map(|r| r.id).collect())
                 .map_err(|e| e.code)
         };
@@ -1783,6 +1804,7 @@ mod tests {
             boot: 100,
             absent: BTreeMap::new(),
             stuck: BTreeMap::new(),
+            ids: Arc::default(),
         };
         let mut out = Outcome::default();
         let intents = [&i];
@@ -1849,6 +1871,7 @@ mod tests {
             boot: 200,
             absent: BTreeMap::new(),
             stuck: BTreeMap::new(),
+            ids: Arc::default(),
         };
         let mut absent = BTreeMap::new();
         prove(&ctx, &intents, &rules, &mut recorded, &mut absent);
@@ -1929,6 +1952,7 @@ mod tests {
             boot: 100,
             absent: BTreeMap::new(),
             stuck: BTreeMap::new(),
+            ids: Arc::default(),
         }
     }
 
