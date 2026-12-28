@@ -102,7 +102,7 @@ import {
 } from "./feed-history";
 import { applicableModesForFeed, type FeedModeKey, FeedSettingsTab, MODE_LABELS } from "./feed-settings";
 import { FeedUsesSummary } from "./feed-uses";
-import { asRecord } from "./helpers";
+import { asRecord, decisionTone } from "./helpers";
 import { confirmDiscardLineEdits, type TrackedManualSave } from "./manual-file";
 import { ManualFileEditorPanel, ManualLinesEditor, ManualSaveOutcomeBanner, type ManualRuleTarget } from "./manual-lines";
 import { bundleTakesFeedRuleType, LivePermanentRule, type PermanentRuleType } from "./permanent-rule";
@@ -1492,11 +1492,19 @@ function blockingReachForRuleType(
 
 type EditRule = (raw: string, button: HTMLButtonElement) => void;
 
+function feedEffectTone(entry: EntryView) {
+  if (entry.disabled) return "muted";
+  return ["allow", "block", "rewrite"].includes(entry.effect) ? decisionTone(entry.effect) : "muted";
+}
+
 function FeedEntryDetails({ entry, reach, edit }: Readonly<{ entry: EntryView; reach: RuleReach; edit?: EditRule }>) {
   const allowName = entry.permanent_allow_eligible ? entry.permanent_allow_name : undefined;
   const effect = entry.disabled ? "disabled by its publisher" : escapeControl(entry.effect);
   const rows: FactRow[] = [
-    { label: "Type · Effect", value: `${escapeControl(entry.rule_type)} · ${effect}` },
+    {
+      label: "Type · Effect",
+      value: <>{escapeControl(entry.rule_type)} · <span className={feedEffectTone(entry)}>{effect}</span></>,
+    },
     { label: "Kind", value: escapeControl(entry.kind) },
     { label: "Source", value: escapeControl(entry.source) },
     { label: "First seen", value: relativeTime(entry.first_seen_at) },
@@ -1540,7 +1548,7 @@ function FeedEntryTable({
           <RecordRow key={key}>
             <button type="button" className="feed-entry" aria-expanded={open} onClick={() => setExpanded(open ? null : key)}>
               <code>{escapeControl(entry.raw)}</code>
-              <small className={effect === "allow" ? "green" : "muted"}>{effect}</small>
+              <small className={feedEffectTone(entry)}>{effect}</small>
               <ChevronDown size={15} aria-hidden />
             </button>
             {open && <FeedEntryDetails entry={entry} reach={entry.rule_type === "ip" ? ipReach : dnsReach} edit={edit} />}
