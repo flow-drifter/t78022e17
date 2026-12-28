@@ -79,6 +79,20 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     vi.restoreAllMocks();
   });
 
+  it("keeps the global grace value on Overview and only a Settings link in the editor", async () => {
+    mockApi(baseRoutes({
+      networks: () => [{ edge: "e1", id: "lan", name: "Home", generation: "g1", enabled: true, bindings: [] }],
+    }));
+    renderLive("/networks/e1%3Alan");
+    const grace = await screen.findByText("DNS expiry grace (global)");
+    await waitFor(() => expect(grace.nextElementSibling).toHaveTextContent("120 s Default"));
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    const card = (await screen.findByRole("heading", { name: "Global firewall grace" })).closest("section")!;
+    expect(card.children).toHaveLength(2);
+    const link = within(card).getByRole("link", { name: /^Edit grace period\s*Settings$/ });
+    expect(link).toHaveAttribute("href", "/settings/firewall");
+  });
+
   it("enforces WAN, disabled, routed, read-only, off-only and eligible cleanup dismissal with still_owned handling (#1171)", async () => {
     let policies: Array<{
       edge: string;

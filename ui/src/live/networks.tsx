@@ -1969,78 +1969,6 @@ function NetworkPolicyEditor({
   );
 }
 
-function GlobalFirewallGraceStatus({
-  pending,
-  hasData,
-  graceS,
-  overridden,
-}: Readonly<{
-  pending: boolean;
-  hasData: boolean;
-  graceS: number | undefined;
-  overridden: boolean;
-}>) {
-  if (pending && !hasData) return <Loading layout="text">Loading global firewall grace…</Loading>;
-  if (graceS === undefined) return null;
-  return (
-    <FactList
-      rows={[
-        {
-          label: "Grace period",
-          value: (
-            <>
-              {fmt(graceS)} s{" "}
-              <State tone={overridden ? "amber" : "gray"}>{overridden ? "Overridden" : "Default"}</State>
-            </>
-          ),
-        },
-      ]}
-    />
-  );
-}
-
-function GlobalFirewallGraceReference({
-  go,
-}: Readonly<{
-  go: Go;
-}>) {
-  const settingsQuery = useSettings();
-  const data = settingsQuery.data;
-  const graceS = data?.settings.firewall?.grace_s;
-  const overridden = Boolean(data?.stored.includes("firewall.grace_s"));
-
-  return (
-    <Section title="Global firewall grace">
-      <p>
-        This sets how long the firewall allows an IP address after its DNS answer expires.
-        It applies to all networks and gateways.
-      </p>
-      {Boolean(settingsQuery.error) && (
-        <ReadErrorNote
-          title={data ? "Showing last loaded global firewall grace" : "Could not load global firewall grace"}
-          prefix={data ? "Could not refresh settings: " : undefined}
-          error={settingsQuery.error}
-          retrying={settingsQuery.isFetching}
-          onRetry={() => void settingsQuery.refetch()}
-        />
-      )}
-      <GlobalFirewallGraceStatus
-        pending={settingsQuery.isPending}
-        hasData={Boolean(data)}
-        graceS={graceS}
-        overridden={overridden}
-      />
-      <LinkRow
-        go={go}
-        page="settings"
-        id="firewall"
-        label="Edit grace period"
-        icon={<ShieldCheck size={16} />}
-      />
-    </Section>
-  );
-}
-
 type HelperFamilyStatus = NonNullable<NonNullable<PolicyRow["status"]>["families"]>[number];
 
 function HelperFamilyCard({ fam }: Readonly<{ fam: HelperFamilyStatus }>) {
@@ -3112,7 +3040,16 @@ export function LiveNetworkInspector({
           }}
         />
       )}
-      <GlobalFirewallGraceReference go={go} />
+      <Section title="Global firewall grace">
+        <LinkRow
+          go={go}
+          page="settings"
+          id="firewall"
+          label="Edit grace period"
+          meta="Settings"
+          icon={<ShieldCheck size={16} />}
+        />
+      </Section>
     </>
   );
 

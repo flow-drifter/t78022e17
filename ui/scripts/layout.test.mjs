@@ -2128,20 +2128,28 @@ test("inspector controls stand out against both settings cards and the bare pane
   }
 });
 
-test("network settings show the firewall grace value and edit link at phone width", async (t) => {
+test("network settings link to the global grace period in one row at phone width", async (t) => {
   const page = await browser.newPage({ viewport: { width: 320, height: 844 } });
   t.after(() => page.close());
-  await installLiveCoreStub(page, { startSignedIn: true });
-  await page.goto(liveURL + "/networks/gw-1%3Anet-lan/settings");
-  const card = page.locator("section").filter({ has: page.getByRole("heading", { name: "Global firewall grace" }) });
-  await card.getByText("120 s").waitFor();
-  await card.getByText("Default", { exact: true }).waitFor();
-  const edit = card.getByRole("link", { name: "Edit grace period", exact: true });
-  await page.evaluate(() => document.fonts.ready);
-  assert.ok(await edit.locator("span").evaluate((el) => el.scrollWidth <= el.clientWidth));
-  await edit.click();
-  await page.getByRole("heading", { name: "Destination firewall" }).waitFor();
-  assert.equal(await page.getByLabel("Grace after DNS expiry (seconds)", { exact: true }).inputValue(), "120");
+  const live = await installLiveCoreStub(page, { startSignedIn: true });
+  for (const theme of ["dark", "light"]) {
+    live.savedTheme = theme;
+    await page.goto(liveURL + "/networks/gw-1%3Anet-lan/settings");
+    await page.locator(`html[data-theme="${theme}"]`).waitFor();
+    const card = page.locator("section").filter({ has: page.getByRole("heading", { name: "Global firewall grace" }) });
+    const edit = card.getByRole("link", { name: "Edit grace period Settings", exact: true });
+    await edit.waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    const label = await edit.getByText("Edit grace period").boundingBox();
+    const destination = await edit.getByText("Settings", { exact: true }).boundingBox();
+    const arrow = await edit.locator(".lucide-chevron-right").boundingBox();
+    assert.ok(label.x + label.width < destination.x && destination.x + destination.width < arrow.x);
+    assert.ok(Math.abs(label.y + label.height / 2 - destination.y - destination.height / 2) <= 1);
+    assert.ok(await edit.locator("span").evaluate((el) => el.scrollWidth <= el.clientWidth));
+    await edit.click();
+    await page.getByRole("heading", { name: "Destination firewall" }).waitFor();
+    assert.equal(await page.getByLabel("Grace after DNS expiry (seconds)", { exact: true }).inputValue(), "120");
+  }
 });
 
 test("Safety checks keep descriptions, overrides and controls separate on desktop and phone", async (t) => {
