@@ -239,9 +239,14 @@ pub struct WNetwork {
     pub external_id: Option<String>,
     pub name: String,
     pub purpose: String,
-    /// Which VPN a network of a VPN purpose is (`wireguard-server`).
+    /// Which VPN a network of a VPN purpose is (`wireguard-server`, `ipsec-vpn`).
     #[serde(deserialize_with = "loose_text")]
     pub vpn_type: Option<String>,
+    // Of an IPsec tunnel: whether it is route-based, its interface and the other site's networks. An odd one
+    // must never fail the read.
+    pub ipsec_dynamic_routing: serde_json::Value,
+    pub ifname: serde_json::Value,
+    pub remote_vpn_subnets: serde_json::Value,
     #[serde(deserialize_with = "loose_u16")]
     pub vlan: Option<u16>,
     pub vlan_enabled: Option<bool>,

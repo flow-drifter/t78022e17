@@ -868,6 +868,41 @@ mod tests {
         assert!(!present(&nat(OK), Family::V4, &["br0", "br10"], 5335));
     }
 
+    /// The rules as UniFi writes them for a WireGuard server and an IPsec tunnel. The tunnel's interface has
+    /// no IPv4 address, and its DNS goes to a LAN's.
+    #[test]
+    fn a_vpns_redirect_is_proven() {
+        let mut a = addrs();
+        a.push(IfAddr {
+            ifname: "wgsrv1".into(),
+            addr: "198.51.100.1".parse().unwrap(),
+            prefix: 24,
+            stacked: false,
+        });
+        let rules = |to_site: &str| {
+            [("wgsrv1", "198.51.100.1"), ("vti64", to_site)]
+                .iter()
+                .flat_map(|(i, to)| {
+                    ["udp", "tcp"].map(|p| {
+                        format!(
+                            "-A HOOK -i {i} -p {p} -m {p} --dport 53 -m comment --comment 7 -j DNAT \
+                             --to-destination {to}:5335\n"
+                        )
+                    })
+                })
+                .collect::<String>()
+        };
+        for (vpn, to_site, proven) in [
+            ("wgsrv1", "192.168.1.1", true),
+            ("vti64", "192.168.1.1", true),
+            ("vti64", "192.168.7.1", false),
+            ("vti65", "192.168.1.1", false),
+        ] {
+            let got = redirect_present(&nat(&rules(to_site)), Family::V4, &[vpn.into()], 5335, &a);
+            assert_eq!(got, proven, "{vpn} to {to_site}");
+        }
+    }
+
     #[test]
     fn wrong_port_host_or_range_is_missing() {
         assert!(!present(&nat(OK), Family::V4, &["br0"], 5353));

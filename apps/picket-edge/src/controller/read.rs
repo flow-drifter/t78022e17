@@ -39,7 +39,8 @@ use picket_api::time::Timestamp;
 use picket_api::unifi::{
     Adoption, Capabilities, ClientInfo, ControllerConfig, ControllerError, DeviceInfo, Group, Inventory,
     MAX_ADDRESSES, MAX_GROUP_MEMBERS, MAX_SITE_CLIENTS, MAX_SITE_DEVICES, MAX_SITE_GROUPS, MAX_SITE_NETWORKS,
-    MAX_SUBNETS, MAX_TEXT, MULTI_SITE, Network, SiteInventory, Uplink, Vpn, is_mac, is_object_id,
+    MAX_SITE_TUNNEL_RANGES, MAX_SUBNETS, MAX_TEXT, MAX_TUNNEL_RANGES, MULTI_SITE, Network, SiteInventory,
+    Tunnel, Uplink, Vpn, is_mac, is_object_id, overlap, parse_subnet,
 };
 
 use picket_unifi::api::{
@@ -165,10 +166,61 @@ pub struct SiteLists {
     pub tags: Option<Vec<WTag>>,
 }
 
+/// The route-based IPsec tunnel of `n`. `None` if it isn't one, or something of it isn't as this release
+/// knows it: its DNS then isn't redirected.
+fn tunnel(n: &WNetwork) -> Option<Tunnel> {
+    if n.purpose != "site-vpn" || n.vpn_type.as_deref() != Some("ipsec-vpn") {
+        return None;
+    }
+    let interface = n
+        .ifname
+        .as_str()
+        .filter(|_| n.ipsec_dynamic_routing == true)
+        .and_then(picket_api::helper::IfName::new)?;
+    Some(Tunnel {
+        interface: interface.as_str().to_owned(),
+        remote: remote(n).filter(|r| (1..=MAX_TUNNEL_RANGES).contains(&r.len()))?,
+    })
+}
+
+/// The other site's networks of `n`. `None` if they can't be read.
+fn remote(n: &WNetwork) -> Option<Vec<String>> {
+    let ranges = n.remote_vpn_subnets.as_array()?;
+    ranges.iter().map(|r| subnet(r.as_str()?)).collect()
+}
+
+/// Each network's [`tunnel`]. `None` also if a VPN to another site without such a tunnel, as a policy-based
+/// one, may have addresses of its ranges, which the kernel's routes don't show, and for all over the limit.
+fn tunnels(networks: &[WNetwork]) -> Vec<Option<Tunnel>> {
+    let mut tunnels: Vec<_> = networks.iter().map(tunnel).collect();
+    let others: Option<Vec<_>> = networks
+        .iter()
+        .zip(&tunnels)
+        .filter(|(n, t)| t.is_none() && n.purpose == "site-vpn" && n.enabled != Some(false))
+        .map(|(n, _)| remote(n))
+        .collect();
+    let others = others.map(|o| {
+        o.concat()
+            .iter()
+            .filter_map(|r| parse_subnet(r))
+            .collect::<Vec<_>>()
+    });
+    let count: usize = tunnels.iter().flatten().map(|t| t.remote.len()).sum();
+    let others = others.filter(|o| count.max(o.len()) <= MAX_SITE_TUNNEL_RANGES);
+    let free = |t: &Tunnel| {
+        let others = others.as_ref();
+        others.is_some_and(|o| !t.ranges().any(|r| o.iter().any(|&other| overlap(r, other))))
+    };
+    for t in &mut tunnels {
+        *t = t.take().filter(free);
+    }
+    tunnels
+}
+
 fn site_networks(l: &SiteLists, ids: &Ids) -> Result<Vec<Network>, ControllerError> {
     let mut networks = Vec::with_capacity(l.networks.len());
     let mut network_ids = BTreeSet::new();
-    for n in &l.networks {
+    for (n, tunnel) in l.networks.iter().zip(tunnels(&l.networks)) {
         if !network_ids.insert(&n.id) {
             return Err(twice("networks"));
         }
@@ -189,8 +241,10 @@ fn site_networks(l: &SiteLists, ids: &Ids) -> Result<Vec<Network>, ControllerErr
             purpose: clean(&n.purpose),
             vpn: match (n.purpose.as_str(), n.vpn_type.as_deref()) {
                 ("remote-user-vpn", Some("wireguard-server")) => Some(Vpn::WireguardServer),
+                ("site-vpn", Some("ipsec-vpn")) if tunnel.is_some() => Some(Vpn::IpsecSite),
                 _ => None,
             },
+            tunnel,
             vlan: n.vlan.filter(|_| n.vlan_enabled != Some(false)),
             subnets,
             ipv6_pd: n.ipv6_interface_type.as_deref() == Some("pd"),

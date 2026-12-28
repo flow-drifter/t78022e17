@@ -877,16 +877,20 @@ fn best_local(a: &Assignment, ip: IpAddr) -> Result<Option<&picket_api::unifi::N
     if tied { Err(()) } else { Ok(best.map(|(n, _)| n)) }
 }
 
-/// The unique routed network in `a` containing `ip`, matching the edge's `only(&c.remote, ip)`.
-/// Returns `Err(())` when two or more distinct routed networks contain `ip`.
+/// The unique routed network in `a` containing `ip`. Returns `Err(())` when two or more distinct routed
+/// networks contain `ip`, or a tunnel's ranges overlap another network, as the edge then refuses it.
 fn only_routed(a: &Assignment, ip: IpAddr) -> Result<Option<&picket_api::unifi::NetworkAssignment>, ()> {
     let mut found: Option<&picket_api::unifi::NetworkAssignment> = None;
-    for n in a.networks.iter().filter(|n| n.routed) {
+    for (i, n) in a.networks.iter().enumerate().filter(|(_, n)| n.routed) {
         if n.subnets
             .iter()
             .filter_map(|s| parse_subnet(s))
             .any(|net| net.contains(&ip))
+            || n.tunnel.as_ref().is_some_and(|t| t.holds(ip))
         {
+            if a.ambiguous_tunnels().contains(&i) {
+                return Err(());
+            }
             match found {
                 None => found = Some(n),
                 Some(prev) if prev.id == n.id => {}
@@ -1293,7 +1297,7 @@ fn evaluate(
         ev.notes.push("Proposed policy uses saved configuration and available builds captured separately from serving policy; other saved changes or concurrent builds may also contribute to differences".into());
     }
     if routed_source {
-        ev.unknown("A routed source also requires route-back proof on the edge (a stream such as TCP, DoT or DoH); a UDP datagram cannot supply that proof and is refused");
+        ev.unknown("The edge gives a VPN's profile only to a query that came in on the VPN's own interface, which this preview can't tell from the address");
     }
     if !is_proposed && let Some((served_lease, _)) = &assigned {
         if let Some(Source::Local {

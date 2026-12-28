@@ -39,6 +39,9 @@ pub enum FwMode {
 /// and on the networks it redirects (`unifi_nat`).
 pub const FIREWALL_INTERFACES: usize = 64;
 
+/// Most networks behind one redirected tunnel.
+pub const TUNNEL_NETS: usize = 64;
+
 /// The release version of every Picket binary built from this workspace.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

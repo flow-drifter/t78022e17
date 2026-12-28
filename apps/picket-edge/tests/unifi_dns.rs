@@ -36,6 +36,7 @@ const T: Duration = Duration::from_secs(10);
 // Links no host has: a query without a MAC sends on its link (`picket_edge::neighbour_resolve`).
 const LAN: u32 = 1_000_010;
 const IOT: u32 = 1_000_020;
+const VTI: u32 = 1_000_064;
 const CONFLICT: &str = "unifi_assignment_conflict";
 
 fn mac(n: u8) -> Mac {
@@ -109,6 +110,7 @@ fn net(id: &str, subnet: &str, profile: Option<&str>, additional: &[&str]) -> Ne
         routed: false,
         profile: profile.map(Into::into),
         additional: additional.iter().map(ToString::to_string).collect(),
+        ..Default::default()
     }
 }
 
@@ -130,8 +132,8 @@ fn device(n: u8, adoption: Adoption, profiles: &[&str]) -> DeviceAssignment {
     }
 }
 
-/// lan (home, may name adults), iot (blocked) and a site-to-site subnet (adults, routed, no
-/// local gateway); clients 1 kids, 2 home (kids allowed), 3 adults+kids, 4 quiet; devices 10 adopted
+/// lan (home, may name adults), iot (blocked) and a site behind an IPsec tunnel (adults); clients
+/// 1 kids, 2 home (kids allowed), 3 adults+kids, 4 quiet; devices 10 adopted
 /// infra, 11 conflicting tags, 13 pending, 15 the gateway (tagged infra).
 fn assignment() -> Assignment {
     Assignment {
@@ -143,7 +145,12 @@ fn assignment() -> Assignment {
             net("iot", "192.168.20.1/24", None, &[]),
             NetworkAssignment {
                 routed: true,
-                ..net("s2s", "10.50.0.1/16", Some("adults"), &[])
+                subnets: vec![],
+                tunnel: Some(picket_api::unifi::Tunnel {
+                    interface: "vti64".into(),
+                    remote: vec!["10.50.0.0/16".into()],
+                }),
+                ..net("s2s", "", Some("adults"), &[])
             },
         ],
         clients: vec![
@@ -167,11 +174,17 @@ fn assignment() -> Assignment {
     }
 }
 
-/// The interface table: br10 holds lan's gateway, br20 iot's, and each a link-local address.
+/// The interface table: br10 holds lan's gateway, br20 iot's, and each a link-local address. The other
+/// site's network is routed into vti64.
 fn table() -> Table {
     let ip = |s: &str| s.parse::<IpAddr>().unwrap();
     Table {
-        names: HashMap::from([(LAN, "br10".into()), (IOT, "br20".into())]),
+        names: HashMap::from([(LAN, "br10".into()), (IOT, "br20".into()), (VTI, "vti64".into())]),
+        routes: vec![picket_edge::dns::interfaces::Route {
+            net: "10.50.0.0/16".parse().unwrap(),
+            link: Some(VTI),
+            metric: 30,
+        }],
         addrs: HashMap::from([
             (ip("192.168.10.1"), LAN),
             (ip("192.168.20.1"), IOT),
@@ -1611,8 +1624,8 @@ async fn the_assignment_matrix_decides_every_source() {
         .await,
         Forbidden
     );
-    // A site-to-site client: over a stream its route back places it; a datagram's source
-    // address alone never does.
+    // Another site's client comes through its tunnel: over a stream by the route back, over UDP by the
+    // link. A datagram's source address alone never places it.
     assert_eq!(
         env.ask("10.50.3.4", None, Proto::Dot, None, "s2s-tcp.example")
             .await,
@@ -1627,6 +1640,7 @@ async fn the_assignment_matrix_decides_every_source() {
         ),
         (Some("adults"), Some("routed_network"), Some("s2s"))
     );
+    assert_eq!(udp("10.50.3.4", VTI, "s2s-vti.example").await, Answered);
     assert_eq!(udp("10.50.3.4", IOT, "s2s-udp.example").await, Refused);
     assert_eq!(
         env.record("q", "s2s-udp.example").await["refusal"],

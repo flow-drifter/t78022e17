@@ -242,6 +242,8 @@ pub struct Engine<B: Backend> {
     /// until UniFi removes the DNAT rule so conntrack is flushed after rule removal rather than
     /// before. Not saved: a helper that restarts in between flushes nothing.
     removed_redirects: BTreeMap<(Family, String), (u16, Duration)>,
+    /// The networks behind each tunnel among all these interfaces, whose clients a flush has to find.
+    tunnel_nets: BTreeMap<String, Vec<IpNet>>,
     /// Port-53 conntrack flushes waiting on gateway addresses, interface subnets, or a
     /// succeeding `conntrack -D` call. Only one whose interface has held no subnet for
     /// [`CONNTRACK_FLUSH_RETRY`] is dropped, or a network that lost its IPv6 prefix would wait for
@@ -332,6 +334,7 @@ impl<B: Backend> Engine<B> {
             redirect_cov: None,
             redirect_seen: BTreeMap::new(),
             removed_redirects: BTreeMap::new(),
+            tunnel_nets: BTreeMap::new(),
             pending_conntrack_flushes: BTreeMap::new(),
             v6_unrouted: BTreeSet::new(),
             dns6_reached: Ok(BTreeMap::new()),
@@ -1164,6 +1167,17 @@ impl<B: Backend> Engine<B> {
         for key in desired_keys.keys() {
             self.removed_redirects.remove(key);
         }
+        for r in self.desired.redirect.iter().flat_map(|r| &r.remote) {
+            let nets = r.nets.iter().filter_map(|n| n.parse::<IpNet>().ok());
+            self.tunnel_nets
+                .insert(r.interface.clone(), nets.map(|n| n.trunc()).collect());
+        }
+        let watched = desired_keys.keys().chain(self.removed_redirects.keys());
+        let watched: BTreeSet<_> = watched
+            .chain(self.pending_conntrack_flushes.keys())
+            .map(|(_, i)| i)
+            .collect();
+        self.tunnel_nets.retain(|i, _| watched.contains(i));
     }
 
     fn queue_conntrack_flush(&mut self, key: (Family, String), now: Duration, require_subnets: bool) {
@@ -1379,8 +1393,9 @@ impl<B: Backend> Engine<B> {
         let mut flush = Vec::new();
         for ((f, iface), &(port, since)) in &self.removed_redirects {
             // Without an address there is nothing to flush, and a rule for the one it had looks gone. A watch
-            // that isn't new ends then: the interface may have left, and another network get its name.
-            if !addrs.iter().any(|a| a.ifname == *iface) {
+            // that isn't new ends then: the interface may have left, and another network get its name. A tunnel
+            // needs none.
+            if !self.tunnel_nets.contains_key(iface) && !addrs.iter().any(|a| a.ifname == *iface) {
                 if now.saturating_sub(since) >= REMOVED_REDIRECT_WATCH {
                     done.push((*f, iface.clone()));
                 }
@@ -1425,9 +1440,15 @@ impl<B: Backend> Engine<B> {
         // thread as long each.
         let mut hung = false;
         for ((f, iface), entry) in entries {
+            let remote = self.tunnel_nets.get(&iface).into_iter().flatten();
             let nets: Vec<IpNet> = crate::iptables::nat::client_subnets(addrs, f, &iface)
                 .into_iter()
                 .filter(|n| !is_link_local(n))
+                .chain(
+                    remote
+                        .copied()
+                        .filter(|n| n.addr().is_ipv4() == (f == Family::V4)),
+                )
                 .collect();
             if nets.is_empty() {
                 if entry.require_subnets && now.saturating_sub(entry.subnets_at) < CONNTRACK_FLUSH_RETRY {

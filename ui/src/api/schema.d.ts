@@ -7438,6 +7438,10 @@ export type NetworkView = {
      * The network's gateway address with its prefix (`192.168.1.1/24`), IPv4 then IPv6.
      */
     subnets?: Array<string>;
+    /**
+     * Of a route-based IPsec tunnel to another site.
+     */
+    tunnel?: Tunnel | null;
     vlan?: number | null;
     /**
      * Which VPN it is, if it is one whose DNS Picket redirects.
@@ -11784,6 +11788,20 @@ export type TtlClamp = {
 };
 
 /**
+ * Where the devices of another site come from: a tunnel's interface has no IPv4 address that would tell.
+ */
+export type Tunnel = {
+    /**
+     * The tunnel's interface on the gateway (`vti64`).
+     */
+    interface?: string;
+    /**
+     * The site's networks, as address and prefix.
+     */
+    remote?: Array<string>;
+};
+
+/**
  * One rule type's change against the content in use.
  */
 export type TypeChange = {
@@ -12297,9 +12315,9 @@ export type View = {
 };
 
 /**
- * The gateway's own WireGuard server: its peers are on an interface with the gateway's address.
+ * A VPN whose DNS Picket redirects.
  */
-export type Vpn = 'wireguard_server';
+export type Vpn = 'wireguard_server' | 'ipsec_site';
 
 /**
  * What waits for a person without being an alert.
@@ -23320,6 +23338,7 @@ export interface components {
     TrustStoreDef: TrustStoreDef;
     TrustStoreDefPage: TrustStoreDefPage;
     TtlClamp: TtlClamp;
+    Tunnel: Tunnel;
     TypeChange: TypeChange;
     TypeCounts: TypeCounts;
     UiEventFrame: UiEventFrame;

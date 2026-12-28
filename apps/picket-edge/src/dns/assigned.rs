@@ -4,8 +4,8 @@
 //! - **Link.** The link a query came in on: UDP's `IP_PKTINFO`, or a link-local IPv6 peer's
 //!   scope. A stream (TCP, DoT, DoH) has neither; its handshake proved the peer answers on the
 //!   route back, so its link is the one connected subnet of a fresh interface read that holds
-//!   the address most specifically. Two links holding it equally (overlapping subnets) leave it
-//!   unresolved. A neighbour entry on another link (a device that roamed, a reused address)
+//!   the address most specifically, or the tunnel the kernel routes it into. Two links holding it equally
+//!   (overlapping subnets) leave it unresolved. A neighbour entry on another link (a device that roamed, a reused address)
 //!   never decides.
 //! - **Identity.** The source's MAC is the one the kernel's neighbour table holds for it **on
 //!   that link** ([`NeighbourMap::mac_on`]). Loopback and the edge's own addresses never
@@ -15,12 +15,10 @@
 //!   ([`Refusal::SharedResolver`]), any other unproven one too.
 //! - **Network.** The link's networks are those whose gateway address is configured on it (a
 //!   fresh interface read); the one whose subnet holds the source most specifically decides (two
-//!   at once refuse), a link-local source taking the link's only network. Without a network on
-//!   the link, only a routed client without a MAC is placed, and only where the route back is
-//!   proven: a stream's peer in the one routed network whose gateway is on no local link
-//!   (site-to-site). A datagram can carry any source address, so it is never placed by its
-//!   address alone. A stale interface table, a controller location or a listener address never
-//!   decide.
+//!   at once refuse), a link-local source taking the link's only network. An IPsec tunnel's interface has no
+//!   such address: the controller names it, and it carries only the tunnel's own ranges ([`tunnels`]).
+//!   The address alone never places a source, as a datagram can carry any. A stale interface table, a
+//!   controller location or a listener address never decide.
 //! - **Choice:** [`picket_api::unifi::rights`], the rules core previews and replays too, on
 //!   what was resolved here. The gateway's MAC gets nothing ([`Refusal::GatewayUnverified`]):
 //!   a resolver there forwards any client's query, and a MAC can't tell who asked. Only a
@@ -45,7 +43,7 @@ use ipnet::IpNet;
 
 use picket_api::logs::{Refusal, Selected};
 use picket_api::session::condition_kind::UNIFI_ASSIGNMENT_CONFLICT;
-use picket_api::unifi::{Adoption, Assignment, Who, rights};
+use picket_api::unifi::{Adoption, Assignment, Tunnel, Who, overlap, rights};
 
 use super::interfaces::{SeenAddrs, Snapshot, Table};
 use super::profiles::{Choice, Device, DeviceKey};
@@ -60,9 +58,8 @@ use crate::neighbours::{Mac, NeighbourMap, parse_mac};
 pub struct Compiled {
     /// Ingress link → the subnets (with their network's index) whose gateway address is on it.
     links: HashMap<u32, Vec<(IpNet, u16)>>,
-    /// Routed networks' subnets whose gateway is on no local link: reached through a route
-    /// (site-to-site).
-    remote: Vec<(IpNet, u16)>,
+    /// An IPsec tunnel's link → its network and the ranges behind it ([`tunnels`]).
+    tunnels: HashMap<u32, (u16, Vec<IpNet>)>,
     /// Other subnets of networks that aren't routed: an address in one is an on-link client's.
     lan: Vec<(IpNet, u16)>,
     clients: HashMap<Mac, u32>,
@@ -82,6 +79,37 @@ fn subnet(s: &str) -> Option<(IpAddr, IpNet)> {
     Some((gw, net.trunc()))
 }
 
+/// Why an IPsec site's network can't be told, by its index in the assignment, or its tunnel's link. Its
+/// interface has to be here and no other tunnel's, and nothing else may have an address of its ranges.
+pub fn tunnels(a: &Assignment, table: &Table) -> HashMap<usize, Result<u32, &'static str>> {
+    let ambiguous = a.ambiguous_tunnels();
+    let sites = || {
+        a.networks
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| Some((i, n.tunnel.as_ref()?)))
+    };
+    let judge = |i: usize, t: &Tunnel| {
+        let mut names = table.names.iter();
+        let (&link, _) = names
+            .find(|(_, n)| ***n == *t.interface)
+            .ok_or("the tunnel's interface isn't on this gateway: the VPN may be off or not route-based")?;
+        let connected = |r| {
+            table
+                .nets
+                .iter()
+                .any(|(n, _)| overlap(r, (n.addr(), n.prefix_len())))
+        };
+        if ambiguous.contains(&i) || t.ranges().any(connected) {
+            return Err(
+                "the remote site's addresses overlap another network's, or two VPNs name one interface",
+            );
+        }
+        Ok(link)
+    };
+    sites().map(|(i, t)| (i, judge(i, t))).collect()
+}
+
 impl Compiled {
     /// A delegated prefix can change between controller reads. Use only a connected
     /// global IPv6 subnet on a link already identified by one LAN's gateway.
@@ -93,14 +121,14 @@ impl Compiled {
                 .filter(|_| !table.shared.contains(&ip))
                 .copied()
         });
-        // A gateway on several links is here, on a link nothing tells: not behind a route.
-        compiled.remote.retain(|&(net, id)| {
-            !a.networks[usize::from(id)]
-                .subnets
-                .iter()
-                .filter_map(|s| subnet(s))
-                .any(|(gw, n)| n == net && table.shared.contains(&gw))
-        });
+        for (i, link) in tunnels(a, table) {
+            let (Ok(link), Ok(id)) = (link, u16::try_from(i)) else {
+                continue;
+            };
+            let ranges = a.networks[i].tunnel.iter().flat_map(Tunnel::ranges);
+            let ranges = ranges.filter_map(|(ip, len)| IpNet::new(ip, len).ok()).collect();
+            compiled.tunnels.insert(link, (id, ranges));
+        }
         for &(net, link) in &table.nets {
             let IpNet::V6(v6) = net else { continue };
             // Global unicast (2000::/3) on a SLAAC LAN.
@@ -124,10 +152,10 @@ impl Compiled {
         let mut c = Compiled::default();
         for (i, n) in (0u16..).zip(a.networks.iter()) {
             for (gw, net) in n.subnets.iter().filter_map(|s| subnet(s)) {
-                match (local(gw), n.routed) {
-                    (Some(l), _) => c.links.entry(l).or_default().push((net, i)),
-                    (None, true) => c.remote.push((net, i)),
-                    (None, false) => c.lan.push((net, i)),
+                match local(gw) {
+                    Some(l) => c.links.entry(l).or_default().push((net, i)),
+                    None if !n.routed => c.lan.push((net, i)),
+                    None => {}
                 }
             }
         }
@@ -154,8 +182,6 @@ pub struct Source {
     pub link: Option<u32>,
     /// Its MAC on that link.
     pub mac: Option<Mac>,
-    /// The link isn't the transport's: a stream's, whose handshake proved the route back.
-    pub routed_back: bool,
     /// Two links hold the address equally and nothing tells which one sent it.
     pub ambiguous: bool,
     /// Loopback, or one of the edge's own addresses.
@@ -209,7 +235,6 @@ pub fn identify(ip: IpAddr, ingress: Option<u32>, nb: &NeighbourMap, t: &Table, 
         ip,
         link: None,
         mac: None,
-        routed_back: ingress.is_none(),
         ambiguous: false,
         local,
         origin: Verdict::Unproven,
@@ -220,7 +245,7 @@ pub fn identify(ip: IpAddr, ingress: Option<u32>, nb: &NeighbourMap, t: &Table, 
     s.link = match ingress {
         Some(l) => Some(l),
         None => match route_link(t, ip) {
-            Ok(l) => l,
+            Ok(l) => l.or_else(|| t.routed_into(ip)),
             Err(()) => {
                 s.ambiguous = true;
                 return s;
@@ -253,23 +278,12 @@ fn is_link_local(ip: IpAddr) -> bool {
     }
 }
 
-/// The one network of `nets` holding `ip`; `None` for none or several.
-fn only(nets: &[(IpNet, u16)], ip: IpAddr) -> Option<u16> {
-    let mut found = None;
-    for (n, i) in nets {
-        if n.contains(&ip) {
-            match found {
-                None => found = Some(*i),
-                Some(f) if f == *i => {}
-                Some(_) => return None,
-            }
-        }
-    }
-    found
-}
-
 /// The network `s` is on.
 fn network(c: &Compiled, s: &Source) -> Result<u16, Refusal> {
+    if let Some((i, ranges)) = s.link.and_then(|l| c.tunnels.get(&l)) {
+        let own = ranges.iter().any(|r| r.contains(&s.ip));
+        return own.then_some(*i).ok_or(Refusal::UnknownNetwork);
+    }
     if let Some(l) = s.link
         && let Some(nets) = c.links.get(&l).filter(|v| !v.is_empty())
     {
@@ -296,10 +310,6 @@ fn network(c: &Compiled, s: &Source) -> Result<u16, Refusal> {
     // A LAN address arriving where its network isn't: a client the table hasn't placed yet.
     if c.lan.iter().any(|(n, _)| n.contains(&s.ip)) {
         return Err(Refusal::UnresolvedIdentity);
-    }
-    // Off every connected subnet: only a stream's route back proves where it is.
-    if s.routed_back && s.link.is_none() {
-        return only(&c.remote, s.ip).ok_or(Refusal::UnknownNetwork);
     }
     Err(Refusal::UnknownNetwork)
 }
@@ -874,7 +884,6 @@ fn late_on_link(
             ip,
             link: Some(link),
             mac: None,
-            routed_back: false,
             ambiguous: false,
             local: false,
             origin: Verdict::Unproven,
@@ -1035,6 +1044,7 @@ impl MacText {
 
 #[cfg(test)]
 mod tests {
+    use super::super::interfaces::Route;
     use super::*;
     use crate::neighbours::{Change, Neighbours, format_mac};
     use picket_api::unifi::{ClientAssignment, DeviceAssignment, NetworkAssignment};
@@ -1042,6 +1052,7 @@ mod tests {
     const LAN: u32 = 10;
     const IOT: u32 = 20;
     const VPN: u32 = 30;
+    const VTI: u32 = 64;
     const WAN: u32 = 2;
 
     fn mac(n: u8) -> Mac {
@@ -1066,6 +1077,18 @@ mod tests {
             ipv6_pd: false,
             profile: profile.map(Into::into),
             additional: additional.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// An IPsec site's network on `interface`.
+    fn site(id: &str, interface: &str, remote: &[&str], profile: &str) -> NetworkAssignment {
+        NetworkAssignment {
+            tunnel: Some(Tunnel {
+                interface: interface.into(),
+                remote: remote.iter().map(|s| s.to_string()).collect(),
+            }),
+            ..net(id, &[], Some(profile), &[], true)
         }
     }
 
@@ -1088,8 +1111,7 @@ mod tests {
     }
 
     /// Networks: lan (profile `home`, additional `adults`), iot (blocked), vpn routed (profile
-    /// `vpn`) and a site-to-site routed subnet with no local gateway (profile `remote`). Device
-    /// 15 is the gateway.
+    /// `vpn`) and an IPsec site with two networks (profile `remote`). Device 15 is the gateway.
     fn assignment() -> Assignment {
         Assignment {
             site: "s1".into(),
@@ -1105,7 +1127,7 @@ mod tests {
                 ),
                 net("iot", &["192.168.20.1/24"], None, &[], false),
                 net("vpn", &["192.168.30.1/24"], Some("vpn"), &[], true),
-                net("s2s", &["10.50.0.1/16"], Some("remote"), &[], true),
+                site("s2s", "if64", &["10.50.0.0/16", "203.0.114.0/24"], "remote"),
             ],
             clients: vec![
                 client(mac(1), &["kids"]),
@@ -1126,7 +1148,16 @@ mod tests {
         }
     }
 
-    /// The edge's interfaces: the gateway addresses of lan, iot and vpn, and a WAN address.
+    fn route(net: &str, link: Option<u32>) -> Route {
+        Route {
+            net: net.parse().unwrap(),
+            link,
+            metric: 30,
+        }
+    }
+
+    /// The edge's interfaces: the gateway addresses of lan, iot and vpn, a WAN address, and the site's
+    /// tunnel with its routes.
     fn table() -> Table {
         let mut t = Table::default();
         for (a, l) in [
@@ -1143,12 +1174,15 @@ mod tests {
             t.nets.push((n, l));
             t.names.insert(l, format!("if{l}").into());
         }
+        t.names.insert(VTI, "if64".into());
+        for r in ["10.50.0.0/16", "203.0.114.0/24"] {
+            t.routes.push(route(r, Some(VTI)));
+        }
         t
     }
 
     fn compiled(a: &Assignment) -> Compiled {
-        let t = table();
-        Compiled::build(a, |ip| t.addrs.get(&ip).copied())
+        Compiled::on_links(a, &table())
     }
 
     /// A datagram from `ip` on `link` whose neighbour entry there is `m`.
@@ -1157,7 +1191,6 @@ mod tests {
             ip: ip.parse().unwrap(),
             link: Some(link),
             mac: m,
-            routed_back: false,
             ambiguous: false,
             local: false,
             origin: Verdict::Unproven,
@@ -1368,11 +1401,15 @@ mod tests {
             sel(&a, on(LAN, "192.168.30.5", None), None),
             Err(Refusal::UnknownNetwork)
         );
-        // A site-to-site source: over a stream, off every connected subnet, the route back holds.
-        let s = identify(ip("10.50.3.4"), None, &nb, &t, false);
-        assert_eq!((s.link, s.routed_back), (None, true));
-        assert_eq!(sel(&a, s, None), Ok(("remote", Selected::RoutedNetwork)));
-        // In a datagram it can come from anywhere: refused on every link.
+        // A site's device through its tunnel, over UDP or a stream, whose answers go there.
+        for addr in ["10.50.3.4", "203.0.114.9"] {
+            let s = identify(ip(addr), None, &nb, &t, false);
+            assert_eq!(s.link, Some(VTI));
+            for s in [s, on(VTI, addr, None)] {
+                assert_eq!(sel(&a, s, None), Ok(("remote", Selected::RoutedNetwork)));
+            }
+        }
+        // The tunnel's address can be forged in a datagram: refused on every other link.
         for link in [WAN, LAN, VPN] {
             assert_eq!(
                 sel(&a, on(link, "10.50.3.4", None), None),
@@ -1389,12 +1426,80 @@ mod tests {
             sel(&a, on(VPN, "192.168.30.5", None), Some("vpn")),
             Ok(("vpn", Selected::NamedNetwork))
         );
-        // Overlapping routed subnets: ambiguous, refused.
-        let mut b = assignment();
-        b.networks
-            .push(net("s2s-b", &["10.50.0.1/16"], Some("other"), &[], true));
-        let s = identify(ip("10.50.3.4"), None, &nb, &t, false);
-        assert_eq!(sel(&b, s, None), Err(Refusal::UnknownNetwork));
+        // Out of the tunnel only its own ranges: no LAN's, VPN's or link-local address, nor any other.
+        for addr in [
+            "192.168.1.50",
+            "192.168.30.5",
+            "169.254.3.4",
+            "fe80::4",
+            "8.8.8.8",
+        ] {
+            assert_eq!(
+                sel(&a, on(VTI, addr, None), None),
+                Err(Refusal::UnknownNetwork),
+                "{addr}"
+            );
+        }
+    }
+
+    /// Whatever isn't sure about an IPsec site's tunnel refuses its DNS, over UDP and streams, and leaves the
+    /// other networks as they are.
+    #[test]
+    fn a_site_is_placed_only_while_its_tunnel_is_unmistakable() {
+        let judge = |a: &Assignment, t: &Table| {
+            let c = Compiled::on_links(a, t);
+            let pick = |s: Source| select(&c, a, &s, None).result.map(|p| p.profile.to_owned());
+            let lan = pick(on(LAN, "192.168.1.50", Some(mac(50))));
+            assert_eq!(lan.as_deref(), Ok("home"));
+            let stream = pick(identify(
+                ip("10.50.3.4"),
+                None,
+                &NeighbourMap::default(),
+                t,
+                false,
+            ));
+            [pick(on(VTI, "10.50.3.4", None)), stream].map(|r| r.is_ok())
+        };
+        let (a, t) = (assignment(), table());
+        assert_eq!(judge(&a, &t), [true, true]);
+        // The route is gone, as when the tunnel is down: a stream's answers go elsewhere.
+        let mut no_route = t.clone();
+        no_route.routes.clear();
+        assert_eq!(judge(&a, &no_route), [true, false]);
+        // A better one goes elsewhere: through a LAN's router, or to a network behind a WireGuard peer.
+        for link in [None, Some(VPN)] {
+            let mut better = t.clone();
+            better.routes.push(route("10.50.3.0/24", link));
+            assert_eq!(judge(&a, &better), [true, false], "{link:?}");
+        }
+        // The interface is gone, or came back with another number and isn't read again yet.
+        let mut gone = t.clone();
+        gone.names.remove(&VTI);
+        gone.names.insert(VTI + 1, "if64".into());
+        gone.routes.clear();
+        assert_eq!(judge(&a, &gone), [false, false]);
+        // Its name went to another VPN, and the read of UniFi is new.
+        let mut other = a.clone();
+        other.networks[3] = site("b", "if64", &["10.60.0.0/16"], "other");
+        assert_eq!(judge(&other, &t), [false, false]);
+        // Overlaps, wider and narrower: a LAN here, an unknown connected network, another VPN's.
+        let with = |more: NetworkAssignment| {
+            let mut a = a.clone();
+            a.networks.push(more);
+            a
+        };
+        let lan = net("lab", &["10.50.9.1/24"], Some("home"), &[], false);
+        for a in [
+            with(lan),
+            with(net("wg", &["10.48.0.1/12"], Some("other"), &[], true)),
+            with(site("c", "if65", &["10.50.3.0/24"], "other")),
+            with(site("d", "if64", &["10.70.0.0/16"], "other")),
+        ] {
+            assert_eq!(judge(&a, &t), [false, false], "{:?}", a.networks.last());
+        }
+        let mut connected = t.clone();
+        connected.nets.push(("10.50.200.0/24".parse().unwrap(), WAN));
+        assert_eq!(judge(&a, &connected), [false, false]);
     }
 
     /// Whichever of a VPN's and a LAN's profile is the stricter: a device of one that sends with an address
@@ -1402,7 +1507,7 @@ mod tests {
     /// link, so only a device there completes the handshake, over plain TCP, DoT and DoH alike.
     #[test]
     fn neither_a_lan_nor_a_vpn_device_gets_the_others_profile() {
-        let (peer, lan) = ("192.168.30.5", "192.168.1.50");
+        let (peer, site, lan) = ("192.168.30.5", "10.50.3.4", "192.168.1.50");
         let nb = Neighbours::new();
         nb.apply_on(&[(
             Change::Upsert {
@@ -1416,9 +1521,18 @@ mod tests {
             let mut a = assignment();
             a.networks[0].profile = Some(of_lan.into());
             a.networks[2].profile = Some(of_vpn.into());
+            a.networks[3].profile = Some(of_vpn.into());
             // UDP, with and without a neighbour entry for the forged address.
             for m in [None, Some(mac(50)), Some(mac(1))] {
-                for (link, forged) in [(LAN, peer), (WAN, peer), (VPN, lan)] {
+                let forged = [
+                    (LAN, peer),
+                    (WAN, peer),
+                    (VTI, peer),
+                    (LAN, site),
+                    (WAN, site),
+                    (VPN, site),
+                ];
+                for (link, forged) in forged.into_iter().chain([(VPN, lan), (VTI, lan)]) {
                     let got = sel(&a, on(link, forged, m), None);
                     assert_eq!(got, Err(Refusal::UnknownNetwork), "{forged} on {link}");
                 }
@@ -1427,7 +1541,11 @@ mod tests {
             assert_eq!(got(on(VPN, peer, None), None), Ok(of_vpn));
             assert_eq!(got(on(LAN, lan, Some(mac(50))), None), Ok(of_lan));
             // Streams.
-            for (addr, link, own, other) in [(peer, VPN, of_vpn, of_lan), (lan, LAN, of_lan, of_vpn)] {
+            for (addr, link, own, other) in [
+                (peer, VPN, of_vpn, of_lan),
+                (site, VTI, of_vpn, of_lan),
+                (lan, LAN, of_lan, of_vpn),
+            ] {
                 let s = identify(ip(addr), None, &nb, &t, false);
                 assert_eq!(s.link, Some(link));
                 assert_eq!(got(s, None), Ok(own));
@@ -1435,29 +1553,6 @@ mod tests {
                 assert_eq!(got(s, Some(other)), Err(Refusal::NamedNotPermitted));
             }
         }
-    }
-
-    /// A routed network is behind a route only while its gateway is on no local link: one on two
-    /// links places nobody.
-    #[test]
-    fn a_gateway_on_two_links_is_not_remote() {
-        let a = assignment();
-        let mut t = table();
-        let s = Source {
-            link: None,
-            routed_back: true,
-            ..on(WAN, "10.50.3.4", None)
-        };
-        let pick = |t: &Table| {
-            select(&Compiled::on_links(&a, t), &a, &s, None)
-                .result
-                .map(|p| p.selected)
-        };
-        assert_eq!(pick(&t), Ok(Selected::RoutedNetwork));
-        let gw = "10.50.0.1".parse().unwrap();
-        t.addrs.insert(gw, VPN);
-        t.shared.insert(gw);
-        assert_eq!(pick(&t), Err(Refusal::UnknownNetwork));
     }
 
     #[test]

@@ -172,6 +172,7 @@ pub fn redirect() -> RedirectCheck {
     RedirectCheck {
         interfaces: vec!["br0".into(), "br10".into()],
         port: 5335,
+        ..Default::default()
     }
 }
 

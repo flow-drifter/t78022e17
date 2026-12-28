@@ -3,7 +3,8 @@
 //! demand (rate-limited, whether the last attempt failed or not) when a query can't be placed.
 //!
 //! **Reading.** One refresh dumps the links, the IPv4 and the IPv6 addresses, each in its own
-//! request on one netlink socket, all within [`DUMP_TIMEOUT`]. It never opens an `AF_INET6`
+//! request on one netlink socket, then the IPv4 routes on another, all within [`DUMP_TIMEOUT`]. Without the
+//! routes it still succeeds. It never opens an `AF_INET6`
 //! socket to find out whether the host has IPv6: systemd's `RestrictAddressFamilies` can refuse
 //! one while the addresses are there. Anything short of a complete, well-formed dump fails the
 //! refresh: a lost or oversized datagram ([`BoundedSocket`]), a message that doesn't parse
@@ -53,6 +54,9 @@ use netlink_packet_route::address::{AddressAttribute, AddressHeader, AddressMess
 use netlink_packet_route::link::{
     LinkAttribute, LinkFlags, LinkHeader, LinkInfo, LinkLayerType, LinkMessage,
 };
+use netlink_packet_route::route::{
+    RouteAddress, RouteAttribute, RouteFlags, RouteHeader, RouteMessage, RouteType,
+};
 use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
 use rtnetlink::packet_core::{
     DecodeError, ErrorMessage, NLM_F_ACK_TLVS, NLM_F_CAPPED, NLM_F_DUMP, NLM_F_DUMP_INTR, NLM_F_REQUEST,
@@ -71,6 +75,10 @@ use picket_api::time::Timestamp;
 const REFRESH: Duration = Duration::from_secs(30);
 const MIN_ON_DEMAND: Duration = Duration::from_secs(2);
 const DUMP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Of that at most this much for the routes, which come last, and none within the margin before its end. A start
+/// waits 2 s for the first read.
+const ROUTES_TIMEOUT: Duration = Duration::from_millis(500);
+const ROUTES_MARGIN: Duration = Duration::from_millis(500);
 /// Maximum time after a successful refresh before its mappings expire
 /// independently on the monotonic clock (`REFRESH + DUMP_TIMEOUT`), even if a blocked RTNL
 /// syscall prevents the refresh task from reaching `mark_unavailable()`.
@@ -369,6 +377,15 @@ impl Snapshot {
     }
 }
 
+/// An IPv4 route of the kernel's main table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Route {
+    pub net: ipnet::IpNet,
+    /// The interface it leads straight into; `None` through a gateway, or if it drops the packets.
+    pub link: Option<u32>,
+    pub metric: u32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Table {
     pub names: HashMap<u32, Arc<str>>,
@@ -384,19 +401,33 @@ pub struct Table {
     /// Each local address's network (address, prefix length) and interface, for the interface a
     /// client's traffic enters on (edge.md §12 "IP allow": the client's interface).
     pub nets: Vec<(ipnet::IpNet, u32)>,
+    /// The kernel's IPv4 routes ([`Self::routed_into`]). Empty if they couldn't be read.
+    pub routes: Vec<Route>,
     /// The directed broadcast address of every IPv4 subnet in `nets` (/30 and wider: /31 and /32
     /// networks have none, RFC 3021), derived from `nets` whenever the table is stored.
     pub broadcasts: HashSet<Ipv4Addr>,
 }
 
 impl Table {
+    /// The interface the kernel's best route for `ip` leads straight into, as an IPsec tunnel's. `None` if
+    /// there is none, it goes elsewhere, or two are as good.
+    pub fn routed_into(&self, ip: IpAddr) -> Option<u32> {
+        let rank = |r: &Route| (std::cmp::Reverse(r.net.prefix_len()), r.metric);
+        let holds = || self.routes.iter().filter(|r| r.net.contains(&ip));
+        let best = holds().min_by_key(|r| rank(r))?;
+        holds()
+            .all(|r| rank(r) != rank(best) || r.link == best.link)
+            .then_some(best.link)?
+    }
+
     /// Whether `other` holds what this table does, apart from what only the kernel's dump order
     /// decides: the order of `nets`, and which interface `addrs` names for a shared address.
     fn same_as(&self, other: &Self) -> bool {
         let sorted = |t: &Self| {
-            let mut nets = t.nets.clone();
+            let (mut nets, mut routes) = (t.nets.clone(), t.routes.clone());
             nets.sort_unstable();
-            nets
+            routes.sort_unstable();
+            (nets, routes)
         };
         self.names == other.names
             && self.shared == other.shared
@@ -1509,6 +1540,87 @@ fn address_dump_request(family: AddressFamily) -> NetlinkMessage<RouteNetlinkMes
     dump_request(RouteNetlinkMessage::GetAddress(msg))
 }
 
+fn route_dump_request() -> NetlinkMessage<RouteNetlinkMessage> {
+    let mut msg = RouteMessage::default();
+    msg.header.address_family = AddressFamily::Inet;
+    dump_request(RouteNetlinkMessage::GetRoute(msg))
+}
+
+/// An IPv4 route of the main table, but for the default one and what the kernel remembers of one address,
+/// as a path's MTU.
+fn main_route(msg: &RouteMessage) -> Option<Route> {
+    let h = &msg.header;
+    if (h.address_family, h.table) != (AddressFamily::Inet, RouteHeader::RT_TABLE_MAIN)
+        || h.destination_prefix_length == 0
+        || h.flags.contains(RouteFlags::Cloned)
+    {
+        return None;
+    }
+    let (mut net, mut link, mut metric, mut direct) = (None, None, 0, h.kind == RouteType::Unicast);
+    for a in &msg.attributes {
+        match a {
+            RouteAttribute::Destination(RouteAddress::Inet(ip)) => {
+                net = ipnet::IpNet::new((*ip).into(), h.destination_prefix_length).ok();
+            }
+            RouteAttribute::Oif(index) => link = Some(*index),
+            RouteAttribute::Priority(m) => metric = *m,
+            RouteAttribute::Gateway(_) | RouteAttribute::Via(_) | RouteAttribute::MultiPath(_) => {
+                direct = false
+            }
+            _ => {}
+        }
+    }
+    Some(Route {
+        net: net?.trunc(),
+        link: link.filter(|_| direct),
+        metric,
+    })
+}
+
+async fn routes_on_socket<S: AsyncSocket>(socket: S) -> anyhow::Result<Vec<Route>> {
+    let (mut conn, handle, mut unsolicited) =
+        rtnetlink::proto::from_socket_with_codec::<DumpRouteMessage, S, StrictNetlinkCodec>(socket);
+    conn.set_forward_done(true);
+    let read = async move {
+        let mut routes = Vec::new();
+        let req = dump_wire_request(&route_dump_request());
+        let stream = handle.request(req, SocketAddr::new(0, 0))?;
+        collect_dump(stream, &mut unsolicited, "route", None, |inner| {
+            if let DumpRouteMessage::Route(RouteNetlinkMessage::NewRoute(r)) = &inner
+                && let Some(route) = main_route(r)
+            {
+                anyhow::ensure!(routes.len() < MAX_ENTRIES, "over {MAX_ENTRIES} routes");
+                routes.push(route);
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(routes)
+    };
+    tokio::pin!(conn, read);
+    tokio::select! {
+        biased;
+        res = &mut read => res,
+        () = &mut conn => anyhow::bail!("netlink connection ended before the routes were read"),
+    }
+}
+
+/// [`Table::routes`], within `left`. Only the networks behind tunnels need them, so a failure leaves them
+/// out and nothing else.
+async fn read_routes<S, F>(left: Duration, open_socket: F) -> Vec<Route>
+where
+    S: AsyncSocket,
+    F: FnOnce() -> io::Result<S>,
+{
+    let read = async move { routes_on_socket(open_socket()?).await };
+    let read = tokio::time::timeout(left.min(ROUTES_TIMEOUT), read).await;
+    let read = read.unwrap_or_else(|_| Err(anyhow::anyhow!("the kernel took too long")));
+    read.unwrap_or_else(|e| {
+        tracing::debug!("can't read the routes: {}", crate::diag::cap_chain(&e));
+        Vec::new()
+    })
+}
+
 fn serialize_nlmsg(mut msg: NetlinkMessage<RouteNetlinkMessage>, seq: u32) -> Vec<u8> {
     msg.header.sequence_number = seq;
     msg.finalize();
@@ -2180,7 +2292,12 @@ where
 }
 
 async fn dump_kernel() -> anyhow::Result<Dump> {
-    dump_with_timeout(DUMP_TIMEOUT, || StrictSocket::new(NETLINK_ROUTE)).await
+    let started = Instant::now();
+    let mut dump = dump_with_timeout(DUMP_TIMEOUT, || StrictSocket::new(NETLINK_ROUTE)).await?;
+    // Well before the refresh's deadline, which refuses the whole read.
+    let left = (DUMP_TIMEOUT - ROUTES_MARGIN).saturating_sub(started.elapsed());
+    dump.table.routes = read_routes(left, || StrictSocket::new(NETLINK_ROUTE)).await;
+    Ok(dump)
 }
 
 #[cfg(test)]
@@ -2736,6 +2853,91 @@ mod tests {
             on_link(2, "192.168.1.1/24"),
             to_peer(4, "10.0.0.1", "10.0.0.2/32"),
         ]
+    }
+
+    /// A tunnel's networks are those whose best route leads straight into it. Without the routes nothing is.
+    #[tokio::test(start_paused = true)]
+    async fn the_kernels_best_route_tells_what_is_behind_a_tunnel() {
+        let route = |net: &str, link: u32, more: Vec<RouteAttribute>| {
+            let net: ipnet::Ipv4Net = net.parse().unwrap();
+            let mut m = RouteMessage::default();
+            m.header.address_family = AddressFamily::Inet;
+            m.header.destination_prefix_length = net.prefix_len();
+            m.header.table = RouteHeader::RT_TABLE_MAIN;
+            m.header.kind = RouteType::Unicast;
+            m.attributes = vec![
+                RouteAttribute::Destination(RouteAddress::Inet(net.addr())),
+                RouteAttribute::Oif(link),
+            ];
+            m.attributes.extend(more);
+            m
+        };
+        let via = || vec![RouteAttribute::Gateway(RouteAddress::Inet(v4("192.168.1.9")))];
+        let mut other_table = route("10.50.7.0/24", 2, vec![]);
+        other_table.header.table = 201;
+        let mut dropped = route("10.50.6.0/24", 64, vec![]);
+        dropped.header.kind = RouteType::BlackHole;
+        let mut remembered = route("10.50.3.1/32", 64, vec![]);
+        remembered.header.flags = RouteFlags::Cloned;
+        let routes = [
+            remembered,
+            route("0.0.0.0/0", 64, vec![]),
+            route("10.50.0.0/16", 64, vec![RouteAttribute::Priority(30)]),
+            // More specific: through a gateway, into another interface, two alike, dropped.
+            route("10.50.3.0/24", 2, via()),
+            route("10.50.4.0/24", 5, vec![]),
+            route("10.50.5.0/24", 64, vec![]),
+            route("10.50.5.0/24", 5, vec![]),
+            dropped,
+            other_table,
+            // The same network with a better metric elsewhere.
+            route("10.60.0.0/16", 64, vec![RouteAttribute::Priority(30)]),
+            route("10.60.0.0/16", 2, via()),
+        ]
+        .map(|r| {
+            let mut m = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(r));
+            m.header.flags = NLM_F_MULTIPART;
+            m
+        })
+        .to_vec();
+        let read = |reply: Reply| {
+            let sock = FakeNetlinkSocket::new(vec![reply], vec![]).0;
+            read_routes(DUMP_TIMEOUT, move || Ok(sock))
+        };
+        let t = Table {
+            routes: read(dumped(routes.clone())).await,
+            ..Table::default()
+        };
+        for (addr, link) in [
+            ("10.50.9.1", Some(64)),
+            ("10.50.7.1", Some(64)),
+            ("10.50.4.1", Some(5)),
+            ("10.50.3.1", None),
+            ("10.50.5.1", None),
+            ("10.50.6.1", None),
+            ("10.60.0.1", None),
+            ("8.8.8.8", None),
+            ("fd00::1", None),
+        ] {
+            assert_eq!(t.routed_into(ip(addr)), link, "{addr}");
+        }
+        let mut odd = encode(routes[1].clone());
+        odd.truncate(NETLINK_HEADER_LEN + 4);
+        for failed in [
+            exactly(routes),
+            vec![],
+            vec![FakeRecv::Enobufs],
+            frames(vec![odd]),
+        ] {
+            assert!(read(failed).await.is_empty());
+        }
+        assert!(
+            read_routes(DUMP_TIMEOUT, || Err::<StrictSocket, _>(
+                io::ErrorKind::PermissionDenied.into()
+            ))
+            .await
+            .is_empty()
+        );
     }
 
     #[tokio::test]
