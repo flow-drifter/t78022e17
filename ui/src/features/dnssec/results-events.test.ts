@@ -16,10 +16,10 @@ describe("a dnssec event reads only the results lists it concerns, the newest pa
     expect(dnssecResultsChanged([...qk.dnssecResults, "insecure"], {})).toBe(true);
     expect(dnssecResultsChanged([...qk.dnssecResults, "insecure"], { outcomes: null as unknown as Record<string, number> })).toBe(true);
     const qc = new QueryClient();
-    const keys = [[...qk.dnssecResults, "all"], [...qk.dnssecResults, "bogus"], [...qk.dnssecResults, "secure"], qk.dnssecQueue];
+    const keys = [[...qk.dnssecResults, "all"], [...qk.dnssecResults, "bogus"], [...qk.dnssecResults, "secure"]];
     for (const k of keys) qc.setQueryData(k, { pages: [], pageParams: [] });
     applyEvent(qc, { type: "dnssec", data: { results: 1, outcomes: { secure: 1 } } });
     const stale = keys.filter((k) => qc.getQueryCache().find({ queryKey: k, exact: true })?.state.isInvalidated).map((k) => k.join("/"));
-    expect(stale).toEqual(["dnssec-results/all", "dnssec-results/secure", "dnssec-queue"]);
+    expect(stale).toEqual(["dnssec-results/all", "dnssec-results/secure"]);
   });
 });

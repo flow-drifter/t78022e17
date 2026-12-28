@@ -276,10 +276,9 @@ export function useSaveSettings() {
       void qc.invalidateQueries({ queryKey: qk.session });
       void qc.invalidateQueries({ queryKey: qk.identity });
       // The delays in effect are part of the alert kinds' catalogue (`alerts.delays`), and
-      // enabling/disabling cross-checks reconciles the `crosscheck_paused` alert and queue state.
+      // enabling/disabling cross-checks reconciles the `crosscheck_paused` alert.
       void qc.invalidateQueries({ queryKey: qk.alertKinds });
       invalidateAlerts(qc);
-      void qc.invalidateQueries({ queryKey: qk.dnssecQueue });
       // The retention settings bound what the time picker offers.
       void qc.invalidateQueries({ queryKey: qk.coverage });
       // Global safety_checks settings change reference bundle findings and bundle safety checks.

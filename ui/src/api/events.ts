@@ -273,7 +273,6 @@ const EVENT_KEPT: readonly (readonly unknown[])[] = [
   qk.identity,
   qk.tempAllows,
   qk.dnssecResults,
-  qk.dnssecQueue,
   ["bundles"],
   ["bundlePublicSuffixes"],
   ["bundleCancellations"],
@@ -423,15 +422,13 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       // loaded page for each would keep a long list reading).
       const d = (ev.data ?? {}) as Partial<DnssecEvent>;
       refreshPagedLists(qc, { queryKey: qk.dnssecResults, predicate: (q) => dnssecResultsChanged(q.queryKey, d) });
-      inv(qk.dnssecQueue);
       inv(["queues"]);
       break;
     }
     case "dnssec_queued":
       // The validation or cross-check queue changed (DnssecQueuedEvent, coalesced: checks queued,
       // joined, retried, waiting, cross-checks retried or ended, items dropped or stamped; every
-      // change to `GET dnssec/queue` but a stored result, which sends `dnssec`): it reads again.
-      inv(qk.dnssecQueue);
+      // change but a stored result, which sends `dnssec`): the queues read again.
       inv(["queues"]);
       break;
     case "lanca":

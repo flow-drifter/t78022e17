@@ -45,7 +45,6 @@ export const qk = {
   tempAllows: ["temp-allows"] as const,
   /** `GET dnssec/results` per outcome, and `GET dnssec/queue` (features/dnssec). */
   dnssecResults: ["dnssec-results"] as const,
-  dnssecQueue: ["dnssec-queue"] as const,
   metricsRange: (series: readonly string[], from: string, to: string, edge: string) =>
     ["metrics", "range", series.join(","), from, to, edge] as const,
   coverage: ["coverage"] as const,

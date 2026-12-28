@@ -51,6 +51,7 @@ import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { isHistoricalRange, rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
 import { ChartLoading } from "./chart-loading";
+import { DnssecAuditRow } from "./dnssec-results";
 import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote, useAlreadyShown, useLastRead } from "./read-note";
@@ -615,6 +616,7 @@ export function LiveSystemStatus({
           go={go}
           metricsError={metricsError}
         />
+        <DnssecAuditRow />
         <LiveCatalogueThresholdsRow
           delays={catalogueDelays}
           diskAlert={diskAlert}

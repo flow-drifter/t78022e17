@@ -205,7 +205,6 @@ describe("first-open refresh and kept-fresh event map", () => {
       qk.queues("2026-12-19T00:00:00Z", "2026-12-19T01:00:00Z"),
       [...qk.tempAllows, "active", "e1"],
       [...qk.dnssecResults, "all"],
-      qk.dnssecQueue,
       qk.metricsRange(["queries"], "2026-11-24T00:00:00Z", "2026-11-24T01:00:00Z", "all"),
       qk.browserLists,
       qk.bundleStatus,

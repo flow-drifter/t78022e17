@@ -1,6 +1,6 @@
 import { useLayoutEffect, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ChartNoAxesCombined, Database, FileCheck, Funnel, Globe, Network, Radar, ShieldCheck } from "lucide-react";
+import { ChartNoAxesCombined, Database, FileCheck, Globe, Network, Radar, ShieldCheck } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import {
@@ -12,13 +12,9 @@ import {
 } from "@/api/queries/core";
 import { useEntities } from "@/api/queries/entities";
 import {
-  useDnssecQueue,
-  useRecentDnssecResults,
-  type DnssecOutcomeFilter,
 } from "@/api/queries/network";
 import type {
   CrosscheckConflict,
-  DnssecResult,
   Issue,
   SettingsView,
 } from "@/api/types";
@@ -32,18 +28,15 @@ import {
   Choice,
   type Dependency,
   editMark,
-  FactList,
   HeaderLink,
   InheritedField,
   InlineEdit,
   Note,
-  Section,
   SettingInput,
   State,
   Toggle,
 } from "../../console/primitives";
 import { countLabel, fmt, type Go, type Page } from "../../console/routes";
-import { relativeTime } from "../../console/time";
 import { SettingsConflictBanner, useSettingsConflictReload } from "./administration";
 import { classifyLiveDnsGroups } from "./dns-groups";
 import { FieldError } from "./field-error";
@@ -236,13 +229,6 @@ function formatDedupeInput(duration: string | undefined, fallback: string): stri
     return formatExactDuration(secs);
   }
   return raw;
-}
-
-function outcomeTone(outcome: string): string {
-  if (outcome === "secure") return "green";
-  if (outcome === "bogus") return "red";
-  if (outcome === "indeterminate") return "amber";
-  return "gray";
 }
 
 function readSettingValue(view: SettingsView, path: string): string | boolean {
@@ -691,11 +677,13 @@ function DnssecSettingsSection({
   groupOptions,
   unavailable,
   onCreateGroup,
+  go,
 }: Readonly<{
   ctx: SettingsFormCtx;
   groupOptions: { value: string; label: string }[];
   unavailable: (id: string) => string | undefined;
   onCreateGroup: (req: Dependency) => void;
+  go: Go;
 }>) {
   const dnssecGroup = String(ctx.effectiveValue("dnssec.group") || "cloudflare");
   const options =
@@ -704,10 +692,13 @@ function DnssecSettingsSection({
       : [...groupOptions, { value: dnssecGroup, label: `${escapeControl(dnssecGroup)} (missing)` }];
   return (
     <section id="settings-dnssec">
-      <h2>
-        <FileCheck size={16} aria-hidden />
-        DNSSEC audit
-      </h2>
+      <div className="section-title">
+        <h2>
+          <FileCheck size={16} aria-hidden />
+          DNSSEC audit
+        </h2>
+        <HeaderLink link={go.link("health")} label="View results" />
+      </div>
       <InheritedField
         inline
         label="Enable DNSSEC audit"
@@ -796,112 +787,6 @@ function CrosscheckPausedBanner({
         </ul>
       )}
     </Note>
-  );
-}
-
-function renderCrosscheckState(enabled: boolean, paused: boolean): ReactNode {
-  if (!enabled) return <State tone="gray">Off</State>;
-  if (paused) return <State tone="amber">Paused (overlap)</State>;
-  return <State tone="green">Ready</State>;
-}
-
-function DnssecActivityCard({
-  crosscheckEnabled,
-  crosscheckPaused,
-}: Readonly<{
-  crosscheckEnabled: boolean;
-  crosscheckPaused: boolean;
-}>) {
-  const [outcome, setOutcome] = useState<DnssecOutcomeFilter>("all");
-  const queueQuery = useDnssecQueue();
-  const resultsQuery = useRecentDnssecResults(outcome, 15);
-  const q = queueQuery.data;
-  const results: DnssecResult[] = resultsQuery.data?.items ?? [];
-
-  return (
-    <section className="live-card">
-      <h2>
-        <FileCheck size={16} aria-hidden />
-        DNSSEC audit activity & history
-      </h2>
-      {queueQuery.isPending && <Loading>Loading DNSSEC queue…</Loading>}
-      {q && (
-        <FactList
-          rows={[
-            { label: "DNSSEC queue", value: fmt(q.depth) },
-            { label: "Independent check queue", value: fmt(q.crosscheck_depth) },
-            {
-              label: "Independent checks",
-              value: renderCrosscheckState(crosscheckEnabled, q.crosscheck_paused || crosscheckPaused),
-            },
-          ]}
-        />
-      )}
-      {queueQuery.error && (
-        <ReadErrorNote
-          title="Could not load DNSSEC queue"
-          error={queueQuery.error}
-          inCard={!q}
-          onRetry={() => void queueQuery.refetch()}
-        />
-      )}
-      <Section
-        title="Recent validation results"
-        action={
-          <Choice
-            small
-            icon={Funnel}
-            label="Filter DNSSEC outcomes"
-            value={outcome}
-            options={[
-              { value: "all", label: "All outcomes" },
-              { value: "bogus", label: "Bogus" },
-              { value: "secure", label: "Secure" },
-              { value: "insecure", label: "Insecure" },
-              { value: "indeterminate", label: "Indeterminate" },
-            ]}
-            onChange={(v) => setOutcome(v as DnssecOutcomeFilter)}
-          />
-        }
-      >
-        {resultsQuery.error && (
-          <ReadErrorNote
-            title="Could not load DNSSEC results"
-            error={resultsQuery.error}
-            inCard={results.length === 0}
-            onRetry={() => void resultsQuery.refetch()}
-          />
-        )}
-        {!resultsQuery.isPending && !resultsQuery.error && results.length === 0 && (
-          <p>No DNSSEC validation results in the current short-term retention window.</p>
-        )}
-        {(resultsQuery.isPending || results.length > 0) && (
-          <table aria-label="Recent DNSSEC results" className="grid dnssec-results">
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th>Type</th>
-                <th>Outcome</th>
-                <th>Checked</th>
-              </tr>
-            </thead>
-            <tbody>
-              {results.map((r) => (
-                <tr key={r.id}>
-                  <td>{escapeControl(r.name)}</td>
-                  <td>{escapeControl(r.qtype)}</td>
-                  <td>
-                    <State tone={outcomeTone(r.outcome)}>{escapeControl(r.outcome)}</State>
-                  </td>
-                  <td>{relativeTime(r.at, undefined, { inline: true })}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-        {resultsQuery.isPending && <Loading layout="list">Loading DNSSEC results…</Loading>}
-      </Section>
-    </section>
   );
 }
 
@@ -1411,6 +1296,7 @@ function SettingsEditor({
           groupOptions={allGroupOptions}
           unavailable={(id) => (groupsReady ? dnsGroups.unavailable(id) : undefined)}
           onCreateGroup={setNestedReq}
+          go={go}
         />
         <CrosscheckSettingsSection
           ctx={ctx}
@@ -1468,10 +1354,6 @@ function SettingsEditor({
         />
       </InlineEdit>
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
-      <DnssecActivityCard
-        crosscheckEnabled={savedCrosscheckEnabled}
-        crosscheckPaused={view.crosscheck_paused}
-      />
       <LiveSafetySettingsSection go={go} />
     </div>
   );

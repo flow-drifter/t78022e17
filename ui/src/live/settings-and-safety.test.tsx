@@ -101,8 +101,6 @@ describe("Safety checks inheritance, overrides, unavailable reads, and sibling s
       { method: "GET", path: "/settings", pure: true, body: () => state },
       { method: "GET", path: "/bundles", pure: true, body: () => ({ items: REF_BUNDLES, next_cursor: null }) },
       { method: "GET", path: "/safety-findings", pure: true, body: () => [] },
-      { method: "GET", path: "/dnssec/queue", pure: true, body: () => ({ items: [], depth: 0, crosscheck_depth: 0, crosscheck_items: [], crosscheck_paused: false, crosscheck_conflicts: [] }) },
-      { method: "GET", path: "/dnssec/results", pure: true, body: () => ({ items: [], next_cursor: null }) },
       {
         method: "PUT",
         path: "/settings",
@@ -558,7 +556,6 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
     let bootId = "boot-a";
     let metricsService: string | null = null;
     let state = makeSettings();
-    let queuePaused = false;
     const puts: unknown[] = [];
 
     mockApi([
@@ -580,20 +577,6 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
       { method: "GET", path: "/forward-zones", pure: true, body: () => ({ items: [], next_cursor: null }) },
       { method: "GET", path: "/bundles", pure: true, body: () => ({ items: [], next_cursor: null }) },
       { method: "GET", path: "/safety-findings", pure: true, body: () => [] },
-      {
-        method: "GET",
-        path: "/dnssec/queue",
-        pure: true,
-        body: () => ({
-          items: [],
-          depth: 0,
-          crosscheck_depth: 0,
-          crosscheck_items: [],
-          crosscheck_paused: queuePaused,
-          crosscheck_conflicts: [],
-        }),
-      },
-      { method: "GET", path: "/dnssec/results", pure: true, body: () => ({ items: [], next_cursor: null }) },
       {
         method: "PUT",
         path: "/settings",
@@ -659,8 +642,8 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
     ]);
 
     const { qc } = renderLive("/settings");
-    const activityCard = (await screen.findByRole("heading", { name: /DNSSEC audit activity/i })).closest("section")!;
-    expect(within(activityCard).getByText("Off")).toBeInTheDocument();
+    // The audit’s results are not settings: they are on System status.
+    expect(await screen.findByRole("link", { name: "View results" })).toHaveAttribute("href", "/health");
 
     // Enable cross-check and configure all 5 sub-options.
     const ccToggle = screen.getByRole("switch", { name: "Cross-check unsigned answers" });
@@ -690,25 +673,22 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
         max_per_minute: 90,
       },
     });
-    expect(within(activityCard).getByText("Ready")).toBeInTheDocument();
+    expect(screen.queryByText("Independent checks paused")).not.toBeInTheDocument();
 
-    // When paused due to overlap, status shows Paused (overlap).
-    queuePaused = true;
+    // When paused due to overlap, a notice says so.
     state = { ...state, crosscheck_paused: true };
     await act(async () => {
       await qc.refetchQueries();
     });
-    expect(await within(activityCard).findByText("Paused (overlap)")).toBeInTheDocument();
+    expect(await screen.findByText("Independent checks paused")).toBeInTheDocument();
 
     // Disabling cross-check keeps the stored choices; turning it on again shows them, each with its reset.
-    queuePaused = false;
     state = { ...state, crosscheck_paused: false };
     fireEvent.click(screen.getByRole("switch", { name: "Cross-check unsigned answers" }));
     fireEvent.click(within(form).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Changes saved")).toBeInTheDocument();
     expect(puts.at(-1)).toEqual({ crosscheck: { enabled: null } });
     expect(state.settings.crosscheck.group).toBe("quad9");
-    expect(within(activityCard).getByText("Off")).toBeInTheDocument();
 
     expect(screen.queryByRole("combobox", { name: "Independent upstream group" })).not.toBeInTheDocument();
     expect(screen.getByText(/are kept while it is off/)).toBeInTheDocument();
