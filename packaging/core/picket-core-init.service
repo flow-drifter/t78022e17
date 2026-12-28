@@ -31,7 +31,9 @@ Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=2 78
 StandardOutput=null
-Environment=MALLOC_ARENA_MAX=2
+# docs/benchmarks/core-build-settings.md
+Environment=MALLOC_ARENA_MAX=4
+Environment=MALLOC_MMAP_THRESHOLD_=1048576
 Environment=SQLITE_TMPDIR=/var/lib/picket-core/tmp
 UMask=0027
 

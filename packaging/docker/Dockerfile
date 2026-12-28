@@ -67,11 +67,12 @@ RUN apt-get update \
 
 COPY --chmod=0755 picket-core-container /usr/local/bin/picket-core-container
 
-# As the systemd unit sets them (security.md §4): two malloc arenas, SQLite spills to the data disk.
+# As the systemd unit sets them: the allocator's settings, SQLite spills to the data disk.
 # The host must be NTP-synced (pipelines.md §10), and the container can't read its sync state
 # (no timesyncd flag, no timedatectl), so PICKET_CLOCK_SYNCED=1 states it: retention's
 # wall-clock deletes run (README §2 Clocks). Files core creates are 0600 whatever the umask.
-ENV MALLOC_ARENA_MAX=2 \
+ENV MALLOC_ARENA_MAX=4 \
+    MALLOC_MMAP_THRESHOLD_=1048576 \
     SQLITE_TMPDIR=/var/lib/picket-core/tmp \
     PICKET_CLOCK_SYNCED=1
 
