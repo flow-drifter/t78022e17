@@ -12,6 +12,7 @@ import fixtures from "@/test/fixtures/core.json";
 import { manualCore } from "@/test/manual-core";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { socket } from "@/test/sockets";
+import { clickFeedFileAction, openFeedFiles } from "@/test/feed-files";
 import { LiveApp } from "./app";
 
 function renderLive(path: string) {
@@ -87,7 +88,7 @@ async function reopenManualEditor(beforeReopen: () => void) {
     expect(screen.queryByLabelText("Manual feed rules")).not.toBeInTheDocument();
   });
   beforeReopen();
-  fireEvent.click(screen.getByRole("button", { name: "Edit file" }));
+  await clickFeedFileAction("Edit file");
 }
 
 function manualFileReply(file: { content: string; version: string } | null) {
@@ -379,7 +380,7 @@ describe("live feed import input invalidation and latest-choice semantics (#1065
     ]);
 
     renderLive("/feeds/manual-ver/records");
-    fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+    await clickFeedFileAction("Import");
 
     fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: "||new.example^\n" } });
     // File version is still loading, so Import stays disabled rather than sending a missing base_version.
@@ -420,7 +421,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     ]);
 
     renderLive("/feeds/manual-new/records");
-    fireEvent.click(await screen.findByRole("button", { name: "Edit file" }));
+    await clickFeedFileAction("Edit file");
 
     const textarea = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
     await waitFor(() => {
@@ -439,7 +440,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     expect(firstPut?.body).toBe("||first-rule.example^\n");
 
     // Reopen: loads the saved content and sends base_version on the second save.
-    fireEvent.click(screen.getByRole("button", { name: "Edit file" }));
+    await clickFeedFileAction("Edit file");
     const reloadedTextarea = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
     await waitFor(() => {
       expect(reloadedTextarea).toBeEnabled();
@@ -485,7 +486,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
       },
     ]);
     renderLive(`/feeds/manual-bf/${tab}`);
-    fireEvent.click(await screen.findByRole("button", { name: open }));
+    await clickFeedFileAction(open);
     if (from === "file") {
       const text = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
       await waitFor(() => expect(text.value).toBe(before));
@@ -541,7 +542,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     ]);
 
     const { qc } = renderLive("/feeds/manual-err/records");
-    fireEvent.click(await screen.findByRole("button", { name: "Edit file" }));
+    await clickFeedFileAction("Edit file");
 
     expect(await screen.findByText("Could not load file")).toBeInTheDocument();
     expect(screen.getByText("blob store unavailable")).toBeInTheDocument();
@@ -629,7 +630,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     ]);
 
     renderLive("/feeds/manual-conflict/records");
-    fireEvent.click(await screen.findByRole("button", { name: "Edit file" }));
+    await clickFeedFileAction("Edit file");
 
     // 1. Conflict on first save (started from 404, another writer created ver-remote-1 first).
     const textarea = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
@@ -685,7 +686,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     ]);
 
     renderLive("/feeds/manual-imp/records");
-    fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+    await clickFeedFileAction("Import");
 
     // 1. Failed version read blocks Import and offers Retry.
     expect(await screen.findByText("Could not check current file version")).toBeInTheDocument();
@@ -726,7 +727,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
 
     // 3. Reopen with existing version, hit 409 conflict, verify refetch refreshes to ver-2 and second submit succeeds.
     fileMode = "ok";
-    fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+    await clickFeedFileAction("Import");
     fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: "||next.example^\n" } });
     await waitFor(() => expect(submitImportButton()).toBeEnabled());
 
@@ -833,7 +834,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     ]);
 
     const { qc } = renderLive("/feeds/manual-block/records");
-    fireEvent.click(await screen.findByRole("button", { name: "Edit file" }));
+    await clickFeedFileAction("Edit file");
 
     const textarea = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
     await waitFor(() => expect(textarea.value).toBe("||original.example^\n"));
@@ -889,7 +890,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     expect(await screen.findByText("Saved file accepted")).toBeInTheDocument();
 
     // 5. Save invalid rules rejected for parse errors -> distinguishes stored text from rejected run & shows samples.
-    fireEvent.click(screen.getByRole("button", { name: "Edit file" }));
+    await clickFeedFileAction("Edit file");
     const textarea2 = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
     await waitFor(() => expect(textarea2.value).toBe("||backup.example^\n||added.example^\n"));
     fireEvent.change(textarea2, { target: { value: "||backup.example^\nbad:::rule\n" } });
@@ -940,7 +941,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     ]);
 
     const { qc } = renderLive("/feeds/manual-bg/records");
-    fireEvent.click(await screen.findByRole("button", { name: "Edit file" }));
+    await clickFeedFileAction("Edit file");
     const textarea = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
     await waitFor(() => expect(textarea.value).toBe("||v1.example^\n"));
 
@@ -965,7 +966,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
 
     // 2. Reopen on ver-2, fail background read, another writer moves Core to ver-3 -> real 409 conflict.
     failGet = false;
-    fireEvent.click(screen.getByRole("button", { name: "Edit file" }));
+    await clickFeedFileAction("Edit file");
     const textarea2 = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
     await waitFor(() => expect(textarea2.value).toBe("||v1.example^\n||saved-after-bg-fail.example^\n"));
 
@@ -1021,7 +1022,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
 
     // 1. Line-based manual feed: edit repeated line #3, comment out line #2, add comment, cancel, then save.
     const manualView = renderLive("/feeds/manual-lines/records");
-    fireEvent.click(await screen.findByRole("button", { name: "Edit rules & comments" }));
+    await clickFeedFileAction("Edit rules & comments");
 
     expect(await screen.findByText("! Header comment")).toBeInTheDocument();
     expect(screen.getAllByText("||dup.example^")).toHaveLength(2);
@@ -1064,16 +1065,18 @@ describe("live manual file editor for new feeds, load errors, and version confli
     // 2. MISP warninglist manual feed: no line editor, clear JSON note and JSON textarea label.
     const mispView = renderLive("/feeds/manual-misp/records");
     expect(await screen.findByText(/MISP warning lists are stored as JSON/i)).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Edit rules & comments" })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Edit file" }));
+    const mispFiles = await openFeedFiles();
+    expect(mispFiles.queryByRole("button", { name: "Edit rules & comments" })).not.toBeInTheDocument();
+    fireEvent.click(mispFiles.getByRole("button", { name: "Edit file" }));
     expect(await screen.findByLabelText("MISP warning list JSON")).toBeInTheDocument();
     mispView.unmount();
 
     // 3. Provider feed: completely read-only (no Edit file, no Edit rules & comments).
     const provView = renderLive("/feeds/prov-ro/records");
     await screen.findByRole("table", { name: "Feed records" });
-    expect(screen.queryByRole("button", { name: "Edit file" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Edit rules & comments" })).not.toBeInTheDocument();
+    const providerFiles = await openFeedFiles();
+    expect(providerFiles.queryByRole("button", { name: "Edit file" })).not.toBeInTheDocument();
+    expect(providerFiles.queryByRole("button", { name: "Edit rules & comments" })).not.toBeInTheDocument();
     provView.unmount();
   });
 
@@ -1091,7 +1094,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
       ...core.routes,
     ]);
     renderLive("/feeds/manual-block/records");
-    fireEvent.click(await screen.findByRole("button", { name: "Edit rules & comments" }));
+    await clickFeedFileAction("Edit rules & comments");
 
     const kinds = () =>
       within(screen.getByRole("table", { name: "Manual source lines" }))
@@ -1133,7 +1136,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     ]);
 
     renderLive("/feeds/manual-notrail/records");
-    fireEvent.click(await screen.findByRole("button", { name: "Edit rules & comments" }));
+    await clickFeedFileAction("Edit rules & comments");
     expect(await screen.findByText("||first.example^")).toBeInTheDocument();
 
     // 1. Append a rule to a file lacking a trailing newline -> must separate lines with \n, never merge into one rule!
@@ -1180,7 +1183,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
       ...core.routes,
     ]);
     renderLive(`/feeds/${id}/records`);
-    fireEvent.click(await screen.findByRole("button", { name: "Edit rules & comments" }));
+    await clickFeedFileAction("Edit rules & comments");
     await screen.findByRole("table", { name: "Manual source lines" });
     return api;
   }
@@ -1348,7 +1351,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
       answer(refused);
       await waitFor(() => expect(screen.getByRole("button", { name: "Edit line 2" })).toBeEnabled());
 
-      click("Edit file");
+      await clickFeedFileAction("Edit file");
       await waitFor(() => expect(field("Manual feed rules")).toBeEnabled());
       type("Manual feed rules", "||whole.example^\n");
       click("Save file");
@@ -1417,7 +1420,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
       { method: "GET", path: "/feeds/manual-imp/file", body: manualFileReply(null) },
     ]);
     renderLive("/feeds/manual-imp/records");
-    fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+    await clickFeedFileAction("Import");
     fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: exported("file") } });
     expect(await screen.findByText(/not in the exported one: DNS rules\. Lines that would add these are left out: DNS rules\.$/)).toBeInTheDocument();
     cleanup();
@@ -1428,7 +1431,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
       const provided = { id: "got", name: "Got", provider: "http", format: "adblock", category: "mixed", enabled: true, modes: { dns: { mode: dns } } };
       mockApi(routes.map((r) => (r.path === "/feeds" ? { ...r, body: { items: [provided], next_cursor: null } } : r)));
       renderLive("/feeds/got/records");
-      fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+      await clickFeedFileAction("Import");
       fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: exported("file") } });
       expect(await screen.findByText(/Detected input/)).toBeInTheDocument();
       expect(screen.queryAllByText(/Stored in this feed, but not in the exported one/)).toHaveLength(warns ? 1 : 0);
@@ -1443,7 +1446,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
       { method: "GET", path: "/feeds/all/file", body: manualFileReply(null) },
     ]);
     renderLive("/feeds/all/records");
-    fireEvent.click(await screen.findByRole("button", { name: "Import" }));
+    await clickFeedFileAction("Import");
     fireEvent.change(await screen.findByLabelText("Import content"), {
       target: { value: '! picket-feed-export: 1\n! feed: src\n! format: adblock\n! modes: {"browser":{"mode":"drop"}}\n||a.example^$all\n' },
     });

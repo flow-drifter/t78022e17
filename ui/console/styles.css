@@ -4508,6 +4508,29 @@ input[type="number"]::-webkit-outer-spin-button {
   border-color: var(--edge);
   height: 33px;
 }
+.feed-record-tools {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+}
+.feed-record-tools .source-search {
+  grid-column: 1 / -1;
+}
+.feed-record-tools .choice {
+  justify-self: start;
+  max-width: 100%;
+}
+.feed-record-tools .action {
+  grid-column: 3;
+  padding-inline: 7px;
+}
+.record-files {
+  display: grid;
+  gap: 5px;
+}
+.record-files .action {
+  justify-content: flex-start;
+}
 .record-counts .facts + h3 {
   margin-top: 12px;
 }
@@ -4541,10 +4564,14 @@ input[type="number"]::-webkit-outer-spin-button {
   scroll-padding-top: 40px;
 }
 .tab-body:has(.feed-records .grid.records) {
-  scroll-padding-top: 80px;
+  scroll-padding-top: calc(var(--record-tools-height, 41px) + 39px);
+}
+.tab-body:has(.feed-record-tools) {
+  /* Two controls, a 7px gap and 8px bottom padding. */
+  --record-tools-height: calc(2 * var(--control-height) + 15px);
 }
 .tab-body .feed-records .grid.records th {
-  top: 41px;
+  top: var(--record-tools-height, 41px);
   z-index: 1;
 }
 .grid.records :is(th,td) {

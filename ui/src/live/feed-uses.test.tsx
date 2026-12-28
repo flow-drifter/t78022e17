@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { FeedDef, FeedUses } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply } from "@/test/mock-api";
+import { clickFeedFileAction } from "@/test/feed-files";
 import { LiveApp } from "./app";
 
 const FEED: FeedDef = { id: "own", name: "Own rules", format: "adblock", category: "mixed", enabled: true };
@@ -39,7 +40,7 @@ describe("what uses a feed (#1771)", () => {
 
   it.each(["/feeds/own", "/feeds/own/records", "/feeds/own/settings"])("names profiles and lookup providers by effect at %s", async (path) => {
     open(uses, path);
-    if (path.endsWith("records")) fireEvent.click(await screen.findByRole("button", { name: "Edit rules & comments" }));
+    if (path.endsWith("records")) await clickFeedFileAction("Edit rules & comments");
     const found = await section();
     await waitFor(() => {
       expect(linkNames(fact(found, "Blocks for profiles"))).toEqual(["Adults", "Guests", "Kids", "Lab", "Base"]);
@@ -67,7 +68,7 @@ describe("what uses a feed (#1771)", () => {
 
   it("asks before a link of the summary leaves an edited file", async () => {
     open(uses, "/feeds/own/records");
-    fireEvent.click(await screen.findByRole("button", { name: "Edit file" }));
+    await clickFeedFileAction("Edit file");
     const dialog = await screen.findByRole("dialog");
     const text = await within(dialog).findByLabelText("Manual feed rules");
     await waitFor(() => expect(text).toHaveValue("||ads.example^\n"));

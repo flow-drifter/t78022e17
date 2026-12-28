@@ -337,6 +337,7 @@ export function Pop({
   trigger,
   label,
   triggerLabel,
+  triggerRef,
   children,
   active = false,
   buttonClass = "icon",
@@ -344,6 +345,7 @@ export function Pop({
   trigger: ReactNode;
   label: string;
   triggerLabel?: string;
+  triggerRef?: React.RefObject<HTMLButtonElement | null>;
   children: ReactNode;
   active?: boolean;
   buttonClass?: string;
@@ -355,7 +357,7 @@ export function Pop({
   }, [shellActive]);
   return (
     <Popover.Root modal={false} open={shellActive && open} onOpenChange={(next) => setOpen(shellActive && next)}>
-      <Popover.Trigger className={buttonClass + (active ? " selected" : "")} aria-label={triggerLabel ?? label} title={label}>
+      <Popover.Trigger ref={triggerRef} className={buttonClass + (active ? " selected" : "")} aria-label={triggerLabel ?? label} title={label}>
         {trigger}
       </Popover.Trigger>
       <Popover.Portal>
@@ -1229,6 +1231,12 @@ export function InlineEdit({
   );
 }
 
+/** A menu can launch a panel and close without unmounting the panel or losing return focus. */
+export type PanelLauncher = {
+  handle: Dialog.Handle<unknown>;
+  returnFocus: React.RefObject<HTMLButtonElement | null>;
+};
+
 /**
  * Inspector-style overlay dialog for actions with configuration inputs. Awaits async `apply`
  * handlers and keeps the panel open when an error is thrown so `InlineEdit` renders the message.
@@ -1241,13 +1249,14 @@ export function PanelAction({
   children,
   apply,
   compact,
+  launcher,
   submitDisabled,
   icon,
   onOpen,
   onOpenChange,
   unsaved = false,
   suspended = false,
-}: ActionProps & { compact?: boolean; onOpen?: () => void; unsaved?: boolean; suspended?: boolean }) {
+}: ActionProps & { launcher?: PanelLauncher; compact?: boolean; onOpen?: () => void; unsaved?: boolean; suspended?: boolean }) {
   const active = useShellOverlay();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -1288,6 +1297,7 @@ export function PanelAction({
 
   return (
     <Dialog.Root
+      handle={launcher?.handle}
       open={visible}
       disablePointerDismissal
       onOpenChange={(next, details) => {
@@ -1296,21 +1306,23 @@ export function PanelAction({
         else if (!discard.guard(() => setPanelOpen(false))) details.cancel();
       }}
     >
-      <ActionHint hint={hint}>
-        <Dialog.Trigger
-          disabled={suspended}
-          data-unsaved={(active && suspended && unsaved) || undefined}
-          className={compact ? "text-link" : "action secondary"}
-        >
-          {icon}
-          {label}
-        </Dialog.Trigger>
-      </ActionHint>
+      {!launcher && (
+        <ActionHint hint={hint}>
+          <Dialog.Trigger
+            disabled={suspended}
+            data-unsaved={(active && suspended && unsaved) || undefined}
+            className={compact ? "text-link" : "action secondary"}
+          >
+            {icon}
+            {label}
+          </Dialog.Trigger>
+        </ActionHint>
+      )}
       <Dialog.Portal container={document.querySelector<HTMLElement>(".console") ?? undefined}>
         <Dialog.Popup
           ref={discard.popupRef}
           className="inspector dependency action-panel"
-          finalFocus={active ? undefined : false}
+          finalFocus={active ? launcher?.returnFocus : false}
           onFocusCapture={discard.onFocusCapture}
         >
           <div className="panel-head">

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { Check, FileCode2, Plus } from "lucide-react";
+import { Check, Plus } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { useSettings } from "@/api/queries/core";
 import { useSaveFeedFile } from "@/api/queries/lists";
@@ -9,7 +9,7 @@ import { sum } from "@/features/feeds/state";
 import { DEFAULT_DOWNLOAD_MIB } from "@/lib/import-file";
 import { exampleRule, sourceRows, writeSource, type SourceRow } from "@/lib/feed-source-lines";
 import { escapeControl } from "@/lib/text";
-import { HeaderLink, Note, PanelAction, SavingFields, State } from "../../console/primitives";
+import { HeaderLink, Note, PanelAction, SavingFields, State, type PanelLauncher } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
@@ -161,11 +161,13 @@ function FileChangeWarning({
 }
 
 export function ManualFileEditorPanel({
+  launcher,
   feed,
   status,
   onSaved,
   go,
 }: Readonly<{
+  launcher: PanelLauncher;
   go: Go;
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
@@ -223,7 +225,7 @@ export function ManualFileEditorPanel({
   return (
     <PanelAction
       label="Edit file"
-      icon={<FileCode2 size={15} />}
+      launcher={launcher}
       title={`Edit ${escapeControl(feed.name || feed.id)}`}
       submit={review ? "Save anyway" : "Save file"}
       submitDisabled={blocked || saveFile.isPending}
