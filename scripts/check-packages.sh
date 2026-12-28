@@ -485,6 +485,11 @@ build_pgo() ( # package, its programs, training, further cargo arguments
 	pgo_bin=$pgo/$triple/release
 	(cd "$root/tools/workload" && CARGO_TARGET_DIR=$pgo/workload cargo build --release --locked) || return 1
 	pgo_cargo -Cprofile-generate "$@" || return 1
+	# On one machine this half runs beside the build of the training's partners.
+	until [ -z "${PICKET_PACKAGES_PARTNERS:-}" ] || [ -e "$PICKET_PACKAGES_PARTNERS.ready" ]; do
+		[ ! -e "$PICKET_PACKAGES_PARTNERS.failed" ] || { say "the training's partners weren't built"; return 1; }
+		sleep 1
+	done
 	export LLVM_PROFILE_FILE="$pgo/raw/%p.profraw"
 	"$training" >&2 || return 1
 	unset LLVM_PROFILE_FILE
@@ -628,7 +633,9 @@ edge_release() { # version, dir
 build_suricata() { # arch
 	suricata_dir=$CARGO_TARGET_DIR/suricata/out
 	suricata_arch=$1
-	"$root/scripts/build-suricata.sh" "$suricata_arch" "$suricata_dir/$suricata_arch"
+	# With a lock, it waits for a build of the same that runs beside this one.
+	${PICKET_PACKAGES_SURICATA_LOCK:+flock "$PICKET_PACKAGES_SURICATA_LOCK"} \
+		"$root/scripts/build-suricata.sh" "$suricata_arch" "$suricata_dir/$suricata_arch"
 }
 
 # The debug symbols of the edge release of <version>, one <binary>.debug each, for gdb and addr2line.
