@@ -159,7 +159,7 @@ const CASES: Case[] = [
 /** The Delete section's own controls: the (unavailable) Delete button and, beside it, Retry. */
 function deleteRow(noun: string): HTMLElement {
   const button = screen.getByRole("button", { name: `Delete ${noun}` });
-  const row = button.closest(".live-conflict-actions") ?? button.parentElement;
+  const row = button.closest(".delete-row");
   if (!(row instanceof HTMLElement)) throw new Error("Expected the Delete section's controls");
   return row;
 }

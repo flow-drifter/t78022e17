@@ -3158,6 +3158,12 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   padding-inline: 16px;
   text-align: left;
 }
+.delete-row.row {
+  padding-right: 16px;
+}
+.delete-row.row .action {
+  flex: 1;
+}
 .delete-row .action:hover {
   background: color-mix(in srgb, var(--coral) 8%, transparent);
 }

@@ -1536,8 +1536,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
       await Promise.resolve();
     });
     expect(await within(inspector).findByText("Could not check references")).toBeInTheDocument();
-    const deleteHeading = within(inspector).getByRole("heading", { name: "Delete" });
-    const deleteSection = deleteHeading.closest("section");
+    const deleteSection = within(inspector).getByRole("button", { name: "Delete proxy" }).closest<HTMLElement>(".delete-row");
     expect(deleteSection).not.toBeNull();
     expect(within(deleteSection!).getByRole("button", { name: /Delete proxy/i })).toHaveAttribute(
       "aria-disabled",
@@ -1571,7 +1570,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     });
 
     fireEvent.click(within(inspector).getByRole("button", { name: /Delete proxy/i }));
-    fireEvent.click(await within(inspector).findByRole("button", { name: "Confirm delete" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm delete" }));
 
     expect(await within(inspector).findByText("Could not delete proxy")).toBeInTheDocument();
     expect(within(inspector).getByText(/still referenced by upstream group "live-group"/i)).toBeInTheDocument();

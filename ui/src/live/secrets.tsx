@@ -563,11 +563,11 @@ function SecretDeleteControl({
   }
   if (!secret.source) return null;
   return (
-    <Section title="Delete">
+    <div className="delete-row">
       <UnavailableAction reason={`Managed by external source "${secret.source}". Delete it in that source.`}>
         Delete secret
       </UnavailableAction>
-    </Section>
+    </div>
   );
 }
 
