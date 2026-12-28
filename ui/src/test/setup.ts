@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { afterEach, vi } from "vitest";
+import { afterAll, afterEach, vi } from "vitest";
 import { cleanup, configure } from "@testing-library/react";
 import { noteViolations, takeViolations } from "./mock-api";
 import { eventViolations } from "./contract";
@@ -40,6 +40,11 @@ afterEach(() => {
   const refused = takeViolations();
   if (refused.length) throw new Error(`The UI sent requests core would refuse (test/contract.ts):\n${[...new Set(refused)].join("\n")}`);
 });
+
+// React Query reports results, and React ends its work, from a timer of 0 ms. What the last test left there
+// runs before Vitest takes the page away: React reads `window`, and without it the run fails.
+const realSetTimeout = globalThis.setTimeout;
+afterAll(() => new Promise<void>((done) => realSetTimeout(done, 0)));
 
 // Node's fetch Request needs absolute URLs and rejects jsdom's AbortSignal; the UI uses relative
 // URLs (same origin). Resolve URLs the way a browser would and preserve the original signal on the
