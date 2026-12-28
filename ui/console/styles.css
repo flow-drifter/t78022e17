@@ -2158,6 +2158,10 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   gap: 8px;
   margin-top: 12px;
 }
+.status-queues > .linkrow {
+  padding-block: 6px;
+  border-top: 1px solid var(--line);
+}
 .status-queue-row {
   overflow-wrap: anywhere;
   display: flex;
@@ -3479,6 +3483,9 @@ input[type="number"]::-webkit-outer-spin-button {
   border-radius: 9px;
   margin-bottom: 9px;
   padding: 16px;
+}
+.tab-body .section > details + details {
+  margin-top: 10px;
 }
 .tab-body .section .edge-group {
   padding: 14px 0 0;

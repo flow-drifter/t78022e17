@@ -2216,6 +2216,7 @@ test("gateway activity reserves chart space, events wrap and settings keep units
   const { edges } = buildDefaultLiveFixtures(true);
   const edge = edges[0];
   edge.gateway_id = "gw-dev-1";
+  edge.status.alert_after_s = 90;
   edge.status.events = [{
     at: edge.status.last_seen,
     kind: "activation_completed",
@@ -2244,7 +2245,11 @@ test("gateway activity reserves chart space, events wrap and settings keep units
   assert.deepEqual(await chart.boundingBox(), before);
 
   await page.goto(liveURL + "/unifi/gw-1");
-  await inspector.getByText("Recent gateway events (1)").click();
+  const timing = inspector.getByText("Timing, diagnostic storage, cache, firewall & spool");
+  const events = inspector.getByText("Recent gateway events (1)");
+  await events.click();
+  const timingBox = await timing.boundingBox();
+  assert.ok((await events.boundingBox()).y >= timingBox.y + timingBox.height + 6);
   await inspector.getByText(/Finished applying a version/).waitFor();
   const panel = inspector.locator(".tab-body:visible");
   assert.ok(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth));
