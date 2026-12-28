@@ -1309,6 +1309,26 @@ async fn too_many_secrets_hold_one_edge_and_the_others_still_converge() {
     assert_eq!(now.config.lanca_root, Some(root));
     assert_ne!(now.config_id, served.config_id, "the edge fetches it");
     assert_eq!(now.config.lookup_providers, served.config.lookup_providers);
+    // And core's own addresses, by which the edge finds it.
+    let r = ui(&c, Method::PUT, "/settings")
+        .json(&json!({"web": {"addresses": ["192.0.2.44"]}}))
+        .send()
+        .await
+        .unwrap();
+    assert!(r.status().is_success(), "{}", r.text().await.unwrap());
+    c.state.edges.publisher.render(&c.state, None).await.unwrap();
+    let (moved, decision) = c.state.edges.publisher.served(&a.id);
+    assert_eq!(decision.held.map(|h| h.reason), Some(HeldReason::TooLarge));
+    let moved = moved.unwrap();
+    let addresses: Vec<String> = moved
+        .config
+        .core
+        .addresses
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(addresses, ["192.0.2.44"]);
+    assert_ne!(moved.config_id, now.config_id, "the edge fetches it");
     // edge-b, which reported no key (nothing to seal), runs the new configuration.
     let (served_b, decision_b) = c.state.edges.publisher.served(&b.id);
     assert_eq!(decision_b.held, None);
