@@ -580,8 +580,11 @@ ask_console() ( # core, data directory
 	rounds=40
 	# A quarter through QEMU, where each takes ten seconds: which code is busy shows all the same.
 	[ "$arch" = "$host_arch" ] || rounds=10
+	# On a full machine one page has taken over a minute through QEMU.
+	page_time=60
+	[ "$arch" = "$host_arch" ] || page_time=600
 	while [ "$round" -lt "$rounds" ]; do
-		"$root/scripts/core-curl.sh" -sSf --fail-early --max-time 60 -b "$pgo/cookies" "$@" || return 1
+		"$root/scripts/core-curl.sh" -sSf --fail-early --max-time "$page_time" -b "$pgo/cookies" "$@" || return 1
 		round=$((round + 1))
 	done
 	# It writes the profile at a normal end.
