@@ -5646,7 +5646,7 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   display: block;
   flex: 0 1 auto;
 }
-.grid td:is(.profile-assignments, :has(> .profile-names)) {
+.grid td:is(.wrap, :has(> .profile-names)) {
   white-space: normal;
   text-wrap: balance;
 }

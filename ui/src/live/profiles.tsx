@@ -354,7 +354,7 @@ function ProfilesTableRow({
       <td>{queryCount}</td>
       <td className="col-secondary">{escapeControl(groupLabel)}</td>
       <td className="col-secondary">{allowLabel}</td>
-      <td className="col-secondary profile-assignments">{assignmentLabel}</td>
+      <td className="col-secondary wrap">{assignmentLabel}</td>
     </ListRow>
   );
 }
