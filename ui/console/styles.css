@@ -3383,8 +3383,9 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 .inherited-field:not(.edge-field) {
   position: relative;
 }
-.inherited-field:not(.edge-field) > .field,
-.inherited-field:not(.edge-field) .choice {
+/* Notes, errors and stacked controls must never land in the reset column. */
+.inherited-field:not(.edge-field) > :not(.reset-field),
+.edge-field > :is(.field, .field-error) {
   grid-column: 1/-1;
 }
 .inherited-field:not(.edge-field):has(.reset-field) .field-source {
@@ -3400,12 +3401,12 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   grid-template-columns: minmax(0, 1fr) 138px 24px;
   container: setting / inline-size;
 }
+.edge-field > .reset-field {
+  grid-area: 1/3;
+}
 @container setting (max-width: 305px) {
   .edge-field:has(input:is([type="number"], [type="text"])) > .field-source {
     grid-column: 1/3;
-  }
-  .edge-field:has(input:is([type="number"], [type="text"])) > .reset-field {
-    grid-area: 1/3;
   }
   .edge-field > :is(.unit-input, input[type="number"], input[type="text"]) {
     grid-column: 1/-1;
@@ -4012,10 +4013,6 @@ input[type="number"]::-webkit-outer-spin-button {
   .system-settings .edge-field .choice,
   #settings-safety .multi-choice {
     grid-area: 2/1/3/-1;
-  }
-  .system-settings .edge-field:has(.choice) .reset-field,
-  #settings-safety .reset-field {
-    grid-area: 1/3;
   }
 }
 .system-settings .inline-footer {

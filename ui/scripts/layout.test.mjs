@@ -2084,6 +2084,30 @@ async function verifyPopulatedLivePhoneViewport(page, width, live) {
   assert.deepEqual(await layoutBoundsViolations(page), [], `live /admin at ${width}px`);
 }
 
+test("profile limit notices span the inspector field below the switch and reset button", async (t) => {
+  const { profiles } = buildDefaultLiveFixtures(true);
+  profiles[0].temporary_allows = { self_service: true, ips: false, max_duration: "1h" };
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  t.after(() => page.close());
+  await installLiveCoreStub(page, { startSignedIn: true, fixtures: { profiles } });
+  await page.goto(liveURL + "/profiles/default/settings");
+  const field = page.getByRole("group", { name: "Temporary allows · Overridden" });
+  const note = field.locator(".note", { hasText: "Custom temporary allow limits active" });
+  await note.waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  for (const width of [390, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    const bounds = await field.boundingBox();
+    const notice = await note.boundingBox();
+    const toggle = await field.getByRole("switch").boundingBox();
+    const reset = await field.getByRole("button", { name: "Reset Temporary allows to default" }).boundingBox();
+    assert.equal(notice.width, bounds.width);
+    assert.ok(notice.y >= Math.max(toggle.y + toggle.height, reset.y + reset.height));
+    assert.ok(reset.x >= toggle.x + toggle.width);
+    assert.equal(reset.y + reset.height / 2, toggle.y + toggle.height / 2);
+  }
+});
+
 test("live long profiles and populated network and secret names fit in both themes", async (t) => {
   const fixtures = buildDefaultLiveFixtures(true);
   const profiles = [
