@@ -266,7 +266,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
   });
 
   it("says when no profile answered a client's queries, and from when Core still counts them", async () => {
-    const from = new Date(Date.now() - 3_600_000).toISOString();
+    const range = { from: "2026-07-01T00:00:00.000Z", to: "2026-07-01T06:00:00.000Z" };
     mockApi(
       makeClientRoutes({
         seen: () => ({ items: [makeSeen({ edge: "e1", key: "192.0.2.90", mac: null, id: null, addresses: ["192.0.2.90"] })] }),
@@ -275,8 +275,8 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
             method: "GET",
             path: "/logs/totals",
             body: {
-              from,
-              to: new Date().toISOString(),
+              from: "2026-07-01T04:00:00.000Z",
+              to: range.to,
               total: 3,
               traced: 0,
               by_decision: { allow: 0, block: 0, refused: 3, rewrite: 0, servfail: 0 },
@@ -290,7 +290,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
         ],
       }),
     );
-    renderLive("/clients/e1%7C192.0.2.90/activity");
+    renderLive(`/clients/e1%7C192.0.2.90/activity?${new URLSearchParams(range).toString()}`);
     const activity = within(await findPanel("Activity"));
     const empty = await activity.findByText("No profile answered the 3 queries in this time range.");
     expect(within(empty.closest("section")!).getByText(/^Since /)).toBeInTheDocument();
