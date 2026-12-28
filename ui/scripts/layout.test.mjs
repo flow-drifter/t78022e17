@@ -4980,39 +4980,57 @@ test("Files returns focus to the toolbar after closing either feed editor", asyn
   }
 });
 
-test("feed usage shares the file editor padding and keeps its own card elsewhere", async (t) => {
+test("feed relationships use aligned, navigable rows only on Overview", async (t) => {
   const page = await browser.newPage();
   t.after(() => page.close());
+  page.setDefaultTimeout(5_000);
   await installRecordTableFixtures(page);
-  const heading = page.getByRole("heading", { name: "What uses this feed" });
+  const heading = page.getByRole("heading", { name: "Related", exact: true });
+  const related = page.locator("aside.inspector section").filter({ has: heading });
   await page.goto(liveURL + "/feeds/manual-block");
-  const card = page.locator("section").filter({ has: heading });
-  assert.ok((await heading.boundingBox()).x > (await card.boundingBox()).x);
-
-  for (const populated of [true, false]) {
-    if (!populated) {
-      await page.route("**/feeds/manual-block/uses", (route) => route.fulfill({
-        json: { blocks: [], trials: [], allows: [], sent_to: [], kept_from: [], other_bundles: [] },
-      }));
-    }
-    await page.goto(liveURL + "/feeds/manual-block/records");
-    await page.getByRole("button", { name: "Files", exact: true }).click();
-    await page.getByRole("button", { name: "Edit file", exact: true }).click();
-    const panel = page.locator(".action-panel");
-    const usage = panel.locator("section").filter({ has: heading });
-    await usage.getByText(populated ? "Blocks for profiles" : "Nothing uses this feed.").waitFor();
-    await page.evaluate(() => document.fonts.ready);
-    for (const width of [320, 1280]) {
-      await page.setViewportSize({ width, height: 844 });
-      const rules = await panel.getByLabel("Manual feed rules").boundingBox();
-      const title = await usage.getByRole("heading").boundingBox();
-      const box = await usage.boundingBox();
-      assert.equal(title.x, rules.x);
-      assert.equal(box.width, rules.width);
-      assert.ok(title.y >= rules.y + rules.height + 12);
-      assert.equal(await usage.evaluate((el) => getComputedStyle(el).paddingBottom), "0px");
+  await related.locator('a[href="/profiles/default"] .profile').waitFor();
+  await related.locator('a[href="/lookups/domain-reputation"]').waitFor();
+  const bundle = related.locator('a[href="/bundles/core-block"]');
+  await bundle.getByText("Core Blocklist", { exact: true }).waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  for (const width of [320, 1280]) {
+    await page.setViewportSize({ width, height: 844 });
+    const rows = await related.getByRole("link").evaluateAll((links) => links.map((link) => {
+      const label = link.querySelector(":scope > span");
+      const meta = link.querySelector(":scope > small");
+      const arrow = link.querySelector(".lucide-chevron-right").getBoundingClientRect();
+      return {
+        name: link.getAttribute("href"),
+        left: label.getBoundingClientRect().left,
+        right: arrow.right,
+        separated: label.getBoundingClientRect().right < meta.getBoundingClientRect().left &&
+          meta.getBoundingClientRect().right < arrow.left,
+        fits: [link, label, meta].every((el) => el.scrollWidth <= el.clientWidth + 1),
+      };
+    }));
+    assert.equal(new Set(rows.map((r) => r.name)).size, rows.length);
+    for (const row of rows) {
+      assert.equal(row.left, rows[0].left, row.name);
+      assert.equal(row.right, rows[0].right, row.name);
+      assert.ok(row.separated && row.fits, row.name);
     }
   }
+  await bundle.click();
+  await page.waitForURL(liveURL + "/bundles/core-block");
+
+  await page.goto(liveURL + "/feeds/manual-block/settings");
+  await page.getByRole("textbox", { name: "Name", exact: true }).waitFor();
+  assert.equal(await heading.count(), 0);
+  await page.getByRole("tab", { name: "Records" }).click();
+  const files = page.getByRole("button", { name: "Files", exact: true });
+  await files.click();
+  await page.getByRole("button", { name: "Edit rules & comments" }).click();
+  await page.getByRole("table", { name: "Manual source lines" }).waitFor();
+  assert.equal(await heading.count(), 0);
+  await files.click();
+  await page.getByRole("button", { name: "Edit file", exact: true }).click();
+  await page.getByLabel("Manual feed rules").waitFor();
+  assert.equal(await heading.count(), 0);
 });
 
 test("manual source text and edit controls use the inspector width without clipping", async (t) => {
