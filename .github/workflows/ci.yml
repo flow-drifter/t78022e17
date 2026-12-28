@@ -2012,10 +2012,21 @@ jobs:
     permissions:
       contents: read
       issues: write
+      actions: write  # deletes replaced caches
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+
+      # In this job because it runs once the others have saved theirs.
+      - name: Delete the caches that a newer one replaced
+        if: github.event_name == 'push'
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: scripts/prune-caches.sh
 
       # A hung download must leave time for the summary.
       - name: Download JUnit reports

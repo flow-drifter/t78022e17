@@ -82,6 +82,8 @@ elevated access only where needed (unselected jobs skip before allocating a runn
   `main`, weekly runs and manual dispatches):
   only their last step uses it, yet any earlier step or action in the job can reach `github.token`,
   and the token can act on other runs in the repository too.
+  `test-report`, which runs on `main` only, uses it to delete caches that a newer one replaced
+  (`scripts/prune-caches.sh`).
 - `code-quality: write` (nothing else): `coverage.yml` `publish`, which uploads the coverage reports
   and runs no code from the repository.
 - `contents: read` only: all remaining jobs (`ci.yml` `changes` and `schemathesis`, `packages.yml` `edge-release` and
