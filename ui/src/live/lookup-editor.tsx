@@ -1,5 +1,5 @@
 import { useContext, useMemo, useState, type ReactNode } from "react";
-import { ArrowDown, ArrowUp, Plus, Trash2, X } from "lucide-react";
+import { Plus, X } from "lucide-react";
 import type {
   BundleDef,
   EdgeView,
@@ -14,6 +14,7 @@ import type {
 } from "@/api/types";
 import { sameJson } from "@/features/lists/inherit";
 import { scopeRefusal } from "@/features/lookup-providers/policy";
+import { moved } from "@/features/profiles/model";
 import { matchesPattern } from "@/lib/schema";
 import { LOOKUP_FAIL_MODE, options } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -24,7 +25,6 @@ import {
   Note,
   Section,
   SettingInput,
-  SettingLabel,
   Toggle,
   editMark,
   type Dependency,
@@ -37,18 +37,16 @@ import {
   lookupGroupUnavailableReason,
   proxyReachabilityProblem,
 } from "./dns-groups";
+import { Field } from "./field";
+import { FieldError } from "./field-error";
 import { Loading } from "./loading";
-import { asRecord, asString, generateRuleUuidHex, omitKey } from "./helpers";
+import { asRecord, asString, generateRuleUuidHex, omitKey, parsePresetRef, type PresetRef } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
+import { OrderedRow, useOrderedRows, type KeepFocus } from "./ordered-row";
 import { isSelectableSecret, secretDisplayName } from "./references";
 import type { WriteFeedback } from "./write-feedback";
 
 export type LookupPresetInfo = LookupModuleInfo["presets"][number];
-
-export interface LookupPresetRef {
-  id: string;
-  params: Record<string, unknown>;
-}
 
 /**
  * Sparse editable intent for a lookup provider matching Core's `View.stored` contract:
@@ -67,7 +65,7 @@ export interface SelfTestDraft {
 export interface LookupIntentDraft {
   name: string;
   module: "dns" | "http_json";
-  preset: LookupPresetRef | null;
+  preset: PresetRef | null;
   trustStore: string | null | undefined;
   stored: Record<string, unknown>;
   clearCachedOnSave: boolean;
@@ -328,13 +326,6 @@ export function defaultLookupPresetParams(preset: LookupPresetInfo | undefined):
   return params;
 }
 
-function parsePreset(raw: unknown): LookupPresetRef | null {
-  const rec = asRecord(raw);
-  const id = asString(rec.id);
-  if (!id) return null;
-  return { id, params: asRecord(rec.params) };
-}
-
 export function lookupIntentFromResolved(
   provider: LookupProviderDef,
   resolved: ResolvedView,
@@ -348,7 +339,7 @@ export function lookupIntentFromResolved(
   return {
     name: provider.name || provider.id || "",
     module: mod,
-    preset: parsePreset(rawStored.preset ?? provider.preset),
+    preset: parsePresetRef(rawStored.preset ?? provider.preset),
     trustStore,
     stored: stripManagedKeys(rawStored),
     clearCachedOnSave: false,
@@ -424,7 +415,7 @@ function serializeHeaders(headers: HeaderDraft[]): Record<string, string> {
   return out;
 }
 
-function normalizePresetForPayload(preset: LookupPresetRef | null): LookupPresetRef | null {
+function normalizePresetForPayload(preset: PresetRef | null): PresetRef | null {
   if (!preset) return null;
   const params: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(preset.params)) {
@@ -588,7 +579,7 @@ function validateIntegerBound(
 }
 
 function validatePresetParams(
-  preset: LookupPresetRef,
+  preset: PresetRef,
   presets: readonly LookupPresetInfo[] | undefined,
   fields: Record<string, string>,
   summaries: string[],
@@ -1119,15 +1110,6 @@ function stringList(v: unknown): string[] {
   return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : [];
 }
 
-function moveRule(rules: DnsRuleDraft[], from: number, to: number): DnsRuleDraft[] {
-  if (from < 0 || from >= rules.length || to < 0 || to >= rules.length || from === to) return rules;
-  const next = [...rules];
-  const [moved] = next.splice(from, 1);
-  if (!moved) return rules;
-  next.splice(to, 0, moved);
-  return next;
-}
-
 function buildGroupSelectOptions(
   groups: readonly UpstreamGroupDef[],
   savedGroupId: string,
@@ -1191,6 +1173,7 @@ function DnsRuleCard({
   index,
   total,
   edeError,
+  keepFocus,
   onPatch,
   onMove,
   onRemove,
@@ -1199,50 +1182,24 @@ function DnsRuleCard({
   index: number;
   total: number;
   edeError?: string;
+  keepFocus: KeepFocus;
   onPatch: (patch: Partial<DnsRuleDraft>) => void;
-  onMove: (to: number) => void;
+  onMove: (step: -1 | 1) => void;
   onRemove: () => void;
 }>) {
   const num = index + 1;
   return (
     <div className="live-subcard">
-      <div className="provider-order">
-        <span>
-          <strong>Rule {num}</strong>
-        </span>
-        {total > 1 && (
-          <>
-            <button
-              type="button"
-              className="icon"
-              aria-label={`Move rule ${num} up`}
-              disabled={index === 0}
-              onClick={() => onMove(index - 1)}
-            >
-              <ArrowUp size={14} />
-            </button>
-            <button
-              type="button"
-              className="icon"
-              aria-label={`Move rule ${num} down`}
-              disabled={index === total - 1}
-              onClick={() => onMove(index + 1)}
-            >
-              <ArrowDown size={14} />
-            </button>
-          </>
-        )}
-        <button
-          type="button"
-          className="icon"
-          aria-label={`Remove rule ${num}`}
-          onClick={onRemove}
-        >
-          <Trash2 size={14} />
-        </button>
-      </div>
-      <div className="field">
-        <span>Verdict</span>
+      <OrderedRow
+        name={`rule ${num}`}
+        label={<strong>Rule {num}</strong>}
+        index={index}
+        total={total}
+        keepFocus={keepFocus}
+        onMove={onMove}
+        onRemove={onRemove}
+      />
+      <Field label="Verdict">
         <Choice
           label={`Rule ${num} verdict`}
           value={rule.verdict}
@@ -1253,76 +1210,57 @@ function DnsRuleCard({
           ]}
           onChange={(v) => onPatch({ verdict: v as DnsRuleDraft["verdict"] })}
         />
-      </div>
-      <div className="field">
-        <label htmlFor={`rule-${rule.id}-reason`}>Match reason</label>
+      </Field>
+      <Field label="Match reason">
         <input
-          id={`rule-${rule.id}-reason`}
           aria-label={`Rule ${num} reason`}
           placeholder="Optional readable reason (e.g. Quad9 malware block)"
           value={rule.reason}
           onChange={(e) => onPatch({ reason: e.target.value })}
         />
-      </div>
-      <div className="field">
-        <label htmlFor={`rule-${rule.id}-rcode`}>Response code (RCODE)</label>
+      </Field>
+      <Field label="Response code (RCODE)">
         <input
-          id={`rule-${rule.id}-rcode`}
           aria-label={`Rule ${num} rcode`}
           placeholder="NOERROR, NXDOMAIN, SERVFAIL, REFUSED"
           value={rule.rcode}
           onChange={(e) => onPatch({ rcode: e.target.value })}
         />
-      </div>
-      <div className="field">
-        <label htmlFor={`rule-${rule.id}-ede`}>Extended DNS error (EDE)</label>
+      </Field>
+      <Field label="Extended DNS error (EDE)" error={edeError}>
         <input
           id={`rule-${rule.id}-ede`}
           aria-label={`Rule ${num} ede`}
-          aria-invalid={edeError ? true : undefined}
-          aria-describedby={edeError ? `rule-${rule.id}-ede-error` : undefined}
           placeholder="15, 16 or none"
           value={rule.ede}
           onChange={(e) => onPatch({ ede: e.target.value })}
         />
-        {edeError && (
-          <span id={`rule-${rule.id}-ede-error`} className="field-error" role="alert">
-            {edeError}
-          </span>
-        )}
-      </div>
-      <div className="field">
-        <label htmlFor={`rule-${rule.id}-ede-text`}>EDE text contains</label>
+      </Field>
+      <Field label="EDE text contains">
         <input
-          id={`rule-${rule.id}-ede-text`}
           aria-label={`Rule ${num} EDE text`}
           placeholder="Optional phrase in EDE extra text (case-insensitive)"
           value={rule.ede_text}
           onChange={(e) => onPatch({ ede_text: e.target.value })}
         />
-      </div>
-      <div className="field">
-        <label htmlFor={`rule-${rule.id}-answers`}>All answers in (IP/CIDR)</label>
+      </Field>
+      <Field label="All answers in (IP/CIDR)">
         <input
-          id={`rule-${rule.id}-answers`}
           aria-label={`Rule ${num} answers`}
           placeholder="0.0.0.0, ::/128"
           value={rule.answers_in}
           onChange={(e) => onPatch({ answers_in: e.target.value })}
         />
-      </div>
-      <div className="field">
-        <label htmlFor={`rule-${rule.id}-cname-suffix`}>CNAME suffix</label>
+      </Field>
+      <Field label="CNAME suffix">
         <input
-          id={`rule-${rule.id}-cname-suffix`}
           aria-label={`Rule ${num} CNAME suffix`}
           placeholder="blockpage.example, sinkhole.example"
           value={rule.cname_suffix}
           onChange={(e) => onPatch({ cname_suffix: e.target.value })}
         />
-      </div>
-      <div className="field">
-        <span>Authority SOA</span>
+      </Field>
+      <Field label="Authority SOA">
         <Choice
           label={`Rule ${num} SOA`}
           value={rule.soa}
@@ -1333,7 +1271,7 @@ function DnsRuleCard({
           ]}
           onChange={(v) => onPatch({ soa: v as DnsRuleDraft["soa"] })}
         />
-      </div>
+      </Field>
     </div>
   );
 }
@@ -1354,6 +1292,7 @@ function DnsRulesEditor({
   onReset: () => void;
 }>) {
   const clearError = useContext(ClearErrorContext);
+  const { listRef, addRef, keepFocus } = useOrderedRows<HTMLDivElement, HTMLButtonElement>();
   const rulesError =
     fieldErrors["config.rules"] ??
     (fieldErrors.config && /\b(?:rules|ede)\b/i.test(fieldErrors.config) ? fieldErrors.config : undefined);
@@ -1382,25 +1321,25 @@ function DnsRulesEditor({
       }
     >
       <p>Checked in order; first rule whose conditions all match wins. DNS rules carry readable match reasons without manual scores.</p>
-      {rules.map((rule, i) => (
-        <DnsRuleCard
-          key={rule.id}
-          rule={rule}
-          index={i}
-          total={rules.length}
-          edeError={fieldErrors[`config.rules.${i}.ede`]}
-          onPatch={(patch) => updateRules(rules.map((r, idx) => (idx === i ? { ...r, ...patch } : r)))}
-          onMove={(to) => updateRules(moveRule(rules, i, to))}
-          onRemove={() => updateRules(rules.filter((_, idx) => idx !== i))}
-        />
-      ))}
-      {rulesError && (
-        <span className="field-error" role="alert">
-          {rulesError}
-        </span>
-      )}
+      <div ref={listRef} tabIndex={-1}>
+        {rules.map((rule, i) => (
+          <DnsRuleCard
+            key={rule.id}
+            rule={rule}
+            index={i}
+            total={rules.length}
+            edeError={fieldErrors[`config.rules.${i}.ede`]}
+            keepFocus={keepFocus}
+            onPatch={(patch) => updateRules(rules.map((r, idx) => (idx === i ? { ...r, ...patch } : r)))}
+            onMove={(step) => updateRules(moved(rules, i, step))}
+            onRemove={() => updateRules(rules.filter((_, idx) => idx !== i))}
+          />
+        ))}
+      </div>
+      <FieldError message={rulesError} />
       {rules.length < 32 && (
         <button
+          ref={addRef}
           type="button"
           className="text-link"
           onClick={() =>
@@ -1449,8 +1388,7 @@ function HttpHeadersEditor({
   }
 
   return (
-    <div className="field">
-      <span>Headers (use ${"{secret:name}"} for credentials resolved on the server)</span>
+    <Field label="Headers (use ${secret:name} for credentials resolved on the server)">
       {headers.map((h, i) => {
         const rowError = fieldErrors[`config.headers.${i}`];
         const errId = `http-header-${h.id}-error`;
@@ -1486,19 +1424,11 @@ function HttpHeadersEditor({
                 <X size={14} />
               </button>
             </div>
-            {rowError && (
-              <span id={errId} className="field-error" role="alert">
-                {rowError}
-              </span>
-            )}
+            <FieldError id={errId} message={rowError} />
           </div>
         );
       })}
-      {headersError && (
-        <span className="field-error" role="alert">
-          {headersError}
-        </span>
-      )}
+      <FieldError message={headersError} />
       <div className="live-banner-actions">
         <button
           type="button"
@@ -1525,7 +1455,7 @@ function HttpHeadersEditor({
           }}
         />
       </div>
-    </div>
+    </Field>
   );
 }
 
@@ -1609,8 +1539,7 @@ function HttpConfigEditor({
 
   return (
     <Section title="HTTP JSON request">
-      <div className="field">
-        <span>HTTP method</span>
+      <Field label="HTTP method">
         <Choice
           label="HTTP method"
           value={method}
@@ -1620,25 +1549,16 @@ function HttpConfigEditor({
           ]}
           onChange={(v) => onSetStored(["config", "method"], v)}
         />
-      </div>
-      <div className="field">
-        <label htmlFor="http-lookup-url">URL template</label>
+      </Field>
+      <Field label="URL template" error={urlError}>
         <input
-          id="http-lookup-url"
           aria-label="URL template"
-          aria-invalid={urlError ? true : undefined}
-          aria-describedby={urlError ? "http-lookup-url-error" : undefined}
           required
           placeholder="https://api.example.net/v1/domain/{domain}"
           value={url}
           onChange={(e) => onSetStored(["config", "url"], e.target.value)}
         />
-        {urlError && (
-          <span id="http-lookup-url-error" className="field-error" role="alert">
-            {urlError}
-          </span>
-        )}
-      </div>
+      </Field>
 
       <HttpHeadersEditor
         headers={headers}
@@ -1648,72 +1568,39 @@ function HttpConfigEditor({
         onOpenNested={setNestedReq}
       />
 
-      <div className="field">
-        <label htmlFor="verdict-path">Verdict JSONPath</label>
+      <Field label="Verdict JSONPath" error={verdictPathError}>
         <input
-          id="verdict-path"
           aria-label="Verdict JSONPath"
-          aria-invalid={verdictPathError ? true : undefined}
-          aria-describedby={verdictPathError ? "verdict-path-error" : undefined}
           required
           placeholder="$.risk_score"
           value={verdictPath}
           onChange={(e) => onSetStored(["config", "verdict", "path"], e.target.value)}
         />
-        {verdictPathError && (
-          <span id="verdict-path-error" className="field-error" role="alert">
-            {verdictPathError}
-          </span>
-        )}
-      </div>
-      <div className="field">
-        <label htmlFor="verdict-block-if">Block condition</label>
+      </Field>
+      <Field label="Block condition" error={verdictBlockError}>
         <input
-          id="verdict-block-if"
           aria-label="Block condition"
           aria-invalid={verdictBlockError || verdictError ? true : undefined}
-          aria-describedby={verdictBlockError ? "verdict-block-if-error" : undefined}
           placeholder='>= 7.0 or == "malicious"'
           value={verdictBlockIf}
           onChange={(e) => {
             onSetStored(["config", "verdict", "block_if"], e.target.value.length > 0 ? e.target.value : null);
           }}
         />
-        {verdictBlockError && (
-          <span id="verdict-block-if-error" className="field-error" role="alert">
-            {verdictBlockError}
-          </span>
-        )}
-      </div>
-      <div className="field">
-        <label htmlFor="verdict-clean-if">Clean condition</label>
+      </Field>
+      <Field label="Clean condition" error={verdictCleanError}>
         <input
-          id="verdict-clean-if"
           aria-label="Clean condition"
           aria-invalid={verdictCleanError || verdictError ? true : undefined}
-          aria-describedby={verdictCleanError ? "verdict-clean-if-error" : undefined}
           placeholder="< 4.0"
           value={verdictCleanIf}
           onChange={(e) => {
             onSetStored(["config", "verdict", "clean_if"], e.target.value.length > 0 ? e.target.value : null);
           }}
         />
-        {verdictCleanError && (
-          <span id="verdict-clean-if-error" className="field-error" role="alert">
-            {verdictCleanError}
-          </span>
-        )}
-      </div>
-      {verdictError && (
-        <span className="field-error" role="alert">
-          {verdictError}
-        </span>
-      )}
-      {generalConfigError && (
-        <span className="field-error" role="alert">
-          {generalConfigError}
-        </span>
-      )}
+      </Field>
+      <FieldError message={verdictError} />
+      <FieldError message={generalConfigError} />
 
       <ChoiceLoadErrorNote title="Could not load proxies" state={proxiesState} />
       <InheritedField
@@ -1746,7 +1633,7 @@ function HttpConfigEditor({
           <p>{selectedProxyProblem}. Select or create a proxy reachable from the required senders, or update its access on Proxies.</p>
         </Note>
       )}
-      {fieldErrors.proxy && <span className="field-error" role="alert">{fieldErrors.proxy}</span>}
+      <FieldError message={fieldErrors.proxy} />
 
       <ChoiceLoadErrorNote title="Could not load upstream groups" state={groupsState} />
       {proxy && (
@@ -1782,10 +1669,9 @@ function HttpConfigEditor({
           <p>{selectedDirectGroupProblem}. Choose an encrypted upstream group reachable from the required senders.</p>
         </Note>
       )}
-      {fieldErrors.dns_group && <span className="field-error" role="alert">{fieldErrors.dns_group}</span>}
+      <FieldError message={fieldErrors.dns_group} />
 
-      <div className="field">
-        <span>Trust store</span>
+      <Field label="Trust store" error={fieldErrors.trust_store}>
         <Choice
           label="Trust store"
           value={draft.trustStore ?? ""}
@@ -1796,8 +1682,7 @@ function HttpConfigEditor({
           create={{ page: "stores", open: setNestedReq }}
           onChange={(v) => onTrustStoreChange(v || null)}
         />
-      </div>
-      {fieldErrors.trust_store && <span className="field-error" role="alert">{fieldErrors.trust_store}</span>}
+      </Field>
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </Section>
   );
@@ -1888,11 +1773,7 @@ function ScopeBundlePicker({
           }}
         />
       )}
-      {error && (
-        <span className="field-error" role="alert">
-          {error}
-        </span>
-      )}
+      <FieldError message={error} />
     </InheritedField>
   );
 }
@@ -1904,11 +1785,11 @@ function LookupPresetParamsFields({
   fieldErrors,
   onPresetChange,
 }: Readonly<{
-  preset: LookupPresetRef;
+  preset: PresetRef;
   presetInfo: LookupPresetInfo | undefined;
   presetProblem: string | undefined;
   fieldErrors: Record<string, string>;
-  onPresetChange: (next: LookupPresetRef, debounce?: boolean) => void;
+  onPresetChange: (next: PresetRef, debounce?: boolean) => void;
 }>) {
   const schema = useMemo(
     () => (presetInfo ? extractLookupPresetSchema(presetInfo.params_schema) : null),
@@ -1935,44 +1816,28 @@ function LookupPresetParamsFields({
       {schema?.specs.map((spec) => {
         const currentValue = asString(preset.params[spec.key]) || (spec.defaultValue ?? "");
         const paramErr = fieldErrors[`preset.params.${spec.key}`];
-        const inputId = `lookup-preset-param-${spec.key}`;
         if (spec.options && spec.options.length > 0) {
           return (
-            <div key={spec.key} className="field">
-              <SettingLabel label={spec.label} help={spec.description} />
+            <Field key={spec.key} label={spec.label} help={spec.description} error={paramErr}>
               <Choice
                 label={spec.label}
                 value={currentValue}
                 options={spec.options}
                 onChange={(v) => updateParam(spec.key, v)}
               />
-              {paramErr && (
-                <span className="field-error" role="alert">
-                  {paramErr}
-                </span>
-              )}
-            </div>
+            </Field>
           );
         }
         return (
-          <div key={spec.key} className="field">
-            <SettingLabel label={spec.label} help={spec.description} htmlFor={inputId} />
+          <Field key={spec.key} label={spec.label} help={spec.description} error={paramErr}>
             <input
-              id={inputId}
               aria-label={spec.label}
-              aria-invalid={paramErr ? true : undefined}
-              aria-describedby={paramErr ? `${inputId}-error` : undefined}
               required={spec.required}
               placeholder={spec.key === "self_test" ? "Optional domain on your denylist (e.g. blocked.example)" : undefined}
               value={asString(preset.params[spec.key])}
               onChange={(e) => updateParam(spec.key, e.target.value, true)}
             />
-            {paramErr && (
-              <span id={`${inputId}-error`} className="field-error" role="alert">
-                {paramErr}
-              </span>
-            )}
-          </div>
+          </Field>
         );
       })}
       {(presetProblem || presetError) && (
@@ -2036,7 +1901,7 @@ function DnsLookupSection({
   onSetStored: (path: readonly string[], value: unknown) => void;
   onResetStored: (path: readonly string[]) => void;
   onRulesChange: (rules: DnsRuleDraft[]) => void;
-  onPresetChange: (next: LookupPresetRef | null, debounce?: boolean) => void;
+  onPresetChange: (next: PresetRef | null, debounce?: boolean) => void;
 }>) {
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
   const dnsGroups = useMemo(
@@ -2083,8 +1948,7 @@ function DnsLookupSection({
     <>
       <Section title="DNS lookup configuration">
         <ChoiceLoadErrorNote title="Could not load lookup presets" state={modulesState} />
-        <div className="field">
-          <span>Preset</span>
+        <Field label="Preset" error={draft.preset ? undefined : fieldErrors.preset}>
           <Choice
             label="Lookup preset"
             value={presetId}
@@ -2098,12 +1962,7 @@ function DnsLookupSection({
               onPresetChange({ id, params: defaultLookupPresetParams(target) });
             }}
           />
-          {!draft.preset && fieldErrors.preset && (
-            <span className="field-error" role="alert">
-              {fieldErrors.preset}
-            </span>
-          )}
-        </div>
+        </Field>
         {draft.preset && (
           <LookupPresetParamsFields
             preset={draft.preset}
@@ -2114,11 +1973,11 @@ function DnsLookupSection({
           />
         )}
         <ChoiceLoadErrorNote title="Could not load upstream groups" state={groupsState} />
-        <div className="field">
-          <SettingLabel
-            label="Upstream group"
-            help="Every DNS lookup provider queries a shared upstream group. Transport and resolver addresses come from the group."
-          />
+        <Field
+          label="Upstream group"
+          help="Every DNS lookup provider queries a shared upstream group. Transport and resolver addresses come from the group."
+          error={serversError}
+        >
           <Choice
             label="Upstream group"
             value={dnsGroupId}
@@ -2150,8 +2009,7 @@ function DnsLookupSection({
               <p>{selectedGroupProblem}. Choose or create an upstream group reachable from the required senders.</p>
             </Note>
           )}
-          {serversError && <span className="field-error" role="alert">{serversError}</span>}
-        </div>
+        </Field>
         <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
         <InheritedField
           inline
@@ -2170,11 +2028,7 @@ function DnsLookupSection({
             onChange={(v) => onSetStored(["config", "qtype"], v)}
           />
         </InheritedField>
-        {generalConfigError && (
-          <span className="field-error" role="alert">
-            {generalConfigError}
-          </span>
-        )}
+        <FieldError message={generalConfigError} />
       </Section>
       <DnsRulesEditor
         rules={rules}
@@ -2254,60 +2108,33 @@ function SelfTestEditorSection({
       />
       {selfTest.enabled && (
         <>
-          <div className="field">
-            <label htmlFor="selftest-name">Test domain</label>
+          <Field label="Test domain" error={nameError}>
             <input
-              id="selftest-name"
               aria-label="Test domain"
               aria-invalid={nameError || sectionError ? true : undefined}
-              aria-describedby={nameError ? "selftest-name-error" : undefined}
               placeholder="malware.testcategory.com"
               value={selfTest.name}
               onChange={(e) => updateSelfTest({ name: e.target.value })}
             />
-            {nameError && (
-              <span id="selftest-name-error" className="field-error" role="alert">
-                {nameError}
-              </span>
-            )}
-          </div>
-          <div className="field">
-            <span>Expected verdict</span>
+          </Field>
+          <Field label="Expected verdict" error={expectError}>
             <Choice
               label="Expected verdict"
               value={selfTest.expect}
               options={expectOptions}
               onChange={(expect) => updateSelfTest({ expect })}
             />
-            {expectError && (
-              <span className="field-error" role="alert">
-                {expectError}
-              </span>
-            )}
-          </div>
-          <div className="field">
-            <label htmlFor="selftest-cron">Schedule (cron)</label>
+          </Field>
+          <Field label="Schedule (cron)" error={cronError}>
             <input
-              id="selftest-cron"
               aria-label="Self-test schedule"
-              aria-invalid={cronError ? true : undefined}
-              aria-describedby={cronError ? "selftest-cron-error" : undefined}
               value={selfTest.cron}
               onChange={(e) => updateSelfTest({ cron: e.target.value })}
             />
-            {cronError && (
-              <span id="selftest-cron-error" className="field-error" role="alert">
-                {cronError}
-              </span>
-            )}
-          </div>
+          </Field>
         </>
       )}
-      {sectionError && (
-        <span className="field-error" role="alert">
-          {sectionError}
-        </span>
-      )}
+      <FieldError message={sectionError} />
     </Section>
   );
 }
@@ -2397,11 +2224,7 @@ function LookupPolicySections({
             onChange={(e) => onSetStored(["before_answer_timeout_ms"], numberValue(e.target.value))}
           />
         </InheritedField>
-        {beforeError && (
-          <span id="lookup-before-timeout-error" className="field-error" role="alert">
-            {beforeError}
-          </span>
-        )}
+        <FieldError id="lookup-before-timeout-error" message={beforeError} />
         <InheritedField
           inline
           label="Background timeout (ms)"
@@ -2421,16 +2244,8 @@ function LookupPolicySections({
             onChange={(e) => onSetStored(["after_answer_timeout_ms"], numberValue(e.target.value))}
           />
         </InheritedField>
-        {afterError && (
-          <span id="lookup-after-timeout-error" className="field-error" role="alert">
-            {afterError}
-          </span>
-        )}
-        {timeoutsError && (
-          <span className="field-error" role="alert">
-            {timeoutsError}
-          </span>
-        )}
+        <FieldError id="lookup-after-timeout-error" message={afterError} />
+        <FieldError message={timeoutsError} />
         <InheritedField inline label="On before-answer timeout or error" reset={resetFor(["fail_mode"])}>
           <Choice
             label="Failure mode"
@@ -2484,19 +2299,11 @@ function LookupPolicySections({
                   onChange={(e) => onSetStored(["cache", key], numberValue(e.target.value))}
                 />
               </InheritedField>
-              {err && (
-                <span id={errId} className="field-error" role="alert">
-                  {err}
-                </span>
-              )}
+              <FieldError id={errId} message={err} />
             </div>
           );
         })}
-        {cacheSectionError && (
-          <span className="field-error" role="alert">
-            {cacheSectionError}
-          </span>
-        )}
+        <FieldError message={cacheSectionError} />
       </Section>
 
       <Section title="Scope">
@@ -2567,12 +2374,8 @@ function LookupPolicySections({
         {qtypesOverridden && qtypesText.trim() === "" && (
           <p className="hint">Explicitly empty query type list (overrides default).</p>
         )}
-        {qtypesError && (
-          <span id="lookup-scope-qtypes-error" className="field-error" role="alert">
-            {qtypesError}
-          </span>
-        )}
-        {scopeError && <span className="field-error" role="alert">{scopeError}</span>}
+        <FieldError id="lookup-scope-qtypes-error" message={qtypesError} />
+        <FieldError message={scopeError} />
       </Section>
     </>
   );
@@ -2635,7 +2438,7 @@ export function LookupFormFields({
   trustStores: TrustStoreDef[];
   fieldErrors: Record<string, string>;
   onModuleChange: (mod: "dns" | "http_json") => void;
-  onPresetChange: (next: LookupPresetRef | null, debounce?: boolean) => void;
+  onPresetChange: (next: PresetRef | null, debounce?: boolean) => void;
   onSetStored: (path: readonly string[], value: unknown) => void;
   onResetStored: (path: readonly string[]) => void;
   onPatchDraft: (patch: Partial<LookupIntentDraft>) => void;
@@ -2669,8 +2472,7 @@ export function LookupFormFields({
   return (
     <>
       {isNew && (
-        <div className="field">
-          <span>Module</span>
+        <Field label="Module">
           <Choice
             label="Module"
             value={draft.module}
@@ -2680,7 +2482,7 @@ export function LookupFormFields({
             ]}
             onChange={(v) => onModuleChange(v as "dns" | "http_json")}
           />
-        </div>
+        </Field>
       )}
 
       {isNew ? (

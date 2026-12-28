@@ -24,7 +24,7 @@ export function deepEqual(a: unknown, b: unknown): boolean {
   return true;
 }
 
-function isPlainObject(v: unknown): v is Record<string, unknown> {
+export function isPlainObject(v: unknown): v is Record<string, unknown> {
   return v !== null && typeof v === "object" && !Array.isArray(v);
 }
 

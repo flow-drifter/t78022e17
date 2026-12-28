@@ -19,7 +19,6 @@ import {
   Note,
   Panels,
   Section,
-  SettingLabel,
   State,
   editMark,
   type Dependency,
@@ -29,7 +28,9 @@ import {
 import { CREATE_ID, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
-import { ListCount, Loading } from "./loading";
+import { Field } from "./field";
+import { ListPage, ListRow } from "./list-page";
+import { Loading } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
 import { describeQueueActivity, type QueueActivitySummary } from "./queue-activity";
@@ -46,7 +47,6 @@ import {
   coreProxyUnavailableReason,
   liveCountText,
   secretPresence,
-  shouldSelectLiveRow,
 } from "./references";
 import { mapWriteError } from "./write-feedback";
 
@@ -130,84 +130,71 @@ export function LiveQueuesPage({
   const openAlerts = openAlertsQuery.data ?? [];
 
   return (
-    <>
-      <div className="log-tools">
-        <ListSearch
-          label="Filter SQS queues"
-          placeholder="Filter queues by name, ID, or URL"
-          value={search}
-          onChange={(e) => onSearchChange(e.target.value)}
-        />
-        <a className="action primary" {...go.link("queues", CREATE_ID)}>
-          <Plus size={15} />
-          New SQS queue
-        </a>
-      </div>
-      <PageReadNote query={queuesQuery} severity="critical" title="Could not load SQS queues" />
-      {!queuesQuery.error && (
-        <PageReadNote
-          query={statusesQuery}
-          title={statusesQuery.data ? "Could not refresh SQS polling status" : "Could not load SQS polling status"}
-        />
-      )}
-      {!queuesQuery.error && <PageReadNote query={openAlertsQuery} title="Could not load SQS alerts" />}
-      <div className="grid-scroll">
-        <table aria-label="SQS queues" className="grid">
-          <thead>
-            <tr>
-              <th>Queue</th>
-              <th>Route</th>
-              <th>Status</th>
-            </tr>
-          </thead>
-          <tbody>
-            {queues.map((q) => {
-              const st = statusesById.get(q.id);
-              const hasOpenAlert = alertsForQueue(openAlerts, q.id).length > 0;
-              const badge = listQueueBadge(st, statusesQuery.isError, hasOpenAlert);
-              const route = q.proxy ? escapeControl(proxyNames.get(q.proxy) ?? q.proxy) : "Direct";
-              return (
-                <tr
-                  key={q.id}
-                  aria-selected={selectedId === q.id || undefined}
-                  onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(q.id);
-                  }}
-                >
-                  <td>
-                    <a className="row-link" {...rowLink(q.id)}>
-                      <Inbox size={16} />
-                      <span>{escapeControl(q.name || q.id)}</span>
-                    </a>
-                  </td>
-                  <td>{route}</td>
-                  <td>
-                    <State tone={badge.tone} attention={badge.attention}>
-                      {badge.label}
-                    </State>
-                    {statusesQuery.isError && st && (
-                      <>
-                        {" "}
-                        <State tone="amber">Stale</State>
-                      </>
-                    )}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        {queuesQuery.isPending && <Loading layout="list">Loading SQS queues…</Loading>}
-        {!queuesQuery.isPending && !queuesQuery.error && queues.length === 0 && (
-          <p className="log-empty">
-            {needle ? "No SQS queues match this filter." : "No SQS queues configured."}
-          </p>
-        )}
-      </div>
-      <footer className="live-pager">
-        <ListCount pending={queuesQuery.isPending}>{liveCountText(queues.length, total, "SQS queue", "SQS queues")}</ListCount>
-      </footer>
-    </>
+    <ListPage
+      label="SQS queues"
+      tools={
+        <>
+          <ListSearch
+            label="Filter SQS queues"
+            placeholder="Filter queues by name, ID, or URL"
+            value={search}
+            onChange={(e) => onSearchChange(e.target.value)}
+          />
+          <a className="action primary" {...go.link("queues", CREATE_ID)}>
+            <Plus size={15} />
+            New SQS queue
+          </a>
+        </>
+      }
+      notes={
+        <>
+          <PageReadNote query={queuesQuery} severity="critical" title="Could not load SQS queues" />
+          {!queuesQuery.error && (
+            <PageReadNote
+              query={statusesQuery}
+              title={statusesQuery.data ? "Could not refresh SQS polling status" : "Could not load SQS polling status"}
+            />
+          )}
+          {!queuesQuery.error && <PageReadNote query={openAlertsQuery} title="Could not load SQS alerts" />}
+        </>
+      }
+      columns={["Queue", "Route", "Status"]}
+      query={queuesQuery}
+      loading="Loading SQS queues…"
+      empty={queues.length === 0 && (needle ? "No SQS queues match this filter." : "No SQS queues configured.")}
+      count={liveCountText(queues.length, total, "SQS queue", "SQS queues")}
+    >
+      {queues.map((q) => {
+        const st = statusesById.get(q.id);
+        const hasOpenAlert = alertsForQueue(openAlerts, q.id).length > 0;
+        const badge = listQueueBadge(st, statusesQuery.isError, hasOpenAlert);
+        const route = q.proxy ? escapeControl(proxyNames.get(q.proxy) ?? q.proxy) : "Direct";
+        return (
+          <ListRow
+            key={q.id}
+            id={q.id}
+            selected={selectedId === q.id}
+            link={rowLink(q.id)}
+            select={selectRow}
+            icon={Inbox}
+            name={escapeControl(q.name || q.id)}
+          >
+            <td>{route}</td>
+            <td>
+              <State tone={badge.tone} attention={badge.attention}>
+                {badge.label}
+              </State>
+              {statusesQuery.isError && st && (
+                <>
+                  {" "}
+                  <State tone="amber">Stale</State>
+                </>
+              )}
+            </td>
+          </ListRow>
+        );
+      })}
+    </ListPage>
   );
 }
 
@@ -370,11 +357,10 @@ function QueueAccessKeyFields({
 }>) {
   return (
     <>
-      <div className="field">
-        <SettingLabel
-          label="Access key ID source"
-          help="A plain ID is saved in the queue configuration. Choose a stored secret to save only a reference to the ID here."
-        />
+      <Field
+        label="Access key ID source"
+        help="A plain ID is saved in the queue configuration. Choose a stored secret to save only a reference to the ID here."
+      >
         <Choice
           label="Access key ID source"
           value={draft.accessMode}
@@ -387,10 +373,9 @@ function QueueAccessKeyFields({
             if (v === "plain" || v === "secret") onPatch({ accessMode: v });
           }}
         />
-      </div>
+      </Field>
       {draft.accessMode === "plain" ? (
-        <label className="field">
-          <span>Access key ID</span>
+        <Field label="Access key ID" error={fieldErrors.access_key_id}>
           <input
             aria-label="Access key ID"
             required
@@ -401,15 +386,9 @@ function QueueAccessKeyFields({
             )}
             onChange={(e) => onPatch({ accessKeyPlain: e.target.value })}
           />
-          {fieldErrors.access_key_id && (
-            <span className="field-error" role="alert">
-              {fieldErrors.access_key_id}
-            </span>
-          )}
-        </label>
+        </Field>
       ) : (
-        <div className="field">
-          <SettingLabel label="Access key ID secret" />
+        <Field label="Access key ID secret" error={fieldErrors.access_key_id ?? accessSecretIssue}>
           <Choice
             label="Access key ID secret"
             value={draft.accessKeySecret}
@@ -421,15 +400,13 @@ function QueueAccessKeyFields({
             create={{ page: "secrets", open: onOpenNested }}
             onChange={(accessKeySecret) => onPatch({ accessKeySecret })}
           />
-          {(fieldErrors.access_key_id || accessSecretIssue) && (
-            <span className="field-error" role="alert">
-              {fieldErrors.access_key_id ?? accessSecretIssue}
-            </span>
-          )}
-        </div>
+        </Field>
       )}
-      <div className="field">
-        <SettingLabel label="Secret access key" help="Stored secret holding the AWS secret access key." />
+      <Field
+        label="Secret access key"
+        help="Stored secret holding the AWS secret access key."
+        error={fieldErrors.secret_access_key ?? secretKeyIssue}
+      >
         <Choice
           label="Secret access key"
           value={draft.secretKeySecret}
@@ -438,12 +415,7 @@ function QueueAccessKeyFields({
           create={{ page: "secrets", open: onOpenNested }}
           onChange={(secretKeySecret) => onPatch({ secretKeySecret })}
         />
-        {(fieldErrors.secret_access_key || secretKeyIssue) && (
-          <span className="field-error" role="alert">
-            {fieldErrors.secret_access_key ?? secretKeyIssue}
-          </span>
-        )}
-      </div>
+      </Field>
     </>
   );
 }
@@ -610,8 +582,7 @@ export function QueueForm({
         error={proxiesQuery.error}
         onRetry={() => void proxiesQuery.refetch()}
       />
-      <label className="field">
-        <span>Name</span>
+      <Field label="Name">
         <input
           aria-label="Name"
           required
@@ -625,10 +596,9 @@ export function QueueForm({
             });
           }}
         />
-      </label>
+      </Field>
       {isNew && (
-        <label className="field">
-          <span>ID</span>
+        <Field label="ID">
           <input
             aria-label="ID"
             required
@@ -640,13 +610,13 @@ export function QueueForm({
               patchDraft({ id: e.target.value });
             }}
           />
-        </label>
+        </Field>
       )}
-      <div className="field">
-        <SettingLabel
-          label="Queue URL"
-          help="Amazon SQS queue URL (https://sqs.<region>.amazonaws.com/<12-digit-account>/<queue>)."
-        />
+      <Field
+        label="Queue URL"
+        help="Amazon SQS queue URL (https://sqs.<region>.amazonaws.com/<12-digit-account>/<queue>)."
+        error={fieldErrors.queue_url}
+      >
         <input
           aria-label="Queue URL"
           type="url"
@@ -657,12 +627,7 @@ export function QueueForm({
           {...editMark(!isNew && draft.queueUrl !== initial.queueUrl)}
           onChange={(e) => patchDraft({ queueUrl: e.target.value })}
         />
-        {fieldErrors.queue_url && (
-          <span className="field-error" role="alert">
-            {fieldErrors.queue_url}
-          </span>
-        )}
-      </div>
+      </Field>
       <QueueAccessKeyFields
         draft={draft}
         initial={initial}
@@ -674,11 +639,11 @@ export function QueueForm({
         onPatch={patchDraft}
         onOpenNested={setNestedReq}
       />
-      <div className="field">
-        <SettingLabel
-          label="Proxy"
-          help="Optional Core-reachable proxy for SQS API traffic (no direct fallback). Gateway-only proxies cannot be used."
-        />
+      <Field
+        label="Proxy"
+        help="Optional Core-reachable proxy for SQS API traffic (no direct fallback). Gateway-only proxies cannot be used."
+        error={fieldErrors.proxy ?? proxyIssue}
+      >
         <Choice
           label="Proxy"
           value={draft.proxy}
@@ -688,12 +653,7 @@ export function QueueForm({
           create={{ page: "proxies", coreRequired: true, open: setNestedReq }}
           onChange={(proxy) => patchDraft({ proxy })}
         />
-        {(fieldErrors.proxy || proxyIssue) && (
-          <span className="field-error" role="alert">
-            {fieldErrors.proxy ?? proxyIssue}
-          </span>
-        )}
-      </div>
+      </Field>
     </>
   );
 

@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowUpRight, Copy, FlaskConical, Globe, Layers, MonitorSmartphone, Network, Plus, Radar, Route, ShieldCheck } from "lucide-react";
+import { Copy, FlaskConical, Globe, Layers, MonitorSmartphone, Network, Plus, Radar, Route, ShieldCheck } from "lucide-react";
 import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useSettings } from "@/api/queries/core";
@@ -46,7 +46,7 @@ import { metricsRangeParams } from "@/features/status/metrics";
 import { assignmentReason } from "@/features/unifi/reasons";
 import { parseCoreDuration } from "@/lib/duration";
 import { isProfileId, profileIdFromName } from "@/lib/ids";
-import { deepEqual } from "@/lib/merge";
+import { deepEqual, isPlainObject } from "@/lib/merge";
 import {
   LOOKUP_TIMING,
   PROFILE_COLOUR,
@@ -58,6 +58,7 @@ import {
   Action,
   Choice,
   FactList,
+  HeaderLink,
   Identity,
   InlineEdit,
   LinkRow,
@@ -67,7 +68,6 @@ import {
   SearchableMultiChoice,
   Section,
   SettingInput,
-  SettingLabel,
   State,
   type Dependency,
 } from "../../console/primitives";
@@ -75,11 +75,12 @@ import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type Select
 import { useListPage } from "../../console/table";
 import { timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
+import { Field } from "./field";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
-import { ListCount, Loading } from "./loading";
+import { ListPage, ListRow } from "./list-page";
+import { Loading } from "./loading";
 import { ChartLoading } from "./chart-loading";
 import { LiveDecisionSummary, LiveTopDomainsSection, scopedQueriesFilters } from "./edge-telemetry";
-import { shouldSelectLiveRow } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
 import { encodeNetworkKey } from "./networks";
 import { ProfileCheckName } from "./profile-check";
@@ -251,10 +252,6 @@ function mapProfileSaveFailure(
   };
 }
 
-function isPlainObject(v: unknown): v is Record<string, unknown> {
-  return v !== null && typeof v === "object" && !Array.isArray(v);
-}
-
 function validateMaxDuration(raw: string | null): string | null {
   const trimmed = (raw ?? "").trim();
   const s = parseCoreDuration(trimmed);
@@ -343,19 +340,16 @@ function ProfilesTableRow({
   } else if (allowPolicy.enabled) {
     allowLabel = allowPolicy.ips ? `Up to ${allowDuration}` : `Up to ${allowDuration} (names only)`;
   }
+  const link = { ...rowLink(id), "aria-description": `Profile colour ${colourLabel}` };
   return (
-    <tr
-      aria-selected={selected || undefined}
-      onClick={(event) => {
-        if (shouldSelectLiveRow(event)) selectRow(id);
-      }}
+    <ListRow
+      id={id}
+      selected={selected}
+      link={link}
+      select={selectRow}
+      icon={ShieldCheck}
+      name={<ProfileLabel profile={profile} />}
     >
-      <td>
-        <a className="row-link" {...rowLink(id)} aria-description={`Profile colour ${colourLabel}`}>
-          <ShieldCheck size={16} />
-          <ProfileLabel profile={profile} />
-        </a>
-      </td>
       <td className="col-secondary">
         <code>{escapeControl(id)}</code>
       </td>
@@ -363,7 +357,7 @@ function ProfilesTableRow({
       <td className="col-secondary">{escapeControl(groupLabel)}</td>
       <td className="col-secondary">{allowLabel}</td>
       <td className="col-secondary profile-assignments">{assignmentLabel}</td>
-    </tr>
+    </ListRow>
   );
 }
 
@@ -445,115 +439,115 @@ export function LiveProfilesPage({
   const emptyText = profiles.length === 0 ? "No profiles configured." : "No matching profiles.";
 
   return (
-    <>
-      <div className="log-tools">
-        <ListSearch
-          label={"Search " + lowerLabel(pages.profiles)}
-          value={search}
-          onChange={(e) => onSearchChange(e.target.value)}
-        />
-        <a className="action primary" {...go.link("profiles", CREATE_ID)}>
-          <Plus size={15} /> New profile
-        </a>
-      </div>
-
-      <PageReadNote query={profilesQuery} severity="critical" title="Could not load profiles" />
-      {!profilesQuery.error && (
-        <PageReadGap error={totalsQuery.error}>
-          <RangeErrorNote
-            error={totalsQuery.error}
-            title="Could not load profile activity totals"
-            onRetry={() => void totalsQuery.refetch()}
-            onResetRange={onRangeChange}
+    <ListPage
+      label="Profiles"
+      className="profiles"
+      tools={
+        <>
+          <ListSearch
+            label={"Search " + lowerLabel(pages.profiles)}
+            value={search}
+            onChange={(e) => onSearchChange(e.target.value)}
           />
-        </PageReadGap>
-      )}
-      {!profilesQuery.error && (
-        <PageReadNote
-          query={usageQuery}
-          title={usageQuery.data !== undefined ? "Could not refresh profile assignments" : "Could not load profile assignments"}
-          prefix={usageQuery.data !== undefined ? "Showing last loaded assignments. " : undefined}
-        />
-      )}
-      {truncatedTopProfiles && (
-        <div className="log-gap">
-          <Note title="Showing top 100 active profiles">
-            <p>Query counts are available for the top 100 active profiles; open any profile to inspect its exact totals.</p>
-          </Note>
-        </div>
-      )}
-      {partialTotals && totals && (
-        <div className="log-gap">
-          <Note severity="warning" title="Partial profile activity">
-            <p>
-              Core reached its 74-partition query log limit; active profile counts reflect queries from{" "}
-              {timestamp(totals.from)}.
-            </p>
-          </Note>
-        </div>
-      )}
-
-      <div className="grid-scroll">
-        <table aria-label="Profiles" className="grid profiles">
-          <thead>
-            <tr>
-              <th>Profile</th>
-              <th className="col-secondary">ID</th>
-              <th>Queries ({rangeLabel(range)})</th>
-              <th className="col-secondary">Upstream group</th>
-              <th className="col-secondary">Temporary allows</th>
-              <th className="col-secondary">Assignments</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map((p) => {
-              const id = p.id ?? "";
-              const groupLabel = p.upstream_group
-                ? (groupNames.get(p.upstream_group) ?? p.upstream_group)
-                : "—";
-              return (
-                <ProfilesTableRow
-                  key={id}
-                  profile={p}
-                  selected={selectedId === id}
-                  queryCount={formatProfileRowQueries(
-                    totalsQuery.isPending,
-                    Boolean(totalsQuery.error),
-                    Boolean(totals),
-                    truncatedTopProfiles,
-                    countsByProfile.get(id),
-                  )}
-                  groupLabel={groupLabel}
-                  assignmentLabel={formatProfileRowAssignments(
-                    usageQuery.isPending,
-                    Boolean(usageQuery.error),
-                    usageQuery.data !== undefined,
-                    usageByProfile.get(id),
-                  )}
-                  rowLink={rowLink}
-                  selectRow={selectRow}
-                />
-              );
-            })}
-          </tbody>
-        </table>
-        {profilesQuery.isPending && <Loading layout="list">Loading profiles…</Loading>}
-        {!profilesQuery.isPending && !profilesQuery.error && visible.length === 0 && (
-          <p className="log-empty">{emptyText}</p>
-        )}
-      </div>
-      <footer className="live-pager">
-        <ListCount pending={profilesQuery.isPending || (profiles.length > 0 && totalsQuery.isPending)}>
-          {formatProfilesFooter(
-            visible.length,
-            profiles.length,
-            activeCount,
-            truncatedTopProfiles || partialTotals,
-            range,
+          <a className="action primary" {...go.link("profiles", CREATE_ID)}>
+            <Plus size={15} /> New profile
+          </a>
+        </>
+      }
+      notes={
+        <>
+          <PageReadNote query={profilesQuery} severity="critical" title="Could not load profiles" />
+          {!profilesQuery.error && (
+            <PageReadGap error={totalsQuery.error}>
+              <RangeErrorNote
+                error={totalsQuery.error}
+                title="Could not load profile activity totals"
+                onRetry={() => void totalsQuery.refetch()}
+                onResetRange={onRangeChange}
+              />
+            </PageReadGap>
           )}
-        </ListCount>
-      </footer>
-    </>
+          {!profilesQuery.error && (
+            <PageReadNote
+              query={usageQuery}
+              title={
+                usageQuery.data !== undefined
+                  ? "Could not refresh profile assignments"
+                  : "Could not load profile assignments"
+              }
+              prefix={usageQuery.data !== undefined ? "Showing last loaded assignments. " : undefined}
+            />
+          )}
+          {truncatedTopProfiles && (
+            <div className="log-gap">
+              <Note title="Showing top 100 active profiles">
+                <p>
+                  Query counts are available for the top 100 active profiles; open any profile to inspect its exact
+                  totals.
+                </p>
+              </Note>
+            </div>
+          )}
+          {partialTotals && totals && (
+            <div className="log-gap">
+              <Note severity="warning" title="Partial profile activity">
+                <p>
+                  Core reached its 74-partition query log limit; active profile counts reflect queries from{" "}
+                  {timestamp(totals.from)}.
+                </p>
+              </Note>
+            </div>
+          )}
+        </>
+      }
+      columns={[
+        "Profile",
+        { name: "ID", className: "col-secondary" },
+        { name: "Queries", label: `Queries (${rangeLabel(range)})` },
+        { name: "Upstream group", className: "col-secondary" },
+        { name: "Temporary allows", className: "col-secondary" },
+        { name: "Assignments", className: "col-secondary" },
+      ]}
+      query={profilesQuery}
+      loading="Loading profiles…"
+      empty={visible.length === 0 && emptyText}
+      count={formatProfilesFooter(
+        visible.length,
+        profiles.length,
+        activeCount,
+        truncatedTopProfiles || partialTotals,
+        range,
+      )}
+      countPending={profilesQuery.isPending || (profiles.length > 0 && totalsQuery.isPending)}
+    >
+      {visible.map((p) => {
+        const id = p.id ?? "";
+        const groupLabel = p.upstream_group ? (groupNames.get(p.upstream_group) ?? p.upstream_group) : "—";
+        return (
+          <ProfilesTableRow
+            key={id}
+            profile={p}
+            selected={selectedId === id}
+            queryCount={formatProfileRowQueries(
+              totalsQuery.isPending,
+              Boolean(totalsQuery.error),
+              Boolean(totals),
+              truncatedTopProfiles,
+              countsByProfile.get(id),
+            )}
+            groupLabel={groupLabel}
+            assignmentLabel={formatProfileRowAssignments(
+              usageQuery.isPending,
+              Boolean(usageQuery.error),
+              usageQuery.data !== undefined,
+              usageByProfile.get(id),
+            )}
+            rowLink={rowLink}
+            selectRow={selectRow}
+          />
+        );
+      })}
+    </ListPage>
   );
 }
 
@@ -858,11 +852,11 @@ function ProfileForwardZonesField({
   ];
 
   return (
-    <div className="field">
-      <SettingLabel
-        label="Forward zones"
-        help="Route matching domains and subdomains to their own upstream groups. Forwarded queries bypass block and allow bundles, lookup providers, and response checks."
-      />
+    <Field
+      label="Forward zones"
+      help="Route matching domains and subdomains to their own upstream groups. Forwarded queries bypass block and allow bundles, lookup providers, and response checks."
+      error={fieldError}
+    >
       <ResourceReadNote label="forward zones" status={zonesStatus} />
       {confirmed && zones.length === 0 && (
         <p>
@@ -881,12 +875,7 @@ function ProfileForwardZonesField({
           onChange={onChange}
         />
       )}
-      {fieldError && (
-        <span className="field-error" role="alert">
-          {fieldError}
-        </span>
-      )}
-    </div>
+    </Field>
   );
 }
 
@@ -1457,8 +1446,7 @@ function ProfileEditorForm({
         submit={isNew ? "Create profile" : "Apply Changes"}
       >
         <Section title={sectionTitle}>
-          <label className="field">
-            Name
+          <Field label="Name" error={fieldErrors.name}>
             <SettingInput
               aria-label="Profile name"
               value={activeValues.name}
@@ -1479,15 +1467,9 @@ function ProfileEditorForm({
                 );
               }}
             />
-            {fieldErrors.name && (
-              <span className="field-error" role="alert">
-                {fieldErrors.name}
-              </span>
-            )}
-          </label>
+          </Field>
           {isNew ? (
-            <label className="field">
-              Immutable profile ID (used in Picket:Default:&lt;id&gt; and Picket:Allow:&lt;id&gt;)
+            <Field label="Immutable profile ID (used in Picket:Default:<id> and Picket:Allow:<id>)" error={fieldErrors.id}>
               <SettingInput
                 aria-label="Profile ID"
                 value={activeValues.id}
@@ -1505,12 +1487,7 @@ function ProfileEditorForm({
                   );
                 }}
               />
-              {fieldErrors.id && (
-                <span className="field-error" role="alert">
-                  {fieldErrors.id}
-                </span>
-              )}
-            </label>
+            </Field>
           ) : (
             <FactList
               rows={[
@@ -1526,8 +1503,7 @@ function ProfileEditorForm({
               ]}
             />
           )}
-          <label className="field">
-            DNS name (for DoH / DoT endpoint)
+          <Field label="DNS name (for DoH / DoT endpoint)" error={fieldErrors.dns_name}>
             <SettingInput
               aria-label="DNS name"
               value={activeValues.dns_name}
@@ -1536,12 +1512,7 @@ function ProfileEditorForm({
                 updateValues((cur) => ({ ...cur, dns_name: e.target.value }), ["dns_name"]);
               }}
             />
-            {fieldErrors.dns_name && (
-              <span className="field-error" role="alert">
-                {fieldErrors.dns_name}
-              </span>
-            )}
-          </label>
+          </Field>
           {identityWarnings.basics && (
             <ProfileDnsRenameNote
               savedDnsName={savedDnsName}
@@ -1550,20 +1521,18 @@ function ProfileEditorForm({
               dns={encryptedDns(encryptedDnsCtx?.settings)}
             />
           )}
-          <div className="field">
-            Colour
+          <Field label="Colour">
             <Choice
               label="Profile colour"
               value={activeValues.colour}
               options={colourOptions}
               onChange={(v) => updateValues((cur) => ({ ...cur, colour: v as ProfileColour }))}
             />
-          </div>
+          </Field>
         </Section>
 
         <Section title="DNS routing & lookups">
-          <div className="field">
-            Upstream group
+          <Field label="Upstream group" error={fieldErrors.upstream_group}>
             <Choice
               label="Upstream group"
               value={activeValues.upstream_group}
@@ -1579,12 +1548,7 @@ function ProfileEditorForm({
             {groupsConfirmed && groups.length === 0 && (
               <small>No upstream groups configured yet. Create one from the menu above to save this profile.</small>
             )}
-            {fieldErrors.upstream_group && (
-              <span className="field-error" role="alert">
-                {fieldErrors.upstream_group}
-              </span>
-            )}
-          </div>
+          </Field>
           <ProfileForwardZonesField
             forwardZones={activeValues.forward_zones}
             zones={zones}
@@ -1975,12 +1939,7 @@ function ProfileActivitySection({
         action={
           <span className="row">
             <small>{rangeLabel(range)}</small>
-            <a
-              className="text-link"
-              {...go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)}
-            >
-              View in Queries <ArrowUpRight size={14} />
-            </a>
+            <HeaderLink label="View in Queries" link={go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)} />
           </span>
         }
       >

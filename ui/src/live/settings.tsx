@@ -1,6 +1,6 @@
 import { useLayoutEffect, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowUpRight, ChartNoAxesCombined, Database, FileCheck, Funnel, Globe, Network, Radar, ShieldCheck } from "lucide-react";
+import { ChartNoAxesCombined, Database, FileCheck, Funnel, Globe, Network, Radar, ShieldCheck } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import {
@@ -30,7 +30,10 @@ import { CopyValue } from "../../console/copy";
 import { SETTING_DEFAULTS, corePortDefaults } from "./defaults";
 import {
   Choice,
+  type Dependency,
+  editMark,
   FactList,
+  HeaderLink,
   InheritedField,
   InlineEdit,
   Note,
@@ -38,13 +41,12 @@ import {
   SettingInput,
   State,
   Toggle,
-  editMark,
-  type Dependency,
 } from "../../console/primitives";
 import { countLabel, fmt, type Go, type Page } from "../../console/routes";
 import { relativeTime } from "../../console/time";
 import { SettingsConflictBanner, useSettingsConflictReload } from "./administration";
 import { classifyLiveDnsGroups } from "./dns-groups";
+import { FieldError } from "./field-error";
 import { Loading } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
 import { OverridesFilter } from "./overrides-filter";
@@ -543,15 +545,6 @@ interface SettingsFormCtx {
   clearError: (path: string) => void;
 }
 
-function SettingFieldError({ message }: Readonly<{ message?: string }>) {
-  if (!message) return null;
-  return (
-    <span className="field-error" role="alert">
-      {message}
-    </span>
-  );
-}
-
 /**
  * A typed setting with its reset and its error: a number between `min` and `max`, else a text.
  * `example` shows how to write a text. `blank` is what an empty field stands for, where it may stay
@@ -609,7 +602,7 @@ function TypedSettingField({
           onChange={(e) => ctx.updateField(path, e.target.value)}
         />
       </InheritedField>
-      <SettingFieldError message={ctx.fieldErrors[path]} />
+      <FieldError message={ctx.fieldErrors[path]} />
     </div>
   );
 }
@@ -760,7 +753,7 @@ function DnssecSettingsSection({
               onChange={(v) => ctx.updateField("dnssec.group", v)}
             />
           </InheritedField>
-          <SettingFieldError message={ctx.fieldErrors["dnssec.group"]} />
+          <FieldError message={ctx.fieldErrors["dnssec.group"]} />
         </div>
       )}
       <TypedSettingField
@@ -799,9 +792,7 @@ function CrosscheckPausedBanner({
       title="Independent checks paused"
       action={
         pausedAlert ? (
-          <a className="text-link" {...go.link("alerts", String(pausedAlert.id))}>
-            Open alert <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("alerts", String(pausedAlert.id))} label="Open alert" />
         ) : undefined
       }
     >
@@ -962,7 +953,7 @@ function CrosscheckOptionFields({
               onChange={(v) => ctx.updateField("crosscheck.group", v)}
             />
           </InheritedField>
-          <SettingFieldError message={ctx.fieldErrors["crosscheck.group"]} />
+          <FieldError message={ctx.fieldErrors["crosscheck.group"]} />
         </div>
       )}
       {ctx.showField("crosscheck.negative") && (
@@ -1535,7 +1526,7 @@ function SettingsEditor({
                   onChange={(v) => updateField("resolver", v)}
                 />
               </InheritedField>
-              <SettingFieldError message={fieldErrors.resolver} />
+              <FieldError message={fieldErrors.resolver} />
             </div>
           </section>
         )}
@@ -1677,9 +1668,7 @@ function ConfigIssuesBanner({
             <li key={`${issue.severity}:${issue.entity}:${issue.id}:${issue.field ?? ""}:${issue.code}:${idx}`}>
               <State tone={isError ? "red" : "amber"}>{isError ? "Error" : "Warning"}</State>{" "}
               {dest ? (
-                <a className="text-link" {...go.link(dest.page, dest.id)}>
-                  {targetLabel} <ArrowUpRight size={13} aria-hidden />
-                </a>
+                <HeaderLink link={go.link(dest.page, dest.id)} label={targetLabel} />
               ) : (
                 <strong>{targetLabel}</strong>
               )}

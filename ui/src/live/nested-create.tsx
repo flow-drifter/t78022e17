@@ -9,9 +9,10 @@ import type { TrustStoreDef } from "@/api/types";
 import { isSlug, slugFromName } from "@/lib/ids";
 import { pemProblem } from "@/lib/pem";
 import { SECRET_NAME } from "@/lib/secret-refs";
-import { Note, SavingFields, SettingLabel, Toggle, type Dependency } from "../../console/primitives";
+import { Note, SavingFields, Toggle, type Dependency } from "../../console/primitives";
 import { useScopedDiscardDialog } from "../../console/drafts";
 import { UnreachableShown, useShellOverlay } from "../../console/overlay-context";
+import { Field } from "./field";
 import { useLiveSession } from "./provider";
 import { ProxyForm } from "./proxies";
 import { QueueForm } from "./queues";
@@ -87,8 +88,7 @@ function NestedSecretForm({
         </div>
       )}
       <SavingFields saving={saveSecret.isPending}>
-        <div className="field">
-          <SettingLabel label="Display name" help="Optional label shown in the console. References use the secret key below." />
+        <Field label="Display name" help="Optional label shown in the console. References use the secret key below.">
           <input
             aria-label="Display name"
             value={displayName}
@@ -99,9 +99,11 @@ function NestedSecretForm({
               if (!nameEdited) setName(slugFromName(next));
             }}
           />
-        </div>
-        <div className="field">
-          <SettingLabel label="Secret key" help="Used inside ${secret:name} references (lowercase letters, digits, hyphens, underscores)." />
+        </Field>
+        <Field
+          label="Secret key"
+          help="Used inside ${secret:name} references (lowercase letters, digits, hyphens, underscores)."
+        >
           <input
             aria-label="Secret key"
             required
@@ -113,9 +115,8 @@ function NestedSecretForm({
               setName(e.target.value);
             }}
           />
-        </div>
-        <div className="field">
-          <SettingLabel label="Secret value" help="Stored encrypted on Core and never displayed again." />
+        </Field>
+        <Field label="Secret value" help="Stored encrypted on Core and never displayed again.">
           <input
             aria-label="Secret value"
             type="password"
@@ -124,7 +125,7 @@ function NestedSecretForm({
             value={value}
             onChange={(e) => setValue(e.target.value)}
           />
-        </div>
+        </Field>
       </SavingFields>
       <div className="live-conflict-actions">
         <button type="button" className="action secondary" onClick={onCancel}>
@@ -208,8 +209,7 @@ function NestedTrustStoreForm({
         </div>
       )}
       <SavingFields saving={saveStore.isPending}>
-        <label className="field">
-          <span>Name</span>
+        <Field label="Name">
           <input
             required
             value={name}
@@ -220,9 +220,8 @@ function NestedTrustStoreForm({
               if (!idEdited) setId(slugFromName(next));
             }}
           />
-        </label>
-        <label className="field">
-          <span>ID</span>
+        </Field>
+        <Field label="ID">
           <input
             required
             spellCheck={false}
@@ -233,14 +232,12 @@ function NestedTrustStoreForm({
               setId(e.target.value);
             }}
           />
-        </label>
+        </Field>
         <Toggle label="Include Mozilla roots" value={mozillaRoots} onChange={setMozillaRoots} />
-        <div className="field">
-          <div className="row">
-            <SettingLabel
-              label="Additional CA certificates (PEM)"
-              help="Paste one or more -----BEGIN CERTIFICATE----- blocks."
-            />
+        <Field
+          label="Additional CA certificates (PEM)"
+          help="Paste one or more -----BEGIN CERTIFICATE----- blocks."
+          action={
             <PemFileImportButton
               onStart={() => setError("")}
               onImport={(text) => {
@@ -250,7 +247,8 @@ function NestedTrustStoreForm({
                 if (isActive()) setError(mapWriteError(err).message);
               }}
             />
-          </div>
+          }
+        >
           <textarea
             aria-label="Additional CA certificates (PEM)"
             rows={6}
@@ -259,7 +257,7 @@ function NestedTrustStoreForm({
             value={pem}
             onChange={(e) => setPem(e.target.value)}
           />
-        </div>
+        </Field>
       </SavingFields>
       <div className="live-conflict-actions">
         <button type="button" className="action secondary" onClick={onCancel}>

@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, type MouseEvent as ReactMouseEvent } from "react";
 import type {
   EdgeView,
+  LogDetail,
   LookupClientState,
   ProxyProbeState,
   UpstreamHealthState,
 } from "@/api/types";
 import { escapeControl } from "@/lib/text";
+import type { AlertSeverity } from "../../console/primitives";
 import { fmt } from "../../console/routes";
 
 function trimDashes(value: string): string {
@@ -260,4 +262,52 @@ export function sameStringList(a: readonly string[], b: readonly string[]): bool
 export function strField(obj: Record<string, unknown>, key: string): string | undefined {
   const v = obj[key];
   return typeof v === "string" && v.length > 0 ? v : undefined;
+}
+
+/** A field that holds a finite number; undefined when it holds something else. */
+export function numField(obj: Record<string, unknown>, key: string): number | undefined {
+  const v = obj[key];
+  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+}
+
+/** The nonempty texts of a field that holds a list. */
+export function strArrayField(obj: Record<string, unknown>, key: string): string[] {
+  const v = obj[key];
+  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
+}
+
+export function asSeverity(severity: string): AlertSeverity {
+  if (severity === "critical" || severity === "warning" || severity === "info") return severity;
+  return "info";
+}
+
+/** An instant as the query log's filters write it, without milliseconds when there are none. */
+export function toQueryInstant(ms: number): string {
+  return new Date(ms).toISOString().replace(/\.000Z$/, "Z");
+}
+
+/** What the controller knew of a client when a query or alert was recorded, on one line. */
+export function deviceContextLine(ctx: NonNullable<LogDetail["device_context"]>): string {
+  return escapeControl(
+    [
+      ctx.name ?? ctx.mac,
+      ctx.network,
+      ctx.essid ?? ctx.port_name,
+      typeof ctx.location === "string" ? ctx.location : null,
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  );
+}
+
+export interface PresetRef {
+  id: string;
+  params: Record<string, unknown>;
+}
+
+export function parsePresetRef(raw: unknown): PresetRef | null {
+  const rec = asRecord(raw);
+  const id = asString(rec.id);
+  if (!id) return null;
+  return { id, params: asRecord(rec.params) };
 }

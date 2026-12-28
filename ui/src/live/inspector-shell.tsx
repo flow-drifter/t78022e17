@@ -8,7 +8,15 @@ import { TitleEditor } from "../../console/title-editor";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
-export type Rename = Readonly<{ id: string; name: string; save: (name: string) => Promise<unknown> }>;
+export type Rename = Readonly<{
+  id: string;
+  name: string;
+  save: (name: string) => Promise<unknown>;
+  /** `save` only queues the new name and has said so. */
+  queued?: boolean;
+  /** Why it can't be renamed at the moment. */
+  refusal?: string;
+}>;
 
 /** Renames one object. Only the name changes, on whatever Core has saved by then. */
 export function useRenameEntity(kind: EntityKind, id: string): Rename["save"] {
@@ -25,7 +33,7 @@ function RenameTitle({ title, rename }: Readonly<{ title: string; rename: Rename
   return (
     <TitleEditor
       saved={rename.name}
-      refusal={() => (hasDraft() ? "Save or cancel your changes first." : undefined)}
+      refusal={() => rename.refusal ?? (hasDraft() ? "Save or cancel your changes first." : undefined)}
       rename={async (name) => {
         if (name === rename.name) return;
         try {
@@ -33,7 +41,7 @@ function RenameTitle({ title, rename }: Readonly<{ title: string; rename: Rename
         } catch (e) {
           throw new Error(mapWriteError(e).message, { cause: e });
         }
-        notify(`Renamed to ${escapeControl(name)}`);
+        if (!rename.queued) notify(`Renamed to ${escapeControl(name)}`);
       }}
     >
       {title}

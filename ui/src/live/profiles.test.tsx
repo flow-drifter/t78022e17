@@ -145,6 +145,7 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     expect(onTrial).toHaveAttribute("aria-disabled", "true");
     fireEvent.keyDown(onTrial, { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: "Move Extra blocks up" }));
+    expect(screen.getByRole("button", { name: "Move Extra blocks down" })).toHaveFocus();
 
     // Assign forward zone.
     fireEvent.click(await screen.findByRole("combobox", { name: "Forward zones" }));
@@ -155,7 +156,9 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     // configure per-profile scope, and set before_answer_budget_ms.
     await pickChoice("Add lookup provider", "Quad9 Threat");
     await pickChoice("Add lookup provider", "Cloudflare Security");
+    expect(screen.getByRole("button", { name: "Remove Cloudflare Security" })).toHaveFocus();
     fireEvent.click(screen.getByRole("button", { name: "Move Cloudflare Security up" }));
+    expect(screen.getByRole("button", { name: "Move Cloudflare Security down" })).toHaveFocus();
     await pickChoice("Phase for Quad9 Threat", "After answering");
     await pickChoice("Cloudflare Security include only bundles", "Watch scope");
     fireEvent.keyDown(screen.getByRole("option", { name: "Watch scope" }), { key: "Escape" });
@@ -271,6 +274,68 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     expect(putCalls[1]?.body.query_log).toBeUndefined();
     expect(putCalls[1]?.body.block_response).toEqual({ type: "nxdomain", ttl: 45 });
     reloaded.unmount();
+  });
+
+  it("shows and resets the block response and its lifetime on their own", async () => {
+    let stored: Record<string, unknown> = {
+      id: "kids",
+      name: "Kids",
+      dns_name: "kids",
+      colour: "orange",
+      upstream_group: "g-cf",
+      block_response: { type: "nxdomain", ttl: 45 },
+    };
+    const sent: Record<string, unknown>[] = [];
+    mockApi([
+      { method: "GET", path: "/profiles", pure: true, body: () => ({ items: [mergeEffective(stored)], next_cursor: null }) },
+      {
+        method: "GET",
+        path: "/profiles/kids/resolved",
+        pure: true,
+        body: () => ({ stored, effective: mergeEffective(stored), inherited: DEFAULT_INHERITED, revision: `rev-${sent.length}` }),
+      },
+      {
+        method: "PUT",
+        path: "/profiles/kids",
+        refuses: true,
+        body: (c: Call) => {
+          stored = c.body as Record<string, unknown>;
+          sent.push(stored);
+          return { ok: true };
+        },
+      },
+    ]);
+    renderLive("/profiles/kids/settings");
+    const response = (status: string) => screen.findByRole("group", { name: `Block response · ${status}` });
+    const lifetime = (status: string) =>
+      screen.findByRole("group", { name: `Blocked reply lifetime (seconds) · ${status}` });
+
+    await response("Overridden");
+    await lifetime("Overridden");
+
+    // Resetting the lifetime leaves the response.
+    fireEvent.click(screen.getByRole("button", { name: "Reset Blocked reply lifetime (seconds) to default" }));
+    await lifetime("Picket default");
+    await response("Overridden");
+    expect(screen.getByLabelText("Blocked reply lifetime (seconds)")).toHaveValue(10);
+    expect(screen.getByRole("combobox", { name: "Block response" })).toHaveTextContent("No such name (NXDOMAIN)");
+
+    // Resetting the response leaves the lifetime.
+    fireEvent.change(screen.getByLabelText("Blocked reply lifetime (seconds)"), { target: { value: "60" } });
+    fireEvent.click(screen.getByRole("button", { name: "Reset Block response to default" }));
+    await response("Picket default");
+    await lifetime("Overridden");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]?.block_response).toEqual({ type: "null_ip", ttl: 60 });
+
+    // With both reset the profile inherits the whole again.
+    await waitFor(() => expect(screen.getByRole("group", { name: "Block response · Picket default" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Reset Blocked reply lifetime (seconds) to default" }));
+    await lifetime("Picket default");
+    fireEvent.click(await screen.findByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]?.block_response).toBeUndefined();
   });
 
   it("duplicates a profile with a fresh unique ID, preserving overrides and relationships without mutating the source", async () => {

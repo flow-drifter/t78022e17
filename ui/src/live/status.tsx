@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
-  ArrowUpRight,
   Bell,
   Cpu,
   HardDrive,
@@ -33,7 +32,7 @@ import { summarizeBackgroundQueues, type BackgroundQueuesSummary } from "@/featu
 import { formatBytes, formatSeconds, humanize } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
 import { ChartBars } from "../../console/charts";
-import { FactList, Note, SettingLabel, State, type FactRow } from "../../console/primitives";
+import { HeaderLink, FactList, Note, SettingLabel, State, type FactRow } from "../../console/primitives";
 import { CorePerformance } from "../../console/resource-charts";
 import { fmt, type Go } from "../../console/routes";
 import {
@@ -59,11 +58,8 @@ import { PartialResultsNote, RangeErrorNote } from "./time-range";
 const loadingValue = <Loading layout="text">Loading…</Loading>;
 
 function LiveAlertLink({ id, title, go }: Readonly<{ id: number | string; title?: string; go: Go }>) {
-  return (
-    <a className="text-link" title={title ? escapeControl(title) : undefined} {...go.link("alerts", String(id))}>
-      Open alert <ArrowUpRight aria-hidden size={14} />
-    </a>
-  );
+  const link = { ...go.link("alerts", String(id)), title: title ? escapeControl(title) : undefined };
+  return <HeaderLink label="Open alert" link={link} />;
 }
 
 function edgeDisplayName(edges: readonly EdgeView[], edgeId: string | null | undefined): string {

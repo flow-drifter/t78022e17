@@ -1,5 +1,4 @@
 import {
-  ArrowUpRight,
   FileCheck,
   Globe,
   Network,
@@ -10,27 +9,25 @@ import {
 import type { Alert, AlertKindView, EdgeView } from "@/api/types";
 import { displayText } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
-import { FactList, LinkRow, Note, Section, type FactRow } from "../../console/primitives";
+import { FactList, type FactRow, HeaderLink, LinkRow, Note, Section } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import {
   AlertGatewayRow,
-  asRecord,
   boolVal,
   formatAlertEdgeName,
   formatZoneDisplay,
-  numVal,
   objArray,
   ResolutionHint,
-  strArray,
   strVal,
   VerifiedEntityRow,
 } from "./alert-findings";
+import { asRecord, numField, strArrayField } from "./helpers";
 
 function formatServerSummary(server: Record<string, unknown>): string {
   const upstream = strVal(server, "upstream");
   const ip = strVal(server, "ip");
-  const port = numVal(server, "port");
+  const port = numField(server, "port");
   const tlsHost = strVal(server, "tls_host");
   const route = strVal(server, "route");
   const parts: string[] = [];
@@ -117,7 +114,7 @@ export function DnssecBogusDetailsBlock({
 }>) {
   const d = asRecord(alert.details);
   const zone = strVal(d, "zone");
-  const ede = numVal(d, "ede");
+  const ede = numField(d, "ede");
   const edeText = strVal(d, "ede_text");
   const proof = strVal(d, "proof");
   const check = strVal(d, "check");
@@ -143,7 +140,7 @@ export function DnssecBogusDetailsBlock({
   return (
     <Section title="DNSSEC validation details">
       <FactList rows={facts} />
-      <BogusNamesList names={names} leftOut={numVal(d, "names_left_out") ?? 0} flagged={flagged} />
+      <BogusNamesList names={names} leftOut={numField(d, "names_left_out") ?? 0} flagged={flagged} />
       <ServerList title="Validator servers" servers={answeredBy} />
       {validatorGroup && (
         <VerifiedEntityRow
@@ -169,7 +166,7 @@ export function DnssecBogusDetailsBlock({
 
 function formatAnswerSide(side: Record<string, unknown>): string | undefined {
   const rcode = strVal(side, "rcode");
-  const addrs = strArray(side, "addresses");
+  const addrs = strArrayField(side, "addresses");
   const rawEde = side.ede;
   const edes = Array.isArray(rawEde)
     ? rawEde.filter((x): x is number => typeof x === "number" && Number.isFinite(x))
@@ -261,7 +258,7 @@ export function DnssecUnavailableSection({
   go: Go;
 }>) {
   const d = asRecord(alert.details);
-  const waiting = numVal(d, "waiting");
+  const waiting = numField(d, "waiting");
   const group = strVal(d, "group");
   const hint = strVal(d, "hint");
   const members = objArray(d, "members");
@@ -280,9 +277,7 @@ export function DnssecUnavailableSection({
       <Section
         title="DNSSEC validation stalled"
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", group ?? "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", group ?? "")} label="View logs" />
         }
       >
         <FactList rows={facts} />
@@ -336,7 +331,7 @@ function ConflictItem({
   const message = strVal(conflict, "message");
   const upstream = strVal(conflict, "upstream");
   const fwdUpstream = strVal(conflict, "forwarding_upstream");
-  const fwdGroups = strArray(conflict, "forwarding_groups");
+  const fwdGroups = strArrayField(conflict, "forwarding_groups");
   const zone = strVal(conflict, "zone");
   const detail = strVal(conflict, "detail");
   const zoneDisplay = formatZoneDisplay(zone, flagged);
@@ -388,9 +383,7 @@ export function CrosscheckPausedSection({
       <Section
         title="Independent DNS checks paused"
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", group ?? "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", group ?? "")} label="View logs" />
         }
       >
         <FactList rows={facts} />
@@ -471,9 +464,7 @@ export function ProxyUnreachableSection({
       <Section
         title={isEdge ? "Gateway cannot reach proxy" : "Core cannot reach proxy"}
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", proxyId || edgeId || "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", proxyId || edgeId || "")} label="View logs" />
         }
       >
         <FactList rows={facts} />
@@ -546,9 +537,7 @@ export function LanCaListenerAlertSection({
       <Section
         title="LAN CA listener certificates"
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", edgeId ?? "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", edgeId ?? "")} label="View logs" />
         }
       >
         <FactList rows={facts} />
@@ -629,9 +618,7 @@ export function TrustStoreExpirySection({
       <Section
         title={isExpired ? "Trust store certificate expired" : "Trust store certificate expires soon"}
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", storeId ?? "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", storeId ?? "")} label="View logs" />
         }
       >
         <FactList rows={facts} />

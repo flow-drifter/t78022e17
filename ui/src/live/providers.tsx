@@ -1,8 +1,6 @@
 import { type Dispatch, type ReactNode, type SetStateAction, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
-  ArrowLeft,
-  ArrowRight,
   ChevronDown,
   FolderGit2,
   Plus,
@@ -83,9 +81,10 @@ import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectT
 import { CursorPagination, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
-import { ListCount, Loading } from "./loading";
+import { Loading } from "./loading";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
 import { allRulesText, bareNamesText, IncludedFilesNote, NothingForDnsNote } from "./feed-history";
+import { Field } from "./field";
 import {
   composeProviderSettingsSave,
   fetchProviderResolved,
@@ -128,10 +127,10 @@ import {
   type TriggerDraft,
 } from "./provider-trigger";
 import { asRecord } from "./helpers";
+import { ListPage, ListRow } from "./list-page";
 import { describeQueueActivity } from "./queue-activity";
 import { PageReadNote, ReadErrorNote } from "./read-note";
 import { EntityConflictBanner, LiveDeleteSection } from "./references";
-import { shouldSelectLiveRow } from "./resources";
 import { RecordRow, RecordTable } from "./record-table";
 import { mapWriteError } from "./write-feedback";
 
@@ -802,8 +801,7 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
           Re-enter any unsaved secret value.
         </Note>
       )}
-      <label className="field">
-        <span>Name</span>
+      <Field label="Name" error={fieldErrors.name}>
         <input
           value={name}
           maxLength={100}
@@ -813,14 +811,8 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
           }}
           placeholder="My feed source"
         />
-        {fieldErrors.name && (
-          <span className="field-error" role="alert">
-            {fieldErrors.name}
-          </span>
-        )}
-      </label>
-      <div className="field">
-        <span>Module</span>
+      </Field>
+      <Field label="Module">
         <Choice
           label="Module"
           value={moduleId}
@@ -841,7 +833,7 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
             setFieldErrors({});
           }}
         />
-      </div>
+      </Field>
       <ProviderSource
         provider={{ module: moduleId }}
         draft={source}
@@ -962,118 +954,112 @@ export function LiveProvidersPage({
         );
       });
 
-  let emptyMessage = <p className="log-empty">No feed providers configured.</p>;
-  if (reviewBlocked) {
-    emptyMessage = statusesQuery.isPending
-      ? <Loading layout="list">Loading provider statuses…</Loading>
-      : <p className="log-empty">Provider statuses could not be loaded. Retry above to filter by review state.</p>;
-  }
+  const awaitingStatuses = reviewBlocked && statusesQuery.isPending;
+  const emptyMessage = reviewBlocked
+    ? "Provider statuses could not be loaded. Retry above to filter by review state."
+    : "No feed providers configured.";
 
   return (
-    <>
-      <PageReadNote query={providersQuery} severity="critical" title="Could not load feed providers" />
-      {!providersQuery.error && (
-        <PageReadNote
-          query={statusesQuery}
-          title={statusesQuery.data ? "Could not refresh provider status" : "Could not load provider status"}
-        />
-      )}
-      <div className="log-tools">
-        <ListSearch label="Search providers" value={search} onChange={(e) => onSearchChange(e.target.value)} />
-        <Choice
-          label="Filter providers"
-          value={stateFilter}
-          onChange={(v) => setStateFilter(v as "all" | "enabled" | "disabled" | "review")}
-          options={[
-            { value: "all", label: "All providers" },
-            { value: "enabled", label: "Enabled" },
-            { value: "disabled", label: "Disabled" },
-            {
-              value: "review",
-              label: totalPendingReview > 0 ? `Needs review (${fmt(totalPendingReview)})` : "Needs review",
-            },
-          ]}
-        />
-        <InstallPresetPanel
-          onInstalled={(outcome) => {
-            setPresetOutcome(outcome);
-            notify(presetInstallToastMessage(outcome));
-          }}
-        />
-        {!datasetReplaced && <CreateProviderPanel go={go} />}
-      </div>
-      {presetOutcome && (
-        <PresetInstallOutcomeBanner
-          outcome={presetOutcome}
-          go={go}
-          onDismiss={() => setPresetOutcome(null)}
-        />
-      )}
-      <div className="grid-scroll">
-        <table aria-label="Feed providers" className="grid providers">
-          <thead>
-            <tr>
-              <th>Provider</th>
-              <th className="col-secondary">Module</th>
-              <th className="col-status">Status</th>
-              <th className="col-secondary">Schedule</th>
-              <th className="col-secondary">Feeds</th>
-              <th className="col-time">Last check</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map((p) => {
-              const id = p.id ?? "";
-              const st = statuses.get(id);
-              const badge = providerStatusBadge(p, st, listStatusState);
-              const pendingCount = st?.pending_review ?? 0;
-              const skippedCount = skippedTotal(st?.skipped);
-              return (
-                <tr
-                  key={id}
-                  aria-selected={selectedId === id || undefined}
-                  onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(id);
-                  }}
-                >
-                  <td>
-                    <a className="row-link" {...rowLink(id)}>
-                      <FolderGit2 size={16} />
-                      <span>{escapeControl(p.name || id)}</span>
-                    </a>
-                  </td>
-                  <td className="col-secondary">{escapeControl(p.module ?? "—")}</td>
-                  <td>
-                    <State tone={badge.tone}>{badge.label}</State>
-                  </td>
-                  <td className="col-secondary">{triggerSummary(p)}</td>
-                  <td className="col-secondary">
-                    {st ? fmt(st.feeds.length) : "—"}
-                    {pendingCount > 0 && (
-                      <div>
-                        <State tone="blue">{fmt(pendingCount)} to review</State>
-                      </div>
-                    )}
-                    {skippedCount > 0 && (
-                      <div className="under">{fmt(skippedCount)} skipped</div>
-                    )}
-                  </td>
-                  <td>{st?.last_check ? relativeTime(st.last_check, undefined, { inline: true }) : "—"}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        {providersQuery.isPending && <Loading layout="list">Loading feed providers…</Loading>}
-        {!providersQuery.isPending && !providersQuery.error && visible.length === 0 && emptyMessage}
-      </div>
-      <footer className="live-pager">
-        <ListCount pending={providersQuery.isPending || (reviewBlocked && statusesQuery.isPending)}>
-          Showing {fmt(visible.length)} of {fmt(providers.length)}{" "}
-          {providers.length === 1 ? "provider" : "providers"}
-        </ListCount>
-      </footer>
-    </>
+    <ListPage
+      label="Feed providers"
+      className="providers"
+      tools={
+        <>
+          <ListSearch label="Search providers" value={search} onChange={(e) => onSearchChange(e.target.value)} />
+          <Choice
+            label="Filter providers"
+            value={stateFilter}
+            onChange={(v) => setStateFilter(v as "all" | "enabled" | "disabled" | "review")}
+            options={[
+              { value: "all", label: "All providers" },
+              { value: "enabled", label: "Enabled" },
+              { value: "disabled", label: "Disabled" },
+              {
+                value: "review",
+                label: totalPendingReview > 0 ? `Needs review (${fmt(totalPendingReview)})` : "Needs review",
+              },
+            ]}
+          />
+          <InstallPresetPanel
+            onInstalled={(outcome) => {
+              setPresetOutcome(outcome);
+              notify(presetInstallToastMessage(outcome));
+            }}
+          />
+          {!datasetReplaced && <CreateProviderPanel go={go} />}
+        </>
+      }
+      notes={
+        <>
+          <PageReadNote query={providersQuery} severity="critical" title="Could not load feed providers" />
+          {!providersQuery.error && (
+            <PageReadNote
+              query={statusesQuery}
+              title={statusesQuery.data ? "Could not refresh provider status" : "Could not load provider status"}
+            />
+          )}
+          {presetOutcome && (
+            <PresetInstallOutcomeBanner
+              outcome={presetOutcome}
+              go={go}
+              onDismiss={() => setPresetOutcome(null)}
+            />
+          )}
+        </>
+      }
+      columns={[
+        "Provider",
+        { name: "Module", className: "col-secondary" },
+        { name: "Status", className: "col-status" },
+        { name: "Schedule", className: "col-secondary" },
+        { name: "Feeds", className: "col-secondary" },
+        { name: "Last check", className: "col-time" },
+      ]}
+      query={{
+        isPending: providersQuery.isPending || (!providersQuery.error && awaitingStatuses),
+        error: providersQuery.error,
+      }}
+      loading={providersQuery.isPending ? "Loading feed providers…" : "Loading provider statuses…"}
+      empty={visible.length === 0 && emptyMessage}
+      count={`Showing ${fmt(visible.length)} of ${fmt(providers.length)} ${providers.length === 1 ? "provider" : "providers"}`}
+    >
+      {visible.map((p) => {
+        const id = p.id ?? "";
+        const st = statuses.get(id);
+        const badge = providerStatusBadge(p, st, listStatusState);
+        const pendingCount = st?.pending_review ?? 0;
+        const skippedCount = skippedTotal(st?.skipped);
+        return (
+          <ListRow
+            key={id}
+            id={id}
+            selected={selectedId === id}
+            link={rowLink(id)}
+            select={selectRow}
+            icon={FolderGit2}
+            name={escapeControl(p.name || id)}
+          >
+            <td className="col-secondary">{escapeControl(p.module ?? "—")}</td>
+            <td>
+              <State tone={badge.tone}>{badge.label}</State>
+            </td>
+            <td className="col-secondary">{triggerSummary(p)}</td>
+            <td className="col-secondary">
+              {st ? fmt(st.feeds.length) : "—"}
+              {pendingCount > 0 && (
+                <div>
+                  <State tone="blue">{fmt(pendingCount)} to review</State>
+                </div>
+              )}
+              {skippedCount > 0 && (
+                <div className="under">{fmt(skippedCount)} skipped</div>
+              )}
+            </td>
+            <td>{st?.last_check ? relativeTime(st.last_check, undefined, { inline: true }) : "—"}</td>
+          </ListRow>
+        );
+      })}
+    </ListPage>
   );
 }
 
@@ -1909,8 +1895,7 @@ function ProviderFilesBatchPanel({
           </div>
         ))}
       {offers("domains_as") && (
-        <div className="field">
-          <span>Domain matching</span>
+        <Field label="Domain matching">
           <Choice
             label="Domain matching for new feeds"
             value={formatChoices.domains_as ?? ""}
@@ -1920,11 +1905,10 @@ function ProviderFilesBatchPanel({
             ]}
             onChange={(v) => onFormatChoicesChange({ ...formatChoices, domains_as: (v || undefined) as DomainsAs | undefined })}
           />
-        </div>
+        </Field>
       )}
       {offers("bare_ips") && (
-        <div className="field">
-          <span>Lines with only an address</span>
+        <Field label="Lines with only an address">
           <Choice
             label="Lines with only an address in new feeds"
             value={formatChoices.bare_ips ?? ""}
@@ -1934,7 +1918,7 @@ function ProviderFilesBatchPanel({
             ]}
             onChange={(v) => onFormatChoicesChange({ ...formatChoices, bare_ips: (v || undefined) as BareIps | undefined })}
           />
-        </div>
+        </Field>
       )}
       {added.map((f) => {
         const preview = filePreview(f, resolvedFormatFor(f));
@@ -2067,46 +2051,29 @@ function ProviderSkippedFilesSection({
         <ReadErrorNote title="Could not load skipped files" error={skippedQuery.error} inCard={!skippedQuery.data} onRetry={() => void skippedQuery.refetch()} />
       )}
       {skippedQuery.isPending && <Loading>Loading skipped files…</Loading>}
-      {items.length > 0 && (
+      {(items.length > 0 || cursorStack.length > 0) && (
         <div className="check-history">
-          <ol>
-            {items.map((item) => {
-              const reason = skippedReasonBadge(item.reason);
-              return (
-                <li key={item.file}>
-                  <div className="row">
-                    <code>{escapeControl(item.file)}</code>
-                    <State tone={reason.tone}>{reason.label}</State>
-                  </div>
-                </li>
-              );
-            })}
-          </ol>
-        </div>
-      )}
-      {(cursorStack.length > 0 || skippedQuery.data?.next_cursor) && (
-        <div className="pager">
-          <button
-            type="button"
-            className="icon"
-            aria-label="Previous skipped files page"
-            disabled={cursorStack.length === 0}
-            onClick={() => setCursorStack((prev) => prev.slice(0, -1))}
-          >
-            <ArrowLeft size={15} />
-          </button>
-          <button
-            type="button"
-            className="icon"
-            aria-label="Next skipped files page"
-            disabled={!skippedQuery.data?.next_cursor}
-            onClick={() => {
-              const nextCursor = skippedQuery.data?.next_cursor;
-              if (nextCursor) setCursorStack((prev) => [...prev, nextCursor]);
-            }}
-          >
-            <ArrowRight size={15} />
-          </button>
+          {items.length > 0 && (
+            <ol>
+              {items.map((item) => {
+                const reason = skippedReasonBadge(item.reason);
+                return (
+                  <li key={item.file}>
+                    <div className="row">
+                      <code>{escapeControl(item.file)}</code>
+                      <State tone={reason.tone}>{reason.label}</State>
+                    </div>
+                  </li>
+                );
+              })}
+            </ol>
+          )}
+          <CursorPagination
+            noun="skipped files"
+            stack={cursorStack}
+            nextCursor={skippedQuery.data?.next_cursor}
+            onChange={setCursorStack}
+          />
         </div>
       )}
     </Section>
@@ -2758,8 +2725,7 @@ function ProviderFilesTab({
                 saving={applyFiles.isPending}
                 apply={handleSavePattern}
               >
-                <label className="field">
-                  <span>Inclusion pattern</span>
+                <Field label="Inclusion pattern">
                   <input
                     aria-label="Inclusion pattern"
                     value={effectivePattern}
@@ -2772,7 +2738,7 @@ function ProviderFilesTab({
                       }))
                     }
                   />
-                </label>
+                </Field>
               </InlineEdit>
             </>
           )}
@@ -3360,10 +3326,9 @@ function ProviderSettingsForm({
             onDetach={() => updateDraft((d) => ({ ...d, detached: true }))}
             onKeepPreset={() => updateDraft((d) => ({ ...d, detached: false }))}
           />
-          <label className="field">
-            <span>Name</span>
+          <Field label="Name">
             <input value={name} maxLength={100} onChange={(e) => updateDraft((d) => ({ ...d, name: e.target.value }))} />
-          </label>
+          </Field>
           <Toggle label="Enabled" value={enabled} onChange={(v) => updateDraft((d) => ({ ...d, enabled: v }))} />
           <ProviderSource
             provider={activeProvider}

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
 import { Dialog } from "@base-ui/react/dialog";
-import { ArrowUpRight, Eraser, FlaskConical, Globe, Plus, Radar, X } from "lucide-react";
+import { Eraser, FlaskConical, Globe, Plus, Radar, X } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useOpenAlerts } from "@/api/queries/alerts";
@@ -66,7 +66,9 @@ import {
 import { fmt, lowerLabel, names, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
-import { ListCount, Loading } from "./loading";
+import { Field } from "./field";
+import { ListPage, ListRow } from "./list-page";
+import { Loading } from "./loading";
 import { isLookupProviderSync } from "./dns-groups";
 import { lookupDnsRuleIds } from "./finder-index";
 import {
@@ -77,8 +79,8 @@ import {
   lookupStateLabel,
   lookupStateTone,
   omitKey,
-  shouldSelectLiveRow,
   useLatestAsync,
+  type PresetRef,
 } from "./helpers";
 import {
   LookupFormFields,
@@ -93,7 +95,6 @@ import {
   type HeaderDraft,
   type LookupChoiceQueryState,
   type LookupIntentDraft,
-  type LookupPresetRef,
 } from "./lookup-editor";
 import { useLiveSession } from "./provider";
 import { PageReadNote, ReadErrorNote } from "./read-note";
@@ -156,9 +157,7 @@ function LookupAlertBanner({ status, go }: Readonly<{ status: LookupProviderStat
       title={status.state === "active" ? "Open provider alerts" : info.title}
       action={
         primaryId != null ? (
-          <a className="text-link" {...go.link("alerts", String(primaryId))}>
-            Open alert <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("alerts", String(primaryId))} label="Open alert" />
         ) : undefined
       }
     >
@@ -954,7 +953,7 @@ function useDebouncedLookupPreview() {
 
 function applyPresetToIntent(
   prev: LookupIntentDraft,
-  nextPreset: LookupPresetRef | null,
+  nextPreset: PresetRef | null,
 ): LookupIntentDraft {
   const switchingPresetId = (prev.preset?.id ?? "") !== (nextPreset?.id ?? "");
   let nextStored = prev.stored;
@@ -1063,7 +1062,7 @@ function LookupSettingsForm({
     setDraftOverride((prev) => updater(prev ?? initialDraft));
   }
 
-  function handlePresetChange(nextPreset: LookupPresetRef | null, debounce = false) {
+  function handlePresetChange(nextPreset: PresetRef | null, debounce = false) {
     beginEditIfNeeded();
     const next = applyPresetToIntent(draft, nextPreset);
     setDraftOverride(next);
@@ -1162,23 +1161,14 @@ function LookupSettingsForm({
         draft={draft}
         saved={initialDraft}
         nameField={
-          <div className="field">
-            <label htmlFor="lookup-name">Name</label>
+          <Field label="Name" error={fieldErrors.name}>
             <input
-              id="lookup-name"
               aria-label="Name"
-              aria-invalid={fieldErrors.name ? true : undefined}
-              aria-describedby={fieldErrors.name ? "lookup-name-error" : undefined}
               required
               value={draft.name}
               onChange={(e) => mutateDraft((cur) => ({ ...cur, name: e.target.value }))}
             />
-            {fieldErrors.name && (
-              <span id="lookup-name-error" className="field-error" role="alert">
-                {fieldErrors.name}
-              </span>
-            )}
-          </div>
+          </Field>
         }
         effective={effective}
         isNew={false}
@@ -1288,7 +1278,7 @@ function NewLookupProviderDialog({
     );
   }
 
-  function handlePresetChange(nextPreset: LookupPresetRef | null, debounce = false) {
+  function handlePresetChange(nextPreset: PresetRef | null, debounce = false) {
     const next = applyPresetToIntent(draft, nextPreset);
     setDraft(next);
     clearErrors();
@@ -1359,13 +1349,9 @@ function NewLookupProviderDialog({
             </div>
             <form noValidate onSubmit={(e) => void handleSubmit(e)}>
               <SavingFields saving={saveProvider.isPending}>
-                <div className="field">
-                  <label htmlFor="new-lookup-name">Name</label>
+                <Field label="Name" error={fieldErrors.name}>
                   <input
-                    id="new-lookup-name"
                     aria-label="Name"
-                    aria-invalid={fieldErrors.name ? true : undefined}
-                    aria-describedby={fieldErrors.name ? "new-lookup-name-error" : undefined}
                     required
                     placeholder="e.g. Quad9 threat lookup"
                     value={draft.name}
@@ -1374,12 +1360,7 @@ function NewLookupProviderDialog({
                       setDraft((prev) => ({ ...prev, name: e.target.value }));
                     }}
                   />
-                  {fieldErrors.name && (
-                    <span id="new-lookup-name-error" className="field-error" role="alert">
-                      {fieldErrors.name}
-                    </span>
-                  )}
-                </div>
+                </Field>
                 <LookupFormFields
                   draft={draft}
                   effective={effective}
@@ -1594,73 +1575,67 @@ export function LiveLookupsPage({
 
   return (
     <>
-      <div className="log-tools">
-        <ListSearch
-          label={"Search " + lowerLabel(pages.lookups)}
-          value={search}
-          onChange={(e) => onSearchChange(e.target.value)}
-        />
-        <button type="button" className="action primary" onClick={() => setCreating(true)}>
-          <Plus size={14} /> New lookup provider
-        </button>
-      </div>
-      <PageReadNote query={providersQuery} severity="critical" title="Could not load lookup providers" />
-      {!providersQuery.error && (
-        <PageReadNote query={statusesQuery} title="Could not load lookup provider status" />
-      )}
-      <div className="grid-scroll">
-        <table aria-label="Lookup providers" className="grid lookups">
-          <thead>
-            <tr>
-              <th>Provider</th>
-              <th>Health</th>
-              <th className="col-secondary">Self-test</th>
-              <th className="col-secondary">Activity</th>
-              <th className="col-secondary">Module</th>
-              <th className="col-secondary">Category</th>
-              <th className="col-secondary">Preset</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map((p) => {
-              const id = p.id ?? "";
-              const presetId = asString(asRecord(p.preset).id);
-              const summary = statusByProvider.get(id);
-              return (
-                <tr
-                  key={id}
-                  aria-selected={selectedId === id || undefined}
-                  onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(id);
-                  }}
-                >
-                  <td>
-                    <a className="row-link" {...rowLink(id)}>
-                      <Radar size={16} />
-                      <span>{escapeControl(p.name || id)}</span>
-                    </a>
-                  </td>
-                  <td>{renderProviderHealthCell(summary, statusesQuery.isPending)}</td>
-                  <td className="col-secondary">{renderProviderSelfTestCell(summary, statusesQuery.isPending)}</td>
-                  <td className="col-secondary">{renderProviderActivityCell(summary, statusesQuery.isPending)}</td>
-                  <td className="col-secondary">{escapeControl(p.module ?? "—")}</td>
-                  <td className="col-secondary">{escapeControl(p.category ?? "—")}</td>
-                  <td className="col-secondary">{presetId ? escapeControl(presetId) : "Custom"}</td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        {providersQuery.isPending && <Loading layout="list">Loading lookup providers…</Loading>}
-        {!providersQuery.isPending && !providersQuery.error && visible.length === 0 && (
-          <p className="log-empty">
-            {providers.length > 0 ? "No matching lookup providers." : "No lookup providers configured."}
-          </p>
-        )}
-      </div>
-      <footer className="live-pager">
-        <ListCount pending={providersQuery.isPending}>{liveListCount(visible.length, providers.length, "provider", "providers")}</ListCount>
-      </footer>
+      <ListPage
+        label="Lookup providers"
+        className="lookups"
+        tools={
+          <>
+            <ListSearch
+              label={"Search " + lowerLabel(pages.lookups)}
+              value={search}
+              onChange={(e) => onSearchChange(e.target.value)}
+            />
+            <button type="button" className="action primary" onClick={() => setCreating(true)}>
+              <Plus size={14} /> New lookup provider
+            </button>
+          </>
+        }
+        notes={
+          <>
+            <PageReadNote query={providersQuery} severity="critical" title="Could not load lookup providers" />
+            {!providersQuery.error && (
+              <PageReadNote query={statusesQuery} title="Could not load lookup provider status" />
+            )}
+          </>
+        }
+        columns={[
+          "Provider",
+          "Health",
+          { name: "Self-test", className: "col-secondary" },
+          { name: "Activity", className: "col-secondary" },
+          { name: "Module", className: "col-secondary" },
+          { name: "Category", className: "col-secondary" },
+          { name: "Preset", className: "col-secondary" },
+        ]}
+        query={providersQuery}
+        loading="Loading lookup providers…"
+        empty={visible.length === 0 && (providers.length > 0 ? "No matching lookup providers." : "No lookup providers configured.")}
+        count={liveListCount(visible.length, providers.length, "provider", "providers")}
+      >
+        {visible.map((p) => {
+          const id = p.id ?? "";
+          const presetId = asString(asRecord(p.preset).id);
+          const summary = statusByProvider.get(id);
+          return (
+            <ListRow
+              key={id}
+              id={id}
+              selected={selectedId === id}
+              link={rowLink(id)}
+              select={selectRow}
+              icon={Radar}
+              name={escapeControl(p.name || id)}
+            >
+              <td>{renderProviderHealthCell(summary, statusesQuery.isPending)}</td>
+              <td className="col-secondary">{renderProviderSelfTestCell(summary, statusesQuery.isPending)}</td>
+              <td className="col-secondary">{renderProviderActivityCell(summary, statusesQuery.isPending)}</td>
+              <td className="col-secondary">{escapeControl(p.module ?? "—")}</td>
+              <td className="col-secondary">{escapeControl(p.category ?? "—")}</td>
+              <td className="col-secondary">{presetId ? escapeControl(presetId) : "Custom"}</td>
+            </ListRow>
+          );
+        })}
+      </ListPage>
       <NewLookupProviderDialog
         open={creating}
         onOpenChange={setCreating}

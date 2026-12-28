@@ -512,6 +512,7 @@ function DiagnosticsPagerFooter({
   go: Go;
 }>) {
   return (
+    // eslint-disable-next-line no-restricted-syntax -- its rows scroll with the live tail, which ListPage has no ref for
     <footer className="live-pager">
       <ListCount pending={initialLoading}>{pagerSummaryText(rowCount, hasNextPage)}</ListCount>
       {nextPageError ? (

@@ -23,6 +23,7 @@ import {
 } from "../../console/primitives";
 import type { Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
+import { Field } from "./field";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
@@ -724,8 +725,7 @@ function TempAllowDialogBody({
           },
         ]}
       />
-      <div className="field">
-        Duration
+      <Field label="Duration">
         <Choice
           label="Duration"
           value={effectiveDuration}
@@ -737,7 +737,7 @@ function TempAllowDialogBody({
             Limited to {formatAllowDurationLabel(maxDurationS)} by {escapeControl(limitingName)}.
           </small>
         )}
-      </div>
+      </Field>
       <label className="row">
         <input
           type="checkbox"

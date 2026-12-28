@@ -1,8 +1,6 @@
 import { escapeControl } from "@/lib/text";
 import type { Go } from "../../console/routes";
 
-export { shouldSelectLiveRow } from "./helpers";
-
 export function NotFoundPage({ path, go }: Readonly<{ path: string; go: Go }>) {
   return (
     <div className="live-scroll">

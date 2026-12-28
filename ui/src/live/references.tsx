@@ -11,7 +11,7 @@ import { useListPage } from "../../console/table";
 import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
 
-export { liveListCount as liveCountText, shouldSelectLiveRow } from "./helpers";
+export { liveListCount as liveCountText } from "./helpers";
 
 const KIND_PAGE: Record<RefEntityKind, Page> = {
   edge: "unifi",

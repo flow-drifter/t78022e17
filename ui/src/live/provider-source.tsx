@@ -7,6 +7,8 @@ import { LITERAL_HEADERS, schemedReference, schemedSecretOf } from "@/lib/secret
 import { ARCHIVE_FORMATS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { Choice, InheritedField, Note, Toggle, type Dependency } from "../../console/primitives";
+import { Field } from "./field";
+import { FieldError } from "./field-error";
 import { asRecord, asString, generateRuleUuidHex, omitKey } from "./helpers";
 import { ReadErrorNote } from "./read-note";
 import {
@@ -20,7 +22,7 @@ import {
 // Saved rows keep their original name as the ID through edits. A colon cannot occur
 // in an HTTP header name, so new rows have a separate set of keys.
 type Header = { id: string; name: string; value: string; scheme?: string; authorization?: boolean };
-type Field =
+type SourceField =
   | "url"
   | "owner"
   | "repo"
@@ -59,7 +61,7 @@ export interface MispDraft {
 }
 
 export interface SourceDraft {
-  config?: Partial<Record<Field, string>>;
+  config?: Partial<Record<SourceField, string>>;
   resetConfig?: readonly string[];
   misp?: MispDraft;
   pendingAuthScheme?: string;
@@ -142,13 +144,13 @@ function sameTypeSet(a: readonly string[], b: readonly string[]): boolean {
   return b.every((t) => setA.has(t));
 }
 
-function effectiveFieldValue(saved: Record<string, unknown>, draft: SourceDraft, key: Field): string {
+function effectiveFieldValue(saved: Record<string, unknown>, draft: SourceDraft, key: SourceField): string {
   if (draft.config?.[key] !== undefined) return draft.config[key].trim();
   const raw = saved[key];
   return typeof raw === "string" || typeof raw === "number" ? String(raw).trim() : "";
 }
 
-const REQUIRED_SOURCE_FIELDS: Record<string, readonly { key: Field; message: string }[]> = {
+const REQUIRED_SOURCE_FIELDS: Record<string, readonly { key: SourceField; message: string }[]> = {
   http: [{ key: "url", message: "Enter a download URL." }],
   misp: [{ key: "url", message: "Enter a MISP base URL." }],
   github: [
@@ -451,11 +453,12 @@ function MispFiltersSection({
           <span>{t}</span>
         </label>
       ))}
-      {(fieldErrors["config.types"] || selectedTypes.length === 0) && (
-        <span className="field-error" role="alert">
-          {fieldErrors["config.types"] ?? "Select at least one MISP attribute type."}
-        </span>
-      )}
+      <FieldError
+        message={
+          fieldErrors["config.types"] ??
+          (selectedTypes.length === 0 ? "Select at least one MISP attribute type." : undefined)
+        }
+      />
     </div>
   );
 
@@ -620,8 +623,7 @@ function ProviderHeadersSection({
           </button>
         </div>
       )}
-      <div className="field">
-        <span>Authorization header secret (optional)</span>
+      <Field label="Authorization header secret (optional)">
         <CredentialSelect
           label="Credential secret"
           schemeLabel="Authorization scheme"
@@ -638,7 +640,7 @@ function ProviderHeadersSection({
           }}
           onOpenNested={onOpenNested}
         />
-      </div>
+      </Field>
       {headers.map((row, i) =>
         row === auth ? null : (
           <CustomHeaderRow
@@ -697,8 +699,7 @@ function ProviderRouteSection({
           onRetry={() => void proxiesQuery.refetch()}
         />
       )}
-      <div className="field">
-        <span>Proxy</span>
+      <Field label="Proxy" error={fieldErrors.proxy ?? proxyProblem ?? undefined}>
         <Choice
           label="Proxy"
           value={proxy}
@@ -707,14 +708,8 @@ function ProviderRouteSection({
           create={onOpenNested ? { page: "proxies", coreRequired: true, open: onOpenNested } : undefined}
           onChange={(v) => onChangeRoute("proxy", v)}
         />
-        {(fieldErrors.proxy || proxyProblem) && (
-          <span className="field-error" role="alert">
-            {fieldErrors.proxy ?? proxyProblem}
-          </span>
-        )}
-      </div>
-      <div className="field">
-        <span>Trust store</span>
+      </Field>
+      <Field label="Trust store">
         <Choice
           label="Trust store"
           value={trust}
@@ -722,7 +717,7 @@ function ProviderRouteSection({
           create={onOpenNested ? { page: "stores", open: onOpenNested } : undefined}
           onChange={(v) => onChangeRoute("trust_store", v)}
         />
-      </div>
+      </Field>
     </>
   );
 }
@@ -769,10 +764,9 @@ function wrapMaybeInherited(
     );
   }
   return (
-    <div className="field">
-      <span>{label}</span>
+    <Field label={label}>
       {content}
-    </div>
+    </Field>
   );
 }
 
@@ -816,7 +810,7 @@ export function ProviderSource({
     onChange(nextDraft);
   }
 
-  function field(key: Field, fallback = "") {
+  function field(key: SourceField, fallback = "") {
     const info = fieldInheritanceInfo(key, inheritance, draft);
     const raw = info.resetInDraft ? info.baselineValue : saved[key];
     const initial = typeof raw === "number" || typeof raw === "string" ? String(raw) : fallback;
@@ -836,7 +830,7 @@ export function ProviderSource({
     };
   }
 
-  function renderTextField(key: Field, label: string, placeholder: string, fallback = "") {
+  function renderTextField(key: SourceField, label: string, placeholder: string, fallback = "") {
     const control = field(key, fallback);
     const err = fieldErrors[`config.${key}`];
     const inputEl = (
@@ -848,11 +842,7 @@ export function ProviderSource({
           onChange={(e) => control.onChange(e.target.value)}
           {...(key === "min_risk_score" ? { type: "number", min: 0, max: 10, step: "any" } : {})}
         />
-        {err && (
-          <span className="field-error" role="alert">
-            {err}
-          </span>
-        )}
+        <FieldError message={err} />
       </>
     );
     return wrapMaybeInherited(key, label, inheritance, draft, resetConfigKey, inputEl, "label");

@@ -18,13 +18,14 @@ import {
   Note,
   Panels,
   Section,
-  SettingLabel,
   editMark,
   type Dependency,
 } from "../../console/primitives";
 import { CREATE_ID, countLabel, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { InspectorShell } from "./inspector-shell";
-import { ListCount, Loading } from "./loading";
+import { Field } from "./field";
+import { ListPage, ListRow } from "./list-page";
+import { Loading } from "./loading";
 import { classifyLiveDnsGroups } from "./dns-groups";
 import { omitKey } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
@@ -36,7 +37,6 @@ import {
   LiveDeleteSection,
   LiveReferences,
   liveCountText,
-  shouldSelectLiveRow,
 } from "./references";
 import { mapWriteError, type WriteFeedback } from "./write-feedback";
 
@@ -128,71 +128,58 @@ export function LiveForwardZonesPage({
   }, [allZones, groupNameById, needle]);
 
   return (
-    <>
-      <div className="log-tools">
-        <ListSearch
-          label={"Search " + lowerLabel(pages.zones)}
-          placeholder="Filter forward zones by domain, ID, or group"
-          value={search}
-          onChange={(e) => onSearchChange(e.target.value)}
-        />
-        <a className="action primary" {...go.link("zones", CREATE_ID)}>
-          <Plus size={15} />
-          New forward zone
-        </a>
-      </div>
-      <PageReadNote query={zonesQuery} severity="critical" title="Could not load forward zones" />
-      <div className="grid-scroll">
-        <table aria-label="Forward zones" className="grid">
-          <thead>
-            <tr>
-              <th>Zone</th>
-              <th>Upstream group</th>
-              <th className="col-secondary">Fallback</th>
-              <th className="col-secondary">Profiles</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visible.map((z) => {
-              const id = z.id ?? "";
-              const groupId = z.group ?? "";
-              const groupLabel = groupId ? escapeControl(groupNameById.get(groupId) ?? groupId) : "—";
-              const fallback = zoneFallbackOf(z);
-              return (
-                <tr
-                  key={id}
-                  aria-selected={selectedId === id || undefined}
-                  onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(id);
-                  }}
-                >
-                  <td>
-                    <a className="row-link" {...rowLink(id)}>
-                      <Route size={16} />
-                      <span>{escapeControl(z.zone || id)}</span>
-                    </a>
-                  </td>
-                  <td>{groupLabel}</td>
-                  <td className="col-secondary">{termLabel(ZONE_FALLBACK, fallback)}</td>
-                  <td className="col-secondary">
-                    {formatZoneProfileCount(id, profilesQuery.data, profilesQuery.isPending, profilesQuery.isError)}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        {zonesQuery.isPending && <Loading layout="list">Loading forward zones…</Loading>}
-        {!zonesQuery.isPending && !zonesQuery.error && visible.length === 0 && (
-          <p className="log-empty">
-            {needle ? "No forward zones match this filter." : "No forward zones configured."}
-          </p>
-        )}
-      </div>
-      <footer className="live-pager">
-        <ListCount pending={zonesQuery.isPending}>{liveCountText(visible.length, allZones.length, "forward zone", "forward zones")}</ListCount>
-      </footer>
-    </>
+    <ListPage
+      label="Forward zones"
+      tools={
+        <>
+          <ListSearch
+            label={"Search " + lowerLabel(pages.zones)}
+            placeholder="Filter forward zones by domain, ID, or group"
+            value={search}
+            onChange={(e) => onSearchChange(e.target.value)}
+          />
+          <a className="action primary" {...go.link("zones", CREATE_ID)}>
+            <Plus size={15} />
+            New forward zone
+          </a>
+        </>
+      }
+      notes={<PageReadNote query={zonesQuery} severity="critical" title="Could not load forward zones" />}
+      columns={[
+        "Zone",
+        "Upstream group",
+        { name: "Fallback", className: "col-secondary" },
+        { name: "Profiles", className: "col-secondary" },
+      ]}
+      query={zonesQuery}
+      loading="Loading forward zones…"
+      empty={visible.length === 0 && (needle ? "No forward zones match this filter." : "No forward zones configured.")}
+      count={liveCountText(visible.length, allZones.length, "forward zone", "forward zones")}
+    >
+      {visible.map((z) => {
+        const id = z.id ?? "";
+        const groupId = z.group ?? "";
+        const groupLabel = groupId ? escapeControl(groupNameById.get(groupId) ?? groupId) : "—";
+        const fallback = zoneFallbackOf(z);
+        return (
+          <ListRow
+            key={id}
+            id={id}
+            selected={selectedId === id}
+            link={rowLink(id)}
+            select={selectRow}
+            icon={Route}
+            name={escapeControl(z.zone || id)}
+          >
+            <td>{groupLabel}</td>
+            <td className="col-secondary">{termLabel(ZONE_FALLBACK, fallback)}</td>
+            <td className="col-secondary">
+              {formatZoneProfileCount(id, profilesQuery.data, profilesQuery.isPending, profilesQuery.isError)}
+            </td>
+          </ListRow>
+        );
+      })}
+    </ListPage>
   );
 }
 
@@ -451,14 +438,12 @@ function ForwardZoneForm({
         }
       >
         <Section title="Forward zone settings">
-          <div className="field">
-            <SettingLabel
-              label="DNS zone"
-              htmlFor="forward-zone-domain"
-              help="Lowercase DNS zone, such as home.arpa, localdomain, or 2.0.192.in-addr.arpa. Matches the zone and all subdomains; trailing dots are stripped."
-            />
+          <Field
+            label="DNS zone"
+            help="Lowercase DNS zone, such as home.arpa, localdomain, or 2.0.192.in-addr.arpa. Matches the zone and all subdomains; trailing dots are stripped."
+            error={fieldErrors.zone}
+          >
             <input
-              id="forward-zone-domain"
               aria-label="DNS zone"
               spellCheck={false}
               autoComplete="off"
@@ -470,22 +455,15 @@ function ForwardZoneForm({
                 patchDraft(isNew && !idEdited ? { zone: next, id: slugFromName(next) } : { zone: next });
               }}
             />
-            {fieldErrors.zone && (
-              <span className="field-error" role="alert">
-                {fieldErrors.zone}
-              </span>
-            )}
-          </div>
+          </Field>
 
           {isNew && (
-            <div className="field">
-              <SettingLabel
-                label="ID"
-                htmlFor="forward-zone-id"
-                help="Unique identifier for this forward zone (lowercase letters, digits, hyphens, or underscores)."
-              />
+            <Field
+              label="ID"
+              help="Unique identifier for this forward zone (lowercase letters, digits, hyphens, or underscores)."
+              error={fieldErrors.id}
+            >
               <input
-                id="forward-zone-id"
                 aria-label="ID"
                 spellCheck={false}
                 autoComplete="off"
@@ -496,19 +474,14 @@ function ForwardZoneForm({
                   patchDraft({ id: e.target.value });
                 }}
               />
-              {fieldErrors.id && (
-                <span className="field-error" role="alert">
-                  {fieldErrors.id}
-                </span>
-              )}
-            </div>
+            </Field>
           )}
 
-          <div className="field">
-            <SettingLabel
-              label="Upstream group"
-              help="The upstream group that answers queries for this zone. Both plain DNS and encrypted groups are accepted."
-            />
+          <Field
+            label="Upstream group"
+            help="The upstream group that answers queries for this zone. Both plain DNS and encrypted groups are accepted."
+            error={fieldErrors.group}
+          >
             {groupsQuery.isError && (
               <ReadErrorNote
                 title="Could not load upstream groups"
@@ -530,18 +503,12 @@ function ForwardZoneForm({
               }}
               onChange={(v) => patchDraft({ group: v })}
             />
-            {fieldErrors.group && (
-              <span className="field-error" role="alert">
-                {fieldErrors.group}
-              </span>
-            )}
-          </div>
+          </Field>
 
-          <div className="field">
-            <SettingLabel
-              label="While the group is down"
-              help="Choose whether queries fail with SERVFAIL or fall back to the profile's upstream group when every upstream in this zone's group is unreachable."
-            />
+          <Field
+            label="While the group is down"
+            help="Choose whether queries fail with SERVFAIL or fall back to the profile's upstream group when every upstream in this zone's group is unreachable."
+          >
             <Choice
               label="While the group is down"
               value={fallback}
@@ -552,7 +519,7 @@ function ForwardZoneForm({
               }}
             />
             <small className="field-description">{ZONE_FALLBACK[fallback]?.help}</small>
-          </div>
+          </Field>
 
           {fallback === "default" && (
             <Note severity="warning" title="Private names may reach the profile's usual upstreams">

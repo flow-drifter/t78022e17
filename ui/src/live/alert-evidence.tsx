@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient, type InfiniteData } from "@tanstack/react-query";
-import { ArrowUpRight, Download, FileText, SearchCheck } from "lucide-react";
+import { Download, FileText, SearchCheck } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { alertsOf, invalidateFresh, useUiEvent } from "@/api/events";
 import { client, download, isDownloadCancelled, saveBlob, unwrap } from "@/api/http";
@@ -38,18 +38,19 @@ import { displayValue, escapeControl } from "@/lib/text";
 import {
   ActionHint,
   FactList,
+  type FactRow,
+  HeaderLink,
   Note,
   QuickActions,
   Section,
   State,
   UnavailableAction,
-  type FactRow,
 } from "../../console/primitives";
 import { fmt, names, type Go, type SelectCopy } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { Loading } from "./loading";
 import { DecodedDnsMessage } from "./dns-message";
-import { asRecord, decisionTone, protocolLabel } from "./helpers";
+import { asRecord, decisionTone, numField, protocolLabel } from "./helpers";
 import {
   asResponseStage,
   checkProfileName,
@@ -173,11 +174,6 @@ function decodedBytesSize(base64: string): number {
 function strField(obj: Record<string, unknown>, key: string): string | undefined {
   const v = Object.hasOwn(obj, key) ? obj[key] : undefined;
   return typeof v === "string" && v.trim().length > 0 ? v : undefined;
-}
-
-function numField(obj: Record<string, unknown>, key: string): number | undefined {
-  const v = Object.hasOwn(obj, key) ? obj[key] : undefined;
-  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }
 
 function formatRetainedAssignment(selected?: string | null, refusal?: string | null): string {
@@ -1199,9 +1195,7 @@ function EvidenceCopyDetails({
       )}
       {logStatus === "available" && (
         <p>
-          <a className="text-link" {...go.link("queries", item.id)}>
-            Open original query record <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("queries", item.id)} label="Open original query record" />
         </p>
       )}
       <p>{displayText(reasonSentence, flagged)}</p>

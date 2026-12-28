@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowUpRight, Clock3, FlaskConical } from "lucide-react";
+import { Clock3, FlaskConical } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { useEntities, useProfileResolved } from "@/api/queries/entities";
 import {
@@ -19,6 +19,7 @@ import { timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
 import { Loading } from "./loading";
 import { bundleAcceptsFormat } from "./download-url";
+import { Field } from "./field";
 import { profileChoice } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
@@ -141,8 +142,7 @@ export function LiveStartTrial({
       <div className="section-title">
         <h3>{escapeControl(feed.name || feed.id)}</h3>
       </div>
-      <div className="field">
-        <span>Profile</span>
+      <Field label="Profile">
         <Choice
           label="Profile"
           value={profileId}
@@ -155,7 +155,7 @@ export function LiveStartTrial({
             setPinnedRevision(undefined);
           }}
         />
-      </div>
+      </Field>
       {resolvedQuery.error && (
         <Note severity="warning" title="Could not read profile revision">
           <p>{errorMessage(resolvedQuery.error)}</p>
@@ -272,9 +272,7 @@ function TrialActionControls({
 
   return (
     <div className="trial-actions">
-      <a className="text-link" {...go.link("queries", undefined, undefined, undefined, undefined, matchFilters)}>
-        View matches <ArrowUpRight size={14} />
-      </a>
+      <HeaderLink link={go.link("queries", undefined, undefined, undefined, undefined, matchFilters)} label="View matches" />
       {bundle.trial_profile === profile.id && targets.length > 0 ? (
         <PanelAction
           label="Enforce"
@@ -287,8 +285,7 @@ function TrialActionControls({
           <div className="section-title">
             <h3>{bundleLabel}</h3>
           </div>
-          <div className="field">
-            <span>Block bundle</span>
+          <Field label="Block bundle">
             <Choice
               label="Block bundle"
               value={destination}
@@ -298,7 +295,7 @@ function TrialActionControls({
                 ...targets.map((b) => ({ value: b.id ?? "", label: escapeControl(b.name || b.id || "") })),
               ]}
             />
-          </div>
+          </Field>
           {chosenTarget ? (
             <>
               <p>

@@ -1,6 +1,5 @@
 import { useState, type ReactNode } from "react";
 import {
-  ArrowUpRight,
   FolderGit2,
   KeyRound,
   Layers,
@@ -22,13 +21,23 @@ import { formatBytes } from "@/lib/format";
 import { isIpAddress } from "@/lib/ip";
 import { UPDATE_GATE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { FactList, LinkRow, Note, QuickActions, Section, State, type FactRow } from "../../console/primitives";
+import {
+  FactList,
+  type FactRow,
+  HeaderLink,
+  LinkRow,
+  Note,
+  QuickActions,
+  Section,
+  State,
+} from "../../console/primitives";
 import { fmt, type Go, type Page } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { Loading } from "./loading";
 import { BundleCancellations, CAUSES } from "./alert-cancellations";
 import { PublicSuffixGuardrail } from "./alert-public-suffixes";
 import { FeedPendingReviewActions, FeedPendingUpdateBanner, TypeChangeSummaryList } from "./feed-history";
+import { asRecord, numField, strArrayField } from "./helpers";
 import {
   LivePermanentRule,
   type PermanentRuleLogContext,
@@ -46,28 +55,14 @@ const POLICY_OPTION_LABELS: Record<string, string> = {
 
 const MAX_DISPLAY_SAMPLES = 10;
 
-export function asRecord(v: unknown): Record<string, unknown> {
-  return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : {};
-}
-
 export function strVal(obj: Record<string, unknown>, key: string): string | undefined {
   const v = obj[key];
   return typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined;
 }
 
-export function numVal(obj: Record<string, unknown>, key: string): number | undefined {
-  const v = obj[key];
-  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
-}
-
 export function boolVal(obj: Record<string, unknown>, key: string): boolean | undefined {
   const v = obj[key];
   return typeof v === "boolean" ? v : undefined;
-}
-
-export function strArray(obj: Record<string, unknown>, key: string): string[] {
-  const v = obj[key];
-  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
 }
 
 export function objArray(obj: Record<string, unknown>, key: string): Record<string, unknown>[] {
@@ -350,7 +345,7 @@ export function FeedHeldAlertSection({
   const d = asRecord(alert.details);
   const feedId = alert.feed ?? strVal(d, "feed");
   const recordedPending = parsePendingUpdate(d.pending_update);
-  const runId = numVal(d, "run") ?? recordedPending?.run;
+  const runId = numField(d, "run") ?? recordedPending?.run;
   const recordedStatus = strVal(d, "status") ?? recordedPending?.status;
   const recordedGate = strVal(d, "gate") ?? recordedPending?.gate ?? undefined;
   const recordedReason = strVal(d, "reason") ?? recordedPending?.reason ?? undefined;
@@ -397,9 +392,7 @@ export function FeedHeldAlertSection({
       <Section
         title={sectionTitle}
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", feedId ?? "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", feedId ?? "")} label="View logs" />
         }
       >
         <FactList rows={facts} />
@@ -435,7 +428,7 @@ export function FeedHeldAlertSection({
 }
 
 function policyDropSampleText(sample: Record<string, unknown>, flagged: ReadonlySet<string>): string {
-  const line = numVal(sample, "line") ?? numVal(sample, "line_no");
+  const line = numField(sample, "line") ?? numField(sample, "line_no");
   const option = strVal(sample, "option");
   const raw = strVal(sample, "text") ?? strVal(sample, "rule") ?? strVal(sample, "raw");
   const parts: string[] = [];
@@ -475,7 +468,7 @@ export function FeedRulesDroppedSection({
 }>) {
   const d = asRecord(alert.details);
   const feedId = alert.feed ?? strVal(d, "feed");
-  const runId = numVal(d, "run");
+  const runId = numField(d, "run");
   const byOption = asRecord(d.new_by_option);
   const optionEntries = Object.entries(byOption).filter(([, v]) => typeof v === "number" && v > 0);
   const samples = formatRuleSampleItems(d.samples, flagged);
@@ -492,9 +485,7 @@ export function FeedRulesDroppedSection({
       <Section
         title="Rules dropped by feed policy"
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", feedId ?? "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", feedId ?? "")} label="View logs" />
         }
       >
         <FactList rows={facts} />
@@ -538,8 +529,8 @@ export function FeedRedirectAddedSection({
 }>) {
   const d = asRecord(alert.details);
   const feedId = alert.feed ?? strVal(d, "feed");
-  const runId = numVal(d, "run");
-  const added = numVal(d, "added");
+  const runId = numField(d, "run");
+  const added = numField(d, "added");
   const samples = formatRuleSampleItems(d.samples, flagged);
 
   const facts: FactRow[] = [];
@@ -552,9 +543,7 @@ export function FeedRedirectAddedSection({
       <Section
         title="Redirect rules added to feed"
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", feedId ?? "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", feedId ?? "")} label="View logs" />
         }
       >
         <FactList rows={facts} />
@@ -630,7 +619,7 @@ export function BroadRuleSection({
   const feedId = alert.feed ?? strVal(d, "feed");
   const scope = broadScopeLabel(strVal(d, "scope"));
   const rule = strVal(d, "rule");
-  const line = numVal(d, "line");
+  const line = numField(d, "line");
   const note = strVal(d, "note");
   const isAllow = alert.kind === "broad_allow";
 
@@ -647,9 +636,7 @@ export function BroadRuleSection({
       <Section
         title={isAllow ? "Broad allow rule" : "Broad block rule"}
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", bundleId || feedId || "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", bundleId || feedId || "")} label="View logs" />
         }
       >
         <FactList rows={facts} />
@@ -677,7 +664,7 @@ export function UiAuthFailuresSection({
 }>) {
   const d = asRecord(alert.details);
   const ip = strVal(d, "ip");
-  const failures = numVal(d, "failures");
+  const failures = numField(d, "failures");
   const windowLabel = strVal(d, "window");
 
   const facts: FactRow[] = [];
@@ -691,9 +678,7 @@ export function UiAuthFailuresSection({
       <Section
         title="Repeated UI sign-in failures"
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", ip ?? "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", ip ?? "")} label="View logs" />
         }
       >
         <FactList rows={facts} />
@@ -744,9 +729,7 @@ export function EdgeKeyMismatchSection({
       <Section
         title="Gateway key mismatch"
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", edgeId ?? claimedName ?? "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", edgeId ?? claimedName ?? "")} label="View logs" />
         }
       >
         <FactList rows={facts} />
@@ -778,8 +761,8 @@ export function UpstreamInvalidSpikeSection({
 }>) {
   const d = asRecord(alert.details);
   const edgeId = alert.edge ?? strVal(d, "edge");
-  const invalid = numVal(d, "invalid");
-  const misses = numVal(d, "misses");
+  const invalid = numField(d, "invalid");
+  const misses = numField(d, "misses");
 
   const facts: FactRow[] = [];
   if (edgeId) facts.push({ label: "Gateway", value: formatAlertEdgeName(edges, edgeId) });
@@ -794,9 +777,7 @@ export function UpstreamInvalidSpikeSection({
       <Section
         title="Invalid upstream answers spike"
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", edgeId ?? "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", edgeId ?? "")} label="View logs" />
         }
       >
         <FactList rows={facts} />
@@ -821,11 +802,11 @@ function buildTransitionFacts(
   isFalseAllow: boolean,
 ): FactRow[] {
   const countKey = isFalseAllow ? "false_allows" : "false_blocks";
-  const findingCount = numVal(d, countKey);
-  const checked = numVal(d, "checked");
-  const determined = numVal(d, "determined");
-  const indeterminate = numVal(d, "indeterminate");
-  const notKept = numVal(d, "not_kept");
+  const findingCount = numField(d, countKey);
+  const checked = numField(d, "checked");
+  const determined = numField(d, "determined");
+  const indeterminate = numField(d, "indeterminate");
+  const notKept = numField(d, "not_kept");
   const facts: FactRow[] = [];
   if (edgeId) facts.push({ label: "Gateway", value: formatAlertEdgeName(edges, edgeId) });
   if (findingCount !== undefined) {
@@ -869,7 +850,7 @@ export function TransitionFindingSection({
   const d = asRecord(alert.details);
   const edgeId = alert.edge ?? strVal(d, "edge");
   const isFalseAllow = alert.kind === "transition_false_allow";
-  const leftovers = strArray(d, "leftover_revisions");
+  const leftovers = strArrayField(d, "leftover_revisions");
   const facts = [...buildTransitionFacts(d, edgeId, edges, isFalseAllow), ...buildTransitionWindowFacts(d)];
 
   return (
@@ -877,9 +858,7 @@ export function TransitionFindingSection({
       <Section
         title={isFalseAllow ? "False allows during activation transition" : "False blocks during activation transition"}
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", edgeId ?? "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", edgeId ?? "")} label="View logs" />
         }
       >
         <FactList rows={facts} />
@@ -908,8 +887,8 @@ function buildFeedAddedFacts(
   const file = strVal(d, "file");
   if (file) facts.push({ label: "File", value: <code>{escapeControl(file)}</code> });
   if (isLimitReached) {
-    const feedsInUse = numVal(d, "feeds");
-    const limit = numVal(d, "limit");
+    const feedsInUse = numField(d, "feeds");
+    const limit = numField(d, "limit");
     if (feedsInUse !== undefined && limit !== undefined) {
       facts.push({ label: "Feeds in use", value: `${fmt(feedsInUse)} of ${fmt(limit)}` });
     }
@@ -984,8 +963,8 @@ export function FeedAddedSection({
   const providerId = alert.feed_provider ?? strVal(d, "provider");
   const feedId = alert.feed ?? strVal(d, "feed");
   const guidance = strVal(d, "guidance");
-  const skippedFiles = isLimitReached ? strArray(d, "files") : strArray(d, "skipped");
-  const skippedTotal = isLimitReached ? numVal(d, "skipped") : numVal(d, "count");
+  const skippedFiles = isLimitReached ? strArrayField(d, "files") : strArrayField(d, "skipped");
+  const skippedTotal = isLimitReached ? numField(d, "skipped") : numField(d, "count");
   const hasSkipped = skippedTotal !== undefined || skippedFiles.length > 0;
   const facts = buildFeedAddedFacts(d, isLimitReached, skippedTotal, skippedFiles.length);
   const sectionTitle = feedAddedHeading(isLimitReached, hasSkipped);
@@ -995,9 +974,7 @@ export function FeedAddedSection({
       <Section
         title={sectionTitle}
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", providerId || feedId || "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", providerId || feedId || "")} label="View logs" />
         }
       >
         <FactList rows={facts} />
@@ -1065,9 +1042,7 @@ export function BundleBuildFailedSection({
       <Section
         title="Bundle build failure"
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", bundleId ?? "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", bundleId ?? "")} label="View logs" />
         }
       >
         <FactList rows={facts} />
@@ -1170,9 +1145,9 @@ export function SafetyFindingSection({
   const pair = strVal(d, "pair");
   const feedId = isAllowOverride ? alert.feed ?? strVal(d, "feed") : alert.feed ?? pair;
   const blockBundleId = isAllowOverride ? alert.bundle ?? pair : alert.bundle;
-  const newCount = numVal(d, "new");
-  const openFindings = numVal(d, "open_findings");
-  const sample = strArray(d, "sample");
+  const newCount = numField(d, "new");
+  const openFindings = numField(d, "open_findings");
+  const sample = strArrayField(d, "sample");
   const sectionTitle = isAllowOverride ? "Allow bundle overrides block rules" : "Safety check finding";
   const byBundleMeta = isAllowOverride ? "Allow bundle" : "Reference bundle";
   const facts = buildSafetyFindingFacts({ isAllowOverride, byBundle, feedId, blockBundleId, newCount, openFindings });
@@ -1182,9 +1157,7 @@ export function SafetyFindingSection({
       <Section
         title={sectionTitle}
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", feedId || byBundle || "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", feedId || byBundle || "")} label="View logs" />
         }
       >
         <FactList rows={facts} />
@@ -1256,8 +1229,8 @@ export function SafetyCheckIncompleteSection({
   const reference = alert.bundle ?? strVal(d, "reference");
   const reason = strVal(d, "reason");
   const over = strVal(d, "over");
-  const count = numVal(d, "count");
-  const limit = numVal(d, "limit");
+  const count = numField(d, "count");
+  const limit = numField(d, "limit");
 
   const facts: FactRow[] = [
     { label: "Reason", value: safetyIncompleteReasonLabel(reason) },
@@ -1271,9 +1244,7 @@ export function SafetyCheckIncompleteSection({
       <Section
         title="Safety check skipped"
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", reference ?? "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", reference ?? "")} label="View logs" />
         }
       >
         <FactList rows={facts} />
@@ -1309,9 +1280,9 @@ export function SafetyCheckIncompleteSection({
 
 function crossFeedCancellationFacts(d: Record<string, unknown>): FactRow[] {
   const rows: FactRow[] = [{ label: "Finding", value: "Cross-feed rule cancellation" }];
-  const cancellers = numVal(d, "cancellers");
-  const cancellations = numVal(d, "cancellations");
-  const unproven = numVal(d, "unproven");
+  const cancellers = numField(d, "cancellers");
+  const cancellations = numField(d, "cancellations");
+  const unproven = numField(d, "unproven");
   const exhaustive = boolVal(d, "exhaustive");
   if (cancellers !== undefined) rows.push({ label: "Cancelling rules", value: fmt(cancellers) });
   if (cancellations !== undefined) {
@@ -1331,9 +1302,9 @@ function crossFeedCancellationFacts(d: Record<string, unknown>): FactRow[] {
 
 function unsupportedExceptionFacts(d: Record<string, unknown>): FactRow[] {
   const rows: FactRow[] = [{ label: "Finding", value: "Exceptions this block bundle can't fully apply" }];
-  const exceptions = numVal(d, "cancellers");
-  const blocks = numVal(d, "cancellations");
-  const own = numVal(d, "own_name");
+  const exceptions = numField(d, "cancellers");
+  const blocks = numField(d, "cancellations");
+  const own = numField(d, "own_name");
   if (exceptions !== undefined) rows.push({ label: "Exceptions", value: fmt(exceptions) });
   if (own !== undefined) rows.push({ label: "Whose own name stays blocked", value: fmt(own) });
   if (blocks !== undefined) {
@@ -1348,9 +1319,9 @@ function unsupportedExceptionFacts(d: Record<string, unknown>): FactRow[] {
 function publicSuffixGuardrailFacts(d: Record<string, unknown>): FactRow[] {
   const rows: FactRow[] = [{ label: "Finding", value: "Public suffix rules blocked" }];
   const section = strVal(d, "section");
-  const suffixes = numVal(d, "suffixes");
-  const rules = numVal(d, "rules");
-  const addedCount = numVal(d, "added_count");
+  const suffixes = numField(d, "suffixes");
+  const rules = numField(d, "rules");
+  const addedCount = numField(d, "added_count");
   if (section) rows.push({ label: "PSL section", value: escapeControl(section) });
   const count = (n: number) => (boolVal(d, "at_least") ? `At least ${fmt(n)}` : fmt(n));
   if (suffixes !== undefined) rows.push({ label: "Blocked suffixes", value: count(suffixes) });
@@ -1360,13 +1331,13 @@ function publicSuffixGuardrailFacts(d: Record<string, unknown>): FactRow[] {
 }
 
 function patternBudgetFacts(d: Record<string, unknown>): FactRow[] {
-  const min = numVal(d, "minimum_mib");
-  const recommended = numVal(d, "recommended_mib");
+  const min = numField(d, "minimum_mib");
+  const recommended = numField(d, "recommended_mib");
   const rows: FactRow[] = [
-    { label: "Pattern budget", value: `${numVal(d, "budget_mib")} MiB` },
-    { label: "Usable allowance", value: formatBytes(numVal(d, "allowance_bytes")) },
-    { label: "Admitted cost", value: `${formatBytes(numVal(d, "admitted_bytes"))} (${numVal(d, "used_percent")?.toFixed(1)}%)` },
-    { label: "Patterns omitted", value: fmt(numVal(d, "count") ?? 0) },
+    { label: "Pattern budget", value: `${numField(d, "budget_mib")} MiB` },
+    { label: "Usable allowance", value: formatBytes(numField(d, "allowance_bytes")) },
+    { label: "Admitted cost", value: `${formatBytes(numField(d, "admitted_bytes"))} (${numField(d, "used_percent")?.toFixed(1)}%)` },
+    { label: "Patterns omitted", value: fmt(numField(d, "count") ?? 0) },
     { label: "Estimated minimum for all buildable patterns", value: min == null ? "Incomplete · some costs unknown" : `${fmt(min)} MiB` },
   ];
   if (min != null) {
@@ -1379,12 +1350,12 @@ function patternBudgetFacts(d: Record<string, unknown>): FactRow[] {
 }
 
 function patternsPastLimitsFacts(d: Record<string, unknown>): FactRow[] {
-  const rows: FactRow[] = [{ label: "Rules without effect", value: fmt(numVal(d, "count") ?? 0) }];
+  const rows: FactRow[] = [{ label: "Rules without effect", value: fmt(numField(d, "count") ?? 0) }];
   const feed = strVal(d, "feed");
   if (feed) {
     rows.push({
       label: "Most of them in feed",
-      value: `${escapeControl(feed)} (${fmt(numVal(d, "feed_count") ?? 0)} of ${fmt(numVal(d, "feed_patterns") ?? 0)})`,
+      value: `${escapeControl(feed)} (${fmt(numField(d, "feed_count") ?? 0)} of ${fmt(numField(d, "feed_patterns") ?? 0)})`,
     });
   }
   rows.push(
@@ -1401,10 +1372,10 @@ function genericGuardrailFacts(
 ): FactRow[] {
   const rows: FactRow[] = [];
   if (warning) rows.push({ label: "Warning", value: escapeControl(warning) });
-  const patterns = numVal(d, "patterns");
-  const mappings = numVal(d, "mappings");
-  const count = numVal(d, "count");
-  const limit = numVal(d, "limit") ?? numVal(d, "cap");
+  const patterns = numField(d, "patterns");
+  const mappings = numField(d, "mappings");
+  const count = numField(d, "count");
+  const limit = numField(d, "limit") ?? numField(d, "cap");
   const rule = strVal(d, "rule");
   const detail = strVal(d, "detail");
   if (patterns !== undefined) rows.push({ label: "Patterns", value: fmt(patterns) });
@@ -1428,7 +1399,7 @@ function buildGuardrailFacts(
   if (warning === "patterns_over_budget") return patternBudgetFacts(d);
   if (warning === "patterns_past_limits") return patternsPastLimitsFacts(d);
   if (warning === "cancel_scan_skipped") {
-    const limit = numVal(d, "limit");
+    const limit = numField(d, "limit");
     return [
       { label: "Check", value: "Exception scan skipped" },
       ...(limit !== undefined ? [{ label: "Exception limit", value: fmt(limit) }] : []),
@@ -1448,7 +1419,7 @@ function MajorSites({ sites }: Readonly<{ sites: unknown }>) {
   const rows = (Array.isArray(sites) ? sites : []).map(asRecord).flatMap((site) => {
     const name = strVal(site, "name");
     if (!name) return [];
-    const line = numVal(site, "line");
+    const line = numField(site, "line");
     return [
       {
         label: escapeControl(name),
@@ -1487,11 +1458,11 @@ export function BundleGuardrailSection({
   const warning = strVal(d, "warning");
   const bundleId = alert.bundle ?? strVal(d, "bundle");
   const feedId = alert.feed ?? strVal(d, "feed");
-  const reasons = strArray(d, "reasons");
-  const sample = strArray(d, "sample");
-  const more = numVal(d, "more");
-  const added = strArray(d, "added");
-  const addedCount = numVal(d, "added_count");
+  const reasons = strArrayField(d, "reasons");
+  const sample = strArrayField(d, "sample");
+  const more = numField(d, "more");
+  const added = strArrayField(d, "added");
+  const addedCount = numField(d, "added_count");
   const isCrossFeedCancellation = warning === "cross_feed_cancellation";
   const isUnsupportedException = warning === "unsupported_exception";
   const isPublicSuffix = warning === "public_suffix";
@@ -1509,9 +1480,7 @@ export function BundleGuardrailSection({
       <Section
         title={warning === "patterns_over_budget" ? "Pattern admission" : "Bundle guardrail"}
         action={
-          <a className="text-link" {...go.link("diagnostics", "core", bundleId || feedId || "")}>
-            View logs <ArrowUpRight size={14} />
-          </a>
+          <HeaderLink link={go.link("diagnostics", "core", bundleId || feedId || "")} label="View logs" />
         }
       >
         <FactList rows={facts} />
@@ -1520,7 +1489,7 @@ export function BundleGuardrailSection({
         )}
         <BoundedSamples title="Scan gaps" items={reasons} />
         {!isCrossFeedCancellation && !isUnsupportedException && (
-          <BoundedSamples title="Dropped pattern samples" items={sample} total={numVal(d, "count")} flagged={flagged} />
+          <BoundedSamples title="Dropped pattern samples" items={sample} total={numField(d, "count")} flagged={flagged} />
         )}
         {showMorePublicSuffixes && (
           <p className="under">
@@ -1539,7 +1508,7 @@ export function BundleGuardrailSection({
 /** One of the two rules a `possible_overblock` alert names: its text and line. */
 function overblockRule(rule: Record<string, unknown>): ReactNode {
   const text = strVal(rule, "text");
-  const line = numVal(rule, "line");
+  const line = numField(rule, "line");
   if (!text) return undefined;
   return (
     <>
@@ -1595,8 +1564,8 @@ export function PossibleOverblockSection({
     });
   }
   rows.push(
-    { label: "Answers that would otherwise pass", value: fmt(numVal(d, "answers") ?? 0) },
-    { label: "Blocked before an answer", value: fmt(numVal(d, "queries") ?? 0) },
+    { label: "Answers that would otherwise pass", value: fmt(numField(d, "answers") ?? 0) },
+    { label: "Blocked before an answer", value: fmt(numField(d, "queries") ?? 0) },
   );
   if (lastHit) rows.push({ label: "Last hit", value: timestamp(lastHit) });
 

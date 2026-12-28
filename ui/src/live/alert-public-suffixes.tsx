@@ -13,27 +13,11 @@ import { escapeControl } from "@/lib/text";
 import { FactList, Note, Section, State, type FactRow } from "../../console/primitives";
 import { fmt } from "../../console/routes";
 import { Loading } from "./loading";
-import { strField } from "./helpers";
+import { asRecord, numField, strArrayField, strField } from "./helpers";
 import { useAlreadyShown } from "./read-note";
 
 const SUFFIXES_PAGE = 50;
 const RULES_PAGE = 50;
-
-function asDetails(details: unknown): Record<string, unknown> {
-  return details && typeof details === "object" && !Array.isArray(details)
-    ? (details as Record<string, unknown>)
-    : {};
-}
-
-function numVal(obj: Record<string, unknown>, key: string): number | undefined {
-  const v = obj[key];
-  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
-}
-
-function strList(obj: Record<string, unknown>, key: string): string[] {
-  const v = obj[key];
-  return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.length > 0) : [];
-}
 
 function resolvePslSection(d: Record<string, unknown>): PslSection {
   return typeof d.section === "string" && d.section.toLowerCase() === "private" ? "private" : "icann";
@@ -275,15 +259,15 @@ export function PublicSuffixGuardrail({
   alert: Alert;
   flagged: ReadonlySet<string>;
 }>) {
-  const d = asDetails(alert.details);
+  const d = asRecord(alert.details);
   const section = resolvePslSection(d);
   const bundleId = alert.bundle ?? strField(d, "bundle") ?? "";
   const feedId = alert.feed ?? strField(d, "feed") ?? "";
-  const recordedSuffixes = numVal(d, "suffixes");
-  const recordedRules = numVal(d, "rules");
-  const preview = strList(d, "preview");
-  const more = numVal(d, "more") ?? 0;
-  const addedCount = numVal(d, "added_count");
+  const recordedSuffixes = numField(d, "suffixes");
+  const recordedRules = numField(d, "rules");
+  const preview = strArrayField(d, "preview");
+  const more = numField(d, "more") ?? 0;
+  const addedCount = numField(d, "added_count");
 
   const bundlesQuery = useEntities("bundles");
   const feedsQuery = useEntities("feeds");

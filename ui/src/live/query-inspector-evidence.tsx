@@ -23,6 +23,7 @@ import { escapeControl } from "@/lib/text";
 import { FactList, LinkRow, Note, Section, type FactRow } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
+import { numField } from "./helpers";
 import { Loading } from "./loading";
 import { ReadErrorNote } from "./read-note";
 import { resolveVerifiedDeviceTarget, unifiClientRowId } from "./unifi-identity";
@@ -60,11 +61,6 @@ function readStr(obj: Record<string, unknown>, key: string): string | undefined 
   return typeof v === "string" && v.trim().length > 0 ? v.trim() : undefined;
 }
 
-function readNum(obj: Record<string, unknown>, key: string): number | undefined {
-  const v = Object.hasOwn(obj, key) ? obj[key] : undefined;
-  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
-}
-
 function readBool(obj: Record<string, unknown>, key: string): boolean | undefined {
   const v = Object.hasOwn(obj, key) ? obj[key] : undefined;
   return typeof v === "boolean" ? v : undefined;
@@ -74,7 +70,7 @@ function parseFwInfo(raw: unknown): ParsedFwInfo | null {
   const obj = asObject(raw);
   if (!obj) return null;
   const parsed: ParsedFwInfo = {
-    added: readNum(obj, "added"),
+    added: numField(obj, "added"),
     servfail: readStr(obj, "servfail"),
     helper: readStr(obj, "helper"),
   };
@@ -88,7 +84,7 @@ function parseUpstreamInfo(raw: unknown): ParsedUpstreamInfo | null {
   const parsed: ParsedUpstreamInfo = {
     group: readStr(obj, "group"),
     upstream: readStr(obj, "upstream"),
-    ms: readNum(obj, "ms"),
+    ms: numField(obj, "ms"),
     cached: readBool(obj, "cached"),
     stale: readBool(obj, "stale"),
     cause: readStr(obj, "cause"),

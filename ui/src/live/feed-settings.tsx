@@ -21,6 +21,7 @@ import { FEED_FORMATS, type FormatOptionKey, formatOptionKeys, formatsNote, modu
 import { BARE_IPS, CATEGORY, DOMAINS_AS, FEED_MODE, label, options, POLICY_OPTION, RULE_TYPE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { parseCoreDuration } from "@/lib/duration";
+import { isPlainObject } from "@/lib/merge";
 import {
   Action,
   Choice,
@@ -39,6 +40,7 @@ import { fmt, type Go } from "../../console/routes";
 import { Loading } from "./loading";
 import { feedFormatLabel } from "./download-url";
 import { allRulesText } from "./feed-history";
+import { Field } from "./field";
 import {
   composeFeedSettingsSave,
   fetchFeedResolved,
@@ -287,12 +289,8 @@ function pruneEmpty<T extends object>(obj: T): T | undefined {
   return Object.keys(obj).length > 0 ? obj : undefined;
 }
 
-function isObjectRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
 function asFeedDef(value: unknown): FeedDef {
-  return isObjectRecord(value) ? value : {};
+  return isPlainObject(value) ? value : {};
 }
 
 export interface FeedSettingsDraft {
@@ -458,7 +456,7 @@ function isStoredOverride(
   key: string,
 ): boolean {
   const container = stored[section];
-  return isObjectRecord(container) && Object.hasOwn(container, key);
+  return isPlainObject(container) && Object.hasOwn(container, key);
 }
 
 function formatGateValue(kind: GateKind, raw: number | string | null | undefined): string {
@@ -1436,8 +1434,7 @@ function FeedSettingsForm({
       }
     >
       <Section title="General">
-        <label className="field">
-          <span>Name</span>
+        <Field label="Name" error={fieldErrors.name}>
           <input
             value={name}
             maxLength={100}
@@ -1447,16 +1444,14 @@ function FeedSettingsForm({
               updateDraft((d) => ({ ...d, name: e.target.value }));
             }}
           />
-          <FieldError message={fieldErrors.name} />
-        </label>
+        </Field>
         <Toggle
           label="Enabled"
           value={enabled}
           edited={draft.enabled !== undefined && draft.enabled !== (activeFeed.enabled !== false)}
           onChange={(v) => updateDraft((d) => ({ ...d, enabled: v }))}
         />
-        <div className="field">
-          <span>Category</span>
+        <Field label="Category" error={fieldErrors.category}>
           <Choice
             label="Category"
             value={category}
@@ -1467,10 +1462,8 @@ function FeedSettingsForm({
               updateDraft((d) => ({ ...d, category: v as Category }));
             }}
           />
-          <FieldError message={fieldErrors.category} />
-        </div>
-        <div className="field">
-          <span>Format</span>
+        </Field>
+        <Field label="Format" error={fieldErrors.format}>
           <Choice
             label="Format"
             value={activeFormat ?? "adblock"}
@@ -1486,8 +1479,7 @@ function FeedSettingsForm({
           {draft.format !== undefined && draft.format !== activeFeed.format && (
             <small>Changing the format re-parses the feed&apos;s current source under the new parser.</small>
           )}
-          <FieldError message={fieldErrors.format} />
-        </div>
+        </Field>
       </Section>
 
       <Section title="Format options">

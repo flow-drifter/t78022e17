@@ -1,15 +1,12 @@
 // The defaults core's OpenAPI document states, by component and field.
 import defaultsRoot from "virtual:schema-defaults";
+import { isPlainObject } from "./merge";
 import { classify, clone, resolveRef, type JSONSchema, type SchemaRoot } from "./schema";
 
 /** A field inside a schema: `"log"`, `"block_response.ttl"`, or its keys as a list. */
 export type FieldPath = string | readonly string[];
 
 const MAX_DEPTH = 32;
-
-function isPlain(v: unknown): v is Record<string, unknown> {
-  return v !== null && typeof v === "object" && !Array.isArray(v);
-}
 
 function keys(path: FieldPath): readonly string[] {
   return typeof path === "string" ? path.split(".").filter(Boolean) : path;
@@ -18,7 +15,7 @@ function keys(path: FieldPath): readonly string[] {
 /** `over`'s values on top of `under`'s, objects key by key; anything else (a list too) as a whole. */
 function overlay(under: unknown, over: unknown): unknown {
   if (over === undefined) return under;
-  if (!isPlain(under) || !isPlain(over)) return over;
+  if (!isPlainObject(under) || !isPlainObject(over)) return over;
   const out: Record<string, unknown> = { ...under };
   for (const [k, v] of Object.entries(over)) out[k] = overlay(out[k], v);
   return out;
@@ -62,7 +59,7 @@ export function defaultAt(schema: JSONSchema, root: SchemaRoot, path: FieldPath 
     if (next === undefined) throw new Error(`the schema has no field ${[...walked, key].join(".")}`);
     walked.push(key);
     // The parent's default says what this field is; where it says nothing, the field's own does.
-    const fromParent: unknown = isPlain(value) ? value[key] : undefined;
+    const fromParent: unknown = isPlainObject(value) ? value[key] : undefined;
     value = fromParent !== undefined ? fromParent : stated(next, root, walked.length);
     at = next;
   }

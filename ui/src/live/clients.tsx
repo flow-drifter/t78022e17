@@ -1,6 +1,5 @@
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 import {
-  ArrowUpRight,
   Globe,
   MonitorSmartphone,
   Network,
@@ -68,8 +67,10 @@ import { fmt, lowerLabel, pages, type Go, type LinkProps, type LiveFilters, type
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, windowTime, type TimeSpan } from "../../console/time-span";
+import { Field } from "./field";
 import { InspectorShell } from "./inspector-shell";
-import { ListCount, Loading } from "./loading";
+import { ListPage, ListRow } from "./list-page";
+import { Loading } from "./loading";
 import { ChartLoading } from "./chart-loading";
 import {
   buildClientInspectorNotices,
@@ -106,7 +107,6 @@ import {
   scopedQueriesFilters,
   useRecentQueries,
 } from "./edge-telemetry";
-import { shouldSelectLiveRow } from "./helpers";
 import { encodeNetworkKey } from "./network-model";
 import { LivePermanentRule } from "./permanent-rule";
 import { OverridesFilter } from "./overrides-filter";
@@ -114,7 +114,6 @@ import { ProfileLabel, profileChoice } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { ClientsLeftOutNote } from "./clients-left-out";
 import { PageReadGap, ReadErrorNote, useLastRead } from "./read-note";
-import { sortAriaValue, SortIcon } from "./sorting";
 import { describeGrantState, grantLink, TemporaryAllowCard, useGrantExpiryNow } from "./temporary-allow";
 import { PartialResultsNote, RangeErrorNote } from "./time-range";
 import { decodeClientKey } from "./unifi-identity";
@@ -122,33 +121,22 @@ import {
   UnifiProfileAssignmentSection,
   UnifiRenameSection,
   UnifiWriteHistorySection,
+  useUnifiRename,
+  type UnifiRename,
   type ClientNetworkInheritanceContext,
 } from "./unifi-writes";
 import { mapWriteError } from "./write-feedback";
 
-function SortableClientHeader({
-  column,
-  label,
-  className,
-  sort,
-  onSort,
-}: Readonly<{
-  column: ClientSortColumn;
-  label: string;
-  className?: string;
-  sort: ClientSortState;
-  onSort: (col: ClientSortColumn) => void;
-}>) {
-  const active = sort.column === column;
-  return (
-    <th className={className} aria-sort={sortAriaValue(active, sort.desc)}>
-      <button type="button" onClick={() => onSort(column)}>
-        {label}
-        <SortIcon active={active} desc={sort.desc} />
-      </button>
-    </th>
-  );
-}
+const CLIENT_COLUMNS: readonly { column: ClientSortColumn; name: string; className?: string }[] = [
+  { column: "name", name: "Client" },
+  { column: "state", name: "State", className: "col-status" },
+  { column: "connection", name: "Connection", className: "col-secondary" },
+  { column: "edge", name: "Gateway", className: "col-secondary" },
+  { column: "network", name: "Network", className: "col-secondary" },
+  { column: "protection", name: "Effective protection", className: "col-secondary" },
+  { column: "queries", name: "Queries", className: "col-secondary" },
+  { column: "allows", name: "Temporary access", className: "col-secondary" },
+];
 
 function formatAllowsSummaryBadge(counts: ClientAllowCounts, truncated: boolean, tag: string): ReactNode {
   const suffix = truncated ? "+" : "";
@@ -212,18 +200,14 @@ function ClientsTableRow({
     ? `${connection.connectionLabel} · ${connection.connectionDetail}`
     : connection.connectionLabel;
   return (
-    <tr
-      aria-selected={selected || undefined}
-      onClick={(event) => {
-        if (shouldSelectLiveRow(event)) selectRow(row.rowId);
-      }}
+    <ListRow
+      id={row.rowId}
+      selected={selected}
+      link={rowLink(row.rowId)}
+      select={selectRow}
+      icon={<DeviceArt device={{ name: row.name }} thumbnail={row.client?.icon} size={20} />}
+      name={escapeControl(row.name)}
     >
-      <td>
-        <a className="row-link" {...rowLink(row.rowId)}>
-          <DeviceArt device={{ name: row.name }} thumbnail={row.client?.icon} size={20} />
-          <span>{escapeControl(row.name)}</span>
-        </a>
-      </td>
       <td className="col-status">
         <State tone={connection.presenceTone}>{compactStateLabel(connection.presence)}</State>
       </td>
@@ -241,7 +225,7 @@ function ClientsTableRow({
         {row.seen ? `${fmt(row.seen.queries)} (${fmt(row.seen.blocked)} blocked)` : "—"}
       </td>
       <td className="col-secondary">{allowsCell}</td>
-    </tr>
+    </ListRow>
   );
 }
 
@@ -276,7 +260,7 @@ function ClientFilterToolbar({
   const activeFilters = hasActiveClientFilters(filters);
 
   return (
-    <div className="log-tools">
+    <>
       <ListSearch
         label={"Search " + lowerLabel(pages.clients)}
         value={search}
@@ -336,7 +320,7 @@ function ClientFilterToolbar({
           Clear filters
         </button>
       )}
-    </div>
+    </>
   );
 }
 
@@ -354,68 +338,6 @@ function resolveClientsEmptyMessage(opts: {
   if (clientsUnavailable) return "UniFi client inventory could not be loaded; no observed log devices in this range.";
   if (seenUnavailable) return "Observed DNS clients could not be loaded; no UniFi clients found.";
   return "No client devices seen yet.";
-}
-
-function ClientsTableEmptyNotice({
-  visibleCount,
-  anyInventoryPending,
-  searchingOffPage,
-  emptyText,
-}: Readonly<{
-  visibleCount: number;
-  anyInventoryPending: boolean;
-  searchingOffPage: boolean;
-  emptyText: string | null;
-}>) {
-  if (visibleCount > 0) return null;
-  if (anyInventoryPending) return <Loading layout="list">Loading client devices…</Loading>;
-  if (searchingOffPage) return <Loading layout="list">Searching client devices…</Loading>;
-  if (emptyText) return <p className="log-empty">{emptyText}</p>;
-  return null;
-}
-
-function ClientsListFooter({
-  pending,
-  summary,
-  activePager,
-  heldAt,
-  onShowNewest,
-}: Readonly<{
-  pending: boolean;
-  summary: string;
-  activePager: {
-    hasNextPage: boolean;
-    loading: boolean;
-    loadingMore: boolean;
-    onLoadMore: () => void;
-  };
-  /** Set while the list is held at an earlier window: its end. */
-  heldAt?: string;
-  onShowNewest: () => void;
-}>) {
-  return (
-    <footer className="live-pager">
-      <ListCount pending={pending}>
-        {summary}
-        {heldAt && <> · DNS activity up to {timestamp(heldAt)}</>}
-      </ListCount>
-      {heldAt && (
-        <button type="button" className="action secondary" onClick={onShowNewest}>
-          Show newest devices
-        </button>
-      )}
-      {activePager.hasNextPage && (
-        <button
-          type="button"
-          className="action secondary"
-          disabled={activePager.loading}
-          onClick={activePager.onLoadMore}
-        >
-          {activePager.loadingMore ? "Loading more…" : "Load more devices"}
-        </button>
-      )}
-    </footer>
-  );
 }
 
 function ClientReadAlert({
@@ -737,6 +659,7 @@ export function LiveClientsPage({
     );
   }
 
+  const listPending = anyInventoryPending || searchingOffPage;
   const pagedQuery = moreFound ? seenSearchQuery : seenQuery;
   function holdWindow() {
     // A custom range doesn't advance.
@@ -744,111 +667,120 @@ export function LiveClientsPage({
   }
 
   return (
-    <>
-      <ClientFilterToolbar
-        search={search}
-        onSearchChange={onSearchChange}
-        filters={filters}
-        onFiltersChange={setFilters}
-        profiles={profiles}
-        edges={edges}
-      />
-
-      <ClientsPageAlerts
-        clientsError={clientsQuery.error}
-        clientsHasData={clientsQuery.data !== undefined}
-        clientsFetching={clientsQuery.isFetching}
-        onRetryClients={() => void clientsQuery.refetch()}
-        unifiDevicesError={unifiDevicesQuery.error}
-        unifiDevicesHasData={unifiDevicesLoaded}
-        unifiDevicesFetching={unifiDevicesQuery.isFetching}
-        inventoryIncomplete={!inventoryComplete}
-        onRetryUnifiDevices={() => void unifiDevicesQuery.refetch()}
-        seenError={seenError}
-        seenPendingWithClients={seenQuery.isPending && (clientsQuery.data?.length ?? 0) > 0}
-        onRetrySeen={() => {
-          for (const query of failedReads) {
-            if (query.isFetching) continue;
-            if (query.isFetchNextPageError) void query.fetchNextPage();
-            else void query.refetch();
-          }
-        }}
-        onRangeChange={(next) => {
-          setHeld(null);
-          onRangeChange(next);
-        }}
-        allowsError={allowsQuery.error}
-        allowsHasData={allowsQuery.data !== undefined}
-        allowsFetching={allowsQuery.isFetching}
-        onRetryAllows={() => void allowsQuery.refetch()}
-        grantsError={grantsQuery.error}
-        grantsHasData={grantsQuery.data !== undefined}
-        grantsFetching={grantsQuery.isFetching}
-        onRetryGrants={() => void grantsQuery.refetch()}
-        tempAccessTruncated={tempAccessTruncated}
-        clientsLeftOut={(controllerStatus?.edges ?? []).reduce((n, e) => n + e.site.clients_left_out, 0)}
-        firstPageIncomplete={!scanComplete}
-      />
-
-      <div className="grid-scroll">
-        <table aria-label="Client Devices" className="grid clients">
-          <thead>
-            <tr>
-              <SortableClientHeader column="name" label="Client" sort={sort} onSort={toggleSort} />
-              <SortableClientHeader column="state" label="State" className="col-status" sort={sort} onSort={toggleSort} />
-              <SortableClientHeader column="connection" label="Connection" className="col-secondary" sort={sort} onSort={toggleSort} />
-              <SortableClientHeader column="edge" label="Gateway" className="col-secondary" sort={sort} onSort={toggleSort} />
-              <SortableClientHeader column="network" label="Network" className="col-secondary" sort={sort} onSort={toggleSort} />
-              <SortableClientHeader column="protection" label="Effective protection" className="col-secondary" sort={sort} onSort={toggleSort} />
-              <SortableClientHeader column="queries" label="Queries" className="col-secondary" sort={sort} onSort={toggleSort} />
-              <SortableClientHeader column="allows" label="Temporary access" className="col-secondary" sort={sort} onSort={toggleSort} />
-            </tr>
-          </thead>
-          <tbody>
-            {visibleContexts.map((ctx) => (
-              <ClientsTableRow
-                key={ctx.row.rowId}
-                ctx={ctx}
-                selected={selectedId === ctx.row.rowId}
-                allowsCell={formatClientRowAllows({
-                  allowsPending: allowsQuery.isPending,
-                  grantsPending: grantsQuery.isPending,
-                  allowsError: Boolean(allowsQuery.error),
-                  grantsError: Boolean(grantsQuery.error),
-                  allowsHasData: allowsQuery.data !== undefined,
-                  grantsHasData: grantsQuery.data !== undefined,
-                  counts: ctx.allows,
-                  truncated: tempAccessTruncated,
-                })}
-                rowLink={rowLink}
-                selectRow={selectRow}
-              />
-            ))}
-          </tbody>
-        </table>
-        <ClientsTableEmptyNotice
-          visibleCount={visibleContexts.length}
-          anyInventoryPending={anyInventoryPending}
-          searchingOffPage={searchingOffPage}
-          emptyText={emptyText}
+    <ListPage
+      label="Client Devices"
+      className="clients"
+      tools={
+        <ClientFilterToolbar
+          search={search}
+          onSearchChange={onSearchChange}
+          filters={filters}
+          onFiltersChange={setFilters}
+          profiles={profiles}
+          edges={edges}
         />
-      </div>
-      <ClientsListFooter
-        pending={anyInventoryPending || searchingOffPage}
-        summary={formatClientsFooter(visibleContexts.length, rows.length, activeCount, activeBound, activeWindow, totalComplete)}
-        activePager={{
-          hasNextPage: moreFound || moreSeen,
-          loading: pagedQuery.isFetching,
-          loadingMore: pagedQuery.isFetchingNextPage,
-          onLoadMore: () => {
-            holdWindow();
-            void pagedQuery.fetchNextPage();
-          },
-        }}
-        heldAt={holding ? held.span.to : undefined}
-        onShowNewest={() => setHeld(null)}
-      />
-    </>
+      }
+      notes={
+        <ClientsPageAlerts
+          clientsError={clientsQuery.error}
+          clientsHasData={clientsQuery.data !== undefined}
+          clientsFetching={clientsQuery.isFetching}
+          onRetryClients={() => void clientsQuery.refetch()}
+          unifiDevicesError={unifiDevicesQuery.error}
+          unifiDevicesHasData={unifiDevicesLoaded}
+          unifiDevicesFetching={unifiDevicesQuery.isFetching}
+          inventoryIncomplete={!inventoryComplete}
+          onRetryUnifiDevices={() => void unifiDevicesQuery.refetch()}
+          seenError={seenError}
+          seenPendingWithClients={seenQuery.isPending && (clientsQuery.data?.length ?? 0) > 0}
+          onRetrySeen={() => {
+            for (const query of failedReads) {
+              if (query.isFetching) continue;
+              if (query.isFetchNextPageError) void query.fetchNextPage();
+              else void query.refetch();
+            }
+          }}
+          onRangeChange={(next) => {
+            setHeld(null);
+            onRangeChange(next);
+          }}
+          allowsError={allowsQuery.error}
+          allowsHasData={allowsQuery.data !== undefined}
+          allowsFetching={allowsQuery.isFetching}
+          onRetryAllows={() => void allowsQuery.refetch()}
+          grantsError={grantsQuery.error}
+          grantsHasData={grantsQuery.data !== undefined}
+          grantsFetching={grantsQuery.isFetching}
+          onRetryGrants={() => void grantsQuery.refetch()}
+          tempAccessTruncated={tempAccessTruncated}
+          clientsLeftOut={(controllerStatus?.edges ?? []).reduce((n, e) => n + e.site.clients_left_out, 0)}
+          firstPageIncomplete={!scanComplete}
+        />
+      }
+      columns={CLIENT_COLUMNS.map(({ column, ...rest }) => ({
+        ...rest,
+        sort: { active: sort.column === column, desc: sort.desc, toggle: () => toggleSort(column) },
+      }))}
+      query={{ isPending: visibleContexts.length === 0 && listPending, error: null }}
+      loading={anyInventoryPending ? "Loading client devices…" : "Searching client devices…"}
+      empty={visibleContexts.length === 0 && emptyText}
+      count={
+        <>
+          {formatClientsFooter(
+            visibleContexts.length,
+            rows.length,
+            activeCount,
+            activeBound,
+            activeWindow,
+            totalComplete,
+          )}
+          {holding && <> · DNS activity up to {timestamp(held.span.to)}</>}
+        </>
+      }
+      countPending={listPending}
+      more={
+        <>
+          {holding && (
+            <button type="button" className="action secondary" onClick={() => setHeld(null)}>
+              Show newest devices
+            </button>
+          )}
+          {(moreFound || moreSeen) && (
+            <button
+              type="button"
+              className="action secondary"
+              disabled={pagedQuery.isFetching}
+              onClick={() => {
+                holdWindow();
+                void pagedQuery.fetchNextPage();
+              }}
+            >
+              {pagedQuery.isFetchingNextPage ? "Loading more…" : "Load more devices"}
+            </button>
+          )}
+        </>
+      }
+    >
+      {visibleContexts.map((ctx) => (
+        <ClientsTableRow
+          key={ctx.row.rowId}
+          ctx={ctx}
+          selected={selectedId === ctx.row.rowId}
+          allowsCell={formatClientRowAllows({
+            allowsPending: allowsQuery.isPending,
+            grantsPending: grantsQuery.isPending,
+            allowsError: Boolean(allowsQuery.error),
+            grantsError: Boolean(grantsQuery.error),
+            allowsHasData: allowsQuery.data !== undefined,
+            grantsHasData: grantsQuery.data !== undefined,
+            counts: ctx.allows,
+            truncated: tempAccessTruncated,
+          })}
+          rowLink={rowLink}
+          selectRow={selectRow}
+        />
+      ))}
+    </ListPage>
   );
 }
 
@@ -1304,9 +1236,7 @@ function EffectiveProtectionSection({
           severity="warning"
           title="No assignment"
           action={
-            <a className="text-link" {...go.link("diagnostics", "core", clientEdge)}>
-              View logs <ArrowUpRight size={14} />
-            </a>
+            <HeaderLink label="View logs" link={go.link("diagnostics", "core", clientEdge)} />
           }
         >
           <p>
@@ -1469,15 +1399,14 @@ function ClientAddressFallbackNote({
     <Note title="Address-scoped activity">
       <p>{logFilter.fallbackReason}</p>
       {logFilter.availableAddresses.length > 1 && (
-        <div className="field">
-          Observed address
+        <Field label="Observed address">
           <Choice
             label="Observed address"
             value={logFilter.source_addr ?? logFilter.availableAddresses[0] ?? ""}
             options={logFilter.availableAddresses.map((addr) => ({ value: addr, label: addr }))}
             onChange={onSelectAddress}
           />
-        </div>
+        </Field>
       )}
     </Note>
   );
@@ -1564,12 +1493,7 @@ function ClientActivityTab({
           logFilter ? (
             <span className="row">
               <small>{rangeLabel(range)}</small>
-              <a
-                className="text-link"
-                {...go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)}
-              >
-                View in Queries <ArrowUpRight size={14} />
-              </a>
+              <HeaderLink label="View in Queries" link={go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)} />
             </span>
           ) : (
             <small>{rangeLabel(range)}</small>
@@ -1917,6 +1841,7 @@ function initialClientOverrideCount(client: UnifiClientView): number {
 
 function ClientSettingsTab({
   client,
+  rename,
   profiles,
   profilesLoaded,
   profilesLoading,
@@ -1942,6 +1867,7 @@ function ClientSettingsTab({
   onShowAllSettings,
 }: Readonly<{
   client: UnifiClientView | undefined;
+  rename: UnifiRename;
   profiles: readonly ProfileDef[];
   profilesLoaded: boolean;
   profilesLoading: boolean;
@@ -2028,22 +1954,13 @@ function ClientSettingsTab({
         onShowAllSettings={onShowAllSettings}
       />
       <UnifiRenameSection
-        key={`rename:${clientScopeKey}`}
-        kind="client"
-        edge={client.edge}
-        generation={client.generation}
-        mac={client.mac}
-        savedName={client.name ?? ""}
-        writes={edgeWrites}
-        writesLoading={writesLoading}
+        rename={rename}
         writesError={writesError}
         writesRetrying={writesRetrying}
         onRetryWrites={onRetryWrites}
-        edgeUnifi={edgeUnifi}
         statusError={statusError}
         statusRetrying={statusRetrying}
         onRetryStatus={onRetryStatus}
-        edgeOnline={edgeOnline}
         hiddenWhenUnedited={overridesOnly}
       />
     </div>
@@ -2325,6 +2242,18 @@ export function LiveClientInspector({
     [edgeWrites, resolvedEdge, row?.mac],
   );
 
+  const rename = useUnifiRename({
+    kind: "client",
+    target: row?.client,
+    shownName: row?.name,
+    writes: edgeWrites,
+    writesLoading: writesQuery.isPending,
+    writesError: writesQuery.error,
+    edgeUnifi,
+    statusError: statusQuery.error,
+    edgeOnline,
+  });
+
   if (!row) {
     return (
       <ClientNotFoundPanel
@@ -2364,7 +2293,7 @@ export function LiveClientInspector({
     edgesQuery.isPending || statusQuery.isPending || writesQuery.isPending || profilesQuery.isPending;
 
   return (
-    <InspectorShell title={title} dismiss={dismiss}>
+    <InspectorShell title={title} rename={rename.title} dismiss={dismiss}>
       <Panels
         tab={tab}
         setTab={setTab}
@@ -2444,6 +2373,7 @@ export function LiveClientInspector({
             content: (
               <ClientSettingsTab
                 client={client}
+                rename={rename}
                 profiles={profiles}
                 profilesLoaded={profilesQuery.data !== undefined}
                 profilesLoading={profilesQuery.isPending}

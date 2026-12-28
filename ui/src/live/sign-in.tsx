@@ -24,6 +24,7 @@ import { offlineCommand } from "@/lib/recovery";
 import { isComposingKey } from "../../console/keyboard";
 import { Note } from "../../console/primitives";
 import { SignedOutFrame } from "../../console/shell";
+import { Field } from "./field";
 import { CommandBlock, InstallationSelector } from "./offline-command";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
@@ -482,8 +483,7 @@ function FirstRunPasswordField({
   onChange: (value: string) => void;
 }>) {
   return (
-    <label className="field">
-      <span>{label}</span>
+    <Field label={label}>
       <input
         ref={inputRef}
         type="password"
@@ -501,7 +501,7 @@ function FirstRunPasswordField({
         }
         onChange={(e) => onChange(e.target.value)}
       />
-    </label>
+    </Field>
   );
 }
 
