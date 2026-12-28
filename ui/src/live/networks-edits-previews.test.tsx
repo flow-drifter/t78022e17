@@ -19,6 +19,24 @@ async function selectChoice(label: RegExp | string, optionName: RegExp | string)
   fireEvent.click(option);
 }
 
+const additionalLabel = "Additional profiles (named DoH / DoT)";
+const inactiveLabel = "Saved additional profiles (inactive without default profile)";
+
+function additionalPicker() {
+  return screen.getByRole("combobox", { name: additionalLabel });
+}
+
+async function openAdditional(label = additionalLabel) {
+  fireEvent.click(await screen.findByRole("combobox", { name: label }));
+  return screen.findByLabelText("Search profiles");
+}
+
+async function toggleAdditional(...names: string[]) {
+  await openAdditional();
+  for (const name of names) fireEvent.click(await screen.findByRole("option", { name }));
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+}
+
 function makeBinding(overrides: {
   id: string;
   profile: string;
@@ -304,13 +322,15 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     });
     const api = mockApi(routes);
     const { qc } = renderLive("/networks/e1%3Alan/settings");
-    await screen.findByRole("checkbox", { name: "Kids Strict" });
+    await waitFor(() => expect(additionalPicker()).toHaveTextContent("Kids Strict"));
     routes.unshift({ method: "GET", path: "/profiles", status: 503, body: { error: { code: "unavailable", message: "Unavailable" } } });
     await qc.invalidateQueries({ queryKey: ["config", "profiles"] });
     await screen.findByText("Showing last loaded profiles");
-    expect(screen.queryByRole("checkbox", { name: "Work DNS" })).not.toBeInTheDocument();
-    expect(screen.getByRole("checkbox", { name: "Office" })).toBeChecked();
-    fireEvent.click(screen.getByRole("checkbox", { name: "Kids Strict" }));
+    await openAdditional();
+    expect(screen.queryByRole("option", { name: "Work DNS" })).not.toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "Office", selected: true })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("option", { name: "Kids Strict", selected: true }));
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
     expect(screen.getByRole("combobox", { name: "Default profile" })).toHaveTextContent("Home Safe");
     expect(screen.getByRole("button", { name: "Preview changes" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
@@ -359,7 +379,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     await overview.findByText(/no longer present in Core/);
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     expect(screen.getByRole("button", { name: "Preview confirmation" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("checkbox", { name: "gone (missing profile)" }));
+    await toggleAdditional("gone (missing profile)");
     fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
     await screen.findByText(/Preview ready/);
     expect(api.calls.find((c) => c.path === "/unifi/preview")?.body).toEqual({
@@ -626,8 +646,8 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     expect(screen.getByText(/may lose DNS resolution/i)).toBeInTheDocument();
     expect(screen.queryByText(/leave DNS to UniFi|returns DNS to UniFi/i)).not.toBeInTheDocument();
     // Removing the saved default removes every additional profile, so none can be kept (#1509).
-    expect(screen.queryByText("Saved additional profiles (inactive without default profile)")).not.toBeInTheDocument();
-    expect(screen.queryByRole("checkbox", { name: /Kids Strict/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: inactiveLabel })).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: additionalLabel })).not.toBeInTheDocument();
 
     // Cancel discards removal without calling preview or save.
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -646,6 +666,27 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     expect((saveCall?.body as { delete: string[] }).delete).toEqual(["b2", "b1"]);
   });
 
+  it("filters named profiles without losing selections or offering the network default", async () => {
+    mockApi(baseNetworkRoutes({
+      bindings: () => [makeBinding({ id: "b1", profile: "home" })],
+    }));
+    renderLive("/networks/e1%3Alan/settings");
+    const search = await openAdditional();
+    expect(screen.queryByRole("option", { name: "Home Safe" })).not.toBeInTheDocument();
+    const kids = await screen.findByRole("option", { name: "Kids Strict" });
+    expect(within(kids).getByText("Kids Strict")).toHaveClass("profile");
+    fireEvent.click(kids);
+    fireEvent.change(search, { target: { value: "work" } });
+    await waitFor(() => expect(screen.queryByRole("option", { name: "Kids Strict" })).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole("option", { name: "Work DNS" }));
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(additionalPicker()).toHaveTextContent("Kids Strict");
+    expect(additionalPicker()).toHaveTextContent("Work DNS");
+    await openAdditional();
+    expect(screen.getByRole("option", { name: "Kids Strict", selected: true })).toBeInTheDocument();
+    expect(screen.getByRole("option", { name: "Work DNS", selected: true })).toBeInTheDocument();
+  });
+
   it("keeps additional profiles and their edits when Unmanaged is undone (#2032)", async () => {
     const bindings = [
       makeBinding({ id: "b1", profile: "home" }),
@@ -653,32 +694,31 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     ];
     mockApi(baseNetworkRoutes({ bindings: () => [...bindings] }));
     const { qc } = renderLive("/networks/e1%3Alan/settings");
-    expect(await screen.findByRole("checkbox", { name: /Kids Strict/ })).toBeChecked();
+    await waitFor(() => expect(additionalPicker()).toHaveTextContent("Kids Strict"));
 
     // There and back leaves nothing to save.
     await selectChoice("Default profile", "Unmanaged (no network profile)");
     expect(screen.getByRole("button", { name: "Preview changes" })).toBeEnabled();
     await selectChoice("Default profile", "Home Safe");
-    expect(screen.getByRole("checkbox", { name: /Kids Strict/ })).toBeChecked();
+    expect(additionalPicker()).toHaveTextContent("Kids Strict");
     expect(document.querySelector("[data-unsaved]")).toBeNull();
     expect(screen.getByRole("button", { name: "Preview changes" })).toBeDisabled();
 
     // Nothing is left of the draft: a profile removed elsewhere is not offered for adding again.
     const extra = bindings.pop()!;
     await qc.refetchQueries({ queryKey: ["unifi"] });
-    await waitFor(() => expect(screen.getByRole("checkbox", { name: /Kids Strict/ })).not.toBeChecked());
+    await waitFor(() => expect(additionalPicker()).not.toHaveTextContent("Kids Strict"));
     expect(document.querySelector("[data-unsaved]")).toBeNull();
     bindings.push(extra);
     await qc.refetchQueries({ queryKey: ["unifi"] });
-    await waitFor(() => expect(screen.getByRole("checkbox", { name: /Kids Strict/ })).toBeChecked());
+    await waitFor(() => expect(additionalPicker()).toHaveTextContent("Kids Strict"));
 
-    // Boxes changed before the detour stay as the user left them.
-    fireEvent.click(screen.getByRole("checkbox", { name: /Kids Strict/ }));
-    fireEvent.click(screen.getByRole("checkbox", { name: /Work DNS/ }));
+    // Selections made before the detour stay as the user left them.
+    await toggleAdditional("Kids Strict", "Work DNS");
     await selectChoice("Default profile", "Unmanaged (no network profile)");
     await selectChoice("Default profile", "Home Safe");
-    expect(screen.getByRole("checkbox", { name: /Kids Strict/ })).not.toBeChecked();
-    expect(screen.getByRole("checkbox", { name: /Work DNS/ })).toBeChecked();
+    expect(additionalPicker()).not.toHaveTextContent("Kids Strict");
+    expect(additionalPicker()).toHaveTextContent("Work DNS");
   });
 
   describe("an assignment changed elsewhere under a draft (#2138)", () => {
@@ -695,7 +735,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
         }),
       );
       const { qc } = renderLive("/networks/e1%3Alan/settings");
-      await screen.findByRole("checkbox", { name: /Work DNS/ });
+      await screen.findByRole("combobox", { name: additionalLabel });
       return {
         saveUnseen: (next: ReturnType<typeof makeBinding>[]) => {
           held.bindings = next;
@@ -715,13 +755,13 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
 
     it("adds a profile here without undoing a default and an additional profile saved there", async () => {
       const { saveElsewhere, preview } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
-      fireEvent.click(screen.getByRole("checkbox", { name: /Work DNS/ }));
+      await toggleAdditional("Work DNS");
       await saveElsewhere([
         makeBinding({ id: "b1", profile: "none" }),
         makeBinding({ id: "b2", profile: "kids", additional: true }),
       ]);
       await waitFor(() => expect(defaultProfile()).toHaveTextContent("None"));
-      expect(screen.getByRole("checkbox", { name: /Kids Strict/ })).toBeChecked();
+      expect(additionalPicker()).toHaveTextContent("Kids Strict");
       expect(screen.queryByText("Default profile changed elsewhere")).not.toBeInTheDocument();
       expect(await preview()).toEqual({
         upsert: [{ id: null, generation: "g1", edge: "e1", object: "lan", profile: "work", additional: true }],
@@ -734,14 +774,14 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
         makeBinding({ id: "b1", profile: "home" }),
         makeBinding({ id: "b2", profile: "kids", additional: true }),
       ]);
-      fireEvent.click(screen.getByRole("checkbox", { name: /Kids Strict/ }));
+      await toggleAdditional("Kids Strict");
       await selectChoice("Default profile", /^None \(/);
       await saveElsewhere([
         makeBinding({ id: "b1", profile: "home" }),
         makeBinding({ id: "b2", profile: "kids", additional: true }),
         makeBinding({ id: "b3", profile: "work", additional: true }),
       ]);
-      await waitFor(() => expect(screen.getByRole("checkbox", { name: /Work DNS/ })).toBeChecked());
+      await waitFor(() => expect(additionalPicker()).toHaveTextContent("Work DNS"));
       expect(await preview()).toEqual({
         upsert: [{ id: "b1", generation: "g1", edge: "e1", object: "lan", profile: "none", additional: false }],
         delete: ["b2"],
@@ -775,8 +815,8 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     it("adds the old default as an additional profile beside a new default", async () => {
       const { preview } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
       await selectChoice("Default profile", "Kids Strict");
-      fireEvent.click(screen.getByRole("checkbox", { name: /Home Safe/ }));
-      expect(screen.getByRole("checkbox", { name: /Home Safe/ })).toBeChecked();
+      await toggleAdditional("Home Safe");
+      expect(additionalPicker()).toHaveTextContent("Home Safe");
       expect(await preview()).toEqual({
         upsert: [
           { id: "b1", generation: "g1", edge: "e1", object: "lan", profile: "kids", additional: false },
@@ -788,7 +828,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
 
     it("has nothing left to save once a profile added here became the default elsewhere", async () => {
       const { saveElsewhere } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
-      fireEvent.click(screen.getByRole("checkbox", { name: /Work DNS/ }));
+      await toggleAdditional("Work DNS");
       await saveElsewhere([makeBinding({ id: "b1", profile: "work" })]);
       await waitFor(() => expect(defaultProfile()).toHaveTextContent("Work DNS"));
       expect(document.querySelector("[data-unsaved]")).toBeNull();
@@ -796,11 +836,11 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
 
     it("says why a profile added here can't be saved once the network has no default", async () => {
       const { saveElsewhere } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
-      fireEvent.click(screen.getByRole("checkbox", { name: /Work DNS/ }));
+      await toggleAdditional("Work DNS");
       await saveElsewhere([]);
       expect(await screen.findByText(/no longer has a default profile/)).toBeInTheDocument();
       await selectChoice("Default profile", "Kids Strict");
-      expect(screen.getByRole("checkbox", { name: /Work DNS/ })).toBeChecked();
+      expect(additionalPicker()).toHaveTextContent("Work DNS");
     });
 
     it.each([
@@ -817,7 +857,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       expect(await screen.findByText("Default profile changed elsewhere")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Preview changes" })).toBeDisabled();
       // Another edit doesn't settle it.
-      fireEvent.click(screen.getByRole("checkbox", { name: /Work DNS/ }));
+      await toggleAdditional("Work DNS");
       expect(screen.getByText("Default profile changed elsewhere")).toBeInTheDocument();
       expect(screen.getByRole("button", { name: "Preview changes" })).toBeDisabled();
 
@@ -847,15 +887,15 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       }),
     );
     renderLive("/networks/e1%3Alan/settings");
-    fireEvent.click(await screen.findByRole("checkbox", { name: /Work DNS/ }));
+    await toggleAdditional("Work DNS");
     fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
     await screen.findByText(/Preview ready/);
     fireEvent.click(screen.getByRole("button", { name: "Apply assignment" }));
-    await waitFor(() => expect(screen.getByRole("checkbox", { name: /Kids Strict/ })).toBeDisabled());
+    await waitFor(() => expect(additionalPicker()).toBeDisabled());
     expect(screen.getByRole("combobox", { name: "Default profile" })).toBeDisabled();
     applying.resolve([]);
     expect(await screen.findByText("Network assignment saved")).toBeInTheDocument();
-    expect(screen.getByRole("checkbox", { name: /Kids Strict/ })).toBeEnabled();
+    expect(additionalPicker()).toBeEnabled();
   });
 
   describe("a network policy saved elsewhere (#2032)", () => {
@@ -1341,7 +1381,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     expect(await screen.findByText("Network profile assignment")).toBeInTheDocument();
 
     // Add only additional profile "Kids Strict" (no ordinary change).
-    fireEvent.click(screen.getByRole("checkbox", { name: "Kids Strict" }));
+    await toggleAdditional("Kids Strict");
     fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
 
     expect(await screen.findByText("Preview ready · 12+ affected")).toBeInTheDocument();
@@ -1362,7 +1402,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     // Reload shows persisted additional profile.
     view.unmount();
     renderLive("/networks/e1%3Alan/settings");
-    expect(await screen.findByRole("checkbox", { name: "Kids Strict" })).toBeChecked();
+    await waitFor(() => expect(additionalPicker()).toHaveTextContent("Kids Strict"));
   });
 
   it("separates pending confirmation from unsaved edits, guards real edits, and shows held configuration (#1170)", async () => {
@@ -1575,13 +1615,15 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       makeBinding({ id: "b-orphan", profile: "kids", additional: true, state: "needs_network_profile" }),
     ]);
 
-    const orphanCheckbox = await screen.findByRole("checkbox", { name: /Kids Strict/i });
-    expect(orphanCheckbox).toBeChecked();
+    await openAdditional(inactiveLabel);
+    const saved = await screen.findByRole("option", { name: /Kids Strict/i, selected: true });
+    expect(saved).toHaveTextContent("Needs default profile");
     expect(document.querySelector("[data-unsaved]")).toBeNull();
     expect(screen.getByRole("button", { name: "Preview changes" })).toBeDisabled();
 
-    // Explicitly unchecking the orphaned binding marks unsaved and previews deleting only b-orphan.
-    fireEvent.click(orphanCheckbox);
+    // Explicit removal marks unsaved and previews deleting only b-orphan.
+    fireEvent.click(saved);
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
     expect(document.querySelector("[data-unsaved]")).not.toBeNull();
     const previewBtn = screen.getByRole("button", { name: "Preview changes" });
     expect(previewBtn).toBeEnabled();
@@ -1611,9 +1653,11 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     );
     const { qc } = renderLive("/networks/e1%3Alan/settings");
 
-    // Uncheck one orphaned profile, leaving a draft that keeps the other.
-    fireEvent.click(await screen.findByRole("checkbox", { name: /Work DNS/i }));
-    expect(screen.getByRole("checkbox", { name: /Kids Strict/i })).toBeChecked();
+    // Remove one orphaned profile, leaving a draft that keeps the other.
+    await openAdditional(inactiveLabel);
+    fireEvent.click(await screen.findByRole("option", { name: /Work DNS/i, selected: true }));
+    expect(screen.getByRole("option", { name: /Kids Strict/i, selected: true })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
 
     // A default profile is assigned elsewhere: the draft keeps it and still removes only the unchecked profile.
     bindings = [
@@ -1623,8 +1667,8 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     ];
     await qc.invalidateQueries({ queryKey: ["unifi"] });
     await waitFor(() => expect(screen.getByRole("combobox", { name: "Default profile" })).toHaveTextContent("Home Safe"));
-    expect(screen.getByRole("checkbox", { name: /Kids Strict/i })).toBeChecked();
-    expect(screen.getByRole("checkbox", { name: /Work DNS/i })).not.toBeChecked();
+    expect(additionalPicker()).toHaveTextContent("Kids Strict");
+    expect(additionalPicker()).not.toHaveTextContent("Work DNS");
     fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
     await screen.findByText(/Preview ready/);
     expect(api.calls.findLast((c) => c.path === "/unifi/preview")?.body).toEqual({ upsert: [], delete: ["b-work"] });
@@ -1632,8 +1676,8 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     // Unmanaged removes every additional profile with the default, whichever were unchecked.
     await selectChoice("Default profile", "Unmanaged (no network profile)");
     expect(await screen.findByText("Removing network profile assignment")).toBeInTheDocument();
-    expect(screen.queryByText("Saved additional profiles (inactive without default profile)")).not.toBeInTheDocument();
-    expect(screen.queryByRole("checkbox", { name: /Kids Strict/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: inactiveLabel })).not.toBeInTheDocument();
+    expect(screen.queryByRole("combobox", { name: additionalLabel })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
     await screen.findByText(/Preview ready/);
     expect(api.calls.findLast((c) => c.path === "/unifi/preview")?.body).toEqual({
@@ -1659,15 +1703,15 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     );
     renderLive("/networks/e1%3Alan/settings");
     await screen.findByText("Could not load profiles");
-    expect(screen.getByText("Saved additional profiles (inactive without default profile)")).toBeInTheDocument();
-    const orphanCheckbox = screen.getByRole("checkbox", { name: /kids/i });
-    expect(orphanCheckbox).toBeChecked();
+    await openAdditional(inactiveLabel);
+    const saved = await screen.findByRole("option", { name: /kids/i, selected: true });
+    expect(saved).not.toHaveTextContent("missing profile");
+    expect(screen.getByRole("option", { name: /work/i, selected: true })).toBeInTheDocument();
 
-    expect(screen.getByRole("checkbox", { name: /work/i })).toBeChecked();
-
-    // Unchecking one orphaned profile removes only that one.
-    fireEvent.click(orphanCheckbox);
-    expect(screen.getByRole("checkbox", { name: /work/i })).toBeChecked();
+    // Removing one orphaned profile leaves the other selected.
+    fireEvent.click(saved);
+    expect(screen.getByRole("option", { name: /work/i, selected: true })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
     fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
     await screen.findByText(/Preview ready/);
     expect(api.calls.find((c) => c.path === "/unifi/preview")?.body).toEqual({
