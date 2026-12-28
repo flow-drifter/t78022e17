@@ -92,7 +92,8 @@ fn feed_ids(c: &Core) -> Vec<String> {
     v
 }
 
-/// Waits until the provider is free and its feeds' runs are stored.
+/// Waits until the provider is free and its feeds' runs are stored. After a check that added a feed, wait
+/// for that feed's run first: the check that downloads it starts a little later.
 async fn settle(c: &Core, provider: &str) {
     wait_until("the provider to settle", || async {
         !c.state.feeds.is_checking(provider)
@@ -1723,8 +1724,8 @@ async fn a_files_edit_during_a_check_lists_for_the_new_selection() {
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
-    wait_until("the first listing's feed", || async {
-        c.state.feeds.def("w-lists-a").is_some()
+    wait_until("the first listing's feed and its run", || async {
+        runs(&c, "w-lists-a").await == 1
     })
     .await;
     settle(&c, "w").await;
@@ -1926,8 +1927,8 @@ async fn a_selection_edit_retries_a_failed_walk_despite_an_older_whole_listing()
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{v}");
-    wait_until("the first whole listing", || async {
-        c.state.feeds.def("w-dir0-a").is_some()
+    wait_until("the first whole listing and its feed's run", || async {
+        runs(&c, "w-dir0-a").await == 1
     })
     .await;
     settle(&c, "w").await;
@@ -7275,6 +7276,7 @@ async fn a_check_adds_the_files_a_raised_cap_or_a_deleted_feed_has_room_for() {
     assert_eq!(st, StatusCode::OK, "{v}");
     check_again().await;
     let raised = feed_ids(&c);
+    ran("hz-lists-c").await;
 
     let r = ui(&c, Method::DELETE, "/feeds/hz-lists-a")
         .json(&json!({}))
@@ -7288,11 +7290,6 @@ async fn a_check_adds_the_files_a_raised_cap_or_a_deleted_feed_has_room_for() {
     .await;
     check_again().await;
     let deleted = feed_ids(&c);
-    // With the provider full again, a further check changes nothing.
-    let generation = *c.state.config.subscribe().borrow();
-    check_again().await;
-    assert_eq!(*c.state.config.subscribe().borrow(), generation);
-
     assert_eq!(
         (raised, deleted),
         (
@@ -7301,4 +7298,11 @@ async fn a_check_adds_the_files_a_raised_cap_or_a_deleted_feed_has_room_for() {
         ),
         "after the raised cap; after the deletion"
     );
+
+    // With the provider full again, a further check changes nothing. A new feed's first run does: it
+    // stores whether the feed keeps bare addresses.
+    ran("hz-lists-d").await;
+    let generation = *c.state.config.subscribe().borrow();
+    check_again().await;
+    assert_eq!(*c.state.config.subscribe().borrow(), generation);
 }
