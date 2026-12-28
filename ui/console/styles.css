@@ -2071,7 +2071,8 @@ a.primary:hover,
 }
 .loading-text {
   display: inline-block;
-  width: min(4em, 100%);
+  width: 4em;
+  max-width: 100%;
   vertical-align: middle;
 }
 .loading-text .loading-row {
@@ -2080,6 +2081,25 @@ a.primary:hover,
 .loading-text .loading-row .placeholder {
   height: .75em;
   width: 100%;
+}
+.edge-field > .placeholder {
+  justify-self: end;
+  width: 100%;
+  opacity: .6;
+  pointer-events: none;
+}
+.edge-field > .placeholder.input {
+  height: var(--control-height);
+}
+.edge-field > .placeholder.switch {
+  width: 31px;
+}
+.field-status .placeholder {
+  height: 11px;
+}
+.edge-metric > .placeholder {
+  display: block;
+  width: min(26em, 90%);
 }
 .startup-rail {
   display: flex;
