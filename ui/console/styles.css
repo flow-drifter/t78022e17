@@ -4804,6 +4804,10 @@ input[type="number"]::-webkit-outer-spin-button {
   grid-column: 3;
   padding-inline: 7px;
 }
+.safety-tools {
+  align-items: center;
+  justify-content: space-between;
+}
 .record-files {
   display: grid;
   gap: 5px;
@@ -4836,7 +4840,7 @@ input[type="number"]::-webkit-outer-spin-button {
    (matching the demo), so keep .grid-scroll from creating an inner scroll container
    that traps sticky headers and shifts them over row 1. Only offset headers below
    .record-tools inside .tab-body .feed-records; standalone scrollable tables and
-   tables without .record-tools (such as Safety findings) keep .grid th's top: 0. */
+   tables without .record-tools keep .grid th's top: 0. */
 .tab-body .grid-scroll:has(> .grid.records) {
   overflow: visible;
 }
@@ -4907,7 +4911,7 @@ input[type="number"]::-webkit-outer-spin-button {
 .feed-entry[aria-expanded="true"] {
   margin-bottom: 0;
 }
-.feed-entry code {
+.feed-entry > span {
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -5554,37 +5558,6 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
 }
 .preset-option > div {
   padding: 0 0 10px 25px;
-}
-.safety-check + .safety-check {
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--line);
-}
-/* Three columns do not fit an inspector: the rule takes the first line, its source and match the second. */
-.safety-findings thead {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-}
-.safety-findings tbody tr {
-  display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
-  gap: 4px 12px;
-  padding: 10px 0;
-  border-top: 1px solid var(--line);
-}
-.grid.safety-findings td {
-  height: auto;
-  padding: 0;
-  border: 0;
-}
-.safety-findings td:first-child {
-  grid-column: 1/-1;
-}
-.safety-findings td:first-child small {
-  display: block;
 }
 /* Keep bullets and step numbers near their text. Structured rows use their own separators. */
 :where(.section, .note) :where(ul, ol) {

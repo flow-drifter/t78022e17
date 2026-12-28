@@ -727,9 +727,12 @@ describe("live #1001, #1002, and #1003 console flows", () => {
 
     renderLive("/bundles/trial-feed-1");
     expect(await screen.findByText("42 (40 hot · 2 cold)")).toBeInTheDocument();
-    expect(screen.getByText(/Unassigned feeds/)).toBeInTheDocument();
-    expect(await screen.findByText("time.apple.com")).toBeInTheDocument();
     expect(await screen.findByText("14")).toBeInTheDocument();
+    // Overview sums the safety checks up; their tab has them and what they found.
+    fireEvent.click(screen.getByRole("link", { name: "View findings" }));
+    expect(await screen.findByText(/Unassigned feeds/)).toBeInTheDocument();
+    expect(await screen.findByText("time.apple.com")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
 
     // Check a name uses Explain's `built: "differs"` freshness notice.
     fireEvent.click(screen.getByText("Check a name"));

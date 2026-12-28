@@ -229,53 +229,28 @@ export function LiveDecisionSummary({
   );
 }
 
-export interface RecentQueriesPaging {
-  hasNextPage: boolean;
-  loading: boolean;
-  loadingMore: boolean;
-  onLoadMore: () => void;
-  /** Set while the list is held at an earlier window: goes back to the newest queries. */
-  onShowNewest?: () => void;
-}
+const RECENT_QUERIES = 5;
 
-/**
- * A scope's recent queries, newest first. The list follows a preset range as it advances until
- * "Load more queries" is used. Its window then stays put, since every new window starts again at its
- * first page, until the newest queries are asked for or the scope or preset changes.
- */
-export function useRecentQueries(scope: LogsScope | null, range: TimeSpan, queryFilters: LiveFilters | undefined) {
-  const [held, setHeld] = useState<{ key: string; span: ReturnType<typeof metricsRangeParams> } | null>(null);
-  const key = JSON.stringify([scope, range.hours]);
-  const holding = held?.key === key;
-  if (held && !holding) setHeld(null);
-  const span = holding ? held.span : metricsRangeParams(range);
-  const query = useLogsPage(scope ? { ...span, ...scope } : null, {
-    limit: 25,
+/** A scope's newest queries, of the decisions chosen in the chart above them. Queries has the rest. */
+export function useRecentQueries(
+  scope: LogsScope | null,
+  range: TimeSpan,
+  selectedDecisions: readonly string[],
+  queryFilters: LiveFilters | undefined,
+) {
+  const decision = decisionQueryParam(selectedDecisions);
+  const shown = scope && { ...scope, ...(decision ? { decision } : {}) };
+  const query = useLogsPage(shown && { ...metricsRangeParams(range), ...shown }, {
+    limit: RECENT_QUERIES,
     keepPrevious: Boolean(range.hours),
   });
-  const { data, error } = useLastRead(query, range, scope);
-  const pages = data?.pages;
-  const records = useMemo(() => (pages ?? []).flatMap((p) => p.items), [pages]);
-  const paging: RecentQueriesPaging = {
-    // From the pages shown: the query itself knows of none while it shows the earlier window's.
-    hasNextPage: Boolean(pages?.at(-1)?.next_cursor),
-    loading: query.isFetching,
-    loadingMore: query.isFetchingNextPage,
-    onLoadMore: () => {
-      // A custom range doesn't advance.
-      if (range.hours) setHeld({ key, span });
-      void query.fetchNextPage();
-    },
-    onShowNewest: holding ? () => setHeld(null) : undefined,
-  };
+  const { data, error } = useLastRead(query, range, shown);
   return {
-    records,
+    records: data?.pages[0]?.items ?? [],
     isPending: query.isPending,
     error,
-    paging,
     onRetry: () => void query.refetch(),
-    // Keep the list's window even when the chart above it has advanced.
-    queryFilters: { ...queryFilters, ...span },
+    queryFilters: queryFilters ?? {},
   };
 }
 
@@ -283,7 +258,6 @@ export function LiveRecentQueriesSection({
   records,
   isPending,
   error,
-  paging,
   onRetry,
   onResetRange,
   go,
@@ -292,7 +266,6 @@ export function LiveRecentQueriesSection({
   records: readonly LogRecord[];
   isPending: boolean;
   error: unknown;
-  paging: RecentQueriesPaging;
   onRetry: () => void;
   onResetRange?: (next: TimeSpan) => void;
   go: Go;
@@ -300,13 +273,6 @@ export function LiveRecentQueriesSection({
 }>) {
   const openAlerts = useOpenAlerts().data;
   const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
-  const { onShowNewest } = paging;
-  const resetRange =
-    onResetRange &&
-    ((next: TimeSpan) => {
-      onShowNewest?.();
-      onResetRange(next);
-    });
   let body: ReactNode;
   if (error && records.length === 0) {
     body = (
@@ -315,7 +281,7 @@ export function LiveRecentQueriesSection({
         title="Could not load recent queries"
         inCard
         onRetry={onRetry}
-        onResetRange={resetRange}
+        onResetRange={onResetRange}
       />
     );
   } else if (isPending && records.length === 0) {
@@ -353,22 +319,10 @@ export function LiveRecentQueriesSection({
         {Boolean(error) && (
           <RangeErrorNote
             error={error}
-            title="Could not load more queries"
-            onRetry={paging.onLoadMore}
-            onResetRange={resetRange}
+            title="Could not refresh recent queries"
+            onRetry={onRetry}
+            onResetRange={onResetRange}
           />
-        )}
-        {paging.hasNextPage && (
-          <div className="live-banner-actions">
-            <button
-              type="button"
-              className="action secondary"
-              disabled={paging.loading}
-              onClick={paging.onLoadMore}
-            >
-              {paging.loadingMore ? "Loading more…" : "Load more queries"}
-            </button>
-          </div>
         )}
       </>
     );
@@ -378,11 +332,10 @@ export function LiveRecentQueriesSection({
     <Section
       title="Recent queries"
       action={
-        isPending ? <small><output>Loading recent queries…</output></small> : onShowNewest && (
-          <button type="button" className="text-link" onClick={onShowNewest}>
-            Show newest queries
-          </button>
-        )
+        <HeaderLink
+          label="View in Queries"
+          link={go.link("queries", undefined, undefined, undefined, undefined, queryFilters)}
+        />
       }
     >
       {body}
@@ -476,7 +429,7 @@ export function LiveEdgeActivity({
   const totalsQuery = useLogTotals(scopeFilter ? { ...rangeParams, ...scopeFilter, most: true } : null, {
     keepPrevious,
   });
-  const recentQueries = useRecentQueries(scopeFilter, range, queriesFilters);
+  const recentQueries = useRecentQueries(scopeFilter, range, selectedDecisions, queriesFilters);
   const profilesQuery = useEntities("profiles");
 
   const profileNames = useMemo(() => {
@@ -562,14 +515,7 @@ export function LiveEdgeActivity({
       )}
       <Section
         title="DNS activity"
-        action={
-          <span className="row">
-            <small>{rangeLabel(range)}</small>
-            {queriesFilters && (
-              <HeaderLink label="Open in Queries" link={go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)} />
-            )}
-          </span>
-        }
+        action={<small>{rangeLabel(range)}</small>}
       >
         {activityBody}
       </Section>

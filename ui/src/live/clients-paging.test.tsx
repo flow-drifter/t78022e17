@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { deferred, makeClient, makeClientRoutes, makeSeen, renderLive, T0, T1 } from "./clients-test-fixtures";
@@ -145,7 +145,7 @@ function queryRecord(qname: string) {
 it.each([
   { view: "client", path: "/clients/e1%7Cc1/activity" },
   { view: "gateway", path: "/unifi/e1/activity" },
-])("a $view's recent queries follow the range until more are loaded, then stay until the newest are asked for", async ({ path }) => {
+])("a $view's recent queries are the five newest, follow the range, and leave the rest to Queries", async ({ path }) => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
   let newest = "first.example";
   // A window's own rows don't change; a later window starts at the newest query.
@@ -177,7 +177,6 @@ it.each([
           method: "GET",
           path: "/logs",
           body: ({ query }: Call) => {
-            if (query.has("cursor")) return { items: [queryRecord("older.example")], next_cursor: null };
             const to = query.get("to") ?? "";
             const qname = newestAt.get(to) ?? newest;
             newestAt.set(to, qname);
@@ -206,26 +205,20 @@ it.each([
   newest = "second.example";
   await nextRefresh();
   await screen.findByText("second.example");
-  expect(screen.queryByRole("button", { name: "Show newest queries" })).not.toBeInTheDocument();
+  const read = api.calls.findLast((call) => call.path === "/logs")!;
+  expect(read.query.get("limit")).toBe("5");
 
-  fireEvent.click(screen.getByRole("button", { name: "Load more queries" }));
-  await screen.findByText("older.example");
-  newest = "third.example";
-  await nextRefresh();
-  expect(screen.getByText("second.example")).toBeInTheDocument();
-  const older = screen.getByRole("link", { name: /older\.example/ });
-  expect(older.lastElementChild).toHaveClass("lucide-chevron-right");
-  const target = new URL(older.getAttribute("href")!, window.location.href);
-  expect(target.pathname).toBe("/queries/rec-older.example");
-  const read = api.calls.find((call) => call.path === "/logs" && call.query.has("cursor"))!;
-  for (const key of ["edge", "device", "from", "to"]) {
-    expect(target.searchParams.get(key)).toBe(read.query.get(key));
-  }
+  // The rest is on Queries, with the same scope.
+  expect(screen.queryByRole("button", { name: /Load more/ })).not.toBeInTheDocument();
+  const section = within(screen.getByRole("heading", { name: "Recent queries" }).closest("section")!);
+  const all = new URL(section.getByRole("link", { name: "View in Queries" }).getAttribute("href")!, window.location.href);
+  expect(all.pathname).toBe("/queries");
+  for (const key of ["edge", "device"]) expect(all.searchParams.get(key)).toBe(read.query.get(key));
 
-  fireEvent.click(screen.getByRole("button", { name: "Show newest queries" }));
-  await screen.findByText("third.example");
-  expect(screen.queryByText("older.example")).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Show newest queries" })).not.toBeInTheDocument();
+  // A decision chosen in the chart above applies to both.
+  fireEvent.click(within(screen.getByRole("group", { name: "Filter by decision" })).getByRole("button", { name: /Allowed/ }));
+  await waitFor(() => expect(api.calls.findLast((call) => call.path === "/logs")!.query.get("decision")).toBe("allow"));
+  expect(section.getByRole("link", { name: "View in Queries" }).getAttribute("href")).toContain("decision=allow");
 });
 
 /** Moves the preset range on, and waits until the device list was asked for the new window. */

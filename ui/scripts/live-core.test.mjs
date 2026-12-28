@@ -4982,9 +4982,9 @@ test("publishes browser subscriptions, original Suricata rules, and safety alert
   // 4. Safety finding coordination: verify bidirectional links between Bundle Safety checks and Alerts.
   const safetyAlert = await waitForAlertKind(page, core.adminUrl, "safety_finding", { timeout: 20_000 });
   assert.equal(safetyAlert.feed, "pub-adblock");
-  await page.goto(`${core.adminUrl}/bundles/pub-block`);
+  await page.goto(`${core.adminUrl}/bundles/pub-block/safety`);
   const findingsTable = page.getByRole("table", { name: "Safety findings" });
-  await findingsTable.getByText("ads.example", { exact: true }).waitFor({ timeout: 20_000 });
+  await findingsTable.getByRole("button", { name: /ads\.example/ }).click({ timeout: 20_000 });
   await findingsTable.getByRole("link", { name: "Pub Reference" }).waitFor();
 
   await page.locator(".inspector").getByRole("link", { name: safetyAlert.title.slice(0, 24) }).click();

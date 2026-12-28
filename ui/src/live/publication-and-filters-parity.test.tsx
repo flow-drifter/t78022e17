@@ -650,13 +650,17 @@ describe("Guardrail public suffix drill-down and safety alert/check coordination
 
     // Navigate from alert to Primary Block -> see resolved names, warn vs allow badges, and deleted-bundle context
     fireEvent.click(screen.getByRole("link", { name: /Primary Block/ }));
-    expect(await screen.findByText("Warning findings")).toBeInTheDocument();
+    expect(await screen.findByText("On a reference list")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "View findings" }));
     const table = await screen.findByRole("table", { name: "Safety findings" });
     expect(within(table).getByText("bank.example")).toBeInTheDocument();
     expect(within(table).getByText("ok.example")).toBeInTheDocument();
+    // A finding opens to show both sides of it. A deleted bundle keeps its id and isn't a link.
+    fireEvent.click(within(table).getByRole("button", { name: /ok\.example/ }));
     expect(within(table).getByText(/deleted-allow/)).toBeInTheDocument();
     expect(within(table).getByText(/\(deleted bundle\)/)).toBeInTheDocument();
-    expect(within(table).getAllByRole("link", { name: "Security Feed" }).length).toBeGreaterThanOrEqual(1);
+    fireEvent.click(within(table).getByRole("button", { name: /bank\.example/ }));
+    expect(within(table).getByRole("link", { name: "Security Feed" })).toHaveAttribute("href", expect.stringContaining("/feeds/"));
     expect(within(table).getByRole("link", { name: "Common warninglist" })).toBeInTheDocument();
   });
 

@@ -545,7 +545,7 @@ export function LiveClientsPage({
 }>) {
   const [sort, setSort] = useState<ClientSortState>({ column: "name", desc: false });
   const [filters, setFilters] = useState<ClientFilterState>(DEFAULT_CLIENT_FILTERS);
-  // The list follows a preset range as it advances until "Load more devices" is used, as `useRecentQueries` does:
+  // The list follows a preset range as it advances until "Load more devices" is used:
   // every new window starts again at its first page.
   const [held, setHeld] = useState<{ hours: number; span: ReturnType<typeof metricsRangeParams> } | null>(null);
   const holding = held !== null && held.hours === range.hours;
@@ -1476,7 +1476,7 @@ function ClientActivityTab({
   const { totalsFilter, logsScope } = buildActivityLogFilters(logFilter, rangeParams);
   const totalsQuery = useLogTotals(totalsFilter, { keepPrevious });
   const { data: totals, error: totalsError } = useLastRead(totalsQuery, range, logFilter);
-  const recentQueries = useRecentQueries(logsScope, range, queriesFilters);
+  const recentQueries = useRecentQueries(logsScope, range, selectedDecisions, queriesFilters);
   const protectionQuery = useDeviceProtection(controllerId ?? undefined, rangeParams, resolvedEdge, {
     enabled: Boolean(controllerId),
     keepPrevious,
@@ -1516,16 +1516,7 @@ function ClientActivityTab({
 
       <Section
         title="DNS activity"
-        action={
-          logFilter ? (
-            <span className="row">
-              <small>{rangeLabel(range)}</small>
-              <HeaderLink label="View in Queries" link={go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)} />
-            </span>
-          ) : (
-            <small>{rangeLabel(range)}</small>
-          )
-        }
+        action={<small>{rangeLabel(range)}</small>}
       >
         {summaryBody}
       </Section>

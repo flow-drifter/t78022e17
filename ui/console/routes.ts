@@ -106,6 +106,7 @@ export type Go = Navigation<
       | "Files"
       | "Records"
       | "History"
+      | "Safety"
       | "Recorded evidence"
       | "Activity"
       | "Performance"
@@ -165,6 +166,7 @@ export const routeModes = new Map<string, string>([
   ["timeline", "Timeline"],
   ["evidence", "Recorded evidence"],
   ["history", "History"],
+  ["safety", "Safety"],
   ["assignments", "Assignments"],
 ]);
 

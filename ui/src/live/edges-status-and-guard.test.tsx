@@ -501,7 +501,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     );
 
     const view = renderLive("/unifi/e1/activity");
-    const openLink = await screen.findByRole("link", { name: /Open in Queries/i });
+    const openLink = await screen.findByRole("link", { name: /View in Queries/i });
     const ownHref = openLink.getAttribute("href") ?? "";
     expect(ownHref).toContain("edge=e1");
     expect(ownHref).toContain("device=gw-1");
@@ -513,12 +513,12 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     expect(gwRowLink.getAttribute("href")).toContain("/queries/rec-gw-1");
     expect(gwRowLink.getAttribute("href")).toContain("device=gw-1");
 
-    // Clicking a decision filter carries decision= into Open in Queries and recent query links.
+    // Clicking a decision filter carries decision= into View in Queries and recent query links.
     const decisionGroup = screen.getByRole("group", { name: "Filter by decision" });
     fireEvent.click(within(decisionGroup).getByRole("button", { name: /Blocked/i }));
-    const filteredLink = screen.getByRole("link", { name: /Open in Queries/i });
+    const filteredLink = screen.getByRole("link", { name: /View in Queries/i });
     expect(filteredLink.getAttribute("href")).toContain("decision=block");
-    expect(screen.getByRole("link", { name: /gw-self\.example/i }).getAttribute("href")).toContain("decision=block");
+    expect((await screen.findByRole("link", { name: /gw-self\.example/i })).getAttribute("href")).toContain("decision=block");
     fireEvent.click(within(decisionGroup).getByRole("button", { name: /Blocked/i }));
 
     // Switch to Client requests scope -> exclude_device=gw-1 and clicking expired record opens Queries cleanly.
@@ -541,7 +541,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     gatewayId = null;
     view.unmount();
     renderLive("/unifi/e1/activity");
-    const fallbackLink = await screen.findByRole("link", { name: /Open in Queries/i });
+    const fallbackLink = await screen.findByRole("link", { name: /View in Queries/i });
     const fallbackHref = fallbackLink.getAttribute("href") ?? "";
     expect(fallbackHref).toContain("edge=e1");
     expect(fallbackHref).not.toContain("device=");
