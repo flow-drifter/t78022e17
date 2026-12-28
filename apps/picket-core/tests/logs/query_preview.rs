@@ -1462,9 +1462,24 @@ async fn provider_scopes_short_circuit_and_provider_verdicts_precede_sample_fail
             .iter()
             .any(|v| v["bundle"] == "unbuilt-preview-scope")
     );
-    // With no scope exclusions/includes, a sync provider can block before a bad sample.
+    // The profile's own scope for the provider counts as well: a name outside it isn't looked up.
     lp["scope"] = json!({});
     put_entity(&c, "lookup-providers", "preview-scope-provider", lp).await;
+    let mut limited = exclusion.clone();
+    limited["lookup_providers"][0]["include_bundles"] = json!(["preview-block"]);
+    put_entity(&c, "profiles", "preview-profile", limited).await;
+    common::settled(&c).await;
+    for (name, outcome) in [
+        ("clean.preview.demo", "answer"),
+        ("exact.preview.demo", "unknown"),
+    ] {
+        let mut b = body(&edge, name);
+        b["sample_answer"] = json!([{"name":name,"type":"A","data":"192.0.2.70","ttl":60}]);
+        let r = preview(&c, b).await;
+        assert_eq!(r["before"]["outcome"], outcome, "{name}: {r}");
+    }
+    // With no scope exclusions/includes, a sync provider can block before a bad sample.
+    put_entity(&c, "profiles", "preview-profile", exclusion).await;
     common::settled(&c).await;
     let mut cyclic = body(&edge, "clean.preview.demo");
     cyclic["sample_answer"] = json!([

@@ -4881,6 +4881,7 @@ async fn provider_files_probe_and_atomic_apply_and_format_mismatch() {
     p["files"] = json!([{"match": "other/*.txt"}]);
     let (st, v) = put(&c, "/feed-providers/gh", p).await;
     assert_eq!(st, StatusCode::OK, "{v}");
+    common::feeds::config_seen(&c).await;
     assert!(c.state.feeds.def("gh-lists-hosts").is_some());
     let bc = get_json(&c, "/bundles/block-common").await;
     assert!(
@@ -4928,6 +4929,7 @@ async fn provider_files_probe_and_atomic_apply_and_format_mismatch() {
     hosts_def["update_gates"]["min_entries"] = json!(0);
     let (st, v) = put(&c, "/feeds/gh-lists-hosts", hosts_def).await;
     assert_eq!(st, StatusCode::OK, "{v}");
+    common::feeds::config_seen(&c).await;
     wait_until("hosts feed idle after gate edit", || async {
         !c.state.feeds.is_busy("gh-lists-hosts")
     })

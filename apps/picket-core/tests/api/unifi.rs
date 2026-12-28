@@ -251,6 +251,8 @@ async fn binding_changes_save_together_or_not_at_all() {
     };
     let res = save_bindings(&c, json!({"delete":[lan["id"], of("kids")]})).await;
     assert_error(res, StatusCode::CONFLICT, "has_additional");
+    let res = save_bindings(&c, json!({"delete":[lan["id"]]})).await;
+    assert_error(res, StatusCode::CONFLICT, "has_additional");
     assert_eq!(profiles().await, ["guests", "home", "kids"]);
 
     // An addition and a removal in one save: the network's own profile becomes one it frees.
