@@ -143,8 +143,8 @@ itself uploads the security findings to **Security → Code scanning**, under th
 Bugs, and Code Smells) into the same page under the `SonarQube Cloud` tool
 (`category: sonarqube-cloud`), so a security finding can appear under both:
 
-- Triggers when a `sonarqubecloud` check run completes (on `main` or a pull request, except one
-  from a fork), on a daily schedule (so issues accepted or resolved in SonarQube Cloud propagate
+- Triggers when a `sonarqubecloud` check run completes on `main` (SonarQube Cloud comments on pull
+  requests itself), on a daily schedule (so issues accepted or resolved in SonarQube Cloud propagate
   without a new commit), and on manual `workflow_dispatch` for a branch or pull request number.
 - Runs `scripts/sonarcloud-to-sarif.py` from the default branch without checking out or
   executing pull request code. For this public project, it queries SonarQube Cloud's public

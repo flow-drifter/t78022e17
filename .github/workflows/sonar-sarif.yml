@@ -49,7 +49,7 @@ jobs:
 
   sync:
     name: Sync SonarQube Cloud findings
-    # GitHub gives a check on a fork's commit no head branch: those don't sync.
+    # Of the analyses, only main's: SonarQube Cloud comments on pull requests itself.
     if: >-
       github.event_name != 'pull_request' &&
       (
@@ -58,7 +58,7 @@ jobs:
           github.event.check_run.app.slug == 'sonarqubecloud' &&
           github.event.check_run.conclusion != 'cancelled' &&
           github.event.check_run.conclusion != 'stale' &&
-          github.event.check_run.check_suite.head_branch != ''
+          github.event.check_run.check_suite.head_branch == 'main'
         )
       )
     runs-on: ubuntu-slim  # Python standard library, jq and a SARIF upload
