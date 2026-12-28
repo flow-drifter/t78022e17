@@ -1427,6 +1427,50 @@ async fn an_upstreams_servfail_is_logged_as_its_answer() {
     env.shutdown().await;
 }
 
+/// The answers under way at a stop still go out, and their records are kept for core.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_keeps_the_records_of_the_answers_under_way() {
+    let closed = Arc::new(tokio::sync::Semaphore::new(0));
+    let hold = Arc::clone(&closed);
+    let up =
+        FakeUpstream::plain(move |m: &Msg, q: &[u8]| Act::Hold(hold.clone(), Box::new(ok_upstream()(m, q))))
+            .await;
+    let env = start(one_upstream(&up, "udp"), patient).await;
+    let addr = env.dns();
+    let clients: Vec<_> = (0..8)
+        .map(|i| tokio::spawn(async move { udp_q(addr, &Q::new(&format!("n{i}.example"), 1)).await.rcode }))
+        .collect();
+    assert!(wait_until(T, || up.count() >= 8).await);
+    let Env { core, _d: d, r } = env;
+    // The upstream answers once nothing listens any more (over UDP, the answers under way hold the socket).
+    let answer = async {
+        assert!(wait_until(T, || std::net::TcpListener::bind(addr).is_ok()).await);
+        closed.add_permits(8);
+    };
+    tokio::join!(r.shutdown(), answer);
+    for c in clients {
+        assert_eq!(c.await.unwrap(), 0);
+    }
+    let options = Options {
+        config: Some(d.config.clone()),
+        data_dir: Some(d.data.clone()),
+        runtime_dir: d.run.clone(),
+    };
+    let r = service::start(options, tuning(&d), |_| {}).await.unwrap();
+    let logged = || {
+        core.with(|s| {
+            let names = s
+                .logs
+                .iter()
+                .filter(|l| l["t"] == "q")
+                .map(|l| l["qname"].to_string());
+            names.collect::<std::collections::BTreeSet<_>>().len()
+        })
+    };
+    assert!(wait_until(T, || logged() == 8).await, "{} of 8 answers", logged());
+    r.shutdown().await;
+}
+
 /// Issue #2589: the proof of a signed alias made from a wildcard reaches a client that validates, from
 /// the upstream and from the cache alike, when the alias's target is in another zone and has no data.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
