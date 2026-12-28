@@ -2179,6 +2179,90 @@ test("Import PEM is in the keyboard path for standalone and nested trust stores"
   assert.deepEqual(live.requests.filter((req) => /^(POST|PUT) \/(upstreams|trust-stores)/.test(req)), []);
 });
 
+test("live Overview aligns card edges and spaces header links, including at tablet widths", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await installLiveCoreStub(page, { startSignedIn: true });
+  await page.goto(liveURL + "/overview");
+  await page.getByRole("link", { name: "View in Queries" }).waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  for (const width of [1920, 768, 360]) {
+    await page.setViewportSize({ width, height: 820 });
+    const first = await page.locator(".record-changes").boundingBox();
+    const last = await page.locator(".dash-card").last().boundingBox();
+    const devices = await page.getByRole("heading", { name: "Devices & profiles" }).evaluate((el) =>
+      el.closest(".dash-card").getBoundingClientRect().left);
+    assert.equal(devices, first.x);
+    assert.equal(last.x + last.width, first.x + first.width);
+    const actions = page.locator(".dash-card.wide .section-title");
+    const range = await actions.locator("small").last().boundingBox();
+    const link = await actions.getByRole("link").boundingBox();
+    assert.ok(link.x >= range.x + range.width + 6 || link.y >= range.y + range.height);
+    assert.equal(await page.locator(".dash-card .section-title a", { hasText: "Core logs" }).count(), 1);
+  }
+  await page.setViewportSize({ width: 768, height: 820 });
+  for (const path of ["/clients", "/profiles"]) {
+    await page.goto(liveURL + path);
+    await page.locator("tbody .row-link").first().waitFor();
+    assert.deepEqual(await layoutBoundsViolations(page, { checkTableHorizontalFit: true }), [], path);
+    assert.equal(await page.locator("table.grid th, table.grid th button").evaluateAll((items) =>
+      items.some((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)), false);
+  }
+});
+
+test("gateway activity reserves chart space, events wrap and settings keep units clear", async (t) => {
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  t.after(() => page.close());
+  const { edges } = buildDefaultLiveFixtures(true);
+  const edge = edges[0];
+  edge.gateway_id = "gw-dev-1";
+  edge.status.events = [{
+    at: edge.status.last_seen,
+    kind: "activation_completed",
+    detail: { target_object: "a".repeat(64), previous_object: "b".repeat(64) },
+  }];
+  await installLiveCoreStub(page, { startSignedIn: true, fixtures: { edges } });
+  const inspector = page.locator("aside.inspector");
+  await page.goto(liveURL + "/unifi/gw-1/activity");
+  const chart = inspector.locator(".bars");
+  await inspector.getByRole("slider", { name: /Gateway DNS activity/ }).waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  const before = await chart.boundingBox();
+  const gate = Promise.withResolvers();
+  await page.route("**/api/ui/v1/logs/totals?*", async (route) => {
+    await gate.promise;
+    await route.fallback();
+  });
+  try {
+    await inspector.getByRole("button", { name: "Client requests" }).click();
+    await inspector.getByText("Loading client requests…").waitFor();
+    assert.deepEqual(await chart.boundingBox(), before);
+  } finally {
+    gate.resolve();
+  }
+  await inspector.getByRole("slider", { name: /Client DNS requests/ }).waitFor();
+  assert.deepEqual(await chart.boundingBox(), before);
+
+  await page.goto(liveURL + "/unifi/gw-1");
+  await inspector.getByText("Recent gateway events (1)").click();
+  await inspector.getByText(/Finished applying a version/).waitFor();
+  const panel = inspector.locator(".tab-body:visible");
+  assert.ok(await panel.evaluate((el) => el.scrollWidth <= el.clientWidth));
+
+  await page.goto(liveURL + "/unifi/gw-1/settings");
+  const memory = inspector.locator("summary", { hasText: "Memory" });
+  await memory.click();
+  const name = inspector.getByLabel("Gateway name", { exact: true });
+  assert.equal((await memory.boundingBox()).x, (await name.boundingBox()).x);
+  const unit = inspector.locator('.unit-input[data-unit="MiB"]:visible').first();
+  await unit.waitFor();
+  assert.ok(await unit.evaluate((el) => {
+    const input = el.querySelector("input");
+    const textEnd = input.getBoundingClientRect().right - parseFloat(getComputedStyle(input).paddingRight);
+    return textEnd + 4 <= el.querySelector("span").getBoundingClientRect().left;
+  }));
+});
+
 const NEW_HEADER_LINKS = [
   ["unifi", "New gateway"],
   ["profiles", "New profile"],

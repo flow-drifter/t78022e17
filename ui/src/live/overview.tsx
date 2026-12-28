@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useState, type ComponentProps, type ReactNode } from "react";
 import { ArrowUpRight, Monitor, Router, Server, Shield } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import type { ConnectionState } from "@/api/events";
@@ -41,11 +41,20 @@ import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
 import { edgeName } from "./alerts";
 import { useLiveSession } from "./provider";
+import { ChartLoading } from "./chart-loading";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 
 const MAX_ATTENTION_GROUPS = 6;
 const MAX_WATCHED_CONDITIONS = 4;
 const MAX_GATEWAY_PREVIEW = 6;
+
+function DashboardCard({ className, ...section }: ComponentProps<typeof Section> & { className?: string }) {
+  return (
+    <div className={className ? `dash-card ${className}` : "dash-card"}>
+      <Section {...section} />
+    </div>
+  );
+}
 
 const tickWithSeconds = new Intl.DateTimeFormat("en-GB", {
   day: "2-digit",
@@ -145,7 +154,7 @@ function DnsActivityCard({
       />
     );
   } else if (metricsQuery.isPending || !summary) {
-    body = <p>Loading DNS activity…</p>;
+    body = <ChartLoading layout="dashboard" message="Loading DNS activity…" />;
   } else if (!first || !last) {
     body = (
       <>
@@ -204,25 +213,24 @@ function DnsActivityCard({
   }
 
   return (
-    <div className="dash-card wide">
-      <Section
-        title={
-          <>
-            DNS activity {summary?.hasSamples && <ChartTotal total={summary.totals.total} visible={visible} />}
-          </>
-        }
-        action={
-          <span className="row">
-            <small>{rangeLabel(range)}</small>
-            <a className="text-link" {...go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)}>
-              View in Queries <ArrowUpRight size={14} />
-            </a>
-          </span>
-        }
-      >
-        {body}
-      </Section>
-    </div>
+    <DashboardCard
+      className="wide"
+      title={
+        <>
+          DNS activity {summary?.hasSamples && <ChartTotal total={summary.totals.total} visible={visible} />}
+        </>
+      }
+      action={
+        <span className="row">
+          <small>{rangeLabel(range)}</small>
+          <a className="text-link" {...go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)}>
+            View in Queries <ArrowUpRight size={14} />
+          </a>
+        </span>
+      }
+    >
+      {body}
+    </DashboardCard>
   );
 }
 
@@ -447,11 +455,9 @@ function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
   }
 
   return (
-    <div className="dash-card attention-list">
-      <Section title="Needs attention" action={action}>
-        {body}
-      </Section>
-    </div>
+    <DashboardCard className="attention-list" title="Needs attention" action={action}>
+      {body}
+    </DashboardCard>
   );
 }
 
@@ -488,7 +494,7 @@ function RecordChangesCard({
       />
     );
   } else if (metricsQuery.isPending || !summary) {
-    body = <p>Loading record changes…</p>;
+    body = <ChartLoading layout="change" message="Loading record changes…" />;
   } else if (!first || !last) {
     body = (
       <>
@@ -527,21 +533,20 @@ function RecordChangesCard({
   }
 
   return (
-    <div className="dash-card record-changes">
-      <Section
-        title="Record changes"
-        action={
-          <span className="row" style={{ gap: 10 }}>
-            <small>{rangeLabel(range)}</small>
-            <a className="text-link" {...go.link("feeds")}>
-              All feeds <ArrowUpRight />
-            </a>
-          </span>
-        }
-      >
-        {body}
-      </Section>
-    </div>
+    <DashboardCard
+      className="record-changes"
+      title="Record changes"
+      action={
+        <span className="row">
+          <small>{rangeLabel(range)}</small>
+          <a className="text-link" {...go.link("feeds")}>
+            All feeds <ArrowUpRight />
+          </a>
+        </span>
+      }
+    >
+      {body}
+    </DashboardCard>
   );
 }
 
@@ -622,11 +627,20 @@ function ActiveDevicesAndProfilesCard({
   const error = seenQuery.error ?? profilesQuery.error ?? totalsQuery.error ?? unifiClientsQuery.error;
 
   return (
-    <section className="live-card">
-      <h2>
-        <Monitor size={16} />
-        Devices &amp; profiles
-      </h2>
+    <DashboardCard
+      title="Devices &amp; profiles"
+      icon={Monitor}
+      action={
+        <div className="row">
+          <a className="text-link" {...go.link("clients")}>
+            Client devices <ArrowUpRight size={14} />
+          </a>
+          <a className="text-link" {...go.link("profiles")}>
+            Profiles <ArrowUpRight size={14} />
+          </a>
+        </div>
+      }
+    >
       {Boolean(error) && (
         <RangeErrorNote
           error={error}
@@ -698,15 +712,7 @@ function ActiveDevicesAndProfilesCard({
           ))}
         </>
       )}
-      <div className="live-banner-actions">
-        <a className="text-link" {...go.link("clients")}>
-          Client devices <ArrowUpRight size={14} />
-        </a>
-        <a className="text-link" {...go.link("profiles")}>
-          Profiles <ArrowUpRight size={14} />
-        </a>
-      </div>
-    </section>
+    </DashboardCard>
   );
 }
 
@@ -779,18 +785,19 @@ function GatewaysCard({ go }: Readonly<{ go: Go }>) {
   }
 
   return (
-    <section className="live-card">
-      <h2>
-        <Router size={16} />
-        Gateways ({edgesQuery.isPending ? "…" : `${fmt(onlineEdges)} / ${fmt(edges.length)} online`})
-      </h2>
+    <DashboardCard
+      title={`Gateways (${edgesQuery.isPending ? "…" : `${fmt(onlineEdges)} / ${fmt(edges.length)} online`})`}
+      icon={Router}
+      action={
+        <div className="row">
+          <a className="text-link" {...go.link("unifi")}>
+            UniFi Devices <ArrowUpRight size={14} />
+          </a>
+        </div>
+      }
+    >
       {body}
-      <div className="live-banner-actions">
-        <a className="text-link" {...go.link("unifi")}>
-          UniFi Devices <ArrowUpRight size={14} />
-        </a>
-      </div>
-    </section>
+    </DashboardCard>
   );
 }
 
@@ -800,11 +807,23 @@ function CoreIdentityCard({ go }: Readonly<{ go: Go }>) {
   const instanceText = identity ? escapeControl(identity.instance_id) : "—";
 
   return (
-    <section className="live-card">
-      <h2>
-        <Server size={16} />
-        Picket Core
-      </h2>
+    <DashboardCard
+      title="Picket Core"
+      icon={Server}
+      action={
+        <div className="row">
+          <a className="text-link" {...go.link("health")}>
+            System status <ArrowUpRight size={14} />
+          </a>
+          <a className="text-link" {...go.link("admin")}>
+            Administration <ArrowUpRight size={14} />
+          </a>
+          <a className="text-link" {...go.link("diagnostics", "core")}>
+            Core logs <ArrowUpRight size={14} />
+          </a>
+        </div>
+      }
+    >
       {identityQuery.error && !identity ? (
         <Note severity="critical" title="Could not load Core identity">
           <p>{errorMessage(identityQuery.error)}</p>
@@ -846,18 +865,7 @@ function CoreIdentityCard({ go }: Readonly<{ go: Go }>) {
           />
         </>
       )}
-      <div className="live-banner-actions">
-        <a className="text-link" {...go.link("health")}>
-          System status <ArrowUpRight size={14} />
-        </a>
-        <a className="text-link" {...go.link("admin")}>
-          Administration <ArrowUpRight size={14} />
-        </a>
-        <a className="text-link" {...go.link("diagnostics", "core")}>
-          Core logs <ArrowUpRight size={14} />
-        </a>
-      </div>
-    </section>
+    </DashboardCard>
   );
 }
 
@@ -871,17 +879,13 @@ export function LiveOverview({
   onRangeChange: (next: TimeSpan) => void;
 }>) {
   return (
-    <div className="live-scroll">
-      <div className="dashboard">
-        <DnsActivityCard range={range} onRangeChange={onRangeChange} go={go} />
-        <NeedsAttentionCard go={go} />
-        <RecordChangesCard range={range} onRangeChange={onRangeChange} go={go} />
-      </div>
-      <div className="live-card-grid">
-        <ActiveDevicesAndProfilesCard range={range} onRangeChange={onRangeChange} go={go} />
-        <GatewaysCard go={go} />
-        <CoreIdentityCard go={go} />
-      </div>
+    <div className="dashboard">
+      <DnsActivityCard range={range} onRangeChange={onRangeChange} go={go} />
+      <NeedsAttentionCard go={go} />
+      <RecordChangesCard range={range} onRangeChange={onRangeChange} go={go} />
+      <ActiveDevicesAndProfilesCard range={range} onRangeChange={onRangeChange} go={go} />
+      <GatewaysCard go={go} />
+      <CoreIdentityCard go={go} />
     </div>
   );
 }
