@@ -52,8 +52,11 @@ import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { isHistoricalRange, rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
 import { ChartLoading } from "./chart-loading";
+import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
+
+const loadingValue = <Loading layout="text">Loading…</Loading>;
 
 function LiveAlertLink({ id, title, go }: Readonly<{ id: number | string; title?: string; go: Go }>) {
   return (
@@ -98,7 +101,7 @@ function LiveDeliveryRow({
   const tick = tickTime(range);
   const unavailable = Boolean(metricsError || edgesError);
 
-  let summary: ReactNode = loading ? "Loading…" : `No losses in ${suffix}`;
+  let summary: ReactNode = loading ? loadingValue : `No losses in ${suffix}`;
   if (unavailable) {
     summary = <span className="amber">Unavailable</span>;
   } else if (deliveryResult?.gap) {
@@ -122,7 +125,7 @@ function LiveDeliveryRow({
   } else if (metricsError) {
     body = <p className="amber">Query log delivery metrics are unavailable for this range.</p>;
   } else if (loading || !deliveryResult) {
-    body = <p>Loading query log delivery metrics…</p>;
+    body = <Loading>Loading query log delivery metrics…</Loading>;
   } else {
     body = (
       <>
@@ -208,7 +211,7 @@ function LiveBackgroundJobsRow({
   if (queuesError) {
     summary = <span className="amber">Unavailable</span>;
   } else if (queuesLoading) {
-    summary = "Loading…";
+    summary = loadingValue;
   } else if (needsAttention) {
     summary = (
       <State attention tone={queueSummary.tone === "critical" ? "red" : "amber"}>
@@ -238,7 +241,7 @@ function LiveBackgroundJobsRow({
         />
       ) : (
         <>
-          <FactList rows={rows} />
+          <FactList rows={queuesLoading ? rows.map((row) => ({ ...row, value: loadingValue })) : rows} />
           {needsAttention && (
             <div className="status-alerts">
               {queueSummary.relatedAlerts.map((alert) => (
@@ -268,6 +271,8 @@ function LiveBackgroundJobsRow({
       )}
       {metricsError ? (
         <p className="amber">Queue depth history is unavailable for this range.</p>
+      ) : !chart ? (
+        <ChartLoading layout="bars" message="Loading queue depth history…" />
       ) : (
         <QueueDepthHistory chart={chart} intervals={intervals} range={range} headingPrefix="Highest sampled" />
       )}
@@ -310,6 +315,8 @@ function LiveStorageRow({
         {freeText} free · Low disk
       </State>
     );
+  } else if (!coreResources) {
+    summary = loadingValue;
   } else {
     summary = freeText + freeSuffix;
   }
@@ -342,6 +349,8 @@ function LiveStorageRow({
       )}
       {metricsError && !coreResources ? (
         <p className="amber">Storage metrics are unavailable for this range.</p>
+      ) : !coreResources && thresholdPending ? (
+        <Loading>Loading storage metrics…</Loading>
       ) : (
         <FactList rows={rows} />
       )}
@@ -383,7 +392,7 @@ function LiveCatalogueThresholdsRow({
 
   let summary: ReactNode;
   if (error) summary = <span className="amber">Unavailable</span>;
-  else if (loading) summary = "Loading…";
+  else if (loading) summary = loadingValue;
   else if (overrideCount > 0) {
     summary = `${fmt(overrideCount)} override${overrideCount === 1 ? "" : "s"} · ${thresholdLabel}`;
   } else {
@@ -396,7 +405,7 @@ function LiveCatalogueThresholdsRow({
   if (error) {
     body = <RangeErrorNote error={error} title="Could not load alert catalogue" onRetry={onRetry} />;
   } else if (loading) {
-    body = <p>Loading alert catalogue…</p>;
+    body = <Loading>Loading alert catalogue…</Loading>;
   } else {
     body = (
       <>

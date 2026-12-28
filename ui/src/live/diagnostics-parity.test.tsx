@@ -88,6 +88,37 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     vi.restoreAllMocks();
   });
 
+  it("keeps the log header while loading and the empty result while reading older pages", async () => {
+    let first!: () => void;
+    let older!: () => void;
+    const firstPage = new Promise<void>((resolve) => { first = resolve; });
+    const olderPage = new Promise<void>((resolve) => { older = resolve; });
+    setupDiagApi([
+      { method: "GET", path: "/diagnostics/sources", body: [coreSource()] },
+      {
+        method: "GET",
+        path: "/diagnostics/core",
+        body: async (call: Call) => {
+          const more = call.query.has("cursor");
+          await (more ? olderPage : firstPage);
+          return { items: [], next_cursor: more ? null : "more", gap: null };
+        },
+      },
+    ]);
+    renderLive("/diagnostics/core");
+    const loading = await screen.findByText("Loading diagnostic logs…");
+    expect(loading.closest("output")).toHaveClass("loading-list");
+    expect(screen.getByRole("columnheader", { name: "Message" })).toBeInTheDocument();
+
+    first();
+    fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+    expect(await screen.findByRole("button", { name: "Loading…" })).toBeDisabled();
+    expect(screen.getByText(/No matches in the newest scanned log slice/)).toBeInTheDocument();
+    expect(screen.queryByText("Loading diagnostic logs…")).not.toBeInTheDocument();
+    older();
+    expect(await screen.findByText("No matching log entries.")).toBeInTheDocument();
+  });
+
   it("keeps gateway id 'core' distinct from Picket Core across picker, routes, reload, Back, process clearing, and links (#1175)", async () => {
     const downloadSpy = vi.spyOn(http, "download").mockImplementation(async (_p, _q, fallback, opts) => {
       opts?.onSaved?.({ name: fallback ?? "logs.txt", bytes: 128 });
