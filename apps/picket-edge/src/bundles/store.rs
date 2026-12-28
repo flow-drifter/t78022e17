@@ -1026,6 +1026,29 @@ pub fn blob_key(id: &str) -> String {
 mod tests {
     use super::*;
 
+    /// A copy holds all of the file, also when that takes several synced steps, and one that fails leaves
+    /// nothing.
+    #[test]
+    fn a_copy_beside_its_place_is_whole_or_gone() {
+        struct Fails;
+        impl Read for Fails {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::Other.into())
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("pages");
+        let left = || std::fs::read_dir(dir.path()).unwrap().count();
+        let turn = Turn::new();
+        for len in [0, 1, SYNC_EVERY + 1] {
+            let tmp = write_beside(&dest, io::repeat(7).take(len), &turn).unwrap();
+            assert_eq!(std::fs::metadata(&tmp).unwrap().len(), len);
+            std::fs::remove_file(tmp).unwrap();
+        }
+        assert!(write_beside(&dest, b"start".chain(Fails), &turn).is_err());
+        assert_eq!(left(), 0);
+    }
+
     #[test]
     fn a_file_core_lost_is_retried_only_while_a_local_copy_may_become_readable() {
         for (kind, retried) in [

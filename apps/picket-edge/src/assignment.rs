@@ -1410,6 +1410,15 @@ mod tests {
 
     const C1: &str = "c1";
 
+    #[test]
+    fn an_assignment_over_the_size_limit_is_refused() {
+        let mut bytes = serde_json::to_vec(&*held("a", C1, 0, 1).unwrap().assignment).unwrap();
+        bytes.resize(usize::try_from(MAX_ASSIGNMENT).unwrap(), b' ');
+        assert!(verify(&bytes, &picket_api::ids::object_id(&bytes), C1).is_ok());
+        bytes.push(b' ');
+        assert!(verify(&bytes, &picket_api::ids::object_id(&bytes), C1).is_err());
+    }
+
     fn lease(id: &str, expires_at: i64) -> AssignmentLease {
         AssignmentLease {
             id: id.into(),

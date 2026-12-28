@@ -212,6 +212,15 @@ mod tests {
     }
 
     #[test]
+    fn a_flooding_device_a_second_attempt_and_a_refresh_come_late() {
+        for (inflight, late) in [(0, false), (FLOOD, false), (FLOOD + 1, true)] {
+            assert_eq!(device(inflight).1.is_late(), late, "{inflight}");
+        }
+        assert!(device(1).1.hedge().is_late());
+        assert!(Asker::refresh().is_late());
+    }
+
+    #[test]
     fn a_free_place_goes_to_the_device_with_the_fewest_queries() {
         let places = Places::new(2);
         let (busy, busy_asker) = device(30);

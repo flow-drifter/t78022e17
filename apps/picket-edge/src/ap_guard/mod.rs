@@ -2551,6 +2551,19 @@ mod tests {
         }
     }
 
+    /// A file that isn't there holds nothing yet. One that can't be read may hold keys, and isn't taken for
+    /// an empty one.
+    #[test]
+    fn only_a_missing_file_starts_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing");
+        assert!(CertStore::load(missing.clone()).unwrap().by_mac.is_empty());
+        assert!(ApDeployStateFile::load(&missing).is_ok());
+        // A directory in its place opens, but is refused as no regular file.
+        assert!(CertStore::load(dir.path().to_owned()).is_err());
+        assert!(ApDeployStateFile::load(dir.path()).is_err());
+    }
+
     #[test]
     fn needs_deploy_handles_initial_update_reset_cooldown_and_missing_report() {
         let target = sample_target(Some("dev-1"));

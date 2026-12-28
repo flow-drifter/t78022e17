@@ -364,6 +364,35 @@ mod tests {
         );
     }
 
+    /// The sweep of a full table drops only devices that are idle: neither one with a query in flight
+    /// nor one seen lately starts again with fresh limits.
+    #[test]
+    fn a_sweep_keeps_busy_and_recent_devices() {
+        let l = DeviceLimiter::new();
+        let t0 = Instant::now();
+        let key = |i: u32| DeviceKey::Addr(std::net::IpAddr::V6(std::net::Ipv6Addr::from(u128::from(i))));
+        let later = t0 + IDLE_DROP + Duration::from_secs(1);
+        let recent = later - IDLE_DROP + Duration::from_millis(1);
+        let has = |k: &DeviceKey| l.shard(k).lock().unwrap().devices.contains_key(k);
+        let (busy, seen, idle) = (key(0), key(1), key(2));
+        let _slot = l.admit(busy.clone(), 100, 1, t0).unwrap();
+        drop(l.admit(seen.clone(), 100, 1, recent).unwrap());
+        drop(l.admit(idle.clone(), 100, 1, t0).unwrap());
+        let mut i = 3;
+        while l.devices() < SHARDS * MAX_DEVICES_PER_SHARD {
+            drop(l.admit(key(i), 100, 1, t0));
+            i += 1;
+        }
+        // New devices in every shard: each full one is swept.
+        let before = l.sweeps();
+        for j in 0..1000 {
+            drop(l.admit(key(i + j), 100, 1, later));
+        }
+        assert_eq!(l.sweeps() - before, SHARDS as u64, "every shard once");
+        assert!(has(&busy) && has(&seen) && !has(&idle));
+        assert_eq!(l.admit(busy, 100, 1, later).err(), Some(Over::Inflight));
+    }
+
     #[test]
     fn inflight_limit_releases_on_drop() {
         let l = DeviceLimiter::new();
