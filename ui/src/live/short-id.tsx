@@ -27,9 +27,34 @@ function mayBeGateway(page: Page, id: string | undefined, edges: readonly EdgeVi
   return page === "unifi" && (!edges || edges.some((e) => e.id === id));
 }
 
+type Read = { error: unknown; data: unknown; refetch: () => Promise<unknown> };
+
+function failureOf(reads: readonly Read[]): { error: unknown; retry: () => void } | undefined {
+  const failed = reads.filter((read) => read.error && !read.data);
+  return failed[0] && { error: failed[0].error, retry: () => failed.forEach((read) => void read.refetch()) };
+}
+
 function gatewayNames(edges: readonly EdgeView[] | undefined): (edge: string) => string {
   const names = new Map((edges ?? []).map((e) => [e.id, e.name]));
   return (edge) => escapeControl(names.get(edge) || edge);
+}
+
+/** A client or device by its ID. Only UniFi's own list has a device without one. */
+function deviceMatches(
+  id: string,
+  gateway: (edge: string) => string,
+  known: NonNullable<ReturnType<typeof useKnownDevices>["data"]>,
+  devices: ReturnType<typeof useUnifiDevices>["data"],
+  edges: readonly EdgeView[] | undefined,
+): Match[] {
+  const found = resolveCrossInventoryDevice(id, undefined, known, edges);
+  if (found.kind === "not_found") {
+    return (devices ?? [])
+      .filter((d) => unifiDeviceRowId(d).endsWith(`:${id}`))
+      .map((d) => ({ page: "unifi", id: unifiDeviceRowId(d), label: escapeControl(d.name || id), gateway: gateway(d.edge) }));
+  }
+  const all = found.kind === "unique" ? [found.target] : found.candidates;
+  return all.map((c) => ({ page: c.destination.page, id: c.destination.id, label: c.destination.label, gateway: c.edgeLabel }));
 }
 
 /** A network that left UniFi can still have an assignment or a policy to clean up. */
@@ -80,23 +105,20 @@ export function useShortId(page: Page, id: string | undefined): {
     if (!id) return [];
     const gateway = gatewayNames(edges);
     if (device && known.data) {
-      const found = resolveCrossInventoryDevice(id, undefined, known.data, edges);
-      if (found.kind === "not_found") {
-        return (devices.data ?? [])
-          .filter((d) => unifiDeviceRowId(d).endsWith(`:${id}`))
-          .map((d) => ({ page: "unifi", id: unifiDeviceRowId(d), label: escapeControl(d.name || id), gateway: gateway(d.edge) }));
-      }
-      const all = found.kind === "unique" ? [found.target] : found.candidates;
-      return all.map((c) => ({ page: c.destination.page, id: c.destination.id, label: c.destination.label, gateway: c.edgeLabel }));
+      return deviceMatches(id, gateway, known.data, devices.data, edges);
     }
     if (!network) return [];
     return networkMatches(id, gateway, networks.data, bindings.data, policies.data);
   }, [id, device, network, edges, known.data, devices.data, networks.data, bindings.data, policies.data]);
 
   // A read that failed is over, too.
-  const reads = [...(short && page === "unifi" ? [gateways] : []), ...(device ? [known] : []), ...(device && page === "unifi" ? [devices] : []), ...(network ? [networks, bindings, policies] : [])];
+  const reads = [
+    { read: gateways, needed: short && page === "unifi" },
+    { read: known, needed: device },
+    { read: devices, needed: device && page === "unifi" },
+    ...[networks, bindings, policies].map((read) => ({ read, needed: network })),
+  ].flatMap(({ read, needed }) => (needed ? [read] : []));
   const pending = reads.some((read) => !read.isFetched);
-  const failed = short ? reads.find((read) => read.error && !read.data) : undefined;
   // Once a page is open, a later read must not take it away.
   const [settled, setSettled] = useState<string>();
   if (!pending && id !== settled) setSettled(id);
@@ -107,9 +129,7 @@ export function useShortId(page: Page, id: string | undefined): {
     // Most addresses on UniFi Devices are gateways. Once those are read and it is none, it is other equipment.
     tabs: page === "unifi" && !gateways.isFetched ? GATEWAY_TABS : DEVICE_TABS,
     // A client's page says itself what it could not read.
-    failed: failed && page !== "clients" && !pending && matches.length === 0
-      ? { error: failed.error, retry: () => reads.forEach((read) => void (read.error && read.refetch())) }
-      : undefined,
+    failed: short && page !== "clients" && !pending && matches.length === 0 ? failureOf(reads) : undefined,
   };
 }
 

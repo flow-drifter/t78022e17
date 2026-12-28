@@ -713,6 +713,16 @@ function InterruptedDraftNotes({
   );
 }
 
+function isNewProviderDirty(name: string, module: string, source: SourceDraft, trigger: TriggerDraft): boolean {
+  if (name !== "" || module !== "http" || source.pendingAuthScheme) return true;
+  return isSourceDraftDirty(source) || isTriggerDraftDirty(undefined, trigger);
+}
+
+const newProviderLabels = (suspended: boolean, restores: boolean) => ({
+  label: suspended ? "Checking provider draft…" : "New provider",
+  submit: restores ? "Restore preset" : "Create provider",
+});
+
 function CreateProviderPanel({
   go,
   onInstalled,
@@ -740,13 +750,7 @@ function CreateProviderPanel({
   const [expiredIdentityRead, setExpiredIdentityRead] = useState<number | null>(null);
   const [interruptedChild, setInterruptedChild] = useState(false);
   const [interruptedSave, setInterruptedSave] = useState(false);
-  const dirty =
-    preset.chosen !== undefined ||
-    name !== "" ||
-    moduleId !== "http" ||
-    Boolean(source.pendingAuthScheme) ||
-    isSourceDraftDirty(source) ||
-    isTriggerDraftDirty(undefined, triggerDraft);
+  const dirty = preset.chosen !== undefined || isNewProviderDirty(name, moduleId, source, triggerDraft);
 
   // The shell remounts on account change and explicit logout. On expiry keep only the
   // parent fields. The cached identity can still describe the previous dataset until
@@ -763,6 +767,7 @@ function CreateProviderPanel({
   const suspended = expiredIdentityRead !== null && !verified;
   if (!suspended && expiredIdentityRead !== null) setExpiredIdentityRead(null);
 
+  const unverified = suspended && active && identityQuery.isError;
   const queues = queuesQuery.data ?? [];
   const proxiesConfirmed = proxiesQuery.isSuccess;
 
@@ -821,10 +826,9 @@ function CreateProviderPanel({
   const panel = (
     <PanelAction
       route={useCreateRoute()}
-      label={suspended ? "Checking provider draft…" : "New provider"}
+      {...newProviderLabels(suspended, preset.restores)}
       icon={<Plus size={15} />}
       title="New feed provider"
-      submit={preset.restores ? "Restore preset" : "Create provider"}
       submitDisabled={(!preset.chosen && !name.trim()) || (interruptedSave && !saveProvider.isError)}
       unsaved={dirty}
       suspended={suspended}
@@ -901,7 +905,7 @@ function CreateProviderPanel({
   return (
     <>
       {panel}
-      {suspended && active && identityQuery.isError && (
+      {unverified && (
         <ReadErrorNote
           title="Could not verify Core data for the provider draft"
           error={identityQuery.error}

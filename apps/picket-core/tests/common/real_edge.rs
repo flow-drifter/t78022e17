@@ -3,13 +3,13 @@
 
 use std::time::Duration;
 
-use reqwest::{Method, StatusCode};
+use reqwest::StatusCode;
 use serde_json::json;
 
 use super::Core;
 use super::bundles::get;
 use super::edge::{Dirs, eventually};
-use super::unifi::{put_controller, send_ui};
+use super::unifi::{put_controller, save_bindings};
 
 /// Short waits and a fixed clock, for a real edge in `d`.
 pub fn tuning(d: &Dirs) -> picket_edge::service::Tuning {
@@ -119,14 +119,7 @@ pub async fn assign_simulated(
     );
     let binding =
         json!({"edge": edge, "generation": generation, "object": conn["network"], "profile": profile});
-    let change = json!({"upsert":[binding]});
-    let (st, preview) = send_ui(c, Method::POST, "/unifi/preview", Some(change.clone())).await;
-    assert_eq!(st, StatusCode::OK, "{preview}");
-    let path = format!(
-        "/unifi/bindings?token={}",
-        preview["edges"][0]["token"].as_str().unwrap()
-    );
-    let (st, v) = send_ui(c, Method::POST, &path, Some(change)).await;
+    let (st, v) = save_bindings(c, json!({"upsert":[binding]})).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     // The assignment of the first read has no profile yet: the edge refuses DNS under that one.
     let gives = || {
