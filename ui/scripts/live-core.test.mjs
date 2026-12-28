@@ -8,7 +8,7 @@ import { access, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "
 import https from "node:https";
 import net from "node:net";
 import path from "node:path";
-import test from "node:test";
+import { describe, test as nodeTest } from "node:test";
 import tls from "node:tls";
 import zlib, { gzipSync } from "node:zlib";
 import { chromium } from "playwright-core";
@@ -18,6 +18,12 @@ const DIST_INDEX = path.resolve(import.meta.dirname, "../dist/index.html");
 const TMP_BASE = process.env.TMPDIR || process.env.RUNNER_TEMP || path.resolve(import.meta.dirname, "../../target/tmp");
 const MAX_STARTUP_BUFFER = 16 * 1024;
 
+// Each test has a core, a data directory and a browser of its own, and mostly waits: three run at a time.
+const tests = [];
+function test(name, run) {
+  tests.push([name, run]);
+}
+
 function pathnameOf(url) {
   try {
     return new URL(url).pathname;
@@ -26,25 +32,21 @@ function pathnameOf(url) {
   }
 }
 
+// Ports below the range that the system gives to port 0 and to outgoing connections, so no other core or
+// browser takes one between this check and the start of core.
 async function reserveFreePorts(count) {
-  const servers = [];
-  try {
-    for (let i = 0; i < count; i++) {
+  const ports = new Set();
+  for (let tries = 0; ports.size < count; tries++) {
+    assert.ok(tries < 200, "no free ports");
+    const port = crypto.randomInt(20_000, 32_000);
+    const free = await new Promise((resolve) => {
       const srv = net.createServer();
-      await new Promise((resolve, reject) => {
-        srv.once("error", reject);
-        srv.listen(0, "127.0.0.1", resolve);
-      });
-      servers.push(srv);
-    }
-    return servers.map((srv) => {
-      const addr = srv.address();
-      assert.ok(addr && typeof addr === "object" && typeof addr.port === "number", "expected bound ephemeral port");
-      return addr.port;
+      srv.once("error", () => resolve(false));
+      srv.listen(port, "127.0.0.1", () => srv.close(() => resolve(true)));
     });
-  } finally {
-    await Promise.all(servers.map((srv) => new Promise((resolve) => srv.close(() => resolve()))));
+    if (free) ports.add(port);
   }
+  return [...ports];
 }
 
 async function initCore(dataDir, extraArgs = []) {
@@ -6166,4 +6168,8 @@ test("provider files reject stale source writes across concurrent sessions and r
   assert.equal(feedsAfter[0].file, "dir/keep.txt");
   assert.equal(feedsAfter[0].format, "adblock");
   await pageA.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+describe("embedded live core", { concurrency: 3 }, () => {
+  for (const [name, run] of tests) nodeTest(name, run);
 });
