@@ -117,6 +117,13 @@ In each zone that holds a redirected network the edge therefore keeps one more p
 
 - **Only the zone's redirected networks** are its source. Other networks there don't gain a way to the port, and the edge refuses queries from a
   network without a profile anyway.
+- **A VPN is named by its addresses.** UniFi accepts no VPN in a policy's list of networks. In a zone with a redirected
+  [VPN network](#vpn-networks) the source is therefore the IPv4 ranges of all redirected networks there: a WireGuard
+  server's subnet, an IPsec site's remote networks, a LAN's subnet. The policy follows when a range changes in UniFi,
+  with the next regular read. While UniFi leaves out a VPN's addresses, the policy keeps the ones it has, and the edge
+  reports the network. A site whose only network is `0.0.0.0/0`, or that has none of IPv4, gets no policy and is reported.
+  The ranges of a site that Picket [refuses because they overlap](#vpn-networks) are in the policy all the same, so another
+  VPN with addresses in them reaches the port; the edge refuses its queries.
 - **Only the ports redirects go to.** On a port change it holds the new port before the redirect
   moves, and the old one until the edge releases it (see "Port change" under
   [Lifecycle](#lifecycle)). While UniFi refuses that change, the redirect stays on the old port.
@@ -124,7 +131,8 @@ In each zone that holds a redirected network the edge therefore keeps one more p
   redirect it would have no DNS either, as Picket's block policies refuse it. In a zone that lets the
   port through, DNS works without the policy.
 - **Order:** like Picket's block policies, it goes at the end of the administrator's own policies
-  but above an enabled `Block All` for the zone or for one of its networks. A profile thus gives a network DNS from
+  but above an enabled `Block All` for the zone or for one of its networks, also one that names a VPN server, a site-to-site
+  tunnel, or addresses that include the whole network. A profile thus gives a network DNS from
   Picket in spite of a `Block All`. To keep a network from Picket's DNS, take its profile away.
   An administrator's narrower policy above it, such as a block of the port, stays there and wins. A
   block of the port has to come before the first such `Block All`: below it, it has no effect.
@@ -148,8 +156,9 @@ When the edge can't put the policy in place, finds no zone for a network, or fin
 its own that blocks the port, it raises `unifi_nat:dns_firewall_redirect_blocked`. The alert names
 the networks, the reason and the policy to add in UniFi. So it does when an
 administrator took over its policy and none of theirs allows the port, even in a zone that UniFi
-opens by default. The edge doesn't recognise every block: one that matches single addresses or
-devices, names a port list or runs on a schedule raises no alert.
+opens by default. The edge doesn't recognise every block: one that matches only some of a network's addresses or
+single devices, names a port list or a saved address list, or runs on a schedule raises no alert. Neither does one that covers
+a network only by several smaller ranges, by a range from one address to another, or as all addresses but some.
 
 ### Administrator DoH/DoT bypass rules
 

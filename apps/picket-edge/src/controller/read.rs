@@ -184,7 +184,7 @@ fn tunnel(n: &WNetwork) -> Option<Tunnel> {
 }
 
 /// The other site's networks of `n`. `None` if they can't be read.
-fn remote(n: &WNetwork) -> Option<Vec<String>> {
+pub(super) fn remote(n: &WNetwork) -> Option<Vec<String>> {
     let ranges = n.remote_vpn_subnets.as_array()?;
     ranges.iter().map(|r| subnet(r.as_str()?)).collect()
 }
