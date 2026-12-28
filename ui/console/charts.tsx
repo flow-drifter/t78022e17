@@ -2,7 +2,7 @@ import { useId, useRef, useState } from "react";
 import { ChartFilters } from "./chart-filters";
 import { fmt } from "./routes";
 import { fullTime } from "./time";
-import { SHORTEST_RANGE_MS, windowTime, type TimeSpan } from "./time-span";
+import { SHORTEST_RANGE_MS, type TimeSpan } from "./time-span";
 
 export type ChartPart = [colour: string, count: number, label: string];
 export type ChartPoint = {
@@ -420,10 +420,7 @@ export function ChartBars({
       {first.expiredBefore && expiredEnd !== undefined && (
         <div className="chart-expired missing" aria-hidden="true" style={{ flexGrow: expiredEnd - first.time }}>
           {buckets.slice(0, expiredCount)}
-          <span className="chart-expiry">
-            <b>Expired</b>
-            Before {windowTime(Date.parse(first.expiredBefore))}
-          </span>
+          <b className="chart-expiry">Expired</b>
         </div>
       )}
       {expiredCount ? buckets.slice(expiredCount) : buckets}
