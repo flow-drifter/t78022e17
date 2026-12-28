@@ -113,6 +113,7 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
             makeFile({ file: "lists/over-cap.txt", selected: true, no_feed: "provider_cap" }),
             makeFile({ file: "lists/open.txt" }),
           ],
+          total: 4,
           prefixes: [],
           next_cursor: null,
           listing: { files: 4, whole: true },
@@ -288,6 +289,7 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
         path: "/feed-providers/gh/listing",
         body: {
           items: feeds.map((f) => makeFile({ file: f.file!, selected: true, feed: f.id })),
+          total: feeds.length,
           prefixes: [],
           next_cursor: null,
           listing: { files: 2, whole: true },
@@ -383,6 +385,7 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
         path: "/feed-providers/gh/listing",
         body: {
           items: feeds.map((f) => makeFile({ file: f.file!, selected: true, feed: f.id })),
+          total: feeds.length,
           prefixes: [],
           next_cursor: null,
           listing: { files: 3, whole: true },
@@ -507,6 +510,7 @@ describe("Provider Files & Settings draft preservation and write guard (Checklis
           );
           return {
             items,
+            total: [...page1, ...page2].filter((f) => f.file.toLowerCase().includes(q)).length,
             prefixes: [],
             next_cursor: cursor === page2Cursor ? null : page2Cursor,
             listing: { files: 3, whole: true },
@@ -518,6 +522,7 @@ describe("Provider Files & Settings draft preservation and write guard (Checklis
         path: "/feed-providers/p2/listing",
         body: {
           items: [makeFile({ file: "other/list.txt" })],
+          total: 1,
           prefixes: [],
           next_cursor: null,
           listing: { files: 1, whole: true },

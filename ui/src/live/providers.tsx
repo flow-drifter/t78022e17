@@ -81,7 +81,7 @@ import {
 } from "../../console/primitives";
 import { useShellOverlay } from "../../console/overlay-context";
 import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
-import { useListPage } from "../../console/table";
+import { CursorPagination, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
 import { allRulesText, bareNamesText, IncludedFilesNote, NothingForDnsNote } from "./feed-history";
@@ -2332,6 +2332,7 @@ function ProviderFilesTab({
   const probeFiles = useProbeProviderFiles();
   const applyFiles = useApplyProviderFiles();
 
+  const grid = useRef<HTMLDivElement>(null);
   const cursor = cursorStack.at(-1);
   const trimmed = search.trim();
   const listingQuery = useProviderListing(provider.id, {
@@ -2953,7 +2954,7 @@ function ProviderFilesTab({
       )}
       {batchError && !batchOpen && <Note severity="warning">{batchError}</Note>}
 
-      <div className="grid-scroll">
+      <div className="grid-scroll" ref={grid}>
         <RecordTable label="Provider files" heading="File" selectable>
           {visibleItems.map((f) => {
             const st = fileStateLabel(f);
@@ -2998,38 +2999,17 @@ function ProviderFilesTab({
         )}
       </div>
 
-      {(cursorStack.length > 0 || listingQuery.data?.next_cursor) && (
-        <div className="pager">
-          <button
-            type="button"
-            className="icon"
-            aria-label="Previous files page"
-            disabled={cursorStack.length === 0}
-            onClick={() =>
-              onFilesStateChange((prev) => ({ ...prev, cursorStack: prev.cursorStack.slice(0, -1) }))
-            }
-          >
-            <ArrowLeft size={15} />
-          </button>
-          <button
-            type="button"
-            className="icon"
-            aria-label="Next files page"
-            disabled={!listingQuery.data?.next_cursor}
-            onClick={() => {
-              const nextCursor = listingQuery.data?.next_cursor;
-              if (nextCursor) {
-                onFilesStateChange((prev) => ({
-                  ...prev,
-                  cursorStack: [...prev.cursorStack, nextCursor],
-                }));
-              }
-            }}
-          >
-            <ArrowRight size={15} />
-          </button>
-        </div>
-      )}
+      <CursorPagination
+        noun="files"
+        stack={cursorStack}
+        nextCursor={listingQuery.data?.next_cursor}
+        shown={listingQuery.isSuccess ? visibleItems.length : undefined}
+        pages={listingQuery.isSuccess ? Math.ceil(listingQuery.data.total / LISTING_PAGE_LIMIT) : undefined}
+        onChange={(stack) => {
+          patchFiles({ cursorStack: stack });
+          grid.current?.scrollIntoView({ block: "start" });
+        }}
+      />
     </div>
   );
 }

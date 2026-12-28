@@ -3928,10 +3928,11 @@ test("provider Files keeps selections across pages and tabs after a failed save"
   }));
   await page.route("**/feed-providers/gh-lists/listing*", (route) => {
     const params = new URL(route.request().url()).searchParams;
+    const matches = files.filter((f) => f.file.includes(params.get("q") ?? ""));
     const start = Number(params.get("cursor") ?? 0);
     const end = start + Number(params.get("limit") ?? 100);
     return route.fulfill({ json: {
-      items: files.slice(start, end), total: files.length, prefixes: [], next_cursor: end < files.length ? String(end) : null,
+      items: matches.slice(start, end), total: matches.length, prefixes: [], next_cursor: end < matches.length ? String(end) : null,
       listing: { files: files.length, whole: true },
     } });
   });
@@ -3942,12 +3943,24 @@ test("provider Files keeps selections across pages and tabs after a failed save"
   });
   await page.goto(liveURL + "/providers/gh-lists/files");
   const box = (file) => page.getByRole("checkbox", { name: "Select " + file, exact: true });
+  const search = page.getByRole("searchbox", { name: "Search files" });
+  await search.fill("list-0");
+  await page.getByText("Page 1 of 2 · 50 shown").waitFor();
+  await search.clear();
+  await page.getByText("Page 1 of 6 · 50 shown").waitFor();
   await box(files[0].file).press("Space");
+  await box(files[49].file).scrollIntoViewIfNeeded();
   const next = page.getByRole("button", { name: "Next files page" });
   for (let start = 50; start < files.length; start += 50) {
     await next.click();
-    await box(files[start].file).waitFor();
+    const first = box(files[start].file);
+    await first.waitFor();
+    assert.ok(await first.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2) === el;
+    }), "the new page starts with a usable first row");
   }
+  await page.getByText("Page 6 of 6 · 1 shown").waitFor();
   const last = box(files.at(-1).file);
   await last.press("Space");
   await page.getByRole("tab", { name: "Settings" }).click();

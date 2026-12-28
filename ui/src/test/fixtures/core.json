@@ -2761,7 +2761,8 @@
     "items": [],
     "listing": null,
     "next_cursor": null,
-    "prefixes": []
+    "prefixes": [],
+    "total": 0
   },
   "/feed-providers/hagezi/status": {
     "checking": false,

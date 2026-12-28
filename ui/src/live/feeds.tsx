@@ -3,7 +3,6 @@ import { Dialog } from "@base-ui/react/dialog";
 import { Popover } from "@base-ui/react/popover";
 import {
   ArrowLeft,
-  ArrowRight,
   Check,
   ChevronDown,
   Download,
@@ -87,6 +86,7 @@ import {
   type PanelLauncher,
 } from "../../console/primitives";
 import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
+import { CursorPagination } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { feedFormatLabel } from "./download-url";
 import {
@@ -1787,6 +1787,7 @@ function FeedRecordsTab({
   const trimmed = search.trim();
   const pageKey = `${feed.id}\0${ruleType}\0${trimmed}`;
   const cursorStack = cursorState.key === pageKey ? cursorState.stack : [];
+  const grid = useRef<HTMLDivElement>(null);
   const cursor = cursorStack.at(-1);
 
   const entriesQuery = useFeedEntries(
@@ -1942,7 +1943,7 @@ function FeedRecordsTab({
             </Note>
           )}
 
-          <div className="grid-scroll">
+          <div className="grid-scroll" ref={grid}>
             <FeedEntryTable items={items} dnsReach={dnsReach} ipReach={ipReach} />
             {entriesQuery.isPending && <p className="log-empty">Loading records…</p>}
             {!entriesQuery.isPending && !entriesQuery.error && items.length === 0 && (
@@ -1950,31 +1951,16 @@ function FeedRecordsTab({
             )}
           </div>
 
-          {(cursorStack.length > 0 || entriesQuery.data?.next_cursor) && (
-            <div className="pager">
-              <button
-                type="button"
-                className="icon"
-                aria-label="Previous records page"
-                disabled={cursorStack.length === 0}
-                onClick={() => setCursorState({ key: pageKey, stack: cursorStack.slice(0, -1) })}
-              >
-                <ArrowLeft size={15} />
-              </button>
-              <button
-                type="button"
-                className="icon"
-                aria-label="Next records page"
-                disabled={!entriesQuery.data?.next_cursor}
-                onClick={() => {
-                  const nextCursor = entriesQuery.data?.next_cursor;
-                  if (nextCursor) setCursorState({ key: pageKey, stack: [...cursorStack, nextCursor] });
-                }}
-              >
-                <ArrowRight size={15} />
-              </button>
-            </div>
-          )}
+          <CursorPagination
+            noun="records"
+            stack={cursorStack}
+            nextCursor={entriesQuery.data?.next_cursor}
+            shown={entriesQuery.isSuccess ? items.length : undefined}
+            onChange={(stack) => {
+              setCursorState({ key: pageKey, stack });
+              grid.current?.scrollIntoView({ block: "start" });
+            }}
+          />
         </>
       )}
     </div>

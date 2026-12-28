@@ -64,6 +64,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
               ? { ...f, detect_outcome: "detected", detected_format: "adblock" }
               : f,
           ),
+          total: manyFiles.length,
           prefixes: [],
           next_cursor: null,
           listing: { files: manyFiles.length, whole: true },
@@ -161,7 +162,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       { path: "/feed-providers/gh/status", body: makeProviderStatus({ provider: "gh", name: "GitHub Lists", feeds: [] }) },
       {
         path: "/feed-providers/gh/listing",
-        body: () => ({ items: listed, prefixes: [], next_cursor: null, listing: { files: 2, whole: false }, source_version: "1" }),
+        body: () => ({ items: listed, total: listed.length, prefixes: [], next_cursor: null, listing: { files: 2, whole: false }, source_version: "1" }),
       },
       { path: "/feeds", body: { items: [] } },
       { path: "/bundles", body: { items: [] } },
@@ -217,7 +218,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       { path: "/feed-providers/gh/status", body: makeProviderStatus({ provider: "gh", name: "GitHub Lists", feeds: [] }) },
       {
         path: "/feed-providers/gh/listing",
-        body: { items: files, prefixes: [], next_cursor: null, listing: { files: 3, whole: true }, source_version: "1" },
+        body: { items: files, total: files.length, prefixes: [], next_cursor: null, listing: { files: 3, whole: true }, source_version: "1" },
       },
       {
         method: "POST",
@@ -294,7 +295,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       { path: "/feed-providers/gh/status", body: makeProviderStatus({ provider: "gh", name: "GitHub Lists", feeds: [] }) },
       {
         path: "/feed-providers/gh/listing",
-        body: { items: files, prefixes: [], next_cursor: null, listing: { files: 3, whole: true }, source_version: "1" },
+        body: { items: files, total: files.length, prefixes: [], next_cursor: null, listing: { files: 3, whole: true }, source_version: "1" },
       },
       { path: "/feeds", body: { items: [] } },
       { path: "/bundles", body: { items: [] } },
@@ -361,6 +362,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
             }),
             makeFile({ file: "lists/open.txt" }),
           ],
+          total: 4,
           prefixes: [],
           next_cursor: null,
           listing: { files: 4, whole: true },
@@ -528,6 +530,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
         path: "/feed-providers/src/listing",
         body: () => ({
           items: listingItems(),
+          total: 2,
           prefixes: [],
           next_cursor: null,
           listing: { files: 2, whole: true },
@@ -683,8 +686,10 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
           const all = vanishRemoved
             ? [makeFile({ file: "dir/keep.txt" })]
             : [makeFile({ file: "dir/keep.txt" }), makeFile({ file: "dir/vanish.txt" })];
+          const items = all.filter((f) => f.file.toLowerCase().includes(q));
           return {
-            items: all.filter((f) => (q ? f.file.toLowerCase().includes(q) : true)),
+            items,
+            total: items.length,
             prefixes: [],
             next_cursor: null,
             listing: { files: all.length, whole: true },
@@ -763,6 +768,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
           if (c.query.get("cursor") === page2Cursor) {
             return {
               items: page2Removed ? [] : [makeFile({ file: "p2/vanish.txt" })],
+              total: page2Removed ? 1 : 2,
               prefixes: [],
               next_cursor: null,
               listing: { files: page2Removed ? 1 : 2, whole: true },
@@ -771,6 +777,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
           }
           return {
             items: [makeFile({ file: "p1/keep.txt" })],
+            total: page2Removed ? 1 : 2,
             prefixes: [],
             next_cursor: page2Cursor,
             listing: { files: page2Removed ? 1 : 2, whole: true },
@@ -790,8 +797,13 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
 
     // Select p1/keep.txt on page 1, go to page 2, select p2/vanish.txt, return to page 1.
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select p1/keep.txt" }));
+    // The listing size and cursor disagree. A page count would be misleading.
+    expect(screen.getByText("Page 1 · 1 shown")).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Next files page" }));
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select p2/vanish.txt" }));
+    await choose("Filter file status", "Excluded");
+    expect(screen.getByText("Page 2 · 0 shown")).toBeVisible();
+    await choose("Filter file status", "All");
     fireEvent.click(screen.getByRole("button", { name: "Previous files page" }));
     await screen.findByRole("checkbox", { name: "Select p1/keep.txt" });
 
@@ -849,6 +861,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
               detected_format: "adblock",
             }),
           ],
+          total: 1,
           prefixes: [],
           next_cursor: null,
           listing: { files: 1, whole: true },
@@ -915,6 +928,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
             makeFile({ file: "first.txt", detect_outcome: "detected", detected_format: "adblock" }),
             makeFile({ file: "second.txt" }),
           ],
+          total: 2,
           prefixes: [],
           next_cursor: null,
           listing: { files: 2, whole: true },

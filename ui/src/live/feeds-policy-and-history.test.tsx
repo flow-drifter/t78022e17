@@ -1299,6 +1299,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
               detect_candidates: [],
             },
           ],
+          total: 2,
           prefixes: [],
           next_cursor: null,
           listing: { files: 2, complete: true, listed_at: "2026-12-19T12:00:00Z" },
@@ -1972,11 +1973,12 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     // 2. Mixed Suricata feed surfaces extracted page 1 -> page 2, then switches to originals without carrying extracted cursor.
     const mixedView = renderLive("/feeds/sig-mixed/records");
     expect(await screen.findByText("a.example")).toBeInTheDocument();
-    expect(screen.getByText("1 shown")).toBeInTheDocument();
+    expect(screen.getByText("Page 1 · 1 shown")).toBeInTheDocument();
     expect(screen.getByText(/1 original Suricata signature is stored separately/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Next records page" }));
     expect(await screen.findByText("b.example")).toBeInTheDocument();
+    expect(screen.getByText("Page 2 of 2 · 1 shown")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "View original signatures" }));
     expect(await screen.findByText(/sid:2000002/)).toBeInTheDocument();
