@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { FeedDef, FeedStatus, RunRow } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply } from "@/test/mock-api";
-import { clickFeedFileAction } from "@/test/feed-files";
+import { clickFeedTransfer } from "@/test/feed-files";
 import { LiveApp } from "./app";
 
 type ParserStatus = NonNullable<FeedStatus["parser"]>;
@@ -150,7 +150,7 @@ describe("a feed a Picket update reads differently", () => {
 
   it("says why an import is refused while an edit waits, and what to do", async () => {
     open({ state: "held", settings: true, replay: HELD, unreprocessed: null }, "/feeds/allowed/records");
-    await clickFeedFileAction("Import");
+    await clickFeedTransfer("Import");
     fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: "imported.example" } });
     const dialog = screen.getByRole("dialog");
     await waitFor(() => expect(within(dialog).getByRole("button", { name: "Import" })).toBeEnabled());

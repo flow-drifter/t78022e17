@@ -472,8 +472,7 @@ async function verifyLiveManualFeedEdit(
   await page.getByRole("tab", { name: "Records" }).click({ timeout });
   const records = page.getByRole("table", { name: "Feed records" });
   await records.getByText(expectedInitialRule, { exact: true }).waitFor({ timeout });
-  await page.getByRole("button", { name: "Files", exact: true }).click({ timeout });
-  await page.getByRole("button", { name: "Edit file" }).click({ timeout });
+  await page.getByRole("button", { name: "Edit as text" }).click({ timeout });
   const rules = page.getByRole("textbox", { name: "Manual feed rules", disabled: false });
   assert.equal(await rules.inputValue(), expectedInitialContent);
   await rules.fill(nextContent, { timeout });

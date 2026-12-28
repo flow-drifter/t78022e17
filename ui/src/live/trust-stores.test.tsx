@@ -455,7 +455,7 @@ describe("trust store save warnings and validation separation", () => {
       target: { value: "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n" },
     });
     fireEvent.click(screen.getByRole("button", { name: "Create trust store" }));
-    expect(await screen.findByText("Changes not saved")).toBeInTheDocument();
+    expect(await screen.findByText("Could not create trust store")).toBeInTheDocument();
     expect(screen.getAllByText(/never paste a key here/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.queryByText(/saved with a warning/)).not.toBeInTheDocument();
     expect(stores).toHaveLength(0);

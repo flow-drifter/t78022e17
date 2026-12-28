@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { FeedDef, FeedUses } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply } from "@/test/mock-api";
-import { clickFeedFileAction } from "@/test/feed-files";
+import { openFeedText } from "@/test/feed-files";
 import { LiveApp } from "./app";
 
 const FEED: FeedDef = { id: "own", name: "Own rules", format: "adblock", category: "mixed", enabled: true };
@@ -85,24 +85,9 @@ describe("what uses a feed (#1771)", () => {
     expect(links.getByText("Showing 1–8 of 102 related items")).toBeInTheDocument();
   });
 
-  it("keeps relationships on Overview and protects an unsaved Records draft when following a link", async () => {
-    const api = open(uses, "/feeds/own/records");
-    await clickFeedFileAction("Edit rules & comments");
-    const text = await screen.findByLabelText("New rule or comment");
-    fireEvent.change(text, { target: { value: "||more.example^" } });
-    expect(screen.queryByText("Related")).not.toBeInTheDocument();
-    expect(api.calls.some((c) => c.path === "/feeds/own/uses")).toBe(false);
-    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
-    const group = await section();
-    fireEvent.click(await within(group).findByRole("link", { name: /Reputation/ }));
-    expect(await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" })).toBeInTheDocument();
-    expect(window.location.pathname).toBe("/feeds/own");
-    expect(text).toHaveValue("||more.example^");
-  });
-
   it("does not repeat the related list inside the file editor", async () => {
     const api = open(uses, "/feeds/own/records");
-    await clickFeedFileAction("Edit file");
+    await openFeedText();
     const dialog = await screen.findByRole("dialog");
     const text = await within(dialog).findByLabelText("Manual feed rules");
     await waitFor(() => expect(text).toHaveValue("||ads.example^\n"));

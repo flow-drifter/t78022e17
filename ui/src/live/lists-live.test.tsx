@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
 import type { BundleDef, FeedDef, ProfileDef } from "@/api/types";
 import { mockApi, type Call } from "@/test/mock-api";
-import { clickFeedFileAction } from "@/test/feed-files";
+import { clickFeedTransfer } from "@/test/feed-files";
 import { LiveApp } from "./app";
 import {
   bundleAcceptsFormat,
@@ -1061,7 +1061,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
 
     // 1. Replace import into an existing manual feed uses ?mode=replace (not replace=true) + base_version.
     const first = renderLive("/feeds/manual-a/records");
-    await clickFeedFileAction("Import");
+    await clickFeedTransfer("Import");
     fireEvent.click(await screen.findByRole("switch", { name: "Replace existing entries" }));
     fireEvent.change(screen.getByLabelText("Import content"), { target: { value: "||new.example^\n" } });
     const submitImport = await screen.findAllByRole("button", { name: "Import" });

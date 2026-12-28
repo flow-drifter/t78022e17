@@ -4872,6 +4872,15 @@ input[type="number"]::-webkit-outer-spin-button {
   align-items: center;
   justify-content: space-between;
 }
+.record-actions {
+  display: flex;
+  gap: 6px;
+  grid-column: 2 / -1;
+  justify-self: end;
+}
+.record-actions .action {
+  padding-inline: 9px;
+}
 .record-files {
   display: grid;
   gap: 5px;
@@ -5018,15 +5027,6 @@ input[type="number"]::-webkit-outer-spin-button {
   min-height: 24px;
   gap: 7px;
   font-size: inherit;
-}
-.manual-lines-editor .line-tools {
-  column-gap: 14px;
-}
-.manual-lines-editor .state {
-  margin-right: auto;
-}
-.manual-lines-editor .line-tools .text-link {
-  min-height: 30px;
 }
 .grid.records button.rule-text:hover {
   color: var(--blue);

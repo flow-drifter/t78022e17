@@ -4379,6 +4379,7 @@ test("provider Files keeps selections across pages and tabs after a failed save"
   await page.getByText(/Test save refused/).first().waitFor();
   assert.equal(attempts.length, 1);
   assert.deepEqual(attempts[0].add.map((item) => item.file), [files[0].file, files.at(-1).file]);
+  await page.getByRole("button", { name: "Cancel" }).click();
   assert.ok(await last.isChecked());
 });
 
@@ -4989,13 +4990,13 @@ test("live record tables keep row 1 interactive and headers sticky across themes
       await page.goto(liveURL + "/feeds/manual-block/records");
       await assertRecordTableHeaderAndScroll(page, { tableName: "Feed records", expectTools: true, label: `${tag} Feed records` });
       const tools = page.locator(".feed-record-tools");
-      const files = tools.getByRole("button", { name: "Files", exact: true });
+      const files = tools.getByRole("button", { name: "Import / export" });
       const search = await tools.getByRole("searchbox").boundingBox();
       const filter = await tools.getByLabel("Record type").boundingBox();
       const menu = await files.boundingBox();
       assert.ok(search.width >= (await tools.boundingBox()).width - 2, `${tag}: search uses its own row`);
-      assert.ok(search.y + search.height <= filter.y && filter.x + filter.width <= menu.x, `${tag}: controls fit`);
-      assert.ok(Math.abs(filter.y + filter.height / 2 - menu.y - menu.height / 2) < 2, `${tag}: Files aligned with type`);
+      assert.ok(search.y + search.height <= filter.y && filter.x + filter.width <= (await tools.getByRole("button", { name: "Edit as text" }).boundingBox()).x, `${tag}: controls fit`);
+      assert.ok(Math.abs(filter.y + filter.height / 2 - menu.y - menu.height / 2) < 2, `${tag}: Import / export aligned with type`);
 
       const rows = page.getByRole("table", { name: "Feed records" }).locator("tbody tr");
       const wrapped = await rows.nth(1).locator("code").evaluate((el) =>
@@ -5012,15 +5013,14 @@ test("live record tables keep row 1 interactive and headers sticky across themes
       await press(allowDialog.getByRole("button", { name: "Close details" }));
       await allowDialog.waitFor({ state: "detached" });
 
-      // 3. Manual source lines: row 1 Edit button clickable and header stays clear of nested tools when scrolling.
-      await toggle.press("Enter");
-      assert.equal(await toggle.getAttribute("aria-expanded"), "false");
-      await press(files);
-      await press(page.getByRole("button", { name: "Edit rules & comments" }));
-      await assertRecordTableHeaderAndScroll(page, { tableName: "Manual source lines", expectTools: true, label: `${tag} Manual source lines` });
-      await press(page.getByRole("button", { name: "Edit line 1", exact: true }));
-      await page.getByRole("textbox", { name: "Line 1 text" }).waitFor();
-      await press(page.getByRole("button", { name: "Cancel edit" }));
+      // 3. An opened rule has Edit and Remove within reach of a finger.
+      await press(rows.first().getByRole("button", { name: "Edit", exact: true }));
+      await page.getByRole("textbox", { name: "Rule" }).waitFor();
+      await press(page.locator(".action-panel").getByRole("button", { name: "Close details" }));
+      await page.locator(".action-panel").waitFor({ state: "detached" });
+      await press(rows.first().getByRole("button", { name: "Remove", exact: true }));
+      await page.getByRole("dialog", { name: "Remove this rule?" }).waitFor();
+      await press(page.getByRole("button", { name: "Cancel" }));
 
       // 4. Safety findings are the same kind of list, and open in place.
       await page.goto(liveURL + "/bundles/core-block/safety");
@@ -5038,19 +5038,22 @@ test("live record tables keep row 1 interactive and headers sticky across themes
   }
 });
 
-test("Files returns focus to the toolbar after closing either feed editor", async (t) => {
+test("closing a feed editor returns focus to the button that opened it", async (t) => {
   const page = await browser.newPage({ viewport: { width: 320, height: 844 } });
   t.after(() => page.close());
   await installRecordTableFixtures(page);
   await page.goto(liveURL + "/feeds/manual-block/records");
-  const files = page.getByRole("button", { name: "Files", exact: true });
-  for (const [action, field] of [["Edit file", "Manual feed rules"], ["Import", "Import content"]]) {
-    await files.press("Enter");
-    await page.getByRole("button", { name: action, exact: true }).press("Enter");
+  const opens = [
+    [() => page.getByRole("button", { name: "Edit as text" }), "Manual feed rules"],
+    [() => page.getByRole("button", { name: "Add", exact: true }), "New rules"],
+    [() => page.getByRole("button", { name: "Import / export" }), "Import content", "Import"],
+  ];
+  for (const [opener, field, action] of opens) {
+    await opener().press("Enter");
+    if (action) await page.getByRole("button", { name: action, exact: true }).press("Enter");
     await page.getByLabel(field).waitFor();
-    assert.equal(await page.locator(".feed-record-tools button[aria-label=Files]").getAttribute("aria-expanded"), "false");
     await page.keyboard.press("Escape");
-    await page.locator(".feed-record-tools button[aria-label=Files]:focus").waitFor();
+    await page.waitForFunction((el) => document.activeElement === el, await opener().elementHandle());
   }
 });
 
@@ -5096,50 +5099,9 @@ test("feed relationships use aligned, navigable rows only on Overview", async (t
   await page.getByRole("textbox", { name: "Name", exact: true }).waitFor();
   assert.equal(await heading.count(), 0);
   await page.getByRole("tab", { name: "Records" }).click();
-  const files = page.getByRole("button", { name: "Files", exact: true });
-  await files.click();
-  await page.getByRole("button", { name: "Edit rules & comments" }).click();
-  await page.getByRole("table", { name: "Manual source lines" }).waitFor();
-  assert.equal(await heading.count(), 0);
-  await files.click();
-  await page.getByRole("button", { name: "Edit file", exact: true }).click();
+  await page.getByRole("button", { name: "Edit as text" }).click();
   await page.getByLabel("Manual feed rules").waitFor();
   assert.equal(await heading.count(), 0);
-});
-
-test("manual source text and edit controls use the inspector width without clipping", async (t) => {
-  const page = await browser.newPage();
-  t.after(() => page.close());
-  await installRecordTableFixtures(page);
-  const rule = "||" + "long-name.".repeat(8) + "example^";
-  await page.route("**/api/ui/v1/feeds/manual-block/file*", (route) =>
-    route.fulfill({ json: { content: rule + "\n! A comment\n", version: "v1" } }),
-  );
-  await page.goto(liveURL + "/feeds/manual-block/records");
-  await page.getByRole("button", { name: "Files", exact: true }).click();
-  await page.getByRole("button", { name: "Edit rules & comments" }).click();
-  const lines = page.getByRole("table", { name: "Manual source lines" });
-  await lines.getByText(rule).waitFor();
-  await page.evaluate(() => document.fonts.ready);
-  for (const width of [320, 399, 1280]) {
-    await page.setViewportSize({ width, height: 844 });
-    const table = await lines.boundingBox();
-    const add = await page.getByLabel("New rule or comment").boundingBox();
-    const text = await lines.getByText(rule).boundingBox();
-    assert.ok(add.width >= table.width - 12 && text.width >= table.width - 12);
-    for (const row of await lines.locator("tbody tr").all()) {
-      let edge = table.x;
-      for (const button of await row.getByRole("button").all()) {
-        const box = await button.boundingBox();
-        assert.ok(box.x >= edge && box.x + box.width <= table.x + table.width, "actions fit with space between");
-        edge = box.x + box.width + 6;
-      }
-    }
-    await lines.getByRole("button", { name: "Edit line 1" }).click();
-    const edit = await lines.getByLabel("Line 1 text").boundingBox();
-    assert.ok(edit.width >= table.width - 12);
-    await lines.getByRole("button", { name: "Cancel edit" }).click();
-  }
 });
 
 test("demo record tables and independent scroll containers keep sticky headers aligned", async (t) => {

@@ -2,14 +2,10 @@ import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } 
 import { Dialog } from "@base-ui/react/dialog";
 import { Popover } from "@base-ui/react/popover";
 import {
-  ArrowLeft,
+  ArrowDownUp,
   Check,
-  ChevronDown,
   Download,
-  FileCode2,
-  FileIcon,
   List,
-  Pencil,
   Plus,
   RefreshCw,
   Upload,
@@ -104,8 +100,8 @@ import { FeedUsesSummary } from "./feed-uses";
 import { Field } from "./field";
 import { asRecord, decisionTone } from "./helpers";
 import { ListPage, ListRow } from "./list-page";
-import { confirmDiscardLineEdits, type TrackedManualSave } from "./manual-file";
-import { ManualFileEditorPanel, ManualLinesEditor, ManualSaveOutcomeBanner, type ManualRuleTarget } from "./manual-lines";
+import type { TrackedManualSave } from "./manual-file";
+import { ManualFileEditorPanel, ManualSaveOutcomeBanner, RemoveRuleAction, type ManualEdit } from "./manual-lines";
 import { bundleTakesFeedRuleType, LivePermanentRule, type PermanentRuleType } from "./permanent-rule";
 import { useLiveSession } from "./provider";
 import {
@@ -1462,7 +1458,8 @@ function blockingReachForRuleType(
   return ruleReach("block", feed.id, effectiveBundles, [...profiles]);
 }
 
-type EditRule = (raw: string, button: HTMLButtonElement) => void;
+/** What a manual feed offers beside one of its rules. */
+type EditRule = { open: (raw: string, button: HTMLButtonElement) => void; remove: (raw: string) => ReactNode };
 
 function feedEffectTone(entry: EntryView) {
   if (entry.disabled) return "muted";
@@ -1493,9 +1490,12 @@ function FeedEntryDetails({ entry, reach, edit }: Readonly<{ entry: EntryView; r
       <FactList rows={rows} />
       <div className="line-tools">
         {edit && entry.source === "manual" && !entry.dropped_at && !entry.disabled && (
-          <button type="button" className="text-link" onClick={(event) => edit(entry.raw, event.currentTarget)}>
-            <Pencil size={14} /> Edit rule
-          </button>
+          <>
+            <button type="button" className="action secondary" onClick={(event) => edit.open(entry.raw, event.currentTarget)}>
+              Edit
+            </button>
+            {edit.remove(entry.raw)}
+          </>
         )}
         {allowName && <LivePermanentRule action="allow" name={allowName} blockingReach={reach} />}
       </div>
@@ -1735,40 +1735,19 @@ function defaultFeedRecordRuleType(
   return isSuricata && status && extractedCount === 0 && originalCount > 0 ? "suricata" : "";
 }
 
-function FeedFilesMenu({
-  manual,
+function FeedTransferMenu({
   triggerRef,
   exporter,
-  onEditLines,
-  onEditFile,
   onImport,
 }: Readonly<{
-  manual: boolean;
   triggerRef: RefObject<HTMLButtonElement | null>;
   exporter: ReturnType<typeof useFeedExport>;
-  onEditLines?: () => void;
-  onEditFile: () => void;
   onImport: () => void;
 }>) {
   const busy = exporter.activeKind !== null;
   return (
-    <Pop
-      label="Files"
-      triggerRef={triggerRef}
-      buttonClass="action secondary"
-      trigger={<><FileIcon /> Files <ChevronDown /></>}
-    >
+    <Pop label="Import / export" triggerRef={triggerRef} buttonClass="action secondary" trigger={<ArrowDownUp size={15} />}>
       <div className="record-files">
-        {onEditLines && (
-          <Popover.Close className="action secondary" onClick={onEditLines}>
-            <Pencil /> Edit rules &amp; comments
-          </Popover.Close>
-        )}
-        {manual && (
-          <Popover.Close className="action secondary" onClick={onEditFile}>
-            <FileCode2 /> Edit file
-          </Popover.Close>
-        )}
         <Popover.Close className="action secondary" onClick={onImport}>
           <Upload /> Import
         </Popover.Close>
@@ -1802,8 +1781,6 @@ function FeedRecordsTab({
   onSaved,
   onClearSaved,
   onInspectRun,
-  linesDirty,
-  setLinesDirty,
   go,
 }: Readonly<{
   active: boolean;
@@ -1815,30 +1792,26 @@ function FeedRecordsTab({
   onSaved: (saved: TrackedManualSave) => void;
   onClearSaved: () => void;
   onInspectRun: (runId: number) => void;
-  linesDirty: boolean;
-  setLinesDirty: (dirty: boolean) => void;
   go: Go;
 }>) {
-  const filesButton = useRef<HTMLButtonElement>(null);
+  const transferButton = useRef<HTMLButtonElement>(null);
   const [editHandle] = useState(() => Dialog.createHandle());
   // Keep the edit target outside the table so a refresh cannot replace or dismiss the draft.
-  const [editingRule, setEditingRule] = useState<ManualRuleTarget | null>(null);
+  const [edit, setEdit] = useState<ManualEdit>({ kind: "file" });
   const editTrigger = useRef<HTMLButtonElement>(null);
   const [importHandle] = useState(() => Dialog.createHandle());
   const [search, setSearch] = useState("");
   const [pickedRuleType, setPickedRuleType] = useState<FeedRecordRuleType | null>(null);
   const [cursorState, setCursorState] = useState<{ key: string; stack: string[] }>({ key: "", stack: [] });
-  const [viewMode, setViewMode] = useState<"records" | "lines">("records");
 
   const isSuricata = feed.format === "suricata";
   const extractedCount = sum(status?.totals);
   const originalCount = status?.original_signatures ?? 0;
   const ruleType = pickedRuleType ?? defaultFeedRecordRuleType(isSuricata, status, extractedCount, originalCount);
 
-  const isLineEditableManual = !feed.provider && feed.format !== "misp-warninglist";
+  const hasLines = !feed.provider && feed.format !== "misp-warninglist";
   // Suricata can synthesize several address rules from one signature.
-  const canEditRule = isLineEditableManual && !isSuricata;
-  const effectiveViewMode = isLineEditableManual ? viewMode : "records";
+  const canEditRule = hasLines && !isSuricata;
 
   const trimmed = search.trim();
   const pageKey = `${feed.id}\0${ruleType}\0${trimmed}`;
@@ -1849,7 +1822,7 @@ function FeedRecordsTab({
   const entriesQuery = useFeedEntries(
     feed.id,
     entriesPage(trimmed, ruleType, cursor),
-    active && effectiveViewMode === "records",
+    active,
   );
   const exportSizeQuery = useFeedExportSize(feed.id, active);
   const exporter = useFeedExport(feed.id);
@@ -1859,25 +1832,15 @@ function FeedRecordsTab({
   const items = entriesQuery.data?.items ?? [];
   const sizeWarning = exportSizeWarning(exportSizeQuery.data);
 
-  function openEditor(raw: string | null, trigger: HTMLButtonElement | null) {
+  function openEditor(next: ManualEdit, trigger: HTMLButtonElement) {
     editTrigger.current = trigger;
-    setEditingRule(raw === null ? null : { raw, format: feed.format ?? "adblock" });
+    setEdit(next);
     editHandle.open(null);
   }
 
   function selectRuleType(next: FeedRecordRuleType) {
     setPickedRuleType(next);
     setCursorState({ key: `${feed.id}\0${next}\0${trimmed}`, stack: [] });
-  }
-
-  function handleToggleViewMode() {
-    if (effectiveViewMode === "lines") {
-      if (linesDirty && !confirmDiscardLineEdits()) return;
-      setLinesDirty(false);
-      setViewMode("records");
-    } else {
-      setViewMode("lines");
-    }
   }
 
   return (
@@ -1891,38 +1854,37 @@ function FeedRecordsTab({
             setCursorState({ key: `${feed.id}\0${ruleType}\0${e.target.value.trim()}`, stack: [] });
           }}
         />
-        {effectiveViewMode === "records" ? (
-          <Choice
-            small
-            label="Record type"
-            value={ruleType}
-            onChange={(v) => selectRuleType(v as FeedRecordRuleType)}
-            options={feedRecordTypeOptions(isSuricata)}
-          />
-        ) : (
-          <button type="button" className="text-link" onClick={handleToggleViewMode}>
-            <ArrowLeft size={14} /> Accepted records
-          </button>
-        )}
-        <FeedFilesMenu
-          manual={!feed.provider}
-          triggerRef={filesButton}
-          exporter={exporter}
-          onEditLines={isLineEditableManual && effectiveViewMode === "records" ? handleToggleViewMode : undefined}
-          onEditFile={() => openEditor(null, filesButton.current)}
-          onImport={() => importHandle.open(null)}
+        <Choice
+          small
+          label="Record type"
+          value={ruleType}
+          onChange={(v) => selectRuleType(v as FeedRecordRuleType)}
+          options={feedRecordTypeOptions(isSuricata)}
         />
+        <div className="record-actions">
+          {!feed.provider && (
+            <button type="button" className="action secondary" onClick={(e) => openEditor({ kind: "file" }, e.currentTarget)}>
+              Edit as text
+            </button>
+          )}
+          {hasLines && (
+            <button type="button" className="action secondary" onClick={(e) => openEditor({ kind: "add" }, e.currentTarget)}>
+              <Plus size={15} /> Add
+            </button>
+          )}
+          <FeedTransferMenu triggerRef={transferButton} exporter={exporter} onImport={() => importHandle.open(null)} />
+        </div>
       </div>
       {!feed.provider && (
         <ManualFileEditorPanel
           launcher={{ handle: editHandle, returnFocus: editTrigger }}
-          rule={editingRule}
+          edit={edit}
           feed={feed}
           status={status}
           onSaved={onSaved}
         />
       )}
-      <ImportFeedPanel launcher={{ handle: importHandle, returnFocus: filesButton }} feed={feed} go={go} />
+      <ImportFeedPanel launcher={{ handle: importHandle, returnFocus: transferButton }} feed={feed} go={go} />
 
       {!feed.provider && (
         <ManualSaveOutcomeBanner
@@ -1935,65 +1897,59 @@ function FeedRecordsTab({
       )}
       {!feed.provider && feed.format === "misp-warninglist" && (
         <Note>
-          <p>MISP warning lists are stored as JSON. Use <strong>Files → Edit file</strong> to edit the JSON source.</p>
+          <p>MISP warning lists are stored as JSON. Use <strong>Edit as text</strong> to change it.</p>
         </Note>
       )}
       <FeedExportStatusBanners sizeWarning={sizeWarning} exporter={exporter} />
 
-      {effectiveViewMode === "lines" ? (
-        <ManualLinesEditor
-          key={feed.id}
-          feed={feed}
-          status={status}
-          search={search}
-          onSaved={onSaved}
-          onDirtyChange={setLinesDirty}
+      {isSuricata && (
+        <SuricataRecordsNotice
+          effectiveRuleType={ruleType}
+          extractedCount={extractedCount}
+          originalCount={originalCount}
+          onSelectType={selectRuleType}
         />
-      ) : (
-        <>
-          {isSuricata && (
-            <SuricataRecordsNotice
-              effectiveRuleType={ruleType}
-              extractedCount={extractedCount}
-              originalCount={originalCount}
-              onSelectType={selectRuleType}
-            />
-          )}
-          {entriesQuery.error && (
-            <ReadErrorNote
-              title="Could not load records"
-              error={entriesQuery.error}
-              inCard={items.length === 0}
-              onRetry={() => void entriesQuery.refetch()}
-            />
-          )}
-
-          <div className="grid-scroll" ref={grid}>
-            <FeedEntryTable
-              items={items}
-              dnsReach={dnsReach}
-              ipReach={ipReach}
-              edit={canEditRule ? openEditor : undefined}
-            />
-            {entriesQuery.isPending && <Loading layout="list">Loading records…</Loading>}
-            {!entriesQuery.isPending && !entriesQuery.error && items.length === 0 && (
-              <p className="log-empty">No matching records.</p>
-            )}
-          </div>
-
-          <CursorPagination
-            noun="records"
-            always
-            stack={cursorStack}
-            nextCursor={entriesQuery.data?.next_cursor}
-            shown={entriesQuery.isSuccess ? items.length : undefined}
-            onChange={(stack) => {
-              setCursorState({ key: pageKey, stack });
-              grid.current?.scrollIntoView({ block: "start" });
-            }}
-          />
-        </>
       )}
+      {entriesQuery.error && (
+        <ReadErrorNote
+          title="Could not load records"
+          error={entriesQuery.error}
+          inCard={items.length === 0}
+          onRetry={() => void entriesQuery.refetch()}
+        />
+      )}
+
+      <div className="grid-scroll" ref={grid}>
+        <FeedEntryTable
+          items={items}
+          dnsReach={dnsReach}
+          ipReach={ipReach}
+          edit={
+            canEditRule
+              ? {
+                  open: (raw, trigger) => openEditor({ kind: "rule", raw, format: feed.format ?? "adblock" }, trigger),
+                  remove: (raw) => <RemoveRuleAction feed={feed} status={status} raw={raw} onSaved={onSaved} />,
+                }
+              : undefined
+          }
+        />
+        {entriesQuery.isPending && <Loading layout="list">Loading records…</Loading>}
+        {!entriesQuery.isPending && !entriesQuery.error && items.length === 0 && (
+          <p className="log-empty">No matching records.</p>
+        )}
+      </div>
+
+      <CursorPagination
+        noun="records"
+        always
+        stack={cursorStack}
+        nextCursor={entriesQuery.data?.next_cursor}
+        shown={entriesQuery.isSuccess ? items.length : undefined}
+        onChange={(stack) => {
+          setCursorState({ key: pageKey, stack });
+          grid.current?.scrollIntoView({ block: "start" });
+        }}
+      />
     </div>
   );
 }
@@ -2018,7 +1974,6 @@ export function LiveFeedInspector({
   const statusQuery = useFeedStatus(feedId);
   const [selectedRun, setSelectedRun] = useState<{ feedId: string; runId: number } | null>(null);
   const [trackedSave, setTrackedSave] = useState<{ feedId: string; save: TrackedManualSave } | null>(null);
-  const [linesDirty, setLinesDirty] = useState(false);
 
   const feed = feedsQuery.data?.find((f): f is FeedDef & { id: string } => f.id === feedId);
   const selectedRunId = selectedRun?.feedId === feedId ? selectedRun.runId : null;
@@ -2079,8 +2034,6 @@ export function LiveFeedInspector({
             trackedSave={activeTrackedSave}
             onSaved={(save) => setTrackedSave({ feedId: feed.id, save })}
             onClearSaved={() => setTrackedSave(null)}
-            linesDirty={linesDirty}
-            setLinesDirty={setLinesDirty}
             onInspectRun={(runId) => {
               setSelectedRun({ feedId: feed.id, runId });
               setTab("History");
@@ -2108,7 +2061,6 @@ export function LiveFeedInspector({
             feed={feed}
             status={statusQuery.data}
             active={tab === "Settings"}
-            linesDirty={linesDirty}
             go={go}
           />
         ),
