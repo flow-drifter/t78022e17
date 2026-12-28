@@ -391,7 +391,10 @@ function QueueAccessKeyFields({
   return (
     <>
       <div className="field">
-        <SettingLabel label="Access key ID source" />
+        <SettingLabel
+          label="Access key ID source"
+          help="A plain ID is saved in the queue configuration. Choose a stored secret to save only a reference to the ID here."
+        />
         <Choice
           label="Access key ID source"
           value={draft.accessMode}

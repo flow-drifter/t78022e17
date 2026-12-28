@@ -612,6 +612,7 @@ function UpstreamTlsFields({
       <InheritedField
         inline
         label="TLS hostname"
+        help="Picket connects to the configured IP address and checks the resolver’s certificate against this hostname."
         source={sourceLabel}
         reset={hasPreset && isOverridden("tls_host") ? () => onResetField("tls_host") : undefined}
       >
@@ -630,6 +631,7 @@ function UpstreamTlsFields({
           <InheritedField
             inline
             label="DoH path"
+            help="Use the path from the resolver’s DNS over HTTPS URL, starting with the slash after the hostname and port."
             source={sourceLabel}
             reset={hasPreset && isOverridden("path") ? () => onResetField("path") : undefined}
           >
@@ -648,6 +650,7 @@ function UpstreamTlsFields({
       <InheritedField
         inline
         label="Trust store"
+        help="Choose which certificate authorities Picket trusts when verifying the resolver’s TLS certificate."
         source="Mozilla roots"
         reset={isOverridden("trust_store") && trustStore ? () => onResetField("trust_store") : undefined}
       >
@@ -2340,6 +2343,7 @@ function GroupEditorFields({
       <InheritedField
         inline
         label="Outbound proxy"
+        help="Route this group’s DNS requests through a proxy. Only groups using encrypted DNS can use a proxy."
         source="Direct"
         reset={draft.proxy !== undefined ? () => onChange({ proxy: undefined }) : undefined}
       >

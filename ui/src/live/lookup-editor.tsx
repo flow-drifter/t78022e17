@@ -2145,6 +2145,7 @@ function DnsLookupSection({
         <InheritedField
           inline
           label="Query type"
+          help="The DNS record Picket requests from the provider. A asks for IPv4 addresses and AAAA asks for IPv6 addresses."
           source={presetId ? "Preset" : "Picket default"}
           reset={hasNested(draft.stored, ["config", "qtype"]) ? () => onResetStored(["config", "qtype"]) : undefined}
         >
@@ -2387,7 +2388,12 @@ function LookupPolicySections({
             {beforeError}
           </span>
         )}
-        <InheritedField inline label="Background timeout (ms)" reset={resetFor(["after_answer_timeout_ms"])}>
+        <InheritedField
+          inline
+          label="Background timeout (ms)"
+          help="Limits how long a provider request can run. A lookup can continue in the background after the gateway answers the client."
+          reset={resetFor(["after_answer_timeout_ms"])}
+        >
           <SettingInput
             aria-label="Background timeout (ms)"
             aria-invalid={afterError || timeoutsError ? true : undefined}
@@ -2527,6 +2533,7 @@ function LookupPolicySections({
         <InheritedField
           inline
           label="Query types"
+          help="List the client query types that can trigger a new lookup, separated by commas. Other types can still match a cached block. Leave empty to prevent new lookups."
           source={defaultSource}
           reset={qtypesOverridden ? () => onResetStored(["scope", "qtypes"]) : undefined}
         >
