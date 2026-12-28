@@ -1750,7 +1750,8 @@
     "authority": [],
     "additional": [],
     "complete": true
-   }
+   },
+   "errors": []
   },
   "response": {
    "source": "answer",
@@ -1931,7 +1932,8 @@
     "authority": [],
     "additional": [],
     "complete": true
-   }
+   },
+   "errors": []
   },
   "response": {
    "source": "answer",

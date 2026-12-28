@@ -18,6 +18,7 @@ import type {
   ProfileDef,
 } from "@/api/types";
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
+import { failedUpstream } from "@/features/queries/reason";
 import { DECISION, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { ChartBars, type ChartPart, type ChartPoint } from "../../console/charts";
@@ -1595,7 +1596,11 @@ function QueriesResultsTable({
                   </a>
                 </td>
                 <td>
-                  <State tone={decisionTone(r.decision)}>{names[r.decision] ?? escapeControl(r.decision)}</State>
+                  {failedUpstream(r) ? (
+                    <State tone="amber">Allowed, failed upstream</State>
+                  ) : (
+                    <State tone={decisionTone(r.decision)}>{names[r.decision] ?? escapeControl(r.decision)}</State>
+                  )}
                 </td>
                 <td className="col-secondary">{clientLabel}</td>
                 <td className="col-secondary">{edgeMap.get(r.edge) ?? escapeControl(r.edge)}</td>

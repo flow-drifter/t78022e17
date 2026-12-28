@@ -22,8 +22,7 @@ use crate::web::openapi::{Op, Routes};
 pub struct DnssecQueueItem {
     pub qname: String,
     pub qtype: String,
-    /// `answer` (a logged answer), `fallback` (core's own query) or `servfail` (an upstream
-    /// SERVFAIL's query, never retried).
+    /// `answer` (a logged answer) or `fallback` (core's own query).
     pub kind: String,
     /// Checks so far that led to another try (an item waiting for a reachable member of the group uses
     /// none).
@@ -113,7 +112,7 @@ pub struct DnssecResult {
     pub name: String,
     pub qtype: String,
     pub outcome: String,
-    /// `answer`, `fallback` or `servfail`.
+    /// `answer` or `fallback`.
     pub kind: Option<String>,
     /// The zone where validation broke (Bogus), else null.
     pub zone: Option<String>,

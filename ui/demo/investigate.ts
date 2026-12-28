@@ -401,7 +401,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
     result(8, "cdn.example.net.", "A", "insecure", 6 * HOUR, { clients: [KIDS, "a4:83:e7:01:02:03"] }),
     result(7, "mail.example.org.", "A", "secure", 6 * HOUR + 10 * MIN, { edges: ["e-office"], clients: ["10.0.10.31"] }),
     result(6, "docs.example.dev.", "AAAA", "secure", 8 * HOUR),
-    result(5, "time.example.pool.", "A", "secure", 11 * HOUR, { kind: "servfail", received_at: null }),
+    result(5, "time.example.pool.", "A", "secure", 11 * HOUR, { kind: "fallback", received_at: null }),
   ];
   const queued = (qname: string, qtype: string, kind: string, inS: number, attempts: number, records: number): Rec => ({
     qname,

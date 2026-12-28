@@ -1,20 +1,16 @@
 //! `dnssec_queue` and `dnssec_results` (storage.md §3; core.md §8 "Queue").
 //!
 //! - **Admission** ([`admit_in`]): a logged answer is keyed on (`answer_id`, `received_at`); a
-//!   fallback or SERVFAIL query on (qname, qtype), admitted once per `dnssec.dedupe_window`. An
+//!   fallback query on (qname, qtype), admitted once per `dnssec.dedupe_window`. An
 //!   item admitted while the wall clock isn't synchronised is stamped once it is ([`restamp_in`],
 //!   README §2 Clocks). A
 //!   record whose check already has a result takes it at once; one whose check is queued joins
 //!   the item, which gathers its edge, client and upstream group and the record's coverage count
 //!   ([`Context`]). A new item beyond the queue's cap, or its edge's share of it, is dropped.
-//!   A fallback record doesn't reuse an Indeterminate result: it checks again. A SERVFAIL record
-//!   may mean the zone broke since, so it reuses a Secure or Indeterminate result only for
-//!   [`SERVFAIL_RECHECK`]: a name whose upstream keeps failing is checked once per interval. A
-//!   fallback record that joins a SERVFAIL item makes it a fallback item (retried).
+//!   A fallback record doesn't reuse an Indeterminate result: it checks again.
 //! - **Work:** due items by `next_at`; a result row replaces the item when its check ends.
 
 use std::collections::BTreeMap;
-use std::time::Duration;
 
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
@@ -35,10 +31,6 @@ pub const MAX_BINS: usize = 512;
 /// The coverage bin width: core's sampling step, the smallest chart step (core.md §10).
 pub const BIN_MS: i64 = 30_000;
 
-/// How long a SERVFAIL record takes its name's Secure or Indeterminate result (module docs),
-/// within `dnssec.dedupe_window`.
-pub const SERVFAIL_RECHECK: Duration = Duration::from_secs(10 * 60);
-
 /// What kind of check an item is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -47,8 +39,6 @@ pub enum Kind {
     Answer,
     /// Core's own query: the answer isn't held.
     Fallback,
-    /// Core's own query for an upstream SERVFAIL, never retried.
-    Servfail,
 }
 
 impl Kind {
@@ -56,14 +46,12 @@ impl Kind {
         match self {
             Self::Answer => "answer",
             Self::Fallback => "fallback",
-            Self::Servfail => "servfail",
         }
     }
 
     pub fn parse(s: &str) -> Self {
         match s {
             "fallback" => Self::Fallback,
-            "servfail" => Self::Servfail,
             _ => Self::Answer,
         }
     }
@@ -318,18 +306,17 @@ impl Sizes {
 }
 
 /// Admits one record (module docs). `dedupe_from` is now less `dnssec.dedupe_window`; `None`
-/// while the wall clock isn't synchronised (README §2 Clocks): then no result is reused by its
+/// while the wall clock isn't synchronised: then no result is reused by its
 /// time, and a new item is stored unstamped, its `first_seen` and `next_at` set when the clock
-/// is synchronised ([`restamp_in`]). `servfail_from` is now less [`SERVFAIL_RECHECK`].
+/// is synchronised ([`restamp_in`]).
 pub fn admit_in(
     tx: &Transaction<'_>,
     a: &Admit<'_>,
     now: &str,
     dedupe_from: Option<&str>,
-    servfail_from: &str,
     sizes: &mut Sizes,
 ) -> rusqlite::Result<Admitted> {
-    let queued: Option<(i64, Option<String>, String)> = match a.kind {
+    let queued: Option<(i64, Option<String>)> = match a.kind {
         Kind::Answer => {
             let known: Option<(i64, String)> = tx
                 .query_row(
@@ -344,41 +331,35 @@ pub fn admit_in(
                 return Ok(Admitted::Known(o, false, id));
             }
             tx.query_row(
-                "SELECT id, context_json, kind FROM dnssec_queue WHERE answer_id = ?1 AND received_at = ?2",
+                "SELECT id, context_json FROM dnssec_queue WHERE answer_id = ?1 AND received_at = ?2",
                 params![a.answer_id, a.received_at],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
         }
-        Kind::Fallback | Kind::Servfail => {
+        Kind::Fallback => {
             let q = tx
                 .query_row(
-                    "SELECT id, context_json, kind FROM dnssec_queue WHERE answer_id IS NULL AND qname = ?1 AND qtype = ?2",
+                    "SELECT id, context_json FROM dnssec_queue WHERE answer_id IS NULL AND qname = ?1 AND qtype = ?2",
                     params![a.qname, a.qtype],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()?;
             if q.is_none()
                 && let Some(dedupe_from) = dedupe_from
             {
-                let known: Option<(i64, String, String)> = tx
+                let known: Option<(i64, String)> = tx
                     .query_row(
-                        "SELECT id, outcome, at FROM dnssec_results WHERE answer_id IS NULL AND qname = ?1 AND qtype = ?2 AND at >= ?3
+                        "SELECT id, outcome FROM dnssec_results WHERE answer_id IS NULL AND qname = ?1 AND qtype = ?2 AND at >= ?3
                            AND at <= ?4 ORDER BY at DESC LIMIT 1",
                         params![a.qname, a.qtype, dedupe_from, crate::clock::latest_ts(now)],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
-                // A fallback record checks again after an inconclusive result (issue #138), a
-                // SERVFAIL record after a Secure or inconclusive one that isn't recent (issue
-                // #207).
-                if let Some((id, o, at)) = known
+                // It checks again after an inconclusive result (issue #138).
+                if let Some((id, o)) = known
                     && let Some(o) = Outcome::parse(&o)
-                    && match o {
-                        Outcome::Insecure | Outcome::Bogus => true,
-                        Outcome::Secure => a.kind != Kind::Servfail || at.as_str() >= servfail_from,
-                        Outcome::Indeterminate => a.kind == Kind::Servfail && at.as_str() >= servfail_from,
-                    }
+                    && o != Outcome::Indeterminate
                 {
                     return Ok(Admitted::Known(o, true, id));
                 }
@@ -386,18 +367,12 @@ pub fn admit_in(
             q
         }
     };
-    if let Some((id, ctx, kind)) = queued {
+    if let Some((id, ctx)) = queued {
         let mut c = Context::parse(ctx.as_deref());
         c.admit(a);
-        // A fallback record keeps its retries when it joins a SERVFAIL item (never retried): the
-        // item becomes a fallback item, read again when its check ends ([`kind_in`]).
-        let kind = match (Kind::parse(&kind), a.kind) {
-            (Kind::Servfail, Kind::Fallback) => Kind::Fallback,
-            (k, _) => k,
-        };
         tx.execute(
-            "UPDATE dnssec_queue SET context_json = ?2, kind = ?3 WHERE id = ?1",
-            params![id, c.json(), kind.as_str()],
+            "UPDATE dnssec_queue SET context_json = ?2 WHERE id = ?1",
+            params![id, c.json()],
         )?;
         return Ok(Admitted::Joined);
     }
@@ -495,17 +470,6 @@ pub fn context_in(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<Option<Cont
         })
         .optional()?
         .map(|c| Context::parse(c.as_deref())))
-}
-
-/// A queued item's kind as it stands now (a fallback record that joined while it was checked
-/// makes a SERVFAIL item a fallback item); `None` when it is no longer queued.
-pub fn kind_in(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<Option<Kind>> {
-    Ok(tx
-        .query_row("SELECT kind FROM dnssec_queue WHERE id = ?1", [id], |r| {
-            r.get::<_, String>(0)
-        })
-        .optional()?
-        .map(|k| Kind::parse(&k)))
 }
 
 /// Ends an item with its result row, whose detail is made from the item's context as it stands

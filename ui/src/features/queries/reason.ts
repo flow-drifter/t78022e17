@@ -57,6 +57,22 @@ export function uncheckedWords(decision: string | undefined, reason: unknown, un
   };
 }
 
+/** Whether an allowed query failed at its upstream. The edge's own SERVFAIL has the decision `servfail`. */
+export function failedUpstream(record: { decision: string; rcode: string }): boolean {
+  return record.decision === "allow" && record.rcode === "SERVFAIL";
+}
+
+/** What the upstream said of its SERVFAIL, as its own statement. `errors`: undefined when its reply isn't kept. */
+export function upstreamFailureText(errors: readonly { code: number; name?: string | null; text: string }[] | undefined): string {
+  if (!errors) return "The upstream answered SERVFAIL. Its reply is not kept, so any reason it gave is not known.";
+  if (errors.length === 0) return "The upstream answered SERVFAIL and gave no reason.";
+  const reasons = errors.map(({ code, name, text }) => {
+    const label = name ? `${name} (EDE ${code})` : `EDE ${code}`;
+    return text ? `${label}, “${text}”` : label;
+  });
+  return `The upstream answered SERVFAIL and gave as its reason: ${reasons.join("; ")}. Picket has not checked this.`;
+}
+
 /** What a lookup gave instead of a verdict, by the record's `lookups[].verdict`. */
 const NO_VERDICT: Record<string, string> = {
   timeout: "did not answer in time",
@@ -68,7 +84,7 @@ const NO_VERDICT: Record<string, string> = {
 type Lookups = readonly { provider: string; verdict: string | null }[];
 
 function wordsWithoutReason(decision: string | undefined, by: string): ReasonWords {
-  if (decision === "allow") return { short: "No rule matched", sentence: `No rule of the bundles ${by} uses matched, so the query was answered normally.` };
+  if (decision === "allow") return { short: "No rule matched", sentence: `No rule of the bundles ${by} uses matched, so the query was allowed.` };
   if (decision === "refused") return { short: "Not admitted", sentence: "The edge refused the query: the source or the query was not admitted." };
   if (decision === "servfail") return { short: "No answer", sentence: "No answer could be produced, so the device got SERVFAIL." };
   return { short: "Not reported", sentence: "The edge did not report what decided this query." };
@@ -105,10 +121,10 @@ function bundleWords(decision: string | undefined, r: Reason, bundle: string, by
     return {
       short: "Exception rule",
       subject,
-      sentence: `An exception rule in the block bundle ${bundle} matched${key}, which passes the name over that bundle only. No other block bundle of ${by} blocked it, so the query was answered.${where}${part}`,
+      sentence: `An exception rule in the block bundle ${bundle} matched${key}, which passes the name over that bundle only. No other block bundle of ${by} blocked it, so the query was allowed.${where}${part}`,
     };
   if (decision === "allow")
-    return { short: "Allow bundle", subject, sentence: `The allow bundle ${bundle} matched${key}, so the query was answered even if a block bundle lists the name.${where}${part}` };
+    return { short: "Allow bundle", subject, sentence: `The allow bundle ${bundle} matched${key}, so the query was allowed even if a block bundle lists the name.${where}${part}` };
   if (decision === "rewrite") return { short: "Rewrite rule", subject, sentence: `A rule of the bundle ${bundle} matched${key} and replaced the answer.${where}${part}` };
   return { short: "Bundle", subject, sentence: `The bundle ${bundle} matched${key}.${where}${part}` };
 }

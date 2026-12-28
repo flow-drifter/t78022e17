@@ -1120,6 +1120,19 @@ pub struct AnswerView {
     pub records: Vec<String>,
     /// The answer decoded (A-30).
     pub decoded: Option<DecodedMessage>,
+    /// The Extended DNS Errors (RFC 8914) the upstream gave with it, at most eight: what the upstream says,
+    /// which Picket hasn't checked.
+    pub errors: Vec<UpstreamError>,
+}
+
+/// An Extended DNS Error an upstream gave with its answer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct UpstreamError {
+    pub code: u16,
+    /// The code's registered name; null for one this release doesn't know.
+    pub name: Option<String>,
+    /// The upstream's own text, cut at 256 characters, with spaces for control characters; empty when it gave none.
+    pub text: String,
 }
 
 /// One lookup on the record. Every field is always sent, null where it
@@ -1482,6 +1495,29 @@ pub fn decode_message(msg: &[u8]) -> Option<DecodedMessage> {
     Some(out)
 }
 
+/// The Extended DNS Errors in `msg`, at most [`picket_wire::answer::MAX_EDE`].
+fn upstream_errors(msg: &[u8]) -> Vec<UpstreamError> {
+    use domain::base::opt::ExtendedError;
+    let Some(opt) = domain::base::Message::from_octets(msg).ok().and_then(|m| m.opt()) else {
+        return Vec::new();
+    };
+    opt.opt()
+        .iter::<ExtendedError<&[u8]>>()
+        .flatten()
+        .take(picket_wire::answer::MAX_EDE)
+        .map(|e| {
+            let code = e.code().to_int();
+            let text = e.text_slice().map(String::from_utf8_lossy).unwrap_or_default();
+            let printable = |c: char| if c.is_control() { ' ' } else { c };
+            UpstreamError {
+                code,
+                name: picket_wire::types::ede_code::name(code).map(str::to_string),
+                text: text.chars().take(256).map(printable).collect(),
+            }
+        })
+        .collect()
+}
+
 pub fn records_text(msg: &[u8]) -> Vec<String> {
     use domain::base::Message;
     use domain::base::name::ParsedName;
@@ -1806,6 +1842,7 @@ pub fn detail(
             wire: b64(w),
             records: records_text(w),
             decoded: decode_message(w),
+            errors: upstream_errors(w),
         }),
         _ => None,
     };

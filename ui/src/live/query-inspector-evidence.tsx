@@ -17,7 +17,7 @@ import type {
   ProfileDef,
   UnifiClientView,
 } from "@/api/types";
-import { asReason } from "@/features/queries/reason";
+import { asReason, failedUpstream } from "@/features/queries/reason";
 import { displayText } from "@/lib/defang";
 import { FW_SERVFAIL } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -265,8 +265,8 @@ function dnssecNameEntryMatches(
   return !requireClientMatch || entryMatchesClient(entry, detail.edge, clientTokens);
 }
 
-// Core's SERVFAIL recheck window is 10 minutes (`SERVFAIL_RECHECK`); allow modest clock/queue skew
-// when correlating a no-answer_id SERVFAIL/fallback query to a bogus validation result.
+// Core checks a query without an answer ID some time after it was logged; allow modest clock/queue skew
+// when correlating it to a bogus validation result.
 const FALLBACK_DNSSEC_BEFORE_MS = 60_000;
 const FALLBACK_DNSSEC_AFTER_MS = 15 * 60_000;
 
@@ -358,7 +358,7 @@ export function verifyAssociatedAlerts(params: {
   if (!alerts || alerts.length === 0) return [];
 
   const bogusExact = exactDnssecMatchesForAlert(detail, exactDnssec);
-  const bogusFallbacks = detail.answer_id
+  const bogusFallbacks = detail.answer_id || detail.rcode === "SERVFAIL"
     ? []
     : latestDnssecResults.filter((res) => fallbackResultMatchesDetail(detail, res));
 
@@ -453,7 +453,6 @@ function formatDnssecKind(kind: string | null | undefined): string | null {
   if (!kind) return null;
   if (kind === "answer") return "Logged answer";
   if (kind === "fallback") return "Fallback validator query";
-  if (kind === "servfail") return "SERVFAIL validator query";
   return escapeControl(kind);
 }
 
@@ -538,11 +537,13 @@ function ExactDnssecBlock({
   flagged: ReadonlySet<string>;
 }>) {
   const answerId = detail.answer_id?.trim() || null;
+  if (failedUpstream(detail)) {
+    return <p>The upstream answered SERVFAIL, so the device got no answer that Core could validate.</p>;
+  }
   if (!answerId) {
-    const suffix = detail.decision === "servfail" ? " (SERVFAIL / fallback resolution)" : "";
     return (
       <p>
-        No answer ID was recorded for this query{suffix}, so exact per-answer DNSSEC evidence is unavailable.
+        No answer ID was recorded for this query, so exact per-answer DNSSEC evidence is unavailable.
       </p>
     );
   }

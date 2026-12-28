@@ -232,19 +232,18 @@ pub fn config_short(r: &Rec) -> String {
 pub enum Class {
     /// Not an answer a client got (decision `block`, `rewrite`, `refused`): not counted.
     NotAnswer,
-    /// Counted at once under this coverage class: `edge`, `forward_zone`, `plain_upstream`, `off`.
+    /// Counted at once under this coverage class: `edge`, `forward_zone`, `plain_upstream`, `off`,
+    /// `upstream_servfail`.
     Unchecked(&'static str),
     /// Validated: the logged answer (`answer_id` with its wire held in the partition).
     Answer,
     /// Core's own query: the answer isn't held (over 4 KiB, `answer_missing`).
     Fallback,
-    /// An upstream SERVFAIL: core's own query, never retried.
-    Servfail,
 }
 
 /// Classifies `r`: the first class that fits. The edge records an upstream's SERVFAIL as it does any
 /// answer, with the decision `allow`; the decision `servfail` is a SERVFAIL of its own (no upstream
-/// answered, or its firewall refused the answer), which says nothing about the name.
+/// answered, or its firewall refused the answer). Neither is checked: the client got no answer.
 pub fn classify(r: &Rec, parts: &ConfigParts, enabled: bool) -> Class {
     let own = r.decision == "servfail";
     if r.decision != "allow" && !own {
@@ -263,7 +262,7 @@ pub fn classify(r: &Rec, parts: &ConfigParts, enabled: bool) -> Class {
         return Class::Unchecked("off");
     }
     if r.rcode == "SERVFAIL" {
-        return Class::Servfail;
+        return Class::Unchecked("upstream_servfail");
     }
     // `truncated` says that the preview was cut, which holds four addresses: the answer may still be whole.
     if r.answer_id.is_some() && !r.answer_missing && r.answer_wire.is_some() {
@@ -292,9 +291,9 @@ pub fn nodata(r: &Rec) -> bool {
 }
 
 /// True when the negative check takes a record whose DNSSEC outcome is Insecure: its upstream
-/// answered NXDOMAIN or SERVFAIL (any type), or NODATA to an A query (core.md §8).
+/// answered NXDOMAIN (any type), or NODATA to an A query.
 pub fn negative_candidate(rcode: &str, qtype: &str, nodata: bool) -> bool {
-    rcode == "NXDOMAIN" || rcode == "SERVFAIL" || (qtype == "A" && rcode == "NOERROR" && nodata)
+    rcode == "NXDOMAIN" || (qtype == "A" && rcode == "NOERROR" && nodata)
 }
 
 /// True for an address a sinkhole answers with: `0.0.0.0`, `::`, loopback, private or
@@ -341,9 +340,9 @@ pub fn answer_addrs(r: &Rec) -> Vec<IpAddr> {
 
 /// True when the sinkhole check flags `r`: an allowed A or AAAA answer for a public name (one
 /// with a registrable domain, outside the `lookup-exclude` bundle, checked by the caller)
-/// holding a sinkhole address.
+/// holding a sinkhole address. An upstream's SERVFAIL gave the client no answer, whatever it holds.
 pub fn sinkhole_flag(r: &Rec, block_page: &[IpAddr]) -> Option<Vec<IpAddr>> {
-    if r.decision != "allow" || (r.qtype != "A" && r.qtype != "AAAA") {
+    if r.decision != "allow" || r.rcode == "SERVFAIL" || (r.qtype != "A" && r.qtype != "AAAA") {
         return None;
     }
     upstream_of(r)?;
@@ -405,9 +404,9 @@ mod tests {
         // An upstream's SERVFAIL, its reply held or not; from a plain upstream or a forward zone it
         // stays out, as every answer from there.
         r.rcode = "SERVFAIL".into();
-        assert_eq!(classify(&r, &p, true), Class::Servfail);
+        assert_eq!(classify(&r, &p, true), Class::Unchecked("upstream_servfail"));
         r.answer_missing = false;
-        assert_eq!(classify(&r, &p, true), Class::Servfail);
+        assert_eq!(classify(&r, &p, true), Class::Unchecked("upstream_servfail"));
         assert_eq!(classify(&r, &p, false), Class::Unchecked("off"));
         r.upstream_json = Some(r#"{"group":"local","upstream":"dnsmasq"}"#.into());
         assert_eq!(classify(&r, &p, true), Class::Unchecked("plain_upstream"));
@@ -461,7 +460,7 @@ mod tests {
     #[test]
     fn negative_and_sinkhole_rules() {
         assert!(negative_candidate("NXDOMAIN", "MX", false));
-        assert!(negative_candidate("SERVFAIL", "AAAA", false));
+        assert!(!negative_candidate("SERVFAIL", "AAAA", false));
         assert!(negative_candidate("NOERROR", "A", true));
         assert!(
             !negative_candidate("NOERROR", "AAAA", true),
@@ -490,6 +489,9 @@ mod tests {
         let mut r = rec("allow", Some(r#"{"group":"cloudflare"}"#));
         r.answers = vec!["0.0.0.0".into()];
         assert!(sinkhole_flag(&r, &[]).is_some());
+        r.rcode = "SERVFAIL".into();
+        assert!(sinkhole_flag(&r, &[]).is_none());
+        r.rcode = "NOERROR".into();
         r.answers = vec!["93.184.216.34".into()];
         assert!(sinkhole_flag(&r, &[]).is_none());
         r.qtype = "MX".into();

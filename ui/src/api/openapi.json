@@ -1360,6 +1360,13 @@
             ],
             "description": "The answer decoded (A-30)."
           },
+          "errors": {
+            "description": "The Extended DNS Errors (RFC 8914) the upstream gave with it, at most eight: what the upstream says,\nwhich Picket hasn't checked.",
+            "items": {
+              "$ref": "#/components/schemas/UpstreamError"
+            },
+            "type": "array"
+          },
           "id": {
             "type": "string"
           },
@@ -1384,7 +1391,8 @@
         "required": [
           "id",
           "wire",
-          "records"
+          "records",
+          "errors"
         ],
         "type": "object"
       },
@@ -4391,7 +4399,7 @@
           },
           "negative": {
             "default": true,
-            "description": "Check unsigned NXDOMAIN, SERVFAIL and NODATA answers. The DNSSEC audit tells which answers are\nunsigned: with `dnssec.audit.enabled` off nothing is checked.",
+            "description": "Check unsigned NXDOMAIN and NODATA answers. The DNSSEC audit tells which answers are\nunsigned: with `dnssec.audit.enabled` off nothing is checked.",
             "type": "boolean"
           },
           "sinkhole": {
@@ -4445,7 +4453,7 @@
             "type": "integer"
           },
           "kind": {
-            "description": "The check that queued it: `negative` (an Insecure NXDOMAIN, SERVFAIL or A NODATA, after\nits DNSSEC result) or `sinkhole` (an allowed answer holding a sinkhole address, flagged at\ningest).",
+            "description": "The check that queued it: `negative` (an Insecure NXDOMAIN or A NODATA, after\nits DNSSEC result) or `sinkhole` (an allowed answer holding a sinkhole address, flagged at\ningest).",
             "type": "string"
           },
           "next_at": {
@@ -5636,7 +5644,7 @@
             "type": "array"
           },
           "kind": {
-            "description": "`answer` (a logged answer), `fallback` (core's own query) or `servfail` (an upstream\nSERVFAIL's query, never retried).",
+            "description": "`answer` (a logged answer) or `fallback` (core's own query).",
             "type": "string"
           },
           "next_at": {
@@ -5812,7 +5820,7 @@
             "type": "integer"
           },
           "kind": {
-            "description": "`answer`, `fallback` or `servfail`.",
+            "description": "`answer` or `fallback`.",
             "type": [
               "string",
               "null"
@@ -5904,7 +5912,7 @@
           "dedupe_window": {
             "$ref": "#/components/schemas/Duration",
             "default": "1d",
-            "description": "How long a result is reused for a name core has to look up again, as its answer wasn't logged or\nwas a SERVFAIL. `retention.short_term` limits it. Logged answers are each validated."
+            "description": "How long a result is reused for a name core has to look up again, as its answer wasn't logged.\n`retention.short_term` limits it. Logged answers are each validated."
           },
           "group": {
             "default": "cloudflare",
@@ -23045,14 +23053,14 @@
                     "anyOf": [
                       {
                         "default": true,
-                        "description": "Check unsigned NXDOMAIN, SERVFAIL and NODATA answers. The DNSSEC audit tells which answers are\nunsigned: with `dnssec.audit.enabled` off nothing is checked.",
+                        "description": "Check unsigned NXDOMAIN and NODATA answers. The DNSSEC audit tells which answers are\nunsigned: with `dnssec.audit.enabled` off nothing is checked.",
                         "type": "boolean"
                       },
                       {
                         "type": "null"
                       }
                     ],
-                    "description": "Check unsigned NXDOMAIN, SERVFAIL and NODATA answers. The DNSSEC audit tells which answers are\nunsigned: with `dnssec.audit.enabled` off nothing is checked."
+                    "description": "Check unsigned NXDOMAIN and NODATA answers. The DNSSEC audit tells which answers are\nunsigned: with `dnssec.audit.enabled` off nothing is checked."
                   },
                   "sinkhole": {
                     "anyOf": [
@@ -23097,7 +23105,7 @@
                   {
                     "$ref": "#/components/schemas/Duration",
                     "default": "1d",
-                    "description": "How long a result is reused for a name core has to look up again, as its answer wasn't logged or\nwas a SERVFAIL. `retention.short_term` limits it. Logged answers are each validated."
+                    "description": "How long a result is reused for a name core has to look up again, as its answer wasn't logged.\n`retention.short_term` limits it. Logged answers are each validated."
                   },
                   {
                     "type": "null"
@@ -26151,6 +26159,33 @@
       "UpstreamDraft": {
         "additionalProperties": true,
         "description": "An upstream as a save would send it: its managed fields (id, name, preset) and its overrides only.",
+        "type": "object"
+      },
+      "UpstreamError": {
+        "description": "An Extended DNS Error an upstream gave with its answer.",
+        "properties": {
+          "code": {
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "description": "The code's registered name; null for one this release doesn't know.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "description": "The upstream's own text, cut at 256 characters, with spaces for control characters; empty when it gave none.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "text"
+        ],
         "type": "object"
       },
       "UpstreamGroupDef": {

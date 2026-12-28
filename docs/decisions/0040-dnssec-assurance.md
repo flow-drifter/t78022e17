@@ -112,12 +112,15 @@ unsigned answer from a validating upstream is Insecure, never a failure; the cro
   check takes at most twice its requests and time for it, waits for the request rate aside.
 - **Fallback** (class `fallback`: the answer is over 4 KiB or missing). Core asks again and validates
   the fresh answer as of now: it says what the name resolves to now, not what the client got.
-- **An upstream SERVFAIL**: core's own query, never retried, tells a bogus name from an
-  upstream failure. The zone may have broken since the name was last checked, so a SERVFAIL takes
-  an earlier Secure or Indeterminate result only for 10 minutes, not for `dnssec.dedupe_window`;
-  a name whose upstream keeps failing is checked at most once in that time.
+- **An upstream's SERVFAIL isn't checked** (#2826; until then core asked about the name itself, #2588, and
+  raised `dnssec_bogus`). The client got no answer, so nothing unsafe reached it, and mostly only the domain's
+  owner can mend it. While the audit is on, one from an encrypted
+  upstream group counts in `dnssec_coverage` as `upstream_servfail`. Its details show the reason
+  the upstream gave (Extended DNS Errors, RFC 8914) as the upstream's statement, since such a code doesn't
+  reliably tell a broken domain from a broken resolver. Somebody on the way to a plain upstream can forge a
+  SERVFAIL, but not over DoT or DoH; it takes the answer away and never gives a false one.
   The edge logs it as it does any answer: decision `allow`, `rcode` SERVFAIL. The decision `servfail`
-  is the edge's own SERVFAIL, also when no upstream answered, and core asks nothing about it.
+  is the edge's own SERVFAIL, also when no upstream answered; it isn't checked either.
 - **RSA keys below 1024 bits** (#2633): the crypto library doesn't check them, so a zone that relies on such
   keys raises `dnssec_bogus`, often with EDE 9 (DNSKEY Missing), though its keys are there. Its owner should
   replace them, as keys that short protect hardly anything.

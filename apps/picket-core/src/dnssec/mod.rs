@@ -5,7 +5,7 @@
 //!   records ([`classify`]; light lane, never delaying ingest or the ack). Each `q` record with
 //!   decision `allow` or `servfail` counts once in `dnssec_answers{edge}` and once in
 //!   `dnssec_coverage{edge, class, outcome}`: at once under `edge`, `forward_zone`,
-//!   `plain_upstream` or `off`, or when its check ends under the check's result. Admission is
+//!   `plain_upstream`, `off` or `upstream_servfail` (the client got no answer), or when its check ends under the check's result. Admission is
 //!   once per record: it commits with the analysis progress past the record
 //!   ([`Candidates::admit_in`]), so a batch that runs again counts and joins nothing twice.
 //! - **Queue** ([`queue`]): `dnssec_queue` in `core.db`, worked by [`start`]'s loop in the light
@@ -13,8 +13,7 @@
 //!   not its local checks. While no member of `dnssec.group` is reachable, items that need a
 //!   request wait without using an attempt. A request that fails after a member was reached
 //!   (timeout, SERVFAIL, REFUSED, HTTP 403, Indeterminate) is retried with backoff (30 s → 30 min,
-//!   at most 10 attempts), then the outcome is Indeterminate; a SERVFAIL candidate's query isn't
-//!   retried. A logged answer that is Bogus for DNSKEY or DS replies with nothing in them, or for a DS or
+//!   at most 10 attempts), then the outcome is Indeterminate. A logged answer that is Bogus for DNSKEY or DS replies with nothing in them, or for a DS or
 //!   its denial whose signature has just ended, is checked once more, after the first backoff, before it
 //!   counts, unless it was already tried again.
 //!   Items older than the retention window, or over the queue's cap, are dropped and counted.
@@ -441,7 +440,6 @@ pub(crate) async fn classify(
             now,
             now_s: crate::util::ts(&now),
             dedupe_from: synced.then(|| crate::util::ts(&crate::util::window_start(now, window))),
-            servfail_from: crate::util::ts(&crate::util::window_start(now, queue::SERVFAIL_RECHECK)),
             cc_from: synced.then(|| crate::util::ts(&crate::util::window_start(now, cc_window))),
             cc_negative: settings.crosscheck.enabled
                 && settings.crosscheck.negative
@@ -504,7 +502,6 @@ struct AdmitCtx {
     now_s: String,
     /// Where the dedupe windows start; `None` while the wall clock isn't synchronised.
     dedupe_from: Option<String>,
-    servfail_from: String,
     cc_from: Option<String>,
     /// The negative cross-check is on (`crosscheck.enabled`, `.negative` and a group).
     cc_negative: bool,
@@ -564,7 +561,6 @@ fn admit_record(
         }
         Class::Answer => Some(Kind::Answer),
         Class::Fallback => Some(Kind::Fallback),
-        Class::Servfail => Some(Kind::Servfail),
     };
     if let Some(kind) = kind {
         admit_validation(tx, cx, r, kind, &rec, ts_ms, acc)?;
@@ -599,14 +595,7 @@ fn admit_validation(
         rec: rec.clone(),
         ts_ms,
     };
-    match queue::admit_in(
-        tx,
-        &a,
-        &cx.now_s,
-        cx.dedupe_from.as_deref(),
-        &cx.servfail_from,
-        &mut acc.sizes,
-    )? {
+    match queue::admit_in(tx, &a, &cx.now_s, cx.dedupe_from.as_deref(), &mut acc.sizes)? {
         Admitted::Queued => {
             acc.queued = true;
             acc.newly.validation += 1;
@@ -1025,16 +1014,6 @@ fn apply_one(
     v: &Verdict,
     acc: &mut Applying,
 ) -> anyhow::Result<()> {
-    // A fallback record that joined while it was checked makes a SERVFAIL item a fallback item,
-    // which is retried (issue #138).
-    let current;
-    let it = match queue::kind_in(tx, it.id)? {
-        Some(kind) if kind != it.kind => {
-            current = Item { kind, ..it.clone() };
-            &current
-        }
-        _ => it,
-    };
     let fallback = it.kind != Kind::Answer;
     if fallback && !v.unreachable {
         acc.counts.push((
@@ -1060,7 +1039,6 @@ fn apply_one(
     let retry = v.retry() || v.chain_unfit && it.attempts == 0 && it.kind == Kind::Answer;
     let attempts = it.attempts + i64::from(retry);
     if retry
-        && it.kind != Kind::Servfail
         && crate::queues::RetryBudget(MAX_ATTEMPTS)
             .after_failure(it.attempts)
             .is_ok()
@@ -1602,8 +1580,7 @@ async fn drop_old(state: &SharedState) -> anyhow::Result<()> {
 
 /// `dnssec_unavailable`: candidates wait and none is validated. The condition holds since the
 /// latest of core's start (nothing was validated while it was off), the last validation (a
-/// Secure, Insecure or Bogus result; an Indeterminate one, such as a SERVFAIL candidate whose
-/// query was refused, validated nothing) and the time from which two names have been waiting. One
+/// Secure, Insecure or Bogus result; an Indeterminate one validated nothing) and the time from which two names have been waiting. One
 /// name that keeps failing says nothing about the audit, unless it waits because no member of the
 /// group is reachable: then its own admission counts. An open alert follows the group and the
 /// count, and clears when the queue is empty, unless records may be missing

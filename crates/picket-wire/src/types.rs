@@ -114,6 +114,51 @@ pub mod ede_code {
     pub const fn is_stale(code: u16) -> bool {
         matches!(code, STALE_ANSWER | STALE_NXDOMAIN_ANSWER)
     }
+
+    /// The names in IANA's registry of Extended DNS Error codes, by code.
+    const NAMES: [&str; 36] = [
+        "Other Error",
+        "Unsupported DNSKEY Algorithm",
+        "Unsupported DS Digest Type",
+        "Stale Answer",
+        "Forged Answer",
+        "DNSSEC Indeterminate",
+        "DNSSEC Bogus",
+        "Signature Expired",
+        "Signature Not Yet Valid",
+        "DNSKEY Missing",
+        "RRSIGs Missing",
+        "No Zone Key Bit Set",
+        "NSEC Missing",
+        "Cached Error",
+        "Not Ready",
+        "Blocked",
+        "Censored",
+        "Filtered",
+        "Prohibited",
+        "Stale NXDomain Answer",
+        "Not Authoritative",
+        "Not Supported",
+        "No Reachable Authority",
+        "Network Error",
+        "Invalid Data",
+        "Signature Expired before Valid",
+        "Too Early",
+        "Unsupported NSEC3 Iterations Value",
+        "Unable to conform to policy",
+        "Synthesized",
+        "Invalid Query Type",
+        "Rate Limited",
+        "Over Quota",
+        "Negative Trust Anchor",
+        "New Delegation Only",
+        "Blocked by Upstream DNS Server",
+    ];
+
+    /// The registered name of a code.
+    pub fn name(code: u16) -> Option<&'static str> {
+        NAMES.get(usize::from(code)).copied()
+    }
 }
 
 const TYPES: &[(u16, &str)] = &[

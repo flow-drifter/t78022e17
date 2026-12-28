@@ -29,7 +29,7 @@ import type {
   UnifiClientView,
 } from "@/api/types";
 import { PARTIAL_EXPLANATION, REWRITE_ORDER_UNKNOWN } from "@/features/check/preview";
-import { asReason, reasonWords, uncheckedWords } from "@/features/queries/reason";
+import { asReason, failedUpstream, reasonWords, uncheckedWords, upstreamFailureText } from "@/features/queries/reason";
 import { comparisonCause, comparisonOutcome } from "@/features/queries/comparison";
 import { resolverRaces, rowOutcome, words, type Span } from "@/features/queries/waterfall-outcomes";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
@@ -1283,9 +1283,13 @@ function QueryOverviewContent({
   return (
     <>
       <Identity icon={<Globe size={22} />} title={displayQname}>
-        <State tone={decisionTone(detail.decision)}>
-          {names[detail.decision] ?? escapeControl(detail.decision)}
-        </State>{" "}
+        {failedUpstream(detail) ? (
+          <State tone="amber">Allowed, failed upstream</State>
+        ) : (
+          <State tone={decisionTone(detail.decision)}>
+            {names[detail.decision] ?? escapeControl(detail.decision)}
+          </State>
+        )}{" "}
         · {escapeControl(detail.qtype)} · {escapeControl(detail.rcode)} · {relativeTime(detail.ts)}
       </Identity>
 
@@ -1300,6 +1304,7 @@ function QueryOverviewContent({
           </a>
         }
       >
+        {failedUpstream(detail) && <p>{displayText(upstreamFailureText(detail.answer?.errors), flagged)}</p>}
         <p>{displayText(reason.sentence, flagged)}</p>
         <FactList
           rows={[

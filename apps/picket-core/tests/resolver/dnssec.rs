@@ -920,22 +920,40 @@ async fn one_domains_broken_zones_share_its_part_and_keep_few_answers() {
     assert_eq!(kept, 32);
 }
 
+/// An upstream's SERVFAIL isn't checked, also when the zone is broken: the client got no answer. The same
+/// name in an answer it did get still raises the alert.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_upstream_servfail_is_a_candidate_never_retried() {
-    let s = Setup::new(None).await;
-    s.world
-        .servfail
-        .lock()
-        .unwrap()
-        .insert("www.expired.test.".into());
-    s.post(servfail(&s, "www.expired.test")).await;
-    s.run().await;
-    let r = s.results("www.expired.test").await;
-    assert_eq!(r.len(), 1, "{r:?}");
-    assert_eq!(r[0].0, "indeterminate");
-    assert_eq!(r[0].1["kind"], json!("servfail"));
-    assert_eq!(s.world.asked("www.expired.test.", "A"), 1, "not retried");
-    assert_eq!(picket_core::dnssec::queue_depth(&s.c.state).await.unwrap(), 0);
+async fn an_upstreams_servfail_is_no_candidate() {
+    let (s, f) = crosscheck_setup(true).await;
+    s.post(
+        [
+            servfail(&s, "www.expired.test"),
+            servfail(&s, "www.unsigned.test"),
+        ]
+        .concat(),
+    )
+    .await;
+    run_all(&s).await;
+    assert_eq!(s.world.total_asked(), 0);
+    assert!(f.asked.lock().unwrap().is_empty());
+    assert_eq!(s.sql::<i64>("SELECT count(*) FROM dnssec_results").await, 0);
+    assert_eq!(
+        s.sql::<i64>("SELECT count(*) FROM alerts WHERE kind = 'dnssec_bogus'")
+            .await,
+        0
+    );
+    let unchecked = [("class", "upstream_servfail")];
+    assert_eq!(s.metric("dnssec_coverage", &unchecked).await, 2.0);
+    let wire = s.world.answer(&name("www.expired.test."), RecordType::A);
+    s.post(s.logged("www.expired.test", "A", wire, s.c.state.clock.now()))
+        .await;
+    run_all(&s).await;
+    assert_eq!(s.outcome("www.expired.test").await, "bogus");
+    assert_eq!(
+        s.sql::<i64>("SELECT count(*) FROM alerts WHERE kind = 'dnssec_bogus'")
+            .await,
+        1
+    );
 }
 
 /// A SERVFAIL of the edge's own (no upstream answered, or its firewall refused the answer) says nothing
@@ -1624,7 +1642,7 @@ async fn a_false_nxdomain_for_an_unsigned_name_raises_upstream_disagrees() {
     assert_eq!(f.asked.lock().unwrap().len(), 1);
 }
 
-/// #475: two upstream groups answered one name negatively, NXDOMAIN from one and SERVFAIL from
+/// #475: two upstream groups answered one name negatively, NXDOMAIN from one and without an address from
 /// the other; both join one cross-check, and each group's alert names the rcode it answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn each_groups_alert_names_the_rcode_it_answered() {
@@ -1644,7 +1662,7 @@ async fn each_groups_alert_names_the_rcode_it_answered() {
     lines.push(s.q(
         "blocked.unsigned.test",
         "A",
-        "SERVFAIL",
+        "NOERROR",
         "allow",
         None,
         &[],
@@ -1653,7 +1671,7 @@ async fn each_groups_alert_names_the_rcode_it_answered() {
     s.post(lines).await;
     run_all(&s).await;
     assert_eq!(f.asked.lock().unwrap().as_slice(), ["blocked.unsigned.test"]);
-    for (group, rcode) in [("cloudflare", "NXDOMAIN"), ("google", "SERVFAIL")] {
+    for (group, rcode) in [("cloudflare", "NXDOMAIN"), ("google", "NOERROR")] {
         let (details, title): (String, String) = (
             s.sql(&format!(
                 "SELECT details_json FROM alerts WHERE dedupe_key = 'upstream_disagrees:negative:unsigned.test:{group}'"
@@ -2712,27 +2730,25 @@ async fn an_answer_whose_keys_did_not_come_is_checked_once_more_before_the_alert
         assert_eq!(s.sql::<i64>(alerts).await, i64::from(want == "bogus"), "{case}");
     }
     // What Core asks itself isn't checked again: the next reply may be another one.
-    for rcode in ["SERVFAIL", "NOERROR"] {
-        let s = Setup::new(None).await;
-        s.c.state.dnssec.set_resolver(Arc::new(EmptyAtFirst {
-            world: ZoneResolver(s.world.clone()),
-            question: ("other.test.", RecordType::DNSKEY),
-            empty: usize::MAX,
-        }));
-        s.post(vec![s.q(
-            "www.other.test",
-            "A",
-            rcode,
-            "allow",
-            None,
-            &[],
-            json!({}),
-        )])
-        .await;
-        s.run().await;
-        assert_eq!(s.outcome("www.other.test").await, "bogus", "{rcode}");
-        assert_eq!(s.sql::<i64>(alerts).await, 1, "{rcode}");
-    }
+    let s = Setup::new(None).await;
+    s.c.state.dnssec.set_resolver(Arc::new(EmptyAtFirst {
+        world: ZoneResolver(s.world.clone()),
+        question: ("other.test.", RecordType::DNSKEY),
+        empty: usize::MAX,
+    }));
+    s.post(vec![s.q(
+        "www.other.test",
+        "A",
+        "NOERROR",
+        "allow",
+        None,
+        &[],
+        json!({}),
+    )])
+    .await;
+    s.run().await;
+    assert_eq!(s.outcome("www.other.test").await, "bogus");
+    assert_eq!(s.sql::<i64>(alerts).await, 1);
 }
 
 /// The keys that didn't come may be those of a zone that only an alias leads to, and a signature that is wrong
@@ -4317,6 +4333,16 @@ fn fallback(s: &Setup, qname: &str) -> Value {
     )
 }
 
+/// Leaves the queued check of `qname` one more try.
+async fn last_try(s: &Setup, qname: &'static str) {
+    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+    let set = move |db: &mut rusqlite::Connection| {
+        let sql = "UPDATE dnssec_queue SET attempts = 9 WHERE qname = ?1";
+        Ok::<_, anyhow::Error>(db.execute(sql, [qname])?)
+    };
+    assert_eq!(s.c.state.db.write(set).await.unwrap(), 1);
+}
+
 /// Makes the queued items for names like `qname` wait since `ago` (an SQLite date modifier).
 async fn waiting_since(s: &Setup, qname: &'static str, ago: &'static str) {
     s.c.state
@@ -4467,7 +4493,7 @@ async fn checks_dated_ahead_are_due_once_the_clock_is_corrected() {
     // Admitted, or put off, on it.
     s.c.state.clock.pin(false);
     s.post(vec![sinkholed()]).await;
-    s.post(servfail(&s, "www.expired.test")).await;
+    s.post(vec![fallback(&s, "www.expired.test")]).await;
     picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
     ahead("UPDATE crosscheck_queue SET stamped = 1, first_seen = AHEAD, next_at = AHEAD").await;
     ahead("UPDATE dnssec_queue SET stamped = 1, next_at = AHEAD").await;
@@ -4485,7 +4511,7 @@ async fn checks_dated_ahead_are_due_once_the_clock_is_corrected() {
     assert_eq!(s.outcome("www.expired.test").await, "bogus");
     // Its result, dated ahead, doesn't answer for the name either.
     ahead("UPDATE dnssec_results SET at = AHEAD").await;
-    s.post(servfail(&s, "www.expired.test")).await;
+    s.post(vec![fallback(&s, "www.expired.test")]).await;
     picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
     picket_core::dnssec::drain(&s.c.state).await.unwrap();
     assert_eq!(s.results("www.expired.test").await.len(), 2);
@@ -4498,7 +4524,7 @@ async fn checks_queued_by_a_clock_behind_are_made_once_it_is_corrected() {
     let (s, f) = crosscheck_setup_at(true, Some(&time)).await;
     wait_lookup_exclude(&s).await;
     s.c.state.clock.last_step();
-    s.post(servfail(&s, "www.expired.test")).await;
+    s.post(vec![fallback(&s, "www.expired.test")]).await;
     s.post(vec![s.q(
         "ads.example.com",
         "A",
@@ -4557,9 +4583,8 @@ async fn dnssec_unavailable_resolves_when_validation_runs_again() {
     assert_eq!(stalled(&s).await, 0, "validation runs again");
 }
 
-/// core.md §8: `dnssec_unavailable` while candidates wait and none is validated. An
-/// Indeterminate result (a SERVFAIL candidate whose one query the edge refused) validated
-/// nothing, so it doesn't hold the condition off.
+/// `dnssec_unavailable` is raised while candidates wait and none is validated. An Indeterminate result (every
+/// try was refused) validated nothing, so it doesn't hold the condition off.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn indeterminate_results_do_not_hold_off_dnssec_unavailable() {
     let s = Setup::new(None).await;
@@ -4575,8 +4600,9 @@ async fn indeterminate_results_do_not_hold_off_dnssec_unavailable() {
     s.run().await;
     waiting_since(&s, "%", "-2 hours").await;
     s.c.state.edges.backdate_start(Duration::from_hours(3));
-    // An upstream SERVFAIL now: its one query is refused too (never retried): Indeterminate.
-    s.post(servfail(&s, "mail.test")).await;
+    // One whose last try is refused too now: Indeterminate.
+    s.post(vec![fallback(&s, "mail.test")]).await;
+    last_try(&s, "mail.test").await;
     s.run().await;
     assert_eq!(s.outcome("mail.test").await, "indeterminate");
     picket_core::dnssec::unavailable_check(&s.c.state).await.unwrap();
@@ -4599,7 +4625,7 @@ async fn validation_and_admission_stamps_wait_for_a_synchronised_clock() {
     let (s, f) = crosscheck_setup(true).await;
     wait_lookup_exclude(&s).await;
     s.c.state.clock.pin(false);
-    s.post(servfail(&s, "www.expired.test")).await;
+    s.post(vec![fallback(&s, "www.expired.test")]).await;
     s.post(vec![s.q(
         "ads.example.com",
         "A",
@@ -4637,7 +4663,7 @@ async fn validation_and_admission_stamps_wait_for_a_synchronised_clock() {
         0,
         "no validation"
     );
-    // The SERVFAIL candidate and the sinkhole record's fallback query.
+    // Both records' fallback queries.
     assert_eq!(
         s.sql::<i64>("SELECT count(*) FROM dnssec_queue").await,
         2,
@@ -4674,7 +4700,7 @@ async fn validation_and_admission_stamps_wait_for_a_synchronised_clock() {
         "the sinkhole check ran"
     );
     // An item a synchronised clock stamped long ago goes, counted.
-    s.post(servfail(&s, "www.nokey.test")).await;
+    s.post(vec![fallback(&s, "www.nokey.test")]).await;
     picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
     s.c.state
         .db
@@ -6393,7 +6419,7 @@ async fn stamps_and_drops_send_dnssec_queued() {
     let n = |m: &BTreeMap<String, u64>, k: &str| m.get(k).copied().unwrap_or(0);
     // Admitted while the wall clock isn't synchronised: unstamped, in both queues.
     s.c.state.clock.pin(false);
-    s.post(servfail(&s, "www.expired.test")).await;
+    s.post(vec![fallback(&s, "www.expired.test")]).await;
     s.post(vec![s.q(
         "ads.example.com",
         "A",
@@ -6412,7 +6438,7 @@ async fn stamps_and_drops_send_dnssec_queued() {
             .await;
     assert_eq!(
         unstamped, 3,
-        "the SERVFAIL candidate, the sinkhole's fallback and its cross-check"
+        "two fallback queries and the sinkhole's cross-check"
     );
     queued_until(&mut events, &mut sums, |m| n(m, "validation") >= 2).await;
     assert_eq!(n(&sums, "stamped"), 0);
@@ -6436,7 +6462,7 @@ async fn stamps_and_drops_send_dnssec_queued() {
     assert_eq!(s.sql::<i64>("SELECT count(*) FROM crosscheck_queue").await, 0);
     queued_until(&mut events, &mut sums, |m| n(m, "dropped") >= 1).await;
     // A validation older than the window is dropped by the next validation turn.
-    s.post(servfail(&s, "www.nokey.test")).await;
+    s.post(vec![fallback(&s, "www.nokey.test")]).await;
     picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
     s.c.state
         .db
@@ -7450,40 +7476,6 @@ async fn nsec_records_at_a_delegation_stay_with_their_zones() {
     }
 }
 
-/// Issues #138 (item 95) and #207: an Indeterminate SERVFAIL result isn't kept for the dedupe
-/// window. A SERVFAIL item is never retried, so a later record checks the name again, once per
-/// `SERVFAIL_RECHECK` while the upstream and core's own query keep failing.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_indeterminate_servfail_result_is_checked_again() {
-    let time = picket_core::clock::ManualTime::new();
-    let s = Setup::with_time(None, Some(&time)).await;
-    s.world
-        .servfail
-        .lock()
-        .unwrap()
-        .insert("www.expired.test.".into());
-    for _ in 0..3 {
-        s.post(servfail(&s, "www.expired.test")).await;
-        s.run().await;
-    }
-    assert_eq!(s.outcome("www.expired.test").await, "indeterminate");
-    assert_eq!(s.world.asked("www.expired.test.", "A"), 1, "once per interval");
-    // The core resolver's SERVFAIL was transient; the name is checked again after the interval.
-    s.world.servfail.lock().unwrap().clear();
-    step_past_recheck(&time);
-    s.post(servfail(&s, "www.expired.test")).await;
-    s.run().await;
-    let r = s.results("www.expired.test").await;
-    assert_eq!(r.len(), 2, "{r:?}");
-    assert_eq!(r[1].0, "bogus", "{r:?}");
-    // A Bogus result is reused for the whole window: its alert is raised already.
-    step_past_recheck(&time);
-    s.post(servfail(&s, "www.expired.test")).await;
-    s.run().await;
-    assert_eq!(s.results("www.expired.test").await.len(), 2);
-    assert_eq!(s.world.asked("www.expired.test.", "A"), 2);
-}
-
 /// What the edge logs for an upstream's SERVFAIL for `qname`: an answer like any other, allowed, with
 /// the reply (`apps/picket-edge/tests/dns.rs`, `an_upstreams_servfail_is_logged_as_its_answer`).
 fn servfail(s: &Setup, qname: &str) -> Vec<Value> {
@@ -7493,90 +7485,8 @@ fn servfail(s: &Setup, qname: &str) -> Vec<Value> {
     s.logged(qname, "A", m.to_vec().unwrap(), s.c.state.clock.now())
 }
 
-/// Steps the wall clock to when a SERVFAIL record no longer takes an earlier result.
-fn step_past_recheck(time: &picket_core::clock::ManualTime) {
-    let by = picket_core::dnssec::queue::SERVFAIL_RECHECK + Duration::from_secs(1);
-    time.step_wall(jiff::SignedDuration::try_from(by).unwrap());
-}
-
-/// Issue #207: a zone that breaks after a fallback query judged it Secure raises `dnssec_bogus`
-/// at the upstream's SERVFAIL, inside the dedupe window; a NOERROR record still takes the result.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_upstream_servfail_rechecks_a_name_judged_secure() {
-    let time = picket_core::clock::ManualTime::new();
-    let s = Setup::with_time(None, Some(&time)).await;
-    let t = u32::try_from(time.now().as_second()).unwrap();
-    // `test.`'s signatures end in an hour, the root's hold for a month.
-    let w = two_zones(
-        &Key::generate(),
-        &Key::generate(),
-        (t - 86_400, t + 3600),
-        (t - 86_400, t + 30 * 86_400),
-    );
-    s.c.state.dnssec.set_trust_anchors(w.anchors());
-    s.c.state.dnssec.set_resolver(Arc::new(ZoneResolver(w.clone())));
-    let fallback = || {
-        s.q(
-            "www.test",
-            "A",
-            "NOERROR",
-            "allow",
-            None,
-            &["192.0.2.1"],
-            json!({"truncated": true}),
-        )
-    };
-    let alerts = || s.sql::<i64>("SELECT count(*) FROM alerts WHERE kind = 'dnssec_bogus'");
-    s.post(vec![fallback()]).await;
-    s.run().await;
-    assert_eq!(s.outcome("www.test").await, "secure");
-    // The zone's signatures expire. A NOERROR record is equivalent work.
-    time.step_wall(jiff::SignedDuration::from_hours(2));
-    s.post(vec![fallback()]).await;
-    s.run().await;
-    assert_eq!(w.asked("www.test.", "A"), 1, "the Secure result is reused");
-    assert_eq!(alerts().await, 0);
-    s.post(servfail(&s, "www.test")).await;
-    s.run().await;
-    let r = s.results("www.test").await;
-    assert_eq!(r.len(), 2, "{r:?}");
-    assert_eq!(r[1].0, "bogus", "{r:?}");
-    assert_eq!(r[1].1["kind"], json!("servfail"));
-    assert_eq!(alerts().await, 1);
-    // Later NOERROR records take the Bogus result.
-    s.post(vec![fallback()]).await;
-    s.run().await;
-    assert_eq!(w.asked("www.test.", "A"), 2);
-}
-
-/// Issue #207: an upstream that keeps failing for a name core judges Secure causes one check per
-/// `SERVFAIL_RECHECK`, however many records it fails. An Insecure result holds for the whole
-/// dedupe window.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_persistent_upstream_servfail_is_checked_once_per_interval() {
-    let time = picket_core::clock::ManualTime::new();
-    let s = Setup::with_time(None, Some(&time)).await;
-    for checks in 1..=3 {
-        for _ in 0..3 {
-            s.post(servfail(&s, "www.test")).await;
-            s.run().await;
-        }
-        let r = s.results("www.test").await;
-        assert_eq!(r.len(), checks, "{r:?}");
-        assert!(r.iter().all(|r| r.0 == "secure"), "{r:?}");
-        assert_eq!(s.world.asked("www.test.", "A"), checks);
-        step_past_recheck(&time);
-    }
-    for _ in 0..2 {
-        s.post(servfail(&s, "www.unsigned.test")).await;
-        s.run().await;
-        step_past_recheck(&time);
-    }
-    assert_eq!(s.outcome("www.unsigned.test").await, "insecure");
-}
-
 /// Issue #138 item 95: a record that takes a known Insecure result is still offered to the
-/// negative cross-check. A SERVFAIL record that takes the Insecure result of a NOERROR answer's
+/// negative cross-check. An NXDOMAIN record that takes the Insecure result of a NOERROR answer's
 /// fallback query is cross-checked; the cross-check's own window still checks the name once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_negative_record_taking_an_insecure_result_is_cross_checked() {
@@ -7594,6 +7504,17 @@ async fn a_negative_record_taking_an_insecure_result_is_cross_checked() {
         &["192.0.2.2"],
         json!({"truncated": true}),
     );
+    let nxdomain = || {
+        s.q(
+            "www.unsigned.test",
+            "A",
+            "NXDOMAIN",
+            "allow",
+            None,
+            &[],
+            json!({}),
+        )
+    };
     s.post(vec![noerror]).await;
     run_all(&s).await;
     assert_eq!(s.outcome("www.unsigned.test").await, "insecure");
@@ -7601,7 +7522,7 @@ async fn a_negative_record_taking_an_insecure_result_is_cross_checked() {
         f.asked.lock().unwrap().is_empty(),
         "NOERROR with data isn't a negative candidate"
     );
-    s.post(servfail(&s, "www.unsigned.test")).await;
+    s.post(vec![nxdomain()]).await;
     run_all(&s).await;
     assert_eq!(
         s.results("www.unsigned.test").await.len(),
@@ -7615,7 +7536,7 @@ async fn a_negative_record_taking_an_insecure_result_is_cross_checked() {
         1.0
     );
     // Once per cross-check window.
-    s.post(servfail(&s, "www.unsigned.test")).await;
+    s.post(vec![nxdomain()]).await;
     run_all(&s).await;
     assert_eq!(f.asked.lock().unwrap().len(), 1);
 }
@@ -7628,8 +7549,8 @@ async fn a_negative_record_taking_an_insecure_result_is_cross_checked() {
 async fn a_cross_check_takes_only_the_negative_records_of_a_shared_item() {
     let (s, f) = crosscheck_setup(true).await;
     for (qname, rcode, negative_first) in [
-        ("www.unsigned.test", "SERVFAIL", false),
-        ("www.unsigned.test", "SERVFAIL", true),
+        ("www.unsigned.test", "NXDOMAIN", false),
+        ("www.unsigned.test", "NXDOMAIN", true),
         ("blocked.unsigned.test", "NXDOMAIN", false),
         ("blocked.unsigned.test", "NXDOMAIN", true),
     ] {
@@ -7708,59 +7629,6 @@ impl picket_core::dnssec::validator::ChainResolver for Pausing {
         }
         self.world.query(qname, qtype).await
     }
-}
-
-/// Issue #138 item 95: a SERVFAIL item is never retried, but a fallback record that joins it
-/// while its check runs keeps its retries: the item is a fallback item when its verdict is
-/// applied, and the joining record is counted with it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_fallback_record_joining_a_servfail_item_keeps_its_retries() {
-    let s = Setup::new(None).await;
-    s.world.servfail.lock().unwrap().insert("www.test.".into());
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    s.c.state.dnssec.set_resolver(Arc::new(Pausing {
-        world: ZoneResolver(s.world.clone()),
-        name: name("www.test."),
-        asked: tx,
-    }));
-    s.post(servfail(&s, "www.test")).await;
-    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
-    let st = s.c.state.clone();
-    let checking = tokio::spawn(async move { picket_core::dnssec::drain(&st).await.unwrap() });
-    // The check is asking: a fallback record for the name joins now.
-    let resume = tokio::time::timeout(Duration::from_secs(60), rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
-    s.post(vec![s.q(
-        "www.test",
-        "A",
-        "NOERROR",
-        "allow",
-        None,
-        &["192.0.2.1"],
-        json!({"truncated": true}),
-    )])
-    .await;
-    picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
-    resume.send(()).unwrap();
-    checking.await.unwrap();
-    // The core resolver's SERVFAIL is retried, as a fallback item's would be.
-    assert!(s.results("www.test").await.is_empty());
-    let (kind, attempts, n): (String, i64, i64) = s
-        .c
-        .state
-        .db
-        .read(|db| {
-            Ok::<_, anyhow::Error>(db.query_row(
-                "SELECT kind, attempts, json_extract(context_json, '$.n') FROM dnssec_queue WHERE qname = 'www.test'",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?)
-        })
-        .await
-        .unwrap();
-    assert_eq!((kind.as_str(), attempts, n), ("fallback", 1, 2));
 }
 
 /// Posts `first` from the test's edge and starts its item's check; while the check is asking for
@@ -7873,15 +7741,14 @@ async fn records_joining_an_answer_during_its_check_are_listed_in_its_result() {
     }
 }
 
-/// Issue #1498: as for a logged answer, for core's own query after an upstream's SERVFAIL (an
-/// item keyed by name and type).
+/// Issue #1498: as for a logged answer, for core's own query (an item keyed by name and type).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn records_joining_a_servfail_check_are_listed_in_its_result() {
+async fn records_joining_a_fallback_check_are_listed_in_its_result() {
     let s = Setup::new(None).await;
     let e2 = FakeEdge::registered(&s.c, "e2").await;
-    let first = servfail(&s, "www.expired.test");
+    let first = vec![fallback(&s, "www.expired.test")];
     while_checking(&s, "www.expired.test.", first, || async {
-        let q = from_elsewhere(&s, "www.expired.test", "SERVFAIL", "allow", None);
+        let q = from_elsewhere(&s, "www.expired.test", "NOERROR", "allow", None);
         post_from(&e2, vec![q]).await;
         picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
     })
@@ -7889,7 +7756,7 @@ async fn records_joining_a_servfail_check_are_listed_in_its_result() {
     assert_lists_both(&s, "www.expired.test", &e2).await;
     assert_eq!(
         s.results("www.expired.test").await[0].1["kind"],
-        json!("servfail")
+        json!("fallback")
     );
     assert_eq!(s.metric("dnssec_results", &[]).await, 1.0);
     assert_eq!(
@@ -8834,9 +8701,9 @@ async fn a_bogus_part_beside_a_failed_request_ends_indeterminate() {
     }
 }
 
-/// Issue #1524: a stale answer stays apart from a failed request: a SERVFAIL item (never
-/// retried) whose fallback answer is stale is stored Indeterminate at once, its detail naming
-/// the stale answer, with no EDE, zone or `dnssec_bogus`.
+/// Issue #1524: a stale answer stays apart from a failed request: a fallback query whose answer is stale at
+/// its last try is stored Indeterminate, its detail naming the stale answer, with no EDE, zone or
+/// `dnssec_bogus`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stale_answer_is_stored_indeterminate_as_stale() {
     let s = Setup::new(None).await;
@@ -8845,7 +8712,8 @@ async fn a_stale_answer_is_stored_indeterminate_as_stale() {
         question: (name("www.test."), RecordType::A),
         code: 3,
     }));
-    s.post(servfail(&s, "www.test")).await;
+    s.post(vec![fallback(&s, "www.test")]).await;
+    last_try(&s, "www.test").await;
     s.run().await;
     let r = s.results("www.test").await;
     assert_eq!(r.len(), 1, "{r:?}");
@@ -8863,6 +8731,14 @@ async fn a_stale_answer_is_stored_indeterminate_as_stale() {
         s.metric("dnssec_results", &[("outcome", "indeterminate")]).await,
         1.0
     );
+    // The next record for the name isn't given that result: it is checked again.
+    s.c.state
+        .dnssec
+        .set_resolver(Arc::new(ZoneResolver(s.world.clone())));
+    s.post(vec![fallback(&s, "www.test")]).await;
+    s.run().await;
+    let r = s.results("www.test").await;
+    assert_eq!((r.len(), r[1].0.as_str()), (2, "secure"), "{r:?}");
 }
 
 /// `crosscheck_paused` resolved by hand can be reopened while the checks stay paused. Once the

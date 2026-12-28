@@ -1380,8 +1380,8 @@ async fn special_names_forward_zones_and_any() {
     env.shutdown().await;
 }
 
-/// Issue #2588, #2529: an upstream's SERVFAIL is an answer: allowed, with the reply. Core's DNSSEC audit
-/// goes by that record, and `blocked_and_problems` keeps it, as the site didn't open.
+/// Issue #2529: an upstream's SERVFAIL is an answer: allowed, with the reply. Core shows the reason the
+/// upstream gave in it, and `blocked_and_problems` keeps the record, as the site didn't open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_upstreams_servfail_is_logged_as_its_answer() {
     let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
