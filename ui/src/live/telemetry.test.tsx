@@ -170,7 +170,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
         method: "GET",
         path: "/profiles",
         body: {
-          items: [{ id: "family", name: "Family", allow: ["allow-1"], block: ["block-1"] }],
+          items: [{ id: "family", name: "Family", colour: "pink", allow: ["allow-1"], block: ["block-1"] }],
           next_cursor: null,
         },
       },
@@ -201,14 +201,19 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     await screen.findByRole("heading", { name: "Overview" });
 
     // DNS totals sum raw floats once (100.4 + 50.4 = 150.8 -> 151), surface stale gap, and show real record changes.
-    expect(await screen.findByText("151")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: /DNS activity.*151 queries/ })).toBeInTheDocument();
     expect(await screen.findByText(/Stale data · Stripes mark missing readings/i)).toBeInTheDocument();
     expect(await screen.findByText("+50")).toBeInTheDocument();
     expect(screen.queryByText(/Illustrative/i)).not.toBeInTheDocument();
 
     // Active device & profile counters and links come from Core.
     expect(await screen.findByText("1 / 1")).toBeInTheDocument();
-    expect(await screen.findByRole("link", { name: /Family.*151 queries/i })).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: /Work laptop.*151 queries/i })).toHaveAttribute(
+      "href", "/clients/e-home%7Cdev-laptop",
+    );
+    const family = await screen.findByRole("link", { name: /Family.*151 queries/i });
+    expect(family).toHaveAttribute("href", "/profiles/family");
+    expect(within(family).getByText("Family")).toHaveClass("profile", "pink");
 
     // Switching to a preset updates URL and passes explicit RFC 3339 from/to params to Core.
     rejectUnretained = true;
@@ -1384,7 +1389,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     ).toBeGreaterThanOrEqual(1);
     // Partial active profiles (<100 cap) displays "3+" and warns about the 74-partition scan limit.
     expect(await screen.findByText("3+")).toBeInTheDocument();
-    expect(await screen.findByText("Partial profile activity")).toBeInTheDocument();
+    expect(await screen.findByText("Partial client and profile activity")).toBeInTheDocument();
     overview.unmount();
 
     // System status shares one concise partial-results banner and avoids claiming "No losses" from truncated metrics.
@@ -1400,45 +1405,12 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect(screen.queryByText("Partial results")).not.toBeInTheDocument();
   });
 
-  it("refreshes Overview when the last heartbeat expires without a disconnect event", async () => {
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    const now = Date.now();
-    const status = { edge: "gateway", online: true, last_seen: new Date(now - 85_000).toISOString() };
-    const api = mockApi(
-      makeOverviewRoutes({
-        from: new Date(now - 3_600_000).toISOString(),
-        to: new Date(now).toISOString(),
-        edges: [{ id: "gateway", name: "Test gateway", status }],
-        metrics: (c) => ({ step_s: 300, range: makeChartRange(c.query.get("from")!, c.query.get("to")!, 300), series: [] }),
-      }),
-    );
-    renderLive("/");
-    expect(await screen.findByText("Gateways (1 / 1 online)")).toBeInTheDocument();
-    const reads = () => api.calls.filter((c) => c.path === "/edges").length;
-    const before = reads();
-    status.online = false;
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(7_000);
-    });
-    expect(reads()).toBeGreaterThan(before);
-    expect(await screen.findByText("Gateways (0 / 1 online)")).toBeInTheDocument();
-  });
-
-  it("links Overview Record changes to Feeds and Gateways to UniFi Devices with preview limit notice (#1268)", async () => {
-    const baseMs = Math.floor(Date.now() / 300_000) * 300_000 - 3_600_000;
-    const t0 = Math.floor(baseMs / 1000);
-    const edges = Array.from({ length: 8 }, (_, idx) => ({
-      id: `gw-${idx + 1}`,
-      name: `Gateway ${idx + 1}`,
-      created_at: "2026-12-15T00:00:00Z",
-      status: { edge: `gw-${idx + 1}`, online: true, last_seen: new Date().toISOString(), conditions: [] },
-    }));
-
+  it("links the Overview cards to feeds, clients and profiles", async () => {
+    const t0 = Date.parse("2026-11-24T12:00:00Z") / 1000;
     mockApi(
       makeOverviewRoutes({
         from: new Date(t0 * 1000).toISOString(),
         to: new Date((t0 + 300) * 1000).toISOString(),
-        edges,
         metrics: (c) => ({
           step_s: 300,
           range: makeChartRange(c.query.get("from")!, c.query.get("to")!, 300),
@@ -1447,9 +1419,6 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
         extra: [
           { method: "GET", path: "/feeds", body: { items: [], next_cursor: null } },
           { method: "GET", path: "/feed-status", body: [] },
-          { method: "GET", path: "/edges/pending", body: [] },
-          { method: "GET", path: "/unifi/devices", body: [] },
-          { method: "GET", path: "/unifi/controller", body: null },
         ],
       }),
     );
@@ -1457,13 +1426,11 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     renderLive("/");
     const allFeeds = await screen.findByRole("link", { name: /All feeds/i });
     expect(allFeeds).toHaveAttribute("href", "/feeds");
-    expect(await screen.findByText("Showing 6 of 8 gateways.")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Gateway 1/i })).toHaveAttribute("href", "/unifi/gw-1");
-    expect(screen.queryByRole("link", { name: /Gateway 7/i })).not.toBeInTheDocument();
-
-    const gatewaysCard = screen.getByRole("heading", { name: /Gateways \(8 \/ 8 online\)/i }).closest("section")!;
-    const unifiLink = within(gatewaysCard).getByRole("link", { name: /^UniFi Devices$/i });
-    expect(unifiLink).toHaveAttribute("href", "/unifi");
+    const devices = screen.getByRole("heading", { name: "Devices" }).closest("section")!;
+    expect(within(devices).getByRole("link", { name: "Clients" })).toHaveAttribute("href", "/clients");
+    expect(await within(devices).findByText(/No listed clients/)).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "All profiles" })).toHaveAttribute("href", "/profiles");
+    expect(screen.queryByRole("heading", { name: /Gateways|Picket Core/ })).not.toBeInTheDocument();
 
     fireEvent.click(allFeeds);
     expect(await screen.findByRole("heading", { name: "Feeds" })).toBeInTheDocument();
