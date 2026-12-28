@@ -507,7 +507,7 @@ export function LiveUnifiPage({
             select={selectRow}
             icon={
               <DeviceArt
-                device={{ name: label, model: d.model, is_gateway: Boolean(d.is_gateway) }}
+                device={{ name: label, model: d.model, type: d.type, is_gateway: Boolean(d.is_gateway) }}
                 thumbnail={d.icon}
                 size={20}
               />
@@ -4291,7 +4291,7 @@ function LiveUnifiDeviceInspector({
       <Identity
         icon={
           <DeviceArt
-            device={{ name: title, model: device.model, is_gateway: Boolean(device.is_gateway) }}
+            device={{ name: title, model: device.model, type: device.type, is_gateway: Boolean(device.is_gateway) }}
             thumbnail={device.icon}
             size={36}
           />

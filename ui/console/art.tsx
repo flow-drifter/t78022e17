@@ -1,6 +1,6 @@
 import { useId, useState, type ReactNode } from "react";
 import { API_BASE } from "../src/api/http";
-type DeviceAppearance = { name: string; model?: string | null; is_gateway?: boolean };
+type DeviceAppearance = { name: string; model?: string | null; type?: string; is_gateway?: boolean };
 
 export function Brand() {
   return (
@@ -30,6 +30,19 @@ export function deviceKind(d: DeviceAppearance) {
   if ("adoption" in d) return "Unknown";
   const name = d.name.toLowerCase();
   return NAME_KINDS.find(([match]) => match(name))?.[1] ?? "Workstation";
+}
+
+// UniFi's type of a device. A console that isn't the network's gateway works as an access point.
+const TYPE_DRAWINGS = new Map([
+  ["usw", "Switch"],
+  ["uap", "Access point"],
+  ["udm", "Access point"],
+]);
+
+/** The drawing of a device: a UniFi model code says nothing of its shape, its type does. */
+function drawingKind(d: DeviceAppearance) {
+  const kind = deviceKind(d);
+  return kind === "Gateway" ? kind : (TYPE_DRAWINGS.get(d.type ?? "") ?? kind);
 }
 
 const SCREEN_PALETTES: Record<string, readonly [string, string, string]> = {
@@ -214,7 +227,7 @@ export function DeviceArt({
     );
   }
   if (fallback !== undefined) return fallback;
-  const kind = deviceKind(d);
+  const kind = drawingKind(d);
   const palette = SCREEN_PALETTES[kind] ?? DEFAULT_PALETTE;
   const [a, b, c] = palette;
   const ctx: ArtContext = {
