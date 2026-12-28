@@ -4317,7 +4317,7 @@ async function installRecordTableFixtures(page) {
     const items = Array.from({ length: 40 }, (_, i) => ({
       id: i + 1,
       key: `ad-${i + 1}.example`,
-      raw: `||ad-${i + 1}.example^`,
+      raw: i === 1 ? `||${"a".repeat(62)}.${"b".repeat(62)}.example^` : `||ad-${i + 1}.example^`,
       rule_type: "dns",
       effect: "block",
       kind: "dns_subdomains",
@@ -4371,6 +4371,7 @@ test("live record tables keep row 1 interactive and headers sticky across themes
     { name: "desktop-1280", viewport: { width: 1280, height: 800 }, touch: false },
     { name: "phone-320", viewport: { width: 320, height: 844 }, touch: true },
     { name: "phone-390", viewport: { width: 390, height: 844 }, touch: true },
+    { name: "phone-399", viewport: { width: 399, height: 844 }, touch: true },
   ];
 
   for (const cfg of configs) {
@@ -4400,14 +4401,34 @@ test("live record tables keep row 1 interactive and headers sticky across themes
       // 2. Feed records: row 1 unobstructed and interactive button clickable.
       await page.goto(liveURL + "/feeds/manual-block/records");
       await assertRecordTableHeaderAndScroll(page, { tableName: "Feed records", expectTools: true, label: `${tag} Feed records` });
-      const firstAllowBtn = page.getByRole("table", { name: "Feed records" }).locator("tbody tr").first().getByRole("button").first();
-      await press(firstAllowBtn);
+      const tools = page.locator(".feed-record-tools");
+      const files = tools.getByRole("button", { name: "Files", exact: true });
+      const search = await tools.getByRole("searchbox").boundingBox();
+      const filter = await tools.getByLabel("Record type").boundingBox();
+      const menu = await files.boundingBox();
+      assert.ok(search.width >= (await tools.boundingBox()).width - 2, `${tag}: search uses its own row`);
+      assert.ok(search.y + search.height <= filter.y && filter.x + filter.width <= menu.x, `${tag}: controls fit`);
+      assert.ok(Math.abs(filter.y + filter.height / 2 - menu.y - menu.height / 2) < 2, `${tag}: Files aligned with type`);
+
+      const rows = page.getByRole("table", { name: "Feed records" }).locator("tbody tr");
+      const wrapped = await rows.nth(1).locator("code").evaluate((el) =>
+        el.scrollWidth <= el.clientWidth + 1 && el.clientHeight > parseFloat(getComputedStyle(el).lineHeight),
+      );
+      assert.ok(wrapped, `${tag}: full rule wraps in place`);
+      const toggle = rows.first().getByRole("button", { name: /ad-1.example/ });
+      const allow = rows.first().getByRole("button", { name: /Allow permanently/ });
+      assert.equal(await allow.count(), 0);
+      await press(toggle);
+      await press(allow);
       const allowDialog = page.locator(".action-panel");
       await allowDialog.waitFor();
       await press(allowDialog.getByRole("button", { name: "Close details" }));
       await allowDialog.waitFor({ state: "detached" });
 
       // 3. Manual source lines: row 1 Edit button clickable and header stays clear of nested tools when scrolling.
+      await toggle.press("Enter");
+      assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+      await press(files);
       await press(page.getByRole("button", { name: "Edit rules & comments" }));
       await assertRecordTableHeaderAndScroll(page, { tableName: "Manual source lines", expectTools: true, label: `${tag} Manual source lines` });
       await press(page.getByRole("button", { name: "Edit line 1", exact: true }));
