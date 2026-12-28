@@ -1035,12 +1035,13 @@ pub fn site_times(c: &Connection) -> rusqlite::Result<BTreeMap<String, (Timestam
     .collect()
 }
 
-/// The open snapshot and profile-object alerts, and those resolved by hand (`false`), which
+/// The open alerts [`super::watch`] keeps, and those resolved by hand (`false`), which
 /// settle once nothing calls for them.
 pub fn open_alerts(c: &Connection) -> CoreResult<Vec<(String, bool)>> {
     let mut st = c.prepare(
         "SELECT dedupe_key, state = 'open' FROM alerts WHERE (state = 'open' OR resolved_by_hand = 1)
-           AND kind IN ('unifi_snapshot_stale', 'unifi_snapshot_expired', 'unifi_profile_object')",
+           AND kind IN ('unifi_snapshot_stale', 'unifi_snapshot_expired', 'unifi_profile_object',
+                        'unifi_profiles_lost')",
     )?;
     Ok(st
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?

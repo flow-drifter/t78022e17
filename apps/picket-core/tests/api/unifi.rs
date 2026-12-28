@@ -5422,8 +5422,21 @@ async fn another_console_or_other_trust_needs_the_networks_confirmed() {
         post_read(&c, &e1, &read("r1", ago(20), true, "Emma")).await;
         bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
         let g = generation(&c, &e1).await;
+        bind(
+            &c,
+            &e1,
+            json!({"object": "lan", "profile": "kids", "additional": true}),
+        )
+        .await;
+        let enforce = || json!({"network": "lan", "destination": "enforce"});
+        put_policy(&c, &e1.id, &g, enforce()).await;
         connect(&c, &e1, json!({"url": url})).await;
         assert_eq!(generation(&c, &e1).await, g);
+        let lost = async || {
+            let (_, a) = get(&c, "/alerts?kind=unifi_profiles_lost&state=open").await;
+            a["items"].as_array().cloned().unwrap()
+        };
+        assert_eq!(lost().await.len(), 0);
         let mut r = read("r2", ago(10), true, "Emma");
         change(&mut r);
         assert_error(
@@ -5434,10 +5447,42 @@ async fn another_console_or_other_trust_needs_the_networks_confirmed() {
         assert_ne!(generation(&c, &e1).await, g, "another {what}");
         let state = get(&c, "/unifi/bindings").await.1[0]["state"].clone();
         assert_eq!(state, "controller_changed", "another {what}");
+        let alerts = lost().await;
+        assert_eq!(alerts.len(), 1, "another {what}: {alerts:?}");
+        let title = |a: &[Value]| a[0]["title"].as_str().unwrap().to_owned();
+        assert!(
+            title(&alerts).contains("LAN have no profile, so DNS is refused there; LAN have no"),
+            "{alerts:?}"
+        );
         // It is the console of the new generation, whose networks can be confirmed.
         r["read_id"] = json!("r3");
         let (st, v) = post_read(&c, &e1, &r).await;
         assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+        check(&c).await;
+        assert_eq!(lost().await.len(), 1, "another {what}: not confirmed yet");
+        let (_, bindings) = get(&c, "/unifi/bindings").await;
+        let binding = |additional: bool| {
+            let all = bindings.as_array().unwrap();
+            all.iter().find(|b| b["additional"] == additional).unwrap()["id"].clone()
+        };
+        let id = binding(false);
+        bind(&c, &e1, json!({"id": id, "object": "lan", "profile": "home"})).await;
+        check(&c).await;
+        let alerts = lost().await;
+        assert!(!title(&alerts).contains("DNS is refused"), "{alerts:?}");
+        assert!(
+            title(&alerts).contains("LAN have no destination access"),
+            "{alerts:?}"
+        );
+        assert!(
+            title(&alerts).contains("LAN may no longer name additional profiles"),
+            "{alerts:?}"
+        );
+        put_policy(&c, &e1.id, &generation(&c, &e1).await, enforce()).await;
+        let more = json!({"id": binding(true), "object": "lan", "profile": "kids", "additional": true});
+        bind(&c, &e1, more).await;
+        check(&c).await;
+        assert_eq!(lost().await.len(), 0, "another {what}");
     }
 
     let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_800_000_000).unwrap());

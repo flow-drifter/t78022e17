@@ -145,7 +145,8 @@ the old ones. Picket's groups and tags need no confirmation: those on the new
 console apply by their names, and Picket creates the missing ones. In **Networks**, check the edge, object ID and previous name. Preview the assignment and save it to confirm. For networks,
 confirm the ordinary profile before reviewing each additional named profile.
 Remove obsolete assignments in **Inactive network assignments**, on the
-network's Settings tab. Changing only
+network's Settings tab. Until each is confirmed or removed, the alert `unifi_profiles_lost` names the networks that
+had a profile or destination access. Changing only
 the refresh period or the maximum age keeps the generation. See the
 [capability checks](benchmarks/unifi-network-api.md) for version and permission
 limits.

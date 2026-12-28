@@ -41,6 +41,7 @@
 pub mod api;
 mod icons;
 pub mod ingest;
+mod lost;
 pub mod nat;
 pub mod objects;
 mod orphans;
@@ -1032,7 +1033,7 @@ fn snapshot_alert_for_edge(
 
 /// One round of the integration's checks (from the edge watcher): Picket's groups and tags are
 /// reconciled ([`objects`]), and its alerts raised and resolved: `unifi_snapshot_stale` and
-/// `unifi_snapshot_expired` per edge, and `unifi_profile_object`.
+/// `unifi_snapshot_expired` and `unifi_profiles_lost` per edge, and `unifi_profile_object`.
 ///
 /// Waits for clock synchronisation and rechecks snapshot times inside the transaction that raises
 /// or resolves alerts so a concurrent read or unsynced clock cannot raise a false critical alert.
@@ -1068,6 +1069,10 @@ pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
                 if let Some(spec) =
                     snapshot_alert_for_edge(c, edge_name, time, &open, now, just_stepped, &mut want)
                 {
+                    alerts.raise_or_refresh_in(&tx, &spec, &mut ch)?;
+                }
+                if let Some(spec) = lost::alert(&tx, c, edge_name)? {
+                    want.insert(spec.dedupe_key.clone());
                     alerts.raise_or_refresh_in(&tx, &spec, &mut ch)?;
                 }
             }
