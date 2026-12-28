@@ -25,6 +25,7 @@ import {
   useBackupTransferShellLifecycle,
   type BackupTransferSnapshot,
 } from "./backup-transfer";
+import { Loading } from "./loading";
 import { CommandBlock, InstallationSelector } from "./offline-command";
 import { useLiveSession } from "./provider";
 
@@ -462,7 +463,7 @@ function RecoveryHistorySection({
         <History size={16} />
         Recovery history
       </h2>
-      {recoveryQuery.isPending && !recovery && <p>Loading recovery history…</p>}
+      {recoveryQuery.isPending && !recovery && <Loading>Loading recovery history…</Loading>}
       {recoveryQuery.isError && !recovery && (
         <div role="alert">
           <Note

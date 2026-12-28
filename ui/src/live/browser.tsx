@@ -19,6 +19,7 @@ import {
   shouldWarnHttpDownloads,
   unavailableDownloadsMessage,
 } from "./download-url";
+import { Loading } from "./loading";
 import { profileChoice } from "./profile-label";
 import { useLiveSession } from "./provider";
 
@@ -142,7 +143,7 @@ function ExtensionDownloadsSection({ identity, children }: Readonly<{ identity: 
           Someone could change both the extension and its checksum over HTTP. Reopen Picket over HTTPS before downloading.
         </Note>
       )}
-      {buildsQuery.isPending && !hasBuildsData && <p>Loading extension builds…</p>}
+      {buildsQuery.isPending && !hasBuildsData && <Loading>Loading extension builds…</Loading>}
       {hasBuildsData &&
         rows.map((row) => (
           <ExtensionBuildRow
@@ -202,7 +203,7 @@ function ProfileSubscriptionOutput({
   variant: BrowserListVariant;
 }>) {
   if (listsPending && lists === undefined) {
-    return <p>Loading browser lists…</p>;
+    return <Loading>Loading browser lists…</Loading>;
   }
   if (lists === undefined) {
     return listsError ? (
@@ -335,7 +336,7 @@ export function LiveBrowserPage({ go }: Readonly<{ go: Go }>) {
     <div className="live-scroll">
       <div className="browser-integration">
         <ExtensionDownloadsSection identity={identity}>
-          {settingsQuery.isPending && !hasSettings && <p>Loading Edge address…</p>}
+          {settingsQuery.isPending && !hasSettings && <Loading>Loading Edge address…</Loading>}
           {settingsQuery.error && (
             <Note
               severity="warning"
@@ -396,7 +397,7 @@ export function LiveBrowserPage({ go }: Readonly<{ go: Go }>) {
               <p>{errorMessage(listsQuery.error)}</p>
             </Note>
           )}
-          {profilesQuery.isPending && <p>Loading profiles…</p>}
+          {profilesQuery.isPending && <Loading>Loading profiles…</Loading>}
           {profilesQuery.data && (
             <ProfileSubscriptions
               profiles={profilesQuery.data}

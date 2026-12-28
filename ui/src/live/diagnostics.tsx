@@ -33,6 +33,7 @@ import {
 } from "../../console/routes";
 import { capitalise } from "../../console/table";
 import { nextTimeRowIndex, relativeTime, timestamp } from "../../console/time";
+import { Loading } from "./loading";
 
 const SEARCH_DEBOUNCE_MS = 300;
 
@@ -553,6 +554,7 @@ function DiagnosticsLogTable({
   sourceRef,
   gatewayExists,
   follow,
+  initialLoading,
   rows,
   gaps,
   error,
@@ -567,6 +569,7 @@ function DiagnosticsLogTable({
   sourceRef: DiagSourceRef;
   gatewayExists: boolean;
   follow: boolean;
+  initialLoading: boolean;
   rows: DiagRow[];
   gaps: GapNotice[];
   error: unknown;
@@ -624,8 +627,8 @@ function DiagnosticsLogTable({
           </thead>
           <DiagnosticsLogRows rows={rows} focusedTimeRow={focusedTimeRow} onSelectRow={setActiveTimeRow} />
         </table>
-        {!isFetching && topError == null && rows.length === 0 && <p className="log-empty">{emptyMessage}</p>}
-        {isFetching && rows.length === 0 && <p className="log-empty">Loading diagnostic logs…</p>}
+        {!initialLoading && topError == null && rows.length === 0 && <p className="log-empty">{emptyMessage}</p>}
+        {initialLoading && <Loading layout="list">Loading diagnostic logs…</Loading>}
       </div>
 
       <DiagnosticsPagerFooter
@@ -827,6 +830,7 @@ function LiveDiagnosticsStream({
       sourceRef={sourceRef}
       gatewayExists={gatewayExists}
       follow={follow}
+      initialLoading={list.data === undefined && list.error == null}
       rows={rows}
       gaps={gaps}
       error={list.error}
@@ -1144,7 +1148,7 @@ function SourceAvailabilityNotices({
       )}
 
       {!sourceOffline && !sourceMissing && awaitingSourceState && (
-        <p className="log-empty">Loading diagnostic sources…</p>
+        <Loading layout="list">Loading diagnostic sources…</Loading>
       )}
     </>
   );

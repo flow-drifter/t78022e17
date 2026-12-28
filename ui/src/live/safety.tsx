@@ -23,6 +23,7 @@ import { Choice, FactList, InheritedField, InlineEdit, LinkRow, Note, Section, S
 import { fmt, type Go } from "../../console/routes";
 import { relativeTime } from "../../console/time";
 import { SettingsConflictBanner, useSettingsConflictReload } from "./administration";
+import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
@@ -142,7 +143,7 @@ function CategoryReferenceSelector({
   const baseline = categoryBaselineLabel(category, references);
   let emptyBody: React.ReactNode = null;
   if (options.length === 0) {
-    if (bundlesPending) emptyBody = <p className="muted">Loading reference bundles…</p>;
+    if (bundlesPending) emptyBody = <Loading layout="text">Loading reference bundles…</Loading>;
     else if (bundlesError) emptyBody = <p className="muted">Reference bundles unavailable.</p>;
     else emptyBody = <p className="muted">No reference bundles available.</p>;
   }
@@ -202,7 +203,7 @@ function ReferenceFindingsSection({
   if (!isPending && !error && items.length === 0) return null;
   return (
     <Section title="Reference bundles">
-      {isPending && items.length === 0 && <p className="muted">Loading reference bundle findings…</p>}
+      {isPending && items.length === 0 && <Loading>Loading reference bundle findings…</Loading>}
       {error != null && (
         <Note
           severity="warning"
@@ -288,7 +289,7 @@ function SafetyLoadStatusNotes({
           <p>{errorMessage(bundlesError)}</p>
         </Note>
       )}
-      {settingsPending && !hasSettings && <p>Loading safety settings…</p>}
+      {settingsPending && !hasSettings && <Loading layout="fields">Loading safety settings…</Loading>}
     </>
   );
 }
@@ -812,9 +813,10 @@ export function LiveBundleSafetySection({
         </Note>
       )}
 
-      {checks.length === 0 ? (
+      {detail && checks.length === 0 && (
         <p className="muted">No safety checks apply to this bundle.</p>
-      ) : (
+      )}
+      {checks.length > 0 && (
         <div className="check-history">
           {checks.map((c) => (
             <SafetyCheckRow
@@ -828,6 +830,7 @@ export function LiveBundleSafetySection({
         </div>
       )}
 
+      {bundleId && findingsQuery.isPending && <Loading>Loading safety findings…</Loading>}
       {findingsQuery.error && (
         <Note
           severity="warning"

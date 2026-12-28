@@ -9,6 +9,7 @@ import { icons } from "../../console/icons";
 import { Choice, Note } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { resolveListDownloadUrl, unavailableDownloadsMessage } from "./download-url";
+import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
 
 function OriginalSignaturesSection({
@@ -23,7 +24,7 @@ function OriginalSignaturesSection({
   rulesUrl: string | null;
 }>) {
   if (detailPending && !detail) {
-    return <p>Loading original Suricata signatures…</p>;
+    return <Loading>Loading original Suricata signatures…</Loading>;
   }
   if (detailError && !detail) return null;
   if (rulesUrl) {
@@ -114,7 +115,7 @@ export function LiveIdsPage({ selectedId, go }: Readonly<{ selectedId?: string; 
               <p>{errorMessage(detailQuery.error)}</p>
             </Note>
           )}
-          {(bundlesQuery.isPending || statusesQuery.isPending) && <p>Loading bundles…</p>}
+          {(bundlesQuery.isPending || statusesQuery.isPending) && <Loading>Loading bundles…</Loading>}
           {bundlesQuery.data && !statusesQuery.isPending && eligible.length > 0 && (
             <>
               <div className="browser-controls">

@@ -31,6 +31,7 @@ import type { Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { SettingsConflictBanner, computeNextConsoleOrigin, normalizeBrowserHost } from "./administration";
 import { corePortDefaults } from "./defaults";
+import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
@@ -1476,7 +1477,7 @@ export function LiveLanCaPage({
   if (settingsQuery.isPending) {
     return (
       <div className="live-scroll admin-scroll" data-settings-loading="true">
-        <p className="log-empty">Loading LAN CA state from Core…</p>
+        <Loading layout="fields">Loading LAN CA state from Core…</Loading>
       </div>
     );
   }

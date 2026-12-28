@@ -45,6 +45,7 @@ import { countLabel, fmt, type Go, type Page } from "../../console/routes";
 import { relativeTime } from "../../console/time";
 import { SettingsConflictBanner, useSettingsConflictReload } from "./administration";
 import { classifyLiveDnsGroups } from "./dns-groups";
+import { Loading } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
 import { OverridesFilter } from "./overrides-filter";
 import { useLiveSession } from "./provider";
@@ -845,6 +846,7 @@ function DnssecActivityCard({
         <FileCheck size={16} aria-hidden />
         DNSSEC audit activity & history
       </h2>
+      {queueQuery.isPending && <Loading>Loading DNSSEC queue…</Loading>}
       {q && (
         <FactList
           rows={[
@@ -880,7 +882,6 @@ function DnssecActivityCard({
           />
         }
       >
-        {resultsQuery.isPending && <p>Loading DNSSEC results…</p>}
         {resultsQuery.error && (
           <Note severity="warning" title="Could not load DNSSEC results">
             <p>{errorMessage(resultsQuery.error)}</p>
@@ -889,7 +890,7 @@ function DnssecActivityCard({
         {!resultsQuery.isPending && !resultsQuery.error && results.length === 0 && (
           <p>No DNSSEC validation results in the current short-term retention window.</p>
         )}
-        {results.length > 0 && (
+        {(resultsQuery.isPending || results.length > 0) && (
           <table aria-label="Recent DNSSEC results" className="grid">
             <thead>
               <tr>
@@ -913,6 +914,7 @@ function DnssecActivityCard({
             </tbody>
           </table>
         )}
+        {resultsQuery.isPending && <Loading layout="list">Loading DNSSEC results…</Loading>}
       </Section>
     </section>
   );
@@ -1714,7 +1716,7 @@ export function LiveSettingsPage({
   if (settingsQuery.isPending) {
     return (
       <div className="live-scroll admin-scroll" data-settings-loading="true">
-        <p className="log-empty">Loading settings from Core…</p>
+        <Loading layout="fields">Loading settings from Core…</Loading>
       </div>
     );
   }

@@ -31,6 +31,7 @@ import {
 } from "../../console/primitives";
 import type { Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
+import { Loading } from "./loading";
 import { OfflineCommand } from "./offline-command";
 import { useLiveSession } from "./provider";
 import {
@@ -219,7 +220,7 @@ function SessionSection() {
       </div>
     );
   } else {
-    body = <p>Refreshing session details…</p>;
+    body = <Loading>Refreshing session details…</Loading>;
   }
   return (
     <section>
@@ -765,7 +766,7 @@ function SessionLimitsSection() {
           <Clock size={16} />
           Session limits
         </h2>
-        <p>Loading settings from Core…</p>
+        <Loading layout="fields">Loading settings from Core…</Loading>
       </section>
     );
   }
@@ -2557,7 +2558,7 @@ function CoreAccessAndPortsSection() {
           <Server size={16} />
           HTTPS, DNS and Core ports
         </h2>
-        <p>Loading Core settings…</p>
+        <Loading layout="fields">Loading Core settings…</Loading>
       </section>
     );
   }
@@ -2600,7 +2601,7 @@ function IdentitySection({ go }: Readonly<{ go?: Go }>) {
           <FingerprintPattern size={16} />
           Instance identity
         </h2>
-        <p>Loading instance identity…</p>
+        <Loading>Loading instance identity…</Loading>
       </section>
     );
   }
