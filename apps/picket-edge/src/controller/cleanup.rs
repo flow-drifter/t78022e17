@@ -20,6 +20,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use http::{Method, StatusCode};
 
 use picket_api::edge_config::EdgeConfig;
+use picket_api::unifi::ControllerError;
 use picket_api::unifi::{ControllerConfig, NONE_PROFILE, ObjectRole, is_object_id};
 use picket_api::unifi_nat::{GoneRules, MAX_NAT_RULES, NatRule, RuleState};
 use picket_unifi::Trust;
@@ -313,11 +314,18 @@ async fn fetch_live_nat(client: &ControllerClient, site: &str, ids: &Ids) -> Res
 
 /// The ids Picket keeps for `site` and its networks, by what UniFi says of their old ones.
 async fn fetch_ids(client: &ControllerClient, site: &WSite) -> Result<Ids> {
+    let lists = read::SiteLists {
+        devices: read_devices(client, &site.name).await?,
+        ..Default::default()
+    };
+    let unread = |e: ControllerError| anyhow!("reading UniFi's networks: {} ({})", e.detail, e.code);
+    let (devices, _) = read::site_devices(&lists).map_err(unread)?;
+    let gateways: Vec<&str> = read::connected_gateways(&devices).collect();
     let path = networks_path(&site.name, None);
-    read::legacy_list(client, &path, MAX_META_BYTES)
+    let networks = read::legacy_list(client, &path, MAX_META_BYTES)
         .await
-        .and_then(|networks| Ids::resolve(site, &networks))
-        .map_err(|e| anyhow!("reading UniFi's networks: {} ({})", e.detail, e.code))
+        .map_err(unread)?;
+    Ids::resolve(site, &networks, None, "", &gateways).map_err(unread)
 }
 
 async fn fetch_live_firewall_policies(

@@ -111,27 +111,28 @@ pub enum Console {
     /// The recorded one, or the first one read.
     Same,
     Other,
-    /// At a new address: the same site, but no gateway is connected to tell its console by.
+    /// At a new address, or with a new site id: the same site, but no gateway is connected to tell its
+    /// console by.
     Unclear,
 }
 
-/// Judges the read `s` of the controller `c`. Its site must always be the recorded one. At a new address
-/// the recorded gateway must be connected too: a copy of the site, restored on another console, has the
-/// same id.
+/// Judges the read `s` of the controller `c`. Its site must always be the recorded one. At a new address,
+/// and when UniFi calls the site by another id than before, the recorded gateway must be connected too: a
+/// copy of the site, restored on another console, has the same id, and names the same old one.
 pub fn console(tx: &Transaction<'_>, c: &Controller, s: &SiteInventory) -> rusqlite::Result<Console> {
-    let Some((site, gateway)) = recorded_console(tx, &c.edge)? else {
+    let Some(recorded) = recorded_console(tx, &c.edge)? else {
         return Ok(Console::Same);
     };
-    if site != s.id {
+    if recorded.site != s.id {
         return Ok(Console::Other);
     }
-    if c.proven() {
+    if c.proven() && recorded.current_site == s.current_id {
         return Ok(Console::Same);
     }
     let mut connected = connected_gateways(s).peekable();
     Ok(if connected.peek().is_none() {
         Console::Unclear
-    } else if connected.any(|m| Some(m) == gateway.as_deref()) {
+    } else if connected.any(|m| Some(m) == recorded.gateway.as_deref()) {
         Console::Same
     } else {
         Console::Other
@@ -145,14 +146,40 @@ fn connected_gateways(s: &SiteInventory) -> impl Iterator<Item = &str> {
         .map(|d| d.mac.as_str())
 }
 
-/// The site of `edge`'s snapshot, and the MAC of its console's gateway if one is known.
-fn recorded_console(c: &Connection, edge: &str) -> rusqlite::Result<Option<(String, Option<String>)>> {
+/// The console `edge`'s snapshot is of.
+struct RecordedConsole {
+    site: String,
+    /// What UniFi called the site then.
+    current_site: String,
+    /// The MAC of its gateway, if one is known.
+    gateway: Option<String>,
+}
+
+fn recorded_console(c: &Connection, edge: &str) -> rusqlite::Result<Option<RecordedConsole>> {
     c.query_row(
-        "SELECT site_id, gateway_mac FROM unifi_sites WHERE edge_id = ?1",
+        "SELECT site_id, current_site_id, gateway_mac FROM unifi_sites WHERE edge_id = ?1",
         [edge],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| {
+            Ok(RecordedConsole {
+                site: r.get(0)?,
+                current_site: r.get(1)?,
+                gateway: r.get(2)?,
+            })
+        },
     )
     .optional()
+}
+
+/// When a read last showed that UniFi calls the site of `edge`'s snapshot by another id.
+pub fn renamed_at(c: &Connection, edge: &str) -> rusqlite::Result<Option<Timestamp>> {
+    let at: Option<Option<String>> = c
+        .query_row(
+            "SELECT renamed_at FROM unifi_sites WHERE edge_id = ?1",
+            [edge],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(at.flatten().and_then(|at| crate::util::parse_ts(&at)))
 }
 
 /// The console at `edge`'s address in force is the one its generation is of.
@@ -215,7 +242,7 @@ pub fn trust_store_changed(tx: &Transaction<'_>, now: Timestamp, id: &str) -> ru
 /// then stays behind until a read has shown it ([`console`]). Else a new generation starts, and the old
 /// one's snapshot and reads go, in one transaction. Returns the controller as stored.
 pub fn put_controller(tx: &Transaction, v: &Controller) -> CoreResult<Controller> {
-    let known = matches!(recorded_console(tx, &v.edge)?, Some((_, Some(_))));
+    let known = recorded_console(tx, &v.edge)?.is_some_and(|c| c.gateway.is_some());
     let (generation, multi_site_refused, proven_url) = match controller(tx, &v.edge)? {
         Some(old) if same_credentials(&old, v) && (old.url == v.url || known) => {
             (old.generation, old.multi_site_refused, old.proven_url)
@@ -922,10 +949,11 @@ pub fn put_site(
     let gateway_mac = connected.next().filter(|_| connected.next().is_none());
     tx.execute(
         "INSERT INTO unifi_sites(edge_id, site_id, name, descr, read_id, observed_at, max_age_s, body_json,
-            gateway_mac)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+            gateway_mac, current_site_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
          ON CONFLICT(edge_id) DO UPDATE SET site_id = ?2, name = ?3, descr = ?4, read_id = ?5, observed_at = ?6,
-            max_age_s = ?7, body_json = ?8, gateway_mac = coalesce(?9, gateway_mac)",
+            max_age_s = ?7, body_json = ?8, gateway_mac = coalesce(?9, gateway_mac), current_site_id = ?10,
+            renamed_at = CASE WHEN current_site_id = ?10 THEN renamed_at ELSE ?6 END",
         params![
             edge,
             s.id,
@@ -935,7 +963,8 @@ pub fn put_site(
             observed_at,
             crate::util::sat_i64(max_age_s),
             body,
-            gateway_mac
+            gateway_mac,
+            s.current_id
         ],
     )?;
     let known = tx

@@ -273,9 +273,11 @@ pub struct Schema {
 /// Version 117: an alert keeps whose share of its kind it takes, and one of them that the share is used up
 /// (`alerts.quota_group`, `omitted_since`).
 /// Version 118: `unifi_nat_rules_live` indexes the redirect rules that aren't gone.
+/// Version 119: what UniFi calls a snapshot's site now, beside the id Picket keeps
+/// (`unifi_sites.current_site_id`), and when it last changed (`renamed_at`).
 pub const CORE: Schema = Schema {
     name: "core.db",
-    version: 118,
+    version: 119,
     sql: CORE_SQL,
 };
 
@@ -2652,8 +2654,12 @@ CREATE TABLE unifi_sites (
     max_age_s INTEGER NOT NULL,
     body_json TEXT NOT NULL,
     -- The MAC of the console's gateway, by the last read that showed exactly one connected: it tells the
-    -- same console at a new address.
-    gateway_mac TEXT
+    -- same console at a new address, or once UniFi calls the site by another id.
+    gateway_mac TEXT,
+    -- What UniFi called the site then: site_id is the id Picket keeps.
+    current_site_id TEXT NOT NULL,
+    -- When a read last showed another current_site_id (its observed_at).
+    renamed_at TEXT
 ) STRICT;
 
 -- A network of an edge's controller mapped to a profile, by its controller id (a rename keeps it).

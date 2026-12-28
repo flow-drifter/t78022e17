@@ -608,6 +608,186 @@ async fn dns_goes_on_while_the_consoles_address_changes() {
     r.shutdown().await;
 }
 
+/// UniFi Network is updated from 10 to 11, which gives the site and its networks new ids, and goes back to 10.
+/// DNS answers all the while; the profile, the destination access and the assignment, which the temporary allows
+/// hang on, stay as they are (#2847).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dns_goes_on_while_unifi_gives_everything_new_ids() {
+    use common::bundles::{build, get, save};
+    let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
+    save(&c, "manual-block", "||blocked.example^\n||allowed.example^\n").await;
+    build(&c, "block-common").await.unwrap();
+    let (_, mut profile) = get(&c, "/profiles/default").await;
+    profile["temporary_allows"]["self_service"] = json!(true);
+    let path = "/profiles/default";
+    let (st, v) = common::unifi::send_ui(&c, reqwest::Method::PUT, path, Some(profile)).await;
+    assert!(st.is_success(), "{v}");
+    let d = dirs();
+    // Reads as soon as it is asked to.
+    let mut t = tuning(&d);
+    t.controller.min_gap = Duration::from_millis(50);
+    t.controller.retry = Duration::from_millis(50);
+    let (r, id) = common::real_edge::start_real(&c, &d.config, &d.data, &d.run, t).await;
+    let edge = Arc::clone(&r.edge);
+    assert!(eventually_long(|| async { !edge.dns.listeners.local_addrs("dns").is_empty() }).await);
+    let console = common::real_edge::assign_simulated(&c, &edge, &id, "default").await;
+    let (_, before) = get(&c, &format!("/unifi/controllers/{id}")).await;
+    // The simulated LAN is a routed network, which can't have a destination access.
+    let network = "00000000a1b2c3d4e5f60719";
+    console.with(|s| {
+        s.sites[0]
+            .networks
+            .push(json!({"_id": network, "name": "Office", "purpose": "corporate",
+            "enabled": true, "vlan": "20", "vlan_enabled": true, "ip_subnet": "192.168.20.1/24"}));
+    });
+    edge.controller.hint();
+    let listed = || async {
+        let (_, v) = get(&c, "/unifi/network-policies").await;
+        v.as_array().unwrap().iter().any(|n| n["network"] == network)
+    };
+    assert!(eventually_long(listed).await);
+    let policy = json!({"network": network, "destination": "enforce"});
+    let put = json!({"edge": id, "generation": before["generation"], "base": {"network": network}, "policy": policy});
+    let (st, v) =
+        common::unifi::send_ui(&c, reqwest::Method::PUT, "/unifi/network-policies", Some(put)).await;
+    assert!(st.is_success(), "{v}");
+    let addr = edge.dns.listeners.local_addrs("dns")[0];
+    assert!(eventually_long(|| async { blocked(addr, "blocked.example").await }).await);
+    // An open allow of the asking device.
+    let now = Timestamp::now(); // flaky-ok: the edge under test ends an allow by the real clock
+    let allow = picket_edge::allows::StoredAllow {
+        allow_id: "a-1".into(),
+        kind: picket_api::logs::AllowKind::Dns,
+        device: "02:00:00:00:00:01".into(),
+        device_name: None,
+        source_addr: "127.0.0.1".into(),
+        target: "allowed.example".into(),
+        subdomains: None,
+        block_id: None,
+        profile: Some("default".into()),
+        block_time: None,
+        block_ttl: None,
+        addresses: vec![],
+        created_at: now,
+        expires_at: now + jiff::SignedDuration::from_hours(1),
+        extra: Default::default(),
+    };
+    assert!(blocked(addr, "allowed.example").await);
+    edge.allows.upsert(allow).unwrap();
+    let assignment = || edge.assignment.held().map(|h| h.assignment.clone());
+    let two = || async { assignment().is_some_and(|a| a.networks.len() == 2) };
+    assert!(eventually_long(two).await);
+    let held = assignment();
+
+    let status = || async {
+        let (_, v) = get(&c, "/unifi/status").await;
+        v["edges"][0].clone()
+    };
+    // The edge reads the controller again, and core has what it found.
+    let read_shows = |want: &'static str| {
+        let (status, edge) = (&status, &edge);
+        async move {
+            let before = status().await["last_read"]["read_id"].clone();
+            let shown = || async {
+                edge.controller.hint();
+                let s = status().await;
+                let read = &s["last_read"];
+                read["read_id"] != before && read["error"]["code"].as_str().unwrap_or("complete") == want
+            };
+            assert!(
+                eventually_long(shown).await,
+                "no read is {want}: {}",
+                status().await
+            );
+        }
+    };
+    let asked = AtomicUsize::new(0);
+    let done = AtomicBool::new(false);
+    let clients = async {
+        let every = Duration::from_millis(20);
+        let mut pace = common::wait::Retry::new(Duration::from_secs(600), every, every);
+        while !done.load(SeqCst) {
+            assert!(blocked(addr, "blocked.example").await, "DNS stopped");
+            let answer = common::edge::udp(addr, &dns_query(0x4243, "allowed.example")).await;
+            let lifted = answer
+                .as_ref()
+                .is_some_and(|a| a[3] & 0xf != 5 && !ede_codes(a).contains(&15));
+            assert!(
+                lifted,
+                "the allow ended: {:?} {:?}",
+                edge.allows.list(),
+                answer.map(|a| (a[3] & 0xf, ede_codes(&a)))
+            );
+            asked.fetch_add(1, SeqCst);
+            assert!(pace.again().await);
+        }
+    };
+    let gateway = |up: bool| console.with(|s| s.sites[0].devices[0]["state"] = u8::from(up).into());
+    let unchanged = || async {
+        let now = asked.load(SeqCst);
+        assert!(eventually_long(|| async { asked.load(SeqCst) > now }).await);
+        assert_eq!(assignment(), held);
+        let (_, controller) = get(&c, &format!("/unifi/controllers/{id}")).await;
+        assert_eq!(controller["generation"], before["generation"]);
+        let (_, bindings) = get(&c, "/unifi/bindings").await;
+        assert_eq!(
+            (bindings[0]["state"].as_str(), &bindings[1]),
+            (Some("active"), &json!(null))
+        );
+        let (_, policies) = get(&c, "/unifi/network-policies").await;
+        let policies = policies.as_array().unwrap();
+        assert_eq!(policies.len(), 2, "{policies:?}");
+        let office = policies.iter().find(|p| p["network"] == network).unwrap();
+        assert_eq!(office["policy"]["destination"], "enforce");
+        assert_eq!(office["suspended"], json!(null), "{office}");
+    };
+    let update = async {
+        // The application restarts, then its first answers come before it has seen the gateway.
+        console.with(|s| s.fail.insert("/api/self/sites".into(), 503));
+        read_shows("http_503").await;
+        unchanged().await;
+        console.with(|s| {
+            s.sites[0].to_network_11();
+            s.fail.clear();
+        });
+        gateway(false);
+        read_shows("console_unproven").await;
+        unchanged().await;
+        // A read lacks the site's old id, but has those of the networks.
+        let site = console.with(|s| s.sites[0].legacy_id.replace(String::new()));
+        gateway(true);
+        read_shows("inconsistent").await;
+        unchanged().await;
+        console.with(|s| s.sites[0].legacy_id = site);
+        read_shows("complete").await;
+        assert_eq!(status().await["site"]["id"], "00000000a1b2c3d4e5f60700");
+        unchanged().await;
+        // UniFi shows its gateway as offline for a while, as during the gateway's own update: known ids hold on.
+        gateway(false);
+        read_shows("complete").await;
+        unchanged().await;
+        gateway(true);
+        // A later version that no longer names the old ids.
+        console.with(|s| {
+            s.sites[0].legacy_id = Some(String::new());
+            for n in &mut s.sites[0].networks {
+                n.as_object_mut().unwrap().remove("legacy_id");
+            }
+        });
+        read_shows("complete").await;
+        unchanged().await;
+        console.with(|s| {
+            s.sites[0].legacy_id = Some("00000000a1b2c3d4e5f60700".into());
+            s.sites[0].to_network_10();
+        });
+        read_shows("complete").await;
+        unchanged().await;
+        done.store(true, SeqCst);
+    };
+    tokio::join!(clients, update);
+    r.shutdown().await;
+}
+
 /// While core's disk has too little free space, a real edge spools its logs; once there is room, core
 /// gets each of them once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

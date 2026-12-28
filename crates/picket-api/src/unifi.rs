@@ -341,8 +341,10 @@ fn is_zero(n: &u32) -> bool {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct SiteInventory {
-    /// The site's `_id` (stable).
+    /// The id Picket keeps for the site: its `_id`, or the one it had before UniFi gave it a new one.
     pub id: String,
+    /// The site's `_id` now. When it changes, core wants the recorded gateway connected.
+    pub current_id: String,
     /// The site's short name (`default`): the path segment of its API.
     pub name: String,
     /// Its display name.

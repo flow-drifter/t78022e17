@@ -2143,9 +2143,10 @@ impl Worker {
         let started_boot = crate::assignment::Now::read().boot;
         let clock_synced = self.edge.clock.synced();
         let started_at = Timestamp::now();
+        let memory = self.edge.state.get().unifi_ids.clone();
         let (mut inv, found) = match tokio::time::timeout(
             self.t.read_deadline,
-            read::read_all(&client, &cfg, read_id.clone()),
+            read::read_all(&client, &cfg, read_id.clone(), memory.as_ref()),
         )
         .await
         {
@@ -2229,6 +2230,7 @@ impl Worker {
         let now = Instant::now();
         let every = Duration::from_secs(u64::from(cfg.refresh_s)).max(self.t.min_refresh);
         if inv.complete && sent {
+            self.remember_ids(&inv, memory.as_ref()).await;
             self.send_topology(&core, batches).await;
         }
         // A complete read core kept its older snapshot over (it lacks a capability that one had)
@@ -2259,6 +2261,19 @@ impl Worker {
         } else {
             self.next_read = Some(now + self.backoff);
             self.backoff = (self.backoff * 2).min(every);
+        }
+    }
+
+    /// Remembers the ids of a read core took, so that a later one doesn't need UniFi to name the old ones.
+    async fn remember_ids(&self, inv: &Inventory, memory: Option<&ids::Memory>) {
+        let devices = inv.site.as_ref().map_or(&[][..], |s| &s.devices);
+        let gateways: Vec<&str> = read::connected_gateways(devices).collect();
+        if gateways.is_empty() {
+            return;
+        }
+        let next = self.ids.remember(memory, &inv.generation, &gateways);
+        if next.as_ref() != memory {
+            self.save_state(move |s| s.unifi_ids = next).await;
         }
     }
 

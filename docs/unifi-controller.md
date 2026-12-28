@@ -162,6 +162,8 @@ network policies, redirect rules and firewall policies stay in force, and DNS go
   lifetime: if no read proves the console before the maximum age, DNS is refused as it is when
   the console can't be reached.
 - **Another site or gateway** is another console. It starts a new generation, as above.
+- **New ids:** when UniFi calls the same site by another id, as after the update to Network 11, Core asks for the same
+  proof.
 - **No gateway connected** in that read tells nothing (`console_unproven` in the last read's
   error). The edge reads again until one is.
 - **No gateway recorded,** because no read ever showed exactly one connected: the change starts a
