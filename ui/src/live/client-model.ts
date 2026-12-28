@@ -12,7 +12,6 @@ import type {
 import { assignmentReason } from "@/features/unifi/reasons";
 import { escapeControl } from "@/lib/text";
 import { fmt } from "../../console/routes";
-import { rangeLabel, type TimeSpan } from "../../console/time-span";
 import { encodeNetworkKey } from "./network-model";
 import { describeGrantState } from "./temporary-allow";
 import {
@@ -833,13 +832,13 @@ export function formatClientsFooter(
   total: number,
   activeCount: number,
   activeBound: CountBound,
-  range: TimeSpan,
+  activeWindow: string,
   totalComplete = true,
 ): string {
   const totalLabel = `${fmt(total)}${totalComplete ? "" : "+"}`;
   const countPart = shown === total && totalComplete ? fmt(shown) : `${fmt(shown)} of ${totalLabel}`;
   const noun = total === 1 && totalComplete ? "client" : "clients";
-  return `Showing ${countPart} ${noun} (${formatCount(activeCount, activeBound)} active in ${rangeLabel(range)})`;
+  return `Showing ${countPart} ${noun} (${formatCount(activeCount, activeBound)} active ${activeWindow})`;
 }
 
 export function connectedClientsForDevice(

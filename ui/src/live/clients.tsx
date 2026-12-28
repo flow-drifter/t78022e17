@@ -69,7 +69,7 @@ import {
 import { fmt, lowerLabel, pages, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
-import { rangeLabel, type TimeSpan } from "../../console/time-span";
+import { rangeLabel, windowTime, type TimeSpan } from "../../console/time-span";
 import { Loading } from "./loading";
 import { ChartLoading } from "./chart-loading";
 import {
@@ -474,7 +474,6 @@ function ClientsPageAlerts({
   onRetryGrants,
   tempAccessTruncated,
   clientsLeftOut,
-  firstPageRange,
   firstPageIncomplete,
 }: Readonly<{
   clientsError: unknown;
@@ -500,7 +499,6 @@ function ClientsPageAlerts({
   onRetryGrants: () => void;
   tempAccessTruncated: boolean;
   clientsLeftOut: number;
-  firstPageRange: { clipped?: boolean; retained_from?: string | null } | null | undefined;
   firstPageIncomplete: boolean;
 }>) {
   return (
@@ -582,7 +580,6 @@ function ClientsPageAlerts({
           </Note>
         </div>
       )}
-      <ClippedRangeNote range={firstPageRange} hideIncomplete />
       {firstPageIncomplete && (
         <div className="log-gap">
           <Note title="Observed device list truncated">
@@ -730,6 +727,9 @@ export function LiveClientsPage({
     seenError,
     seenHasData: firstPage !== undefined,
   });
+  const activeWindow = firstPage?.range?.clipped
+    ? `since ${windowTime(Date.parse(firstPage.range.from))}`
+    : `in ${rangeLabel(range)}`;
   const totalComplete = !hasNextObservedPage && scanComplete && !seenError && !clientsQuery.error;
 
   function toggleSort(column: ClientSortColumn) {
@@ -788,7 +788,6 @@ export function LiveClientsPage({
         onRetryGrants={() => void grantsQuery.refetch()}
         tempAccessTruncated={tempAccessTruncated}
         clientsLeftOut={(controllerStatus?.edges ?? []).reduce((n, e) => n + e.site.clients_left_out, 0)}
-        firstPageRange={firstPage?.range}
         firstPageIncomplete={!scanComplete}
       />
 
@@ -836,7 +835,7 @@ export function LiveClientsPage({
         />
       </div>
       <ClientsListFooter
-        summary={formatClientsFooter(visibleContexts.length, rows.length, activeCount, activeBound, range, totalComplete)}
+        summary={formatClientsFooter(visibleContexts.length, rows.length, activeCount, activeBound, activeWindow, totalComplete)}
         activePager={{
           hasNextPage: moreFound || moreSeen,
           loading: pagedQuery.isFetching,
