@@ -1,4 +1,4 @@
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import openapi from "@/api/openapi.json";
 import type { AlertDetail } from "@/api/types";
@@ -63,6 +63,71 @@ describe("Alert catalogue fixture sync (#1332 check 2)", () => {
     ]) {
       expect(fixtureKinds).toContain(expected);
     }
+  });
+});
+
+describe("Resources an alert is about", () => {
+  const ID = "7b0c3a52-6f0e-4d0b-9a55-1f2e3d4c5b6a";
+  const cases = [
+    ["bundle_cold_share", { bundle: ID }, "bundles", "Bundle", "/bundles/"],
+    ["feed_down", { feed: ID }, "feeds", "Feed", "/feeds/"],
+    ["feed_provider_down", { feed_provider: ID }, "feed-providers", "Feed provider", "/feed-providers/"],
+    ["lookup_provider_down", { details: { provider: ID } }, "lookup-providers", "Lookup provider", "/lookup-providers/"],
+    ["sqs_queue_down", { details: { queue: ID, failing: ["receive"] } }, "sqs-queues", "SQS queue", "/sqs-queues/"],
+    ["edge_upstream_down", { details: { condition: "upstream_down", key: ID } }, "upstream-groups", "Upstream group", "/upstream-groups/"],
+    ["proxy_unreachable", { details: { proxy: ID } }, "proxies", "Proxy", "/proxies/"],
+    ["bundle_build_failed", { bundle: ID, details: { bundle: ID, previous: "none" } }, "bundles", "Bundle", "/bundles/"],
+  ] as const;
+
+  function open(kind: string, about: Partial<AlertDetail["alert"]>, collection: string, items: readonly object[]) {
+    const detail = makeDetail({ id: 150, kind, type: "operational", area: "health", ...about });
+    mockApi([
+      { method: "GET", path: "/alerts", body: { items: [detail.alert], next_cursor: null } },
+      { method: "GET", path: "/alerts/150", body: detail },
+      { method: "GET", path: `/${collection}`, body: { items, next_cursor: null } },
+    ]);
+    renderLive("/alerts/150");
+    return screen.findByRole("complementary");
+  }
+
+  it.each(cases)("links %s to its resource by name", async (kind, about, collection, meta, path) => {
+    const panel = await open(kind, about, collection, [{ id: ID, name: "Living room" }]);
+    const link = await within(panel).findByRole("link", { name: new RegExp(`Living room.*${meta}`) });
+    expect(link.getAttribute("href")).toContain(path);
+    expect(panel).not.toHaveTextContent(ID);
+  });
+
+  it("shows no ID of a resource that exists, whatever the kind", async () => {
+    const id = (n: number) => `${n}b0c3a52-6f0e-4d0b-9a55-1f2e3d4c5b6a`;
+    const about = { bundle: id(1), feed: id(2), feed_provider: id(3), edge: id(4) };
+    const details = { ...about, provider: id(5), queue: id(6), proxy: id(7), profile: id(8) };
+    const named = Object.entries({
+      bundles: details.bundle, feeds: details.feed, "feed-providers": details.feed_provider, edges: details.edge,
+      "lookup-providers": details.provider, "sqs-queues": details.queue, proxies: details.proxy, profiles: details.profile,
+    });
+    const shown: string[] = [];
+    for (const { kind, type, area } of alertKindsFixture) {
+      const detail = makeDetail({ id: 151, kind, type, area, ...about, details } as Partial<AlertDetail["alert"]>);
+      mockApi([
+        { method: "GET", path: "/alerts", body: { items: [detail.alert], next_cursor: null } },
+        { method: "GET", path: "/alerts/151", body: detail },
+        { method: "GET", path: `/feeds/${about.feed}/status`, body: { feed: about.feed, name: "Named feed", pending_update: null } },
+        ...named.map(([collection, id]) => ({ method: "GET" as const, path: `/${collection}`, body: { items: [{ id, name: `Named ${collection}` }], next_cursor: null } })),
+      ]);
+      renderLive("/alerts/151");
+      const panel = await screen.findByRole("complementary");
+      await waitFor(() => expect(within(panel).queryByText(/^(Loading|Checking) /)).not.toBeInTheDocument());
+      const left = named.filter(([, id]) => panel.textContent.includes(id)).map(([collection]) => collection);
+      if (left.length) shown.push(`${kind}: ${left.join(", ")}`);
+      cleanup();
+    }
+    expect(shown).toEqual([]);
+  }, 60_000);
+
+  it.each(cases)("says that the resource of %s is deleted, without a link", async (kind, about, collection, meta) => {
+    const panel = await open(kind, about, collection, []);
+    expect(await within(panel).findByText(/no longer (present in Picket|configured in Core)/)).toBeInTheDocument();
+    expect(within(panel).queryByRole("link", { name: new RegExp(`${ID}.*${meta}`) })).not.toBeInTheDocument();
   });
 });
 
@@ -260,6 +325,7 @@ describe("A device that reached a blocked name", () => {
     mockApi([
       { method: "GET", path: "/alerts", body: { items: [detail.alert], next_cursor: null } },
       { method: "GET", path: "/alerts/150", body: detail },
+      { method: "GET", path: "/bundles", body: { items: [{ id: "ads", name: "Ads and trackers" }], next_cursor: null } },
     ]);
 
     renderLive("/alerts/150");
@@ -269,7 +335,7 @@ describe("A device that reached a blocked name", () => {
       expect(within(section).getByText(shown)).toBeInTheDocument();
     }
     expect(within(section).getByRole("link", { name: "kids" })).toHaveAttribute("href", expect.stringContaining("/profiles/kids"));
-    expect(within(section).getByRole("link", { name: "ads" })).toHaveAttribute("href", expect.stringContaining("/bundles/ads"));
+    expect(within(section).getByRole("link", { name: "Ads and trackers" })).toHaveAttribute("href", expect.stringContaining("/bundles/ads"));
     expect(within(section).getByText("Rule")).toBeInTheDocument();
     expect(within(section).getByText("Latest connection")).toBeInTheDocument();
   });
@@ -925,7 +991,7 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
 
     cleanup();
     renderLive("/alerts/139");
-    expect(await screen.findByText("f-block (3 of 40)")).toBeInTheDocument();
+    expect((await screen.findByText("Most of them in feed")).closest("div")).toHaveTextContent("Block Feed (3 of 40)");
     expect(screen.getByText("5 are so general that every lookup would have to try them.")).toBeInTheDocument();
     expect(screen.getByText("Move a feed whose rules have no effect further up in the bundle.")).toBeInTheDocument();
     expect(screen.getByText("a*b*c^")).toBeInTheDocument();

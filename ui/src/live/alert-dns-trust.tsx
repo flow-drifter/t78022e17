@@ -21,6 +21,7 @@ import {
   objArray,
   ResolutionHint,
   strVal,
+  EntityName,
   VerifiedEntityRow,
 } from "./alert-findings";
 import { asRecord, numField, strArrayField } from "./helpers";
@@ -451,7 +452,7 @@ export function ProxyUnreachableSection({
   const steps = strVal(d, "steps");
 
   const facts: FactRow[] = [];
-  if (proxyId) facts.push({ label: "Proxy ID", value: <code>{escapeControl(proxyId)}</code> });
+  if (proxyId) facts.push({ label: "Proxy", value: <EntityName kind="proxies" id={proxyId} noun="proxy" /> });
   if (edgeId) facts.push({ label: "Gateway", value: formatAlertEdgeName(edges, edgeId) });
   if (since) facts.push({ label: "Unreachable since", value: timestamp(since) });
 

@@ -201,6 +201,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
           history_dropped: 0,
         }),
       },
+      { method: "GET", path: "/bundles", body: { items: [{ id: "block-common", name: "Block common" }], next_cursor: null } },
       {
         method: "GET",
         path: "/edges",
@@ -283,7 +284,8 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     expect(await screen.findByText("bundle shard checksum mismatch")).toBeInTheDocument();
     expect(screen.getByText("verify")).toBeInTheDocument();
     expect(screen.getByText("shards/0")).toBeInTheDocument();
-    expect(screen.getByText(/Bundle · block-common/)).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: /Block common.*Bundle/ })).toHaveAttribute("href", "/bundles/block-common");
+    expect(screen.getByText("Resource").closest("div")).toHaveTextContent(/Bundle · Block common/);
     expect(screen.getByText("DNS on UniFi networks stops")).toBeInTheDocument();
 
     // Gateway confirmed activation -> Core resolves alert and emits WS alert frame.
