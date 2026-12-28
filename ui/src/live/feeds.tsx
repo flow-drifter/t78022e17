@@ -114,6 +114,7 @@ import {
 } from "./provider-presets";
 import { shouldSelectLiveRow } from "./resources";
 import { LiveStartTrial } from "./trials";
+import { RecordRow, RecordTable } from "./record-table";
 import { mapWriteError } from "./write-feedback";
 
 const ENTRIES_PAGE_LIMIT = 50;
@@ -1518,32 +1519,23 @@ function FeedEntryTable({
 }: Readonly<{ items: readonly EntryView[]; dnsReach: RuleReach; ipReach: RuleReach }>) {
   const [expanded, setExpanded] = useState<string | null>(null);
   return (
-    <table aria-label="Feed records" className="grid records">
-      <thead>
-        <tr>
-          <th>Rule · Effect</th>
-        </tr>
-      </thead>
-      <tbody>
-        {items.map((entry) => {
-          const key = `${entry.rule_type}:${entry.id}:${entry.key}`;
-          const open = expanded === key;
-          const effect = entry.disabled ? "disabled" : escapeControl(entry.effect);
-          return (
-            <tr key={key}>
-              <td>
-                <button type="button" className="feed-entry" aria-expanded={open} onClick={() => setExpanded(open ? null : key)}>
-                  <code>{escapeControl(entry.raw)}</code>
-                  <small className={effect === "allow" ? "green" : "muted"}>{effect}</small>
-                  <ChevronDown size={15} aria-hidden />
-                </button>
-                {open && <FeedEntryDetails entry={entry} reach={entry.rule_type === "ip" ? ipReach : dnsReach} />}
-              </td>
-            </tr>
-          );
-        })}
-      </tbody>
-    </table>
+    <RecordTable label="Feed records" heading="Rule · Effect">
+      {items.map((entry) => {
+        const key = `${entry.rule_type}:${entry.id}:${entry.key}`;
+        const open = expanded === key;
+        const effect = entry.disabled ? "disabled" : escapeControl(entry.effect);
+        return (
+          <RecordRow key={key}>
+            <button type="button" className="feed-entry" aria-expanded={open} onClick={() => setExpanded(open ? null : key)}>
+              <code>{escapeControl(entry.raw)}</code>
+              <small className={effect === "allow" ? "green" : "muted"}>{effect}</small>
+              <ChevronDown size={15} aria-hidden />
+            </button>
+            {open && <FeedEntryDetails entry={entry} reach={entry.rule_type === "ip" ? ipReach : dnsReach} />}
+          </RecordRow>
+        );
+      })}
+    </RecordTable>
   );
 }
 

@@ -21,6 +21,7 @@ import {
 } from "./manual-file";
 import { FeedUsesSummary } from "./feed-uses";
 import { useLiveSession } from "./provider";
+import { RecordRow, RecordTable } from "./record-table";
 import { mapWriteError } from "./write-feedback";
 
 const MIB = 1024 * 1024;
@@ -348,83 +349,75 @@ function ManualLineRow({
   const lineNumber = row.lineNo ?? index + 1;
   if (isEditing) {
     return (
-      <tr>
-        <td>
-          <div className="record-editor">
-            {unapplied && <UnappliedNote text={unapplied} />}
+      <RecordRow>
+        {unapplied && <UnappliedNote text={unapplied} />}
+        <input
+          ref={inputRef}
+          aria-label={`Line ${lineNumber} text`}
+          value={editText}
+          onChange={(e) => onEditTextChange(e.target.value)}
+        />
+        <div className="line-tools">
+          <label className="setting">
             <input
-              ref={inputRef}
-              aria-label={`Line ${lineNumber} text`}
-              value={editText}
-              onChange={(e) => onEditTextChange(e.target.value)}
+              type="checkbox"
+              checked={editComment}
+              onChange={(e) => onEditCommentChange(e.target.checked)}
             />
-            <div className="line-tools">
-              <label className="setting">
-                <input
-                  type="checkbox"
-                  checked={editComment}
-                  onChange={(e) => onEditCommentChange(e.target.checked)}
-                />
-                <span>Comment</span>
-              </label>
-              <div className="note-actions">
-                <button
-                  type="button"
-                  className="action primary"
-                  disabled={!editText.trim()}
-                  onClick={onApplyEdit}
-                >
-                  <Check size={14} /> Apply line
-                </button>
-                <button type="button" className="action secondary" onClick={onCancelEdit}>
-                  Cancel edit
-                </button>
-              </div>
-            </div>
-          </div>
-        </td>
-      </tr>
-    );
-  }
-  return (
-    <tr>
-      <td>
-        <div className="record-editor">
-          {row.comment ? (
-            <span className="muted">{escapeControl(`${row.marker ?? "# "}${row.text}`)}</span>
-          ) : (
-            <code>{escapeControl(row.text)}</code>
-          )}
-          <div className="line-tools">
-            <State tone={row.comment ? "muted" : "blue"}>{row.comment ? "Comment" : "Rule"}</State>
+            <span>Comment</span>
+          </label>
+          <div className="note-actions">
             <button
               type="button"
-              className="text-link"
-              aria-label={`Edit line ${lineNumber}`}
-              onClick={onStartEdit}
+              className="action primary"
+              disabled={!editText.trim()}
+              onClick={onApplyEdit}
             >
-              Edit
+              <Check size={14} /> Apply line
             </button>
-            <button
-              type="button"
-              className="text-link"
-              aria-label={row.comment ? `Uncomment line ${lineNumber}` : `Comment out line ${lineNumber}`}
-              onClick={onToggleComment}
-            >
-              {row.comment ? "Uncomment" : "Comment"}
-            </button>
-            <button
-              type="button"
-              className="text-link danger"
-              aria-label={`Remove line ${lineNumber}`}
-              onClick={onRemove}
-            >
-              Remove
+            <button type="button" className="action secondary" onClick={onCancelEdit}>
+              Cancel edit
             </button>
           </div>
         </div>
-      </td>
-    </tr>
+      </RecordRow>
+    );
+  }
+  return (
+    <RecordRow>
+      {row.comment ? (
+        <span className="muted">{escapeControl(`${row.marker ?? "# "}${row.text}`)}</span>
+      ) : (
+        <code>{escapeControl(row.text)}</code>
+      )}
+      <div className="line-tools">
+        <State tone={row.comment ? "muted" : "blue"}>{row.comment ? "Comment" : "Rule"}</State>
+        <button
+          type="button"
+          className="text-link"
+          aria-label={`Edit line ${lineNumber}`}
+          onClick={onStartEdit}
+        >
+          Edit
+        </button>
+        <button
+          type="button"
+          className="text-link"
+          aria-label={row.comment ? `Uncomment line ${lineNumber}` : `Comment out line ${lineNumber}`}
+          onClick={onToggleComment}
+        >
+          {row.comment ? "Uncomment" : "Comment"}
+        </button>
+        <button
+          type="button"
+          className="text-link danger"
+          aria-label={`Remove line ${lineNumber}`}
+          onClick={onRemove}
+        >
+          Remove
+        </button>
+      </div>
+    </RecordRow>
   );
 }
 
@@ -706,46 +699,39 @@ export function ManualLinesEditor({
       </div>
 
       <div className="grid-scroll">
-        <table aria-label="Manual source lines" className="grid records">
-          <thead>
-            <tr>
-              <th>Source lines</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visibleEntries.map(({ row, index }) => (
-              <ManualLineRow
-                key={index}
-                index={index}
-                row={row}
-                isEditing={editingIndex === index}
-                editText={editText}
-                editComment={editComment}
-                unapplied={unapplied?.at === "line" ? unapplied.text : ""}
-                inputRef={openInput}
-                onStartEdit={() => handleStartEdit(index, row)}
-                onEditTextChange={setEditText}
-                onEditCommentChange={setEditComment}
-                onApplyEdit={handleApplyEdit}
-                onCancelEdit={() => {
-                  setEditingIndex(null);
-                  setUnapplied(null);
-                }}
-                onToggleComment={() =>
-                  mutateRows((list) =>
-                    list.map((item, idx) => (idx === index ? { ...item, comment: !item.comment } : item)),
-                  )
-                }
-                onRemove={() => {
-                  // The open editor follows its row: removing a row above it shifts its index.
-                  if (editingIndex === index) setEditingIndex(null);
-                  else if (editingIndex !== null && index < editingIndex) setEditingIndex(editingIndex - 1);
-                  mutateRows((list) => list.filter((_, idx) => idx !== index));
-                }}
-              />
-            ))}
-          </tbody>
-        </table>
+        <RecordTable label="Manual source lines" heading="Source lines">
+          {visibleEntries.map(({ row, index }) => (
+            <ManualLineRow
+              key={index}
+              index={index}
+              row={row}
+              isEditing={editingIndex === index}
+              editText={editText}
+              editComment={editComment}
+              unapplied={unapplied?.at === "line" ? unapplied.text : ""}
+              inputRef={openInput}
+              onStartEdit={() => handleStartEdit(index, row)}
+              onEditTextChange={setEditText}
+              onEditCommentChange={setEditComment}
+              onApplyEdit={handleApplyEdit}
+              onCancelEdit={() => {
+                setEditingIndex(null);
+                setUnapplied(null);
+              }}
+              onToggleComment={() =>
+                mutateRows((list) =>
+                  list.map((item, idx) => (idx === index ? { ...item, comment: !item.comment } : item)),
+                )
+              }
+              onRemove={() => {
+                // The open editor follows its row: removing a row above it shifts its index.
+                if (editingIndex === index) setEditingIndex(null);
+                else if (editingIndex !== null && index < editingIndex) setEditingIndex(editingIndex - 1);
+                mutateRows((list) => list.filter((_, idx) => idx !== index));
+              }}
+            />
+          ))}
+        </RecordTable>
         {visibleEntries.length === 0 && (
           <p className="log-empty">
             {rows.length === 0 ? "No lines yet. Add a rule or comment above." : "No matching lines."}

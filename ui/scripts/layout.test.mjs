@@ -1428,7 +1428,7 @@ async function installLiveCoreStub(
       return json(200, { items: data.providerChecks[id] ?? [], next_cursor: null });
     }
     if (apiPath.startsWith("/feed-providers/") && apiPath.endsWith("/listing") && req.method() === "GET") {
-      return json(200, { items: [], prefixes: [], next_cursor: null, listing: null });
+      return json(200, { items: [], total: 0, prefixes: [], next_cursor: null, listing: null });
     }
     if (apiPath.startsWith("/feed-providers/") && apiPath.endsWith("/skipped") && req.method() === "GET") {
       return json(200, { items: [], next_cursor: null, counts: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 } });
@@ -3931,7 +3931,7 @@ test("provider Files keeps selections across pages and tabs after a failed save"
     const start = Number(params.get("cursor") ?? 0);
     const end = start + Number(params.get("limit") ?? 100);
     return route.fulfill({ json: {
-      items: files.slice(start, end), prefixes: [], next_cursor: end < files.length ? String(end) : null,
+      items: files.slice(start, end), total: files.length, prefixes: [], next_cursor: end < files.length ? String(end) : null,
       listing: { files: files.length, whole: true },
     } });
   });
@@ -4368,7 +4368,7 @@ async function installRecordTableFixtures(page) {
       confirmed_format: null,
     }));
     items[1] = { ...items[1], file: linkedFeed.file, feed: linkedFeed.id };
-    return route.fulfill({ json: { items, prefixes: [], next_cursor: null, listing: { files: items.length, whole: true } } });
+    return route.fulfill({ json: { items, total: items.length, prefixes: [], next_cursor: null, listing: { files: items.length, whole: true } } });
   });
   await page.route("**/api/ui/v1/feeds/manual-block/entries*", (route) => {
     const items = Array.from({ length: 40 }, (_, i) => ({

@@ -130,6 +130,7 @@ import { asRecord } from "./helpers";
 import { describeQueueActivity } from "./queue-activity";
 import { EntityConflictBanner, LiveDeleteSection, RetryNote } from "./references";
 import { shouldSelectLiveRow } from "./resources";
+import { RecordRow, RecordTable } from "./record-table";
 import { mapWriteError } from "./write-feedback";
 
 const LISTING_PAGE_LIMIT = 50;
@@ -2953,56 +2954,41 @@ function ProviderFilesTab({
       {batchError && !batchOpen && <Note severity="warning">{batchError}</Note>}
 
       <div className="grid-scroll">
-        <table aria-label="Provider files" className="grid records provider-file-list">
-          <thead>
-            <tr>
-              <th aria-label="Select" />
-              <th>File</th>
-            </tr>
-          </thead>
-          <tbody>
-            {visibleItems.map((f) => {
-              const st = fileStateLabel(f);
-              const checked = selectedMap.has(f.file);
-              const pendingItem = f.feed ? pendingByFeedId.get(f.feed) : undefined;
-              return (
-                <tr key={f.file} aria-selected={checked || undefined}>
-                  <td>
-                    <input
-                      type="checkbox"
-                      aria-label={`Select ${f.file}`}
-                      checked={checked}
-                      onChange={() => toggleFile(f)}
-                    />
-                  </td>
-                  <td>
-                    <code>{escapeControl(f.file)}</code>
-                    {f.feed && (
-                      <a className="text-link" {...go.link("feeds", f.feed)}>
-                        {escapeControl(f.feed)}
-                      </a>
-                    )}
-                    <div className="under">
-                      <State tone={st.tone}>{st.label}</State>
-                      {pendingItem && (
-                        <State tone={pendingItem.reopened ? "amber" : "blue"}>
-                          {pendingItem.reopened ? "Reopened" : "Pending review"}
-                        </State>
-                      )}
-                      <span>{fileFormatBadge(f)}</span>
-                    </div>
-                    {f.excluded && f.excluded_by.length > 0 && (
-                      <div className="under">
-                        {f.feed ? "Excluded from future selection by" : "Excluded by"}{" "}
-                        {f.excluded_by.map(escapeControl).join(", ")}
-                      </div>
-                    )}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
+        <RecordTable label="Provider files" heading="File" selectable>
+          {visibleItems.map((f) => {
+            const st = fileStateLabel(f);
+            const checked = selectedMap.has(f.file);
+            const pendingItem = f.feed ? pendingByFeedId.get(f.feed) : undefined;
+            return (
+              <RecordRow
+                key={f.file}
+                selection={{ label: `Select ${f.file}`, checked, toggle: () => toggleFile(f) }}
+              >
+                <code>{escapeControl(f.file)}</code>
+                {f.feed && (
+                  <a className="text-link" {...go.link("feeds", f.feed)}>
+                    {escapeControl(f.feed)}
+                  </a>
+                )}
+                <div className="under">
+                  <State tone={st.tone}>{st.label}</State>
+                  {pendingItem && (
+                    <State tone={pendingItem.reopened ? "amber" : "blue"}>
+                      {pendingItem.reopened ? "Reopened" : "Pending review"}
+                    </State>
+                  )}
+                  <span>{fileFormatBadge(f)}</span>
+                </div>
+                {f.excluded && f.excluded_by.length > 0 && (
+                  <div className="under">
+                    {f.feed ? "Excluded from future selection by" : "Excluded by"}{" "}
+                    {f.excluded_by.map(escapeControl).join(", ")}
+                  </div>
+                )}
+              </RecordRow>
+            );
+          })}
+        </RecordTable>
         {listingQuery.isPending && <p className="log-empty">Loading files…</p>}
         {!listingQuery.isPending && items.length === 0 && (
           <p className="log-empty">No files discovered yet. Run Check now to fetch the listing.</p>
