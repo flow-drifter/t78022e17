@@ -196,12 +196,14 @@ function PageButtons({ noun, previous, next }: Readonly<{
   );
 }
 
-export function CursorPagination({ noun, stack, nextCursor, shown, pages, onChange }: Readonly<{
+export function CursorPagination({ noun, stack, nextCursor, shown, pages, disabled = false, onChange }: Readonly<{
   noun: string;
   stack: string[];
   nextCursor?: string | null;
   shown?: number;
   pages?: number;
+  /** Holds Next back, such as while the list is being read again. */
+  disabled?: boolean;
   onChange: (stack: string[]) => void;
 }>) {
   if (!stack.length && !nextCursor) return null;
@@ -218,7 +220,7 @@ export function CursorPagination({ noun, stack, nextCursor, shown, pages, onChan
       <PageButtons
         noun={noun}
         previous={stack.length ? () => onChange(stack.slice(0, -1)) : undefined}
-        next={nextCursor ? () => onChange([...stack, nextCursor]) : undefined}
+        next={nextCursor && !disabled ? () => onChange([...stack, nextCursor]) : undefined}
       />
     </footer>
   );

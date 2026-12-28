@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { Timer } from "lucide-react";
 import { errorMessage } from "@/api/errors";
-import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
 import { useAllowGrants, useGrantTempAllow, useRevokeTempAllow } from "@/api/queries/unifi";
 import type { AllowGrant, EdgeView, LogDetail } from "@/api/types";
@@ -27,6 +26,7 @@ import { Field } from "./field";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
+import { ProfileName } from "./profile-label";
 
 export const MIN_ALLOW_S = 60;
 export const DEFAULT_ALLOW_MAX_S = 24 * 3600;
@@ -441,7 +441,7 @@ export function RevokeTemporaryAllowAction({
   kind = "dns",
   clientLabel,
   pendingRequest,
-  profileLabel,
+  profile,
   expiresAt,
 }: Readonly<{
   edge: string;
@@ -455,7 +455,7 @@ export function RevokeTemporaryAllowAction({
   kind?: "dns" | "ip";
   clientLabel: string;
   pendingRequest: boolean;
-  profileLabel?: string | null;
+  profile?: string | null;
   expiresAt?: string | null;
 }>) {
   const { notify } = useLiveSession();
@@ -477,7 +477,7 @@ export function RevokeTemporaryAllowAction({
         gatewayName
       ),
     },
-    ...(profileLabel ? [{ label: "Profile", value: escapeControl(profileLabel) }] : []),
+    ...(profile ? [{ label: "Profile", value: <ProfileName id={profile} /> }] : []),
     { label: "Request", value: <code>{escapeControl(allowId)}</code> },
     ...(expiresAt ? [{ label: "Expires", value: timestamp(expiresAt) }] : []),
   ];
@@ -940,16 +940,11 @@ export function QueryGrantsSection({
 }>) {
   const qc = useQueryClient();
   const isBlock = detail.decision === "block";
-  const profilesQuery = useEntities("profiles", { enabled: isBlock });
   const grantsQuery = useAllowGrants({ edge: detail.edge, record: detail.id }, { enabled: isBlock });
 
   const matching = useMemo(
     () => (grantsQuery.data ?? []).filter((g) => g.edge === detail.edge && g.record === detail.id),
     [grantsQuery.data, detail.edge, detail.id],
-  );
-  const profileNames = useMemo(
-    () => new Map((profilesQuery.data ?? []).map((p) => [p.id, p.name || p.id])),
-    [profilesQuery.data],
   );
   const asOfMs = useGrantExpiryNow(matching, grantsQuery.dataUpdatedAt, () => {
     void grantsQuery.refetch();
@@ -1000,7 +995,6 @@ export function QueryGrantsSection({
       )}
       {matching.map((g) => {
         const status = describeGrantState(g, edgeOffline, asOfMs);
-        const profileLabel = g.profile ? profileNames.get(g.profile) ?? g.profile : null;
         const clientLabel = g.device || clientDisplay || g.source_addr;
         return (
           <TemporaryAllowCard
@@ -1012,7 +1006,7 @@ export function QueryGrantsSection({
             detail={status.detail}
             rows={[
               { label: "Device", value: escapeControl(g.device || g.source_addr) },
-              ...(profileLabel ? [{ label: "Profile", value: escapeControl(profileLabel) }] : []),
+              ...(g.profile ? [{ label: "Profile", value: <ProfileName id={g.profile} /> }] : []),
               { label: "Requested", value: timestamp(g.requested_at) },
               { label: "Expires", value: timestamp(status.effectiveExpiresAt) },
               ...(g.reported_at ? [{ label: "Reported", value: timestamp(g.reported_at) }] : []),
@@ -1030,7 +1024,7 @@ export function QueryGrantsSection({
                 subdomains={g.subdomains}
                 clientLabel={clientLabel}
                 pendingRequest={status.kind === "pending"}
-                profileLabel={profileLabel}
+                profile={g.profile}
                 expiresAt={status.effectiveExpiresAt}
               />
             )}

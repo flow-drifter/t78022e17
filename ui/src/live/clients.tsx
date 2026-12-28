@@ -90,7 +90,6 @@ import {
   matchesDeviceAllows,
   matchesDeviceGrant,
   mergeSeenDevices,
-  profileLabel,
   resolveClientLogFilter,
   unifiDeviceDestination,
   type ClientAllowCounts,
@@ -111,7 +110,7 @@ import {
 import { encodeNetworkKey } from "./network-model";
 import { LivePermanentRule } from "./permanent-rule";
 import { OverridesFilter } from "./overrides-filter";
-import { ProfileLabel, profileChoice } from "./profile-label";
+import { profileChoice, ProfileLabel, ProfileName, ProfileNames } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { ClientsLeftOutNote } from "./clients-left-out";
 import { PageReadGap, ReadErrorNote, useLastRead } from "./read-note";
@@ -183,14 +182,29 @@ function compactStateLabel(presence: "online" | "offline" | "observed"): string 
   return "Observed";
 }
 
+function EffectiveProfiles({
+  effective,
+  profiles,
+}: Readonly<{ effective: ClientRowContext["effective"]; profiles: readonly ProfileDef[] }>) {
+  if (effective.profileIds.length === 0) return effective.tableText;
+  return (
+    <>
+      <ProfileNames ids={effective.profileIds} profiles={profiles} />
+      {effective.namedOnly && " (named only)"}
+    </>
+  );
+}
+
 function ClientsTableRow({
   ctx,
+  profiles,
   selected,
   allowsCell,
   rowLink,
   selectRow,
 }: Readonly<{
   ctx: ClientRowContext;
+  profiles: readonly ProfileDef[];
   selected: boolean;
   allowsCell: ReactNode;
   rowLink: (id: string) => LinkProps;
@@ -219,7 +233,7 @@ function ClientsTableRow({
         {effective.hasGroupConflict ? (
           <State tone="amber">{effective.tableText}</State>
         ) : (
-          effective.tableText
+          <EffectiveProfiles effective={effective} profiles={profiles} />
         )}
       </td>
       <td className="col-secondary">
@@ -779,6 +793,7 @@ export function LiveClientsPage({
         <ClientsTableRow
           key={ctx.row.rowId}
           ctx={ctx}
+          profiles={profiles}
           selected={selectedId === ctx.row.rowId}
           allowsCell={formatClientRowAllows({
             allowsPending: allowsQuery.isPending,
@@ -841,7 +856,6 @@ function ActiveTempAllowCard({
   clientLabel,
   edgeLabel,
   controllerId,
-  profiles,
   flagged,
   onRevoke,
   go,
@@ -850,7 +864,6 @@ function ActiveTempAllowCard({
   clientLabel: string;
   edgeLabel: string;
   controllerId: string | null;
-  profiles: readonly ProfileDef[];
   flagged: ReadonlySet<string>;
   onRevoke: () => Promise<void>;
   go: Go;
@@ -884,7 +897,7 @@ function ActiveTempAllowCard({
         )
       }
       rows={[
-        ...(allow.profile ? [{ label: "Profile", value: profileLabel(profiles, allow.profile) }] : []),
+        ...(allow.profile ? [{ label: "Profile", value: <ProfileName id={allow.profile} /> }] : []),
         ...(allow.created_at ? [{ label: "Granted", value: timestamp(allow.created_at) }] : []),
         ...(allow.expires_at ? [{ label: "Expires", value: timestamp(allow.expires_at) }] : []),
       ]}
@@ -916,7 +929,7 @@ function ActiveTempAllowCard({
                 { label: "Client", value: clientLabel },
                 { label: "Target", value: <code>{displayTarget}</code> },
                 { label: "Scope", value: scopeLabel },
-                ...(allow.profile ? [{ label: "Profile", value: profileLabel(profiles, allow.profile) }] : []),
+                ...(allow.profile ? [{ label: "Profile", value: <ProfileName id={allow.profile} /> }] : []),
               ]}
             />
           </Action>
@@ -931,7 +944,6 @@ function GrantCard({
   status,
   clientLabel,
   edgeLabel,
-  profiles,
   flagged,
   onRevoke,
   go,
@@ -940,7 +952,6 @@ function GrantCard({
   status: ReturnType<typeof describeGrantState>;
   clientLabel: string;
   edgeLabel: string;
-  profiles: readonly ProfileDef[];
   flagged: ReadonlySet<string>;
   onRevoke: () => Promise<void>;
   go: Go;
@@ -956,7 +967,7 @@ function GrantCard({
       link={grantLink(grant, go)}
       detail={status.detail}
       rows={[
-        ...(grant.profile ? [{ label: "Profile", value: profileLabel(profiles, grant.profile) }] : []),
+        ...(grant.profile ? [{ label: "Profile", value: <ProfileName id={grant.profile} /> }] : []),
         { label: "Requested", value: timestamp(grant.requested_at) },
         { label: "Expires", value: timestamp(status.effectiveExpiresAt) },
         ...(grant.reported_at ? [{ label: "Reported", value: timestamp(grant.reported_at) }] : []),
@@ -981,7 +992,7 @@ function GrantCard({
               { label: "Client", value: clientLabel },
               { label: "Target", value: <code>{displayTarget}</code> },
               { label: "Scope", value: scopeText },
-              ...(grant.profile ? [{ label: "Profile", value: profileLabel(profiles, grant.profile) }] : []),
+              ...(grant.profile ? [{ label: "Profile", value: <ProfileName id={grant.profile} /> }] : []),
             ]}
           />
         </Action>
@@ -1021,7 +1032,6 @@ function AccessReadErrorNote({
 function ClientAllowsSection({
   row,
   edgeLabel,
-  profiles,
   allows,
   grants,
   asOfMs,
@@ -1032,7 +1042,6 @@ function ClientAllowsSection({
 }: Readonly<{
   row: CombinedClientRow;
   edgeLabel: string;
-  profiles: readonly ProfileDef[];
   allows: TempAllowView[];
   grants: AllowGrant[];
   asOfMs: number;
@@ -1110,7 +1119,6 @@ function ClientAllowsSection({
           clientLabel={clientLabel}
           edgeLabel={edgeLabel}
           controllerId={controllerId}
-          profiles={profiles}
           flagged={flagged}
           onRevoke={() => requestRevoke(a.edge, a.allow_id, false)}
           go={go}
@@ -1124,7 +1132,6 @@ function ClientAllowsSection({
           status={status}
           clientLabel={clientLabel}
           edgeLabel={edgeLabel}
-          profiles={profiles}
           flagged={flagged}
           onRevoke={() => requestRevoke(g.edge, g.id, status.kind === "pending")}
           go={go}
@@ -2144,7 +2151,6 @@ function ClientInspectorOverview({
       <ClientAllowsSection
         row={row}
         edgeLabel={edgeLabel}
-        profiles={profiles}
         allows={deviceAllows}
         grants={deviceGrants}
         asOfMs={asOfMs}

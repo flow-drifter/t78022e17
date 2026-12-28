@@ -65,6 +65,7 @@ import {
 } from "./query-inspector-evidence";
 import { ReadErrorNote } from "./read-note";
 import { LiveTemporaryAllow, QueryGrantsSection, type ExistingGrantFeedback } from "./temporary-allow";
+import { ProfileName } from "./profile-label";
 
 const OPERATIONS: Record<string, string> = {
   admission: "Admission and profile",
@@ -688,7 +689,7 @@ function buildQueryContextFacts(
     { label: "Gateway", value: escapeControl(edge?.name || detail.edge) },
     { label: "Listener", value: escapeControl(context.profile_selection.listener || detail.listener) },
     { label: "Protocol", value: protocolLabel(detail.proto) },
-    { label: "Profile", value: detail.profile ? escapeControl(detail.profile) : "None" },
+    { label: "Profile", value: detail.profile ? <ProfileName id={detail.profile} /> : "None" },
     { label: "Profile selection", value: selectionLabel },
     { label: "Source address", value: escapeControl(detail.source_addr) },
   ];

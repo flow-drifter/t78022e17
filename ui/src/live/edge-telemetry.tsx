@@ -1,6 +1,5 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useOpenAlerts } from "@/api/queries/alerts";
-import { useEntities } from "@/api/queries/entities";
 import { useMetricsRange } from "@/api/queries/metrics";
 import { useLogsPage, useLogTotals, type LogsScope, type LogTotalsView } from "@/api/queries/telemetry";
 import type { ChartLine, EdgeView, LogRecord, TopItem } from "@/api/types";
@@ -11,7 +10,6 @@ import {
   metricsRangeParams,
 } from "@/features/status/metrics";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
-import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { ChartBars, expiredChartPoints, type ChartPart, type ChartPoint } from "../../console/charts";
 import { DECISIONS } from "../../console/decisions";
@@ -27,6 +25,7 @@ import { ChartLoading, RecentQueriesLoading } from "./chart-loading";
 import { buildQueryWindowFilters } from "./queries";
 import { useLastRead } from "./read-note";
 import { PartialResultsNote, RangeErrorNote } from "./time-range";
+import { ProfileName } from "./profile-label";
 
 function recordLinePoints(
   line: ChartLine,
@@ -294,7 +293,6 @@ export function RecentQueries({
       <>
         <div className="status-queues">
           {records.map((rec) => {
-            const metaParts = [rec.qtype, rec.profile ? `profile ${escapeControl(rec.profile)}` : null].filter(Boolean);
             return (
               <LinkRow
                 key={rec.id}
@@ -307,8 +305,13 @@ export function RecentQueries({
                     <strong>{displayText(rec.qname, flagged)}</strong>
                     <br />
                     <small>
-                      {relativeTime(rec.ts)}
-                      {metaParts.length > 0 ? ` · ${metaParts.join(" · ")}` : ""}
+                      {relativeTime(rec.ts)} · {rec.qtype}
+                      {rec.profile && (
+                        <>
+                          {" · "}
+                          <ProfileName id={rec.profile} />
+                        </>
+                      )}
                     </small>
                   </span>
                 }
@@ -424,15 +427,6 @@ export function LiveEdgeActivity({
     keepPrevious,
   });
   const recentQueries = useRecentQueries(scopeFilter, range, selectedDecisions, queriesFilters);
-  const profilesQuery = useEntities("profiles");
-
-  const profileNames = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const p of profilesQuery.data ?? []) {
-      if (p.id) map.set(p.id, escapeControl(p.name || p.id));
-    }
-    return map;
-  }, [profilesQuery.data]);
 
   const { data: totals, error: totalsError } = useLastRead(totalsQuery, range, scopeFilter);
   const most = totals?.most ?? null;
@@ -533,7 +527,7 @@ export function LiveEdgeActivity({
               go={go}
               page="profiles"
               id={item.key}
-              label={profileNames.get(item.key) ?? escapeControl(item.key)}
+              label={<ProfileName id={item.key} />}
               meta={fmt(item.count)}
             />
           ))}

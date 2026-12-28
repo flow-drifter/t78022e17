@@ -35,7 +35,7 @@ import { Field } from "./field";
 import type { Rename } from "./inspector-shell";
 import { Loading } from "./loading";
 import { sameStringList } from "./helpers";
-import { profileChoice } from "./profile-label";
+import { profileChoice, ProfileName } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
@@ -1746,7 +1746,7 @@ function LeftBehindGroupRow({
         <span>
           <strong>{escapeControl(group.name)}</strong> ·{" "}
           {group.profile ? (
-            <State tone="gray">{escapeControl(group.profile)}</State>
+            <ProfileName id={group.profile} />
           ) : (
             <span>No profile</span>
           )}

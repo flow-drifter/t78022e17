@@ -132,6 +132,7 @@ import { PageReadGap, PageReadNote, ReadErrorNote, useAlreadyShown } from "./rea
 import { resolveVerifiedDeviceTarget } from "./unifi-identity";
 import { UnifiLeftBehindMemberships } from "./unifi-writes";
 import { mapWriteError } from "./write-feedback";
+import { ProfileName } from "./profile-label";
 
 const FALLBACK_EVIDENCE_KINDS = new Set([
   "category_blocked",
@@ -1837,7 +1838,7 @@ function buildSecurityAlertFacts(
   if (deviceMac) rows.push({ label: "Device MAC", value: escapeControl(deviceMac) });
   if (detail.device_id) rows.push({ label: "Controller device ID", value: escapeControl(detail.device_id) });
   if (sourceAddr) rows.push({ label: "Source address", value: escapeControl(sourceAddr) });
-  if (profileId) rows.push({ label: "Profile", value: escapeControl(profileId) });
+  if (profileId) rows.push({ label: "Profile", value: <ProfileName id={profileId} /> });
   if (detail.device_context) {
     rows.push({
       label: "Device context at first alert",
@@ -2471,7 +2472,7 @@ function BlockedNameReachedSection({ alert, flagged, go }: Readonly<{ alert: Ale
   ].map((field) => strField(d, field));
   const link = (page: "profiles" | "bundles", id: string) => (
     <a className="text-link" {...go.link(page, id)}>
-      {escapeControl(id)}
+      {page === "profiles" ? <ProfileName id={id} /> : escapeControl(id)}
     </a>
   );
   const rows: FactRow[] = [];

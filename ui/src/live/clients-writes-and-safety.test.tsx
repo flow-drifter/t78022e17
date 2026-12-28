@@ -438,9 +438,9 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     // and shows conflict without rendering "None" on refused named access.
     const namedView = renderLive("/clients/e1%7Cc-named");
     const namedRow = (await screen.findByRole("link", { name: "Named Only Tablet" })).closest("tr")!;
-    expect(within(namedRow).getByText("Kids (named only)")).toBeInTheDocument();
+    expect(within(namedRow).getByText("Kids").closest("td")).toHaveTextContent("Kids (named only)");
     const inheritRow = screen.getByRole("link", { name: "Living Room TV" }).closest("tr")!;
-    expect(within(inheritRow).getByText("Home, Work")).toBeInTheDocument();
+    for (const name of ["Home", "Work"]) expect(within(inheritRow).getByText(name)).toHaveClass("profile");
     const ov = await findPanel("Overview");
     expect(within(ov).getByText("Named DoH / DoT access only")).toBeInTheDocument();
     expect(within(ov).getByRole("link", { name: "Kids" })).toBeInTheDocument();

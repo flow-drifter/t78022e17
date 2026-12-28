@@ -807,6 +807,7 @@ input::placeholder {
   opacity: 1;
 }
 .filter-chips {
+  flex: none;
   max-height: 20dvh;
   overflow-y: auto;
   display: flex;
@@ -848,6 +849,8 @@ input::placeholder {
 }
 .filter-panel .segments {
   display: flex;
+  /* Long names or counts go to a second row instead of over the edge. */
+  flex-wrap: wrap;
   margin-bottom: 10px;
 }
 .filter-panel .segments button {
@@ -1231,6 +1234,16 @@ input::placeholder {
 a:hover .profile,
 .grid tbody tr:hover .row-link .profile {
   box-shadow: inset 0 0 0 1px var(--tone);
+}
+.profile-names {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+small .profile {
+  font-size: 11px;
+  padding-block: 0;
 }
 .state {
   font-size: 12px;
@@ -5631,7 +5644,7 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   display: block;
   flex: 0 1 auto;
 }
-.grid td.profile-assignments {
+.grid td:is(.profile-assignments, :has(> .profile-names)) {
   white-space: normal;
   text-wrap: balance;
 }

@@ -18,6 +18,7 @@ import {
   TemporaryAllowCard,
   type GrantStateDescription,
 } from "./temporary-allow";
+import { ProfileName } from "./profile-label";
 
 const MAX_VISIBLE_GRANTS = 50;
 
@@ -107,7 +108,7 @@ function ActiveAllowCard({
       rows={[
         { label: "Gateway", value: gatewayIdentity },
         { label: "Device", value: deviceIdentity },
-        ...(allow.profile ? [{ label: "Profile", value: escapeControl(allow.profile) }] : []),
+        ...(allow.profile ? [{ label: "Profile", value: <ProfileName id={allow.profile} /> }] : []),
         ...(allow.expires_at ? [{ label: "Expires", value: timestamp(allow.expires_at) }] : []),
       ]}
     >
@@ -123,7 +124,7 @@ function ActiveAllowCard({
           kind={allow.kind === "ip" ? "ip" : "dns"}
           clientLabel={deviceIdentity}
           pendingRequest={false}
-          profileLabel={allow.profile}
+          profile={allow.profile}
           expiresAt={allow.expires_at}
         />
       )}
@@ -179,7 +180,7 @@ function GrantCard({
           subdomains={grant.subdomains}
           clientLabel={deviceIdentity}
           pendingRequest={status.kind === "pending"}
-          profileLabel={grant.profile}
+          profile={grant.profile}
           expiresAt={status.effectiveExpiresAt}
         />
       )}

@@ -1,4 +1,4 @@
-import { Fragment, useMemo, type ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import type {
   BundleDef,
   EdgeView,
@@ -55,6 +55,7 @@ import {
 import type { Go } from "../../console/routes";
 import { ReadErrorNote } from "./read-note";
 import { formatAllowDurationCompact, longestAllowOptions, parseProfileTemporaryAllowPolicy } from "./temporary-allow";
+import { ProfileNames } from "./profile-label";
 
 export interface ResourceReadState {
   pending: boolean;
@@ -461,16 +462,12 @@ function renderSharedProfilesValue(
   profiles: readonly ProfileDef[],
   go: Go,
 ): ReactNode {
-  const profileNames = new Map(profiles.map((p) => [p.id ?? "", p.name || p.id || ""]));
   return (
-    <span>
-      {sharedIds.map((pid, idx) => (
-        <Fragment key={pid}>
-          {idx > 0 ? ", " : ""}
-          <a className="text-link" {...go.link("profiles", pid)}>
-            {escapeControl(profileNames.get(pid) || pid)}
-          </a>
-        </Fragment>
+    <span className="profile-names">
+      {sharedIds.map((pid) => (
+        <a key={pid} {...go.link("profiles", pid)}>
+          <ProfileNames ids={[pid]} profiles={profiles} />
+        </a>
       ))}
     </span>
   );
