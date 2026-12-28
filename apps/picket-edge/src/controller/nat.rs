@@ -115,6 +115,10 @@ pub type Stuck = BTreeMap<String, (Value, Value)>;
 /// stays recorded as long while the controller doesn't list it.
 pub const LOST_CREATE_S: i64 = 10 * 60;
 
+/// How long a recorded rule that an intent wants may be missing from the controller's lists before it is made
+/// again. If only the lists lacked it, there would be two; if it is gone, the network has no DNS meanwhile.
+pub const UNLISTED_S: i64 = 60;
+
 fn family_text(f: Family) -> &'static str {
     match f {
         Family::Ipv4 => "IPV4",
@@ -919,7 +923,7 @@ pub(super) fn renumbered<'a>(
 
 /// The state of the recorded rule `r`, which the controller doesn't list. One such list says nothing yet of a
 /// lost create, or of a rule without an intent: Core may still hold it, for a network that UniFi leaves out, or
-/// want it deleted once it is listed.
+/// want it deleted once it is listed. One that an intent wants is made again sooner.
 fn unlisted(
     ctx: &Context,
     intents: &[&NatIntent],
@@ -927,14 +931,14 @@ fn unlisted(
     marker: &str,
     r: &NatRule,
 ) -> RuleState {
-    let waiting = match r.rule_id {
+    let (waiting, wait_s) = match r.rule_id {
         _ if r.state == RuleState::Removed => return RuleState::Removed,
-        None => RuleState::Creating,
-        Some(_) if intents.iter().all(|i| i.key != r.key) => RuleState::Owned,
-        Some(_) => return RuleState::Removed,
+        None => (RuleState::Creating, LOST_CREATE_S),
+        Some(_) if intents.iter().all(|i| i.key != r.key) => (RuleState::Owned, LOST_CREATE_S),
+        Some(_) => (RuleState::Owned, UNLISTED_S),
     };
     let since = *absent.entry(marker.to_owned()).or_insert(ctx.boot);
-    if ctx.boot.saturating_sub(since) < LOST_CREATE_S {
+    if ctx.boot.saturating_sub(since) < wait_s {
         waiting
     } else {
         RuleState::Removed
@@ -1602,6 +1606,13 @@ async fn one(pass: &PassCtx<'_>, intent: &NatIntent, rules: &mut Vec<Rule>, out:
         return res;
     }
     res.drift = own.is_some();
+    let waits = |(m, r): (&String, &NatRule)| {
+        r.key == intent.key && r.state == RuleState::Owned && out.absent.contains_key(m)
+    };
+    if own.is_none() && out.rules.iter().any(waits) {
+        res.state = NatState::Accepted;
+        return res;
+    }
     if let Some((m, r)) = &own
         && let Some((kept, sent)) = pass.ctx.stuck.get(&r.id)
         && *kept == r.raw
