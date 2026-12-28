@@ -347,9 +347,9 @@ class Box:
                     del running[name]
                     over[name] = box
                     self.finish(by_id[name], box, over, todo, sampler)
-            # What the running steps have, and part of what they may still take: their peaks seldom meet. A machine
-            # with little RAM gets no such credit.
-            part = 1 if self.memory < 30 else 0.6
+            # What the running steps have, and part of what they may still take: their peaks seldom meet. Without much RAM
+            # there is no such credit: with 63 GB the build took up to 47 GB.
+            part = 1 if self.memory < 56 else 0.6
             in_use, waits = sum(max(sampler.now.get(n, 0) / 2**30, part * by_id[n].mem) for n in running), 0.0
             for s in sorted((s for s in todo if s.id not in over and s.id not in running), key=lambda s: -ahead[s.id]):
                 if bad := [d for d in s.deps if d in over and over[d]["result"] != "passed" and
