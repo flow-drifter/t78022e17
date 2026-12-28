@@ -1047,7 +1047,11 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     const graceInput = await screen.findByLabelText<HTMLInputElement>("Grace after DNS expiry (seconds)");
     const form = graceInput.closest("form")!;
     expect(graceInput.value).toBe("120");
-    expect(screen.getByRole("button", { name: "Overrides only (0)" })).toBeInTheDocument();
+    const help = screen.getByRole("button", { name: "Help for System overrides" });
+    fireEvent.click(help);
+    expect(await screen.findByText(/hides fields using Core defaults.*show all settings/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Overrides only (0)" })).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(help);
 
     // Blank, negative, out-of-range, and decimal inputs are rejected and never coerced to 0 or sent to Core.
     for (const invalid of ["", "-1", "86401", "12.5"]) {

@@ -75,31 +75,37 @@ export function SettingInput(props: ComponentProps<"input"> & { "aria-label": st
   );
 }
 
-export function SettingLabel({ label, help, htmlFor }: Readonly<{ label: string; help?: string; htmlFor?: string }>) {
+export function SettingHelp({ label, help }: Readonly<{ label: string; help: string }>) {
   const active = useShellOverlay();
   const [helpOpen, setHelpOpen] = useState(false);
   useEffect(() => {
     if (!active) setHelpOpen(false);
   }, [active]);
+  return (
+    <Popover.Root modal={false} open={active && helpOpen} onOpenChange={(next) => setHelpOpen(active && next)}>
+      <Popover.Trigger type="button" className="setting-help" aria-label={"Help for " + label} openOnHover closeDelay={100}>
+        <CircleQuestionMark size={14} aria-hidden />
+      </Popover.Trigger>
+      <Popover.Portal>
+        <Popover.Positioner className="floating" side="top" sideOffset={5} collisionPadding={10}>
+          <Popover.Popup className="popup setting-explanation">
+            <Popover.Title>{settingCaption(label).text}</Popover.Title>
+            <Popover.Description>{help}</Popover.Description>
+          </Popover.Popup>
+        </Popover.Positioner>
+      </Popover.Portal>
+    </Popover.Root>
+  );
+}
+
+export function SettingLabel({ label, help, htmlFor }: Readonly<{ label: string; help?: string; htmlFor?: string }>) {
   const { text } = settingCaption(label);
   const caption = htmlFor ? <label htmlFor={htmlFor}>{text}</label> : text;
   if (!help) return caption;
   return (
     <span className="setting-label">
       {caption}
-      <Popover.Root modal={false} open={active && helpOpen} onOpenChange={(next) => setHelpOpen(active && next)}>
-        <Popover.Trigger type="button" className="setting-help" aria-label={"Help for " + label} openOnHover closeDelay={100}>
-          <CircleQuestionMark size={14} aria-hidden />
-        </Popover.Trigger>
-        <Popover.Portal>
-          <Popover.Positioner className="floating" side="top" sideOffset={5} collisionPadding={10}>
-            <Popover.Popup className="popup setting-explanation">
-              <Popover.Title>{text}</Popover.Title>
-              <Popover.Description>{help}</Popover.Description>
-            </Popover.Popup>
-          </Popover.Positioner>
-        </Popover.Portal>
-      </Popover.Root>
+      <SettingHelp label={label} help={help} />
     </span>
   );
 }

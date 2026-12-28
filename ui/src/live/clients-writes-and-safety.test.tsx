@@ -454,7 +454,11 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     const inheritView = renderLive("/clients/e1%7Cc-inherit/settings");
     const settings = await findPanel("Settings");
     expect(await within(settings).findByText("Inherited from Main LAN")).toBeInTheDocument();
-    expect(within(settings).getByRole("button", { name: "Overrides only (0)" })).toBeInTheDocument();
+    const help = within(settings).getByRole("button", { name: "Help for Client profile overrides" });
+    fireEvent.click(help);
+    expect(await screen.findByText(/Each field counts once.*hides inherited fields/)).toBeInTheDocument();
+    expect(within(settings).getByRole("button", { name: "Overrides only (0)" })).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(help);
 
     // Add explicit additional profile (Kids) while keeping Network default (inherit).
     function toggleProfile(option: HTMLElement) {
