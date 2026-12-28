@@ -11485,12 +11485,19 @@
           "source_version": {
             "description": "Opaque token identifying the provider's source generation when this listing was read.\nPass as `source_version` to `/files/apply`, `/files/probe`, `/files`, or `/discoveries/review`.",
             "type": "string"
+          },
+          "total": {
+            "description": "Number of matching files and common prefixes before pagination.",
+            "format": "uint",
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
           "prefixes",
           "items",
-          "source_version"
+          "source_version",
+          "total"
         ],
         "type": "object"
       },

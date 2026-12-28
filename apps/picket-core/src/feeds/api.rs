@@ -2449,6 +2449,8 @@ pub struct ListingPage {
     /// Opaque token identifying the provider's source generation when this listing was read.
     /// Pass as `source_version` to `/files/apply`, `/files/probe`, `/files`, or `/discoveries/review`.
     pub source_version: String,
+    /// Number of matching files and common prefixes before pagination.
+    pub total: usize,
 }
 
 /// The longest `q` on a provider's listing: longer is refused (`400`, README §2 Untrusted input).
@@ -2589,6 +2591,7 @@ async fn provider_listing(
             .collect(),
         None => view.list(&prefix, delimiter),
     };
+    let total = entries.len();
     // Keys and entries go in as two zipped lists: a closure pairing them would make the
     // handler's future not `Send` for every lifetime, which axum needs.
     let keys: Vec<&str> = entries.iter().map(super::select::Entry::key).collect();
@@ -2633,6 +2636,7 @@ async fn provider_listing(
         next_cursor: page.next_cursor,
         listing: listing_summary,
         source_version: store::source_version_of(source_gen),
+        total,
     }))
 }
 
