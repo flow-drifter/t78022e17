@@ -21,6 +21,7 @@ import {
 import { escapeControl } from "@/lib/text";
 import { Action, Choice, type ChoiceOption, FactList, InlineEdit, Note, Section, SettingInput, SettingLabel, State } from "../../console/primitives";
 import { relativeTime } from "../../console/time";
+import { Loading } from "./loading";
 import { sameStringList } from "./helpers";
 import { profileChoice } from "./profile-label";
 import { useLiveSession } from "./provider";
@@ -872,7 +873,7 @@ function ClientNetworkInheritanceNote({
     );
   }
   if (context.loading) {
-    return <p>Loading inherited network profiles…</p>;
+    return <Loading layout="text">Loading inherited network profiles…</Loading>;
   }
   const defaultLabel = formatProfileDisplayName(profiles, context.defaultProfile);
   const additionalLabel =

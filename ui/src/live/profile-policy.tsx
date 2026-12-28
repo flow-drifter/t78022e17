@@ -12,6 +12,7 @@ import type {
   UpstreamDef,
   UpstreamGroupDef,
 } from "@/api/types";
+import { Loading } from "./loading";
 import { lookupProviderRouteProblem } from "./dns-groups";
 import { scopeRefusal } from "@/features/lookup-providers/policy";
 import {
@@ -75,7 +76,7 @@ export function ResourceReadNote({
 }>) {
   if (!status) return null;
   if (status.pending && !status.hasData) {
-    return <p>Loading {label}…</p>;
+    return <Loading layout="text">Loading {label}…</Loading>;
   }
   if (status.error && !status.hasData) {
     return (

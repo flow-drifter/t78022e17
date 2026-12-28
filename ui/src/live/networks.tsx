@@ -67,6 +67,7 @@ import {
 } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { Loading } from "./loading";
 import { liveListCount, shouldSelectLiveRow } from "./helpers";
 import { isIntentChangedError } from "./intent-conflict";
 import {
@@ -200,8 +201,8 @@ function tableProfileText(
   pending: boolean,
   error: boolean,
   hasData: boolean,
-): string {
-  if (pending && !hasData) return "Loading…";
+): ReactNode {
+  if (pending && !hasData) return <Loading layout="text">Loading…</Loading>;
   if (error && !hasData) return "Unavailable";
   return profileDisplayName(profiles, primary?.profile);
 }
@@ -452,7 +453,7 @@ export function LiveNetworksPage({
   ]);
 
   const initialLoading =
-    networksQuery.isPending && bindingsQuery.isPending && policiesQuery.isPending && allRows.length === 0;
+    allRows.length === 0 && (networksQuery.isPending || bindingsQuery.isPending || policiesQuery.isPending);
   const anyHardError = Boolean(networksQuery.error) && allRows.length === 0;
 
   return (
@@ -571,7 +572,7 @@ export function LiveNetworksPage({
             ))}
           </tbody>
         </table>
-        {initialLoading && <p className="log-empty">Loading networks…</p>}
+        {initialLoading && <Loading layout="list">Loading networks…</Loading>}
         {!initialLoading && !anyHardError && visible.length === 0 && (
           <p className="log-empty">
             {allRows.length === 0
@@ -1535,7 +1536,7 @@ function NetworkAssignmentEditor({
         {!upsertsBlocked && missingUpsert && (
           <p role="alert">Replace or remove missing profiles before previewing this assignment.</p>
         )}
-        {profilesStatus === "pending" && <p data-settings-loading="true">Loading profiles…</p>}
+        {profilesStatus === "pending" && <Loading layout="text" data-settings-loading="true">Loading profiles…</Loading>}
         <SavingFields saving={saveMutation.isPending}>
           <div className="field">
             Default profile
@@ -2015,7 +2016,7 @@ function GlobalFirewallGraceStatus({
   graceS: number | undefined;
   overridden: boolean;
 }>) {
-  if (pending && !hasData) return <p>Loading global firewall grace…</p>;
+  if (pending && !hasData) return <Loading layout="text">Loading global firewall grace…</Loading>;
   if (graceS === undefined) return null;
   return (
     <FactList
@@ -2311,7 +2312,7 @@ function NetworkRelatedSection({
         />
       )}
 
-      {assignedProfiles.length > 0 && profilesStatus === "pending" && <p>Loading profiles…</p>}
+      {assignedProfiles.length > 0 && profilesStatus === "pending" && <Loading layout="text">Loading profiles…</Loading>}
       {assignedProfiles.length > 0 && profilesStatus === "error" && profiles.length === 0 && <p>Profiles unavailable.</p>}
       {assignedProfiles.map((binding) => {
         const role = binding.additional ? "Additional profile" : "Default profile";
@@ -2414,7 +2415,7 @@ function NetworkInspectorIdentityState({
   }
   if (gatewayRemoved) return <State tone="amber">Gateway removed</State>;
   if (networkAbsent) return <State tone="amber">Not in current inventory</State>;
-  if (networksPending) return <State tone="gray">Loading inventory…</State>;
+  if (networksPending) return <Loading layout="text">Loading inventory…</Loading>;
   return <State tone="red">Inventory unavailable</State>;
 }
 
@@ -2424,7 +2425,7 @@ function formatDefaultProfileFact(
   statusBadge: { label: string; tone: string } | null,
   state: { pending: boolean; error: boolean; hasData: boolean },
 ): ReactNode {
-  if (state.pending) return "Loading…";
+  if (state.pending) return <Loading layout="text">Loading…</Loading>;
   if (state.error && !state.hasData) return "Unavailable";
   return (
     <>
@@ -2444,7 +2445,7 @@ function formatAdditionalProfilesFact(
   additional: readonly BindingView[],
   state: { pending: boolean; error: boolean; hasData: boolean },
 ): ReactNode {
-  if (state.pending) return "Loading…";
+  if (state.pending) return <Loading layout="text">Loading…</Loading>;
   if (state.error && !state.hasData) return "Unavailable";
   if (additional.length === 0) return "None";
   return additional
@@ -2460,7 +2461,7 @@ function formatPolicyFact(
   format: (policy: NetworkPolicy) => string,
   state: { pending: boolean; error: boolean; hasData: boolean },
 ): ReactNode {
-  if (state.pending) return "Loading…";
+  if (state.pending) return <Loading layout="text">Loading…</Loading>;
   if (state.error && !state.hasData) return "Unavailable";
   if (!policyRow) return "—";
   return (
@@ -2481,7 +2482,7 @@ function formatGraceFact(
   overridden: boolean,
   state: { pending: boolean; error: boolean; hasData: boolean },
 ): ReactNode {
-  if (state.pending) return "Loading…";
+  if (state.pending) return <Loading layout="text">Loading…</Loading>;
   if (state.error && !state.hasData) return "Unavailable";
   if (graceS === undefined) return "—";
   return (
@@ -2775,7 +2776,7 @@ function NetworkInspectorAssignmentPanel({
   if (bindingsQuery.status === "pending") {
     return (
       <Section title="Network profile assignment">
-        <p data-settings-loading="true">Loading network assignments…</p>
+        <Loading layout="fields" data-settings-loading="true">Loading network assignments…</Loading>
       </Section>
     );
   }
@@ -2799,7 +2800,7 @@ function NetworkInspectorAssignmentPanel({
   if (networksQuery.status === "pending") {
     return (
       <Section title="Network profile assignment">
-        <p data-settings-loading="true">Loading network inventory…</p>
+        <Loading layout="fields" data-settings-loading="true">Loading network inventory…</Loading>
       </Section>
     );
   }
@@ -2893,7 +2894,7 @@ function NetworkInspectorEmptyState({
     return (
       <NetworkInspectorFrame heading={title} dismiss={dismiss}>
         <div className="tab-body">
-          <p data-settings-loading="true">Loading network…</p>
+          <Loading data-settings-loading="true">Loading network…</Loading>
         </div>
       </NetworkInspectorFrame>
     );

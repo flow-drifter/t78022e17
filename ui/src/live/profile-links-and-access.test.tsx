@@ -561,7 +561,7 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     expect(await screen.findByText("Loading temporary access…")).toBeInTheDocument();
     expect(screen.queryByText("No active temporary allows or recent grants.")).not.toBeInTheDocument();
     const clientRow = screen.getByRole("link", { name: "Office Tablet" }).closest("tr")!;
-    expect(within(clientRow).getByText("…")).toBeInTheDocument();
+    expect(within(clientRow).getByText("Loading temporary access count…").closest("output")).toHaveClass("loading-text");
 
     // 2. Initial read fails: table cell says "Unknown" (distinct from "—") and inspector shows errors without empty copy.
     firstAllowsPage.resolve(true);

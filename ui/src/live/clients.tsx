@@ -70,6 +70,7 @@ import { fmt, lowerLabel, pages, type Go, type LinkProps, type LiveFilters, type
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
+import { Loading } from "./loading";
 import { ChartLoading } from "./chart-loading";
 import {
   buildClientInspectorNotices,
@@ -179,9 +180,9 @@ function formatClientRowAllows(opts: {
   const bothData = opts.allowsHasData && opts.grantsHasData;
   const anyPending = (opts.allowsPending && !opts.allowsHasData) || (opts.grantsPending && !opts.grantsHasData);
   const anyError = opts.allowsError || opts.grantsError;
-  if (!anyData && anyPending) return "…";
+  if (!anyData && anyPending) return <Loading layout="text">Loading temporary access count…</Loading>;
   if (!anyData && anyError) return "Unknown";
-  if (anyPending && opts.counts.total === 0) return "…";
+  if (anyPending && opts.counts.total === 0) return <Loading layout="text">Loading temporary access count…</Loading>;
   let tag = "";
   if (bothData && anyError) tag = " (stale)";
   else if (!bothData && (anyPending || anyError)) tag = " (partial)";
@@ -368,8 +369,8 @@ function ClientsTableEmptyNotice({
   emptyText: string | null;
 }>) {
   if (visibleCount > 0) return null;
-  if (anyInventoryPending) return <p className="log-empty">Loading client devices…</p>;
-  if (searchingOffPage) return <p className="log-empty">Searching client devices…</p>;
+  if (anyInventoryPending) return <Loading layout="list">Loading client devices…</Loading>;
+  if (searchingOffPage) return <Loading layout="list">Searching client devices…</Loading>;
   if (emptyText) return <p className="log-empty">{emptyText}</p>;
   return null;
 }
@@ -540,7 +541,7 @@ function ClientsPageAlerts({
       )}
       {seenPendingWithClients && !seenError && (
         <div className="log-gap">
-          <p className="log-empty">Loading observed DNS query activity…</p>
+          <Loading layout="text">Loading observed DNS query activity…</Loading>
         </div>
       )}
       {Boolean(seenError) && (
@@ -1194,7 +1195,7 @@ function ClientAllowsSection({
           </p>
         </Note>
       )}
-      {loadingText && <p>{loadingText}</p>}
+      {loadingText && <Loading layout={hasItems ? "text" : "panel"}>{loadingText}</Loading>}
       {!hasItems && allLoaded && !anyError && <p>No active temporary allows or recent grants.</p>}
       {!hasItems && allLoaded && anyStale && (
         <p>No active temporary allows or recent grants were listed in the last loaded results.</p>
@@ -1412,7 +1413,7 @@ function ObservedProtectionHistorySection({
       />
     );
   } else if (isPending && !protection) {
-    body = <p>Loading observed protection history…</p>;
+    body = <Loading>Loading observed protection history…</Loading>;
   } else if (!protection || protection.observed.length === 0) {
     body = <p>No historical protection records found in this time range.</p>;
   } else {
@@ -1870,7 +1871,7 @@ function ClientNotFoundPanel({
   );
   if (loading) {
     heading = "Client details";
-    body = <p data-settings-loading="true">Loading client…</p>;
+    body = <Loading data-settings-loading="true">Loading client…</Loading>;
   } else if (unifiDeviceMatch) {
     const dest = unifiDeviceDestination(unifiDeviceMatch, edges);
     const label = escapeControl(unifiDeviceMatch.name || unifiDeviceMatch.model || unifiDeviceMatch.mac || dest.id);

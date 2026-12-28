@@ -22,6 +22,7 @@ import { cleanLiveFilters, fmt, names, type Go, type LiveFilters } from "../../c
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
+import { Loading } from "./loading";
 import { ChartLoading, RecentQueriesLoading } from "./chart-loading";
 import { buildQueryWindowFilters } from "./queries";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
@@ -519,7 +520,7 @@ export function LiveEdgeActivity({
   if (edgesLoading && !edge) {
     return (
       <Section title="DNS activity" action={<small>{rangeLabel(range)}</small>}>
-        <p>Loading gateway details…</p>
+        <Loading>Loading gateway details…</Loading>
       </Section>
     );
   }

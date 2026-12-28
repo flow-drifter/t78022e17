@@ -12,6 +12,7 @@ import { displayText } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
 import { FactList, Note, Section, State, type FactRow } from "../../console/primitives";
 import { fmt } from "../../console/routes";
+import { Loading } from "./loading";
 import { strField } from "./helpers";
 
 const SUFFIXES_PAGE = 50;
@@ -96,7 +97,7 @@ function PublicSuffixMoreRules({
       {extra.map((r, i) => (
         <RuleEntry key={`${r.line ?? "none"}:${r.rule ?? "gone"}:${i}`} rule={r} index={i} flagged={flagged} />
       ))}
-      {rulesQuery.isPending && <small className="muted">Loading remaining rules…</small>}
+      {rulesQuery.isPending && <Loading layout="text">Loading remaining rules…</Loading>}
       {rulesQuery.error && (
         <Note
           severity="warning"
@@ -337,7 +338,7 @@ export function PublicSuffixGuardrail({
       </ul>
     );
   } else if (suffixesQuery.isPending) {
-    liveBody = <p>Loading current public suffixes…</p>;
+    liveBody = <Loading>Loading current public suffixes…</Loading>;
   } else if (!suffixesQuery.error) {
     liveBody = unscanned ? (
       <p>

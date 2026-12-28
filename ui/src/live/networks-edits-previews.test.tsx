@@ -156,6 +156,25 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     vi.restoreAllMocks();
   });
 
+  it("keeps network placeholders until all row sources have answered", async () => {
+    const bindings = deferred<unknown[]>();
+    mockApi(baseNetworkRoutes({
+      networks: () => [],
+      policies: () => [],
+      bindings: () => bindings.promise,
+    }));
+    const { qc } = renderLive("/networks");
+    await waitFor(() => {
+      expect(qc.getQueryData(["unifi", "networks", "all"])).toEqual([]);
+      expect(qc.getQueryData(["unifi", "network-policies", "all"])).toEqual([]);
+    });
+    expect(screen.getByText("Loading networks…").closest("output")).toHaveClass("loading-list");
+    expect(screen.queryByText(/No UniFi networks reported yet/)).not.toBeInTheDocument();
+    bindings.resolve([]);
+    expect(await screen.findByText(/No UniFi networks reported yet/)).toBeInTheDocument();
+    expect(screen.queryByText("Loading networks…")).not.toBeInTheDocument();
+  });
+
   it("keeps both drafts through failed refreshes and requires a fresh preview after retry (#1423)", async () => {
     const routes = baseNetworkRoutes({
       bindings: () => [makeBinding({ id: "b1", profile: "home" })],
@@ -1546,7 +1565,9 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
 
     renderLive("/networks/e1%3Alan/settings");
     // While bindings are pending, editor must show loading instead of an editable Unmanaged form.
-    expect(await screen.findByText("Loading network assignments…")).toBeInTheDocument();
+    const waiting = (await screen.findByText("Loading network assignments…")).closest("output");
+    expect(waiting).toHaveClass("loading-fields");
+    expect(waiting).toHaveAttribute("data-settings-loading", "true");
     expect(screen.queryByRole("button", { name: "Preview changes" })).not.toBeInTheDocument();
 
     // Resolve bindings with an orphaned additional binding and no primary.

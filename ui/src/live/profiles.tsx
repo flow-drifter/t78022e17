@@ -78,6 +78,7 @@ import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type Select
 import { useListPage } from "../../console/table";
 import { timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
+import { Loading } from "./loading";
 import { ChartLoading } from "./chart-loading";
 import { LiveDecisionSummary, LiveTopDomainsSection, scopedQueriesFilters } from "./edge-telemetry";
 import { shouldSelectLiveRow } from "./helpers";
@@ -290,16 +291,16 @@ function formatProfileRowQueries(
   hasData: boolean,
   truncatedTopProfiles: boolean,
   count: number | undefined,
-): string {
-  if (isPending) return "…";
+): ReactNode {
+  if (isPending) return <Loading layout="text">Loading query count…</Loading>;
   if (hasError && !hasData) return "—";
   if (count !== undefined) return fmt(count);
   return truncatedTopProfiles ? "—" : "0";
 }
 
-function formatOptionalMetric(value: number | undefined, isPending: boolean): string {
+function formatOptionalMetric(value: number | undefined, isPending: boolean): ReactNode {
   if (value !== undefined) return fmt(value);
-  return isPending ? "…" : "—";
+  return isPending ? <Loading layout="text">Loading query total…</Loading> : "—";
 }
 
 function formatBlockResponseSummary(br: ProfileValues["block_response"]): string {
@@ -317,8 +318,8 @@ function formatProfileRowAssignments(
   hasError: boolean,
   hasData: boolean,
   usage: ProfileUsage | undefined,
-): string {
-  if (isPending && !hasData) return "…";
+): ReactNode {
+  if (isPending && !hasData) return <Loading layout="text">Loading assignments…</Loading>;
   if (hasError && !hasData) return "Unknown";
   const netCount = usage?.bindings.length ?? 0;
   const memCount = usage?.members.length ?? 0;
@@ -339,9 +340,9 @@ function ProfilesTableRow({
 }: Readonly<{
   profile: ProfileDef;
   selected: boolean;
-  queryCount: string;
+  queryCount: ReactNode;
   groupLabel: string;
-  assignmentLabel: string;
+  assignmentLabel: ReactNode;
   rowLink: (id: string) => LinkProps;
   selectRow: (id: string) => void;
 }>) {
@@ -567,7 +568,7 @@ export function LiveProfilesPage({
             })}
           </tbody>
         </table>
-        {profilesQuery.isPending && <p className="log-empty">Loading profiles…</p>}
+        {profilesQuery.isPending && <Loading layout="list">Loading profiles…</Loading>}
         {!profilesQuery.isPending && !profilesQuery.error && visible.length === 0 && (
           <p className="log-empty">{emptyText}</p>
         )}
@@ -658,7 +659,7 @@ function ProfileAssignmentsPanel({
   if (isPending && !hasData) {
     return (
       <Section title="Assignments">
-        <p>Loading profile assignments…</p>
+        <Loading>Loading profile assignments…</Loading>
       </Section>
     );
   }
@@ -1778,9 +1779,9 @@ function ProfileEditorForm({
 function formatReachTotal(
   reach: { devices_total: number; complete: boolean } | undefined,
   isPending: boolean,
-): string {
+): ReactNode {
   if (reach) return `${fmt(reach.devices_total)}${reach.complete ? "" : "+"}`;
-  return isPending ? "…" : "—";
+  return isPending ? <Loading layout="text">Loading active device count…</Loading> : "—";
 }
 
 const REASON_DISAMBIGUATION: Record<string, string> = {
@@ -2079,7 +2080,7 @@ function ProfileSettingsTabContent({
   dismiss: () => void;
 }>) {
   if (resolvedQuery.isPending) {
-    return <p data-settings-loading="true">Loading profile settings…</p>;
+    return <Loading layout="fields" data-settings-loading="true">Loading profile settings…</Loading>;
   }
   if (resolvedQuery.error && !resolvedQuery.data) {
     return (
@@ -2148,7 +2149,7 @@ function ProfileForwardZonesSection({
       {zoneIds.map((zoneId) => {
         const zone = zoneById.get(zoneId);
         let label = escapeControl(zoneId);
-        let meta: ReactNode = zonesPending ? "Loading…" : "Forward zone";
+        let meta: ReactNode = zonesPending ? <Loading layout="text">Loading forward zone…</Loading> : "Forward zone";
         if (zone) {
           label = escapeControl(zone.zone || zoneId);
           const groupLabel = zone.group ? (groupNames.get(zone.group) ?? zone.group) : "—";
@@ -2205,7 +2206,7 @@ function ProfileLookupProvidersSection({
           <p>{errorMessage(lookupScopesCtx.error)}</p>
         </Note>
       )}
-      {lookupScopesCtx.isPending && !lookupScopesCtx.data && <p>Loading effective lookup scopes…</p>}
+      {lookupScopesCtx.isPending && !lookupScopesCtx.data && <Loading layout="text">Loading effective lookup scopes…</Loading>}
       {attachments.map((a, idx) => {
         const pid = a.provider ?? "";
         if (!pid) return null;
@@ -2748,7 +2749,7 @@ export function LiveProfileInspector({
         </div>
         <div className="panel-body">
           <div className="tab-body">
-            <p data-settings-loading="true">Loading profile…</p>
+            <Loading data-settings-loading="true">Loading profile…</Loading>
           </div>
         </div>
       </>

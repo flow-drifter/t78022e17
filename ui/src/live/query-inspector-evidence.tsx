@@ -24,6 +24,7 @@ import { escapeControl } from "@/lib/text";
 import { FactList, LinkRow, Note, Section, type FactRow } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
+import { Loading } from "./loading";
 import { resolveVerifiedDeviceTarget, unifiClientRowId } from "./unifi-identity";
 
 interface ParsedFwInfo {
@@ -547,7 +548,7 @@ function ExactDnssecBlock({
       </p>
     );
   }
-  if (evidence.exactPending) return <p>Checking exact DNSSEC validation result…</p>;
+  if (evidence.exactPending) return <Loading layout="text">Checking exact DNSSEC validation result…</Loading>;
   if (evidence.exactError) {
     return (
       <Note
@@ -589,7 +590,7 @@ function LatestDnssecBlock({
   evidence: QueryDnssecEvidence;
   flagged: ReadonlySet<string>;
 }>) {
-  if (evidence.latestPending) return <p>Checking latest DNSSEC validation for this name and type…</p>;
+  if (evidence.latestPending) return <Loading layout="text">Checking latest DNSSEC validation for this name and type…</Loading>;
   if (evidence.latestError) {
     return (
       <Note
@@ -826,7 +827,7 @@ function RelatedAlertStatus({
       </Note>
     );
   }
-  if (search.isPending || dnssec.latestPending || dnssec.exactPending) return <p>Checking related alerts…</p>;
+  if (search.isPending || dnssec.latestPending || dnssec.exactPending) return <Loading layout="text">Checking related alerts…</Loading>;
   if (dnssec.latestError || dnssec.exactError || hasLinks) return null;
   return <p>No related alerts verified.</p>;
 }
