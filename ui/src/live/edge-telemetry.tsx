@@ -402,7 +402,7 @@ export function LiveRecentQueriesSection({
     <Section
       title="Recent queries"
       action={
-        isPending ? <small role="status">Loading recent queries…</small> : onShowNewest && (
+        isPending ? <small><output>Loading recent queries…</output></small> : onShowNewest && (
           <button type="button" className="text-link" onClick={onShowNewest}>
             Show newest queries
           </button>
@@ -536,6 +536,9 @@ export function LiveEdgeActivity({
     );
   }
 
+  const labels = clientTraffic
+    ? { loading: "Loading client requests…", summary: "Client DNS requests" }
+    : { loading: "Loading gateway DNS activity…", summary: "Gateway DNS activity" };
   let activityBody: ReactNode;
   if (totalsQuery.error) {
     activityBody = (
@@ -546,16 +549,14 @@ export function LiveEdgeActivity({
         onResetRange={onRangeChange}
       />
     );
-  } else if (totalsQuery.isPending || !totals) {
-    activityBody = (
-      <ChartLoading message={clientTraffic ? "Loading client requests…" : "Loading gateway DNS activity…"} />
-    );
+  } else if (!totals) {
+    activityBody = <ChartLoading message={labels.loading} />;
   } else {
     activityBody = (
       <LiveDecisionSummary
         totals={totals}
         range={range}
-        summaryLabel={clientTraffic ? "Client DNS requests" : "Gateway DNS activity"}
+        summaryLabel={labels.summary}
         selectedDecisions={selectedDecisions}
         onSelectedChange={setSelectedDecisions}
       />
