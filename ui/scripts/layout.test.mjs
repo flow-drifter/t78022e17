@@ -2127,6 +2127,36 @@ test("inspector controls stand out against both settings cards and the bare pane
   }
 });
 
+test("Safety checks keep descriptions, overrides and controls separate on desktop and phone", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  const bundles = [{ id: "warn-common", name: "Common warninglist", purpose: "reference", feeds: [] }];
+  await installLiveCoreStub(page, { startSignedIn: true, fixtures: { bundles } });
+  await page.goto(liveURL + "/settings/safety");
+  const safety = page.locator("#settings-safety");
+  await safety.getByRole("combobox", { name: "Privacy reference bundles" }).click();
+  await page.getByRole("option", { name: "Common warninglist" }).click();
+  await page.keyboard.press("Escape");
+  await safety.getByRole("switch", { name: "Warn when a feed blocks a major site" }).click();
+  await page.evaluate(() => document.fonts.ready);
+
+  for (const width of [1620, 320]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert.ok(await safety.locator("form").evaluate((el) => el.scrollWidth <= el.clientWidth));
+    for (const label of ["Privacy", "Major sites"]) {
+      const row = safety.getByRole("group", { name: label + " · Overridden" });
+      const description = await row.locator(".field-description").boundingBox();
+      const status = await row.getByText("Overridden").boundingBox();
+      const control = await row.getByRole(label === "Privacy" ? "combobox" : "switch").boundingBox();
+      const reset = await row.getByRole("button", { name: "Reset " + label + " to default" }).boundingBox();
+      assert.equal(description.x, status.x);
+      assert.ok(description.y + description.height <= status.y);
+      assert.ok(control.x >= status.x + status.width || control.y >= status.y + status.height);
+      assert.ok(reset.x >= control.x + control.width || reset.y + reset.height <= control.y);
+    }
+  }
+});
+
 test("profile limit notices span the inspector field below the switch and reset button", async (t) => {
   const { profiles } = buildDefaultLiveFixtures(true);
   profiles[0].temporary_allows = { self_service: true, ips: false, max_duration: "1h" };

@@ -950,8 +950,11 @@ describe("live #1001, #1002, and #1003 console flows", () => {
 
     renderLive("/settings");
     expect(await screen.findByText("Safety check incomplete for warn-common")).toBeInTheDocument();
-    const privacyBox = await screen.findByLabelText("Privacy: Common warninglist");
-    fireEvent.click(privacyBox);
+    fireEvent.click(await screen.findByRole("combobox", { name: "Privacy reference bundles" }));
+    const warninglist = await screen.findByRole("option", { name: "Common warninglist" });
+    fireEvent.pointerDown(warninglist);
+    fireEvent.click(warninglist);
+    fireEvent.keyDown(warninglist, { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
 
     await waitFor(() => {
@@ -961,7 +964,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
       });
     });
 
-    fireEvent.click(await screen.findByLabelText("Warn when a feed blocks a major site"));
+    fireEvent.click(await screen.findByRole("switch", { name: "Warn when a feed blocks a major site" }));
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => {
       const puts = api.calls.filter((c) => c.method === "PUT" && c.path === "/settings");

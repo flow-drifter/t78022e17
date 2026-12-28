@@ -19,7 +19,7 @@ import {
   SAFETY_FINDING,
 } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { FactList, InheritedField, InlineEdit, LinkRow, Note, Section, State } from "../../console/primitives";
+import { Choice, FactList, InheritedField, InlineEdit, LinkRow, Note, Section, State, Toggle } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { relativeTime } from "../../console/time";
 import { SettingsConflictBanner, useSettingsConflictReload } from "./administration";
@@ -96,14 +96,14 @@ function categoryBaselineLabel(cat: SafetyCategory, references: readonly BundleD
     .join(", ");
 }
 
-function referenceOptionsFor(references: readonly BundleDef[], selected: readonly string[]): Array<{ id: string; label: string }> {
+function referenceOptionsFor(references: readonly BundleDef[], selected: readonly string[]) {
   const out = references
     .filter((ref): ref is BundleDef & { id: string } => Boolean(ref.id))
-    .map((ref) => ({ id: ref.id, label: escapeControl(ref.name || ref.id) }));
-  const seen = new Set(out.map((o) => o.id));
+    .map((ref) => ({ value: ref.id, label: escapeControl(ref.name || ref.id) }));
+  const seen = new Set(out.map((o) => o.value));
   for (const id of selected) {
     if (!seen.has(id)) {
-      out.push({ id, label: escapeControl(id) });
+      out.push({ value: id, label: escapeControl(id) });
       seen.add(id);
     }
   }
@@ -122,7 +122,7 @@ function CategoryReferenceSelector({
   disabled,
   fieldError,
   onReset,
-  onToggle,
+  onChange,
 }: Readonly<{
   category: SafetyCategory;
   references: readonly BundleDef[];
@@ -135,7 +135,7 @@ function CategoryReferenceSelector({
   disabled?: boolean;
   fieldError?: string;
   onReset?: () => void;
-  onToggle: (bundleId: string) => void;
+  onChange: (ids: string[]) => void;
 }>) {
   const label = CATEGORY[category]?.label ?? category;
   const options = referenceOptionsFor(references, selected);
@@ -149,34 +149,26 @@ function CategoryReferenceSelector({
   return (
     <div>
       <InheritedField
+        inline
         label={label}
         description={CATEGORY[category]?.help}
         baseline={baseline}
         reset={canReset ? onReset : undefined}
       >
-        {isReset && <small className="muted">Resetting to Picket default ({baseline})</small>}
         {options.length === 0 ? (
           emptyBody
         ) : (
-          <div className="chips">
-            {options.map((opt) => {
-              const checked = selected.includes(opt.id);
-              return (
-                <label key={opt.id} className="row">
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    disabled={disabled}
-                    data-unsaved={isDirty ? "true" : undefined}
-                    onChange={() => onToggle(opt.id)}
-                    aria-label={`${label}: ${opt.label}`}
-                  />
-                  <span>{opt.label}</span>
-                </label>
-              );
-            })}
-          </div>
+          <Choice
+            multiple
+            label={label + " reference bundles"}
+            options={options}
+            value={selected}
+            edited={isDirty}
+            disabled={disabled}
+            onChange={onChange}
+          />
         )}
+        {isReset && <small className="muted">Resetting to Picket default ({baseline})</small>}
       </InheritedField>
       {fieldError && (
         <span className="field-error" role="alert">
@@ -400,14 +392,6 @@ export function LiveSafetySettingsSection({
     putDraft(next);
   }
 
-  function toggleRef(cat: SafetyCategory, refId: string) {
-    const cur = currentFor(cat);
-    const next = cur.includes(refId)
-      ? cur.filter((x) => x !== refId)
-      : [...cur, refId].toSorted((x, y) => x.localeCompare(y));
-    updateCategoryDraft(cat, next);
-  }
-
   function resetCategory(cat: SafetyCategory) {
     const key = `safety_checks.${cat}`;
     updateCategoryDraft(cat, stored.has(key) ? null : undefined);
@@ -456,7 +440,6 @@ export function LiveSafetySettingsSection({
   return (
     <section
       id="settings-safety"
-      className="live-card"
       data-settings-loading={settingsQuery.isPending || bundlesQuery.isPending ? "true" : undefined}
     >
       <h2>
@@ -494,8 +477,7 @@ export function LiveSafetySettingsSection({
       <InlineEdit
         dirty={dirty}
         error={saveError}
-        submitDisabled={!hasSettings}
-        saving={saveSettings.isPending || conflictReload.reloading}
+        saving={!hasSettings || saveSettings.isPending || conflictReload.reloading}
         cancel={resetAllDraft}
         apply={() => save(false)}
         footerNote={
@@ -529,30 +511,29 @@ export function LiveSafetySettingsSection({
               disabled={!hasSettings}
               fieldError={fieldErrors[`safety_checks.${cat}`]}
               onReset={() => resetCategory(cat)}
-              onToggle={(refId) => toggleRef(cat, refId)}
+              onChange={(ids) => updateCategoryDraft(cat, ids.toSorted((x, y) => x.localeCompare(y)))}
             />
           );
         })}
         {majorVisible && (
           <InheritedField
+            inline
             label="Major sites"
-            description="Raise an alert when a feed of a block bundle blocks a site much of the web needs, such as google.com, or what loads from below gstatic.com, by a name, a wildcard or a regex. It changes no answer."
+            description="Warn when a feed in a block bundle blocks a major site or a domain many sites rely on. This check does not change DNS answers."
+            help="Checks names, wildcards and regular expressions for matches such as google.com and subdomains of gstatic.com."
             baseline="On"
             reset={
               draft.major_sites !== null && (stored.has(MAJOR_SITES) || majorDirty) ? () => updateMajorSites(null) : undefined
             }
           >
+            <Toggle
+              inline
+              label="Warn when a feed blocks a major site"
+              value={majorOn}
+              edited={majorDirty}
+              onChange={updateMajorSites}
+            />
             {draft.major_sites === null && <small className="muted">Resetting to Picket default (On)</small>}
-            <label className="row">
-              <input
-                type="checkbox"
-                checked={majorOn}
-                disabled={!hasSettings}
-                data-unsaved={majorDirty ? "true" : undefined}
-                onChange={() => updateMajorSites(!majorOn)}
-              />
-              <span>Warn when a feed blocks a major site</span>
-            </label>
             {fieldErrors[MAJOR_SITES] && (
               <span className="field-error" role="alert">
                 {fieldErrors[MAJOR_SITES]}
