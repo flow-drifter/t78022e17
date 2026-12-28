@@ -1275,18 +1275,10 @@ async fn assign(inst: &Instance) -> Result<()> {
             || async { read().await.is_some() },
         )
         .await?;
-        // A save sends back the token of the preview of the same change.
+        // The network has no assignment yet, so there is none to start from.
         let change = json!({"upsert": [{"edge": e.id, "generation": controller["generation"],
-                "object": c["network"], "profile": "default"}]});
-        let preview = a.send(reqwest::Method::POST, "/unifi/preview", &change).await?;
-        let token = preview["edges"][0]["token"]
-            .as_str()
-            .context("the preview gives no token")?;
-        a.send(
-            reqwest::Method::POST,
-            &format!("/unifi/bindings?token={token}"),
-            &change,
-        )
+                "object": c["network"], "profile": "default"}], "base": {}});
+        a.send(reqwest::Method::POST, "/unifi/bindings", &change)
         .await?;
     }
     Ok(())

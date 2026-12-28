@@ -194,8 +194,9 @@ export function useUnifiNetworks(edge?: string, opts: { refetchInterval?: number
   });
 }
 
-export function useUnifiDevices(edge?: string) {
+export function useUnifiDevices(edge?: string, opts: { enabled?: boolean } = {}) {
   return useQuery({
+    enabled: opts.enabled ?? true,
     queryKey: ["unifi", "devices", edge ?? "all"] as const,
     queryFn: ({ signal }) =>
       unwrap(client.GET("/api/ui/v1/unifi/devices", { params: { query: edge ? { edge } : {} }, signal })),

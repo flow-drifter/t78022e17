@@ -427,14 +427,7 @@ function SelfTestSection({
       {configuredName ? (
         <FactList rows={buildSelfTestRows(configuredName, configured, latest)} />
       ) : (
-        <p>No self-test configured for {escapeControl(providerId)}. Configure a test domain in Settings to enable live tests.</p>
-      )}
-      {configuredName && (
-        <QuickActions>
-          <button type="button" className="action secondary" disabled={testing} onClick={onTest}>
-            <FlaskConical size={14} /> {testing ? "Testing…" : "Test now"}
-          </button>
-        </QuickActions>
+        <p>No self-test configured for {escapeControl(providerId)}. Set a test domain in Settings to use one.</p>
       )}
       {testError && (
         <Note
@@ -520,7 +513,6 @@ function allTargetReceiptBanner(
 }
 
 function CacheFlushSection({
-  providerName,
   status,
   edges,
   edgesLoaded,
@@ -529,7 +521,6 @@ function CacheFlushSection({
   flushing,
   onFlush,
 }: Readonly<{
-  providerName: string;
   status: LookupProviderStatus;
   edges: readonly EdgeView[];
   edgesLoaded: boolean;
@@ -565,20 +556,6 @@ function CacheFlushSection({
   return (
     <Section title="Verdict cache & clearing">
       <FactList rows={facts} />
-      <QuickActions>
-        <Action
-          label={flushing ? "Clearing…" : "Clear cache"}
-          title={`Clear all cached verdicts for ${escapeControl(providerName)}?`}
-          submit="Clear all caches"
-          icon={<Eraser size={14} />}
-          apply={onFlush}
-        >
-          <p>
-            Clear cached verdicts for <strong>{escapeControl(providerName)}</strong> on <strong>Picket Core</strong>{" "}
-            and advance the cache generation across all gateways running this provider.
-          </p>
-        </Action>
-      </QuickActions>
       {flushError && (
         <Note
           severity="warning"
@@ -1106,7 +1083,8 @@ function NewLookupProviderDialog({
   const saveProvider = useSaveEntity("lookup-providers");
   const preview = useDebouncedLookupPreview();
   const [generatedId, setGeneratedId] = useState<string>(() => generateEntityId());
-  const [draft, setDraft] = useState<LookupIntentDraft>(() => emptyLookupIntent("dns"));
+  const [initial, setInitial] = useState<LookupIntentDraft>(() => emptyLookupIntent("dns"));
+  const [draft, setDraft] = useState(initial);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [error, setError] = useState("");
   const effective = asRecord(preview.view?.effective);
@@ -1114,21 +1092,16 @@ function NewLookupProviderDialog({
   const defaultsReady = preview.status === "ready";
   const dnsPresets = modules.find((m) => m.id === "dns")?.presets ?? [];
 
-  const wasOpenRef = useRef(false);
-  useEffect(() => {
-    if (open && !wasOpenRef.current) {
-      const starter = emptyLookupIntent("dns");
-      preview.schedule(starter.module, buildLookupPayload(generatedId, { ...starter, name: "New lookup" }));
-    }
-    wasOpenRef.current = open;
-  }, [open, preview, generatedId]);
-
   function resetForm() {
-    preview.cancel(true);
-    setGeneratedId(generateEntityId());
-    setDraft(emptyLookupIntent("dns"));
+    const starter = emptyLookupIntent("dns");
+    const id = generateEntityId();
+    setGeneratedId(id);
+    setDraft(starter);
+    setInitial(starter);
     setFieldErrors({});
     setError("");
+    preview.cancel(true);
+    preview.schedule(starter.module, buildLookupPayload(id, { ...starter, name: "New lookup" }));
   }
 
   function clearErrors() {
@@ -1181,7 +1154,6 @@ function NewLookupProviderDialog({
     try {
       await saveProvider.mutateAsync({ body: buildLookupPayload(createdId, draft) });
       notify("Lookup provider created");
-      resetForm();
       onCreated(createdId);
       onClose();
     } catch (err) {
@@ -1196,16 +1168,14 @@ function NewLookupProviderDialog({
     <CreatePanel
       open={open}
       title="New lookup provider"
-      onClose={() => {
-        resetForm();
-        onClose();
-      }}
+      onOpen={resetForm}
+      onClose={onClose}
     >
       {(close) => (
         <InlineEdit
           noValidate
           dirty
-          unsaved={draft.name !== "" || draft.preset !== null || Object.keys(draft.stored).length > 0}
+          unsaved={!sameJson(draft, initial)}
           errorTitle="Could not create lookup provider"
           submit="Create provider"
           saving={saveProvider.isPending}
@@ -1670,6 +1640,29 @@ export function LiveLookupInspector({
         {status && (
           <>
             <LookupAlertBanner status={status} go={go} />
+            <QuickActions>
+              {asString(asRecord(status.self_test).name) ? (
+                <button type="button" className="action secondary" disabled={testMutation.isPending} onClick={() => void handleTestNow()}>
+                  <FlaskConical size={14} /> {testMutation.isPending ? "Testing…" : "Test now"}
+                </button>
+              ) : (
+                <UnavailableAction reason="Set a test domain in Settings first.">
+                  <FlaskConical size={14} /> Test now
+                </UnavailableAction>
+              )}
+              <Action
+                label={flushMutation.isPending ? "Clearing…" : "Clear cache"}
+                title={`Clear all cached verdicts for ${escapeControl(provider.name || providerId)}?`}
+                submit="Clear all caches"
+                icon={<Eraser size={14} />}
+                apply={handleFlushAll}
+              >
+                <p>
+                  Clear cached verdicts for <strong>{escapeControl(provider.name || providerId)}</strong> on{" "}
+                  <strong>Picket Core</strong> and advance the cache generation across all gateways running this provider.
+                </p>
+              </Action>
+            </QuickActions>
             <SelfTestSection
               providerId={providerId}
               status={status}
@@ -1680,7 +1673,6 @@ export function LiveLookupInspector({
               onTest={() => void handleTestNow()}
             />
             <CacheFlushSection
-              providerName={provider.name || providerId}
               status={status}
               edges={edges}
               edgesLoaded={edgesLoaded}

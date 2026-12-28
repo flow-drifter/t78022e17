@@ -94,7 +94,7 @@ These rows include completed examples and the production checks that remain.
 
 ### Integration checks for the offline examples
 
-- Keep Networks → Settings scoped to one network on one gateway. Affected devices previews that assignment only. Bulk edits and multi-gateway previews are out of scope. Use the gateway’s preview token in place of `read_id` and refresh a stale preview before saving.
+- Keep Networks → Settings scoped to one network on one gateway. Bulk edits are out of scope. A save sends the bindings it started from, and is refused when they changed.
 
 - Show a failed redirect cleanup on the affected gateway even after the network disappears. Keep the last confirmed client assignment until the gateway acknowledges a change. Obtain pending and refused grant states from the gateway.
 - Use provider pause and retry times per sender. Keep cached responses and failed requests separate. Only count recorded cache decisions in the hit rate.

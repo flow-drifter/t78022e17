@@ -1278,6 +1278,12 @@ function ControllerSummaryUnavailable({
   );
 }
 
+function controllerState(attention: boolean, status: UnifiEdgeStatus | undefined, pending: boolean): ReactNode {
+  if (attention) return <State tone="amber">Attention</State>;
+  if (pending) return <Loading layout="text">Loading UniFi controller status…</Loading>;
+  return status ? <State tone="green">Connected</State> : <State>Not reported yet</State>;
+}
+
 function EdgeControllerSummarySection({
   unifiStatus,
   controller,
@@ -1313,7 +1319,7 @@ function EdgeControllerSummarySection({
   return (
     <StateRow
       title="UniFi controller"
-      state={<State tone={attention ? "amber" : "green"}>{attention ? "Attention" : "Connected"}</State>}
+      state={controllerState(attention, unifiStatus, unifiStatusQuery.isPending)}
       open={attention}
     >
       {ctlError && (

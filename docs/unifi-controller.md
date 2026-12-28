@@ -61,8 +61,8 @@ far as it can and warns: Core raises `edge_firmware_unsupported` or `unifi_versi
    last complete read, and that there is no warning about a failed read or unavailable capabilities.
    Expect DNS to be refused until a valid assignment grants access. Plan this change with local
    management access available.
-6. In **Networks**, select the edge, assign an ordinary DNS profile and
-   preview the effect before saving. Add named profiles only where needed.
+6. In **Networks**, select the network, assign an ordinary DNS profile and
+   save it. Add named profiles only where needed.
    As soon as the edge connects with write authority, Picket arms zone-wide UniFi firewall policies
    blocking direct Gateway `:53`, external `:53`/`:853`, and DPI DoH/DoT across every non-Gateway,
    non-External zone (`docs/unifi-dns-redirection.md`). Unassigned networks therefore fail closed
@@ -157,7 +157,7 @@ Picket discards the old generation's snapshot and reads and refuses any read
 or write made under it. Network bindings remain but grant nothing until you confirm
 each one against the new console's snapshot, even when its object IDs match
 the old ones. Picket's groups and tags need no confirmation: those on the new
-console apply by their names, and Picket creates the missing ones. In **Networks**, check the edge, object ID and previous name. Preview the assignment and save it to confirm. For networks,
+console apply by their names, and Picket creates the missing ones. In **Networks**, check the edge, object ID and previous name. Save the assignment to confirm it. For networks,
 confirm the ordinary profile before reviewing each additional named profile.
 Remove obsolete assignments in **Inactive network assignments**, on the
 network's Settings tab. Until each is confirmed or removed, the alert `unifi_profiles_lost` names the networks that
@@ -329,13 +329,12 @@ the payload and schedules an authenticated API read. A 202 response means
 the hint was accepted. A 429 response means the rate limit was reached.
 Neither response changes membership or confirms policy activation.
 
-## Preview and replay
+## Changes and replay
 
-Use **Networks** to preview a change against the controller’s reported
-memberships. When using the API, send the `token` of the edge's preview as a
-query parameter when creating, updating or removing a binding. If the inventory
-changes, preview again before saving. A removal with no current snapshot of
-the edge's controller needs the preview's `token` too.
+When using the API to create, update or remove a binding, send as `base` the
+network's bindings that the change started from, each `id` with its `profile`
+(`{}` for a network without any). Core refuses the change with `intent_changed`
+when they are others by now: read them again before saving.
 
 A query preview with a source address alone cannot prove
 which interface or device sent a request. It then reports

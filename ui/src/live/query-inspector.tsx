@@ -64,6 +64,7 @@ import {
   useQueryDnssecEvidence,
   verifyAssociatedAlerts,
 } from "./query-inspector-evidence";
+import { Loading } from "./loading";
 import { ReadErrorNote } from "./read-note";
 import { LiveTemporaryAllow, QueryGrantsSection, type ExistingGrantFeedback } from "./temporary-allow";
 import { ProfileName } from "./profile-label";
@@ -608,7 +609,7 @@ function BundleHeadExplain({
           <SearchCheck size={15} /> Check this bundle again
         </button>
       </div>
-      {mode !== "idle" && explainQuery.isPending && <p>Checking bundle {escapeControl(bundleId)}…</p>}
+      {mode !== "idle" && explainQuery.isPending && <Loading>Checking bundle {escapeControl(bundleId)}…</Loading>}
       {mode !== "idle" && gone && (
         <Note severity="warning" title="Historical bundle version no longer retained">
           <p>

@@ -23,6 +23,7 @@ import { escapeControl } from "@/lib/text";
 import { Choice, FactList, Note, PanelAction, UnavailableAction } from "../../console/primitives";
 import { timestamp } from "../../console/time";
 import { sameStringList } from "./helpers";
+import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
@@ -590,7 +591,7 @@ function CancelledAllowNotice({
   exists: boolean;
   flagged: ReadonlySet<string> | undefined;
 }>) {
-  if (state.checking) return <p>Checking whether another rule cancels this one…</p>;
+  if (state.checking) return <Loading layout="text">Checking whether another rule cancels this one…</Loading>;
   if (state.error) {
     return (
       <Note severity="warning" title="Could not check whether another rule cancels this one">

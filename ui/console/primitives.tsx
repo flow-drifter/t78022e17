@@ -1199,7 +1199,8 @@ export function SavingFields({
     const active = document.activeElement;
     if (saving) {
       const scope = ref.current?.form ?? ref.current;
-      if (!(active instanceof HTMLElement) || !scope?.contains(active)) return;
+      const within = scope?.contains(active) || (active instanceof HTMLButtonElement && active.form && active.form === scope);
+      if (!(active instanceof HTMLElement) || !within) return;
       const text = active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement ? active : null;
       const start = text?.selectionStart ?? null;
       kept.current = {
@@ -1287,7 +1288,7 @@ function InlineEditFooter({
   submit: string;
 }>) {
   return (
-    <div className="inline-footer">
+    <div className="inline-footer" role={title ? "group" : undefined} aria-label={title}>
       {footerNote}
       {shownError && (
         <div role="alert">
@@ -1398,10 +1399,6 @@ export type PanelLauncher = {
   returnFocus: React.RefObject<HTMLButtonElement | null>;
 };
 
-/**
- * Inspector-style overlay dialog for actions with configuration inputs. Awaits async `apply`
- * handlers and keeps the panel open when an error is thrown so `InlineEdit` renders the message.
- */
 /** A panel that opens at an address of its own. */
 export interface PanelRoute {
   open: boolean;
@@ -1446,6 +1443,10 @@ function PanelTrigger({ label, icon, hint, link, className, suspended, unsaved }
   );
 }
 
+/**
+ * Inspector-style overlay dialog for actions with configuration inputs. Awaits async `apply`
+ * handlers and keeps the panel open when an error is thrown so `InlineEdit` renders the message.
+ */
 export function PanelAction({
   label,
   hint,

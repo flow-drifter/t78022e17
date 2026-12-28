@@ -15,6 +15,7 @@ import { pemProblem } from "@/lib/pem";
 import { secretNameOf, secretReference } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
 import {
+  ActionHint,
   Choice,
   FactList,
   Identity,
@@ -1010,7 +1011,7 @@ function ProxyProbeResults({ result }: Readonly<{ result: ProxyTestResult }>) {
   );
 }
 
-function ProxyReachabilityTestSection({ proxyId }: Readonly<{ proxyId: string }>) {
+function ProxyReachabilityTest({ proxyId }: Readonly<{ proxyId: string }>) {
   const testProxy = useTestProxy();
   const mountedRef = useRef(true);
   const [probeResult, setProbeResult] = useState<ProxyTestResult | null>(null);
@@ -1036,25 +1037,25 @@ function ProxyReachabilityTestSection({ proxyId }: Readonly<{ proxyId: string }>
   }
 
   return (
-    <Section title="Reachability test">
-      <p>Probes connectivity to the proxy from Picket Core and every registered gateway.</p>
+    <>
       <QuickActions>
-        <button
-          type="button"
-          className="action secondary"
-          disabled={testProxy.isPending}
-          onClick={() => void runTest()}
-        >
-          <FlaskConical size={14} /> {testProxy.isPending ? "Testing…" : "Test reachability"}
-        </button>
+        <ActionHint hint="Checks from Picket Core and every registered gateway whether the proxy can be reached.">
+          <button type="button" className="action secondary" disabled={testProxy.isPending} onClick={() => void runTest()}>
+            <FlaskConical size={14} /> {testProxy.isPending ? "Testing…" : "Test reachability"}
+          </button>
+        </ActionHint>
       </QuickActions>
-      {probeError && (
-        <Note severity="warning" title="Proxy test failed">
-          <p>{probeError}</p>
-        </Note>
+      {(probeError || probeResult) && (
+        <Section title="Reachability test">
+          {probeError && (
+            <Note severity="warning" title="Proxy test failed">
+              <p>{probeError}</p>
+            </Note>
+          )}
+          {probeResult && <ProxyProbeResults result={probeResult} />}
+        </Section>
       )}
-      {probeResult && <ProxyProbeResults result={probeResult} />}
-    </Section>
+    </>
   );
 }
 
@@ -1132,9 +1133,9 @@ export function LiveProxyInspector({
           </span>
         </Identity>
 
-        <ResourceAlertsSection alerts={matchingAlerts} go={go} title="Reachability alerts" />
+        <ProxyReachabilityTest key={`probe-${proxy.id}`} proxyId={proxy.id} />
 
-        <ProxyReachabilityTestSection key={`probe-${proxy.id}`} proxyId={proxy.id} />
+        <ResourceAlertsSection alerts={matchingAlerts} go={go} title="Reachability alerts" />
 
         <LiveReferences kind="proxy" id={proxy.id} go={go} />
       </>

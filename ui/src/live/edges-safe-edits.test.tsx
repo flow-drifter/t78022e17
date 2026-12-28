@@ -1497,7 +1497,11 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     ];
 
     // 1. Direct link to unknown gateway shows Gateway not found and suppresses settings/controller/delete.
-    mockApi(routes);
+    devicesFail = false;
+    mockApi([
+      { method: "GET", path: "/unifi/known-devices", body: [] },
+      ...routes,
+    ]);
     const missingView = renderLive("/unifi/ghost-edge/settings");
     const missingInspector = await screen.findByRole("complementary", { name: "Details" });
     expect(await within(missingInspector).findByText(/is not registered on Core/i)).toBeInTheDocument();
@@ -1509,6 +1513,7 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     expect(screen.getByText("Could not load pending gateway keys")).toBeInTheDocument();
     expect(screen.getByText("Could not load UniFi devices")).toBeInTheDocument();
     missingView.unmount();
+    devicesFail = true;
 
     // 2. Existing gateway with unavailable controllers shows error (not blank create form) while gateway settings work.
     mockApi(routes);

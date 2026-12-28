@@ -491,7 +491,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     await waitFor(() => expect(puts().at(-1)).toEqual([]));
     first.unmount();
 
-    // 5. Several patterns are edited together. Each keeps what it sets, a changed one on its line too.
+    // 5. Several patterns are edited together. Each keeps what it sets, also when it is changed on its line.
     provider = {
       ...provider,
       files: [
@@ -504,15 +504,24 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     const several = await screen.findByLabelText("Files to add");
     expect(several).toHaveValue("lists/*.txt\nrules/*.rules");
     expect(screen.getByText(/start with format: Suricata/)).toBeVisible();
-    fireEvent.change(several, { target: { value: "lists/*.txt\nrules/**/*.rules\nextra/*.txt\n" } });
-    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    await waitFor(() =>
-      expect(puts().at(-1)).toEqual([
-        { match: "lists/*.txt", feed: { format: "plain", category: "security" } },
-        { match: "rules/**/*.rules", feed: { format: "suricata" } },
-        { match: "extra/*.txt" },
-      ]),
-    );
+    const save = async (text: string, files: unknown[]) => {
+      fireEvent.change(screen.getByLabelText("Files to add"), { target: { value: text } });
+      fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+      await waitFor(() => expect(puts().at(-1)).toEqual(files));
+      await waitFor(() => expect(screen.queryByRole("button", { name: "Apply Changes" })).not.toBeInTheDocument());
+    };
+    const plain = { format: "plain", category: "security" };
+    await save("lists/*.txt\nrules/**/*.rules\n", [
+      { match: "lists/*.txt", feed: plain },
+      { match: "rules/**/*.rules", feed: { format: "suricata" } },
+    ]);
+    await save("lists/*.txt\nrules/**/*.rules\nextra/*.txt\n", [
+      { match: "lists/*.txt", feed: plain },
+      { match: "rules/**/*.rules", feed: { format: "suricata" } },
+      { match: "extra/*.txt" },
+    ]);
+    // With a line gone as well, nothing says which pattern a new one was: it takes no other's settings.
+    await save("lists/*.txt\nmore/*.txt", [{ match: "lists/*.txt", feed: plain }, { match: "more/*.txt" }]);
   });
 
   it("resets stale file selections on source change and recovers from concurrent 409 source_changed including identical paths (#1427)", async () => {

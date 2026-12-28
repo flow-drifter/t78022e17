@@ -634,7 +634,6 @@ function buildFilterGroups(params: {
   bundles: BundleDef[] | undefined;
   edges: readonly EdgeView[] | undefined;
   activeDeviceKeys: readonly string[];
-  excludeDevice: string;
   activeEdge: string;
   activeProfiles: readonly string[];
   activeLookups: readonly string[];
@@ -1138,11 +1137,12 @@ function buildDeviceFilterPatch(params: {
   }
   const chosen = decodeDeviceOptionId(id);
   const next = toggledValues(device, chosen.id);
-  const removed = filterValues(device).includes(chosen.id);
+  const elsewhere = ambiguousIds.has(chosen.id) && Boolean(chosen.edge) && edge !== chosen.edge;
+  const removed = filterValues(device).includes(chosen.id) && !elsewhere;
   const patch = { device: next, exclude_device: undefined };
   if (removed || !chosen.edge) return patch;
   // An ID that two gateways use means a device only together with its gateway, and a request names one gateway.
-  if (ambiguousIds.has(chosen.id)) return edge === chosen.edge ? patch : { ...patch, device: chosen.id, edge: chosen.edge };
+  if (elsewhere) return { ...patch, device: chosen.id, edge: chosen.edge };
   if (!edge || edge === chosen.edge) return patch;
   const others = filterValues(device);
   return others.some((other) => ambiguousIds.has(other))
@@ -2375,7 +2375,6 @@ export function LiveQueriesPage({
         bundles: bundlesQuery.data,
         edges: edgesQuery.data,
         activeDeviceKeys,
-        excludeDevice,
         activeEdge: edge,
         activeProfiles: filterValues(profile),
         activeLookups: filterValues(lookupProvider),
@@ -2389,7 +2388,6 @@ export function LiveQueriesPage({
       bundlesQuery.data,
       edgesQuery.data,
       activeDeviceKeys,
-      excludeDevice,
       edge,
       profile,
       lookupProvider,

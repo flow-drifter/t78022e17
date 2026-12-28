@@ -928,15 +928,10 @@ describe("live console #997 and #998 flows", () => {
         await waitFor(() => expect(window.location.pathname).toBe(expectedPath));
       };
 
-      // Navigate Back to /new/unifi (registration form) and Back to /unifi (closed).
-      await stepBackTo("/new/gateway");
-      inspector = await screen.findByRole("complementary", { name: "Details" });
-      expect(await within(inspector).findByText("New gateway", { selector: "strong" })).toBeInTheDocument();
+      // Back goes to the list: the new gateway took the place of its form.
       const gatewaysTable = screen.getByRole("table", { name: "UniFi Devices" });
       const renamedRow = within(gatewaysTable).getByRole("link", { name: "New Gateway Renamed" });
-      expect(renamedRow).toHaveAttribute("href", "/unifi/new");
-      expect(renamedRow.closest("tr")).not.toHaveAttribute("aria-selected", "true");
-
+      expect(renamedRow).toHaveAttribute("href", "/unifi/new/settings");
       await stepBackTo("/unifi");
       await waitFor(() => expect(screen.queryByRole("complementary", { name: "Details" })).not.toBeInTheDocument());
       expect(confirmSpy).not.toHaveBeenCalled();
