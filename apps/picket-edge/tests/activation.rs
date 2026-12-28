@@ -3330,6 +3330,105 @@ async fn delta_refused_before_fetch(edit: fn(&mut picket_bundle::head::DeltaRef)
     r.shutdown().await;
 }
 
+/// A part whose changes don't give the checksum its head names isn't used, whichever part it is: the one
+/// that runs stays, and the new config doesn't go live.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn changes_that_miss_the_heads_checksum_leave_the_running_part() {
+    let cold = cold_if(&["cold"]);
+    let v1 = build_bundle(
+        "b",
+        &["||one.example^", "||cold1.example^", "||192.0.2.1^"],
+        Some(&cold),
+    );
+    let next = [
+        "||one.example^",
+        "||two.example^",
+        "||cold1.example^",
+        "||cold2.example^",
+        "||192.0.2.1^",
+    ];
+    for (part, blocks) in [
+        ("shards/0", "one.example"),
+        ("cold_shards/0", "cold1.example"),
+        ("ip_shards/v4/192", "192-0-2-1.example"),
+    ] {
+        // `192-0-2-1.example` has the address 192.0.2.1, and other names one that no rule holds.
+        let up = FakeUpstream::plain(|m: &Msg, _q: &[u8]| {
+            let ip = m.qname.trim_end_matches(".example").replace('-', ".");
+            let ip = if ip.starts_with("192.") {
+                &ip
+            } else {
+                "198.51.100.1"
+            };
+            Act::Answer(Ans::records(vec![a(&m.qname, ip, 300)]))
+        })
+        .await;
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let id1 = publish(&core, &v1.head, &v1.blobs);
+        let cfg1 = core.set_config(&config(&up, json!({"b": id1})));
+        let r = start(&d, tuning(&d, true)).await;
+        wait_live(&r, &cfg1).await;
+        wait_head(&r, "b", &id1).await;
+        let (h2, blobs) = if part.starts_with("ip") {
+            let v2 = build_bundle(
+                "b",
+                &["||one.example^", "||cold1.example^", "||192.0.2.2^"],
+                Some(&cold),
+            );
+            let (mut h, blobs) = with_ip_deltas(&v1, &v2, 1);
+            assert_eq!(h.ip_shards[0].deltas.len(), 1);
+            h.ip_shards[0].checksum.0 ^= 1;
+            (h, blobs)
+        } else {
+            let (mut h, blobs, _, _) = incremental(
+                &v1.head,
+                &v1.blobs,
+                &v1.hot_keys,
+                &v1.cold_keys,
+                &next,
+                Some(&cold),
+                1,
+            );
+            let shards = if part.starts_with("shards") {
+                &mut h.shards
+            } else {
+                &mut h.cold_shards
+            };
+            assert_eq!(shards[0].deltas.len(), 1, "{part}");
+            shards[0].checksum.0 ^= 1;
+            (h, blobs)
+        };
+        let id2 = publish(&core, &h2, &blobs);
+        core.changed(&core.set_config(&config(&up, json!({"b": id2}))));
+        assert!(
+            wait_until(T, || events(&core, "activation_failed").iter().any(|e| e["part"]
+                == part
+                && e["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("checksum after the chain"))))
+            .await,
+            "{part}: {:?}",
+            events(&core, "activation_failed")
+        );
+        assert_eq!(
+            r.edge.active().object_id.as_deref(),
+            Some(cfg1.as_str()),
+            "{part}"
+        );
+        // Its other parts may be live for a moment, until the attempt is withdrawn.
+        assert!(
+            !events(&core, "activated")
+                .iter()
+                .any(|e| e["part"] == part && e["head"].as_str().is_some_and(|h| id2.starts_with(h))),
+            "{part}"
+        );
+        assert!(blocked(&r, blocks).await, "{part}");
+        r.shutdown().await;
+    }
+}
+
 /// 96 names in at least five hot shards.
 fn many_shards() -> picket_bundle::compile::BuiltBundle {
     let names: Vec<String> = (0..96).map(|i| format!("||k{i}.demo^")).collect();
@@ -3534,6 +3633,65 @@ async fn a_verdict_delta_that_decompresses_past_the_budget_is_refused_before_it_
             .unwrap_or(0)),
         0,
         "never fetched"
+    );
+    assert_eq!(r.edge.active().object_id.as_deref(), Some(cfg1.as_str()));
+    r.shutdown().await;
+}
+
+/// A verdict set whose changes don't give the checksum its head names isn't used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn verdict_changes_that_miss_the_heads_checksum_leave_the_running_set() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    write_edge_json(&d.config, Some(&core), json!({}));
+    let generation = "0123456789abcdef";
+    let (vh, vs) = verdict_set("vp", generation, &[("listed.example", VerdictKind::Block)]);
+    let vid = publish_set(&core, &vh, &vs);
+    let cfg1 = core.set_config(&lookup_config(&up, json!({"vp": vid})));
+    let (_module, reg) = scripted();
+    let mut t = tuning(&d, true);
+    t.lookup_registry = Some(reg);
+    let r = start(&d, t).await;
+    wait_live(&r, &cfg1).await;
+    let (blob, hdr) = picket_bundle::verdict::write_delta(
+        "vp",
+        generation,
+        &vh.base,
+        1,
+        vh.checksum,
+        &[picket_bundle::verdict::VerdictChange {
+            name: "later.example".to_string(),
+            old: None,
+            new: Some(picket_bundle::verdict::VerdictRecord {
+                verdict: VerdictKind::Block,
+                obtained_at: Timestamp::from_microsecond(1_790_000_000_000_000).unwrap(),
+                score: None,
+                reason: None,
+            }),
+        }],
+        CREATED,
+    )
+    .unwrap();
+    let mut vh2 = vh.clone();
+    vh2.deltas.push(blob.delta_ref(hdr.seq, hdr.ops, hdr.raw));
+    vh2.seq = 1;
+    vh2.checksum = hdr.new_checksum;
+    vh2.checksum.0 ^= 1;
+    let mut vs2 = Store::new();
+    vs2.insert(blob.id.clone(), blob.bytes.clone());
+    let vid2 = publish_set(&core, &vh2, &vs2);
+    core.changed(&core.set_config(&lookup_config(&up, json!({"vp": vid2}))));
+    assert!(
+        wait_until(T, || events(&core, "activation_failed").iter().any(|e| {
+            e["verdict_set"] == "vp"
+                && e["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("checksum after the chain"))
+        }))
+        .await,
+        "{:#?}",
+        events(&core, "activation_failed")
     );
     assert_eq!(r.edge.active().object_id.as_deref(), Some(cfg1.as_str()));
     r.shutdown().await;
