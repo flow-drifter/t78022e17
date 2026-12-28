@@ -30,7 +30,7 @@ use picket_unifi::api::{
 };
 use picket_unifi::client::Origin;
 use picket_unifi::ledger::{
-    LiveResource, ManagedOwner, ResourceKind, StateLedger, TrackedResource, UntrackedResource,
+    LedgerConsole, LiveResource, ManagedOwner, ResourceKind, StateLedger, TrackedResource, UntrackedResource,
     find_untracked_resources,
 };
 
@@ -312,8 +312,9 @@ async fn fetch_live_nat(client: &ControllerClient, site: &str, ids: &Ids) -> Res
     Ok(Some(parsed))
 }
 
-/// The ids Picket keeps for `site` and its networks, by what UniFi says of their old ones.
-async fn fetch_ids(client: &ControllerClient, site: &WSite) -> Result<Ids> {
+/// The ids Picket keeps for `site` and its networks, by what UniFi says of their old ones, and the console
+/// they are of.
+async fn fetch_ids(client: &ControllerClient, site: &WSite) -> Result<(Ids, Option<LedgerConsole>)> {
     let lists = read::SiteLists {
         devices: read_devices(client, &site.name).await?,
         ..Default::default()
@@ -325,7 +326,24 @@ async fn fetch_ids(client: &ControllerClient, site: &WSite) -> Result<Ids> {
     let networks = read::legacy_list(client, &path, MAX_META_BYTES)
         .await
         .map_err(unread)?;
-    Ids::resolve(site, &networks, None, "", &gateways).map_err(unread)
+    let ids = Ids::resolve(site, &networks, None, "", &gateways).map_err(unread)?;
+    let console = read::console(&ids.kept(&site.id), &devices);
+    Ok((ids, console))
+}
+
+/// Gives each tracked NAT rule in `ledger` that UniFi lists under a new id that id.
+fn follow_new_ids(ledger: &mut StateLedger, live: &[nat::Rule]) {
+    let known: BTreeSet<String> = ledger.resources.iter().map(|r| r.unifi_id.clone()).collect();
+    for r in ledger
+        .resources
+        .iter_mut()
+        .filter(|r| r.kind == ResourceKind::NatRule)
+    {
+        let new = nat_identity(r).filter(|_| !live.iter().any(|l| l.id == r.unifi_id));
+        if let Some(rule) = new.and_then(|(n, f, t)| nat::renumbered(live, &r.unifi_id, &known, n, f, t)) {
+            r.unifi_id.clone_from(&rule.id);
+        }
+    }
 }
 
 async fn fetch_live_firewall_policies(
@@ -408,19 +426,18 @@ fn parse_nat_logical_key(key: &str) -> Option<(&str, picket_api::unifi_nat::Fami
     (!network.is_empty()).then_some((network, family))
 }
 
+/// The network, family and target of a tracked NAT rule.
+fn nat_identity(
+    tracked: &TrackedResource,
+) -> Option<(&str, picket_api::unifi_nat::Family, std::net::SocketAddr)> {
+    let target = tracked.extra.get("target")?.as_str()?.parse().ok()?;
+    let (network, family) = parse_nat_logical_key(&tracked.logical_key)?;
+    Some((network, family, target))
+}
+
 fn tracked_nat_owned(tracked: &TrackedResource, live: &nat::Rule) -> bool {
-    let Some(target) = tracked
-        .extra
-        .get("target")
-        .and_then(|v| v.as_str())
-        .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
-    else {
-        return false;
-    };
-    let Some((network, family)) = parse_nat_logical_key(&tracked.logical_key) else {
-        return false;
-    };
-    live.matches_cleanup(network, family, target)
+    nat_identity(tracked)
+        .is_some_and(|(network, family, target)| live.matches_cleanup(network, family, target))
 }
 
 fn plan_nat_cleanup(ledger: &StateLedger, site: &str, live_nat: &[nat::Rule], report: &mut CleanupReport) {
@@ -793,11 +810,16 @@ pub async fn run_cleanup(
     let mut ledger = StateLedger::load(state_path, ManagedOwner::Edge)
         .with_context(|| format!("loading {}", state_path.display()))?;
     let wire_site = resolve_single_site(client).await?;
-    let ids = fetch_ids(client, &wire_site).await?;
+    let (ids, console) = fetch_ids(client, &wire_site).await?;
     let (site_id, site) = (ids.kept(&wire_site.id), wire_site.name);
     ensure_ledger_matches_target(&ledger, state_path, client, &site_id, &site).await?;
     let live_firewall = fetch_live_firewall_policies(client, &site).await?;
     let live_nat = fetch_live_nat(client, &site, &ids).await?;
+    // The edge may not have run since UniFi gave its rules new ids. A copy of the site on another console has
+    // the same rules.
+    if console.is_some() && console == ledger.console {
+        follow_new_ids(&mut ledger, live_nat.as_deref().unwrap_or_default());
+    }
 
     let mut report = CleanupReport {
         site: site.clone(),
@@ -874,7 +896,10 @@ pub async fn tell_core(
     let mut rules = BTreeMap::new();
     if same_console && let (Some(live), Some((cfg, _))) = (live, stored) {
         for r in known.into_iter().filter(|r| r.generation == cfg.generation) {
-            let listed = |id: &String| live.iter().any(|l| l.id == *id);
+            let listed = |id: &String| {
+                let new = |t| nat::renumbered(&live, id, &BTreeSet::new(), &r.network, r.family, t);
+                live.iter().any(|l| l.id == *id) || r.target.and_then(new).is_some()
+            };
             if r.rule_id.as_ref().is_some_and(|id| !listed(id)) {
                 let gone = NatRule {
                     state: RuleState::Removed,

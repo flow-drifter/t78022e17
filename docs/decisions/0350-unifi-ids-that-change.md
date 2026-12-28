@@ -28,6 +28,10 @@ Network 10 comes back.
 - **The same console.** Core also gets the site's current id. When it changes, Core takes the read only with the
   recorded gateway connected: a backup restored on another gateway names the same old ids. The edge itself takes no
   old id it doesn't remember while no gateway is connected.
+- **Redirects** have no old id. The edge takes a recorded rule for the one under another id only if exactly one rule
+  has an id of the other form, old or new, Picket's prefix, and the same network, family and target. If a copy
+  exists, neither is touched, and the edge reports a conflict. A pass between the update and the first complete read
+  changes nothing. The firewall policies are found by the marker in their description.
 
 ## Considered
 

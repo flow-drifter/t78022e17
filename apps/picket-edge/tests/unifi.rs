@@ -3878,6 +3878,129 @@ mod nat_rules {
         f.writes_seen().iter().filter(|(x, _)| *x == m).count()
     }
 
+    /// The update to UniFi Network 11 gives the redirects and their networks new ids. A pass before a complete read
+    /// shows them changes nothing. After it, each redirect is the same rule as before: it isn't written, a new
+    /// port reaches it, and it goes when nothing wants it any more. A rule that could be Picket's or a copy is left
+    /// alone (#2847).
+    #[tokio::test]
+    async fn redirects_outlive_new_ids() {
+        use picket_edge::controller::ids::Ids;
+        const KIDS: &str = "0000000000000000000000a1";
+        const GUESTS: &str = "0000000000000000000000b2";
+        let mut s = site("s1", "default", "admin");
+        s.id = "000000000000000000000051".into();
+        s.networks[0]["_id"] = GUESTS.into();
+        s.networks[1]["_id"] = KIDS.into();
+        s.sta.clear();
+        s.users.clear();
+        s.groups.clear();
+        s.nat = Some(vec![]);
+        let f = Fixture::start(vec![s], Duration::ZERO).await;
+        let c = client(&f.config());
+        let (mut sim, mut x) = (Sim::default(), ctx());
+        let kids = |t: &str| intent("kids", KIDS, Family::Ipv4, Some(t));
+        let guests = intent("guests", GUESTS, Family::Ipv4, Some("192.168.1.1:5335"));
+        let both = [kids("192.168.20.1:5335"), guests.clone()];
+        sim.pass(&c, &x, &both).await;
+        assert_eq!(sim.owned().len(), 2);
+        let old = sim.owned();
+
+        f.with(|s| {
+            s.sites[0].to_network_11();
+            // Somebody copied one of them.
+            let rules = s.sites[0].nat.as_mut().unwrap();
+            let mut copy = rules
+                .iter()
+                .find(|r| r["in_interface"] == picket_unifi::testkit::new_id(GUESTS).as_str())
+                .unwrap()
+                .clone();
+            copy["_id"] = "00000000-0000-4000-8000-000000000001".into();
+            copy["rule_index"] = json!(90);
+            rules.push(copy);
+        });
+        let writes = f.writes_seen().len();
+        let out = sim.pass(&c, &x, &both).await;
+        assert!(!out.read_ok && out.retry);
+        assert!(
+            out.rules.values().all(|r| r.state == RuleState::Unknown),
+            "{:?}",
+            out.rules
+        );
+        assert_eq!(f.writes_seen().len(), writes);
+
+        let ids = f.with(|s| {
+            let networks: Vec<picket_unifi::api::WNetwork> =
+                serde_json::from_value(json!(s.sites[0].networks)).unwrap();
+            let site = json!({"_id": s.sites[0].id, "legacy_id": s.sites[0].legacy_id});
+            Ids::resolve(
+                &serde_json::from_value(site).unwrap(),
+                &networks,
+                None,
+                "g1",
+                &["gw"],
+            )
+            .unwrap()
+        });
+        x.ids = Arc::new(ids);
+        let before_core = sim.core.clone();
+        let out = sim.pass(&c, &x, &both).await;
+        assert_eq!(out.results["kids"].state, NatState::Verified, "{:?}", out.results);
+        assert_eq!(out.results["guests"].state, NatState::Conflict);
+        assert_eq!(sim.owned().len(), 1);
+        assert_ne!(sim.owned()["kids"], old["kids"]);
+        assert_eq!(f.writes_seen().len(), writes);
+
+        let out = sim.pass(&c, &x, &[kids("192.168.20.1:5400")]).await;
+        assert_eq!(out.results["kids"].state, NatState::Verified, "{:?}", out.results);
+        let kids_id = sim.owned()["kids"].clone();
+        let rule = rules(&f)
+            .into_iter()
+            .find(|r| r["_id"] == kids_id.as_str())
+            .unwrap();
+        assert_eq!(rule["port"], "5400");
+        assert_eq!(rule["in_interface"], picket_unifi::testkit::new_id(KIDS));
+        // Core still has what it had before the update: what this edge wrote since stands.
+        let writes = f.writes_seen().len();
+        let acknowledged = std::mem::replace(&mut sim.core, before_core);
+        let out = sim.pass(&c, &x, &[kids("192.168.20.1:5400")]).await;
+        assert_eq!(out.results["kids"].state, NatState::Verified, "{:?}", out.results);
+        assert_eq!(sim.owned()["kids"], kids_id);
+        sim.core = acknowledged;
+
+        // Back to Network 10, before and after a read has shown it.
+        f.with(|s| {
+            let rules = s.sites[0].nat.as_mut().unwrap();
+            rules.retain(|r| r["rule_index"] != 90);
+            s.sites[0].to_network_10();
+        });
+        for ids in [Arc::clone(&x.ids), Arc::default()] {
+            x.ids = ids;
+            let out = sim.pass(&c, &x, &[kids("192.168.20.1:5400")]).await;
+            assert_eq!(out.results["kids"].state, NatState::Verified, "{:?}", out.results);
+            assert_eq!(sim.owned()["kids"], old["kids"]);
+        }
+        assert_eq!(f.writes_seen().len(), writes);
+
+        // A rule left over from another controller doesn't hold up the redirects of this one.
+        let mut other = sim.core.values().next().unwrap().clone();
+        other.marker = "00000000deadbeef".into();
+        other.generation = "g0".into();
+        other.rule_id = Some("0000000000000000000000ff".into());
+        sim.core.insert(other.marker.clone(), other);
+        f.with(|s| {
+            let mut guards = admin_rule();
+            guards["_id"] = "00000000-0000-4000-8000-000000000002".into();
+            guards["in_interface"] = GUESTS.into();
+            s.sites[0].nat.as_mut().unwrap().push(guards);
+        });
+        let out = sim.pass(&c, &x, &[kids("192.168.20.1:5400")]).await;
+        assert!(out.read_ok);
+        assert_eq!(out.results["kids"].state, NatState::Verified, "{:?}", out.results);
+        sim.pass(&c, &x, &[]).await;
+        assert!(sim.owned().is_empty(), "{:?}", sim.core);
+        assert_eq!(rules(&f).len(), 2, "the guests' and the other one");
+    }
+
     /// A managed redirect is created, read back, updated in place, left alone when it is right,
     /// and removed when core asks for it; the administrator's rule is never touched.
     #[tokio::test]

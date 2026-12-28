@@ -8138,7 +8138,10 @@ async fn a_target_a_heartbeat_missed_is_reported_again_promptly() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unreadable_controller_is_no_redirect_gap_while_the_helper_proves_it() {
     use picket_api::unifi_nat::{DnsState, Family, NatIntent, NatRule, NatState, NetworkStatus, RuleState};
-    use picket_edge::testkit::{GENERATION, NETWORK};
+    use picket_edge::testkit::GENERATION;
+    // As UniFi Network 10 gave them.
+    const NETWORK: &str = "0000000000000000000000a1";
+    const SITE: &str = "000000000000000000000051";
     use picket_unifi::testkit as fixture;
 
     /// The IPv4 target the helper proves the network's redirect reaches, in a heartbeat's report.
@@ -8155,6 +8158,7 @@ async fn an_unreadable_controller_is_no_redirect_gap_while_the_helper_proves_it(
     let mut cfg = one_upstream(&up, "udp");
     cfg["listeners"] = json!([{"id": "lan-dns", "proto": "dns", "bind": "[::]:0"}]);
     cfg["unifi"] = json!({"networks": [{"network": NETWORK, "redirect": true}]});
+    cfg["lan"] = json!({"profile": cfg["lan"], "network": NETWORK});
     let env = start(cfg.clone(), |t| {
         t.firewall.socket = h.path.clone();
         t.controller.tick = Duration::from_millis(50);
@@ -8209,10 +8213,14 @@ async fn an_unreadable_controller_is_no_redirect_gap_while_the_helper_proves_it(
         "ip_subnet": picket_edge::testkit::SUBNETS[0]});
     let f = fixture::Server::start(
         vec![fixture::Site {
-            id: "s1".into(),
+            id: SITE.into(),
             name: "default".into(),
             role: "admin".into(),
             networks: vec![lan],
+            devices: vec![
+                json!({"mac": "f0:00:00:00:00:01", "name": "Gateway", "model": "TEST-GW",
+                "type": "udm", "adopted": true, "state": 1}),
+            ],
             nat: Some(vec![]),
             ..Default::default()
         }],
@@ -8382,6 +8390,39 @@ async fn an_unreadable_controller_is_no_redirect_gap_while_the_helper_proves_it(
     });
     assert_eq!(posts, 1);
     assert_eq!(f.with(|s| s.sites[0].nat.as_ref().map(Vec::len)), Some(1));
+
+    // The update to UniFi Network 11, and the way back to 10: the application is away for a while, and then the
+    // same rule has another id. Nobody lost the redirect (#2847).
+    for update in [fixture::Site::to_network_11, fixture::Site::to_network_10] {
+        f.with(|s| s.fail.insert("/nat".into(), 502));
+        edge.controller.hint();
+        let failed = nat_lists();
+        assert!(wait_until(T, || nat_lists() >= failed + 2).await);
+        f.with(|s| {
+            update(&mut s.sites[0]);
+            s.fail.clear();
+        });
+        let now = f.with(|s| {
+            s.sites[0].nat.as_ref().unwrap()[0]["_id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        });
+        edge.controller.hint();
+        let result = || edge.state.get().applied.controller_nat[&key].clone();
+        let same = || result().state == NatState::Verified && result().rule_id.as_ref() == Some(&now);
+        assert!(wait_until(T, same).await, "{:?}", result());
+        serve(vec![rule_in(RuleState::Owned).unwrap()]);
+        assert!(result().repaired.is_none(), "{:?}", result());
+        assert!(edge.state.get().unifi_nat_repairs.is_empty());
+    }
+    let changes = f.with(|s| {
+        s.requests
+            .iter()
+            .filter(|(m, p)| *m != http::Method::GET && p.contains("/nat"))
+            .count()
+    });
+    assert_eq!(changes, 1, "the rule was made once and never touched");
 
     // The application stops again, and the rule is deleted meanwhile. Once the controller reads,
     // that is a gap, dated from the first pass that couldn't read it, and nothing claims the

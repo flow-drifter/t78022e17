@@ -58,7 +58,7 @@ use picket_api::unifi_nat::{
     RuleState, nat_description,
 };
 
-use picket_unifi::api::{LiveId, Meta, nat_path};
+use picket_unifi::api::{LiveId, Meta, is_new_id, is_old_id, nat_path};
 use picket_unifi::ledger::{
     LiveResource, ManagedOwner, ResourceKind, TrackedResource, UntrackedResource, find_untracked_resources,
 };
@@ -510,6 +510,8 @@ pub struct Outcome {
     pub untracked: Vec<UntrackedResource>,
     /// Whether this pass successfully read the controller's live NAT rule list.
     pub read_ok: bool,
+    /// The rules this pass took over under another id, by the one they had before.
+    pub new_ids: BTreeMap<String, String>,
     /// [`Context::absent`] after this pass.
     pub absent: BTreeMap<String, i64>,
     /// [`Context::stuck`] of the next pass.
@@ -582,6 +584,14 @@ fn candidates(
             Some(k) => {
                 if k.rule_id.is_none() {
                     k.rule_id.clone_from(&l.rule_id);
+                }
+                // Core may not have the id yet that UniFi gave the rule since, nor what was written to it there.
+                if l.generation == generation
+                    && let (Some(theirs), Some(ours)) = (&k.rule_id, &l.rule_id)
+                    && other_form(theirs, ours)
+                {
+                    k.rule_id.clone_from(&l.rule_id);
+                    k.target = l.target;
                 }
                 // A target that disagrees with core's is settled by the live rule
                 // ([`follow_live_targets`]). A create without an id takes the local one: the edge
@@ -700,7 +710,7 @@ pub async fn reconcile(
             out.retry |= !intents.is_empty();
             break 'site;
         };
-        let mut rules = match list(client, &name, &ctx.ids).await {
+        let mut rules = match list_known(client, ctx, &name, &out.rules).await {
             Ok(Some(r)) => {
                 out.read_ok = true;
                 r
@@ -720,7 +730,7 @@ pub async fn reconcile(
             }
         };
         follow_live_targets(&ctx.generation, local, &rules, &mut out.rules);
-        prove(ctx, &intents, &rules, &mut out.rules, &mut out.absent);
+        out.new_ids = prove(ctx, &intents, &rules, &mut out.rules, &mut out.absent);
         let pass = PassCtx {
             client,
             ctx,
@@ -839,17 +849,73 @@ fn unread_targets(recorded: &mut BTreeMap<String, NatRule>, acked: &BTreeMap<&st
     }
 }
 
+/// [`list`], unless UniFi gave its rules new ids since they were `recorded` and no complete read has shown the
+/// networks' yet: every rule would count as gone, and be made a second time.
+async fn list_known(
+    client: &ControllerClient,
+    ctx: &Context,
+    site: &str,
+    recorded: &BTreeMap<String, NatRule>,
+) -> Result<Option<Vec<Rule>>, ControllerError> {
+    let rules = list(client, site, &ctx.ids).await?;
+    let unread = |r: &Vec<Rule>| !ctx.ids.renumbered() && new_ids_unread(&ctx.generation, recorded, r);
+    if rules.as_ref().is_some_and(unread) {
+        return Err(ControllerError::new(
+            code::INCONSISTENT,
+            "UniFi gave its rules new ids, and no complete read has shown the networks' yet",
+        ));
+    }
+    Ok(rules)
+}
+
+/// Whether UniFi gave its rules new ids since they were `recorded` under `generation`.
+fn new_ids_unread(generation: &str, recorded: &BTreeMap<String, NatRule>, rules: &[Rule]) -> bool {
+    let unlisted = |id: &&str| is_old_id(id) && !rules.iter().any(|x| x.id == **id);
+    recorded
+        .values()
+        .filter(|r| r.generation == generation)
+        .filter_map(|r| r.rule_id.as_deref())
+        .any(|id| unlisted(&id))
+        && rules.iter().any(|x| is_new_id(&x.id))
+}
+
+/// Whether one is an id from before UniFi Network 11, and the other one of its own.
+fn other_form(a: &str, b: &str) -> bool {
+    is_old_id(a) && is_new_id(b) || is_new_id(a) && is_old_id(b)
+}
+
+/// The rule that `id`, which UniFi no longer lists, is now, after the update to Network 11 or back from it: the
+/// only one with an id of the other form, not in `known`, that has Picket's prefix and redirects the same network and family to the same target.
+pub(super) fn renumbered<'a>(
+    rules: &'a [Rule],
+    id: &str,
+    known: &BTreeSet<String>,
+    network: &str,
+    family: Family,
+    target: SocketAddr,
+) -> Option<&'a Rule> {
+    let mut same = rules
+        .iter()
+        .filter(|x| other_form(id, &x.id) && !known.contains(&x.id))
+        .filter(|x| x.matches_cleanup(network, family, target));
+    same.next().filter(|_| same.next().is_none())
+}
+
 /// Proves each rule Picket recorded against the rules listed now. Ownership requires matching
 /// controller generation, controller ID, reserved `PicketEdge:DNS:` prefix, network ID, and
 /// family so replacement controllers reusing IDs can never have foreign rules mutated or deleted.
+///
+/// Returns the rules it took over under another id ([`renumbered`]), by the one they had before.
 fn prove(
     ctx: &Context,
     intents: &[&NatIntent],
     rules: &[Rule],
     recorded: &mut BTreeMap<String, NatRule>,
     absent: &mut BTreeMap<String, i64>,
-) {
+) -> BTreeMap<String, String> {
+    let mut new_ids = BTreeMap::new();
     let mut claimed: BTreeSet<String> = BTreeSet::new();
+    let known: BTreeSet<String> = recorded.values().filter_map(|r| r.rule_id.clone()).collect();
     // Pass 1: prove entries that already have a controller rule ID under the current generation.
     for (m, r) in recorded.iter_mut() {
         let Some(id) = r.rule_id.as_deref() else {
@@ -890,7 +956,21 @@ fn prove(
                     ),
                 ));
             }
-            None => r.state = RuleState::Removed,
+            None => {
+                let new = r
+                    .target
+                    .and_then(|t| renumbered(rules, id, &known, &r.network, r.family, t))
+                    .filter(|x| !claimed.contains(&x.id));
+                if let Some(x) = new {
+                    absent.remove(m);
+                    claimed.insert(x.id.clone());
+                    new_ids.insert(id.to_owned(), x.id.clone());
+                    r.rule_id = Some(x.id.clone());
+                    r.state = RuleState::Owned;
+                } else {
+                    r.state = RuleState::Removed;
+                }
+            }
         }
     }
     // Pass 2: recover lost creates (rule_id == None) only under the current controller generation.
@@ -939,6 +1019,7 @@ fn prove(
             }
         }
     }
+    new_ids
 }
 
 /// [`prove`] against a read-back, for every rule but `written` (the one just written, which
