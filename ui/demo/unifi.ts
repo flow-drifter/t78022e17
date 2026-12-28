@@ -1,10 +1,10 @@
 import { required } from "./required";
-// Simulated controllers, one per connected edge. All writes, including policy previews, stay in
+// Simulated controllers, one per connected edge. All writes stay in
 // this demo instance.
 import type {
   BindingChanges, BindingView, ClientView, ControllerBody, ControllerView,
   DeviceContext, DeviceView, EdgeStatus, EffectiveView, NetworkPolicy, NetworkPolicyBody,
-  NetworkView, PolicyRow, PreviewView, ProfileMember, ProfileObject, StatusView, WriteBody, WriteOp, WriteView,
+  NetworkView, PolicyRow, ProfileMember, ProfileObject, StatusView, WriteBody, WriteOp, WriteView,
 } from "../src/api/schema";
 import type { SeenDevice } from "../src/api/types";
 import type { Answer } from "./api";
@@ -264,10 +264,6 @@ function policies(s: DemoState, status: StatusView, now: number): PolicyRow[] {
   });
 }
 
-function bindingToken(u: Inventory, scope: { edge: string; object: string }): string {
-  return `${assignment(u)}:${scope.edge}:${scope.object}`;
-}
-
 function resolveUpsertScope(
   u: Inventory,
   edit: NonNullable<BindingChanges["upsert"]>[number],
@@ -349,29 +345,6 @@ function editBindings(u: Inventory, change: BindingChanges, now: number) {
     b => b.additional && !next.some(parent => parent.edge === b.edge && parent.object === b.object && !parent.additional),
   );
   return hasOrphanAdditional ? null : next;
-}
-
-function preview(u: Inventory, bindings: BindingView[], scope: { edge: string; object: string }): PreviewView {
-  const { edge } = scope;
-  const before = assignment(u);
-  const token = bindingToken(u, scope);
-  const old = u.bindings.filter(b => b.edge === edge);
-  const next = bindings.filter(b => b.edge === edge);
-  const networkChanges = u.networks.filter(n => n.edge === edge && n.enabled).flatMap(n => {
-    const synth: Station = {
-      edge, generation: n.generation, id: n.id ?? "", mac: "", name: n.name ?? n.id ?? "",
-      network_id: n.id, profiles: [], allowed: [], effective: [],
-    };
-    const a = access(synth, old, before, edge), b = access(synth, next, before, edge);
-    if (JSON.stringify(a) === JSON.stringify(b)) return [];
-    return [{ kind: "network", id: n.id ?? "", name: n.name, before: a, after: b }];
-  });
-  const stationChanges = u.stations.filter(d => d.edge === edge).flatMap(d => {
-    const a = access(d, old, before, edge), b = access(d, next, before, edge);
-    if (JSON.stringify(a) === JSON.stringify(b)) return [];
-    return [{ kind: isDevice(d) ? "device" : "client", id: d.mac, name: d.name, before: a, after: b }];
-  });
-  return { bindings, edges: [{ edge, read_id: before, token, before, changes: [...networkChanges, ...stationChanges], truncated: false }] };
 }
 
 function sameProfileSet(a: readonly string[], b: readonly string[]): boolean {
@@ -588,21 +561,13 @@ function savePolicy(s: DemoState, request: NetworkPolicyBody, status: StatusView
   });
 }
 
-function previewBindings(u: Inventory, change: BindingChanges, now: number): Answer {
-  const scope = bindingScope(u, change);
-  if (scope === "bad_scope") return { status: 400, body: { error: { code: "bad_request", message: "Preview changes must cover one network on one gateway." } } };
-  if (scope === "missing") return refuse("Refresh the assignment.");
-  const next = editBindings(u, change, now);
-  return next ? ok(preview(u, next, scope)) : refuse("Refresh the assignment.");
-}
-
-function saveBindings(u: Inventory, change: BindingChanges, token: string | null, now: number): Answer {
-  if (!token) return ok({ error: { code: "bad_request", message: "A preview token is required." } }, 400);
+function saveBindings(u: Inventory, change: BindingChanges, now: number): Answer {
   const scope = bindingScope(u, change);
   if (scope === "bad_scope") return { status: 400, body: { error: { code: "bad_request", message: "Binding changes must cover one network on one gateway." } } };
   if (scope === "missing") return refuse("Refresh the assignment.");
-  if (token !== bindingToken(u, scope)) {
-    return ok({ error: { code: "snapshot_changed", message: "Preview again after the inventory change." } }, 409);
+  const stored = u.bindings.filter(b => b.edge === scope.edge && b.object === scope.object);
+  if (stored.length !== Object.keys(change.base).length || stored.some(b => change.base[b.id] !== b.profile)) {
+    return ok({ error: { code: "intent_changed", message: "This network's assignment changed since it was read." } }, 409);
   }
   const next = editBindings(u, change, now);
   if (!next) return refuse("Refresh the assignment.");
@@ -619,7 +584,6 @@ export function uniFi(s: DemoState, method: string, seg: string[], q: URLSearchP
   if (resource === "controllers" && id) return configureController(s, method, id, body, now, q.get("revision"));
   if (resource === "writes") return write(u, body as WriteBody, status, now);
   if (resource === "network-policies" && method === "PUT") return savePolicy(s, body as NetworkPolicyBody, status, now);
-  if (resource === "preview") return previewBindings(u, body as BindingChanges, now);
-  if (resource === "bindings") return saveBindings(u, body as BindingChanges, q.get("token"), now);
+  if (resource === "bindings") return saveBindings(u, body as BindingChanges, now);
   return refuse("Unavailable in this demo.");
 }

@@ -6,10 +6,7 @@ use picket_api::unifi::{
     Source, WriteOp, effective, select,
 };
 
-use super::api::{
-    BindingBody, BindingChanges, ControllerBody, WriteRequest, check_binding, check_controller, preview,
-    write_op,
-};
+use super::api::{BindingBody, ControllerBody, WriteRequest, check_binding, check_controller, write_op};
 use super::*;
 use crate::error::CoreError;
 
@@ -621,59 +618,6 @@ fn bindings_are_checked() {
     )
     .unwrap();
     assert_eq!(ok.name_at_bind, "IoT");
-}
-
-#[test]
-fn a_preview_lists_what_would_change_on_the_edges_touched() {
-    let m = model();
-    let i = inputs(standard());
-    let p = preview(
-        &BindingChanges {
-            upsert: vec![BindingBody {
-                id: Some("b1".into()),
-                ..binding_body("e1", "lan", "adults", false)
-            }],
-            delete: vec![],
-        },
-        &m,
-        &i,
-        "now",
-    )
-    .unwrap();
-    assert_eq!(p.edges.len(), 1, "only e1 is touched");
-    let e = &p.edges[0];
-    assert_ne!(e.before, e.after);
-    let changed: Vec<(&str, &str)> = e
-        .changes
-        .iter()
-        .map(|c| (c.kind.as_str(), c.id.as_str()))
-        .collect();
-    // The network and its ungrouped client; the grouped client and the gateway keep theirs.
-    assert_eq!(changed, [("network", "lan"), ("client", mac(2).as_str())]);
-    assert_eq!(e.changes[0].after.ordinary.profile.as_deref(), Some("adults"));
-    // Nothing stored: the inputs are as they were.
-    assert_eq!(i.bindings, standard());
-    // Deleting the network's own profile first is refused like the API refuses it.
-    let mut changes = BindingChanges {
-        upsert: vec![],
-        delete: vec!["b1".into()],
-    };
-    assert!(matches!(
-        preview(&changes, &m, &i, "now"),
-        Err(CoreError::ConflictCode("has_additional", _))
-    ));
-    changes.delete.push("b2".into());
-    assert!(preview(&changes, &m, &i, "now").is_ok());
-    let bad = preview(
-        &BindingChanges {
-            upsert: vec![],
-            delete: vec!["nope".into()],
-        },
-        &m,
-        &i,
-        "now",
-    );
-    assert!(matches!(bad, Err(CoreError::Invalid(_))));
 }
 
 #[test]

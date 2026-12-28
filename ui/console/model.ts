@@ -72,7 +72,6 @@ import type {
   NetworkView,
   StatusView,
   PolicyRow,
-  PreviewView,
   ProviderCheckView,
   CheckView,
 } from "../src/api/schema";
@@ -2115,7 +2114,7 @@ export function session() {
       });
       if (d.edge === "e-home" && !preservePending) pendingProfiles.delete(d.mac);
     },
-    preview(n: Net, profile: string, allowed: string[]) {
+    assignNetwork(n: Net, profile: string, allowed: string[]) {
       const primary = n.bindings.find((b) => !b.additional);
       const extras = n.bindings.filter((b) => b.additional);
       const network = { generation: n.generation, edge: n.edge, object: n.id };
@@ -2133,9 +2132,7 @@ export function session() {
             delete: extras.filter((b) => !allowed.includes(b.profile)).map((b) => b.id),
           }
         : { delete: n.bindings.map((b) => b.id) };
-      const result = (request("preview", change) as PreviewView).edges.find((e) => e.edge === n.edge);
-      if (!result) throw new Error("The demo did not return a preview for this gateway.");
-      return { changes: result.changes, save: () => request("bindings?token=" + encodeURIComponent(result.token), change) };
+      request("bindings", { base: Object.fromEntries(n.bindings.map((b) => [b.id, b.profile])), ...change });
     },
   };
 }

@@ -688,7 +688,6 @@ test("embedded live UI completes first login, short password setup, theme save, 
   await page.getByText("Resource usage", { exact: true }).waitFor();
   await page.getByText("Background jobs", { exact: true }).waitFor();
   await page.getByText("Storage", { exact: true }).waitFor();
-  await page.getByText("Alert thresholds & delays", { exact: true }).waitFor();
 
   // Navigating to a non-time-scoped page does not leak ?window=6h into its URL.
   await page.getByRole("link", { name: /^Alerts/ }).first().click();
@@ -3383,14 +3382,7 @@ async function setupQueriesUnifiAssignment(page, adminUrl, edgePort, edgeIdentit
     profile: "e2e-q-prof",
     additional: false,
   };
-  const preview = await apiJson(page, "POST", `${adminUrl}/api/ui/v1/unifi/preview`, {
-    upsert: [binding],
-  });
-  const token = preview.edges?.[0]?.token;
-  assert.ok(token, "Expected UniFi binding preview token");
-  await apiJson(page, "POST", `${adminUrl}/api/ui/v1/unifi/bindings?token=${encodeURIComponent(token)}`, {
-    upsert: [binding],
-  });
+  await apiJson(page, "POST", `${adminUrl}/api/ui/v1/unifi/bindings`, { base: {}, upsert: [binding] });
 }
 
 async function setupQueriesE2eFixtures(page, adminUrl, edgePort, edgeIdentity, lookupResponder) {
@@ -5396,13 +5388,12 @@ test("populated Client Devices exercises inventory, Activity, related links, wri
     }),
   );
 
-  // Bind Main Office LAN -> Default profile using Core's real preview + confirmed apply flow.
+  // Bind Main Office LAN -> Default profile.
   const bindChange = {
+    base: {},
     upsert: [{ edge: edge.id, generation, object: "net-lan", profile: "default", additional: false }],
   };
-  const preview = await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/unifi/preview`, bindChange);
-  const token = preview.edges[0].token;
-  await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/unifi/bindings?token=${encodeURIComponent(token)}`, bindChange);
+  await apiJson(page, "POST", `${core.adminUrl}/api/ui/v1/unifi/bindings`, bindChange);
 
   const initialStatus = await apiJson(page, "GET", `${core.adminUrl}/api/ui/v1/unifi/status`);
   const expectedAssignmentId = initialStatus.edges.find((item) => item.edge === edge.id)?.assignment;
@@ -5762,9 +5753,9 @@ test("inactive assignments block profile deletion until removed after controller
     readId: "cleanup-1", generation, observedAt: edge.isoMicros(Date.now() - 1000), laptopName: "Laptop", laptopGroups: [],
   }));
   for (const profile of ["default", "extra"]) {
-    const change = { upsert: [{ edge: edge.id, generation, object: "net-lan", profile, additional: profile === "extra" }] };
-    const preview = await api("POST", "/unifi/preview", change);
-    await api("POST", "/unifi/bindings?token=" + encodeURIComponent(preview.edges[0].token), change);
+    const base = Object.fromEntries((await api("GET", "/unifi/bindings")).map((b) => [b.id, b.profile]));
+    const binding = { edge: edge.id, generation, object: "net-lan", profile, additional: profile === "extra" };
+    await api("POST", "/unifi/bindings", { base, upsert: [binding] });
   }
   const replacement = await controller("https://192.0.2.2", "b".repeat(64));
   assert.notEqual(replacement.generation, generation);

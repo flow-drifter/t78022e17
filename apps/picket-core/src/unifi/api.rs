@@ -6,8 +6,7 @@
 //! | `GET status` | per edge: its controller's reads, its snapshot's age, its assignment |
 //! | `GET networks`, `clients`, `devices` (`?edge=`) | the snapshots' objects, with bindings and effective profiles |
 //! | `GET known-devices` | every client and device with an ID, by name: what a device filter offers |
-//! | `GET bindings` (`?edge=`), `POST bindings` | the bindings; a previewed set of changes saved, all or none |
-//! | `POST preview` | what binding changes would change, without saving them |
+//! | `GET bindings` (`?edge=`), `POST bindings` | the bindings; a set of changes to one network's saved, all or none |
 //! | `GET profile-usage` (`?profile=`) | what each profile serves: its networks, its groups and tags and their members |
 //! | `GET writes`, `POST writes` (`202`) | controller writes and how far each got |
 //! | `GET network-policies` (`?edge=`), `PUT network-policies` | each network's DNS redirection and destination access, with what the edges proved and the NAT work; one policy changed |
@@ -35,8 +34,6 @@ use crate::web::openapi::{Op, Routes};
 /// Fewest and most seconds between periodic reads.
 pub const MIN_REFRESH_S: u32 = 60;
 pub const MAX_REFRESH_S: u32 = 3600;
-/// Most changes a preview lists per edge.
-pub const MAX_PREVIEW_CHANGES: usize = 500;
 /// Most writes `GET writes` lists.
 pub const MAX_WRITES_LISTED: usize = 200;
 
@@ -718,108 +715,36 @@ async fn list_bindings(
     ))
 }
 
-/// Every binding edit must name the state its preview was worked out from.
-#[derive(Deserialize, JsonSchema)]
-struct Reviewed {
-    /// The edge's `token` from the preview (`EdgePreview.token`).
-    token: String,
-}
-
-impl Reviewed {
-    /// The `(edge, network_object)` scope the token names (`edge:object:hash`).
-    fn scope(&self) -> (&str, &str) {
-        let Some((rest, _hash)) = self.token.rsplit_once(':') else {
-            return ("", "");
-        };
-        rest.split_once(':').unwrap_or(("", ""))
-    }
-
-    fn check(&self, token: &str) -> CoreResult<()> {
-        if self.token != token {
-            return Err(CoreError::ConflictCode(
-                "snapshot_changed",
-                "The inventory or the assignments have changed. Preview again before saving.".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-/// What a preview of `(edge, object)`'s bindings was worked out from, as one value: the edge and
-/// target network, then a hash of the controller generation, the read of its snapshot (empty
-/// without one) and each of its bindings, inactive ones included. Another edge's state doesn't
-/// enter it. The edge and network come first so that a save whose bindings are gone meanwhile still
-/// finds the reviewed scope to check, and a token for one network can never save another.
-fn state_token(
-    edge: &str,
-    object: &str,
-    generation: Option<&str>,
-    read_id: &str,
-    bindings: &[&Binding],
-) -> String {
-    let mut bindings: Vec<_> = bindings
-        .iter()
-        .map(|b| {
-            (
-                &b.id,
-                &b.generation,
-                &b.object,
-                &b.profile,
-                b.additional,
-                &b.name_at_bind,
-                &b.created_at,
-                &b.updated_at,
-            )
-        })
-        .collect();
-    bindings.sort();
-    let state = serde_json::to_vec(&(edge, object, generation, read_id, bindings)).unwrap_or_default();
-    format!("{edge}:{object}:{}", blake3::hash(&state).to_hex())
-}
-
-/// [`state_token`] of `(edge, object)` in `inputs`: what its preview returns and its save must send back.
-pub fn preview_token(inputs: &Inputs, edge: &str, object: &str) -> String {
-    let bindings: Vec<&Binding> = inputs.bindings.iter().filter(|b| b.edge == edge).collect();
-    state_token(
-        edge,
-        object,
-        inputs.generation(edge),
-        &snapshot_read(inputs, edge),
-        &bindings,
-    )
-}
-
-/// Saves every change of `body`, or none. They are worked out as the preview works them out, from
-/// the state its token names; the transaction refuses unless the edge still has that state.
+/// Saves every change of `body`, or none. The transaction refuses unless the network's bindings are
+/// still its `base`, and the edge still has the controller, read and bindings the changes were
+/// checked against.
 async fn save_bindings(
     State(s): State<SharedState>,
-    ApiQuery(reviewed): ApiQuery<Reviewed>,
     ApiJson(body): ApiJson<BindingChanges>,
 ) -> ApiResult<Json<Vec<BindingView>>> {
     body.check_size()?;
     let model = s.config.model().await?;
     let inputs = super::inputs(&s).await?;
-    let (edge, object) = {
-        let (e, o) = reviewed.scope();
-        (e.to_owned(), o.to_owned())
-    };
-    reviewed.check(&preview_token(&inputs, &edge, &object))?;
-    let (scope_edge, scope_object) = body.scope(&inputs)?;
-    if scope_edge != edge || scope_object != object {
-        return Err(
-            CoreError::Invalid("changes of exactly one network on the edge the token names".into()).into(),
-        );
-    }
+    let edge = body.edge(&inputs.bindings)?;
     let applied = apply(&body, &model, &inputs, &s.clock.now_ts())?;
-    let before: Vec<&Binding> = inputs.bindings.iter().filter(|b| b.edge == edge).collect();
+    let mut before: Vec<Binding> = inputs
+        .bindings
+        .iter()
+        .filter(|b| b.edge == edge)
+        .cloned()
+        .collect();
+    before.sort_by(|a, b| a.id.cmp(&b.id));
     let after: Vec<Binding> = applied
         .bindings
         .iter()
         .filter(|b| b.edge == edge && applied.upserted.contains(&b.id))
         .cloned()
         .collect();
-    let existing: BTreeSet<String> = before.iter().map(|b| b.id.clone()).collect();
-    let (id, obj, delete) = (edge.clone(), object.clone(), body.delete);
+    let checked = (
+        inputs.generation(&edge).map(str::to_owned),
+        snapshot_read(&inputs, &edge),
+    );
+    let id = edge.clone();
     let now_ts = s.clock.now();
     let grant_edges =
         s.db.write(move |c| {
@@ -831,15 +756,17 @@ async fn save_bindings(
                 [&id],
                 |r| r.get(0),
             ))?;
-            let bindings = store::bindings(&tx, Some(&id))?;
-            reviewed.check(&state_token(
-                &id,
-                &obj,
-                store::generation(&tx, &id)?.as_deref(),
-                current.as_deref().unwrap_or_default(),
-                &bindings.iter().collect::<Vec<_>>(),
-            ))?;
-            for d in &delete {
+            let mut stored = store::bindings(&tx, Some(&id))?;
+            body.edge(&stored)?;
+            stored.sort_by(|a, b| a.id.cmp(&b.id));
+            if (store::generation(&tx, &id)?, current.unwrap_or_default()) != checked || stored != before {
+                return Err(CoreError::ConflictCode(
+                    "snapshot_changed",
+                    "The inventory or another network's assignment changed during the save. Save again."
+                        .into(),
+                ));
+            }
+            for d in &body.delete {
                 store::delete_binding(&tx, d)?;
             }
             for b in &after {
@@ -848,7 +775,7 @@ async fn save_bindings(
                 if !valid {
                     return Err(CoreError::Invalid(format!("profile: no profile {:?}", b.profile)));
                 }
-                if existing.contains(&b.id) {
+                if before.iter().any(|x| x.id == b.id) {
                     store::update_binding(&tx, b)?;
                 } else {
                     check_limit(tx.query_row("SELECT count(*) FROM unifi_bindings", [], |r| r.get(0))?)?;
@@ -1157,13 +1084,15 @@ async fn known_devices(State(s): State<SharedState>) -> ApiResult<Json<Vec<super
 }
 
 // ---------------------------------------------------------------------------------------------
-// Preview
+// Binding changes
 
-/// Binding changes, deletions first: `POST unifi/preview` tries them, `POST unifi/bindings` saves
-/// them.
+/// Changes to the bindings of one network on one edge, deletions first.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct BindingChanges {
+    /// The network's bindings the changes started from: the id of each, with its profile. A save is
+    /// refused with `intent_changed` when others are stored by now.
+    pub base: BTreeMap<String, String>,
     /// Bindings to add, or (with `id`) to put in place of an existing one.
     #[serde(default)]
     pub upsert: Vec<BindingBody>,
@@ -1180,28 +1109,51 @@ impl BindingChanges {
         Ok(())
     }
 
-    /// The one `(edge, network)` a preview or save changes.
-    fn scope(&self, inputs: &Inputs) -> CoreResult<(String, String)> {
-        let mut edges: BTreeSet<&str> = self.upsert.iter().map(|u| u.edge.as_str()).collect();
-        let mut objects: BTreeSet<&str> = self.upsert.iter().map(|u| u.object.as_str()).collect();
+    /// The edge of the one network the changes are for. Refused when that network's bindings among
+    /// `stored` are not the `base` of the changes.
+    fn edge(&self, stored: &[Binding]) -> CoreResult<String> {
+        let changed = || {
+            CoreError::ConflictCode(
+                "intent_changed",
+                "this network's assignment changed since it was read: read it again and save on what it \
+                 holds now"
+                    .into(),
+            )
+        };
+        let mut left = self.base.clone();
+        let kept: Vec<&Binding> = stored
+            .iter()
+            .filter(|b| left.remove(&b.id).is_some_and(|profile| profile == b.profile))
+            .collect();
+        if !left.is_empty() || kept.len() != self.base.len() {
+            return Err(changed());
+        }
+        let mut networks: BTreeSet<(&str, &str)> = self
+            .upsert
+            .iter()
+            .map(|u| (u.edge.as_str(), u.object.as_str()))
+            .chain(kept.iter().map(|b| (b.edge.as_str(), b.object.as_str())))
+            .collect();
         for id in &self.delete {
-            let Some(b) = inputs.bindings.iter().find(|b| &b.id == id) else {
+            let Some(b) = stored.iter().find(|b| &b.id == id) else {
                 return Err(CoreError::Invalid(format!("delete: no binding {id:?}")));
             };
-            edges.insert(&b.edge);
-            objects.insert(&b.object);
+            networks.insert((&b.edge, &b.object));
         }
-        match (
-            edges.pop_first(),
-            edges.is_empty(),
-            objects.pop_first(),
-            objects.is_empty(),
-        ) {
-            (Some(edge), true, Some(object), true) => Ok((edge.to_owned(), object.to_owned())),
-            _ => Err(CoreError::Invalid(
+        let (Some((edge, object)), true) = (networks.pop_first(), networks.is_empty()) else {
+            return Err(CoreError::Invalid(
                 "changes must target exactly one network on one edge".into(),
-            )),
+            ));
+        };
+        if stored
+            .iter()
+            .filter(|b| b.edge == edge && b.object == object)
+            .count()
+            != kept.len()
+        {
+            return Err(changed());
         }
+        Ok(edge.to_owned())
     }
 }
 
@@ -1210,76 +1162,17 @@ struct Applied {
     bindings: Vec<Binding>,
     /// Ids of those added or changed.
     upserted: BTreeSet<String>,
-    /// Edges with a binding added, changed or removed.
-    edges: BTreeSet<String>,
-}
-
-/// What a network, client or device would get differently.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-pub struct PreviewChange {
-    /// `network`, `client` or `device`.
-    pub kind: String,
-    /// The network's id, or the client's or device's MAC.
-    pub id: String,
-    pub name: Option<String>,
-    pub before: PreviewOutcome,
-    pub after: PreviewOutcome,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, JsonSchema)]
-pub struct PreviewOutcome {
-    pub ordinary: OrdinaryView,
-    pub named: NamedView,
-}
-
-/// One edge's part of a preview.
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-pub struct EdgePreview {
-    /// The read behind the affected device list (empty without one).
-    pub read_id: String,
-    /// What this preview was worked out from: the edge, its controller generation and read, and
-    /// all of its bindings. Send it as `token` to save these changes; the save is refused
-    /// (`409 snapshot_changed`) if any of them changed meanwhile.
-    pub token: String,
-    pub edge: String,
-    /// The assignment issued now, and the one the change would issue.
-    pub before: Option<String>,
-    pub after: Option<String>,
-    pub changes: Vec<PreviewChange>,
-    /// More than 500 changes: the rest are left out.
-    pub truncated: bool,
-}
-
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-pub struct PreviewView {
-    /// The bindings as they would be (`state` included).
-    pub bindings: Vec<BindingView>,
-    /// Each edge whose bindings would change.
-    pub edges: Vec<EdgePreview>,
-}
-
-fn preview_outcome(a: Option<&Assignment>, source: Source<'_>) -> PreviewOutcome {
-    let e = match a {
-        Some(a) => wire::effective(a, source),
-        None => wire::Effective {
-            ordinary: Err(picket_api::logs::Refusal::AssignmentMissing),
-            named: Err(picket_api::logs::Refusal::AssignmentMissing),
-        },
-    };
-    let (ordinary, named) = outcome(&e);
-    PreviewOutcome { ordinary, named }
 }
 
 /// Applies `body` to the bindings of `inputs`, checking each change against those before it.
 fn apply(body: &BindingChanges, model: &Model, inputs: &Inputs, now: &str) -> CoreResult<Applied> {
     let mut after: Vec<Binding> = inputs.bindings.clone();
-    let mut touched: BTreeSet<String> = BTreeSet::new();
     let mut upserted: BTreeSet<String> = BTreeSet::new();
     for id in &body.delete {
         let Some(i) = after.iter().position(|b| &b.id == id) else {
             return Err(CoreError::Invalid(format!("delete: no binding {id:?}")));
         };
-        touched.insert(after.remove(i).edge);
+        after.remove(i);
     }
     for (n, u) in body.upsert.iter().enumerate() {
         let old = match &u.id {
@@ -1311,7 +1204,6 @@ fn apply(body: &BindingChanges, model: &Model, inputs: &Inputs, now: &str) -> Co
             b.created_at = old.created_at;
             b.name_at_bind = old.name_at_bind;
         }
-        touched.insert(b.edge.clone());
         upserted.insert(b.id.clone());
         after.push(b);
     }
@@ -1334,123 +1226,7 @@ fn apply(body: &BindingChanges, model: &Model, inputs: &Inputs, now: &str) -> Co
     Ok(Applied {
         bindings: after,
         upserted,
-        edges: touched,
     })
-}
-
-/// The preview of `body` (module docs).
-pub fn preview(body: &BindingChanges, model: &Model, inputs: &Inputs, now: &str) -> CoreResult<PreviewView> {
-    let (_, scope_object) = body.scope(inputs)?;
-    let Applied {
-        bindings: after,
-        edges: touched,
-        ..
-    } = apply(body, model, inputs, now)?;
-    let changed = Inputs {
-        bindings: after.clone(),
-        ..inputs.clone()
-    };
-    let mut edges = Vec::new();
-    for edge in &touched {
-        // An edge without a controller (or a read of it) still shows: its bindings can be
-        // removed against an empty read.
-        let Some(def) = model.edges.get(edge) else {
-            continue;
-        };
-        let was = super::issue(inputs, model, def);
-        let will = super::issue(&changed, model, def);
-        let mut changes = Vec::new();
-        let mut truncated = false;
-        if let Some(snap) = inputs.snapshots.get(edge) {
-            let inv = &snap.inventory;
-            let (a0, a1) = (
-                was.as_ref().map(|i| &i.assignment),
-                will.as_ref().map(|i| &i.assignment),
-            );
-            let subjects = inv
-                .networks
-                .iter()
-                .filter(|n| n.purpose != "wan" && n.enabled)
-                .map(|n| {
-                    (
-                        "network",
-                        n.id.as_str(),
-                        Some(n.name.clone()),
-                        Source::Local {
-                            network: Some(&n.id),
-                            mac: "",
-                        },
-                    )
-                })
-                .chain(inv.devices.iter().map(|d| {
-                    (
-                        "device",
-                        d.mac.as_str(),
-                        Some(d.name.clone()),
-                        Source::Local {
-                            network: None,
-                            mac: &d.mac,
-                        },
-                    )
-                }))
-                .chain(inv.clients.iter().map(|c| {
-                    let name = c.name.clone().or_else(|| c.hostname.clone());
-                    (
-                        "client",
-                        c.mac.as_str(),
-                        name,
-                        Source::Local {
-                            network: c.network_id.as_deref(),
-                            mac: &c.mac,
-                        },
-                    )
-                }));
-            for (kind, id, name, source) in subjects {
-                let (before, after) = (preview_outcome(a0, source), preview_outcome(a1, source));
-                if before == after {
-                    continue;
-                }
-                if changes.len() == MAX_PREVIEW_CHANGES {
-                    truncated = true;
-                    break;
-                }
-                changes.push(PreviewChange {
-                    kind: kind.into(),
-                    id: id.into(),
-                    name,
-                    before,
-                    after,
-                });
-            }
-        }
-        edges.push(EdgePreview {
-            read_id: snapshot_read(inputs, edge),
-            token: preview_token(inputs, edge, &scope_object),
-            edge: edge.clone(),
-            before: was.map(|i| i.lease.id),
-            after: will.map(|i| i.lease.id),
-            changes,
-            truncated,
-        });
-    }
-    Ok(PreviewView {
-        bindings: after
-            .iter()
-            .map(|b| binding_view(b, model, inputs, &after))
-            .collect(),
-        edges,
-    })
-}
-
-async fn post_preview(
-    State(s): State<SharedState>,
-    ApiJson(body): ApiJson<BindingChanges>,
-) -> ApiResult<Json<PreviewView>> {
-    body.check_size()?;
-    let model = s.config.model().await?;
-    let inputs = super::inputs(&s).await?;
-    body.scope(&inputs)?;
-    Ok(Json(preview(&body, &model, &inputs, &s.clock.now_ts())?))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2434,28 +2210,14 @@ pub fn routes() -> Routes {
             Op::post(
                 "/unifi/bindings",
                 "saveUnifiBindings",
-                "Save a previewed set of changes to one edge's bindings, all or none; gives the bindings added or changed",
+                "Save a set of changes to the bindings of one network on one edge, all or none; gives the bindings added or changed",
                 T,
             )
-            .query::<Reviewed>()
             .body::<BindingChanges>()
             .ok::<Vec<BindingView>>()
-            .err("409", "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `too_many_networks` (an edge redirects at most 64, each with a profile of its own), `controller_changed` (a binding names another controller), `snapshot_changed` (the edge's controller, snapshot or bindings are no longer those `token` names: preview again). Nothing changed.")
-            .err("422", "`invalid`: an unknown edge, profile or binding id, an `id` of another network's binding or given twice, or changes of no edge, of several or of another edge than the token names. Nothing changed."),
+            .err("409", "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `too_many_networks` (an edge redirects at most 64, each with a profile of its own), `controller_changed` (a binding names another controller), `intent_changed` (the network's bindings aren't `base` any more: read them again), `snapshot_changed` (the edge's controller, snapshot or another network's bindings changed during the save: send it again). Nothing changed.")
+            .err("422", "`invalid`: an unknown edge, profile or binding id, an `id` of another network's binding or given twice, or changes of no network or of several. Nothing changed."),
             save_bindings,
-        )
-        .route(
-            Op::post(
-                "/unifi/preview",
-                "previewUnifiBindings",
-                "What binding changes would change on each edge they touch (assignment ids, and each network, client and device whose profiles would differ); saves nothing",
-                T,
-            )
-            .body::<BindingChanges>()
-            .ok::<PreviewView>()
-            .err("409", "As `POST unifi/bindings` (other than `snapshot_changed`), for the first refused upsert or removal (such as `has_additional`).")
-            .err("422", "`invalid`: an unknown binding id, or as `POST unifi/bindings`; the message names the upsert."),
-            post_preview,
         )
         .route(
             Op::get(

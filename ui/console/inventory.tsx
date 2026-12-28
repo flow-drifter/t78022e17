@@ -12,7 +12,7 @@ import { Action, InlineEdit, MembershipChoices, NameCard } from "./actions";
 import { TouchHint } from "./hint";
 import { useState, type ReactNode } from "react";
 import type { NetworkPolicy } from "../src/api/schema";
-import { Settings, Info, ListPlus, BrickWallShield, ArrowRight, Network, Wifi, Cable, ArrowUpRight } from "lucide-react";
+import { Settings, Info, ListPlus, BrickWallShield, Network, Wifi, Cable, ArrowUpRight } from "lucide-react";
 import { DeviceArt, deviceKind } from "./art";
 import {
   AlertIcon,
@@ -876,68 +876,6 @@ function destinationHelp(destination?: DemoPolicy["destination"]) {
   return "Picket does not restrict destinations on this network.";
 }
 
-function previewProfileDisplay(profile: string | null | undefined, managed: boolean, data: Data) {
-  if (profile) return <ProfileLabel data={data} id={profile} />;
-  return managed ? "None" : "Unmanaged";
-}
-
-function previewChangeLabel(c: ReturnType<Session["preview"]>["changes"][number], device?: Station) {
-  if (c.kind === "network") {
-    return (
-      <span>
-        <strong>{c.name}</strong> <small>Network</small>
-      </span>
-    );
-  }
-  return device ? <DeviceLabel device={device} /> : <strong>{c.name}</strong>;
-}
-
-function NetworkPreviewSection({
-  n,
-  preview,
-  current,
-  value,
-  data,
-}: Readonly<{
-  n: Net;
-  preview: ReturnType<Session["preview"]>;
-  current: string;
-  value: string;
-  data: Data;
-}>) {
-  return (
-    <Section title={`Affected items · ${preview.changes.length}`} icon={icons.clients}>
-      {preview.changes.map((c) => {
-        const device = c.kind === "network" ? undefined : data.stations.find((d) => d.edge === n.edge && d.mac === c.id);
-        const ordinaryChanged = c.before.ordinary.profile !== c.after.ordinary.profile || c.before.ordinary.refusal !== c.after.ordinary.refusal;
-        return (
-          <div className="change" key={`${c.kind}:${c.id}`}>
-            {previewChangeLabel(c, device)}
-            {ordinaryChanged && (
-              <div>
-                {previewProfileDisplay(c.before.ordinary.profile, !!current, data)}
-                <ArrowRight size={14} />
-                {previewProfileDisplay(c.after.ordinary.profile, !!value, data)}
-              </div>
-            )}
-            {!sameProfiles(c.before.named.profiles, c.after.named.profiles) && (
-              <div>
-                <small>Named DoH / DoT after saving</small>
-                <ProfileList
-                  data={data}
-                  ids={c.after.named.profiles}
-                  label="Named DoH / DoT after saving"
-                />
-              </div>
-            )}
-          </div>
-        );
-      })}
-      {!preview.changes.length && <p>No listed device would change profiles.</p>}
-    </Section>
-  );
-}
-
 function NetworkPolicySection({
   draft,
   setDraft,
@@ -1028,30 +966,15 @@ function NetworkAccess({ n, ctx, rule }: Readonly<{ n: Net; ctx: DetailProps; ru
   const [value, setValue] = useState(current);
   const [allowed, setAllowed] = useState(saved);
   const extras = allowed.filter((id) => id !== value);
-  const [preview, setPreview] = useState<ReturnType<Session["preview"]>>();
-  const [stalePreview, setStalePreview] = useState(false);
+  /** What is chosen, while it differs from what is saved. */
+  const [assignment, setAssignment] = useState<{ profile: string; additional: string[] }>();
   const [error, setError] = useState("");
   function change(profile: string, selected: string[]) {
     const next = profile ? selected.filter((id) => id !== profile) : [];
-    try {
-      const unchanged = profile === current && sameProfiles(next, saved);
-      setPreview(unchanged ? undefined : demo.preview(n, profile, next));
-      setStalePreview(false);
-      setValue(profile);
-      setAllowed(selected);
-      setError("");
-    } catch (e) {
-      setError((e as Error).message);
-    }
-  }
-  function refreshPreview() {
-    try {
-      setPreview(demo.preview(n, value, value ? extras : []));
-      setStalePreview(false);
-      setError("");
-    } catch (e) {
-      setError((e as Error).message);
-    }
+    setAssignment(profile === current && sameProfiles(next, saved) ? undefined : { profile, additional: next });
+    setValue(profile);
+    setAllowed(selected);
+    setError("");
   }
   if (!data.active(n.edge)) {
     return (
@@ -1062,36 +985,27 @@ function NetworkAccess({ n, ctx, rule }: Readonly<{ n: Net; ctx: DetailProps; ru
   }
   return (
     <InlineEdit
-      dirty={paused || !!preview || stalePreview || !!policyChanged}
-      unsaved={!!preview || stalePreview || !!policyChanged}
+      dirty={paused || !!assignment || !!policyChanged}
+      unsaved={!!assignment || !!policyChanged}
       submit={paused ? "Confirm settings" : "Apply Changes"}
       cancel={() => {
         setValue(current);
         setAllowed(saved);
-        setPreview(undefined);
-        setStalePreview(false);
+        setAssignment(undefined);
         setDraft(rule?.policy);
         if (paused) ctx.setTab("Overview");
         setError("");
       }}
       apply={() => {
-        if (stalePreview) {
-          refreshPreview();
-          throw new Error("Inventory changed since this preview. Review the refreshed preview before applying.");
-        }
         try {
-          if (paused && current && !preview) demo.preview(n, current, saved).save();
-          else preview?.save();
+          if (assignment) demo.assignNetwork(n, assignment.profile, assignment.additional);
+          else if (paused && current) demo.assignNetwork(n, current, saved);
         } catch (e) {
-          // Keep the operator's draft intact on stale preview and require a fresh review (#807/#749).
-          setPreview(undefined);
-          setStalePreview(true);
-          setError((e as Error).message || "Inventory changed since this preview. Review again before applying.");
+          setError((e as Error).message);
           throw e;
         }
         if ((policyChanged || rule?.suspended) && draft) demo.savePolicy(n, draft);
-        setPreview(undefined);
-        setStalePreview(false);
+        setAssignment(undefined);
         setAllowed(value ? extras : []);
         setError("");
         changed("Changes saved");
@@ -1135,14 +1049,6 @@ function NetworkAccess({ n, ctx, rule }: Readonly<{ n: Net; ctx: DetailProps; ru
           <AdditionalProfiles data={data} profile={value} saved={saved} selected={extras} select={(ids) => change(value, ids)} />
           <p>Clients that inherit this network can request these profiles by name over DoH or DoT.</p>
         </Section>
-      )}
-      {preview && <NetworkPreviewSection n={n} preview={preview} current={current} value={value} data={data} />}
-      {stalePreview && (
-        <Note severity="warning" title="Preview out of date" action={
-          <button type="button" className="text-link" onClick={refreshPreview}>Review again</button>
-        }>
-          Your draft was kept. Generate a fresh preview before applying changes.
-        </Note>
       )}
       {error && <Note severity="warning">{error}</Note>}
       {draft && rule?.editable && <NetworkPolicySection draft={draft} setDraft={setDraft} />}

@@ -425,7 +425,7 @@ export function classifyUnifiWrite(
 }
 
 function profileLabel(id: string | null | undefined, kind: "client_group" | "device_tag", profiles?: readonly ProfileDef[]): string {
-  if (!id) return kind === "device_tag" ? "No default tag" : "Network default";
+  if (!id) return kind === "device_tag" ? "None" : "Network default";
   if (id === "none") return "None";
   return profiles?.find((p) => p.id === id)?.name || id;
 }

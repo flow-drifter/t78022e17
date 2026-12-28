@@ -150,7 +150,7 @@ describe("live console #997 and #998 flows", () => {
     expect(api.calls.some((c) => c.path === "/edges/e1/status")).toBe(true);
   });
 
-  it("saves with the token of a fresh preview and keeps the draft on 409 snapshot_changed", async () => {
+  it("keeps the draft when Core refuses a save, and saves it again", async () => {
     let firstSave = true;
     const api = mockApi([
       {
@@ -210,24 +210,6 @@ describe("live console #997 and #998 flows", () => {
       },
       {
         method: "POST",
-        path: "/unifi/preview",
-        body: () => ({
-          bindings: [],
-          edges: [
-            {
-              edge: "e1",
-              read_id: "r1",
-              token: firstSave ? "e1:lan:tok1" : "e1:lan:tok2",
-              before: null,
-              after: "lease2",
-              changes: [],
-              truncated: false,
-            },
-          ],
-        }),
-      },
-      {
-        method: "POST",
         path: "/unifi/bindings",
         refuses: true,
         body: (c: Call) => {
@@ -237,7 +219,7 @@ describe("live console #997 and #998 flows", () => {
               error: { code: "snapshot_changed", message: "The inventory or the assignments have changed." },
             });
           }
-          expect(c.query.get("token")).toBe("e1:lan:tok2");
+          expect(c.body).toMatchObject({ base: {}, upsert: [{ profile: "kids", object: "lan" }] });
           return [];
         },
       },
@@ -254,9 +236,9 @@ describe("live console #997 and #998 flows", () => {
     fireEvent.mouseUp(kidsOption);
     fireEvent.click(kidsOption);
 
-    // The first save hits 409 snapshot_changed: the draft is kept, and saving again takes a new token.
+    // The first save hits 409 snapshot_changed: the draft is kept.
     fireEvent.click(screen.getByRole("button", { name: "Save assignment" }));
-    expect(await screen.findByText(/changed meanwhile. Check the values and save again/)).toBeInTheDocument();
+    expect(await screen.findByText(/inventory changed during the save. Save again/)).toBeInTheDocument();
     expect(combo).toHaveTextContent("Kids");
     fireEvent.click(screen.getByRole("button", { name: "Save assignment" }));
     expect(await screen.findByText("Network assignment saved")).toBeInTheDocument();

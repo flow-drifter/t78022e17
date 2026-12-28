@@ -36,7 +36,7 @@
 //!   edge, device and time for queries and alerts.
 //!
 //! Profile selection from an assignment is `picket_api::unifi::effective`, which the edge applies
-//! and core's views and previews call.
+//! and core's views call.
 
 pub mod api;
 mod icons;

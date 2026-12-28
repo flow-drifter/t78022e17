@@ -1830,13 +1830,13 @@ describe("standalone proxy editor lifecycle (#1421)", () => {
     );
 
     fireEvent.click(screen.getByRole("link", { name: "Third Proxy" }));
-    expect(await within(inspector).findByRole("heading", { name: "Third Proxy" })).toBeInTheDocument();
-    expect(window.location.pathname).toBe("/proxies/px-third");
+    expect(await within(inspector).findByRole("button", { name: "Rename Third Proxy" })).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/proxies/px-third/settings");
 
     await settleDeferred(api, "/proxies", () => delayedEditOk.resolve(undefined), () => {
       expect(otherProxy.name).toBe("Other Proxy Renamed");
     });
-    expect(window.location.pathname).toBe("/proxies/px-third");
+    expect(window.location.pathname).toBe("/proxies/px-third/settings");
     expect(screen.queryByText(/Proxy saved/i)).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("link", { name: "Other Proxy Renamed" }));
@@ -1848,11 +1848,11 @@ describe("standalone proxy editor lifecycle (#1421)", () => {
     );
 
     fireEvent.click(screen.getByRole("link", { name: "Third Proxy" }));
-    expect(await within(inspector).findByRole("heading", { name: "Third Proxy" })).toBeInTheDocument();
+    expect(await within(inspector).findByRole("button", { name: "Rename Third Proxy" })).toBeInTheDocument();
     await settleDeferred(api, "/proxies", () =>
       delayedEditFail.resolve(reply(422, { error: { code: "invalid", message: "abandoned edit error" } })),
     );
-    expect(window.location.pathname).toBe("/proxies/px-third");
+    expect(window.location.pathname).toBe("/proxies/px-third/settings");
     expect(screen.queryByText(/abandoned edit error/i)).not.toBeInTheDocument();
 
     // 4. Delayed failure after replacing New proxy with a fresh New proxy must not leak errors into the new editor.

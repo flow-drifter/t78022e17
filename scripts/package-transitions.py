@@ -425,10 +425,9 @@ def connect(edge: str, controller: str) -> None:
     generation = api("PUT", f"/unifi/controllers/{edge}", settings)[1]["generation"]  # type: ignore[index]
     until(120, "the edge has read its UniFi controller",
           lambda: unifi_status(edge).get("site", {}).get("read_id"))
-    # A save sends back the token of the preview of the same change.
-    change = {"upsert": [{"edge": edge, "generation": generation, "object": c["network"], "profile": "default"}]}
-    token = api("POST", "/unifi/preview", change)[1]["edges"][0]["token"]  # type: ignore[index]
-    api("POST", f"/unifi/bindings?token={token}", change)
+    # The network has no assignment yet: `base` names those a save starts from.
+    binding = {"edge": edge, "generation": generation, "object": c["network"], "profile": "default"}
+    api("POST", "/unifi/bindings", {"base": {}, "upsert": [binding]})
 
 
 def unifi_status(edge: str) -> dict:

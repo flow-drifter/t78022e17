@@ -22,7 +22,7 @@ hashes. Older bookmarks are not guaranteed to work.
 | `/queries`, `/queries/$recordId` | Queries with filters, Follow, lookup traces, timeline export and temporary and permanent rules. | #1331, queries-investigation.test.tsx |
 | `/client-devices`, `/client-devices/$id`, `/devices/$id`, `/unifi-devices`, `/unifi-devices/$id` | Client Devices and UniFi Devices. The shared device link resolves known devices across inventories and respects gateway scope. Rows, the UniFi device inspector and saved device context show cached thumbnails (#1388). | #1329, clients-inventory-activity-nav.test.tsx, device-thumbnails.test.tsx, query-inspector-parity.test.tsx |
 | `/new/edge`, `/new/edge/$edgeId` | UniFi registration, pending keys and setup details. Deployment tools handle initial installation. | #1328, edges-settings-controller.test.tsx |
-| `/networks`, `/networks/$edgeId/$object` | Networks with per-gateway previews, assignments and firewall controls. Multi-gateway editing is retired. | #1329, networks-edits-previews.test.tsx |
+| `/networks`, `/networks/$edgeId/$object` | Networks with assignments and firewall controls. Multi-gateway editing and the preview of an assignment are retired. | #1329, networks-edits.test.tsx |
 | `/profiles`, `/new/profile`, `/profiles/$profileId` | Profiles with DNS controls, routing, membership, named endpoints, duplication and trials. | #1334, profile-routing-and-warnings.test.tsx |
 | `/profiles/$profileId/trials/$bundleId` | Consolidated into profile trial cards and matching Queries. | #1334, profile-trials-and-overview.test.tsx |
 | `/check` | Consolidated into saved-profile and bundle name checks. The general simulator, draft comparisons and live lookups are retired. | #1058, profile-safety-and-check.test.tsx |
@@ -238,7 +238,7 @@ with no direct live caller identified, including the thumbnail gap.
 | #996 `trust-stores` | `listTrustStores`, `createTrustStores`, `deleteTrustStores`, `getTrustStores`, `putTrustStores` | — |
 | #997 `edges` | `listEdges`, `addEdge`, `listPendingEdges`, `deletePendingEdge`, `approvePendingEdge`, `deleteEdge`, `putEdge`, `revokeAllow`, `flushEdge`, `getEdgeResolved`, `getEdgeStatus`, `grantAllow` | `getEdge`, `previewEdgeConfig`, `updateEdge` |
 | #997 `edge-drafts` | `resolveEdgeDraft` | — |
-| #997 `unifi` | `listUnifiBindings`, `saveUnifiBindings`, `listUnifiClients`, `listUnifiControllers`, `putUnifiController`, `listUnifiDevices`, `listKnownDevices`, `listUnifiNetworkPolicies`, `putUnifiNetworkPolicy`, `dismissUnifiNatCleanup`, `listUnifiNetworks`, `previewUnifiBindings`, `getUnifiProfileUsage`, `getUnifiStatus`, `listUnifiWrites`, `createUnifiWrite` | `getUnifiController`, `getUnifiIcon` |
+| #997 `unifi` | `listUnifiBindings`, `saveUnifiBindings`, `listUnifiClients`, `listUnifiControllers`, `putUnifiController`, `listUnifiDevices`, `listKnownDevices`, `listUnifiNetworkPolicies`, `putUnifiNetworkPolicy`, `dismissUnifiNatCleanup`, `listUnifiNetworks`, `getUnifiProfileUsage`, `getUnifiStatus`, `listUnifiWrites`, `createUnifiWrite` | `getUnifiController`, `getUnifiIcon` |
 | #998 `devices` | `listDevices`, `getDeviceProtection` | `getDevice` |
 | #998 `profiles` | `listProfiles`, `createProfiles`, `deleteProfiles`, `putProfiles`, `getProfileReach`, `getProfileResolved`, `startProfileTrial`, `stopProfileTrial`, `keepProfileTrial`, `promoteProfileTrial`, `getProfileLookupScopes` | `getProfiles` |
 | #998 `profile-drafts` | — | `resolveProfileDraft` |

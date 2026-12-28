@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { BindingView, ClientView, DeviceView, PolicyRow, PreviewView, StatusView } from "../src/api/schema";
+import type { BindingView, ClientView, DeviceView, PolicyRow, StatusView } from "../src/api/schema";
 import core from "../src/test/fixtures/core.json";
 import wave5 from "../src/test/fixtures/w5.json";
 import { handle } from "./api";
@@ -52,44 +52,31 @@ describe("UniFi demo", () => {
     expect(gateway("e-office")).not.toBeNull();
   });
 
-  it("previews a change without saving, then updates only the intended clients", () => {
+  it("saves changes of one network, and only while what they started from is still saved", () => {
     const { get, request, home, clients } = demo();
-    const binding = get<BindingView[]>("bindings").find(b => b.object === ids.main && !b.additional)!;
-    const change = { ...binding, generation: home().controller.generation, profile: "kids" };
+    const bindings = () => get<BindingView[]>("bindings");
+    const binding = bindings().find(b => b.object === ids.main && !b.additional)!;
+    const baseOf = (object: string) => Object.fromEntries(bindings().filter(b => b.object === object).map(b => [b.id, b.profile]));
+    const save = (base: Record<string, string>, change: object) => request("POST", "/unifi/bindings", { base, ...change }).status;
+    const generation = home().controller.generation;
+    const change = { ...binding, generation, profile: "kids" };
     const before = clients();
-    const duplicate = { ...change, id: undefined };
-    expect(request("POST", "/unifi/preview", { upsert: [duplicate] }).status).toBe(409);
-    expect(request("POST", "/unifi/bindings", { upsert: [duplicate] }).status).toBe(400);
-    const result = request("POST", "/unifi/preview", { upsert: [change] }).body as PreviewView;
-    // Preview lists the network itself in addition to affected devices (#738 item 124).
-    expect(result.edges[0].changes.some(c => c.kind === "network" && c.id === ids.main)).toBe(true);
-    const names = result.edges[0].changes.map(c => c.name);
-    expect(names).toContain("Home");
-    expect(names).toContain("Build VM");
-    expect(names).not.toContain("Kids console");
-    // Multi-network and multi-edge previews/saves are rejected (#738 item 127).
-    const otherNet = get<BindingView[]>("bindings").find(b => b.object === ids.guests && !b.additional)!;
-    expect(request("POST", "/unifi/preview", {
-      upsert: [change, { ...otherNet, generation: home().controller.generation, profile: "kids" }],
-    }).status).toBe(400);
-    const cabinBinding = get<BindingView[]>("bindings").find(b => b.edge === "e-cabin")!;
-    expect(request("POST", "/unifi/preview", {
-      upsert: [change, { ...cabinBinding, generation: get<StatusView>("status").edges.find(e => e.edge === "e-cabin")!.controller.generation, profile: "kids" }],
-    }).status).toBe(400);
-    // Moving an existing binding to another gateway/network or reusing a token across scopes is rejected.
-    expect(request("POST", "/unifi/preview", {
-      upsert: [{ ...binding, generation: get<StatusView>("status").edges.find(e => e.edge === "e-cabin")!.controller.generation, edge: "e-cabin", object: cabinBinding.object, profile: "kids" }],
-    }).status).toBe(400);
-    const otherToken = (request("POST", "/unifi/preview", {
-      upsert: [{ ...otherNet, generation: home().controller.generation, profile: "kids" }],
-    }).body as PreviewView).edges[0].token;
-    expect(request("POST", "/unifi/bindings?token=" + encodeURIComponent(otherToken), { upsert: [change] }).status).toBe(409);
+    const base = baseOf(ids.main);
+    // A second default profile for the network.
+    expect(save(base, { upsert: [{ ...change, id: undefined }] })).toBe(409);
+    // Two networks, or two gateways, at once (#738 item 127).
+    const otherNet = bindings().find(b => b.object === ids.guests && !b.additional)!;
+    expect(save(base, { upsert: [change, { ...otherNet, generation, profile: "kids" }] })).toBe(400);
+    const cabin = bindings().find(b => b.edge === "e-cabin")!;
+    const cabinGeneration = get<StatusView>("status").edges.find(e => e.edge === "e-cabin")!.controller.generation;
+    expect(save(base, { upsert: [change, { ...cabin, generation: cabinGeneration, profile: "kids" }] })).toBe(400);
+    // An existing binding doesn't move to another network.
+    expect(save(base, { upsert: [{ ...change, generation: cabinGeneration, edge: "e-cabin", object: cabin.object }] })).toBe(400);
     expect(clients()).toEqual(before);
-    const url = "/unifi/bindings?token=" + encodeURIComponent(result.edges[0].token);
-    expect(request("POST", url, { upsert: [duplicate] }).status).toBe(409);
-    expect(request("POST", url, { upsert: [change] }).status).toBe(200);
-    expect(request("POST", url, { delete: [binding.id] }).status).toBe(409);
+    expect(save(base, { upsert: [change] })).toBe(200);
     expect(clients().find(d => d.name === "Build VM")!.effective[0].ordinary.profile).toBe("kids");
+    // What the first save started from is no longer saved.
+    expect(save(base, { delete: [binding.id] })).toBe(409);
     expect(request("DELETE", "/profiles/guests").status).toBe(409);
   });
 
@@ -97,23 +84,15 @@ describe("UniFi demo", () => {
     const { get, request, home } = demo();
     const guests = () => get<BindingView[]>("bindings").filter(b => b.object === ids.guests);
     const add = (profile: string) => ({ generation: home().controller.generation, edge: "e-home", object: ids.guests, profile, additional: true });
-    // Each save uses the scoped preview token for the Guest network on e-home.
-    const url = (payload: { upsert?: unknown[]; delete?: string[] }) => {
-      const previewRes = request("POST", "/unifi/preview", payload);
-      const token = (previewRes.body as PreviewView).edges?.[0]?.token ?? `${home().last_complete_read!.read_id}:e-home:${ids.guests}`;
-      return "/unifi/bindings?token=" + encodeURIComponent(token);
-    };
+    const save = (change: object) =>
+      request("POST", "/unifi/bindings", { base: Object.fromEntries(guests().map(b => [b.id, b.profile])), ...change }).status;
     // One refused change refuses the set.
-    const refused = { upsert: [add("kids"), add("guests")] };
-    expect(request("POST", url(refused), refused).status).toBe(409);
+    expect(save({ upsert: [add("kids"), add("guests")] })).toBe(409);
     expect(guests().map(b => b.profile)).toEqual(["guests"]);
-    const valid = { upsert: [add("default"), add("kids")] };
-    expect(request("POST", url(valid), valid).status).toBe(200);
+    expect(save({ upsert: [add("default"), add("kids")] })).toBe(200);
     expect(guests().map(b => b.profile)).toEqual(["guests", "default", "kids"]);
     expect(new Set(guests().map(b => b.id)).size).toBe(3);
-    const removed = guests().filter(b => b.additional).map(b => b.id);
-    const delPayload = { delete: removed };
-    expect(request("POST", url(delPayload), delPayload).status).toBe(200);
+    expect(save({ delete: guests().filter(b => b.additional).map(b => b.id) })).toBe(200);
     expect(guests().map(b => b.profile)).toEqual(["guests"]);
   });
 

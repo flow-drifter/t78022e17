@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use common::bundles::{get, put_entity};
 use common::edge::{FakeEdge, heartbeat, hello, send};
-use common::unifi::{bind, generation, post_read, post_read_as, send_ui};
+use common::unifi::{bind, generation, post_read, post_read_as, save_bindings, send_ui, with_base};
 use jiff::Timestamp;
 use picket_core::config::model::EntityKind;
 use picket_core::config::{Actor, Op};
@@ -195,44 +195,6 @@ async fn assignment(edge: &FakeEdge, id: &str) -> Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
-/// The token a preview of `(edge, object)`'s bindings gives now.
-async fn token(c: &common::Core, edge: &str, object: &str) -> String {
-    let inputs = picket_core::unifi::inputs(&c.state).await.unwrap();
-    picket_core::unifi::api::preview_token(&inputs, edge, object)
-}
-
-/// Saves binding changes reviewed as `token`.
-async fn save_with(c: &common::Core, token: &str, body: Value) -> (StatusCode, Value) {
-    send_ui(
-        c,
-        Method::POST,
-        &format!("/unifi/bindings?token={token}"),
-        Some(body),
-    )
-    .await
-}
-
-/// Saves binding changes to `edge` as a preview of its target network's bindings now names them.
-async fn save_bindings(c: &common::Core, edge: &str, body: Value) -> (StatusCode, Value) {
-    let inputs = picket_core::unifi::inputs(&c.state).await.unwrap();
-    let object = body["upsert"]
-        .as_array()
-        .and_then(|arr| arr.first())
-        .and_then(|u| u["object"].as_str())
-        .map(str::to_owned)
-        .or_else(|| {
-            body["delete"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(|id| id.as_str())
-                .and_then(|id| inputs.bindings.iter().find(|b| b.id == id))
-                .map(|b| b.object.clone())
-        })
-        .unwrap_or_else(|| "lan".to_owned());
-    let token = picket_core::unifi::api::preview_token(&inputs, edge, &object);
-    save_with(c, &token, body).await
-}
-
 /// A network's additional profiles are saved together, and a set with one refused change saves
 /// none of them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -268,11 +230,11 @@ async fn binding_changes_save_together_or_not_at_all() {
         p
     };
 
-    let (st, v) = save_bindings(&c, &e1.id, json!({"upsert":[extra("kids"), extra("nope")]})).await;
+    let (st, v) = save_bindings(&c, json!({"upsert":[extra("kids"), extra("nope")]})).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     assert_eq!(profiles().await, ["home"]);
 
-    let (st, saved) = save_bindings(&c, &e1.id, json!({"upsert":[extra("kids"), extra("guests")]})).await;
+    let (st, saved) = save_bindings(&c, json!({"upsert":[extra("kids"), extra("guests")]})).await;
     assert_eq!(st, StatusCode::OK, "{saved}");
     assert_eq!(saved.as_array().unwrap().len(), 2, "{saved}");
     assert_eq!(profiles().await, ["guests", "home", "kids"]);
@@ -287,7 +249,7 @@ async fn binding_changes_save_together_or_not_at_all() {
             .unwrap()["id"]
             .clone()
     };
-    let res = save_bindings(&c, &e1.id, json!({"delete":[lan["id"], of("kids")]})).await;
+    let res = save_bindings(&c, json!({"delete":[lan["id"], of("kids")]})).await;
     assert_error(res, StatusCode::CONFLICT, "has_additional");
     assert_eq!(profiles().await, ["guests", "home", "kids"]);
 
@@ -296,7 +258,7 @@ async fn binding_changes_save_together_or_not_at_all() {
     own["id"] = lan["id"].clone();
     own["additional"] = json!(false);
     let change = json!({"delete":[of("kids")], "upsert":[own, extra("home")]});
-    let (st, v) = save_bindings(&c, &e1.id, change).await;
+    let (st, v) = save_bindings(&c, change).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(profiles().await, ["guests", "home", "kids"]);
     let (_, now) = get(&c, &format!("/unifi/bindings?edge={}", e1.id)).await;
@@ -313,12 +275,12 @@ async fn binding_changes_save_together_or_not_at_all() {
     let mut other = json!({"generation":generation(&c, &e2).await, "edge":e2.id,
         "object":"lan", "profile":"home"});
     let set = json!({"delete":[of("guests")], "upsert":[other]});
-    let (st, v) = save_bindings(&c, &e1.id, set).await;
+    let (st, v) = save_bindings(&c, set).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     let (_, v) = get(&c, &format!("/unifi/bindings?edge={}", e2.id)).await;
     assert_eq!(v, json!([]));
     assert_eq!(
-        save_bindings(&c, &e1.id, json!({})).await.0,
+        save_bindings(&c, json!({})).await.0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
     // A binding is changed once in a set, so it is stored in the order it was checked.
@@ -327,88 +289,58 @@ async fn binding_changes_save_together_or_not_at_all() {
         b["id"] = of("guests");
         b
     };
-    let (st, v) = save_bindings(&c, &e1.id, json!({"upsert":[twice("guests"), twice("guests")]})).await;
+    let (st, v) = save_bindings(&c, json!({"upsert":[twice("guests"), twice("guests")]})).await;
     assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
     other = extra("home");
     other["additional"] = json!(false);
     other["object"] = json!("iot");
     other["id"] = lan["id"].clone();
     assert_eq!(
-        save_bindings(&c, &e1.id, json!({"upsert":[other]})).await.0,
+        save_bindings(&c, json!({"upsert":[other]})).await.0,
         StatusCode::UNPROCESSABLE_ENTITY
     );
     assert_eq!(profiles().await, ["guests", "home", "kids"]);
 }
 
-/// A preview's token names the edge's controller read: a save after a new read is refused, and
-/// so is one without a token. An inactive binding is removable once another controller replaced
-/// its own, through a preview made with no snapshot.
+/// A save is checked against the read the edge has by then, and doesn't need the one its page
+/// showed. An inactive binding is removable once another controller replaced its own, with no
+/// snapshot of the new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn binding_saves_require_the_preview_read() {
+async fn binding_saves_outlive_a_controller_read() {
     let (c, edge, _) = setup(json!({})).await;
     post_read(&c, &edge, &read("r1", Timestamp::now(), true, "Test")).await;
     let create = json!({"generation":generation(&c, &edge).await, "edge":edge.id,
         "object":"lan", "profile":"home"});
     let binding = bind(&c, &edge, create.clone()).await;
-    let mut update = create.clone();
+    let mut update = create;
     update["id"] = binding["id"].clone();
     update["profile"] = json!("kids");
-    let remove = json!({"delete":[binding["id"]]});
-    let mut other = create;
-    other["object"] = json!("iot");
-    let bodies = [
-        json!({"upsert":[other]}),
-        json!({"upsert":[update.clone()]}),
-        remove.clone(),
-    ];
-    let mut tokens = Vec::new();
-    for body in &bodies {
-        let (st, preview) = send_ui(&c, Method::POST, "/unifi/preview", Some(body.clone())).await;
-        assert_eq!(st, StatusCode::OK, "{preview}");
-        assert_eq!(preview["edges"][0]["read_id"], "r1");
-        tokens.push(preview["edges"][0]["token"].as_str().unwrap().to_owned());
-    }
+    let update = with_base(&c, json!({"upsert":[update]})).await;
     let (_, next) = post_read(&c, &edge, &read("r2", Timestamp::now(), true, "Next")).await;
     assert_eq!(next["stored"], true);
-    for (body, token) in bodies.iter().zip(&tokens) {
-        let (st, _) = send_ui(&c, Method::POST, "/unifi/bindings", Some(body.clone())).await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
-        for token in ["", token.as_str()] {
-            assert_error(
-                save_with(&c, token, body.clone()).await,
-                StatusCode::CONFLICT,
-                "snapshot_changed",
-            );
-        }
-    }
-    let (_, remaining) = get(&c, "/unifi/bindings").await;
-    assert_eq!(remaining.as_array().unwrap().len(), 1);
-    assert_eq!(remaining[0]["profile"], "home");
-    // The binding remains removable once another controller replaced its own.
+    // What the changes started from is never left out.
+    let mut without = update.clone();
+    without.as_object_mut().unwrap().remove("base");
+    let (st, _) = send_ui(&c, Method::POST, "/unifi/bindings", Some(without)).await;
+    assert!(st.is_client_error(), "{st}");
+    let (st, v) = send_ui(&c, Method::POST, "/unifi/bindings", Some(update)).await;
+    assert_eq!((st, &v[0]["profile"]), (StatusCode::OK, &json!("kids")), "{v}");
     connect(
         &c,
         &edge,
         json!({"url": "https://192.168.9.1", "pin_sha256": OTHER_PIN}),
     )
     .await;
-    let (_, inactive) = send_ui(&c, Method::POST, "/unifi/preview", Some(remove.clone())).await;
-    assert_eq!(inactive["edges"][0]["read_id"], "");
-    assert_eq!(
-        save_with(&c, &tokens[2], remove.clone()).await.0,
-        StatusCode::CONFLICT
-    );
-    let token = inactive["edges"][0]["token"].as_str().unwrap();
-    let (st, v) = save_with(&c, token, remove).await;
+    let (st, v) = save_bindings(&c, json!({"delete":[binding["id"]]})).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(get(&c, "/unifi/bindings").await.1, json!([]));
 }
 
-/// A save applies only to the bindings its preview showed (#807), with no new controller read
-/// between them: a change since the preview to the same binding, to another binding of the edge,
-/// or its removal, refuses the save whole (`409 snapshot_changed`); a fresh preview's save goes
-/// through, and a change on another edge leaves the preview valid.
+/// A save applies only to the bindings its page showed (#807): when the network's bindings were
+/// changed, removed or added to since, it is refused whole (`409 intent_changed`). A change of
+/// another network, on this edge or another, doesn't matter to it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn binding_saves_refuse_changes_made_since_the_preview() {
+async fn binding_saves_refuse_what_changed_since_they_were_read() {
     let (c, e1, e2) = setup(json!({})).await;
     connect(&c, &e2, json!({"url": "https://192.168.2.1"})).await;
     for (edge, id) in [(&e1, "r1"), (&e2, "r1b")] {
@@ -431,33 +363,14 @@ async fn binding_saves_refuse_changes_made_since_the_preview() {
         }
         json!({"upsert": [b]})
     };
-    let preview = |body: Value| {
-        let c = &c;
-        async move {
-            let (st, p) = send_ui(c, Method::POST, "/unifi/preview", Some(body)).await;
-            assert_eq!(st, StatusCode::OK, "{p}");
-            p
-        }
+    let send = |body: Value| send_ui(&c, Method::POST, "/unifi/bindings", Some(body));
+    let stale = async |body: Value| {
+        assert_error(send(body).await, StatusCode::CONFLICT, "intent_changed");
     };
-    let token = |p: &Value| p["edges"][0]["token"].as_str().unwrap().to_owned();
-    let stale = |body: Value, token: String| {
-        let c = &c;
-        async move {
-            assert_error(
-                save_with(c, &token, body).await,
-                StatusCode::CONFLICT,
-                "snapshot_changed",
-            );
-        }
-    };
-    let saved = |body: Value| {
-        let c = &c;
-        async move {
-            let p = preview(body.clone()).await;
-            let (st, v) = save_with(c, &token(&p), body).await;
-            assert_eq!(st, StatusCode::OK, "{v}");
-            v
-        }
+    let saved = async |body: Value| {
+        let (st, v) = save_bindings(&c, body).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        v
     };
     let profiles = || async {
         let (_, v) = get(&c, &format!("/unifi/bindings?edge={}", e1.id)).await;
@@ -474,52 +387,66 @@ async fn binding_saves_refuse_changes_made_since_the_preview() {
     };
     let pair = |o: &str, p: &str| (o.to_owned(), p.to_owned());
 
-    // A preview token scoped to `lan` must be rejected if reused to save changes for `iot`.
-    let lan_preview = preview(upsert("lan", "home", Some(&lan["id"]))).await;
-    let (cross_st, cross_v) = save_with(&c, &token(&lan_preview), upsert("iot", "home", None)).await;
-    assert_eq!(cross_st, StatusCode::UNPROCESSABLE_ENTITY, "{cross_v}");
+    // Changes of two networks at once, or of none.
+    let mut two = with_base(&c, upsert("lan", "kids", Some(&lan["id"]))).await;
+    two["upsert"]
+        .as_array_mut()
+        .unwrap()
+        .push(upsert("iot", "home", None)["upsert"][0].clone());
+    for body in [two, json!({"base": {}})] {
+        let (st, v) = send(body).await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    }
 
-    // The same binding, changed by another operator since the preview.
-    let to_kids = upsert("lan", "kids", Some(&lan["id"]));
-    let reviewed = preview(to_kids.clone()).await;
+    // The same binding, changed by another operator since.
+    let to_kids = with_base(&c, upsert("lan", "kids", Some(&lan["id"]))).await;
     saved(upsert("lan", "guests", Some(&lan["id"]))).await;
-    stale(to_kids.clone(), token(&reviewed)).await;
+    stale(to_kids.clone()).await;
     assert_eq!(profiles().await, [pair("lan", "guests")]);
-    // A fresh preview's save goes through.
     saved(to_kids).await;
     assert_eq!(profiles().await, [pair("lan", "kids")]);
 
-    // Another binding of the edge, changed since the preview, changes what the save would issue.
-    let iot = upsert("iot", "home", None);
-    let reviewed = preview(iot.clone()).await;
+    // An additional profile someone gave the network meanwhile, which the page didn't show.
+    let to_home = with_base(&c, upsert("lan", "home", Some(&lan["id"]))).await;
+    let iot = with_base(&c, upsert("iot", "home", None)).await;
     let extra = saved(
         json!({"upsert": [{"generation": g1, "edge": e1.id, "object": "lan",
         "profile": "guests", "additional": true}]}),
     )
     .await;
-    let now = preview(iot.clone()).await;
-    assert_ne!(reviewed["edges"][0]["after"], now["edges"][0]["after"], "{now}");
-    stale(iot, token(&reviewed)).await;
-    assert_eq!(profiles().await, [pair("lan", "kids"), pair("lan", "guests")]);
-
-    // A change on another edge leaves the preview valid.
-    let remove_extra = json!({"delete": [extra[0]["id"]]});
-    let reviewed = preview(remove_extra.clone()).await;
-    bind(&c, &e2, json!({"object":"lan", "profile":"home"})).await;
-    let (st, v) = save_with(&c, &token(&reviewed), remove_extra).await;
+    stale(to_home).await;
+    // Another network's changes go through.
+    let (st, v) = send(iot).await;
     assert_eq!(st, StatusCode::OK, "{v}");
-    assert_eq!(profiles().await, [pair("lan", "kids")]);
+    let remove_extra = with_base(&c, json!({"delete": [extra[0]["id"]]})).await;
+    bind(&c, &e2, json!({"object":"lan", "profile":"home"})).await;
+    let (st, v) = send(remove_extra).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let mut left = profiles().await;
+    left.sort();
+    assert_eq!(left, [pair("iot", "home"), pair("lan", "kids")]);
+
+    // A network that had no profile, given one meanwhile.
+    let iot_id = v_id(&get(&c, "/unifi/bindings").await.1, "iot");
+    saved(json!({"delete": [iot_id]})).await;
+    let first = with_base(&c, upsert("iot", "kids", None)).await;
+    saved(upsert("iot", "home", None)).await;
+    stale(first).await;
 
     // A removal after another operator changed the binding, or removed it.
-    let remove = json!({"delete": [lan["id"]]});
-    let reviewed = preview(remove.clone()).await;
+    let remove = with_base(&c, json!({"delete": [lan["id"]]})).await;
     saved(upsert("lan", "home", Some(&lan["id"]))).await;
-    stale(remove.clone(), token(&reviewed)).await;
-    assert_eq!(profiles().await, [pair("lan", "home")]);
-    let reviewed = preview(remove.clone()).await;
-    saved(remove.clone()).await;
-    stale(remove, token(&reviewed)).await;
-    assert!(profiles().await.is_empty());
+    stale(remove).await;
+    let remove = with_base(&c, json!({"delete": [lan["id"]]})).await;
+    saved(json!({"delete": [lan["id"]]})).await;
+    stale(remove).await;
+    assert_eq!(profiles().await, [pair("iot", "home")]);
+}
+
+/// The id of the first binding of `object`.
+fn v_id(bindings: &Value, object: &str) -> Value {
+    let all = bindings.as_array().unwrap();
+    all.iter().find(|b| b["object"] == object).unwrap()["id"].clone()
 }
 
 /// Acceptance (#729, #741): each edge reads and gets its own controller, and an edge
@@ -615,7 +542,6 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     assert_error(
         save_bindings(
             &c,
-            &e1.id,
             json!({"upsert": [{"generation": generation(&c, &e1).await, "edge": e1.id, "object": "g-kids", "profile": "kids"}]}),
         )
         .await,
@@ -693,30 +619,6 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
         "{devices}"
     );
 
-    // A preview changes nothing, and names what would change.
-    let (st, p) = send_ui(
-        &c,
-        Method::POST,
-        "/unifi/preview",
-        Some(json!({"delete": [lan["id"]]})),
-    )
-    .await;
-    assert_eq!(st, StatusCode::OK, "{p}");
-    assert_eq!(p["edges"].as_array().unwrap().len(), 1);
-    assert_eq!(p["edges"][0]["read_id"], "r1");
-    let (st, _) = save_with(&c, "outdated", json!({"delete": [lan["id"]]})).await;
-    assert_eq!(st, StatusCode::CONFLICT);
-    let changed: Vec<&Value> = p["edges"][0]["changes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|x| &x["id"])
-        .collect();
-    assert_eq!(changed, ["lan", MAC2], "the kids client keeps its own: {p}");
-    assert_eq!(
-        p["edges"][0]["changes"][0]["after"]["ordinary"]["refusal"],
-        "network_unassigned"
-    );
     let (_, usage) = get(&c, "/unifi/profile-usage?profile=home").await;
     assert_eq!(usage[0]["edges"].as_array().unwrap().len(), 2, "{usage}");
 
@@ -727,7 +629,7 @@ async fn complete_reads_lease_each_edge_its_own_assignment() {
     assert_eq!(st, StatusCode::CONFLICT);
 
     // Changing e1's network changes only e1's assignment.
-    let (st, _) = save_bindings(&c, &e1.id, json!({"delete": [lan["id"]]})).await;
+    let (st, _) = save_bindings(&c, json!({"delete": [lan["id"]]})).await;
     assert_eq!(st, StatusCode::OK);
     let l1b = lease(&e1, l1["id"].as_str()).await;
     assert_ne!(l1b["id"], l1["id"]);
@@ -1179,8 +1081,7 @@ async fn a_profile_set_again_during_a_hold_redirects_its_network_again() {
     let iot = bind(&c, &edge, network("iot", "kids")).await;
     let remove = async |binding: &Value| {
         let gone = json!({"delete": [binding["id"]]});
-        let (_, preview) = send_ui(&c, Method::POST, "/unifi/preview", Some(gone.clone())).await;
-        let (st, v) = save_with(&c, preview["edges"][0]["token"].as_str().unwrap(), gone).await;
+        let (st, v) = save_bindings(&c, gone).await;
         assert_eq!(st, StatusCode::OK, "{v}");
     };
     // The LAN's redirect, and its profile in the assignment the edge is sent.
@@ -1476,9 +1377,8 @@ async fn a_replaced_controller_inherits_nothing() {
         json!({"upsert": [{"id": lan["id"], "generation": generation, "edge": e1.id,
             "object": "lan", "profile": "home"}]})
     };
-    let save = format!("/unifi/bindings?token={}", token(&c, &e1.id, "lan").await);
     for res in [
-        send_ui(&c, Method::POST, &save, Some(confirm(&old))).await,
+        save_bindings(&c, confirm(&old)).await,
         post_write(
             &c,
             &e1,
@@ -1490,7 +1390,7 @@ async fn a_replaced_controller_inherits_nothing() {
         assert_error(res, StatusCode::CONFLICT, "controller_changed");
     }
     // An operator confirms the network's binding: it applies again.
-    let (st, v) = save_bindings(&c, &e1.id, confirm(&generation(&c, &e1).await)).await;
+    let (st, v) = save_bindings(&c, confirm(&generation(&c, &e1).await)).await;
     assert_eq!((st, &v[0]["state"]), (StatusCode::OK, &json!("active")), "{v}");
     let (l3, _) = assigned(&e1, |a| a["networks"][0]["profile"] == "home").await;
     // Changing only the refresh period keeps the controller and what it said.
@@ -3130,7 +3030,7 @@ async fn network_policies_are_listed_changed_and_followed() {
 
     // No DNS profile: the intent goes and the rule is marked for removal, shown as cleanup until
     // the edge reads it back as gone.
-    let (st, v) = save_bindings(&c, &e2.id, json!({"delete": [lan["id"]]})).await;
+    let (st, v) = save_bindings(&c, json!({"delete": [lan["id"]]})).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     until("the removal asked for", || async {
         let (i, r) = nat_requests(&e2).await;
@@ -3284,7 +3184,7 @@ async fn a_new_controller_suspends_network_policies_until_confirmed() {
     assert!(unchanged().await, "{:?}", nat_requests(&e2).await);
     let confirm =
         json!({"id": binding["id"], "generation": g2, "edge": id2, "object": "lan", "profile": "home"});
-    let (st, v) = save_bindings(&c, &id2, json!({"upsert": [confirm]})).await;
+    let (st, v) = save_bindings(&c, json!({"upsert": [confirm]})).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     until("the LAN's intent under the new generation", || async {
         let (i, r) = nat_requests(&e2).await;
@@ -6499,7 +6399,6 @@ async fn inactive_primary_and_additional_bindings_remove_before_read_and_unblock
     let g1 = generation(&c, &e1).await;
     let (st, extra_saved) = save_bindings(
         &c,
-        &e1.id,
         json!({
             "upsert": [{
                 "generation": g1,
@@ -6516,10 +6415,6 @@ async fn inactive_primary_and_additional_bindings_remove_before_read_and_unblock
     let primary_id = primary["id"].as_str().unwrap().to_owned();
 
     let remove_body = json!({"delete": [extra_id, primary_id]});
-    let (st, old_preview) = send_ui(&c, Method::POST, "/unifi/preview", Some(remove_body.clone())).await;
-    assert_eq!(st, StatusCode::OK, "{old_preview}");
-    let stale_token = old_preview["edges"][0]["token"].as_str().unwrap().to_owned();
-
     // Replace controller without a complete inventory read yet: no network, policy, or NAT row.
     connect(
         &c,
@@ -6546,19 +6441,8 @@ async fn inactive_primary_and_additional_bindings_remove_before_read_and_unblock
         StatusCode::CONFLICT
     );
 
-    // Stale preview token from prior controller is refused with snapshot_changed.
-    assert_error(
-        save_with(&c, &stale_token, remove_body.clone()).await,
-        StatusCode::CONFLICT,
-        "snapshot_changed",
-    );
-
-    // Core previews and removes inactive primary + additional bindings before any complete read.
-    let (st, fresh_preview) = send_ui(&c, Method::POST, "/unifi/preview", Some(remove_body.clone())).await;
-    assert_eq!(st, StatusCode::OK, "{fresh_preview}");
-    assert_eq!(fresh_preview["edges"][0]["read_id"], "");
-    let fresh_token = fresh_preview["edges"][0]["token"].as_str().unwrap().to_owned();
-    let (st, v) = save_with(&c, &fresh_token, remove_body).await;
+    // Core removes inactive primary + additional bindings together before any complete read.
+    let (st, v) = save_bindings(&c, remove_body).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(get(&c, "/unifi/bindings").await.1, json!([]));
 

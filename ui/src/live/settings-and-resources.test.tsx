@@ -789,8 +789,11 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
 
     // Inspect external read-only secret: shows source-defined name and refuses edits/deletes.
     fireEvent.click(await screen.findByText("Vault UniFi Key"));
+    // Another row opens on the same tab.
+    expect(await screen.findByRole("tab", { name: "Settings", selected: true })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
     expect(await screen.findByText(/External · vault/i)).toBeInTheDocument();
-    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     expect(screen.getByRole("button", { name: /Delete secret/i })).toHaveAttribute("aria-disabled", "true");
   });
 
@@ -1294,5 +1297,52 @@ describe("Metrics restart guidance clears when saved settings match the running 
     await apply(form, puts);
     expect(puts.at(-1)).toEqual({ metrics: { enabled: false, port: 19466, bind: "192.0.2.20" } });
     await expectNoBanner();
+  });
+});
+
+describe("alert delays on Settings", () => {
+  it("shows each default, sends every changed delay together, and drops the one that is reset", async () => {
+    let delays: Record<string, string> = { edge_offline: "10m", feed_down: "2h" };
+    const sent: unknown[] = [];
+    const view = () => {
+      const base = baseSettingsView({ stored: ["alerts.delays"] });
+      return { ...base, settings: { ...base.settings, alerts: { delays } } };
+    };
+    mockApi([
+      { method: "GET", path: "/settings", pure: true, body: view },
+      {
+        method: "PUT",
+        path: "/settings",
+        body: (c: Call) => {
+          sent.push(c.body);
+          delays = (c.body as { alerts: { delays: Record<string, string> | null } }).alerts.delays ?? {};
+          return view();
+        },
+      },
+    ]);
+    renderLive("/settings/alerts");
+    // Eight at a time, each with its own default.
+    await waitFor(() => expect(document.querySelectorAll("#settings-alerts input")).toHaveLength(8));
+    const card = within(document.querySelector<HTMLElement>("#settings-alerts")!);
+    const next = card.getByRole("button", { name: /next/i });
+    const field = async (name: RegExp) => {
+      for (let turn = 0; turn < 10 && !card.queryByRole("textbox", { name }); turn += 1) fireEvent.click(next);
+      return card.findByRole("textbox", { name });
+    };
+    const overridden = (await field(/offline/i)) as HTMLInputElement;
+    expect(overridden.value).toBe("10m");
+    fireEvent.change(overridden, { target: { value: "9d" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect((await screen.findAllByText(/enter a duration from 0 to 7d/)).length).toBeGreaterThan(0);
+    expect(sent).toEqual([]);
+
+    fireEvent.change(overridden, { target: { value: "0" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(sent).toEqual([{ alerts: { delays: { edge_offline: "0s", feed_down: "2h" } } }]));
+
+    const row = within((await field(/offline/i)).closest("fieldset")!);
+    fireEvent.click(await row.findByRole("button", { name: /^Reset/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(sent[1]).toEqual({ alerts: { delays: { feed_down: "2h" } } }));
   });
 });
