@@ -2816,8 +2816,7 @@ async fn a_change_that_cant_be_saved_leaves_no_assignment_to_restart_with() {
 
 /// #2567: while `state.json` can't be written, the edge goes on under the assignment and the lease that
 /// core sends now, and stores them once it can. A restart meanwhile never applies an assignment that
-/// core replaced, nor a lease that core made shorter. If the replaced one's file can't be deleted
-/// either, nothing is applied.
+/// core replaced, nor a lease that core made shorter, unless the file of that can't be deleted either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_assignment_that_cant_be_saved_is_applied_and_saved_later() {
     use picket_edge::assignment::Assignments;
@@ -2924,18 +2923,27 @@ async fn an_assignment_that_cant_be_saved_is_applied_and_saved_later() {
     mode("", 0o500);
     // A shorter lease: a restart would have the longer one.
     offer(&ids[2], 1000, -7, "two");
-    assert!(wait_until(T, || edge.assignment.held().is_none()).await);
+    assert!(wait_until(T, || applied(&ids[2], 1000)).await);
+    assert_eq!(after_restart(), Some((ids[2].clone(), 3600)));
     mode("", 0o700);
     mode("assignments", 0o700);
     edge.fetch_now.notify_one();
-    assert!(wait_until(T, || applied(&ids[2], 1000)).await);
     assert!(wait_until(T, || after_restart() == Some((ids[2].clone(), 1000))).await);
     // Another assignment.
     mode("assignments", 0o500);
     mode("", 0o500);
     offer(&ids[3], 3600, -5, "two");
-    assert!(wait_until(T, || edge.assignment.held().is_none()).await);
-    // It still goes once the disk takes writes, though core has only a release to offer by then.
+    assert!(wait_until(T, || applied(&ids[3], 3600)).await);
+    // Later rounds only try to store it.
+    for again in ["again", "and again"] {
+        let n = core.with(|s| s.fetches.len());
+        core.changed(again);
+        assert!(wait_until(T, || core.with(|s| s.fetches.len()) > n).await);
+    }
+    let key = format!("assignments/{fp}/{}.json", ids[3]);
+    assert_eq!(core.with(|s| s.object_gets[&key]), 1, "fetched once");
+    assert!(applied(&ids[3], 3600));
+    // It is stored once the disk takes writes, though core has only a release to offer by then.
     let update = core.update_only(Value::Null, Value::Null);
     let fetched = || edge.convergence.load().fetched.as_deref() == Some(update.as_str());
     assert!(wait_until(T, fetched).await);
@@ -2943,7 +2951,7 @@ async fn an_assignment_that_cant_be_saved_is_applied_and_saved_later() {
     mode("", 0o700);
     mode("assignments", 0o700);
     edge.fetch_now.notify_one();
-    assert!(wait_until(T, || after_restart().is_none()).await);
+    assert!(wait_until(T, || after_restart() == Some((ids[3].clone(), 3600))).await);
     r.shutdown().await;
 }
 

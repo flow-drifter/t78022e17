@@ -644,7 +644,7 @@ pub const KINDS: &[KindDef] = &[
         O,
         H,
         "Edge can't store its state",
-        "An edge can't write its state file in its data directory. Changes to clients, devices and groups in UniFi, new DNS redirect rules and updates wait until it can, and a restart would start with what the edge stored last. DNS goes on, but if the disk is read-only or fails, the edge refuses DNS once core changes its UniFi assignment. The detail says why: no free space, a read-only disk, or writes that fail.",
+        "An edge can't write its state file in its data directory. Changes to clients, devices and groups in UniFi, new DNS redirect rules and updates wait until it can, and a restart would start with what the edge stored last. DNS goes on. After a restart on a disk that is read-only or fails, access that was taken away since may come back until the edge reaches core. The detail says why: no free space, a read-only disk, or writes that fail.",
         Waits(delayed::EDGE_STATE_NOT_SAVED),
         edge("state_not_saved"),
         NotRaised,

@@ -2578,11 +2578,10 @@ async fn a_grant_that_arrives_with_the_first_assignment_is_made_with_it() {
     env.r.shutdown().await;
 }
 
-/// A replacement under the same config whose old lease can't be taken out of `state.json`, nor its
-/// file deleted, stops the old assignment, as a failed fetch does, rather than keeping what core
-/// superseded; once both work the replacement comes in.
+/// While the old lease can't be taken out of `state.json`, nor its file deleted, a replacement under the same
+/// config serves from memory, also after core had withdrawn the old one. It is stored once the disk takes that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_old_lease_that_cant_be_taken_out_stops_granting() {
+async fn a_disk_that_takes_nothing_doesnt_stop_a_new_assignment() {
     use Heard::*;
     let env = start().await;
     let edge = Arc::clone(env.edge());
@@ -2597,24 +2596,77 @@ async fn an_old_lease_that_cant_be_taken_out_stops_granting() {
     let mut next = assignment();
     next.clients.push(client(60, &["adults"]));
     let (id, _, _) = env.publish(&next, 3600, config(&env.up, None), None);
-    assert!(
-        wait_until(T, || edge.assignment.held().is_none()).await,
-        "the old assignment stops"
-    );
-    assert_eq!(ask_lan(&env, "stopped.example").await, Refused);
+    let holds = |id: &str| edge.assignment.held().is_some_and(|h| h.lease.id == id);
+    assert!(wait_until(T, || holds(&id)).await, "the new one is in");
+    assert_eq!(ask_lan(&env, "unstored.example").await, Answered);
+    // Withdrawn, and then another one: neither waits for the disk.
+    env.core.changed(&env.core.set_config(&config(&env.up, None)));
+    assert!(wait_until(T, || edge.assignment.held().is_none()).await);
+    assert_eq!(ask_lan(&env, "withdrawn.example").await, Refused);
+    next.clients.push(client(61, &["adults"]));
+    let (id, _, _) = env.publish(&next, 3600, config(&env.up, None), None);
+    assert!(wait_until(T, || holds(&id)).await);
+    assert_eq!(ask_lan(&env, "again.example").await, Answered);
     assignments(0o700);
     std::fs::remove_dir(&state).unwrap();
+    let on_disk = || picket_edge::state::StateStore::load(&state).unwrap().get();
+    let stored = || on_disk().unifi_assignment.as_ref().is_some_and(|l| l.id == id);
     assert!(
-        wait_until(T, || edge.assignment.held().is_some_and(|h| h.lease.id == id)).await,
-        "then the new one is in"
-    );
-    let on_disk = picket_edge::state::StateStore::load(&state).unwrap().get();
-    assert_eq!(
-        on_disk.unifi_assignment.as_ref().map(|l| l.id.as_str()),
-        Some(id.as_str())
+        wait_until(T, || state.is_file() && stored()).await,
+        "stored once it can be"
     );
     assert_eq!(ask_lan(&env, "replaced.example").await, Answered);
     env.r.shutdown().await;
+}
+
+/// On a disk that takes neither writes nor deletions, an assignment that core withdraws, or that another
+/// controller ends, stops at once. A restart finds the old one, which ends as soon as core says so again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_ended_assignment_ends_on_a_disk_that_takes_nothing() {
+    use Heard::*;
+    for by_controller in [false, true] {
+        let env = start().await;
+        let old = env.assign(&assignment(), 3600).await;
+        assert_eq!(ask_lan(&env, "ok.example").await, Answered);
+        let (data, files) = (
+            env.edge().layout.state_json().parent().unwrap().to_owned(),
+            picket_edge::assignment::dir(&env.edge().layout),
+        );
+        let mode = |m: u32| {
+            for dir in [&files, &data] {
+                std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+            }
+        };
+        mode(0o500);
+        let mut cfg = config(&env.up, None);
+        if by_controller {
+            // Its own assignment never comes.
+            cfg["unifi"]["controller"]["generation"] = "g2".into();
+            env.publish(&assignment(), 3600, cfg, Some(Duration::from_secs(3600)));
+        } else {
+            env.core.changed(&env.core.set_config(&cfg));
+        }
+        let ended = async |env: &Env| {
+            let gone = wait_until(T, || env.edge().assignment.held().is_none()).await;
+            gone && ask_lan(env, "ended.example").await == Refused
+        };
+        let first = ended(&env).await;
+        // The files are still there.
+        let layout = picket_edge::paths::DataLayout::new(&data);
+        let state = picket_edge::state::StateStore::load(&layout.state_json()).unwrap();
+        let found = picket_edge::assignment::Assignments::load(&layout, &state.get()).held();
+        let env = env.restart().await;
+        assert!(wait_until(T, || env.edge().dns.interfaces.available()).await);
+        on_lan(env.edge());
+        let second = ended(&env).await;
+        mode(0o700);
+        assert_eq!(found.map(|h| h.lease.id.clone()), Some(old));
+        assert!(
+            first && second,
+            "by another controller: {by_controller}: {first}, {second}"
+        );
+        env.r.shutdown().await;
+    }
 }
 
 /// A device's temporary allows follow it on its link: a link-local address (on every link, and
@@ -3812,7 +3864,8 @@ async fn a_restart_keeps_an_enforced_network_and_what_it_opened() {
     r.shutdown().await;
 }
 
-/// An edge that loses its assignment closes its networks (#2413): its lease can't be stored, or core withdraws it. DNS refuses, UniFi's block refuses every destination again, those a
+/// An edge whose assignment core withdraws closes its networks (#2413), also on a disk that takes neither
+/// writes nor deletions. DNS refuses, UniFi's block refuses every destination again, those a
 /// lookup had opened too, and the helper goes on rejecting IPv6 DNS. A config without a profile for
 /// the network ends that, and one that gives it a profile again brings the reject back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3852,11 +3905,8 @@ async fn an_edge_that_loses_its_assignment_closes_its_networks() {
     let opens = || [Family::V4, Family::V6].map(|f| jumps(f, "PICKET-FWD").len());
     let rejects = || jumps(Family::V6, "PICKET-DNS6");
     let live = async |m: &str| {
-        // Without its assignment, the config runs and the edge goes on trying to take that.
-        use picket_api::session::ActivationState::{Applied, Retrying};
         let applied = |a: &picket_api::session::ActivationStatus| {
-            let unassigned = a.failure.as_ref().is_some_and(|f| f.component == "assignment");
-            a.target.as_deref() == Some(m) && (a.state == Applied || a.state == Retrying && unassigned)
+            a.target.as_deref() == Some(m) && a.state == picket_api::session::ActivationState::Applied
         };
         let done = || edge.convergence.load().activation.as_ref().is_some_and(applied);
         assert!(wait_until(T, done).await, "live, its firewall rules asked for");
@@ -3894,22 +3944,13 @@ async fn an_edge_that_loses_its_assignment_closes_its_networks() {
         let dir = picket_edge::assignment::dir(&edge.layout);
         std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
     };
-    for (n, way) in (1u8..).zip(["store", "withdraw"]) {
-        let mut blocked = None;
-        let next = cfg(1 + u32::from(n), true);
-        let m = match way {
-            "store" => {
-                // Nor can the replaced one's file be deleted: it would come back with a restart.
-                assignments(0o500);
-                blocked = Some(crate::support::block_state_writes(&edge));
-                env.publish(&site(n), 3600, next, None).2
-            }
-            _ => {
-                let m = env.core.set_config(&next);
-                env.core.changed(&m);
-                m
-            }
-        };
+    for (n, way) in (1u8..).zip(["healthy disk", "disk that takes nothing"]) {
+        let blocked = (n == 2).then(|| {
+            assignments(0o500);
+            crate::support::block_state_writes(&edge)
+        });
+        let m = env.core.set_config(&cfg(1 + u32::from(n), true));
+        env.core.changed(&m);
         live(&m).await;
         assert!(
             wait_until(T, || edge.assignment.held().is_none()).await,
@@ -3920,7 +3961,6 @@ async fn an_edge_that_loses_its_assignment_closes_its_networks() {
         assert!(wait_until(T, || opens() == [0, 0]).await, "{way}: {:?}", opens());
         assert_eq!(rejects(), rejected, "{way}: IPv6 DNS stays rejected");
         if let Some(path) = blocked {
-            assert!(wait_until(T, || failed_on(&edge, "assignment").is_some()).await);
             std::fs::remove_dir(path).unwrap();
             assignments(0o700);
         }

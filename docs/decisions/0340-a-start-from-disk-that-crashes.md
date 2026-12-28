@@ -86,11 +86,15 @@ restart would apply is kept right all the while:
 
 - An assignment stays stored until the edge has the one that replaces it (#2870). Then its lease leaves
   `state.json`. If that write fails, its file is deleted, which
-  works on a full disk. If that fails too, as on a read-only one, the edge refuses DNS: a restart
-  would bring back an assignment that core replaced.
+  works on a full disk.
 - After a renewal that can't be stored, a restart applies the same assignment under the earlier end.
-  If core made the lease shorter, the file is deleted as well, and if that fails too, the edge refuses
-  DNS.
+  If core made the lease shorter, the file is deleted as well.
+- If the deletion fails too, as on a read-only disk, DNS goes on all the same. A change that can't be
+  stored must not stop a home's DNS (#2870). A restart then has the assignment or the end that was stored
+  last, and with it access that was taken away since, until the edge reaches core or that lease ends. On a
+  full disk the edge can choose, and a restart has none. The edge tries both writes again every round. An
+  assignment that core withdraws, or that another controller ends, stops at once here too, after a restart
+  as soon as core says so.
 
 **Core says so** (#2587). While `state.json` can't be written, the edge reports the condition
 `state_not_saved`, from its first hello on, and core raises an alert. Requested changes

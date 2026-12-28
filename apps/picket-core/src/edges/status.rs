@@ -621,18 +621,18 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
                 .into(),
         ),
         "state_not_saved" => {
-            let dns = match c.detail.as_ref().and_then(|d| d["reason"].as_str()) {
-                Some("no_room") => "DNS goes on",
+            let restart = match c.detail.as_ref().and_then(|d| d["reason"].as_str()) {
+                Some("no_room") => "may refuse DNS",
                 // The replaced assignment can't be deleted there either.
-                _ => "DNS goes on, but the edge refuses it once core changes its UniFi assignment",
+                _ => "may refuse DNS or give back access that was taken away since,",
             };
             Some(format!(
                 "Free space in the edge's data directory (/data/picket/var on a UniFi gateway; df -h /data/picket/var \
-                 shows how much is left). If it is read-only or writes to it fail, check the gateway's storage. {dns}. \
+                 shows how much is left). If it is read-only or writes to it fail, check the gateway's storage. DNS goes on. \
                  This ends by itself once the edge can write again. Until then a requested change to a UniFi client, \
                  device or group waits, and expires after 15 minutes. If you can, don't restart the gateway or the edge \
-                 before that: the edge would start with the configuration and assignment it stored last, and may refuse \
-                 DNS until it reaches core."
+                 before that: the edge would start with the configuration and assignment it stored last, and {restart} \
+                 until it reaches core."
             ))
         }
         "listener_failed" => {
