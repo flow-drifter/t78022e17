@@ -2869,6 +2869,8 @@ test("live cached thumbnails fit primary gateway rows and inspector headers and 
     const rowArt = row.locator("img.device-art");
     await loaded(rowArt);
     assert.deepEqual(await layoutBoundsViolations(page), [], `live /unifi at ${width}px`);
+    // The picture is as large as the lowest rows allow.
+    assert.equal((await rowArt.boundingBox()).width, 28);
 
     await row.click();
     const gatewayArt = page.locator("aside.inspector .identity img.device-art");
