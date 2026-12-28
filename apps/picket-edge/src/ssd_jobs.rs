@@ -141,7 +141,7 @@ pub(crate) fn stopped_answering() -> io::Error {
 }
 
 impl Storage {
-    fn on_ssd(&self, path: &Path) -> bool {
+    pub(crate) fn on_ssd(&self, path: &Path) -> bool {
         self.ssd.as_ref().is_some_and(|s| path.starts_with(&s.root))
     }
 
@@ -338,7 +338,7 @@ impl Storage {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Weak;
     use std::sync::mpsc;
 
@@ -350,7 +350,7 @@ mod tests {
     use crate::storage::{CHECK_LIMIT, MountTables, StorageTuning};
 
     /// An edge's storage whose SSD passes every check that is made.
-    fn storage(root: &Path) -> Arc<Storage> {
+    pub(crate) fn storage(root: &Path) -> Arc<Storage> {
         let (logs, _) = LogProducer::new("b".into(), Arc::default());
         let none = root.join("none");
         let s = Storage::new(

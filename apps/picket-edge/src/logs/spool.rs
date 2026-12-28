@@ -37,18 +37,21 @@ use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use flate2::Compression;
 use flate2::read::MultiGzDecoder;
 use flate2::write::GzEncoder;
 use serde::Deserialize;
 
+use picket_api::files::MissingFile;
 use picket_api::time::Timestamp;
 
 use super::{Answer, Class, DropCounters, DropReason, Entry, HeaderGen};
 use crate::fsutil::{self, WriteOpts};
 
+/// While steps on the SSD fail, or it can't be listed, its segments are listed again this often at most.
+const RELIST_EVERY: Duration = Duration::from_secs(10);
 /// A segment takes no more appends once it reaches this size.
 pub const SEGMENT_BYTES: u64 = 1 << 20;
 /// ... or once it holds this many decompressed bytes. Typical records compress 5–10×, so this
@@ -115,6 +118,12 @@ pub struct SsdSpace {
 pub trait SpoolEnv: Send + Sync {
     fn dirs(&self) -> SpoolDirs;
     fn ssd_space(&self) -> Option<SsdSpace>;
+    /// Runs `step`, which works on the file or directory `path` with `holds` bytes in memory. An error if a
+    /// drive that hangs made it give up: the step may still end later. Called by [`on_drive`] only.
+    fn run_step(&self, _path: &Path, _holds: usize, step: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+        step();
+        Ok(())
+    }
     /// `data_dir`'s free space and floor; `None` when it can't be read (no floor applied: the
     /// eMMC spool is the last resort).
     fn data_space(&self) -> Option<SsdSpace> {
@@ -131,6 +140,20 @@ pub trait SpoolEnv: Send + Sync {
     /// Why `class`'s last write went to `data_dir` although the SSD passes (`no_room`,
     /// `write_error`), or `None` when it reached the SSD or the SSD doesn't pass: `spool_off_ssd`.
     fn spool_off_ssd(&self, _class: Class, _reason: Option<&'static str>) {}
+}
+
+/// One step of the spool on its files. Everything it does to them goes through here, so that a drive that
+/// hangs stops neither the shipper nor the thread it runs on, which may serve DNS too.
+pub(crate) fn on_drive<T: Send + 'static>(
+    env: &dyn SpoolEnv,
+    path: &Path,
+    holds: usize,
+    step: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let (done, result) = std::sync::mpsc::channel();
+    // Nobody waits any more for a step that was given up.
+    env.run_step(path, holds, Box::new(move || drop(done.send(step()))))?;
+    result.recv().map_err(io::Error::other)?
 }
 
 /// The limits in force (from `EdgeConfig.logging`).
@@ -200,6 +223,17 @@ pub struct SegContent {
     pub corrupt: bool,
 }
 
+impl SegContent {
+    /// Its records, not counting answers.
+    fn records(&self) -> u64 {
+        let records = self
+            .lines
+            .iter()
+            .filter(|l| matches!(l.kind, LineKind::Record { .. }));
+        records.count() as u64
+    }
+}
+
 /// The oldest segment of a class, as a drain takes it.
 #[derive(Clone, Debug)]
 pub struct Head {
@@ -243,6 +277,9 @@ pub struct Spool {
     next_file: PathBuf,
     /// The SSD root last indexed (re-indexed when the SSD passes again).
     ssd_indexed: Option<PathBuf>,
+    /// Its segments are to be listed again ([`Self::ssd_failed`]), and when that was done last.
+    relist: bool,
+    listed: Option<Instant>,
     evicting: HashMap<Loc, bool>,
     dropped: Arc<DropCounters>,
     /// Heads a drain POST is shipping from right now ([`Self::begin_flight`]).
@@ -271,6 +308,8 @@ impl Spool {
             reserved: 0,
             next_file,
             ssd_indexed: None,
+            relist: false,
+            listed: None,
             evicting: HashMap::new(),
             dropped,
             in_flight: HashSet::new(),
@@ -279,81 +318,100 @@ impl Spool {
             write_fault: None,
         };
         // A crash may leave the counter's temporary file behind (README §2 Restarts).
+        // semgrep-ok: the counter is on internal storage
         fsutil::sweep_temp_files(&dirs.data);
+        // semgrep-ok: the counter is on internal storage
         if let Some(n) = fsutil::read_nofollow_bounded(&s.next_file, 32)
             .ok()
             .and_then(|b| std::str::from_utf8(&b).ok()?.trim().parse::<u64>().ok())
         {
             s.next_n = s.next_n.max(n);
         }
-        s.index_root(&dirs.data, Loc::DataDir);
-        if let Some(ssd) = &dirs.ssd {
-            s.index_root(ssd, Loc::Ssd);
-            s.ssd_indexed = Some(ssd.clone());
+        if let Err(e) = s.index_root(env, &dirs.data, Loc::DataDir) {
+            tracing::warn!("listing {}: {}", dirs.data.display(), crate::diag::cap(e));
         }
+        s.sync_ssd_to(env, dirs.ssd);
         s
     }
 
-    fn index_root(&mut self, root: &Path, loc: Loc) {
+    /// Brings the index in line with the segments in `root`, each class on its own. What it knows of a segment
+    /// that hasn't changed stays. A class that can't be listed stays as it was, and is an error.
+    fn index_root(&mut self, env: &dyn SpoolEnv, root: &Path, loc: Loc) -> io::Result<()> {
+        let mut all = Ok(());
         for class in Class::ALL {
             let dir = root.join(class.dir_name());
-            fsutil::sweep_temp_files(&dir);
-            let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-            for e in rd.flatten().take(MAX_SEGMENTS) {
-                let Some(n) = segment_n(&e.file_name()) else {
-                    continue;
-                };
-                let Ok(meta) = e.metadata() else { continue };
-                if !meta.is_file() {
-                    continue;
-                }
-                self.next_n = self.next_n.max(n.saturating_add(1));
-                if meta.len() == 0 {
-                    // A run stopped between creating the segment and its first write: no record
-                    // was ever spooled in it, so it is neither backlog nor damage.
-                    #[expect(
-                        clippy::let_underscore_must_use,
-                        reason = "best-effort cleanup; retried the next time the root is indexed"
-                    )]
-                    let _ = std::fs::remove_file(e.path());
-                    continue;
-                }
-                self.segs.insert(
-                    SegKey { n, loc, class },
-                    SegMeta {
-                        path: e.path(),
-                        len: meta.len(),
-                        alloc: fsutil::allocated_bytes(&meta),
-                        raw: 0,
-                        count: None,
-                        oldest: None,
-                        newest: None,
-                        mtime: meta.modified().ok(),
-                        open: false,
-                        answers: HashSet::new(),
-                        unshipped: None,
-                        oldest_read: false,
-                    },
-                );
+            let list = {
+                let dir = dir.clone();
+                move || list_segments(&dir)
+            };
+            match on_drive(env, &dir, 0, list) {
+                Ok(found) => self.index_class(loc, class, found),
+                Err(e) => all = Err(fsutil::path_error(&e, &dir)),
             }
+        }
+        all
+    }
+
+    fn index_class(&mut self, loc: Loc, class: Class, found: Vec<Listed>) {
+        let (here, mut old): (BTreeMap<_, _>, _) = std::mem::take(&mut self.segs)
+            .into_iter()
+            .partition(|(k, _)| k.loc != loc || k.class != class);
+        self.segs = here;
+        for (n, path, meta) in found {
+            self.next_n = self.next_n.max(n.saturating_add(1));
+            if meta.len() == 0 {
+                continue;
+            }
+            let key = SegKey { n, loc, class };
+            let known = old.remove(&key).filter(|m| m.len == meta.len());
+            let seg = known.unwrap_or_else(|| SegMeta {
+                path,
+                len: meta.len(),
+                alloc: fsutil::allocated_bytes(&meta),
+                raw: 0,
+                count: None,
+                oldest: None,
+                newest: None,
+                mtime: meta.modified().ok(),
+                open: false,
+                answers: HashSet::new(),
+                unshipped: None,
+                oldest_read: false,
+            });
+            self.segs.insert(key, seg);
         }
     }
 
     /// Brings the SSD part of the index in line with the SSD's state: segments there are
     /// indexed when it passes its checks and forgotten (left on the drive) while it doesn't.
     pub fn sync_ssd(&mut self, env: &dyn SpoolEnv) {
-        self.sync_ssd_to(env.dirs().ssd);
+        self.sync_ssd_to(env, env.dirs().ssd);
     }
 
-    fn sync_ssd_to(&mut self, ssd: Option<PathBuf>) {
-        if ssd == self.ssd_indexed {
+    fn sync_ssd_to(&mut self, env: &dyn SpoolEnv, ssd: Option<PathBuf>) {
+        let same = ssd == self.ssd_indexed;
+        let due = self.relist && self.listed.is_none_or(|t| t.elapsed() >= RELIST_EVERY);
+        if same && !due {
             return;
         }
-        self.segs.retain(|k, _| k.loc != Loc::Ssd);
+        if !same {
+            self.segs.retain(|k, _| k.loc != Loc::Ssd);
+        }
+        self.relist = false;
         if let Some(root) = &ssd {
-            self.index_root(root, Loc::Ssd);
+            self.listed = same.then(Instant::now);
+            if let Err(e) = self.index_root(env, root, Loc::Ssd) {
+                tracing::warn!("listing the log segments on the SSD: {}", crate::diag::cap(e));
+                self.relist = true;
+            }
         }
         self.ssd_indexed = ssd;
+    }
+
+    /// A step on the SSD failed. It may still have an effect later, so its segments are listed again.
+    pub fn ssd_failed(&mut self, env: &dyn SpoolEnv) {
+        self.relist = true;
+        env.ssd_failed();
     }
 
     pub fn is_empty(&self) -> bool {
@@ -383,12 +441,15 @@ impl Spool {
 
     /// The oldest record time known (heartbeat `spool.oldest_ts`); for segments from an earlier
     /// run, read from the oldest one on demand.
-    pub fn oldest_ts(&mut self) -> Option<Timestamp> {
+    pub fn oldest_ts(&mut self, env: &dyn SpoolEnv) -> Option<Timestamp> {
         let (_, first) = self.segs.iter_mut().next()?;
         if first.oldest.is_none() && !first.oldest_read {
             // Once per segment: its first records (a segment read can't fail any worse later).
             first.oldest_read = true;
-            if let Ok(c) = read_segment(&first.path, 256 << 10) {
+            let path = first.path.clone();
+            if let Ok(c) = on_drive(env, &first.path, 256 << 10, move || {
+                read_segment(&path, 256 << 10)
+            }) {
                 first.oldest = c.lines.iter().filter_map(|l| l.ts).min();
             }
         }
@@ -431,7 +492,7 @@ impl Spool {
         let dirs = env.dirs();
         // The SSD may have passed (or failed) since the last step: index it before
         // numbering a segment there, so the number follows its earlier segments.
-        self.sync_ssd_to(dirs.ssd.clone());
+        self.sync_ssd_to(env, dirs.ssd.clone());
         let mut done = None;
         let mut off = None;
         if let Some(ssd) = dirs.ssd.as_ref() {
@@ -449,7 +510,7 @@ impl Spool {
                         "spool write on the SSD failed, using data_dir: {}",
                         crate::diag::cap(e)
                     );
-                    env.ssd_failed();
+                    self.ssd_failed(env);
                     off = Some("write_error");
                 }
             }
@@ -532,7 +593,7 @@ impl Spool {
                 return Ok(Some((m.taken, false)));
             }
             if fresh && self.victim(loc).is_some() {
-                target = Some(self.create_segment(loc, root, class)?);
+                target = Some(self.create_segment(env, loc, root, class)?);
             }
             if !self.make_room(loc, m.bytes.len() as u64, env, cap, space) {
                 if let Some(k) = target {
@@ -542,14 +603,14 @@ impl Spool {
             }
             let key = match target {
                 Some(k) => k,
-                None => self.create_segment(loc, root, class)?,
+                None => self.create_segment(env, loc, root, class)?,
             };
             if self.segs.get(&key).is_some_and(|s| s.open) {
                 built = Some((key, m));
                 break;
             }
         }
-        let Some((key, m)) = built else {
+        let Some((key, mut m)) = built else {
             return Err(io::Error::other("spool segment kept vanishing while making room"));
         };
         self.seal_elsewhere(key);
@@ -558,38 +619,24 @@ impl Spool {
             .get(&key)
             .map(|m| m.path.clone())
             .ok_or_else(|| io::Error::other("segment vanished"))?;
-        // The file exists (created by `create_segment`): never create one here.
-        let opened = OpenOptions::new()
-            .append(true)
-            .custom_flags(fsutil::o_nofollow())
-            .open(&path);
-        let mut f = match opened {
-            Ok(f) => f,
+        #[cfg(test)]
+        let cut = self.write_fault.take();
+        #[cfg(not(test))]
+        let cut = None;
+        let (bytes, to) = (std::mem::take(&mut m.bytes), path.clone());
+        let (before, written) = match on_drive(env, &path, bytes.len(), move || append_to(&to, &bytes, cut)) {
+            Ok(r) => r,
             Err(e) => {
+                // Not opened, or given up: then the member may still come, whole or in part. Nothing is
+                // written behind it.
+                self.seal(key);
                 self.discard_if_empty(key, env);
-                return Err(fsutil::annotate(e, &path));
+                return Err(e);
             }
         };
-        let before = f.metadata()?;
-        let written = self
-            .write_member(&mut f, &m.bytes)
-            .and_then(|()| f.sync_data())
-            .and_then(|()| f.metadata());
         let after_meta = match written {
             Ok(m) => m,
-            Err(e) => {
-                // A failed append may have left part of the member (ENOSPC, EIO, the drive pulled):
-                // cut the file back to its last complete member, and append no more to it either
-                // way, so nothing is ever written behind damage that would end its read-back
-                // (no spool record is lost). The entries stay with
-                // the caller, which writes them again to a new segment.
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "best-effort truncate rollback on partial spool write"
-                )]
-                let _ = f.set_len(before.len()).and_then(|()| f.sync_data());
-                let now = f.metadata().ok();
-                drop(f);
+            Err((e, now)) => {
                 if let (Some(meta), Some(now)) = (self.segs.get_mut(&key), now) {
                     let alloc = fsutil::allocated_bytes(&now);
                     env.disk_delta(loc, fsutil::byte_delta(alloc, meta.alloc));
@@ -601,7 +648,6 @@ impl Spool {
                 return Err(e);
             }
         };
-        drop(f);
         let alloc_before = fsutil::allocated_bytes(&before);
         let alloc_after = fsutil::allocated_bytes(&after_meta);
         env.disk_delta(loc, fsutil::byte_delta(alloc_after, alloc_before));
@@ -634,15 +680,6 @@ impl Spool {
         Ok(Some((m.taken, true)))
     }
 
-    fn write_member(&mut self, f: &mut std::fs::File, member: &[u8]) -> io::Result<()> {
-        #[cfg(test)]
-        if let Some(n) = self.write_fault.take() {
-            f.write_all(&member[..n.min(member.len())])?;
-            return Err(io::Error::other("injected write fault"));
-        }
-        f.write_all(member)
-    }
-
     /// Hands out the next segment number, first reserving a block of them in [`NEXT_FILE`] when
     /// the reservation runs out. A failed reservation doesn't stop spooling (the number still
     /// follows every segment this process has seen); it is retried with the next segment.
@@ -656,6 +693,7 @@ impl Spool {
                 .parent()
                 .map_or(Ok(()), |d| fsutil::create_dir_all_mode(d, 0o750))
                 .and_then(|()| {
+                    // semgrep-ok: the counter is on internal storage
                     fsutil::atomic_write(
                         &self.next_file,
                         upto.to_string().as_bytes(),
@@ -703,41 +741,30 @@ impl Spool {
                 clippy::let_underscore_must_use,
                 reason = "best-effort cleanup; retried the next time the root is indexed"
             )]
-            let _ = std::fs::remove_file(&meta.path);
+            let _ = remove_segment(env, &meta.path);
             env.disk_delta(key.loc, fsutil::byte_delta(0, meta.alloc));
         }
     }
 
     /// Creates a segment for (loc, class): an empty file, with `O_EXCL`, under the next number
     /// whose name is free. The caller writes its first member at once or discards it.
-    fn create_segment(&mut self, loc: Loc, root: &Path, class: Class) -> io::Result<SegKey> {
+    fn create_segment(
+        &mut self,
+        env: &dyn SpoolEnv,
+        loc: Loc,
+        root: &Path,
+        class: Class,
+    ) -> io::Result<SegKey> {
         let dir = root.join(class.dir_name());
-        match std::fs::metadata(&dir) {
-            Ok(m) if m.is_dir() => {}
-            Ok(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotADirectory,
-                    format!("{} exists and is not a directory", dir.display()),
-                ));
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fsutil::create_dir_all_mode(&dir, 0o750)?;
-            }
-            Err(e) => return Err(e),
-        }
         for _ in 0..CREATE_TRIES {
             let n = self.alloc_n();
             let path = dir.join(format!("{n}.jsonl.gz"));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(fsutil::o_nofollow())
-                .open(&path)
-            {
-                Ok(f) => {
-                    drop(f);
-                    fsutil::fsync_dir(&dir)?;
+            let create = {
+                let (dir, path) = (dir.clone(), path.clone());
+                move || create_file(&dir, &path)
+            };
+            match on_drive(env, &path, 0, create) {
+                Ok(()) => {
                     let key = SegKey { n, loc, class };
                     self.segs.insert(
                         key,
@@ -760,7 +787,7 @@ impl Spool {
                 }
                 // An earlier run's segment not indexed (yet): never append to it.
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(fsutil::annotate(e, &path)),
+                Err(e) => return Err(e),
             }
         }
         Err(io::Error::other(format!(
@@ -878,20 +905,16 @@ impl Spool {
     fn delete(&mut self, key: SegKey, env: &dyn SpoolEnv, reason: DropReason) -> Option<u64> {
         let meta = self.segs.get(&key)?;
         let deferred = reason == DropReason::Evicted && self.in_flight.contains(&key);
-        let count = match meta.unshipped.or(meta.count) {
-            Some(c) => c,
-            None => read_segment(&meta.path, MAX_SEGMENT_RAW)
-                .map(|c| {
-                    c.lines
-                        .iter()
-                        .filter(|l| matches!(l.kind, LineKind::Record { .. }))
-                        .count() as u64
-                })
-                .unwrap_or(0),
+        let (known, path) = (meta.unshipped.or(meta.count), meta.path.clone());
+        let count_and_remove = move || {
+            let count =
+                known.unwrap_or_else(|| read_segment(&path, MAX_SEGMENT_RAW).map_or(0, |c| c.records()));
+            missing_ok(std::fs::remove_file(&path)).map(|()| count)
         };
-        match std::fs::remove_file(&meta.path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        // It reads the segment only to count its records.
+        let holds = known.map_or(usize::try_from(SEGMENT_RAW).unwrap_or(usize::MAX), |_| 0);
+        let count = match on_drive(env, &meta.path, holds, count_and_remove) {
+            Ok(count) => count,
             Err(e) => {
                 tracing::warn!(
                     "can't delete spool segment {}: {}",
@@ -899,11 +922,11 @@ impl Spool {
                     crate::diag::cap(e)
                 );
                 if key.loc == Loc::Ssd {
-                    env.ssd_failed();
+                    self.ssd_failed(env);
                 }
                 return None;
             }
-        }
+        };
         let meta = self.segs.remove(&key)?;
         env.disk_delta(key.loc, fsutil::byte_delta(0, meta.alloc));
         if deferred {
@@ -1043,9 +1066,8 @@ impl Spool {
     /// Removes a fully drained segment (every record acked or rejected by core).
     pub fn finish(&mut self, key: SegKey, env: &dyn SpoolEnv, limits: &Limits) -> bool {
         let ok = match self.segs.get(&key) {
-            Some(meta) => match std::fs::remove_file(&meta.path) {
+            Some(meta) => match remove_segment(env, &meta.path) {
                 Ok(()) => true,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => true,
                 Err(e) => {
                     tracing::warn!(
                         "can't delete drained segment {}: {}",
@@ -1053,7 +1075,7 @@ impl Spool {
                         crate::diag::cap(e)
                     );
                     if key.loc == Loc::Ssd {
-                        env.ssd_failed();
+                        self.ssd_failed(env);
                     }
                     false
                 }
@@ -1071,6 +1093,118 @@ impl Spool {
     pub fn keys(&self) -> Vec<SegKey> {
         self.segs.keys().copied().collect()
     }
+}
+
+/// A segment's number, path and metadata.
+type Listed = (u64, PathBuf, std::fs::Metadata);
+
+/// The segments in `dir`: number, path and metadata. Without what a crash left there: temporary files, and
+/// empty segments, in which no record was ever spooled.
+fn list_segments(dir: &Path) -> io::Result<Vec<Listed>> {
+    fsutil::sweep_temp_files(dir);
+    let Some(rd) = std::fs::read_dir(dir).missing_as_none()? else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    for e in rd.take(MAX_SEGMENTS) {
+        let e = e?;
+        let Some(n) = segment_n(&e.file_name()) else {
+            continue;
+        };
+        // It may be gone since.
+        let Some(meta) = e.metadata().missing_as_none()? else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        if meta.len() == 0 {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "best-effort cleanup; retried the next time the root is indexed"
+            )]
+            let _ = std::fs::remove_file(e.path());
+        }
+        found.push((n, e.path(), meta));
+    }
+    Ok(found)
+}
+
+/// Makes the empty segment `path` in `dir`, and `dir` if it isn't there.
+fn create_file(dir: &Path, path: &Path) -> io::Result<()> {
+    match std::fs::metadata(dir) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotADirectory,
+                format!("{} exists and is not a directory", dir.display()),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fsutil::create_dir_all_mode(dir, 0o750)?,
+        Err(e) => return Err(e),
+    }
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(fsutil::o_nofollow())
+        .open(path)
+        .map_err(|e| fsutil::annotate(e, path))?;
+    fsutil::fsync_dir(dir)
+}
+
+/// What a failed append left: the error, and the file's metadata after it was cut back.
+type CutBack = (io::Error, Option<std::fs::Metadata>);
+
+/// Appends `member` to the segment `path` and syncs it. Returns the file's metadata before and after.
+/// `cut`: tests let the write fail after so many bytes.
+fn append_to(
+    path: &Path,
+    member: &[u8],
+    cut: Option<usize>,
+) -> io::Result<(std::fs::Metadata, Result<std::fs::Metadata, CutBack>)> {
+    // The file exists (created by `create_segment`): never create one here.
+    let mut f = OpenOptions::new()
+        .append(true)
+        .custom_flags(fsutil::o_nofollow())
+        .open(path)
+        .map_err(|e| fsutil::annotate(e, path))?;
+    let before = f.metadata()?;
+    let write = |f: &mut std::fs::File| match cut {
+        Some(n) => {
+            f.write_all(&member[..n.min(member.len())])?;
+            Err(io::Error::other("injected write fault"))
+        }
+        None => f.write_all(member),
+    };
+    let written = write(&mut f)
+        .and_then(|()| f.sync_data())
+        .and_then(|()| f.metadata());
+    let written = written.map_err(|e| {
+        // A failed append may have left part of the member (ENOSPC, EIO, the drive pulled): cut the file back
+        // to its last complete member, so nothing is ever written behind damage that would end its read-back
+        // (no spool record is lost). The entries stay with the caller, which writes them again to a new
+        // segment.
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "best-effort truncate rollback on partial spool write"
+        )]
+        let _ = f.set_len(before.len()).and_then(|()| f.sync_data());
+        (e, f.metadata().ok())
+    });
+    Ok((before, written))
+}
+
+fn missing_ok(r: io::Result<()>) -> io::Result<()> {
+    match r {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
+fn remove_segment(env: &dyn SpoolEnv, path: &Path) -> io::Result<()> {
+    let file = path.to_owned();
+    on_drive(env, path, 0, move || missing_ok(std::fs::remove_file(file)))
 }
 
 /// The number in a segment file name (`<n>.jsonl.gz`).
@@ -1301,6 +1435,10 @@ pub(crate) mod tests {
         pub off: Mutex<[Option<&'static str>; 2]>,
         /// The SSD goes away once the next member has been written to it.
         pub unplug: AtomicBool,
+        /// The next append is given up, and ends later in the middle of its member.
+        pub late: AtomicBool,
+        /// The next step is given up, and ends whole before the SSD is looked at again.
+        pub given_up: AtomicBool,
     }
 
     impl FakeEnv {
@@ -1315,11 +1453,30 @@ pub(crate) mod tests {
                 evicting: Mutex::new(vec![]),
                 off: Mutex::new([None; 2]),
                 unplug: AtomicBool::new(false),
+                late: AtomicBool::new(false),
+                given_up: AtomicBool::new(false),
             }
         }
     }
 
     impl SpoolEnv for FakeEnv {
+        fn run_step(&self, path: &Path, holds: usize, step: Box<dyn FnOnce() + Send>) -> io::Result<()> {
+            if self.given_up.swap(false, Ordering::Relaxed) {
+                step();
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            // Only an append holds what it writes.
+            if holds == 0 || !self.late.swap(false, Ordering::Relaxed) {
+                step();
+                return Ok(());
+            }
+            let before = std::fs::metadata(path).unwrap().len();
+            step();
+            let f = OpenOptions::new().write(true).open(path).unwrap();
+            let after = f.metadata().unwrap().len();
+            f.set_len(before + (after - before) / 2).unwrap();
+            Err(io::ErrorKind::TimedOut.into())
+        }
         fn dirs(&self) -> SpoolDirs {
             SpoolDirs {
                 data: self.data.clone(),
@@ -1831,6 +1988,99 @@ pub(crate) mod tests {
         let mut enc = GzEncoder::new(Vec::new(), Compression::default());
         enc.write_all(text.as_bytes()).unwrap();
         enc.finish().unwrap()
+    }
+
+    /// Listing the SSD again after a failed step forgets nothing it knows, and one class that can't be listed
+    /// hides neither the other nor its own segments.
+    #[test]
+    fn listing_again_keeps_what_is_known() {
+        let d = tempfile::tempdir().unwrap();
+        let env = FakeEnv::new(d.path());
+        let ssd = d.path().join("ssd/spool");
+        *env.ssd.lock().unwrap() = Some(ssd.clone());
+        *env.space.lock().unwrap() = Some(SsdSpace {
+            avail: 100 << 30,
+            floor: 1 << 30,
+        });
+        let dropped = Arc::<DropCounters>::default();
+        let mut s = Spool::open(&env, Arc::clone(&dropped));
+        for (seq, class) in [(1, Class::Security), (2, Class::Bulk)] {
+            let e = entry(seq, class, Timestamp::now(), None, 0);
+            s.append(class, &[&e], &env, &limits(), &hdr()).unwrap();
+        }
+        let keys = s.keys();
+        // Core has all of them, but they can't be deleted.
+        for key in &keys {
+            s.seal(*key);
+            s.set_unshipped(*key, 0);
+        }
+        let bulk = ssd.join("bulk");
+        std::fs::rename(&bulk, d.path().join("bulk")).unwrap();
+        std::fs::write(&bulk, b"not a directory").unwrap();
+        s.ssd_failed(&env);
+        s.sync_ssd(&env);
+        assert_eq!(s.keys(), keys);
+        std::fs::remove_file(&bulk).unwrap();
+        std::fs::rename(d.path().join("bulk"), &bulk).unwrap();
+        s.listed = None;
+        s.sync_ssd(&env);
+        assert!(!s.relist);
+        for key in keys {
+            s.delete(key, &env, DropReason::Evicted).unwrap();
+        }
+        assert_eq!(dropped.evicted.load(Ordering::Relaxed), 0, "core has them");
+    }
+
+    /// A delete on the SSD that was given up has ended by the time the drive is looked at again: it still passes.
+    /// The segment doesn't stay in the index, where nothing could read it and the drain would wait for it.
+    #[test]
+    fn a_segment_that_a_late_delete_took_leaves_the_index() {
+        let d = tempfile::tempdir().unwrap();
+        let env = FakeEnv::new(d.path());
+        *env.ssd.lock().unwrap() = Some(d.path().join("ssd/spool"));
+        *env.space.lock().unwrap() = Some(SsdSpace {
+            avail: 100 << 30,
+            floor: 1 << 30,
+        });
+        let mut s = Spool::open(&env, Arc::default());
+        let e = entry(1, Class::Security, Timestamp::now(), None, 0);
+        s.append(Class::Security, &[&e], &env, &limits(), &hdr()).unwrap();
+        let key = s.keys()[0];
+        env.given_up.store(true, Ordering::Relaxed);
+        assert!(!s.finish(key, &env, &limits()));
+        s.sync_ssd(&env);
+        assert!(s.is_empty());
+    }
+
+    /// A power cut stops an append on the SSD that had been given up. What was whole before it is read, and
+    /// nothing that came after is lost: not in this run, nor in the next one.
+    #[test]
+    fn a_late_append_that_is_cut_off_hides_no_record() {
+        let d = tempfile::tempdir().unwrap();
+        let env = FakeEnv::new(d.path());
+        let ssd = d.path().join("ssd/spool");
+        *env.space.lock().unwrap() = Some(SsdSpace {
+            avail: 100 << 30,
+            floor: 1 << 30,
+        });
+        let mut s = Spool::open(&env, Arc::default());
+        let append = |s: &mut Spool, seq| {
+            let e = entry(seq, Class::Security, Timestamp::now(), None, 0);
+            s.append(Class::Security, &[&e], &env, &limits(), &hdr()).unwrap();
+        };
+        *env.ssd.lock().unwrap() = Some(ssd.clone());
+        append(&mut s, 1);
+        env.late.store(true, Ordering::Relaxed);
+        append(&mut s, 2);
+        // While the drive is away, then back.
+        *env.ssd.lock().unwrap() = None;
+        append(&mut s, 3);
+        *env.ssd.lock().unwrap() = Some(ssd);
+        append(&mut s, 4);
+        for mut s in [s, Spool::open(&env, Arc::default())] {
+            s.sync_ssd(&env);
+            assert_eq!(read_all(&s), (vec![1, 2, 3, 4], true));
+        }
     }
 
     #[test]

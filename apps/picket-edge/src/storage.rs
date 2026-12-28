@@ -1099,7 +1099,7 @@ impl crate::diag_log::Target for Storage {
     }
 }
 
-impl SpoolEnv for Storage {
+impl SpoolEnv for Arc<Storage> {
     fn dirs(&self) -> SpoolDirs {
         SpoolDirs {
             data: self.data.spool_dir(),
@@ -1111,9 +1111,26 @@ impl SpoolEnv for Storage {
     }
 
     fn ssd_space(&self) -> Option<SsdSpace> {
-        let s = self.ssd.as_ref()?;
-        let (avail, floor) = ssd_space(&s.root)?;
+        let root = self.ssd.as_ref()?.root.clone();
+        let at = root.clone();
+        let space = crate::logs::spool::on_drive(self, &at, 0, move || Ok(ssd_space(&root)));
+        let (avail, floor) = space.ok()??;
         Some(SsdSpace { avail, floor })
+    }
+
+    /// A step on the SSD runs in a thread of its own and is given up as other work there is. Those on internal
+    /// storage run right here, and so does all of it on a runtime with one thread, which the caller holds.
+    fn run_step(&self, path: &Path, holds: usize, step: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+        if !self.on_ssd(path) || !crate::fsutil::on_many_threads() {
+            step();
+            return Ok(());
+        }
+        let paths = [path];
+        let work = self.on_disk(&paths, (), move |turn| {
+            turn.holds(holds);
+            step();
+        });
+        crate::fsutil::blocking(|| tokio::runtime::Handle::current().block_on(work))
     }
 
     /// `data_dir` keeps the SSD check's floor too, max(1 GiB, 1 %), Picket's own files not

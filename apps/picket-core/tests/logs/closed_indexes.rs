@@ -80,3 +80,39 @@ async fn a_partition_gets_its_last_indexes_when_its_hour_closes() {
     assert_eq!(s.part::<String>(before, LATE), ALL);
     assert_eq!(s.part::<String>(hour, "PRAGMA integrity_check"), "ok");
 }
+
+/// An edge sends records again after its SSD was away, hours or days later: core has them once. It takes
+/// none that are older than it keeps, so that holds at any age.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn records_that_come_again_are_dropped_at_any_age() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    let store = s.c.state.logs.writer().store().clone();
+    let hour = partition::hour_start(&time.now());
+    let at = crate::common::logs::ts(hour);
+    let batch = || {
+        let mut lines: Vec<Value> = (1..=3)
+            .map(|seq| s.q("b-again", seq, hour, "a.example", "allow", Value::Null))
+            .collect();
+        let event = serde_json::json!({"t": "event", "ts": at, "boot": "b-again", "seq": 4, "kind": "activated", "config": "x"});
+        lines.push(event);
+        lines
+    };
+    let events = "SELECT count(*) FROM edge_events WHERE boot = 'b-again'";
+    s.post(batch()).await;
+    let mut age = 0;
+    // The hour has closed and has its last indexes; then the last hours of the 72 that core keeps.
+    for hours in [2, 30, 71] {
+        time.advance(Duration::from_secs(3600 * (hours - age)));
+        age = hours;
+        analysis::drain_retro(&s.c.state).await.unwrap();
+        s.post(batch()).await;
+        assert_eq!(s.part::<i64>(hour, "SELECT count(*) FROM events"), 3, "{hours} h");
+        assert_eq!(s.scalar_core::<i64>(events).await, 1, "{hours} h");
+    }
+    // Its file is gone by now, or goes with the next clean-up. Nothing makes it anew.
+    time.advance(Duration::from_secs(3 * 3600));
+    store.delete(&hour).unwrap();
+    s.post(batch()).await;
+    assert!(store.open(&hour, false).unwrap().is_none());
+}

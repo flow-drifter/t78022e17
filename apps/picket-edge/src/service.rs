@@ -518,7 +518,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
     };
     let ship = Shipper::new(
         logs_rx,
-        Arc::clone(storage) as Arc<dyn crate::logs::spool::SpoolEnv>,
+        Arc::new(Arc::clone(storage)) as Arc<dyn crate::logs::spool::SpoolEnv>,
         sink,
         Arc::clone(log_control),
         dropped,
