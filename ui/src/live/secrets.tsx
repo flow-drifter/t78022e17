@@ -187,7 +187,16 @@ export function LiveSecretsPage({
   );
 }
 
-function CreateSecretPanel({ go, dismiss }: Readonly<{ go: Go; dismiss: () => void }>) {
+export function SecretCreateForm({
+  isActive,
+  onCreated,
+  onCancel,
+}: Readonly<{
+  /** Whether what opened the form still waits for it. */
+  isActive?: () => boolean;
+  onCreated: (name: string) => void;
+  onCancel: () => void;
+}>) {
   const { notify } = useLiveSession();
   const secretsQuery = useSecrets();
   const saveSecret = useSaveSecret();
@@ -222,71 +231,84 @@ function CreateSecretPanel({ go, dismiss }: Readonly<{ go: Go; dismiss: () => vo
         display_name: displayName.trim() || null,
         createOnly: true,
       });
+      if (isActive && !isActive()) return;
       notify("Secret created");
-      go("secrets", key);
+      onCreated(key);
     } catch (e) {
+      if (isActive && !isActive()) return;
       throw new Error(mapWriteError(e).message, { cause: e });
     }
   }
 
   return (
+    <>
+      <p>
+        Secret values are encrypted at rest on Core and never returned to the browser. You can rename a local
+        secret's display name later without rotating its value or changing references.
+      </p>
+      <InlineEdit
+        dirty
+        unsaved={Boolean(displayName || name || value)}
+        error={saveError}
+        noValidate
+        errorTitle="Could not create secret"
+        submit="Create secret"
+        cancel={onCancel}
+        apply={submitCreate}
+      >
+        <Section title="Secret settings">
+          <Field
+            label="Display name"
+            help="Optional human-readable label (1–128 characters). References still use the secret key below."
+          >
+            <input
+              aria-label="Display name"
+              placeholder="e.g. Partner feed token"
+              value={displayName}
+              onChange={(e) => {
+                const next = e.target.value;
+                setDisplayName(next);
+                if (!nameEdited) setName(slugFromName(next));
+              }}
+            />
+          </Field>
+          <Field
+            label="Secret key"
+            help="Permanent reference key used in ${secret:name} across providers, proxies, queues and controllers."
+          >
+            <input
+              aria-label="Secret key"
+              required
+              spellCheck={false}
+              placeholder="partner-feed-token"
+              value={name}
+              onChange={(e) => {
+                setNameEdited(true);
+                setName(e.target.value);
+              }}
+            />
+          </Field>
+          <Field label="Secret value" help="Stored encrypted on Core; never readable again.">
+            <input
+              aria-label="Secret value"
+              type="password"
+              autoComplete="new-password"
+              required
+              value={value}
+              onChange={(e) => setValue(e.target.value)}
+            />
+          </Field>
+        </Section>
+      </InlineEdit>
+    </>
+  );
+}
+
+function CreateSecretPanel({ go, dismiss }: Readonly<{ go: Go; dismiss: () => void }>) {
+  return (
     <InspectorShell title="New secret" dismiss={dismiss}>
       <div className="tab-body">
-        <p>
-          Secret values are encrypted at rest on Core and never returned to the browser. You can rename a local
-          secret's display name later without rotating its value or changing references.
-        </p>
-        <InlineEdit
-          dirty={Boolean(displayName || name || value)}
-          error={saveError}
-          submit="Create secret"
-          cancel={dismiss}
-          apply={submitCreate}
-        >
-          <Section title="Secret settings">
-            <Field
-              label="Display name"
-              help="Optional human-readable label (1–128 characters). References still use the secret key below."
-            >
-              <input
-                aria-label="Display name"
-                placeholder="e.g. Partner feed token"
-                value={displayName}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setDisplayName(next);
-                  if (!nameEdited) setName(slugFromName(next));
-                }}
-              />
-            </Field>
-            <Field
-              label="Secret key"
-              help="Permanent reference key used in ${secret:name} across providers, proxies, queues and controllers."
-            >
-              <input
-                aria-label="Secret key"
-                required
-                spellCheck={false}
-                placeholder="partner-feed-token"
-                value={name}
-                onChange={(e) => {
-                  setNameEdited(true);
-                  setName(e.target.value);
-                }}
-              />
-            </Field>
-            <Field label="Secret value" help="Stored encrypted on Core; never readable again.">
-              <input
-                aria-label="Secret value"
-                type="password"
-                autoComplete="new-password"
-                required
-                value={value}
-                onChange={(e) => setValue(e.target.value)}
-              />
-            </Field>
-          </Section>
-        </InlineEdit>
+        <SecretCreateForm onCreated={(key) => go("secrets", key)} onCancel={dismiss} />
       </div>
     </InspectorShell>
   );

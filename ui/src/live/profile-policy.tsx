@@ -118,13 +118,14 @@ function toggleStringId(list: readonly string[], id: string, checked: boolean): 
   return list.filter((x) => x !== id);
 }
 
-function BundleChoice({
+export function BundleChoice({
   label,
   selected,
   available,
   byId,
   confirmed,
   empty,
+  edited,
   unavailable,
   onChange,
 }: Readonly<{
@@ -134,6 +135,7 @@ function BundleChoice({
   byId: ReadonlyMap<string, BundleDef>;
   confirmed: boolean;
   empty: string;
+  edited?: boolean;
   unavailable: (id: string) => string | undefined;
   onChange: (next: string[]) => void;
 }>) {
@@ -150,7 +152,7 @@ function BundleChoice({
     options.push({ value: id, label: confirmed ? name + " · Unavailable" : name });
   }
   if (!options.length) return confirmed ? <p>{empty}</p> : null;
-  return <Choice multiple label={label} options={options} value={selected} unavailable={unavailable} onChange={onChange} />;
+  return <Choice multiple label={label} options={options} value={selected} edited={edited} unavailable={unavailable} onChange={onChange} />;
 }
 
 export function OrderedBundleField({

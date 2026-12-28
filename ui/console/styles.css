@@ -5488,46 +5488,9 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   padding: 10px 12px;
   margin-top: 8px;
 }
-.live-chip-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 6px;
-}
-.live-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: var(--canvas);
-  font-size: 12px;
-}
-.nested-create-scrim {
-  z-index: 60;
-}
-.nested-create-dialog {
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: min(460px, calc(100vw - 32px));
-  max-height: calc(100vh - 48px);
-  overflow: auto;
-  z-index: 60;
-}
 .discard-scrim,
 .discard-dialog {
   z-index: 80;
-}
-.nested-create-body {
-  padding: 16px;
-}
-.nested-create-form {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
 }
 .allow-card .section-title {
   align-items: flex-start;

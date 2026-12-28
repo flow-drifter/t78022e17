@@ -40,6 +40,7 @@ import {
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { Loading } from "./loading";
+import { BundleChoice } from "./profile-policy";
 import { asRecord, asString, generateRuleUuidHex, omitKey, parsePresetRef, type PresetRef } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
 import { OrderedRow, useOrderedRows, type KeepFocus } from "./ordered-row";
@@ -1690,87 +1691,59 @@ function HttpConfigEditor({
 
 function ScopeBundlePicker({
   title,
+  help,
   selected,
   overridden,
   edited,
   source,
-  disabled,
+  loading,
   bundles,
   error,
-  emptyOverrideText,
   onChange,
   onReset,
 }: Readonly<{
   title: string;
+  help: string;
   selected: string[];
   overridden: boolean;
   edited: boolean;
   source: string;
-  disabled: boolean;
+  /** What the provider inherits is not known yet, so neither is what a change would replace. */
+  loading: boolean;
   bundles: BundleDef[];
   error?: string;
-  emptyOverrideText: string;
   onChange: (next: string[]) => void;
   onReset?: () => void;
 }>) {
   const clearError = useContext(ClearErrorContext);
-  const available = bundles.filter((b) => b.id && !selected.includes(b.id));
-
-  function update(next: string[]) {
-    clearError?.();
-    onChange(next);
-  }
+  const byId = useMemo(() => new Map(bundles.map((b) => [b.id ?? "", b])), [bundles]);
 
   return (
     <InheritedField
       label={title}
+      help={help}
       source={source}
       reset={overridden && onReset ? () => {
         clearError?.();
         onReset();
       } : undefined}
     >
-      {selected.length > 0 ? (
-        <div className="live-chip-row">
-          {selected.map((id) => {
-            const b = bundles.find((x) => x.id === id);
-            return (
-              <span key={id} className="live-chip">
-                {escapeControl(b?.name || id)}
-                <button
-                  type="button"
-                  className="icon"
-                  disabled={disabled}
-                  aria-label={`Remove ${b?.name || id} from ${title}`}
-                  onClick={() => update(selected.filter((x) => x !== id))}
-                >
-                  <X size={12} />
-                </button>
-              </span>
-            );
-          })}
-        </div>
+      {loading ? (
+        <Loading layout="text">Loading inherited bundles…</Loading>
       ) : (
-        <p className="hint">{emptyBundleListHint(overridden, emptyOverrideText, disabled)}</p>
-      )}
-      {available.length > 0 && (
-        <Choice
-          label={`Add to ${title}`}
-          inherited="Add bundle…"
-          value=""
-          disabled={disabled}
+        <BundleChoice
+          label={title}
+          available={bundles.filter((b) => Boolean(b.id))}
+          byId={byId}
+          selected={selected}
+          confirmed
+          empty="No bundles yet."
           edited={edited}
-          options={available.map((b) => ({
-            value: b.id ?? "",
-            label: escapeControl(b.name || b.id || ""),
-          }))}
           unavailable={(id) => {
-            const b = bundles.find((x) => x.id === id);
-            return b ? (scopeRefusal(b) ?? undefined) : undefined;
+            const bundle = byId.get(id);
+            return bundle && !selected.includes(id) ? (scopeRefusal(bundle) ?? undefined) : undefined;
           }}
-          onChange={(id) => {
-            if (id) update([...selected, id]);
-          }}
+          onChange={onChange}
         />
       )}
       <FieldError message={error} />
@@ -2139,11 +2112,6 @@ function SelfTestEditorSection({
   );
 }
 
-function emptyBundleListHint(overridden: boolean, emptyOverrideText: string, disabled: boolean): string {
-  if (overridden) return emptyOverrideText;
-  return disabled ? "Loading inherited bundles…" : "None (inherited)";
-}
-
 function resolveQtypesDisplayText(qtypesDraft: string | undefined, qtypesRaw: unknown, defaultsReady: boolean): string {
   if (qtypesDraft !== undefined) return qtypesDraft;
   if (Array.isArray(qtypesRaw)) return stringList(qtypesRaw).join(", ");
@@ -2328,28 +2296,28 @@ function LookupPolicySections({
           </Note>
         )}
         <ScopeBundlePicker
-          title="Only check names in (include bundles)"
+          title="Only check names in"
+          help="Only names in these bundles are looked up. With none chosen, every name is, except those below."
           selected={includeBundles}
           overridden={includeOverridden}
           edited={edited(["scope", "include_bundles"])}
           source={defaultSource}
-          disabled={!defaultsReady && !includeOverridden}
+          loading={!defaultsReady && !includeOverridden}
           bundles={bundles}
           error={fieldErrors["scope.include_bundles"]}
-          emptyOverrideText="Explicitly empty (overrides inherited include list)"
           onChange={(next) => onSetStored(["scope", "include_bundles"], next)}
           onReset={() => onResetStored(["scope", "include_bundles"])}
         />
         <ScopeBundlePicker
-          title="Never send names in (exclude bundles)"
+          title="Never send names in"
+          help="Names in these bundles are never sent to this provider."
           selected={excludeBundles}
           overridden={excludeOverridden}
           edited={edited(["scope", "exclude_bundles"])}
           source={defaultSource}
-          disabled={!defaultsReady && !excludeOverridden}
+          loading={!defaultsReady && !excludeOverridden}
           bundles={bundles}
           error={fieldErrors["scope.exclude_bundles"]}
-          emptyOverrideText="Explicitly empty — overrides inherited exclusions"
           onChange={(next) => onSetStored(["scope", "exclude_bundles"], next)}
           onReset={() => onResetStored(["scope", "exclude_bundles"])}
         />

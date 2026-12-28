@@ -936,12 +936,12 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
 
     await chooseOption("Password secret", "+ Create secret");
 
-    const dialog = await screen.findByRole("dialog", { name: "Create secret" });
+    const dialog = await screen.findByRole("dialog", { name: "New secret" });
     fireEvent.change(within(dialog).getByLabelText("Display name"), { target: { value: "Proxy Pass" } });
     fireEvent.change(within(dialog).getByLabelText("Secret value"), { target: { value: "s3cr3t!" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Create secret" }));
 
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create secret" })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New secret" })).not.toBeInTheDocument());
     // Parent draft stayed intact!
     expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("Egress Proxy");
     expect(screen.getByLabelText<HTMLInputElement>("IP address and port").value).toBe("192.0.2.10:3128");

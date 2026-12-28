@@ -2348,44 +2348,43 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
 
     // While initial DNS defaults are still pending, scope bundle picker is disabled so defaults cannot be wiped.
     expect(await within(dialog).findByText("Loading inherited defaults")).toBeInTheDocument();
-    expect(within(dialog).getByRole("combobox", { name: "Add to Never send names in (exclude bundles)" })).toBeDisabled();
+    expect(within(dialog).queryByRole("combobox", { name: "Never send names in" })).toBeNull();
+    expect(within(dialog).getAllByText("Loading inherited bundles…")).toHaveLength(2);
 
     // Switch module to HTTP JSON while DNS resolve is still pending: HTTP defaults resolve cleanly and stale DNS does not overwrite.
+    const excluded = () => within(dialog).getByRole("combobox", { name: "Never send names in" });
+    async function toggle(name: string) {
+      const option = await screen.findByRole("option", { name });
+      fireEvent.pointerDown(option);
+      fireEvent.pointerUp(option);
+      fireEvent.click(option);
+    }
     await selectChoiceOption("Module", "HTTP JSON API (http_json)");
     expect(await within(dialog).findByText("Lookup exclusions")).toBeInTheDocument();
-    expect(within(dialog).getByText("Allow common")).toBeInTheDocument();
+    expect(excluded()).toHaveTextContent("Lookup exclusionsAllow common");
     expect(within(dialog).getByLabelText("Scope query types")).toHaveValue("A, AAAA, HTTPS, CNAME");
 
     // Release delayed DNS resolve and confirm HTTP defaults remain intact.
     dnsResolveGate.release?.();
-    expect(within(dialog).getByText("Lookup exclusions")).toBeInTheDocument();
+    expect(excluded()).toHaveTextContent("Lookup exclusionsAllow common");
 
     // Adding one extra excluded bundle appends to the inherited defaults instead of replacing them.
-    fireEvent.click(within(dialog).getByRole("combobox", { name: "Add to Never send names in (exclude bundles)" }));
-    const corpOpt = await screen.findByRole("option", { name: "Corporate internal" });
-    fireEvent.pointerDown(corpOpt);
-    fireEvent.pointerUp(corpOpt);
-    fireEvent.click(corpOpt);
-    expect(within(dialog).getByText("Corporate internal")).toBeInTheDocument();
-    expect(within(dialog).getByText("Lookup exclusions")).toBeInTheDocument();
-    expect(within(dialog).getByText("Allow common")).toBeInTheDocument();
+    fireEvent.click(excluded());
+    await toggle("Corporate internal");
+    expect(excluded()).toHaveTextContent("Lookup exclusionsAllow common+1");
 
-    // Removing all exclusions shows explicit empty override, and Reset restores inherited defaults.
-    fireEvent.click(within(dialog).getByRole("button", { name: "Remove Lookup exclusions from Never send names in (exclude bundles)" }));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Remove Allow common from Never send names in (exclude bundles)" }));
-    fireEvent.click(within(dialog).getByRole("button", { name: "Remove Corporate internal from Never send names in (exclude bundles)" }));
-    expect(within(dialog).getByText(/Explicitly empty — overrides inherited exclusions/i)).toBeInTheDocument();
-
-    fireEvent.click(within(dialog).getByRole("button", { name: "Reset Never send names in (exclude bundles) to default" }));
-    expect(await within(dialog).findByText("Lookup exclusions")).toBeInTheDocument();
-    expect(within(dialog).getByText("Allow common")).toBeInTheDocument();
+    // An empty list of its own still overrides the inherited one, and Reset brings that back.
+    for (const name of ["Lookup exclusions", "Allow common", "Corporate internal"]) await toggle(name);
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
+    expect(excluded()).toHaveTextContent("None");
+    expect(within(dialog).getByRole("group", { name: "Never send names in · Overridden" })).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Reset Never send names in to default" }));
+    await waitFor(() => expect(excluded()).toHaveTextContent("Lookup exclusionsAllow common"));
 
     // Add Corporate internal again and submit: payload appends to defaults while keeping untouched fields omitted.
-    fireEvent.click(within(dialog).getByRole("combobox", { name: "Add to Never send names in (exclude bundles)" }));
-    const corpOpt2 = await screen.findByRole("option", { name: "Corporate internal" });
-    fireEvent.pointerDown(corpOpt2);
-    fireEvent.pointerUp(corpOpt2);
-    fireEvent.click(corpOpt2);
+    fireEvent.click(excluded());
+    await toggle("Corporate internal");
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
 
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Reputation API" } });
     fireEvent.change(within(dialog).getByLabelText("URL template"), { target: { value: "https://api.example/v1/{domain}" } });

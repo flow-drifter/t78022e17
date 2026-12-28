@@ -289,18 +289,22 @@ function validateTrustStoreBody(
   };
 }
 
-function TrustStoreForm({
+export function TrustStoreForm({
   existing,
   unifiImpact,
   onRetryUsage,
   onReloadStores,
+  isActive,
   onSaved,
   onCancel,
 }: Readonly<{
   existing?: TrustStoreDef;
-  unifiImpact: UniFiControllerImpact;
+  /** What uses a saved store. A new one is used by nothing yet. */
+  unifiImpact?: UniFiControllerImpact;
   onRetryUsage?: () => void;
   onReloadStores?: () => Promise<{ isError: boolean; status: string; error: unknown; data: unknown }>;
+  /** Whether what opened the form still waits for it. */
+  isActive?: () => boolean;
   onSaved?: (id: string) => void;
   onCancel: () => void;
 }>) {
@@ -375,11 +379,13 @@ function TrustStoreForm({
         base: baseStore,
         over: overwrite ? (current) => merge3(baseStore ?? current, mine, current) : undefined,
       });
+      if (isActive && !isActive()) return;
       setEdits(null);
       setEditBase(undefined);
       notify(isNew ? "Trust store created" : "Trust store saved");
       onSaved?.(validated.body.id);
     } catch (e) {
+      if (isActive && !isActive()) return;
       const mapped = mapWriteError(e);
       if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
       if (mapped.staleEntity) {
@@ -392,8 +398,11 @@ function TrustStoreForm({
 
   return (
     <InlineEdit
-      dirty={dirty}
+      dirty={isNew || dirty}
+      unsaved={dirty}
       error={saveError}
+      noValidate
+      errorTitle={isNew ? "Could not create trust store" : undefined}
       submit={isNew ? "Create trust store" : "Apply Changes"}
       cancel={isNew ? onCancel : resetForm}
       saving={saveStore.isPending || conflictReload.reloading}
@@ -469,7 +478,7 @@ function TrustStoreForm({
             onChange={(e) => patchDraft({ pem: e.target.value })}
           />
         </Field>
-        {trustChanged && (
+        {trustChanged && unifiImpact && (
           <UniFiControllerImpactNote
             impact={unifiImpact}
             actionDescription="Changing this trust store's certificates or Mozilla roots"
@@ -506,7 +515,6 @@ export function LiveTrustStoreInspector({
       <InspectorShell title="New trust store" dismiss={dismiss}>
         <div className="tab-body">
           <TrustStoreForm
-            unifiImpact={{ gateways: [], pending: false, error: null }}
             onSaved={(id) => go("stores", id)}
             onCancel={dismiss}
           />

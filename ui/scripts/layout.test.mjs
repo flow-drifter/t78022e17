@@ -2459,7 +2459,7 @@ test("Import PEM is in the keyboard path for standalone and nested trust stores"
     await page.keyboard.press("Tab");
     assert.ok(await pem.evaluate((el) => el === document.activeElement));
     if (nested) {
-      await page.getByRole("dialog", { name: "Create trust store" }).getByRole("button", { name: "Cancel" }).click();
+      await page.getByRole("dialog", { name: "New trust store" }).getByRole("button", { name: "Cancel" }).click();
       assert.equal(await parent.getByLabel("Name", { exact: true }).inputValue(), "Unsaved upstream");
     }
   }
@@ -3213,7 +3213,7 @@ test("New provider guards dirty Escape and Close details, including after a fail
   await url.fill("https://lists.example.invalid/feed.txt");
   await parent.getByRole("combobox", { name: "Credential secret" }).click();
   await page.getByRole("option", { name: "+ Create secret" }).click();
-  const child = page.getByRole("dialog", { name: "Create secret" });
+  const child = page.getByRole("dialog", { name: "New secret" });
   await child.getByLabel("Secret key", { exact: true }).fill("failed-secret");
   await child.getByLabel("Secret value", { exact: true }).fill("rejected-value");
   await page.route("**/secrets/failed-secret?*", (route) => {
@@ -4538,7 +4538,7 @@ test("touch sign-in restores the provider draft without restoring the nested sec
       assert.equal(await name.inputValue(), "Keep this source");
       await startChild();
       assert.equal(await secret.inputValue(), "");
-      await page.getByRole("dialog", { name: "Create secret" }).getByRole("button", { name: "Cancel" }).tap();
+      await page.getByRole("dialog", { name: "New secret" }).getByRole("button", { name: "Cancel" }).tap();
       await parent.getByRole("button", { name: "Cancel" }).tap();
       await parent.waitFor({ state: "detached" });
     }

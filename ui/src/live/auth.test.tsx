@@ -1350,7 +1350,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     fireEvent.pointerDown(createOpt);
     fireEvent.mouseUp(createOpt);
     fireEvent.click(createOpt);
-    const childDialog = await screen.findByRole("dialog", { name: "Create trust store" });
+    const childDialog = await screen.findByRole("dialog", { name: "New trust store" });
     fireEvent.change(within(childDialog).getByLabelText("Name"), { target: { value: "Kept CA" } });
 
     expired = true;
@@ -1359,16 +1359,16 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     });
 
     expect(await screen.findByRole("heading", { name: "Session expired" })).toBeInTheDocument();
-    expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "New trust store" })).not.toBeInTheDocument();
     expect(screen.queryByRole("dialog", { name: "New upstream" })).not.toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "pw" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     await waitFor(() => expect(screen.queryByRole("heading", { name: "Session expired" })).not.toBeInTheDocument());
-    const restoredChild = await screen.findByRole("dialog", { name: "Create trust store" });
+    const restoredChild = await screen.findByRole("dialog", { name: "New trust store" });
     expect(within(restoredChild).getByLabelText<HTMLInputElement>("Name").value).toBe("Kept CA");
     fireEvent.click(within(restoredChild).getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New trust store" })).not.toBeInTheDocument());
     const restoredParent = await screen.findByRole("dialog", { name: "New upstream" });
     expect(within(restoredParent).getByLabelText<HTMLInputElement>("Name").value).toBe("Kept Upstream");
     fireEvent.click(within(restoredParent).getByRole("button", { name: "Cancel" }));
@@ -2228,7 +2228,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
         await session.confirm();
       });
       expect(await screen.findByRole("heading", { name: "Session expired" })).toBeInTheDocument();
-      expect(screen.queryByRole("dialog", { name: "Create secret" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("dialog", { name: "New secret" })).not.toBeInTheDocument();
       expect(document.querySelector('input[aria-label="Secret value"]')).toBeNull();
       expect(document.body.innerHTML).not.toContain(secretValue);
     }
@@ -2248,7 +2248,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     fireEvent.change(urlInput, { target: { value: "https://lists.example/draft.txt" } });
     await pickCombobox("Authorization scheme", "Bearer");
     await pickCombobox("Credential secret", "+ Create secret");
-    const secretDialog = await screen.findByRole("dialog", { name: "Create secret" });
+    const secretDialog = await screen.findByRole("dialog", { name: "New secret" });
     fireEvent.change(within(secretDialog).getByLabelText("Secret key"), { target: { value: "ephemeral-key" } });
     fireEvent.change(within(secretDialog).getByLabelText("Secret value"), {
       target: { value: "SYNTHETIC-NESTED-SECRET-1" },
@@ -2258,12 +2258,12 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
 
     // Same-account re-sign-in restores parent draft without reopening Create secret or replaying writes.
     await signInAgain();
-    expect(screen.queryByRole("dialog", { name: "Create secret" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "New secret" })).not.toBeInTheDocument();
     expect(screen.getByLabelText<HTMLInputElement>("Download URL").value).toBe("https://lists.example/draft.txt");
 
     // Reopening Create secret starts completely blank.
     await pickCombobox("Credential secret", "+ Create secret");
-    const reopenedSecret = await screen.findByRole("dialog", { name: "Create secret" });
+    const reopenedSecret = await screen.findByRole("dialog", { name: "New secret" });
     expect(within(reopenedSecret).getByLabelText<HTMLInputElement>("Secret key").value).toBe("");
     expect(within(reopenedSecret).getByLabelText<HTMLInputElement>("Secret value").value).toBe("");
 
@@ -2279,7 +2279,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     await waitFor(() =>
       expect(screen.getByLabelText<HTMLInputElement>("Download URL")).toHaveValue("https://lists.example/original.txt"),
     );
-    expect(screen.queryByRole("dialog", { name: "Create secret" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "New secret" })).not.toBeInTheDocument();
     provView.unmount();
 
     // 2. Shared nested secret dialog from Proxy Settings (and 2-level nested Create proxy -> Create secret) clears immediately on expiry.
@@ -2289,14 +2289,14 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     const proxyName = await screen.findByLabelText<HTMLInputElement>("Name");
     fireEvent.change(proxyName, { target: { value: "Corp Egress Draft" } });
     await pickCombobox("Password secret", "+ Create secret");
-    const proxySecretDialog = await screen.findByRole("dialog", { name: "Create secret" });
+    const proxySecretDialog = await screen.findByRole("dialog", { name: "New secret" });
     fireEvent.change(within(proxySecretDialog).getByLabelText("Secret value"), {
       target: { value: "SYNTHETIC-PROXY-SECRET" },
     });
 
     await expireAndAssertSecretCleared("SYNTHETIC-PROXY-SECRET");
     await signInAgain();
-    expect(screen.queryByRole("dialog", { name: "Create secret" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "New secret" })).not.toBeInTheDocument();
     expect(screen.getByLabelText<HTMLInputElement>("Name").value).toBe("Corp Egress Draft");
     proxyView.unmount();
 
@@ -2304,20 +2304,20 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     const twoLevelView = renderLive("/providers/prov-1/settings");
     await screen.findByLabelText<HTMLInputElement>("Download URL");
     await pickCombobox("Proxy", "+ Create proxy");
-    const nestedProxyDialog = await screen.findByRole("dialog", { name: "Create proxy" });
+    const nestedProxyDialog = await screen.findByRole("dialog", { name: "New proxy" });
     fireEvent.change(within(nestedProxyDialog).getByLabelText("Name"), { target: { value: "Two Level Proxy" } });
     await pickCombobox("Authentication", "Username and secret password", nestedProxyDialog);
     await pickCombobox("Password secret", "+ Create secret", nestedProxyDialog);
-    const innerSecretDialog = await screen.findByRole("dialog", { name: "Create secret" });
+    const innerSecretDialog = await screen.findByRole("dialog", { name: "New secret" });
     fireEvent.change(within(innerSecretDialog).getByLabelText("Secret value"), {
       target: { value: "SYNTHETIC-TWO-LEVEL-SECRET" },
     });
 
     await expireAndAssertSecretCleared("SYNTHETIC-TWO-LEVEL-SECRET");
     await signInAgain();
-    const restoredProxyDialog = await screen.findByRole("dialog", { name: "Create proxy" });
+    const restoredProxyDialog = await screen.findByRole("dialog", { name: "New proxy" });
     expect(within(restoredProxyDialog).getByLabelText<HTMLInputElement>("Name").value).toBe("Two Level Proxy");
-    expect(screen.queryByRole("dialog", { name: "Create secret" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "New secret" })).not.toBeInTheDocument();
     twoLevelView.unmount();
 
     // 3. Non-secret nested Create trust store does NOT restore across a dataset replacement.
@@ -2327,7 +2327,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));
     const parentDialog = await screen.findByRole("dialog", { name: "New upstream" });
     await pickCombobox("Trust store", "+ Create trust store", parentDialog);
-    const trustDialog = await screen.findByRole("dialog", { name: "Create trust store" });
+    const trustDialog = await screen.findByRole("dialog", { name: "New trust store" });
     fireEvent.change(within(trustDialog).getByLabelText("Name"), { target: { value: "Dataset CA Draft" } });
 
     expired = true;
@@ -2340,7 +2340,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     fireEvent.change(screen.getByLabelText("Password"), { target: { value: "new-pw" } });
     fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
     expect(await screen.findByText("Core data replaced")).toBeInTheDocument();
-    expect(screen.queryByRole("dialog", { name: "Create trust store" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "New trust store" })).not.toBeInTheDocument();
     expect(document.body.innerHTML).not.toContain("Dataset CA Draft");
     expect(api.calls.filter((c) => c.method === "PUT" || c.method === "POST").every((c) => c.path === "/session")).toBe(
       true,

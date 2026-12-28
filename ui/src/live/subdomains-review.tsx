@@ -87,12 +87,12 @@ function ReviewDialog() {
       }}
     >
       <Dialog.Portal>
-        <Dialog.Backdrop forceRender className="scrim nested-create-scrim" />
-        <Dialog.Popup className="popup nested-create-dialog">
-          <div className="panel-head">
+        <Dialog.Backdrop forceRender className="scrim" />
+        <Dialog.Popup className="popup editor">
+          <div className="editor-head">
             <Dialog.Title>Let subdomains through?</Dialog.Title>
           </div>
-          <div className="nested-create-body">
+          <div>
             {review?.again && <p>What this save lets through changed since you accepted it, so it is not saved yet.</p>}
             <p>
               {review?.total === 1 ? "This feed matches" : `These ${fmt(review?.total ?? 0)} feeds match`} each listed name and
@@ -120,7 +120,7 @@ function ReviewDialog() {
             {(options.has("all_as_dns") || options.has("important_all_as_dns")) && (
               <p className="under">To leave $all, $document and $popup rules to browsers, cancel and turn off blocking them in DNS in the feed&apos;s settings.</p>
             )}
-            <div className="live-conflict-actions">
+            <div className="editor-footer">
               <button type="button" className="action secondary" onClick={() => finish(false)}>
                 Cancel
               </button>
