@@ -7,6 +7,7 @@ import { isDnsLabel } from "@/lib/ids";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
 import { Note, Section } from "../../console/primitives";
+import { Loading } from "./loading";
 import { fmt, type Go } from "../../console/routes";
 
 export interface ProfileEncryptedDnsContext {
@@ -168,7 +169,7 @@ export function ProfileEncryptedDnsSection({
 }>) {
   let content: ReactNode;
   if (context.settingsPending && !context.settings) {
-    content = <p>Loading encrypted DNS settings…</p>;
+    content = <Loading layout="fields">Loading encrypted DNS settings…</Loading>;
   } else if (context.settingsError && !context.settings) {
     content = (
       <Note

@@ -47,6 +47,7 @@ import {
 } from "../../console/primitives";
 import { fmt, names, type Go, type SelectCopy } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import { Loading } from "./loading";
 import { DecodedDnsMessage } from "./dns-message";
 import { asRecord, decisionTone, protocolLabel } from "./helpers";
 import {
@@ -1093,7 +1094,7 @@ function SelectedEvidenceCopy({
           />
         }
       >
-        {!resolvedCopy && copyQuery.isPending && <p>Loading preserved evidence copy…</p>}
+        {!resolvedCopy && copyQuery.isPending && <Loading>Loading preserved evidence copy…</Loading>}
         {copyGone && (
           <Note severity="warning" title="Evidence copy no longer retained">
             <p>This preserved evidence copy is no longer stored for the alert.</p>
@@ -2071,7 +2072,7 @@ export function LiveAlertEvidence({
   }
 
   if (evidenceQuery.isFetching && !firstPage) {
-    return <p>Loading alert evidence…</p>;
+    return <Loading>Loading alert evidence…</Loading>;
   }
 
   if (evidenceQuery.error && !firstPage) {

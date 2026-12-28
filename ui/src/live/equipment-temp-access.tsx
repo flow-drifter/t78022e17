@@ -8,6 +8,7 @@ import { escapeControl } from "@/lib/text";
 import { FactList, LinkRow, Note, Section, State, type FactRow } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
+import { Loading } from "./loading";
 import { ReadErrorNote } from "./read-note";
 import { describeGrantState, RevokeTemporaryAllowAction, type GrantStateDescription } from "./temporary-allow";
 
@@ -380,7 +381,7 @@ export function EquipmentTemporaryAccessSection({
         grantsFetching={grantsQuery.isFetching}
         onRetryGrants={() => void grantsQuery.refetch()}
       />
-      {loadingText && <p>{loadingText}</p>}
+      {loadingText && <Loading layout={totalVisible > 0 ? "text" : "panel"}>{loadingText}</Loading>}
       {bothLoadedAndEmpty && !anyError && <p>No active temporary allows or pending/refused requests.</p>}
       {bothLoadedAndEmpty && anyStale && (
         <p>No active temporary allows or recent grants were listed in the last loaded results.</p>

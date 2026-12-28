@@ -25,6 +25,7 @@ import { escapeControl } from "@/lib/text";
 import { FactList, LinkRow, Note, QuickActions, Section, State, type FactRow } from "../../console/primitives";
 import { fmt, type Go, type Page } from "../../console/routes";
 import { timestamp } from "../../console/time";
+import { Loading } from "./loading";
 import { BundleCancellations, CAUSES } from "./alert-cancellations";
 import { PublicSuffixGuardrail } from "./alert-public-suffixes";
 import { FeedPendingReviewActions, FeedPendingUpdateBanner, TypeChangeSummaryList } from "./feed-history";
@@ -299,7 +300,7 @@ function FeedHeldStatusNotice({
     );
   }
   if (statusQuery.isPending) {
-    return <p>Checking whether run {runId !== undefined ? `#${fmt(runId)}` : ""} is still pending…</p>;
+    return <Loading layout="text">Checking whether run {runId !== undefined ? `#${fmt(runId)}` : ""} is still pending…</Loading>;
   }
   if (statusQuery.error instanceof ApiError && statusQuery.error.status === 404) {
     return (

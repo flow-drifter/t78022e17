@@ -50,6 +50,7 @@ import {
 } from "../../console/primitives";
 import { fmt, names, type Go, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import { Loading } from "./loading";
 import { DecodedMessageSection } from "./dns-message";
 import { decisionTone, protocolLabel } from "./helpers";
 import { LivePermanentRule } from "./permanent-rule";
@@ -1524,7 +1525,7 @@ export function LiveQueryInspector({
     if (detailQuery.isPending) {
       return (
         <div className="tab-body">
-          <p>Loading query record…</p>
+          <Loading>Loading query record…</Loading>
         </div>
       );
     }

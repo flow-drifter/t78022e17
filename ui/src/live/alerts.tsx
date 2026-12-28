@@ -84,6 +84,7 @@ import {
 } from "../../console/routes";
 import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { Loading } from "./loading";
 import { formatSafeLookupDetail, LiveAlertEvidence } from "./alert-evidence";
 import {
   CrosscheckPausedSection,
@@ -1026,7 +1027,7 @@ function VerifiedQueryLink({
         </a>
       </>
     ) : null;
-  if (liveRecordQuery.isPending) return <p>{checkingText}</p>;
+  if (liveRecordQuery.isPending) return <Loading layout="text">{checkingText}</Loading>;
   if (recordExpired) {
     return (
       <Note title={expiredTitle}>
@@ -1298,7 +1299,7 @@ function VerifiedLookupProviderSection({
   if (providersPending) {
     return (
       <Section title="Related lookup provider">
-        <p>Checking whether lookup provider {escapeControl(recordedName || providerId)} still exists…</p>
+        <Loading layout="text">Checking whether lookup provider {escapeControl(recordedName || providerId)} still exists…</Loading>
       </Section>
     );
   }
@@ -2228,7 +2229,7 @@ function SecurityAlertSection({
       <SecurityProviderAttributionSection kind={alert.kind} entries={providerAttribution} go={go} />
 
       <Section title="Investigation links">
-        {coverageState.status === "pending" && <p>Checking query log retention…</p>}
+        {coverageState.status === "pending" && <Loading layout="text">Checking query log retention…</Loading>}
         {coverageState.status === "error" && (
           <Note
             severity="warning"
@@ -2818,7 +2819,7 @@ function AlertInspectorBody({
   if (isPending) {
     return (
       <div className="tab-body">
-        <p>Loading alert details…</p>
+        <Loading>Loading alert details…</Loading>
       </div>
     );
   }
@@ -3483,7 +3484,7 @@ export function LiveAlertsPage({
           </tbody>
         </table>
         {showEmpty && <p className="log-empty">{emptyMessage}</p>}
-        {alertsQuery.isPending && <p className="log-empty">Loading alerts…</p>}
+        {alertsQuery.isPending && <Loading layout="list">Loading alerts…</Loading>}
       </div>
 
       <footer className="live-pager">

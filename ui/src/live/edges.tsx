@@ -133,6 +133,7 @@ import {
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import type { TimeSpan } from "../../console/time-span";
+import { Loading } from "./loading";
 import { corePortDefaults } from "./defaults";
 import { ConnectionNamesSection } from "./connection-names";
 import { connectedClientsForDevice } from "./client-model";
@@ -387,7 +388,7 @@ export function LiveUnifiPage({
   const deviceNoun = visibleDevices.length === 1 ? "device" : "devices";
   const deviceSummary = visibleDevices.length > 0 ? ` and ${fmt(visibleDevices.length)} UniFi ${deviceNoun}` : "";
   const listLoading =
-    edgesQuery.isPending || (devicesQuery.isPending && visibleEdges.length === 0);
+    (edgesQuery.isPending || devicesQuery.isPending) && visibleEdges.length === 0 && visibleDevices.length === 0;
   const canConfirmEmpty =
     !edgesQuery.isPending &&
     !devicesQuery.isPending &&
@@ -556,7 +557,7 @@ export function LiveUnifiPage({
             })}
           </tbody>
         </table>
-        {listLoading && <p className="log-empty">Loading UniFi devices…</p>}
+        {listLoading && <Loading layout="list">Loading UniFi devices…</Loading>}
         {canConfirmEmpty && (
           <p className="log-empty">
             {edges.length === 0 && nonGatewayDevices.length === 0
@@ -788,7 +789,7 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
                 />
               )}
               {pendingQuery.isPending && (
-                <p>Checking for pending gateway keys…</p>
+                <Loading layout="text">Checking for pending gateway keys…</Loading>
               )}
               {pending.length > 0 && (
                 <>
@@ -1277,7 +1278,7 @@ function ControllerSummaryUnavailable({
   if (controllersQuery.isPending || unifiStatusQuery.isPending) {
     return (
       <Section title="UniFi controller">
-        <p>Loading UniFi controller status…</p>
+        <Loading>Loading UniFi controller status…</Loading>
       </Section>
     );
   }
@@ -3006,7 +3007,7 @@ function formatDeleteRedirects(
   summary: EdgePolicyDeleteSummary | null,
 ): ReactNode {
   if (!summary) {
-    return policiesQuery.error ? "Unknown (could not load network policies)" : "Loading redirect status…";
+    return policiesQuery.error ? "Unknown (could not load network policies)" : <Loading layout="text">Loading redirect status…</Loading>;
   }
   const stale = Boolean(policiesQuery.error);
   if (summary.redirected.length === 0) {
@@ -3023,7 +3024,7 @@ function formatDeleteCleanup(
   summary: EdgePolicyDeleteSummary | null,
 ): ReactNode {
   if (!summary) {
-    return policiesQuery.error ? "Unknown (could not load cleanup status)" : "Loading cleanup status…";
+    return policiesQuery.error ? "Unknown (could not load cleanup status)" : <Loading layout="text">Loading cleanup status…</Loading>;
   }
   const stale = Boolean(policiesQuery.error);
   if (summary.cleanupEntries.length === 0 && summary.incompleteNat.length === 0) {
@@ -3044,9 +3045,9 @@ function formatMissingLease(
   stale: boolean,
   controllersQuery: UseQueryResult<ControllerView[]>,
   controller: ControllerView | undefined,
-): string {
+): ReactNode {
   if (controllersQuery.data === undefined) {
-    return controllersQuery.error ? "Unknown (could not load UniFi controller)" : "Loading controller status…";
+    return controllersQuery.error ? "Unknown (could not load UniFi controller)" : <Loading layout="text">Loading controller status…</Loading>;
   }
   if (controller) {
     return stale ? "Unknown (refresh failed)" : "No active lease (awaiting complete controller read)";
@@ -3061,7 +3062,7 @@ function formatDeleteLease(
   controller: ControllerView | undefined,
 ): ReactNode {
   if (unifiStatusQuery.data === undefined) {
-    return unifiStatusQuery.error ? "Unknown (could not load UniFi status)" : "Loading lease status…";
+    return unifiStatusQuery.error ? "Unknown (could not load UniFi status)" : <Loading layout="text">Loading lease status…</Loading>;
   }
   const stale = Boolean(unifiStatusQuery.error);
   const leaseDeadline = unifiStatus?.lease_expires_at ?? null;
@@ -3365,7 +3366,7 @@ function ConnectedClientsSection({
   if (clientsQuery.isPending) {
     return (
       <Section title="Connected clients">
-        <p>Loading connected clients…</p>
+        <Loading>Loading connected clients…</Loading>
       </Section>
     );
   }
@@ -3634,7 +3635,7 @@ function EdgeGatewaySettingsSlot({
 }>) {
   if (!edge) {
     if (edgesQuery.isPending || (!edgesQuery.error && !resolvedQuery.error)) {
-      return <p data-settings-loading="true">Loading gateway settings…</p>;
+      return <Loading layout="fields" data-settings-loading="true">Loading gateway settings…</Loading>;
     }
     if (edgesQuery.error) {
       return (
@@ -3658,7 +3659,7 @@ function EdgeGatewaySettingsSlot({
     );
   }
   if (resolvedQuery.isPending) {
-    return <p data-settings-loading="true">Loading gateway settings…</p>;
+    return <Loading layout="fields" data-settings-loading="true">Loading gateway settings…</Loading>;
   }
   if (resolvedQuery.error && resolvedQuery.data === undefined) {
     return (
@@ -3704,7 +3705,7 @@ function EdgeControllerSettingsSlot({
   if (controllersQuery.isPending) {
     return (
       <Section title="UniFi controller">
-        <p data-settings-loading="true">Loading UniFi controller…</p>
+        <Loading layout="fields" data-settings-loading="true">Loading UniFi controller…</Loading>
       </Section>
     );
   }
@@ -3848,7 +3849,7 @@ function EdgeInspectorOverviewTab({
           onRetry={() => void devicesQuery.refetch()}
         />
       )}
-      {statusQuery.isPending && !status && <p>Loading gateway status…</p>}
+      {statusQuery.isPending && !status && <Loading>Loading gateway status…</Loading>}
       {status && (
         <EdgeOverviewBody
           edgeId={edgeId}
@@ -4318,7 +4319,7 @@ function LiveUnifiDeviceInspector({
     return (
       <InspectorShell title={title} dismiss={dismiss}>
         <div className="tab-body">
-          <p data-settings-loading="true">Loading UniFi device…</p>
+          <Loading data-settings-loading="true">Loading UniFi device…</Loading>
         </div>
       </InspectorShell>
     );

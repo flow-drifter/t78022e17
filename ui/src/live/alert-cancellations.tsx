@@ -11,6 +11,7 @@ import { ALERT_PAGES_GAP_MS, useLoadedPagesRefresh } from "@/api/queries";
 import type { Alert, CancellerItem } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { Note, Section } from "../../console/primitives";
+import { Loading } from "./loading";
 import { fmt } from "../../console/routes";
 
 /** Cancelling rules one page reads. */
@@ -97,7 +98,7 @@ export function BundleCancellations({
       </ul>
     );
   } else if (query.isPending) {
-    body = <p>Loading…</p>;
+    body = <Loading>Loading…</Loading>;
   } else if (!query.error) {
     body = unscanned ? (
       <p>
