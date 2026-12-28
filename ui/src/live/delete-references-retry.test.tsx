@@ -205,6 +205,7 @@ describe("Delete sections keep references current (#1512)", () => {
       const refReads = () => api.calls.filter((call) => call.method === "GET" && call.path === "/references").length;
 
       renderLive(c.path);
+      fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
       await waitFor(() => {
         expect(screen.getByRole("button", { name: `Delete ${c.noun}` })).not.toHaveAttribute("aria-disabled");
       });
@@ -220,18 +221,22 @@ describe("Delete sections keep references current (#1512)", () => {
         expect(refReads()).toBeGreaterThan(readsBeforeDelete);
         expect(screen.getByRole("button", { name: `Delete ${c.noun}` })).toHaveAttribute("aria-disabled", "true");
       });
-      const retry = await within(deleteRow(c.noun)).findByRole("button", { name: "Retry" });
+      expect(await within(deleteRow(c.noun)).findByRole("button", { name: "Retry" })).toBeInTheDocument();
       // "Used by" keeps its last list but says the refetch failed (#1585).
       if (c.listsUsers) {
-        expect(within(usedBy()).getByText("Showing last loaded references")).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
+        expect(await within(usedBy()).findByText("Showing last loaded references")).toBeInTheDocument();
         expect(within(usedBy()).getByText("Not referenced by any saved resource.")).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
       }
 
       refs = "used";
-      fireEvent.click(retry);
+      fireEvent.click(within(deleteRow(c.noun)).getByRole("button", { name: "Retry" }));
       if (c.listsUsers) {
+        fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
         expect(await within(usedBy()).findByText(c.user.name)).toBeInTheDocument();
         expect(within(usedBy()).queryByText("Showing last loaded references")).toBeNull();
+        fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
       }
       await waitFor(() => {
         expect(within(deleteRow(c.noun)).queryByRole("button", { name: "Retry" })).not.toBeInTheDocument();

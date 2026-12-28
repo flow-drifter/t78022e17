@@ -311,6 +311,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     renderLive("/upstreams/u-v6");
     expect(await screen.findByText("Healthy")).toBeInTheDocument();
     expect(screen.getByText("14.5 ms")).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     expect(await screen.findByRole("button", { name: /Delete upstream/i })).toHaveAttribute("aria-disabled", "true");
 
     // Switch to Settings tab and verify lowercase operator normalization.
@@ -2774,7 +2775,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     // Failed resolved config read offers Retry.
     expect(await screen.findByText("Could not load provider settings")).toBeInTheDocument();
     failResolved = false;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]!);
 
     // Saved group ID stays visible even while upstream group choices fail to load, and unrelated edits preserve it.
     const groupChoice = await screen.findByRole("combobox", { name: "Upstream group" });
@@ -2791,7 +2792,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
 
     // Retrying groups loads the real choices and allows explicit replacement.
     failGroups = false;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]!);
     await waitFor(() => expect(screen.getByRole("combobox", { name: "Upstream group" })).toHaveTextContent("Retained Group"));
     await selectChoiceOption("Upstream group", "Other Group");
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
@@ -3091,10 +3092,12 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       "href",
       "/groups/g-dns",
     );
+    fireEvent.click(await within(inspector).findByRole("tab", { name: "Settings" }));
     const deleteBtn = within(inspector).getByRole("button", { name: /Delete lookup provider/i });
     expect(deleteBtn).toHaveAttribute("aria-disabled", "true");
 
     // 2. Self-test 409 during provider reload displays reload warning with Retry test, then passes on retry.
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
     fireEvent.click(within(inspector).getByRole("button", { name: /Test now/i }));
     expect(await within(inspector).findByText("Provider is reloading")).toBeInTheDocument();
     fireEvent.click(within(inspector).getByRole("button", { name: "Retry test" }));

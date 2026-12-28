@@ -180,6 +180,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
 
     // A draft on the other tab must prevent deletion.
     fireEvent.click(within(inspector).getByRole("tab", { name: "Overview" }));
+    fireEvent.click(await within(inspector).findByRole("tab", { name: "Settings" }));
     const remove = await within(inspector).findByRole("button", { name: "Delete forward zone" });
     expect(remove).toHaveClass("danger");
     expect(remove.closest(".delete-row")).not.toBeNull();
@@ -202,6 +203,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
 
     // Delete unused forward zone succeeds and returns to /zones.
     fireEvent.click(within(inspector).getByRole("tab", { name: "Overview" }));
+    fireEvent.click(await within(inspector).findByRole("tab", { name: "Settings" }));
     fireEvent.click(await within(inspector).findByRole("button", { name: /Delete forward zone/i }));
     const dialog = await screen.findByRole("dialog", { name: "Delete this forward zone?" });
     expect(within(dialog).getByText("lan.home.arpa")).toBeInTheDocument();
@@ -335,6 +337,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
     expect(within(inspector).getByRole("link", { name: /Kids/i })).toHaveAttribute("href", "/profiles/kids");
 
     // In-use forward zone disables delete and does not send DELETE.
+    fireEvent.click(await within(inspector).findByRole("tab", { name: "Settings" }));
     const deleteBtn = within(inspector).getByRole("button", { name: /Delete forward zone/i });
     expect(deleteBtn).toHaveAttribute("aria-disabled", "true");
     fireEvent.click(deleteBtn);
@@ -343,6 +346,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
     // 3. Concurrent server-side 422 delete refusal surfaces error cleanly without closing inspector.
     fireEvent.click(screen.getByRole("link", { name: /lab\.internal/i }));
     await waitFor(() => expect(window.location.pathname).toBe("/zones/race-zone"));
+    fireEvent.click(await within(inspector).findByRole("tab", { name: "Settings" }));
     await waitFor(() => {
       const btn = within(inspector).getByRole("button", { name: /Delete forward zone/i });
       expect(btn).not.toHaveAttribute("aria-disabled", "true");
@@ -351,7 +355,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Confirm delete" }));
     expect(await within(inspector).findByText("Could not delete forward zone")).toBeInTheDocument();
     expect(within(inspector).getByText(/no forward zone "race-zone"/i)).toBeInTheDocument();
-    expect(window.location.pathname).toBe("/zones/race-zone");
+    expect(window.location.pathname).toBe("/zones/race-zone/settings");
   });
 
   it("restores profile forward-zone selection, surfaces Core 422 duplicate_zone, persists across reload, and links bidirectionally", async () => {

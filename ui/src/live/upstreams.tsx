@@ -1601,21 +1601,6 @@ export function LiveUpstreamInspector({
           go={go}
           emptyUsedBy="Not referenced by any upstream group."
         />
-        {!upstream.owner && (
-          <LiveDeleteSection
-            noun="upstream"
-            name={upstream.name || upstreamId}
-            references={refsQuery.data}
-            referencesPending={refsQuery.isPending}
-            referencesError={refsQuery.isError}
-            onRetryReferences={() => void refsQuery.refetch()}
-            onDelete={async () => {
-              await deleteUpstream.mutateAsync(upstreamId);
-              go("upstreams");
-              notify("Upstream deleted");
-            }}
-          />
-        )}
       </>
     );
 
@@ -1650,13 +1635,29 @@ export function LiveUpstreamInspector({
       settings = <Loading layout="fields">Loading upstream settings…</Loading>;
     }
 
+    const deleteSection = !upstream.owner && (
+      <LiveDeleteSection
+        noun="upstream"
+        name={upstream.name || upstreamId}
+        references={refsQuery.data}
+        referencesPending={refsQuery.isPending}
+        referencesError={refsQuery.isError}
+        onRetryReferences={() => void refsQuery.refetch()}
+        onDelete={async () => {
+          await deleteUpstream.mutateAsync(upstreamId);
+          go("upstreams");
+          notify("Upstream deleted");
+        }}
+      />
+    );
+
     return (
       <Panels
         tab={tab}
         setTab={setTab}
         items={[
           { label: "Overview", content: overview },
-          { label: "Settings", content: settings },
+          { label: "Settings", content: <>{settings}{deleteSection}</> },
         ]}
       />
     );
@@ -3217,20 +3218,6 @@ export function LiveUpstreamGroupInspector({
           go={go}
           emptyUsedBy="Not referenced by any profile, forward zone, setting, or lookup provider."
         />
-        <LiveDeleteSection
-          noun="upstream group"
-          name={group.name || groupId}
-          references={refsQuery.data}
-          referencesPending={refsQuery.isPending}
-          referencesError={refsQuery.isError}
-          onRetryReferences={() => void refsQuery.refetch()}
-          disabledReason={group.system ? "System upstream groups cannot be deleted." : undefined}
-          onDelete={async () => {
-            await deleteGroup.mutateAsync(groupId);
-            go("groups");
-            notify("Upstream group deleted");
-          }}
-        />
       </>
     );
 
@@ -3266,13 +3253,30 @@ export function LiveUpstreamGroupInspector({
       settings = <Loading layout="fields">Loading upstream group settings…</Loading>;
     }
 
+    const deleteSection = (
+      <LiveDeleteSection
+        noun="upstream group"
+        name={group.name || groupId}
+        references={refsQuery.data}
+        referencesPending={refsQuery.isPending}
+        referencesError={refsQuery.isError}
+        onRetryReferences={() => void refsQuery.refetch()}
+        disabledReason={group.system ? "System upstream groups cannot be deleted." : undefined}
+        onDelete={async () => {
+          await deleteGroup.mutateAsync(groupId);
+          go("groups");
+          notify("Upstream group deleted");
+        }}
+      />
+    );
+
     return (
       <Panels
         tab={tab}
         setTab={setTab}
         items={[
           { label: "Overview", content: overview },
-          { label: "Settings", content: settings },
+          { label: "Settings", content: <>{settings}{deleteSection}</> },
         ]}
       />
     );

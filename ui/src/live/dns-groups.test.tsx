@@ -1519,6 +1519,7 @@ describe("live #1333 upstreams and upstream groups parity", () => {
     // 1. System group cannot be deleted even when unassigned (used_by: []).
     const { qc } = renderLive("/groups/cloudflare");
     expect(await screen.findByText(/Not referenced by any profile/i)).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     expect(screen.getByRole("button", { name: /Delete upstream group/i })).toHaveAttribute("aria-disabled", "true");
 
     // 2. Upstream concurrent edit detection -> Conflict banner preserves draft -> Save mine over it succeeds.
@@ -1562,17 +1563,21 @@ describe("live #1333 upstreams and upstream groups parity", () => {
     // 4. Core /references lifecycle on Overview: pending -> error -> retry (direct lookup dep link) -> confirmed unused -> delete.
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
     expect(await screen.findByText("Checking references…")).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     expect(screen.getByRole("button", { name: /Delete upstream group/i })).toHaveAttribute("aria-disabled", "true");
 
     refsMode = "error";
     resolveRefs(reply(500, { error: { code: "internal", message: "refs failed" } }));
-    expect(await screen.findByText("Could not check references")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Retry" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Delete upstream group/i })).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
+    expect(await screen.findByText("Could not check references")).toBeInTheDocument();
 
     refsMode = "used";
     fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]!);
     const directLookupLink = await screen.findByRole("link", { name: /Direct Intel/i });
     expect(directLookupLink).toHaveAttribute("href", "/lookups/lp-direct");
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     expect(screen.getByRole("button", { name: /Delete upstream group/i })).toHaveAttribute("aria-disabled", "true");
 
     refsMode = "unused";

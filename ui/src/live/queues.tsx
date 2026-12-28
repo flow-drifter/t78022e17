@@ -1031,16 +1031,6 @@ export function LiveQueueInspector({
         />
 
         <LiveReferences kind="sqs_queue" id={queue.id} go={go} />
-
-        <LiveDeleteSection
-          noun="SQS queue"
-          name={queue.name || queue.id}
-          references={refsQuery.data}
-          referencesPending={refsQuery.isPending}
-          referencesError={refsQuery.isError}
-          onRetryReferences={() => void refsQuery.refetch()}
-          onDelete={handleDelete}
-        />
       </>
     );
 
@@ -1053,12 +1043,23 @@ export function LiveQueueInspector({
           {
             label: "Settings",
             content: (
-              <QueueForm
-                key={queue.id}
-                existing={queue}
-                onSaved={() => undefined}
-                onCancel={dismiss}
-              />
+              <>
+                <QueueForm
+                  key={queue.id}
+                  existing={queue}
+                  onSaved={() => undefined}
+                  onCancel={dismiss}
+                />
+                <LiveDeleteSection
+                  noun="SQS queue"
+                  name={queue.name || queue.id}
+                  references={refsQuery.data}
+                  referencesPending={refsQuery.isPending}
+                  referencesError={refsQuery.isError}
+                  onRetryReferences={() => void refsQuery.refetch()}
+                  onDelete={handleDelete}
+                />
+              </>
             ),
           },
         ]}

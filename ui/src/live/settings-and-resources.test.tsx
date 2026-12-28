@@ -773,6 +773,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     expect(await screen.findByText("Initial Label", { selector: "strong" })).toBeInTheDocument();
     expect((await screen.findAllByText("Home gateway")).length).toBeGreaterThanOrEqual(2);
     // Delete is unavailable because GET /references reports it in use.
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     expect(screen.getByRole("button", { name: /Delete secret/i })).toHaveAttribute("aria-disabled", "true");
 
     // Switch to Settings tab and rename display_name without touching value.
@@ -789,6 +790,7 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     // Inspect external read-only secret: shows source-defined name and refuses edits/deletes.
     fireEvent.click(await screen.findByText("Vault UniFi Key"));
     expect(await screen.findByText(/External · vault/i)).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     expect(screen.getByRole("button", { name: /Delete secret/i })).toHaveAttribute("aria-disabled", "true");
   });
 
