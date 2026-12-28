@@ -1,7 +1,6 @@
 import type { ReactNode } from "react";
+import { DECISIONS } from "./decisions";
 import { fmt } from "./routes";
-
-export const decisionColours: Record<string, string> = { Allowed: "blue", Blocked: "red", Refused: "amber", Failed: "violet", Rewritten: "teal" };
 
 export function toggle(values: string[], id: string) {
   if (!id) return [];
@@ -52,7 +51,7 @@ export function ChartTotal({ total, visible, lookup = false }: Readonly<{ total:
   );
 }
 
-const outcomes = Object.entries(decisionColours).map(([id, colour]) => ({ id, colour }));
+const outcomes = DECISIONS.map(({ label, colour }) => ({ id: label, colour }));
 const verdicts = [
   { id: "Other verdicts", colour: "blue" },
   { id: "Block verdicts", colour: "red" },

@@ -17,10 +17,10 @@ import type {
   ProfileDef,
 } from "@/api/types";
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
-import { DECISION, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { ChartBars, expiredChartPoints, type ChartPart, type ChartPoint } from "../../console/charts";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
+import { DECISIONS } from "../../console/decisions";
 import { ListSearch, Note, Pop } from "../../console/primitives";
 import { cleanLiveFilters, fmt, names, type LinkProps, type LiveFilters } from "../../console/routes";
 import { FilterPanel, type FilterGroup, type FilterKind, type Selections } from "../../console/table";
@@ -42,18 +42,10 @@ import { ListRow } from "./list-page";
 import { useLiveSession } from "./provider";
 import { PageReadGap, ReadErrorNote, useAlreadyShown } from "./read-note";
 
-const DECISION_ITEMS = [
-  { id: "allow", label: label(DECISION, "allow"), colour: "blue", barColour: "blue-fill" },
-  { id: "block", label: label(DECISION, "block"), colour: "red", barColour: "coral" },
-  { id: "refused", label: label(DECISION, "refused"), colour: "amber", barColour: "gold" },
-  { id: "servfail", label: label(DECISION, "servfail"), colour: "violet", barColour: "violet" },
-  { id: "rewrite", label: label(DECISION, "rewrite"), colour: "teal", barColour: "teal" },
-] as const;
-
-type DecisionValue = (typeof DECISION_ITEMS)[number]["id"];
+type DecisionValue = (typeof DECISIONS)[number]["id"];
 type MatchMode = "suffix" | "exact" | "substring";
 
-const DECISION_IDS: readonly DecisionValue[] = DECISION_ITEMS.map((item) => item.id);
+const DECISION_IDS: readonly DecisionValue[] = DECISIONS.map((item) => item.id);
 const MATCHES: ReadonlySet<string> = new Set<MatchMode>(["suffix", "exact", "substring"]);
 const CHART_TICK_SLOTS = [0, 1, 2, 3] as const;
 const MAX_EXPORT_PAGES = 10;
@@ -383,10 +375,10 @@ function buildDecisionParts(
 ): { parts: ChartPart[]; total: number } {
   const parts: ChartPart[] = [];
   let total = 0;
-  for (const item of DECISION_ITEMS) {
+  for (const item of DECISIONS) {
     if (active && !active.has(item.id)) continue;
     const count = counts[item.id] ?? 0;
-    parts.push([item.barColour, count, item.label]);
+    parts.push([item.bar, count, item.label]);
     total += count;
   }
   return { parts, total };
@@ -1445,7 +1437,7 @@ function QueriesToolbar({
       <ChartFilters
         className="decisions"
         label="Filter by decision"
-        items={DECISION_ITEMS}
+        items={DECISIONS}
         selected={selectedDecisions}
         onChange={onChangeDecisions}
         summary={loadingTotals ? (

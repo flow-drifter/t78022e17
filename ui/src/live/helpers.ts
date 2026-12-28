@@ -8,6 +8,7 @@ import type {
 } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import type { AlertSeverity } from "../../console/primitives";
+import { DECISIONS } from "../../console/decisions";
 import { fmt } from "../../console/routes";
 
 function trimDashes(value: string): string {
@@ -248,10 +249,7 @@ export function useLatestAsync() {
 
 /** The colour of a DNS decision (`LogDecision`). */
 export function decisionTone(decision: string): string {
-  if (decision === "block") return "red";
-  if (decision === "allow") return "green";
-  if (decision === "rewrite") return "blue";
-  return "amber";
+  return DECISIONS.find((d) => d.id === decision)?.colour ?? "amber";
 }
 
 export function sameStringList(a: readonly string[], b: readonly string[]): boolean {

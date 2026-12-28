@@ -11,10 +11,10 @@ import {
   metricsRangeParams,
 } from "@/features/status/metrics";
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
-import { DECISION, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { ChartBars, expiredChartPoints, type ChartPart, type ChartPoint } from "../../console/charts";
+import { DECISIONS } from "../../console/decisions";
 import { FactList, HeaderLink, LinkRow, Note, Section } from "../../console/primitives";
 import { EdgePerformanceView } from "../../console/resource-charts";
 import { cleanLiveFilters, fmt, type Go, type LiveFilters } from "../../console/routes";
@@ -27,14 +27,6 @@ import { ChartLoading, RecentQueriesLoading } from "./chart-loading";
 import { buildQueryWindowFilters } from "./queries";
 import { useLastRead } from "./read-note";
 import { PartialResultsNote, RangeErrorNote } from "./time-range";
-
-const DECISION_ORDER = [
-  { key: "allow", label: label(DECISION, "allow"), colour: "blue", bar: "blue-fill" },
-  { key: "block", label: label(DECISION, "block"), colour: "red", bar: "coral" },
-  { key: "refused", label: label(DECISION, "refused"), colour: "amber", bar: "gold" },
-  { key: "servfail", label: label(DECISION, "servfail"), colour: "violet", bar: "violet" },
-  { key: "rewrite", label: label(DECISION, "rewrite"), colour: "teal", bar: "teal" },
-] as const;
 
 function recordLinePoints(
   line: ChartLine,
@@ -66,14 +58,14 @@ function buildDecisionPointAt(
   stepMs: number,
   range: TimeSpan,
   byDecision: ReadonlyMap<string, ReadonlyMap<number, number | null>>,
-  activeDecisions: readonly (typeof DECISION_ORDER)[number][],
+  activeDecisions: readonly (typeof DECISIONS)[number][],
 ): ChartPoint {
   const time = Math.max(range.from, ts * 1000);
   const end = Math.min(range.to, ts * 1000 + stepMs);
   const parts: ChartPart[] = [];
   let total = 0;
   for (const item of activeDecisions) {
-    const map = byDecision.get(item.key);
+    const map = byDecision.get(item.id);
     if (!map?.has(ts)) continue;
     const v = map.get(ts);
     if (v === null || v === undefined) {
@@ -111,15 +103,15 @@ export function buildDecisionLinePoints(
     }));
   }
   const activeDecisions =
-    selectedLabels.length > 0 ? DECISION_ORDER.filter((item) => selectedLabels.includes(item.label)) : DECISION_ORDER;
+    selectedLabels.length > 0 ? DECISIONS.filter((item) => selectedLabels.includes(item.label)) : DECISIONS;
   return sorted.map((ts) => buildDecisionPointAt(ts, stepMs, range, byDecision, activeDecisions));
 }
 
 export function decisionQueryParam(selectedLabels: readonly string[]): string | undefined {
   if (selectedLabels.length === 0) return undefined;
   const chosen = new Set(selectedLabels);
-  const values = DECISION_ORDER.filter((item) => chosen.has(item.label)).map((item) => item.key);
-  if (values.length === 0 || values.length === DECISION_ORDER.length) return undefined;
+  const values = DECISIONS.filter((item) => chosen.has(item.label)).map((item) => item.id);
+  if (values.length === 0 || values.length === DECISIONS.length) return undefined;
   return values.join(",");
 }
 
@@ -160,8 +152,8 @@ export function LiveDecisionSummary({
   const setSelected = onSelectedChange ?? setInternalSelected;
   const countsByLabel = useMemo(() => {
     const out = new Map<string, number>();
-    for (const item of DECISION_ORDER) {
-      out.set(item.label, totals.by_decision[item.key] ?? 0);
+    for (const item of DECISIONS) {
+      out.set(item.label, totals.by_decision[item.id] ?? 0);
     }
     return out;
   }, [totals.by_decision]);
@@ -211,7 +203,7 @@ export function LiveDecisionSummary({
       <ChartFilters
         className="decision-figures figures panel-figures"
         label="Filter by decision"
-        items={DECISION_ORDER.map(({ label, colour }) => ({ id: label, colour }))}
+        items={DECISIONS.map(({ label, colour }) => ({ id: label, colour }))}
         selected={selected}
         onChange={setSelected}
       >
