@@ -13,7 +13,7 @@ import fixtures from "@/test/fixtures/core.json";
 import { manualCore } from "@/test/manual-core";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { socket } from "@/test/sockets";
-import { clickFeedFileAction, openFeedFiles } from "@/test/feed-files";
+import { clickFeedTransfer, openFeedText } from "@/test/feed-files";
 import { LiveApp } from "./app";
 
 function renderLive(path: string) {
@@ -89,7 +89,7 @@ async function reopenManualEditor(beforeReopen: () => void) {
     expect(screen.queryByLabelText("Manual feed rules")).not.toBeInTheDocument();
   });
   beforeReopen();
-  await clickFeedFileAction("Edit file");
+  await openFeedText();
 }
 
 function manualFileReply(file: { content: string; version: string } | null) {
@@ -381,7 +381,7 @@ describe("live feed import input invalidation and latest-choice semantics (#1065
     ]);
 
     renderLive("/feeds/manual-ver/records");
-    await clickFeedFileAction("Import");
+    await clickFeedTransfer("Import");
 
     fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: "||new.example^\n" } });
     // File version is still loading, so Import stays disabled rather than sending a missing base_version.
@@ -415,7 +415,7 @@ describe("editing one accepted rule from Feed records", () => {
     const api = mockApi([...core.routes, ...manualFeedRoutes("manual-edit", "Manual rules", [accepted])]);
     const { qc } = renderLive("/feeds/manual-edit/records");
     await expandAcceptedRule();
-    fireEvent.click(screen.getByRole("button", { name: "Edit rule" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit" }));
     const editor = within(await screen.findByRole("dialog", { name: "Edit rule" }));
     return { core, api, editor, qc };
   }
@@ -426,7 +426,7 @@ describe("editing one accepted rule from Feed records", () => {
     renderLive("/feeds/manual-edit/records");
     await expandAcceptedRule();
     expect(screen.getByText("Left source")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Edit rule" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Edit" })).not.toBeInTheDocument();
   });
 
   it("finds a moved rule while keeping comments, neighbouring lines and whitespace", async () => {
@@ -441,7 +441,7 @@ describe("editing one accepted rule from Feed records", () => {
     await screen.findByText("No matching records.");
     expect(input).toHaveValue("||updated.example^");
     fireEvent.click(editor.getByRole("button", { name: "Save rule" }));
-    await screen.findByText("Feed file saved");
+    await screen.findByText("Rule saved");
     const put = api.calls.find((call) => call.method === "PUT");
     expect(put?.query.get("base_version")).toBe(base);
     expect(put?.query.get("review_broad")).toBe("true");
@@ -525,7 +525,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     ]);
 
     renderLive("/feeds/manual-new/records");
-    await clickFeedFileAction("Edit file");
+    await openFeedText();
 
     const textarea = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
     await waitFor(() => {
@@ -544,7 +544,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     expect(firstPut?.body).toBe("||first-rule.example^\n");
 
     // Reopen: loads the saved content and sends base_version on the second save.
-    await clickFeedFileAction("Edit file");
+    await openFeedText();
     const reloadedTextarea = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
     await waitFor(() => {
       expect(reloadedTextarea).toBeEnabled();
@@ -563,11 +563,16 @@ describe("live manual file editor for new feeds, load errors, and version confli
   });
 
   it.each([
-    { from: "file", tab: "records", open: "Edit file", save: "Save file" },
-    { from: "lines", tab: "records", open: "Edit rules & comments", save: "Save changes" },
-  ])("shows the broad blocks a removed cancellation restores before saving ($from editor)", async ({ from, tab, open, save }) => {
+    { from: "file", save: "Save file", again: "Save anyway", done: "Feed file saved" },
+    { from: "rule", save: "Remove rule", again: "Remove anyway", done: "Rule removed" },
+  ])("shows the broad blocks a removed cancellation restores before saving ($from editor)", async ({ from, save, again, done }) => {
     const before = "||pl.ua^\n||pl.ua^$badfilter\n";
     const api = mockApi([
+      {
+        method: "GET",
+        path: "/feeds/manual-bf/entries",
+        body: { items: [{ ...accepted, raw: "||pl.ua^$badfilter" }], next_cursor: null },
+      },
       ...manualFeedRoutes("manual-bf", "Manual corrections"),
       {
         method: "GET",
@@ -589,24 +594,25 @@ describe("live manual file editor for new feeds, load errors, and version confli
             : { version: "ver-2", saved_at: "2026-12-19T12:00:01Z", changed: true },
       },
     ]);
-    renderLive(`/feeds/manual-bf/${tab}`);
-    await clickFeedFileAction(open);
+    renderLive("/feeds/manual-bf/records");
     if (from === "file") {
+      await openFeedText();
       const text = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
       await waitFor(() => expect(text.value).toBe(before));
       fireEvent.change(text, { target: { value: "||pl.ua^\n" } });
     } else {
-      const row = (await screen.findByText("||pl.ua^$badfilter")).closest("tr") as HTMLElement;
-      fireEvent.click(within(row).getByRole("button", { name: /Remove/ }));
+      fireEvent.click(await screen.findByRole("button", { name: /badfilter/ }));
+      fireEvent.click(screen.getByRole("button", { name: "Remove" }));
     }
+    await waitFor(() => expect(screen.getByRole("button", { name: save })).toBeEnabled());
     fireEvent.click(screen.getByRole("button", { name: save }));
     expect(await screen.findByText("This change makes 1 broad block effective")).toBeInTheDocument();
     expect(screen.getAllByText("||pl.ua^", { selector: "li code" })[0]?.closest("li")).toHaveTextContent(
       "||pl.ua^ in Manual corrections, line 1 (public suffix)",
     );
     expect(screen.queryByText(/changed elsewhere/i)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Save anyway" }));
-    expect(await screen.findByText("Feed file saved")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: again }));
+    expect(await screen.findByText(done)).toBeInTheDocument();
     const puts = api.calls.filter((c) => c.method === "PUT");
     expect(puts.map((c) => [c.query.get("base_version"), c.query.get("review_broad"), c.body])).toEqual([
       ["ver-1", "true", "||pl.ua^\n"],
@@ -646,7 +652,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     ]);
 
     const { qc } = renderLive("/feeds/manual-err/records");
-    await clickFeedFileAction("Edit file");
+    await openFeedText();
 
     expect(await screen.findByText("Could not load file")).toBeInTheDocument();
     expect(screen.getByText("blob store unavailable")).toBeInTheDocument();
@@ -734,7 +740,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     ]);
 
     renderLive("/feeds/manual-conflict/records");
-    await clickFeedFileAction("Edit file");
+    await openFeedText();
 
     // 1. Conflict on first save (started from 404, another writer created ver-remote-1 first).
     const textarea = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
@@ -790,7 +796,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     ]);
 
     renderLive("/feeds/manual-imp/records");
-    await clickFeedFileAction("Import");
+    await clickFeedTransfer("Import");
 
     // 1. Failed version read blocks Import and offers Retry.
     expect(await screen.findByText("Could not check current file version")).toBeInTheDocument();
@@ -831,7 +837,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
 
     // 3. Reopen with existing version, hit 409 conflict, verify refetch refreshes to ver-2 and second submit succeeds.
     fileMode = "ok";
-    await clickFeedFileAction("Import");
+    await clickFeedTransfer("Import");
     fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: "||next.example^\n" } });
     await waitFor(() => expect(submitImportButton()).toBeEnabled());
 
@@ -938,7 +944,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     ]);
 
     const { qc } = renderLive("/feeds/manual-block/records");
-    await clickFeedFileAction("Edit file");
+    await openFeedText();
 
     const textarea = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
     await waitFor(() => expect(textarea.value).toBe("||original.example^\n"));
@@ -994,7 +1000,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     expect(await screen.findByText("Saved file accepted")).toBeInTheDocument();
 
     // 5. Save invalid rules rejected for parse errors -> distinguishes stored text from rejected run & shows samples.
-    await clickFeedFileAction("Edit file");
+    await openFeedText();
     const textarea2 = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
     await waitFor(() => expect(textarea2.value).toBe("||backup.example^\n||added.example^\n"));
     fireEvent.change(textarea2, { target: { value: "||backup.example^\nbad:::rule\n" } });
@@ -1045,7 +1051,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     ]);
 
     const { qc } = renderLive("/feeds/manual-bg/records");
-    await clickFeedFileAction("Edit file");
+    await openFeedText();
     const textarea = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
     await waitFor(() => expect(textarea.value).toBe("||v1.example^\n"));
 
@@ -1070,7 +1076,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
 
     // 2. Reopen on ver-2, fail background read, another writer moves Core to ver-3 -> real 409 conflict.
     failGet = false;
-    await clickFeedFileAction("Edit file");
+    await openFeedText();
     const textarea2 = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
     await waitFor(() => expect(textarea2.value).toBe("||v1.example^\n||saved-after-bg-fail.example^\n"));
 
@@ -1092,7 +1098,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     await waitFor(() => expect(textarea2.value).toBe("||someone-else.example^\n"));
   });
 
-  it("supports inline editing of manual rules and comments preserving repeated lines and layout, labels MISP JSON, and keeps provider feeds read-only (#1321)", async () => {
+  it("adds and removes manual rules around comments and layout, labels MISP JSON, and keeps provider feeds read-only (#1321)", async () => {
     const initialText = "! Header comment\n\n||dup.example^\n||dup.example^\n||keep.example^\n";
     const core = manualCore("manual-lines", { content: initialText });
 
@@ -1110,7 +1116,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
         },
       },
       { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/feeds/manual-lines/entries", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds/manual-lines/entries", body: { items: [{ ...accepted, raw: "||keep.example^" }, { ...accepted, id: 2, key: "dup.example", raw: "||dup.example^" }], next_cursor: null } },
       { method: "GET", path: "/feeds/manual-lines/summaries", body: [] },
       { method: "GET", path: "/feeds/manual-misp/status", body: { ...(fixtures["/feeds/manual-block/status"] as object), feed: "manual-misp" } },
       { method: "GET", path: "/feeds/manual-misp/entries", body: { items: [{ ...accepted, raw: "target.example" }], next_cursor: null } },
@@ -1124,404 +1130,77 @@ describe("live manual file editor for new feeds, load errors, and version confli
       ...core.routes,
     ]);
 
-    // 1. Line-based manual feed: edit repeated line #3, comment out line #2, add comment, cancel, then save.
+    // 1. New lines go to the end. One rule goes, with every other line as it was.
     const manualView = renderLive("/feeds/manual-lines/records");
-    await clickFeedFileAction("Edit rules & comments");
+    const files = () => api.calls.filter((c) => c.method === "PUT" && c.path === "/feeds/manual-lines/file").map((c) => c.body);
+    fireEvent.click(await screen.findByRole("button", { name: "Add" }));
+    const added = await screen.findByLabelText("New rules");
+    expect(screen.getByRole("button", { name: "Add rules" })).toBeDisabled();
+    fireEvent.change(added, { target: { value: "||one.example^\n\n  ! a note\n||two.example^" } });
+    await waitFor(() => expect(screen.getByRole("button", { name: "Add rules" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Add rules" }));
+    const grown = initialText + "||one.example^\n! a note\n||two.example^\n";
+    await waitFor(() => expect(files()).toEqual([grown]));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
-    expect(await screen.findByText("! Header comment")).toBeInTheDocument();
-    expect(screen.getAllByText("||dup.example^")).toHaveLength(2);
+    fireEvent.click(screen.getByRole("button", { name: /keep\.example/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Remove rule" })).toBeEnabled());
+    fireEvent.click(screen.getByRole("button", { name: "Remove rule" }));
+    await waitFor(() => expect(files().at(-1)).toBe(grown.replace("||keep.example^\n", "")));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
-    // Edit ONLY the second repeated line (physical file line 4; line 2 is blank) and comment out line 3.
-    fireEvent.click(screen.getByRole("button", { name: "Edit line 4" }));
-    fireEvent.change(screen.getByLabelText("Line 4 text"), { target: { value: "||second-only.example^" } });
-    fireEvent.click(screen.getByRole("button", { name: "Apply line" }));
-
-    // Switching back to Accepted records while dirty asks for confirmation before discarding.
-    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValueOnce(false);
-    fireEvent.click(screen.getByRole("button", { name: "Accepted records" }));
-    expect(confirmSpy).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole("table", { name: "Manual source lines" })).toBeInTheDocument();
-    confirmSpy.mockRestore();
-
-    // Discard restores both repeated lines without calling PUT.
-    fireEvent.click(screen.getByRole("button", { name: "Discard changes" }));
-    expect(screen.getAllByText("||dup.example^")).toHaveLength(2);
-    expect(api.calls.some((c) => c.method === "PUT" && c.path === "/feeds/manual-lines/file")).toBe(false);
-
-    // Re-apply edits, comment out line 3, add a new comment line, and save.
-    fireEvent.click(screen.getByRole("button", { name: "Comment out line 3" }));
-    fireEvent.click(screen.getByRole("button", { name: "Edit line 4" }));
-    fireEvent.change(screen.getByLabelText("Line 4 text"), { target: { value: "||second-only.example^" } });
-    fireEvent.click(screen.getByRole("button", { name: "Apply line" }));
-
-    fireEvent.change(screen.getByLabelText("New rule or comment"), { target: { value: "Added note" } });
-    fireEvent.click(screen.getByRole("checkbox", { name: "Add as comment" }));
-    fireEvent.click(screen.getByRole("button", { name: "Add line" }));
-    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
-
-    await waitFor(() => {
-      const put = api.calls.find((c) => c.method === "PUT" && c.path === "/feeds/manual-lines/file");
-      expect(put).toBeDefined();
-      expect(put?.body).toBe("! Header comment\n\n! ||dup.example^\n||second-only.example^\n||keep.example^\n! Added note\n");
-    });
+    // The same rule on two lines could be either one.
+    fireEvent.click(screen.getByRole("button", { name: /dup\.example/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove" }));
+    expect(await screen.findByText("Cannot identify one source line")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Remove rule" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     manualView.unmount();
 
-    // 2. MISP warninglist manual feed: no line editor, clear JSON note and JSON textarea label.
+    // 2. MISP warninglist manual feed: text only, with a clear JSON note and label.
     const mispView = renderLive("/feeds/manual-misp/records");
     expect(await screen.findByText(/MISP warning lists are stored as JSON/i)).toBeInTheDocument();
     await expandAcceptedRule();
-    expect(screen.queryByRole("button", { name: "Edit rule" })).not.toBeInTheDocument();
-    const mispFiles = await openFeedFiles();
-    expect(mispFiles.queryByRole("button", { name: "Edit rules & comments" })).not.toBeInTheDocument();
-    fireEvent.click(mispFiles.getByRole("button", { name: "Edit file" }));
+    for (const name of ["Add", "Edit", "Remove"]) expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+    await openFeedText();
     expect(await screen.findByLabelText("MISP warning list JSON")).toBeInTheDocument();
     mispView.unmount();
 
-    // 3. Provider feed: completely read-only (no Edit file, no Edit rules & comments).
+    // 3. Provider feed: completely read-only.
     const provView = renderLive("/feeds/prov-ro/records");
     await screen.findByRole("table", { name: "Feed records" });
     await expandAcceptedRule();
-    expect(screen.queryByRole("button", { name: "Edit rule" })).not.toBeInTheDocument();
-    const providerFiles = await openFeedFiles();
-    expect(providerFiles.queryByRole("button", { name: "Edit file" })).not.toBeInTheDocument();
-    expect(providerFiles.queryByRole("button", { name: "Edit rules & comments" })).not.toBeInTheDocument();
+    for (const name of ["Edit as text", "Add", "Edit", "Remove"]) {
+      expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+    }
     provView.unmount();
   });
 
-  it("pages the lines of a manual file, shows an added line, and keeps the open one in reach", async () => {
-    const content = Array.from({ length: 60 }, (_, i) => `||host-${i + 1}.example^`).join("\n") + "\n";
-    mockApi([
+  it("starts a new line where the file lacks its last one, and refuses to add to text Core could not read", async () => {
+    let content = "||first.example^";
+    const api = mockApi([
       ...manualFeedRoutes("manual-block", "Manual block"),
-      { method: "GET", path: "/feeds/manual-block/file", body: { content, version: "v1", saved_at: "2026-12-19T12:00:00Z", size: content.length } },
+      { method: "GET", path: "/feeds/manual-block/file", body: () => ({ content, version: "v1", saved_at: "2026-12-19T12:00:00Z", size: content.length }) },
+      { method: "PUT", path: "/feeds/manual-block/file", body: { version: "v2", saved_at: "2026-12-19T12:00:01Z", changed: true } },
     ]);
+    const add = async () => {
+      fireEvent.click(await screen.findByRole("button", { name: "Add" }));
+      fireEvent.change(await screen.findByLabelText("New rules"), { target: { value: "||second.example^" } });
+      await waitFor(() => expect(screen.getByRole("button", { name: "Add rules" })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: "Add rules" }));
+    };
+    const puts = () => api.calls.filter((c) => c.method === "PUT").map((c) => c.body);
+    const first = renderLive("/feeds/manual-block/records");
+    await add();
+    await waitFor(() => expect(puts()).toEqual(["||first.example^\n||second.example^\n"]));
+    first.unmount();
+
+    content = "||caf\uFFFD.example^\n";
     renderLive("/feeds/manual-block/records");
-    // A list with one page has the same bar.
-    expect(await screen.findByText("Page 1 of 1 · 0 shown")).toBeInTheDocument();
-    await clickFeedFileAction("Edit rules & comments");
-    expect(await screen.findByText("||host-50.example^")).toBeInTheDocument();
-    expect(screen.queryByText("||host-51.example^")).not.toBeInTheDocument();
-    expect(screen.getByText("Page 1 of 2 · 50 shown")).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Edit line 3" }));
-    fireEvent.click(screen.getByRole("button", { name: "Next lines page" }));
-    expect(screen.getByText("||host-60.example^")).toBeInTheDocument();
-    expect(screen.getByRole("textbox", { name: "Line 3 text" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Cancel edit" }));
-
-    fireEvent.click(screen.getByRole("button", { name: "Previous lines page" }));
-    fireEvent.change(screen.getByRole("textbox", { name: "New rule or comment" }), { target: { value: "||added.example^" } });
-    fireEvent.click(screen.getByRole("button", { name: "Add line" }));
-    expect(screen.getByText("||added.example^")).toBeInTheDocument();
-    expect(screen.getByText("Page 2 of 2 · 11 shown")).toBeInTheDocument();
-  });
-
-  it("shows the lines Core reads as comments, // ones too, also after a save (#1784)", async () => {
-    const core = manualCore("manual-block", { content: "// my notes\nads.example.com\n//t100.ru^$third-party\n" });
-    const api = mockApi([
-      {
-        method: "GET",
-        path: "/feeds",
-        body: { items: [{ id: "manual-block", name: "Manual block", format: "plain", category: "mixed", enabled: true }], next_cursor: null },
-      },
-      { method: "GET", path: "/feeds/manual-block/entries", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
-      ...core.routes,
-    ]);
-    renderLive("/feeds/manual-block/records");
-    await clickFeedFileAction("Edit rules & comments");
-
-    const kinds = () =>
-      within(screen.getByRole("table", { name: "Manual source lines" }))
-        .getAllByRole("button", { name: /^(Comment out|Uncomment) line/ })
-        .map((b) => b.getAttribute("aria-label"));
-    expect(await screen.findByText("// my notes")).toBeInTheDocument();
-    expect(kinds()).toEqual(["Uncomment line 1", "Comment out line 2", "Comment out line 3"]);
-
-    fireEvent.click(screen.getByRole("button", { name: "Edit line 1" }));
-    fireEvent.change(screen.getByLabelText("Line 1 text"), { target: { value: "our notes" } });
-    fireEvent.click(screen.getByRole("button", { name: "Apply line" }));
-    fireEvent.change(screen.getByLabelText("New rule or comment"), { target: { value: "// a note" } });
-    fireEvent.click(screen.getByRole("button", { name: "Add line" }));
-    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
-    await waitFor(() =>
-      expect(api.calls.find((c) => c.method === "PUT")?.body).toBe("# our notes\nads.example.com\n//t100.ru^$third-party\n// a note\n"),
-    );
-    await waitFor(() => expect(kinds()).toEqual(["Uncomment line 1", "Comment out line 2", "Comment out line 3", "Uncomment line 4"]));
-  });
-
-  it("separates appended lines when a manual file lacks a trailing newline and handles 409 conflicts with Load latest (#1321)", async () => {
-    const core = manualCore("manual-notrail", { content: "||first.example^" });
-
-    const api = mockApi([
-      {
-        method: "GET",
-        path: "/feeds",
-        body: {
-          items: [{ id: "manual-notrail", name: "No Trailing NL", format: "adblock", category: "mixed", enabled: true }],
-          next_cursor: null,
-        },
-      },
-      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/feeds/manual-notrail/entries", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/feeds/manual-notrail/summaries", body: [] },
-      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
-      ...core.routes,
-    ]);
-
-    renderLive("/feeds/manual-notrail/records");
-    await clickFeedFileAction("Edit rules & comments");
-    expect(await screen.findByText("||first.example^")).toBeInTheDocument();
-
-    // 1. Append a rule to a file lacking a trailing newline -> must separate lines with \n, never merge into one rule!
-    fireEvent.change(screen.getByLabelText("New rule or comment"), { target: { value: "||second.example^" } });
-    fireEvent.click(screen.getByRole("button", { name: "Add line" }));
-    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
-
-    await waitFor(() => {
-      const put = api.calls.find((c) => c.method === "PUT" && c.path === "/feeds/manual-notrail/file");
-      expect(put?.body).toBe("||first.example^\n||second.example^\n");
-    });
-
-    // Own save must NOT trigger a false "File changed elsewhere" conflict banner.
-    expect(screen.queryByText("File changed elsewhere")).not.toBeInTheDocument();
-
-    // 2. Concurrent remote write causes 409 on next inline save -> shows conflict, preserves draft, and Load latest reloads.
-    core.save("||remote-latest.example^\n");
-    fireEvent.change(screen.getByLabelText("New rule or comment"), { target: { value: "||local-conflict.example^" } });
-    fireEvent.click(screen.getByRole("button", { name: "Add line" }));
-    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
-
-    expect(await screen.findByText("File changed elsewhere")).toBeInTheDocument();
-    expect(screen.getByText("||local-conflict.example^")).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Load latest" }));
-    expect(await screen.findByText("||remote-latest.example^")).toBeInTheDocument();
-    expect(screen.queryByText("File changed elsewhere")).not.toBeInTheDocument();
-  });
-
-  async function openLines(id: string, content: string, first: Route[] = []) {
-    const core = manualCore(id, { content });
-    const api = mockApi([
-      ...first,
-      {
-        method: "GET",
-        path: "/feeds",
-        body: { items: [{ id, name: "Manual lines", format: "adblock", category: "mixed", enabled: true }], next_cursor: null },
-      },
-      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
-      { method: "GET", path: `/feeds/${id}/entries`, body: { items: [], next_cursor: null } },
-      { method: "GET", path: `/feeds/${id}/summaries`, body: [] },
-      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
-      ...core.routes,
-    ]);
-    renderLive(`/feeds/${id}/records`);
-    await clickFeedFileAction("Edit rules & comments");
-    await screen.findByRole("table", { name: "Manual source lines" });
-    return api;
-  }
-
-  async function savedBody(api: ReturnType<typeof mockApi>, id: string) {
-    fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
-    let body: unknown;
-    await waitFor(() => {
-      const put = api.calls.find((c) => c.method === "PUT" && c.path === `/feeds/${id}/file`);
-      expect(put).toBeDefined();
-      body = put?.body;
-    });
-    return body;
-  }
-
-  describe("removing a line while another line is open in the editor (#1507)", () => {
-    it("applies the edit to its own row after a row above it is removed", async () => {
-      const api = await openLines("manual-shift", "||a.example^\n||b.example^\n||c.example^\n||d.example^\n");
-      expect(await screen.findByText("||c.example^")).toBeInTheDocument();
-
-      fireEvent.click(screen.getByRole("button", { name: "Edit line 3" }));
-      fireEvent.change(screen.getByLabelText("Line 3 text"), { target: { value: "||c-edited.example^" } });
-      fireEvent.click(screen.getByRole("button", { name: "Remove line 1" }));
-
-      // The editor stays on line 3 with the typed text; its neighbour is untouched.
-      expect(screen.getByLabelText<HTMLInputElement>("Line 3 text").value).toBe("||c-edited.example^");
-      expect(screen.getByText("||d.example^")).toBeInTheDocument();
-      fireEvent.click(screen.getByRole("button", { name: "Apply line" }));
-
-      expect(screen.getByText("||c-edited.example^")).toBeInTheDocument();
-      expect(screen.getByText("||d.example^")).toBeInTheDocument();
-      expect(await savedBody(api, "manual-shift")).toBe("||b.example^\n||c-edited.example^\n||d.example^\n");
-    });
-
-    it("keeps the edit on its row with a search filter and repeated lines", async () => {
-      const api = await openLines("manual-filter", "||dup.example^\n||other.example^\n||dup.example^\n||last.example^\n");
-      expect(await screen.findByText("||other.example^")).toBeInTheDocument();
-
-      fireEvent.change(screen.getByLabelText(/Search records/i), { target: { value: "dup" } });
-      await waitFor(() => {
-        expect(screen.queryByText("||other.example^")).not.toBeInTheDocument();
-      });
-      expect(screen.getAllByText("||dup.example^")).toHaveLength(2);
-
-      fireEvent.click(screen.getByRole("button", { name: "Edit line 3" }));
-      fireEvent.change(screen.getByLabelText("Line 3 text"), { target: { value: "||dup-edited.example^" } });
-      fireEvent.click(screen.getByRole("button", { name: "Remove line 1" }));
-
-      expect(screen.getByLabelText<HTMLInputElement>("Line 3 text").value).toBe("||dup-edited.example^");
-      fireEvent.click(screen.getByRole("button", { name: "Apply line" }));
-      expect(screen.getByText("||dup-edited.example^")).toBeInTheDocument();
-      expect(screen.queryByText("||dup.example^")).not.toBeInTheDocument();
-
-      expect(await savedBody(api, "manual-filter")).toBe("||other.example^\n||dup-edited.example^\n||last.example^\n");
-    });
-
-    it("keeps editing the last row after an earlier row is removed and a line is appended", async () => {
-      const api = await openLines("manual-last", "||a.example^\n||b.example^\n||c.example^\n");
-      expect(await screen.findByText("||c.example^")).toBeInTheDocument();
-
-      fireEvent.click(screen.getByRole("button", { name: "Edit line 3" }));
-      fireEvent.change(screen.getByLabelText("Line 3 text"), { target: { value: "||c-edited.example^" } });
-      fireEvent.click(screen.getByRole("button", { name: "Remove line 1" }));
-      expect(screen.getByLabelText<HTMLInputElement>("Line 3 text").value).toBe("||c-edited.example^");
-
-      // Append a line repeating the edited row's original text.
-      fireEvent.change(screen.getByLabelText("New rule or comment"), { target: { value: "||c.example^" } });
-      fireEvent.click(screen.getByRole("button", { name: "Add line" }));
-      expect(screen.getByText("||c.example^")).toBeInTheDocument();
-      expect(screen.getAllByRole("button", { name: "Apply line" })).toHaveLength(1);
-
-      fireEvent.click(screen.getByRole("button", { name: "Apply line" }));
-      // The visible draft matches what is saved.
-      const table = screen.getByRole("table", { name: "Manual source lines" });
-      const cells = Array.from(table.querySelectorAll("code"), (el) => el.textContent);
-      expect(cells).toEqual(["||b.example^", "||c-edited.example^", "||c.example^"]);
-      expect(await savedBody(api, "manual-last")).toBe("||b.example^\n||c-edited.example^\n||c.example^\n");
-    });
-  });
-
-  describe("saving while something isn't applied yet (#1996)", () => {
-    const puts = (api: ReturnType<typeof mockApi>) => api.calls.filter((c) => c.method === "PUT");
-    const field = (name: string) => screen.getByLabelText<HTMLInputElement>(name);
-    const type = (name: string, value: string) => fireEvent.change(screen.getByLabelText(name), { target: { value } });
-    const click = (name: string) => fireEvent.click(screen.getByRole("button", { name }));
-
-    async function applyLine1(id: string, first: Route[] = []) {
-      const api = await openLines(id, "||a.example^\n||b.example^\n||c.example^\n", first);
-      await screen.findByText("||a.example^");
-      click("Edit line 1");
-      type("Line 1 text", "||a-edited.example^");
-      click("Apply line");
-      return api;
-    }
-
-    it("refuses the save while an open line has changes, and saves once they are applied", async () => {
-      const api = await applyLine1("manual-open");
-      click("Edit line 2");
-      type("Line 2 text", "||b-edited.example^");
-      click("Save changes");
-      expect(await screen.findByRole("alert")).toHaveTextContent(/Line 2 has changes that aren't applied/);
-      expect(field("Line 2 text").value).toBe("||b-edited.example^");
-      expect(puts(api)).toHaveLength(0);
-
-      click("Apply line");
-      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-      expect(await savedBody(api, "manual-open")).toBe("||a-edited.example^\n||b-edited.example^\n||c.example^\n");
-    });
-
-    it("keeps an open line with changes when another line's Edit is selected, and in view under a search", async () => {
-      await applyLine1("manual-switch");
-      click("Edit line 2");
-      fireEvent.click(screen.getByRole("checkbox", { name: "Comment" }));
-      click("Edit line 3");
-      expect(await screen.findByRole("alert")).toHaveTextContent(/Line 2 has changes that aren't applied/);
-      expect(field("Line 2 text").value).toBe("||b.example^");
-      expect(field("Line 2 text")).toHaveFocus();
-      expect(field("Line 2 text").closest("tr")).toContainElement(screen.getByRole("alert"));
-      expect(screen.queryByLabelText("Line 3 text")).not.toBeInTheDocument();
-
-      fireEvent.change(screen.getByLabelText(/Search records/i), { target: { value: "c.example" } });
-      await waitFor(() => expect(screen.queryByText("||a-edited.example^")).not.toBeInTheDocument());
-      expect(screen.getByLabelText("Line 2 text")).toBeInTheDocument();
-      click("Cancel edit");
-      expect(screen.queryByRole("alert")).not.toBeInTheDocument();
-      click("Edit line 3");
-      expect(screen.getByLabelText("Line 3 text")).toBeInTheDocument();
-    });
-
-    it("refuses the save while the new-line field holds text that wasn't added", async () => {
-      const api = await applyLine1("manual-new");
-      type("New rule or comment", "||new.example^");
-      click("Save changes");
-      expect(await screen.findByRole("alert")).toHaveTextContent(/new line hasn't been added/);
-      expect(field("New rule or comment").value).toBe("||new.example^");
-      expect(puts(api)).toHaveLength(0);
-
-      click("Add line");
-      expect(await savedBody(api, "manual-new")).toBe("||a-edited.example^\n||b.example^\n||c.example^\n||new.example^\n");
-    });
-
-    it("lets an open line without changes be saved over and switched away from", async () => {
-      const api = await applyLine1("manual-clean");
-      click("Edit line 2");
-      click("Edit line 3");
-      expect(screen.queryByLabelText("Line 2 text")).not.toBeInTheDocument();
-      expect(screen.getByLabelText("Line 3 text")).toBeInTheDocument();
-      expect(await savedBody(api, "manual-clean")).toBe("||a-edited.example^\n||b.example^\n||c.example^\n");
-    });
-
-    it("takes no edits in the line view or the whole-file editor while a save is under way", async () => {
-      let answer!: (value: unknown) => void;
-      const slow = (id: string): Route => ({
-        method: "PUT",
-        path: `/feeds/${id}/file`,
-        body: () => new Promise((resolve) => { answer = resolve; }),
-      });
-      const refused = reply(500, { error: { code: "internal", message: "disk full" } });
-
-      const api = await applyLine1("manual-slow", [slow("manual-slow")]);
-      click("Save changes");
-      await waitFor(() => expect(puts(api)).toHaveLength(1));
-      expect(screen.getByRole("button", { name: "Edit line 2" })).toBeDisabled();
-      expect(field("New rule or comment")).toBeDisabled();
-      answer(refused);
-      await waitFor(() => expect(screen.getByRole("button", { name: "Edit line 2" })).toBeEnabled());
-
-      await clickFeedFileAction("Edit file");
-      await waitFor(() => expect(field("Manual feed rules")).toBeEnabled());
-      type("Manual feed rules", "||whole.example^\n");
-      click("Save file");
-      await waitFor(() => expect(puts(api)).toHaveLength(2));
-      expect(field("Manual feed rules")).toHaveAttribute("readonly");
-      answer(refused);
-      await waitFor(() => expect(field("Manual feed rules")).not.toHaveAttribute("readonly"));
-      expect(field("Manual feed rules").value).toBe("||whole.example^\n");
-    });
-  });
-
-  it.each([
-    ["an open line with changes", () => {
-      fireEvent.click(screen.getByRole("button", { name: "Edit line 1" }));
-      fireEvent.change(screen.getByLabelText("Line 1 text"), { target: { value: "||a-edited.example^" } });
-    }, "||a-edited.example^"],
-    ["a new line that wasn't added", () => {
-      fireEvent.change(screen.getByLabelText("New rule or comment"), { target: { value: "||new.example^" } });
-    }, "||new.example^"],
-    ["an open line without changes", () => {
-      fireEvent.click(screen.getByRole("button", { name: "Edit line 1" }));
-    }, null],
-  ])("asks before leaving the line view only when text would be lost: %s (#2002)", async (_, act, text) => {
-    const asks = text !== null;
-    await openLines("manual-leave", "||a.example^\n||b.example^\n");
-    await screen.findByText("||a.example^");
-    act();
-    // What the console's own prompts on leaving the page go by.
-    expect(document.querySelector("[data-unsaved]") !== null).toBe(asks);
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
-    fireEvent.click(screen.getByRole("button", { name: "Accepted records" }));
-    expect(confirm).toHaveBeenCalledTimes(asks ? 1 : 0);
-    expect(screen.queryByRole("table", { name: "Manual source lines" }) !== null).toBe(asks);
-    if (asks) expect(screen.getByDisplayValue(text)).toBeInTheDocument();
-    confirm.mockRestore();
+    await add();
+    expect(await screen.findByText(/text that Core could not read/)).toBeInTheDocument();
+    expect(puts()).toHaveLength(1);
   });
 
   it("says before importing which rule types an export leaves out (#1844)", async () => {
@@ -1555,7 +1234,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
       { method: "GET", path: "/feeds/manual-imp/file", body: manualFileReply(null) },
     ]);
     renderLive("/feeds/manual-imp/records");
-    await clickFeedFileAction("Import");
+    await clickFeedTransfer("Import");
     fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: exported("file") } });
     expect(await screen.findByText(/not in the exported one: DNS rules\. Lines that would add these are left out: DNS rules\.$/)).toBeInTheDocument();
     cleanup();
@@ -1566,7 +1245,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
       const provided = { id: "got", name: "Got", provider: "http", format: "adblock", category: "mixed", enabled: true, modes: { dns: { mode: dns } } };
       mockApi(routes.map((r) => (r.path === "/feeds" ? { ...r, body: { items: [provided], next_cursor: null } } : r)));
       renderLive("/feeds/got/records");
-      await clickFeedFileAction("Import");
+      await clickFeedTransfer("Import");
       fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: exported("file") } });
       expect(await screen.findByText(/Detected input/)).toBeInTheDocument();
       expect(screen.queryAllByText(/Stored in this feed, but not in the exported one/)).toHaveLength(warns ? 1 : 0);
@@ -1581,7 +1260,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
       { method: "GET", path: "/feeds/all/file", body: manualFileReply(null) },
     ]);
     renderLive("/feeds/all/records");
-    await clickFeedFileAction("Import");
+    await clickFeedTransfer("Import");
     fireEvent.change(await screen.findByLabelText("Import content"), {
       target: { value: '! picket-feed-export: 1\n! feed: src\n! format: adblock\n! modes: {"browser":{"mode":"drop"}}\n||a.example^$all\n' },
     });

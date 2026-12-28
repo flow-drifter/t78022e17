@@ -462,14 +462,16 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     await waitFor(() => expect(new URLSearchParams(window.location.search).get("source_addr")).toBeNull());
 
     // An address typed in the box is the client's, not a domain.
-    fireEvent.change(domainInput, { target: { value: "192.0.2.77" } });
+    fireEvent.click(screen.getByRole("button", { name: "Filter" }));
+    const box = await screen.findByLabelText("Filter by domain or client IP");
+    fireEvent.change(box, { target: { value: "192.0.2.77" } });
     await waitFor(() => {
       const sp = new URLSearchParams(window.location.search);
       expect(sp.get("source_addr")).toBe("192.0.2.77");
       expect(sp.get("qname")).toBeNull();
     });
-    expect(domainInput).toHaveValue("192.0.2.77");
-    fireEvent.change(domainInput, { target: { value: "ads.example" } });
+    expect(box).toHaveValue("192.0.2.77");
+    fireEvent.change(box, { target: { value: "ads.example" } });
     await waitFor(() => expect(new URLSearchParams(window.location.search).get("source_addr")).toBeNull());
   });
 

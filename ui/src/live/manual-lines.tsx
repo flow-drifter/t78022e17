@@ -1,17 +1,15 @@
-import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { Check, Plus } from "lucide-react";
-import { ApiError, errorMessage } from "@/api/errors";
+import { useMemo, useState } from "react";
+import { ApiError } from "@/api/errors";
 import { useSettings } from "@/api/queries/core";
 import { useSaveFeedFile } from "@/api/queries/lists";
 import type { FeedFormat } from "@/api/schema";
 import type { FeedDef, FeedStatus, SaveResult } from "@/api/types";
 import { sum } from "@/features/feeds/state";
 import { DEFAULT_DOWNLOAD_MIB } from "@/lib/import-file";
-import { exampleRule, sourceRows, writeSource, type SourceRow } from "@/lib/feed-source-lines";
+import { exampleRule, sourceRows, writeSource } from "@/lib/feed-source-lines";
 import { escapeControl } from "@/lib/text";
-import { HeaderLink, Note, PanelAction, SavingFields, State, type PanelLauncher } from "../../console/primitives";
+import { Action, HeaderLink, Note, PanelAction, type PanelLauncher } from "../../console/primitives";
 import { fmt } from "../../console/routes";
-import { CursorPagination } from "../../console/table";
 import { timestamp } from "../../console/time";
 import { Loading } from "./loading";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
@@ -24,14 +22,10 @@ import {
 } from "./manual-file";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
-import { RecordRow, RecordTable } from "./record-table";
 import { mapWriteError } from "./write-feedback";
-
-const LINES_PAGE = 50;
 
 const MIB = 1024 * 1024;
 const MAX_INLINE_FILE_BYTES = 256 * 1024;
-const MAX_INLINE_ROWS = 500;
 
 function runCountsLabel(outcome: ManualSaveOutcome): string {
   const run = outcome.run;
@@ -167,6 +161,8 @@ function FileChangeWarning({
 }
 
 export type ManualRuleTarget = { raw: string; format: FeedFormat };
+/** What the panel changes: the whole file, one rule of it, or new lines at its end. */
+export type ManualEdit = { kind: "file" } | { kind: "add" } | ({ kind: "rule" } & ManualRuleTarget);
 
 // Accepted records retain the original spelling and line number. Neither tracks file edits.
 function findRuleLine(snapshot: ManualFileSnapshot | null, rule: ManualRuleTarget | null) {
@@ -185,60 +181,36 @@ function findRuleLine(snapshot: ManualFileSnapshot | null, rule: ManualRuleTarge
     replace(text: string) {
       return writeSource(parsed.rows.map((row) => row === target ? { ...row, text: text.trim() } : row), format, parsed);
     },
+    remove() {
+      return writeSource(parsed.rows.filter((row) => row !== target), format, parsed);
+    },
   };
 }
 
-function editorLabels(feedName: string, rule: ManualRuleTarget | null, isMisp: boolean) {
-  if (rule !== null) return { title: "Edit rule", submit: "Save rule", caption: feedName, label: "Rule" };
-  return {
-    title: `Edit ${feedName}`,
-    submit: "Save file",
-    caption: isMisp ? "MISP warning list JSON" : "Rules",
-    label: isMisp ? "MISP warning list JSON" : "Manual feed rules",
-  };
+/** The file with lines added at its end, or `null` where saving it would alter what Core could not read. */
+function withLines(content: string, text: string): string | null {
+  if (content.includes("\uFFFD")) return null;
+  const eol = /\r?\n/.exec(content)?.[0] ?? "\n";
+  const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const start = content === "" || content.endsWith("\n") ? content : content + eol;
+  return start + lines.map((line) => line + eol).join("");
 }
 
-export function ManualFileEditorPanel({
-  launcher,
-  rule,
-  feed,
-  status,
-  onSaved,
-}: Readonly<{
-  launcher: PanelLauncher;
-  rule: ManualRuleTarget | null;
-  feed: FeedDef & { id: string };
-  status: FeedStatus | undefined;
-  onSaved?: (saved: TrackedManualSave) => void;
-}>) {
+/** Saves a manual feed's file against the version it was read at. */
+function useManualFileSave(
+  feed: FeedDef & { id: string },
+  session: ReturnType<typeof useManualFileSession>,
+  onSaved?: (saved: TrackedManualSave) => void,
+) {
   const { notify } = useLiveSession();
-  const [opened, setOpened] = useState(false);
-  const [draft, setDraft] = useState<string | null>(null);
   const saveFile = useSaveFeedFile();
   const broad = useBroadReview();
   const settingsQuery = useSettings();
-  const session = useManualFileSession(feed.id, opened && !feed.provider, status);
-
-  const isMisp = feed.format === "misp-warninglist";
   const maxMib = settingsQuery.data?.settings.feeds?.max_download_mib ?? DEFAULT_DOWNLOAD_MIB;
-  const labels = editorLabels(escapeControl(feed.name || feed.id), rule, isMisp);
-  const target = useMemo(() => findRuleLine(session.snapshot, rule), [session.snapshot, rule]);
-  const formatChanged = rule !== null && rule.format !== (feed.format ?? "adblock");
-  const effectiveText = draft ?? rule?.raw ?? session.snapshot?.content ?? "";
-  const invalidRule = rule !== null && (!effectiveText.trim() || /[\r\n]/.test(effectiveText));
-  const cannotSaveRule = rule !== null && (!target || formatChanged || invalidRule || effectiveText.trim() === rule.raw);
-  // Initial load failure blocks editing so an unreadable file never becomes a blank replacement;
-  // background refresh failure after a snapshot is loaded keeps the draft editable against its original version.
-  const reviewed = [session.snapshot?.version, rule, effectiveText];
-  const review = broad.reviewOf(reviewed);
-  const blocked = !session.loaded || session.loadingOpen || Boolean(session.initialLoadError);
 
-  async function handleSave() {
+  async function save(content: string, reviewed: readonly unknown[], done: string) {
     if (!session.snapshot) throw new Error("Wait for the file to finish loading before saving.");
-    const content = rule === null ? effectiveText : target?.replace(effectiveText);
-    if (content === undefined || cannotSaveRule) throw new Error("Choose a current rule and enter one replacement line.");
-    const byteLen = new TextEncoder().encode(content).byteLength;
-    if (byteLen > maxMib * MIB) {
+    if (new TextEncoder().encode(content).byteLength > maxMib * MIB) {
       throw new Error(`File exceeds Core's ${maxMib} MiB limit.`);
     }
     try {
@@ -246,11 +218,10 @@ export function ManualFileEditorPanel({
         id: feed.id,
         content,
         baseVersion: session.snapshot.version,
-        reviewBroad: review === null,
+        reviewBroad: broad.reviewOf(reviewed) === null,
       });
       session.closeSession();
-      setDraft(null);
-      notify("Feed file saved");
+      notify(done);
       if (result.changed && result.version && result.saved_at) {
         onSaved?.({
           version: result.version,
@@ -267,22 +238,71 @@ export function ManualFileEditorPanel({
     }
   }
 
+  return { save, saving: saveFile.isPending, broad, maxMib };
+}
+
+/** Takes one rule out of a manual feed, beside the rule itself. */
+export function RemoveRuleAction({
+  feed,
+  status,
+  raw,
+  onSaved,
+}: Readonly<{
+  feed: FeedDef & { id: string };
+  status: FeedStatus | undefined;
+  raw: string;
+  onSaved?: (saved: TrackedManualSave) => void;
+}>) {
+  const [opened, setOpened] = useState(false);
+  const session = useManualFileSession(feed.id, opened, status);
+  const { save, saving, broad } = useManualFileSave(feed, session, onSaved);
+  const target = useMemo(
+    () => findRuleLine(session.snapshot, { raw, format: feed.format ?? "adblock" }),
+    [session.snapshot, raw, feed.format],
+  );
+  const blocked = !session.loaded || session.loadingOpen || Boolean(session.initialLoadError);
+  const reviewed = [session.snapshot?.version, raw];
+  const review = broad.reviewOf(reviewed);
   return (
-    <PanelAction
-      label="Edit file"
-      launcher={launcher}
-      title={labels.title}
-      submit={review ? "Save anyway" : labels.submit}
-      submitDisabled={blocked || saveFile.isPending || session.reloadingLatest || cannotSaveRule}
-      unsaved={draft !== null}
-      onOpenChange={(nextOpen) => {
-        setOpened(nextOpen);
-        setDraft(null);
-        if (nextOpen) session.beginOpen();
+    <Action
+      danger
+      label="Remove"
+      title="Remove this rule?"
+      submit={review ? "Remove anyway" : "Remove rule"}
+      submitDisabled={blocked || saving || !target}
+      onOpenChange={(next) => {
+        setOpened(next);
+        if (next) session.beginOpen();
         else session.closeSession();
       }}
-      apply={handleSave}
+      apply={async () => {
+        if (target) await save(target.remove(), reviewed, "Rule removed");
+      }}
     >
+      <p>
+        <code>{escapeControl(raw)}</code>
+      </p>
+      <ManualFileReadNotes session={session} />
+      {session.loaded && !target && <NoSingleLineNote />}
+      <BroadReviewNote review={review} feedName={() => feed.name || feed.id} />
+    </Action>
+  );
+}
+
+function NoSingleLineNote() {
+  return (
+    <Note severity="warning" title="Cannot identify one source line">
+      <p>
+        This needs exactly one matching line in a readable source file up to {MAX_INLINE_FILE_BYTES / 1024} KiB. Use
+        Edit as text instead.
+      </p>
+    </Note>
+  );
+}
+
+function ManualFileReadNotes({ session }: Readonly<{ session: ReturnType<typeof useManualFileSession> }>) {
+  return (
+    <>
       {(session.loadingOpen || session.fileQuery.isFetching) && !session.loaded && <Loading layout="text">Loading file…</Loading>}
       {!session.loadingOpen && session.initialLoadError && (
         <ReadErrorNote
@@ -292,6 +312,86 @@ export function ManualFileEditorPanel({
           onRetry={session.retryLoad}
         />
       )}
+    </>
+  );
+}
+
+function editorLabels(feedName: string, edit: ManualEdit, isMisp: boolean) {
+  if (edit.kind === "rule") return { title: "Edit rule", submit: "Save rule", caption: feedName, label: "Rule" };
+  if (edit.kind === "add") return { title: "Add rules", submit: "Add rules", caption: "New rules, one per line", label: "New rules" };
+  return {
+    title: `Edit ${feedName}`,
+    submit: "Save file",
+    caption: isMisp ? "MISP warning list JSON" : "Rules",
+    label: isMisp ? "MISP warning list JSON" : "Manual feed rules",
+  };
+}
+
+export function ManualFileEditorPanel({
+  launcher,
+  edit,
+  feed,
+  status,
+  onSaved,
+}: Readonly<{
+  launcher: PanelLauncher;
+  edit: ManualEdit;
+  feed: FeedDef & { id: string };
+  status: FeedStatus | undefined;
+  onSaved?: (saved: TrackedManualSave) => void;
+}>) {
+  const [opened, setOpened] = useState(false);
+  const [draft, setDraft] = useState<string | null>(null);
+  const session = useManualFileSession(feed.id, opened && !feed.provider, status);
+
+  const isMisp = feed.format === "misp-warninglist";
+  const { save, saving, broad, maxMib } = useManualFileSave(feed, session, onSaved);
+  const rule = edit.kind === "rule" ? edit : null;
+  const adding = edit.kind === "add";
+  const labels = editorLabels(escapeControl(feed.name || feed.id), edit, isMisp);
+  const target = useMemo(() => findRuleLine(session.snapshot, rule), [session.snapshot, rule]);
+  const formatChanged = rule !== null && rule.format !== (feed.format ?? "adblock");
+  const effectiveText = draft ?? rule?.raw ?? (adding ? "" : (session.snapshot?.content ?? ""));
+  const invalidRule = rule !== null && (!effectiveText.trim() || /[\r\n]/.test(effectiveText));
+  const cannotSaveRule = rule !== null && (!target || formatChanged || invalidRule || effectiveText.trim() === rule.raw);
+  const nothingToAdd = adding && !effectiveText.trim();
+  // Initial load failure blocks editing so an unreadable file never becomes a blank replacement;
+  // background refresh failure after a snapshot is loaded keeps the draft editable against its original version.
+  const reviewed = [session.snapshot?.version, edit, effectiveText];
+  const review = broad.reviewOf(reviewed);
+  const blocked = !session.loaded || session.loadingOpen || Boolean(session.initialLoadError);
+
+  async function handleSave() {
+    if (!session.snapshot) throw new Error("Wait for the file to finish loading before saving.");
+    if (adding) {
+      const content = withLines(session.snapshot.content, effectiveText);
+      if (content === null) throw new Error("This file has text that Core could not read. Use Edit as text instead.");
+      await save(content, reviewed, "Rules added");
+    } else {
+      const content = rule === null ? effectiveText : target?.replace(effectiveText);
+      if (content === undefined || cannotSaveRule) throw new Error("Choose a current rule and enter one replacement line.");
+      await save(content, reviewed, rule ? "Rule saved" : "Feed file saved");
+    }
+    setDraft(null);
+  }
+
+  return (
+    <PanelAction
+      label="Edit as text"
+      launcher={launcher}
+      title={labels.title}
+      submit={review ? "Save anyway" : labels.submit}
+      submitDisabled={blocked || saving || session.reloadingLatest || cannotSaveRule || nothingToAdd}
+      unsaved={draft !== null}
+      onOpenChange={(nextOpen) => {
+        setOpened(nextOpen);
+        setDraft(null);
+        if (nextOpen) session.beginOpen();
+        else session.closeSession();
+      }}
+      apply={handleSave}
+    >
+      <ManualFileReadNotes session={session} />
       {!session.loadingOpen && session.backgroundLoadError && (
         <ReadErrorNote
           title="Could not refresh file"
@@ -312,15 +412,8 @@ export function ManualFileEditorPanel({
           <p>Copy your changes and reopen the rule to check it against the new format.</p>
         </Note>
       )}
-      {rule !== null && session.loaded && !target && (
-        <Note severity="warning" title="Cannot identify one source line">
-          <p>
-            Editing a rule requires one exact match in a readable source file up to {MAX_INLINE_FILE_BYTES / 1024} KiB.
-            Review the source in Files → Edit file.
-          </p>
-        </Note>
-      )}
-      {rule === null && <p>Maximum size: {fmt(maxMib)} MiB. Saves check the file version to avoid overwriting concurrent edits.</p>}
+      {rule !== null && session.loaded && !target && <NoSingleLineNote />}
+      {edit.kind === "file" && <p>Maximum size: {fmt(maxMib)} MiB. Saves check the file version to avoid overwriting concurrent edits.</p>}
       {rule === null && isMisp && (
         <Note title="MISP warning list JSON">
           <p>
@@ -334,9 +427,10 @@ export function ManualFileEditorPanel({
           <span>{labels.caption}{target && ` · Line ${target.line}`}</span>
           <textarea
             rows={target ? 4 : 14}
+            placeholder={adding ? exampleRule(feed.format ?? "adblock") : undefined}
             aria-label={labels.label}
             disabled={blocked}
-            readOnly={saveFile.isPending || session.reloadingLatest}
+            readOnly={saving || session.reloadingLatest}
             value={effectiveText}
             onChange={(e) => setDraft(e.target.value)}
           />
@@ -345,454 +439,5 @@ export function ManualFileEditorPanel({
       )}
       <BroadReviewNote review={review} feedName={() => feed.name || feed.id} />
     </PanelAction>
-  );
-}
-
-function UnappliedNote({ text }: Readonly<{ text: string }>) {
-  return (
-    <div role="alert">
-      <Note severity="warning" title="Unapplied changes">
-        <p>{text}</p>
-      </Note>
-    </div>
-  );
-}
-
-interface LineRowItemProps {
-  index: number;
-  row: SourceRow;
-  isEditing: boolean;
-  editText: string;
-  editComment: boolean;
-  /** Why the open line holds something up; "" when it doesn't. */
-  unapplied: string;
-  inputRef: RefObject<HTMLInputElement | null>;
-  onStartEdit: () => void;
-  onEditTextChange: (next: string) => void;
-  onEditCommentChange: (next: boolean) => void;
-  onApplyEdit: () => void;
-  onCancelEdit: () => void;
-  onToggleComment: () => void;
-  onRemove: () => void;
-}
-
-function ManualLineRow({
-  index,
-  row,
-  isEditing,
-  editText,
-  editComment,
-  unapplied,
-  inputRef,
-  onStartEdit,
-  onEditTextChange,
-  onEditCommentChange,
-  onApplyEdit,
-  onCancelEdit,
-  onToggleComment,
-  onRemove,
-}: Readonly<LineRowItemProps>) {
-  const lineNumber = row.lineNo ?? index + 1;
-  if (isEditing) {
-    return (
-      <RecordRow>
-        {unapplied && <UnappliedNote text={unapplied} />}
-        <input
-          ref={inputRef}
-          aria-label={`Line ${lineNumber} text`}
-          value={editText}
-          onChange={(e) => onEditTextChange(e.target.value)}
-        />
-        <div className="line-tools">
-          <label className="setting">
-            <input
-              type="checkbox"
-              checked={editComment}
-              onChange={(e) => onEditCommentChange(e.target.checked)}
-            />
-            <span>Comment</span>
-          </label>
-          <div className="note-actions">
-            <button
-              type="button"
-              className="action primary"
-              disabled={!editText.trim()}
-              onClick={onApplyEdit}
-            >
-              <Check size={14} /> Apply line
-            </button>
-            <button type="button" className="action secondary" onClick={onCancelEdit}>
-              Cancel edit
-            </button>
-          </div>
-        </div>
-      </RecordRow>
-    );
-  }
-  return (
-    <RecordRow>
-      {row.comment ? (
-        <span className="muted">{escapeControl(`${row.marker ?? "# "}${row.text}`)}</span>
-      ) : (
-        <code>{escapeControl(row.text)}</code>
-      )}
-      <div className="line-tools">
-        <State tone="muted">{row.comment ? "Comment" : "Rule"}</State>
-        <button
-          type="button"
-          className="text-link"
-          aria-label={`Edit line ${lineNumber}`}
-          onClick={onStartEdit}
-        >
-          Edit
-        </button>
-        <button
-          type="button"
-          className="text-link"
-          aria-label={row.comment ? `Uncomment line ${lineNumber}` : `Comment out line ${lineNumber}`}
-          onClick={onToggleComment}
-        >
-          {row.comment ? "Uncomment" : "Comment"}
-        </button>
-        <button
-          type="button"
-          className="text-link danger"
-          aria-label={`Remove line ${lineNumber}`}
-          onClick={onRemove}
-        >
-          Remove
-        </button>
-      </div>
-    </RecordRow>
-  );
-}
-
-/**
- * In-place editor for line-based manual feed rules and comments (`#1321`), reusing versioned file
- * saves (`PUT /feeds/{id}/file?base_version=...`) and preserving the backing file structure via
- * `sourceRows`/`writeSource`.
- */
-export function ManualLinesEditor({
-  feed,
-  status,
-  search,
-  onSaved,
-  onDirtyChange,
-}: Readonly<{
-  feed: FeedDef & { id: string };
-  status: FeedStatus | undefined;
-  search: string;
-  onSaved?: (saved: TrackedManualSave) => void;
-  onDirtyChange?: (dirty: boolean) => void;
-}>) {
-  const { notify } = useLiveSession();
-  const saveFile = useSaveFeedFile();
-  const broad = useBroadReview();
-  const settingsQuery = useSettings();
-  const session = useManualFileSession(feed.id, true, status);
-  const format: FeedFormat = feed.format ?? "adblock";
-
-  const [editedRows, setEditedRows] = useState<SourceRow[] | null>(null);
-  const [editingIndex, setEditingIndex] = useState<number | null>(null);
-  const [wantedPage, setWantedPage] = useState(0);
-  const [openedRow, setOpenedRow] = useState<SourceRow | null>(null);
-  const [editText, setEditText] = useState("");
-  const [editComment, setEditComment] = useState(false);
-  const [newText, setNewText] = useState("");
-  const [newIsComment, setNewIsComment] = useState(false);
-  const [saveError, setSaveError] = useState("");
-  const [unapplied, setUnapplied] = useState<{ at: "line" | "new"; text: string } | null>(null);
-  const openInput = useRef<HTMLInputElement>(null);
-
-  const maxMib = settingsQuery.data?.settings.feeds?.max_download_mib ?? DEFAULT_DOWNLOAD_MIB;
-  const content = session.snapshot?.content ?? "";
-  const byteSize = useMemo(() => new TextEncoder().encode(content).byteLength, [content]);
-  const commentLines = session.snapshot?.commentLines;
-  const parsed = useMemo(() => sourceRows(content, format, commentLines), [content, format, commentLines]);
-  const tooLarge = byteSize > MAX_INLINE_FILE_BYTES || parsed.rows.length > MAX_INLINE_ROWS;
-  const rows = editedRows ?? parsed.rows;
-  const dirty = editedRows !== null;
-  const openLineChanged =
-    editingIndex !== null &&
-    openedRow !== null &&
-    (editText !== openedRow.text || editComment !== Boolean(openedRow.comment));
-  // What leaving the view would lose.
-  const unsaved = dirty || openLineChanged || newText.trim() !== "";
-
-  const reviewed = [session.snapshot?.version, editedRows];
-  const review = broad.reviewOf(reviewed);
-  const saveLabel = review ? "Save anyway" : "Save changes";
-
-  useEffect(() => {
-    onDirtyChange?.(unsaved);
-    return () => onDirtyChange?.(false);
-  }, [unsaved, onDirtyChange]);
-
-  const needle = search.trim().toLowerCase();
-  const visibleEntries = useMemo(
-    () =>
-      rows
-        .map((row, index) => ({ row, index }))
-        .filter(({ row, index }) => !needle || index === editingIndex || row.text.toLowerCase().includes(needle)),
-    [editingIndex, needle, rows],
-  );
-  const [pagedNeedle, setPagedNeedle] = useState(needle);
-  if (needle !== pagedNeedle) {
-    setPagedNeedle(needle);
-    setWantedPage(0);
-  }
-  const grid = useRef<HTMLDivElement>(null);
-  const pages = Math.max(1, Math.ceil(visibleEntries.length / LINES_PAGE));
-  const page = Math.min(wantedPage, pages - 1);
-  const pageEntries = visibleEntries.slice(page * LINES_PAGE, (page + 1) * LINES_PAGE);
-  // The open line stays in reach on every page: its changes may still need applying.
-  const openEntry = visibleEntries.find(({ index }) => index === editingIndex);
-  const shownEntries = openEntry && !pageEntries.includes(openEntry) ? [openEntry, ...pageEntries] : pageEntries;
-
-  /** Whether an open line has changes that aren't applied. If so, says so beside it and focuses it: a long list may have it out of view. */
-  function refuseForOpenLine(): boolean {
-    if (editingIndex === null || !openLineChanged) return false;
-    const line = rows[editingIndex]?.lineNo ?? editingIndex + 1;
-    setUnapplied({ at: "line", text: `Line ${line} has changes that aren't applied. Apply or cancel them first.` });
-    openInput.current?.focus();
-    return true;
-  }
-
-  function resetDraft() {
-    setEditedRows(null);
-    setEditingIndex(null);
-    setSaveError("");
-    setUnapplied(null);
-  }
-
-  function mutateRows(updater: (current: SourceRow[]) => SourceRow[]) {
-    setSaveError("");
-    setUnapplied(null);
-    setEditedRows((prev) => updater([...(prev ?? parsed.rows)]));
-  }
-
-  function handleAddLine() {
-    const trimmed = newText.trim();
-    if (!trimmed) return;
-    mutateRows((list) => [
-      ...list,
-      { text: trimmed, comment: newIsComment, tail: parsed.eol },
-    ]);
-    setNewText("");
-    // It is the last line: show the page it is on.
-    setWantedPage(rows.length);
-  }
-
-  function handleStartEdit(index: number, row: SourceRow) {
-    if (refuseForOpenLine()) return;
-    setEditingIndex(index);
-    setOpenedRow(row);
-    setEditText(row.text);
-    setEditComment(Boolean(row.comment));
-  }
-
-  function handleApplyEdit() {
-    if (editingIndex === null) return;
-    const trimmed = editText.trim();
-    if (!trimmed) return;
-    mutateRows((list) =>
-      list.map((row, idx) =>
-        idx === editingIndex ? { ...row, text: trimmed, comment: editComment } : row,
-      ),
-    );
-    setEditingIndex(null);
-  }
-
-  async function handleSave() {
-    if (!session.snapshot || !editedRows) return;
-    setSaveError("");
-    if (refuseForOpenLine()) return;
-    if (newText.trim()) {
-      setUnapplied({ at: "new", text: "The new line hasn't been added. Add it or clear the field first." });
-      return;
-    }
-    const serialized = writeSource(editedRows, format, parsed);
-    const serializedBytes = new TextEncoder().encode(serialized).byteLength;
-    if (serializedBytes > maxMib * MIB) {
-      setSaveError(`File exceeds Core's ${maxMib} MiB limit.`);
-      return;
-    }
-    try {
-      const result = await saveFile.mutateAsync({
-        id: feed.id,
-        content: serialized,
-        baseVersion: session.snapshot.version,
-        reviewBroad: review === null,
-      });
-      session.applySavedSnapshot(serialized, result);
-      resetDraft();
-      notify("Feed file saved");
-      if (result.changed && result.version && result.saved_at) {
-        onSaved?.({
-          version: result.version,
-          savedAt: result.saved_at,
-          feedEnabled: feed.enabled !== false,
-        });
-      }
-    } catch (e) {
-      try {
-        broad.take(e, reviewed);
-      } catch (error_) {
-        setSaveError(errorMessage(error_));
-        return;
-      }
-      if (e instanceof ApiError && e.status === 409) {
-        session.markConflict();
-      }
-      setSaveError(mapWriteError(e).message);
-    }
-  }
-
-  if (!session.loaded && session.fileQuery.isFetching) {
-    return <Loading layout="list">Loading source lines…</Loading>;
-  }
-  if (session.initialLoadError) {
-    return (
-      <ReadErrorNote title="Could not load file" error={session.initialLoadError} inCard onRetry={session.retryLoad} />
-    );
-  }
-  if (tooLarge) {
-    return (
-      <Note title="Large manual file">
-        <p>
-          This file has {fmt(parsed.rows.length)} nonblank lines ({fmt(byteSize)} bytes). Use <strong>Files → Edit file</strong>{" "}
-          to edit the raw text or switch back to <strong>Accepted records</strong> for server-paged search.
-        </p>
-      </Note>
-    );
-  }
-
-  return (
-    <SavingFields
-      className="manual-lines-editor inline-edit"
-      data-unsaved={unsaved || undefined}
-      saving={saveFile.isPending || session.reloadingLatest}
-      onChange={() => setUnapplied(null)}
-    >
-      {session.backgroundLoadError && (
-        <ReadErrorNote
-          title="Could not refresh file"
-          error={session.backgroundLoadError}
-          detail="Your unsaved line edits are preserved and can still be saved against the loaded version."
-          onRetry={session.retryLoad}
-        />
-      )}
-      {session.externallyChanged && (
-        <FileChangeWarning
-          datasetReplaced={session.datasetReplaced}
-          reloading={session.reloadingLatest}
-          onLoadLatest={() => void session.loadLatest(resetDraft)}
-        />
-      )}
-      {saveError && (
-        <div role="alert">
-          <Note severity="warning" title="Could not save file">
-            <p>{saveError}</p>
-          </Note>
-        </div>
-      )}
-      {unapplied?.at === "new" && <UnappliedNote text={unapplied.text} />}
-      <BroadReviewNote review={review} feedName={() => feed.name || feed.id} />
-
-      <div className="record-editor">
-        <input
-          aria-label="New rule or comment"
-          placeholder={newIsComment ? "Comment text…" : exampleRule(format)}
-          value={newText}
-          onChange={(e) => setNewText(e.target.value)}
-        />
-        <div className="line-tools">
-          <label className="setting">
-            <input
-              type="checkbox"
-              checked={newIsComment}
-              onChange={(e) => setNewIsComment(e.target.checked)}
-            />
-            <span>Add as comment</span>
-          </label>
-          <button
-            type="button"
-            className="action secondary"
-            disabled={!newText.trim()}
-            onClick={handleAddLine}
-          >
-            <Plus size={14} /> Add line
-          </button>
-        </div>
-        {dirty && (
-          <div className="note-actions">
-            <button
-              type="button"
-              className="action primary"
-              disabled={saveFile.isPending}
-              onClick={() => void handleSave()}
-            >
-              {saveFile.isPending ? "Saving…" : saveLabel}
-            </button>
-            <button type="button" className="action secondary" disabled={saveFile.isPending} onClick={resetDraft}>
-              Discard changes
-            </button>
-          </div>
-        )}
-      </div>
-
-      <div className="grid-scroll" ref={grid}>
-        <RecordTable label="Manual source lines" heading="Source lines">
-          {shownEntries.map(({ row, index }) => (
-            <ManualLineRow
-              key={index}
-              index={index}
-              row={row}
-              isEditing={editingIndex === index}
-              editText={editText}
-              editComment={editComment}
-              unapplied={unapplied?.at === "line" ? unapplied.text : ""}
-              inputRef={openInput}
-              onStartEdit={() => handleStartEdit(index, row)}
-              onEditTextChange={setEditText}
-              onEditCommentChange={setEditComment}
-              onApplyEdit={handleApplyEdit}
-              onCancelEdit={() => {
-                setEditingIndex(null);
-                setUnapplied(null);
-              }}
-              onToggleComment={() =>
-                mutateRows((list) =>
-                  list.map((item, idx) => (idx === index ? { ...item, comment: !item.comment } : item)),
-                )
-              }
-              onRemove={() => {
-                // The open editor follows its row: removing a row above it shifts its index.
-                if (editingIndex === index) setEditingIndex(null);
-                else if (editingIndex !== null && index < editingIndex) setEditingIndex(editingIndex - 1);
-                mutateRows((list) => list.filter((_, idx) => idx !== index));
-              }}
-            />
-          ))}
-        </RecordTable>
-        {visibleEntries.length === 0 && (
-          <p className="log-empty">
-            {rows.length === 0 ? "No lines yet. Add a rule or comment above." : "No matching lines."}
-          </p>
-        )}
-      </div>
-      <CursorPagination
-        noun="lines"
-        always
-        stack={Array.from({ length: page }, () => "")}
-        nextCursor={page + 1 < pages ? "next" : null}
-        shown={pageEntries.length}
-        pages={pages}
-        onChange={(stack) => {
-          setWantedPage(stack.length);
-          grid.current?.scrollIntoView({ block: "start" });
-        }}
-      />
-    </SavingFields>
   );
 }
