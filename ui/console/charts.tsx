@@ -1,7 +1,8 @@
 import { useId, useRef, useState } from "react";
 import { ChartFilters } from "./chart-filters";
 import { fmt } from "./routes";
-import { SHORTEST_RANGE_MS, type TimeSpan } from "./time-span";
+import { fullTime } from "./time";
+import { SHORTEST_RANGE_MS, windowTime, type TimeSpan } from "./time-span";
 
 export type ChartPart = [colour: string, count: number, label: string];
 export type ChartPoint = {
@@ -11,6 +12,7 @@ export type ChartPoint = {
   parts: ChartPart[];
   note?: string;
   missing?: boolean;
+  expiredBefore?: string;
 };
 export type ChartThreshold = { value: number; label: string; tone?: "amber" | "blue" };
 
@@ -50,6 +52,10 @@ function isMissingPoint(p: ChartPoint): boolean {
 }
 
 function describePointTotal(p: ChartPoint, unit: string): string | undefined {
+  if (p.expiredBefore) {
+    const fraction = /\.\d+/.exec(p.expiredBefore)?.[0] ?? "";
+    return "Logs expired before " + fullTime(p.expiredBefore).replaceAll(" UTC", fraction + " UTC");
+  }
   if (isMissingPoint(p)) return "Data unavailable";
   if (p.total === null) return undefined;
   return unit + " " + fmt(p.total);
@@ -95,7 +101,7 @@ function ChartTooltipPoint({ point, unit }: Readonly<{ point: ChartPoint; unit: 
     <>
       <strong>{interval(point)}</strong>
       {isMissingPoint(point) ? (
-        "Data unavailable"
+        <span className="chart-gap">{describePointTotal(point, unit)}</span>
       ) : (
         <>
           {point.total !== null && (
@@ -191,6 +197,11 @@ function ChartTooltip({
   currentBounds?: TimeSpan;
   unit: string;
 }>) {
+  const first = points[0];
+  const end = points.at(-1)?.end;
+  const position = first?.expiredBefore && end !== undefined && point.end !== undefined
+    ? ((point.time + point.end) / 2 - first.time) / (end - first.time)
+    : (hover + 0.5) / points.length;
   const spanSelection = lo >= 0 && hi > lo ? { start: points[lo], end: points[hi] } : undefined;
   const zoomTarget = spanSelection ? resolveZoomSpan(points, range, currentBounds, lo, hi) : null;
   let selectionLabel: string | undefined;
@@ -203,8 +214,8 @@ function ChartTooltip({
     <div
       className="chart-tip"
       aria-hidden="true"
-      data-side={hover < points.length / 2 ? "right" : "left"}
-      style={{ "--position": `${((hover + 0.5) / points.length) * 100}%` } as React.CSSProperties}
+      data-side={position < 0.5 ? "right" : "left"}
+      style={{ "--position": `${position * 100}%` } as React.CSSProperties}
     >
       {selectionLabel ?? <ChartTooltipPoint point={point} unit={unit} />}
     </div>
@@ -265,7 +276,20 @@ export function ChartBars({
   const lo = anchor !== null && effectiveHover !== null ? Math.min(anchor, effectiveHover) : -1;
   const hi = anchor !== null && effectiveHover !== null ? Math.max(anchor, effectiveHover) : -1;
   const emptyText = empty ?? (unit === "Changes" ? "No record changes" : "No queries recorded");
-  const indexAt = (e: React.PointerEvent<HTMLDivElement>, length = activePoints.length) => {
+  const indexAt = (e: React.PointerEvent<HTMLDivElement>) => {
+    const length = activePoints.length;
+    // Respect the rendered widths of clipped buckets and the minimum hit area for tiny gaps.
+    if (first.expiredBefore) {
+      let left = 0;
+      let right = length - 1;
+      while (left < right) {
+        const mid = Math.floor((left + right) / 2);
+        const bucket = e.currentTarget.children[mid];
+        if (bucket && e.clientX < bucket.getBoundingClientRect().right) right = mid;
+        else left = mid + 1;
+      }
+      return left;
+    }
     const box = e.currentTarget.getBoundingClientRect();
     return Math.min(length - 1, Math.max(0, Math.floor(((e.clientX - box.left) * length) / box.width)));
   };
@@ -329,7 +353,7 @@ export function ChartBars({
       }}
       onPointerDown={(e) => {
         if (e.button !== 0 || !e.isPrimary) return;
-        const idx = indexAt(e, points.length);
+        const idx = indexAt(e);
         if (e.pointerType === "touch") {
           touchStart.current = e.clientX;
           e.currentTarget.focus({ preventScroll: true });
@@ -338,7 +362,7 @@ export function ChartBars({
         if (zoom) {
           e.currentTarget.setPointerCapture(e.pointerId);
           // Snapshot the pointer-down points and range so Follow ticks cannot shift an in-progress drag.
-          setSelection({ kind: "drag", anchor: idx, range: zoom.range, points });
+          setSelection({ kind: "drag", anchor: idx, range: activeRange ?? zoom.range, points: activePoints });
         } else {
           setSelection(null);
         }
@@ -347,7 +371,7 @@ export function ChartBars({
       onLostPointerCapture={() => setSelection((cur) => (cur?.kind === "drag" ? null : cur))}
       onPointerUp={(e) => {
         if (activeSelection?.kind !== "drag" || !e.isPrimary) return;
-        const idx = indexAt(e, activeSelection.points.length);
+        const idx = indexAt(e);
         if (e.pointerType === "touch" && Math.abs(e.clientX - touchStart.current) < 8) {
           setSelection(null);
           setHover(idx);
@@ -361,7 +385,17 @@ export function ChartBars({
       {activePoints.map((p, i) => {
         const marked = i === effectiveHover || (lo >= 0 && i >= lo && i <= hi);
         return (
-          <div key={`${p.time}-${p.end ?? ""}`} className={"bucket" + (isMissingPoint(p) ? " missing" : "") + (marked ? " marked" : "")}>
+          <div
+            key={`${p.time}-${p.end ?? ""}`}
+            className={"bucket" + (isMissingPoint(p) ? " missing" : "") + (marked ? " marked" : "")}
+            style={first.expiredBefore && p.end !== undefined ? { flexGrow: p.end - p.time } : undefined}
+          >
+            {p.expiredBefore && (
+              <span className="chart-expiry" aria-hidden="true">
+                <b>Expired</b>
+                Before {windowTime(Date.parse(p.expiredBefore))}
+              </span>
+            )}
             <BarStack peak={max} values={p.parts} />
           </div>
         );

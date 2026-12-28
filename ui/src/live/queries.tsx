@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { hashKey, useInfiniteQuery, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Download, Funnel, Globe, X } from "lucide-react";
-import { ApiError, errorMessage } from "@/api/errors";
+import { ApiError, errorMessage, isRangeNotRetained, retainedFromOf } from "@/api/errors";
 import { client, saveBlob, unwrap } from "@/api/http";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
@@ -10,7 +10,6 @@ import { qk } from "@/api/queries/keys";
 import { session, type SessionMark } from "@/api/session";
 import type {
   BundleDef,
-  Coverage,
   KnownDevice,
   LogRecord,
   LogTotals,
@@ -308,48 +307,6 @@ function parseMatchParam(raw: string | undefined): MatchMode {
   return raw && MATCHES.has(raw) ? (raw as MatchMode) : "suffix";
 }
 
-function coverageWarning(
-  coverage: Coverage | undefined,
-  from: string,
-  to: string,
-): { severity: "warning"; title: string; retained: string; outside: boolean } | null {
-  if (!coverage || !isValidBounds(from, to)) return null;
-  const fromMs = Date.parse(from);
-  const toMs = Date.parse(to);
-  const retainedStr = coverage.query_logs.retained_from;
-  const retentionS = coverage.query_logs.retention_s;
-  const retainedMs = retainedStr ? Date.parse(retainedStr) : Number.NaN;
-  // Prefer Core's server-clock `retained_from`; fall back to `retention_s` only when absent.
-  let floorMs: number | null = null;
-  if (!Number.isNaN(retainedMs)) {
-    floorMs = retainedMs;
-  } else if (typeof retentionS === "number" && retentionS > 0) {
-    floorMs = Date.now() - retentionS * 1000;
-  }
-  if (floorMs === null) return null;
-  const floorIso =
-    !Number.isNaN(retainedMs) && retainedStr
-      ? retainedStr
-      : new Date(floorMs).toISOString().replace(/\.\d{3}Z$/, "Z");
-  if (toMs <= floorMs) {
-    return {
-      severity: "warning",
-      title: "Selected interval outside retained query logs",
-      retained: floorIso,
-      outside: true,
-    };
-  }
-  if (fromMs < floorMs || (typeof retentionS === "number" && retentionS > 0 && toMs - fromMs > retentionS * 1000)) {
-    return {
-      severity: "warning",
-      title: "Partial query log coverage",
-      retained: floorIso,
-      outside: false,
-    };
-  }
-  return null;
-}
-
 function buildLogApiQuery(f: LiveQueryFilters, cursor?: string) {
   return {
     from: f.from,
@@ -440,10 +397,22 @@ function buildQueryChartPoints(
   totals: LogTotals | undefined,
   range: TimeSpan,
   selectedDecisions: readonly DecisionValue[],
+  retainedFrom: string | null | undefined,
 ): ChartPoint[] {
-  if (!totals || totals.over_time.length === 0 || !Number.isFinite(totals.step_s) || totals.step_s <= 0) {
-    return [];
+  // Core clips complete totals to retention. Incomplete totals can start later
+  // because of the partition limit, which is unrelated to expiry.
+  const countedFrom = totals ? Date.parse(totals.from) : range.from;
+  const floor = retainedFrom ? Date.parse(retainedFrom) : range.from;
+  const expiredBefore = totals?.complete && countedFrom > floor ? totals.from : retainedFrom;
+  const cutoff = expiredBefore ? Date.parse(expiredBefore) : range.from;
+  const points: ChartPoint[] = [];
+  if (expiredBefore && cutoff > range.from) {
+    points.push({
+      time: range.from, end: Math.min(cutoff, range.to), total: null, parts: [], expiredBefore,
+    });
+    if (cutoff >= range.to) return points;
   }
+  if (!totals || !Number.isFinite(totals.step_s) || totals.step_s <= 0) return [];
   const stepMs = totals.step_s * 1000;
   const active = selectedDecisions.length > 0 ? new Set<string>(selectedDecisions) : null;
   const buckets = new Map<number, Record<string, number>>();
@@ -451,14 +420,21 @@ function buildQueryChartPoints(
     addLineToBuckets(buckets, line, range.to);
   }
   const sortedTimes = [...buckets.keys()].sort((a, b) => a - b);
-  const points: ChartPoint[] = [];
+  const start = points[0]?.end ?? range.from;
+  if (points.length && countedFrom > start) {
+    points.push({ time: start, end: countedFrom, total: null, parts: [] });
+  }
   for (const tSec of sortedTimes) {
     const rawStart = tSec * 1000;
-    const time = Math.max(range.from, rawStart);
+    // Only shorten the first retained bucket. Its counts already cover the retained part.
+    const time = Math.max(start, countedFrom, rawStart);
     const end = Math.min(range.to, rawStart + stepMs);
     if (end <= time) continue;
     const { parts, total } = buildDecisionParts(buckets.get(tSec) ?? {}, active);
     points.push({ time, end, total, parts });
+  }
+  if (points.length === 1 && points[0]?.expiredBefore) {
+    points.push({ time: start, end: range.to, total: totals.total === 0 ? 0 : null, parts: [] });
   }
   return points;
 }
@@ -958,15 +934,17 @@ function QueriesVolumeChart({
       </section>
     );
   }
-  if (points.length === 0 || (visibleTotal === 0 && !zoomed)) return null;
+  const expired = points[0]?.expiredBefore;
+  if (points.length === 0 || (visibleTotal === 0 && !zoomed && !expired)) return null;
   const max = Math.max(1, ...points.map((p) => p.total ?? 0));
   const time = tickTime(range);
   const ticks = CHART_TICK_SLOTS.map((slot) => {
-    const idx = Math.min(points.length - 1, Math.floor((slot * points.length) / 4));
-    const pt = points[idx];
-    return pt ? { key: `tick-${slot}-${pt.time}`, time: pt.time } : null;
-  }).filter((tick): tick is { key: string; time: number } => tick !== null);
-  const summary = buildChartSummary(totals, range, selectedDecisions, visibleTotal);
+    const bucket = points[Math.floor((slot * points.length) / 4)];
+    return expired || !bucket ? range.from + ((range.to - range.from) * slot) / 4 : bucket.time;
+  });
+  const summary = expired && points.length === 1
+    ? "Query logs expired"
+    : buildChartSummary(totals, range, selectedDecisions, visibleTotal);
 
   return (
     <section className="volume" aria-label="Queries over time">
@@ -982,8 +960,8 @@ function QueriesVolumeChart({
         points={points}
       />
       <div className={range.hours && !zoomed ? "ticks" : "ticks zoomed"}>
-        {ticks.map((tick) => (
-          <span key={tick.key}>{timestamp(tick.time, time(tick.time), { inline: true })}</span>
+        {ticks.map((tick, slot) => (
+          <span key={slot}>{timestamp(tick, time(tick), { inline: true })}</span>
         ))}
         <span>{timestamp(range.to, following ? "Now" : time(range.to), { inline: true })}</span>
       </div>
@@ -1038,7 +1016,6 @@ function QueriesNotices({
   totals,
   totalsError,
   onRetryTotals,
-  covNote,
   exportError,
   exportNotice,
   onDismissExportNotice,
@@ -1050,7 +1027,6 @@ function QueriesNotices({
   totals: LogTotals | undefined;
   totalsError: unknown;
   onRetryTotals: () => void;
-  covNote: ReturnType<typeof coverageWarning>;
   exportError: string;
   exportNotice: PartialExportNotice | null;
   onDismissExportNotice: () => void;
@@ -1121,17 +1097,6 @@ function QueriesNotices({
           <Note title="Totals cover newest partitions">
             <p>
               Counted newest partitions from {timestamp(totals.from)}. Choose a shorter interval for complete totals.
-            </p>
-          </Note>
-        </div>
-      )}
-
-      {covNote && (
-        <div className="log-gap">
-          <Note severity={covNote.severity} title={covNote.title}>
-            <p>
-              Retained query logs start at {timestamp(covNote.retained)}.{" "}
-              {covNote.outside ? "Earlier records have expired." : "Queries before that instant have expired."}
             </p>
           </Note>
         </div>
@@ -2453,12 +2418,14 @@ export function LiveQueriesPage({
     () => computeVisibleTotal(totals, selectedDecisions),
     [totals, selectedDecisions],
   );
+  const rejectedFrom = usingFollowFallback ? null : retainedFromOf(totalsQuery.error) ?? retainedFromOf(logsQuery.error);
+  const retainedFrom = rejectedFrom ?? coverageQuery.data?.query_logs.retained_from;
   const chartPoints = useMemo(
-    () => (validBounds ? buildQueryChartPoints(totals, displayedSpan, selectedDecisions) : []),
-    [validBounds, totals, displayedSpan, selectedDecisions],
+    () => (validBounds ? buildQueryChartPoints(totals, displayedSpan, selectedDecisions, retainedFrom) : []),
+    [validBounds, totals, displayedSpan, selectedDecisions, retainedFrom],
   );
-  const canZoom = canZoomQuerySpan(validBounds, usingFollowFallback, displayedSpan);
-  const covNote = coverageWarning(coverageQuery.data, from, to);
+  const fullyExpired = chartPoints.length === 1 && !!chartPoints[0]?.expiredBefore;
+  const canZoom = !fullyExpired && canZoomQuerySpan(validBounds, usingFollowFallback, displayedSpan);
 
   return (
     <>
@@ -2491,9 +2458,8 @@ export function LiveQueriesPage({
       <QueriesNotices
         validBounds={validBounds}
         totals={totals}
-        totalsError={totalsQuery.error}
+        totalsError={fullyExpired && isRangeNotRetained(totalsQuery.error) ? null : totalsQuery.error}
         onRetryTotals={() => void totalsQuery.refetch()}
-        covNote={covNote}
         exportError={exportError}
         exportNotice={exportNotice}
         onDismissExportNotice={dismissExportNotice}
@@ -2503,7 +2469,7 @@ export function LiveQueriesPage({
       />
 
       <QueriesLogsErrorBanner
-        error={logsQuery.error}
+        error={fullyExpired && isRangeNotRetained(logsQuery.error) ? null : logsQuery.error}
         usingFollowFallback={usingFollowFallback}
         isFetchNextPageError={logsQuery.isFetchNextPageError}
         isFetching={logsQuery.isFetching}
@@ -2545,7 +2511,7 @@ export function LiveQueriesPage({
           rowLink={rowLink}
           selectRow={selectRow}
           isPending={logsQuery.isPending}
-          hasError={Boolean(logsQuery.error)}
+          hasError={fullyExpired || Boolean(logsQuery.error)}
           validBounds={validBounds}
           showUntraced={Boolean(lookupProvider || lookupTiming)}
         />
