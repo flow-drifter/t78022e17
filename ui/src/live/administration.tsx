@@ -2634,7 +2634,7 @@ function IdentitySection({ go }: Readonly<{ go?: Go }>) {
             </code>
             ). Configure{" "}
             {go ? (
-              <a className="text-link" {...go.link("admin", undefined, undefined, undefined, "Advertised addresses")}>
+              <a className="text-link" {...go.link("admin", undefined, undefined, undefined, "advertised-addresses")}>
                 Advertised addresses
               </a>
             ) : (

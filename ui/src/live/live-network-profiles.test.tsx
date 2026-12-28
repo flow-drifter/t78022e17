@@ -910,7 +910,7 @@ describe("live console #997 and #998 flows", () => {
 
       // PendingKeysBanner "Review keys" opens /new/unifi (not /unifi/new).
       fireEvent.click(screen.getByRole("button", { name: "Review keys" }));
-      await waitFor(() => expect(window.location.pathname).toBe("/new/unifi"));
+      await waitFor(() => expect(window.location.pathname).toBe("/new/gateway"));
       let inspector = await screen.findByRole("complementary", { name: "Details" });
       expect(within(inspector).getByText("New gateway", { selector: "strong" })).toBeInTheDocument();
       fireEvent.click(within(inspector).getByRole("button", { name: "Close details" }));
@@ -918,7 +918,7 @@ describe("live console #997 and #998 flows", () => {
 
       // Click "New gateway" -> /new/unifi, register gateway receiving ID "new".
       fireEvent.click(screen.getByRole("link", { name: /New gateway/i }));
-      await waitFor(() => expect(window.location.pathname).toBe("/new/unifi"));
+      await waitFor(() => expect(window.location.pathname).toBe("/new/gateway"));
       inspector = await screen.findByRole("complementary", { name: "Details" });
       const registerSection = within(inspector)
         .getByRole("heading", { name: "Register by fingerprint" })
@@ -954,7 +954,7 @@ describe("live console #997 and #998 flows", () => {
       };
 
       // Navigate Back to /new/unifi (registration form) and Back to /unifi (closed).
-      await stepBackTo("/new/unifi");
+      await stepBackTo("/new/gateway");
       inspector = await screen.findByRole("complementary", { name: "Details" });
       expect(await within(inspector).findByText("New gateway", { selector: "strong" })).toBeInTheDocument();
       const gatewaysTable = screen.getByRole("table", { name: "UniFi Devices" });
@@ -1003,7 +1003,7 @@ describe("live console #997 and #998 flows", () => {
 
       // Direct load/reload of /new/unifi opens the registration form even when a gateway with ID "new" exists.
       mockApi(routes);
-      const reloadedCreate = renderLive("/new/unifi");
+      const reloadedCreate = renderLive("/new/gateway");
       inspector = await screen.findByRole("complementary", { name: "Details" });
       expect(await within(inspector).findByText("New gateway", { selector: "strong" })).toBeInTheDocument();
       expect(within(inspector).getByRole("heading", { name: "Register by fingerprint" })).toBeInTheDocument();

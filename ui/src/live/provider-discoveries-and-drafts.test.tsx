@@ -184,11 +184,11 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
     window.history.replaceState(null, "", "/alerts/41");
     const alertView = render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
     const reviewLink = await screen.findByRole("link", { name: /Review discovered feeds/i });
-    expect(reviewLink).toHaveAttribute("href", "/providers/gh/files");
+    expect(reviewLink).toHaveAttribute("href", "/feed-providers/gh/files");
     alertView.unmount();
 
     // 2. Providers list shows pending review count distinct from skipped and filters by Needs review.
-    window.history.replaceState(null, "", "/providers");
+    window.history.replaceState(null, "", "/feed-providers");
     const listView = render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
     expect(await screen.findByText("2 to review")).toBeVisible();
     expect(screen.getByText("1 skipped")).toBeVisible();
@@ -199,7 +199,7 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
     listView.unmount();
 
     // 3. Provider Overview shows Pending review distinct from Skipped and jumps to Files Pending review filter.
-    window.history.replaceState(null, "", "/providers/gh");
+    window.history.replaceState(null, "", "/feed-providers/gh");
     const provView = render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
     expect(await screen.findByText(/2 discovered feeds await review/)).toBeVisible();
     expect(screen.getByText(/\(1 reopened\)/)).toBeVisible();
@@ -311,7 +311,7 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
     ]);
     const box = (name: string) => screen.getByRole("checkbox", { name: `Select discovered feed ${name}` });
 
-    window.history.replaceState(null, "", "/providers/gh/files");
+    window.history.replaceState(null, "", "/feed-providers/gh/files");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
 
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select discovered feed first" }));
@@ -414,7 +414,7 @@ describe("Discovery review workflow and pending counts (#1281)", () => {
     const sent = () => api.calls.filter((c) => c.path.endsWith("/discoveries/review")).map((c) => c.body);
     const action = { add_to_bundle: "passes" };
 
-    window.history.replaceState(null, "", "/providers/gh/files");
+    window.history.replaceState(null, "", "/feed-providers/gh/files");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
 
     fireEvent.click(await screen.findByRole("button", { name: "Select all pending" }));
@@ -550,7 +550,7 @@ describe("Provider Files & Settings draft preservation and write guard (Checklis
       { path: "/trust-stores", body: { items: [] } },
     ]);
 
-    window.history.replaceState(null, "", "/providers/p1/files");
+    window.history.replaceState(null, "", "/feed-providers/p1/files");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
 
     // 1. Nested path search, cross-page selection, and manual format choice.

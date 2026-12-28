@@ -99,7 +99,7 @@ function savedQueueRoutes(get: () => SqsQueueDef, save: (queue: SqsQueueDef) => 
   ];
 }
 
-function renderLiveQueue(path = "/queues/feed-q") {
+function renderLiveQueue(path = "/sqs-queues/feed-q") {
   window.history.replaceState(null, "", path);
   const qc = makeQueryClient({ retry: false });
   return { qc, ...render(<LiveApp queryClient={qc} />) };
@@ -594,7 +594,7 @@ describe("SQS list parity, subscriber check separation, and WS alert refresh (#1
       },
     ]);
 
-    renderLiveQueue("/queues/q-skip");
+    renderLiveQueue("/sqs-queues/q-skip");
 
     const table = await screen.findByRole("table", { name: "SQS queues" });
     await waitFor(() => {
@@ -645,7 +645,7 @@ describe("SQS list parity, subscriber check separation, and WS alert refresh (#1
       }),
     );
 
-    renderLiveQueue("/queues/feed-q");
+    renderLiveQueue("/sqs-queues/feed-q");
     openSocket();
 
     const table = await screen.findByRole("table", { name: "SQS queues" });
@@ -747,7 +747,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
       },
     ]);
 
-    renderLiveQueue("/queues/feed-q");
+    renderLiveQueue("/sqs-queues/feed-q");
 
     // Deletion is blocked while queue is used by a provider.
     expect(await screen.findByRole("heading", { level: 3, name: "Used by" })).toBeInTheDocument();
@@ -821,7 +821,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
     savedQueue = { ...savedQueue, proxy: "edge-only" };
 
     // Re-open on a fresh render with confirmed deleted secret + saved gateway-only proxy.
-    renderLiveQueue("/queues/feed-q");
+    renderLiveQueue("/sqs-queues/feed-q");
     fireEvent.click((await screen.findAllByRole("tab", { name: "Settings" })).at(-1) as HTMLElement);
     expect(await screen.findByText(/Core must be able to reach this proxy\. Choose a Core-reachable proxy/)).toBeInTheDocument();
     expect(screen.getByText(/Referenced secret was deleted/)).toBeInTheDocument();
@@ -855,7 +855,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
       },
     ]);
 
-    renderLiveQueue("/queues/feed-q");
+    renderLiveQueue("/sqs-queues/feed-q");
     fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     const nameInput = await screen.findByLabelText("Name");
     fireEvent.change(nameInput, { target: { value: "My Name" } });
@@ -988,7 +988,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
       await chooseComboboxOption("Secret access key", "AWS Secret Key");
     }
 
-    renderLiveQueue("/queues");
+    renderLiveQueue("/sqs-queues");
     fireEvent.click(await screen.findByRole("link", { name: /New SQS queue/i }));
     await fillQueueDraft("Late Overview Queue", "late-overview");
     fireEvent.click(screen.getByRole("button", { name: "Create SQS queue" }));
@@ -1029,7 +1029,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
     fireEvent.click(screen.getByRole("link", { name: "Partner events" }));
     const inspector = await screen.findByRole("complementary", { name: "Details" });
     expect(await within(inspector).findByRole("heading", { name: "Partner events" })).toBeInTheDocument();
-    expect(window.location.pathname).toBe("/queues/feed-q");
+    expect(window.location.pathname).toBe("/sqs-queues/feed-q");
 
     const getsBefore2 = api.calls.filter((c) => c.method === "GET" && c.path === "/sqs-queues").length;
     await act(async () => {
@@ -1040,7 +1040,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
     await waitFor(() =>
       expect(api.calls.filter((c) => c.method === "GET" && c.path === "/sqs-queues").length).toBeGreaterThan(getsBefore2),
     );
-    expect(window.location.pathname).toBe("/queues/feed-q");
+    expect(window.location.pathname).toBe("/sqs-queues/feed-q");
     expect(within(inspector).getByRole("heading", { name: "Partner events" })).toBeInTheDocument();
     expect(screen.queryByText(/SQS queue created/i)).not.toBeInTheDocument();
 
@@ -1054,7 +1054,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
 
     fireEvent.click(screen.getByRole("link", { name: "Other Queue" }));
     expect(await within(inspector).findByRole("heading", { name: "Other Queue" })).toBeInTheDocument();
-    expect(window.location.pathname).toBe("/queues/other-q");
+    expect(window.location.pathname).toBe("/sqs-queues/other-q");
 
     const getsBeforeEditOk = api.calls.filter((c) => c.method === "GET" && c.path === "/sqs-queues").length;
     await act(async () => {
@@ -1067,7 +1067,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
         getsBeforeEditOk,
       ),
     );
-    expect(window.location.pathname).toBe("/queues/other-q");
+    expect(window.location.pathname).toBe("/sqs-queues/other-q");
     expect(screen.queryByText(/SQS queue saved/i)).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("link", { name: "Partner events Renamed" }));
@@ -1090,7 +1090,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
         getsBeforeEditFail,
       ),
     );
-    expect(window.location.pathname).toBe("/queues/other-q");
+    expect(window.location.pathname).toBe("/sqs-queues/other-q");
     expect(screen.queryByText(/abandoned queue edit error/i)).not.toBeInTheDocument();
 
     // 4. Delayed failure after replacing New SQS queue with a fresh editor must not leak errors.
@@ -1119,7 +1119,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
 
     // 5. Ordinary create still selects the new SQS queue and shows creation notice.
     fireEvent.click(screen.getByRole("button", { name: "Create SQS queue" }));
-    await waitFor(() => expect(window.location.pathname).toBe("/queues/ordinary-queue"));
+    await waitFor(() => expect(window.location.pathname).toBe("/sqs-queues/ordinary-queue"));
     expect(await screen.findByText("SQS queue created")).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Ordinary Queue" })).toBeInTheDocument();
   });
@@ -1181,7 +1181,7 @@ describe("SQS queue credentials that Core lists only as missing-secret placehold
       ],
       next_cursor: null,
     }));
-    renderLiveQueue("/queues/feed-q");
+    renderLiveQueue("/sqs-queues/feed-q");
     fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     expect(await screen.findAllByText("Referenced secret was deleted. Select or create a secret.")).toHaveLength(2);
     expect(screen.queryByText(/source is unavailable/)).toBeNull();
@@ -1212,7 +1212,7 @@ describe("SQS queue credentials that Core lists only as missing-secret placehold
       items: [placeholderSecret("aws_key_id", true), placeholderSecret("aws_secret", true)],
       next_cursor: null,
     }));
-    renderLiveQueue("/queues/feed-q");
+    renderLiveQueue("/sqs-queues/feed-q");
     fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     expect(await screen.findAllByText(/source is unavailable, so it could not be checked/)).toHaveLength(2);
     expect(screen.queryByText(/was deleted/)).toBeNull();
@@ -1225,7 +1225,7 @@ describe("SQS queue credentials that Core lists only as missing-secret placehold
     const { puts } = mockSecretQueue(() =>
       reply(503, { error: { code: "unavailable", message: "secrets list unavailable" } }),
     );
-    renderLiveQueue("/queues/feed-q");
+    renderLiveQueue("/sqs-queues/feed-q");
     fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     expect(await screen.findByText("Could not load secrets")).toBeInTheDocument();
     expect(screen.queryByText(/was deleted/)).toBeNull();

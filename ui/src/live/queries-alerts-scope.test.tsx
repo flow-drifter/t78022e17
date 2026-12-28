@@ -516,7 +516,7 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
       ]),
     );
 
-    renderLive("/lookups/q9");
+    renderLive("/lookup-providers/q9");
     const viewQueries = await screen.findByRole("link", { name: /View queries/i });
     expect(viewQueries.getAttribute("href")).toBe("/queries?lookup_provider=q9");
     fireEvent.click(viewQueries);

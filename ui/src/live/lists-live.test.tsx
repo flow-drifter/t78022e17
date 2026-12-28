@@ -327,7 +327,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
       },
     ]);
 
-    renderLive("/providers/gh-lists/files");
+    renderLive("/feed-providers/gh-lists/files");
     expect(await screen.findByText("lists/ambig.txt")).toBeInTheDocument();
 
     // Probe file format -> shows ambiguous candidates.
@@ -1225,7 +1225,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     ]);
 
     // 1. Multi-page provider file selection submits files from both page 1 and page 2.
-    const first = renderLive("/providers/gh-lists/files");
+    const first = renderLive("/feed-providers/gh-lists/files");
     fireEvent.click(await screen.findByLabelText("Select lists/page1.txt"));
     fireEvent.click(screen.getByLabelText("Next files page"));
     fireEvent.click(await screen.findByLabelText("Select lists/page2.txt"));
@@ -1254,7 +1254,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     first.unmount();
 
     // 3. Creating a GitHub provider sends `branch` and string `${secret:gh-pat}`.
-    renderLive("/providers");
+    renderLive("/feed-providers");
     fireEvent.click(await screen.findByRole("button", { name: "New provider" }));
     fireEvent.change(screen.getByPlaceholderText("My feed source"), { target: { value: "My GH" } });
     fireEvent.click(screen.getByRole("combobox", { name: "Module" }));
@@ -1368,7 +1368,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     ]);
 
     // 1. Creating an emerging_threats provider sends suricata_version and optional base_url (no credentials).
-    const first = renderLive("/providers");
+    const first = renderLive("/feed-providers");
     fireEvent.click(await screen.findByRole("button", { name: "New provider" }));
     fireEvent.change(screen.getByPlaceholderText("My feed source"), { target: { value: "ET Mirror" } });
     fireEvent.click(screen.getByRole("combobox", { name: "Module" }));
@@ -1395,7 +1395,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     first.unmount();
 
     // 2. Files tab restricts manual format choices to Suricata and Plain list.
-    renderLive("/providers/emerging-threats/files");
+    renderLive("/feed-providers/emerging-threats/files");
     fireEvent.click(await screen.findByLabelText("Select rules/compromised-ips.txt"));
     fireEvent.click(screen.getByRole("button", { name: "Add as feed" }));
     fireEvent.click(screen.getByRole("combobox", { name: "Format for rules/compromised-ips.txt" }));
@@ -1578,7 +1578,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     ]);
 
     // 1. MISP discovery and probe.
-    const first = renderLive("/providers/misp-main/files");
+    const first = renderLive("/feed-providers/misp-main/files");
     expect(await screen.findByText("Hostname Only")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /Probe formats/i }));
@@ -1618,7 +1618,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     first.unmount();
 
     // 3. Reloading MISP Files preserves confirmed/detected/error badges and Plain-only restriction.
-    const reloaded = renderLive("/providers/misp-main/files");
+    const reloaded = renderLive("/feed-providers/misp-main/files");
     expect(await screen.findAllByText("Plain domains (confirmed)")).toHaveLength(2);
     expect(screen.getByText("Plain domains (detected)")).toBeInTheDocument();
     expect(screen.getByText("Probe error")).toBeInTheDocument();
@@ -1630,7 +1630,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     reloaded.unmount();
 
     // 4. Multi-format HTTP source preserves Ambiguous badge and offers all supported formats.
-    renderLive("/providers/http-bare/files");
+    renderLive("/feed-providers/http-bare/files");
     expect(await screen.findByText("Ambiguous (Plain domains / Adblock)")).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText("Select response"));
     fireEvent.click(screen.getByRole("button", { name: "Add as feed" }));
@@ -1920,7 +1920,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
 
     // 1. An explicit tar offers the pattern before anything is listed. Once saved, new matching
     //    members show up beside the feed there was.
-    const tarBefore = renderLive("/providers/http-tar/settings");
+    const tarBefore = renderLive("/feed-providers/http-tar/settings");
     const tarInput = await screen.findByLabelText("Files to add");
     expect(tarInput).toHaveValue("");
     fireEvent.change(tarInput, { target: { value: "lists/*.txt" } });
@@ -1933,7 +1933,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     tarBefore.unmount();
 
     tarDiscovered = true;
-    const tarReloaded = renderLive("/providers/http-tar/settings");
+    const tarReloaded = renderLive("/feed-providers/http-tar/settings");
     expect(await screen.findByLabelText("Files to add")).toHaveValue("lists/*.txt");
     files();
     expect(await screen.findByText("lists/two.txt")).toBeInTheDocument();
@@ -1942,7 +1942,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     tarReloaded.unmount();
 
     // 2. Automatic discovery offers no pattern until Check now, in the same session, finds an archive.
-    const autoSession = renderLive("/providers/http-auto");
+    const autoSession = renderLive("/feed-providers/http-auto");
     // Wait for status-backed 24h failures count ("17") so status has definitively loaded and rendered.
     expect(await screen.findByText("17")).toBeInTheDocument();
     settings();
@@ -1961,7 +1961,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     autoSession.unmount();
 
     autoNewMember = true;
-    const autoReloaded = renderLive("/providers/http-auto/files");
+    const autoReloaded = renderLive("/feed-providers/http-auto/files");
     expect(await screen.findByText("lists/new.txt")).toBeInTheDocument();
     expect(screen.getByText("http-auto-lists-new")).toBeInTheDocument();
     expect(screen.getByText("http-auto-lists-existing")).toBeInTheDocument();
@@ -1969,7 +1969,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
 
     // 4. Back to a single file, a saved pattern stays reachable so that it can be cleared, then goes.
     autoPhase = "reverted";
-    const autoReverted = renderLive("/providers/http-auto/settings");
+    const autoReverted = renderLive("/feed-providers/http-auto/settings");
     expect(await screen.findByText(/now serves a single file/)).toBeInTheDocument();
     const staleInput = screen.getByLabelText("Files to add");
     expect(staleInput).toHaveValue("lists/*.txt");
@@ -1980,7 +1980,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     autoReverted.unmount();
 
     // 5. An explicit single file (archive: none) never offers one.
-    const single = renderLive("/providers/http-single");
+    const single = renderLive("/feed-providers/http-single");
     // Wait for status-backed 24h failures count ("19") so status has definitively loaded and rendered.
     expect(await screen.findByText("19")).toBeInTheDocument();
     files();

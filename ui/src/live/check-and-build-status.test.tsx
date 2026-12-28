@@ -186,7 +186,7 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
       ),
     );
 
-    renderLive("/providers/hagezi");
+    renderLive("/feed-providers/hagezi");
     const checkBtn = await screen.findByRole("button", { name: "Check now" });
     await screen.findByText("Successful");
 
@@ -270,7 +270,7 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
       ),
     );
 
-    renderLive("/providers/hagezi");
+    renderLive("/feed-providers/hagezi");
     const checkBtn = await screen.findByRole("button", { name: "Check now" });
     expect(checkBtn).not.toBeDisabled();
     await screen.findByText("Successful");
@@ -344,7 +344,7 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
       ),
     );
 
-    renderLive("/providers/hagezi");
+    renderLive("/feed-providers/hagezi");
     const checkBtn = await screen.findByRole("button", { name: "Check now" });
     await screen.findByText("Successful");
 
@@ -425,7 +425,7 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
       ),
     );
 
-    renderLive("/providers/hagezi");
+    renderLive("/feed-providers/hagezi");
     const checkBtn = await screen.findByRole("button", { name: "Check now" });
     await screen.findByText("Successful");
 
@@ -479,7 +479,7 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
       ),
     );
 
-    renderLive("/providers/hagezi");
+    renderLive("/feed-providers/hagezi");
     const checkBtn = await screen.findByRole("button", { name: "Check now" });
     await screen.findByText("Successful");
 
@@ -525,7 +525,7 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
       ),
     );
 
-    renderLive("/providers/hagezi");
+    renderLive("/feed-providers/hagezi");
     const checkBtn = await screen.findByRole("button", { name: "Check now" });
     fireEvent.click(checkBtn);
 
@@ -676,7 +676,7 @@ describe("live provider check and bundle build status reporting (#1092)", () => 
       ),
     );
 
-    const providerView = renderLive("/providers/hagezi");
+    const providerView = renderLive("/feed-providers/hagezi");
     const checkBtn = await screen.findByRole("button", { name: "Check now" });
     await screen.findByText("Successful");
 

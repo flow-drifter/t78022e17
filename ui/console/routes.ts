@@ -222,7 +222,24 @@ export function link(href: string, activate: MouseEventHandler<HTMLAnchorElement
 
 export const TIME_SCOPED_PAGES = new Set<Page>(["overview", "health", "unifi", "clients", "profiles"]);
 
-/** Reserved route sentinel for `/new/<page>` creation routes (cannot collide with valid Core slugs). */
+/** Pages whose address says more than their short name in code. */
+const PAGE_PATHS: Partial<Record<Page, string>> = {
+  providers: "feed-providers",
+  lookups: "lookup-providers",
+  groups: "upstream-groups",
+  zones: "forward-zones",
+  stores: "trust-stores",
+  queues: "sqs-queues",
+  ca: "lan-ca",
+  health: "status",
+};
+const pagePath = (page: Page) => PAGE_PATHS[page] ?? page;
+const PAGE_BY_PATH = new Map((Object.keys(pages) as Page[]).map((page) => [pagePath(page), page]));
+
+/** What `/new/<path>` creates. On UniFi Devices that is a gateway. */
+const createPath = (page: Page) => (page === "unifi" ? "gateway" : pagePath(page));
+
+/** Reserved route sentinel for `/new/<path>` creation routes (cannot collide with valid Core slugs). */
 export const CREATE_ID = "$new";
 
 export type DiagSourceRef = { kind: "core"; id: "core" } | { kind: "edge"; id: string };
@@ -336,7 +353,7 @@ function liveRouteField(
   if (page === "settings") {
     return { id: second, tab: undefined, field: third };
   }
-  if (page === "diagnostics" && second === "edges" && third) {
+  if (page === "diagnostics" && second === "gateways" && third) {
     return { id: diagEdgeRouteId(third), tab: undefined, field: undefined };
   }
   return {
@@ -363,8 +380,9 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
   const third = decodeSegment(thirdRaw);
   const fourth = decodeSegment(fourthRaw);
 
-  if (segments.length === 2 && first === "new" && second && LIVE_CREATE_PAGES.has(second as Page)) {
-    const page = second as Page;
+  const created = first === "new" && segments.length === 2 && [...LIVE_CREATE_PAGES].find((p) => createPath(p) === second);
+  if (created) {
+    const page = created;
     return { page, id: CREATE_ID, tab: undefined, search, ...routeQueryState(page, params) };
   }
 
@@ -377,11 +395,11 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
     };
   }
 
-  if (!Object.hasOwn(pages, first)) {
+  const page = PAGE_BY_PATH.get(first);
+  if (!page) {
     const range = parseRangeSearchOptional(params);
     return { page: "overview", search, ...(range ? { range } : {}), notFound: "/" + rawPath };
   }
-  const page = first as Page;
   const { id, tab, field, copy: pathCopy } = liveRouteField(page, second, third, fourth);
   const closed = page === "alerts" && tab === "Recorded evidence" && params.get("copy") === "none";
   const copy = pathCopy ?? (closed ? null : undefined);
@@ -429,13 +447,14 @@ function livePathSegments(
   field: string | undefined,
   copy: string | undefined,
 ): (string | undefined)[] {
-  if (LIVE_STANDALONE_FIELD_PAGES.has(page)) return [page, field];
-  if (page === "settings") return [page, id, field];
+  const path = pagePath(page);
+  if (LIVE_STANDALONE_FIELD_PAGES.has(page)) return [path, field];
+  if (page === "settings") return [path, id, field];
   if (page === "diagnostics" && id?.startsWith(DIAG_EDGE_PREFIX)) {
-    return [page, "edges", id.slice(DIAG_EDGE_PREFIX.length)];
+    return [path, "gateways", id.slice(DIAG_EDGE_PREFIX.length)];
   }
   const mode = tab ? tabPaths.get(tab) : undefined;
-  return [page, id, mode, liveFourthSegment(page, mode, field, copy)];
+  return [path, id, mode, liveFourthSegment(page, mode, field, copy)];
 }
 
 export function livePathOf({ page, id, deviceResolveId, search, filters, tab, field, copy, range }: LiveRoute): string {
@@ -445,7 +464,7 @@ export function livePathOf({ page, id, deviceResolveId, search, filters, tab, fi
     return `/devices/${encodeURIComponent(deviceResolveId)}` + query;
   }
   if (id === CREATE_ID && LIVE_CREATE_PAGES.has(page)) {
-    return `/new/${encodeURIComponent(page)}` + query;
+    return `/new/${createPath(page)}` + query;
   }
   const parts = livePathSegments(page, id, tab, field, copy ?? undefined)
     .filter((s): s is string => Boolean(s))

@@ -153,7 +153,7 @@ describe("Non-traffic security findings (#1203)", () => {
     );
     expect(screen.getByRole("link", { name: /Main Provider.*Feed provider/i })).toHaveAttribute(
       "href",
-      "/providers/p-main",
+      "/feed-providers/p-main",
     );
     expect(screen.queryByText("Investigation links")).not.toBeInTheDocument();
   });
@@ -325,7 +325,7 @@ describe("LAN CA and trust store findings (#1203)", () => {
     expect(screen.getByText("doh-lan")).toBeInTheDocument();
     expect(screen.getByText(/No LAN CA certificate/i)).toBeInTheDocument();
     expect(screen.getByText("Check that core's clock is synchronised.")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /LAN CA.*Certificate authority/i })).toHaveAttribute("href", "/ca");
+    expect(screen.getByRole("link", { name: /LAN CA.*Certificate authority/i })).toHaveAttribute("href", "/lan-ca");
   });
 
   it("renders trust store expiry with linked, deleted, and missing store fallbacks", async () => {
@@ -385,12 +385,12 @@ describe("LAN CA and trust store findings (#1203)", () => {
     expect(screen.getAllByText("CN=Corp Root").length).toBeGreaterThan(0);
     expect(screen.getByText("Corp DoT (upstream)")).toBeInTheDocument();
     expect(screen.getByText("Home gateway (unifi controller)")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Corp CA.*Trust store/i })).toHaveAttribute("href", "/stores/corp-ca");
+    expect(screen.getByRole("link", { name: /Corp CA.*Trust store/i })).toHaveAttribute("href", "/trust-stores/corp-ca");
 
     cleanup();
     const deletedStoreView = renderLive("/alerts/112");
     expect(await screen.findByText(/This trust store is no longer present in Picket/i)).toBeInTheDocument();
-    expect(deletedStoreView.container.querySelector('.inspector a[href^="/stores/"]')).toBeNull();
+    expect(deletedStoreView.container.querySelector('.inspector a[href^="/trust-stores/"]')).toBeNull();
 
     cleanup();
     renderLive("/alerts/113");
@@ -503,7 +503,7 @@ describe("DNS validation, crosscheck, root zone, and proxy findings (#1332 check
     expect(screen.getByText(/EDE 6 \(dnssec-bogus\)/)).toBeInTheDocument();
     expect(screen.getByText(/Times one was left out: 7\./)).toBeInTheDocument();
     expect(screen.getByText(/Names that may lack some of their clients: 1\./)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /DNSSEC Group.*Validator group/i })).toHaveAttribute("href", "/groups/g-dnssec");
+    expect(screen.getByRole("link", { name: /DNSSEC Group.*Validator group/i })).toHaveAttribute("href", "/upstream-groups/g-dnssec");
     expect(screen.getByRole("link", { name: /DNSSEC audit settings/i })).toHaveAttribute("href", "/settings/dnssec");
 
     cleanup();
@@ -511,7 +511,7 @@ describe("DNS validation, crosscheck, root zone, and proxy findings (#1332 check
     expect(await screen.findByText("Cross-check disagreement")).toBeInTheDocument();
     expect(screen.getByText("NXDOMAIN")).toBeInTheDocument();
     expect(screen.getByText(/NOERROR · 198\.51\.100\.5 · EDE 9, 23/)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /ISP Group.*Upstream group/i })).toHaveAttribute("href", "/groups/g-isp");
+    expect(screen.getByRole("link", { name: /ISP Group.*Upstream group/i })).toHaveAttribute("href", "/upstream-groups/g-isp");
     expect(screen.getByRole("link", { name: /Independent DNS check settings/i })).toHaveAttribute("href", "/settings/crosscheck");
 
     cleanup();
@@ -595,7 +595,7 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
     expect(screen.getByText("lists/one.txt")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Review skipped files · OISD Provider.*Provider · Files/i })).toHaveAttribute(
       "href",
-      "/providers/p-oisd/files",
+      "/feed-providers/p-oisd/files",
     );
   });
 

@@ -807,7 +807,7 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
       { method: "GET", path: "/trust-stores", pure: true, body: { items: [], next_cursor: null } },
     ]);
 
-    renderLive("/lookups");
+    renderLive("/lookup-providers");
     fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
     const dialog = await screen.findByRole("dialog");
 
@@ -871,7 +871,7 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
       { method: "GET", path: "/upstream-groups/cloudflare/health", pure: true, body: { group_id: "cloudflare", sender: "core", strategy: "fastest", members: [] } },
     ]);
 
-    renderLive("/groups/cloudflare");
+    renderLive("/upstream-groups/cloudflare");
     fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     await screen.findByRole("combobox", { name: "Outbound proxy" });
 
@@ -1241,7 +1241,7 @@ describe("live #1333 upstreams and upstream groups parity", () => {
     expect(savedUpstreams[0]).not.toHaveProperty("path");
 
     // 2. Group editor: only Fastest and Failover strategies exist, and same-preset param change preserves exclude.
-    navigateLive("/groups/g-q9/settings");
+    navigateLive("/upstream-groups/g-q9/settings");
     await screen.findByRole("combobox", { name: "Selection strategy" });
     await openChoice("Selection strategy");
     expect(screen.getByRole("option", { name: "Fastest" })).toBeInTheDocument();
@@ -1496,7 +1496,7 @@ describe("live #1333 upstreams and upstream groups parity", () => {
     ]);
 
     // 1. System group cannot be deleted even when unassigned (used_by: []).
-    const { qc } = renderLive("/groups/cloudflare");
+    const { qc } = renderLive("/upstream-groups/cloudflare");
     expect(await screen.findByText(/Not referenced by any profile/i)).toBeInTheDocument();
     fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     expect(screen.getByRole("button", { name: /Delete upstream group/i })).toHaveAttribute("aria-disabled", "true");
@@ -1518,8 +1518,8 @@ describe("live #1333 upstreams and upstream groups parity", () => {
     expect(upstreamPuts[0]).toMatchObject({ name: "My Local Rename", port: 8853 });
 
     // 3. Group concurrent edit detection -> Conflict banner Reload resets to fresh state.
-    act(() => navigateLive("/groups/g-edit/settings"));
-    await waitFor(() => expect(window.location.pathname).toBe("/groups/g-edit/settings"));
+    act(() => navigateLive("/upstream-groups/g-edit/settings"));
+    await waitFor(() => expect(window.location.pathname).toBe("/upstream-groups/g-edit/settings"));
     const grpName = await screen.findByLabelText("Name");
     await waitFor(() => expect(grpName).toHaveValue("Editable Group"));
     fireEvent.change(grpName, { target: { value: "My Group Draft" } });
@@ -1555,7 +1555,7 @@ describe("live #1333 upstreams and upstream groups parity", () => {
     refsMode = "used";
     fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]!);
     const directLookupLink = await screen.findByRole("link", { name: /Direct Intel/i });
-    expect(directLookupLink).toHaveAttribute("href", "/lookups/lp-direct");
+    expect(directLookupLink).toHaveAttribute("href", "/lookup-providers/lp-direct");
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     expect(screen.getByRole("button", { name: /Delete upstream group/i })).toHaveAttribute("aria-disabled", "true");
 
@@ -1634,7 +1634,7 @@ describe("live #1333 upstreams and upstream groups parity", () => {
       },
     ]);
 
-    renderLive("/groups/g-route/settings");
+    renderLive("/upstream-groups/g-route/settings");
     await screen.findByRole("combobox", { name: "Outbound proxy" });
 
     // 1. Optimistic mode help copy describes serving expired positive cached answers while refreshing in background.
@@ -1805,7 +1805,7 @@ describe("live #1333 upstreams and upstream groups parity", () => {
 
     // 6. UpstreamGroupCreateForm failed dependency load shows Retry and recovers.
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    act(() => navigateLive("/groups"));
+    act(() => navigateLive("/upstream-groups"));
     fireEvent.click(await screen.findByRole("button", { name: /New upstream group/i }));
     const groupDialog = await screen.findByRole("dialog", { name: "New upstream group" });
     expect(await within(groupDialog).findByText("Could not load group requirements")).toBeInTheDocument();
@@ -1909,7 +1909,7 @@ describe("live #1333 upstreams and upstream groups parity", () => {
       },
     ]);
 
-    renderLive("/groups/g-prox");
+    renderLive("/upstream-groups/g-prox");
     const inspector = await screen.findByRole("complementary", { name: "Details" });
     expect(await within(inspector).findByText("Could not load upstream group")).toBeInTheDocument();
     failGroups = false;
@@ -1995,7 +1995,7 @@ describe("resetting a group's stored overrides", () => {
         },
       },
     ]);
-    renderLive("/groups/g/settings");
+    renderLive("/upstream-groups/g/settings");
     return { saved, store };
   }
 
@@ -2075,7 +2075,7 @@ describe("resetting a group's stored overrides", () => {
         },
       },
     ]);
-    renderLive("/groups");
+    renderLive("/upstream-groups");
     fireEvent.click(await screen.findByRole("button", { name: /New upstream group/i }));
     const dialog = await screen.findByRole("dialog", { name: "New upstream group" });
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Home" } });

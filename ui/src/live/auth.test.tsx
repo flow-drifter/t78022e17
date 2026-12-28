@@ -2243,7 +2243,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     }
 
     // 1. Existing feed provider Settings + nested Create secret: secret value is discarded immediately on expiry.
-    const provView = renderLive("/providers/prov-1/settings");
+    const provView = renderLive("/feed-providers/prov-1/settings");
     const urlInput = await screen.findByLabelText<HTMLInputElement>("Download URL");
     fireEvent.change(urlInput, { target: { value: "https://lists.example/draft.txt" } });
     await pickCombobox("Authorization scheme", "Bearer");
@@ -2301,7 +2301,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     proxyView.unmount();
 
     // Two-level nested: Provider Settings -> Create proxy -> Create secret discards inner secret while keeping outer non-secret proxy draft.
-    const twoLevelView = renderLive("/providers/prov-1/settings");
+    const twoLevelView = renderLive("/feed-providers/prov-1/settings");
     await screen.findByLabelText<HTMLInputElement>("Download URL");
     await pickCombobox("Proxy", "+ Create proxy");
     const nestedProxyDialog = await screen.findByRole("dialog", { name: "New proxy" });

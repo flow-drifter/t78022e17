@@ -682,7 +682,7 @@ test("embedded live UI completes first login, short password setup, theme save, 
       new URL(res.url()).searchParams.has("to") &&
       res.status() === 200,
   );
-  await page.goto(core.adminUrl + "/health?window=6h");
+  await page.goto(core.adminUrl + "/status?window=6h");
   await page.getByRole("heading", { name: "System status" }).waitFor();
   await queuesRes;
   await page.getByText("Resource usage", { exact: true }).waitFor();
@@ -697,7 +697,7 @@ test("embedded live UI completes first login, short password setup, theme save, 
 
   // Explicit custom historical range older than retention triggers real Core 422 range_not_retained and recovers on Reset.
   await page.goto(
-    core.adminUrl + "/health?from=2020-01-01T00:00:00.000Z&to=2020-01-01T02:00:00.000Z",
+    core.adminUrl + "/status?from=2020-01-01T00:00:00.000Z&to=2020-01-01T02:00:00.000Z",
   );
   await page.getByRole("heading", { name: "System status" }).waitFor();
   await page.getByText("Outside retained history").first().waitFor();
@@ -951,8 +951,8 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
     await waitForSettledBundleHead(page, core.adminUrl, id, { expectedDnsKeys: 1 });
   }
 
-  // 3. Create a real test forward zone through the live UI (/new/zones).
-  await page.goto(core.adminUrl + "/new/zones");
+  // 3. Create a real test forward zone through the live UI (/new/forward-zones).
+  await page.goto(core.adminUrl + "/new/forward-zones");
   await page.getByRole("textbox", { name: "DNS zone", exact: true }).fill("lab.example");
   await pickChoice(page, "Upstream group", "Lab Resolver");
   await page.getByRole("button", { name: "Create forward zone" }).click();
@@ -1257,7 +1257,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
     }
     await route.continue();
   });
-  await page.goto(core.adminUrl + "/lookups/lp-alpha");
+  await page.goto(core.adminUrl + "/lookup-providers/lp-alpha");
   await page.getByRole("button", { name: /Test now/i }).click();
   await page.getByText("Provider is reloading").waitFor();
   await page.getByRole("button", { name: "Retry test" }).click();
@@ -1657,7 +1657,7 @@ test("New provider restores only the parent after same-account session expiry wi
   page.setDefaultTimeout(15_000);
   await page.goto(core.adminUrl);
   await completeFirstRunLogin(page, core, "provider-pass-1!");
-  await page.goto(core.adminUrl + "/providers");
+  await page.goto(core.adminUrl + "/feed-providers");
   const writes = [];
   page.on("request", (request) => {
     const path = pathnameOf(request.url());
@@ -5717,7 +5717,7 @@ test("LAN CA rotation keeps the verified replacement available until acknowledge
   await completeFirstRunLogin(page, core, "root-test-only");
   const readSettings = () => apiJson(page, "GET", core.adminUrl + "/api/ui/v1/settings");
   const before = await readSettings();
-  await page.goto(core.adminUrl + "/ca");
+  await page.goto(core.adminUrl + "/lan-ca");
   await page.getByText(before.lanca.fingerprint, { exact: true }).waitFor();
   await page.getByLabel("Permitted zones").fill("branch.test, home.arpa");
   await page.getByRole("button", { name: "Review zone rotation" }).click();
@@ -5828,7 +5828,7 @@ test("provider archive membership survives a replaced held update during alert r
     const current = await status();
     return !current.busy && current.latest_run?.status === "accepted" ? current.last_change : null;
   });
-  await page.goto(core.adminUrl + "/providers/archive/files");
+  await page.goto(core.adminUrl + "/feed-providers/archive/files");
   await page.getByRole("checkbox", { name: "Select test.txt" }).waitFor();
   async function replace(prefix, previous) {
     archive = await makeArchive(prefix);
@@ -5903,7 +5903,7 @@ test("dataset recovery takes precedence over stale gateway, controller, lookup a
   await page.getByLabel("Certificate SHA-256 pin", { exact: true }).fill("a".repeat(64));
   await expectReload(button("Save controller"));
 
-  await page.goto(core.adminUrl + "/lookups/probe");
+  await page.goto(core.adminUrl + "/lookup-providers/probe");
   await expectReload(button("Test now"));
   await page.goto(core.adminUrl + "/feeds/probe");
   await button("Start trial").click();
@@ -5998,7 +5998,7 @@ test("provider files reject stale source writes across concurrent sessions and r
   await waitUntil("s1 listed", async () =>
     (await apiA("GET", "/feed-providers/src-bind/listing")).items.some((i) => i.file === "only-s1.txt"));
 
-  await pageA.goto(core.adminUrl + "/providers/src-bind/files");
+  await pageA.goto(core.adminUrl + "/feed-providers/src-bind/files");
   await pageA.getByRole("checkbox", { name: "Select only-s1.txt" }).waitFor();
   await pageA.getByRole("checkbox", { name: "Select only-s1.txt" }).click();
 
@@ -6038,7 +6038,7 @@ test("provider files reject stale source writes across concurrent sessions and r
     return !st.checking && l.items.some((i) => i.file === "only-s1.txt");
   });
 
-  await pageA.goto(core.adminUrl + "/providers/src-race/files");
+  await pageA.goto(core.adminUrl + "/feed-providers/src-race/files");
   await pageA.getByRole("checkbox", { name: "Select common.txt" }).waitFor();
   await pageA.getByRole("checkbox", { name: "Select common.txt" }).click();
 
@@ -6124,7 +6124,7 @@ test("provider files reject stale source writes across concurrent sessions and r
   };
   await pageA.route("**/api/ui/v1/feed-providers/ghost-bind/listing*", injectVanishedWhileOpen);
 
-  await pageA.goto(core.adminUrl + "/providers/ghost-bind/files");
+  await pageA.goto(core.adminUrl + "/feed-providers/ghost-bind/files");
   await pageA.getByRole("checkbox", { name: "Select dir/vanish.txt" }).waitFor();
   await pageA.getByRole("checkbox", { name: "Select dir/keep.txt" }).click();
   await pageA.getByRole("checkbox", { name: "Select dir/vanish.txt" }).click();

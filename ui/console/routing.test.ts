@@ -88,6 +88,21 @@ describe("console routes, links, and icon registry", () => {
       search: "edge offline",
     });
 
+    // An address has the page's own name, not the short one in code.
+    for (const [page, path] of [
+      ["providers", "/feed-providers"],
+      ["lookups", "/lookup-providers"],
+      ["groups", "/upstream-groups"],
+      ["zones", "/forward-zones"],
+      ["stores", "/trust-stores"],
+      ["queues", "/sqs-queues"],
+      ["ca", "/lan-ca"],
+      ["health", "/status"],
+    ] as const) {
+      expect(livePathOf({ page, search: "" })).toBe(path);
+      expect(readLiveRoute({ pathname: path, search: "" }).page).toBe(page);
+      expect(readLiveRoute({ pathname: `/${page}`, search: "" }).notFound).toBe(`/${page}`);
+    }
     for (const key of Object.keys(pages) as (keyof typeof pages)[]) {
       const standaloneField = key === "admin" || key === "ca";
       const built = livePathOf(
@@ -149,21 +164,23 @@ describe("console routes, links, and icon registry", () => {
     expect(LIVE_CREATE_PAGES.has("profiles")).toBe(true);
     expect(LIVE_CREATE_PAGES.has("unifi")).toBe(true);
     for (const page of LIVE_CREATE_PAGES) {
-      expect(livePathOf({ page, id: CREATE_ID, search: "" }), page).toBe(`/new/${page}`);
-      expect(readLiveRoute({ pathname: `/new/${page}`, search: "" }), page).toEqual({
+      const list = livePathOf({ page, search: "" });
+      const create = page === "unifi" ? "/new/gateway" : `/new${list}`;
+      expect(livePathOf({ page, id: CREATE_ID, search: "" }), page).toBe(create);
+      expect(readLiveRoute({ pathname: create, search: "" }), page).toEqual({
         page,
         id: CREATE_ID,
         tab: undefined,
         search: "",
       });
-      expect(livePathOf({ page, id: "new", search: "" }), page).toBe(`/${page}/new`);
-      expect(readLiveRoute({ pathname: `/${page}/new`, search: "" }), page).toEqual({
+      expect(livePathOf({ page, id: "new", search: "" }), page).toBe(`${list}/new`);
+      expect(readLiveRoute({ pathname: `${list}/new`, search: "" }), page).toEqual({
         page,
         id: "new",
         tab: undefined,
         search: "",
       });
-      expect(readLiveRoute({ pathname: `/${page}/new/settings`, search: "" }), page).toEqual({
+      expect(readLiveRoute({ pathname: `${list}/new/settings`, search: "" }), page).toEqual({
         page,
         id: "new",
         tab: "Settings",
@@ -172,7 +189,7 @@ describe("console routes, links, and icon registry", () => {
       if (TIME_SCOPED_PAGES.has(page)) {
         const range = presetRange(6, Date.parse("2026-12-19T12:00:00.000Z"));
         const builtCreate = livePathOf({ page, id: CREATE_ID, search: "", range });
-        expect(builtCreate, page).toBe(`/new/${page}?window=6h`);
+        expect(builtCreate, page).toBe(`${create}?window=6h`);
         const createUrl = new URL(builtCreate, "https://picket.test");
         const parsedCreate = readLiveRoute({ pathname: createUrl.pathname, search: createUrl.search });
         expect(parsedCreate.page, page).toBe(page);
@@ -189,7 +206,7 @@ describe("console routes, links, and icon registry", () => {
     });
     for (const edgeId of ["core", "edges", "e-home"]) {
       const built = livePathOf({ page: "diagnostics", id: diagEdgeRouteId(edgeId), search: "" });
-      expect(built).toBe(`/diagnostics/edges/${edgeId}`);
+      expect(built).toBe(`/diagnostics/gateways/${edgeId}`);
       const parsed = readLiveRoute({ pathname: built, search: "" });
       expect(parsed.page).toBe("diagnostics");
       expect(parsed.id).toBe(diagEdgeRouteId(edgeId));
@@ -200,7 +217,7 @@ describe("console routes, links, and icon registry", () => {
       id: "e-home",
     });
     expect(decodeSegment("%E0")).toBe("%E0");
-    expect(readLiveRoute({ pathname: "/diagnostics/edges/%E0", search: "" }).id).toBe(diagEdgeRouteId("%E0"));
+    expect(readLiveRoute({ pathname: "/diagnostics/gateways/%E0", search: "" }).id).toBe(diagEdgeRouteId("%E0"));
 
     for (const badCreate of ["/new/profiles/extra", "/new/profiles//extra", "/new/alerts", "/new"]) {
       const parsed = readLiveRoute({ pathname: badCreate, search: "" });

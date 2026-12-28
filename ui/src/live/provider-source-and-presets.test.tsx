@@ -138,7 +138,7 @@ describe("HTTP auth schemes, MISP filters, gateway-only proxies, and required fi
       { path: "/bundles", body: { items: [] } },
     ]);
 
-    renderLive("/providers/http-auth/settings");
+    renderLive("/feed-providers/http-auth/settings");
 
     // Existing Bearer scheme is visible and never exposes ${secret:...}.
     expect(await screen.findByRole("combobox", { name: "Authorization scheme" })).toHaveTextContent("Bearer");
@@ -229,7 +229,7 @@ describe("HTTP auth schemes, MISP filters, gateway-only proxies, and required fi
       { path: "/bundles", body: { items: [] } },
     ]);
 
-    const { unmount } = renderLive("/providers/misp-1/settings");
+    const { unmount } = renderLive("/feed-providers/misp-1/settings");
 
     // Defaults: all 8 types checked, IDS-only ON, Published-only OFF.
     const typesGroup = await screen.findByRole("group", { name: "MISP attribute types" });
@@ -260,7 +260,7 @@ describe("HTTP auth schemes, MISP filters, gateway-only proxies, and required fi
 
     // Reload verifies persisted MISP filters.
     unmount();
-    renderLive("/providers/misp-1/settings");
+    renderLive("/feed-providers/misp-1/settings");
     const reloadedGroup = await screen.findByRole("group", { name: "MISP attribute types" });
     expect(within(reloadedGroup).getByLabelText<HTMLInputElement>("domain").checked).toBe(true);
     expect(within(reloadedGroup).getByLabelText<HTMLInputElement>("ip-dst").checked).toBe(true);
@@ -326,7 +326,7 @@ describe("HTTP auth schemes, MISP filters, gateway-only proxies, and required fi
       { path: "/bundles", body: { items: [] } },
     ]);
 
-    renderLive("/providers/proxy-prov/settings");
+    renderLive("/feed-providers/proxy-prov/settings");
 
     // Unavailable saved gateway-only proxy stays identifiable and explains Core reachability.
     expect(await screen.findByText(/Core must be able to reach this proxy\. Choose a Core-reachable proxy/)).toBeInTheDocument();
@@ -469,7 +469,7 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     ]);
 
     // 1) Providers page: restore installed preset + inspect pending attachment reason + shared preset 409 conflict.
-    const { unmount } = renderLive("/providers");
+    const { unmount } = renderLive("/feed-providers");
     fireEvent.click(await screen.findByRole("button", { name: "Install preset" }));
     const dialog = await screen.findByRole("dialog", { name: "Install feed preset" });
 
@@ -533,7 +533,7 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     });
     const { api } = mock;
 
-    const { unmount } = renderLive("/providers/hagezi/settings");
+    const { unmount } = renderLive("/feed-providers/hagezi/settings");
 
     // 1) preset_problem + inherited vs overridden labels shown from Core's resolved view.
     expect(await screen.findByText("Preset problem")).toBeInTheDocument();
@@ -580,7 +580,7 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     expect(mock.stored().trigger).toEqual({ kind: "dynamic", min_interval: "15m" });
 
     unmount();
-    renderLive("/providers/hagezi/settings");
+    renderLive("/feed-providers/hagezi/settings");
     expect(await screen.findByLabelText<HTMLInputElement>("Repository owner")).toHaveValue("hagezi");
     expect(screen.getByLabelText<HTMLInputElement>("Repository name")).toHaveValue("dns-blocklists");
     expect(screen.queryByText(/Using preset/)).toBeNull();
@@ -605,7 +605,7 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
       }),
     });
 
-    renderLive("/providers/misp-preset/settings");
+    renderLive("/feed-providers/misp-preset/settings");
 
     // Core defaults are labelled "Picket default", NOT "Preset".
     expect(await screen.findByRole("group", { name: "IDS-flagged attributes only · Picket default" })).toBeInTheDocument();
@@ -681,7 +681,7 @@ describe("detach warnings for Core's missing-secret placeholders (#1511)", () =>
     const mock = mockHagezi(() => ({
       items: [placeholderSecret("moved-token"), makeSecret({ name: "other-secret" })],
     }));
-    renderLive("/providers/hagezi/settings");
+    renderLive("/feed-providers/hagezi/settings");
     expect(await screen.findByRole("group", { name: "Repository owner · Preset" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
@@ -695,7 +695,7 @@ describe("detach warnings for Core's missing-secret placeholders (#1511)", () =>
 
   it("says a placeholder's source is unavailable instead of calling the secret missing", async () => {
     const mock = mockHagezi(() => ({ items: [placeholderSecret("moved-token", true)] }));
-    renderLive("/providers/hagezi/settings");
+    renderLive("/feed-providers/hagezi/settings");
     expect(await screen.findByRole("group", { name: "Repository owner · Preset" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
@@ -709,7 +709,7 @@ describe("detach warnings for Core's missing-secret placeholders (#1511)", () =>
 
   it("gives no missing-secret warning when the secrets read fails", async () => {
     const mock = mockHagezi(() => reply(503, { error: { code: "unavailable", message: "secrets list unavailable" } }));
-    const { qc } = renderLive("/providers/hagezi/settings");
+    const { qc } = renderLive("/feed-providers/hagezi/settings");
     expect(await screen.findByRole("group", { name: "Repository owner · Preset" })).toBeInTheDocument();
     await waitFor(() => expect(qc.getQueryState(qk.secrets)?.status).toBe("error"));
 
@@ -746,7 +746,7 @@ describe("detaching after a reset to the preset shows what it saves (#1506)", ()
     const { api } = mock;
     const puts = () => api.calls.filter((c) => c.method === "PUT");
 
-    const { unmount } = renderLive("/providers/hagezi/settings");
+    const { unmount } = renderLive("/feed-providers/hagezi/settings");
     const repoFieldset = await screen.findByRole("group", { name: "Repository name · Overridden" });
     expect(within(repoFieldset).getByLabelText<HTMLInputElement>("Repository name").value).toBe("custom-fork");
 
@@ -779,7 +779,7 @@ describe("detaching after a reset to the preset shows what it saves (#1506)", ()
     expect(mock.stored().config).toEqual({ owner: "hagezi", repo: "dns-blocklists", branch: "main" });
 
     unmount();
-    renderLive("/providers/hagezi/settings");
+    renderLive("/feed-providers/hagezi/settings");
     expect(await screen.findByLabelText<HTMLInputElement>("Repository name")).toHaveValue("dns-blocklists");
     expect(screen.queryByText(/Using preset/)).toBeNull();
   });
@@ -831,7 +831,7 @@ describe("detaching after a reset to the preset shows what it saves (#1506)", ()
     const puts = () => api.calls.filter((c) => c.method === "PUT");
     const headerValue = (n: number) => screen.getByLabelText<HTMLInputElement>(`Header ${n} value`).value;
 
-    const { unmount } = renderLive("/providers/preset-lists/settings");
+    const { unmount } = renderLive("/feed-providers/preset-lists/settings");
     expect(await screen.findByText("Headers · Overridden")).toBeInTheDocument();
     expect(headerValue(2)).toBe("custom-agent");
     expect(headerValue(3)).toBe("no-cache");
@@ -872,7 +872,7 @@ describe("detaching after a reset to the preset shows what it saves (#1506)", ()
     });
 
     unmount();
-    renderLive("/providers/preset-lists/settings");
+    renderLive("/feed-providers/preset-lists/settings");
     expect(await screen.findByLabelText<HTMLInputElement>("Header 1 value")).toHaveValue("text/csv");
     expect(headerValue(2)).toBe("picket-preset");
     expect(screen.queryByLabelText("Header 3 value")).toBeNull();
@@ -913,7 +913,7 @@ describe("detaching after a reset to the preset shows what it saves (#1506)", ()
       }),
     );
 
-    renderLive("/providers/preset-lists/settings");
+    renderLive("/feed-providers/preset-lists/settings");
     fireEvent.click(await screen.findByRole("button", { name: "Detach from preset" }));
     fireEvent.click(await screen.findByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Provider saved")).toBeInTheDocument();
@@ -964,7 +964,7 @@ describe("detaching after a reset to the preset shows what it saves (#1506)", ()
     const puts = () => api.calls.filter((c) => c.method === "PUT");
     const score = () => screen.getByRole<HTMLInputElement>("spinbutton", { name: /^Minimum risk score/ }).value;
 
-    renderLive("/providers/am/settings");
+    renderLive("/feed-providers/am/settings");
     expect(await screen.findByText("Preset problem")).toBeInTheDocument();
     const scoreGroup = screen.getByRole("group", { name: /^Minimum risk score .* · Overridden$/ });
     expect(score()).toBe("9");
@@ -1036,7 +1036,7 @@ describe("detaching a provider whose preset is missing keeps a pending schedule 
   it("drops the schedule to Core's default on save after reset then detach, and cancels cleanly", async () => {
     const mock = mockMissingPresetProvider();
 
-    const { unmount } = renderLive("/providers/am/settings");
+    const { unmount } = renderLive("/feed-providers/am/settings");
     expect(await screen.findByText("Preset problem")).toBeInTheDocument();
     expect(interval()).toBe("1h");
 
@@ -1068,7 +1068,7 @@ describe("detaching a provider whose preset is missing keeps a pending schedule 
     expect(body.config).toEqual({ min_risk_score: 9 });
 
     unmount();
-    renderLive("/providers/am/settings");
+    renderLive("/feed-providers/am/settings");
     expect(await screen.findByLabelText<HTMLInputElement>("Minimum interval")).toHaveValue("15m");
     expect(score()).toBe("9");
     expect(screen.queryByText("Schedule reset pending")).toBeNull();
@@ -1078,7 +1078,7 @@ describe("detaching a provider whose preset is missing keeps a pending schedule 
   it("keeps the schedule override when detached without a reset", async () => {
     const mock = mockMissingPresetProvider();
 
-    const { unmount } = renderLive("/providers/am/settings");
+    const { unmount } = renderLive("/feed-providers/am/settings");
     expect(await screen.findByText("Preset problem")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Detach from preset" }));
     expect(await screen.findByText("Detaching from preset am-preset")).toBeInTheDocument();
@@ -1093,7 +1093,7 @@ describe("detaching a provider whose preset is missing keeps a pending schedule 
     expect(body.config).toEqual({ min_risk_score: 9 });
 
     unmount();
-    renderLive("/providers/am/settings");
+    renderLive("/feed-providers/am/settings");
     expect(await screen.findByLabelText<HTMLInputElement>("Minimum interval")).toHaveValue("1h");
     expect(score()).toBe("9");
   });

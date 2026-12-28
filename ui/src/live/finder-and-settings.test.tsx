@@ -661,7 +661,7 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
     unknownField.unmount();
 
     // Deep link to /ca/permitted-zones focuses Permitted zones once loaded.
-    const caView = renderLive("/ca/permitted-zones");
+    const caView = renderLive("/lan-ca/permitted-zones");
     const zonesInput = await screen.findByLabelText("Permitted zones");
     await waitFor(() => expect(zonesInput).toHaveFocus());
     caView.unmount();
@@ -1112,13 +1112,13 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
     expect(await within(popup).findByText("URL template · Lookup providers")).toBeInTheDocument();
     expect(within(popup).getByRole("link", { name: /Intel HTTP/i })).toHaveAttribute(
       "href",
-      "/lookups/http-intel/settings/url-template",
+      "/lookup-providers/http-intel/settings/url-template",
     );
     fireEvent.keyDown(finderInput, { key: "Enter" });
 
     const urlField = await screen.findByLabelText("URL template");
     await waitFor(() => expect(urlField).toHaveFocus());
-    expect(window.location.pathname).toBe("/lookups/http-intel/settings/url-template");
+    expect(window.location.pathname).toBe("/lookup-providers/http-intel/settings/url-template");
 
     // Browser Back returns to the previous page cleanly.
     act(() => {
@@ -1130,11 +1130,11 @@ describe("live setting navigation, focus, collapsed sections, drafts, deep links
     unmount();
 
     // 3. Direct deep link to a module-mismatched or disabled self-test setting announces unavailability after loading.
-    const badModuleLink = renderLive("/lookups/dns-bare/settings/url-template");
+    const badModuleLink = renderLive("/lookup-providers/dns-bare/settings/url-template");
     expect(await screen.findByText("This setting is unavailable for the current configuration.")).toBeInTheDocument();
     badModuleLink.unmount();
 
-    const disabledSelfTestLink = renderLive("/lookups/dns-bare/settings/test-domain");
+    const disabledSelfTestLink = renderLive("/lookup-providers/dns-bare/settings/test-domain");
     expect(await screen.findByText("This setting is unavailable for the current configuration.")).toBeInTheDocument();
     disabledSelfTestLink.unmount();
   });
@@ -1176,26 +1176,26 @@ describe("live Finder resource names and page aliases", () => {
     fireEvent.keyDown(result("/profiles/p1")!, { key: "ArrowUp" });
     expect(input).toHaveFocus();
     search("First resolver");
-    await waitFor(() => expect(result("/zones/z1")).toHaveTextContent("sub[.]unsafe[.]test"));
-    expect(result("/groups/g1")).toHaveTextContent("First resolver");
+    await waitFor(() => expect(result("/forward-zones/z1")).toHaveTextContent("sub[.]unsafe[.]test"));
+    expect(result("/upstream-groups/g1")).toHaveTextContent("First resolver");
     qc.setQueryData(qk.config("profiles"), [{ ...profile, dns_name: "second-label" }]);
     qc.setQueryData(qk.config("upstream-groups"), [{ ...group, name: "Second resolver" }]);
-    await waitFor(() => expect(result("/zones/z1")).toBeNull());
-    expect(result("/groups/g1")).toBeNull();
+    await waitFor(() => expect(result("/forward-zones/z1")).toBeNull());
+    expect(result("/upstream-groups/g1")).toBeNull();
     search("first-label");
     expect(result("/profiles/p1")).toBeNull();
     search("10.1.0.1/24");
     expect(result("/networks/north%3Ashared")).toHaveTextContent("Office");
     expect(result("/networks/south%3Ashared")).toBeNull();
     search("g1");
-    expect(result("/zones/z1")).toHaveTextContent("sub[.]unsafe[.]test");
+    expect(result("/forward-zones/z1")).toHaveTextContent("sub[.]unsafe[.]test");
     search("sub[.]unsafe[.]test");
-    expect(result("/zones/z1")).toHaveTextContent("sub[.]unsafe[.]test");
+    expect(result("/forward-zones/z1")).toHaveTextContent("sub[.]unsafe[.]test");
     expect(result("/queries?qname=sub.unsafe.test")).toHaveTextContent("sub[.]unsafe[.]test");
 
     for (const [query, href] of [
       ["SECOND-LABEL", "/profiles/p1"],
-      ["Second resolver", "/zones/z1"],
+      ["Second resolver", "/forward-zones/z1"],
       ["FD00:2::1/64", "/networks/south%3Ashared"],
       ["Browser extension", "/browser"],
       ["Browser lists", "/browser"],

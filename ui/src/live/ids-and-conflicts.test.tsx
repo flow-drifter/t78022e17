@@ -180,7 +180,7 @@ describe("stable hidden identifiers for new manual feeds, feed providers and bun
     ]);
 
     // 1. Feed provider with non-Latin name + retry preserves ID.
-    const pView = renderLive("/providers");
+    const pView = renderLive("/feed-providers");
     fireEvent.click(await screen.findByRole("button", { name: "New provider" }));
     expect(screen.getByRole("button", { name: "Create provider" })).toBeDisabled();
     fireEvent.change(screen.getByPlaceholderText("My feed source"), { target: { value: "外部ソース" } });
@@ -196,7 +196,7 @@ describe("stable hidden identifiers for new manual feeds, feed providers and bun
     const provId = (providerPosts[0]?.body as { id: string }).id;
     expect(provId).toMatch(UUID_V4_RE);
     expect((providerPosts[1]?.body as { id: string }).id).toBe(provId);
-    expect(window.location.pathname).toBe(`/providers/${provId}`);
+    expect(window.location.pathname).toBe(`/feed-providers/${provId}`);
     pView.unmount();
 
     // 2. Bundle with non-Latin name + retry preserves ID + colliding slug gets fresh ID.
@@ -515,7 +515,7 @@ describe("concurrent feed and feed provider settings conflict protection (#1303)
     });
     const api = mockApi(server.routes);
 
-    renderLive("/providers/lists/settings");
+    renderLive("/feed-providers/lists/settings");
     expect(await screen.findByLabelText("Download URL")).toHaveValue("https://lists.example/a.txt");
 
     // 1. Disjoint edits: Writer A switches Authorization secret to tok-b while Writer B renames provider.

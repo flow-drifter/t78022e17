@@ -643,7 +643,7 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
 
     const { qc } = renderLive("/settings");
     // The audit’s results are not settings: they are on System status.
-    expect(await screen.findByRole("link", { name: "View results" })).toHaveAttribute("href", "/health");
+    expect(await screen.findByRole("link", { name: "View results" })).toHaveAttribute("href", "/status");
 
     // Enable cross-check and configure all 5 sub-options.
     const ccToggle = screen.getByRole("switch", { name: "Cross-check unsigned answers" });

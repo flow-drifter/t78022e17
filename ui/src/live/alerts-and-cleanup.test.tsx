@@ -696,7 +696,7 @@ describe("lookup alerts, recovery actions, and provider attribution (#1189)", ()
     expect(screen.getByText(/upstream returned.*unexpected score/)).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Current live self-test status" })).toBeInTheDocument();
     expect(screen.getByText("recovered")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Quad9 Intel.*Lookup provider/i })).toHaveAttribute("href", "/lookups/prov-live");
+    expect(screen.getByRole("link", { name: /Quad9 Intel.*Lookup provider/i })).toHaveAttribute("href", "/lookup-providers/prov-live");
 
     // Flush requires confirmation dialog before POSTing.
     fireEvent.click(screen.getByRole("button", { name: "Flush cached verdicts" }));
@@ -756,7 +756,7 @@ describe("lookup alerts, recovery actions, and provider attribution (#1189)", ()
     const view3 = renderLive("/alerts/603");
     expect(await screen.findByRole("link", { name: /Quad9 Intel.*Lookup provider/i })).toHaveAttribute(
       "href",
-      "/lookups/prov-live",
+      "/lookup-providers/prov-live",
     );
     const resolvedFlushBtn = screen.getByRole("button", { name: "Flush cached verdicts" });
     expect(resolvedFlushBtn).not.toHaveAttribute("aria-disabled", "true");
@@ -898,7 +898,7 @@ describe("lookup alerts, recovery actions, and provider attribution (#1189)", ()
     expect(screen.getByText("Home gateway, Branch gateway")).toBeInTheDocument();
     expect(await screen.findByRole("heading", { name: "Current live sender status" })).toBeInTheDocument();
     expect(screen.getByText(/3 auth errors/i)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Threat API.*Lookup provider/i })).toHaveAttribute("href", "/lookups/prov-http");
+    expect(screen.getByRole("link", { name: /Threat API.*Lookup provider/i })).toHaveAttribute("href", "/lookup-providers/prov-http");
     v1.unmount();
 
     // 2. lookup_provider_down with refused_on_core and refused_on_edges
@@ -1076,7 +1076,7 @@ describe("lookup alerts, recovery actions, and provider attribution (#1189)", ()
     );
     const v1 = renderLive("/alerts/620");
     expect(await screen.findByRole("heading", { name: "Lookup provider verdicts" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Provider Alpha.*Lookup provider/i })).toHaveAttribute("href", "/lookups/prov-a");
+    expect(screen.getByRole("link", { name: /Provider Alpha.*Lookup provider/i })).toHaveAttribute("href", "/lookup-providers/prov-a");
     expect(screen.getByText("Live lookup")).toBeInTheDocument();
     expect(screen.getByText("Cached verdict")).toBeInTheDocument();
     expect(screen.getByText(/Deleted lookup provider \(prov-deleted\)/i)).toBeInTheDocument();
@@ -1088,7 +1088,7 @@ describe("lookup alerts, recovery actions, and provider attribution (#1189)", ()
     expect(await within(evidencePanel).findByText("Lookup verdicts (2)")).toBeInTheDocument();
     const alphaEvidenceLinks = within(evidencePanel).getAllByRole("link", { name: "Provider Alpha" });
     expect(alphaEvidenceLinks.length).toBeGreaterThanOrEqual(2);
-    expect(alphaEvidenceLinks[0]).toHaveAttribute("href", "/lookups/prov-a");
+    expect(alphaEvidenceLinks[0]).toHaveAttribute("href", "/lookup-providers/prov-a");
     expect(within(evidencePanel).getByText(/score 9\.5/i)).toBeInTheDocument();
     expect(within(evidencePanel).getByText(/timed out, retry/i)).toBeInTheDocument();
     expect(within(evidencePanel).getByText(/prov-deleted/i)).toBeInTheDocument();
@@ -1128,7 +1128,7 @@ describe("lookup alerts, recovery actions, and provider attribution (#1189)", ()
     );
     const v2 = renderLive("/alerts/621");
     expect(await screen.findByRole("heading", { name: "Lookup provider attribution" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Provider Alpha.*Lookup provider/i })).toHaveAttribute("href", "/lookups/prov-a");
+    expect(screen.getByRole("link", { name: /Provider Alpha.*Lookup provider/i })).toHaveAttribute("href", "/lookup-providers/prov-a");
     expect(screen.getByText("after-answer block verdict")).toBeInTheDocument();
     expect(screen.getByText("Matching answers")).toBeInTheDocument();
     expect(screen.getByText("3")).toBeInTheDocument();

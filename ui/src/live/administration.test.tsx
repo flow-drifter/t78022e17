@@ -354,7 +354,7 @@ describe("Access, advertised addresses, bind addresses, plain-HTTP port, and res
 
     // Identity guidance links directly to Advertised addresses when edge_api URL is absent.
     const guidanceLink = screen.getByRole("link", { name: "Advertised addresses" });
-    expect(guidanceLink.getAttribute("href")).toBe("/admin/Advertised%20addresses");
+    expect(guidanceLink.getAttribute("href")).toBe("/admin/advertised-addresses");
 
     // Rejects unspecified/multicast/broadcast web.addresses locally.
     fireEvent.change(addrInput, { target: { value: "::ffff:0.0.0.0" } });

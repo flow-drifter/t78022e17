@@ -267,14 +267,14 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
       { method: "GET", path: "/allow-grants", body: { items: [], next_cursor: null } },
     ]);
 
-    // 1. Direct reload of gateway "core" with process=helper hits /diagnostics/edges/core, not /diagnostics/core.
-    const view1 = renderLive("/diagnostics/edges/core?process=helper");
+    // 1. Direct reload of gateway "core" with process=helper hits /diagnostics/gateways/core, not /diagnostics/core.
+    const view1 = renderLive("/diagnostics/gateways/core?process=helper");
     expect(await screen.findByText("gateway core (helper) line")).toBeInTheDocument();
     expect(screen.getByRole("combobox", { name: "Log source" })).toHaveTextContent("Core Gateway");
     expect(await listChoiceOptions("Log source")).toEqual(["Picket Core", "Core Gateway"]);
     expect(screen.getByRole("combobox", { name: "Gateway process" })).toHaveTextContent("Helper");
 
-    // Exporting gateway "core" hits /diagnostics/edges/core/export with process=helper.
+    // Exporting gateway "core" hits /diagnostics/gateways/core/export with process=helper.
     fireEvent.click(screen.getByRole("button", { name: "Download logs" }));
     await waitFor(() => expect(downloadSpy).toHaveBeenCalledTimes(1));
     expect(downloadSpy.mock.calls[0]?.[0]).toBe("/diagnostics/edges/core/export");
@@ -287,12 +287,12 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     expect(window.location.search).toBe("");
     expect(screen.queryByRole("combobox", { name: "Gateway process" })).not.toBeInTheDocument();
 
-    // Browser Back pops the history entry pushed by the picker and restores /diagnostics/edges/core?process=helper.
+    // Browser Back pops the history entry pushed by the picker and restores /diagnostics/gateways/core?process=helper.
     act(() => {
       window.history.back();
     });
     expect(await screen.findByText("gateway core (helper) line")).toBeInTheDocument();
-    expect(window.location.pathname).toBe("/diagnostics/edges/core");
+    expect(window.location.pathname).toBe("/diagnostics/gateways/core");
     expect(window.location.search).toBe("?process=helper");
     expect(screen.getByRole("combobox", { name: "Log source" })).toHaveTextContent("Core Gateway");
     view1.unmount();
@@ -303,16 +303,16 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     await waitFor(() => expect(window.location.search).toBe(""));
     view2.unmount();
 
-    // 3. Gateway inspector links for gateway "core" point to /diagnostics/edges/core.
+    // 3. Gateway inspector links for gateway "core" point to /diagnostics/gateways/core.
     const view3 = renderLive("/unifi/core");
     const openGwLogs = await screen.findByRole("link", { name: /Open gateway logs/i });
-    expect(openGwLogs).toHaveAttribute("href", "/diagnostics/edges/core");
+    expect(openGwLogs).toHaveAttribute("href", "/diagnostics/gateways/core");
     view3.unmount();
 
-    // 4. Alert inspector links for gateway "core" point to /diagnostics/edges/core.
+    // 4. Alert inspector links for gateway "core" point to /diagnostics/gateways/core.
     const view4 = renderLive("/alerts/42");
     const alertGwLogs = await screen.findByRole("link", { name: /Gateway logs · Core Gateway/i });
-    expect(alertGwLogs).toHaveAttribute("href", "/diagnostics/edges/core");
+    expect(alertGwLogs).toHaveAttribute("href", "/diagnostics/gateways/core");
     view4.unmount();
 
     // 5. Unassigned client inspector restores link to filtered Core logs.
@@ -363,8 +363,8 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
       },
     ]);
 
-    // 1. Confirmed missing gateway disables Download, never calls /diagnostics/edges/missing-gw, and omits Open gateway.
-    const v1 = renderLive("/diagnostics/edges/missing-gw");
+    // 1. Confirmed missing gateway disables Download, never calls /diagnostics/gateways/missing-gw, and omits Open gateway.
+    const v1 = renderLive("/diagnostics/gateways/missing-gw");
     expect(await screen.findByText("Gateway not found")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Download logs" })).toBeDisabled();
     expect(screen.queryByRole("link", { name: "Open gateway" })).not.toBeInTheDocument();
@@ -373,7 +373,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     v1.unmount();
 
     // 2. Offline gateway links back to /unifi/e-off, disables Download, and recovers on reconnect.
-    const v2 = renderLive("/diagnostics/edges/e-off");
+    const v2 = renderLive("/diagnostics/gateways/e-off");
     expect(await screen.findByText("Source unavailable")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Open gateway" })).toHaveAttribute("href", "/unifi/e-off");
     expect(screen.getByRole("button", { name: "Download logs" })).toBeDisabled();
@@ -385,7 +385,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
 
     // 3. Failed source discovery still attempts direct stream read and reflects stream availability.
     sourcesFail = true;
-    const v3 = renderLive("/diagnostics/edges/e-flaky");
+    const v3 = renderLive("/diagnostics/gateways/e-flaky");
     expect(await screen.findByText("Could not load diagnostic sources")).toBeInTheDocument();
     expect(await screen.findByText("direct stream ok")).toBeInTheDocument();
     expect(screen.getByLabelText("Selected diagnostic scope")).toHaveTextContent(/Available/i);
@@ -394,7 +394,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     // 4. Switching away from a 503-offline gateway to Core clears Unavailable cleanly.
     sourcesFail = false;
     failStream = true;
-    renderLive("/diagnostics/edges/e-flaky");
+    renderLive("/diagnostics/gateways/e-flaky");
     expect(await screen.findByText("Source unavailable")).toBeInTheDocument();
     expect(screen.getByLabelText("Selected diagnostic scope")).toHaveTextContent(/Unavailable/i);
     await chooseOption("Log source", "Picket Core");
@@ -418,7 +418,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
       { method: "GET", path: "/diagnostics/sources", body: [coreSource(), edgeSource("e-home", "Home gateway")] },
       { method: "GET", path: "/diagnostics/edges/e-home", body: { items: [diagRow("r1", "2026-12-19T11:55:00Z", "newest row")], next_cursor: null, gaps: [] } },
     ]);
-    renderLive(`/diagnostics/edges/e-home?${search}`);
+    renderLive(`/diagnostics/gateways/e-home?${search}`);
     expect(await screen.findByText("newest row")).toBeInTheDocument();
     const { query } = api.calls.find((c) => c.path === "/diagnostics/edges/e-home")!;
     // The clock runs on from noon while the page loads: whole minutes are exact enough.
@@ -493,7 +493,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
       },
     ]);
 
-    renderLive("/diagnostics/edges/e-home?window=1h");
+    renderLive("/diagnostics/gateways/e-home?window=1h");
     expect(await screen.findByText("page 1 newest row")).toBeInTheDocument();
 
     // Load page 2 (adds r2 and "dropped" gap, with cursor p3).
@@ -666,7 +666,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
 
     // 3. Transient 503 busy is distinct from Source unavailable, keeps Available badge + Download, and recovers on Retry.
     busy = true;
-    renderLive("/diagnostics/edges/e-home");
+    renderLive("/diagnostics/gateways/e-home");
     expect(await screen.findByText("Gateway diagnostics busy")).toBeInTheDocument();
     expect(screen.queryByText("Source unavailable")).not.toBeInTheDocument();
     expect(screen.getByLabelText("Selected diagnostic scope")).toHaveTextContent(/Home gateway.*Available/i);
@@ -723,7 +723,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
         },
       ]);
 
-      const view = renderLive("/diagnostics/edges/e-home");
+      const view = renderLive("/diagnostics/gateways/e-home");
       expect(await screen.findByText("newest entry")).toBeInTheDocument();
       expect(screen.getByText("Retention expiry")).toBeInTheDocument();
 
@@ -821,7 +821,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
         },
       ]);
 
-      const view = renderLive("/diagnostics/edges/e-home");
+      const view = renderLive("/diagnostics/gateways/e-home");
       const listState = () =>
         view.qc
           .getQueryCache()
@@ -1002,7 +1002,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     ]);
 
     // 1. Normal journal logging (no SSD configured, 0 lost) shows calm inline text with NO warning banner.
-    renderLive("/diagnostics/edges/e-normal");
+    renderLive("/diagnostics/gateways/e-normal");
     await waitFor(() =>
       expect(screen.getByLabelText("Selected diagnostic scope")).toHaveTextContent(
         /In the system journal: no SSD is configured/i,

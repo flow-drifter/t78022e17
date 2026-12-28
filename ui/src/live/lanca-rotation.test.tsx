@@ -188,7 +188,7 @@ function mockRotationCycle(
   ]);
 }
 
-function renderLive(path = "/ca") {
+function renderLive(path = "/lan-ca") {
   window.history.replaceState(null, "", path);
   const qc = makeQueryClient({ retry: false });
   return { qc, ...render(<LiveApp queryClient={qc} />) };
@@ -272,7 +272,7 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
     const auth = expirableSession();
     mockRotationCycle({ routes: auth.routes });
 
-    renderLive("/ca");
+    renderLive("/lan-ca");
     await screen.findByText(ROOT_1.fp);
     fireEvent.click(screen.getByRole("button", { name: "Rotate root" }));
     fireEvent.click(await screen.findByRole("button", { name: "Replace root" }));
@@ -310,7 +310,7 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
       },
     });
 
-    renderLive("/ca");
+    renderLive("/lan-ca");
     await screen.findByText(ROOT_1.fp);
     fireEvent.click(screen.getByRole("button", { name: "Rotate root" }));
     fireEvent.click(await screen.findByRole("button", { name: "Replace root" }));
@@ -351,7 +351,7 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
     ] as const) {
       mockRotationCycle({ tls });
 
-      const { unmount } = renderLive("/ca");
+      const { unmount } = renderLive("/lan-ca");
       await screen.findByText(ROOT_1.fp);
       fireEvent.click(screen.getByRole("button", { name: "Rotate root" }));
       expect(await screen.findByText(expectedReview)).toBeInTheDocument();
@@ -365,7 +365,7 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
     const ws = installMockWebSocket();
     mockRotationCycle();
 
-    renderLive("/ca");
+    renderLive("/lan-ca");
     await screen.findByText(ROOT_1.fp);
 
     // Local rotation sends its own lanca WS event -> should NOT warn "replaced in another session".
@@ -439,7 +439,7 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
       },
     ]);
 
-    renderLive("/ca");
+    renderLive("/lan-ca");
     const zonesInput = await screen.findByLabelText("Permitted zones");
     expect((zonesInput as HTMLInputElement).value).toBe("home.arpa, corp.lan");
 
@@ -484,7 +484,7 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
       },
     ]);
 
-    renderLive("/ca");
+    renderLive("/lan-ca");
     const zonesInput = await screen.findByLabelText("Permitted zones");
     // Narrow to single-label zone "lan" (zone apex web.names="lan" is valid under "lan"!).
     fireEvent.change(zonesInput, { target: { value: "lan" } });
@@ -509,7 +509,7 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
       view.settings.lanca.zones = zones;
       view.settings.web.names = webNames;
       if (edgeDns !== null) view.settings.edge_dns.name = edgeDns;
-      const { unmount } = renderLive("/ca");
+      const { unmount } = renderLive("/lan-ca");
       const input = await screen.findByLabelText("Permitted zones");
       const problem = (zones: string) => {
         fireEvent.change(input, { target: { value: zones } });
@@ -598,7 +598,7 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
       },
     ]);
 
-    renderLive("/ca");
+    renderLive("/lan-ca");
     const zonesInput = await screen.findByLabelText("Permitted zones");
     fireEvent.change(zonesInput, { target: { value: "corp.lan" } });
     fireEvent.click(screen.getByRole("button", { name: "Review zone rotation" }));
@@ -677,7 +677,7 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
       },
     ]);
 
-    const { qc } = renderLive("/ca");
+    const { qc } = renderLive("/lan-ca");
     await screen.findByText(ROOT_1.fp);
 
     fireEvent.click(screen.getByRole("button", { name: "Rotate root" }));
@@ -760,7 +760,7 @@ describe("live LAN CA root rotation guards, zone order consistency, and conflict
         },
       ]);
 
-      const { unmount } = renderLive("/ca");
+      const { unmount } = renderLive("/lan-ca");
       await screen.findByText(ROOT_1.fp);
       fireEvent.click(screen.getByRole("button", { name: "Rotate root" }));
       expect(await screen.findByText(expectedReview)).toBeInTheDocument();

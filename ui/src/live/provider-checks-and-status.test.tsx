@@ -66,7 +66,7 @@ describe("provider background checks, unread/incomplete status, SQS details, and
       { path: "/sqs-queues", body: { items: [] } },
     ]);
 
-    renderLive("/providers/gh");
+    renderLive("/feed-providers/gh");
 
     expect(await screen.findByText("Check in progress")).toBeInTheDocument();
     expect(within(inspectorPanel()).getByText("Checking")).toBeInTheDocument();
@@ -142,7 +142,7 @@ describe("provider background checks, unread/incomplete status, SQS details, and
       { path: "/sqs-queues", body: { items: [] } },
     ]);
 
-    renderLive("/providers/gh");
+    renderLive("/feed-providers/gh");
     expect(await screen.findByText("Check in progress")).toBeInTheDocument();
 
     // Consecutive poll errors stop after 5 attempts rather than polling forever.
@@ -287,7 +287,7 @@ describe("provider background checks, unread/incomplete status, SQS details, and
     ]);
 
     // 1) List and Overview during failed status reads must not show green Enabled or 0 failures.
-    renderLive("/providers/sqs-prov");
+    renderLive("/feed-providers/sqs-prov");
     const table = await screen.findByRole("table", { name: "Feed providers" });
     await waitFor(() => {
       expect(within(table).getAllByText("Status unavailable").length).toBeGreaterThan(0);
@@ -383,7 +383,7 @@ describe("provider background checks, unread/incomplete status, SQS details, and
         { path: "/trust-stores", body: { items: [] } },
       ]);
 
-      renderLive("/providers/gh");
+      renderLive("/feed-providers/gh");
       fireEvent.click(await screen.findByRole("button", { name: "Check now" }));
       expect(await screen.findByRole("status", { name: "Provider check status" })).toHaveTextContent("Check scheduled");
 
@@ -532,7 +532,7 @@ describe("provider background checks, unread/incomplete status, SQS details, and
       { path: "/sqs-queues", body: { items: [] } },
     ]);
 
-    renderLive("/providers/gh");
+    renderLive("/feed-providers/gh");
 
     const latestBox = await screen.findByLabelText("Latest check");
     expect(within(latestBox).getByText("Successful")).toBeInTheDocument();
