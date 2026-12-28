@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
-use common::edge::{Dirs, dirs, eventually, tuning};
+use common::edge::{Dirs, dirs, eventually};
+use common::real_edge::tuning;
 use jiff::Timestamp;
 use picket_api::logs::Decision;
 use picket_core::config::model::EntityKind;
@@ -378,7 +379,7 @@ async fn blocked(addr: std::net::SocketAddr, name: &str) -> bool {
 
 /// Starts the real edge in `d` against `c` and approves it. Returns it with its id.
 async fn approved(c: &common::Core, d: &Dirs) -> (service::Running, String) {
-    common::edge::start_real(c, &d.config, &d.data, &d.run, tuning(d)).await
+    common::real_edge::start_real(c, &d.config, &d.data, &d.run, tuning(d)).await
 }
 
 /// Bundles end to end (build-and-test.md §5 "Bundles"; bundles.md §7, edge.md §13): core builds
@@ -410,7 +411,7 @@ async fn the_real_edge_activates_a_bundle_and_blocks_a_name() {
         "the edge runs block-common {h1} with its listener up: versions {:?}",
         edge.active().versions
     );
-    let _controller = common::unifi::assign_simulated(&c, &edge, &id, "default").await;
+    let _controller = common::real_edge::assign_simulated(&c, &edge, &id, "default").await;
     let addr = edge.dns.listeners.local_addrs("dns")[0];
     assert!(
         blocked(addr, "blocked.example").await,
@@ -479,7 +480,7 @@ async fn a_moved_network_keeps_its_dns_while_the_edges_config_is_held() {
     let (r, id) = approved(&c, &d).await;
     let edge = Arc::clone(&r.edge);
     assert!(eventually_long(|| async { !edge.dns.listeners.local_addrs("dns").is_empty() }).await);
-    let _controller = common::unifi::assign_simulated(&c, &edge, &id, "default").await;
+    let _controller = common::real_edge::assign_simulated(&c, &edge, &id, "default").await;
     let addr = edge.dns.listeners.local_addrs("dns")[0];
     assert!(eventually_long(|| async { blocked(addr, "blocked.example").await }).await);
 
@@ -561,7 +562,7 @@ async fn dns_goes_on_while_the_consoles_address_changes() {
     let (r, id) = approved(&c, &d).await;
     let edge = Arc::clone(&r.edge);
     assert!(eventually_long(|| async { !edge.dns.listeners.local_addrs("dns").is_empty() }).await);
-    let console = common::unifi::assign_simulated(&c, &edge, &id, "default").await;
+    let console = common::real_edge::assign_simulated(&c, &edge, &id, "default").await;
     let addr = edge.dns.listeners.local_addrs("dns")[0];
     assert!(eventually_long(|| async { blocked(addr, "blocked.example").await }).await);
     let path = format!("/unifi/controllers/{id}");

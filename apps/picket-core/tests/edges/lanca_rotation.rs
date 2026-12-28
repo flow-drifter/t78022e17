@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::edge::{Dirs, FakeEdge, dirs, tuning};
+use common::edge::{Dirs, FakeEdge, dirs};
+use common::real_edge::tuning;
 use futures_util::FutureExt as _;
 use hickory_net::proto::rr::RecordType;
 use jiff::Timestamp;
@@ -79,7 +80,7 @@ where
     common::wait::poll_within(Duration::from_secs(45), f).await
 }
 
-/// [`common::edge::tuning`], with quick listener binds and certificate checks.
+/// [`common::real_edge::tuning`], with quick listener binds and certificate checks.
 fn edge_tuning(d: &Dirs) -> Tuning {
     let mut t = tuning(d);
     t.dns.rebind_every = Duration::from_millis(200);

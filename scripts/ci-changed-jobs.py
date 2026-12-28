@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW = ".github/workflows/ci.yml"
 # They decide whether and when a run starts, not what its jobs do.
 NOT_THE_JOBS = {"name", "on", "concurrency"}
+ASKED = re.compile(r"needs\.changes\.outputs\.(\w+) [!=]= '")
 
 
 def groups(base: dict, head: dict) -> list[str]:
@@ -32,8 +33,9 @@ def groups(base: dict, head: dict) -> list[str]:
         return ["all"]
     reached = set()
     for name in changed:
-        reached.update(re.findall(r"needs\.changes\.outputs\.(\w+) == 'true'", str(new[name].get("if", ""))))
-    return sorted(reached)
+        reached.update(ASKED.findall(str(new[name].get("if", ""))))
+    # `rust_core` and the like only split up the group `rust`; `full` is no group.
+    return sorted({re.sub("^rust_.*", "rust", group) for group in reached} - {"full"})
 
 
 def parse(text: str) -> dict:
