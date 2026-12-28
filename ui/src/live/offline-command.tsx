@@ -6,3 +6,26 @@ export function OfflineCommand({ command }: Readonly<{ command: (container: bool
     </>
   );
 }
+
+export function InstallationSelector({
+  container,
+  onSelectContainer,
+}: Readonly<{
+  container: boolean;
+  onSelectContainer: (next: boolean) => void;
+}>) {
+  return (
+    <fieldset className="segments" aria-label="Installation">
+      {[false, true].map((isDocker) => (
+        <button
+          key={String(isDocker)}
+          type="button"
+          aria-pressed={container === isDocker}
+          onClick={() => onSelectContainer(isDocker)}
+        >
+          {isDocker ? "Docker" : "Systemd"}
+        </button>
+      ))}
+    </fieldset>
+  );
+}

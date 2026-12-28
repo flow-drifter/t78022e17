@@ -1849,15 +1849,30 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
       fireEvent.click(screen.getByRole("button", { name: "Log out" }));
       expect(await screen.findByText("Sign-out not confirmed")).toBeInTheDocument();
 
-      // Switch to 401 -> SignInScreen shows remote plain HTTP warning AND offline recovery guidance.
+      // The sign-in form keeps the connection warning but shows commands only on request.
       sessionMode = "401";
       fireEvent.click(screen.getByRole("button", { name: "Retry" }));
       expect(await screen.findByRole("heading", { name: "Sign in to Picket" })).toBeInTheDocument();
       expect(screen.getByText("Unencrypted connection")).toBeInTheDocument();
-      expect(
-        screen.getByText("sudo -u picket-core picket-core passwd --data-dir /var/lib/picket-core"),
-      ).toBeInTheDocument();
+      expect(screen.queryByText(/passwd --data-dir/)).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Forgot password?" }));
+      expect(screen.getByRole("heading", { name: "Reset password" })).toBeInTheDocument();
+      const intro = screen.getByText(/terminal access to the Picket Core host/);
+      expect(intro).toHaveFocus();
+      fireEvent.keyDown(intro, { key: "Escape" });
+      expect(screen.getByLabelText("Password")).toHaveFocus();
+
+      fireEvent.click(screen.getByRole("button", { name: "Forgot password?" }));
+      expect(screen.queryByLabelText("Password")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "Copy password reset command" })).toBeInTheDocument();
+      expect(screen.getByText(/^sudo .* passwd --data-dir/)).toBeInTheDocument();
+      expect(screen.queryByText(/^docker run/)).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Docker" }));
+      expect(screen.getByRole("button", { name: "Copy Docker command template" })).toBeInTheDocument();
       expect(screen.getByText(/^docker run --rm -it .* passwd --data-dir/)).toBeInTheDocument();
+      expect(screen.queryByText(/^sudo .* passwd --data-dir/)).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: "Back to sign in" }));
+      expect(screen.getByLabelText("Password")).toHaveFocus();
 
       // Switch to signed-in first-run -> FirstRunSetup ALSO shows remote plain HTTP warning.
       sessionMode = "ok";
