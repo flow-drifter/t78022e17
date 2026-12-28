@@ -559,6 +559,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
             // As `Running::shutdown`, short of the admin socket (not bound yet: the path may be
             // another instance's).
             systemd::notify_stopping();
+            storage.stopping();
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "best-effort channel send; receiver may have dropped"
@@ -885,6 +886,7 @@ impl Running {
         let sensor = &self.edge.dns.sensor;
         let flush = sensor.flush(&self.edge, tokio::time::Instant::now(), true);
         let (Ok(()) | Err(_)) = tokio::time::timeout(crate::sensor::STOP_WAIT, flush).await;
+        self.edge.storage.stopping();
         #[expect(
             clippy::let_underscore_must_use,
             reason = "best-effort channel send; receiver may have dropped"

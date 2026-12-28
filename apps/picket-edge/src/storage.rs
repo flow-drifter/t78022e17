@@ -43,6 +43,9 @@ use std::sync::PoisonError;
 /// in 5 to 15 s; one that takes longer than this has stopped answering, and the kernel may hold the
 /// check's thread for as long as it does.
 pub const CHECK_LIMIT: Duration = Duration::from_secs(20);
+/// How long an edge that stops lets its log shipper use the SSD. What isn't written by then goes to internal
+/// storage, so that the stop ends well before systemd's `TimeoutStopSec`.
+const STOP_LIMIT: Duration = Duration::from_secs(3);
 const GIB: u64 = 1 << 30;
 
 /// Why the SSD fails its checks (api.md §3 `ssd_unavailable` detail).
@@ -572,6 +575,8 @@ pub struct Storage {
     counting: std::sync::atomic::AtomicBool,
     /// Work on the SSD's files that nobody waits for any more.
     pub(crate) given_up: std::sync::Mutex<crate::ssd_jobs::GivenUp>,
+    /// Until when the shipper uses the SSD, once the edge stops ([`STOP_LIMIT`]).
+    stop: watch::Sender<Option<tokio::time::Instant>>,
     /// The SSD's room at its last check: asking a drive that hangs would hold the caller.
     ssd_use: std::sync::Mutex<DiskUse>,
     #[cfg(feature = "testkit")]
@@ -621,6 +626,7 @@ impl Storage {
             checking: Arc::default(),
             counting: std::sync::atomic::AtomicBool::new(false),
             given_up: Default::default(),
+            stop: watch::Sender::new(None),
             ssd_use: Default::default(),
             #[cfg(feature = "testkit")]
             check_override: std::sync::Mutex::new(None),
@@ -655,6 +661,22 @@ impl Storage {
             SsdState::Passing => true,
             SsdState::Failing(SsdFailure::LowSpace | SsdFailure::NotWritable) => self.given_up().jobs == 0,
             _ => false,
+        }
+    }
+
+    /// The edge stops: [`STOP_LIMIT`] begins.
+    pub fn stopping(&self) {
+        self.stop.send_modify(|until| {
+            until.get_or_insert_with(|| tokio::time::Instant::now() + STOP_LIMIT);
+        });
+    }
+
+    async fn stopped(&self) {
+        let mut stop = self.stop.subscribe();
+        let until = stop.wait_for(Option::is_some).await.ok().and_then(|until| *until);
+        match until {
+            Some(until) => tokio::time::sleep_until(until).await,
+            None => std::future::pending().await,
         }
     }
 
@@ -1130,6 +1152,13 @@ impl SpoolEnv for Arc<Storage> {
             turn.holds(holds);
             step();
         });
+        let work = async {
+            tokio::select! {
+                biased;
+                () = self.stopped() => Err(crate::ssd_jobs::stopped_answering()),
+                r = work => r,
+            }
+        };
         crate::fsutil::blocking(|| tokio::runtime::Handle::current().block_on(work))
     }
 
