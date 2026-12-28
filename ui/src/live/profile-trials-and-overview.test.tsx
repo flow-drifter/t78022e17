@@ -513,9 +513,12 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
 
     const { qc } = renderLive("/profiles/kids");
 
-    // Table and Overview identify profile by colour swatch/pill AND text name ("Orange"), and link named upstream group + ordered bundles.
+    // Keep the colour available to assistive technology without a second label beside the badge.
     const table = await screen.findByRole("table", { name: "Profiles" });
-    expect(await within(table).findByText("Orange")).toBeInTheDocument();
+    const profileLink = await within(table).findByRole("link", { name: "Kids" });
+    expect(within(profileLink).getByText("Kids")).toHaveClass("profile", "orange");
+    expect(profileLink).toHaveAccessibleDescription("Profile colour Orange");
+    expect(within(table).queryByText("Orange")).not.toBeInTheDocument();
     expect(within(table).getByText("Quad9 Encrypted")).toBeInTheDocument();
 
     const inspector = await screen.findByRole("complementary", { name: "Details" });
