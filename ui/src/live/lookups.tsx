@@ -1750,6 +1750,11 @@ export function LiveLookupInspector({
         <LoadingCards
           cards={[
             ["Lookup provider settings", 2],
+            ...(provider.module === "http_json"
+              ? ([["HTTP JSON request", 6]] as const)
+              : ([["DNS lookup configuration", 3]] as const)),
+            // A rule has eight fields.
+            ["Verdict rules", 8 * Math.max(1, lookupDnsRuleIds(provider).length)],
             ["Timeouts & failure handling", 5],
             ["Verdict cache lifetimes", 4],
             ["Scope", 3],

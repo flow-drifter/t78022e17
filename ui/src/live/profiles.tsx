@@ -1918,7 +1918,8 @@ function ProfileSettingsTabContent({
       <LoadingCards
         cards={[
           ["Profile settings", 4],
-          ["DNS routing & lookups", 5],
+          // An attached lookup provider has its phase and scope.
+          ["DNS routing & lookups", 3 + 4 * (profile.lookup_providers?.length ?? 0)],
           ["Filtering bundles", 3],
           ["Query logging", 1],
           ["Blocked replies & temporary allows", 4],

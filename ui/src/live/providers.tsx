@@ -82,7 +82,7 @@ import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectT
 import { CursorPagination, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
-import { Loading, LoadingPanels } from "./loading";
+import { Loading, LoadingCards, loadingPanels } from "./loading";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
 import { allRulesText, bareNamesText, IncludedFilesNote, NothingForDnsNote } from "./feed-history";
 import { Field } from "./field";
@@ -3297,7 +3297,9 @@ function ProviderSettingsTab({
 
   return (
     <>
-      {resolvedQuery.isPending && <Loading layout="fields" data-settings-loading="true">Loading provider settings…</Loading>}
+      {resolvedQuery.isPending && (
+        <LoadingCards cards={[["Provider settings", 9], ["Add feeds automatically", 1]]}>Loading provider settings…</LoadingCards>
+      )}
       {resolvedQuery.error && (
         <ReadErrorNote
           title="Could not load provider settings"
@@ -3465,7 +3467,7 @@ export function LiveProviderInspector({
   }
 
   function renderContent() {
-    if (providersQuery.isPending) return <LoadingPanels tabs={["Overview", "Files", "Settings"]} tab={tab} setTab={setTab}>Loading provider…</LoadingPanels>;
+    if (providersQuery.isPending) return <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Files", "Settings"], tab, "Loading provider…")} />;
     if (providersQuery.isError && !provider) {
       return (
         <div className="tab-body">

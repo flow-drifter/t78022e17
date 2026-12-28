@@ -680,8 +680,9 @@ export function LiveBackupPage() {
           datasetReplaced={datasetReplaced}
           onStartBackup={handleStartBackup}
         />
-        <RecoveryHistorySection recoveryQuery={recoveryQuery} />
         <OfflineRecoverySection container={container} onSelectContainer={setContainer} />
+        {/* Last, as its length is known only once it is read. */}
+        <RecoveryHistorySection recoveryQuery={recoveryQuery} />
       </div>
     </div>
   );

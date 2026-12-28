@@ -26,7 +26,15 @@ function gatewayNames(edges: readonly EdgeView[] | undefined): (edge: string) =>
   return (edge) => escapeControl(names.get(edge) || edge);
 }
 
-export function useShortId(page: Page, id: string | undefined): { matches: readonly Match[]; pending: boolean } {
+const GATEWAY_TABS = ["Overview", "Activity", "Performance", "Settings"] as const;
+const DEVICE_TABS = ["Overview", "Settings"] as const;
+
+export function useShortId(page: Page, id: string | undefined): {
+  matches: readonly Match[];
+  pending: boolean;
+  /** The tabs to show until it is found. */
+  tabs: typeof GATEWAY_TABS | typeof DEVICE_TABS;
+} {
   const short = isShort(page, id);
   const gateways = useEdges();
   const edges = gateways.data;
@@ -68,7 +76,13 @@ export function useShortId(page: Page, id: string | undefined): { matches: reado
   // Once a page is open, a later read must not take it away.
   const [settled, setSettled] = useState<string>();
   if (!pending && id !== settled) setSettled(id);
-  return { matches: pending ? [] : matches, pending: pending && id !== settled };
+  return {
+    matches: pending ? [] : matches,
+    // A client's page finds the client itself, and shows its own placeholder until then.
+    pending: page !== "clients" && pending && id !== settled,
+    // Most addresses on UniFi Devices are gateways. Once those are read and it is none, it is other equipment.
+    tabs: page === "unifi" && !gateways.isFetched ? GATEWAY_TABS : DEVICE_TABS,
+  };
 }
 
 const ICONS = { clients: MonitorSmartphone, unifi: Router, networks: Network } as const;

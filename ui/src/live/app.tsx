@@ -34,7 +34,7 @@ import { handleFinderInputKey } from "../../console/finder-input";
 import { isComposingKey } from "../../console/keyboard";
 import { icons } from "../../console/icons";
 import { ShellOverlayContext, UnreachableShown, useShellOverlay } from "../../console/overlay-context";
-import { AlertIcon, HeaderLink, LinkRow, Note, Section, Toggle } from "../../console/primitives";
+import { AlertIcon, HeaderLink, LinkRow, Note, Panels, Section, Toggle } from "../../console/primitives";
 import {
   cleanLiveFilters,
   CREATE_ID,
@@ -75,7 +75,8 @@ import {
   type LiveSettingHit,
 } from "./finder-index";
 import { LiveIdsPage } from "./ids";
-import { Loading, Startup } from "./loading";
+import { Loading, Startup, loadingPanels } from "./loading";
+import { InspectorShell } from "./inspector-shell";
 import { LiveLookupInspector, LiveLookupsPage } from "./lookups";
 import { LiveNetworkInspector, LiveNetworksPage } from "./networks";
 import { LiveOverview } from "./overview";
@@ -1889,8 +1890,12 @@ function LiveAuthenticatedShell({
   let inspectorContent: ReactNode = null;
   if (shortId.matches.length > 1) {
     inspectorContent = <ShortIdChoice matches={shortId.matches} go={go} dismiss={dismissInspector} />;
-  } else if (shortId.pending && page !== "clients") {
-    inspectorContent = <div className="panel-body"><Loading>Loading details…</Loading></div>;
+  } else if (shortId.pending) {
+    inspectorContent = (
+      <InspectorShell title="Details" dismiss={dismissInspector}>
+        <Panels tab={tab} setTab={setTab} items={loadingPanels(shortId.tabs, tab, "Loading details…")} />
+      </InspectorShell>
+    );
   } else if (id) {
     inspectorContent = (
       <LiveInspectorContent
