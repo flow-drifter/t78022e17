@@ -4681,6 +4681,26 @@ async fn a_redirect_rule_waits_for_room_and_the_network_says_so() {
     let reason = report().await;
     assert!(!listed().await, "no room");
     assert!(reason.as_str().is_some_and(|r| r.contains("dismiss")), "{reason}");
+    // Also on a VPN network, which always has something it can't do.
+    let networks = r["site"]["networks"].clone();
+    for (id, vpn) in [("r2", true), ("r3", false)] {
+        time.advance(Duration::from_secs(1));
+        let mut again = read(id, time.now(), true, "Emma");
+        again["capabilities"]["nat"] = json!(true);
+        again["site"]["networks"] = networks.clone();
+        if vpn {
+            let mut all = again["site"]["networks"].as_array_mut().unwrap().iter_mut();
+            let lan = all.find(|n| n["id"] == "lan").unwrap();
+            lan["purpose"] = json!("remote-user-vpn");
+            lan["vpn"] = json!("wireguard_server");
+        }
+        post_read(&c, &e1, &again).await;
+        let reason = report().await;
+        assert!(
+            reason.as_str().is_some_and(|r| r.contains("dismiss")),
+            "{id}: {reason}"
+        );
+    }
     let path = "/unifi/network-policies/cleanup/0000000000000000";
     let (st, v) = send_ui(&c, Method::DELETE, path, None).await;
     assert!(st.is_success(), "{st} {v}");

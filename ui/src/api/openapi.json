@@ -16004,6 +16004,17 @@
               "integer",
               "null"
             ]
+          },
+          "vpn": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Vpn"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Which VPN it is, if it is one whose DNS Picket redirects."
           }
         },
         "required": [
@@ -26671,6 +26682,16 @@
           "chain"
         ],
         "type": "object"
+      },
+      "Vpn": {
+        "description": "A VPN whose DNS Picket redirects.",
+        "oneOf": [
+          {
+            "const": "wireguard_server",
+            "description": "The gateway's own WireGuard server: its peers are on an interface with the gateway's address.",
+            "type": "string"
+          }
+        ]
       },
       "Waiting": {
         "description": "What waits for a person without being an alert.",

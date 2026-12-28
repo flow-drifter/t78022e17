@@ -2177,10 +2177,7 @@ fn check_policy(b: &NetworkPolicyBody, model: &Model, inputs: &Inputs) -> CoreRe
     if super::routed(&n.purpose) {
         return conflict(
             "network_routed",
-            format!(
-                "network {:?} is routed (VPN): it has no local ingress to redirect or filter",
-                n.id
-            ),
+            format!("network {:?} is a VPN: Picket can't limit its destinations", n.id),
         );
     }
     Ok(())

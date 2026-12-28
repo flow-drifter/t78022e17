@@ -3160,6 +3160,47 @@ mod nat_rules {
         r.shutdown().await;
     }
 
+    /// A WireGuard server's network gets its redirect as a LAN's does. UniFi refuses to delete the network
+    /// until the redirect is gone. Other VPNs are read as such.
+    #[tokio::test]
+    async fn a_wireguard_servers_network_can_be_deleted_once_its_redirect_is_gone() {
+        const WG: &str = "00000000000000000000000a";
+        let mut s = site("s1", "default", "admin");
+        s.networks.clear();
+        for (id, purpose, kind) in [
+            (WG, "remote-user-vpn", "wireguard-server"),
+            ("00000000000000000000000b", "remote-user-vpn", "openvpn-server"),
+            ("00000000000000000000000c", "vpn-client", "wireguard-client"),
+        ] {
+            s.networks.push(
+                json!({"_id": id, "name": kind, "purpose": purpose, "vpn_type": kind, "enabled": true,
+                "ip_subnet": "198.51.100.1/24"}),
+            );
+        }
+        s.nat = Some(vec![]);
+        s.enable_zone_firewall();
+        let f = Fixture::start(vec![s], Duration::ZERO).await;
+        let c = client(&f.config());
+        let read = read::read(&c, &f.config(), "r1".into()).await;
+        let vpns: Vec<_> = read.site.unwrap().networks.iter().map(|n| n.vpn).collect();
+        assert_eq!(vpns, [Some(picket_api::unifi::Vpn::WireguardServer), None, None]);
+
+        let path = format!("/proxy/network/api/s/default/rest/networkconf/{WG}");
+        let delete = || f.with(|s| s.call(&Method::DELETE, &path, None)).0;
+        let (mut sim, x) = (Sim::default(), ctx());
+        let intent = intent("wg", WG, Family::Ipv4, Some("198.51.100.1:5335"));
+        sim.pass(&c, &x, std::slice::from_ref(&intent)).await;
+        assert_eq!(sim.owned().len(), 1);
+        assert_eq!(
+            f.with(|s| s.sites[0].nat.as_ref().unwrap()[0]["in_interface"].clone()),
+            WG
+        );
+        assert_eq!(delete(), 400);
+        sim.pass(&c, &x, &[]).await;
+        assert!(sim.core.is_empty());
+        assert_eq!(delete(), 200);
+    }
+
     /// Core grants writes and asks for `intents`, then ends the grant alone as the edge asks it to
     /// confirm the write that follows. The edge isn't told, so the manifest it holds still grants
     /// it. Returns once the pass that asked is over.

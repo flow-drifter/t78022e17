@@ -1045,6 +1045,7 @@ function NetworkAssignmentRestrictions({
   isWan,
   isDisabled,
   isRouted,
+  redirectsVpn,
   canSelectUnmanagedToClear,
   needsReconfirm,
   reconfirmPrimary,
@@ -1054,6 +1055,8 @@ function NetworkAssignmentRestrictions({
   isWan: boolean;
   isDisabled: boolean;
   isRouted: boolean;
+  /** A VPN whose DNS Picket redirects. */
+  redirectsVpn: boolean;
   canSelectUnmanagedToClear: boolean;
   needsReconfirm: boolean;
   reconfirmPrimary: BindingView | undefined;
@@ -1081,11 +1084,25 @@ function NetworkAssignmentRestrictions({
         </Note>
       )}
       {!isWan && !isDisabled && isRouted && (
-        <Note title="Routed (VPN) network">
-          <p>
-            Routed VPN networks support profile assignments for routed clients, but they have no local ingress for
-            managed DNS redirects or destination firewall policies.
-          </p>
+        <Note title="VPN network">
+          {redirectsVpn ? (
+            <>
+              <p>
+                The default profile applies to the whole VPN network. There are no settings per device, no temporary
+                allows and no destination access. Without a profile, ordinary DNS to the gateway and the internet stays
+                blocked.
+              </p>
+              <p>
+                UniFi can delete this VPN only once Picket&apos;s redirect is gone: select Unmanaged here first, and wait
+                until the redirect is removed.
+              </p>
+            </>
+          ) : (
+            <p>
+              Picket doesn&apos;t redirect the DNS of this kind of VPN, so ordinary DNS stays blocked on it, with a
+              profile too. Destination access isn&apos;t available either.
+            </p>
+          )}
         </Note>
       )}
       {needsReconfirm && (
@@ -1418,6 +1435,7 @@ function NetworkAssignmentEditor({
           isWan={isWan}
           isDisabled={isDisabled}
           isRouted={isRouted}
+          redirectsVpn={Boolean(network.vpn)}
           canSelectUnmanagedToClear={canSelectUnmanagedToClear}
           needsReconfirm={needsReconfirm}
           reconfirmPrimary={reconfirmPrimary}
