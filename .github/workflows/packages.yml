@@ -80,6 +80,9 @@ env:
   # Runs by hand and the weekly run optimise picket-edge and picket-core with profiles (#476, #2712),
   # which takes each build job about half an hour more; the nightly run and PRs do without.
   PICKET_PACKAGES_PGO: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '37 3 * * 3') && '1' || '0' }}
+  # The same runs wait out the updater's real two minutes for a release that never gets ready; the others
+  # use 20 seconds.
+  PICKET_PACKAGES_FAST_E1: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '37 3 * * 3') && '0' || '1' }}
 jobs:
   edge-release:
     name: A. Edge release (${{ matrix.arch }})
@@ -387,7 +390,8 @@ jobs:
 
   edge:
     name: D, E1. Edge install and update
-    needs: assemble
+    # Not core's package, so it starts beside the build of that.
+    needs: edge-release
     # Its own runner: the helper holds CAP_NET_ADMIN and takes the xtables lock, and the edge's
     # accounts use fixed IDs, so nothing else shares this host.
     runs-on: ubuntu-24.04
@@ -400,12 +404,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Download the assembled artifacts
+      - name: Download the edge release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
-        run: scripts/download-packages.sh
+        run: scripts/download-packages.sh packages-edge-x86_64
 
       - name: minisign (signs the test releases with a key made for this run)
         run: scripts/apt-install.sh minisign b3sum ipset
@@ -416,9 +420,6 @@ jobs:
         run: scripts/check-packages.sh edge-install
 
       - name: E1. Signed updates, refusal, rollback, interruption, SSD absent
-        env:
-          # Manual and scheduled lifecycle runs exercise the production readiness deadline.
-          PICKET_PACKAGES_FAST_E1: ${{ github.event_name == 'pull_request' && '1' || '0' }}
         run: scripts/check-packages.sh edge-update
 
       - name: D. Uninstall, compared with the host before the install
@@ -523,9 +524,6 @@ jobs:
         run: scripts/check-packages.sh edge-install
 
       - name: E1 (arm64). Signed updates, refusal, rollback, interruption, SSD absent
-        env:
-          # Manual and scheduled lifecycle runs exercise the production readiness deadline.
-          PICKET_PACKAGES_FAST_E1: ${{ github.event_name == 'pull_request' && '1' || '0' }}
         run: scripts/check-packages.sh edge-update
 
       - name: D (arm64). Uninstall, compared with the host before the install
