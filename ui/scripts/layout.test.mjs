@@ -2268,6 +2268,32 @@ test("gateway activity reserves chart space, events wrap and settings keep units
   }));
 });
 
+test("Queries reserves space for the chart when rows arrive before totals", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  const { logTotals, logs } = buildDefaultLiveFixtures(true);
+  logTotals.over_time = [{ labels: { decision: "allow" }, points: [[Date.parse(logs[0].ts) / 1000, 30]] }];
+  await installLiveCoreStub(page, { startSignedIn: true, fixtures: { logTotals } });
+  const gate = Promise.withResolvers();
+  await page.route("**/api/ui/v1/logs/totals?*", async (route) => {
+    await gate.promise;
+    await route.fallback();
+  });
+  const chart = page.getByRole("region", { name: "Queries over time" });
+  let height;
+  try {
+    await page.goto(liveURL + "/queries");
+    await page.locator(".grid.queries tbody .row-link").first().waitFor();
+    await chart.getByText("Loading query volume…").waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    height = (await chart.boundingBox()).height;
+  } finally {
+    gate.resolve();
+  }
+  await chart.getByRole("slider").waitFor();
+  assert.equal((await chart.boundingBox()).height, height);
+});
+
 const NEW_HEADER_LINKS = [
   ["unifi", "New gateway"],
   ["profiles", "New profile"],
