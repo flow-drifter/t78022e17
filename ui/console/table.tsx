@@ -182,6 +182,52 @@ function paginationPrefix(count: number, start: number, pageSize: number) {
   return count > 1 ? "Showing all " : "Showing ";
 }
 
+function PageButtons({ noun, previous, next }: Readonly<{
+  noun?: string;
+  previous?: () => void;
+  next?: () => void;
+}>) {
+  const label = noun ? noun + " page" : "page";
+  return (
+    <div className="row">
+      <button type="button" className="icon" aria-label={"Previous " + label} disabled={!previous} onClick={previous}>
+        <ArrowLeft />
+      </button>
+      <button type="button" className="icon" aria-label={"Next " + label} disabled={!next} onClick={next}>
+        <ArrowRight />
+      </button>
+    </div>
+  );
+}
+
+export function CursorPagination({ noun, stack, nextCursor, shown, pages, onChange }: Readonly<{
+  noun: string;
+  stack: string[];
+  nextCursor?: string | null;
+  shown?: number;
+  pages?: number;
+  onChange: (stack: string[]) => void;
+}>) {
+  if (!stack.length && !nextCursor) return null;
+  const page = stack.length + 1;
+  // A listing may change between reads. Trust the cursor if the total disagrees.
+  const total = pages ?? (shown !== undefined && !nextCursor ? page : undefined);
+  const consistent = total !== undefined && (nextCursor ? total > page : total === page);
+  return (
+    <footer className="list-foot">
+      <output>
+        Page {fmt(page)}{consistent && " of " + fmt(total)}
+        {shown !== undefined && " · " + fmt(shown) + " shown"}
+      </output>
+      <PageButtons
+        noun={noun}
+        previous={stack.length ? () => onChange(stack.slice(0, -1)) : undefined}
+        next={nextCursor ? () => onChange([...stack, nextCursor]) : undefined}
+      />
+    </footer>
+  );
+}
+
 export function Pagination({ count, total, start, setPage, noun, action, pageSize = limit }: PageRange & { pageSize?: number }) {
   return (
     <footer className="list-foot">
@@ -192,26 +238,10 @@ export function Pagination({ count, total, start, setPage, noun, action, pageSiz
       </output>
       {action}
       {count > pageSize && (
-        <div className="row">
-          <button
-            type="button"
-            className="icon"
-            aria-label="Previous page"
-            disabled={!start}
-            onClick={() => setPage(start - pageSize)}
-          >
-            <ArrowLeft />
-          </button>
-          <button
-            type="button"
-            aria-label="Next page"
-            className="icon"
-            disabled={start + pageSize >= count}
-            onClick={() => setPage(start + pageSize)}
-          >
-            <ArrowRight />
-          </button>
-        </div>
+        <PageButtons
+          previous={start ? () => setPage(start - pageSize) : undefined}
+          next={start + pageSize < count ? () => setPage(start + pageSize) : undefined}
+        />
       )}
     </footer>
   );
