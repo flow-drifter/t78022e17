@@ -64,6 +64,12 @@ jobs:
     outputs:
       rust: ${{ steps.select.outputs.rust }}
       rust_files: ${{ steps.select.outputs.rust_files }}
+      # Which Rust jobs, by the crates the change reaches (scripts/ci-rust-scope.py).
+      rust_core: ${{ steps.rust.outputs.core }}
+      rust_packages: ${{ steps.rust.outputs.packages }}
+      rust_real_edge: ${{ steps.rust.outputs.real_edge }}
+      rust_checks: ${{ steps.rust.outputs.checks }}
+      rust_doctests: ${{ steps.rust.outputs.doctests }}
       full: ${{ steps.select.outputs.full }}
       edge: ${{ steps.select.outputs.edge }}
       oracle: ${{ steps.select.outputs.oracle }}
@@ -362,6 +368,15 @@ jobs:
           if [ "$EVENT" = schedule ] || [ "$mode" = schemathesis ]; then value=true; else value=false; fi
           echo "schemathesis=$value" | tee -a "$GITHUB_OUTPUT"
 
+      - name: Rust jobs by the crates a change reaches
+        id: rust
+        if: steps.select.outputs.rust == 'true'
+        env:
+          FILES: ${{ steps.select.outputs.rust_files }}
+        run: |
+          # Without paths to go by, everything.
+          scripts/ci-rust-scope.py <<< "$FILES" | tee -a "$GITHUB_OUTPUT"
+
       - name: Identify the compiled fuzz dependency cache
         if: steps.select.outputs.fuzz == 'true'
         id: fuzz-cache-key
@@ -462,7 +477,7 @@ jobs:
       # Runs the selection script and its workflow callers against a cargo that records its
       # arguments: both architectures together cover the workspace once.
       - name: Rust test package selection
-        run: python3 -m unittest scripts/test_ci_rust_tests.py scripts/test_ci_changed_jobs.py -v
+        run: python3 -m unittest scripts/test_ci_rust_tests.py scripts/test_ci_changed_jobs.py scripts/test_ci_rust_scope.py -v
 
       # The rest downloads packages or asks GitHub, so a PR that can't change its result skips it.
       # HEAD is a PR's merge commit, its first parent the base branch.
@@ -592,7 +607,9 @@ jobs:
   rust-independent:
     name: Rust (${{ matrix.check }})
     needs: changes
-    if: needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true'
+    if: >-
+      needs.changes.outputs.full == 'true' && needs.changes.outputs.rust == 'true' &&
+      needs.changes.outputs.rust_checks != '[]'
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions: *cancel-run-permissions
@@ -601,7 +618,7 @@ jobs:
       # gate). Main runs let every entry finish, to report every failure.
       fail-fast: ${{ github.event_name == 'pull_request' }}
       matrix:
-        check: [doctests, schedule, provider]
+        check: ${{ fromJSON(needs.changes.outputs.rust_checks || '[]') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -632,7 +649,11 @@ jobs:
 
       - name: Doctests
         if: matrix.check == 'doctests'
-        run: cargo test --profile ci --workspace --doc --locked
+        env:
+          PACKAGES: ${{ needs.changes.outputs.rust_doctests }}
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo test --profile ci "${packages[@]}" --doc --locked
 
       - name: Build the locked downstream provider workspace when affected
         if: matrix.check == 'provider'
@@ -645,7 +666,7 @@ jobs:
   rust-test-build:
     name: Build x86_64 test binaries
     needs: changes
-    if: needs.changes.outputs.full == 'true' && (needs.changes.outputs.rust == 'true' || needs.changes.outputs.workload_smoke == 'true' || needs.changes.outputs.schemathesis == 'true')
+    if: needs.changes.outputs.full == 'true' && (needs.changes.outputs.rust_core == 'true' || needs.changes.outputs.workload_smoke == 'true' || needs.changes.outputs.schemathesis == 'true')
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     permissions: *cancel-run-permissions
@@ -671,19 +692,19 @@ jobs:
           # Reuse the original Rust job's cache. Only a full test build populates it.
           shared-key: rust
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' && needs.changes.outputs.rust == 'true' }}
+          save-if: ${{ github.ref == 'refs/heads/main' && needs.changes.outputs.rust_core == 'true' }}
 
       - name: Install cargo-nextest (pinned prebuilt)
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust_core == 'true'
         run: scripts/install-ci-tool.sh cargo-nextest
 
       - name: Compile and archive the x86_64 test suite
         id: build-tests
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust_core == 'true'
         run: scripts/ci-rust-tests.sh archive --exclude picket-schedule --archive-file "$RUNNER_TEMP/rust-tests.tar.zst"
 
       - name: Upload the test archive
-        if: needs.changes.outputs.rust == 'true'
+        if: needs.changes.outputs.rust_core == 'true'
         id: archive
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -695,7 +716,7 @@ jobs:
 
       - name: Build core alone, for a workload smoke test or Schemathesis without the Rust tests
         id: build-core
-        if: needs.changes.outputs.rust != 'true'
+        if: needs.changes.outputs.rust_core != 'true'
         run: cargo build --profile ci --locked -p picket-core --bin picket-core
 
       - name: Upload core for the workload smoke test and Schemathesis
@@ -718,7 +739,7 @@ jobs:
     needs: [changes, rust-test-build]
     # A later workload upload can fail after the Rust test archive is available.
     if: >-
-      !cancelled() && needs.changes.outputs.rust == 'true' &&
+      !cancelled() && needs.changes.outputs.rust_core == 'true' &&
       (needs.rust-test-build.result == 'success' || needs.rust-test-build.outputs.archive != '')
     runs-on: ubuntu-26.04
     timeout-minutes: 30
@@ -792,6 +813,54 @@ jobs:
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
           retention-days: 14
+
+      - *cancel-run
+
+  # A change that reaches no part of core: its crates of the x86-64 side, and core's tests that run a real
+  # edge if the edge changed. They wait for no other build.
+  rust-affected:
+    name: Rust tests (x86_64, affected)
+    needs: changes
+    if: >-
+      needs.changes.outputs.full == 'true' &&
+      (needs.changes.outputs.rust_packages != '' || needs.changes.outputs.rust_real_edge != '')
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    permissions: *cancel-run-permissions
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Restore Rust test dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust
+          save-if: false
+
+      - name: Install cargo-nextest (pinned prebuilt)
+        run: scripts/install-ci-tool.sh cargo-nextest
+
+      - name: The changed crates and their users
+        if: needs.changes.outputs.rust_packages != ''
+        env:
+          PACKAGES: ${{ needs.changes.outputs.rust_packages }}
+        run: |
+          read -ra packages <<< "$PACKAGES"
+          cargo nextest run --profile ci --cargo-profile ci --locked "${packages[@]}"
+
+      - name: Core with a real edge
+        if: needs.changes.outputs.rust_real_edge != ''
+        env:
+          TESTS: ${{ needs.changes.outputs.rust_real_edge }}
+        run: cargo nextest run --profile ci --cargo-profile ci --locked -p picket-core --test integration -E "$TESTS"
 
       - *cancel-run
 
@@ -1731,6 +1800,7 @@ jobs:
       - rust-independent
       - rust-test-build
       - rust-tests
+      - rust-affected
       - edge-arm64
       - edge-arm64-tests
       - edge-aarch64

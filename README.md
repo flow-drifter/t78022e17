@@ -377,7 +377,9 @@ review starts the full set of checks selected by its diff, including affected pa
 
 | Job | Selection when filtering by path | What |
 |---|---|---|
-| Rust (x86_64) | Rust sources, manifests, fixtures, toolchain | rustfmt (including the generated lookup modules), Clippy, and rustdoc with broken-link checks. The schedule tests, doctests and affected provider checks run independently. Eight cargo-nextest shards share one build of the remaining non-edge tests. |
+| Rust (x86_64) | Rust sources, manifests, fixtures, toolchain | rustfmt (including the generated lookup modules), Clippy, and rustdoc with broken-link checks. The schedule tests, doctests and downstream provider checks are jobs of their own, for the crates that need them. |
+| Rust tests (x86_64) | `picket-core` or a crate it is built from (`scripts/ci-rust-scope.py` reads the manifests) | Eight cargo-nextest shards share one build of the non-edge tests. |
+| Rust tests (x86_64, affected) | the edge, or a crate that core doesn't use | The tests of that crate and its users, and core's tests that run a real edge (those that name `picket_edge` or `common::real_edge`). |
 | Edge tests (arm64) | the edge apps or the crates they link | Three native `ubuntu-24.04-arm` shards share one build of the edge packages that `scripts/ci-rust-tests.sh` lists. The first shard also runs the waterfall allocation measurement and uses `scripts/helper-kernel-tests.sh` to verify real-kernel completion under both legacy and nft iptables. |
 | Edge aarch64 cross-build | same | `scripts/check-edge-aarch64.sh` (zig, glibc floor 2.41); on PRs, a warning (never a failure) when an edge binary grows more than 2 % against `main` |
 | Go oracle parity (arm64) | oracle inputs or `crates/picket-rules/PARITY.md` change | runs the `picket-rules` parity baseline test. The full edge suite covers it when both are selected |

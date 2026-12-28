@@ -24,7 +24,7 @@ pub async fn connect(c: &Core, edge: &str) -> String {
     put_controller(c, edge, "k-test", body).await
 }
 
-async fn put_controller(c: &Core, edge: &str, key: &str, body: Value) -> String {
+pub async fn put_controller(c: &Core, edge: &str, key: &str, body: Value) -> String {
     let secret = Some(json!({"value": key}));
     let (st, v) = send_ui(c, Method::PUT, "/secrets/unifi_test_key", secret).await;
     assert!(st.is_success(), "{st} {v}");
@@ -32,53 +32,6 @@ async fn put_controller(c: &Core, edge: &str, key: &str, body: Value) -> String 
     let (st, v) = send_ui(c, Method::PUT, &path, Some(body)).await;
     assert!(st.is_success(), "{st} {v}");
     v["generation"].as_str().unwrap().to_owned()
-}
-
-/// Connects the real edge `running`, whose id is `edge` and which runs on the simulated LAN, to a
-/// controller that lists it, and gives its clients `profile`; returns once the edge holds that
-/// assignment. The controller serves until dropped.
-pub async fn assign_simulated(
-    c: &Core,
-    running: &picket_edge::edge::Edge,
-    edge: &str,
-    profile: &str,
-) -> picket_unifi::testkit::Server {
-    let server = picket_edge::testkit::controller(&picket_edge::testkit::SUBNETS).await;
-    let conn = picket_edge::testkit::connection(&server);
-    let body =
-        json!({"url": conn["url"], "pin_sha256": conn["pin_sha256"], "api_key_secret": "unifi_test_key"});
-    let generation = put_controller(c, edge, conn["api_key"].as_str().unwrap(), body).await;
-    let read = || async {
-        let (_, v) = get(c, "/unifi/status").await;
-        let status = v["edges"].as_array()?.iter().find(|e| e["edge"] == edge)?;
-        status["site"]["read_id"].as_str().map(str::to_owned)
-    };
-    assert!(
-        super::edge::eventually(|| async { read().await.is_some() }).await,
-        "the edge reads its controller: {}",
-        get(c, "/unifi/status").await.1
-    );
-    let binding =
-        json!({"edge": edge, "generation": generation, "object": conn["network"], "profile": profile});
-    let change = json!({"upsert":[binding]});
-    let (st, preview) = send_ui(c, Method::POST, "/unifi/preview", Some(change.clone())).await;
-    assert_eq!(st, StatusCode::OK, "{preview}");
-    let path = format!(
-        "/unifi/bindings?token={}",
-        preview["edges"][0]["token"].as_str().unwrap()
-    );
-    let (st, v) = send_ui(c, Method::POST, &path, Some(change)).await;
-    assert_eq!(st, StatusCode::OK, "{v}");
-    // The assignment of the first read has no profile yet: the edge refuses DNS under that one.
-    let gives = || {
-        let held = running.assignment.held()?;
-        held.assignment.networks.first()?.profile.clone()
-    };
-    assert!(
-        super::edge::eventually(|| async { gives().as_deref() == Some(profile) }).await,
-        "the edge holds the assignment that gives {profile}"
-    );
-    server
 }
 
 /// The address `edge`'s controller has now.

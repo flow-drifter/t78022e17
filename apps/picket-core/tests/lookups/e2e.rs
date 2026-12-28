@@ -7,7 +7,8 @@ use crate::common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::edge::{Dirs, dirs, eventually, tuning};
+use common::edge::{Dirs, dirs, eventually};
+use common::real_edge::tuning;
 use jiff::Timestamp;
 use picket_bundle::verdict::VerdictKind;
 use picket_core::config::model::EntityKind;
@@ -19,7 +20,7 @@ use serde_json::json;
 
 /// Starts the real edge in `d` against `c` and approves it. Returns it with its id.
 async fn start_edge(c: &common::Core, d: &Dirs, tuning: Tuning) -> (service::Running, String) {
-    common::edge::start_real(c, &d.config, &d.data, &d.run, tuning).await
+    common::real_edge::start_real(c, &d.config, &d.data, &d.run, tuning).await
 }
 
 /// Records a verdict straight into core's store, as a log batch would.
@@ -411,7 +412,7 @@ async fn a_txt_query_first_never_holds_back_the_lookup_of_the_a() {
         .await,
         "the edge runs the default profile's checks with its listener up"
     );
-    let _controller = common::unifi::assign_simulated(&c, &edge, &id, "default").await;
+    let _controller = common::real_edge::assign_simulated(&c, &edge, &id, "default").await;
     let addr = edge.dns.listeners.local_addrs("dns")[0];
     assert!(
         ask_dns(addr, 0x4242, "late.example.org", 16).await,
