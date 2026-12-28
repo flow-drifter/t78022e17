@@ -54,7 +54,7 @@ use serde_json::json;
 use crate::alerts::{Changes, RaiseSpec, Severity, names};
 use crate::compiler::keyset::{KeySet, Keys};
 use crate::compiler::spec::{self, Spec};
-use crate::config::model::{BundlePurpose, EntityKind, Model};
+use crate::config::model::{BundlePurpose, EntityKind, Model, ProfileDef};
 use crate::entries::{Entries, EntrySource, Special};
 use crate::scheduler::{Debouncer, Priority};
 use crate::state::{AppState, SharedState};
@@ -353,6 +353,11 @@ pub async fn start(state: &SharedState) -> Result<()> {
         submit(state, &format!("profile:{p}"));
     }
     remember_digests(state, &model);
+    let bundle_names = |model: &Model| -> HashMap<String, String> {
+        let named = model.bundles.values().map(|b| (b.id.clone(), b.name.clone()));
+        named.collect()
+    };
+    let mut names = bundle_names(&model);
     let st = state.clone();
     tokio::spawn(async move {
         let mut rx = st.config.subscribe();
@@ -375,13 +380,21 @@ pub async fn start(state: &SharedState) -> Result<()> {
             for id in stale_bundle_lists(&st, &model).await {
                 st.lists.trigger(format!("bundle:{id}"));
             }
+            // A list's title has its bundle's name.
+            let now = bundle_names(&model);
+            for (id, name) in &now {
+                if names.get(id).is_some_and(|before| before != name) {
+                    st.lists.trigger(format!("bundle:{id}"));
+                }
+            }
+            names = now;
         }
     });
     Ok(())
 }
 
 /// A digest of what a profile's lists depend on in the configuration.
-fn profile_digest(model: &Model, p: &crate::config::model::ProfileDef) -> String {
+fn profile_digest(model: &Model, p: &ProfileDef) -> String {
     let zones: Vec<Option<String>> = p
         .edge
         .forward_zones
@@ -410,7 +423,7 @@ fn profile_digest(model: &Model, p: &crate::config::model::ProfileDef) -> String
         })
         .collect();
     let v = json!({
-        "allow": p.edge.allow, "block": p.edge.block,
+        "name": p.name, "allow": p.edge.allow, "block": p.edge.block,
         "trial": p.trial_bundles, "zones": zones, "bundles": bundles,
     });
     picket_api::ids::object_id(&picket_api::ids::canonical_json(&v))
@@ -584,14 +597,15 @@ impl SourceRead {
 
     fn new_profile(
         entries: &Entries,
-        profile: &str,
+        profile: &ProfileDef,
         allow_specs: &[Spec],
         block_specs: &[Spec],
     ) -> SourceRead {
         let mut h = blake3::Hasher::new();
         // Bump this version tag whenever full-list rendering or rule conversion output changes.
-        hash_str(&mut h, "profile-full-v3");
-        hash_str(&mut h, profile);
+        hash_str(&mut h, "profile-full-v4");
+        hash_str(&mut h, &profile.id);
+        hash_str(&mut h, &profile.name);
         hash_specs(&mut h, allow_specs);
         hash_specs(&mut h, block_specs);
         let all: Vec<Spec> = allow_specs.iter().chain(block_specs.iter()).cloned().collect();
@@ -972,7 +986,7 @@ impl ListJob {
         };
         self.model = Some(Arc::new(model));
         let entries = self.state.entries.clone();
-        let r = SourceRead::new_profile(&entries, profile, &self.allow_specs, &self.block_specs);
+        let r = SourceRead::new_profile(&entries, &p, &self.allow_specs, &self.block_specs);
         Ok(LPhase::Read(Box::new(r)))
     }
 

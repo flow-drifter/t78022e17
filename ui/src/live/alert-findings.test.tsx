@@ -100,14 +100,16 @@ describe("Resources an alert is about", () => {
   it("shows no ID of a resource that exists, whatever the kind", async () => {
     const id = (n: number) => `${n}b0c3a52-6f0e-4d0b-9a55-1f2e3d4c5b6a`;
     const about = { bundle: id(1), feed: id(2), feed_provider: id(3), edge: id(4) };
-    const details = { ...about, provider: id(5), queue: id(6), proxy: id(7), profile: id(8) };
+    const details = { ...about, provider: id(5), queue: id(6), proxy: id(7), profile: id(8), group: id(9), upstream_group: id(9), validator_group: id(9) };
     const named = Object.entries({
       bundles: details.bundle, feeds: details.feed, "feed-providers": details.feed_provider, edges: details.edge,
-      "lookup-providers": details.provider, "sqs-queues": details.queue, proxies: details.proxy, profiles: details.profile,
+      "lookup-providers": details.provider, "sqs-queues": details.queue, proxies: details.proxy, profiles: details.profile, "upstream-groups": details.group,
     });
     const shown: string[] = [];
-    for (const { kind, type, area } of alertKindsFixture) {
-      const detail = makeDetail({ id: 151, kind, type, area, ...about, details } as Partial<AlertDetail["alert"]>);
+    const guardrails = ["cross_feed_cancellation", "unsupported_exception", "public_suffix", "major_site", "patterns_past_limits"];
+    const cases = alertKindsFixture.flatMap((k) => (k.kind === "bundle_guardrail" ? guardrails : [""]).map((warning) => ({ ...k, warning })));
+    for (const { kind, type, area, warning } of cases) {
+      const detail = makeDetail({ id: 151, kind, type, area, ...about, details: { ...details, warning } } as Partial<AlertDetail["alert"]>);
       mockApi([
         { method: "GET", path: "/alerts", body: { items: [detail.alert], next_cursor: null } },
         { method: "GET", path: "/alerts/151", body: detail },
@@ -118,7 +120,7 @@ describe("Resources an alert is about", () => {
       const panel = await screen.findByRole("complementary");
       await waitFor(() => expect(within(panel).queryByText(/^(Loading|Checking) /)).not.toBeInTheDocument());
       const left = named.filter(([, id]) => panel.textContent.includes(id)).map(([collection]) => collection);
-      if (left.length) shown.push(`${kind}: ${left.join(", ")}`);
+      if (left.length) shown.push(`${kind} ${warning}: ${left.join(", ")}`);
       cleanup();
     }
     expect(shown).toEqual([]);

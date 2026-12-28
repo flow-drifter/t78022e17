@@ -21,9 +21,9 @@ import {
   objArray,
   ResolutionHint,
   strVal,
-  EntityName,
   VerifiedEntityRow,
 } from "./alert-findings";
+import { EntityName } from "./entity-name";
 import { asRecord, numField, strArrayField } from "./helpers";
 
 function formatServerSummary(server: Record<string, unknown>): string {
@@ -135,7 +135,7 @@ export function DnssecBogusDetailsBlock({
   }
   if (proof) facts.push({ label: "Validation failure", value: escapeControl(proof) });
   if (check) facts.push({ label: "Validated view", value: escapeControl(check) });
-  if (validatorGroup) facts.push({ label: "Validator group", value: escapeControl(validatorGroup) });
+  if (validatorGroup) facts.push({ label: "Validator group", value: <EntityName kind="upstream-groups" id={validatorGroup} noun="upstream group" /> });
 
   if (facts.length === 0 && answeredBy.length === 0 && names.length === 0) return null;
 
@@ -208,7 +208,7 @@ export function UpstreamDisagreesDetailsBlock({
   if (name) facts.push({ label: "Query name", value: <code>{formatZoneDisplay(name, flagged)}</code> });
   if (qtype) facts.push({ label: "Record type", value: escapeControl(qtype) });
   if (domain && domain !== name) facts.push({ label: "Domain", value: <code>{formatZoneDisplay(domain, flagged)}</code> });
-  if (upstreamGroup) facts.push({ label: "Upstream group", value: escapeControl(upstreamGroup) });
+  if (upstreamGroup) facts.push({ label: "Upstream group", value: <EntityName kind="upstream-groups" id={upstreamGroup} noun="upstream group" /> });
   if (upstreamText) facts.push({ label: "Upstream answer", value: <code>{upstreamText}</code> });
   if (resolverText) facts.push({ label: "Cross-check resolver answer", value: <code>{resolverText}</code> });
   if (serverText) facts.push({ label: "Cross-check server", value: <code>{serverText}</code> });
@@ -271,7 +271,7 @@ export function DnssecUnavailableSection({
 
   const facts: FactRow[] = [];
   if (waiting !== undefined) facts.push({ label: "Candidates waiting", value: fmt(waiting) });
-  if (group) facts.push({ label: "Validator group", value: escapeControl(group) });
+  if (group) facts.push({ label: "Validator group", value: <EntityName kind="upstream-groups" id={group} noun="upstream group" /> });
   facts.push({ label: "Validator members", value: fmt(members.length) });
 
   return (
@@ -375,7 +375,7 @@ export function CrosscheckPausedSection({
 
   const facts: FactRow[] = [];
   if (status) facts.push({ label: "Status", value: escapeControl(status) });
-  if (group) facts.push({ label: "Independent check group", value: escapeControl(group) });
+  if (group) facts.push({ label: "Independent check group", value: <EntityName kind="upstream-groups" id={group} noun="upstream group" /> });
   const zoneDisplay = formatZoneDisplay(zone, flagged);
   if (zoneDisplay) facts.push({ label: "Zone", value: <code>{zoneDisplay}</code> });
   if (reason) facts.push({ label: "Reason", value: displayText(reason, flagged) });

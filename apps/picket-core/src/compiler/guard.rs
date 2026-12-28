@@ -2843,7 +2843,8 @@ pub fn left_out(
 }
 
 /// The first [`CANCEL_PREVIEW`] things [`left_out`] counts: too many exceptions to check, then, each
-/// with its feed, the exceptions as their feeds write them and what the other caps leave out.
+/// with its feed, the exceptions as their feeds write them and what the other caps leave out. For
+/// [`names::written`].
 pub fn left_out_sample(
     tx: &rusqlite::Connection,
     view: &View<'_>,
@@ -2874,12 +2875,12 @@ pub fn left_out_sample(
         out.push(format!(
             "{} (feed {})",
             crate::util::sanitize_for_message(&rule, LEFT_OUT_RULE_BYTES),
-            i.feed
+            names::feed(&i.feed)
         ));
     }
     let under = |what: &str, (feed, key): &(String, String)| {
         let name = crate::util::sanitize_for_message(&reverse_dotted(key), LEFT_OUT_RULE_BYTES);
-        format!("{what} {name} (feed {feed})")
+        format!("{what} {name} (feed {})", names::feed(feed))
     };
     out.extend(too_many.conditional.iter().map(|b| under("the exception for", b)));
     out.extend(
@@ -2892,7 +2893,7 @@ pub fn left_out_sample(
         too_many
             .feeds
             .iter()
-            .map(|f| format!("every exception of feed {f}")),
+            .map(|f| format!("every exception of feed {}", names::feed(f))),
     );
     out.truncate(CANCEL_PREVIEW);
     Ok(out)

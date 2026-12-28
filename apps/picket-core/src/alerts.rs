@@ -281,13 +281,24 @@ impl RaiseSpec {
         self
     }
 
-    /// The resources that the alert is about.
+    /// The resources that the alert is about, as far as its columns and details say.
     fn about(&self) -> impl Iterator<Item = names::Named<'_>> {
+        let detail = |field: &str| self.details.get(field).and_then(Value::as_str);
         [
             self.edge_id.as_deref().map(names::edge),
             self.feed_provider_id.as_deref().map(names::feed_provider),
             self.feed_id.as_deref().map(names::feed),
             self.bundle_id.as_deref().map(names::bundle),
+            detail("bundle").map(names::bundle),
+            detail("by_bundle").map(names::bundle),
+            detail("feed").map(names::feed),
+            detail("provider").map(names::lookup_provider),
+            detail("provider").map(names::feed_provider),
+            detail("profile").map(names::profile),
+            detail("proxy").map(names::proxy),
+            detail("queue").map(names::sqs_queue),
+            detail("group").map(names::upstream_group),
+            detail("upstream_group").map(names::upstream_group),
         ]
         .into_iter()
         .flatten()
@@ -549,6 +560,12 @@ fn prepare(c: &rusqlite::Connection, spec: &RaiseSpec) -> rusqlite::Result<Optio
     if !usable_key(spec) {
         return Ok(None);
     }
+    debug_assert_eq!(
+        names::shown_id(c, &spec.title, spec.about())?,
+        None,
+        "the title of a {} alert shows an ID: use `alerts::names`",
+        spec.kind
+    );
     let mut details = spec.details.clone();
     let size = serde_json::to_string(&details).map(|s| s.len()).unwrap_or(0);
     if size > MAX_DETAILS {
@@ -829,12 +846,6 @@ impl Alerts {
             tracing::warn!(kind = %spec.kind, "alert with an unusable dedupe key ignored");
             return Ok(None);
         };
-        debug_assert_eq!(
-            names::shown_id(tx, &spec.title, spec.about())?,
-            None,
-            "the title of a {} alert shows an ID: use `alerts::names`",
-            spec.kind
-        );
         let now = self.clock.now_ts();
         let existing: Option<(i64, String)> = tx
             .query_row(

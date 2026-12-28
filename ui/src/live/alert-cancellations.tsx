@@ -10,6 +10,7 @@ import { ALERT_PAGES_GAP_MS, useLoadedPagesRefresh } from "@/api/queries";
 import type { Alert, CancellerItem } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { Section } from "../../console/primitives";
+import { EntityName } from "./entity-name";
 import { Loading } from "./loading";
 import { useQueryPages } from "./query-pages";
 import { ReadErrorNote } from "./read-note";
@@ -103,7 +104,7 @@ export function BundleCancellations({
   } else if (!query.error) {
     body = unscanned ? (
       <p>
-        No build of bundle <strong>{escapeControl(bundle)}</strong> has completed since it was created, so its current{" "}
+        No build of bundle <strong><EntityName kind="bundles" id={bundle} noun="bundle" /></strong> has completed since it was created, so its current{" "}
         {noun} are not known yet.
       </p>
     ) : (
@@ -115,13 +116,13 @@ export function BundleCancellations({
     <Section title={total === undefined ? heading : `${heading} (${fmt(total)})`}>
       {unsupported ? (
         <p>
-          Bundle <strong>{escapeControl(bundle)}</strong> blocks some names that feed{" "}
-          <strong>{escapeControl(feed)}</strong> exempts on its own. To allow one, add it to an allow bundle.
+          Bundle <strong><EntityName kind="bundles" id={bundle} noun="bundle" /></strong> blocks some names that feed{" "}
+          <strong><EntityName kind="feeds" id={feed} noun="feed" /></strong> exempts on its own. To allow one, add it to an allow bundle.
         </p>
       ) : (
         <p>
-          These rules in feed <strong>{escapeControl(feed)}</strong> undo rules that other feeds of bundle{" "}
-          <strong>{escapeControl(bundle)}</strong> add.
+          These rules in feed <strong><EntityName kind="feeds" id={feed} noun="feed" /></strong> undo rules that other feeds of bundle{" "}
+          <strong><EntityName kind="bundles" id={bundle} noun="bundle" /></strong> add.
         </p>
       )}
       {query.error && (

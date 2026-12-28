@@ -115,9 +115,9 @@ import {
   TransitionFindingSection,
   UiAuthFailuresSection,
   UpstreamInvalidSpikeSection,
-  EntityName,
   VerifiedEntityRow,
 } from "./alert-findings";
+import { EntityName } from "./entity-name";
 import {
   asRecord,
   asSeverity,
@@ -159,6 +159,7 @@ const LOOKUP_PROVIDER_KINDS = new Set([
   "lookup_provider_down",
   "lookup_provider_auth_failed",
   "lookup_self_test_failed",
+  "edge_page_file_refetched",
 ]);
 
 export function edgeName(edges: readonly EdgeView[] | undefined, edgeId: string | null | undefined): string {
