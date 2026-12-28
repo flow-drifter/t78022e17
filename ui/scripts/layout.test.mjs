@@ -5015,7 +5015,7 @@ test("live record tables keep row 1 interactive and headers sticky across themes
 
       // 3. An opened rule has Edit and Remove within reach of a finger.
       await press(rows.first().getByRole("button", { name: "Edit", exact: true }));
-      await page.getByRole("textbox", { name: "Rule" }).waitFor();
+      await page.getByRole("dialog", { name: "Edit rule" }).waitFor();
       await press(page.locator(".action-panel").getByRole("button", { name: "Close details" }));
       await page.locator(".action-panel").waitFor({ state: "detached" });
       await press(rows.first().getByRole("button", { name: "Remove", exact: true }));
