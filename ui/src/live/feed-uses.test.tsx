@@ -23,7 +23,8 @@ function open(uses: FeedUses | (() => unknown), path = "/feeds/own", feed: Parti
 }
 
 const section = async () => (await screen.findByRole("heading", { name: "What uses this feed" })).closest("section")!;
-const fact = (within_: HTMLElement, label: string) => within(within_).getByText(label).nextElementSibling;
+const fact = (group: HTMLElement, label: string) => within(group).getByText(label).parentElement!.querySelector("dd")!;
+const linkNames = (row: HTMLElement) => within(row).getAllByRole("link").map((a) => a.textContent);
 
 afterEach(() => window.history.replaceState(null, "", "/"));
 
@@ -40,9 +41,14 @@ describe("what uses a feed (#1771)", () => {
     open(uses, path);
     if (path.endsWith("records")) fireEvent.click(await screen.findByRole("button", { name: "Edit rules & comments" }));
     const found = await section();
-    await waitFor(() => expect(fact(found, "Blocks for profiles")).toHaveTextContent("Adults, Guests, Kids, Lab and 2 more (bundle Base)"));
-    expect(fact(found, "Names it matches can be sent to")).toHaveTextContent("Reputation for Kids (bundle Scope)");
-    expect(fact(found, "Names it matches are not looked up by")).toHaveTextContent("Threats for Kids (bundle Skips)");
+    await waitFor(() => {
+      expect(linkNames(fact(found, "Blocks for profiles"))).toEqual(["Adults", "Guests", "Kids", "Lab", "Base"]);
+      expect(linkNames(fact(found, "Names it matches can be sent to"))).toEqual(["Reputation", "Kids", "Scope"]);
+      expect(linkNames(fact(found, "Names it matches are not looked up by"))).toEqual(["Threats", "Kids", "Skips"]);
+    });
+    const blocks = within(fact(found, "Blocks for profiles"));
+    expect(blocks.getByText("+2 more")).toBeInTheDocument();
+    expect(blocks.getByText("Bundle").parentElement).toHaveTextContent(/^Bundle Base$/);
     expect(fact(found, "Also in bundles")).toHaveTextContent("Spare");
     expect(within(found).queryByText("Allows for profiles")).not.toBeInTheDocument();
     expect(within(found).getByRole("link", { name: "Reputation" })).toHaveAttribute("href", "/lookups/reputation");
@@ -80,7 +86,20 @@ describe("what uses a feed (#1771)", () => {
     open({ ...NONE, allows: [{ profile: "kids", bundles: ["base"] }] }, "/feeds/own", { enabled: false });
     const found = await section();
     expect(await within(found).findByText(/the entries it has stay in effect/)).toBeInTheDocument();
-    expect(fact(found, "Allows for profiles")).toHaveTextContent("Kids (bundle Base)");
+    await waitFor(() => expect(linkNames(fact(found, "Allows for profiles"))).toEqual(["Kids", "Base"]));
+  });
+
+  it("groups trial profiles above the distinct bundles that use the feed", async () => {
+    open({ ...NONE, trials: [
+      { profile: "kids", bundles: ["base", "scope"] },
+      { profile: "work", bundles: ["base"] },
+    ] });
+    const found = await section();
+    const bundle = await within(found).findByRole("link", { name: "Scope" });
+    const line = within(found).getByText("Bundles").parentElement!;
+    expect(line).toHaveTextContent(/^Bundles Base, Scope$/);
+    expect(line).toContainElement(bundle);
+    expect(line).not.toContainElement(await within(found).findByRole("link", { name: "Work" }));
   });
 
   it("claims nothing when it could not be read, and reads again", async () => {

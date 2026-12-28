@@ -1580,6 +1580,24 @@ a:hover .profile {
   text-align: right;
   min-width: 0;
 }
+.feed-uses .facts > div,
+.feed-use {
+  display: grid;
+  gap: 4px;
+}
+.feed-uses dt {
+  max-width: none;
+}
+.feed-uses dd {
+  text-align: left;
+}
+.feed-uses .chips {
+  justify-content: start;
+  align-items: center;
+}
+.feed-uses .text-link {
+  display: inline;
+}
 .proxy-sources {
   display: flex;
   flex-direction: column;

@@ -5,9 +5,10 @@ import type { FeedDef } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { FactList, Note, Section, type FactRow } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
+import { ProfileLabel } from "./profile-label";
 
-type Kind = "bundles" | "profiles" | "lookup-providers";
-const PAGE = { bundles: "bundles", profiles: "profiles", "lookup-providers": "lookups" } as const;
+type Kind = "bundles" | "lookup-providers";
+const PAGE = { bundles: "bundles", "lookup-providers": "lookups" } as const;
 /** Links a row shows of each kind before it counts the rest. */
 const SHOWN = 4;
 
@@ -41,20 +42,44 @@ export function FeedUsesSummary({ feed, go }: Readonly<{ feed: FeedDef & { id: s
     );
   }
 
+  function usage(profiles: readonly string[], bundles: readonly string[], provider?: string) {
+    const through = [...new Set(bundles)];
+    return (
+      <div className="feed-use">
+        {provider && (
+          <div>{links("lookup-providers", [provider])} <small>{profiles.length === 1 ? "for profile" : "for profiles"}</small></div>
+        )}
+        <div className="chips">
+          {profiles.slice(0, SHOWN).map((id) => {
+            const profile = entities.profiles?.find((p) => p.id === id);
+            return (
+              <a key={id} {...go.link("profiles", id)}>
+                <ProfileLabel profile={profile ?? { id }} />
+              </a>
+            );
+          })}
+          {profiles.length > SHOWN && <small>+{fmt(profiles.length - SHOWN)} more</small>}
+        </div>
+        {through.length > 0 && (
+          <div>
+            <small>{through.length === 1 ? "Bundle" : "Bundles"}</small> {links("bundles", through)}
+          </div>
+        )}
+      </div>
+    );
+  }
+
   const uses = query.data;
   const rows: FactRow[] = [];
-  function add(label: string, kind: Kind, ids: readonly string[], bundles: readonly string[]) {
-    if (ids.length === 0) return;
-    const through = [...new Set(bundles)];
-    rows.push({ label, value: <>{links(kind, ids)} <small className="muted">(bundle {links("bundles", through)})</small></> });
-  }
   if (uses) {
     for (const [label, list] of [
       ["Blocks for profiles", uses.blocks],
       ["On trial for profiles", uses.trials],
       ["Allows for profiles", uses.allows],
     ] as const) {
-      add(label, "profiles", list.map((u) => u.profile), list.flatMap((u) => u.bundles));
+      if (list.length > 0) {
+        rows.push({ label, value: usage(list.map((u) => u.profile), list.flatMap((u) => u.bundles)) });
+      }
     }
     for (const [label, list] of [
       ["Names it matches can be sent to", uses.sent_to],
@@ -65,12 +90,7 @@ export function FeedUsesSummary({ feed, go }: Readonly<{ feed: FeedDef & { id: s
         rows.push({
           key: `${label}-${u.provider}`,
           label,
-          value: (
-            <>
-              {links("lookup-providers", [u.provider])} for {links("profiles", u.profiles)}{" "}
-              <small className="muted">(bundle {links("bundles", u.bundles)})</small>
-            </>
-          ),
+          value: usage(u.profiles, u.bundles, u.provider),
         });
       }
       if (list.length > SHOWN) {
@@ -104,7 +124,7 @@ export function FeedUsesSummary({ feed, go }: Readonly<{ feed: FeedDef & { id: s
           {uses.other_bundles.length > 0 ? "No profile or lookup provider uses this feed." : "Nothing uses this feed."}
         </p>
       )}
-      {rows.length > 0 && <FactList rows={rows} />}
+      {rows.length > 0 && <div className="feed-uses"><FactList rows={rows} /></div>}
       {effective && feed.enabled === false && (
         <p className="muted">The feed is off, but the entries it has stay in effect.</p>
       )}
