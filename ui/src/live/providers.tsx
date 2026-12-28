@@ -2953,13 +2953,11 @@ function ProviderFilesTab({
       {batchError && !batchOpen && <Note severity="warning">{batchError}</Note>}
 
       <div className="grid-scroll">
-        <table aria-label="Provider files" className="grid records">
+        <table aria-label="Provider files" className="grid records provider-file-list">
           <thead>
             <tr>
               <th aria-label="Select" />
               <th>File</th>
-              <th>Format</th>
-              <th>Status</th>
             </tr>
           </thead>
           <tbody>
@@ -2980,24 +2978,19 @@ function ProviderFilesTab({
                   <td>
                     <code>{escapeControl(f.file)}</code>
                     {f.feed && (
-                      <div>
-                        <a className="text-link" {...go.link("feeds", f.feed)}>
-                          {escapeControl(f.feed)}
-                        </a>
-                      </div>
+                      <a className="text-link" {...go.link("feeds", f.feed)}>
+                        {escapeControl(f.feed)}
+                      </a>
                     )}
-                  </td>
-                  <td>{fileFormatBadge(f)}</td>
-                  <td>
-                    <State tone={st.tone}>{st.label}</State>
-                    {pendingItem && (
-                      <>
-                        {" "}
+                    <div className="under">
+                      <State tone={st.tone}>{st.label}</State>
+                      {pendingItem && (
                         <State tone={pendingItem.reopened ? "amber" : "blue"}>
                           {pendingItem.reopened ? "Reopened" : "Pending review"}
                         </State>
-                      </>
-                    )}
+                      )}
+                      <span>{fileFormatBadge(f)}</span>
+                    </div>
                     {f.excluded && f.excluded_by.length > 0 && (
                       <div className="under">
                         {f.feed ? "Excluded from future selection by" : "Excluded by"}{" "}

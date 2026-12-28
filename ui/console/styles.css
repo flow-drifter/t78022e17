@@ -4698,6 +4698,27 @@ input[type="number"]::-webkit-outer-spin-button {
 .file-selection p {margin:0;font-size:12px;color:var(--sub)}
 .provider-files .grid.records td {font-size:12px}
 .provider-files .text-link {font-weight:600}
+.provider-file-list th:first-child {
+  width: 32px;
+}
+.grid.provider-file-list td {
+  vertical-align: top;
+  padding-block: 8px;
+}
+.provider-file-list input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 1px 3px;
+  accent-color: var(--blue-fill);
+  cursor: pointer;
+}
+.provider-file-list .text-link {
+  margin-top: 3px;
+}
+.provider-file-list .under > span + span {
+  border-left: 1px solid var(--edge);
+  padding-left: 7px;
+}
 .admin-page .subscription {margin-top:16px}
 .admin-page .subscription small {display:block;margin-bottom:6px}
 .admin-page .field input {background:var(--canvas);border:1px solid var(--line);border-radius:6px;color:var(--ink);padding:9px 11px;width:100%;min-width:0}
