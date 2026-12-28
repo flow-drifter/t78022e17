@@ -35,8 +35,8 @@ old entry. [GitHub's tool status guide](https://docs.github.com/en/code-security
 | `/language:javascript-typescript` | `/quality/language:javascript-typescript` |
 | `/language:rust/fuzz` | `/quality/language:rust/fuzz` |
 
-The first CI job runs zizmor (`.github/zizmor.yml`) on pushes to `main`, weekly, and on full
-manual runs. Its findings fail the job and appear as annotations. `.github/workflows/scorecard.yml`
+The `Lint` job in `ci.yml` runs zizmor (`.github/zizmor.yml`) on pushes to `main`, weekly, on full
+manual runs, and on pull requests that change `.github/`. Its findings fail the job and appear as annotations. `.github/workflows/scorecard.yml`
 runs OpenSSF Scorecard weekly (and on manual `workflow_dispatch`) against `main` with
 `publish_results: false`, uploading findings to **Security → Code scanning**. Scorecard sets
 its own categories (`supply-chain/local`, `supply-chain/online-scm`,

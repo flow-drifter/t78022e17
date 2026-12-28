@@ -54,11 +54,11 @@ env:
   CI_REPEATS: ${{ (github.event_name == 'schedule' || inputs.jobs == 'stress') && 3 || 1 }}
 jobs:
   changes:
-    name: Changes and lint
+    name: Changes
     # Nothing runs for a PR from a fork: this job, shell-lint and the `ci` gate skip themselves, and
     # every other job needs this one.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    # Ready runs wait for this checkout and lint before any build can start.
+    # Every build waits for this job, so it only selects: the lint job runs beside it.
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft && 'ubuntu-slim' || 'ubuntu-26.04' }}
     timeout-minutes: 10
     outputs:
@@ -284,18 +284,6 @@ jobs:
               - scripts/check-osv.sh
               - scripts/install-ci-tool.sh
               - '.github/workflows/**'
-            workflows:
-              - '.github/workflows/**'
-              - .github/dependabot.yml
-              - .github/zizmor.yml
-              # It installs zizmor.
-              - scripts/install-ci-tool.sh
-            python_icons:
-              - pyproject.toml
-              - uv.lock
-              - scripts/unifi-icons.py
-              - scripts/test_unifi_icons.py
-              - scripts/install-ci-tool.sh
 
       - name: Select the jobs that a change to this workflow reaches
         id: workflow
@@ -374,8 +362,75 @@ jobs:
           if [ "$EVENT" = schedule ] || [ "$mode" = schemathesis ]; then value=true; else value=false; fi
           echo "schemathesis=$value" | tee -a "$GITHUB_OUTPUT"
 
-      # Cheap checks run here, before any long job starts: a mistake fails the run in a minute.
-      # rustfmt runs first in the Rust, fuzz and workload jobs, which have the toolchain.
+      - name: Identify the compiled fuzz dependency cache
+        if: steps.select.outputs.fuzz == 'true'
+        id: fuzz-cache-key
+        env:
+          PREFIX: fuzz-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/fuzz.sh', 'Cargo.toml', 'apps/*/Cargo.toml', 'crates/*/Cargo.toml', 'fuzz/*/Cargo.toml', 'fuzz/*/Cargo.lock') }}
+        run: echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
+
+      # A cold main run builds all selected workspaces together to seed one shared cache.
+      # Once the full entry exists, main can fan out exactly like a PR.
+      - name: Check for a full fuzz dependency cache on main
+        id: fuzz-cache-probe
+        if: github.ref == 'refs/heads/main' && steps.select.outputs.fuzz == 'true'
+        continue-on-error: true
+        timeout-minutes: 1
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/fuzz
+          key: ${{ steps.fuzz-cache-key.outputs.prefix }}-all
+          lookup-only: true
+
+  shell-lint:
+    name: Lint
+    # Scoped dispatches execute only their requested group.
+    if: >-
+      (github.event_name != 'workflow_dispatch' || inputs.jobs == 'all') &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # The cheap checks. Beside the change selection, not before it: no build waits for them, and on a PR a
+    # mistake still cancels the run within a minute. A lint failure can't suppress the security scans.
+    # rustfmt runs first in the Rust, fuzz and workload jobs, which have the toolchain.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    # The same in every job the `ci` gate requires.
+    permissions: &cancel-run-permissions
+      contents: read  # checkout
+      actions: write  # the last step cancels the run when this job fails on a PR
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      - name: Install ShellCheck, actionlint, hadolint and Ruff (pinned prebuilts)
+        run: |
+          scripts/install-ci-tool.sh shellcheck
+          scripts/install-ci-tool.sh actionlint
+          scripts/install-ci-tool.sh hadolint
+          scripts/install-ci-tool.sh ruff
+
+      - name: ShellCheck (tracked shell scripts)
+        shell: bash
+        run: |
+          git ls-files -z '*.sh' \
+            'packaging/**/debian/preinst' \
+            'packaging/**/debian/postinst' \
+            'packaging/**/debian/prerm' \
+            'packaging/**/debian/postrm' \
+            packaging/docker/picket-core-container | xargs -0 -r shellcheck
+
+      - name: actionlint (workflows and embedded shell)
+        run: actionlint
+
+      - name: hadolint (Dockerfiles)
+        shell: bash
+        run: git ls-files -z '*Dockerfile*' | xargs -0 -r hadolint
+
+      # The rules are in pyproject.toml.
+      - name: Ruff (Python scripts)
+        run: ruff check --output-format=github
+
       - name: Install typos (pinned prebuilt)
         run: scripts/install-ci-tool.sh typos
 
@@ -409,91 +464,36 @@ jobs:
       - name: Rust test package selection
         run: python3 -m unittest scripts/test_ci_rust_tests.py scripts/test_ci_changed_jobs.py -v
 
+      # The rest downloads packages or asks GitHub, so a PR that can't change its result skips it.
+      # HEAD is a PR's merge commit, its first parent the base branch.
+      - name: What the slower checks read
+        id: slower
+        run: |
+          changed() { [ "$GITHUB_EVENT_NAME" != pull_request ] || ! git diff --quiet HEAD^1 HEAD -- "$@"; }
+          if changed pyproject.toml uv.lock scripts/unifi-icons.py scripts/test_unifi_icons.py scripts/install-ci-tool.sh; then
+            echo icons=true >> "$GITHUB_OUTPUT"
+          fi
+          if changed .github scripts/install-ci-tool.sh; then echo workflows=true >> "$GITHUB_OUTPUT"; fi
+
       - name: Install uv (pinned prebuilt)
-        if: &test-python-icons github.event_name == 'push' || github.event_name == 'schedule' || inputs.jobs == 'all' || steps.filter.outputs.python_icons == 'true'
+        if: steps.slower.outputs.icons
         run: scripts/install-ci-tool.sh uv
 
       - name: UniFi icon importer unit tests (locked Pillow)
-        if: *test-python-icons
+        if: steps.slower.outputs.icons
         env:
           UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/uv-venv
         run: uv run --locked --no-build -- python3 -m unittest scripts/test_unifi_icons.py -v
 
       - name: Install zizmor (pinned prebuilt)
-        if: &lint-workflows github.event_name == 'push' || github.event_name == 'schedule' || inputs.jobs == 'all' || steps.filter.outputs.workflows == 'true'
+        if: steps.slower.outputs.workflows
         run: scripts/install-ci-tool.sh zizmor
 
       - name: zizmor (workflow security)
-        if: *lint-workflows
+        if: steps.slower.outputs.workflows
         env:
           GH_TOKEN: ${{ github.token }}
         run: zizmor --format=github .
-
-      - name: Identify the compiled fuzz dependency cache
-        if: steps.select.outputs.fuzz == 'true'
-        id: fuzz-cache-key
-        env:
-          PREFIX: fuzz-deps-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'scripts/fuzz.sh', 'Cargo.toml', 'apps/*/Cargo.toml', 'crates/*/Cargo.toml', 'fuzz/*/Cargo.toml', 'fuzz/*/Cargo.lock') }}
-        run: echo "prefix=$PREFIX" >> "$GITHUB_OUTPUT"
-
-      # A cold main run builds all selected workspaces together to seed one shared cache.
-      # Once the full entry exists, main can fan out exactly like a PR.
-      - name: Check for a full fuzz dependency cache on main
-        id: fuzz-cache-probe
-        if: github.ref == 'refs/heads/main' && steps.select.outputs.fuzz == 'true'
-        continue-on-error: true
-        timeout-minutes: 1
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: target/fuzz
-          key: ${{ steps.fuzz-cache-key.outputs.prefix }}-all
-          lookup-only: true
-
-  shell-lint:
-    name: Shell and workflow lint
-    # Scoped dispatches execute only their requested group.
-    if: >-
-      (github.event_name != 'workflow_dispatch' || inputs.jobs == 'all') &&
-      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    # Independent of change selection so lint failures cannot suppress security scans.
-    runs-on: ubuntu-slim
-    timeout-minutes: 10
-    # The same in every job the `ci` gate requires.
-    permissions: &cancel-run-permissions
-      contents: read  # checkout
-      actions: write  # the last step cancels the run when this job fails on a PR
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Install ShellCheck, actionlint, hadolint and Ruff (pinned prebuilts)
-        run: |
-          scripts/install-ci-tool.sh shellcheck
-          scripts/install-ci-tool.sh actionlint
-          scripts/install-ci-tool.sh hadolint
-          scripts/install-ci-tool.sh ruff
-
-      - name: ShellCheck (tracked shell scripts)
-        shell: bash
-        run: |
-          git ls-files -z '*.sh' \
-            'packaging/**/debian/preinst' \
-            'packaging/**/debian/postinst' \
-            'packaging/**/debian/prerm' \
-            'packaging/**/debian/postrm' \
-            packaging/docker/picket-core-container | xargs -0 -r shellcheck
-
-      - name: actionlint (workflows and embedded shell)
-        run: actionlint
-
-      - name: hadolint (Dockerfiles)
-        shell: bash
-        run: git ls-files -z '*Dockerfile*' | xargs -0 -r hadolint
-
-      # The rules are in pyproject.toml.
-      - name: Ruff (Python scripts)
-        run: ruff check --output-format=github
 
       # Last, so this job's own failure steps run first. On a PR, a failed job cancels the rest of
       # the run so its queued and running jobs free their runners for other runs; the `ci` gate

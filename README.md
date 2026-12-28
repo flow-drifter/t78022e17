@@ -365,7 +365,7 @@ The development release entry is disposable.
 pushes. `ci` can run different commits in parallel. For pushes to `main`, `packages` and
 `codeql` each finish their active run and keep only the newest pending push.
 A new push to a PR cancels that PR's older run.
-The first CI job, **Changes and lint**, runs typos and zizmor before the builds start.
+The **Lint** job runs typos, zizmor and the scripts' tests beside the first builds. On a PR its failure cancels the run.
 Weekly runs also select every build.
 Manual runs (**Actions → ci → Run workflow**) pick every job or a single group such as `rust`,
 `edge`, `deny`, `fuzz`, `workload`, `ui`, `browser-extension` or `container`.
