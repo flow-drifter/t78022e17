@@ -196,17 +196,19 @@ function PageButtons({ noun, previous, next }: Readonly<{
   );
 }
 
-export function CursorPagination({ noun, stack, nextCursor, shown, pages, disabled = false, onChange }: Readonly<{
+export function CursorPagination({ noun, stack, nextCursor, shown, pages, always = false, disabled = false, onChange }: Readonly<{
   noun: string;
   stack: string[];
   nextCursor?: string | null;
   shown?: number;
   pages?: number;
+  /** Also for a single page, where the list is the whole tab. Short lists in a card go without. */
+  always?: boolean;
   /** Holds Next back, such as while the list is being read again. */
   disabled?: boolean;
   onChange: (stack: string[]) => void;
 }>) {
-  if (!stack.length && !nextCursor) return null;
+  if (!always && !stack.length && !nextCursor) return null;
   const page = stack.length + 1;
   // A listing may change between reads. Trust the cursor if the total disagrees.
   const total = pages ?? (shown !== undefined && !nextCursor ? page : undefined);

@@ -2948,6 +2948,7 @@ function ProviderFilesTab({
 
       <CursorPagination
         noun="files"
+        always
         stack={cursorStack}
         nextCursor={listingQuery.data?.next_cursor}
         shown={listingQuery.isSuccess ? visibleItems.length : undefined}

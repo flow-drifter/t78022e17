@@ -1060,6 +1060,18 @@ function FeedModesGroup({
   );
 }
 
+/** Short enough for the closed card: "Keep all", or how many of each. */
+function rulePolicySummary(actions: readonly PolicyOption[]): string {
+  if (actions.length === 0) return "No active policies";
+  const parts = (["keep", "drop"] as const).flatMap((action) => {
+    const count = actions.filter((a) => a === action).length;
+    return count > 0 ? [{ name: label(POLICY_OPTION, action), count }] : [];
+  });
+  const [only, other] = parts;
+  if (only && !other) return `${only.name} all`;
+  return parts.map(({ name, count }) => `${name} ${fmt(count)}`).join(" · ");
+}
+
 function FeedRulePolicyGroup({
   policies,
   isManual,
@@ -1080,21 +1092,20 @@ function FeedRulePolicyGroup({
   onUpdatePolicy: (updater: (prev: FeedSettingsDraft["rulePolicy"]) => FeedSettingsDraft["rulePolicy"]) => void;
 }>) {
   if (policies.length === 0) return null;
-  const summaryParts = policies
+  const actions = policies
     .filter((p) => p.applies)
     .map(({ spec }) => {
       const fallback = defaultPolicyAction(spec.key, isManual);
       const inherited = layers.inherited.rule_policy?.[spec.key] ?? fallback;
       const eff = layers.effective.rule_policy?.[spec.key] ?? inherited;
-      const val = resolveFieldValue(draftPolicy?.[spec.key], eff, inherited);
-      return `${spec.label}: ${label(POLICY_OPTION, val)}`;
+      return resolveFieldValue(draftPolicy?.[spec.key], eff, inherited);
     });
 
   return (
     <SettingsGroup
       title="Rule policy"
       icon={ShieldAlert}
-      summary={summaryParts.join(" · ") || "No active policies"}
+      summary={rulePolicySummary(actions)}
       open={open}
     >
       {fieldErrors.rule_policy && (
