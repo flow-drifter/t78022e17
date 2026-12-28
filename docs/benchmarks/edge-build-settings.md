@@ -72,6 +72,21 @@ a profile, on five of GitHub's arm64 runners (mean, lowest to highest, 1,000 que
 | trained on arm64 | -16% (-27 to -9) | +16% (+8 to +29) |
 | trained under QEMU on x86_64 | -18% (-28 to -9) | +18% (+7 to +30) |
 
+## Further settings on top of the profile: not taken
+
+Built from `1ba7001c2` ([run](https://github.com/flow-drifter/t78022e17/actions/runs/52204145993)), each compared with PGO alone. Cloud Gateway Fiber (4 × Cortex-A73): five rounds, median (lowest to highest). GitHub's arm64: three machines of five rounds, mean of their medians.
+
+| | BOLT 22 | `target-cpu=cortex-a73`, no outline atomics | no outline atomics |
+|---|---:|---:|---:|
+| Gateway, CPU per query at 1,000 a second | -4.5% (-7.3 to -2.9) | +1.7% (+0.8 to +4.0) | -1.7% (-11.2 to +0.6) |
+| Gateway, CPU per query at full load | -4.5% (-7.3 to -3.9) | -1.3% (-9.7 to +4.7) | -2.3% (-3.5 to +3.9) |
+| Gateway, peak queries a second | +5.2% (+2.6 to +5.9) | +1.1% (-11.8 to +33.8) | +0.6% (-12.5 to +8.7) |
+| Gateway, peak memory, median only | -10.8% (from 54 MiB to 49 MiB) | +0.7% | -1.7% |
+| GitHub, CPU per query at 1,000 a second | -7.0% | +2.6% | +1.1% |
+| GitHub, CPU per query at full load | -4.6% | +1.8% | +2.5% |
+
+BOLT doubles the stripped file (from 27 to 59 MB, with gzip from 12 to 23 MB; this version is much later than the one under Size), needs LLVM's `strip` because GNU's broke the program in an earlier test, and rewrites the unwind tables that containing a panic relies on, which wasn't tested. No run had a timeout or a wrong answer.
+
 ## Build time
 
 Minutes for `picket-edge` alone from an empty target directory, on the same runners:
