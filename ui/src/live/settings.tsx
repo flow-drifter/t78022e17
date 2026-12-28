@@ -892,7 +892,7 @@ function DnssecActivityCard({
           <p>No DNSSEC validation results in the current short-term retention window.</p>
         )}
         {(resultsQuery.isPending || results.length > 0) && (
-          <table aria-label="Recent DNSSEC results" className="grid">
+          <table aria-label="Recent DNSSEC results" className="grid dnssec-results">
             <thead>
               <tr>
                 <th>Name</th>

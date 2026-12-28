@@ -2489,6 +2489,13 @@ test("the DNSSEC outcome filter keeps its icons and full selection on narrow scr
   const page = await browser.newPage({ viewport: { width: 320, height: 844 } });
   t.after(() => page.close());
   await installLiveCoreStub(page, { startSignedIn: true });
+  const name = "validation".repeat(6) + ".example";
+  await page.route("**/api/ui/v1/dnssec/results?*", (route) => route.fulfill({
+    json: {
+      items: [{ id: 1, name, qtype: "AAAA", outcome: "indeterminate", at: "2026-11-24T01:00:00Z", clients: [], edges: [], groups: [] }],
+      next_cursor: null,
+    },
+  }));
   await page.goto(liveURL + "/settings");
   const filter = page.getByRole("combobox", { name: "Filter DNSSEC outcomes" });
   await filter.getByText("All outcomes").waitFor();
@@ -2500,6 +2507,8 @@ test("the DNSSEC outcome filter keeps its icons and full selection on narrow scr
   await request;
   const selected = filter.getByText("Indeterminate");
   await selected.waitFor();
+  const table = page.getByRole("table", { name: "Recent DNSSEC results" });
+  await table.getByText(name).waitFor();
   await page.evaluate(() => document.fonts.ready);
   for (const width of [320, 390, 1280]) {
     await page.setViewportSize({ width, height: 844 });
@@ -2508,6 +2517,10 @@ test("the DNSSEC outcome filter keeps its icons and full selection on narrow scr
     const arrow = await filter.locator(".lucide-chevron-down").boundingBox();
     assert.ok(icon.x + icon.width < value.x && value.x + value.width < arrow.x);
     assert.ok(await selected.evaluate((el) => el.scrollWidth <= el.clientWidth));
+    const domain = await table.getByText(name).boundingBox();
+    const outcome = await table.getByText("indeterminate", { exact: true }).boundingBox();
+    if (width <= 390) assert.ok(outcome.y >= domain.y + domain.height);
+    assert.ok(await table.locator("tbody td").evaluateAll((cells) => cells.every((el) => el.scrollWidth <= el.clientWidth)));
   }
 });
 
