@@ -112,7 +112,7 @@ import {
   formatAllowDurationLabel,
   parseProfileTemporaryAllowPolicy,
 } from "./temporary-allow";
-import { ClippedRangeNote, RangeErrorNote } from "./time-range";
+import { RangeErrorNote } from "./time-range";
 import { LiveBundleTrialCard, type TrialRevisionSync } from "./trials";
 import {
   indexKnownDevicesByMac,
@@ -1990,7 +1990,6 @@ function ProfileActivitySection({
             onResetRange={onRangeChange}
           />
         )}
-        <ClippedRangeNote range={reach?.range} hideIncomplete />
         <FactList
           rows={[
             { label: "Active devices reached", value: formatReachTotal(reach, reachQuery.isPending) },

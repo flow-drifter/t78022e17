@@ -93,6 +93,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     const ov = await findPanel("Overview");
     expect(await within(ov).findByText("None reported")).toBeInTheDocument();
     expect(within(ov).getByText("192.0.2.50, 192.0.2.51")).toBeInTheDocument();
+    expect(within(ov).queryByText("Showing retained range")).not.toBeInTheDocument();
     view.unmount();
 
     // Opening a direct /clients/<edge>|<ap-id> link guides to the proper UniFi Devices inspector.
@@ -312,7 +313,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
             body: {
               device: "02:00:00:00:01:01",
               complete: false,
-              range: { from: T0, to: T1, clipped: false },
+              range: { from: T0, to: T1, clipped: true, retained_from: T0, complete: true },
               observed: [
                 { edge: "e1", listener: "lan", profile: "kids", selected: "group_profile", queries: 4, last_seen: T1 },
                 { edge: "e1", listener: "lan", profile: "home", selected: "network_profile", queries: 7, last_seen: T0 },
@@ -330,7 +331,8 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(within(actPanel).getByRole("link", { name: /Home.*7 queries/i })).toBeInTheDocument();
     expect(within(actPanel).getByRole("link", { name: /Kids.*4 queries/i })).toBeInTheDocument();
     expect(within(actPanel).getByText("Observed protection history")).toBeInTheDocument();
-    expect(within(actPanel).getByText("Observed protection history truncated")).toBeInTheDocument();
+    expect(await within(actPanel).findByText("Observed protection history truncated")).toBeInTheDocument();
+    expect(within(actPanel).queryByText("Showing retained range")).not.toBeInTheDocument();
     expect(within(actPanel).getByText(/Its own profile/)).toBeInTheDocument();
     expect(within(actPanel).getByText(/No profile \(refused\)/)).toBeInTheDocument();
     expect(within(actPanel).getByText(/No default profile/)).toBeInTheDocument();

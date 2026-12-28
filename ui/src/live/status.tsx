@@ -54,7 +54,7 @@ import { isHistoricalRange, rangeLabel, tickTime, type TimeSpan } from "../../co
 import { ChartLoading } from "./chart-loading";
 import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
-import { ClippedRangeNote, RangeErrorNote } from "./time-range";
+import { PartialResultsNote, RangeErrorNote } from "./time-range";
 
 const loadingValue = <Loading layout="text">Loading…</Loading>;
 
@@ -561,7 +561,7 @@ export function LiveSystemStatus({
             </Note>
           </div>
         )}
-        <ClippedRangeNote range={chart?.range} />
+        <PartialResultsNote range={chart?.range} />
         <StatusRow icon={Cpu} title="Picket Core" summary={versionSummary} defaultOpen>
           <FactList rows={coreFacts} />
           <div className="section-title">
