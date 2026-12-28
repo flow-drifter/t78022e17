@@ -449,7 +449,7 @@ jobs:
         shell: bash
         run: git ls-files -z '*Dockerfile*' | xargs -0 -r hadolint
 
-      # The rules are in pyproject.toml.
+      # The rules are in ruff.toml.
       - name: Ruff (Python scripts)
         run: ruff check --output-format=github
 
@@ -492,20 +492,7 @@ jobs:
         id: slower
         run: |
           changed() { [ "$GITHUB_EVENT_NAME" != pull_request ] || ! git diff --quiet HEAD^1 HEAD -- "$@"; }
-          if changed pyproject.toml uv.lock scripts/unifi-icons.py scripts/test_unifi_icons.py scripts/install-ci-tool.sh; then
-            echo icons=true >> "$GITHUB_OUTPUT"
-          fi
           if changed .github scripts/install-ci-tool.sh; then echo workflows=true >> "$GITHUB_OUTPUT"; fi
-
-      - name: Install uv (pinned prebuilt)
-        if: steps.slower.outputs.icons
-        run: scripts/install-ci-tool.sh uv
-
-      - name: UniFi icon importer unit tests (locked Pillow)
-        if: steps.slower.outputs.icons
-        env:
-          UV_PROJECT_ENVIRONMENT: ${{ runner.temp }}/uv-venv
-        run: uv run --locked --no-build -- python3 -m unittest scripts/test_unifi_icons.py -v
 
       - name: Install zizmor (pinned prebuilt)
         if: steps.slower.outputs.workflows

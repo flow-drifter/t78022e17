@@ -1,16 +1,6 @@
-[project]
-name = "picket-scripts"
-version = "0.1.0"
-description = "Locked Python dependencies for repository scripts (scripts/unifi-icons.py)"
-requires-python = ">=3.11"
-dependencies = [
-    "pillow>=13.0.0,<14",
-]
+target-version = "py311"
 
-[tool.uv]
-package = false
-
-[tool.ruff.lint]
+[lint]
 # Ruff 0.17's default rules, each by its code, so that an update of Ruff can't change them.
 select = [
     "YTT101", "YTT102", "YTT103", "YTT201", "YTT202", "YTT203", "YTT204", "YTT301", "YTT302",
@@ -83,7 +73,3 @@ select = [
     "RUF053", "RUF057", "RUF058", "RUF059", "RUF063", "RUF068", "RUF100", "RUF101", "RUF200",
     "TRY002", "TRY004", "TRY201", "TRY203", "TRY401",
 ]
-
-[tool.ruff.lint.per-file-ignores]
-# Bad input is a ValueError here, whatever its type; callers and tests rely on it.
-"scripts/unifi-icons.py" = ["TRY004"]
