@@ -110,6 +110,7 @@ import { shouldSelectLiveRow } from "./helpers";
 import { encodeNetworkKey } from "./network-model";
 import { LivePermanentRule } from "./permanent-rule";
 import { OverridesFilter } from "./overrides-filter";
+import { profileChoice } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { ClientsLeftOutNote } from "./clients-left-out";
 import { ReadErrorNote } from "./read-note";
@@ -264,7 +265,7 @@ function ClientFilterToolbar({
     { value: "__unassigned__", label: "Unassigned / refused" },
     ...profiles
       .filter((p): p is ProfileDef & { id: string } => Boolean(p.id))
-      .map((p) => ({ value: p.id, label: escapeControl(p.name || p.id) })),
+      .map(profileChoice),
   ];
   const edgeOptions = [
     { value: "all", label: "All gateways" },

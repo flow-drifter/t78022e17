@@ -18,6 +18,7 @@ import { fmt, type Go, type LiveFilters } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
 import { bundleAcceptsFormat } from "./download-url";
+import { profileChoice } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 import { isResourceConflict, mapWriteError } from "./write-feedback";
@@ -144,7 +145,7 @@ export function LiveStartTrial({
           label="Profile"
           value={profileId}
           inherited="Select a profile"
-          options={profiles.map((p) => ({ value: p.id ?? "", label: escapeControl(p.name || p.id || "") }))}
+          options={profiles.map(profileChoice)}
           unavailable={unavailable}
           onChange={(next) => {
             setProfileId(next);

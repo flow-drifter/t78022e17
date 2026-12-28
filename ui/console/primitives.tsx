@@ -1,5 +1,6 @@
 import {
   createContext,
+  Fragment,
   useCallback,
   useContext,
   useEffect,
@@ -196,25 +197,29 @@ export type Dependency = {
   independent?: boolean;
 };
 
-export type ChoiceOption = { value: string; label: ReactNode; detail?: ReactNode };
+export type ChoiceOption = { value: string; label: ReactNode };
 
-type MultiChoiceOption = ChoiceOption & { label: string };
-
-function selectionLabel(options: readonly MultiChoiceOption[], value: readonly string[]) {
-  const names = new Map(options.map((opt) => [opt.value, opt.label]));
-  return value.map((id) => names.get(id) ?? id).join(", ") || "None";
+function selectionLabel(options: readonly ChoiceOption[], value: readonly string[]) {
+  if (!value.length) return "None";
+  const visible = value.slice(0, 2);
+  return (
+    <>
+      {visible.map((id) => (
+        <Fragment key={id}>{options.find((opt) => opt.value === id)?.label ?? id}</Fragment>
+      ))}
+      {value.length > visible.length && <small>+{value.length - visible.length}</small>}
+    </>
+  );
 }
 
 type ChoiceMode = {
   multiple?: false;
   value: string;
-  options: readonly ChoiceOption[];
   onChange: (id: string) => void;
   create?: Omit<Dependency, "select" | "trigger"> & { open: (request: Dependency) => void };
 } | {
   multiple: true;
   value: readonly string[];
-  options: readonly MultiChoiceOption[];
   onChange: (ids: string[]) => void;
   create?: never;
 };
@@ -232,6 +237,7 @@ export function Choice({
   edited,
   disabled = false,
 }: Readonly<ChoiceMode & {
+  options: readonly ChoiceOption[];
   label: string;
   small?: boolean;
   unavailable?: (id: string) => string | undefined;
@@ -279,10 +285,7 @@ export function Choice({
                 return (
                   <Select.Item className="option" key={opt.value} value={opt.value} disabled={!!reason}>
                     {multiple && <MultiCheck />}
-                    <Select.ItemText>
-                      {opt.label}
-                      {opt.detail && <><br /><small>{opt.detail}</small></>}
-                    </Select.ItemText>
+                    <Select.ItemText>{opt.label}</Select.ItemText>
                     {reason && <small>{reason}</small>}
                     {!multiple && !reason && <Check className="single-check" aria-hidden size={14} />}
                   </Select.Item>
