@@ -2316,6 +2316,12 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 @container (min-width: 136px) {
   .chart-expiry { display: block; }
 }
+@container (90px <= width < 136px) {
+  .tab-body .chart-expiry {
+    display: block;
+    max-width: calc(100% - 8px);
+  }
+}
 .chart-gap {
   display: block;
   white-space: pre-line;

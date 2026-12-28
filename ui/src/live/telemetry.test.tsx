@@ -5,7 +5,7 @@ import { jobFrame } from "@/test/events";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { openSocket, socket } from "@/test/sockets";
 import { LiveApp } from "./app";
-import { buildDecisionLinePoints } from "./edge-telemetry";
+import { buildDecisionLinePoints, LiveDecisionSummary } from "./edge-telemetry";
 
 function renderLive(path: string) {
   window.history.replaceState(null, "", path);
@@ -1091,6 +1091,39 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect(await screen.findByText("Core ingest (Home gateway) · too old")).toBeInTheDocument();
     expect(screen.getByText("Home gateway · too old")).toBeInTheDocument();
     expect(screen.getByText("<1")).toBeInTheDocument();
+  });
+
+  it("marks only expired client activity and keeps the remaining counts, zeroes and gaps distinct", () => {
+    const start = Date.parse("2026-11-24T00:00:00Z");
+    const range = { from: start, to: start + 900_000 };
+    const totals = {
+      from: "2026-11-24T00:00:01.234567Z",
+      to: new Date(range.to).toISOString(),
+      total: 7, by_decision: { allow: 7 }, complete: true, step_s: 300,
+      over_time: [{
+        name: "decisions", labels: { decision: "allow" },
+        points: [[start / 1000, 7], [start / 1000 + 300, 0], [start / 1000 + 600, null]] as [number, number | null][],
+      }],
+    };
+    const summary = (complete: boolean, to = range.to) => (
+      <LiveDecisionSummary totals={{ ...totals, complete }} range={{ ...range, to }} summaryLabel="Device DNS activity" />
+    );
+    const view = render(summary(true));
+    const chart = screen.getByRole("slider", { name: /Device DNS activity/ });
+    expect(screen.queryByText(/Showing retained query logs|Stripes mark missing readings/)).not.toBeInTheDocument();
+    expect(chart.querySelectorAll(".chart-expiry")).toHaveLength(1);
+    expect(chart).toHaveAttribute("aria-valuetext", expect.stringContaining("Expired before"));
+    expect(chart.getAttribute("aria-valuetext")).toContain("00:00:01.234567");
+    fireEvent.focus(chart);
+    for (const expected of ["Queries 7", "Queries 0", "Data unavailable"]) {
+      fireEvent.keyDown(chart, { key: "ArrowRight" });
+      expect(chart.getAttribute("aria-valuetext")).toContain(expected);
+    }
+    view.rerender(summary(true, range.to + 60_000));
+    expect(chart.querySelector(".chart-expired")).toBeNull();
+    view.rerender(summary(false));
+    expect(screen.getByText("Partial log totals")).toBeInTheDocument();
+    expect(chart.querySelector(".chart-expired")).toBeNull();
   });
 
   it("buildDecisionLinePoints preserves null gaps and drops exact-boundary trailing buckets", () => {

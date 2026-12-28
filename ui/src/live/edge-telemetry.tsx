@@ -15,7 +15,7 @@ import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { DECISION, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal, decisionColours } from "../../console/chart-filters";
-import { ChartBars, type ChartPart, type ChartPoint } from "../../console/charts";
+import { ChartBars, expiredChartPoints, type ChartPart, type ChartPoint } from "../../console/charts";
 import { FactList, LinkRow, Note, Section, State } from "../../console/primitives";
 import { EdgePerformanceView } from "../../console/resource-charts";
 import { cleanLiveFilters, fmt, names, type Go, type LiveFilters } from "../../console/routes";
@@ -63,9 +63,12 @@ function recordLinePoints(
 function buildDecisionPointAt(
   ts: number,
   stepMs: number,
+  range: TimeSpan,
   byDecision: ReadonlyMap<string, ReadonlyMap<number, number | null>>,
   activeDecisions: readonly (typeof DECISION_ORDER)[number][],
 ): ChartPoint {
+  const time = Math.max(range.from, ts * 1000);
+  const end = Math.min(range.to, ts * 1000 + stepMs);
   const parts: ChartPart[] = [];
   let total = 0;
   for (const item of activeDecisions) {
@@ -73,13 +76,13 @@ function buildDecisionPointAt(
     if (!map?.has(ts)) continue;
     const v = map.get(ts);
     if (v === null || v === undefined) {
-      return { time: ts * 1000, end: ts * 1000 + stepMs, total: null, parts: [], missing: true };
+      return { time, end, total: null, parts: [], missing: true };
     }
     const count = Math.round(v);
     total += count;
     parts.push([item.bar, count, item.label]);
   }
-  return { time: ts * 1000, end: ts * 1000 + stepMs, total, parts };
+  return { time, end, total, parts };
 }
 
 export function buildDecisionLinePoints(
@@ -94,33 +97,21 @@ export function buildDecisionLinePoints(
   for (const line of lines) {
     recordLinePoints(line, range.to, timestamps, byDecision);
   }
-  const sorted = [...timestamps].sort((a, b) => a - b);
+  const sorted = [...timestamps].filter((ts) => ts * 1000 + stepMs > range.from).sort((a, b) => a - b);
   if (sorted.length === 0) {
     const start = Math.floor(range.from / stepMs) * stepMs;
     const end = Math.ceil(range.to / stepMs) * stepMs;
     const count = Math.max(1, Math.min(288, Math.round((end - start) / stepMs)));
     return Array.from({ length: count }, (_, i) => ({
-      time: start + i * stepMs,
-      end: start + (i + 1) * stepMs,
+      time: Math.max(range.from, start + i * stepMs),
+      end: Math.min(range.to, start + (i + 1) * stepMs),
       total: 0,
       parts: [],
     }));
   }
   const activeDecisions =
     selectedLabels.length > 0 ? DECISION_ORDER.filter((item) => selectedLabels.includes(item.label)) : DECISION_ORDER;
-  return sorted.map((ts) => buildDecisionPointAt(ts, stepMs, byDecision, activeDecisions));
-}
-
-function classifyLogTotalsRetention(
-  totals: Pick<LogTotalsView, "from" | "to">,
-  range: TimeSpan,
-): "expired" | "clipped" | "full" {
-  const fromMs = Date.parse(totals.from);
-  const toMs = Date.parse(totals.to);
-  if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return "full";
-  if (fromMs >= toMs) return "expired";
-  if (fromMs - range.from > 60_000) return "clipped";
-  return "full";
+  return sorted.map((ts) => buildDecisionPointAt(ts, stepMs, range, byDecision, activeDecisions));
 }
 
 export function decisionQueryParam(selectedLabels: readonly string[]): string | undefined {
@@ -166,7 +157,6 @@ export function LiveDecisionSummary({
     [selectedDecisions, internalSelected],
   );
   const setSelected = onSelectedChange ?? setInternalSelected;
-  const retentionState = useMemo(() => classifyLogTotalsRetention(totals, range), [totals, range]);
   const countsByLabel = useMemo(() => {
     const out = new Map<string, number>();
     for (const item of DECISION_ORDER) {
@@ -182,16 +172,23 @@ export function LiveDecisionSummary({
 
   const blocked = totals.by_decision.block ?? 0;
   const blockRate = totals.total > 0 ? ((100 * blocked) / totals.total).toFixed(1) + "%" : "—";
-  const points = useMemo(
-    () => buildDecisionLinePoints(totals.over_time, totals.step_s, range, selected),
-    [totals.over_time, totals.step_s, range, selected],
-  );
+  const points = useMemo(() => {
+    // An incomplete scan starts at its partition limit. A previous window can
+    // also be visible during refresh. Neither start time proves expiry.
+    const current = Date.parse(totals.to) === range.to;
+    const cutoff = current && totals.complete ? totals.from : null;
+    const expired = expiredChartPoints(range, cutoff, totals.step_s);
+    const from = expired.at(-1)?.end ?? range.from;
+    const retained = buildDecisionLinePoints(totals.over_time, totals.step_s, { from, to: range.to }, selected);
+    const last = retained.at(-1);
+    if (last?.missing) last.note = "Stale data";
+    return [...expired, ...retained];
+  }, [totals, range, selected]);
   const first = points[0];
   const last = points.at(-1);
-  const hasGaps = points.some((p) => p.missing || p.total === null);
   const tick = tickTime(range);
 
-  if (retentionState === "expired") {
+  if (Date.parse(totals.from) >= Date.parse(totals.to)) {
     return (
       <Note severity="warning" title="Outside retained query logs">
         <p>Query logs for this range are no longer retained (oldest retained: {timestamp(totals.from)}).</p>
@@ -201,11 +198,6 @@ export function LiveDecisionSummary({
 
   return (
     <>
-      {retentionState === "clipped" && (
-        <Note title="Showing retained query logs">
-          <p>Older query logs in this range are no longer retained. Showing from {timestamp(totals.from)}.</p>
-        </Note>
-      )}
       {!totals.complete && (
         <Note title="Partial log totals">
           <p>Core reached its partition scan limit for this range; older records are omitted.</p>
@@ -229,11 +221,6 @@ export function LiveDecisionSummary({
           </>
         )}
       </ChartFilters>
-      {hasGaps && (
-        <p className="amber">
-          {last?.missing || last?.total === null ? "Stale data" : "Incomplete data"} · Stripes mark missing readings.
-        </p>
-      )}
       <ChartBars
         unit="Queries"
         summary={`${summaryLabel} (${rangeLabel(range)})`}
