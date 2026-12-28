@@ -5377,6 +5377,9 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   flex-wrap: wrap;
 }
 .live-pager {
+  box-sizing: border-box;
+  /* As high as with a button, so the list above doesn't move when one comes or goes. */
+  min-height: calc(var(--control-height) + 21px);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -5386,6 +5389,10 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   font-size: 12px;
   color: var(--muted);
   flex-wrap: wrap;
+}
+/* A refresh holds the button back for a moment. Only its own loading shows. */
+.live-pager .action:disabled[aria-busy="false"] {
+  opacity: 1;
 }
 .live-conflict-actions {
   display: flex;

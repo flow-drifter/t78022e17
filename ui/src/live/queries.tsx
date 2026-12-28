@@ -1836,6 +1836,7 @@ function QueriesPagerFooter({
   usingFollowFallback,
   hasNextPage,
   isFetching,
+  loadingMore,
   onLoadMore,
 }: Readonly<{
   rowCount: number;
@@ -1844,6 +1845,7 @@ function QueriesPagerFooter({
   usingFollowFallback: boolean;
   hasNextPage: boolean;
   isFetching: boolean;
+  loadingMore: boolean;
   onLoadMore: () => void;
 }>) {
   const showMore = !usingFollowFallback && hasNextPage;
@@ -1858,8 +1860,14 @@ function QueriesPagerFooter({
         </ListCount>
       )}
       {showMore && (
-        <button type="button" className="action secondary" disabled={isFetching} onClick={onLoadMore}>
-          {isFetching ? "Loading…" : "Load more"}
+        <button
+          type="button"
+          className="action secondary"
+          disabled={isFetching}
+          aria-busy={loadingMore}
+          onClick={onLoadMore}
+        >
+          {loadingMore ? "Loading…" : "Load more"}
         </button>
       )}
     </footer>
@@ -2440,8 +2448,10 @@ export function LiveQueriesPage({
         pending={queryEnabled && logsQuery.isPending && !usingFollowFallback}
         failed={Boolean(logsQuery.error)}
         usingFollowFallback={usingFollowFallback}
-        hasNextPage={logsQuery.hasNextPage}
+        // From the pages shown: the query itself knows of none while a new window loads behind them.
+        hasNextPage={Boolean(logsQuery.data?.pages.at(-1)?.next_cursor)}
         isFetching={logsQuery.isFetching}
+        loadingMore={logsQuery.isFetchingNextPage}
         onLoadMore={() => loadMoreQueryLogs(following, onPauseFollow, () => void logsQuery.fetchNextPage())}
       />
     </>

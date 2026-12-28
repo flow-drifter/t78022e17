@@ -202,6 +202,50 @@ describe("Queries pagination retry and transient Follow coherence (#1243)", () =
     expect(cursors).toEqual([null, null, "cur-2", "cur-2"]);
   });
 
+  it("keeps the count and Load more in place while Follow reads the next window", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(Date.parse("2026-11-24T02:00:00Z"));
+    let held = false;
+    let release = () => {};
+    const answer = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let reads = 0;
+    mockApi(
+      baseRoutes([
+        {
+          method: "GET",
+          path: "/logs",
+          body: async () => {
+            reads += 1;
+            if (held) await answer;
+            return { items: [makeLog({ id: "q-1", qname: "steady.example", decision: "allow" })], next_cursor: "page-2" };
+          },
+        },
+        {
+          method: "GET",
+          path: "/logs/totals",
+          body: (c: Call) =>
+            makeTotals(c.query.get("from")!, c.query.get("to")!, { allow: 5, block: 2, refused: 0, servfail: 0, rewrite: 0 }),
+        },
+      ]),
+    );
+    renderLive("/queries?window=1h&from=2026-11-24T01:00:00Z&to=2026-11-24T02:00:00Z");
+    expect(await screen.findByText("Showing 1 query (more available)")).toBeInTheDocument();
+
+    held = true;
+    fireEvent.click(screen.getByRole("switch", { name: "Follow" }));
+    const before = reads;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000);
+    });
+    await waitFor(() => expect(reads).toBeGreaterThan(before));
+    // The next window is still on its way.
+    expect(screen.getByText("Showing 1 query (more available)")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Load more" })).toHaveAttribute("aria-busy", "false");
+    await act(async () => release());
+  });
+
   it("preserves coherent stale rows and totals across separate Follow tick failures, recovers, and never leaks across scope or session changes", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     vi.setSystemTime(Date.parse("2026-11-24T02:00:00Z"));

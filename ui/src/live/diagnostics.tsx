@@ -497,6 +497,7 @@ function DiagnosticsPagerFooter({
   rowCount,
   hasNextPage,
   isFetching,
+  loadingMore,
   nextPageError,
   onLoadMore,
   go,
@@ -509,6 +510,7 @@ function DiagnosticsPagerFooter({
   rowCount: number;
   hasNextPage: boolean;
   isFetching: boolean;
+  loadingMore: boolean;
   nextPageError: ReturnType<typeof diagnosticErrorCopy> | null;
   onLoadMore: () => void;
   go: Go;
@@ -531,8 +533,14 @@ function DiagnosticsPagerFooter({
         </div>
       ) : (
         hasNextPage && (
-          <button type="button" className="action secondary" disabled={isFetching} onClick={onLoadMore}>
-            {isFetching ? "Loading…" : "Load more"}
+          <button
+            type="button"
+            className="action secondary"
+            disabled={isFetching}
+            aria-busy={loadingMore}
+            onClick={onLoadMore}
+          >
+            {loadingMore ? "Loading…" : "Load more"}
           </button>
         )
       )}
@@ -550,6 +558,7 @@ function DiagnosticsLogTable({
   error,
   isFetchNextPageError,
   isFetching,
+  loadingMore,
   hasNextPage,
   scrollRef,
   onRetry,
@@ -565,6 +574,7 @@ function DiagnosticsLogTable({
   error: unknown;
   isFetchNextPageError: boolean;
   isFetching: boolean;
+  loadingMore: boolean;
   hasNextPage: boolean;
   scrollRef: RefObject<HTMLDivElement | null>;
   onRetry: () => void;
@@ -630,6 +640,7 @@ function DiagnosticsLogTable({
         rowCount={rows.length}
         hasNextPage={hasNextPage}
         isFetching={isFetching}
+        loadingMore={loadingMore}
         nextPageError={nextPageError}
         onLoadMore={onLoadMore}
         go={go}
@@ -827,6 +838,7 @@ function LiveDiagnosticsStream({
       gaps={gaps}
       error={list.error}
       isFetchNextPageError={list.isFetchNextPageError}
+      loadingMore={list.isFetchingNextPage}
       isFetching={list.isFetching}
       hasNextPage={list.hasNextPage}
       scrollRef={scrollRef}
