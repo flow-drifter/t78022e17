@@ -496,12 +496,13 @@ builds: their binaries trust only a key nobody holds, and they are never release
 `PICKET_RELEASE_PUB`, `PICKET_RELEASE_PUB_FILE` or `PICKET_REQUIRE_RELEASE_KEYS` is set, rather
 than replace a release key.
 
-Weekly runs and runs by hand set `PICKET_PACKAGES_PGO=1`: `picket-edge` is built, run under
-`tools/workload`'s load and built again, optimised with the profile that recorded
-([why](docs/benchmarks/edge-build-settings.md)). The arm64 edge in the x86_64 package, which gateways get as
-their update, runs under QEMU for that. All this takes the build jobs ten to thirty minutes more, so a push to
-`main` does without it. `BUILD-INFO.tsv` says which edges have a profile (`edge_pgo_x86_64`, `edge_pgo_aarch64`).
-A build with `PICKET_REQUIRE_RELEASE_KEYS` is refused without it.
+Weekly runs and runs by hand set `PICKET_PACKAGES_PGO=1`: `picket-edge` and `picket-core` are built, run under
+`tools/workload`'s load and built again, optimised with the profiles that recorded
+([the edge](docs/benchmarks/edge-build-settings.md), [Core](docs/benchmarks/core-build-settings.md)). The arm64
+edge in the x86_64 package, which gateways get as their update, runs under QEMU for that. All this takes the
+build jobs up to an hour more, so a push to `main` does without it. `BUILD-INFO.tsv` says what has a profile
+(`core_pgo`, `edge_pgo_x86_64`, `edge_pgo_aarch64`). A build with `PICKET_REQUIRE_RELEASE_KEYS` is refused
+without it, except with `PICKET_CONSUMER_MANIFEST`, which takes both from another workspace.
 
 Every job after A checks the artifacts against A's manifest, and a failed root stage keeps its
 journals, unit status, file modes and the updater's result as an artifact. Locally,

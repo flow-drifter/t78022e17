@@ -27,7 +27,7 @@ The process peaked at 1,093 MiB before and 883 MiB now, 728 MiB of it in the fir
 the test harness, which keeps the feeds' texts.
 
 **These peaks overstate Core.** The harness ran without `MALLOC_ARENA_MAX=2`, which the service units and the
-Docker image set and Core sets itself when it is missing. A later check on `main` at `3e8f7492c` shows how much
+Docker image set at the time and Core set itself when it was missing. A later check on `main` at `3e8f7492c` shows how much
 that matters. It is another workload, a first build with its split and re-rank, so don't compare it with the
 figures above. Its peaks include the test server and the feeds' texts too:
 

@@ -560,7 +560,10 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
                 (
                     'echo counters > "$LLVM_PROFILE_FILE"\n'
                     'while [ "$1" != --edge-bin ]; do shift; done\n'
-                    'cat "$2" >> "$FAKE_EDGE"'
+                    'cat "$2" >> "$FAKE_EDGE"\n'
+                    'while [ "$1" != --out ]; do shift; done\n'
+                    'mkdir -p "$2"\n'
+                    'echo "{\\"errors\\": [${FAKE_ERROR:-}]}" > "$2/run-1.json"'
                 ),
             ),
             (
@@ -594,6 +597,25 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
         self.assertRegex(built.read_text(encoding="utf-8"), "^-Ccaller -Cprofile-use=")
         self.assertNotIn("qemu", (self.root / "trained").read_text(encoding="utf-8"))
 
+        # The harness succeeds even when part of the training was left out.
+        for error, passes in (
+            ('"tls: no DoT answer"', False),
+            ('"restart: core stop exited uncleanly"', False),
+            ('"drain: slow"', True),
+        ):
+            res = self._run_helper(
+                f'cd "{checkout}"; root=$PWD; tdir=target/release; build_edge',
+                {
+                    "CARGO_TARGET_DIR": "target",
+                    "PICKET_PACKAGES_PGO": "1",
+                    "FAKE_LOAD": str(self.root / "load"),
+                    "FAKE_EDGE": str(self.root / "trained"),
+                    "FAKE_COUNT": "5000000",
+                    "FAKE_ERROR": error,
+                },
+            )
+            self.assertEqual(res.returncode == 0, passes, res.stderr)
+
         # An edge for the other architecture is trained under QEMU, with this machine's tools.
         peer = "aarch64" if arch == "x86_64" else "x86_64"
         res = self._run_helper(
@@ -612,6 +634,7 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
             f"exec qemu-{peer}-static -L /usr/{peer}-linux-gnu .*/{peer}-unknown-linux-gnu/release/picket-test-edge",
         )
         self.assertRegex((self.root / "peer" / "picket-edge").read_text(encoding="utf-8"), "-Cprofile-use=")
+        self.assertEqual(sorted(p.name for p in target.iterdir()), ["pgo", "release"])
 
     def test_every_arm64_edge_and_each_machines_own_have_a_profile(self) -> None:
         for host, pgo, want in (
@@ -651,7 +674,7 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
                 f"Total functions: 1\nMaximum function count: {count}\n",
                 encoding="utf-8",
             )
-            res = self._run_helper(f'profile_matches "{profile}" "{symbols}"')
+            res = self._run_helper(f'profile_matches "{profile}" "{symbols}" picket_edge')
             if error is None:
                 self.assertEqual(res.returncode, 0, res.stderr)
             else:
