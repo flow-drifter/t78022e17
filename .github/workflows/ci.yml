@@ -60,7 +60,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       rust: ${{ steps.select.outputs.rust }}
-      rust_files: ${{ steps.filter.outputs.rust_files }}
+      rust_files: ${{ steps.select.outputs.rust_files }}
       full: ${{ steps.select.outputs.full }}
       edge: ${{ steps.select.outputs.edge }}
       oracle: ${{ steps.select.outputs.oracle }}
@@ -69,7 +69,7 @@ jobs:
       fuzz_cache_prefix: ${{ steps.fuzz-cache-key.outputs.prefix }}
       fuzz_parallel: ${{ github.ref != 'refs/heads/main' || steps.fuzz-cache-probe.outputs.cache-hit == 'true' }}
       # The changed paths the fuzz filter matched (JSON): the fuzz job picks the workspaces they reach.
-      fuzz_files: ${{ steps.filter.outputs.fuzz_files }}
+      fuzz_files: ${{ steps.select.outputs.fuzz_files }}
       workload: ${{ steps.select.outputs.workload }}
       workload_smoke: ${{ steps.select.outputs.workload_smoke }}
       ui: ${{ steps.select.outputs.ui }}
@@ -100,6 +100,7 @@ jobs:
           token: ''  # git diff, not the GitHub API
           predicate-quantifier: some-with-excludes
           list-files: json
+          # This file is in none of the lists: the next step finds the jobs a change to it reaches.
           filters: |
             rust:
               - '**/*.rs'
@@ -123,7 +124,6 @@ jobs:
               - scripts/check-provider-workspace.sh
               - scripts/ci-rust-tests.sh
               - scripts/install-ci-tool.sh
-              - .github/workflows/ci.yml
               - '!fuzz/**'
               - '!tools/workload/**'
               - '!packaging/docker/**'
@@ -155,7 +155,6 @@ jobs:
               - scripts/helper-kernel-tests.sh
               - scripts/ci-versions.env
               - scripts/install-ci-tool.sh
-              - .github/workflows/ci.yml
               # Core-only dependencies.
               - '!crates/picket-download/**'
               - '!crates/picket-schedule/**'
@@ -174,7 +173,6 @@ jobs:
               - scripts/check-updater-deps.sh
               - scripts/test_check_updater_deps.py
               - scripts/install-ci-tool.sh
-              - .github/workflows/ci.yml
             # The fuzz workspaces and the code they build (#159): the job builds and checks the
             # workspaces whose path dependencies a change touches (scripts/fuzz.sh affected).
             fuzz:
@@ -191,7 +189,6 @@ jobs:
               - rust-toolchain.toml
               - rustfmt.toml
               - scripts/fuzz.sh
-              - .github/workflows/ci.yml
               - .github/workflows/fuzz.yml
               - '!packaging/docker/**'
               - '!**/*.{md,rst,adoc}'
@@ -203,7 +200,6 @@ jobs:
               - rustfmt.toml
               - clippy.toml
               - '.cargo/**'
-              - .github/workflows/ci.yml
               - '!**/*.{md,rst,adoc}'
               # Committed measurements, not code.
               - '!tools/workload/results/**'
@@ -222,7 +218,6 @@ jobs:
               - Cargo.lock
               - rust-toolchain.toml
               - '.cargo/**'
-              - .github/workflows/ci.yml
               - '!**/*.{md,rst,adoc}'
             ui:
               - 'ui/**'
@@ -233,7 +228,6 @@ jobs:
               - browser-extension/src/shared/settings.ts
               - apps/picket-core/src/web/protect.rs
               - .node-version
-              - .github/workflows/ci.yml
               - '!**/*.{md,rst,adoc}'
             # Browser verification of the freshly built UI embedded in picket-core (#1085).
             ui_live_core:
@@ -253,7 +247,6 @@ jobs:
               - Cargo.lock
               - rust-toolchain.toml
               - '.cargo/**'
-              - .github/workflows/ci.yml
               - '!crates/picket-unifi/**'
               - '!**/*.{md,rst,adoc}'
             browser_extension:
@@ -264,13 +257,11 @@ jobs:
               - scripts/apt-install.sh
               - scripts/ci-versions.env
               - .node-version
-              - .github/workflows/ci.yml
               - '!**/*.{md,rst,adoc}'
             container:
               - 'packaging/docker/**'
               - scripts/check-container.sh
               - scripts/check-image.sh
-              - .github/workflows/ci.yml
               - '!**/*.{md,rst,adoc}'
             deps:
               - '**/Cargo.toml'
@@ -302,11 +293,21 @@ jobs:
               - scripts/unifi-icons.py
               - scripts/test_unifi_icons.py
               - scripts/install-ci-tool.sh
-              - .github/workflows/ci.yml
+
+      - name: Select the jobs that a change to this workflow reaches
+        id: workflow
+        if: github.event_name == 'pull_request'
+        run: |
+          # HEAD is the merge commit, its first parent the base branch.
+          groups=$(scripts/ci-changed-jobs.py HEAD^1)
+          echo "groups=$groups" | tee -a "$GITHUB_OUTPUT"
 
       - name: Selected jobs
         id: select
         env:
+          WORKFLOW_GROUPS: ${{ steps.workflow.outputs.groups }}
+          RUST_FILES: ${{ steps.filter.outputs.rust_files }}
+          FUZZ_FILES: ${{ steps.filter.outputs.fuzz_files }}
           EVENT: ${{ github.event_name }}
           DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
           PICKED: ${{ inputs.jobs }}
@@ -337,6 +338,14 @@ jobs:
             rest=${pair#*:}
             changed=${rest%%:*}
             group=${rest#*:}
+            by_workflow=false
+            case " $WORKFLOW_GROUPS " in *" all "* | *" $name "*) changed=true by_workflow=true ;; esac
+            # These jobs narrow their work down to the changed files.
+            case "$name" in rust) files=$RUST_FILES ;; fuzz) files=$FUZZ_FILES ;; *) files= ;; esac
+            if [ -n "$files" ]; then
+              jq -rc --argjson all "$by_workflow" --arg name "$name" \
+                '"\($name)_files=\(if $all then . + [".github/workflows/ci.yml"] else . end)"' <<< "$files" >> "$GITHUB_OUTPUT"
+            fi
             case "$mode" in
               paths) value=$changed ;;
               # Drafts run Rust formatting and the API-backed dependency review when relevant.
@@ -395,7 +404,7 @@ jobs:
       # Runs the selection script and its workflow callers against a cargo that records its
       # arguments: both architectures together cover the workspace once.
       - name: Rust test package selection
-        run: python3 -m unittest scripts/test_ci_rust_tests.py -v
+        run: python3 -m unittest scripts/test_ci_rust_tests.py scripts/test_ci_changed_jobs.py -v
 
       - name: Install uv (pinned prebuilt)
         if: &test-python-icons github.event_name == 'push' || github.event_name == 'schedule' || inputs.jobs == 'all' || steps.filter.outputs.python_icons == 'true'
