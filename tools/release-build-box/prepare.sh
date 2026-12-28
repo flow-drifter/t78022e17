@@ -31,9 +31,6 @@ system)
 			"$a" "$(mirror "$a")" "$a" "$(mirror "$a")" "$a" "$(security "$a")"
 	done > /etc/apt/sources.list
 	echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries
-	# x86-64 programs look for their loader there. Ubuntu's arm64 image has no such link, and libc6 for x86-64 would
-	# make it a folder without the loader.
-	[ -e /lib64 ] || { mkdir -p /usr/lib64 && ln -s usr/lib64 /lib64; }
 	printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
 	chmod +x /usr/sbin/policy-rc.d
 	bench=(systemd systemd-sysv dbus sudo curl ca-certificates fio docker.io docker-buildx docker-compose-v2 iptables iproute2 kmod procps python3 xz-utils)
@@ -46,6 +43,9 @@ system)
 	again apt-get update -qq
 	again apt-get install -y -qq --no-install-recommends "${packages[@]}" > /var/log/box-apt.log 2>&1 || { tail -n 30 /var/log/box-apt.log; exit 1; }
 	rm /usr/sbin/policy-rc.d
+	# On arm64, /lib64 is another folder than the one where libc6 for x86-64 puts the loader its programs look for there.
+	loader=/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2
+	[ ! -e "$loader" ] || [ -e /lib64/ld-linux-x86-64.so.2 ] || ln -s "$loader" /lib64/ld-linux-x86-64.so.2
 	apt-get clean
 	id build >/dev/null 2>&1 || useradd --create-home --shell /bin/bash --uid 1000 build
 	usermod -aG docker build
