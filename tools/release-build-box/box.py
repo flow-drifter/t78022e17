@@ -232,7 +232,7 @@ class Box:
             once("system packages for the bench", lambda: system(["bench"]))
         units = self.root / "etc/systemd/system"
         for s in steps(HOST, self.cpus):  # a slice for each step, to measure it and to share the CPU
-            weight = {"test": 1000, "light": 1000}.get(s.kind, 200 if s.group == "packages" else 100)
+            weight = {"test": 1000, "light": 1000}.get(s.kind, 600 if s.group == "packages" else 100)
             name = summary.slice_of(s.id)
             (units / name).write_text(f"[Slice]\nCPUWeight={weight}\nCPUAccounting=yes\nMemoryAccounting=yes\nIOAccounting=yes\nTasksMax=infinity\n")
             wants = units / "multi-user.target.wants" / name
@@ -319,7 +319,7 @@ class Box:
 
         for s in todo:
             chain(s)
-        # One pool of places for all compilers of all steps, as many as there are CPUs (GNU make's jobserver).
+        # One pool of places for the compilers of all of ci's steps, as many as there are CPUs (GNU make's jobserver).
         fifo = self.work / "jobserver"
         fifo.unlink(missing_ok=True)
         os.mkfifo(fifo)
@@ -395,7 +395,9 @@ class Box:
             "set -euo pipefail\nexport PATH=$(paste -sd: /work/path.txt):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n"
             "export CI=true CI_REPEATS=1 CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 CARGO_NET_RETRY=5 RUST_BACKTRACE=1 NO_COLOR=1 LANG=C.UTF-8 TMPDIR=/tmp\n"
             f"export npm_config_fetch_timeout=60000 NEXTEST_NO_FAIL_FAST=true HELPER_KERNEL_DISPOSABLE=1 BOX_CGROUP=/{summary.slice_of(s.id)}\n"
-            f'export CARGO_MAKEFLAGS="-j{self.cpus} --jobserver-auth=fifo:/work/jobserver"\n{s.run}\n', encoding="utf-8")
+            # The packages are what everything ends up waiting for: their compilers don't queue for a place, and get more CPU.
+            + ("" if s.group == "packages" else f'export CARGO_MAKEFLAGS="-j{self.cpus} --jobserver-auth=fifo:/work/jobserver"\n') + f"{s.run}\n",
+            encoding="utf-8")
         cmd = self.command(s.machine, "build", summary.slice_of(s.id), s.timeout)
         with open(log, "w", buffering=1, encoding="utf-8") as f:
             p = subprocess.Popen([*cmd, f"/work/steps/{s.id}.sh"], text=True, errors="replace", stdout=subprocess.PIPE,
