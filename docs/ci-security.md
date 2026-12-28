@@ -73,7 +73,7 @@ elevated access only where needed (unselected jobs skip before allocating a runn
   as data (validating the image reference and digest without sourcing it as shell) and runs
   Renovate's pinned image rather than repository code.
 - `actions: read`: `dependency-health.yml` `upstream` (with `contents: read`), the CodeQL jobs and `fuzz.yml` `report` above, the artifact-downloading jobs in
-  `packages.yml` (`core`, `edge` and `transitions`: `contents: read`, `actions: read`), and the
+  `packages.yml` (`assemble`, `core`, `edge`, `edge-arm64` and `transitions`: `contents: read`, `actions: read`), and the
   `CI` gate job (`actions: read` only, to list jobs with a failed step).
 - `actions: write`: the jobs in `ci.yml` that use the fail-fast cancellation step, including the Rust, edge,
   `cargo deny`, fuzz, workload (`Workload harness` and `Workload Core API smoke`), UI, browser
@@ -85,8 +85,8 @@ elevated access only where needed (unselected jobs skip before allocating a runn
   and the token can act on other runs in the repository too.
 - `code-quality: write` (nothing else): `coverage.yml` `publish`, which uploads the coverage reports
   and runs no code from the repository.
-- `contents: read` only: all remaining jobs (`ci.yml` `changes` and `schemathesis`, `packages.yml` `assemble` and
-  `edge-arm64`, `fuzz.yml` `workspaces` and `shard`, `activation-gates.yml` `gates`,
+- `contents: read` only: all remaining jobs (`ci.yml` `changes` and `schemathesis`, `packages.yml` `edge-release` and
+  `provider-run`, `fuzz.yml` `workspaces` and `shard`, `activation-gates.yml` `gates`,
   `live-parity.yml` `parity`, `unused-rust.yml` `hawk`, `sonar-sarif.yml` `test`, and `coverage.yml`'s other jobs).
 
 That last fail-fast step runs on a PR when a `CI`-required job fails and cancels the rest of the run

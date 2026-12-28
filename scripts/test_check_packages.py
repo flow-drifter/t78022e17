@@ -595,7 +595,6 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
             self.assertEqual(sorted(p.name for p in target.iterdir()), ["pgo", "release"])
             self.assertTrue((target / "pgo" / "kept").exists())
         self.assertRegex(built.read_text(encoding="utf-8"), "^-Ccaller -Cprofile-use=")
-        self.assertNotIn("qemu", (self.root / "trained").read_text(encoding="utf-8"))
 
         # The harness succeeds even when part of the training was left out.
         for error, passes in (
@@ -616,37 +615,74 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
             )
             self.assertEqual(res.returncode == 0, passes, res.stderr)
 
-        # An edge for the other architecture is trained under QEMU, with this machine's tools.
-        peer = "aarch64" if arch == "x86_64" else "x86_64"
-        res = self._run_helper(
-            f'cd "{checkout}"; root=$PWD; mkdir -p "{self.root}/peer"; arch={peer}; tdir="{self.root}/peer"; '
-            "build_edge_pgo",
-            {
-                "CARGO_TARGET_DIR": "target",
-                "FAKE_LOAD": str(self.root / "load"),
-                "FAKE_EDGE": str(self.root / "emulated"),
-                "FAKE_COUNT": "5000000",
-            },
-        )
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertRegex(
-            (self.root / "emulated").read_text(encoding="utf-8"),
-            f"exec qemu-{peer}-static -L /usr/{peer}-linux-gnu .*/{peer}-unknown-linux-gnu/release/picket-test-edge",
-        )
-        self.assertRegex((self.root / "peer" / "picket-edge").read_text(encoding="utf-8"), "-Cprofile-use=")
-        self.assertEqual(sorted(p.name for p in target.iterdir()), ["pgo", "release"])
+    def test_core_takes_both_edges_of_its_commit_and_trusts_the_key_of_each(self) -> None:
+        arch = {"arm64": "aarch64"}.get(os.uname().machine, os.uname().machine)
+        checkout = self.root / "checkout"
+        checkout.mkdir()
+        git = ["git", "-C", str(checkout), "-c", "user.name=t", "-c", "user.email=t@example.org"]
+        subprocess.run([*git, "init", "-q"], check=True)
+        subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        head = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
 
-    def test_every_arm64_edge_and_each_machines_own_have_a_profile(self) -> None:
-        for host, pgo, want in (
-            ("x86_64", "1", "x86_64 aarch64"),
-            ("aarch64", "1", "aarch64"),
-            ("x86_64", "0", ""),
-        ):
+        def take(**changed: str) -> tuple[subprocess.CompletedProcess[str], pathlib.Path]:
+            """Takes the edges, with the arm64 one's BUILD-INFO.tsv changed."""
+            work = pathlib.Path(tempfile.mkdtemp(dir=self.root))
+            for a in ("x86_64", "aarch64"):
+                edge = work / "edges" / a
+                files = [edge / d / a for d in ("edge", "edge-dbgsym", "next/edge")] + [edge / "test/picket-test-edge"]
+                if a == "aarch64":
+                    files.append(edge / "unifi-guard" / a)
+                for f in files:
+                    f.parent.mkdir(parents=True, exist_ok=True)
+                    f.write_text(a, encoding="ascii")
+                info = {"commit": head, "uncommitted_changes": "no", f"release_key_{a}": f"key-{a}", f"edge_pgo_{a}": "no"}
+                if a == "aarch64":
+                    info |= changed
+                (edge / "BUILD-INFO.tsv").write_text("".join(f"{k}\t{v}\n" for k, v in info.items()), encoding="ascii")
+                sums = "".join(
+                    f"{hashlib.sha256(f.read_bytes()).hexdigest()}  {f.relative_to(edge)}\n" for f in files
+                )
+                (edge / "MANIFEST.sha256").write_text(sums, encoding="ascii")
+                if changed.get("file") == a:
+                    files[0].write_text("changed", encoding="ascii")
+            out = work / "out"
+            (out / "edge").mkdir(parents=True)
+            (out / "next/deb").mkdir(parents=True)
             res = self._run_helper(
-                f"host_arch={host}; for a in x86_64 aarch64; do if edge_pgo $a; then printf '%s ' $a; fi; done",
-                {"PICKET_PACKAGES_PGO": pgo},
+                f'cd "{checkout}"; out="{out}"; edges="{work}/edges"; dirty=no; take_edges || exit 1; '
+                'echo "$dirty $PICKET_RELEASE_PUB"',
+                {"PICKET_PACKAGES_PGO": "0"},
             )
-            self.assertEqual((res.returncode, res.stdout.strip()), (0, want), res.stderr)
+            return res, out
+
+        res, out = take()
+        self.assertEqual((res.returncode, res.stdout), (0, "no key-x86_64 key-aarch64\n"), res.stderr)
+        for d in ("edge", "edge-dbgsym", "next/edge"):
+            self.assertEqual(sorted(p.name for p in (out / d).iterdir()), ["aarch64", "x86_64"])
+        self.assertTrue((out / "unifi-guard" / "aarch64").exists())
+        test_edge = out / "test" / "picket-test-edge"
+        self.assertEqual((test_edge.read_text(encoding="ascii"), test_edge.stat().st_mode & 0o777), (arch, 0o755))
+
+        res, _ = take(uncommitted_changes="yes")
+        self.assertEqual((res.returncode, res.stdout.split()[0]), (0, "yes"), res.stderr)
+
+        for changed, error in (
+            ({"commit": "0" * 40}, "the aarch64 edge is of commit"),
+            ({"edge_pgo_aarch64": "yes"}, "differ in PICKET_PACKAGES_PGO"),
+            ({"release_key_aarch64": ""}, "no key in"),
+            ({"file": "aarch64"}, "edge/aarch64: FAILED"),
+        ):
+            res, _ = take(**changed)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn(error, res.stdout + res.stderr)
+
+    def test_each_edge_is_built_on_its_own_architecture_only(self) -> None:
+        workflow = PACKAGES_WORKFLOW.read_text(encoding="utf-8")
+        steps = extract_workflow_run_steps(workflow)
+        self.assertEqual([job for job, body in steps if "check-packages.sh assemble-edge" in body], ["edge-release"])
+        # Without them, assemble builds an edge itself.
+        assembles = workflow.count("run: scripts/check-packages.sh assemble\n")
+        self.assertEqual((assembles, workflow.count("PICKET_PACKAGES_EDGES: target/edges\n")), (2, 2))
 
     def test_a_release_without_a_profile_is_refused(self) -> None:
         res = self._run_helper(
@@ -686,7 +722,7 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
         steps = extract_workflow_run_steps(PACKAGES_WORKFLOW.read_text(encoding="utf-8"))
         self.assertCountEqual(
             [job for job, body in steps if re.match(r"scripts/apt-install\.sh .*\bminisign\b", body)],
-            ["assemble", "edge", "edge-arm64"],
+            ["edge-release", "edge", "edge-arm64"],
         )
 
     def test_check_guard_elf_enforces_glibc_231_and_guard_needed_allowlist(self) -> None:
@@ -741,8 +777,7 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
         steps = extract_workflow_run_steps(PACKAGES_WORKFLOW.read_text(encoding="utf-8"))
         zigbuild_jobs = [job for job, body in steps if "install-ci-tool.sh cargo-zigbuild" in body]
         zig_jobs = [job for job, body in steps if "ZIG_VERSION" in body]
-        self.assertCountEqual(zigbuild_jobs, ["assemble", "edge-arm64"])
-        self.assertCountEqual(zig_jobs, ["assemble", "edge-arm64"])
+        self.assertEqual((zigbuild_jobs, zig_jobs), (["edge-release"], ["edge-release"]))
 
     def _make_extension_archive(
         self,

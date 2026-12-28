@@ -4,8 +4,9 @@
 # as they are; this covers what only the assembled artifacts and installed services can show.
 #
 #   scripts/check-packages.sh assemble        A: build every artifact from HEAD, with a manifest
-#   scripts/check-packages.sh assemble-edge   A (edge): build and sign the host-arch edge release
-#                                             (with ELF/glibc/NEEDED checks) plus UI and core .deb
+#   scripts/check-packages.sh assemble-edge   A (edge): build, check and sign this machine's edge release
+#                                             and its copy as the next patch version; on arm64 the
+#                                             guard's releases too
 #   scripts/check-packages.sh contents        B: the .deb's contents; the built core serves the real UI
 #   scripts/check-packages.sh core-lifecycle  C: install, init, restart, reinstall, remove, purge (root)
 #   scripts/check-packages.sh core-reboot     C reboot: real reboot in a booted Debian 13 (trixie)
@@ -30,22 +31,22 @@
 #   PICKET_PACKAGES_OUT          artifacts, results and evidence (default: target/packages)
 #   PICKET_PACKAGES_ARCH         target edge arch (default: host arch, x86_64 or aarch64; must match host)
 #   PICKET_PACKAGES_ALLOW_DIRTY  1: assemble from a tree with uncommitted changes (the manifest says so)
-#   PICKET_PACKAGES_PAIR         1: assemble also signs the edge releases with a release key made for
-#                                the run, compiled into every binary, and stamps a copy as the
-#                                next patch version (next/): the adjacent pair E2 needs. Needs
-#                                minisign; not with PICKET_CONSUMER_MANIFEST, nor with a release
-#                                key or PICKET_REQUIRE_RELEASE_KEYS set. Its builds are test builds
+#   PICKET_PACKAGES_EDGES        assemble: a directory with what assemble-edge built from this commit on
+#                                each architecture (x86_64/, aarch64/). Core is built to trust the keys
+#                                that signed them and bundles them, and a stamped copy becomes the next
+#                                patch version (next/): the adjacent pair E2 needs. Not with
+#                                PICKET_CONSUMER_MANIFEST, nor with a release key or
+#                                PICKET_REQUIRE_RELEASE_KEYS set. These are test builds
 #                                (BUILD-INFO.tsv: release_key_kind test-run-only), never releases
 #   PICKET_PACKAGES_PGO          1: assemble and assemble-edge optimise picket-edge and picket-core with
 #                                profiles made on the spot (docs/benchmarks/edge-build-settings.md and
-#                                core-build-settings.md): up to an hour more on CI's runners. An arm64
-#                                edge built on x86_64 runs under QEMU. Needs the toolchain's llvm-tools, and
-#                                qemu-user-static for the latter; not with PICKET_CONSUMER_MANIFEST. A
-#                                build with PICKET_REQUIRE_RELEASE_KEYS needs it
+#                                core-build-settings.md): about half an hour more for each. Needs the
+#                                toolchain's llvm-tools; not with PICKET_CONSUMER_MANIFEST. A build with
+#                                PICKET_REQUIRE_RELEASE_KEYS needs it
 #   PICKET_PACKAGES_FAST_E1      1: use the short readiness wait in package-CI binaries for E1
 #   PICKET_PACKAGES_EDGE_DNS     1: in edge-install, also enroll to a local core and check readiness
 #                                plus known allowed and blocked DNS answers
-#   PICKET_PACKAGES_REQUIRE_SIGNATURE  1: in edge-install, require a signed edge tarball and release_key
+#   PICKET_PACKAGES_REQUIRE_SIGNATURE  1: in edge-install, require a signed edge tarball and its key
 #   PICKET_PACKAGES_DISPOSABLE   1: allow the root stages outside GitHub Actions. They install
 #                                packages, create system accounts and units, and leave them behind:
 #                                run them only on a machine you will throw away.
@@ -209,17 +210,14 @@ assemble() {
 	fi
 	v=$(version)
 	check_safe_out_dir
-	pair=${PICKET_PACKAGES_PAIR:-}
+	edges=${PICKET_PACKAGES_EDGES:-}
 	[ "${PICKET_PACKAGES_PGO:-}" != 1 ] || [ -z "${PICKET_CONSUMER_MANIFEST:-}" ] ||
 		die "PICKET_PACKAGES_PGO builds this workspace's edge and Core: unset PICKET_CONSUMER_MANIFEST"
-	if [ "$pair" = 1 ]; then
-		[ -z "${PICKET_CONSUMER_MANIFEST:-}" ] || die "PICKET_PACKAGES_PAIR builds this workspace's core and edge: unset PICKET_CONSUMER_MANIFEST"
-		# Its binaries trust only a key made for the run, whose secret half is then destroyed:
-		# never a release build. Refuse rather than replace a release key or a release job's
-		# requirement for one.
-		[ "$(release_key_kind)" = none ] || die "PICKET_PACKAGES_PAIR builds test binaries that trust only a key made for the run: unset PICKET_RELEASE_PUB and PICKET_RELEASE_PUB_FILE"
-		! release_build || die "PICKET_PACKAGES_PAIR builds test binaries, not a release: unset PICKET_REQUIRE_RELEASE_KEYS"
-		command -v minisign >/dev/null || die "PICKET_PACKAGES_PAIR needs minisign (apt-get install minisign)"
+	if [ -n "$edges" ]; then
+		[ -z "${PICKET_CONSUMER_MANIFEST:-}" ] || die "PICKET_PACKAGES_EDGES goes with this workspace's core: unset PICKET_CONSUMER_MANIFEST"
+		refuse_release_keys
+		edges=$(realpath "$edges") || die "no directory $edges"
+		case "$edges/" in "$out"/*) die "PICKET_PACKAGES_EDGES is inside $out, which this empties" ;; *) ;; esac
 	fi
 	if release_build && [ -z "${PICKET_CONSUMER_MANIFEST:-}" ] && [ "${PICKET_PACKAGES_PGO:-}" != 1 ]; then
 		die "a release needs the edge and Core optimised with profiles: set PICKET_PACKAGES_PGO=1"
@@ -229,17 +227,11 @@ assemble() {
 	export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
 	tdir=$CARGO_TARGET_DIR/release
 	epoch=$(git log -1 --format=%ct)
-	if [ "$pair" = 1 ]; then
-		# A release key for this run only: core offers an edge only a release it verifies with a
-		# key compiled into it (core.md §5), and the edge's updater takes the same compiled-in key.
-		# The secret half never leaves this stage.
-		keydir=$(mktemp -d)
-		trap 'rm -rf "$keydir"; write_summary' EXIT
-		minisign -G -W -p "$keydir/release.pub" -s "$keydir/release.key" > /dev/null
-		PICKET_RELEASE_PUB=$(sed -n 2p "$keydir/release.pub")
-		export PICKET_RELEASE_PUB
-		unset PICKET_RELEASE_PUB_FILE
-		mkdir -p "$out/next/deb" "$out/next/edge"
+	if [ -n "$edges" ]; then
+		vn=$(next_version "$v")
+		mkdir -p "$out/next/deb"
+		# Before core, which has to trust the keys that signed them.
+		check "edge releases of both architectures, built from this commit" take_edges
 	fi
 	check "UI built (ui/dist)" sh -c 'cd ui && ../scripts/npm-ci.sh && npm run build'
 	check "browser extension packaged" package_browser_extension "$v"
@@ -252,47 +244,31 @@ assemble() {
 	else
 		# Separate invocations keep Cargo feature unification from compiling core's features into
 		# the edge binaries or picket-edge's `envelope`/unicode features into picket-edge-helper.
-		if [ "$pair" = 1 ]; then
-			check "core built (release, UI embedded)" cargo_release_build -p picket-core --features picket-api/package-ci
-			check "edge and test edge built (release)" build_edge --features picket-api/package-ci
-			# Unqualified `package-ci`: picket-edge-helper lists itself in [dev-dependencies],
-			# so `picket-edge-helper/package-ci` would only apply to the dev-dependency.
-			check "edge helper built (release)" cargo_release_build -p picket-edge-helper --features package-ci
-			check "edge updater built (release)" cargo_release_build -p picket-edge-update --features picket-edge-update/package-ci
+		if [ -n "$edges" ]; then
+			if [ "${PICKET_PACKAGES_PGO:-}" = 1 ]; then
+				# It is trained beside the test edge.
+				install -D -m 0755 "$out/test/picket-test-edge" "$tdir/picket-test-edge"
+				check "core built with a profile (release, UI embedded)" build_core_pgo --features picket-api/package-ci
+			else
+				check "core built (release, UI embedded)" cargo_release_build -p picket-core --features picket-api/package-ci
+			fi
 		else
 			check "core built (release, UI embedded)" cargo_release_build -p picket-core
 			check "edge and test edge built (release)" build_edge
 			check "edge helper built (release)" cargo_release_build -p picket-edge-helper
 			check "edge updater built (release)" cargo_release_build -p picket-edge-update
+			[ "${PICKET_PACKAGES_PGO:-}" != 1 ] || check "core built again with a profile" build_core_pgo
 		fi
 	fi
-	if [ "${PICKET_PACKAGES_PGO:-}" = 1 ]; then
-		if [ "$pair" = 1 ]; then set -- --features picket-api/package-ci; else set --; fi
-		check "core built again with a profile" build_core_pgo "$@"
-	fi
-	if [ "$pair" = 1 ]; then edge_arches="x86_64 aarch64"; else edge_arches=$arch; fi
-	# shellcheck disable=SC2086 # the list of architectures
-	check "Suricata built for the gateway's reader of names" build_suricata $edge_arches
 	check "core .deb built" cargo deb -p picket-core --no-build --locked -o "$out/deb/"
-	edge_release "$v" "$out/edge"
-	install -D -m 0755 "$tdir/picket-test-edge" "$out/test/picket-test-edge"
-	record "edge release tarball (picket-edge-$v-$arch.tar.gz)" pass
-	edge_symbols "$v"
-	check "edge release is stripped; its code and debug symbols are the build's" edge_symbols_match "$v"
-	package_unifi_guard "$v"
-	if [ "$pair" = 1 ]; then
-		vn=$(next_version "$v")
-		check "test copies stamped and packaged as $vn" stamp_next "$vn"
-		check "edge release $v signed with the run's key" sign_release "$v" "$out/edge"
-		check "edge release $vn signed with the run's key" sign_release "$vn" "$out/next/edge"
-		check "guard release $v (aarch64) signed with the run's key" sign_guard_release "$v" "$out/edge"
-		check "guard release $vn (aarch64) stamped, signed with the run's key and not $v's binary" \
-			sign_next_guard_release "$v" "$vn"
-		check "build and sign the other architecture for both versions" cross_releases "$v" "$vn"
+	if [ -n "$edges" ]; then
+		check "test copy of core stamped and packaged as $vn" stamp_next_core "$vn"
 		check "bundle both signed releases in core $v" bundle_releases "$v" "$(deb_file)" "$out/edge"
 		check "bundle both signed releases in core $vn" bundle_releases "$vn" "$(next_deb)" "$out/next/edge"
-		rm -rf "$keydir"
 	else
+		check "Suricata built for the gateway's reader of names" build_suricata "$arch"
+		package_edge "$v"
+		package_unifi_guard "$v"
 		check "edge manifest ready for signing" create_release_manifest "$v" "$out/edge/picket-edge-$v-$arch"
 		check "guard manifest ready for signing" prepare_guard_release "$v" "$out/edge"
 	fi
@@ -302,29 +278,86 @@ assemble() {
 		printf 'commit\t%s\n' "$(git rev-parse HEAD)"
 		printf 'uncommitted_changes\t%s\n' "$dirty"
 		printf 'version\t%s\n' "$v"
-		if [ "$pair" = 1 ]; then
+		if [ -n "$edges" ]; then
 			printf 'next_version\t%s\n' "$vn"
-			# Test builds: the binaries trust only this key, whose secret half is gone.
+			# Test builds: the binaries trust only these keys, whose secret halves are gone.
 			printf 'release_key_kind\ttest-run-only\n'
-			printf 'release_key\t%s\n' "$PICKET_RELEASE_PUB"
+			for a in x86_64 aarch64; do
+				printf 'release_key_%s\t%s\n' "$a" "$(edge_info "$a" "release_key_$a")"
+				printf 'edge_pgo_%s\t%s\n' "$a" "$(edge_info "$a" "edge_pgo_$a")"
+			done
 		else
 			printf 'release_key_kind\t%s\n' "$(release_key_kind)"
+			printf 'edge_pgo_%s\t%s\n' "$arch" "$(pgo_state)"
 		fi
-		printf 'core_pgo\t%s\n' "$([ "${PICKET_PACKAGES_PGO:-}" = 1 ] && echo yes || echo no)"
-		for a in $edge_arches; do
-			printf 'edge_pgo_%s\t%s\n' "$a" "$(edge_pgo "$a" && echo yes || echo no)"
-		done
+		printf 'core_pgo\t%s\n' "$(pgo_state)"
 		printf 'rustc\t%s\n' "$(rustc -V)"
 		printf 'cargo_deb\t%s\n' "$(cargo deb --version 2>/dev/null | head -n 1)"
 		printf 'node\t%s\n' "$(node -v)"
 		printf 'built_at\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	} > "$out/BUILD-INFO.tsv"
-	dirs="deb edge edge-dbgsym test unifi-guard unifi-guard-dbgsym extension ui"
-	[ "$pair" != 1 ] || dirs="$dirs next"
-	# shellcheck disable=SC2086 # the directory list
-	(cd "$out" && find $dirs -type f | LC_ALL=C sort | xargs sha256sum) > "$out/MANIFEST.sha256"
-	record "manifest of SHA-256s (MANIFEST.sha256)" pass
+	write_manifest
 	say "artifacts of $(git rev-parse --short HEAD) in $out"
+}
+
+# Every artifact in $out, for the stages that read them.
+write_manifest() {
+	(cd "$out" && find . -path ./results -prune -o -type f ! -name BUILD-INFO.tsv ! -name MANIFEST.sha256 -printf '%P\n' |
+		LC_ALL=C sort | xargs sha256sum) > "$out/MANIFEST.sha256"
+	record "manifest of SHA-256s (MANIFEST.sha256)" pass
+}
+
+pgo_state() { if [ "${PICKET_PACKAGES_PGO:-}" = 1 ]; then echo yes; else echo no; fi; }
+
+# A value of the BUILD-INFO.tsv that assemble-edge wrote on <arch>.
+edge_info() { # arch, name
+	sed -n "s/^$2	//p" "$edges/$1/BUILD-INFO.tsv"
+}
+
+# What assemble-edge built on each architecture. Each run of it signed with a key of its own, whose secret
+# half never left that machine: core trusts both.
+take_edges() {
+	PICKET_RELEASE_PUB=""
+	for a in x86_64 aarch64; do
+		(cd "$edges/$a" && sha256sum --check --strict --quiet MANIFEST.sha256) || return 1
+		[ "$(edge_info "$a" commit)" = "$(git rev-parse HEAD)" ] || {
+			say "the $a edge is of commit '$(edge_info "$a" commit)', not of $(git rev-parse HEAD)"
+			return 1
+		}
+		[ "$(edge_info "$a" "edge_pgo_$a")" = "$(pgo_state)" ] || {
+			say "the $a edge and this build of core differ in PICKET_PACKAGES_PGO"
+			return 1
+		}
+		[ "$(edge_info "$a" uncommitted_changes)" = no ] || dirty=yes
+		a_key=$(edge_info "$a" "release_key_$a")
+		[ -n "$a_key" ] || {
+			say "no key in $edges/$a/BUILD-INFO.tsv"
+			return 1
+		}
+		PICKET_RELEASE_PUB="$PICKET_RELEASE_PUB${PICKET_RELEASE_PUB:+ }$a_key"
+		for d in edge edge-dbgsym next unifi-guard unifi-guard-dbgsym; do
+			[ ! -d "$edges/$a/$d" ] || cp -R "$edges/$a/$d" "$out/" || return 1
+		done
+	done
+	export PICKET_RELEASE_PUB
+	unset PICKET_RELEASE_PUB_FILE
+	install -D -m 0755 "$edges/$arch/test/picket-test-edge" "$out/test/picket-test-edge"
+}
+
+# Test builds trust only keys made for the run, whose secret halves are then destroyed: never a release
+# build. Refuse rather than replace a release key or a release job's requirement for one.
+refuse_release_keys() {
+	[ "$(release_key_kind)" = none ] || die "this builds test binaries that trust only keys made for the run: unset PICKET_RELEASE_PUB and PICKET_RELEASE_PUB_FILE"
+	! release_build || die "this builds test binaries, not a release: unset PICKET_REQUIRE_RELEASE_KEYS"
+}
+
+# This machine's edge release with its debug symbols, and the test edge.
+package_edge() { # version
+	edge_release "$1" "$out/edge" || die "edge release tarball (picket-edge-$1-$arch.tar.gz)"
+	install -D -m 0755 "$tdir/picket-test-edge" "$out/test/picket-test-edge"
+	record "edge release tarball (picket-edge-$1-$arch.tar.gz)" pass
+	edge_symbols "$1"
+	check "edge release is stripped; its code and debug symbols are the build's" edge_symbols_match "$1"
 }
 
 package_browser_extension() { # version
@@ -338,8 +371,8 @@ package_browser_extension() { # version
 
 # The release keys the binaries are built to trust, read as the build reads them
 # (build-support/release_keys.rs, where a blank value counts as unset): `none`, or
-# `from-build-environment` (PICKET_RELEASE_PUB or PICKET_RELEASE_PUB_FILE). Pair mode's are
-# `test-run-only`.
+# `from-build-environment` (PICKET_RELEASE_PUB or PICKET_RELEASE_PUB_FILE). Those of
+# assemble-edge, and of assemble with PICKET_PACKAGES_EDGES, are `test-run-only`.
 release_key_kind() {
 	if [ -n "$(printf '%s%s' "${PICKET_RELEASE_PUB:-}" "${PICKET_RELEASE_PUB_FILE:-}" | tr -d ' \t\n')" ]; then
 		echo from-build-environment
@@ -369,7 +402,7 @@ cargo_release_build() {
 # picket-edge and picket-test-edge in target/release. Core must be built first:
 # PICKET_PACKAGES_PGO=1 runs the test edge beside it.
 build_edge() { # further cargo arguments
-	if edge_pgo "$arch"; then
+	if [ "${PICKET_PACKAGES_PGO:-}" = 1 ]; then
 		build_edge_pgo "$@"
 	else
 		cargo_release_build -p picket-edge "$@" && build_test_edge "$@"
@@ -381,29 +414,21 @@ build_test_edge() { # further cargo arguments
 	cargo build --release --locked -p picket-edge --features testkit --bin picket-test-edge "$@"
 }
 
-# Whether the edge for <arch> is optimised with a profile. Gateways are arm64, so that edge always is, on
-# either machine; an x86_64 edge built on arm64 isn't.
-edge_pgo() { # arch
-	pgo_arch=$1
-	[ "${PICKET_PACKAGES_PGO:-}" = 1 ] && { [ "$pgo_arch" = "$host_arch" ] || [ "$pgo_arch" = aarch64 ]; }
-}
-
 # The edge optimised with a profile. Its `testkit` feature stays on in the final build, as a profile fits
 # only the same features: only picket-test-edge runs its code.
 build_edge_pgo() { # further cargo arguments
 	build_pgo picket-edge "picket-edge picket-test-edge" train_edge --features testkit "$@"
 }
 
-# Core optimised with a profile. Core and the test edge must be built already: the edge is trained beside
-# Core, and Core beside the edge.
+# Core optimised with a profile. The test edge must be in target/release already: Core is trained beside it.
 build_core_pgo() { # further cargo arguments
 	build_pgo picket-core picket-core train_core "$@"
 }
 
 # Builds a package's programs with counters, runs the training, and builds them again with what the counters
 # recorded, into $tdir. The profile is made afresh each time: functions are matched by symbol name, and those
-# change with any dependency's version or build setting. They also depend on the machine that builds, so an
-# edge for the other architecture needs a profile from here, made under QEMU.
+# change with any dependency's version or build setting. They also depend on the machine that builds, so each
+# architecture's edge is built and trained on that architecture.
 build_pgo() ( # package, its programs, training, further cargo arguments
 	package=$1
 	programs=$2
@@ -458,14 +483,8 @@ train() { # core, test edge, load, further arguments of picket-workload
 }
 
 train_edge() {
-	trained=$pgo_bin/picket-test-edge
-	if [ "$arch" != "$host_arch" ]; then
-		trained=$pgo/picket-test-edge
-		printf '#!/bin/sh\nexec qemu-%s-static -L /usr/%s-linux-gnu "%s" "$@"\n' \
-			"$arch" "$arch" "$pgo_bin/picket-test-edge" > "$trained" && chmod +x "$trained" || return 1
-	fi
 	for load in standard tls; do
-		train "$CARGO_TARGET_DIR/release/picket-core" "$trained" "$load" || return 1
+		train "$CARGO_TARGET_DIR/release/picket-core" "$pgo_bin/picket-test-edge" "$load" || return 1
 	done
 }
 
@@ -568,11 +587,9 @@ edge_release() { # version, dir
 	tar_gz "$stagedir" "$name" "$stagedir"
 }
 
-build_suricata() { # architectures
+build_suricata() { # arch
 	suricata_dir=$CARGO_TARGET_DIR/suricata/out
-	for a in "$@"; do
-		"$root/scripts/build-suricata.sh" "$a" "$suricata_dir/$a" || return 1
-	done
+	"$root/scripts/build-suricata.sh" "$1" "$suricata_dir/$1"
 }
 
 # The debug symbols of the edge release of <version>, one <binary>.debug each, for gdb and addr2line.
@@ -602,7 +619,7 @@ build_unifi_guard() {
 	}
 	# The CI pair's guard reads the version stamped into its next copy (sign_next_guard_release).
 	set --
-	[ "${pair:-}" != 1 ] || set -- --features package-ci
+	[ "$stage" != assemble-edge ] || set -- --features package-ci
 	# Zig's lld omits .note.gnu.build-id unless explicitly requested; both debug-symbol checks
 	# match stripped binaries to their .debug files by GNU build ID.
 	RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,--build-id=sha1" \
@@ -855,16 +872,15 @@ sign_guard_release() (
 )
 
 # The next guard release of the CI pair: a copy of the guard stamped with the next version, as
-# stamp_next does for the edge, so an AP updated to it reports that version. The guard is aarch64:
-# a runner of another architecture checks the stamped section instead of running it.
+# stamp does for the edge, so an AP updated to it reports that version. Runs on aarch64, the guard's own
+# architecture.
 sign_next_guard_release() ( # version, next version
 	release_version=$1
 	next=$2
 	staging=$(mktemp -d) || return 1
 	trap 'rm -rf "$staging"' EXIT
-	if [ "$host_arch" = aarch64 ]; then gobjcopy=objcopy; else gobjcopy=aarch64-linux-gnu-objcopy; fi
 	printf '%s' "$next" > "$staging/version" || return 1
-	"$gobjcopy" --add-section ".picket_version=$staging/version" \
+	objcopy --add-section ".picket_version=$staging/version" \
 		--set-section-flags .picket_version=readonly,contents \
 		"$(unifi_guard_target_dir)/picket-unifi-guard" "$staging/picket-unifi-guard" || return 1
 	GUARD_TARGET_DIR=$staging sign_guard_release "$next" "$out/next/edge" || return 1
@@ -874,12 +890,11 @@ sign_next_guard_release() ( # version, next version
 		say "the guard releases $release_version and $next are the same binary"
 		return 1
 	fi
-	"$gobjcopy" --dump-section ".picket_version=$staging/stamped" "$packaged" "$staging/scratch" || return 1
+	objcopy --dump-section ".picket_version=$staging/stamped" "$packaged" "$staging/scratch" || return 1
 	if ! cmp -s "$staging/stamped" "$staging/version"; then
 		say "the guard release $next isn't stamped with $next: '$(cat "$staging/stamped")'"
 		return 1
 	fi
-	[ "$host_arch" = aarch64 ] || return 0
 	got=$("$packaged" --version) || return 1
 	[ "$got" = "picket-unifi-guard $next" ] || {
 		say "picket-unifi-guard --version printed '$got', expected 'picket-unifi-guard $next'"
@@ -887,77 +902,47 @@ sign_next_guard_release() ( # version, next version
 	}
 )
 
-# Both architectures in a test package must trust its single ephemeral signing key.
-# Compile the peer targets with that key while it is still local to this runner.
-cross_releases() (
-	release_version=$1
-	next=${2:-}
-	case "$host_arch" in
-	x86_64) peer_arch=aarch64; triple=aarch64-linux-gnu; export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc ;;
-	aarch64) peer_arch=x86_64; triple=x86_64-linux-gnu; export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc ;;
-	*) return 1 ;;
-	esac
-	target=$peer_arch-unknown-linux-gnu
-	peer_dir=$CARGO_TARGET_DIR/$target/release
-	strip_tool=$triple-strip
-	for bin in picket-edge picket-edge-helper picket-edge-update; do
-		if [ "$bin" = picket-edge-update ] || [ "$bin" = picket-edge-helper ]; then feature="package-ci"; else feature="picket-api/package-ci"; fi
-		if [ "$bin" = picket-edge ] && edge_pgo "$peer_arch"; then
-			mkdir -p "$peer_dir" || return 1
-			arch="$peer_arch" tdir="$peer_dir" build_edge_pgo --features "$feature" || return 1
-			continue
-		fi
-		cargo_release_build --target "$target" -p "$bin" --features "$feature" || return 1
-	done
-	check_edge_elf "$peer_dir" "$peer_arch" || return 1
-	arch="$peer_arch" tdir="$peer_dir" edge_release "$release_version" "$out/edge" || return 1
-	arch="$peer_arch" sign_release "$release_version" "$out/edge" || return 1
-	[ -n "$next" ] || return 0
-	cross_stage=$(mktemp -d) || return 1
-	trap 'rm -rf "$cross_stage"' EXIT
-	printf '%s' "$next" > "$cross_stage/version" || return 1
-	for bin in picket-edge picket-edge-helper picket-edge-update; do
-		"$triple-objcopy" --add-section ".picket_version=$cross_stage/version" \
-			--set-section-flags .picket_version=readonly,contents "$peer_dir/$bin" "$cross_stage/$bin" || return 1
-	done
-	arch="$peer_arch" tdir="$cross_stage" edge_release "$next" "$out/next/edge" || return 1
-	arch="$peer_arch" sign_release "$next" "$out/next/edge"
-)
-
 bundle_releases() (
 	release_version=$1
 	package=$2
 	artifacts=$3
-	"$root/scripts/bundle-edge-releases.sh" "$release_version" "$package" "$artifacts" "$PICKET_RELEASE_PUB"
+	# shellcheck disable=SC2086 # one key for each architecture
+	"$root/scripts/bundle-edge-releases.sh" "$release_version" "$package" "$artifacts" $PICKET_RELEASE_PUB
 )
 
-# Reuse the four executables. The synthetic core package uses independent Cargo-deb staging.
-stamp_next() (
-	set -eu
-	staging=$(mktemp -d)
-	trap 'rm -rf "$staging"' EXIT
-	mkdir "$staging/release"
-	started=$(date +%s%N)
-	python3 "$root/scripts/stamp-package-version.py" "$1" "$tdir" "$staging/release" || return 1
-	stamped=$(date +%s%N)
-	for b in picket-core picket-edge picket-edge-helper picket-edge-update; do
-		got=$("$staging/release/$b" --version) || return 1
-		[ "$got" = "$b $1" ] || {
-			say "$b --version printed '$got', expected '$b $1'"
+# Copies of the built programs that report <version>, in <directory>.
+stamp() { # version, directory, programs
+	stamped=$1
+	stamp_dir=$2
+	shift 2
+	mkdir -p "$stamp_dir" || return 1
+	python3 "$root/scripts/stamp-package-version.py" "$stamped" "$tdir" "$stamp_dir" "$@" || return 1
+	for b in "$@"; do
+		got=$("$stamp_dir/$b" --version) || return 1
+		[ "$got" = "$b $stamped" ] || {
+			say "$b --version printed '$got', expected '$b $stamped'"
 			return 1
 		}
 	done
-	deb_start=$(date +%s%N)
-	# Reuses the already-packaged extension archives in browser-extension/dist/ (version $v)
-	# so browser-extension/dist/ stays untouched for assemble's copy to $out/extension/.
+}
+
+# The synthetic core package uses independent Cargo-deb staging. It reuses the already-packaged extension
+# archives in browser-extension/dist/ (version $v), so that directory stays untouched for assemble's copy
+# to $out/extension/.
+stamp_next_core() ( # version
+	staging=$(mktemp -d) || return 1
+	trap 'rm -rf "$staging"' EXIT
+	stamp "$1" "$staging/release" picket-core || return 1
 	CARGO_TARGET_DIR="$staging" cargo deb -p picket-core --no-build --locked \
-		--deb-version "$1-1" --strip --no-dbgsym --no-separate-debug-symbols --no-compress-debug-symbols -o "$out/next/deb/" || return 1
-	deb_done=$(date +%s%N)
+		--deb-version "$1-1" --strip --no-dbgsym --no-separate-debug-symbols --no-compress-debug-symbols -o "$out/next/deb/"
+)
+
+stamp_next_edge() ( # version
+	staging=$(mktemp -d) || return 1
+	trap 'rm -rf "$staging"' EXIT
+	stamp "$1" "$staging/release" picket-edge picket-edge-helper picket-edge-update || return 1
 	tdir="$staging/release"
-	edge_release "$1" "$out/next/edge" || return 1
-	printf 'Stamp only: %s ms; next .deb: %s ms; next edge tarball: %s ms; total: %s ms\n' \
-		"$(( (stamped - started) / 1000000 ))" "$(( (deb_done - deb_start) / 1000000 ))" \
-		"$(( ($(date +%s%N) - deb_done) / 1000000 ))" "$(( ($(date +%s%N) - started) / 1000000 ))"
+	edge_release "$1" "$out/next/edge"
 )
 
 # --- B: contents ---------------------------------------------------------------------------------
@@ -1295,10 +1280,11 @@ contents() {
 	trap 'rm -rf "$work"; [ -z "${core_pid:-}" ] || kill "$core_pid" 2>/dev/null || true; write_summary' EXIT
 	dpkg-deb -I "$deb" > "$work/info"
 	dpkg-deb -c "$deb" > "$work/list"
-	check "control: picket-core $v, amd64, depends on adduser" sh -c "
+	deb_arch=$(dpkg --print-architecture)
+	check "control: picket-core $v, $deb_arch, depends on adduser" sh -c "
 		grep -q '^ Package: picket-core\$' '$work/info' &&
 		grep -q '^ Version: $v' '$work/info' &&
-		grep -q '^ Architecture: amd64\$' '$work/info' &&
+		grep -q '^ Architecture: $deb_arch\$' '$work/info' &&
 		grep -q '^ Depends:.*adduser' '$work/info'"
 	# The glibc floor of the supported Debian (13, glibc 2.41): a .deb built on a newer distro
 	# would ask for a libc6 Debian 13 doesn't have.
@@ -1710,9 +1696,9 @@ edge_install() {
 	helper_modules
 	v=$(build_version)
 	rel_key_kind=$(sed -n 's/^release_key_kind\t//p' "$out/BUILD-INFO.tsv")
-	rel_key=$(sed -n 's/^release_key\t//p' "$out/BUILD-INFO.tsv")
+	rel_key=$(sed -n "s/^release_key_$arch\t//p" "$out/BUILD-INFO.tsv")
 	if [ "${PICKET_PACKAGES_REQUIRE_SIGNATURE:-}" = 1 ] || [ "$rel_key_kind" = test-run-only ] || [ -z "$rel_key_kind" ] || [ -f "$(edge_tarball).minisig" ] || [ -n "$rel_key" ]; then
-		[ -n "$rel_key" ] || die "missing release_key in $out/BUILD-INFO.tsv (signed release verification required)"
+		[ -n "$rel_key" ] || die "missing release_key_$arch in $out/BUILD-INFO.tsv (signed release verification required)"
 		check "edge release signature verifies ($v, $arch)" verify_edge_signature "$(edge_tarball)" "$v" "$arch" "$rel_key"
 	fi
 	unpack_release >"$work/rel"
@@ -2202,7 +2188,7 @@ e2() { e2_at "$CORE_BASE" "$@"; }
 
 require_pair() {
 	vn=$(sed -n 's/^next_version\t//p' "$out/BUILD-INFO.tsv")
-	[ -n "$vn" ] || die "no adjacent release in $out: assemble with PICKET_PACKAGES_PAIR=1"
+	[ -n "$vn" ] || die "no adjacent release in $out: assemble with PICKET_PACKAGES_EDGES"
 	v=$(build_version)
 }
 
@@ -2640,13 +2626,11 @@ EOF
 	as_root rm -f "$E2_UPSTREAM_LOG" /data/picket/etc/edge.json
 }
 
-# --- A (edge / arm64): assemble-edge --------------------------------------------------------------
+# --- A (edge): assemble-edge ----------------------------------------------------------------------
 #
-# Builds and signs the host-architecture edge release tarball with a throwaway run-only key (never
-# a release build), verifies the ELF arch, glibc floor and NEEDED allowlist, and builds the UI and
-# picket-core .deb in a separate cargo invocation (without unifying core's features into the edge
-# binaries) so edge-install DNS checks and core-reboot run against the workflow-built packages.
-
+# This machine's edge release and its stamped copy as the next patch version, both signed with a key made
+# here. On aarch64 also the guard's releases, for APs. Each architecture's runner does this once, and
+# assemble puts the results of both into the core package it builds (PICKET_PACKAGES_EDGES).
 assemble_edge() {
 	cd "$root"
 	dirty=no
@@ -2655,72 +2639,59 @@ assemble_edge() {
 		dirty=yes
 	fi
 	v=$(version)
+	vn=$(next_version "$v")
 	check_safe_out_dir
-	[ "$(release_key_kind)" = none ] || die "assemble-edge builds test binaries that trust only a key made for the run: unset PICKET_RELEASE_PUB and PICKET_RELEASE_PUB_FILE"
-	! release_build || die "assemble-edge builds test binaries, not a release: unset PICKET_REQUIRE_RELEASE_KEYS"
+	refuse_release_keys
 	command -v minisign >/dev/null || die "assemble-edge needs minisign (apt-get install minisign)"
 	rm -rf "$out"
-	mkdir -p "$out/deb" "$out/edge" "$out/edge-dbgsym" "$out/unifi-guard" "$out/unifi-guard-dbgsym" "$out/extension" "$out/ui"
+	mkdir -p "$out/edge" "$out/edge-dbgsym" "$out/next/edge"
 	export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
 	tdir=$CARGO_TARGET_DIR/release
 	epoch=$(git log -1 --format=%ct)
+	# Core offers an edge only a release it verifies with a key compiled into it, and the edge's updater
+	# takes the same compiled-in key. The secret half never leaves this stage.
 	keydir=$(mktemp -d)
 	trap 'rm -rf "$keydir"; write_summary' EXIT
 	minisign -G -W -p "$keydir/release.pub" -s "$keydir/release.key" > /dev/null
 	PICKET_RELEASE_PUB=$(sed -n 2p "$keydir/release.pub")
 	export PICKET_RELEASE_PUB
 	unset PICKET_RELEASE_PUB_FILE
-	check "UI built (ui/dist)" sh -c 'cd ui && ../scripts/npm-ci.sh && npm run build'
-	check "browser extension packaged" package_browser_extension "$v"
-	# One cargo invocation per binary so feature unification never compiles core's features into
-	# the edge binaries or picket-edge's `envelope`/unicode features into picket-edge-helper. Core
-	# (with embedded UI) and its .deb are for the DNS and reboot checks.
-	check "picket-core built ($arch, release, UI embedded)" cargo_release_build -p picket-core
-	check "edge and test edge built ($arch, release)" build_edge
-	[ "${PICKET_PACKAGES_PGO:-}" != 1 ] || check "core built again with a profile" build_core_pgo
-	check "core .deb built ($arch)" cargo deb -p picket-core --no-build --locked -o "$out/deb/"
-	check "edge helper built ($arch, release)" cargo_release_build -p picket-edge-helper
+	[ "${PICKET_PACKAGES_PGO:-}" != 1 ] || check "core built, to train the edge beside it" cargo_release_build -p picket-core
+	# One cargo invocation per binary, so feature unification never compiles picket-edge's
+	# `envelope`/unicode features into picket-edge-helper.
+	check "edge and test edge built ($arch, release)" build_edge --features picket-api/package-ci
+	# Unqualified `package-ci`: picket-edge-helper lists itself in [dev-dependencies],
+	# so `picket-edge-helper/package-ci` would only apply to the dev-dependency.
+	check "edge helper built ($arch, release)" cargo_release_build -p picket-edge-helper --features package-ci
 	check "edge updater built ($arch, release)" cargo_release_build -p picket-edge-update --features picket-edge-update/package-ci
 	check "edge binaries ($arch): ELF, glibc <= 2.41, NEEDED allowlist" check_edge_elf "$tdir" "$arch"
-	edge_arches="x86_64 aarch64"
-	# shellcheck disable=SC2086 # the list of architectures
-	check "Suricata built for the gateway's reader of names" build_suricata $edge_arches
-	edge_release "$v" "$out/edge"
-	install -D -m 0755 "$tdir/picket-test-edge" "$out/test/picket-test-edge"
-	record "edge release tarball (picket-edge-$v-$arch.tar.gz)" pass
-	edge_symbols "$v"
-	check "edge release is stripped; its code and debug symbols are the build's" edge_symbols_match "$v"
-	package_unifi_guard "$v"
-	verify_unifi_guard_contents "$v"
+	check "Suricata built for the gateway's reader of names" build_suricata "$arch"
+	package_edge "$v"
+	check "test copy of the edge stamped and packaged as $vn" stamp_next_edge "$vn"
 	check "edge release $v ($arch) signed with the run's key" sign_release "$v" "$out/edge"
-	check "guard release $v (aarch64) signed with the run's key" sign_guard_release "$v" "$out/edge"
-	check "build and sign the other architecture" cross_releases "$v"
-	check "bundle both signed releases in core $v" bundle_releases "$v" "$(deb_file)" "$out/edge"
-	cp browser-extension/dist/*.zip browser-extension/dist/*.xpi browser-extension/dist/*.sha256 "$out/extension/"
-	check "core .deb ($arch) bundles unsigned Firefox .xpi and Brave .zip matching build outputs" \
-		verify_deb_browser_extensions "$(deb_file)" "$v" "$out/extension"
+	check "edge release $vn ($arch) signed with the run's key" sign_release "$vn" "$out/next/edge"
 	check "edge release $v ($arch) signature verifies" verify_edge_signature "$out/edge/picket-edge-$v-$arch.tar.gz" "$v" "$arch" "$PICKET_RELEASE_PUB"
+	if [ "$arch" = aarch64 ]; then
+		mkdir -p "$out/unifi-guard" "$out/unifi-guard-dbgsym"
+		package_unifi_guard "$v"
+		check "guard release $v (aarch64) signed with the run's key" sign_guard_release "$v" "$out/edge"
+		check "guard release $vn (aarch64) stamped, signed with the run's key and not $v's binary" \
+			sign_next_guard_release "$v" "$vn"
+	fi
 	rm -rf "$keydir"
-	cp -R ui/dist "$out/ui/dist"
 	{
 		printf 'commit\t%s\n' "$(git rev-parse HEAD)"
 		printf 'uncommitted_changes\t%s\n' "$dirty"
 		printf 'version\t%s\n' "$v"
-		printf 'arch\t%s\n' "$arch"
+		printf 'next_version\t%s\n' "$vn"
 		printf 'release_key_kind\ttest-run-only\n'
-		printf 'release_key\t%s\n' "$PICKET_RELEASE_PUB"
-		printf 'core_pgo\t%s\n' "$([ "${PICKET_PACKAGES_PGO:-}" = 1 ] && echo yes || echo no)"
-		for a in $edge_arches; do
-			printf 'edge_pgo_%s\t%s\n' "$a" "$(edge_pgo "$a" && echo yes || echo no)"
-		done
+		printf 'release_key_%s\t%s\n' "$arch" "$PICKET_RELEASE_PUB"
+		printf 'edge_pgo_%s\t%s\n' "$arch" "$(pgo_state)"
 		printf 'rustc\t%s\n' "$(rustc -V)"
-		printf 'cargo_deb\t%s\n' "$(cargo deb --version 2>/dev/null | head -n 1)"
-		printf 'node\t%s\n' "$(node -v)"
 		printf 'built_at\t%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 	} > "$out/BUILD-INFO.tsv"
-	(cd "$out" && find deb edge edge-dbgsym test unifi-guard unifi-guard-dbgsym extension ui -type f | LC_ALL=C sort | xargs sha256sum) > "$out/MANIFEST.sha256"
-	record "manifest of SHA-256s (MANIFEST.sha256)" pass
-	say "edge and core artifacts ($arch) of $(git rev-parse --short HEAD) in $out"
+	write_manifest
+	say "edge release ($arch) of $(git rev-parse --short HEAD) in $out"
 }
 
 # --- C reboot: real reboot in a booted Debian 13 (trixie) systemd-nspawn container ----------------

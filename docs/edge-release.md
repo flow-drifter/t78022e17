@@ -39,7 +39,7 @@ edge release manifests even when signed by the same release key.
 
 `scripts/check-packages.sh` runs `picket-release create-guard VERSION aarch64 DIR`, signs
 `manifest.json` with minisign, and checks it with
-`picket-release verify-guard VERSION aarch64 DIR PUBLIC_KEY`. `scripts/bundle-edge-releases.sh`
+`picket-release verify-guard VERSION aarch64 DIR PUBLIC_KEY...`. `scripts/bundle-edge-releases.sh`
 verifies and bundles `picket-unifi-guard-<version>-aarch64/` alongside both edge architectures
 under `/usr/share/picket-core/edge/<version>/`. Core serves the verified files over
 `/objects/guard-releases/<version>/aarch64/{manifest.json,manifest.json.minisig,picket-unifi-guard}`
@@ -48,8 +48,9 @@ and advertises them via `guard_release` in the edge's config manifest.
 ## Packaging and verification
 
 `scripts/check-packages.sh` runs `picket-release create VERSION ARCH DIR`, signs the
-result with minisign, then runs `picket-release verify VERSION ARCH DIR PUBLIC_KEY`.
-The public key is the base64 key line. Package CI creates a temporary key for each run.
+result with minisign, then runs `picket-release verify VERSION ARCH DIR PUBLIC_KEY...`.
+A public key is the base64 key line; one of them must have signed. Package CI creates a temporary key for
+each architecture's edge in each run.
 The private key stays with the signing program. Unsigned builds leave the manifest ready
 for a separate signing step.
 
@@ -62,10 +63,11 @@ order. Only fixed names from the verifier are passed to the caller to open.
 ## Core packages
 
 Before checksumming the core package, run the following from the repository root.
-The signing key's public line must be trusted by core and both edge builds.
+The signing key's public line must be trusted by core and both edge builds. Give every key when the two
+architectures' releases were signed with different ones.
 
 ```sh
-scripts/bundle-edge-releases.sh "$version" "$deb" "$releases" "$public_key"
+scripts/bundle-edge-releases.sh "$version" "$deb" "$releases" "$public_key"...
 ```
 
 The release directory must contain a signed set for each architecture. Packaging
@@ -74,9 +76,9 @@ result installs them under `/usr/share/picket-core/edge/<version>/`. The Docker
 image installs this same package. A bare cargo-deb build is an intermediate
 artifact. Unsigned development builds can run without offering an update.
 
-Package CI cross-compiles the second architecture on each native runner using
-the corresponding Rust target, GNU cross compiler, libc headers and binutils.
-Each runner uses one temporary key for all its artifacts. E2 checks the release
+Package CI builds and signs each architecture's edge once, on a runner of that
+architecture. The core packages of both architectures are built after them and
+hold both. E2 checks the release
 rows from a real installation on x86_64, including the aarch64 offer. It
 disconnects core when the helper restarts, after the transfer and before the
 edge restarts, then checks DNS answers that require both block and allow rules.

@@ -18,29 +18,30 @@ fn main() -> io::Result<()> {
     let dir = Path::new(directory);
     let manifest = dir.join("manifest.json");
     let open = |name: &str| File::open(dir.join(name));
+    let keys = || -> io::Result<Vec<String>> {
+        rest.iter()
+            .map(|key| key.to_str().map(str::to_owned).ok_or_else(usage))
+            .collect()
+    };
     match (command.to_str(), rest) {
         (Some("create"), []) => fs::write(manifest, generate(version, arch, open)?),
-        (Some("verify"), [key]) => {
-            let key = key.to_str().ok_or_else(usage)?;
-            Manifest::verify(
-                File::open(manifest)?,
-                File::open(dir.join("manifest.json.minisig"))?,
-                &[key.to_owned()],
-                version,
-                arch,
-            )?
-            .verify_files(open)
-        }
+        (Some("verify"), [_, ..]) => Manifest::verify(
+            File::open(manifest)?,
+            File::open(dir.join("manifest.json.minisig"))?,
+            &keys()?,
+            version,
+            arch,
+        )?
+        .verify_files(open),
         (Some("create-guard"), []) => fs::write(
             manifest,
             generate_guard(version, arch, || File::open(dir.join(GUARD_BINARY)))?,
         ),
-        (Some("verify-guard"), [key]) => {
-            let key = key.to_str().ok_or_else(usage)?;
+        (Some("verify-guard"), [_, ..]) => {
             let m = GuardManifest::verify(
                 File::open(manifest)?,
                 File::open(dir.join("manifest.json.minisig"))?,
-                &[key.to_owned()],
+                &keys()?,
                 version,
                 arch,
             )?;
@@ -59,6 +60,6 @@ fn main() -> io::Result<()> {
 fn usage() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "usage: picket-release create|create-guard VERSION ARCH DIR | picket-release verify|verify-guard VERSION ARCH DIR PUBLIC_KEY",
+        "usage: picket-release create|create-guard VERSION ARCH DIR | picket-release verify|verify-guard VERSION ARCH DIR PUBLIC_KEY...",
     )
 }
