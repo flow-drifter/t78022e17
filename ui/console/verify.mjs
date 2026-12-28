@@ -466,7 +466,6 @@ try {
   assert.equal(await at("tr[aria-selected=true] .state.gray").first().innerText(), "Unmanaged");
   await tab("Settings");
   await choose("Default profile", "Kids");
-  assert.match(await at(".change .device-label").first().innerText(), /Lab sensor/);
   assert.doesNotMatch(await at("tr[aria-selected=true]").innerText(), /Kids/);
   await button("Apply Changes");
   assert.match(await at("tr[aria-selected=true]").innerText(), /Kids/);

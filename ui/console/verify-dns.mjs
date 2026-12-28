@@ -113,8 +113,7 @@ try {
     await p.getByRole("option", { name: "+ Add “" + name.toLowerCase() + "”" }).click();
   };
   await typeProvider("Office-DNS");
-  await p.getByRole("option", { name: "+ Use “office-dns” as a new name" }).click();
-  assert.equal(await provider.inputValue(), "office-dns");
+  assert.equal(await provider.innerText(), "office-dns");
   await click("Create upstream");
   await p.waitForURL(/#upstreams\//);
   await open("new/groups");
@@ -280,12 +279,13 @@ try {
   console.log(engine.name(), "provider swap passed");
   await open("new/upstreams");
   await field("Name").fill("Alternate server");
-  await provider.fill("office");
+  await provider.click();
+  await search.fill("office");
   await p.getByRole("option", { name: "office-dns" }).waitFor();
-  await provider.fill("QUA");
-  await provider.press("ArrowDown");
-  await provider.press("Enter");
-  assert.equal(await provider.inputValue(), "quad9");
+  await search.fill("QUA");
+  await p.getByRole("option", { name: "quad9", exact: true }).waitFor();
+  await search.press("Enter");
+  assert.equal(await provider.innerText(), "quad9");
   await choose("Protocol", "DoT");
   await field("IP address").fill("192.0.2.42");
   await field("TLS hostname").fill("dns.example.org");
@@ -322,8 +322,7 @@ try {
   await p.waitForURL(/#upstreams\//);
   const second = new URL(p.url()).hash.slice(1).split("/")[1];
   await open("upstreams/" + server + "/settings");
-  await provider.fill("Other-DNS");
-  await provider.press("Tab");
+  await typeProvider("Other-DNS");
   await apply();
   await open("new/upstreams");
   await provider.click();
@@ -341,11 +340,9 @@ try {
   // No NextDNS server is configured. Its preset still provides a reusable name.
   assert.equal(await suggested("nextdns").count(), 1);
   assert.equal(await suggested("cloudflare").count(), 1);
-  await provider.fill("Cloudflare");
-  assert.equal(await provider.inputValue(), "cloudflare");
-  assert.equal(await p.getByRole("option", { name: /as a new name/ }).count(), 0);
-  // Save typed text without choosing the matching preset suggestion.
-  await provider.press("Tab");
+  await search.fill("Cloudflare");
+  assert.equal(await p.getByRole("option", { name: /Add/ }).count(), 0);
+  await suggested("cloudflare").click();
   await field("Name").fill("Third alternate");
   await choose("Protocol", "UDP");
   await field("IP address").fill("192.168.1.44");
@@ -353,8 +350,9 @@ try {
   await p.waitForURL(/#upstreams\//);
   const third = new URL(p.url()).hash.slice(1).split("/")[1];
   await open("upstreams/" + third + "/settings");
-  assert.equal(await provider.inputValue(), "cloudflare");
+  assert.equal(await provider.innerText(), "cloudflare");
   await provider.click();
+  await p.getByRole("option", { name: /^cloudflare$/i }).waitFor();
   assert.equal(await p.getByRole("option", { name: /^cloudflare$/i }).count(), 1);
   assert.deepEqual(errors, []);
   console.log(engine.name(), "provider name cleanup and preset retention passed");

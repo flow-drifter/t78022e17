@@ -1004,7 +1004,7 @@ function parseDnsRules(rawRules: unknown): DnsRuleDraft[] {
       verdict,
       reason: asString(rec.reason),
       rcode: stringList(when.rcode),
-      ede: when.ede === NO_EDE ? [NO_EDE] : (Array.isArray(when.ede) ? when.ede.map(String) : []),
+      ede: Array.isArray(when.ede) ? when.ede.map(String) : [when.ede].filter((ede) => ede === NO_EDE),
       ede_text: asString(when.ede_text),
       answers_in: csvFromUnknown(when.answers_in),
       cname_suffix: csvFromUnknown(when.cname_suffix),

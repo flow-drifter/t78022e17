@@ -1125,6 +1125,18 @@ function activeEntriesLabel(status: FeedStatus | undefined): string {
   return sigs > 0 ? `${total} (+${fmt(sigs)} IDS)` : total;
 }
 
+/** When a feed was read: from the file saved here, or from its provider. */
+function feedSourceRows(feed: FeedDef, status: FeedStatus | undefined): FactRow[] {
+  if (!feed.provider) return [{ label: "Saved file", value: manualSavedFileValue(status) }];
+  return [
+        ...(feed.file ? [{ label: "Provider file", value: escapeControl(feed.file) }] : []),
+        { label: "Last check", value: status?.last_check ? relativeTime(status.last_check) : "—" },
+        ...(status?.last_error ? [{ label: "Last error", value: escapeControl(status.last_error) }] : []),
+        { label: "Last download", value: status?.last_download ? timestamp(status.last_download) : "—" },
+        { label: "Next check", value: status?.next_check ? timestamp(status.next_check) : "—" },
+      ];
+}
+
 function buildFeedDetailRows(
   feed: FeedDef & { id: string },
   status: FeedStatus | undefined,
@@ -1143,18 +1155,9 @@ function buildFeedDetailRows(
       ]),
     ];
   }
-  const sourceRows: FactRow[] = isManual
-    ? [{ label: "Saved file", value: manualSavedFileValue(status) }]
-    : [
-        ...(feed.file ? [{ label: "Provider file", value: escapeControl(feed.file) }] : []),
-        { label: "Last check", value: status?.last_check ? relativeTime(status.last_check) : "—" },
-        ...(status?.last_error ? [{ label: "Last error", value: escapeControl(status.last_error) }] : []),
-        { label: "Last download", value: status?.last_download ? timestamp(status.last_download) : "—" },
-        { label: "Next check", value: status?.next_check ? timestamp(status.next_check) : "—" },
-      ];
   return [
     { label: "ID", value: escapeControl(feed.id) },
-    ...sourceRows,
+    ...feedSourceRows(feed, status),
     { label: "Active entries", value: activeEntriesLabel(status) },
     { label: "Last change", value: status?.last_change ? timestamp(status.last_change) : "—" },
     {

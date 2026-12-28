@@ -21,9 +21,34 @@ function isShort(page: Page, id: string | undefined): page is ShortIdPage {
   return page === "networks" && !id.includes(":");
 }
 
+/** A gateway has an ID of its own, so it needs no lookup. */
+function mayBeGateway(page: Page, id: string | undefined, edges: readonly EdgeView[] | undefined): boolean {
+  return page === "unifi" && (!edges || edges.some((e) => e.id === id));
+}
+
 function gatewayNames(edges: readonly EdgeView[] | undefined): (edge: string) => string {
   const names = new Map((edges ?? []).map((e) => [e.id, e.name]));
   return (edge) => escapeControl(names.get(edge) || edge);
+}
+
+/** A network that left UniFi can still have an assignment or a policy to clean up. */
+function networkMatches(
+  id: string,
+  gateway: (edge: string) => string,
+  networks: ReturnType<typeof useUnifiNetworks>["data"],
+  bindings: ReturnType<typeof useUnifiBindings>["data"],
+  policies: ReturnType<typeof useUnifiNetworkPolicies>["data"],
+): Match[] {
+  const onEdges = new Map<string, string>();
+  for (const b of bindings ?? []) if (b.object === id) onEdges.set(b.edge, id);
+  for (const p of policies ?? []) if (p.network === id) onEdges.set(p.edge, id);
+  for (const n of networks ?? []) if (n.id === id) onEdges.set(n.edge, n.name || id);
+  return [...onEdges].map(([edge, name]) => ({
+    page: "networks",
+    id: encodeNetworkKey(edge, id),
+    label: escapeControl(name),
+    gateway: gateway(edge),
+  }));
 }
 
 const GATEWAY_TABS = ["Overview", "Activity", "Performance", "Settings"] as const;
@@ -38,8 +63,7 @@ export function useShortId(page: Page, id: string | undefined): {
   const short = isShort(page, id);
   const gateways = useEdges();
   const edges = gateways.data;
-  // A gateway has an ID of its own, so it needs no lookup.
-  const lookup = short && (page !== "unifi" || (edges !== undefined && !edges.some((e) => e.id === id)));
+  const lookup = short && !mayBeGateway(page, id, edges);
   const device = lookup && page !== "networks";
   const network = lookup && page === "networks";
   const known = useKnownDevices({ enabled: device });
@@ -57,22 +81,12 @@ export function useShortId(page: Page, id: string | undefined): {
       return all.map((c) => ({ page: c.destination.page, id: c.destination.id, label: c.destination.label, gateway: c.edgeLabel }));
     }
     if (!network) return [];
-    // A network that left UniFi can still have an assignment or a policy to clean up.
-    const onEdges = new Map<string, string>();
-    for (const b of bindings.data ?? []) if (b.object === id) onEdges.set(b.edge, id);
-    for (const p of policies.data ?? []) if (p.network === id) onEdges.set(p.edge, id);
-    for (const n of networks.data ?? []) if (n.id === id) onEdges.set(n.edge, n.name || id);
-    return [...onEdges].map(([edge, name]) => ({
-      page,
-      id: encodeNetworkKey(edge, id),
-      label: escapeControl(name),
-      gateway: gateway(edge),
-    }));
-  }, [id, page, device, network, edges, known.data, networks.data, bindings.data, policies.data]);
+    return networkMatches(id, gateway, networks.data, bindings.data, policies.data);
+  }, [id, device, network, edges, known.data, networks.data, bindings.data, policies.data]);
 
   // A read that failed is over, too.
-  const reads = device ? [known] : network ? [networks, bindings, policies] : [];
-  const pending = (short && page === "unifi" && !gateways.isFetched) || reads.some((read) => !read.isFetched);
+  const reads = [...(short && page === "unifi" ? [gateways] : []), ...(device ? [known] : []), ...(network ? [networks, bindings, policies] : [])];
+  const pending = reads.some((read) => !read.isFetched);
   // Once a page is open, a later read must not take it away.
   const [settled, setSettled] = useState<string>();
   if (!pending && id !== settled) setSettled(id);

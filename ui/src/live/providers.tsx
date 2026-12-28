@@ -664,6 +664,55 @@ function hasUnescapedStar(match: string): boolean {
   return false;
 }
 
+function changedSourceFields(source: SourceDraft, next: SourceDraft): Set<string> {
+  const changedKeys = new Set<string>();
+  for (const key of new Set([...Object.keys(source.config ?? {}), ...Object.keys(next.config ?? {})])) {
+    if (source.config?.[key as keyof typeof source.config] !== next.config?.[key as keyof typeof next.config]) {
+      changedKeys.add(`config.${key}`);
+    }
+  }
+  if (source.misp?.types !== next.misp?.types) changedKeys.add("config.types");
+  if (source.proxy !== next.proxy) changedKeys.add("proxy");
+  if (source.trust_store !== next.trust_store) changedKeys.add("trust_store");
+  return changedKeys;
+}
+
+/** Before Core has said which modules it has, the built-in ones. */
+function moduleOptions(modules: readonly { id: string }[] | undefined) {
+  const ids = modules?.length ? modules.map((m) => m.id) : ["http", "github", "emerging_threats", "alphamountain_threat_1000", "misp"];
+  return ids.map((id) => ({ value: id, label: escapeControl(id) }));
+}
+
+/** What became of a new provider whose form was open when the session ended. */
+function InterruptedDraftNotes({
+  save,
+  child,
+}: Readonly<{ save: ReturnType<typeof useSaveEntity>["status"] | undefined; child: boolean }>) {
+  return (
+    <>
+      {save === "pending" && (
+        <Note title="Checking the earlier save">Wait for the result before trying again.</Note>
+      )}
+      {save === "success" && (
+        <Note title="Provider already created">
+          The earlier save succeeded. Close this draft and open the saved provider to make further changes.
+        </Note>
+      )}
+      {save === "error" && (
+        <Note severity="warning" title="Provider save not confirmed">
+          Check the provider list before trying again.
+        </Note>
+      )}
+      {child && (
+        <Note severity="warning" title="Provider draft restored">
+          Your session ended while another form was open. Check for a saved item before creating it again.
+          Re-enter any unsaved secret value.
+        </Note>
+      )}
+    </>
+  );
+}
+
 function CreateProviderPanel({
   go,
   onInstalled,
@@ -710,12 +759,10 @@ function CreateProviderPanel({
       setNestedReq(null);
     }
   }
-  const suspended =
-    expiredIdentityRead !== null &&
-    (!active || !identityQuery.isSuccess || identityQuery.isFetching || expiredIdentityRead === identityQuery.dataUpdatedAt);
+  const verified = active && identityQuery.isSuccess && !identityQuery.isFetching && expiredIdentityRead !== identityQuery.dataUpdatedAt;
+  const suspended = expiredIdentityRead !== null && !verified;
   if (!suspended && expiredIdentityRead !== null) setExpiredIdentityRead(null);
 
-  const modules = modulesQuery.data ?? [];
   const queues = queuesQuery.data ?? [];
   const proxiesConfirmed = proxiesQuery.isSuccess;
 
@@ -796,25 +843,7 @@ function CreateProviderPanel({
       }}
       apply={handleCreate}
     >
-      {interruptedSave && saveProvider.isPending && (
-        <Note title="Checking the earlier save">Wait for the result before trying again.</Note>
-      )}
-      {interruptedSave && saveProvider.isSuccess && (
-        <Note title="Provider already created">
-          The earlier save succeeded. Close this draft and open the saved provider to make further changes.
-        </Note>
-      )}
-      {interruptedSave && saveProvider.isError && (
-        <Note severity="warning" title="Provider save not confirmed">
-          Check the provider list before trying again.
-        </Note>
-      )}
-      {interruptedChild && (
-        <Note severity="warning" title="Provider draft restored">
-          Your session ended while another form was open. Check for a saved item before creating it again.
-          Re-enter any unsaved secret value.
-        </Note>
-      )}
+      <InterruptedDraftNotes save={interruptedSave ? saveProvider.status : undefined} child={interruptedChild} />
       {preset.field}
       {!preset.chosen && (
         <>
@@ -833,17 +862,7 @@ function CreateProviderPanel({
             <Choice
               label="Module"
               value={moduleId}
-              options={
-                modules.length > 0
-                  ? modules.map((m) => ({ value: m.id, label: escapeControl(m.id) }))
-                  : [
-                      { value: "http", label: "http" },
-                      { value: "github", label: "github" },
-                      { value: "emerging_threats", label: "emerging_threats" },
-                      { value: "alphamountain_threat_1000", label: "alphamountain_threat_1000" },
-                      { value: "misp", label: "misp" },
-                    ]
-              }
+              options={moduleOptions(modulesQuery.data)}
               onChange={(next) => {
                 setModuleId(next);
                 setSource(next === "emerging_threats" ? { config: { suricata_version: "8.0.7" } } : {});
@@ -857,17 +876,9 @@ function CreateProviderPanel({
             fieldErrors={fieldErrors}
             onOpenNested={setNestedReq}
             onChange={(next) => {
-              const changedKeys = new Set<string>();
-              for (const key of new Set([...Object.keys(source.config ?? {}), ...Object.keys(next.config ?? {})])) {
-                if (source.config?.[key as keyof typeof source.config] !== next.config?.[key as keyof typeof next.config]) {
-                  changedKeys.add(`config.${key}`);
-                }
-              }
-              if (source.misp?.types !== next.misp?.types) changedKeys.add("config.types");
-              if (source.proxy !== next.proxy) changedKeys.add("proxy");
-              if (source.trust_store !== next.trust_store) changedKeys.add("trust_store");
+              const changed = changedSourceFields(source, next);
               setSource(next);
-              if (changedKeys.size > 0) clearFieldErrors((k) => changedKeys.has(k));
+              clearFieldErrors((k) => changed.has(k));
             }}
           />
           <ProviderTriggerEditor

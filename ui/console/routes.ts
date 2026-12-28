@@ -381,6 +381,14 @@ function liveRouteField(
   };
 }
 
+/** The page and panel that `/new/<path>` or `/new/<path>/<kind>` opens. */
+function createdAt(segments: readonly string[], path: string | undefined, kind: string | undefined) {
+  const page = [...LIVE_CREATE_PAGES].find((p) => createPath(p) === path);
+  if (!page || segments.length === 2) return page && { page, tab: undefined };
+  const tab = PANEL_PAGES[page]?.find((k) => k !== "New" && k.toLowerCase() === kind);
+  return tab && segments.length === 3 ? { page, tab } : undefined;
+}
+
 export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = window.location): LiveRoute {
   const rawPath = trimSlashes(loc.pathname);
   const rawQuery = loc.search.startsWith("?") ? loc.search.slice(1) : loc.search;
@@ -397,11 +405,8 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
   const third = decodeSegment(thirdRaw);
   const fourth = decodeSegment(fourthRaw);
 
-  const created = first === "new" ? [...LIVE_CREATE_PAGES].find((p) => createPath(p) === second) : undefined;
-  const kind = created && PANEL_PAGES[created]?.find((k) => k !== "New" && k.toLowerCase() === third);
-  if (created && (segments.length === 2 || (segments.length === 3 && kind))) {
-    return { page: created, id: CREATE_ID, tab: kind, search, ...routeQueryState(created, params) };
-  }
+  const created = first === "new" && createdAt(segments, second, third);
+  if (created) return { ...created, id: CREATE_ID, search, ...routeQueryState(created.page, params) };
 
   if (segments.length === 2 && first === "devices" && second) {
     return {

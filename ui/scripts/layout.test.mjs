@@ -2368,7 +2368,7 @@ test("Import PEM is in the keyboard path for standalone and nested trust stores"
   page.on("filechooser", (chooser) => choosers.push(chooser));
   for (const nested of [false, true]) {
     await page.goto(liveURL + (nested ? "/upstreams" : "/trust-stores"));
-    await page.getByRole(nested ? "button" : "link", { name: nested ? "New upstream" : "New trust store" }).click();
+    await page.getByRole("link", { name: nested ? "New upstream" : "New trust store" }).click();
     const parent = page.getByRole("dialog", { name: "New upstream" });
     if (nested) {
       await parent.getByLabel("Name", { exact: true }).fill("Unsaved upstream");
@@ -2718,7 +2718,8 @@ test("gateway activity reserves chart space, events wrap and settings keep units
   assert.deepEqual(await chart.boundingBox(), before);
 
   await page.goto(liveURL + "/unifi/gw-1");
-  const timing = inspector.getByText("Timing, diagnostic storage, cache, firewall & spool");
+  await inspector.getByText("Operational details").click();
+  const timing = inspector.getByText("Offline alert threshold");
   const events = inspector.getByText("Recent gateway events (1)");
   await events.click();
   const timingBox = await timing.boundingBox();
@@ -3231,7 +3232,7 @@ async function lateProviderSave(t, accepted) {
   await name.press("Escape");
   await page.getByRole("alertdialog").getByRole("button", { name: "Keep editing" }).click();
   assert.equal(await name.inputValue(), "Resumed draft");
-  assert.equal(new URL(page.url()).pathname, "/feed-providers");
+  assert.equal(new URL(page.url()).pathname, "/new/feed-providers");
   assert.equal(posts, 1);
 }
 
@@ -3256,6 +3257,8 @@ for (const boundary of ["account change", "dataset replacement", "explicit logou
     if (boundary === "account change") {
       live.user = "other-admin";
       await signIn();
+      // The address still opens the panel, with an empty form.
+      await parent.waitFor();
     } else {
       // The shell can become active with a cached identity. No draft may appear yet.
       const gate = Promise.withResolvers();
@@ -3277,7 +3280,7 @@ for (const boundary of ["account change", "dataset replacement", "explicit logou
       // Waiting for identity verification must not leave the hidden draft unguarded.
       await page.getByRole("link", { name: "Overview", exact: true }).click();
       await page.getByRole("alertdialog").getByRole("button", { name: "Keep editing" }).click();
-      assert.equal(new URL(page.url()).pathname, "/feed-providers");
+      assert.equal(new URL(page.url()).pathname, "/new/feed-providers");
       await page.getByRole("button", { name: "Account menu" }).click();
       await page.getByRole("menuitem", { name: "Log out" }).click();
       await page.getByRole("alertdialog").getByRole("button", { name: "Discard changes" }).click();
@@ -3287,8 +3290,8 @@ for (const boundary of ["account change", "dataset replacement", "explicit logou
       await signIn();
       await page.getByRole("button", { name: "Manage", exact: true }).click();
       await page.getByRole("link", { name: "Feed providers" }).click();
+      await opener.click();
     }
-    await opener.click();
     assert.equal(await name.inputValue(), "");
   });
 }

@@ -1767,6 +1767,14 @@ function LeaveUnconfirmedRootDialog({
   );
 }
 
+/** The pages whose records open in the panel at the right. */
+const INSPECTED_PAGES: ReadonlySet<Page> = new Set<Page>(["queries", "alerts", "unifi", "networks", "clients", "profiles", "bundles", "feeds", "providers", "upstreams", "groups", "zones", "proxies", "lookups", "secrets", "stores", "queues"]);
+
+function opensInspector({ page, id, notFound }: LiveRoute): boolean {
+  if (notFound || !id || !INSPECTED_PAGES.has(page)) return false;
+  return id !== CREATE_ID || !PANEL_PAGES[page];
+}
+
 function LiveAuthenticatedShell({
   active,
   skippedInitialPassword,
@@ -1889,27 +1897,7 @@ function LiveAuthenticatedShell({
   const { page, id, notFound } = route;
   const tab = route.tab ?? "Overview";
 
-  const inspecting =
-    !notFound &&
-    Boolean(id) &&
-    !(id === CREATE_ID && PANEL_PAGES[page]) &&
-    (page === "queries" ||
-      page === "alerts" ||
-      page === "unifi" ||
-      page === "networks" ||
-      page === "clients" ||
-      page === "profiles" ||
-      page === "bundles" ||
-      page === "feeds" ||
-      page === "providers" ||
-      page === "upstreams" ||
-      page === "groups" ||
-      page === "zones" ||
-      page === "proxies" ||
-      page === "lookups" ||
-      page === "secrets" ||
-      page === "stores" ||
-      page === "queues");
+  const inspecting = opensInspector(route);
 
   useEffect(() => {
     if (!active) return;

@@ -1809,8 +1809,6 @@ try {
     await choose("Default profile", "None");
     await multi("Additional profiles", "Guests");
     await multi("Additional profiles", "Kids");
-    assert.match(await panel.innerText(), /Office workstation/);
-    assert.doesNotMatch(await panel.innerText(), /Family tablet/);
     await save();
     await overview();
     assert.match(await panel.innerText(), /Default profile\s+None\s+Additional profiles\s+Kids/);

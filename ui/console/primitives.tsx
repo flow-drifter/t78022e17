@@ -1409,6 +1409,43 @@ export interface PanelRoute {
   close: () => void;
 }
 
+/** Runs `started` when the address opens or closes the panel, however it came to it. */
+function usePanelRoute(open: boolean | undefined, started: (open: boolean) => void) {
+  const run = useEffectEvent(started);
+  const before = useRef(false);
+  useEffect(() => {
+    if (open === undefined || open === before.current) return;
+    before.current = open;
+    run(open);
+  }, [open]);
+}
+
+function PanelTrigger({ label, icon, hint, link, className, suspended, unsaved }: Readonly<{
+  label: string;
+  icon?: ReactNode;
+  hint?: string;
+  link?: LinkProps;
+  className: string;
+  suspended: boolean;
+  unsaved: boolean;
+}>) {
+  return (
+    <ActionHint hint={hint}>
+      {link ? (
+        <a className={className} {...link}>
+          {icon}
+          {label}
+        </a>
+      ) : (
+        <Dialog.Trigger disabled={suspended} data-unsaved={unsaved || undefined} className={className}>
+          {icon}
+          {label}
+        </Dialog.Trigger>
+      )}
+    </ActionHint>
+  );
+}
+
 export function PanelAction({
   label,
   hint,
@@ -1453,20 +1490,13 @@ export function PanelAction({
     }
   }, [active, open, onOpenChange, suspended]);
 
-  const started = useEffectEvent((next: boolean) => {
+  usePanelRoute(route ? open : undefined, (next) => {
     if (next) {
       discard.reset();
       onOpen?.();
     }
     onOpenChange?.(next);
   });
-  const routed = route ? open : undefined;
-  const wasRouted = useRef(false);
-  useEffect(() => {
-    if (routed === undefined || routed === wasRouted.current) return;
-    wasRouted.current = routed;
-    started(routed);
-  }, [routed]);
 
   function setPanelOpen(next: boolean) {
     if (next === open) return;
@@ -1499,25 +1529,16 @@ export function PanelAction({
         else if (!discard.guard(() => setPanelOpen(false))) details.cancel();
       }}
     >
-      {route && !suspended && (
-        <ActionHint hint={hint}>
-          <a className={buttonClass} {...route.link}>
-            {icon}
-            {label}
-          </a>
-        </ActionHint>
-      )}
-      {!launcher && (!route || suspended) && (
-        <ActionHint hint={hint}>
-          <Dialog.Trigger
-            disabled={suspended}
-            data-unsaved={(active && suspended && unsaved) || undefined}
-            className={compact ? "text-link" : buttonClass}
-          >
-            {icon}
-            {label}
-          </Dialog.Trigger>
-        </ActionHint>
+      {!launcher && (
+        <PanelTrigger
+          label={label}
+          icon={icon}
+          hint={hint}
+          link={suspended ? undefined : route?.link}
+          className={compact ? "text-link" : buttonClass}
+          suspended={suspended}
+          unsaved={active && suspended && unsaved}
+        />
       )}
       <Dialog.Portal container={document.querySelector<HTMLElement>(".console") ?? undefined}>
         <Dialog.Popup
