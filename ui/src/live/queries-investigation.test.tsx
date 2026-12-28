@@ -111,6 +111,31 @@ afterEach(() => {
 });
 
 describe("Queries pagination retry and transient Follow coherence (#1243)", () => {
+  it("keeps decision filters usable and waits for each count before showing zero", async () => {
+    const logs = deferred<unknown>();
+    const totals = deferred<unknown>();
+    const from = "2026-11-24T00:00:00Z";
+    const to = "2026-11-24T02:00:00Z";
+    mockApi(baseRoutes([
+      { method: "GET", path: "/logs", body: () => logs.promise },
+      { method: "GET", path: "/logs/totals", body: () => totals.promise },
+    ]));
+    renderLive(`/queries?from=${from}&to=${to}`);
+    const filters = await screen.findByRole("group", { name: "Filter by decision" });
+    expect(within(filters).getByText("Loading query total…")).toBeInTheDocument();
+    expect(filters).not.toHaveTextContent("0");
+    expect(screen.getByText("Loading result count…")).toBeInTheDocument();
+    expect(screen.queryByText(/Showing 0 queries/)).not.toBeInTheDocument();
+    fireEvent.click(within(filters).getByRole("button", { name: /blocked/i }));
+    expect(within(filters).getByRole("button", { name: /allowed/i })).toHaveAttribute("aria-pressed", "false");
+
+    totals.resolve(makeTotals(from, to, { block: 0 }));
+    expect(await within(filters).findByRole("button", { name: "0 blocked" })).toBeInTheDocument();
+    expect(screen.getByText("Loading result count…")).toBeInTheDocument();
+    logs.resolve({ items: [], next_cursor: null });
+    expect(await screen.findByText("Showing 0 queries")).toBeInTheDocument();
+  });
+
   it("retries a failed next page at its cursor without refetching page 1, and preserves first-page retry", async () => {
     const cursors: (string | null)[] = [];
     let failInitial = true;

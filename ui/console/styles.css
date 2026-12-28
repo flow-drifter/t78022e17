@@ -2150,6 +2150,10 @@ a.primary:hover,
 .chart-total {font-size:12px;font-weight:450;white-space:nowrap;font-variant-numeric:tabular-nums}
 h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:center}
 .decisions .chart-total {align-self:center;margin-right:6px}
+.decisions .chart-total .loading-text { width: 9ch; }
+.decisions button .loading-text { width: 2ch; }
+.live-pager > .loading-text { width: 14ch; }
+.live-pager > .loading-text .loading-row { min-height: 1lh; }
 .chart-context {display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:9px}
 .decision-figures.change-figures {grid-template-columns:repeat(2,minmax(0,1fr))}
 .decision-figures.lookup-figures {grid-template-columns:1.2fr 1.2fr 0.85fr}

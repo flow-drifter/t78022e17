@@ -27,6 +27,10 @@ export function Loading({
   );
 }
 
+export function ListCount({ pending, children }: Readonly<{ pending: boolean; children: ReactNode }>) {
+  return pending ? <Loading layout="text">Loading result count…</Loading> : <output>{children}</output>;
+}
+
 // No account, navigation targets or page content until all bootstrap reads succeed.
 export function Startup({ message }: Readonly<{ message: string }>) {
   return (
