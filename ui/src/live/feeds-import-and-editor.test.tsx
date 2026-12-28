@@ -1188,6 +1188,33 @@ describe("live manual file editor for new feeds, load errors, and version confli
     provView.unmount();
   });
 
+  it("pages the lines of a manual file, shows an added line, and keeps the open one in reach", async () => {
+    const content = Array.from({ length: 60 }, (_, i) => `||host-${i + 1}.example^`).join("\n") + "\n";
+    mockApi([
+      ...manualFeedRoutes("manual-block", "Manual block"),
+      { method: "GET", path: "/feeds/manual-block/file", body: { content, version: "v1", saved_at: "2026-12-19T12:00:00Z", size: content.length } },
+    ]);
+    renderLive("/feeds/manual-block/records");
+    // A list with one page has the same bar.
+    expect(await screen.findByText("Page 1 of 1 · 0 shown")).toBeInTheDocument();
+    await clickFeedFileAction("Edit rules & comments");
+    expect(await screen.findByText("||host-50.example^")).toBeInTheDocument();
+    expect(screen.queryByText("||host-51.example^")).not.toBeInTheDocument();
+    expect(screen.getByText("Page 1 of 2 · 50 shown")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Edit line 3" }));
+    fireEvent.click(screen.getByRole("button", { name: "Next lines page" }));
+    expect(screen.getByText("||host-60.example^")).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Line 3 text" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel edit" }));
+
+    fireEvent.click(screen.getByRole("button", { name: "Previous lines page" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "New rule or comment" }), { target: { value: "||added.example^" } });
+    fireEvent.click(screen.getByRole("button", { name: "Add line" }));
+    expect(screen.getByText("||added.example^")).toBeInTheDocument();
+    expect(screen.getByText("Page 2 of 2 · 11 shown")).toBeInTheDocument();
+  });
+
   it("shows the lines Core reads as comments, // ones too, also after a save (#1784)", async () => {
     const core = manualCore("manual-block", { content: "// my notes\nads.example.com\n//t100.ru^$third-party\n" });
     const api = mockApi([

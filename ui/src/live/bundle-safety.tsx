@@ -179,6 +179,7 @@ function SafetyFindings({ bundleId, names, go }: Readonly<{ bundleId: string; na
       </div>
       <CursorPagination
         noun="findings"
+        always
         stack={stack}
         nextCursor={query.data?.findings.next_cursor}
         shown={query.isSuccess ? items.length : undefined}

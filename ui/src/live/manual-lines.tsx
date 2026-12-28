@@ -11,6 +11,7 @@ import { exampleRule, sourceRows, writeSource, type SourceRow } from "@/lib/feed
 import { escapeControl } from "@/lib/text";
 import { HeaderLink, Note, PanelAction, SavingFields, State, type PanelLauncher } from "../../console/primitives";
 import { fmt } from "../../console/routes";
+import { CursorPagination } from "../../console/table";
 import { timestamp } from "../../console/time";
 import { Loading } from "./loading";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
@@ -25,6 +26,8 @@ import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
 import { RecordRow, RecordTable } from "./record-table";
 import { mapWriteError } from "./write-feedback";
+
+const LINES_PAGE = 50;
 
 const MIB = 1024 * 1024;
 const MAX_INLINE_FILE_BYTES = 256 * 1024;
@@ -491,6 +494,7 @@ export function ManualLinesEditor({
 
   const [editedRows, setEditedRows] = useState<SourceRow[] | null>(null);
   const [editingIndex, setEditingIndex] = useState<number | null>(null);
+  const [wantedPage, setWantedPage] = useState(0);
   const [openedRow, setOpenedRow] = useState<SourceRow | null>(null);
   const [editText, setEditText] = useState("");
   const [editComment, setEditComment] = useState(false);
@@ -532,6 +536,18 @@ export function ManualLinesEditor({
         .filter(({ row, index }) => !needle || index === editingIndex || row.text.toLowerCase().includes(needle)),
     [editingIndex, needle, rows],
   );
+  const [pagedNeedle, setPagedNeedle] = useState(needle);
+  if (needle !== pagedNeedle) {
+    setPagedNeedle(needle);
+    setWantedPage(0);
+  }
+  const grid = useRef<HTMLDivElement>(null);
+  const pages = Math.max(1, Math.ceil(visibleEntries.length / LINES_PAGE));
+  const page = Math.min(wantedPage, pages - 1);
+  const pageEntries = visibleEntries.slice(page * LINES_PAGE, (page + 1) * LINES_PAGE);
+  // The open line stays in reach on every page: its changes may still need applying.
+  const openEntry = visibleEntries.find(({ index }) => index === editingIndex);
+  const shownEntries = openEntry && !pageEntries.includes(openEntry) ? [openEntry, ...pageEntries] : pageEntries;
 
   /** Whether an open line has changes that aren't applied. If so, says so beside it and focuses it: a long list may have it out of view. */
   function refuseForOpenLine(): boolean {
@@ -563,6 +579,8 @@ export function ManualLinesEditor({
       { text: trimmed, comment: newIsComment, tail: parsed.eol },
     ]);
     setNewText("");
+    // It is the last line: show the page it is on.
+    setWantedPage(rows.length);
   }
 
   function handleStartEdit(index: number, row: SourceRow) {
@@ -723,9 +741,9 @@ export function ManualLinesEditor({
         )}
       </div>
 
-      <div className="grid-scroll">
+      <div className="grid-scroll" ref={grid}>
         <RecordTable label="Manual source lines" heading="Source lines">
-          {visibleEntries.map(({ row, index }) => (
+          {shownEntries.map(({ row, index }) => (
             <ManualLineRow
               key={index}
               index={index}
@@ -763,6 +781,18 @@ export function ManualLinesEditor({
           </p>
         )}
       </div>
+      <CursorPagination
+        noun="lines"
+        always
+        stack={Array.from({ length: page }, () => "")}
+        nextCursor={page + 1 < pages ? "next" : null}
+        shown={pageEntries.length}
+        pages={pages}
+        onChange={(stack) => {
+          setWantedPage(stack.length);
+          grid.current?.scrollIntoView({ block: "start" });
+        }}
+      />
     </SavingFields>
   );
 }

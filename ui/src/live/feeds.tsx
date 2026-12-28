@@ -1854,16 +1854,13 @@ function FeedRecordsTab({
           }}
         />
         {effectiveViewMode === "records" ? (
-          <>
-            <Choice
-              small
-              label="Record type"
-              value={ruleType}
-              onChange={(v) => selectRuleType(v as FeedRecordRuleType)}
-              options={feedRecordTypeOptions(isSuricata)}
-            />
-            {entriesQuery.isSuccess && <small>{fmt(items.length)} shown</small>}
-          </>
+          <Choice
+            small
+            label="Record type"
+            value={ruleType}
+            onChange={(v) => selectRuleType(v as FeedRecordRuleType)}
+            options={feedRecordTypeOptions(isSuricata)}
+          />
         ) : (
           <button type="button" className="text-link" onClick={handleToggleViewMode}>
             <ArrowLeft size={14} /> Accepted records
@@ -1948,6 +1945,7 @@ function FeedRecordsTab({
 
           <CursorPagination
             noun="records"
+            always
             stack={cursorStack}
             nextCursor={entriesQuery.data?.next_cursor}
             shown={entriesQuery.isSuccess ? items.length : undefined}
