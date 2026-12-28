@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import {
   Globe,
   MonitorSmartphone,
@@ -109,7 +109,6 @@ import {
 } from "./edge-telemetry";
 import { encodeNetworkKey } from "./network-model";
 import { LivePermanentRule } from "./permanent-rule";
-import { OverridesFilter } from "./overrides-filter";
 import { profileChoice, ProfileLabel, ProfileName, ProfileNames } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { ClientsLeftOutNote } from "./clients-left-out";
@@ -118,8 +117,7 @@ import { describeGrantState, grantLink, refusedQueryRow, TemporaryAllowCard, use
 import { PartialResultsNote, RangeErrorNote } from "./time-range";
 import { decodeClientKey } from "./unifi-identity";
 import {
-  UnifiProfileAssignmentSection,
-  UnifiRenameSection,
+  UnifiMemberSettings,
   UnifiWriteHistorySection,
   useUnifiRename,
   type UnifiRename,
@@ -1838,7 +1836,6 @@ function useResolvedClient(
 
 function buildNetworkInheritanceContext(opts: {
   client: UnifiClientView;
-  network: NetworkView | undefined;
   bindings: readonly BindingView[] | undefined;
   bindingsPending: boolean;
   bindingsError: unknown;
@@ -1852,7 +1849,6 @@ function buildNetworkInheritanceContext(opts: {
   const primary = netBindings.find((b) => !b.additional);
   const additional = netBindings.filter((b) => b.additional).map((b) => b.profile);
   return {
-    networkName: opts.network?.name || opts.client.network_id,
     defaultProfile: primary?.profile ?? null,
     additionalProfiles: additional,
     loading: opts.bindingsPending && opts.bindings === undefined,
@@ -1860,13 +1856,6 @@ function buildNetworkInheritanceContext(opts: {
     retrying: opts.bindingsFetching,
     onRetry: opts.onRetryBindings,
   };
-}
-
-function initialClientOverrideCount(client: UnifiClientView): number {
-  let count = 0;
-  if (client.profiles.length > 0) count += 1;
-  if (client.allowed.length > 0) count += 1;
-  return count;
 }
 
 function ClientSettingsTab({
@@ -1892,9 +1881,6 @@ function ClientSettingsTab({
   edgeOnline,
   networkContext,
   settingsLoading,
-  overridesOnly,
-  onToggleOverridesOnly,
-  onShowAllSettings,
 }: Readonly<{
   client: UnifiClientView | undefined;
   rename: UnifiRename;
@@ -1918,21 +1904,7 @@ function ClientSettingsTab({
   edgeOnline: boolean | undefined;
   networkContext: ClientNetworkInheritanceContext | undefined;
   settingsLoading: boolean;
-  overridesOnly: boolean;
-  onToggleOverridesOnly: () => void;
-  onShowAllSettings: () => void;
 }>) {
-  const clientScopeKey = client ? `${client.edge}:${client.mac ?? client.id ?? ""}` : "";
-  const [reportedOverride, setReportedOverride] = useState<{ key: string; count: number } | null>(null);
-  const handleOverrideCountChange = useCallback(
-    (count: number) => {
-      setReportedOverride((prev) =>
-        prev?.key === clientScopeKey && prev.count === count ? prev : { key: clientScopeKey, count },
-      );
-    },
-    [clientScopeKey],
-  );
-
   if (!client) {
     return (
       <Note title="UniFi controller record required">
@@ -1941,25 +1913,11 @@ function ClientSettingsTab({
     );
   }
 
-  const overrideCount =
-    reportedOverride?.key === clientScopeKey ? reportedOverride.count : initialClientOverrideCount(client);
-
   return (
     <div data-settings-loading={settingsLoading ? "true" : undefined}>
-      <OverridesFilter
-        scope="client"
-        enabled={overridesOnly}
-        count={overrideCount}
-        onToggle={onToggleOverridesOnly}
-      />
-      <UnifiProfileAssignmentSection
-        key={`profiles:${clientScopeKey}`}
-        kind="client"
-        edge={client.edge}
-        generation={client.generation}
-        mac={client.mac}
-        savedProfiles={client.profiles}
-        savedAllowed={client.allowed}
+      <UnifiMemberSettings
+        rename={rename}
+        member={client}
         profiles={profiles}
         profilesLoaded={profilesLoaded}
         profilesLoading={profilesLoading}
@@ -1979,19 +1937,6 @@ function ClientSettingsTab({
         inventoryRefreshing={inventoryRefreshing}
         edgeOnline={edgeOnline}
         networkContext={networkContext}
-        overridesOnly={overridesOnly}
-        onOverrideCountChange={handleOverrideCountChange}
-        onShowAllSettings={onShowAllSettings}
-      />
-      <UnifiRenameSection
-        rename={rename}
-        writesError={writesError}
-        writesRetrying={writesRetrying}
-        onRetryWrites={onRetryWrites}
-        statusError={statusError}
-        statusRetrying={statusRetrying}
-        onRetryStatus={onRetryStatus}
-        hiddenWhenUnedited={overridesOnly}
       />
     </div>
   );
@@ -2175,8 +2120,6 @@ function ClientInspectorOverview({
 export function LiveClientInspector({
   clientKey,
   tab,
-  field,
-  revealSeq = 0,
   setTab,
   range,
   onRangeChange,
@@ -2185,25 +2128,12 @@ export function LiveClientInspector({
 }: Readonly<{
   clientKey: string;
   tab: string;
-  field?: string;
-  revealSeq?: number;
   setTab: SelectTab;
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
   go: Go;
   dismiss: () => void;
 }>) {
-  const [overridesState, setOverridesState] = useState<{ key: string; enabled: boolean }>({
-    key: clientKey,
-    enabled: false,
-  });
-  const [lastRevealSeq, setLastRevealSeq] = useState(revealSeq);
-  const overridesOnly = overridesState.key === clientKey && overridesState.enabled;
-  if (revealSeq !== lastRevealSeq) {
-    setLastRevealSeq(revealSeq);
-    if (field && overridesOnly) setOverridesState({ key: clientKey, enabled: false });
-  }
-
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const keepPrevious = Boolean(range.hours);
   const parsed = decodeClientKey(clientKey);
@@ -2302,7 +2232,6 @@ export function LiveClientInspector({
   const networkContext = client
     ? buildNetworkInheritanceContext({
         client,
-        network,
         bindings: bindingsQuery.data,
         bindingsPending: bindingsQuery.isPending,
         bindingsError: bindingsQuery.error,
@@ -2419,14 +2348,6 @@ export function LiveClientInspector({
                 edgeOnline={edgeOnline}
                 networkContext={networkContext}
                 settingsLoading={clientSettingsLoading}
-                overridesOnly={overridesOnly}
-                onToggleOverridesOnly={() =>
-                  setOverridesState((prev) => ({
-                    key: clientKey,
-                    enabled: !(prev.key === clientKey && prev.enabled),
-                  }))
-                }
-                onShowAllSettings={() => setOverridesState({ key: clientKey, enabled: false })}
               />
             ),
           },

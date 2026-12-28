@@ -687,12 +687,7 @@ function NetworkAssignmentImpactHelp({
       </p>
     );
   }
-  return (
-    <p>
-      Clients that inherit this network use this profile for ordinary DNS, DoH, and DoT, and can also request it by
-      name.
-    </p>
-  );
+  return null;
 }
 
 function NetworkPreviewChangeItem({
@@ -906,7 +901,7 @@ function InactiveBindingCleanupEditor({
 
   if (allBindings.length === 0) {
     return (
-      <Section title="Network profile assignment">
+      <Section title="Profiles">
         <p>This network is not present in the latest UniFi inventory and has no saved assignments on Core.</p>
       </Section>
     );
@@ -1162,7 +1157,7 @@ function NetworkAdditionalProfiles({
   const orphaned = !draftPrimary;
   const label = orphaned
     ? "Saved additional profiles (inactive without default profile)"
-    : "Additional profiles (named DoH / DoT)";
+    : "Additional profiles";
   const saved = existingAdditional.map((b) => b.profile);
   const selected = new Set([...saved, ...draftAdditional]);
   const options = removalOnly
@@ -1179,7 +1174,10 @@ function NetworkAdditionalProfiles({
 
   if (!choices.length) return null;
   return (
-    <Field label={label}>
+    <Field
+      label={label}
+      help="Other profiles devices on this network can request by name, in the DoH URL or the DoT server name."
+    >
       {orphaned && (
         <p>
           These additional profiles are inactive until a default profile is assigned. Deselect a profile to remove it,
@@ -1426,11 +1424,7 @@ function NetworkAssignmentEditor({
 
   return (
     <div data-unsaved={hasUnsavedChanges || undefined}>
-      <Section title="Network profile assignment">
-        <p>
-          Scoped to this network on one gateway. Preview the affected devices first, then apply using the reviewed
-          token.
-        </p>
+      <Section title="Profiles">
         <NetworkAssignmentRestrictions
           isWan={isWan}
           isDisabled={isDisabled}
@@ -1489,7 +1483,10 @@ function NetworkAssignmentEditor({
         )}
         {profilesStatus === "pending" && <Loading layout="text" data-settings-loading="true">Loading profiles…</Loading>}
         <SavingFields saving={saveMutation.isPending}>
-          <Field label="Default profile">
+          <Field
+            label="Default profile"
+            help="Devices on this network use it for ordinary DNS, DoH and DoT, unless they have a profile of their own. Preview shows which devices a change affects."
+          >
             <Choice
               label="Default profile"
               value={draftPrimary}
@@ -2617,7 +2614,7 @@ function NetworkInspectorAssignmentPanel({
   if (bindingsQuery.isLoadingError) return null;
   if (bindingsQuery.status === "pending") {
     return (
-      <Section title="Network profile assignment">
+      <Section title="Profiles">
         <Loading layout="fields" data-settings-loading="true">Loading network assignments…</Loading>
       </Section>
     );
@@ -2641,7 +2638,7 @@ function NetworkInspectorAssignmentPanel({
   if (networksQuery.isLoadingError) return null;
   if (networksQuery.status === "pending") {
     return (
-      <Section title="Network profile assignment">
+      <Section title="Profiles">
         <Loading layout="fields" data-settings-loading="true">Loading network inventory…</Loading>
       </Section>
     );

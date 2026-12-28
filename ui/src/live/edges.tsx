@@ -163,8 +163,7 @@ import {
 import {
   GATEWAY_OWN_TRAFFIC_NOTE,
   GATEWAY_OWN_TRAFFIC_SCOPE,
-  UnifiProfileAssignmentSection,
-  UnifiRenameSection,
+  UnifiMemberSettings,
   UnifiWriteHistorySection,
   useUnifiRename,
   type UnifiRename,
@@ -3828,7 +3827,6 @@ function EdgeInspectorSettingsTab({
   notify: (msg: string) => void;
   go: Go;
 }>) {
-  const gatewayScopeKey = gatewayDevice ? `${gatewayDevice.edge}:${gatewayDevice.mac ?? gatewayDevice.id ?? ""}` : "";
   const gatewayRename = useUnifiRename({
     kind: "device",
     target: gatewayDevice,
@@ -3870,24 +3868,16 @@ function EdgeInspectorSettingsTab({
         </Section>
       )}
       {edge && gatewayDevice && (
-        <>
-          <UnifiProfileAssignmentSection
-            key={`gw-profiles:${gatewayScopeKey}`}
-            kind="device"
-            isGateway
-            edge={gatewayDevice.edge}
-            generation={gatewayDevice.generation}
-            mac={gatewayDevice.mac}
-            savedProfiles={gatewayDevice.profiles}
-            savedAllowed={gatewayDevice.allowed}
-            profiles={profiles}
-            writes={allEdgeWrites}
-            edgeUnifi={unifiStatus}
-            statusError={unifiStatusQuery.error}
-            edgeOnline={edgeOnline}
-          />
-          <UnifiRenameSection rename={gatewayRename} statusError={unifiStatusQuery.error} />
-        </>
+        <UnifiMemberSettings
+          rename={gatewayRename}
+          member={gatewayDevice}
+          isGateway
+          profiles={profiles}
+          writes={allEdgeWrites}
+          edgeUnifi={unifiStatus}
+          statusError={unifiStatusQuery.error}
+          edgeOnline={edgeOnline}
+        />
       )}
       {edge && (
         <EdgeControllerSettingsSlot
@@ -4150,7 +4140,6 @@ function UnifiDeviceSettingsTab({
   loading: boolean;
   unifiStatusQuery: UseQueryResult<{ edges: UnifiEdgeStatus[] }>;
 }>) {
-  const deviceScopeKey = `${device.edge}:${device.mac ?? device.id ?? ""}`;
   return (
     <div data-settings-loading={loading ? "true" : undefined}>
       {Boolean(unifiStatusQuery.error) && (
@@ -4178,22 +4167,16 @@ function UnifiDeviceSettingsTab({
           </p>
         </Note>
       )}
-      <UnifiProfileAssignmentSection
-        key={`dev-profiles:${deviceScopeKey}`}
-        kind="device"
+      <UnifiMemberSettings
+        rename={rename}
+        member={device}
         isGateway={isGateway}
-        edge={device.edge}
-        generation={device.generation}
-        mac={device.mac}
-        savedProfiles={device.profiles}
-        savedAllowed={device.allowed}
         profiles={profiles}
         writes={allEdgeWrites}
         edgeUnifi={edgeUnifi}
         statusError={unifiStatusQuery.error}
         edgeOnline={edgeOnline}
       />
-      <UnifiRenameSection rename={rename} statusError={unifiStatusQuery.error} />
     </div>
   );
 }

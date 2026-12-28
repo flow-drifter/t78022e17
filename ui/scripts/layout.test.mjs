@@ -1971,7 +1971,7 @@ async function verifyLiveClientPhoneFlow(page, width, { live, timeout } = {}) {
   assert.deepEqual(await layoutBoundsViolations(page), [], `live /clients/c-long activity at ${width}px`);
 
   await inspector.getByRole("tab", { name: "Settings" }).tap();
-  const aliasInput = inspector.getByLabel("UniFi client alias");
+  const aliasInput = inspector.getByLabel("Client name");
   await aliasInput.waitFor(waitOpts);
   assert.equal(await aliasInput.inputValue(), "Engineering Architecture Workstation Primary Display");
   assert.deepEqual(await layoutBoundsViolations(page), [], `live /clients/c-long settings at ${width}px`);
@@ -2192,7 +2192,7 @@ test("network preview changes align with the note heading and wrap long names", 
     live.savedTheme = theme;
     await page.goto(liveURL + "/networks/gw-1%3Anet-lan/settings");
     await page.locator(`html[data-theme="${theme}"]`).waitFor();
-    await page.getByRole("combobox", { name: "Additional profiles (named DoH / DoT)" }).click();
+    await page.getByRole("combobox", { name: "Additional profiles" }).click();
     await page.getByRole("option", { name: "Work", exact: true }).click();
     await page.getByRole("button", { name: "Done", exact: true }).click();
     await page.getByRole("button", { name: "Preview changes" }).click();
@@ -2910,7 +2910,7 @@ test("live ui/dist populated Client Devices phone layouts block writes on failed
     await inspector.getByRole("tab", { name: "Settings" }).tap();
     await inspector.getByText("Could not read recent UniFi writes").first().waitFor({ state: "visible" });
     assert.equal(
-      await inspector.getByLabel("UniFi client alias").isDisabled(),
+      await inspector.getByLabel("Client name").isDisabled(),
       true,
       `alias edit must stay disabled while writes fail at ${width}px`,
     );
@@ -2924,7 +2924,7 @@ test("live ui/dist populated Client Devices phone layouts block writes on failed
     await inspector.getByRole("tab", { name: "Settings" }).tap();
     await inspector.getByText("Could not read recent UniFi writes").first().waitFor({ state: "visible" });
     assert.equal(
-      await inspector.getByLabel("UniFi client alias").isDisabled(),
+      await inspector.getByLabel("Client name").isDisabled(),
       true,
       `second client alias edit must stay disabled while writes fail at ${width}px`,
     );
@@ -2935,7 +2935,7 @@ test("live ui/dist populated Client Devices phone layouts block writes on failed
     await inspector.getByRole("button", { name: "Retry" }).first().tap();
     await page.waitForFunction(
       () => {
-        const input = document.querySelector('aside.inspector input[aria-label="UniFi client alias"]');
+        const input = document.querySelector('aside.inspector input[aria-label="Client name"]');
         return Boolean(input && !input.hasAttribute("disabled"));
       },
       null,

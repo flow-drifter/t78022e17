@@ -244,7 +244,7 @@ describe("live console #997 and #998 flows", () => {
     ]);
 
     renderLive("/networks/e1%3Alan/settings");
-    expect(await screen.findByText("Network profile assignment")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "Profiles" })).toBeInTheDocument();
 
     // Select "Kids" as Default profile via Choice combobox.
     const combo = screen.getByRole("combobox", { name: /Default profile/i });
@@ -750,7 +750,7 @@ describe("live console #997 and #998 flows", () => {
     // Settings tab flags conflicting default profiles and blocks saving until resolved.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     expect(await screen.findByText("Conflicting default profiles")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("combobox", { name: "Additional named DoH / DoT profiles" }));
+    fireEvent.click(screen.getByRole("combobox", { name: "Additional profiles" }));
     const home = await screen.findByRole("option", { name: "Home" });
     fireEvent.pointerDown(home);
     fireEvent.click(home);

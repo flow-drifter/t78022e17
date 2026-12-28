@@ -92,7 +92,7 @@ async function chooseOption(label: string, optionText: string) {
 }
 
 describe("Safety checks inheritance, overrides, unavailable reads, and sibling saves (#1317, #1326 checklist #5)", () => {
-  it("patches only changed categories, supports explicit empty vs reset, updates Overrides only, and chains sibling saves in both orders", async () => {
+  it("patches only changed categories, supports explicit empty vs reset, and chains sibling saves in both orders", async () => {
     let state = makeSettings();
     const puts: { body: unknown; base: string | null }[] = [];
 
@@ -151,16 +151,9 @@ describe("Safety checks inheritance, overrides, unavailable reads, and sibling s
     fireEvent.click(within(safetySection).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Safety check settings saved")).toBeInTheDocument();
     expect(puts.at(-1)?.body).toEqual({ safety_checks: { security: [] } });
-    expect(screen.getByRole("button", { name: "Overrides only (1)" })).toBeInTheDocument();
-
-    // 2. Overrides only displays Security override and does NOT claim "All settings are using Core defaults".
-    fireEvent.click(screen.getByRole("button", { name: "Overrides only (1)" }));
-    expect(screen.queryByText("All settings are using Core defaults")).not.toBeInTheDocument();
     expect(within(safetySection).getByRole("combobox", { name: "Security reference bundles" })).toHaveTextContent("None");
-    expect(within(safetySection).queryByRole("combobox", { name: "Privacy reference bundles" })).not.toBeInTheDocument();
 
-    // Turn off Overrides only and exercise mixed changes: Reset Security (null) + enable Privacy.
-    fireEvent.click(screen.getByRole("button", { name: "Showing overrides (1)" }));
+    // 2. Mixed changes: reset Security (null) and enable Privacy.
     fireEvent.click(within(safetySection).getByRole("button", { name: "Reset Security to default" }));
     await chooseOption("Privacy reference bundles", "Privacy warninglist");
     fireEvent.click(within(safetySection).getByRole("button", { name: "Apply Changes" }));
@@ -697,7 +690,6 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
         max_per_minute: 90,
       },
     });
-    expect(screen.getByRole("button", { name: "Overrides only (6)" })).toBeInTheDocument();
     expect(within(activityCard).getByText("Ready")).toBeInTheDocument();
 
     // When paused due to overlap, status shows Paused (overlap).
@@ -708,7 +700,7 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
     });
     expect(await within(activityCard).findByText("Paused (overlap)")).toBeInTheDocument();
 
-    // Disabling cross-check keeps all 5 stored choices and keeps them countable & resettable in Overrides only.
+    // Disabling cross-check keeps the stored choices; turning it on again shows them, each with its reset.
     queuePaused = false;
     state = { ...state, crosscheck_paused: false };
     fireEvent.click(screen.getByRole("switch", { name: "Cross-check unsigned answers" }));
@@ -716,14 +708,14 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
     expect(await screen.findByText("Changes saved")).toBeInTheDocument();
     expect(puts.at(-1)).toEqual({ crosscheck: { enabled: null } });
     expect(state.settings.crosscheck.group).toBe("quad9");
-    expect(screen.getByRole("button", { name: "Overrides only (5)" })).toBeInTheDocument();
     expect(within(activityCard).getByText("Off")).toBeInTheDocument();
 
-    // Overrides only exposes the stored disabled options for inspection and reset.
-    fireEvent.click(screen.getByRole("button", { name: "Overrides only (5)" }));
+    expect(screen.queryByRole("combobox", { name: "Independent upstream group" })).not.toBeInTheDocument();
+    expect(screen.getByText(/are kept while it is off/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("switch", { name: "Cross-check unsigned answers" }));
     expect(screen.getByRole("button", { name: "Reset Independent upstream group to default" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Reset Check negative answers to default" })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Showing overrides (5)" }));
+    fireEvent.click(within(form).getByRole("button", { name: "Cancel" }));
 
     // Explicit System DNS stays distinct from an upstream group named "system" and Reset sends null.
     await chooseOption("Resolve service hostnames", "System-named group");
