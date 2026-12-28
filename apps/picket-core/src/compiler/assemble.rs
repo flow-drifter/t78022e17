@@ -72,6 +72,7 @@ use super::side_index::{self, SideIndex};
 use super::source::{Row, View};
 use super::store::{self, IpShardRow, ShardRow, parse_part, part_kind, part_text};
 use super::tier::HotCost;
+use crate::alerts::names;
 
 /// Deltas a shard's chain may hold before its base is rebuilt (bundles.md §5).
 pub const MAX_CHAIN_DELTAS: u64 = 1000;
@@ -581,13 +582,14 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
         picket_api::ids::object_id(s.as_bytes())
     };
     let b = ctx.spec.id.clone();
+    let named = names::bundle(&b);
     let f = &mut ctx.findings;
     let (k, s) = super::guard::aggregate(
         &b,
         "too_many_patterns",
         count > super::guard::MANY,
         format!(
-            "Bundle {b} has {count} patterns (more than {})",
+            "Bundle {named} has {count} patterns (more than {})",
             super::guard::MANY
         ),
         json!({"patterns": count}),
@@ -598,7 +600,7 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
         "too_many_mappings",
         crate::util::nonneg_usize(mappings) > super::guard::MANY,
         format!(
-            "Bundle {b} has {mappings} host-IP mappings (more than {})",
+            "Bundle {named} has {mappings} host-IP mappings (more than {})",
             super::guard::MANY
         ),
         json!({"mappings": mappings}),
@@ -623,7 +625,7 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
         "patterns_too_large",
         large.0 > 0,
         format!(
-            "Bundle {b}: {} pattern(s) too large to build are dropped",
+            "Bundle {named}: {} pattern(s) too large to build are dropped",
             large.0
         ),
         json!({"count": large.0, "sample": large.1}),
@@ -634,18 +636,23 @@ async fn patterns_finish(cx: &BuildCx, ctx: &mut Ctx, pass: PatternPass) -> Resu
         &b,
         "entities",
         refused > 0,
-        format!("Bundle {b}: {refused} rule(s) left out, their $denyallow entities past the cap"),
+        format!("Bundle {named}: {refused} rule(s) left out, their $denyallow entities past the cap"),
         json!({"count": refused, "cap": picket_rules::entity::MAX_ENTITIES_PER_BUNDLE}),
     );
     f.condition(k, s);
     let past: u64 = ctx.wide.past_rich.values().sum();
-    let feeds: Vec<&str> = ctx.wide.past_rich.keys().map(String::as_str).collect();
+    let feeds: Vec<String> = ctx
+        .wide
+        .past_rich
+        .keys()
+        .map(|f| names::feed(f).to_string())
+        .collect();
     let (k, s) = super::guard::aggregate(
         &b,
         "too_many_conditions",
         past > 0,
         format!(
-            "Bundle {b} has more rules with conditions than it can hold: {past} rule(s) of feed(s) {} left out, or without their exceptions",
+            "Bundle {named} has more rules with conditions than it can hold: {past} rule(s) of feed(s) {} left out, or without their exceptions",
             feeds.join(", ")
         ),
         json!({"count": past, "feeds": ctx.wide.past_rich}),
@@ -704,7 +711,7 @@ impl LeftOut {
     /// For the end of an alert's title.
     pub fn whose(&self) -> String {
         self.most.as_ref().map_or(String::new(), |(feed, n, all)| {
-            format!(", {n} of the {all} of feed {feed}")
+            format!(", {n} of the {all} of feed {}", names::feed(feed))
         })
     }
 
@@ -718,6 +725,7 @@ impl LeftOut {
             others => format!(", and {others} of other feeds"),
         };
         let has = if *n == 1 { "has" } else { "have" };
+        let (feed, bundle) = (names::feed(feed), names::bundle(bundle));
         format!("{n} of the {all} pattern rules of feed {feed} {has} no effect in bundle {bundle}{others}")
     }
 
@@ -810,18 +818,19 @@ fn pattern_condition(
         .filter(|&n| n <= (picket_bundle::patterns::MAX_BUDGET >> 20) as u64);
     let used_percent = used as f64 * 100.0 / limit as f64;
     let budget_mib = budget >> 20;
+    let named = names::bundle(bundle);
     let (severity, title) = if dropped > 0 {
         (
             crate::alerts::Severity::Critical,
             format!(
-                "Bundle {bundle} omitted {dropped} pattern(s) over its pattern budget{}",
+                "Bundle {named} omitted {dropped} pattern(s) over its pattern budget{}",
                 left_out.whose()
             ),
         )
     } else {
         (
             crate::alerts::Severity::Warning,
-            format!("Bundle {bundle} used {used_percent:.1}% of its pattern allowance"),
+            format!("Bundle {named} used {used_percent:.1}% of its pattern allowance"),
         )
     };
     let details = left_out.details(json!({
@@ -1075,7 +1084,10 @@ async fn plan_parts(cx: &BuildCx, ctx: &mut Ctx) -> Result<()> {
         &bundle,
         "cant_split",
         !(hot.is_empty() && cold.is_empty()),
-        format!("Bundle {bundle}: a shard holds more than max_shard_keys and can't split again"),
+        format!(
+            "Bundle {}: a shard holds more than max_shard_keys and can't split again",
+            names::bundle(&bundle)
+        ),
         json!({"hot_shards": hot, "cold_shards": cold}),
     );
     ctx.findings.condition(k, s);
@@ -2802,7 +2814,9 @@ mod tests {
         assert_eq!(alert.severity, Severity::Critical);
         assert!(alert.details["minimum_mib"].is_null());
         assert!(
-            alert.title.ends_with("budget, 1 of the 3 of feed list"),
+            alert
+                .title
+                .ends_with(&format!("budget, 1 of the 3 of feed {}", names::feed("list"))),
             "{}",
             alert.title
         );

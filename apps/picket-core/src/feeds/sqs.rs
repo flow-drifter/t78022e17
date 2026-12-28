@@ -68,7 +68,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::Cause;
-use crate::alerts::{Changes as AlertChanges, RaiseSpec, Severity};
+use crate::alerts::{Changes as AlertChanges, RaiseSpec, Severity, names};
 use crate::config::model::{SqsMatch, SqsQueueDef, Trigger};
 use aws_sdk_sqs::config::Credentials;
 
@@ -1185,7 +1185,7 @@ async fn record_nudges(
                 "sqs_queue_down",
                 Severity::Warning,
                 alert_key(q),
-                format!("SQS queue {q}: {fails}"),
+                format!("SQS queue {}: {fails}", names::sqs_queue(q)),
                 json!({"queue": q, "failing": which, "since": since.map(|s| crate::util::ts(&s)), "last_error": st.last_error}),
             );
             let mut ch = AlertChanges::default();
@@ -2371,13 +2371,13 @@ mod tests {
         for (event, title) in [
             (
                 Event::DeleteFailed("denied"),
-                "SQS queue q: its messages can't be deleted",
+                "SQS queue Q: its messages can't be deleted",
             ),
             (
                 Event::ReceiveFailed("denied"),
-                "SQS queue q: it can't be read, and its messages can't be deleted",
+                "SQS queue Q: it can't be read, and its messages can't be deleted",
             ),
-            (Event::DeleteDone, "SQS queue q: it can't be read"),
+            (Event::DeleteDone, "SQS queue Q: it can't be read"),
         ] {
             assert_eq!(
                 record(&state, &owner, &cancel, event).await,

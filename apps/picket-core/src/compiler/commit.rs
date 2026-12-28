@@ -24,7 +24,7 @@ use super::BuildCx;
 use super::build::{Ctx, Mode};
 use super::keyset::{Assembled, BuildKeys, CommitPlan};
 use super::store::{self, part_text};
-use crate::alerts::{Changes, RaiseSpec, Severity};
+use crate::alerts::{Changes, RaiseSpec, Severity, names};
 use crate::store::publish::Decision;
 use crate::util::sat_i64;
 
@@ -498,7 +498,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                     "bundle_over_budget",
                     Severity::Warning,
                     hot_key,
-                    format!("Bundle {b}: its hot-tier keys alone pass hot_max_mib"),
+                    format!("Bundle {}: its hot-tier keys alone pass hot_max_mib", names::bundle(&b)),
                     json!({"bundle": b, "hot_max_mib": hot_max, "hot_keys": hot_keys,
                            "note": "every auto key went cold; the version is published"}),
                 )
@@ -516,7 +516,8 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                     Severity::Warning,
                     large_key,
                     format!(
-                        "Bundle {b}: its exceptions take {} MiB on an edge while a version activates",
+                        "Bundle {}: its exceptions take {} MiB on an edge while a version activates",
+                        names::bundle(&b),
                         overrides_bytes >> 20
                     ),
                     json!({"bundle": b, "overrides_bytes": overrides_bytes,

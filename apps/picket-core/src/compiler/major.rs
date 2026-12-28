@@ -26,7 +26,7 @@ use super::compile::{LeftOutRules, admission_digest};
 use super::guard::aggregate_key;
 use super::source::{LocalByFeed, OrderKey, Row, View, badfilter_effects, cuts, matcher_by_feed};
 use super::{BuildCx, Compiler};
-use crate::alerts::{Alerts, Changes, RaiseSpec, Severity};
+use crate::alerts::{Alerts, Changes, RaiseSpec, Severity, names};
 
 /// The bytes of a rule's text the alert keeps.
 const RULE_BYTES: usize = 200;
@@ -219,7 +219,9 @@ fn alert(bundle: &str, feed: &str, hits: &[Hit]) -> RaiseSpec {
         n => format!(" and {n} more"),
     };
     let title = format!(
-        "Feed {feed} in bundle {bundle} blocks major sites: {}{more}",
+        "Feed {} in bundle {} blocks major sites: {}{more}",
+        names::feed(feed),
+        names::bundle(bundle),
         named.join(", ")
     );
     let sites: Vec<_> = hits

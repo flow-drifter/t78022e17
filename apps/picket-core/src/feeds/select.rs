@@ -35,7 +35,7 @@ use anyhow::Result;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::{Value, json};
 
-use crate::alerts::{Changes as AlertChanges, RaiseSpec, Severity};
+use crate::alerts::{Changes as AlertChanges, RaiseSpec, Severity, names};
 use crate::config::model::{
     EntityKind, FeedDef, FeedFormat, FeedProviderDef, FileSelect, FormatOptions, Model,
 };
@@ -902,7 +902,10 @@ pub async fn announce(state: &SharedState) {
                     "feed_added",
                     Severity::Info,
                     key,
-                    format!("Feed provider {p}: files not added past its feed cap"),
+                    format!(
+                        "Feed provider {}: files not added past its feed cap",
+                        names::feed_provider(&p)
+                    ),
                     detail,
                 )
                 .feed_provider(p.clone());
@@ -969,7 +972,8 @@ fn capacity_alerts(
         let key = capacity_key(&p);
         skipping.insert(key.clone());
         let title = format!(
-            "Feed provider {p}: {} selected files got no feed, the configuration's feed limit ({limit}) is reached",
+            "Feed provider {}: {} selected files got no feed, the configuration's feed limit ({limit}) is reached",
+            names::feed_provider(&p),
             s.count
         );
         let detail = json!({

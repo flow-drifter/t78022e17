@@ -72,7 +72,7 @@ use tokio::sync::{Semaphore, watch};
 
 use super::decode::{self, Batch, BatchError, DropReason, Record};
 use super::writer::{EventRow, LogWriter, StoreError, StoreJob};
-use crate::alerts::{Alerts, Changes, RaiseSpec, Severity};
+use crate::alerts::{Alerts, Changes, RaiseSpec, Severity, names};
 use crate::clock::Clock;
 use crate::edges::hub::{Hub, UpdateRecord};
 use crate::state::AppState;
@@ -1585,22 +1585,26 @@ fn store_one(
                     ctx.alerts.raise_in(tx, &spec, &mut fx.alerts)?;
                 }
                 event_kind::PAGE_FILE_REFETCHED => {
-                    let what = decode::event_str(e, "bundle")
-                        .or_else(|| decode::event_str(e, "provider"))
-                        .unwrap_or_default()
-                        .to_string();
-                    let spec = RaiseSpec::new(
+                    let bundle = decode::event_str(e, "bundle");
+                    let (what, named) = match bundle {
+                        Some(b) => (b, names::bundle(b)),
+                        None => {
+                            let p = decode::event_str(e, "provider").unwrap_or_default();
+                            (p, names::lookup_provider(p))
+                        }
+                    };
+                    let mut spec = RaiseSpec::new(
                         "edge_page_file_refetched",
                         Severity::Warning,
                         format!("edge_page_file_refetched:{edge}:{what}"),
                         format!(
-                            "Edge {} could not read or verify a page file for {}",
+                            "Edge {} could not read or verify a page file for {named}",
                             ctx.name,
-                            crate::util::sanitize_for_message(&what, 128)
                         ),
                         json!({"edge": edge, "event": e.fields}),
                     )
                     .edge(edge);
+                    spec.bundle_id = bundle.map(str::to_owned);
                     ctx.alerts.raise_in(tx, &spec, &mut fx.alerts)?;
                 }
                 event_kind::TLS_VERSION_REFUSED => {

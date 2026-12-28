@@ -61,7 +61,7 @@ use super::record::{self, Rec};
 use super::replay::ReplayCaches;
 use super::trial::{self, TrialOutcome};
 use super::wire;
-use crate::alerts::{self as alerts_mod, Changes, RaiseSpec, Severity};
+use crate::alerts::{self as alerts_mod, Changes, RaiseSpec, Severity, names};
 use crate::config::model::Model;
 use crate::metrics::outbox::{self, Item};
 use crate::state::{AppState, SharedState};
@@ -1848,7 +1848,7 @@ fn apply_attribution_in(
                     "Edge {}: logs name bundle version {} of {} whose feed history is gone",
                     crate::util::sanitize_for_message(edge_name, 64),
                     crate::util::sanitize_for_message(&u.head, 64),
-                    crate::util::sanitize_for_message(&u.bundle, 128),
+                    names::bundle(&u.bundle),
                 ),
                 json!({"edge": r.edge, "bundle": u.bundle, "head": u.head, "reason": u.reason}),
             )
@@ -1886,7 +1886,7 @@ fn apply_attribution_in(
             format!(
                 "Edge {}: replay of a query decided by {} doesn't find the logged decision",
                 crate::util::sanitize_for_message(edge_name, 64),
-                crate::util::sanitize_for_message(&b, 128)
+                names::bundle(&b)
             ),
             json!({
                 "edge": r.edge, "boot": r.boot, "seq": r.seq, "qname": r.qname, "qtype": r.qtype,

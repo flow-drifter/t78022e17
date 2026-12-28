@@ -90,7 +90,7 @@ use std::time::Duration;
 
 use serde_json::json;
 
-use crate::alerts::{Changes, RaiseSpec, Severity};
+use crate::alerts::{Changes, RaiseSpec, Severity, names};
 use crate::scheduler::{Priority, Submitted};
 use crate::state::{AppState, SharedState};
 pub use build::Request;
@@ -802,12 +802,13 @@ pub async fn fail(cx: &BuildCx, bundle: &str, error: &str, incarnation: Option<i
                         let retired = keys.retire(tx, &b)?;
                         swaps.then(move || retired.install());
                     }
+                    let named = names::bundle(&b);
                     let mut title = match previous {
                         store::Previous::Version | store::Previous::Build => {
-                            format!("Bundle {b} failed to build; the previous build is retained")
+                            format!("Bundle {named} failed to build; the previous build is retained")
                         }
                         store::Previous::None => {
-                            format!("Bundle {b} failed to build; no build has succeeded yet")
+                            format!("Bundle {named} failed to build; no build has succeeded yet")
                         }
                     };
                     // A build without a version, of a bundle that blocked nothing then, doesn't end that.

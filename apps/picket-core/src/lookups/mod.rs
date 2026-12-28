@@ -47,6 +47,7 @@ use picket_api::logs::LookupItem;
 use picket_lookup::{ClientOptions, LookupClient, ProviderSpec, Registry, Role};
 use tokio::sync::Notify;
 
+use crate::alerts::names;
 use crate::config::Model;
 use crate::config::model::LookupProviderDef;
 use crate::state::{AppState, SharedState};
@@ -1348,7 +1349,10 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
             "lookup_provider_auth_failed",
             crate::alerts::Severity::Warning,
             format!("lookup_provider_auth_failed:{id}"),
-            format!("Lookup provider {id} credentials failed"),
+            format!(
+                "Lookup provider {} credentials failed",
+                names::lookup_provider(id)
+            ),
             serde_json::json!({
                 "provider": id,
                 "failed_on_core": core_auth_failed,
@@ -1368,7 +1372,7 @@ pub async fn sample_at(state: &AppState, mono: tokio::time::Instant) -> anyhow::
             "lookup_provider_down",
             crate::alerts::Severity::Warning,
             format!("lookup_provider_down:{id}"),
-            format!("Lookup provider {id} is down"),
+            format!("Lookup provider {} is down", names::lookup_provider(id)),
             serde_json::json!({
                 "provider": id,
                 "breaker_open": breaker,

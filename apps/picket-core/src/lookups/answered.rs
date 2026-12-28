@@ -84,7 +84,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::alerts::{AnsweredBy, Changes, RaiseSpec};
+use crate::alerts::{AnsweredBy, Changes, RaiseSpec, names};
 use crate::config::Model;
 use crate::state::{AppState, SharedState};
 use std::sync::PoisonError;
@@ -271,7 +271,7 @@ fn spec_named(
                     "{} got an answer for {} that lookup provider {} blocks",
                     crate::util::sanitize_for_message(title_device, 128),
                     b.name,
-                    b.provider
+                    names::lookup_provider(&b.provider)
                 ),
             )
         }
@@ -281,7 +281,8 @@ fn spec_named(
                 crate::alerts::category_answered_key(AnsweredBy::Provider(&b.provider), None, &b.name),
                 format!(
                     "A client got an answer for {} that lookup provider {} blocks",
-                    b.name, b.provider
+                    b.name,
+                    names::lookup_provider(&b.provider)
                 ),
             )
         }
