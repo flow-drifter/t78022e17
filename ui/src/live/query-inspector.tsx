@@ -45,14 +45,14 @@ import {
   Panels,
   QuickActions,
   Section,
-  State,
 } from "../../console/primitives";
-import { fmt, names, type Go, type LiveFilters, type SelectTab } from "../../console/routes";
+import { fmt, type Go, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell } from "./inspector-shell";
 import { Loading } from "./loading";
 import { DecodedMessageSection } from "./dns-message";
-import { decisionTone, deviceContextLine, protocolLabel } from "./helpers";
+import { deviceContextLine, protocolLabel } from "./helpers";
+import { QueryResult, queryResult } from "./query-result";
 import { LivePermanentRule } from "./permanent-rule";
 import { stageValueType } from "./profile-check";
 import { QueryCurrentProfileCheck, type QueryCheckCatalog } from "./query-inspector-checks";
@@ -309,6 +309,7 @@ function RequestWaterfallSection({
   go: Go;
 }>) {
   const knownOps = new Set<string>(WATERFALL_GROUPS.flatMap(([, ops]) => [...ops]));
+  const result = queryResult(detail);
   const otherSpans = trace ? trace.spans.filter((s) => !knownOps.has(s.operation)) : [];
 
   return (
@@ -317,8 +318,8 @@ function RequestWaterfallSection({
         <h3>Request timing</h3>
       </div>
       <fieldset
-        className={"timing-total " + decisionTone(detail.decision)}
-        aria-label={names[detail.decision] ?? escapeControl(detail.decision)}
+        className={"timing-total " + result.tone}
+        aria-label={result.label}
       >
         <span>Request duration</span>
         <strong>{formatUs(total)}</strong>
@@ -1278,13 +1279,7 @@ function QueryOverviewContent({
   return (
     <>
       <Identity icon={<Globe size={22} />} title={displayQname}>
-        {failedUpstream(detail) ? (
-          <State tone="amber">Allowed, failed upstream</State>
-        ) : (
-          <State tone={decisionTone(detail.decision)}>
-            {names[detail.decision] ?? escapeControl(detail.decision)}
-          </State>
-        )}{" "}
+        <QueryResult record={detail} />{" "}
         · {escapeControl(detail.qtype)} · {escapeControl(detail.rcode)} · {relativeTime(detail.ts)}
       </Identity>
 
@@ -1299,7 +1294,7 @@ function QueryOverviewContent({
         <FactList
           rows={[
             { label: "Timestamp", value: timestamp(detail.ts) },
-            { label: "Decision", value: names[detail.decision] ?? escapeControl(detail.decision) },
+            { label: "Decision", value: queryResult(detail).label },
             { label: "Reason", value: displayText(reason.short, flagged) },
             ...(detail.cname.length > 0
               ? [{ label: "CNAME chain", value: detail.cname.map((c) => displayText(c, flagged)).join(" → ") }]

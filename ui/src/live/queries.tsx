@@ -17,12 +17,11 @@ import type {
   ProfileDef,
 } from "@/api/types";
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
-import { failedUpstream } from "@/features/queries/reason";
 import { DECISION, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { ChartBars, expiredChartPoints, type ChartPart, type ChartPoint } from "../../console/charts";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
-import { ListSearch, Note, Pop, State } from "../../console/primitives";
+import { ListSearch, Note, Pop } from "../../console/primitives";
 import { cleanLiveFilters, fmt, names, type LinkProps, type LiveFilters } from "../../console/routes";
 import { FilterPanel, type FilterGroup, type FilterKind, type Selections } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
@@ -37,7 +36,8 @@ import {
 } from "../../console/time-span";
 import { ListCount, Loading } from "./loading";
 import { ChartLoading } from "./chart-loading";
-import { decisionTone, toQueryInstant } from "./helpers";
+import { toQueryInstant } from "./helpers";
+import { QueryResult } from "./query-result";
 import { ListRow } from "./list-page";
 import { useLiveSession } from "./provider";
 import { PageReadGap, ReadErrorNote, useAlreadyShown } from "./read-note";
@@ -1579,11 +1579,7 @@ function QueriesResultsTable({
                 }
               >
                 <td>
-                  {failedUpstream(r) ? (
-                    <State tone="amber">Allowed, failed upstream</State>
-                  ) : (
-                    <State tone={decisionTone(r.decision)}>{names[r.decision] ?? escapeControl(r.decision)}</State>
-                  )}
+                  <QueryResult record={r} />
                 </td>
                 <td className="col-secondary">{clientLabel}</td>
                 <td className="col-secondary">{edgeMap.get(r.edge) ?? escapeControl(r.edge)}</td>
