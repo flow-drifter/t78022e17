@@ -361,16 +361,15 @@ The development release entry is disposable.
 
 ## CI
 
-`ci` and `packages` temporarily run their full suites on pushes to `main`, including docs-only
-pushes. `ci` can run different commits in parallel. For pushes to `main`, `packages` and
-`codeql` each finish their active run and keep only the newest pending push.
+`ci` runs its full suite on pushes to `main`, including docs-only pushes. It finishes the active run and
+keeps only the newest pending push. `packages` and `codeql` run every night.
 A new push to a PR cancels that PR's older run.
 The **Lint** job runs typos, zizmor and the scripts' tests beside the first builds. On a PR its failure cancels the run.
 Weekly runs also select every build.
 Manual runs (**Actions → ci → Run workflow**) run what the branch's changes reach, as a PR does. They can also
 pick every job or a single group such as `rust`,
 `edge`, `deny`, `fuzz`, `workload`, `ui`, `browser-extension` or `container`.
-CodeQL also runs weekly and on demand (**Actions → codeql → Run workflow**).
+CodeQL also runs on demand (**Actions → codeql → Run workflow**).
 
 Draft PRs run spelling, shell and workflow lint. Changes to the main Rust workspace also get a
 formatting check, and dependency changes get a vulnerability review. Marking a PR ready for
@@ -392,8 +391,8 @@ review starts the full set of checks selected by its diff, including affected pa
 | Browser extension | `browser-extension/` | build, lint, tests, reproducible packages, Chromium and Firefox tests in the Playwright image |
 | Core container smoke test | Docker packaging or its smoke script | installs a small probe package in the image and checks the runtime user, default arguments, writable data directory and exit codes, and that no Debian package has a known vulnerability with a fix available (`scripts/check-image.sh`) |
 | Review dependency changes | PRs changing manifests, lockfiles or workflows | rejects new high/critical vulnerabilities, and any OSV advisory or malware report for a lockfile the PR changes (`scripts/check-osv.sh`) |
-| CodeQL (rust, javascript-typescript) | `codeql` on pushes to `main`, weekly, or manually on `main` | `security-and-quality` for application code outside `fuzz/` (`.github/codeql/codeql-config.yml`) |
-| CodeQL (rust, fuzz workspaces) | `codeql` on pushes to `main`, weekly, or manually on `main` | `security-and-quality` for the harness code in `fuzz/`, under its own category (`.github/codeql/codeql-fuzz-config.yml`) |
+| CodeQL (rust, javascript-typescript) | `codeql` every night, or manually on `main` | `security-and-quality` for application code outside `fuzz/` (`.github/codeql/codeql-config.yml`) |
+| CodeQL (rust, fuzz workspaces) | `codeql` every night, or manually on `main` | `security-and-quality` for the harness code in `fuzz/`, under its own category (`.github/codeql/codeql-fuzz-config.yml`) |
 | CI | always | the one check to require: fails if change selection failed or a picked job didn't pass |
 
 In Picket CI, `ubuntu-latest` uses hybrid runners and
@@ -440,9 +439,9 @@ tests, the edge helper's real-kernel tests and the longest feed-scheduling backt
 test -- --coverage` in `ui/` or `browser-extension/` prints a summary.
 
 `.github/workflows/packages.yml` checks the assembled packages (#166) with
-`scripts/check-packages.sh`. It runs on pushes to `main`, on ready PRs that change the
-packaging itself (the path list in the workflow), weekly, and by hand. Other changes to what the
-packages contain, such as the UI or the edge, are tested in them once on `main`.
+`scripts/check-packages.sh`. It runs every night, on ready PRs that change the
+packaging itself (the path list in the workflow), and by hand. Other changes to what the
+packages contain, such as the UI or the edge, are tested in them at night on `main`.
 The package workflow runs the following stages.
 
 - **A (edge)** (one job for each architecture): `assemble-edge` builds the edge release on a runner of
@@ -504,7 +503,7 @@ than replace a release key.
 Weekly runs and runs by hand set `PICKET_PACKAGES_PGO=1`: `picket-edge` and `picket-core` are built, run under
 `tools/workload`'s load and built again, optimised with the profiles that recorded
 ([the edge](docs/benchmarks/edge-build-settings.md), [Core](docs/benchmarks/core-build-settings.md)). That takes
-each build job about half an hour more, so a push to `main` does without it. `BUILD-INFO.tsv` says what has a profile
+each build job about half an hour more, so the nightly run and PRs do without it. `BUILD-INFO.tsv` says what has a profile
 (`core_pgo`, `edge_pgo_x86_64`, `edge_pgo_aarch64`). A build with `PICKET_REQUIRE_RELEASE_KEYS` is refused
 without it, except with `PICKET_CONSUMER_MANIFEST`, which takes both from another workspace.
 

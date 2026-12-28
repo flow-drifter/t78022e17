@@ -4,17 +4,16 @@
 
 CodeQL runs as two jobs in `.github/workflows/codeql.yml`, `CodeQL (rust)` and `CodeQL
 (javascript-typescript)`, with the `security-and-quality` queries
-(`.github/codeql/codeql-config.yml`). Both languages are scanned on pushes to `main`, weekly,
+(`.github/codeql/codeql-config.yml`). Both languages are scanned every night on `main`
 and on manual runs that select application CodeQL. They don't run on PRs: across the
 first PR scans, none found anything the scan of `main` hadn't. The examples in `scripts/semgrep/`
 are excluded, as they hold mistakes on purpose, and so are the `fuzz/` workspaces: they are test
-harnesses, and loading their ten Cargo manifests took minutes of every Rust scan. A third job, `CodeQL (rust, fuzz workspaces)`, runs the same suite on pushes to
-`main`, weekly, and on manual runs that select fuzz CodeQL. It uses its own category
+harnesses, and loading their ten Cargo manifests took minutes of every Rust scan. A third job, `CodeQL (rust, fuzz workspaces)`, runs the same suite every
+night on `main` and on manual runs that select fuzz CodeQL. It uses its own category
 (`/language:rust/fuzz`), reporting only alerts in `fuzz/` (`.github/codeql/codeql-fuzz-config.yml`)
 so the crates they call aren't reported twice. Results appear under **Security → Code scanning**.
 
-The workflow is separate from `ci.yml` so the Rust scan, the slowest job, doesn't hold the slot
-that `main` pushes share in `ci`. If a weekly run is canceled before CodeQL uploads finish,
+If a nightly run is canceled before CodeQL uploads finish,
 check which scans completed. On `main`, run the command for each group with a missing upload.
 Run both if all three are missing.
 

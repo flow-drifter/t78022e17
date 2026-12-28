@@ -11,16 +11,13 @@ name: packages
 # architectures are built after them, trust both keys and hold both edges. On a separate runner an enrolled
 # edge filters DNS while core is updated with the edge offline, through the operator's edge update, and
 # while core is rolled back (E2). Every later job checks the artifacts against A's manifest. The provider
-# runner's image is built and tested behind proxies on its own runner (#324). A failure on main or on the
-# weekly run opens an issue (or comments on the open one), as fuzz.yml does.
+# runner's image is built and tested behind proxies on its own runner (#324). A failure of a scheduled run
+# opens an issue (or comments on the open one), as fuzz.yml does.
 on:
-  push:
-    branches:
-      - main
   # PRs that change the packaging itself: the units and maintainer scripts, the .deb's definition
   # (picket-core's Cargo.toml), the shared build script code and this workflow's scripts. Changes to
-  # the code inside the packages are tested here on main: a run takes about 13 minutes, and most PRs
-  # touch such code.
+  # the code inside the packages are tested here every night: a run takes about half an hour, and most
+  # PRs touch such code.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
     paths:
@@ -56,6 +53,8 @@ on:
       - scripts/check-image.sh
       - '!**/*.md'
   schedule:
+    - cron: '37 3 * * 0-2,4-6'
+    # Once a week as a release is built, with profiles and real time limits.
     - cron: '37 3 * * 3'
   workflow_dispatch:
 permissions:
@@ -65,8 +64,7 @@ defaults:
   run:
     shell: bash
 concurrency:
-  # On main, finish the running build and keep only the newest pending push.
-  group: packages-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.sha }}
+  group: packages-${{ github.event_name == 'pull_request' && github.ref || github.sha }}-${{ github.event.schedule }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: never
@@ -80,8 +78,8 @@ env:
   npm_config_fetch_timeout: '60000'
   PICKET_PACKAGES_OUT: ${{ github.workspace }}/target/packages
   # Runs by hand and the weekly run optimise picket-edge and picket-core with profiles (#476, #2712),
-  # which takes each build job about half an hour more; a push to main doesn't wait for it.
-  PICKET_PACKAGES_PGO: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && '1' || '0' }}
+  # which takes each build job about half an hour more; the nightly run and PRs do without.
+  PICKET_PACKAGES_PGO: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '37 3 * * 3') && '1' || '0' }}
 jobs:
   edge-release:
     name: A. Edge release (${{ matrix.arch }})
@@ -628,9 +626,9 @@ jobs:
           if-no-files-found: error
 
   report:
-    name: Report a failure on main or the weekly run
+    name: Report a scheduled failure
     needs: [edge-release, assemble, core, edge, edge-arm64, transitions, provider-run]
-    if: failure() && (github.event_name == 'push' || github.event_name == 'schedule')
+    if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions:
