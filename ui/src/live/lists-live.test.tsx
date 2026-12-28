@@ -1077,7 +1077,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
 
     // 2. MISP warninglist JSON file is sent as a file upload (NOT application/json).
     renderLive("/feeds");
-    fireEvent.click(await screen.findByRole("button", { name: "Import feed" }));
+    fireEvent.click(await screen.findByRole("link", { name: "Import feed" }));
     const mispJson = JSON.stringify({
       name: "Common domains",
       version: 1,
@@ -1256,7 +1256,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
 
     // 3. Creating a GitHub provider sends `branch` and string `${secret:gh-pat}`.
     renderLive("/feed-providers");
-    fireEvent.click(await screen.findByRole("button", { name: "New provider" }));
+    fireEvent.click(await screen.findByRole("link", { name: "New provider" }));
     fireEvent.change(screen.getByPlaceholderText("My feed source"), { target: { value: "My GH" } });
     fireEvent.click(screen.getByRole("combobox", { name: "Module" }));
     const ghOpt = await screen.findByRole("option", { name: "github" });
@@ -1370,7 +1370,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
 
     // 1. Creating an emerging_threats provider sends suricata_version and optional base_url (no credentials).
     const first = renderLive("/feed-providers");
-    fireEvent.click(await screen.findByRole("button", { name: "New provider" }));
+    fireEvent.click(await screen.findByRole("link", { name: "New provider" }));
     fireEvent.change(screen.getByPlaceholderText("My feed source"), { target: { value: "ET Mirror" } });
     fireEvent.click(screen.getByRole("combobox", { name: "Module" }));
     const etOpt = await screen.findByRole("option", { name: "emerging_threats" });

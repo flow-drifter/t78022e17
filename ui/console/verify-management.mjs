@@ -729,7 +729,9 @@ try {
   console.log("Feed and bundle creation, manual entries, edit and dependencies passed");
   await nav("Upstreams");
   await create("upstream", "Office resolver");
-  await fill("DNS provider", "lan");
+  await field("DNS provider").click();
+  await page.getByRole("combobox", { name: "Search DNS providers" }).fill("lan");
+  await page.getByRole("option", { name: "+ Add “lan”" }).click();
   await choose("Protocol", "UDP");
   assert.equal(await field("Port").inputValue(), "53");
   await fill("IP address", "192.168.1.53");

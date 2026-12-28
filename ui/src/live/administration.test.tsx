@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { describe, expect, it, vi } from "vitest";
 import openapi from "@/api/openapi.json";
 import { makeQueryClient } from "@/lib/query-client";
+import { saveBar } from "@/test/save-bar";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { HOME_CA_PEM } from "../../demo/home-ca";
 import { LiveApp } from "./app";
@@ -358,35 +359,35 @@ describe("Access, advertised addresses, bind addresses, plain-HTTP port, and res
 
     // Rejects unspecified/multicast/broadcast web.addresses locally.
     fireEvent.change(addrInput, { target: { value: "::ffff:0.0.0.0" } });
-    fireEvent.click(within(accessSection).getByRole("button", { name: "Apply Changes" }));
-    expect(await within(accessSection).findByText(/not a unicast IP address/i)).toBeInTheDocument();
+    fireEvent.click(saveBar(accessSection).getByRole("button", { name: "Apply Changes" }));
+    expect(await saveBar(accessSection).findByText(/not a unicast IP address/i)).toBeInTheDocument();
     expect(puts).toHaveLength(0);
 
     // Normalizes IPv4-mapped IPv6 and deduplicates on save.
     fireEvent.change(addrInput, { target: { value: "::ffff:192.0.2.50, 192.0.2.50, 2001:db8:0::10" } });
-    fireEvent.click(within(accessSection).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(accessSection).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Changes saved")).toBeInTheDocument();
     expect(puts.at(-1)).toEqual({ web: { addresses: ["192.0.2.50", "2001:db8::10"] } });
 
     // Rejects unspecified (::0.0.0.0), IPv4-mapped IPv6, and link-local IPv6 bind addresses.
     for (const badBind of ["::0.0.0.0", "::ffff:192.0.2.10", "fe80::1"]) {
       fireEvent.change(webBindInput, { target: { value: badBind } });
-      fireEvent.click(within(portsSection).getByRole("button", { name: "Apply Changes" }));
-      await waitFor(() => expect(within(portsSection).getByRole("alert")).toBeInTheDocument());
+      fireEvent.click(saveBar(portsSection).getByRole("button", { name: "Apply Changes" }));
+      await waitFor(() => expect(saveBar(portsSection).getByRole("alert")).toBeInTheDocument());
     }
     expect(puts).toHaveLength(1);
 
     // Rejects colliding downloads.http_port.
     fireEvent.change(webBindInput, { target: { value: "192.0.2.10" } });
     fireEvent.change(dlHttpInput, { target: { value: "8443" } });
-    fireEvent.click(within(portsSection).getByRole("button", { name: "Apply Changes" }));
-    expect(await within(portsSection).findByText(/must differ from administration port/i)).toBeInTheDocument();
+    fireEvent.click(saveBar(portsSection).getByRole("button", { name: "Apply Changes" }));
+    expect(await saveBar(portsSection).findByText(/must differ from administration port/i)).toBeInTheDocument();
     expect(puts).toHaveLength(1);
 
     // Saves valid bind addresses and plain-HTTP downloads port with restart notice.
     fireEvent.change(dlHttpInput, { target: { value: "8080" } });
     fireEvent.change(edgeBindInput, { target: { value: "192.0.2.11" } });
-    fireEvent.click(within(portsSection).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(portsSection).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText(/restart Core to apply port changes/i)).toBeInTheDocument();
     expect(puts.at(-1)).toEqual({
       web: { bind: "192.0.2.10" },
@@ -436,7 +437,7 @@ describe("Access, advertised addresses, bind addresses, plain-HTTP port, and res
     // Resetting web.tls from off -> managed default shows post-restart HTTPS reconnect URL and saves with restart guidance.
     fireEvent.click(resetTlsBtn);
     expect(within(accessSection).getByText(/https:\/\/picket\.home\.arpa:8443/)).toBeInTheDocument();
-    fireEvent.click(within(accessSection).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(accessSection).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText(/restart Core to apply certificate changes/i)).toBeInTheDocument();
     expect(within(accessSection).getByText("Restart Core to apply certificate changes")).toBeInTheDocument();
 
@@ -566,16 +567,16 @@ describe("Settings conflicts with failed reload and sibling Access/Core-ports sa
       fireEvent.change(dlHttpInput, { target: { value: "8080" } });
 
       if (first === "access") {
-        fireEvent.click(within(accessSection).getByRole("button", { name: "Apply Changes" }));
+        fireEvent.click(saveBar(accessSection).getByRole("button", { name: "Apply Changes" }));
         await waitFor(() => expect(baseVersions).toEqual(["v1"]));
         expect(dlHttpInput.value).toBe("8080");
-        fireEvent.click(within(portsSection).getByRole("button", { name: "Apply Changes" }));
+        fireEvent.click(saveBar(portsSection).getByRole("button", { name: "Apply Changes" }));
         await waitFor(() => expect(baseVersions).toEqual(["v1", "v2"]));
       } else {
-        fireEvent.click(within(portsSection).getByRole("button", { name: "Apply Changes" }));
+        fireEvent.click(saveBar(portsSection).getByRole("button", { name: "Apply Changes" }));
         await waitFor(() => expect(baseVersions).toEqual(["v1"]));
         expect(addrInput.value).toBe("192.0.2.50");
-        fireEvent.click(within(accessSection).getByRole("button", { name: "Apply Changes" }));
+        fireEvent.click(saveBar(accessSection).getByRole("button", { name: "Apply Changes" }));
         await waitFor(() => expect(baseVersions).toEqual(["v1", "v2"]));
       }
       expect(screen.queryByText("Settings changed elsewhere")).not.toBeInTheDocument();
@@ -583,7 +584,7 @@ describe("Settings conflicts with failed reload and sibling Access/Core-ports sa
       // An external concurrent write still triggers 409 conflict.
       fireEvent.change(addrInput, { target: { value: "192.0.2.51" } });
       version = "v-external";
-      fireEvent.click(within(accessSection).getByRole("button", { name: "Apply Changes" }));
+      fireEvent.click(saveBar(accessSection).getByRole("button", { name: "Apply Changes" }));
       expect(await screen.findByText("Settings changed elsewhere")).toBeInTheDocument();
 
       rendered.unmount();
@@ -615,9 +616,9 @@ describe("Settings conflicts with failed reload and sibling Access/Core-ports sa
     fireEvent.change(port, { target: { value: "9443" } });
     fireEvent.change(hostname, { target: { value: "new.home.arpa" } });
     for (const field of first === "port" ? [port, hostname] : [hostname, port]) {
-      const form = within(field.closest("form")!);
-      fireEvent.click(form.getByRole("button", { name: "Apply Changes" }));
-      await waitFor(() => expect(form.queryByRole("button", { name: "Apply Changes" })).toBeNull());
+      const form = field.closest("form")!;
+      fireEvent.click(saveBar(form).getByRole("button", { name: "Apply Changes" }));
+      await waitFor(() => expect(form).not.toHaveAttribute("data-unsaved"));
     }
 
     // The wall-clock estimate can drift within the same process.
@@ -680,12 +681,12 @@ describe("Settings conflicts with failed reload and sibling Access/Core-ports sa
     // Changing web.port records restart guidance + reconnect URL; reverting it back clears both.
     const portsSection = webPortInput.closest("section")!;
     fireEvent.change(webPortInput, { target: { value: "9443" } });
-    fireEvent.click(within(portsSection).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(portsSection).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Restart Core to apply administration listener changes")).toBeInTheDocument();
     expect(screen.getByText(/9443/)).toBeInTheDocument();
 
     fireEvent.change(webPortInput, { target: { value: "8443" } });
-    fireEvent.click(within(portsSection).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(portsSection).getByRole("button", { name: "Apply Changes" }));
     await waitFor(() =>
       expect(screen.queryByText("Restart Core to apply administration listener changes")).not.toBeInTheDocument(),
     );
@@ -743,7 +744,7 @@ describe("Certificate restart guidance clears when the HTTPS mode is switched ba
 
   async function apply(form: HTMLFormElement, puts: readonly unknown[]) {
     const before = puts.length;
-    fireEvent.click(within(form).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(form).getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(puts).toHaveLength(before + 1));
     await waitFor(() => expect(form).not.toHaveAttribute("data-unsaved"));
   }
@@ -840,7 +841,7 @@ describe("Gateway DNS ports", () => {
   }
   const field = (name: string) => screen.findByLabelText<HTMLInputElement>(name);
   const apply = (input: HTMLElement) =>
-    fireEvent.click(within(input.closest("section")!).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(input.closest("section")!).getByRole("button", { name: "Apply Changes" }));
 
   it("has Core's defaults", () => {
     const { port, dot_port, doh_port } = openapi.components.schemas.Settings.properties.edge_dns.default;

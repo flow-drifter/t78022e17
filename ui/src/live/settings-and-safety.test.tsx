@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { describe, expect, it } from "vitest";
 import { qk } from "@/api/queries/keys";
 import { makeQueryClient } from "@/lib/query-client";
+import { saveBar } from "@/test/save-bar";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { LiveApp } from "./app";
 
@@ -146,7 +147,7 @@ describe("Safety checks inheritance, overrides, unavailable reads, and sibling s
 
     // 1. Unchecking warn-common on Security saves explicit empty [] without sending privacy/mixed.
     await chooseOption("Security reference bundles", "Common warninglist");
-    fireEvent.click(within(safetySection).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(safetySection).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Safety check settings saved")).toBeInTheDocument();
     expect(puts.at(-1)?.body).toEqual({ safety_checks: { security: [] } });
     expect(within(safetySection).getByRole("combobox", { name: "Security reference bundles" })).toHaveTextContent("None");
@@ -154,7 +155,7 @@ describe("Safety checks inheritance, overrides, unavailable reads, and sibling s
     // 2. Mixed changes: reset Security (null) and enable Privacy.
     fireEvent.click(within(safetySection).getByRole("button", { name: "Reset Security to default" }));
     await chooseOption("Privacy reference bundles", "Privacy warninglist");
-    fireEvent.click(within(safetySection).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(safetySection).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Safety check settings saved")).toBeInTheDocument();
     expect(puts.at(-1)?.body).toEqual({
       safety_checks: { security: null, privacy: ["warn-privacy"] },
@@ -167,21 +168,21 @@ describe("Safety checks inheritance, overrides, unavailable reads, and sibling s
     await chooseOption("Mixed reference bundles", "Common warninglist");
 
     // Save Settings first, then Safety.
-    fireEvent.click(within(settingsForm).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(settingsForm).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Changes saved")).toBeInTheDocument();
     expect(within(safetySection).getByRole("combobox", { name: "Mixed reference bundles" })).toHaveTextContent("Common warninglist");
-    fireEvent.click(within(safetySection).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(safetySection).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Safety check settings saved")).toBeInTheDocument();
     expect(screen.queryByText("Settings changed elsewhere")).not.toBeInTheDocument();
 
     // Reverse order: edit both again, save Safety first, then Settings.
     fireEvent.change(shortInput, { target: { value: "7d" } });
     await chooseOption("Mixed reference bundles", "Privacy warninglist");
-    fireEvent.click(within(safetySection).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(safetySection).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Safety check settings saved")).toBeInTheDocument();
     await waitFor(() => expect(puts.at(-1)?.body).toEqual({ safety_checks: { mixed: ["warn-common", "warn-privacy"] } }));
     expect(shortInput.value).toBe("7d");
-    fireEvent.click(within(settingsForm).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(settingsForm).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Changes saved")).toBeInTheDocument();
     expect(screen.queryByText("Settings changed elsewhere")).not.toBeInTheDocument();
   });
@@ -279,8 +280,8 @@ describe("Safety checks inheritance, overrides, unavailable reads, and sibling s
     // Another writer changes settings; saving still sends original base_version=v1 and surfaces 409 conflict.
     serverVersion = "v2";
     failSettings = false;
-    fireEvent.click(within(safetySection).getByRole("button", { name: "Apply Changes" }));
-    expect(await within(safetySection).findByText("Settings changed elsewhere")).toBeInTheDocument();
+    fireEvent.click(saveBar(safetySection).getByRole("button", { name: "Apply Changes" }));
+    expect(await saveBar(safetySection).findByText("Settings changed elsewhere")).toBeInTheDocument();
   });
 
   it("opens /settings/safety from the bundle Safety settings link and from safety_check_incomplete alerts", async () => {
@@ -441,16 +442,16 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
 
     for (const bad of ["1.5d", "3 d", "3600000ms", "0", "59m", "367d", "999999999999999999w"]) {
       fireEvent.change(shortInput, { target: { value: bad } });
-      fireEvent.click(within(form).getByRole("button", { name: "Apply Changes" }));
-      await waitFor(() => expect(within(form).getByRole("alert")).toBeInTheDocument());
+      fireEvent.click(saveBar(form).getByRole("button", { name: "Apply Changes" }));
+      await waitFor(() => expect(saveBar(form).getByRole("alert")).toBeInTheDocument());
     }
-    fireEvent.click(within(form).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(saveBar(form).getByRole("button", { name: "Cancel" }));
     expect(shortInput.value).toBe("3d");
 
     for (const bad of ["1.5d", "3 d", "3600000ms", "0", "59s", "30d1s", "999999999999999999w"]) {
       fireEvent.change(dedupeInput, { target: { value: bad } });
-      fireEvent.click(within(form).getByRole("button", { name: "Apply Changes" }));
-      await waitFor(() => expect(within(form).getByRole("alert")).toBeInTheDocument());
+      fireEvent.click(saveBar(form).getByRole("button", { name: "Apply Changes" }));
+      await waitFor(() => expect(saveBar(form).getByRole("alert")).toBeInTheDocument());
     }
     expect(puts).toHaveLength(0);
 
@@ -458,7 +459,7 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
     fireEvent.change(shortInput, { target: { value: "5" } });
     fireEvent.change(screen.getByLabelText("Long-term storage"), { target: { value: "1h" } });
     fireEvent.change(dedupeInput, { target: { value: "1h30m" } });
-    fireEvent.click(within(form).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(form).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Changes saved")).toBeInTheDocument();
     expect(puts.at(-1)).toEqual({
       retention: { short_term: "5d", long_term: "1h" },
@@ -514,11 +515,11 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
 
     renderLive("/settings");
     const first = await screen.findByLabelText("Short-term storage");
-    const form = within(first.closest("form")!);
-    const apply = () => fireEvent.click(form.getByRole("button", { name: "Apply Changes" }));
+    const form = first.closest("form")!;
+    const apply = () => fireEvent.click(saveBar(form).getByRole("button", { name: "Apply Changes" }));
     // The answer to a save clears the edits: what is typed before it would be lost.
     const saved = async (count: number) => {
-      await waitFor(() => expect(form.queryByRole("button", { name: "Apply Changes" })).not.toBeInTheDocument());
+      await waitFor(() => expect(form).not.toHaveAttribute("data-unsaved"));
       expect(puts).toHaveLength(count);
     };
 
@@ -537,7 +538,7 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
       const input = await screen.findByLabelText<HTMLInputElement>(label);
       fireEvent.change(input, { target: { value: "" } });
       expect(input.validity.valueMissing, label).toBe(path !== "metrics.bind");
-      if (path !== "metrics.bind") fireEvent.click(form.getByRole("button", { name: "Cancel" }));
+      if (path !== "metrics.bind") fireEvent.click(saveBar(form).getByRole("button", { name: "Cancel" }));
     }
     apply();
     await saved(3);
@@ -661,7 +662,7 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
     fireEvent.change(screen.getByLabelText("Cross-checks per minute"), { target: { value: "90" } });
 
     const form = ccToggle.closest("form")!;
-    fireEvent.click(within(form).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(form).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Changes saved")).toBeInTheDocument();
     expect(puts.at(-1)).toEqual({
       crosscheck: {
@@ -685,7 +686,7 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
     // Disabling cross-check keeps the stored choices; turning it on again shows them, each with its reset.
     state = { ...state, crosscheck_paused: false };
     fireEvent.click(screen.getByRole("switch", { name: "Cross-check unsigned answers" }));
-    fireEvent.click(within(form).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(form).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Changes saved")).toBeInTheDocument();
     expect(puts.at(-1)).toEqual({ crosscheck: { enabled: null } });
     expect(state.settings.crosscheck.group).toBe("quad9");
@@ -695,33 +696,33 @@ describe("Core duration validation (#1318), independent DNS checks (#1326 checkl
     fireEvent.click(screen.getByRole("switch", { name: "Cross-check unsigned answers" }));
     expect(screen.getByRole("button", { name: "Reset Independent upstream group to default" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Reset Check negative answers to default" })).toBeInTheDocument();
-    fireEvent.click(within(form).getByRole("button", { name: "Cancel" }));
+    fireEvent.click(saveBar(form).getByRole("button", { name: "Cancel" }));
 
     // Explicit System DNS stays distinct from an upstream group named "system" and Reset sends null.
     await chooseOption("Resolve service hostnames", "System-named group");
-    fireEvent.click(within(form).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(form).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Changes saved")).toBeInTheDocument();
     expect(puts.at(-1)).toEqual({ resolver: { group: "system" } });
 
     await chooseOption("Resolve service hostnames", "^System DNS$");
-    fireEvent.click(within(form).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(form).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Changes saved")).toBeInTheDocument();
     expect(puts.at(-1)).toEqual({ resolver: "system" });
 
     fireEvent.click(screen.getByRole("button", { name: "Reset Resolve service hostnames to default" }));
-    fireEvent.click(within(form).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(form).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Changes saved")).toBeInTheDocument();
     expect(puts.at(-1)).toEqual({ resolver: null });
 
     // Metrics bind validation + persistent restart guidance clearing after restart.
     const metricsBind = screen.getByLabelText<HTMLInputElement>("Metrics bind address");
     fireEvent.change(metricsBind, { target: { value: "fe80::1" } });
-    fireEvent.click(within(form).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(form).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText(/link-local/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("switch", { name: "Enable metrics endpoint" }));
     fireEvent.change(metricsBind, { target: { value: "192.0.2.20" } });
-    fireEvent.click(within(form).getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(saveBar(form).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Restart Core to apply metrics changes")).toBeInTheDocument();
     expect(puts.at(-1)).toEqual({ metrics: { enabled: true, bind: "192.0.2.20" } });
 

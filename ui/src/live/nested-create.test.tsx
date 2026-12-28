@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
+import { typeChoice } from "@/test/choices";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { LiveApp } from "./app";
 
@@ -134,7 +135,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     ]);
 
     renderLive("/upstreams");
-    fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New upstream/i }));
 
     const parentDialog = await screen.findByRole("dialog", { name: "New upstream" });
     // Leave the parent incomplete (name only) to verify child submission neither writes
@@ -166,7 +167,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
 
     // Fill remaining parent draft fields, then verify Cancel and Escape keep the parent open and draft intact.
     fireEvent.change(within(parentDialog).getByLabelText("IP address"), { target: { value: "198.51.100.10" } });
-    fireEvent.change(within(parentDialog).getByLabelText("DNS provider"), { target: { value: "corp" } });
+    await typeChoice("DNS provider", "corp", parentDialog);
     fireEvent.change(within(parentDialog).getByLabelText("TLS hostname"), { target: { value: "dns.corp.example" } });
 
     await chooseOption("Trust store", "+ Create trust store", parentDialog);
@@ -185,7 +186,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     // Parent draft stayed intact and still no parent write happened.
     expect(within(parentDialog).getByLabelText<HTMLInputElement>("Name").value).toBe("Corp DoT");
     expect(within(parentDialog).getByLabelText<HTMLInputElement>("IP address").value).toBe("198.51.100.10");
-    expect(within(parentDialog).getByLabelText<HTMLInputElement>("DNS provider").value).toBe("corp");
+    expect(within(parentDialog).getByRole("combobox", { name: "DNS provider" })).toHaveTextContent("corp");
     expect(within(parentDialog).getByLabelText<HTMLInputElement>("TLS hostname").value).toBe("dns.corp.example");
     expect(within(parentDialog).getByRole("combobox", { name: "Trust store" })).toHaveTextContent("Internal CA");
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/upstreams")).toHaveLength(0);
@@ -236,7 +237,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     ]);
 
     renderLive("/upstreams");
-    fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New upstream/i }));
     const parentDialog = await screen.findByRole("dialog", { name: "New upstream" });
     fireEvent.change(within(parentDialog).getByLabelText("Name"), { target: { value: "Late Upstream" } });
 
@@ -310,7 +311,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     ]);
 
     renderLive("/upstream-groups");
-    fireEvent.click(await screen.findByRole("button", { name: /New upstream group/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New upstream group/i }));
 
     const parentDialog = await screen.findByRole("dialog", { name: "New upstream group" });
     fireEvent.change(within(parentDialog).getByLabelText("Name"), { target: { value: "Encrypted Group" } });
@@ -426,7 +427,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     ]);
 
     renderLive("/lookup-providers");
-    fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New lookup provider/i }));
 
     const parentDialog = await screen.findByRole("dialog", { name: "New lookup provider" });
     fireEvent.change(within(parentDialog).getByLabelText("Name"), { target: { value: "Threat Intel API" } });
@@ -597,7 +598,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     ]);
 
     renderLive("/upstreams");
-    fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New upstream/i }));
     const parentDialog = await screen.findByRole("dialog", { name: "New upstream" });
     fireEvent.change(within(parentDialog).getByLabelText("Name"), { target: { value: "Parent DoT" } });
     const trustTrigger = within(parentDialog).getByRole("combobox", { name: "Trust store" });
@@ -700,7 +701,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     ]);
 
     renderLive("/lookup-providers");
-    fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New lookup provider/i }));
     const lookupDialog = await screen.findByRole("dialog", { name: "New lookup provider" });
     await chooseOption("Module", "HTTP JSON API (http_json)", lookupDialog);
 
@@ -791,7 +792,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     ]);
 
     renderLive("/lookup-providers");
-    fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New lookup provider/i }));
     const parentDialog = await screen.findByRole("dialog", { name: "New lookup provider" });
     fireEvent.change(within(parentDialog).getByLabelText("Name"), { target: { value: "Intel API" } });
     await chooseOption("Module", "HTTP JSON API (http_json)", parentDialog);
@@ -1559,13 +1560,13 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     ]);
 
     renderLive("/upstreams");
-    fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New upstream/i }));
     const parentDialog = await screen.findByRole("dialog", { name: "New upstream" });
 
     // Fill parent draft and pick an existing trust store first.
     fireEvent.change(within(parentDialog).getByLabelText("Name"), { target: { value: "Branch DoT" } });
     fireEvent.change(within(parentDialog).getByLabelText("IP address"), { target: { value: "198.51.100.22" } });
-    fireEvent.change(within(parentDialog).getByLabelText("DNS provider"), { target: { value: "branch" } });
+    await typeChoice("DNS provider", "branch", parentDialog);
     fireEvent.change(within(parentDialog).getByLabelText("TLS hostname"), { target: { value: "dot.branch.example" } });
     await chooseOption("Trust store", "Existing CA", parentDialog);
     expect(within(parentDialog).getByRole("combobox", { name: "Trust store" })).toHaveTextContent("Existing CA");

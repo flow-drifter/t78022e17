@@ -871,7 +871,7 @@ export function QueryRelatedResourcesSection({
   const generalAlerts = verifiedAlerts.filter((link) => link.relation !== "dnssec");
 
   return (
-    <Section title="Related resources">
+    <Section title="Related">
       <RelatedNamedEntity id={detail.edge} items={edges} page="unifi" meta="Gateway" icon={<Router size={16} />} go={go} />
       <RelatedNamedEntity id={profileId} items={profiles} page="profiles" meta="Profile" icon={<Layers size={16} />} go={go} />
 

@@ -413,7 +413,7 @@ export function FeedHeldAlertSection({
       </Section>
 
       {feedId && !feedDeleted && (
-        <Section title="Related items">
+        <Section title="Related">
           <LinkRow
             go={go}
             page="feeds"
@@ -497,7 +497,7 @@ export function FeedRulesDroppedSection({
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
       {(feedId || alert.feed_provider) && (
-        <Section title="Related items">
+        <Section title="Related">
           {feedId && (
             <VerifiedEntityRow kind="feeds" id={feedId} page="feeds" tab="Settings" meta="Feed policy" icon={<List size={16} />} go={go} />
           )}
@@ -555,7 +555,7 @@ export function FeedRedirectAddedSection({
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
       {(feedId || alert.feed_provider) && (
-        <Section title="Related items">
+        <Section title="Related">
           {feedId && (
             <VerifiedEntityRow kind="feeds" id={feedId} page="feeds" meta="Feed" icon={<List size={16} />} go={go} />
           )}
@@ -590,7 +590,7 @@ function RelatedPolicyItems({
 }: Readonly<{ bundleId?: string; feedId?: string; profileId?: string; go: Go }>) {
   if (!bundleId && !feedId && !profileId) return null;
   return (
-    <Section title="Related items">
+    <Section title="Related">
       {bundleId && (
         <VerifiedEntityRow kind="bundles" id={bundleId} page="bundles" meta="Bundle" icon={<Layers size={16} />} go={go} />
       )}
@@ -689,7 +689,7 @@ export function UiAuthFailuresSection({
         </p>
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
-      <Section title="Related items">
+      <Section title="Related">
         <LinkRow
           go={go}
           page="admin"
@@ -741,7 +741,7 @@ export function EdgeKeyMismatchSection({
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
       {edgeId && (
-        <Section title="Related items">
+        <Section title="Related">
           <AlertGatewayRow edgeId={edgeId} edges={edges} go={go} />
         </Section>
       )}
@@ -788,7 +788,7 @@ export function UpstreamInvalidSpikeSection({
         </p>
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
-      <Section title="Related items">
+      <Section title="Related">
         {edgeId && <AlertGatewayRow edgeId={edgeId} edges={edges} go={go} />}
         <LinkRow go={go} page="upstreams" label="Upstreams" meta="Configuration" icon={<Settings size={16} />} />
       </Section>
@@ -870,7 +870,7 @@ export function TransitionFindingSection({
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
       {edgeId && (
-        <Section title="Related items">
+        <Section title="Related">
           <AlertGatewayRow edgeId={edgeId} edges={edges} go={go} />
         </Section>
       )}
@@ -989,7 +989,7 @@ export function FeedAddedSection({
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
       {(feedId || providerId) && (
-        <Section title="Related items">
+        <Section title="Related">
           {feedId && (
             <VerifiedEntityRow kind="feeds" id={feedId} page="feeds" meta="Feed" icon={<List size={16} />} go={go} />
           )}
@@ -1050,7 +1050,7 @@ export function BundleBuildFailedSection({
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
       {bundleId && (
-        <Section title="Related items">
+        <Section title="Related">
           <VerifiedEntityRow kind="bundles" id={bundleId} page="bundles" meta="Bundle" icon={<Layers size={16} />} go={go} />
         </Section>
       )}
@@ -1165,7 +1165,7 @@ export function SafetyFindingSection({
         <BoundedSamples title="Matching rule samples" items={sample} total={openFindings ?? newCount} flagged={flagged} />
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
-      <Section title="Related items">
+      <Section title="Related">
         {!isAllowOverride && (
           <LinkRow
             go={go}
@@ -1255,7 +1255,7 @@ export function SafetyCheckIncompleteSection({
         </p>
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
-      <Section title="Related items">
+      <Section title="Related">
         <LinkRow
           go={go}
           page="settings"

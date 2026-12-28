@@ -13,7 +13,8 @@ import {
 import { flushSync } from "react-dom";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Dialog } from "@base-ui/react/dialog";
-import { ArrowLeft, MonitorSmartphone, Router, Search, X } from "lucide-react";
+import { Menu } from "@base-ui/react/menu";
+import { ArrowLeft, KeyRound, MonitorSmartphone, Router, Search, X } from "lucide-react";
 import { ApiError, errorMessage, isUnreachable } from "@/api/errors";
 import type { ConnectionState } from "@/api/events";
 import { useAlertCounts, useAllAlerts, useAttention } from "@/api/queries/alerts";
@@ -33,11 +34,12 @@ import { hasDraft, useDiscardPrompt } from "../../console/drafts";
 import { handleFinderInputKey } from "../../console/finder-input";
 import { isComposingKey } from "../../console/keyboard";
 import { icons } from "../../console/icons";
-import { ShellOverlayContext, UnreachableShown, useShellOverlay } from "../../console/overlay-context";
-import { AlertIcon, HeaderLink, LinkRow, Note, Panels, Section, Toggle } from "../../console/primitives";
+import { SaveDock, ShellOverlayContext, UnreachableShown, useShellOverlay } from "../../console/overlay-context";
+import { AlertIcon, LinkRow, Note, Panels, Section, Toggle } from "../../console/primitives";
 import {
   cleanLiveFilters,
   CREATE_ID,
+  PANEL_PAGES,
   link,
   livePathOf,
   lowerLabel,
@@ -48,6 +50,7 @@ import {
   TIME_SCOPED_PAGES,
   type Go,
   type LinkProps,
+  type PanelKind,
   type LiveFilters,
   type LiveRoute,
   type Page,
@@ -81,6 +84,8 @@ import { LiveLookupInspector, LiveLookupsPage } from "./lookups";
 import { LiveNetworkInspector, LiveNetworksPage } from "./networks";
 import { LiveOverview } from "./overview";
 import { LiveProfileInspector, LiveProfilesPage } from "./profiles";
+import { CreateRouteContext, type CreateRoutes } from "./create-route";
+import { PasswordPanel } from "./password-panel";
 import { LiveProvider, useLiveSession } from "./provider";
 import { LiveProviderInspector, LiveProvidersPage } from "./providers";
 import { LiveProxiesPage, LiveProxyInspector } from "./proxies";
@@ -375,6 +380,7 @@ function LiveSessionBanners() {
 function LiveBanners({
   page,
   go,
+  onChangePassword,
   skippedInitialPassword,
   dismissedHttpWarning,
   onDismissHttpWarning,
@@ -382,6 +388,7 @@ function LiveBanners({
 }: Readonly<{
   page: Page;
   go: Go;
+  onChangePassword: (from: HTMLButtonElement) => void;
   skippedInitialPassword: boolean;
   dismissedHttpWarning: boolean;
   onDismissHttpWarning: () => void;
@@ -401,7 +408,7 @@ function LiveBanners({
 
   const accountError = unreachable && isUnreachable(accountQuery.error) ? null : accountQuery.error;
   const plainHttp = !dismissedHttpWarning && Boolean(identity?.plain_http);
-  const showInitialReminder = Boolean(account?.initial_password && skippedInitialPassword && page !== "admin");
+  const showInitialReminder = Boolean(account?.initial_password && skippedInitialPassword);
   const showBackupBanner = hasVisibleBackupBanner(page, backupTransfer);
   const hasBanners =
     unreachable ||
@@ -454,9 +461,13 @@ function LiveBanners({
         <Note
           severity="warning"
           title="Still using the initial password"
-          action={<HeaderLink link={go.link("admin")} label="Change password" />}
+          action={
+            <button type="button" className="text-link" onClick={(e) => onChangePassword(e.currentTarget)}>
+              Change password
+            </button>
+          }
         >
-          <p>Replace the setup password in Administration so Core removes its initial-password file.</p>
+          <p>Replace the setup password so Core removes its initial-password file.</p>
         </Note>
       )}
       {themeError && (
@@ -734,6 +745,7 @@ function LivePageContent({
   selectRow,
   updateRoute,
   replaceDeviceTarget,
+  onChangePassword,
 }: Readonly<{
   route: LiveRoute;
   range: TimeSpan;
@@ -747,6 +759,7 @@ function LivePageContent({
   selectRow: (targetPage: Page) => (rowId: string) => void;
   updateRoute: (patch: { search?: string; filters?: LiveFilters }, replace?: boolean) => void;
   replaceDeviceTarget: (page: "clients" | "unifi", id: string, nextRange?: TimeSpan) => void;
+  onChangePassword: (from: HTMLButtonElement) => void;
 }>) {
   const { page, id, deviceResolveId, field, search, filters, notFound } = route;
   if (notFound) return <NotFoundPage path={notFound} go={go} />;
@@ -768,7 +781,7 @@ function LivePageContent({
     case "health":
       return <LiveSystemStatus range={range} onRangeChange={onRangeChange} go={go} />;
     case "admin":
-      return <LiveAdministration go={go} />;
+      return <LiveAdministration go={go} onChangePassword={onChangePassword} />;
     case "settings":
       return <LiveSettingsPage section={id} field={field} go={go} />;
     case "ca":
@@ -1475,6 +1488,18 @@ function useLiveRouter(
     commitRoute({ ...route, range: nextRange }, true);
   }
 
+  const createRoutes: CreateRoutes = {
+    kind: id === CREATE_ID ? ((route.tab as PanelKind | undefined) ?? "New") : undefined,
+    link: (kind) => {
+      const next: LiveRoute = { page, id: CREATE_ID, tab: kind === "New" ? undefined : kind, search, filters };
+      return link(livePathOf(next), () => navigate(next));
+    },
+    // The panel asked about its draft already. What it created may be open by now.
+    close: () => {
+      if (readLiveRoute().id === CREATE_ID) commitRoute({ page, search, filters, range: route.range }, true);
+    },
+  };
+
   function closeInspector(deleted: boolean) {
     const list = { page, search, filters, range: route.range };
     guard(() => {
@@ -1581,6 +1606,7 @@ function useLiveRouter(
     go,
     setTab,
     selectCopy,
+    createRoutes,
     dismissInspector: () => closeInspector(false),
     onAlertDeleted: () => closeInspector(true),
     rowLink,
@@ -1776,6 +1802,13 @@ function LiveAuthenticatedShell({
   const [manageMode, setManageMode] = useState<"labels" | "icons" | "hidden">();
   const [dismissedHttpWarning, setDismissedHttpWarning] = useState(false);
   const panel = useRef<HTMLElement>(null);
+  const [dock, setDock] = useState<HTMLElement | null>(null);
+  const [passwordHandle] = useState(() => Dialog.createHandle());
+  const passwordOpener = useRef<HTMLButtonElement>(null);
+  const changePassword = (from: HTMLButtonElement | null) => {
+    passwordOpener.current = from;
+    passwordHandle.open(null);
+  };
   const pendingRootRef = useRef(false);
   const [pendingRootAction, setPendingRootAction] = usePendingRootAction(active);
   const { guard, clear: clearDiscard, dialog } = useDiscardPrompt();
@@ -1821,6 +1854,7 @@ function LiveAuthenticatedShell({
     updateRoute,
     replaceDeviceTarget,
     shortId,
+    createRoutes,
   } = useLiveRouter(
     active,
     unreachable,
@@ -1858,6 +1892,7 @@ function LiveAuthenticatedShell({
   const inspecting =
     !notFound &&
     Boolean(id) &&
+    !(id === CREATE_ID && PANEL_PAGES[page]) &&
     (page === "queries" ||
       page === "alerts" ||
       page === "unifi" ||
@@ -1898,7 +1933,7 @@ function LiveAuthenticatedShell({
         <Panels tab={tab} setTab={setTab} items={loadingPanels(shortId.tabs, tab, "Loading details…")} />
       </InspectorShell>
     );
-  } else if (id) {
+  } else if (inspecting && id) {
     inspectorContent = (
       <LiveInspectorContent
         page={page}
@@ -1961,6 +1996,7 @@ function LiveAuthenticatedShell({
         <LiveBanners
           page={page}
           go={go}
+          onChangePassword={changePassword}
           skippedInitialPassword={skippedInitialPassword}
           dismissedHttpWarning={dismissedHttpWarning}
           onDismissHttpWarning={() => setDismissedHttpWarning(true)}
@@ -1968,6 +2004,12 @@ function LiveAuthenticatedShell({
         />
       }
       sessionBanners={<LiveSessionBanners />}
+      accountMenuExtras={
+        <Menu.Item className="option" onClick={() => changePassword(document.querySelector<HTMLButtonElement>(".avatar"))}>
+          <KeyRound size={16} />
+          Change password
+        </Menu.Item>
+      }
       topExtras={<ConnectionStatusBadge connection={connection} />}
       inspector={inspector}
       overlays={
@@ -1975,6 +2017,7 @@ function LiveAuthenticatedShell({
           {dialog}
           <LeaveUnconfirmedRootDialog action={pendingRootAction} onClose={() => setPendingRootAction(undefined)} />
           {finder && <LiveFinder go={go} close={closeFinder} />}
+          <PasswordPanel launcher={{ handle: passwordHandle, returnFocus: passwordOpener }} />
         </>
       }
     >
@@ -1993,20 +2036,26 @@ function LiveAuthenticatedShell({
           )}
           {!notFound && TIME_SCOPED_PAGES.has(page) && <LiveTimePicker range={range} onChange={setRange} />}
         </div>
-        <LivePageContent
-          route={route}
-          range={range}
-          queriesFallbackSpan={queriesFallbackSpan}
-          queriesFollowing={queriesFollowing}
-          onPauseQueriesFollow={pauseQueriesFollow}
-          onRangeChange={setRange}
-          onPendingRootChange={onPendingRootChange}
-          go={go}
-          rowLink={rowLink}
-          selectRow={selectRow}
-          updateRoute={updateRoute}
-          replaceDeviceTarget={replaceDeviceTarget}
-        />
+        <SaveDock value={dock}>
+          <CreateRouteContext value={createRoutes}>
+            <LivePageContent
+              route={route}
+              range={range}
+              queriesFallbackSpan={queriesFallbackSpan}
+              queriesFollowing={queriesFollowing}
+              onPauseQueriesFollow={pauseQueriesFollow}
+              onRangeChange={setRange}
+              onPendingRootChange={onPendingRootChange}
+              go={go}
+              rowLink={rowLink}
+              selectRow={selectRow}
+              updateRoute={updateRoute}
+              replaceDeviceTarget={replaceDeviceTarget}
+              onChangePassword={changePassword}
+            />
+          </CreateRouteContext>
+        </SaveDock>
+        <div className="save-dock" ref={setDock} />
       </UnreachableShown.Provider>
     </ConsoleShell>
   );

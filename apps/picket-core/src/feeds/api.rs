@@ -1086,7 +1086,7 @@ async fn schedule_view(
     }))
 }
 
-/// `GET feeds/{id}/file`: `{version, saved_at, size, content}`, streamed from the blob.
+/// `GET feeds/{id}/file`: `{version, saved_at, size, content, comment_lines, disabled_lines}`, streamed from the blob.
 async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) -> ApiResult<Response> {
     let def = def_of(&s, &id).await?;
     if !def.is_manual() {
@@ -1138,7 +1138,10 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
             tail.push_str("\",\"comment_lines\":[");
             send(tail)?;
             let text = crate::blobs::open_text(&data_dir, &blob)?;
-            comment_lines(text, format, &mut send)?;
+            line_numbers(text, format, picket_rules::formats::is_comment, &mut send)?;
+            send("],\"disabled_lines\":[".into())?;
+            let text = crate::blobs::open_text(&data_dir, &blob)?;
+            line_numbers(text, format, is_disabled_rule, &mut send)?;
             send("]}".into())
         })();
         // Without this the response fails, rather than ending as if it were whole.
@@ -1149,14 +1152,29 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
     Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
-/// The numbers, from 1, of the lines of `text` that a feed of `format` reads as comments, separated by
+/// True for a comment that holds a rule, such as one an admin took out of use.
+fn is_disabled_rule(format: picket_rules::formats::Format, line: &str) -> bool {
+    use picket_rules::classify::{Item, Line};
+    use picket_rules::formats::{DomainsAs, comment_body, is_comment, parse_line};
+    let line = line.trim_start_matches('\u{feff}').trim();
+    comment_body(format, line).map(str::trim).is_some_and(|rule| {
+        // A single word is far more often a note than a name to block.
+        rule.contains(['.', ':', '/'])
+            && !is_comment(format, rule)
+            && matches!(parse_line(format, DomainsAs::Exact, rule, false),
+                Line::Items(items) if items.iter().any(|i| matches!(i, Item::Rule(_) | Item::BrowserOnly(_))))
+    })
+}
+
+/// The numbers, from 1, of the lines of `text` for which `is` holds in a feed of `format`, separated by
 /// commas and given to `send` a bounded part at a time until it fails.
-fn comment_lines(
+fn line_numbers(
     text: impl std::io::Read,
     format: picket_rules::formats::Format,
+    is: impl Fn(picket_rules::formats::Format, &str) -> bool,
     mut send: impl FnMut(String) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    use picket_rules::formats::{DEFAULT_MAX_LINE_LEN, Format, ReadLine, is_comment, read_bounded_line};
+    use picket_rules::formats::{DEFAULT_MAX_LINE_LEN, Format, ReadLine, read_bounded_line};
     use std::fmt::Write as _;
     // One JSON document, without comments.
     if format == Format::MispWarninglist {
@@ -1179,7 +1197,7 @@ fn comment_lines(
             ReadLine::TooLong => continue,
             ReadLine::Line => {}
         }
-        if is_comment(format, &String::from_utf8_lossy(&line)) {
+        if is(format, &String::from_utf8_lossy(&line)) {
             write!(part, "{comma}{number}").map_err(std::io::Error::other)?;
             comma = ",";
             if part.len() >= 64 * 1024 {
@@ -1892,7 +1910,7 @@ pub fn routes() -> Routes {
             Op::get(
                 "/feeds/{id}/file",
                 "getFeedFile",
-                "A manual feed's file: {version, saved_at, size, content, comment_lines}",
+                "A manual feed's file: {version, saved_at, size, content, comment_lines, disabled_lines}",
                 "feeds",
             )
             .ok_with(feed_file_schema),
@@ -2039,9 +2057,14 @@ fn feed_file_schema(c: &mut Components) -> Value {
                     "type": "array",
                     "items": {"type": "integer"},
                     "description": "The lines (the first is 1) the feed's format reads as comments. Not every line that starts like one is: `//t100.ru^$third-party` is a rule."
+                },
+                "disabled_lines": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "The comment lines that hold a rule: without the comment marker they would be in use."
                 }
             },
-            "required": ["version", "saved_at", "size", "content", "comment_lines"]
+            "required": ["version", "saved_at", "size", "content", "comment_lines", "disabled_lines"]
         })
     })
 }

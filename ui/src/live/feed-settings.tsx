@@ -40,6 +40,7 @@ import { fmt, type Go } from "../../console/routes";
 import { LoadingCards } from "./loading";
 import { feedFormatLabel } from "./download-url";
 import { allRulesText } from "./feed-history";
+import { FIELD_HELP } from "./field-help";
 import { Field } from "./field";
 import {
   composeFeedSettingsSave,
@@ -1457,7 +1458,7 @@ function FeedSettingsForm({
           edited={draft.enabled !== undefined && draft.enabled !== (activeFeed.enabled !== false)}
           onChange={(v) => updateDraft((d) => ({ ...d, enabled: v }))}
         />
-        <Field label="Category" error={fieldErrors.category}>
+        <Field label="Category" error={fieldErrors.category} help={FIELD_HELP.category}>
           <Choice
             label="Category"
             value={category}
@@ -1469,7 +1470,7 @@ function FeedSettingsForm({
             }}
           />
         </Field>
-        <Field label="Format" error={fieldErrors.format}>
+        <Field label="Format" error={fieldErrors.format} help={FIELD_HELP.format}>
           <Choice
             label="Format"
             value={activeFormat ?? "adblock"}

@@ -11,7 +11,6 @@ import { escapeControl } from "@/lib/text";
 import { Action, HeaderLink, Note, PanelAction, type PanelLauncher } from "../../console/primitives";
 import { fmt } from "../../console/routes";
 import { timestamp } from "../../console/time";
-import { Loading } from "./loading";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
 import {
   useManualFileSession,
@@ -160,26 +159,31 @@ function FileChangeWarning({
   );
 }
 
-export type ManualRuleTarget = { raw: string; format: FeedFormat };
+/** One rule of the file, or, with `line`, the rule in a comment on that line. */
+export type ManualRuleTarget = { raw: string; format: FeedFormat; line?: number };
 /** What the panel changes: the whole file, one rule of it, or new lines at its end. */
 export type ManualEdit = { kind: "file" } | { kind: "add" } | ({ kind: "rule" } & ManualRuleTarget);
 
 // Accepted records retain the original spelling and line number. Neither tracks file edits.
 function findRuleLine(snapshot: ManualFileSnapshot | null, rule: ManualRuleTarget | null) {
   if (!rule || !snapshot?.version) return null;
-  const { raw, format } = rule;
+  const { raw, format, line } = rule;
   const { content, commentLines } = snapshot;
   if (content.length > MAX_INLINE_FILE_BYTES || new TextEncoder().encode(content).byteLength > MAX_INLINE_FILE_BYTES) return null;
   // Core replaces invalid UTF-8 on read. Saving those replacements would alter unrelated lines.
   if (content.includes("\uFFFD")) return null;
   const parsed = sourceRows(content, format, commentLines);
-  const matches = parsed.rows.filter((row) => !row.comment && row.text === raw);
+  const matches = parsed.rows.filter((row) =>
+    row.text === raw && (line === undefined ? !row.comment : row.comment && row.lineNo === line));
   const target = matches[0];
   if (!target || matches.length !== 1) return null;
   return {
     line: target.lineNo,
     replace(text: string) {
       return writeSource(parsed.rows.map((row) => row === target ? { ...row, text: text.trim() } : row), format, parsed);
+    },
+    turn(on: boolean) {
+      return writeSource(parsed.rows.map((row) => row === target ? { ...row, comment: !on } : row), format, parsed);
     },
     remove() {
       return writeSource(parsed.rows.filter((row) => row !== target), format, parsed);
@@ -241,34 +245,46 @@ function useManualFileSave(
   return { save, saving: saveFile.isPending, broad, maxMib };
 }
 
-/** Takes one rule out of a manual feed, beside the rule itself. */
-export function RemoveRuleAction({
+const RULE_CHANGES = {
+  disable: { label: "Disable", title: "Disable this rule?", submit: "Disable rule", done: "Rule disabled" },
+  enable: { label: "Enable", title: "Enable this rule?", submit: "Enable rule", done: "Rule enabled" },
+  remove: { label: "Remove", title: "Remove this rule?", submit: "Remove rule", done: "Rule removed" },
+};
+
+/** Takes one rule of a manual feed out of its file, or out of use as a comment and back, beside the rule itself. */
+export function RuleAction({
+  change,
   feed,
   status,
   raw,
+  line,
   onSaved,
 }: Readonly<{
+  change: keyof typeof RULE_CHANGES;
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
   raw: string;
+  /** Of a disabled rule. */
+  line?: number;
   onSaved?: (saved: TrackedManualSave) => void;
 }>) {
   const [opened, setOpened] = useState(false);
   const session = useManualFileSession(feed.id, opened, status);
   const { save, saving, broad } = useManualFileSave(feed, session, onSaved);
   const target = useMemo(
-    () => findRuleLine(session.snapshot, { raw, format: feed.format ?? "adblock" }),
-    [session.snapshot, raw, feed.format],
+    () => findRuleLine(session.snapshot, { raw, line, format: feed.format ?? "adblock" }),
+    [session.snapshot, raw, line, feed.format],
   );
+  const { label, title, submit, done } = RULE_CHANGES[change];
   const blocked = !session.loaded || session.loadingOpen || Boolean(session.initialLoadError);
   const reviewed = [session.snapshot?.version, raw];
   const review = broad.reviewOf(reviewed);
   return (
     <Action
-      danger
-      label="Remove"
-      title="Remove this rule?"
-      submit={review ? "Remove anyway" : "Remove rule"}
+      danger={change === "remove"}
+      label={label}
+      title={title}
+      submit={review ? `${label} anyway` : submit}
       submitDisabled={blocked || saving || !target}
       onOpenChange={(next) => {
         setOpened(next);
@@ -276,12 +292,13 @@ export function RemoveRuleAction({
         else session.closeSession();
       }}
       apply={async () => {
-        if (target) await save(target.remove(), reviewed, "Rule removed");
+        if (target) await save(change === "remove" ? target.remove() : target.turn(change === "enable"), reviewed, done);
       }}
     >
       <p>
         <code>{escapeControl(raw)}</code>
       </p>
+      {change === "disable" && <p>It stays in the file as a comment. Find it again under the record type Disabled.</p>}
       <ManualFileReadNotes session={session} />
       {session.loaded && !target && <NoSingleLineNote />}
       <BroadReviewNote review={review} feedName={() => feed.name || feed.id} />
@@ -303,7 +320,8 @@ function NoSingleLineNote() {
 function ManualFileReadNotes({ session }: Readonly<{ session: ReturnType<typeof useManualFileSession> }>) {
   return (
     <>
-      {(session.loadingOpen || session.fileQuery.isFetching) && !session.loaded && <Loading layout="text">Loading file…</Loading>}
+      {/* The field or rule that waits for it is on screen already. */}
+      {(session.loadingOpen || session.fileQuery.isFetching) && !session.loaded && <output className="sr">Loading file…</output>}
       {!session.loadingOpen && session.initialLoadError && (
         <ReadErrorNote
           title="Could not load file"
@@ -422,11 +440,12 @@ export function ManualFileEditorPanel({
           </p>
         </Note>
       )}
-      {(rule === null || target) && (
+      {(rule === null || target || !session.loaded) && (
         <label className="field">
           <span>{labels.caption}{target && ` · Line ${target.line}`}</span>
           <textarea
-            rows={target ? 4 : 14}
+            rows={rule ? 4 : 14}
+            aria-busy={blocked && !session.initialLoadError}
             placeholder={adding ? exampleRule(feed.format ?? "adblock") : undefined}
             aria-label={labels.label}
             disabled={blocked}

@@ -22,6 +22,7 @@ import {
   Choice,
   ClearErrorContext,
   InheritedField,
+  MultiChoice,
   Note,
   Section,
   SettingInput,
@@ -29,6 +30,7 @@ import {
   editMark,
   type Dependency,
 } from "../../console/primitives";
+import { Schedule } from "../../console/schedule";
 import {
   PLAIN_DNS_LOOKUP_WARNING,
   classifyLiveDnsGroups,
@@ -37,6 +39,7 @@ import {
   lookupGroupUnavailableReason,
   proxyReachabilityProblem,
 } from "./dns-groups";
+import { FIELD_HELP } from "./field-help";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { Loading } from "./loading";
@@ -72,7 +75,6 @@ export interface LookupIntentDraft {
   clearCachedOnSave: boolean;
   rulesDraft?: DnsRuleDraft[];
   headersDraft?: HeaderDraft[];
-  qtypesDraft?: string;
   selfTestDraft?: SelfTestDraft;
 }
 
@@ -80,8 +82,9 @@ export interface DnsRuleDraft {
   id: string;
   verdict: "block" | "clean" | "unknown";
   reason: string;
-  rcode: string;
-  ede: string;
+  rcode: string[];
+  /** Codes as text, or only `NO_EDE`. */
+  ede: string[];
   ede_text: string;
   answers_in: string;
   cname_suffix: string;
@@ -142,7 +145,41 @@ const RESERVED_HTTP_HEADERS = new Set([
 ]);
 
 const HEADER_NAME_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const QTYPE_RE = /^[A-Z0-9-]{1,10}$/;
+const NO_EDE = "none";
+/** Core's own default. */
+const DEFAULT_QTYPES = ["A", "AAAA", "HTTPS", "CNAME"];
+const QTYPE_OPTIONS = [...DEFAULT_QTYPES, "SVCB", "MX", "TXT", "NS", "PTR", "SRV", "SOA", "CAA", "NAPTR", "DS", "DNSKEY", "TLSA", "SSHFP", "ANY"].map(plainOption);
+const RCODE_OPTIONS = ["NOERROR", "NXDOMAIN", "SERVFAIL", "REFUSED"].map(plainOption);
+/** The codes of the EDE registry that can tell a refusal or a failure, with the common ones first. */
+const EDE_OPTIONS = [
+  { value: NO_EDE, label: "No code in the answer" },
+  ...(
+    [
+      [15, "Blocked"],
+      [16, "Censored"],
+      [17, "Filtered"],
+      [18, "Prohibited"],
+      [35, "Blocked by upstream DNS server"],
+      [4, "Forged answer"],
+      [0, "Other error"],
+      [3, "Stale answer"],
+      [6, "DNSSEC bogus"],
+      [7, "Signature expired"],
+      [9, "DNSKEY missing"],
+      [10, "RRSIGs missing"],
+      [13, "Cached error"],
+      [14, "Not ready"],
+      [19, "Stale NXDOMAIN answer"],
+      [20, "Not authoritative"],
+      [21, "Not supported"],
+      [22, "No reachable authority"],
+      [23, "Network error"],
+      [28, "Unable to conform to policy"],
+      [29, "Synthesized"],
+      [31, "Rate limited"],
+    ] as const
+  ).map(([code, name]) => ({ value: String(code), label: `${code} ${name}` })),
+];
 const MAX_HTTP_HEADERS = 32;
 const BEFORE_TIMEOUT_MIN = 1;
 const BEFORE_TIMEOUT_MAX = 10_000;
@@ -157,6 +194,10 @@ const CACHE_TTL_FIELDS: ReadonlyArray<{ key: string; label: string; fallback: nu
   { key: "unknown_ttl_s", label: "Unknown verdict lifetime (seconds)", fallback: 60 },
   { key: "error_ttl_s", label: "Error cache lifetime (seconds)", fallback: 30 },
 ];
+
+function plainOption(value: string) {
+  return { value, label: value };
+}
 
 function stripManagedKeys(raw: Record<string, unknown>): Record<string, unknown> {
   return Object.fromEntries(Object.entries(raw).filter(([k]) => !MANAGED_KEYS.has(k)));
@@ -354,7 +395,6 @@ export function resetIntentPath(draft: LookupIntentDraft, path: readonly string[
     stored: deleteNested(draft.stored, path),
     rulesDraft: joined === "config.rules" ? undefined : draft.rulesDraft,
     headersDraft: joined === "config.headers" ? undefined : draft.headersDraft,
-    qtypesDraft: joined === "scope.qtypes" ? undefined : draft.qtypesDraft,
     selfTestDraft: joined === "config.self_test" ? undefined : draft.selfTestDraft,
   };
 }
@@ -442,17 +482,8 @@ function cleanHttpVerdictNulls(stored: Record<string, unknown>): Record<string, 
   return next;
 }
 
-function storedWithQtypes({ stored, qtypesDraft }: LookupIntentDraft): Record<string, unknown> {
-  if (qtypesDraft === undefined) return stored;
-  return setNested(
-    stored,
-    ["scope", "qtypes"],
-    parseCsv(qtypesDraft).map((s) => s.toUpperCase()),
-  );
-}
-
 export function buildLookupPayload(id: string, draft: LookupIntentDraft): LookupProviderDef {
-  let stored = storedWithQtypes(draft);
+  let { stored } = draft;
   if (draft.module === "http_json") {
     stored = cleanHttpVerdictNulls(stored);
   }
@@ -500,12 +531,6 @@ function parseCsv(raw: string): string[] {
     .filter(Boolean);
 }
 
-export type ParsedEde =
-  | { kind: "empty" }
-  | { kind: "none" }
-  | { kind: "codes"; codes: number[] }
-  | { kind: "invalid"; message: string };
-
 export interface LookupValidationResult {
   message: string;
   fields: Record<string, string>;
@@ -526,40 +551,6 @@ export interface ValidateLookupOptions {
 function displayBadToken(token: string): string {
   const clean = escapeControl(token);
   return clean.length > 32 ? `${clean.slice(0, 32)}…` : clean;
-}
-
-function parseEdeCode(part: string): number | string {
-  if (part.toLowerCase() === "none") {
-    return 'Use "none" alone or enter numeric EDE codes (0–65535).';
-  }
-  if (!/^\d+$/.test(part)) {
-    return `Invalid EDE entry “${displayBadToken(part)}”. Enter integers 0–65535 or "none".`;
-  }
-  const code = Number(part);
-  if (code > 65535) {
-    return `EDE code “${displayBadToken(part)}” must be between 0 and 65535.`;
-  }
-  return code;
-}
-
-export function parseEdeInput(raw: string): ParsedEde {
-  const trimmed = raw.trim();
-  if (!trimmed) return { kind: "empty" };
-  if (trimmed.toLowerCase() === "none") return { kind: "none" };
-  const parts = raw.split(",").map((s) => s.trim());
-  if (parts.some((p) => p.length === 0)) {
-    return { kind: "invalid", message: 'Enter comma-separated EDE codes (0–65535) or "none".' };
-  }
-  if (parts.length > 64) {
-    return { kind: "invalid", message: "Enter at most 64 EDE codes." };
-  }
-  const codes: number[] = [];
-  for (const part of parts) {
-    const parsed = parseEdeCode(part);
-    if (typeof parsed === "string") return { kind: "invalid", message: parsed };
-    codes.push(parsed);
-  }
-  return { kind: "codes", codes };
 }
 
 function addFieldError(fields: Record<string, string>, key: string, message: string) {
@@ -697,21 +688,6 @@ function validateDnsServersGroup(
   }
 }
 
-function validateDnsRulesDraft(
-  rulesDraft: readonly DnsRuleDraft[] | undefined,
-  fields: Record<string, string>,
-  summaries: string[],
-) {
-  if (rulesDraft === undefined) return;
-  rulesDraft.forEach((rule, index) => {
-    const parsed = parseEdeInput(rule.ede);
-    if (parsed.kind === "invalid") {
-      fields[`config.rules.${index}.ede`] = parsed.message;
-      summaries.push(`Rule ${index + 1}: ${parsed.message}`);
-    }
-  });
-}
-
 function validateDnsDraft(
   draft: LookupIntentDraft,
   effective: Record<string, unknown>,
@@ -723,7 +699,6 @@ function validateDnsDraft(
     validatePresetParams(draft.preset, options.presets, fields, summaries);
   }
   validateDnsServersGroup(draft, effective, options, fields, summaries);
-  validateDnsRulesDraft(draft.rulesDraft, fields, summaries);
 }
 
 function validateHttpRoute(
@@ -882,16 +857,6 @@ function validatePolicyDraft(
       summaries,
     });
   }
-  if (draft.qtypesDraft !== undefined) {
-    const badQtype = parseCsv(draft.qtypesDraft)
-      .map((q) => q.toUpperCase())
-      .find((q) => !QTYPE_RE.test(q));
-    if (badQtype) {
-      const msg = `“${displayBadToken(badQtype)}” is not a valid query type (for example A, AAAA, HTTPS or TYPE65).`;
-      addFieldError(fields, "scope.qtypes", msg);
-      summaries.push(msg);
-    }
-  }
 }
 
 export function validateLookupDraft(
@@ -1030,8 +995,6 @@ function parseDnsRules(rawRules: unknown): DnsRuleDraft[] {
   return rawRules.map((item) => {
     const rec = asRecord(item);
     const when = asRecord(rec.when);
-    const edeRaw = when.ede;
-    const edeText = typeof edeRaw === "string" ? edeRaw : csvFromUnknown(edeRaw);
     let soaVal: DnsRuleDraft["soa"] = "";
     if (when.soa === true) soaVal = "true";
     else if (when.soa === false) soaVal = "false";
@@ -1040,8 +1003,8 @@ function parseDnsRules(rawRules: unknown): DnsRuleDraft[] {
       id: asString(rec.id) || generateRuleUuidHex(),
       verdict,
       reason: asString(rec.reason),
-      rcode: csvFromUnknown(when.rcode),
-      ede: edeText,
+      rcode: stringList(when.rcode),
+      ede: when.ede === NO_EDE ? [NO_EDE] : (Array.isArray(when.ede) ? when.ede.map(String) : []),
       ede_text: asString(when.ede_text),
       answers_in: csvFromUnknown(when.answers_in),
       cname_suffix: csvFromUnknown(when.cname_suffix),
@@ -1053,17 +1016,9 @@ function parseDnsRules(rawRules: unknown): DnsRuleDraft[] {
 function serializeDnsRules(rules: DnsRuleDraft[]): Record<string, unknown>[] {
   return rules.map((r) => {
     const when: Record<string, unknown> = {};
-    const rcodes = parseCsv(r.rcode).map((s) => s.toUpperCase());
-    if (rcodes.length > 0) when.rcode = rcodes;
-    const ede = parseEdeInput(r.ede);
-    if (ede.kind === "none") {
-      when.ede = "none";
-    } else if (ede.kind === "codes") {
-      when.ede = ede.codes;
-    } else if (ede.kind === "invalid") {
-      // Preserve raw invalid text so serialization never silently drops bad EDE entries.
-      when.ede = r.ede.trim();
-    }
+    if (r.rcode.length > 0) when.rcode = r.rcode;
+    if (r.ede.includes(NO_EDE)) when.ede = NO_EDE;
+    else if (r.ede.length > 0) when.ede = r.ede.map(Number);
     if (r.ede_text.length > 0) when.ede_text = r.ede_text;
     const answers = parseCsv(r.answers_in);
     if (answers.length > 0) when.answers_in = answers;
@@ -1104,7 +1059,7 @@ function readEffectiveValue(
 
 /** Whether the setting at `path` differs from the saved draft. A new provider has none, so nothing in it is marked. */
 function isEdited(saved: LookupIntentDraft | undefined, draft: LookupIntentDraft, path: readonly string[]): boolean {
-  return saved !== undefined && !sameJson(getNested(storedWithQtypes(draft), path), getNested(saved.stored, path));
+  return saved !== undefined && !sameJson(getNested(draft.stored, path), getNested(saved.stored, path));
 }
 
 function stringList(v: unknown): string[] {
@@ -1173,7 +1128,6 @@ function DnsRuleCard({
   rule,
   index,
   total,
-  edeError,
   keepFocus,
   onPatch,
   onMove,
@@ -1182,7 +1136,6 @@ function DnsRuleCard({
   rule: DnsRuleDraft;
   index: number;
   total: number;
-  edeError?: string;
   keepFocus: KeepFocus;
   onPatch: (patch: Partial<DnsRuleDraft>) => void;
   onMove: (step: -1 | 1) => void;
@@ -1200,7 +1153,7 @@ function DnsRuleCard({
         onMove={onMove}
         onRemove={onRemove}
       />
-      <Field label="Verdict">
+      <Field label="Verdict" help="What Picket takes from an answer that meets every condition below. Unknown leaves the decision to the other rules and providers.">
         <Choice
           label={`Rule ${num} verdict`}
           value={rule.verdict}
@@ -1212,7 +1165,7 @@ function DnsRuleCard({
           onChange={(v) => onPatch({ verdict: v as DnsRuleDraft["verdict"] })}
         />
       </Field>
-      <Field label="Match reason">
+      <Field label="Match reason" help="Shown with the query and in alerts when this rule decides. Leave it empty for a text made from the conditions.">
         <input
           aria-label={`Rule ${num} reason`}
           placeholder="Optional readable reason (e.g. Quad9 malware block)"
@@ -1220,24 +1173,30 @@ function DnsRuleCard({
           onChange={(e) => onPatch({ reason: e.target.value })}
         />
       </Field>
-      <Field label="Response code (RCODE)">
-        <input
-          aria-label={`Rule ${num} rcode`}
-          placeholder="NOERROR, NXDOMAIN, SERVFAIL, REFUSED"
+      <Field label="Response code" help="The answer has one of these response codes. With none chosen, any code matches.">
+        <MultiChoice
+          label={`Rule ${num} response code`}
+          noun="response codes"
+          options={RCODE_OPTIONS}
           value={rule.rcode}
-          onChange={(e) => onPatch({ rcode: e.target.value })}
+          onChange={(rcode) => onPatch({ rcode })}
         />
       </Field>
-      <Field label="Extended DNS error (EDE)" error={edeError}>
-        <input
-          id={`rule-${rule.id}-ede`}
-          aria-label={`Rule ${num} ede`}
-          placeholder="15, 16 or none"
+      <Field
+        label="Extended DNS error (EDE)"
+        help="Many filtering resolvers say why they refused a name with one of these codes, for example 15 (Blocked). The answer carries at least one of the chosen codes. For a code that is not listed, type its number."
+      >
+        <MultiChoice
+          label={`Rule ${num} extended DNS error`}
+          noun="codes"
+          options={EDE_OPTIONS}
           value={rule.ede}
-          onChange={(e) => onPatch({ ede: e.target.value })}
+          other={(text) => (/^\d{1,5}$/.test(text) && Number(text) <= 65_535 ? String(Number(text)) : undefined)}
+          // "No code" is a condition of its own, so choosing it replaces the codes, and the reverse.
+          onChange={(ede) => onPatch({ ede: ede.at(-1) === NO_EDE ? [NO_EDE] : ede.filter((code) => code !== NO_EDE) })}
         />
       </Field>
-      <Field label="EDE text contains">
+      <Field label="EDE text contains" help="The extra text that comes with an extended DNS error holds this phrase. Upper and lower case count the same.">
         <input
           aria-label={`Rule ${num} EDE text`}
           placeholder="Optional phrase in EDE extra text (case-insensitive)"
@@ -1245,7 +1204,7 @@ function DnsRuleCard({
           onChange={(e) => onPatch({ ede_text: e.target.value })}
         />
       </Field>
-      <Field label="All answers in (IP/CIDR)">
+      <Field label="All answers in (IP/CIDR)" help="The answer has addresses, and every one of them is in these addresses or ranges. Separate them with commas. Resolvers often block with 0.0.0.0 and ::.">
         <input
           aria-label={`Rule ${num} answers`}
           placeholder="0.0.0.0, ::/128"
@@ -1253,7 +1212,7 @@ function DnsRuleCard({
           onChange={(e) => onPatch({ answers_in: e.target.value })}
         />
       </Field>
-      <Field label="CNAME suffix">
+      <Field label="CNAME suffix" help="The answer leads by CNAME to a name at or below one of these domains, such as a block page. Separate them with commas.">
         <input
           aria-label={`Rule ${num} CNAME suffix`}
           placeholder="blockpage.example, sinkhole.example"
@@ -1261,7 +1220,7 @@ function DnsRuleCard({
           onChange={(e) => onPatch({ cname_suffix: e.target.value })}
         />
       </Field>
-      <Field label="Authority SOA">
+      <Field label="Authority SOA" help="Whether the authority section of the answer holds an SOA record. A real NXDOMAIN has one, and one made up by a filter often does not.">
         <Choice
           label={`Rule ${num} SOA`}
           value={rule.soa}
@@ -1329,7 +1288,6 @@ function DnsRulesEditor({
             rule={rule}
             index={i}
             total={rules.length}
-            edeError={fieldErrors[`config.rules.${i}.ede`]}
             keepFocus={keepFocus}
             onPatch={(patch) => updateRules(rules.map((r, idx) => (idx === i ? { ...r, ...patch } : r)))}
             onMove={(step) => updateRules(moved(rules, i, step))}
@@ -1350,8 +1308,8 @@ function DnsRulesEditor({
                 id: generateRuleUuidHex(),
                 verdict: "block",
                 reason: "",
-                rcode: "",
-                ede: "",
+                rcode: [],
+                ede: [],
                 ede_text: "",
                 answers_in: "",
                 cname_suffix: "",
@@ -1389,7 +1347,10 @@ function HttpHeadersEditor({
   }
 
   return (
-    <Field label="Headers (use ${secret:name} for credentials resolved on the server)">
+    <Field
+      label="Headers"
+      help={"Sent with every request, such as an API key. Write ${secret:name} for the value of a secret, so that it is never stored or shown here."}
+    >
       {headers.map((h, i) => {
         const rowError = fieldErrors[`config.headers.${i}`];
         const errId = `http-header-${h.id}-error`;
@@ -1540,7 +1501,7 @@ function HttpConfigEditor({
 
   return (
     <Section title="HTTP JSON request">
-      <Field label="HTTP method">
+      <Field label="HTTP method" help="GET asks with the address alone. Choose POST only if the service requires it.">
         <Choice
           label="HTTP method"
           value={method}
@@ -1551,7 +1512,7 @@ function HttpConfigEditor({
           onChange={(v) => onSetStored(["config", "method"], v)}
         />
       </Field>
-      <Field label="URL template" error={urlError}>
+      <Field label="URL template" error={urlError} help="The https address that is asked for each name. {domain} stands where the name goes, after the host.">
         <input
           aria-label="URL template"
           required
@@ -1569,7 +1530,7 @@ function HttpConfigEditor({
         onOpenNested={setNestedReq}
       />
 
-      <Field label="Verdict JSONPath" error={verdictPathError}>
+      <Field label="Verdict JSONPath" error={verdictPathError} help="Where the value to compare stands in the JSON answer, as a JSONPath: $.risk_score, or $.categories[*] for every item of a list.">
         <input
           aria-label="Verdict JSONPath"
           required
@@ -1578,7 +1539,7 @@ function HttpConfigEditor({
           onChange={(e) => onSetStored(["config", "verdict", "path"], e.target.value)}
         />
       </Field>
-      <Field label="Block condition" error={verdictBlockError}>
+      <Field label="Block condition" error={verdictBlockError} help={'Compared with the value at the JSONPath, and checked first: >= 7.0 for a number, == "malicious" for a text. With several values, one that meets it is enough.'}>
         <input
           aria-label="Block condition"
           aria-invalid={verdictBlockError || verdictError ? true : undefined}
@@ -1589,7 +1550,7 @@ function HttpConfigEditor({
           }}
         />
       </Field>
-      <Field label="Clean condition" error={verdictCleanError}>
+      <Field label="Clean condition" error={verdictCleanError} help="Checked when the block condition does not hold. A value that meets neither gives the verdict unknown.">
         <input
           aria-label="Clean condition"
           aria-invalid={verdictCleanError || verdictError ? true : undefined}
@@ -1607,6 +1568,7 @@ function HttpConfigEditor({
       <InheritedField
         inline
         label="Outbound proxy"
+        help="Sends the requests through this proxy. It must be reachable from Core, and from the gateways when they ask the provider themselves."
         source="Direct"
         reset={hasNested(draft.stored, ["proxy"]) ? () => onResetStored(["proxy"]) : undefined}
       >
@@ -1672,7 +1634,7 @@ function HttpConfigEditor({
       )}
       <FieldError message={fieldErrors.dns_group} />
 
-      <Field label="Trust store" error={fieldErrors.trust_store}>
+      <Field label="Trust store" help={FIELD_HELP.trustStore} error={fieldErrors.trust_store}>
         <Choice
           label="Trust store"
           value={draft.trustStore ?? ""}
@@ -1921,7 +1883,7 @@ function DnsLookupSection({
     <>
       <Section title="DNS lookup configuration">
         <ChoiceLoadErrorNote title="Could not load lookup presets" state={modulesState} />
-        <Field label="Preset" error={draft.preset ? undefined : fieldErrors.preset}>
+        <Field label="Preset" help="A preset fills in the settings and keeps them up to date with Picket. What you change overrides the preset." error={draft.preset ? undefined : fieldErrors.preset}>
           <Choice
             label="Lookup preset"
             value={presetId}
@@ -2081,7 +2043,7 @@ function SelfTestEditorSection({
       />
       {selfTest.enabled && (
         <>
-          <Field label="Test domain" error={nameError}>
+          <Field label="Test domain" error={nameError} help="A name whose verdict you know, such as one the provider blocks for tests.">
             <input
               aria-label="Test domain"
               aria-invalid={nameError || sectionError ? true : undefined}
@@ -2090,7 +2052,7 @@ function SelfTestEditorSection({
               onChange={(e) => updateSelfTest({ name: e.target.value })}
             />
           </Field>
-          <Field label="Expected verdict" error={expectError}>
+          <Field label="Expected verdict" error={expectError} help="An alert opens when the provider gives another verdict for the test domain.">
             <Choice
               label="Expected verdict"
               value={selfTest.expect}
@@ -2098,24 +2060,14 @@ function SelfTestEditorSection({
               onChange={(expect) => updateSelfTest({ expect })}
             />
           </Field>
-          <Field label="Schedule (cron)" error={cronError}>
-            <input
-              aria-label="Self-test schedule"
-              value={selfTest.cron}
-              onChange={(e) => updateSelfTest({ cron: e.target.value })}
-            />
+          <Field label="Schedule" help="How often the test runs. Times are in UTC.">
+            <Schedule label="Self-test schedule" value={selfTest.cron} error={cronError} onChange={(cron) => updateSelfTest({ cron })} />
           </Field>
         </>
       )}
       <FieldError message={sectionError} />
     </Section>
   );
-}
-
-function resolveQtypesDisplayText(qtypesDraft: string | undefined, qtypesRaw: unknown, defaultsReady: boolean): string {
-  if (qtypesDraft !== undefined) return qtypesDraft;
-  if (Array.isArray(qtypesRaw)) return stringList(qtypesRaw).join(", ");
-  return defaultsReady ? "A, AAAA, HTTPS, CNAME" : "";
 }
 
 function LookupPolicySections({
@@ -2130,7 +2082,6 @@ function LookupPolicySections({
   fieldErrors,
   onSetStored,
   onResetStored,
-  onPatchDraft,
 }: Readonly<{
   draft: LookupIntentDraft;
   saved?: LookupIntentDraft;
@@ -2143,7 +2094,6 @@ function LookupPolicySections({
   fieldErrors: Record<string, string>;
   onSetStored: (path: readonly string[], value: unknown) => void;
   onResetStored: (path: readonly string[]) => void;
-  onPatchDraft: (patch: Partial<LookupIntentDraft>) => void;
 }>) {
   const beforeMs = numString(readEffectiveValue(draft.stored, effective, ["before_answer_timeout_ms"]), 150);
   const afterMs = numString(readEffectiveValue(draft.stored, effective, ["after_answer_timeout_ms"]), 10_000);
@@ -2156,8 +2106,7 @@ function LookupPolicySections({
   const excludeBundles = stringList(readEffectiveValue(draft.stored, effective, ["scope", "exclude_bundles"]));
 
   const qtypesRaw = readEffectiveValue(draft.stored, effective, ["scope", "qtypes"]);
-  const qtypesOverridden = draft.qtypesDraft !== undefined || hasNested(draft.stored, ["scope", "qtypes"]);
-  const qtypesText = resolveQtypesDisplayText(draft.qtypesDraft, qtypesRaw, defaultsReady);
+  const qtypesOverridden = hasNested(draft.stored, ["scope", "qtypes"]);
 
   const beforeError = fieldErrors["settings.before_answer_timeout_ms"] ?? fieldErrors.before_answer_timeout_ms;
   const afterError = fieldErrors.after_answer_timeout_ms;
@@ -2178,7 +2127,10 @@ function LookupPolicySections({
             before-answer budget (default 150 ms) as well as this provider’s timeout.
           </p>
         </Note>
-        <InheritedField inline label="Before-answer timeout (ms)" reset={resetFor(["before_answer_timeout_ms"])}>
+        <InheritedField
+          inline
+          label="Before-answer timeout (ms)"
+          help="How long a device waits for this provider before its answer goes out, where a profile asks before answering." reset={resetFor(["before_answer_timeout_ms"])}>
           <SettingInput
             aria-label="Before-answer timeout (ms)"
             aria-invalid={beforeError || timeoutsError ? true : undefined}
@@ -2214,7 +2166,10 @@ function LookupPolicySections({
         </InheritedField>
         <FieldError id="lookup-after-timeout-error" message={afterError} />
         <FieldError message={timeoutsError} />
-        <InheritedField inline label="On before-answer timeout or error" reset={resetFor(["fail_mode"])}>
+        <InheritedField
+          inline
+          label="On before-answer timeout or error"
+          help="Whether a name goes through or is blocked when the provider gives no verdict in time." reset={resetFor(["fail_mode"])}>
           <Choice
             label="Failure mode"
             value={failMode}
@@ -2324,24 +2279,21 @@ function LookupPolicySections({
         <InheritedField
           inline
           label="Query types"
-          help="List the client query types that can trigger a new lookup, separated by commas. Other types can still match a cached block. Leave empty to prevent new lookups."
+          help="The client query types that can start a new lookup. Other types can still match a cached block. With none chosen, there are no new lookups. For a type that is not listed, type TYPE and its number."
           source={defaultSource}
           reset={qtypesOverridden ? () => onResetStored(["scope", "qtypes"]) : undefined}
         >
-          <input
-            aria-label="Scope query types"
-            aria-invalid={qtypesError || scopeError ? true : undefined}
-            aria-describedby={qtypesError ? "lookup-scope-qtypes-error" : undefined}
+          <MultiChoice
+            label="Query types"
+            noun="query types"
+            options={QTYPE_OPTIONS}
+            value={Array.isArray(qtypesRaw) ? stringList(qtypesRaw) : DEFAULT_QTYPES}
             disabled={!defaultsReady && !qtypesOverridden}
-            placeholder={!defaultsReady && !qtypesOverridden ? "Loading defaults…" : "A, AAAA, HTTPS, CNAME"}
-            value={qtypesText}
-            {...editMark(edited(["scope", "qtypes"]))}
-            onChange={(e) => onPatchDraft({ qtypesDraft: e.target.value })}
+            edited={edited(["scope", "qtypes"])}
+            other={(text) => /^TYPE\d{1,5}$/i.exec(text)?.[0].toUpperCase()}
+            onChange={(next) => onSetStored(["scope", "qtypes"], next)}
           />
         </InheritedField>
-        {qtypesOverridden && qtypesText.trim() === "" && (
-          <p className="hint">Explicitly empty query type list (overrides default).</p>
-        )}
         <FieldError id="lookup-scope-qtypes-error" message={qtypesError} />
         <FieldError message={scopeError} />
       </Section>
@@ -2420,6 +2372,7 @@ export function LookupFormFields({
     <InheritedField
       inline
       label="Category"
+          help={FIELD_HELP.category}
       source={draft.preset ? "Preset" : "Picket default"}
       reset={hasNested(draft.stored, ["category"]) ? () => onResetStored(["category"]) : undefined}
     >
@@ -2440,7 +2393,7 @@ export function LookupFormFields({
   return (
     <>
       {isNew && (
-        <Field label="Module">
+        <Field label="Module" help="How the provider is asked: dns sends a DNS query to a filtering resolver, http_json asks a web service.">
           <Choice
             label="Module"
             value={draft.module}
@@ -2522,7 +2475,6 @@ export function LookupFormFields({
         fieldErrors={fieldErrors}
         onSetStored={onSetStored}
         onResetStored={onResetStored}
-        onPatchDraft={onPatchDraft}
       />
 
       {!isNew && (

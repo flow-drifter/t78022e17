@@ -311,7 +311,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     expect(screen.getByText("02:00:00:00:00:53")).toBeInTheDocument();
     expect(screen.getByText("deployed")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("link", { name: /Open gateway logs/i }));
+    fireEvent.click(screen.getByRole("link", { name: "View logs" }));
     expect(await screen.findByRole("heading", { name: "Diagnostics" })).toBeInTheDocument();
     expect(await screen.findByText("bundle shard checksum mismatch")).toBeInTheDocument();
   });
@@ -1009,7 +1009,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
       [305, "oisd", "oisd-new"],
       [306, "oisd", null],
     ] as const) {
-      const view = await renderInspector(id, "Related items");
+      const view = await renderInspector(id, "Related");
       expect(within(view.inspector).getByRole("link", { name: new RegExp(`${provider}.*Feed provider`, "i") })).toHaveAttribute(
         "href",
         `/feed-providers/${provider}`,
@@ -1026,7 +1026,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     }
 
     for (const id of [307, 308]) {
-      const view = await renderInspector(id, "Related lookup provider");
+      const view = await renderInspector(id, "Related");
       expect(within(view.inspector).getByRole("link", { name: /q9.*Lookup provider/i })).toHaveAttribute(
         "href",
         "/lookup-providers/q9",

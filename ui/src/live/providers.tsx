@@ -70,7 +70,6 @@ import {
   Panels,
   QuickActions,
   Section,
-  SettingInput,
   State,
   Toggle,
   UnavailableAction,
@@ -85,6 +84,7 @@ import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Loading, LoadingCards, loadingPanels } from "./loading";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
 import { allRulesText, bareNamesText, IncludedFilesNote, NothingForDnsNote } from "./feed-history";
+import { FIELD_HELP } from "./field-help";
 import { Field } from "./field";
 import {
   composeProviderSettingsSave,
@@ -97,6 +97,7 @@ import {
   type IntentBaseline,
   type IntentConflict,
 } from "./intent-conflict";
+import { useCreateRoute } from "./create-route";
 import { useLiveSession } from "./provider";
 import { NestedCreateDialog } from "./nested-create";
 import { archiveRefusalLabel, ProviderCheckHistorySection } from "./provider-checks";
@@ -106,12 +107,12 @@ import {
   type DiscoveryReviewState,
 } from "./provider-discoveries";
 import {
-  InstallPresetPanel,
   PresetInstallOutcomeBanner,
   presetIdOf,
   presetInstallToastMessage,
   ProviderPresetSection,
   type PresetInstallOutcome,
+  useFeedPreset,
 } from "./provider-presets";
 import {
   applySource,
@@ -663,7 +664,10 @@ function hasUnescapedStar(match: string): boolean {
   return false;
 }
 
-function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
+function CreateProviderPanel({
+  go,
+  onInstalled,
+}: Readonly<{ go: Go; onInstalled: (outcome: PresetInstallOutcome) => void }>) {
   const { notify, sessionState, identityQuery } = useLiveSession();
   const active = useShellOverlay();
   const modulesQuery = useDownloadModules();
@@ -679,10 +683,16 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [nestedReq, setNestedReq] = useState<Dependency | null>(null);
 
+  const preset = useFeedPreset("provider", (outcome) => {
+    onInstalled(outcome);
+    if (outcome.installed.provider) go("providers", outcome.installed.provider);
+  });
+
   const [expiredIdentityRead, setExpiredIdentityRead] = useState<number | null>(null);
   const [interruptedChild, setInterruptedChild] = useState(false);
   const [interruptedSave, setInterruptedSave] = useState(false);
   const dirty =
+    preset.chosen !== undefined ||
     name !== "" ||
     moduleId !== "http" ||
     Boolean(source.pendingAuthScheme) ||
@@ -717,6 +727,7 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
   }
 
   async function handleCreate() {
+    if (preset.chosen) return preset.install(preset.chosen);
     const trimmedName = name.trim();
     const errs: Record<string, string> = {
       ...validateProviderSourceDraft(moduleId, { module: moduleId }, source, {
@@ -762,15 +773,17 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
 
   const panel = (
     <PanelAction
+      route={useCreateRoute()}
       label={suspended ? "Checking provider draft…" : "New provider"}
       icon={<Plus size={15} />}
       title="New feed provider"
-      submit="Create provider"
-      submitDisabled={!name.trim() || (interruptedSave && !saveProvider.isError)}
+      submit={preset.restores ? "Restore preset" : "Create provider"}
+      submitDisabled={(!preset.chosen && !name.trim()) || (interruptedSave && !saveProvider.isError)}
       unsaved={dirty}
       suspended={suspended}
       onOpenChange={(open) => {
         if (open) return;
+        preset.clear();
         setGeneratedId(generateEntityId());
         setName("");
         setModuleId("http");
@@ -802,70 +815,75 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
           Re-enter any unsaved secret value.
         </Note>
       )}
-      <Field label="Name" error={fieldErrors.name}>
-        <input
-          value={name}
-          maxLength={100}
-          onChange={(e) => {
-            setName(e.target.value);
-            clearFieldErrors((k) => k === "name");
-          }}
-          placeholder="My feed source"
-        />
-      </Field>
-      <Field label="Module">
-        <Choice
-          label="Module"
-          value={moduleId}
-          options={
-            modules.length > 0
-              ? modules.map((m) => ({ value: m.id, label: escapeControl(m.id) }))
-              : [
-                  { value: "http", label: "http" },
-                  { value: "github", label: "github" },
-                  { value: "emerging_threats", label: "emerging_threats" },
-                  { value: "alphamountain_threat_1000", label: "alphamountain_threat_1000" },
-                  { value: "misp", label: "misp" },
-                ]
-          }
-          onChange={(next) => {
-            setModuleId(next);
-            setSource(next === "emerging_threats" ? { config: { suricata_version: "8.0.7" } } : {});
-            setFieldErrors({});
-          }}
-        />
-      </Field>
-      <ProviderSource
-        provider={{ module: moduleId }}
-        draft={source}
-        fieldErrors={fieldErrors}
-        onOpenNested={setNestedReq}
-        onChange={(next) => {
-          const changedKeys = new Set<string>();
-          for (const key of new Set([...Object.keys(source.config ?? {}), ...Object.keys(next.config ?? {})])) {
-            if (source.config?.[key as keyof typeof source.config] !== next.config?.[key as keyof typeof next.config]) {
-              changedKeys.add(`config.${key}`);
-            }
-          }
-          if (source.misp?.types !== next.misp?.types) changedKeys.add("config.types");
-          if (source.proxy !== next.proxy) changedKeys.add("proxy");
-          if (source.trust_store !== next.trust_store) changedKeys.add("trust_store");
-          setSource(next);
-          if (changedKeys.size > 0) clearFieldErrors((k) => changedKeys.has(k));
-        }}
-      />
-      <ProviderTriggerEditor
-        saved={undefined}
-        draft={triggerDraft}
-        queues={queues}
-        onOpenNested={setNestedReq}
-        onChange={(next) => {
-          setTriggerDraft(next);
-          clearFieldErrors((k) => k === "trigger" || k.startsWith("trigger."));
-        }}
-        fieldErrors={fieldErrors}
-        showKindSwitchNotice={false}
-      />
+      {preset.field}
+      {!preset.chosen && (
+        <>
+          <Field label="Name" error={fieldErrors.name}>
+            <input
+              value={name}
+              maxLength={100}
+              onChange={(e) => {
+                setName(e.target.value);
+                clearFieldErrors((k) => k === "name");
+              }}
+              placeholder="My feed source"
+            />
+          </Field>
+          <Field label="Module" help="Where the files come from: a web address, a GitHub repository, a MISP server or one of the built-in sources.">
+            <Choice
+              label="Module"
+              value={moduleId}
+              options={
+                modules.length > 0
+                  ? modules.map((m) => ({ value: m.id, label: escapeControl(m.id) }))
+                  : [
+                      { value: "http", label: "http" },
+                      { value: "github", label: "github" },
+                      { value: "emerging_threats", label: "emerging_threats" },
+                      { value: "alphamountain_threat_1000", label: "alphamountain_threat_1000" },
+                      { value: "misp", label: "misp" },
+                    ]
+              }
+              onChange={(next) => {
+                setModuleId(next);
+                setSource(next === "emerging_threats" ? { config: { suricata_version: "8.0.7" } } : {});
+                setFieldErrors({});
+              }}
+            />
+          </Field>
+          <ProviderSource
+            provider={{ module: moduleId }}
+            draft={source}
+            fieldErrors={fieldErrors}
+            onOpenNested={setNestedReq}
+            onChange={(next) => {
+              const changedKeys = new Set<string>();
+              for (const key of new Set([...Object.keys(source.config ?? {}), ...Object.keys(next.config ?? {})])) {
+                if (source.config?.[key as keyof typeof source.config] !== next.config?.[key as keyof typeof next.config]) {
+                  changedKeys.add(`config.${key}`);
+                }
+              }
+              if (source.misp?.types !== next.misp?.types) changedKeys.add("config.types");
+              if (source.proxy !== next.proxy) changedKeys.add("proxy");
+              if (source.trust_store !== next.trust_store) changedKeys.add("trust_store");
+              setSource(next);
+              if (changedKeys.size > 0) clearFieldErrors((k) => changedKeys.has(k));
+            }}
+          />
+          <ProviderTriggerEditor
+            saved={undefined}
+            draft={triggerDraft}
+            queues={queues}
+            onOpenNested={setNestedReq}
+            onChange={(next) => {
+              setTriggerDraft(next);
+              clearFieldErrors((k) => k === "trigger" || k.startsWith("trigger."));
+            }}
+            fieldErrors={fieldErrors}
+            showKindSwitchNotice={false}
+          />
+        </>
+      )}
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </PanelAction>
   );
@@ -981,13 +999,15 @@ export function LiveProvidersPage({
               },
             ]}
           />
-          <InstallPresetPanel
-            onInstalled={(outcome) => {
-              setPresetOutcome(outcome);
-              notify(presetInstallToastMessage(outcome));
-            }}
-          />
-          {!datasetReplaced && <CreateProviderPanel go={go} />}
+          {!datasetReplaced && (
+            <CreateProviderPanel
+              go={go}
+              onInstalled={(outcome) => {
+                setPresetOutcome(outcome);
+                notify(presetInstallToastMessage(outcome));
+              }}
+            />
+          )}
         </>
       }
       notes={
@@ -1385,22 +1405,6 @@ function ProviderOverviewTab({
         </Note>
       )}
 
-      <Section title="Status">
-        <FactList
-          rows={[
-            { label: "Schedule", value: triggerSummary(provider) },
-            { label: "Next check", value: formatStatusTimestamp(status, status?.next_check, readState) },
-            { label: "Last check", value: formatStatusRelative(status, status?.last_check, readState) },
-            { label: "Feeds", value: feedCount },
-            ...(pendingReview.length > 0 ? [{ label: "Pending review", value: fmt(pendingReview.length) }] : []),
-            ...(skippedCount > 0 ? [{ label: "Skipped files", value: fmt(skippedCount) }] : []),
-            { label: "24h failures", value: status ? fmt(status.failures_24h) : missingStatusText },
-          ]}
-        />
-      </Section>
-
-      {status?.sqs && <ProviderSqsSection sqs={status.sqs} queues={queues} go={go} />}
-
       <QuickActions>
         {provider.enabled === false ? (
           <UnavailableAction reason="Enable this provider in Settings to check it.">
@@ -1425,6 +1429,22 @@ function ProviderOverviewTab({
           </ActionHint>
         )}
       </QuickActions>
+
+      <Section title="Status">
+        <FactList
+          rows={[
+            { label: "Schedule", value: triggerSummary(provider) },
+            { label: "Next check", value: formatStatusTimestamp(status, status?.next_check, readState) },
+            { label: "Last check", value: formatStatusRelative(status, status?.last_check, readState) },
+            { label: "Feeds", value: feedCount },
+            ...(pendingReview.length > 0 ? [{ label: "Pending review", value: fmt(pendingReview.length) }] : []),
+            ...(skippedCount > 0 ? [{ label: "Skipped files", value: fmt(skippedCount) }] : []),
+            { label: "24h failures", value: status ? fmt(status.failures_24h) : missingStatusText },
+          ]}
+        />
+      </Section>
+
+      {status?.sqs && <ProviderSqsSection sqs={status.sqs} queues={queues} go={go} />}
 
       <Section title="Feeds from this provider">
         {feedsQuery.isPending && <Loading>Loading feeds from this provider…</Loading>}
@@ -1838,7 +1858,7 @@ function ProviderFileActions({
             </div>
           ))}
         {offers("domains_as") && (
-          <Field label="Domain matching">
+          <Field label="Domain matching" help={FIELD_HELP.domainsAs}>
             <Choice
               label="Domain matching for new feeds"
               value={formatChoices.domains_as ?? ""}
@@ -1851,7 +1871,7 @@ function ProviderFileActions({
           </Field>
         )}
         {offers("bare_ips") && (
-          <Field label="Lines with only an address">
+          <Field label="Lines with only an address" help="What a line with only an address or a range does: block connections to it, or nothing.">
             <Choice
               label="Lines with only an address in new feeds"
               value={formatChoices.bare_ips ?? ""}
@@ -2706,8 +2726,8 @@ interface ProviderSettingsDraft {
   enabled?: boolean;
   trigger?: TriggerDraft;
   detached?: boolean;
-  /** The pattern of the files that become feeds on their own; empty for none. */
-  pattern?: string;
+  /** The patterns of the files that become feeds on their own, one on each line. */
+  patterns?: string;
 }
 
 interface ProviderSettingsState {
@@ -2743,13 +2763,27 @@ function filePatterns(provider: FeedProviderDef) {
   return (provider.files ?? []).filter((f) => hasUnescapedStar(f.match));
 }
 
-/** Puts `pattern` in place of the provider's one pattern, which keeps what it sets for new feeds. */
-function withFilePattern(provider: FeedProviderDef, pattern: string): FeedProviderDef["files"] {
-  const files = provider.files ?? [];
-  const saved = filePatterns(provider)[0];
-  if (!pattern) return files.filter((f) => f !== saved);
-  if (saved) return files.map((f) => (f === saved ? { ...f, match: pattern } : f));
-  return [...files, { match: pattern }];
+/** The patterns in the text field, one on each line. */
+function patternLines(text: string): string[] {
+  return [...new Set(text.split("\n").map((line) => line.trim()).filter(Boolean))];
+}
+
+const patternText = (provider: FeedProviderDef) => filePatterns(provider).map((f) => f.match).join("\n");
+
+/**
+ * The provider's `files` with these patterns. A pattern keeps what it sets for new feeds, also when it was edited:
+ * then it stands on the same line as before.
+ */
+function withFilePatterns(provider: FeedProviderDef, patterns: readonly string[]): NonNullable<FeedProviderDef["files"]> {
+  const saved = filePatterns(provider);
+  const left = saved.filter((f) => !patterns.includes(f.match));
+  const next = patterns.map((match, i) => {
+    const same = saved.find((f) => f.match === match);
+    if (same) return same;
+    const edited = saved[i];
+    return edited && left.includes(edited) ? { ...edited, match } : { match };
+  });
+  return [...(provider.files ?? []).filter((f) => !saved.includes(f)), ...next];
 }
 
 function isProviderDraftDirty(
@@ -2761,7 +2795,7 @@ function isProviderDraftDirty(
     Boolean(draft.detached) ||
     (draft.name !== undefined && draft.name.trim() !== (provider.name ?? "").trim()) ||
     (draft.enabled !== undefined && draft.enabled !== (provider.enabled !== false)) ||
-    (draft.pattern !== undefined && draft.pattern.trim() !== (filePatterns(provider)[0]?.match ?? "")) ||
+    (draft.patterns !== undefined && patternLines(draft.patterns).join("\n") !== patternText(provider)) ||
     isTriggerDraftDirty(provider.trigger, draft.trigger, triggerInherited) ||
     isSourceDraftDirty(draft.source)
   );
@@ -2862,7 +2896,7 @@ function buildProviderSaveBody(opts: {
   const mine = applySource(saveTarget, sourceForApply);
   if (draft.name !== undefined) mine.name = draft.name.trim();
   if (draft.enabled !== undefined) mine.enabled = draft.enabled;
-  if (draft.pattern !== undefined) mine.files = withFilePattern(activeProvider, draft.pattern.trim());
+  if (draft.patterns !== undefined) mine.files = withFilePatterns(activeProvider, patternLines(draft.patterns));
   if (draft.trigger?.resetToDefault && !draft.detached) {
     delete mine.trigger;
   } else if (triggerDirty && !(draft.detached && draft.trigger?.resetToDefault)) {
@@ -2874,64 +2908,54 @@ function buildProviderSaveBody(opts: {
 function AutomaticFeedsSection({
   provider,
   listsFiles,
-  pattern,
+  patterns,
   error,
   onChange,
 }: Readonly<{
   provider: FeedProviderDef;
   /** Undefined until the provider’s status is known. */
   listsFiles: boolean | undefined;
-  pattern: string | undefined;
+  patterns: string | undefined;
   error: string | undefined;
   onChange: (next: string) => void;
 }>) {
-  const saved = filePatterns(provider);
-  const only = saved[0];
-  const template = only && describeFileTemplate(only);
-  const value = pattern ?? only?.match ?? "";
+  const value = patterns ?? patternText(provider);
+  const next = withFilePatterns(provider, patternLines(value)).filter((f) => hasUnescapedStar(f.match));
+  const templates = next.flatMap((entry) => {
+    const sets = describeFileTemplate(entry);
+    return sets ? [{ match: entry.match, sets }] : [];
+  });
+  const lost = filePatterns(provider).filter((f) => describeFileTemplate(f)).length - templates.length;
   return (
     <Section title="Add feeds automatically">
       {listsFiles === false && (
         <Note severity="warning">
-          <p>This provider now serves a single file, so nothing is added. Clear the pattern to remove it.</p>
+          <p>This provider now serves a single file, so nothing is added. Clear the patterns to remove them.</p>
         </Note>
       )}
-      {saved.length > 1 ? (
-        <>
-          <p>Files that match one of these patterns become feeds, now and when new files appear.</p>
-          <ul>
-            {saved.map((entry) => {
-              const sets = describeFileTemplate(entry);
-              return (
-                <li key={entry.match}>
-                  <code>{escapeControl(entry.match)}</code>
-                  {sets ? ` — ${sets}` : ""}
-                </li>
-              );
-            })}
-          </ul>
-        </>
-      ) : (
-        <>
-          <Field
-            label="Files to add"
-            help="Every file whose path matches becomes a feed, now and when new files appear, up to the limit per provider. New feeds are in no bundle, so they block nothing until you add them to one. * matches within a folder and ** across folders. Changing the pattern keeps the feeds you have."
-            error={error}
-          >
-            <SettingInput
-              aria-label="Files to add"
-              value={value}
-              placeholder="None, for example lists/*.txt"
-              onChange={(e) => onChange(e.target.value)}
-            />
-          </Field>
-          {template && value.trim() !== "" && <p className="under">New feeds start with {template}.</p>}
-          {template && value.trim() === "" && (
-            <Note severity="warning" title="Clearing removes saved template">
-              <p>New feeds started with {template}. Your current feeds stay as they are.</p>
-            </Note>
-          )}
-        </>
+      <Field
+        label="Files to add"
+        help="One pattern on each line. Every file whose path matches one of them becomes a feed, now and when new files appear, up to the limit per provider. * matches within a folder and ** across folders: lists/*.txt takes the text files in lists, and **/*.txt those in every folder. New feeds are in no bundle, so they block nothing until you add them to one. Changing a pattern keeps the feeds you have."
+        error={error}
+      >
+        <textarea
+          aria-label="Files to add"
+          rows={Math.max(2, Math.min(8, value.split("\n").length + 1))}
+          spellCheck={false}
+          value={value}
+          placeholder={"None, for example:\nlists/*.txt"}
+          onChange={(e) => onChange(e.target.value)}
+        />
+      </Field>
+      {templates.map(({ match, sets }) => (
+        <p className="under" key={match}>
+          New feeds{next.length > 1 && <> of <code>{escapeControl(match)}</code></>} start with {sets}.
+        </p>
+      ))}
+      {lost > 0 && (
+        <Note severity="warning" title="Removes what new feeds start with">
+          <p>A pattern you removed also said how its new feeds start. Your current feeds stay as they are.</p>
+        </Note>
       )}
     </Section>
   );
@@ -3138,8 +3162,8 @@ function ProviderSettingsForm({
         proxiesConfirmed,
       }),
       ...(triggerDirty ? validateTriggerDraft(activeProvider.trigger, draft.trigger) : {}),
-      ...(draft.pattern?.trim() && !hasUnescapedStar(draft.pattern)
-        ? { files: "Use * for the part that varies, for example lists/*.txt. To add one file, select it under Files." }
+      ...(patternLines(draft.patterns ?? "").some((line) => !hasUnescapedStar(line))
+        ? { files: "Use * in every pattern for the part that varies, for example lists/*.txt. To add one file, select it under Files." }
         : {}),
     };
     if (Object.keys(validationErrors).length > 0) {
@@ -3169,7 +3193,7 @@ function ProviderSettingsForm({
         compose: () => composeProviderSettingsSave(provider.id, base, mine, reviewed),
       });
       if (sourceEdited) onSourceEdited(sourceConfigChanged);
-      if (draft.pattern !== undefined) invalidateProviders(qc);
+      if (draft.patterns !== undefined) invalidateProviders(qc);
       resetForm();
       notify("Provider saved");
     } catch (e) {
@@ -3249,9 +3273,9 @@ function ProviderSettingsForm({
           <AutomaticFeedsSection
             provider={activeProvider}
             listsFiles={listsFiles}
-            pattern={draft.pattern}
+            patterns={draft.patterns}
             error={Object.entries(serverErrors).find(([field]) => field.startsWith("files"))?.[1]}
-            onChange={(pattern) => updateDraft((d) => ({ ...d, pattern }))}
+            onChange={(patterns) => updateDraft((d) => ({ ...d, patterns }))}
           />
         )}
       </InlineEdit>

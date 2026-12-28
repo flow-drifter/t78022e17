@@ -47,7 +47,7 @@ fn a_new_edge_gets_an_id_and_keeps_its_creation_time() {
     let mut m = Model::default();
     let key = "a".repeat(64);
     let id = saved::<edge::Edge>(&mut m, json!({"name": "e", "key": key}), None).unwrap();
-    assert!(id.starts_with("e-"), "{id}");
+    assert!(id.starts_with("gw-"), "{id}");
     let created = m.edges[&id].created_at.clone();
     assert!(created.is_some());
     saved::<edge::Edge>(&mut m, json!({"name": "renamed", "key": key}), Some(&id)).unwrap();

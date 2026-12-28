@@ -4317,6 +4317,10 @@ export type FeedFile = {
      * The file; bytes that aren't UTF-8 read as U+FFFD.
      */
     content: string;
+    /**
+     * The comment lines that hold a rule: without the comment marker they would be in use.
+     */
+    disabled_lines: Array<number>;
     saved_at: string;
     size: number;
     /**

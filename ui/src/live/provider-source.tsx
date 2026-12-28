@@ -7,6 +7,7 @@ import { LITERAL_HEADERS, schemedReference, schemedSecretOf } from "@/lib/secret
 import { ARCHIVE_FORMATS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { Choice, InheritedField, MultiChoice, Note, Toggle, type Dependency } from "../../console/primitives";
+import { FIELD_HELP } from "./field-help";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { asRecord, asString, generateRuleUuidHex, omitKey } from "./helpers";
@@ -459,6 +460,7 @@ function MispFiltersSection({
   const toIdsControl = (
     <Toggle
       label="IDS-flagged attributes only"
+      help="Takes only what MISP marks as good for detection (to_ids). Others are often context, not something to block."
       value={toIds.current}
       onChange={(v) => patchMisp({ ...draft.misp, to_ids_only: v }, "to_ids_only")}
     />
@@ -467,6 +469,7 @@ function MispFiltersSection({
   const publishedControl = (
     <Toggle
       label="Published events only"
+      help="Leaves out events that are still being worked on in MISP."
       value={published.current}
       onChange={(v) => patchMisp({ ...draft.misp, published_only: v }, "published_only")}
     />
@@ -617,7 +620,7 @@ function ProviderHeadersSection({
           </button>
         </div>
       )}
-      <Field label="Authorization header secret (optional)">
+      <Field label="Authorization header secret (optional)" help="The secret sent in the Authorization header, for a source that asks for a sign-in. The scheme, such as Bearer, goes before it.">
         <CredentialSelect
           label="Credential secret"
           schemeLabel="Authorization scheme"
@@ -693,7 +696,7 @@ function ProviderRouteSection({
           onRetry={() => void proxiesQuery.refetch()}
         />
       )}
-      <Field label="Proxy" error={fieldErrors.proxy ?? proxyProblem ?? undefined}>
+      <Field label="Proxy" error={fieldErrors.proxy ?? proxyProblem ?? undefined} help={FIELD_HELP.proxy}>
         <Choice
           label="Proxy"
           value={proxy}
@@ -703,7 +706,7 @@ function ProviderRouteSection({
           onChange={(v) => onChangeRoute("proxy", v)}
         />
       </Field>
-      <Field label="Trust store">
+      <Field label="Trust store" help={FIELD_HELP.trustStore}>
         <Choice
           label="Trust store"
           value={trust}

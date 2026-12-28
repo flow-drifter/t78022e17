@@ -195,7 +195,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
 
     view = null;
     renderLive("/unifi/e1");
-    await screen.findByRole("heading", { name: "Operational details" });
+    await screen.findByText("Operational details");
     expect(screen.queryByRole("heading", { name: "Names of connections" })).not.toBeInTheDocument();
   });
 
@@ -580,17 +580,19 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     mockApi(makeGatewayRoutes({ status: () => status, alerts: () => [apGuardAlert] }));
 
     const view = renderLive("/unifi/e1");
-    await screen.findByRole("heading", { name: "Diagnostics" });
-    const guardHeading = screen.getByRole("heading", { name: "Picket Guard" });
-    const guardSection = guardHeading.closest("section");
+    await screen.findByText("Operational details");
+    const guardSection = screen.getByText("Picket Guard").closest("details");
     expect(guardSection).not.toBeNull();
+    // What is wrong is open, and what is well is closed.
+    expect(screen.getByText("AP guard").closest("details")).toHaveAttribute("open");
+    expect(screen.getByText("1 of 2 deployed")).toBeInTheDocument();
+    expect(screen.getByText("External health checks").closest("details")).not.toHaveAttribute("open");
     // AP Guard alert must NOT be linked as the gateway's own Guard alert; it remains in Recorded open alerts.
     expect(within(guardSection as HTMLElement).queryByRole("link", { name: /Open alert/i })).toBeNull();
     expect(await screen.findByText("Recorded open alerts (1)")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /picket-unifi-guard-ap-020000000011/i })).toHaveAttribute("href", "/alerts/211");
     // No duplicate "Guard health" section for picket-unifi-guard; independent checks are separate.
     expect(screen.queryByRole("heading", { name: "Guard health" })).toBeNull();
-    expect(screen.getByRole("heading", { name: "External health checks" })).toBeInTheDocument();
     expect(screen.getByText("custom-bgp-check")).toBeInTheDocument();
     expect(screen.getByText(/peer established/)).toBeInTheDocument();
     // Repaired state styling matches across list table and inspector (amber, non-attention).

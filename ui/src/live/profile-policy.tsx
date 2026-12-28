@@ -936,7 +936,7 @@ function TemporaryAllowsPolicyField({
       <Toggle inline label="Temporary allows" value={allowPolicy.enabled} onChange={onToggle} />
       {allowPolicy.enabled && (
         <>
-          <Field label="Longest allow">
+          <Field label="Longest allow" help="The longest time a device can ask for. Temporary allows end by themselves.">
             <Choice
               label="Longest allow"
               value={String(allowPolicy.maxDurationS)}

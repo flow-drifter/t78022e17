@@ -144,7 +144,7 @@ export function manualCore(feed = "manual-block", opts: { enabled?: boolean; con
         body: () => {
           st.fileReads++;
           const comment_lines = st.content.split("\n").flatMap((line, i) => (/^(?:!|#(?!#)|\/\/ )/.test(line.trim()) ? [i + 1] : []));
-          return { version: st.version, content: st.content, saved_at: st.savedAt, size: st.content.length, comment_lines };
+          return { version: st.version, content: st.content, saved_at: st.savedAt, size: st.content.length, comment_lines, disabled_lines: comment_lines.filter((n) => /^(?:!|#|\/\/)\s*\S+$/.test(st.content.split("\n")[n - 1]?.trim() ?? "")) };
         },
       },
       {

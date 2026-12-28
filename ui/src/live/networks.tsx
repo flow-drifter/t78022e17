@@ -1452,7 +1452,7 @@ function NetworkPolicyEditor({
         submit={needsReconfirm ? "Save and confirm policy" : "Save policy"}
       >
         <fieldset disabled={!canFullEdit}>
-          <Field label="Destination firewall">
+          <Field label="Destination firewall" help="Lets devices reach only addresses that a DNS answer gave them. Monitor counts what would be blocked. Enforce relies on UniFi blocking the network, and opens the allowed addresses.">
             <Choice
               label="Destination firewall"
               value={destination}
@@ -1466,6 +1466,7 @@ function NetworkPolicyEditor({
             <>
               <Toggle
                 label="Admit entries from DNS answers"
+                help="Each allowed DNS answer opens its addresses for as long as the answer is valid."
                 value={addEntries}
                 onChange={(next) => patchDraft({ add_entries: next })}
               />
@@ -1489,13 +1490,14 @@ function NetworkPolicyEditor({
                     <>
                       <Toggle
                         label="Confirm before answering (Enforce)"
+                        help="Holds the answer until the firewall has opened its addresses, so that the first connection works."
                         value={confirmBeforeAnswer}
                         onChange={(v) => patchDraft({ confirm_before_answer: v })}
                       />
                       {confirmBeforeAnswer ? (
                         <p>Returns SERVFAIL if any address cannot be confirmed, including when the set is full.</p>
                       ) : (
-                        <Field label="When set is full">
+                        <Field label="When set is full" help="What a device gets when the firewall can take no more addresses: the answer although its address stays closed, or SERVFAIL.">
                           <Choice
                             label="When set is full"
                             value={onFull}

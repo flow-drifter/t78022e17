@@ -2,7 +2,8 @@ import { useEffect, type ComponentProps, type FocusEventHandler, type ReactNode,
 import { Dialog } from "@base-ui/react/dialog";
 import { X } from "lucide-react";
 import { useScopedDiscardDialog } from "../../console/drafts";
-import { UnreachableShown, useShellOverlay } from "../../console/overlay-context";
+import { useShellOverlay } from "../../console/overlay-context";
+import { PanelScope } from "../../console/primitives";
 
 /**
  * The full side panel that a form for a new record opens in, over the page or panel it was started from.
@@ -26,7 +27,7 @@ export function CreatePanelPopup({
   children: ReactNode;
 }>) {
   return (
-    <UnreachableShown.Provider value={false}>
+    <PanelScope>
       <Dialog.Popup
         ref={popupRef}
         className="inspector dependency action-panel"
@@ -46,7 +47,7 @@ export function CreatePanelPopup({
           {children}
         </div>
       </Dialog.Popup>
-    </UnreachableShown.Provider>
+    </PanelScope>
   );
 }
 
@@ -63,12 +64,12 @@ export function panelContainer(from?: Element | null): HTMLElement | undefined {
 export function CreatePanel({
   open,
   title,
-  onOpenChange,
+  onClose,
   children,
 }: Readonly<{
   open: boolean;
   title: string;
-  onOpenChange: (open: boolean) => void;
+  onClose: () => void;
   children: (close: () => void) => ReactNode;
 }>) {
   const active = useShellOverlay();
@@ -80,7 +81,7 @@ export function CreatePanel({
 
   function closeNow() {
     beginClose();
-    onOpenChange(false);
+    onClose();
   }
 
   return (
@@ -88,9 +89,7 @@ export function CreatePanel({
       open={open && active}
       disablePointerDismissal
       onOpenChange={(next, details) => {
-        if (!active) return;
-        if (next) onOpenChange(true);
-        else if (!guard(closeNow)) details.cancel();
+        if (active && !next && !guard(closeNow)) details.cancel();
       }}
     >
       <Dialog.Portal keepMounted={open} container={panelContainer()}>

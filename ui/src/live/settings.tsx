@@ -1421,6 +1421,7 @@ function SettingsEditor({
   return (
     <>
       <InlineEdit
+        title="Settings"
         dirty={dirty}
         error={saveError}
         cancel={clearEdits}

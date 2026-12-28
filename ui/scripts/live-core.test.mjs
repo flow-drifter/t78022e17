@@ -1666,7 +1666,7 @@ test("New provider restores only the parent after same-account session expiry wi
     }
   });
 
-  const opener = page.getByRole("button", { name: "New provider" });
+  const opener = page.getByRole("link", { name: "New provider" });
   const parent = page.getByRole("dialog", { name: "New feed provider" });
   const child = page.getByRole("dialog", { name: "New secret" });
   const name = parent.getByLabel("Name", { exact: true });
@@ -1824,10 +1824,11 @@ test("session expiry dismisses open dialogs and preserves drafts, multi-tab repl
   await profilesTab.getByRole("heading", { name: "Profiles" }).waitFor();
   await profilesTab.waitForFunction(() => !document.querySelector(".live-status"));
 
+  await tab1.getByRole("button", { name: "Change password" }).click();
   await tab1.getByLabel("Current password", { exact: true }).fill(pw3);
   await tab1.getByLabel("New password", { exact: true }).fill(pw4);
   await tab1.getByLabel("Confirm new password", { exact: true }).fill(pw4);
-  await tab1.getByRole("button", { name: "Change password" }).click();
+  await tab1.getByRole("dialog").getByRole("button", { name: "Change password" }).click();
   await tab1.getByText("Password changed").waitFor();
 
   // Core closed profilesTab's old-session socket with 4401 while tab1's Set-Cookie committed the replacement session.
@@ -2801,6 +2802,7 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
 async function changePasswordInAdmin(page, adminUrl, currentPassword, nextPassword) {
   await page.goto(adminUrl + "/admin");
   await page.getByRole("heading", { name: "Administration" }).waitFor();
+  await page.getByRole("button", { name: "Change password" }).click();
   await page.getByLabel("Current password", { exact: true }).fill(currentPassword);
   await page.getByLabel("New password", { exact: true }).fill(nextPassword);
   await page.getByLabel("Confirm new password", { exact: true }).fill(nextPassword);
@@ -2810,7 +2812,7 @@ async function changePasswordInAdmin(page, adminUrl, currentPassword, nextPasswo
       pathnameOf(res.url()) === "/api/ui/v1/account/password" &&
       res.status() === 204,
   );
-  await page.getByRole("button", { name: "Change password" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Change password" }).click();
   await changed;
   await page.getByText("Password changed").waitFor();
 }

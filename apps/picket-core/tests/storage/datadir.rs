@@ -548,7 +548,7 @@ fn edges_add_registers_an_edge() {
     ]);
     assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
     let id = stdout(&o).trim().to_string();
-    assert!(id.starts_with("e-"));
+    assert!(id.starts_with("gw-"));
     let c = rusqlite::Connection::open(d.path().join("core.db")).unwrap();
     let (name, key): (String, String) = c
         .query_row("SELECT name, key_sha256 FROM edges WHERE id = ?1", [&id], |r| {
@@ -672,7 +672,7 @@ fn edges_add_is_refused_while_an_accepted_recovery_waits() {
     ]);
     assert_eq!(added.status.code(), Some(0), "{}", stderr(&added));
     let id = stdout(&added).trim().to_string();
-    assert!(id.starts_with("e-"), "{id}");
+    assert!(id.starts_with("gw-"), "{id}");
     let conn = rusqlite::Connection::open(dir.join("core.db")).unwrap();
     let (name, key): (String, String) = conn
         .query_row("SELECT name, key_sha256 FROM edges WHERE id = ?1", [&id], |r| {

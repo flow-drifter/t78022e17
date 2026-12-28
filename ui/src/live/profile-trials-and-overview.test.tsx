@@ -529,7 +529,7 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
 
     const inspector = await screen.findByRole("complementary", { name: "Details" });
     expect(within(inspector).getByRole("link", { name: /Quad9 Encrypted.*Upstream group/ }).getAttribute("href")).toContain("/upstream-groups/grp-quad9");
-    const uses = within(within(inspector).getByRole("heading", { name: "Uses" }).closest("section")!);
+    const uses = within(within(inspector).getByRole("heading", { name: "Related" }).closest("section")!);
     expect(uses.getByRole("link", { name: /School Allow.*Allow bundle/ }).getAttribute("href")).toContain("/bundles/a-school");
     expect(uses.getByRole("link", { name: /Social Block.*Block bundle/ }).getAttribute("href")).toContain("/bundles/b-social");
     expect(uses.getByRole("link", { name: /Gaming Trial.*Trial bundle/ }).getAttribute("href")).toContain("/bundles/b-trial-gen");

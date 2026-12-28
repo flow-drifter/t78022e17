@@ -8581,6 +8581,13 @@
             "description": "The file; bytes that aren't UTF-8 read as U+FFFD.",
             "type": "string"
           },
+          "disabled_lines": {
+            "description": "The comment lines that hold a rule: without the comment marker they would be in use.",
+            "items": {
+              "type": "integer"
+            },
+            "type": "array"
+          },
           "saved_at": {
             "type": "string"
           },
@@ -8597,7 +8604,8 @@
           "saved_at",
           "size",
           "content",
-          "comment_lines"
+          "comment_lines",
+          "disabled_lines"
         ],
         "type": "object"
       },
@@ -34988,7 +34996,7 @@
             "description": "Error"
           }
         },
-        "summary": "A manual feed's file: {version, saved_at, size, content, comment_lines}",
+        "summary": "A manual feed's file: {version, saved_at, size, content, comment_lines, disabled_lines}",
         "tags": [
           "feeds"
         ]

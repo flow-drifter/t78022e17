@@ -14,7 +14,6 @@ import { formatExactDuration, parseCoreDuration } from "@/lib/duration";
 import { formatSeconds } from "@/lib/format";
 import { isDnsLabel } from "@/lib/ids";
 import { isIpAddress, parseAndValidateWebAddresses, validateBindAddress } from "@/lib/ip";
-import { PASSWORD_CONTROL_HINT, hasControlCharacter, validateNewPassword } from "@/lib/password";
 import { offlineCommand, resetListenersCommand } from "@/lib/recovery";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
@@ -42,23 +41,7 @@ import {
   useRecordedRestartGuidance,
   type RestartSettingChange,
 } from "./restart-guidance";
-import {
-  OfflineRecoveryGuidance,
-  reconcilePasswordOutcome,
-  refreshAfterPasswordChange,
-  submitPasswordChange,
-} from "./sign-in";
 import { mapWriteError } from "./write-feedback";
-
-const BLANK_PASSWORD = { current: "", password: "", repeat: "" };
-
-type PasswordFieldKey = keyof typeof BLANK_PASSWORD;
-
-const PASSWORD_FIELDS: readonly [PasswordFieldKey, string, string][] = [
-  ["current", "Current password", "current-password"],
-  ["password", "New password", "new-password"],
-  ["repeat", "Confirm new password", "new-password"],
-];
 
 function exactSessionDurationString(value: string | null | undefined, fallback: string): string {
   const raw = value?.trim();
@@ -67,130 +50,8 @@ function exactSessionDurationString(value: string | null | undefined, fallback: 
   return secs != null && secs > 0 ? formatExactDuration(secs) : raw;
 }
 
-function PasswordFieldRow({
-  fieldKey,
-  label,
-  autoComplete,
-  value,
-  onPasteRejected,
-  onChange,
-}: Readonly<{
-  fieldKey: PasswordFieldKey;
-  label: string;
-  autoComplete: string;
-  value: string;
-  onPasteRejected: () => void;
-  onChange: (value: string) => void;
-}>) {
-  return (
-    <Field label={label}>
-      <input
-        type="password"
-        autoComplete={autoComplete}
-        value={value}
-        onPaste={(e) => {
-          // Password inputs can silently strip line breaks before onChange.
-          if (fieldKey === "current" || !hasControlCharacter(e.clipboardData.getData("text/plain"))) return;
-          e.preventDefault();
-          onPasteRejected();
-        }}
-        onChange={(e) => onChange(e.target.value)}
-      />
-    </Field>
-  );
-}
-
-function PasswordSection() {
-  const qc = useQueryClient();
-  const { account, notify } = useLiveSession();
-  const [fields, setFields] = useState(BLANK_PASSWORD);
-  const [pasteError, setPasteError] = useState("");
-  const [errorTitle, setErrorTitle] = useState("Changes not saved");
-
-  async function applyPasswordChange() {
-    setErrorTitle("Changes not saved");
-    if (!fields.current) throw new Error("Enter the current password.");
-    const problem = validateNewPassword(fields.password);
-    if (problem) throw new Error(problem);
-    if (fields.password !== fields.repeat) throw new Error("The new passwords don't match.");
-    try {
-      const ran = await submitPasswordChange(fields.current, fields.password);
-      if (!ran) return;
-      setFields(BLANK_PASSWORD);
-      setPasteError("");
-      await refreshAfterPasswordChange(qc);
-      notify("Password changed");
-    } catch (e) {
-      const outcome = await reconcilePasswordOutcome(qc, e);
-      setErrorTitle(outcome.title);
-      throw new Error(outcome.message, { cause: e });
-    }
-  }
-
-  return (
-    <section>
-      <h2>
-        <KeyRound size={16} />
-        Admin password
-      </h2>
-      <p>Changing the administrator password ends every other active session and renews this browser's session.</p>
-      <OfflineRecoveryGuidance />
-      {account?.initial_password && (
-        <Note severity="warning" title="Initial password still active">
-          <p>Replace the generated setup password so Core removes the initial-password file.</p>
-        </Note>
-      )}
-      {account?.password_changed_at && (
-        <small>Last changed · {timestamp(account.password_changed_at)}</small>
-      )}
-      <InlineEdit
-        dirty={Object.values(fields).some(Boolean)}
-        cancel={() => {
-          setFields(BLANK_PASSWORD);
-          setPasteError("");
-          setErrorTitle("Changes not saved");
-        }}
-        submitDisabled={Boolean(pasteError)}
-        errorTitle={errorTitle}
-        apply={applyPasswordChange}
-        submit="Change password"
-      >
-        <input
-          type="text"
-          name="username"
-          autoComplete="username"
-          value={account?.user ?? "admin"}
-          readOnly
-          className="sr"
-          tabIndex={-1}
-          aria-hidden="true"
-        />
-        {PASSWORD_FIELDS.map(([key, label, autoComplete]) => (
-          <PasswordFieldRow
-            key={key}
-            fieldKey={key}
-            label={label}
-            autoComplete={autoComplete}
-            value={fields[key]}
-            onPasteRejected={() => setPasteError(key)}
-            onChange={(val) => {
-              if (key === pasteError) setPasteError("");
-              setFields({ ...fields, [key]: val });
-            }}
-          />
-        ))}
-        {pasteError && (
-          <Note severity="warning" title="Password not pasted">
-            <p>{PASSWORD_CONTROL_HINT}</p>
-          </Note>
-        )}
-      </InlineEdit>
-    </section>
-  );
-}
-
-function SessionSection() {
-  const { sessionView, sessionQuery } = useLiveSession();
+function SessionSection({ onChangePassword }: Readonly<{ onChangePassword: (from: HTMLButtonElement) => void }>) {
+  const { sessionView, sessionQuery, account } = useLiveSession();
   let body: ReactNode;
   if (sessionView) {
     body = (
@@ -201,6 +62,9 @@ function SessionSection() {
           { label: "Signed in", value: timestamp(sessionView.created_at) },
           { label: "Maximum end", value: timestamp(sessionView.expires_at) },
           { label: "Idle timeout", value: formatSeconds(sessionView.idle_timeout_s) },
+          ...(account?.password_changed_at
+            ? [{ label: "Password changed", value: timestamp(account.password_changed_at) }]
+            : []),
         ]}
       />
     );
@@ -225,6 +89,16 @@ function SessionSection() {
         Current session
       </h2>
       {body}
+      <div className="row">
+        <button
+          type="button"
+          className="action secondary"
+          aria-label="Change password"
+          onClick={(e) => onChangePassword(e.currentTarget)}
+        >
+          <KeyRound size={15} /> Change password
+        </button>
+      </div>
     </section>
   );
 }
@@ -696,6 +570,7 @@ function SessionLimitsEditor({
         <ReadErrorNote title="Could not refresh settings" error={refreshError} onRetry={onRetryRefresh} />
       )}
       <InlineEdit
+        title="Session limits"
         dirty={dirty}
         error={saveError}
         cancel={clearDraft}
@@ -1578,6 +1453,7 @@ function AccessEditor({ view }: Readonly<{ view: SettingsView }>) {
         reconnectUrl={pendingRestart.reconnectUrl}
       />
       <InlineEdit
+        title="HTTPS and DNS"
         dirty={dirty}
         error={saveError}
         cancel={clearDraft}
@@ -2279,6 +2155,7 @@ function CorePortsEditor({ view }: Readonly<{ view: SettingsView }>) {
       <p>{PORTS_TEXT}</p>
       <CorePortsRestartBanners pendingRestart={pendingRestart} />
       <InlineEdit
+        title="Core ports and binds"
         dirty={dirty}
         error={saveError}
         cancel={clearDraft}
@@ -2432,6 +2309,7 @@ function EdgeDnsPortsEditor({ view }: Readonly<{ view: SettingsView }>) {
       </h2>
       <p>{EDGE_DNS_PORTS_TEXT}</p>
       <InlineEdit
+        title="Gateway DNS ports"
         noValidate
         dirty={changed.length > 0}
         error={editor.saveError}
@@ -2658,12 +2536,14 @@ function IdentitySection({ go }: Readonly<{ go?: Go }>) {
   );
 }
 
-export function LiveAdministration({ go }: Readonly<{ go?: Go }>) {
+export function LiveAdministration({
+  go,
+  onChangePassword,
+}: Readonly<{ go?: Go; onChangePassword: (from: HTMLButtonElement) => void }>) {
   return (
     <div className="live-scroll admin-scroll">
       <div className="browser-integration admin-page administration">
-        <PasswordSection />
-        <SessionSection />
+        <SessionSection onChangePassword={onChangePassword} />
         <SessionLimitsSection />
         <CoreAccessAndPortsSection />
         <IdentitySection go={go} />

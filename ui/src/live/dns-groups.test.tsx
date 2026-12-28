@@ -11,6 +11,7 @@ import type {
   UpstreamGroupDef,
 } from "@/api/types";
 import { makeQueryClient } from "@/lib/query-client";
+import { typeChoice } from "@/test/choices";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { NetStore } from "@/test/net-model";
 import { LiveApp } from "./app";
@@ -808,7 +809,7 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
     ]);
 
     renderLive("/lookup-providers");
-    fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New lookup provider/i }));
     const dialog = await screen.findByRole("dialog");
 
     // 1. DNS lookup picker allows plain UDP groups, disables Core-unreachable groups, and offers inline creation.
@@ -915,7 +916,7 @@ describe("live #1067 upstream provider identity", () => {
     expect(updatedBodies[0]).toMatchObject({ id: "q9-preset", name: "Quad9 Primary", preset: { id: "quad9" } });
 
     // New upstream dialog hides DNS provider for a preset and omits operator.
-    fireEvent.click(screen.getByRole("button", { name: /New upstream/i }));
+    fireEvent.click(screen.getByRole("link", { name: /New upstream/i }));
     const dialog = await screen.findByRole("dialog", { name: "New upstream" });
     await chooseOption("Preset", "Quad9", dialog);
     expect(within(dialog).queryByLabelText("DNS provider")).not.toBeInTheDocument();
@@ -926,7 +927,7 @@ describe("live #1067 upstream provider identity", () => {
     expect(createdBodies[0]).toMatchObject({ preset: { id: "quad9" } });
   });
 
-  it("requires valid custom DNS provider in UpstreamSettingsForm without duplicating the validation error", async () => {
+  it("offers only valid names for a new DNS provider in UpstreamSettingsForm", async () => {
     const { updatedBodies } = mockUpstreamIdentityEnv([
       {
         id: "q9-preset",
@@ -941,24 +942,20 @@ describe("live #1067 upstream provider identity", () => {
 
     // Switching Preset -> Custom preserves the preset's effective operator until edited or cleared.
     await chooseOption("Preset", "Custom (no preset)");
-    const providerInput = await screen.findByLabelText("DNS provider");
-    expect(providerInput).toHaveValue("quad9");
+    const provider = await screen.findByRole("combobox", { name: "DNS provider" });
+    expect(provider).toHaveTextContent("quad9");
 
-    // Blank provider is rejected once (not duplicated as saveError) and sends no PUT.
-    fireEvent.change(providerInput, { target: { value: "" } });
-    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    expect(await screen.findAllByText("Enter a value for DNS provider.")).toHaveLength(1);
-    expect(updatedBodies).toHaveLength(0);
+    // A name that can't be one is not offered.
+    fireEvent.click(provider);
+    const search = screen.getByRole("combobox", { name: "Search DNS providers" });
+    fireEvent.change(search, { target: { value: "bad provider" } });
+    expect(await screen.findByText("No matching DNS providers")).toBeInTheDocument();
+    expect(screen.queryByRole("option")).not.toBeInTheDocument();
 
-    // Invalid characters are rejected once and send no PUT.
-    fireEvent.change(providerInput, { target: { value: "bad provider" } });
-    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    expect(await screen.findAllByText(/Use 1 to 64 letters, digits, dots, underscores or hyphens/i)).toHaveLength(1);
-    expect(updatedBodies).toHaveLength(0);
-
-    // Valid mixed-case provider normalizes to lowercase and saves cleanly.
-    fireEvent.change(providerInput, { target: { value: "Office-DNS" } });
-    expect(providerInput).toHaveValue("office-dns");
+    // A valid mixed-case name normalizes to lowercase and saves cleanly.
+    fireEvent.change(search, { target: { value: "Office-DNS" } });
+    fireEvent.click(await screen.findByRole("option", { name: "+ Add “office-dns”" }));
+    expect(provider).toHaveTextContent("office-dns");
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(updatedBodies).toHaveLength(1));
     expect(updatedBodies[0]).toMatchObject({ id: "q9-preset", preset: null, operator: "office-dns" });
@@ -968,54 +965,36 @@ describe("live #1067 upstream provider identity", () => {
     const { createdBodies } = mockUpstreamIdentityEnv([]);
 
     renderLive("/upstreams");
-    fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New upstream/i }));
     const dialog = await screen.findByRole("dialog", { name: "New upstream" });
 
-    // Hint and help popover explain why identity matters.
-    expect(within(dialog).getByText("Use the same name for servers run by the same provider.")).toBeInTheDocument();
+    // The help explains why identity matters.
     const helpBtn = within(dialog).getByRole("button", { name: "Help for DNS provider" });
     fireEvent.click(helpBtn);
     expect(await screen.findByText(/avoid asking a DNS provider to double-check its own answers/i)).toBeInTheDocument();
     fireEvent.click(helpBtn);
 
-    // Preset -> Custom preserves effective preset operator; clearing it tests custom provider validation.
-    await chooseOption("Preset", "Quad9", dialog);
-    await waitFor(() => expect(within(dialog).getByLabelText<HTMLInputElement>("IP address").value).toBe("9.9.9.9"));
-    await chooseOption("Preset", "Custom (no preset)", dialog);
-    const providerInput = within(dialog).getByLabelText("DNS provider");
-    expect(providerInput).toHaveValue("quad9");
-    fireEvent.change(providerInput, { target: { value: "" } });
-
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Office resolver" } });
     await chooseOption("Protocol", "Plain DNS (UDP)", dialog);
     fireEvent.change(within(dialog).getByLabelText("IP address"), { target: { value: "192.168.1.53" } });
 
-    // Blank and invalid provider names are rejected without POST /upstreams.
+    // A provider is required.
     fireEvent.click(within(dialog).getByRole("button", { name: "Create upstream" }));
     expect(await within(dialog).findAllByText("Enter a value for DNS provider.")).toHaveLength(1);
     expect(createdBodies).toHaveLength(0);
 
-    fireEvent.change(providerInput, { target: { value: "office dns" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Create upstream" }));
-    expect(await within(dialog).findAllByText(/Use 1 to 64 letters, digits, dots, underscores or hyphens/i)).toHaveLength(1);
-    expect(createdBodies).toHaveLength(0);
-
     // Mixed-case existing preset provider matches case-insensitively without offering a duplicate new name.
-    const showProvidersBtn = within(dialog).getByRole("button", { name: "Show DNS providers" });
-    fireEvent.click(showProvidersBtn);
-    fireEvent.change(providerInput, { target: { value: "Cloudflare" } });
-    expect(providerInput).toHaveValue("cloudflare");
+    const provider = within(dialog).getByRole("combobox", { name: "DNS provider" });
+    fireEvent.click(provider);
+    const search = screen.getByRole("combobox", { name: "Search DNS providers" });
+    fireEvent.change(search, { target: { value: "Cloudflare" } });
     expect(await screen.findByRole("option", { name: "cloudflare" })).toBeInTheDocument();
-    expect(screen.queryByRole("option", { name: /as a new name/i })).not.toBeInTheDocument();
+    expect(screen.getAllByRole("option")).toHaveLength(1);
 
     // New mixed-case name normalizes to lowercase and saves cleanly.
-    fireEvent.change(providerInput, { target: { value: "Office-DNS" } });
-    expect(providerInput).toHaveValue("office-dns");
-    const newNameOption = await screen.findByRole("option", { name: "+ Use “office-dns” as a new name" });
-    fireEvent.pointerDown(newNameOption);
-    fireEvent.pointerUp(newNameOption);
-    fireEvent.click(newNameOption);
-    expect(providerInput).toHaveValue("office-dns");
+    fireEvent.change(search, { target: { value: "Office-DNS" } });
+    fireEvent.click(await screen.findByRole("option", { name: "+ Add “office-dns”" }));
+    expect(provider).toHaveTextContent("office-dns");
     fireEvent.click(within(dialog).getByRole("button", { name: "Create upstream" }));
     await waitFor(() => expect(createdBodies).toHaveLength(1));
     expect(createdBodies[0]).toMatchObject({
@@ -1026,15 +1005,12 @@ describe("live #1067 upstream provider identity", () => {
     });
 
     // Reopening New upstream suggests the saved custom name case-insensitively without offering a duplicate.
-    fireEvent.click(screen.getByRole("button", { name: /New upstream/i }));
+    fireEvent.click(screen.getByRole("link", { name: /New upstream/i }));
     const reuseDialog = await screen.findByRole("dialog", { name: "New upstream" });
-    const reuseInput = within(reuseDialog).getByLabelText("DNS provider");
-    const reuseTrigger = within(reuseDialog).getByRole("button", { name: "Show DNS providers" });
-    fireEvent.click(reuseTrigger);
-    fireEvent.change(reuseInput, { target: { value: "OFFICE-DNS" } });
-    expect(reuseInput).toHaveValue("office-dns");
+    fireEvent.click(within(reuseDialog).getByRole("combobox", { name: "DNS provider" }));
+    fireEvent.change(screen.getByRole("combobox", { name: "Search DNS providers" }), { target: { value: "OFFICE-DNS" } });
     expect(await screen.findByRole("option", { name: "office-dns" })).toBeInTheDocument();
-    expect(screen.queryByRole("option", { name: /as a new name/i })).not.toBeInTheDocument();
+    expect(screen.getAllByRole("option")).toHaveLength(1);
   });
 });
 
@@ -1115,12 +1091,12 @@ describe("live upstream port validation (#1510)", () => {
     const { createdBodies, api } = mockUpstreamIdentityEnv([]);
 
     renderLive("/upstreams");
-    fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New upstream/i }));
     const dialog = await screen.findByRole("dialog", { name: "New upstream" });
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Quad9 Secondary" } });
 
     // A custom upstream with a blank or oversized port is refused locally.
-    fireEvent.change(within(dialog).getByLabelText("DNS provider"), { target: { value: "office-dns" } });
+    await typeChoice("DNS provider", "office-dns", dialog);
     fireEvent.change(within(dialog).getByLabelText("IP address"), { target: { value: "192.168.1.53" } });
     for (const value of ["", "70000"]) {
       fireEvent.change(within(dialog).getByLabelText("Port"), { target: { value } });
@@ -1335,7 +1311,7 @@ describe("live #1333 upstreams and upstream groups parity", () => {
     expect(screen.getByLabelText<HTMLInputElement>("IP address").value).toBe("9.9.9.9");
     expect(screen.getByLabelText<HTMLInputElement>("TLS hostname").value).toBe("dns.quad9.net");
     expect(screen.getByLabelText<HTMLInputElement>("DoH path").value).toBe("/dns-query");
-    expect(screen.getByLabelText<HTMLInputElement>("DNS provider").value).toBe("quad9");
+    expect(screen.getByRole("combobox", { name: "DNS provider" })).toHaveTextContent("quad9");
 
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(putBodies).toHaveLength(1));
@@ -1360,7 +1336,7 @@ describe("live #1333 upstreams and upstream groups parity", () => {
 
     // 2. NewUpstreamDialog: select Quad9 DoH, set trust store, detach to Custom, then switch DoH -> UDP -> clears path/tls_host/trust_store and sets port 53.
     navigateLive("/upstreams");
-    fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New upstream/i }));
     const dialog = await screen.findByRole("dialog", { name: "New upstream" });
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Detached LAN" } });
     await chooseOption("Preset", "Quad9", dialog);
@@ -1806,7 +1782,7 @@ describe("live #1333 upstreams and upstream groups parity", () => {
     // 6. UpstreamGroupCreateForm failed dependency load shows Retry and recovers.
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     act(() => navigateLive("/upstream-groups"));
-    fireEvent.click(await screen.findByRole("button", { name: /New upstream group/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New upstream group/i }));
     const groupDialog = await screen.findByRole("dialog", { name: "New upstream group" });
     expect(await within(groupDialog).findByText("Could not load group requirements")).toBeInTheDocument();
     failGroupDeps = false;
@@ -2076,7 +2052,7 @@ describe("resetting a group's stored overrides", () => {
       },
     ]);
     renderLive("/upstream-groups");
-    fireEvent.click(await screen.findByRole("button", { name: /New upstream group/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New upstream group/i }));
     const dialog = await screen.findByRole("dialog", { name: "New upstream group" });
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Home" } });
     await chooseOption("Preset", "Quad9", dialog);

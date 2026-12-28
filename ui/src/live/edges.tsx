@@ -6,7 +6,6 @@ import {
   MonitorSmartphone,
   Plus,
   Router,
-  ScrollText,
   ServerCog,
   X,
 } from "lucide-react";
@@ -95,6 +94,7 @@ import { deepEqual, isPlainObject } from "@/lib/merge";
 import { NEW_GATEWAY_NOTE, NO_CONTROLLER_NOTE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt, deviceKind } from "../../console/art";
+import { StateRow } from "../../console/status-parts";
 import { CopyValue } from "../../console/copy";
 import { hasDraft } from "../../console/drafts";
 import { useShellOverlay } from "../../console/overlay-context";
@@ -131,6 +131,7 @@ import {
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import type { TimeSpan } from "../../console/time-span";
+import { FIELD_HELP } from "./field-help";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { InspectorShell } from "./inspector-shell";
@@ -142,8 +143,8 @@ import { connectedClientsForDevice } from "./client-model";
 import {
   EdgeConditionsAndAlertsSection,
   EdgeDnsFlushControls,
-  EdgeOperationalDetailsSection,
-  EdgeStatusAndRolloutSections,
+  EdgeOperationalDetailsRow,
+  EdgeSoftwareAndConfigurationRows,
 } from "./edge-status-sections";
 import { LiveEdgeActivity, LiveEdgePerformance } from "./edge-telemetry";
 import { EquipmentTemporaryAccessSection } from "./equipment-temp-access";
@@ -802,7 +803,7 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
                 onChange={(e) => setName(e.target.value)}
               />
             </Field>
-            <Field label="Key fingerprint" error={fieldErrors.key}>
+            <Field label="Key fingerprint" error={fieldErrors.key} help="The SHA256 fingerprint of the key the gateway made when it was installed. It must match, so that no other machine can pose as this gateway.">
               <SettingInput
                 aria-label="Key fingerprint"
                 value={key}
@@ -934,13 +935,14 @@ function GuardOverviewSection({
 
   if (summary.confirmedNotInstalled) {
     return (
-      <Section
+      <StateRow
         title="Picket Guard"
-        action={
+        state={
           <State tone={summary.badge.tone} attention={summary.badge.attention}>
             {summary.badge.label}
           </State>
         }
+        open={summary.badge.attention || Boolean(guardAlert)}
       >
         <Note
           severity="warning"
@@ -954,20 +956,21 @@ function GuardOverviewSection({
           <p>Picket Guard installation was confirmed absent on this gateway by an independent local host probe.</p>
           {summary.discrepancyNote && <p>{summary.discrepancyNote}</p>}
         </Note>
-      </Section>
+      </StateRow>
     );
   }
 
   const rows = summary.emptyMessage ? [] : buildConsolidatedGuardRows(summary);
 
   return (
-    <Section
+    <StateRow
       title="Picket Guard"
-      action={
+      state={
         <State tone={summary.badge.tone} attention={summary.badge.attention}>
           {summary.badge.label}
         </State>
       }
+      open={summary.badge.attention || Boolean(guardAlert)}
     >
       {summary.discrepancyNote && (
         <Note severity="warning" title="Installation probe and report differ">
@@ -1002,14 +1005,22 @@ function GuardOverviewSection({
           meta="Alert"
         />
       )}
-    </Section>
+    </StateRow>
   );
 }
 
 function DnsEndpointsSection({ endpoints }: Readonly<{ endpoints: DnsEndpoint[] | undefined }>) {
   if (!endpoints || endpoints.length === 0) return null;
   return (
-    <Section title="DNS endpoints">
+    <StateRow
+      title="DNS endpoints"
+      state={
+        <State tone={endpoints.every((ep) => ep.bound) ? "green" : "amber"}>
+          {endpoints.filter((ep) => ep.bound).length} of {endpoints.length} bound
+        </State>
+      }
+      open={endpoints.some((ep) => !ep.bound)}
+    >
       <FactList
         rows={endpoints.map((ep) => ({
           label: `${ep.proto.toUpperCase()} · ${escapeControl(ep.id)}`,
@@ -1023,7 +1034,7 @@ function DnsEndpointsSection({ endpoints }: Readonly<{ endpoints: DnsEndpoint[] 
           ),
         }))}
       />
-    </Section>
+    </StateRow>
   );
 }
 
@@ -1230,14 +1241,14 @@ function ControllerSummaryUnavailable({
   const statusError = unifiStatusQuery.error;
   if (controllersQuery.isPending || unifiStatusQuery.isPending) {
     return (
-      <Section title="UniFi controller">
+      <StateRow title="UniFi controller" state={<Loading layout="text">Loading UniFi controller status…</Loading>} open={false}>
         <Loading rows={6}>Loading UniFi controller status…</Loading>
-      </Section>
+      </StateRow>
     );
   }
   if (ctlError || statusError) {
     return (
-      <Section title="UniFi controller">
+      <StateRow title="UniFi controller" state={<State tone="amber">Unknown</State>} open>
         {ctlError && (
           <ReadErrorNote
             title="Could not load UniFi controller configuration"
@@ -1254,16 +1265,16 @@ function ControllerSummaryUnavailable({
             onRetry={() => void unifiStatusQuery.refetch()}
           />
         )}
-      </Section>
+      </StateRow>
     );
   }
   return (
-    <Section title="UniFi controller">
+    <StateRow title="UniFi controller" state={<State tone="amber">Not configured</State>} open>
       <p>No UniFi controller configured. Configure one in Settings to sync networks and devices.</p>
       <Note severity="warning">
         <p>{NO_CONTROLLER_NOTE}</p>
       </Note>
-    </Section>
+    </StateRow>
   );
 }
 
@@ -1295,8 +1306,16 @@ function EdgeControllerSummarySection({
   const rows = buildControllerSummaryRows(controller, unifiStatus, unifiStatusQuery.isPending);
   const waiting = unifiStatus?.waiting ?? null;
   const hasStatusData = unifiStatusQuery.data !== undefined;
+  const attention = Boolean(
+    ctlError || statusError || waiting || unifiStatus?.last_read?.error || (unifiStatus && unifiStatus.state !== "active") ||
+      unavailableCapabilities(unifiStatus?.last_complete_read?.capabilities).length > 0,
+  );
   return (
-    <Section title="UniFi controller">
+    <StateRow
+      title="UniFi controller"
+      state={<State tone={attention ? "amber" : "green"}>{attention ? "Attention" : "Connected"}</State>}
+      open={attention}
+    >
       {ctlError && (
         <ReadErrorNote
           title="Showing last loaded UniFi controller configuration"
@@ -1338,7 +1357,7 @@ function EdgeControllerSummarySection({
         </Note>
       )}
       <ControllerReadFeedbackNotes unifiStatus={unifiStatus} controller={controller} go={go} />
-    </Section>
+    </StateRow>
   );
 }
 
@@ -2778,7 +2797,7 @@ function ControllerSettingsForm({
         apply={() => requestSave(false)}
         submit="Save controller"
       >
-        <Field label="Console URL" error={fieldErrors.url}>
+        <Field label="Console URL" error={fieldErrors.url} help="The address of the UniFi console as the gateway reaches it, with https and, if it is not 443, the port.">
           <SettingInput
             aria-label="Console URL"
             value={url}
@@ -2786,7 +2805,7 @@ function ControllerSettingsForm({
             onChange={(e) => patchDraft({ url: e.target.value })}
           />
         </Field>
-        <Field label="API key secret name" error={fieldErrors.api_key_secret}>
+        <Field label="API key secret name" error={fieldErrors.api_key_secret} help="The secret that holds an API key you made for Picket on the UniFi console.">
           <Choice
             label="API key secret name"
             value={secretName}
@@ -2803,7 +2822,7 @@ function ControllerSettingsForm({
             />
           )}
         </Field>
-        <Field label="Trust store">
+        <Field label="Trust store" help={FIELD_HELP.trustStore}>
           <Choice
             label="Trust store"
             value={trustStore}
@@ -3212,8 +3231,13 @@ function apGuardTone(state: string | undefined): string {
 
 function ExternalHealthSection({ entries }: Readonly<{ entries: readonly ExternalHealthEntry[] }>) {
   if (entries.length === 0) return null;
+  const failing = entries.filter((entry) => externalHealthTone(entry.status) !== "green").length;
   return (
-    <Section title="External health checks">
+    <StateRow
+      title="External health checks"
+      state={<State tone={failing ? "amber" : "green"}>{failing ? `${failing} not healthy` : "Healthy"}</State>}
+      open={failing > 0}
+    >
       <FactList
         rows={entries.map((entry): FactRow => {
           const name = entry.name ? escapeControl(entry.name) : "unknown";
@@ -3240,7 +3264,7 @@ function ExternalHealthSection({ entries }: Readonly<{ entries: readonly Externa
           };
         })}
       />
-    </Section>
+    </StateRow>
   );
 }
 
@@ -3249,8 +3273,17 @@ function ApGuardRolloutSection({ status }: Readonly<{ status: EdgeStatusView }>)
     a.localeCompare(b),
   );
   if (apGuards.length === 0) return null;
+  const failing = apGuards.filter(([, result]) => apGuardTone(result.state) !== "green").length;
   return (
-    <Section title="AP guard rollout">
+    <StateRow
+      title="AP guard"
+      state={
+        <State tone={failing ? "amber" : "green"}>
+          {apGuards.length - failing} of {apGuards.length} deployed
+        </State>
+      }
+      open={failing > 0}
+    >
       <FactList
         rows={apGuards.map(([mac, result]): FactRow => {
           const stateWord = result.state ? escapeControl(result.state) : "unknown";
@@ -3269,7 +3302,7 @@ function ApGuardRolloutSection({ status }: Readonly<{ status: EdgeStatusView }>)
           };
         })}
       />
-    </Section>
+    </StateRow>
   );
 }
 
@@ -3386,17 +3419,13 @@ function DeviceProtectionSection({
     ...(isGateway ? [{ label: "Scope", value: GATEWAY_OWN_TRAFFIC_SCOPE }] : []),
   ];
 
-  return (
-    <Section
-      title="Protection"
-      action={
-        assignmentPending ? (
-          <Loading layout="text">Checking assignment…</Loading>
-        ) : (
-          <State tone={summary.statusTone}>{summary.statusLabel}</State>
-        )
-      }
-    >
+  const state = assignmentPending ? (
+    <Loading layout="text">Checking assignment…</Loading>
+  ) : (
+    <State tone={summary.statusTone}>{summary.statusLabel}</State>
+  );
+  const body = (
+    <>
       {Boolean(statusError) && onRetryStatus && (
         <ReadErrorNote
           title={
@@ -3417,7 +3446,17 @@ function DeviceProtectionSection({
       ))}
       <FactList rows={rows} />
       {isGateway && <p>{GATEWAY_OWN_TRAFFIC_NOTE}</p>}
-    </Section>
+    </>
+  );
+  if (!isGateway) return <Section title="Protection" action={state}>{body}</Section>;
+  return (
+    <StateRow
+      title="Protection of its own traffic"
+      state={state}
+      open={!assignmentPending && (summary.warnings.length > 0 || Boolean(statusError))}
+    >
+      {body}
+    </StateRow>
   );
 }
 
@@ -3461,79 +3500,80 @@ function EdgeOverviewBody({
 
   return (
     <>
-      <EdgeStatusAndRolloutSections
-        edgeId={edgeId}
-        online={online}
-        hasReported={hasReported}
-        status={status}
-        openAlerts={openAlerts}
-        go={go}
-      />
-
-      <GuardOverviewSection
-        edgeId={edgeId}
-        online={online}
-        guard={status.guard}
-        guardExternal={guardExternal}
-        go={go}
-      />
-      <ExternalHealthSection entries={otherExternal} />
-      <ApGuardRolloutSection status={status} />
-      <DnsEndpointsSection endpoints={status.dns_endpoints} />
-      {!hasReported && <CoreEnrolmentSection awaitingFirstReport go={go} />}
-      <EdgeControllerSummarySection
-        unifiStatus={unifiStatus}
-        controller={controller}
-        controllersQuery={controllersQuery}
-        unifiStatusQuery={unifiStatusQuery}
-        profiles={profiles}
-        go={go}
-      />
-      {devicesPending && (
-        <>
-          <Section title="Protection">
-            <FactList rows={loadingFacts(["Adoption", "Default profile", "Named DoH / DoT profiles"])} />
-            <p>{GATEWAY_OWN_TRAFFIC_NOTE}</p>
-          </Section>
-          <Section title="Connected clients">
-            <Loading>Loading connected clients…</Loading>
-          </Section>
-        </>
-      )}
-      {gatewayDevice && (
-        <DeviceProtectionSection
-          device={gatewayDevice}
-          profiles={profiles}
-          edgeUnifi={unifiStatus}
-          edgeOnline={edgeOnline}
-          statusLoading={unifiStatusQuery.isPending}
-          statusError={unifiStatusQuery.error}
-          statusRetrying={unifiStatusQuery.isFetching}
-          onRetryStatus={() => void unifiStatusQuery.refetch()}
-          isGateway
-        />
-      )}
-      {gatewayDevice && <ConnectedClientsSection device={gatewayDevice} go={go} />}
-      <UnifiWriteHistorySection
-        writes={gatewayWrites}
-        allWrites={allEdgeWrites}
-        edgeUnifi={unifiStatus}
-        edgeOnline={edgeOnline}
-        profiles={profiles}
-      />
-      <LiveReferences kind="edge" id={edgeId} go={go} showUsedBy={false} />
-
       <EdgeConditionsAndAlertsSection
         edgeId={edgeId}
         status={status}
         openAlerts={openAlerts}
         go={go}
       />
-
-      <ConnectionNamesSection online={online} status={status} />
-
-      <EdgeOperationalDetailsSection online={online} hasReported={hasReported} status={status} />
-
+      {!hasReported && <CoreEnrolmentSection awaitingFirstReport go={go} />}
+      <EdgeDnsFlushControls edgeId={edgeId} displayName={displayName} online={online} status={status} />
+      <Section
+        title="Status"
+        action={
+          <HeaderLink
+            label="View logs"
+            link={go.link("diagnostics", online ? diagEdgeRouteId(edgeId) : "core", online ? "" : edgeId)}
+          />
+        }
+      >
+        <FactList rows={[{ label: "Gateway ID", value: <CopyValue label="Copy gateway ID" value={edgeId} /> }]} />
+        <EdgeSoftwareAndConfigurationRows
+          edgeId={edgeId}
+          online={online}
+          hasReported={hasReported}
+          status={status}
+          openAlerts={openAlerts}
+          go={go}
+        />
+        <GuardOverviewSection
+          edgeId={edgeId}
+          online={online}
+          guard={status.guard}
+          guardExternal={guardExternal}
+          go={go}
+        />
+        <ExternalHealthSection entries={otherExternal} />
+        <ApGuardRolloutSection status={status} />
+        <DnsEndpointsSection endpoints={status.dns_endpoints} />
+        <EdgeControllerSummarySection
+          unifiStatus={unifiStatus}
+          controller={controller}
+          controllersQuery={controllersQuery}
+          unifiStatusQuery={unifiStatusQuery}
+          profiles={profiles}
+          go={go}
+        />
+        {devicesPending && (
+          <StateRow
+            title="Protection of its own traffic"
+            state={<Loading layout="text">Checking assignment…</Loading>}
+            open={false}
+          >
+            {null}
+          </StateRow>
+        )}
+        {gatewayDevice && (
+          <DeviceProtectionSection
+            device={gatewayDevice}
+            profiles={profiles}
+            edgeUnifi={unifiStatus}
+            edgeOnline={edgeOnline}
+            statusLoading={unifiStatusQuery.isPending}
+            statusError={unifiStatusQuery.error}
+            statusRetrying={unifiStatusQuery.isFetching}
+            onRetryStatus={() => void unifiStatusQuery.refetch()}
+            isGateway
+          />
+        )}
+        <EdgeOperationalDetailsRow online={online} hasReported={hasReported} status={status} />
+      </Section>
+      {devicesPending && (
+        <Section title="Connected clients">
+          <Loading>Loading connected clients…</Loading>
+        </Section>
+      )}
+      {gatewayDevice && <ConnectedClientsSection device={gatewayDevice} go={go} />}
       <EquipmentTemporaryAccessSection
         edgeId={edgeId}
         gatewayLabel={displayName}
@@ -3541,20 +3581,15 @@ function EdgeOverviewBody({
         hideWhenEmpty
         go={go}
       />
-
-      <Section title="Diagnostics">
-        <LinkRow
-          go={go}
-          page="diagnostics"
-          id={online ? diagEdgeRouteId(edgeId) : "core"}
-          search={online ? "" : edgeId}
-          label={online ? "Open gateway logs" : "Search Core logs for this gateway"}
-          meta="Diagnostics"
-          icon={<ScrollText size={16} />}
-        />
-      </Section>
-
-      <EdgeDnsFlushControls edgeId={edgeId} displayName={displayName} online={online} status={status} />
+      <LiveReferences kind="edge" id={edgeId} go={go} showUsedBy={false} />
+      <ConnectionNamesSection online={online} status={status} />
+      <UnifiWriteHistorySection
+        writes={gatewayWrites}
+        allWrites={allEdgeWrites}
+        edgeUnifi={unifiStatus}
+        edgeOnline={edgeOnline}
+        profiles={profiles}
+      />
     </>
   );
 }
@@ -3707,15 +3742,6 @@ function useSyncMissingEdge(
   }, [edgeId, edge, confirmedMissing, edgesQuery, statusQuery, resolvedQuery]);
 }
 
-const STATUS_FACTS = [
-  "Running release",
-  "Offered release",
-  "Core serves config",
-  "Gateway active config",
-  "Activation",
-  "Last software update",
-];
-
 function EdgeInspectorOverviewTab({
   edgeId,
   displayName,
@@ -3815,15 +3841,12 @@ function EdgeInspectorOverviewTab({
       {statusQuery.isPending && !status && (
         <>
           <Section title="Status">
-            <FactList
-              rows={[{ label: "Gateway ID", value: <CopyValue label="Copy gateway ID" value={edgeId} /> }, ...loadingFacts(STATUS_FACTS)]}
-            />
-          </Section>
-          <Section title="Configuration & rollout">
-            <Loading>Loading gateway configuration…</Loading>
-          </Section>
-          <Section title="Picket Guard">
-            <FactList rows={loadingFacts(["Installation check", "Mode", "Version", "Last self-test", "Repairs"])} />
+            <FactList rows={[{ label: "Gateway ID", value: <CopyValue label="Copy gateway ID" value={edgeId} /> }]} />
+            {["Software", "Configuration", "Picket Guard", "DNS endpoints", "UniFi controller"].map((title) => (
+              <StateRow key={title} title={title} state={<Loading layout="text">Loading {title}…</Loading>} open={false}>
+                {null}
+              </StateRow>
+            ))}
           </Section>
         </>
       )}

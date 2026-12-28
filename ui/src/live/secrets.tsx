@@ -729,7 +729,7 @@ function SecretOverviewTab({
       )}
 
       {refsNotFound ? (
-        <Section title="Used by">
+        <Section title="Related">
           <p className="muted">Not referenced by any configured resource yet.</p>
         </Section>
       ) : (

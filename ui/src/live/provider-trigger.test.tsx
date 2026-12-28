@@ -151,7 +151,7 @@ describe("provider trigger live editor (#1278)", () => {
     expect(cronInput).toHaveValue("17 */6 * * *");
     expect(screen.getByLabelText("Jitter")).toHaveValue("5m");
     expect(screen.getByLabelText("Minimum interval")).toHaveValue("15m");
-    expect(screen.getByRole("status", { name: "Schedule preview (UTC)" })).toHaveTextContent(/Next .* UTC/);
+    expect(screen.getByRole("status", { name: "Next runs (UTC)" })).toHaveTextContent(/Next .* UTC/);
 
     // A schedule that never runs flags inline and isn't sent.
     fireEvent.change(cronInput, { target: { value: "0 0 30 2 *" } });
@@ -162,7 +162,7 @@ describe("provider trigger live editor (#1278)", () => {
 
     // One the preview can't read is Core's to judge: first save rejected -> keeps draft & shows field error.
     fireEvent.change(cronInput, { target: { value: "0 0 * * FRI-SUN" } });
-    expect(screen.getByRole("status", { name: "Schedule preview (UTC)" })).toHaveTextContent(/No preview/);
+    expect(screen.getByRole("status", { name: "Next runs (UTC)" })).toHaveTextContent(/No preview/);
     expect(cronInput).toHaveAttribute("aria-invalid", "false");
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect((await screen.findAllByText("server rejected cron expression")).length).toBeGreaterThanOrEqual(1);

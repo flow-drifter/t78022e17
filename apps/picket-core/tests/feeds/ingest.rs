@@ -2000,13 +2000,16 @@ async fn append_lines_avoids_duplicating_existing_permanent_rules() {
 }
 
 /// The file of a manual feed comes with the lines its format reads as comments, so an editor need
-/// not tell a `//` note from a rule that starts so.
+/// not tell a `//` note from a rule that starts so, and with the comments that hold a rule.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_manual_file_says_which_lines_are_comments() {
     let c = common::start_core(Some(json!({"web": {"tls": "off"}}))).await;
     let text =
-        "// my notes\nads.example.com\n\n  //tracker.example.com\n//t100.ru^$third-party\n; note\n# last";
-    for (format, comments) in [("plain", json!([1, 4, 6, 7])), ("adblock", json!([1, 4, 7]))] {
+        "// my notes\nads.example.com\n\n  //tracker.example.com\n//t100.ru^$third-party\n; note\n# the last";
+    for (format, comments, disabled) in [
+        ("plain", json!([1, 4, 6, 7]), json!([4])),
+        ("adblock", json!([1, 4, 7]), json!([4])),
+    ] {
         let def = json!({"id": format, "name": format, "provider": "manual", "format": format,
             "update_gates": {"max_parse_error_ratio": 1.0}});
         create_feed(&c, def).await;
@@ -2015,6 +2018,7 @@ async fn a_manual_file_says_which_lines_are_comments() {
         let file = get_json(&c, &format!("/feeds/{format}/file")).await;
         assert_eq!(file["content"], text, "{format}");
         assert_eq!(file["comment_lines"], comments, "{format}");
+        assert_eq!(file["disabled_lines"], disabled, "{format}");
     }
     // More of them than one part of the answer holds.
     let def = json!({"id": "many", "name": "many", "provider": "manual", "format": "hosts"});

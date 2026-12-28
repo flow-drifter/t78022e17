@@ -318,14 +318,11 @@ describe("live Administration password policy, validation, refusals, and initial
     expect(await screen.findByRole("heading", { name: "Set administrator password" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Continue for now" }));
 
-    // Non-admin pages display the initial-password reminder with a link to Administration.
+    // The initial-password reminder opens the panel over the page.
     expect(await screen.findByRole("heading", { name: "Overview", level: 1 })).toBeInTheDocument();
     expect(screen.getByText("Still using the initial password")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("link", { name: "Change password" }));
-
-    expect(await screen.findByRole("heading", { name: "Administration", level: 1 })).toBeInTheDocument();
-    expect(screen.queryByText("Still using the initial password")).not.toBeInTheDocument();
-    expect(screen.getByText("Initial password still active")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+    const panel = await screen.findByRole("dialog", { name: "Change password" });
 
     const currentInput = screen.getByLabelText<HTMLInputElement>("Current password");
     const newInput = screen.getByLabelText<HTMLInputElement>("New password");
@@ -341,26 +338,26 @@ describe("live Administration password policy, validation, refusals, and initial
     fireEvent.change(currentInput, { target: { value: "old-pass" } });
     fireEvent.change(newInput, { target: { value: "short" } });
     fireEvent.change(confirmInput, { target: { value: "different" } });
-    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "Change password" }));
     expect(await screen.findByText("The new passwords don't match.")).toBeInTheDocument();
     expect(passwordCalls).toBe(0);
 
     const overLimit = "é".repeat(513); // 1,026 UTF-8 bytes
     fireEvent.change(newInput, { target: { value: overLimit } });
     fireEvent.change(confirmInput, { target: { value: overLimit } });
-    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "Change password" }));
     expect(await screen.findByText(/1,024 bytes/i)).toBeInTheDocument();
     expect(passwordCalls).toBe(0);
 
     fireEvent.paste(newInput, { clipboardData: { getData: () => "bad\npassword" } });
     expect(await screen.findByText("Password not pasted")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Change password" })).toBeDisabled();
+    expect(within(panel).getByRole("button", { name: "Change password" })).toBeDisabled();
     fireEvent.change(newInput, { target: { value: "ok-1" } });
     fireEvent.change(confirmInput, { target: { value: "ok-1" } });
     expect(screen.queryByText("Password not pasted")).not.toBeInTheDocument();
 
     // Wrong current password (403) displays Core's refusal and keeps the typed inputs intact.
-    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "Change password" }));
     expect(await screen.findByText(/the current password is wrong/i)).toBeInTheDocument();
     expect(passwordCalls).toBe(1);
     expect(currentInput.value).toBe("old-pass");
@@ -369,22 +366,20 @@ describe("live Administration password policy, validation, refusals, and initial
 
     // Rate limit (429 + Retry-After) displays retry wait in words.
     nextStatus = 429;
-    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "Change password" }));
     expect(await screen.findByText(/Try again in 45 s/i)).toBeInTheDocument();
     expect(passwordCalls).toBe(2);
 
-    // Successful password change clears fields, refetches session + account, and clears initial-password notice.
+    // A successful change closes the panel, refetches session + account, and clears initial-password notice.
     const accountReadsBefore = api.calls.filter((c) => c.method === "GET" && c.path === "/account").length;
     const sessionReadsBefore = api.calls.filter((c) => c.method === "GET" && c.path === "/session").length;
     nextStatus = 200;
-    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "Change password" }));
 
     expect(await screen.findByText("Password changed")).toBeInTheDocument();
     await waitFor(() => {
-      expect(currentInput.value).toBe("");
-      expect(newInput.value).toBe("");
-      expect(confirmInput.value).toBe("");
-      expect(screen.queryByText("Initial password still active")).not.toBeInTheDocument();
+      expect(panel).not.toBeInTheDocument();
+      expect(screen.queryByText("Still using the initial password")).not.toBeInTheDocument();
     });
     expect(api.calls.filter((c) => c.method === "GET" && c.path === "/account").length).toBeGreaterThan(
       accountReadsBefore,
@@ -513,9 +508,8 @@ describe("live in-flight Load more guard and API error isolation", () => {
     renderLive("/admin");
     expect(await screen.findByRole("heading", { name: "Administration", level: 1 })).toBeInTheDocument();
 
-    // Dirty the Administration password form so leaving triggers the discard guard.
-    fireEvent.change(await screen.findByLabelText("Current password"), { target: { value: "old-pass" } });
-    fireEvent.change(screen.getByLabelText("New password"), { target: { value: "new-pass-12345" } });
+    // Dirty the session limits so leaving triggers the discard guard.
+    fireEvent.change(await screen.findByRole("textbox", { name: "Idle timeout" }), { target: { value: "45m" } });
 
     // Open the discard dialog by trying to navigate to Alerts.
     fireEvent.click(screen.getByRole("link", { name: /^Alerts/ }));

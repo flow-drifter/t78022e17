@@ -323,9 +323,8 @@ export const specs: Record<Area, Spec> = {
     defaults: {},
     fields: [
       {
-        key: "operator", label: "DNS provider", when: (v) => !v.preset, placeholder: "Search or type a new name",
-        hint: "Use the same name for servers run by the same provider.",
-        help: "Picket uses this name to avoid asking a DNS provider to double-check its own answers. Choose an existing name or enter a new one, such as office-dns.",
+        key: "operator", label: "DNS provider", when: (v) => !v.preset, placeholder: "Choose or add a provider",
+        help: "Picket uses this name to avoid asking a DNS provider to double-check its own answers. Use the same name for servers run by the same provider: choose one, or type a new one, such as office-dns.",
       },
       { key: "transport", label: "Protocol", options: ["DoT", "DoH", "UDP", "TCP"] },
       { key: "ip", label: "IP address" },

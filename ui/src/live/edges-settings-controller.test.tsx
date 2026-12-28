@@ -649,7 +649,8 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
     await qc.invalidateQueries({ queryKey: ["unifi", "status"] });
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
 
-    const summary = (await screen.findByRole("heading", { name: "UniFi controller" })).closest("section") as HTMLElement;
+    const summary = screen.getAllByText("UniFi controller").map((el) => el.closest("details")).find(Boolean) as HTMLElement;
+    expect(summary).toHaveAttribute("open");
     expect(within(summary).getByText("asg-new")).toBeInTheDocument();
     expect(within(summary).getByText("asg-old")).toBeInTheDocument();
     expect(within(summary).getByText(/awaiting activation/i)).toBeInTheDocument();

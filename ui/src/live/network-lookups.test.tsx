@@ -1,9 +1,10 @@
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { makeQueryClient } from "@/lib/query-client";
+import { toggleChoices, typeChoice } from "@/test/choices";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { LiveApp } from "./app";
-import { buildLookupPayload, emptyLookupIntent, parseEdeInput, validateLookupDraft } from "./lookup-editor";
+import { emptyLookupIntent, validateLookupDraft } from "./lookup-editor";
 
 function renderLive(path: string) {
   window.history.replaceState(null, "", path);
@@ -153,6 +154,8 @@ async function selectChoiceOption(label: string, optionName: string) {
   fireEvent.pointerUp(opt);
   fireEvent.click(opt);
 }
+
+const choice = (label: string) => screen.getByRole("combobox", { name: label });
 
 describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup providers", () => {
   it("shows sender-specific 24h upstream health with route skip reasons and normalizes operator on save", async () => {
@@ -316,8 +319,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
 
     // Switch to Settings tab and verify lowercase operator normalization.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
-    const opInput = await screen.findByLabelText("DNS provider");
-    fireEvent.change(opInput, { target: { value: "  MyCustomDNS  " } });
+    await typeChoice("DNS provider", "  MyCustomDNS  ");
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(savedBody).toBeDefined());
     expect(savedBody?.operator).toBe("mycustomdns");
@@ -1003,7 +1005,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     ]);
 
     renderLive("/lookup-providers");
-    fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New lookup provider/i }));
     fireEvent.change(await screen.findByLabelText("Name"), { target: { value: "Quad9 Live" } });
 
     // Select an upstream group before choosing the preset to verify the group is retained on switch.
@@ -1195,17 +1197,8 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(reasonInput).toHaveValue("Quad9 ");
     fireEvent.change(reasonInput, { target: { value: "Quad9 malware" } });
 
-    const rcodeInput = screen.getByLabelText("Rule 1 rcode");
-    fireEvent.change(rcodeInput, { target: { value: "NOERROR, " } });
-    expect(rcodeInput).toHaveValue("NOERROR, ");
-    fireEvent.change(rcodeInput, { target: { value: "NOERROR, NXDOMAIN" } });
-
-    const qtypesInput = screen.getByLabelText("Scope query types");
-    fireEvent.change(qtypesInput, { target: { value: "" } });
-    expect(qtypesInput).toHaveValue("");
-    fireEvent.change(qtypesInput, { target: { value: "A, " } });
-    expect(qtypesInput).toHaveValue("A, ");
-    fireEvent.change(qtypesInput, { target: { value: "A, AAAA" } });
+    await toggleChoices("Rule 1 response code", "NOERROR");
+    await toggleChoices("Query types", "CNAME", "HTTPS");
 
     const stInput = screen.getByLabelText("Test domain");
     fireEvent.change(stInput, { target: { value: "" } });
@@ -1216,7 +1209,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     await waitFor(() => expect(savedDnsBody).toBeDefined());
     expect(savedDnsBody).toMatchObject({
       config: {
-        rules: [{ reason: "Quad9 malware", when: { rcode: ["NOERROR", "NXDOMAIN"] } }],
+        rules: [{ reason: "Quad9 malware", when: { rcode: ["NXDOMAIN", "NOERROR"] } }],
         self_test: { name: "check.example", expect: "block", cron: "0 */6 * * *" },
       },
       scope: { qtypes: ["A", "AAAA"] },
@@ -1644,7 +1637,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(screen.getByLabelText("Rule 1 CNAME suffix")).toHaveValue("blockpage.example, sinkhole.example");
     expect(screen.getByLabelText("Rule 2 EDE text")).toHaveValue("allowlist override");
     expect(screen.getByLabelText("Rule 2 CNAME suffix")).toHaveValue("safe.example");
-    expect(screen.getByLabelText("Rule 3 ede")).toHaveValue("none");
+    expect(choice("Rule 3 extended DNS error")).toHaveTextContent("No code in the answer");
     expect(screen.getByLabelText("Rule 3 EDE text")).toHaveValue("");
     expect(screen.getByLabelText("Rule 3 CNAME suffix")).toHaveValue("");
 
@@ -1686,7 +1679,8 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
 
     await selectChoiceOption("Rule 2 verdict", "Unknown");
 
-    fireEvent.change(screen.getByLabelText("Rule 1 ede"), { target: { value: "0, 15, 65535" } });
+    await toggleChoices("Rule 1 extended DNS error", "16 Censored", "0 Other error");
+    await typeChoice("Rule 1 extended DNS error", "65535");
     fireEvent.change(screen.getByLabelText("Rule 1 EDE text"), { target: { value: " custom exception " } });
     fireEvent.change(screen.getByLabelText("Rule 1 CNAME suffix"), { target: { value: "exempt.example, partner.example" } });
     fireEvent.change(screen.getByLabelText("Rule 2 EDE text"), { target: { value: "" } });
@@ -1713,7 +1707,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
             reason: "Policy exception",
             when: {
               rcode: ["NOERROR"],
-              ede: [0, 15, 65535],
+              ede: [15, 0, 65535],
               ede_text: " custom exception ",
               cname_suffix: ["exempt.example", "partner.example"],
             },
@@ -1745,24 +1739,24 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     renderLive("/lookup-providers/dns-overlap/settings");
 
     expect(await screen.findByLabelText("Rule 1 reason")).toHaveValue("Policy exception");
-    expect(screen.getByLabelText("Rule 1 ede")).toHaveValue("0, 15, 65535");
+    expect(choice("Rule 1 extended DNS error")).toHaveTextContent("15 Blocked0 Other error+1");
     expect(screen.getByLabelText("Rule 1 EDE text")).toHaveValue(" custom exception ");
     expect(screen.getByLabelText("Rule 1 CNAME suffix")).toHaveValue("exempt.example, partner.example");
     expect(screen.getByRole("combobox", { name: "Rule 1 verdict" })).toHaveTextContent("Clean");
 
     expect(screen.getByLabelText("Rule 2 reason")).toHaveValue("Broad EDE 15 block");
-    expect(screen.getByLabelText("Rule 2 ede")).toHaveValue("15");
+    expect(choice("Rule 2 extended DNS error")).toHaveTextContent("15 Blocked");
     expect(screen.getByLabelText("Rule 2 EDE text")).toHaveValue("");
     expect(screen.getByLabelText("Rule 2 CNAME suffix")).toHaveValue("");
     expect(screen.getByRole("combobox", { name: "Rule 2 verdict" })).toHaveTextContent("Unknown");
 
     expect(screen.getByLabelText("Rule 3 reason")).toHaveValue("No EDE NXDOMAIN");
-    expect(screen.getByLabelText("Rule 3 ede")).toHaveValue("none");
+    expect(choice("Rule 3 extended DNS error")).toHaveTextContent("No code in the answer");
     expect(screen.getByRole("combobox", { name: "Rule 3 verdict" })).toHaveTextContent("Unknown");
     expect(api.calls.filter((c) => c.method === "GET" && c.path === "/lookup-providers/dns-overlap/resolved").length).toBeGreaterThanOrEqual(2);
   });
 
-  it("rejects invalid EDE lists visibly on edit and create without silently changing meaning, preserves none/valid codes, and surfaces server rule errors", async () => {
+  it("takes either codes or no code as the EDE condition, on edit and create, and surfaces server rule errors", async () => {
     const putBodies: Record<string, unknown>[] = [];
     const postBodies: Record<string, unknown>[] = [];
     let rejectNextPut = false;
@@ -1824,42 +1818,17 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     ]);
 
     renderLive("/lookup-providers/dns-val/settings");
-    const edeInput = await screen.findByLabelText("Rule 1 ede");
+    expect(await screen.findByRole("combobox", { name: "Rule 1 extended DNS error" })).toHaveTextContent("15 Blocked");
     // Single rule hides move buttons until a second rule exists.
     expect(screen.queryByRole("button", { name: "Move rule 1 up" })).not.toBeInTheDocument();
-
-    // Invalid EDE lists are rejected visibly without issuing a PUT.
-    for (const bad of ["15, invalid", "15, 65536", "15, -1", "15, 1.5", "15, none", ",", "15,,16", "15, "]) {
-      fireEvent.change(edeInput, { target: { value: bad } });
-      fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-      await waitFor(() => expect(edeInput).toHaveAttribute("aria-invalid", "true"));
-      expect(document.querySelector(".field-error")).not.toBeNull();
-    }
-    expect(putBodies).toHaveLength(0);
-
-    // Cancel clears an active EDE validation error and restores the saved EDE value.
-    fireEvent.change(edeInput, { target: { value: "15, invalid" } });
-    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    await waitFor(() => expect(edeInput).toHaveAttribute("aria-invalid", "true"));
-    expect(edeInput).toHaveAttribute("aria-describedby", "rule-11111111111111111111111111111111-ede-error");
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(edeInput).not.toHaveAttribute("aria-invalid");
-    expect(edeInput).toHaveValue("15");
-    expect(screen.queryByText("Changes not saved")).not.toBeInTheDocument();
-
-    // Adding a second rule clears a validation error and reveals move buttons.
-    fireEvent.change(edeInput, { target: { value: "15, invalid" } });
-    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    await waitFor(() => expect(edeInput).toHaveAttribute("aria-invalid", "true"));
     fireEvent.click(screen.getByRole("button", { name: /Add rule/i }));
-    expect(edeInput).not.toHaveAttribute("aria-invalid");
-    expect(screen.queryByText("Changes not saved")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Move rule 1 down" })).toBeEnabled();
     fireEvent.click(screen.getByRole("button", { name: "Remove rule 2" }));
 
     // Core 422 server-side rule validation errors (e.g. bad cname_suffix) surface in Verdict rules.
     rejectNextPut = true;
-    fireEvent.change(edeInput, { target: { value: "  NONE  " } });
+    await toggleChoices("Rule 1 extended DNS error", "16 Censored", "No code in the answer");
+    expect(choice("Rule 1 extended DNS error")).toHaveTextContent(/^No code in the answer$/);
     fireEvent.change(screen.getByLabelText("Rule 1 CNAME suffix"), { target: { value: "a..b" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(
@@ -1883,8 +1852,8 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
       },
     });
 
-    // New lookup provider dialog also rejects invalid EDE visibly without POST and saves valid EDE + conditions.
-    fireEvent.click(screen.getByRole("button", { name: /New lookup provider/i }));
+    // New lookup provider dialog saves EDE codes and the other conditions.
+    fireEvent.click(screen.getByRole("link", { name: /New lookup provider/i }));
     const dialog = await screen.findByRole("dialog");
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Custom Filter" } });
     fireEvent.click(within(dialog).getByRole("combobox", { name: "Upstream group" }));
@@ -1892,16 +1861,10 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     fireEvent.pointerDown(groupOpt);
     fireEvent.pointerUp(groupOpt);
     fireEvent.click(groupOpt);
-    const newEde = within(dialog).getByLabelText("Rule 1 ede");
-    fireEvent.change(newEde, { target: { value: "15, invalid" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
-
-    await waitFor(() => expect(newEde).toHaveAttribute("aria-invalid", "true"));
-    expect(within(dialog).getByText("Could not create lookup provider")).toBeInTheDocument();
-    expect(postBodies).toHaveLength(0);
-
-    fireEvent.change(newEde, { target: { value: "15, 16" } });
-    expect(newEde).not.toHaveAttribute("aria-invalid");
+    const newEde = within(dialog).getByRole("combobox", { name: "Rule 1 extended DNS error" });
+    fireEvent.click(newEde);
+    for (const name of ["15 Blocked", "16 Censored"]) fireEvent.click(await screen.findByRole("option", { name }));
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
     fireEvent.change(within(dialog).getByLabelText("Rule 1 EDE text"), { target: { value: "blocked" } });
     fireEvent.change(within(dialog).getByLabelText("Rule 1 CNAME suffix"), { target: { value: "sink.example" } });
     fireEvent.click(within(dialog).getByRole("button", { name: "Create provider" }));
@@ -1927,45 +1890,6 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
         ],
       },
     });
-  });
-
-  it("parses EDE conditions strictly and never silently drops invalid entries in buildLookupPayload", () => {
-    expect(parseEdeInput("")).toEqual({ kind: "empty" });
-    expect(parseEdeInput("   ")).toEqual({ kind: "empty" });
-    expect(parseEdeInput("none")).toEqual({ kind: "none" });
-    expect(parseEdeInput("  NONE ")).toEqual({ kind: "none" });
-    expect(parseEdeInput("0, 15, 65535")).toEqual({ kind: "codes", codes: [0, 15, 65535] });
-
-    for (const bad of ["15, invalid", "65536", "-1", "1.5", "0x10", "1e2", "15, none", "none, 15", ",", "15,", ",15", "15,,16"]) {
-      expect(parseEdeInput(bad).kind).toBe("invalid");
-    }
-    const tooMany = Array.from({ length: 65 }, (_, i) => String(i)).join(", ");
-    expect(parseEdeInput(tooMany).kind).toBe("invalid");
-
-    const draft = {
-      ...emptyLookupIntent("dns"),
-      name: "Strict DNS",
-      rulesDraft: [
-        {
-          id: "11111111111111111111111111111111",
-          verdict: "block" as const,
-          reason: "",
-          rcode: "",
-          ede: "15, invalid",
-          ede_text: "",
-          answers_in: "",
-          cname_suffix: "",
-          soa: "" as const,
-        },
-      ],
-    };
-    const validation = validateLookupDraft(draft);
-    expect(validation).not.toBeNull();
-    expect(validation?.fields["config.rules.0.ede"]).toMatch(/invalid/i);
-
-    const payload = buildLookupPayload("strict-dns", draft);
-    const rules = (payload.config as { rules: Array<{ when: { ede?: unknown } }> }).rules;
-    expect(rules[0]?.when.ede).toBe("15, invalid");
   });
 
   it("leaves a preset parameter's pattern that JavaScript can't compile to Core, and checks the others", () => {
@@ -2056,17 +1980,10 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     ]);
 
     renderLive("/lookup-providers/q9-rules/settings");
-    const ede1 = await screen.findByLabelText("Rule 1 ede");
-    expect(ede1).toHaveValue("15");
-
-    // Entering an invalid EDE then clicking "Reset rules to preset" clears the validation error and restores preset rules.
-    fireEvent.change(ede1, { target: { value: "15, invalid" } });
-    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    await waitFor(() => expect(ede1).toHaveAttribute("aria-invalid", "true"));
+    // Resetting the rules restores the preset's.
+    await toggleChoices("Rule 1 extended DNS error", "16 Censored");
     fireEvent.click(screen.getByRole("button", { name: "Reset rules to preset" }));
-    expect(screen.getByLabelText("Rule 1 ede")).toHaveValue("15");
-    expect(screen.getByLabelText("Rule 1 ede")).not.toHaveAttribute("aria-invalid");
-    expect(screen.queryByText("Changes not saved")).not.toBeInTheDocument();
+    expect(choice("Rule 1 extended DNS error")).toHaveTextContent(/^15 Blocked$/);
 
     // Moving an inherited preset rule without prior edits preserves the preset's stable rule IDs and sparse intent.
     fireEvent.click(screen.getByRole("button", { name: "Move rule 2 up" }));
@@ -2189,7 +2106,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     ]);
 
     renderLive("/lookup-providers");
-    fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New lookup provider/i }));
     const dialog = await screen.findByRole("dialog");
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "My NextDNS" } });
 
@@ -2308,7 +2225,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     ]);
 
     renderLive("/lookup-providers");
-    fireEvent.click(await screen.findByRole("button", { name: /New lookup provider/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New lookup provider/i }));
     const dialog = await screen.findByRole("dialog");
 
     // While initial DNS defaults are still pending, scope bundle picker is disabled so defaults cannot be wiped.
@@ -2327,7 +2244,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     await selectChoiceOption("Module", "HTTP JSON API (http_json)");
     expect(await within(dialog).findByText("Lookup exclusions")).toBeInTheDocument();
     expect(excluded()).toHaveTextContent("Lookup exclusionsAllow common");
-    expect(within(dialog).getByLabelText("Scope query types")).toHaveValue("A, AAAA, HTTPS, CNAME");
+    expect(within(dialog).getByRole("combobox", { name: "Query types" })).toHaveTextContent("AAAAA+2");
 
     // Release delayed DNS resolve and confirm HTTP defaults remain intact.
     dnsResolveGate.release?.();
@@ -2469,17 +2386,17 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     ]);
     renderLive("/lookup-providers/dns-marks/settings");
     const timeout = await screen.findByLabelText("Before-answer timeout (ms)");
-    const qtypes = screen.getByLabelText("Scope query types");
+    const qtypes = choice("Query types");
     const category = screen.getByRole("combobox", { name: "Category" });
     const marked = () => [timeout, qtypes, category].map((control) => control.hasAttribute("data-edited"));
     expect(marked()).toEqual([false, false, false]);
 
     fireEvent.change(timeout, { target: { value: "250" } });
-    fireEvent.change(qtypes, { target: { value: "A, AAAA" } });
+    await toggleChoices("Query types", "AAAA");
     fireEvent.click(screen.getByRole("button", { name: "Reset Category to default" }));
     expect(marked()).toEqual([true, true, true]);
     fireEvent.change(timeout, { target: { value: "200" } });
-    fireEvent.change(qtypes, { target: { value: "a" } });
+    await toggleChoices("Query types", "AAAA");
     expect(marked()).toEqual([false, false, true]);
 
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
@@ -3005,7 +2922,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     renderLive("/lookup-providers/q9-conc");
 
     // 1. Overview shows Core Used by / Uses references and blocks Delete while attached to Work profile.
-    expect(await screen.findByText("Used by")).toBeInTheDocument();
+    expect(await screen.findByText("Related")).toBeInTheDocument();
     const inspector = document.querySelector(".inspector") as HTMLElement;
     expect(await within(inspector).findByRole("link", { name: /Work.*Profile/i })).toHaveAttribute(
       "href",
@@ -3517,12 +3434,12 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     fireEvent.change(searchInput, { target: { value: "" } });
 
     // 2. New lookup provider dialog has no editable ID field and reuses the same generated UUID across failed retries.
-    fireEvent.click(screen.getByRole("button", { name: /New lookup provider/i }));
+    fireEvent.click(screen.getByRole("link", { name: /New lookup provider/i }));
     const dialog = await screen.findByRole("dialog");
     expect(within(dialog).queryByLabelText(/^ID$/i)).not.toBeInTheDocument();
 
     await selectChoiceOption("Module", "HTTP JSON API (http_json)");
-    expect(await within(dialog).findByDisplayValue("A, AAAA, HTTPS, CNAME")).toBeInTheDocument();
+    await waitFor(() => expect(within(dialog).getByRole("combobox", { name: "Query types" })).toBeEnabled());
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Quad9 Primary" } });
     fireEvent.change(within(dialog).getByLabelText("URL template"), { target: { value: "https://api.example/v1/{domain}" } });
     fireEvent.change(within(dialog).getByLabelText("Verdict JSONPath"), { target: { value: "$.score" } });

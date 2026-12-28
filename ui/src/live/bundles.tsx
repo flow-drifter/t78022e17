@@ -81,6 +81,7 @@ import { Field } from "./field";
 import { formatConflictMessage, isIntentChangedError } from "./intent-conflict";
 import { ListPage, ListRow } from "./list-page";
 import { availableFeedRuleTypes, effectiveMemberRuleTypes } from "./permanent-rule";
+import { useCreateRoute } from "./create-route";
 import { useLiveSession } from "./provider";
 import { PageReadNote, ReadErrorNote } from "./read-note";
 import { useQueryPages } from "./query-pages";
@@ -308,6 +309,7 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
 
   return (
     <PanelAction
+      route={useCreateRoute()}
       label="New bundle"
       icon={<Plus size={15} />}
       title="New bundle"
@@ -323,7 +325,7 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
       <Field label="Name">
         <input value={name} maxLength={128} onChange={(e) => setName(e.target.value)} placeholder="My block bundle" />
       </Field>
-      <Field label="Purpose">
+      <Field label="Purpose" help="What the bundle is for. Block and allow bundles decide names in profiles. Reference bundles warn when a list blocks what should work. Lookup scope bundles say which names a lookup provider is asked about. IDS bundles make a rules file for a firewall.">
         <Choice
           label="Purpose"
           value={purpose}
@@ -1178,7 +1180,7 @@ function BundleSettingsPanel({
           </Field>
           {supportsMemoryCap && (
             <label className="field">
-              <SettingLabel label="Memory cap (MiB)" />
+              <SettingLabel label="Memory cap (MiB)" help="How much memory a gateway may use for this bundle. Names beyond it are read from disk, which is slower. Leave it empty for no cap." />
               <SettingInput
                 aria-label="Memory cap (MiB)"
                 type="number"
@@ -1496,16 +1498,6 @@ function BundleOverviewTab({
         </Note>
       )}
 
-      {/* Keep "Bundle details" and "Version" fact row intact for live-core E2E verification. */}
-      <Section title="Bundle details">
-        <FactList rows={detailRows} />
-        {showSuricataLink && (
-          <HeaderLink link={go.link("ids", bundle.id)} label="IDS integration" />
-        )}
-      </Section>
-
-      {(effectiveStatus || statusPending) && <CompiledTotalsSection totals={effectiveStatus?.compiled_totals} />}
-
       {!isReference && (
         <QuickActions>
           <ActionHint
@@ -1526,6 +1518,16 @@ function BundleOverviewTab({
           </ActionHint>
         </QuickActions>
       )}
+
+      {/* Keep "Bundle details" and "Version" fact row intact for live-core E2E verification. */}
+      <Section title="Bundle details">
+        <FactList rows={detailRows} />
+        {showSuricataLink && (
+          <HeaderLink link={go.link("ids", bundle.id)} label="IDS integration" />
+        )}
+      </Section>
+
+      {(effectiveStatus || statusPending) && <CompiledTotalsSection totals={effectiveStatus?.compiled_totals} />}
 
       {trialingProfiles.map((profile) => (
         <LiveBundleTrialCard

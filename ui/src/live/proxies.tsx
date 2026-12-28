@@ -620,7 +620,7 @@ function ProxyAuthFields({
 
   return (
     <>
-      <Field label="Authentication" error={fieldErrors.authentication}>
+      <Field label="Authentication" error={fieldErrors.authentication} help="How Picket signs in to the proxy. Passwords are always kept as secrets.">
         <Choice
           label="Authentication"
           value={draft.userMode}

@@ -1,6 +1,4 @@
-import { useId, useState } from "react";
-import { Download } from "lucide-react";
-import { errorMessage } from "@/api/errors";
+import { useState } from "react";
 import { useFeedPresets, useInstallFeedPreset } from "@/api/queries/lists";
 import type { Installed, Pending } from "@/api/schema";
 import type {
@@ -13,9 +11,10 @@ import type {
 } from "@/api/types";
 import { secretRefs } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
-import { FactList, ListSearch, Note, PanelAction, Tag } from "../../console/primitives";
+import { Choice, FactList, Note } from "../../console/primitives";
 import { type Go } from "../../console/routes";
-import { Loading } from "./loading";
+import { Field } from "./field";
+import { ReadErrorNote } from "./read-note";
 import { secretPresence } from "./references";
 import { mapWriteError } from "./write-feedback";
 
@@ -52,54 +51,6 @@ function pendingSummary(pending: Pending): { severity: "warning" | undefined; ti
     title: "Waiting for provider check",
     body: `Core will create the preset feeds and add them to bundle ${bundle} once the provider lists these files.`,
   };
-}
-
-function PresetOption({
-  preset,
-  selected,
-  onSelect,
-}: Readonly<{ preset: PresetView; selected: boolean; onSelect: () => void }>) {
-  const id = useId();
-  return (
-    <div className="preset-option" data-selected={selected || undefined}>
-      <label>
-        <input
-          type="radio"
-          name="feed-preset"
-          aria-labelledby={`${id}-title`}
-          aria-describedby={`${id}-text`}
-          checked={selected}
-          onChange={onSelect}
-        />
-        <span>
-          <strong id={`${id}-title`}>{escapeControl(preset.title)}</strong>
-          <small id={`${id}-text`}>{escapeControl(preset.description)}</small>
-        </span>
-        {preset.pending && <Tag tone="amber">Pending</Tag>}
-        {preset.installed && !preset.pending && <Tag tone="green">Installed</Tag>}
-      </label>
-      {selected && (
-        <div>
-          <FactList
-            rows={[
-              { label: "Creates", value: preset.provider ? "Feed provider" : "Manual feed" },
-              ...(preset.bundle ? [{ label: "Adds feeds to", value: escapeControl(preset.bundle) }] : []),
-            ]}
-          />
-          {preset.installed && (
-            <p>
-              Restore puts back deleted feeds and file selections. It leaves your other settings as they are.
-            </p>
-          )}
-          {preset.pending && <PendingAttachmentNote pending={preset.pending} />}
-        </div>
-      )}
-    </div>
-  );
-}
-
-function presetMatches(preset: PresetView, needle: string): boolean {
-  return `${preset.title} ${preset.description}`.toLowerCase().includes(needle);
 }
 
 function PendingAttachmentDetails({ pending }: Readonly<{ pending: Pending }>) {
@@ -202,66 +153,57 @@ export function PresetInstallOutcomeBanner({
   );
 }
 
-export function InstallPresetPanel({
-  onInstalled,
-}: Readonly<{
-  onInstalled: (outcome: PresetInstallOutcome) => void;
-}>) {
+/** The "Preset" field of a new feed provider or manual feed. Its settings can be changed once it is there. */
+export function useFeedPreset(creates: "provider" | "feed", onInstalled: (outcome: PresetInstallOutcome) => void) {
   const presetsQuery = useFeedPresets();
   const installPreset = useInstallFeedPreset();
-  const [selectedId, setSelectedId] = useState("");
-  const [search, setSearch] = useState("");
+  const [chosenId, choose] = useState("");
+  const presets = (presetsQuery.data ?? []).filter((p) => Boolean(p.provider) === (creates === "provider"));
+  const chosen = presets.find((p) => p.id === chosenId);
 
-  const presets = presetsQuery.data ?? [];
-  const needle = search.trim().toLowerCase();
-  const shown = presets.filter((p) => presetMatches(p, needle));
-  const chosen = shown.find((p) => p.id === selectedId);
-  const restoring = Boolean(chosen?.installed);
-
-  async function handleInstall() {
-    if (!chosen) throw new Error("Choose a preset.");
+  async function install(preset: PresetView) {
     try {
-      const installed = await installPreset.mutateAsync(chosen.id);
-      onInstalled({ preset: chosen, installed });
+      onInstalled({ preset, installed: await installPreset.mutateAsync(preset.id) });
     } catch (e) {
       throw new Error(mapWriteError(e).message, { cause: e });
     }
   }
 
-  return (
-    <PanelAction
-      label="Install preset"
-      icon={<Download size={15} />}
-      title="Install feed preset"
-      submit={restoring ? "Restore preset" : "Install preset"}
-      submitDisabled={!chosen || installPreset.isPending}
-      onOpen={() => {
-        setSelectedId("");
-        setSearch("");
-      }}
-      apply={handleInstall}
-    >
-      {presetsQuery.isPending && <Loading>Loading presets…</Loading>}
-      {presetsQuery.error && <Note severity="warning">{errorMessage(presetsQuery.error)}</Note>}
-      {presetsQuery.data && (
+  const field = (
+    <>
+      <Field
+        label="Preset"
+        help="A preset fills in the settings and keeps them up to date with Picket. You can change any of them afterwards, which overrides the preset."
+      >
+        <Choice
+          label="Preset"
+          value={chosenId}
+          options={[
+            { value: "", label: "Custom (no preset)" },
+            ...presets.map((p) => ({
+              value: p.id,
+              label: escapeControl(p.title) + (p.installed ? " (installed)" : ""),
+            })),
+          ]}
+          onChange={choose}
+        />
+      </Field>
+      {presetsQuery.error && (
+        <ReadErrorNote title="Could not load presets" error={presetsQuery.error} inCard onRetry={() => void presetsQuery.refetch()} />
+      )}
+      {chosen && (
         <>
-          <ListSearch label="Search presets" value={search} onChange={(e) => setSearch(e.target.value)} />
-          {[
-            { title: "Available", items: shown.filter((p) => !p.installed) },
-            { title: "Installed", items: shown.filter((p) => p.installed) },
-          ].map(({ title, items }) => items.length > 0 && (
-            <fieldset key={title} className="preset-list" aria-label={title}>
-              <h3>{title}</h3>
-              {items.map((p) => (
-                <PresetOption key={p.id} preset={p} selected={p.id === selectedId} onSelect={() => setSelectedId(p.id)} />
-              ))}
-            </fieldset>
-          ))}
-          {shown.length === 0 && <p>No presets match this search.</p>}
+          <p>{escapeControl(chosen.description)}</p>
+          {chosen.bundle && <FactList rows={[{ label: "Adds feeds to", value: escapeControl(chosen.bundle) }]} />}
+          {chosen.installed && (
+            <p>Restore puts back deleted feeds and file selections. It leaves your other settings as they are.</p>
+          )}
+          {chosen.pending && <PendingAttachmentNote pending={chosen.pending} />}
         </>
       )}
-    </PanelAction>
+    </>
   );
+  return { field, chosen, restores: Boolean(chosen?.installed), install, clear: () => choose("") };
 }
 
 interface DetachDependencyContext {
