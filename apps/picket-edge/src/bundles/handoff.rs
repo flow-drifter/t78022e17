@@ -39,7 +39,7 @@ impl BundleManager {
             // `state.json`, and the copy in memory then says there was nothing to wait for.
             let before = edge.state.get();
             let active = edge.active();
-            let assigned = || edge.assignment.held().map(|h| h.lease.id.clone());
+            let assigned = || edge.assignment.held().map(|h| h.lease.clone());
             let checked = assigned();
             let waiting = should_wait_for_disk(edge, &before);
             let source = Arc::clone(edge);
@@ -55,7 +55,7 @@ impl BundleManager {
                     Some(mask) if Arc::ptr_eq(&active, &edge.active()) => {
                         // Set before the updater can accept: it restarts this service as soon as it has.
                         // From here on no other assignment is stored, unless one is right now or was since
-                        // the policy was read.
+                        // the policy was read. Nor may its lease have changed: the disk may still have the longer one.
                         self.handed_off.store(true, SeqCst);
                         if !edge.assignment.in_flight() && assigned() == checked {
                             break (guard, digest, mask);

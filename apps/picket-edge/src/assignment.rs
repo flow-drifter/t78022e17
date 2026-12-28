@@ -779,24 +779,19 @@ async fn supersede_stored(edge: &Edge) -> Result<()> {
     Ok(())
 }
 
-/// Why a lease couldn't be stored ([`store_lease`]).
-struct Unstored {
-    error: anyhow::Error,
-    /// A restart may still apply the same assignment for longer than core allows now.
-    stale: bool,
-}
-
 /// Stores `lease` with its pairing, and `config` if they come with one, and its assignment if that
 /// isn't stored yet. One that replaces another is stored before its lease, so a stop in between starts with
 /// the one before. Otherwise the lease comes first: its file could join a longer lease that `state.json`
 /// still names. If a write fails, as on a full disk, the edge goes on in memory and the
-/// next round tries again. A restart then applies nothing, or the same assignment under an earlier end.
+/// next round tries again. A restart then applies nothing, or the same assignment under an earlier end. Only
+/// on a disk that takes no deletion either, a restart has what core replaced or shortened, until it hears
+/// from core: a home without DNS would be worse ([`end_again`] goes on trying).
 async fn store_lease(
     edge: &Edge,
     lease: &AssignmentLease,
     paired: &Paired,
     config: Option<(&str, &Arc<Vec<u8>>)>,
-) -> std::result::Result<(), Unstored> {
+) -> Result<()> {
     let Err(error) = write_lease(edge, lease, paired, config).await else {
         return Ok(());
     };
@@ -805,15 +800,15 @@ async fn store_lease(
     let stored = edge.state.get().unifi_assignment.clone();
     let outdated = stored.is_some_and(|s| s.id != lease.id || s.expires_at > lease.expires_at);
     if !outdated {
-        return Err(Unstored { error, stale: false });
+        return Err(error);
     }
     if edge.assignment.to_store(&lease.id).is_none() {
         let (layout, id) = (edge.layout.clone(), lease.id.clone());
         let file = tokio::task::spawn_blocking(move || load_file(&layout, &id)).await;
         *edge.assignment.unstored() = file.ok().flatten().map(|b| (lease.id.clone(), b.into()));
     }
-    let stale = !matches!(forget_stored(edge).await, Ok(true));
-    Err(Unstored { error, stale })
+    forget_stored(edge).await?;
+    Err(error)
 }
 
 /// Tries again to store what is held, when `offered` is still the last lease core sent and no manifest
@@ -830,10 +825,7 @@ pub async fn store_again(edge: &Edge, offered: &AssignmentLease) {
     }
     let _transition = edge.assignment.begin_transition();
     if let Err(e) = store_lease(edge, offered, &h.paired, None).await {
-        if e.stale {
-            edge.assignment.store(None);
-        }
-        tracing::warn!("UniFi assignment: {}", crate::diag::cap_chain(&e.error));
+        tracing::warn!("UniFi assignment: {}", crate::diag::cap_chain(&e));
     }
 }
 
@@ -945,10 +937,8 @@ pub async fn converge(
                 paired,
                 boot_expires: edge.assignment.boot_expires_for(lease).or(before),
             };
-            // Closed while a restart would bring the longer lease back.
-            let stale = saved.as_ref().is_err_and(|e| e.stale);
-            edge.assignment.store((!stale).then_some(next));
-            return saved.map_err(|e| e.error);
+            edge.assignment.store(Some(next));
+            return saved;
         }
         return Ok(());
     }
@@ -964,7 +954,10 @@ pub async fn converge(
     let _fetching = (!bridged).then(|| edge.assignment.begin_transition());
     if !bridged {
         edge.assignment.store(None);
-        supersede_stored(edge).await?;
+        if let Err(e) = supersede_stored(edge).await {
+            // The new one serves all the same.
+            tracing::warn!("UniFi assignment: {}", crate::diag::cap_chain(&e));
+        }
     }
     let (a, bytes) = fetch_for(edge, client, lease, generation, offer.config).await?;
     let _storing = edge.assignment.begin_transition();
@@ -975,16 +968,14 @@ pub async fn converge(
     *edge.assignment.unstored() = Some((lease.id.clone(), bytes));
     let paired = Paired::with(offer.config);
     let saved = store_lease(edge, lease, &paired, None).await;
-    let next = Held {
+    edge.assignment.store(Some(Held {
         lease: lease.clone(),
         assignment: Arc::new(a),
         paired,
         boot_expires: edge.assignment.boot_expires_for(lease),
-    };
-    let stale = saved.as_ref().is_err_and(|e| e.stale);
-    edge.assignment.store((!stale).then_some(next));
+    }));
     edge.assignment.outdated.store(false, SeqCst);
-    saved.map_err(|e| e.error)
+    saved
 }
 
 /// What the edge loads as it starts in boot `boot_id`, its boot clock reading `boot`. Nothing was
@@ -1173,11 +1164,8 @@ pub(crate) async fn commit_for_activation(
             // The convergence loop tries both again.
             tracing::warn!(
                 "storing the config and its assignment: {}",
-                crate::diag::cap_chain(&e.error)
+                crate::diag::cap_chain(&e)
             );
-            if e.stale {
-                return Arc::new(Slot::new(None));
-            }
         }
         return Arc::new(Slot::new(Some(Arc::new(Held {
             lease: staged.lease.clone(),
