@@ -6256,9 +6256,19 @@ async fn only_sync_attached_providers_run_and_the_last_one_releases_its_module()
         .configure(&serde_json::from_value(flushed).unwrap());
     let client = edge.dns.lookups.get("vp").unwrap();
     assert_eq!(&*client.generation(), "fedcba9876543210");
+    // The follower may publish once more after the config is live, which takes this new state along (an
+    // activation holds the lock it needs, this test doesn't): then queries run the new generation.
+    let queries_run = || {
+        let active = edge.active();
+        active.services.lookup("vp").unwrap().generation().to_string()
+    };
+    let before = queries_run();
     let beat = picket_edge::report::heartbeat(&edge, &mut Default::default()).await;
-    let reported = beat.metrics.lookups["vp"].cache_generation.as_deref();
-    assert_eq!(reported, Some(generation));
+    let reported = beat.metrics.lookups["vp"].cache_generation.clone().unwrap();
+    assert!(
+        [before.clone(), queries_run()].contains(&reported),
+        "reported {reported}, queries ran {before}"
+    );
     r.shutdown().await;
 }
 
