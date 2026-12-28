@@ -63,8 +63,9 @@ in #476.
 ## Trained under QEMU
 
 A profile made on arm64 doesn't fit an arm64 edge built on x86_64: the symbol names also depend on the machine
-that builds. So that edge is trained under QEMU, on the machine that builds it. Against the same edge without a
-profile, on five of GitHub's arm64 runners (mean, lowest to highest, 1,000 queries a second, #2712):
+that builds. Such an edge can be trained under QEMU on the machine that builds it. The packages don't need that:
+each architecture's edge is built and trained once, on that architecture. Both ways against the same edge without
+a profile, on five of GitHub's arm64 runners (mean, lowest to highest, 1,000 queries a second, #2712):
 
 | arm64 edge | CPU per query | peak queries a second |
 |---|---:|---:|

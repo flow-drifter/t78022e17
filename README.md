@@ -442,17 +442,19 @@ packaging itself (the path list in the workflow), weekly, and by hand. Other cha
 packages contain, such as the UI or the edge, are tested in them once on `main`.
 The package workflow runs the following stages.
 
-- **A, B** (one job): the UI, the extension packages, core's `.deb` and the x86_64 edge release
-  are built from one commit with a manifest of SHA-256s. A also builds the same commit as the
-  next patch version (`next/`), the adjacent release pair E2 needs (`PICKET_PACKAGES_PAIR=1`).
-  Then the `.deb`'s control data, files, modes, units and maintainer scripts are checked. The
+- **A (edge)** (one job for each architecture): `assemble-edge` builds the edge release on a runner of
+  its own architecture, with a copy as the next patch version, and signs both. The arm64 job also makes the
+  guard's releases.
+- **A, B** (one job for each architecture): the UI, the extension packages and core's `.deb` are built
+  from the same commit, with a manifest of SHA-256s. The `.deb` gets both edges, which `assemble` takes
+  from `PICKET_PACKAGES_EDGES`. A also packages core as the next patch version (`next/`): the adjacent
+  release pair E2 needs. Then the `.deb`'s control data, files, modes, units and maintainer scripts are checked. The
   packaged binary must be stripped, carry the build's code, and have its debug symbols in the
   `-dbgsym` `.ddeb` (kept 30 days as an artifact). It must serve `ui/dist`'s `index.html` and a
   hashed asset, not the placeholder, and accept a sign-in with the first password
   (`POST /api/ui/v1/session`). The edge release's binaries are stripped too, with their symbols in
-  `edge-dbgsym/` (the `picket-edge-dbgsym` artifact, kept 30 days; arm64's are with its release in
-  `packages-edge-arm64`, kept 7 days). The signing step also checks the [release manifest](docs/edge-release.md)
-  against all four stripped files using the run's public key.
+  `edge-dbgsym/` (the `picket-edge-dbgsym` artifact, kept 30 days). The signing step also checks
+  the [release manifest](docs/edge-release.md) against all four stripped files using the job's public key.
 - **C** (its own runner, systemd): core is installed, init runs once, the password stays out of
   the journal, both units are restarted, and the package is reinstalled, removed and purged. The
   data, identity and password must survive. Then `core-reboot` runs a real reboot (on both `amd64`
@@ -469,8 +471,7 @@ The package workflow runs the following stages.
   exercises real Debian 13 userspace (`adduser`, systemd 257, `systemd-sysusers`, and
   `RequiresMountsFor`) across a reboot.
 - **D, E1** (x86_64 and arm64 runners): the edge release is installed on a host set up as a UniFi gateway, and a
-  second install must change nothing. On `ubuntu-24.04-arm`, the aarch64 release is built, signed,
-  checked for ELF/glibc/NEEDED invariants, installed and verified for readiness (`ready_version`)
+  second install must change nothing. On `ubuntu-24.04-arm`, the aarch64 release is also verified for readiness (`ready_version`)
   and known allowed/blocked DNS answers, followed by E1 updates and `core-reboot` on Debian 13
   (`trixie`) arm64 against the workflow-built arm64 `.deb`. Then come releases signed with a key
   made for the run: a bad signature, a readiness failure that rolls back, an update killed mid-run
@@ -488,25 +489,25 @@ The package workflow runs the following stages.
   release only as a downgrade on request, and the edge is neither reinstalled nor restarted.
   The blocked name must never reach the resolver.
 
-`PICKET_PACKAGES_PAIR=1` makes a minisign key for the run and compiles its public half into
-every binary, because core offers an edge only a release it verifies with a compiled-in key. Its
-secret half signs the two edge releases and is then deleted. So the `packages` artifacts are test
-builds: their binaries trust only a key nobody holds, and they are never release artifacts.
-`BUILD-INFO.tsv` says so (`release_key_kind` `test-run-only`). Pair mode refuses to run when
+Core offers an edge only a release it verifies with a compiled-in key. So each `assemble-edge` makes a
+minisign key, compiles its public half into its edge, signs its releases with the secret half and deletes
+that. No secret passes from job to job: core is built after both edges and trusts both keys. The `packages`
+artifacts are therefore test builds: their binaries trust only keys nobody holds, and they are never
+release artifacts. `BUILD-INFO.tsv` says so (`release_key_kind` `test-run-only`). The x86_64 test edge trusts
+only its own key, so it refuses the guard release, which the arm64 job signs. Both stages refuse to run when
 `PICKET_RELEASE_PUB`, `PICKET_RELEASE_PUB_FILE` or `PICKET_REQUIRE_RELEASE_KEYS` is set, rather
 than replace a release key.
 
 Weekly runs and runs by hand set `PICKET_PACKAGES_PGO=1`: `picket-edge` and `picket-core` are built, run under
 `tools/workload`'s load and built again, optimised with the profiles that recorded
-([the edge](docs/benchmarks/edge-build-settings.md), [Core](docs/benchmarks/core-build-settings.md)). The arm64
-edge in the x86_64 package, which gateways get as their update, runs under QEMU for that. All this takes the
-build jobs up to an hour more, so a push to `main` does without it. `BUILD-INFO.tsv` says what has a profile
+([the edge](docs/benchmarks/edge-build-settings.md), [Core](docs/benchmarks/core-build-settings.md)). That takes
+each build job about half an hour more, so a push to `main` does without it. `BUILD-INFO.tsv` says what has a profile
 (`core_pgo`, `edge_pgo_x86_64`, `edge_pgo_aarch64`). A build with `PICKET_REQUIRE_RELEASE_KEYS` is refused
 without it, except with `PICKET_CONSUMER_MANIFEST`, which takes both from another workspace.
 
 Every job after A checks the artifacts against A's manifest, and a failed root stage keeps its
 journals, unit status, file modes and the updater's result as an artifact. Locally,
-`scripts/check-packages.sh assemble` then `contents` runs without root. The root stages refuse
+`scripts/check-packages.sh assemble` then `contents` runs without root and builds this machine's edge only. The root stages refuse
 to run outside CI unless `PICKET_PACKAGES_DISPOSABLE=1` says the machine is disposable.
 
 SonarQube Cloud findings (vulnerabilities, bugs, and code smells) are synced into GitHub Code

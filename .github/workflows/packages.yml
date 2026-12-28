@@ -6,13 +6,13 @@ name: packages
 # picket-edge-accounts, boot ordering, serving, edge DNS filtering and host diagnostic checks (C), and
 # the edge release installed (D) and updated with a test signing key (E1) on both x86_64 and arm64
 # (ubuntu-24.04-arm, which also runs C reboot on Debian 13 arm64 and C container on both
-# architectures). A repackages copies as the next
-# patch version, with both edge releases signed by a key made for the run and compiled into every
-# binary: on a separate runner an enrolled edge filters DNS while core is updated with the edge
-# offline, through the operator's edge update, and while core is rolled back (E2). Every later job
-# checks the artifacts against A's manifest. The provider runner's image is built and tested behind
-# proxies on its own runner (#324). A failure on main or on the weekly run opens an issue (or
-# comments on the open one), as fuzz.yml does.
+# architectures). Each architecture's edge is built once, on its own runner, with its copy as the next
+# patch version. That job signs both with a key it makes and deletes; the core packages of both
+# architectures are built after them, trust both keys and hold both edges. On a separate runner an enrolled
+# edge filters DNS while core is updated with the edge offline, through the operator's edge update, and
+# while core is rolled back (E2). Every later job checks the artifacts against A's manifest. The provider
+# runner's image is built and tested behind proxies on its own runner (#324). A failure on main or on the
+# weekly run opens an issue (or comments on the open one), as fuzz.yml does.
 on:
   push:
     branches:
@@ -78,11 +78,119 @@ env:
   npm_config_fetch_timeout: '60000'
   PICKET_PACKAGES_OUT: ${{ github.workspace }}/target/packages
   # Runs by hand and the weekly run optimise picket-edge and picket-core with profiles (#476, #2712),
-  # which takes each build job up to an hour more; a push to main doesn't wait for it.
+  # which takes each build job about half an hour more; a push to main doesn't wait for it.
   PICKET_PACKAGES_PGO: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && '1' || '0' }}
 jobs:
+  edge-release:
+    name: A. Edge release (${{ matrix.arch }})
+    # Not on drafts or PRs from forks.
+    if: >-
+      github.event_name != 'pull_request' ||
+      (!github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository)
+    # Each edge is built, trained and signed on its own architecture, once.
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Cargo cache (dependencies and their build output)
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: packages-edge
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Cache cargo-auditable, zig and cargo-zigbuild
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.local/cargo-auditable-*
+            ~/.local/zig-*
+            ~/.local/cargo-zigbuild-*
+          key: packages-edge-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-versions.env', 'scripts/install-ci-tool.sh') }}
+
+      - name: Install cargo-auditable (pinned prebuilt)
+        run: scripts/install-ci-tool.sh cargo-auditable
+
+      - name: Install zig (pinned, SHA-256 checked, for Suricata and the glibc 2.31 picket-unifi-guard)
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          . scripts/ci-versions.env
+          sum=$ZIG_SHA256
+          [ "$ARCH" = x86_64 ] || sum=$ZIG_AARCH64_SHA256
+          dir="$HOME/.local/zig-$ZIG_VERSION"
+          if [ ! -x "$dir/zig" ]; then
+            tarball="zig-$ARCH-linux-$ZIG_VERSION.tar.xz"
+            tmp="$(mktemp -d)"
+            for url in \
+              "https://pkg.alexrp.com/zig/$tarball" \
+              "https://pkg.hexops.org/zig/$tarball" \
+              "https://zig.linus.dev/zig/$tarball" \
+              "https://ziglang.org/download/$ZIG_VERSION/$tarball"; do
+              if curl --proto '=https' --proto-redir '=https' -sSfL --connect-timeout 20 --max-time 180 --speed-limit 50000 --speed-time 30 --retry 2 --retry-max-time 20 -o "$tmp/$tarball" "$url" \
+                && echo "$sum  $tmp/$tarball" | sha256sum -c --quiet -; then
+                break
+              fi
+              rm -f "$tmp/$tarball"
+            done
+            if [ ! -f "$tmp/$tarball" ]; then
+              echo "no source gave a zig $ZIG_VERSION tarball for $ARCH with the pinned checksum" >&2
+              exit 1
+            fi
+            mkdir -p "$dir"
+            tar -xJf "$tmp/$tarball" -C "$dir" --strip-components=1
+            rm -rf "$tmp"
+          fi
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Install cargo-zigbuild (pinned prebuilt, for the guard)
+        if: matrix.arch == 'aarch64'
+        run: scripts/install-ci-tool.sh cargo-zigbuild
+
+      - name: Tools (minisign for the run's release key; flex and bison for Suricata)
+        run: scripts/apt-install.sh minisign flex bison
+
+      - name: llvm-profdata (the toolchain's, for the profile-guided build)
+        if: env.PICKET_PACKAGES_PGO == '1'
+        run: rustup component add llvm-tools
+
+      - name: Cache Suricata, built from its pinned sources
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: target/suricata/out
+          key: suricata-${{ runner.arch }}-${{ hashFiles('packaging/suricata/sources.txt', 'packaging/suricata/gateway.patch', 'scripts/build-suricata.sh', 'scripts/ci-versions.env', 'rust-toolchain.toml') }}
+
+      - name: A. Build and sign the edge, with its copy as the next patch version
+        run: scripts/check-packages.sh assemble-edge
+
+      # Test builds, like `packages`: they trust only the run's keys.
+      - name: Upload the edge release and its debug symbols
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: packages-edge-${{ matrix.arch }}
+          path: target/packages
+          retention-days: 7
+          if-no-files-found: error
+
   assemble:
     name: Assemble and check contents
+    needs: edge-release
     # Not on drafts or PRs from forks.
     if: >-
       github.event_name != 'pull_request' ||
@@ -90,8 +198,10 @@ jobs:
     # The distribution the packages are installed on in C, D, E1 and E2 (a VM with systemd, not a
     # container). Its glibc (2.39) is older than Debian 13's (2.41), which B checks.
     runs-on: ubuntu-24.04
-    # Build both test versions from one set of release binaries.
-    timeout-minutes: 120
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -119,15 +229,13 @@ jobs:
           shared-key: packages
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Cache cargo-deb, cargo-auditable, zig and cargo-zigbuild
+      - name: Cache cargo-deb and cargo-auditable
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.local/cargo-deb-*
             ~/.local/cargo-auditable-*
-            ~/.local/zig-*
-            ~/.local/cargo-zigbuild-*
-          key: packages-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-versions.env', 'scripts/install-ci-tool.sh') }}
+          key: packages-core-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-versions.env', 'scripts/install-ci-tool.sh') }}
 
       - name: cargo-deb
         run: |
@@ -141,58 +249,26 @@ jobs:
       - name: Install cargo-auditable (pinned prebuilt)
         run: scripts/install-ci-tool.sh cargo-auditable
 
-      - name: Install zig (pinned, SHA-256 checked, for glibc 2.31 picket-unifi-guard)
-        run: |
-          . scripts/ci-versions.env
-          dir="$HOME/.local/zig-$ZIG_VERSION"
-          if [ ! -x "$dir/zig" ]; then
-            tarball="zig-x86_64-linux-$ZIG_VERSION.tar.xz"
-            tmp="$(mktemp -d)"
-            for url in \
-              "https://pkg.alexrp.com/zig/$tarball" \
-              "https://pkg.hexops.org/zig/$tarball" \
-              "https://zig.linus.dev/zig/$tarball" \
-              "https://ziglang.org/download/$ZIG_VERSION/$tarball"; do
-              if curl --proto '=https' --proto-redir '=https' -sSfL --connect-timeout 20 --max-time 180 --speed-limit 50000 --speed-time 30 --retry 2 --retry-max-time 20 -o "$tmp/$tarball" "$url" \
-                && echo "$ZIG_SHA256  $tmp/$tarball" | sha256sum -c --quiet -; then
-                break
-              fi
-              rm -f "$tmp/$tarball"
-            done
-            if [ ! -f "$tmp/$tarball" ]; then
-              echo "no source gave a zig $ZIG_VERSION tarball matching ZIG_SHA256" >&2
-              exit 1
-            fi
-            mkdir -p "$dir"
-            tar -xJf "$tmp/$tarball" -C "$dir" --strip-components=1
-            rm -rf "$tmp"
-          fi
-          echo "$dir" >> "$GITHUB_PATH"
+      - name: binutils for the arm64 guard's checks
+        run: scripts/apt-install.sh binutils-aarch64-linux-gnu
 
-      - name: Install cargo-zigbuild (pinned prebuilt)
-        run: scripts/install-ci-tool.sh cargo-zigbuild
-
-      - name: minisign (the run's release key for the adjacent pair)
-        run: scripts/apt-install.sh minisign gcc-aarch64-linux-gnu libc6-dev-arm64-cross flex bison
-
-      - name: Rust target for the bundled arm64 edge
-        run: rustup target add aarch64-unknown-linux-gnu
-
-      - name: llvm-profdata, and QEMU to run the arm64 edge (for the profile-guided edges)
+      - name: llvm-profdata (the toolchain's, for the profile-guided build)
         if: env.PICKET_PACKAGES_PGO == '1'
-        run: |
-          rustup component add llvm-tools
-          scripts/apt-install.sh qemu-user-static
+        run: rustup component add llvm-tools
 
-      - name: Cache Suricata, built from its pinned sources
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: target/suricata/out
-          key: suricata-${{ runner.arch }}-${{ hashFiles('packaging/suricata/sources.txt', 'packaging/suricata/gateway.patch', 'scripts/build-suricata.sh', 'scripts/ci-versions.env', 'rust-toolchain.toml') }}
+      - name: Download both edge releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          for arch in x86_64 aarch64; do
+            scripts/download-packages.sh "packages-edge-$arch" "target/edges/$arch"
+          done
 
       - name: A. Assemble from one commit, with the next patch version
         env:
-          PICKET_PACKAGES_PAIR: '1'
+          PICKET_PACKAGES_EDGES: target/edges
         run: scripts/check-packages.sh assemble
 
       - name: B. Contents and the served UI
@@ -358,18 +434,20 @@ jobs:
           if-no-files-found: ignore
 
   edge-arm64:
-    name: D, E1, C reboot. Arm64 packages
+    name: C, D, E1. Arm64 packages
+    needs: edge-release
     # Not on drafts or PRs from forks.
     if: >-
       github.event_name != 'pull_request' ||
       (!github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository)
-    # Native arm64 runner: builds and signs the aarch64 edge release in its own cargo invocation,
-    # checks ELF/glibc/NEEDED invariants, builds the arm64 core .deb with embedded UI, runs
-    # edge-install with readiness and allowed/blocked DNS checks, runs E1 updates, and runs
-    # core-reboot in a Debian 13 (trixie) arm64 systemd-nspawn container on the host's kernel.
-    # Runs in parallel with the x86_64 assemble pipeline.
+    # The arm64 core package, with both edges, on a native runner: its contents, edge-install with
+    # readiness and allowed/blocked DNS checks, E1 updates, and core-reboot in a Debian 13 (trixie) arm64
+    # systemd-nspawn container on the host's kernel.
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -393,15 +471,13 @@ jobs:
           shared-key: packages-arm64
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Cache cargo-deb, cargo-auditable, zig and cargo-zigbuild
+      - name: Cache cargo-deb and cargo-auditable
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.local/cargo-deb-*
             ~/.local/cargo-auditable-*
-            ~/.local/zig-*
-            ~/.local/cargo-zigbuild-*
-          key: packages-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-versions.env', 'scripts/install-ci-tool.sh') }}
+          key: packages-core-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-versions.env', 'scripts/install-ci-tool.sh') }}
 
       - name: cargo-deb
         run: |
@@ -415,55 +491,30 @@ jobs:
       - name: Install cargo-auditable (pinned prebuilt)
         run: scripts/install-ci-tool.sh cargo-auditable
 
-      - name: Install zig (pinned, SHA-256 checked, for glibc 2.31 picket-unifi-guard)
-        run: |
-          . scripts/ci-versions.env
-          dir="$HOME/.local/zig-$ZIG_VERSION"
-          if [ ! -x "$dir/zig" ]; then
-            tarball="zig-aarch64-linux-$ZIG_VERSION.tar.xz"
-            tmp="$(mktemp -d)"
-            for url in \
-              "https://pkg.alexrp.com/zig/$tarball" \
-              "https://pkg.hexops.org/zig/$tarball" \
-              "https://zig.linus.dev/zig/$tarball" \
-              "https://ziglang.org/download/$ZIG_VERSION/$tarball"; do
-              if curl --proto '=https' --proto-redir '=https' -sSfL --connect-timeout 20 --max-time 180 --speed-limit 50000 --speed-time 30 --retry 2 --retry-max-time 20 -o "$tmp/$tarball" "$url" \
-                && echo "$ZIG_AARCH64_SHA256  $tmp/$tarball" | sha256sum -c --quiet -; then
-                break
-              fi
-              rm -f "$tmp/$tarball"
-            done
-            if [ ! -f "$tmp/$tarball" ]; then
-              echo "no source gave a zig $ZIG_VERSION tarball matching ZIG_AARCH64_SHA256" >&2
-              exit 1
-            fi
-            mkdir -p "$dir"
-            tar -xJf "$tmp/$tarball" -C "$dir" --strip-components=1
-            rm -rf "$tmp"
-          fi
-          echo "$dir" >> "$GITHUB_PATH"
-
-      - name: Install cargo-zigbuild (pinned prebuilt)
-        run: scripts/install-ci-tool.sh cargo-zigbuild
-
       - name: Tools (minisign, systemd-nspawn, mmdebstrap, Debian keyring)
-        run: scripts/apt-install.sh minisign b3sum ipset systemd-container mmdebstrap debian-archive-keyring gcc-x86-64-linux-gnu libc6-dev-amd64-cross flex bison
+        run: scripts/apt-install.sh minisign b3sum ipset systemd-container mmdebstrap debian-archive-keyring
 
-      - name: Rust target for the bundled x86_64 edge
-        run: rustup target add x86_64-unknown-linux-gnu
-
-      - name: llvm-profdata (the toolchain's, for the profile-guided edge)
+      - name: llvm-profdata (the toolchain's, for the profile-guided build)
         if: env.PICKET_PACKAGES_PGO == '1'
         run: rustup component add llvm-tools
 
-      - name: Cache Suricata, built from its pinned sources
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: target/suricata/out
-          key: suricata-${{ runner.arch }}-${{ hashFiles('packaging/suricata/sources.txt', 'packaging/suricata/gateway.patch', 'scripts/build-suricata.sh', 'scripts/ci-versions.env', 'rust-toolchain.toml') }}
+      - name: Download both edge releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          for arch in x86_64 aarch64; do
+            scripts/download-packages.sh "packages-edge-$arch" "target/edges/$arch"
+          done
 
-      - name: A (arm64). Assemble edge release and core .deb
-        run: scripts/check-packages.sh assemble-edge
+      - name: A (arm64). Assemble the core package
+        env:
+          PICKET_PACKAGES_EDGES: target/edges
+        run: scripts/check-packages.sh assemble
+
+      - name: B (arm64). Contents and the served UI
+        run: scripts/check-packages.sh contents
 
       - name: D (arm64). Install on a host set up as a UniFi gateway, readiness and DNS filtering
         env:
@@ -485,20 +536,6 @@ jobs:
 
       - name: C container (arm64). Core Docker image clean install and browser extensions
         run: scripts/check-packages.sh core-container
-
-      # Test builds, like the x86_64 `packages`: they trust only the run's key.
-      - name: Upload the edge and UniFi guard releases and debug symbols
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: packages-edge-arm64
-          path: |
-            target/packages/BUILD-INFO.tsv
-            target/packages/edge
-            target/packages/edge-dbgsym
-            target/packages/unifi-guard
-            target/packages/unifi-guard-dbgsym
-          retention-days: 7
-          if-no-files-found: error
 
       - name: Keep the evidence
         if: failure()
@@ -590,7 +627,7 @@ jobs:
 
   report:
     name: Report a failure on main or the weekly run
-    needs: [assemble, core, edge, edge-arm64, transitions, provider-run]
+    needs: [edge-release, assemble, core, edge, edge-arm64, transitions, provider-run]
     if: failure() && (github.event_name == 'push' || github.event_name == 'schedule')
     runs-on: ubuntu-26.04
     timeout-minutes: 5
