@@ -1160,7 +1160,9 @@ fn reads_as_rule(format: picket_rules::formats::Format, text: &str) -> bool {
     let first = words.next().unwrap_or_default();
     if format == Format::Adblock && words.next().is_some() {
         return text.starts_with(['|', '@', '/', '*'])
-            || ["##", "#@#", "#?#", "#$#", "#%#"].iter().any(|m| text.contains(m))
+            || ["##", "#@#", "#?#", "#$#", "#%#"]
+                .iter()
+                .any(|m| text.contains(m))
             || first.parse::<std::net::IpAddr>().is_ok();
     }
     text.contains(['.', ':', '/', '|', '^', '#', '$', '*'])

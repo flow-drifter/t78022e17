@@ -1780,6 +1780,32 @@ function LeaveUnconfirmedRootDialog({
 /** The pages whose records open in the panel at the right. */
 const INSPECTED_PAGES: ReadonlySet<Page> = new Set<Page>(["queries", "alerts", "unifi", "networks", "clients", "profiles", "bundles", "feeds", "providers", "upstreams", "groups", "zones", "proxies", "lookups", "secrets", "stores", "queues"]);
 
+/** What the inspector shows until it is known which gateway an address means. */
+function shortIdPanel(
+  { matches, pending, tabs, failed }: ReturnType<typeof useShortId>,
+  tab: string,
+  setTab: SelectTab,
+  go: Go,
+  dismiss: () => void,
+): ReactNode {
+  if (matches.length > 1) return <ShortIdChoice matches={matches} go={go} dismiss={dismiss} />;
+  if (pending) {
+    return (
+      <InspectorShell title="Details" dismiss={dismiss}>
+        <Panels tab={tab} setTab={setTab} items={loadingPanels(tabs, tab, "Loading details…")} />
+      </InspectorShell>
+    );
+  }
+  if (!failed) return null;
+  return (
+    <InspectorShell title="Details" dismiss={dismiss}>
+      <div className="tab-body">
+        <ReadErrorNote title="Could not load this page" error={failed.error} inCard onRetry={failed.retry} />
+      </div>
+    </InspectorShell>
+  );
+}
+
 function opensInspector({ page, id, notFound }: LiveRoute): boolean {
   if (notFound || !id || !INSPECTED_PAGES.has(page)) return false;
   return id !== CREATE_ID || !PANEL_PAGES[page];
@@ -1922,24 +1948,8 @@ function LiveAuthenticatedShell({
     ? sessionView.user.charAt(0).toUpperCase() + sessionView.user.slice(1)
     : "Admin";
 
-  let inspectorContent: ReactNode = null;
-  if (shortId.matches.length > 1) {
-    inspectorContent = <ShortIdChoice matches={shortId.matches} go={go} dismiss={dismissInspector} />;
-  } else if (shortId.pending) {
-    inspectorContent = (
-      <InspectorShell title="Details" dismiss={dismissInspector}>
-        <Panels tab={tab} setTab={setTab} items={loadingPanels(shortId.tabs, tab, "Loading details…")} />
-      </InspectorShell>
-    );
-  } else if (shortId.failed) {
-    inspectorContent = (
-      <InspectorShell title="Details" dismiss={dismissInspector}>
-        <div className="tab-body">
-          <ReadErrorNote title="Could not load this page" error={shortId.failed.error} inCard onRetry={shortId.failed.retry} />
-        </div>
-      </InspectorShell>
-    );
-  } else if (inspecting && id) {
+  let inspectorContent = shortIdPanel(shortId, tab, setTab, go, dismissInspector);
+  if (!inspectorContent && inspecting && id) {
     inspectorContent = (
       <LiveInspectorContent
         page={page}

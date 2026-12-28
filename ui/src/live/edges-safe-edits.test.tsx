@@ -1508,16 +1508,16 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     expect(within(missingInspector).queryByLabelText("Gateway name")).not.toBeInTheDocument();
     expect(within(missingInspector).queryByLabelText("Console URL")).not.toBeInTheDocument();
     expect(within(missingInspector).queryByRole("button", { name: "Delete gateway" })).not.toBeInTheDocument();
-    // List still shows recoverable read errors for failed pending/devices without hiding Home gateway.
+    // The list still shows a failed read of pending keys without hiding Home gateway.
     expect(screen.getByText("Home gateway")).toBeInTheDocument();
     expect(screen.getByText("Could not load pending gateway keys")).toBeInTheDocument();
-    expect(screen.getByText("Could not load UniFi devices")).toBeInTheDocument();
     missingView.unmount();
     devicesFail = true;
 
     // 2. Existing gateway with unavailable controllers shows error (not blank create form) while gateway settings work.
     mockApi(routes);
     const e1View = renderLive("/unifi/e1/settings");
+    expect(await screen.findByText("Could not load UniFi devices")).toBeInTheDocument();
     const { qc } = e1View;
     const gwName = await screen.findByLabelText("Gateway name");
     expect(gwName).toHaveValue("Home gateway");
