@@ -1918,7 +1918,6 @@ function FeedRecordsTab({
           feed={feed}
           status={status}
           onSaved={onSaved}
-          go={go}
         />
       )}
       <ImportFeedPanel launcher={{ handle: importHandle, returnFocus: filesButton }} feed={feed} go={go} />
@@ -1940,17 +1939,14 @@ function FeedRecordsTab({
       <FeedExportStatusBanners sizeWarning={sizeWarning} exporter={exporter} />
 
       {effectiveViewMode === "lines" ? (
-        <>
-          <FeedUsesSummary feed={feed} go={go} />
-          <ManualLinesEditor
-            key={feed.id}
-            feed={feed}
-            status={status}
-            search={search}
-            onSaved={onSaved}
-            onDirtyChange={setLinesDirty}
-          />
-        </>
+        <ManualLinesEditor
+          key={feed.id}
+          feed={feed}
+          status={status}
+          search={search}
+          onSaved={onSaved}
+          onDirtyChange={setLinesDirty}
+        />
       ) : (
         <>
           {isSuricata && (

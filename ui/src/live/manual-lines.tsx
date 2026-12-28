@@ -10,7 +10,7 @@ import { DEFAULT_DOWNLOAD_MIB } from "@/lib/import-file";
 import { exampleRule, sourceRows, writeSource, type SourceRow } from "@/lib/feed-source-lines";
 import { escapeControl } from "@/lib/text";
 import { HeaderLink, Note, PanelAction, SavingFields, State, type PanelLauncher } from "../../console/primitives";
-import { fmt, type Go } from "../../console/routes";
+import { fmt } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { Loading } from "./loading";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
@@ -21,7 +21,6 @@ import {
   type ManualSaveOutcome,
   type TrackedManualSave,
 } from "./manual-file";
-import { FeedUsesSummary } from "./feed-uses";
 import { useLiveSession } from "./provider";
 import { RecordRow, RecordTable } from "./record-table";
 import { mapWriteError } from "./write-feedback";
@@ -201,11 +200,9 @@ export function ManualFileEditorPanel({
   feed,
   status,
   onSaved,
-  go,
 }: Readonly<{
   launcher: PanelLauncher;
   rule: ManualRuleTarget | null;
-  go: Go;
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
   onSaved?: (saved: TrackedManualSave) => void;
@@ -355,7 +352,6 @@ export function ManualFileEditorPanel({
           {invalidRule && <span role="alert">Enter one nonempty rule on a single line.</span>}
         </label>
       )}
-      <FeedUsesSummary feed={feed} go={go} />
       <BroadReviewNote review={review} feedName={() => feed.name || feed.id} />
     </PanelAction>
   );

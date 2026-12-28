@@ -1589,23 +1589,11 @@ a:hover .profile {
   text-align: right;
   min-width: 0;
 }
-.feed-uses .facts > div,
-.feed-use {
-  display: grid;
-  gap: 4px;
+.related-name {
+  white-space: normal;
 }
-.feed-uses dt {
-  max-width: none;
-}
-.feed-uses dd {
-  text-align: left;
-}
-.feed-uses .chips {
-  justify-content: start;
-  align-items: center;
-}
-.feed-uses .text-link {
-  display: inline;
+.related-name > small {
+  display: block;
 }
 .proxy-sources {
   display: flex;

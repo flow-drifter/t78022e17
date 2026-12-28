@@ -50,7 +50,6 @@ import {
   type IntentBaseline,
   type IntentConflict,
 } from "./intent-conflict";
-import { FeedUsesSummary } from "./feed-uses";
 import { FieldError } from "./field-error";
 import { confirmDiscardLineEdits } from "./manual-file";
 import { useLiveSession } from "./provider";
@@ -1837,7 +1836,6 @@ export function FeedSettingsTab({
           <p>{errorMessage(resolvedQuery.error)}</p>
         </Note>
       )}
-      <FeedUsesSummary feed={feed} go={go} />
       {resolvedQuery.data && (
         <FeedSettingsForm
           feed={feed}
