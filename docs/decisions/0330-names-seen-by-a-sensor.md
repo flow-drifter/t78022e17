@@ -170,6 +170,10 @@ release.
 - **A frozen Suricata** prints no counters any more. One that hangs on a packet goes on printing them,
   but reads nothing while the kernel drops new packets. After a minute of either it is killed, and the
   service starts again.
+- **The clock set back.** Suricata forgets old connections at times it plans by the clock. If the clock was
+  ahead and is set back, it doesn't look for them until the wrong time comes, and fills its memory. Its
+  counters show that it no longer does. After a minute of that it is killed too. The clock itself
+  isn't watched: a step forward, as at a start, does no harm, and a small one back passes by itself.
 - **What goes on to the edge** is the client, the server, its port, the kind and the name. Suricata's events
   also have the path and the browser of a plain HTTP request. They end here.
 - **Confinement.** A user that systemd makes for the run, `CAP_NET_ADMIN` only, no network sockets but

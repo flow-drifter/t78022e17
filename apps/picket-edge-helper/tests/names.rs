@@ -127,6 +127,30 @@ fn a_frozen_suricata_is_killed_and_an_ended_one_is_an_error() {
     assert!(e.contains("Suricata ended: signal: 9"), "{e}");
 }
 
+/// Its counters go on, but not its search for old connections: first the passes, then what it looked at.
+#[test]
+fn a_suricata_that_forgets_no_connections_any_more_is_killed() {
+    let mut w = world(
+        r#"n=0 passes=0 checked=0
+while :; do
+    n=$((n + 1))
+    if [ $n -le 10 ]; then passes=$n; elif [ $n -le 20 ]; then checked=$n; fi
+    echo '{"event_type":"stats","stats":{"decoder":{"pkts":'$$'},"flow":{"mgr":{"full_hash_pass":'$passes',"flows_checked":'$checked'}}}}'
+    sleep 0.25 2>/dev/null
+done"#,
+    );
+    w.options.frozen = Duration::from_secs(4);
+    let (reader, mut edge, _dir) = w.start();
+    // As long as they go on it is left alone, for longer than that.
+    let suricata = pid(&mut edge);
+    for _ in 1..20 {
+        assert_eq!(pid(&mut edge), suricata);
+    }
+    let e = reader.join().unwrap().unwrap_err().to_string();
+    assert!(e.contains("forgot no old connections"), "{e}");
+    assert!(gone(suricata));
+}
+
 #[test]
 fn it_runs_nothing_for_anybody_but_the_edge() {
     let mut w = world("exec sleep 1000");

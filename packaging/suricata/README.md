@@ -32,7 +32,8 @@ The daily dependency check (`.github/workflows/dependency-health.yml`) reports a
    fingerprint is in that file.
 2. Run `scripts/build-suricata.sh x86_64 DIR`. If the patch doesn't apply, look at what changed there.
 3. Read the release notes for changed defaults and new protocols: a protocol that `suricata.yaml` doesn't
-   name is switched on.
+   name is switched on. The helper needs the counters `decoder.pkts`,
+   `flow.mgr.full_hash_pass` and `flow.mgr.flows_checked`.
 4. The packages workflow builds both architectures and checks on each that the installed reader reports a
    name (`scripts/package-names-reader.py`).
 
