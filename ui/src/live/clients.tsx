@@ -1595,7 +1595,7 @@ function ClientActivityTab({
 
   const { totalsFilter, logsScope } = buildActivityLogFilters(logFilter, rangeParams);
   const totalsQuery = useLogTotals(totalsFilter, { keepPrevious });
-  const recentQueries = useRecentQueries(logsScope, range);
+  const recentQueries = useRecentQueries(logsScope, range, queriesFilters);
   const protectionQuery = useDeviceProtection(controllerId ?? undefined, rangeParams, resolvedEdge, {
     enabled: Boolean(controllerId),
     keepPrevious,
@@ -1678,7 +1678,7 @@ function ClientActivityTab({
       />
 
       {logFilter && (
-        <LiveRecentQueriesSection {...recentQueries} onResetRange={onRangeChange} />
+        <LiveRecentQueriesSection {...recentQueries} onResetRange={onRangeChange} go={go} />
       )}
 
       {logFilter && totalsQuery.data?.most && (

@@ -268,7 +268,7 @@ export interface RecentQueriesPaging {
  * "Load more queries" is used. Its window then stays put, since every new window starts again at its
  * first page, until the newest queries are asked for or the scope or preset changes.
  */
-export function useRecentQueries(scope: LogsScope | null, range: TimeSpan) {
+export function useRecentQueries(scope: LogsScope | null, range: TimeSpan, queryFilters: LiveFilters | undefined) {
   const [held, setHeld] = useState<{ key: string; span: ReturnType<typeof metricsRangeParams> } | null>(null);
   const key = JSON.stringify([scope, range.hours]);
   const holding = held?.key === key;
@@ -292,7 +292,15 @@ export function useRecentQueries(scope: LogsScope | null, range: TimeSpan) {
     },
     onShowNewest: holding ? () => setHeld(null) : undefined,
   };
-  return { records, isPending: query.isPending, error: query.error, paging, onRetry: () => void query.refetch() };
+  return {
+    records,
+    isPending: query.isPending,
+    error: query.error,
+    paging,
+    onRetry: () => void query.refetch(),
+    // Keep the list's window even when the chart above it has advanced.
+    queryFilters: { ...queryFilters, ...span },
+  };
 }
 
 export function LiveRecentQueriesSection({
@@ -311,8 +319,8 @@ export function LiveRecentQueriesSection({
   paging: RecentQueriesPaging;
   onRetry: () => void;
   onResetRange?: (next: TimeSpan) => void;
-  go?: Go;
-  queryFilters?: LiveFilters;
+  go: Go;
+  queryFilters: LiveFilters;
 }>) {
   const openAlerts = useOpenAlerts().data;
   const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
@@ -344,32 +352,25 @@ export function LiveRecentQueriesSection({
           {records.map((rec) => {
             const { label, tone } = decisionLabelAndTone(rec.decision);
             const metaParts = [rec.qtype, rec.profile ? `profile ${escapeControl(rec.profile)}` : null].filter(Boolean);
-            const rowInner = (
-              <>
-                <div>
-                  <strong>{displayText(rec.qname, flagged)}</strong>
-                  <div>
+            return (
+              <LinkRow
+                key={rec.id}
+                go={go}
+                page="queries"
+                id={rec.id}
+                filters={queryFilters}
+                label={
+                  <span className="endpoint-name">
+                    <strong>{displayText(rec.qname, flagged)}</strong>
+                    <br />
                     <small>
                       {relativeTime(rec.ts)}
                       {metaParts.length > 0 ? ` · ${metaParts.join(" · ")}` : ""}
                     </small>
-                  </div>
-                </div>
-                <State tone={tone}>{label}</State>
-              </>
-            );
-            return go ? (
-              <a
-                className="status-queue-row"
-                key={rec.id}
-                {...go.link("queries", rec.id, undefined, undefined, undefined, queryFilters)}
-              >
-                {rowInner}
-              </a>
-            ) : (
-              <div className="status-queue-row" key={rec.id}>
-                {rowInner}
-              </div>
+                  </span>
+                }
+                meta={<State tone={tone}>{label}</State>}
+              />
             );
           })}
         </div>
@@ -499,7 +500,7 @@ export function LiveEdgeActivity({
   const totalsQuery = useLogTotals(scopeFilter ? { ...rangeParams, ...scopeFilter, most: true } : null, {
     keepPrevious,
   });
-  const recentQueries = useRecentQueries(scopeFilter, range);
+  const recentQueries = useRecentQueries(scopeFilter, range, queriesFilters);
   const profilesQuery = useEntities("profiles");
 
   const profileNames = useMemo(() => {
@@ -595,12 +596,7 @@ export function LiveEdgeActivity({
       >
         {activityBody}
       </Section>
-      <LiveRecentQueriesSection
-        {...recentQueries}
-        onResetRange={onRangeChange}
-        go={go}
-        queryFilters={queriesFilters}
-      />
+      <LiveRecentQueriesSection {...recentQueries} onResetRange={onRangeChange} go={go} />
       {most && <LiveTopDomainsSection requested={most.names} blocked={most.blocked_names} />}
       {profilesUsed.length > 0 && (
         <Section
