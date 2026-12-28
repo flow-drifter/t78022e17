@@ -1,7 +1,7 @@
 import { errorMessage } from "@/api/errors";
 import { useEntities } from "@/api/queries/entities";
 import { useFeedUses } from "@/api/queries/lists";
-import type { FeedDef } from "@/api/types";
+import type { FeedDef, FeedUses } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { FactList, Note, Section, type FactRow } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
@@ -71,16 +71,15 @@ export function FeedUsesSummary({ feed, go }: Readonly<{ feed: FeedDef & { id: s
 
   const uses = query.data;
   const rows: FactRow[] = [];
+  function addProfiles(label: string, list: FeedUses["blocks"]) {
+    if (!list.length) return;
+    rows.push({ label, value: usage(list.map((u) => u.profile), list.flatMap((u) => u.bundles)) });
+  }
+
   if (uses) {
-    for (const [label, list] of [
-      ["Blocks for profiles", uses.blocks],
-      ["On trial for profiles", uses.trials],
-      ["Allows for profiles", uses.allows],
-    ] as const) {
-      if (list.length > 0) {
-        rows.push({ label, value: usage(list.map((u) => u.profile), list.flatMap((u) => u.bundles)) });
-      }
-    }
+    addProfiles("Blocks for profiles", uses.blocks);
+    addProfiles("On trial for profiles", uses.trials);
+    addProfiles("Allows for profiles", uses.allows);
     for (const [label, list] of [
       ["Names it matches can be sent to", uses.sent_to],
       ["Names it matches are not looked up by", uses.kept_from],
