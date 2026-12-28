@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import type { UseQueryResult } from "@tanstack/react-query";
 import { Dialog } from "@base-ui/react/dialog";
 import {
@@ -300,6 +300,19 @@ function devicesEmptyText(shown: number, total: number, readsComplete: boolean):
   return readsComplete ? "No gateways or UniFi devices registered." : undefined;
 }
 
+/** A UniFi picture as large as the lowest row allows. A drawing stays small, in the same place. */
+function DevicePicture({
+  device,
+  thumbnail,
+  drawing = <DeviceArt device={device} size={20} />,
+}: Readonly<{ device: ComponentProps<typeof DeviceArt>["device"]; thumbnail?: string | null; drawing?: ReactNode }>) {
+  return (
+    <span className="device-picture">
+      <DeviceArt device={device} thumbnail={thumbnail} size={28} fallback={drawing} />
+    </span>
+  );
+}
+
 export function LiveUnifiPage({
   selectedId,
   rowLink,
@@ -473,11 +486,10 @@ export function LiveUnifiPage({
             link={rowLink(id)}
             select={selectRow}
             icon={
-              <DeviceArt
+              <DevicePicture
                 device={{ name: e.name || id, is_gateway: true }}
                 thumbnail={findGatewayDevice(allDevices, id, e.gateway_id)?.icon}
-                size={20}
-                fallback={<Router size={16} />}
+                drawing={<Router size={16} />}
               />
             }
             name={escapeControl(e.name || id)}
@@ -507,10 +519,9 @@ export function LiveUnifiPage({
             link={rowLink(rowId)}
             select={selectRow}
             icon={
-              <DeviceArt
+              <DevicePicture
                 device={{ name: label, model: d.model, type: d.type, is_gateway: Boolean(d.is_gateway) }}
                 thumbnail={d.icon}
-                size={20}
               />
             }
             name={label}

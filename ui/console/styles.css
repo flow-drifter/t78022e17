@@ -216,6 +216,13 @@ small {
 img.device-art {
   object-fit: contain;
 }
+.device-picture {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+}
 .lucide {
   stroke-width: 1.75;
 }
