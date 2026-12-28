@@ -104,7 +104,7 @@ import { applicableModesForFeed, type FeedModeKey, FeedSettingsTab, MODE_LABELS 
 import { FeedUsesSummary } from "./feed-uses";
 import { asRecord } from "./helpers";
 import { confirmDiscardLineEdits, type TrackedManualSave } from "./manual-file";
-import { ManualFileEditorPanel, ManualLinesEditor, ManualSaveOutcomeBanner } from "./manual-lines";
+import { ManualFileEditorPanel, ManualLinesEditor, ManualSaveOutcomeBanner, type ManualRuleTarget } from "./manual-lines";
 import { bundleTakesFeedRuleType, LivePermanentRule, type PermanentRuleType } from "./permanent-rule";
 import { useLiveSession } from "./provider";
 import {
@@ -1490,7 +1490,9 @@ function blockingReachForRuleType(
   return ruleReach("block", feed.id, effectiveBundles, [...profiles]);
 }
 
-function FeedEntryDetails({ entry, reach }: Readonly<{ entry: EntryView; reach: RuleReach }>) {
+type EditRule = (raw: string, button: HTMLButtonElement) => void;
+
+function FeedEntryDetails({ entry, reach, edit }: Readonly<{ entry: EntryView; reach: RuleReach; edit?: EditRule }>) {
   const allowName = entry.permanent_allow_eligible ? entry.permanent_allow_name : undefined;
   const effect = entry.disabled ? "disabled by its publisher" : escapeControl(entry.effect);
   const rows: FactRow[] = [
@@ -1509,7 +1511,14 @@ function FeedEntryDetails({ entry, reach }: Readonly<{ entry: EntryView; reach: 
   return (
     <div className="feed-entry-details">
       <FactList rows={rows} />
-      {allowName && <LivePermanentRule action="allow" name={allowName} blockingReach={reach} />}
+      <div className="line-tools">
+        {edit && entry.source === "manual" && !entry.dropped_at && !entry.disabled && (
+          <button type="button" className="text-link" onClick={(event) => edit(entry.raw, event.currentTarget)}>
+            <Pencil size={14} /> Edit rule
+          </button>
+        )}
+        {allowName && <LivePermanentRule action="allow" name={allowName} blockingReach={reach} />}
+      </div>
     </div>
   );
 }
@@ -1518,7 +1527,8 @@ function FeedEntryTable({
   items,
   dnsReach,
   ipReach,
-}: Readonly<{ items: readonly EntryView[]; dnsReach: RuleReach; ipReach: RuleReach }>) {
+  edit,
+}: Readonly<{ items: readonly EntryView[]; dnsReach: RuleReach; ipReach: RuleReach; edit?: EditRule }>) {
   const [expanded, setExpanded] = useState<string | null>(null);
   return (
     <RecordTable label="Feed records" heading="Rule · Effect">
@@ -1533,7 +1543,7 @@ function FeedEntryTable({
               <small className={effect === "allow" ? "green" : "muted"}>{effect}</small>
               <ChevronDown size={15} aria-hidden />
             </button>
-            {open && <FeedEntryDetails entry={entry} reach={entry.rule_type === "ip" ? ipReach : dnsReach} />}
+            {open && <FeedEntryDetails entry={entry} reach={entry.rule_type === "ip" ? ipReach : dnsReach} edit={edit} />}
           </RecordRow>
         );
       })}
@@ -1772,6 +1782,9 @@ function FeedRecordsTab({
 }>) {
   const filesButton = useRef<HTMLButtonElement>(null);
   const [editHandle] = useState(() => Dialog.createHandle());
+  // Keep the edit target outside the table so a refresh cannot replace or dismiss the draft.
+  const [editingRule, setEditingRule] = useState<ManualRuleTarget | null>(null);
+  const editTrigger = useRef<HTMLButtonElement>(null);
   const [importHandle] = useState(() => Dialog.createHandle());
   const [search, setSearch] = useState("");
   const [pickedRuleType, setPickedRuleType] = useState<FeedRecordRuleType | null>(null);
@@ -1784,6 +1797,8 @@ function FeedRecordsTab({
   const ruleType = pickedRuleType ?? defaultFeedRecordRuleType(isSuricata, status, extractedCount, originalCount);
 
   const isLineEditableManual = !feed.provider && feed.format !== "misp-warninglist";
+  // Suricata can synthesize several address rules from one signature.
+  const canEditRule = isLineEditableManual && !isSuricata;
   const effectiveViewMode = isLineEditableManual ? viewMode : "records";
 
   const trimmed = search.trim();
@@ -1810,6 +1825,12 @@ function FeedRecordsTab({
   const items = entriesQuery.data?.items ?? [];
   const sizeWarning = exportSizeWarning(exportSizeQuery.data);
   const exportBusy = exporter.activeKind !== null;
+
+  function openEditor(raw: string | null, trigger: HTMLButtonElement | null) {
+    editTrigger.current = trigger;
+    setEditingRule(raw === null ? null : { raw, format: feed.format ?? "adblock" });
+    editHandle.open(null);
+  }
 
   function selectRuleType(next: FeedRecordRuleType) {
     setPickedRuleType(next);
@@ -1866,7 +1887,7 @@ function FeedRecordsTab({
               </Popover.Close>
             )}
             {!feed.provider && (
-              <Popover.Close className="action secondary" onClick={() => editHandle.open(null)}>
+              <Popover.Close className="action secondary" onClick={() => openEditor(null, filesButton.current)}>
                 <FileCode2 /> Edit file
               </Popover.Close>
             )}
@@ -1884,7 +1905,8 @@ function FeedRecordsTab({
       </div>
       {!feed.provider && (
         <ManualFileEditorPanel
-          launcher={{ handle: editHandle, returnFocus: filesButton }}
+          launcher={{ handle: editHandle, returnFocus: editTrigger }}
+          rule={editingRule}
           feed={feed}
           status={status}
           onSaved={onSaved}
@@ -1946,7 +1968,12 @@ function FeedRecordsTab({
           )}
 
           <div className="grid-scroll" ref={grid}>
-            <FeedEntryTable items={items} dnsReach={dnsReach} ipReach={ipReach} />
+            <FeedEntryTable
+              items={items}
+              dnsReach={dnsReach}
+              ipReach={ipReach}
+              edit={canEditRule ? openEditor : undefined}
+            />
             {entriesQuery.isPending && <Loading layout="list">Loading records…</Loading>}
             {!entriesQuery.isPending && !entriesQuery.error && items.length === 0 && (
               <p className="log-empty">No matching records.</p>
