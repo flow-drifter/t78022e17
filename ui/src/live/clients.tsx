@@ -114,7 +114,7 @@ import { ProfileLabel, profileChoice } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { ClientsLeftOutNote } from "./clients-left-out";
 import { PageReadGap, ReadErrorNote, useLastRead } from "./read-note";
-import { describeGrantState, grantLink, TemporaryAllowCard, useGrantExpiryNow } from "./temporary-allow";
+import { describeGrantState, grantLink, refusedQueryRow, TemporaryAllowCard, useGrantExpiryNow } from "./temporary-allow";
 import { PartialResultsNote, RangeErrorNote } from "./time-range";
 import { decodeClientKey } from "./unifi-identity";
 import {
@@ -721,7 +721,10 @@ export function LiveClientsPage({
         ...rest,
         sort: { active: sort.column === column, desc: sort.desc, toggle: () => toggleSort(column) },
       }))}
-      query={{ isPending: visibleContexts.length === 0 && listPending, error: null }}
+      query={{
+        isPending: visibleContexts.length === 0 && listPending,
+        error: emptyText ? null : (clientsQuery.error ?? seenError),
+      }}
       loading={anyInventoryPending ? "Loading client devices…" : "Searching client devices…"}
       empty={visibleContexts.length === 0 && emptyText}
       count={
@@ -946,6 +949,7 @@ function GrantCard({
         { label: "Requested", value: timestamp(grant.requested_at) },
         { label: "Expires", value: timestamp(status.effectiveExpiresAt) },
         ...(grant.reported_at ? [{ label: "Reported", value: timestamp(grant.reported_at) }] : []),
+        ...refusedQueryRow(grant, go),
       ]}
     >
       {status.canRevoke && (
@@ -1305,6 +1309,7 @@ function observedProfiles(
 function ProfilesUsedSection({
   protection,
   totals,
+  totalsRead,
   isPending,
   error,
   profiles,
@@ -1317,6 +1322,8 @@ function ProfilesUsedSection({
 }: Readonly<{
   protection: DeviceProtection | undefined;
   totals: ReadonlyArray<{ key: string; count: number }>;
+  /** Without the totals, no rows don't mean that there were no queries. */
+  totalsRead: boolean;
   isPending: boolean;
   error: unknown;
   profiles: readonly ProfileDef[];
@@ -1330,7 +1337,7 @@ function ProfilesUsedSection({
   const byId = new Map(profiles.map((p) => [p.id, p]));
   const { items, pager } = useListPage(observedProfiles(protection, totals, edgeNames), "profiles");
   return (
-    <Section title="Profiles used" action={<small>{rangeLabel(range)}</small>}>
+    <Section title="Profiles used" action={<small>{rangeLabel(range, protection?.range)}</small>}>
       {Boolean(error) && (
         <RangeErrorNote
           error={error}
@@ -1345,7 +1352,10 @@ function ProfilesUsedSection({
           <p>Core lists the latest 1,000 combinations of profile, reason and gateway.</p>
         </Note>
       )}
-      {items.length === 0 && (isPending ? <Loading>Loading profiles used…</Loading> : <p>No queries in this time range.</p>)}
+      {items.length === 0 && isPending && <Loading>Loading profiles used…</Loading>}
+      {items.length === 0 && !isPending && !error && (
+        <p>{totalsRead ? "No queries in this time range." : "Not available"}</p>
+      )}
       {items.map(({ key, profile, queries, detail }) => {
         const known = profile !== null && (!profilesLoaded || byId.has(profile));
         const name = (
@@ -1506,7 +1516,8 @@ function ClientActivityTab({
       <ProfilesUsedSection
         protection={protection}
         totals={profilesUsed}
-        isPending={protectionQuery.isPending && Boolean(controllerId)}
+        totalsRead={totals !== undefined}
+        isPending={(protectionQuery.isPending && Boolean(controllerId)) || (totalsQuery.isPending && Boolean(logFilter))}
         error={controllerId ? protectionError : null}
         profiles={profiles}
         profilesLoaded={profilesLoaded}

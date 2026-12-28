@@ -10,6 +10,7 @@ import {
 import { useAlertKinds, useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useMetricsRange, useQueues } from "@/api/queries/metrics";
+import type { RangeUsed } from "@/api/schema";
 import type { Alert, Chart, EdgeView } from "@/api/types";
 import {
   delayRowsFromCatalogue,
@@ -88,6 +89,7 @@ function LiveDeliveryRow({
   deliveryResult,
   edges,
   range,
+  used,
   loading,
   metricsError,
   edgesError,
@@ -96,17 +98,18 @@ function LiveDeliveryRow({
   deliveryResult: LogDeliverySummary | null;
   edges: readonly EdgeView[];
   range: TimeSpan;
+  used?: RangeUsed;
   loading: boolean;
   metricsError: unknown;
   edgesError: unknown;
   onRetryEdges: () => void;
 }>) {
-  const suffix = rangeSpanSuffix(range);
-  const windowText = rangeLabel(range);
+  const windowText = rangeLabel(range, used);
+  const during = used?.clipped ? windowText.toLowerCase() : `in ${rangeSpanSuffix(range)}`;
   const tick = tickTime(range);
   const unavailable = Boolean(metricsError || edgesError);
 
-  let summary: ReactNode = loading ? loadingValue : `No losses in ${suffix}`;
+  let summary: ReactNode = loading ? loadingValue : `No losses ${during}`;
   if (unavailable) {
     summary = <Missing error={edgesError ?? metricsError} />;
   } else if (deliveryResult?.gap) {
@@ -115,7 +118,7 @@ function LiveDeliveryRow({
     summary = (
       <b>
         <TriangleExclamationPoint size={14} />
-        {formatLostCount(deliveryResult.lost)} lost in {suffix}
+        {formatLostCount(deliveryResult.lost)} lost {during}
       </b>
     );
   }
@@ -574,7 +577,7 @@ export function LiveSystemStatus({
                 help="Select Picket Core or Other to isolate its share across all three charts. CPU is a share of all cores. Core memory is resident memory. Disk used is filesystem capacity minus free space (including reserved blocks), and Picket Core estimates Core’s data directory. Grey bars show totals without a breakdown."
               />
             </strong>
-            <small>{rangeLabel(range)}</small>
+            <small>{rangeLabel(range, chart?.range)}</small>
           </div>
           {coreResourceBody}
         </StatusRow>
@@ -582,6 +585,7 @@ export function LiveSystemStatus({
           deliveryResult={deliveryResult}
           edges={edges}
           range={range}
+          used={chart?.range}
           loading={metricsQuery.isPending || edgesQuery.isPending}
           metricsError={metricsError}
           edgesError={edgesError}

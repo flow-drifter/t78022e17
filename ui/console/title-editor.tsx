@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Pencil } from "lucide-react";
+import { escapeControl } from "@/lib/text";
 import { isComposingKey } from "./keyboard";
 
 /**
@@ -22,6 +23,8 @@ export function TitleEditor({
   children: ReactNode;
 }>) {
   const [text, setText] = useState<string>();
+  // The names the editor opened with. Another session can rename the object while it is open.
+  const [opened, setOpened] = useState({ saved, draft });
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -48,13 +51,15 @@ export function TitleEditor({
           type="button"
           ref={trigger}
           className="title-rename"
-          aria-label={"Rename " + saved}
-          title={"Rename " + saved}
+          aria-label={"Rename " + escapeControl(saved)}
+          title={"Rename " + escapeControl(saved)}
           onBlur={() => setError("")}
           onClick={() => {
             const reason = refusal?.();
             setError(reason ?? "");
-            if (!reason) setText(draft);
+            if (reason) return;
+            setOpened({ saved, draft });
+            setText(draft);
           }}
         >
           <Pencil aria-hidden size={13} />
@@ -73,8 +78,12 @@ export function TitleEditor({
       else finish(false);
       return;
     }
-    if (!enter && text === draft) {
+    if (!enter && text === opened.draft) {
       finish(false);
+      return;
+    }
+    if (saved !== opened.saved) {
+      setError(`It was renamed to “${escapeControl(saved)}” in the meantime. Press Escape to see that name.`);
       return;
     }
     try {
@@ -91,7 +100,7 @@ export function TitleEditor({
   }
 
   return (
-    <div className="title-edit" data-unsaved={text !== draft || undefined}>
+    <div className="title-edit" data-unsaved={text !== opened.draft || undefined} data-finishing={saving || undefined}>
       <Pencil aria-hidden size={13} />
       <input
         ref={input}

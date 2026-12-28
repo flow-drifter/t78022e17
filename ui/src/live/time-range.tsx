@@ -24,7 +24,7 @@ import {
   tickTime,
   type TimeSpan,
 } from "../../console/time-span";
-import { ReadErrorNote } from "./read-note";
+import { ReadErrorNote, useAlreadyShown } from "./read-note";
 
 function validateCustomRange(from: number, to: number, checkedAt: number): string | null {
   if (!Number.isFinite(from) || !Number.isFinite(to)) {
@@ -282,6 +282,7 @@ export function RangeErrorNote({
   onRetry: () => void;
   onResetRange?: (next: TimeSpan) => void;
 }>) {
+  const alreadyShown = useAlreadyShown(error);
   if (isRangeNotRetained(error)) {
     const retainedFrom = retainedFromOf(error);
     return (
@@ -309,6 +310,7 @@ export function RangeErrorNote({
       </div>
     );
   }
+  if (alreadyShown && !inCard) return null;
   return (
     <div role="alert">
       <ReadErrorNote severity="critical" title={title} error={error} inCard={inCard} onRetry={onRetry} />

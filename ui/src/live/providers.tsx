@@ -2938,7 +2938,7 @@ function ProviderFilesTab({
           })}
         </RecordTable>
         {listingQuery.isPending && <Loading layout="list">Loading files…</Loading>}
-        {!listingQuery.isPending && items.length === 0 && (
+        {!listingQuery.isPending && !listingQuery.error && items.length === 0 && (
           <p className="log-empty">No files discovered yet. Run Check now to fetch the listing.</p>
         )}
         {!listingQuery.isPending && items.length > 0 && visibleItems.length === 0 && (

@@ -13,6 +13,7 @@ import { ReadErrorNote } from "./read-note";
 import {
   describeGrantState,
   grantLink,
+  refusedQueryRow,
   RevokeTemporaryAllowAction,
   TemporaryAllowCard,
   type GrantStateDescription,
@@ -164,6 +165,7 @@ function GrantCard({
           value: timestamp(grant.reported_at || grant.requested_at),
         },
         { label: "Request", value: escapeControl(grant.id) },
+        ...refusedQueryRow(grant, go),
       ]}
     >
       {status.canRevoke && (

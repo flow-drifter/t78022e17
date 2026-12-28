@@ -1912,6 +1912,7 @@ function QueriesLogsErrorBanner({
 function QueriesPagerFooter({
   rowCount,
   pending,
+  failed,
   usingFollowFallback,
   hasNextPage,
   isFetching,
@@ -1919,6 +1920,7 @@ function QueriesPagerFooter({
 }: Readonly<{
   rowCount: number;
   pending: boolean;
+  failed: boolean;
   usingFollowFallback: boolean;
   hasNextPage: boolean;
   isFetching: boolean;
@@ -1928,11 +1930,13 @@ function QueriesPagerFooter({
   return (
     // eslint-disable-next-line no-restricted-syntax -- the page has a chart and Follow around its scroll frame, which ListPage has no room for
     <footer className="live-pager">
-      <ListCount pending={pending}>
-        Showing {fmt(rowCount)} {usingFollowFallback ? "stale " : ""}
-        {rowCount === 1 ? "query" : "queries"}
-        {showMore ? " (more available)" : ""}
-      </ListCount>
+      {(rowCount > 0 || !failed) && (
+        <ListCount pending={pending}>
+          Showing {fmt(rowCount)} {usingFollowFallback ? "stale " : ""}
+          {rowCount === 1 ? "query" : "queries"}
+          {showMore ? " (more available)" : ""}
+        </ListCount>
+      )}
       {showMore && (
         <button type="button" className="action secondary" disabled={isFetching} onClick={onLoadMore}>
           {isFetching ? "Loading…" : "Load more"}
@@ -2522,6 +2526,7 @@ export function LiveQueriesPage({
       <QueriesPagerFooter
         rowCount={rows.length}
         pending={queryEnabled && logsQuery.isPending && !usingFollowFallback}
+        failed={Boolean(logsQuery.error)}
         usingFollowFallback={usingFollowFallback}
         hasNextPage={logsQuery.hasNextPage}
         isFetching={logsQuery.isFetching}

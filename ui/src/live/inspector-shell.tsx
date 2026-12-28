@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { X } from "lucide-react";
 import { useSaveEntity } from "@/api/queries/entities";
 import type { EntityKind, EntityTypes } from "@/api/entities";
@@ -30,6 +30,14 @@ export function useRenameEntity(kind: EntityKind, id: string): Rename["save"] {
 
 function RenameTitle({ title, rename }: Readonly<{ title: string; rename: Rename }>) {
   const { notify } = useLiveSession();
+  // A save goes on after the inspector closes. Its failure is then shown as a notification.
+  const open = useRef(true);
+  useEffect(() => {
+    open.current = true;
+    return () => {
+      open.current = false;
+    };
+  }, []);
   return (
     <TitleEditor
       saved={rename.name}
@@ -39,7 +47,9 @@ function RenameTitle({ title, rename }: Readonly<{ title: string; rename: Rename
         try {
           await rename.save(name);
         } catch (e) {
-          throw new Error(mapWriteError(e).message, { cause: e });
+          const { message } = mapWriteError(e);
+          if (!open.current) notify(`Could not rename ${escapeControl(rename.name)}. ${message}`);
+          throw new Error(message, { cause: e });
         }
         if (!rename.queued) notify(`Renamed to ${escapeControl(name)}`);
       }}

@@ -993,7 +993,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
 
   await page.getByLabel("Custom block IPv4 address").fill("192.0.2.60");
   await page.getByLabel("Custom block IPv6 address").fill("2001:db8::60");
-  await page.getByLabel("Blocked reply lifetime (seconds)").fill("45");
+  await page.getByRole("spinbutton", { name: "Blocked reply lifetime (seconds)", exact: true }).fill("45");
 
   await page.getByLabel("Minimum answer TTL (seconds)").fill("600");
   await page.getByLabel("Maximum answer TTL (seconds)").fill("300");
@@ -1045,7 +1045,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
     ["Minimum answer TTL (seconds)", "60"],
     ["Maximum answer TTL (seconds)", "900"],
   ]) {
-    assert.equal(await openPanel.getByLabel(label).inputValue(), value, label);
+    assert.equal(await openPanel.getByRole(/IPv/.test(label) ? "textbox" : "spinbutton", { name: label, exact: true }).inputValue(), value, label);
   }
   await inspector.getByRole("tab", { name: "Overview" }).click();
   await zoneLink.click();

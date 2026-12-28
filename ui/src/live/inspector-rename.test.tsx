@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { renderLive } from "./clients-test-fixtures";
@@ -64,6 +64,39 @@ describe("renaming from the inspector title", () => {
     fireEvent.keyDown(input, { key: "Escape" });
     expect(await screen.findByRole("button", { name: "Rename Lab Proxy" })).toBeInTheDocument();
     expect(api.puts).toHaveLength(1);
+  });
+
+  it("leaves a name that changed elsewhere alone", async () => {
+    const api = serve();
+    const { qc } = renderLive("/proxies/px-1");
+    const input = await openTitle();
+    api.changeElsewhere({ name: "Elsewhere" });
+    await act(() => qc.invalidateQueries());
+    expect(await screen.findAllByText("Elsewhere")).not.toHaveLength(0);
+    fireEvent.change(input, { target: { value: "Mine" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(screen.getByText(/renamed to “Elsewhere” in the meantime/)).toBeInTheDocument();
+    fireEvent.change(input, { target: { value: "Lab Proxy" } });
+    fireEvent.blur(input);
+    expect(await screen.findByRole("button", { name: "Rename Elsewhere" })).toBeInTheDocument();
+    expect(api.puts).toEqual([]);
+  });
+
+  it("goes on saving when the inspector closes, and reports a failure", async () => {
+    let answer = () => {};
+    serve(() => new Promise((resolve) => {
+      answer = () => resolve(reply(422, { error: { code: "invalid", message: "That name is taken." } }));
+    }));
+    renderLive("/proxies/px-1");
+    const input = await openTitle();
+    fireEvent.change(input, { target: { value: "Taken" } });
+    fireEvent.blur(input);
+    await waitFor(() => expect(input).toHaveAttribute("aria-busy", "true"));
+    fireEvent.click(screen.getByRole("button", { name: "Close details" }));
+    await waitFor(() => expect(screen.queryByRole("complementary", { name: "Details" })).toBeNull());
+    expect(screen.queryByText("Discard unsaved changes?")).toBeNull();
+    answer();
+    expect(await screen.findByText("Could not rename Lab Proxy. That name is taken.")).toBeInTheDocument();
   });
 
   it("asks to finish unsaved settings first", async () => {
