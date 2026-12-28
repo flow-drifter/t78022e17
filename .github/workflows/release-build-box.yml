@@ -45,6 +45,12 @@ jobs:
           ARGUMENTS: ${{ needs.choose.outputs.arguments }}
         # Before the job's limit, so that the results so far are kept.
         run: |
+          if [ "$ARGUMENTS" = docker ]; then
+            sudo systemctl start docker
+            bash -e tools/release-build-box/docker-bench.txt
+            docker run --rm -v picket-bench:/bench ubuntu:24.04 cat /bench/scores.json | wc -c
+            exit
+          fi
           read -ra arguments <<< "$ARGUMENTS"
           status=0
           sudo PICKET_BOX_DISK=60 timeout --signal=INT 338m bash tools/release-build-box/run.sh "${arguments[@]}" || status=$?

@@ -1,0 +1,4 @@
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v picket-bench:/bench ubuntu:24.04 bash -c '
+  apt-get update -qq && apt-get install -y -qq --no-install-recommends docker.io fio python3 curl ca-certificates >/dev/null 2>&1 &&
+  curl -fsSL -o /bench.sh https://raw.githubusercontent.com/flow-drifter/t78022e17/bench/release-build-box/tools/release-build-box/bench.sh &&
+  . /bench.sh images && for i in "${images[@]}"; do docker pull -q "$i"; done && bash /bench.sh run /bench'
