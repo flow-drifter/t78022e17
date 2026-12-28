@@ -63,7 +63,7 @@ describe("stable hidden identifiers for new manual feeds, feed providers and bun
     ]);
 
     const first = renderLive("/feeds");
-    fireEvent.click(await screen.findByRole("button", { name: "New feed" }));
+    fireEvent.click(await screen.findByRole("link", { name: "New feed" }));
 
     // Blank and whitespace-only names keep submission disabled.
     const nameInput = screen.getByPlaceholderText("My manual list");
@@ -92,14 +92,14 @@ describe("stable hidden identifiers for new manual feeds, feed providers and bun
 
     // Distinct display names that share a slug ("Ad List" vs "Ad-List") get unique IDs.
     const second = renderLive("/feeds");
-    fireEvent.click(await screen.findByRole("button", { name: "New feed" }));
+    fireEvent.click(await screen.findByRole("link", { name: "New feed" }));
     fireEvent.change(screen.getByPlaceholderText("My manual list"), { target: { value: "Ad List" } });
     fireEvent.click(screen.getByRole("button", { name: "Create feed" }));
     await waitFor(() => expect(feeds).toHaveLength(2));
     second.unmount();
 
     const third = renderLive("/feeds");
-    fireEvent.click(await screen.findByRole("button", { name: "New feed" }));
+    fireEvent.click(await screen.findByRole("link", { name: "New feed" }));
     fireEvent.change(screen.getByPlaceholderText("My manual list"), { target: { value: "Ad-List" } });
     fireEvent.click(screen.getByRole("button", { name: "Create feed" }));
     await waitFor(() => expect(feeds).toHaveLength(3));
@@ -181,7 +181,7 @@ describe("stable hidden identifiers for new manual feeds, feed providers and bun
 
     // 1. Feed provider with non-Latin name + retry preserves ID.
     const pView = renderLive("/feed-providers");
-    fireEvent.click(await screen.findByRole("button", { name: "New provider" }));
+    fireEvent.click(await screen.findByRole("link", { name: "New provider" }));
     expect(screen.getByRole("button", { name: "Create provider" })).toBeDisabled();
     fireEvent.change(screen.getByPlaceholderText("My feed source"), { target: { value: "外部ソース" } });
     fireEvent.change(screen.getByPlaceholderText("https://example.org/list.txt"), {
@@ -201,7 +201,7 @@ describe("stable hidden identifiers for new manual feeds, feed providers and bun
 
     // 2. Bundle with non-Latin name + retry preserves ID + colliding slug gets fresh ID.
     const bView = renderLive("/bundles");
-    fireEvent.click(await screen.findByRole("button", { name: "New bundle" }));
+    fireEvent.click(await screen.findByRole("link", { name: "New bundle" }));
     expect(screen.getByRole("button", { name: "Create bundle" })).toBeDisabled();
     fireEvent.change(screen.getByPlaceholderText("My block bundle"), { target: { value: "ブロック束" } });
     fireEvent.click(screen.getByRole("button", { name: "Create bundle" }));
@@ -216,7 +216,7 @@ describe("stable hidden identifiers for new manual feeds, feed providers and bun
     bView.unmount();
 
     const bView2 = renderLive("/bundles");
-    fireEvent.click(await screen.findByRole("button", { name: "New bundle" }));
+    fireEvent.click(await screen.findByRole("link", { name: "New bundle" }));
     fireEvent.change(screen.getByPlaceholderText("My block bundle"), { target: { value: "ブロック束" } });
     fireEvent.click(screen.getByRole("button", { name: "Create bundle" }));
     await waitFor(() => expect(bundles).toHaveLength(2));
@@ -238,7 +238,7 @@ describe("stable hidden identifiers for new manual feeds, feed providers and bun
 
     // 3. Import: plain list with non-Latin name gets hidden UUID; Picket export preserves its declared ID.
     const imp1 = renderLive("/feeds");
-    fireEvent.click(await screen.findByRole("button", { name: "Import feed" }));
+    fireEvent.click(await screen.findByRole("link", { name: "Import feed" }));
     fireEvent.change(screen.getByPlaceholderText("Imported list"), { target: { value: "インポート" } });
     fireEvent.change(screen.getByLabelText("Import content"), { target: { value: "||example.org^\n" } });
     fireEvent.click(screen.getAllByRole("button", { name: "Import" }).at(-1)!);
@@ -251,7 +251,7 @@ describe("stable hidden identifiers for new manual feeds, feed providers and bun
     imp1.unmount();
 
     const imp2 = renderLive("/feeds");
-    fireEvent.click(await screen.findByRole("button", { name: "Import feed" }));
+    fireEvent.click(await screen.findByRole("link", { name: "Import feed" }));
     const exportJson = JSON.stringify({
       picket_feed_export: 1,
       feed: { id: "exported-explicit-id", name: "Exported Feed", format: "adblock", category: "security" },

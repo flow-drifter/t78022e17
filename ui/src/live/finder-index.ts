@@ -139,24 +139,10 @@ const SAFETY_SETTING_DESCRIPTORS: readonly SettingDescriptor[] = [
 const ADMIN_STATIC_DESCRIPTORS: readonly SettingDescriptor[] = [
   {
     page: "admin",
-    name: "Current password",
-    field: "Current password",
-    aliases: "admin password change password",
-    detail: "Administration · Admin password",
-  },
-  {
-    page: "admin",
-    name: "New password",
-    field: "New password",
-    aliases: "admin password change password",
-    detail: "Administration · Admin password",
-  },
-  {
-    page: "admin",
-    name: "Confirm new password",
-    field: "Confirm new password",
-    aliases: "admin password change password",
-    detail: "Administration · Admin password",
+    name: "Change password",
+    field: "Change password",
+    aliases: "admin password current new",
+    detail: "Administration · Current session",
   },
   {
     page: "admin",
@@ -348,7 +334,7 @@ const LOOKUP_COMMON_SETTINGS: readonly ResourceSettingSpec[] = [
   { page: "lookups", field: "Clean verdict lifetime (seconds)", aliases: "lookup cache ttl clean" },
   { page: "lookups", field: "Unknown verdict lifetime (seconds)", aliases: "lookup cache ttl unknown" },
   { page: "lookups", field: "Error cache lifetime (seconds)", aliases: "lookup cache ttl error" },
-  { page: "lookups", field: "Scope query types", aliases: "lookup scope qtypes query types" },
+  { page: "lookups", field: "Query types", aliases: "lookup scope qtypes query types" },
 ];
 
 const LOOKUP_SELFTEST_SETTINGS: readonly ResourceSettingSpec[] = [

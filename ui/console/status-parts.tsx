@@ -24,6 +24,19 @@ export const QUEUE_LANE_KEYS = [
   { id: "Heavy lane", colour: "violet", bar: "violet" },
 ] as const;
 
+/** One part of an object's status in its panel: its state in a line, its facts on request. Open where something is wrong. */
+export function StateRow({ title, state, open, children }: Readonly<{ title: string; state: ReactNode; open: boolean; children: ReactNode }>) {
+  return (
+    <details className="state-row" open={open}>
+      <summary>
+        <span>{title}</span>
+        {state}
+      </summary>
+      {children}
+    </details>
+  );
+}
+
 export function StatusRow({
   icon: Icon,
   title,

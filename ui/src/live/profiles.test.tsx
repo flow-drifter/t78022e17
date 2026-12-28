@@ -11,6 +11,7 @@ import type {
 } from "@/api/types";
 import { qk } from "@/api/queries/keys";
 import { makeQueryClient } from "@/lib/query-client";
+import { toggleChoices } from "@/test/choices";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { bundleStep, checkRoute, checksAsked, lookupStep, nameCheck, undecided } from "@/test/name-check";
 import { LiveApp } from "./app";
@@ -28,13 +29,6 @@ async function pickChoice(label: string | RegExp, optionName: string | RegExp) {
   fireEvent.pointerDown(option);
   fireEvent.mouseUp(option);
   fireEvent.click(option);
-}
-
-/** Turns options of a list that takes several on or off. */
-async function toggleChoices(label: string | RegExp, ...options: (string | RegExp)[]) {
-  fireEvent.click(await screen.findByRole("combobox", { name: label }));
-  for (const name of options) fireEvent.click(await screen.findByRole("option", { name }));
-  fireEvent.click(screen.getByRole("button", { name: "Done" }));
 }
 
 const DEFAULT_INHERITED = {

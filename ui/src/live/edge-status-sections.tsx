@@ -1,3 +1,4 @@
+import { StateRow } from "../../console/status-parts";
 import { AlertTriangle, Layers, Radar, RefreshCw } from "lucide-react";
 import { useFlushEdgeCache } from "@/api/queries/edges";
 import type { ActivationFailure, Alert, EdgeStatusView } from "@/api/types";
@@ -24,9 +25,8 @@ import {
 } from "@/features/edges/rollout";
 import { REQUEST_RETIRED, alertKindLabel, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { CopyValue } from "../../console/copy";
 import { Action, FactList, HeaderLink, LinkRow, Note, QuickActions, Section, State, type FactRow } from "../../console/primitives";
-import { diagEdgeRouteId, fmt, type Go } from "../../console/routes";
+import { fmt, type Go } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { useLiveSession } from "./provider";
@@ -71,7 +71,6 @@ function formatServedConfig(rollout: EdgeRolloutSummary): string {
 }
 
 function buildStatusRows(
-  edgeId: string,
   guidance: ReleaseGuidance,
   rollout: EdgeRolloutSummary,
 ): FactRow[] {
@@ -87,7 +86,6 @@ function buildStatusRows(
   }
 
   const rows: FactRow[] = [
-    { label: "Gateway ID", value: <CopyValue label="Copy gateway ID" value={edgeId} /> },
     { label: "Running release", value: runningValue },
     { label: "Offered release", value: formatOfferedValue(guidance) },
     { label: "Core serves config", value: <code>{servedValue}</code> },
@@ -419,7 +417,7 @@ function rolloutHeaderSummary(
   };
 }
 
-export function EdgeStatusAndRolloutSections({
+export function EdgeSoftwareAndConfigurationRows({
   edgeId,
   online,
   hasReported,
@@ -436,7 +434,7 @@ export function EdgeStatusAndRolloutSections({
 }>) {
   const guidance = summarizeReleaseGuidance(status, edgeId);
   const rollout = summarizeEdgeRollout(status, hasReported, openAlerts);
-  const statusRows = buildStatusRows(edgeId, guidance, rollout);
+  const statusRows = buildStatusRows(guidance, rollout);
   const { summaryText: rolloutSummaryText, badgeTone: rolloutBadgeTone, badgeLabel: rolloutBadgeLabel } =
     rolloutHeaderSummary(rollout, hasReported, online);
 
@@ -444,19 +442,16 @@ export function EdgeStatusAndRolloutSections({
 
   return (
     <>
-      <Section
-        title="Status"
-        action={
-          <HeaderLink label="View logs" link={go.link("diagnostics", online ? diagEdgeRouteId(edgeId) : "core", online ? "" : edgeId)} />
-        }
-      >
-        <FactList rows={statusRows} />
-        <ReleaseNotes guidance={guidance} online={online} />
-      </Section>
-
       {status.activation?.failure && <EdgeActivationFailureNote failure={status.activation.failure} go={go} />}
-
-      <Section title="Configuration & rollout" action={<State tone={rolloutBadgeTone}>{rolloutBadgeLabel}</State>}>
+      <ReleaseNotes guidance={guidance} online={online} />
+      <StateRow title="Software" state={formatRunningRelease(guidance, hasReported)} open={false}>
+        <FactList rows={statusRows} />
+      </StateRow>
+      <StateRow
+        title="Configuration"
+        state={<State tone={rolloutBadgeTone}>{rolloutBadgeLabel}</State>}
+        open={["red", "amber"].includes(rolloutBadgeTone)}
+      >
         <p>{rolloutSummaryText}</p>
         <RolloutAlertsAndExceptions rollout={rollout} go={go} />
         {showRolloutDetails && (
@@ -497,7 +492,7 @@ export function EdgeStatusAndRolloutSections({
             )}
           </details>
         )}
-      </Section>
+      </StateRow>
     </>
   );
 }
@@ -733,7 +728,7 @@ function RecentGatewayEvents({
  * Shows offline/alert timing, diagnostic log storage status, heartbeat operational stats
  * (cache, firewall capacity/rejections, log spool backlog), and paginated recent events (#1227).
  */
-export function EdgeOperationalDetailsSection({
+export function EdgeOperationalDetailsRow({
   online,
   hasReported,
   status,
@@ -759,22 +754,23 @@ export function EdgeOperationalDetailsSection({
   const autoOpenDetails = Boolean(!online || diagLog?.tone === "attention" || stats?.hasAttention);
 
   return (
-    <Section title="Operational details">
+    <StateRow
+      title="Operational details"
+      state={autoOpenDetails ? <State tone="amber">Attention</State> : undefined}
+      open={autoOpenDetails}
+    >
       {diagLog?.tone === "attention" && (
         <Note severity="warning" title="Diagnostic log storage fallback">
           <p>{diagLog.text}</p>
         </Note>
       )}
       {operationalRows.length > 0 ? (
-        <details open={autoOpenDetails}>
-          <summary>Timing, diagnostic storage, cache, firewall &amp; spool</summary>
-          <FactList rows={operationalRows} />
-        </details>
+        <FactList rows={operationalRows} />
       ) : (
         <p>No operational counters reported in the latest heartbeat.</p>
       )}
       <RecentGatewayEvents events={events} />
-    </Section>
+    </StateRow>
   );
 }
 

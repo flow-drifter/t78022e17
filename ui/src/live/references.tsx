@@ -1,5 +1,4 @@
-import { useState, type ReactNode } from "react";
-import { AlertTriangle } from "lucide-react";
+import { useState } from "react";
 import { errorMessage } from "@/api/errors";
 import { reloadAfterConflict, useReferences } from "@/api/queries/core";
 import type { Alert, ProxyDef, RefEntityKind, RefItem, References, SecretView, TrustStoreDef } from "@/api/types";
@@ -8,7 +7,7 @@ import { escapeControl } from "@/lib/text";
 import { icons } from "../../console/icons";
 import { Action, AlertIcon, LinkRow, Note, Section, State, UnavailableAction } from "../../console/primitives";
 import type { Go, Page } from "../../console/routes";
-import { useListPage } from "../../console/table";
+import { RelatedList, useListPage } from "../../console/table";
 import { relativeTime } from "../../console/time";
 import { Loading } from "./loading";
 import { ReadErrorNote } from "./read-note";
@@ -64,76 +63,37 @@ export function alertDetailString(alert: Alert, key: string): string | undefined
   return typeof val === "string" ? val : undefined;
 }
 
-function refRowMeta(item: RefItem): ReactNode {
-  const kind = refKindLabel(item.kind);
+type Relation = "Used by" | "Uses";
+
+function RefRow({ item, relation, go }: Readonly<{ item: RefItem; relation: Relation; go: Go }>) {
+  const page = KIND_PAGE[item.kind];
+  const Icon = icons[page];
+  const label = escapeControl(item.name || item.id);
   if (!item.exists) {
     return (
-      <State tone="red">
-        <AlertTriangle size={12} aria-hidden /> Missing ({kind})
-      </State>
+      <div className="linkrow static">
+        <Icon size={16} aria-hidden />
+        <span>{label}</span>
+        <small>
+          {refKindLabel(item.kind)} · <State tone="red">Missing</State>
+        </small>
+      </div>
     );
   }
-  return kind;
-}
-
-function RefList({
-  title,
-  items,
-  emptyText,
-  go,
-  notice,
-}: Readonly<{
-  title: string;
-  items: readonly RefItem[];
-  emptyText: string;
-  go: Go;
-  notice?: ReactNode;
-}>) {
-  // An object can refer to another from several fields. It gets one row.
-  const unique = [...new Map(items.map((item) => [`${item.kind}:${item.id}`, item])).values()];
-  const references = useListPage(unique, "references");
   return (
-    <Section title={title}>
-      {notice}
-      {items.length === 0 ? (
-        <p>{emptyText}</p>
-      ) : (
-        references.items.map((item) => {
-          const page = KIND_PAGE[item.kind];
-          const Icon = icons[page];
-          const label = escapeControl(item.name || item.id);
-          const key = `${item.kind}:${item.id}`;
-          if (!item.exists) {
-            return (
-              <div
-                key={key}
-                className="row"
-                style={{ gap: 9, padding: "5px 0", minHeight: 34, fontSize: "12.5px" }}
-              >
-                <Icon size={16} aria-hidden />
-                <span style={{ flex: 1, minWidth: 0, overflowWrap: "anywhere" }}>{label}</span>
-                <small style={{ flex: "none", textAlign: "right" }}>{refRowMeta(item)}</small>
-              </div>
-            );
-          }
-          const targetId = item.kind === "settings" ? undefined : item.id;
-          return (
-            <LinkRow
-              key={key}
-              go={go}
-              page={page}
-              id={targetId}
-              label={label}
-              meta={refRowMeta(item)}
-              icon={<Icon size={16} />}
-            />
-          );
-        })
-      )}
-      {references.pager}
-    </Section>
+    <LinkRow
+      go={go}
+      page={page}
+      id={item.kind === "settings" ? undefined : item.id}
+      label={label}
+      meta={`${relation} ${refKindLabel(item.kind).replace(/^[A-Z](?=[a-z])/, (c) => c.toLowerCase())}`}
+      icon={<Icon size={16} />}
+    />
   );
 }
+
+/** An object can refer to another from several fields. It gets one row. */
+const once = (items: readonly RefItem[]) => [...new Map(items.map((item) => [`${item.kind}:${item.id}`, item])).values()];
 
 export function LiveReferences({
   kind,
@@ -153,14 +113,14 @@ export function LiveReferences({
   const query = useReferences(kind, id);
   if (query.isPending) {
     return (
-      <Section title={showUsedBy ? "Used by" : "Uses"}>
+      <Section title="Related">
         <Loading>Checking references…</Loading>
       </Section>
     );
   }
   if (query.isError && !query.data) {
     return (
-      <Section title={showUsedBy ? "Used by" : "Uses"}>
+      <Section title="Related">
         <ReadErrorNote
           title="Could not check references"
           error={query.error} inCard
@@ -171,6 +131,8 @@ export function LiveReferences({
   }
   const refs = query.data;
   const missingUses = refs.uses.filter((u) => !u.exists);
+  const usedBy = showUsedBy ? once(refs.used_by) : [];
+  const uses = showUses ? once(refs.uses) : [];
   // A failed refetch keeps the last list; say it may be stale and offer Retry, since pages
   // without a Delete section have no other way to retry.
   const staleNotice = query.isError && (
@@ -182,6 +144,7 @@ export function LiveReferences({
       onRetry={() => void query.refetch()}
     />
   );
+  if (!showUsedBy && uses.length === 0 && !query.isError) return null;
   return (
     <>
       {missingUses.length > 0 && (
@@ -193,18 +156,14 @@ export function LiveReferences({
           </p>
         </Note>
       )}
-      {showUsedBy && (
-        <RefList title="Used by" items={refs.used_by} emptyText={emptyUsedBy} go={go} notice={staleNotice} />
-      )}
-      {showUses && (refs.uses.length > 0 || (!showUsedBy && query.isError)) && (
-        <RefList
-          title="Uses"
-          items={refs.uses}
-          emptyText="No dependencies."
-          go={go}
-          notice={showUsedBy ? undefined : staleNotice}
-        />
-      )}
+      <Section title="Related">
+        {staleNotice}
+        {usedBy.length === 0 && (showUsedBy || uses.length === 0) && <p>{showUsedBy ? emptyUsedBy : "No dependencies."}</p>}
+        <RelatedList noun="references">
+          {usedBy.map((item) => <RefRow key={`by:${item.kind}:${item.id}`} item={item} relation="Used by" go={go} />)}
+          {uses.map((item) => <RefRow key={`uses:${item.kind}:${item.id}`} item={item} relation="Uses" go={go} />)}
+        </RelatedList>
+      </Section>
     </>
   );
 }

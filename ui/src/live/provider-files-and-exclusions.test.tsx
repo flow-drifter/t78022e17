@@ -479,19 +479,19 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     const puts = () => api.calls.filter((c) => c.method === "PUT").map((c) => (c.body as FeedProviderDef).files);
     fireEvent.change(patInput, { target: { value: "lists/one.txt" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    expect((await screen.findAllByText(/Use \* for the part that varies/)).length).toBeGreaterThan(0);
+    expect((await screen.findAllByText(/Use \* in every pattern/)).length).toBeGreaterThan(0);
     expect(puts()).toEqual([]);
     fireEvent.change(patInput, { target: { value: "rules/*.txt" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(puts()).toEqual([[{ match: "rules/*.txt", feed: { format: "adblock", category: "security" } }]]));
     await waitFor(() => expect(screen.getByLabelText("Files to add")).toHaveValue("rules/*.txt"));
     fireEvent.change(screen.getByLabelText("Files to add"), { target: { value: "" } });
-    expect(screen.getByText(/Clearing removes saved template/)).toBeVisible();
+    expect(screen.getByText(/Removes what new feeds start with/)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(puts().at(-1)).toEqual([]));
     first.unmount();
 
-    // 5. Several patterns are listed, not edited: one field can’t stand for them.
+    // 5. Several patterns are edited together. Each keeps what it sets, a changed one on its line too.
     provider = {
       ...provider,
       files: [
@@ -501,10 +501,18 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     };
     window.history.replaceState(null, "", "/feed-providers/ex/settings");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
-    expect(await screen.findByText(/match one of these patterns/)).toBeVisible();
-    expect(screen.queryByLabelText("Files to add")).toBeNull();
-    expect(screen.getByText(/lists\/\*\.txt/)).toBeVisible();
-    expect(screen.getByText(/rules\/\*\.rules/)).toBeVisible();
+    const several = await screen.findByLabelText("Files to add");
+    expect(several).toHaveValue("lists/*.txt\nrules/*.rules");
+    expect(screen.getByText(/start with format: Suricata/)).toBeVisible();
+    fireEvent.change(several, { target: { value: "lists/*.txt\nrules/**/*.rules\nextra/*.txt\n" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() =>
+      expect(puts().at(-1)).toEqual([
+        { match: "lists/*.txt", feed: { format: "plain", category: "security" } },
+        { match: "rules/**/*.rules", feed: { format: "suricata" } },
+        { match: "extra/*.txt" },
+      ]),
+    );
   });
 
   it("resets stale file selections on source change and recovers from concurrent 409 source_changed including identical paths (#1427)", async () => {

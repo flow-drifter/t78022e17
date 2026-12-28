@@ -1023,7 +1023,7 @@ function LanCaRotationSection({
           : "Gateways renew their managed DoH and DoT certificates."}
       </p>
       <SavingFields saving={pending || lostAnswerPending}>
-        <Field label="Permitted zones">
+        <Field label="Permitted zones" help="The LAN CA can only sign certificates for names in these zones, so its root is harmless anywhere else. Separate them with commas.">
           <input
             data-unsaved={zonesEdited || undefined}
             aria-label="Permitted zones"

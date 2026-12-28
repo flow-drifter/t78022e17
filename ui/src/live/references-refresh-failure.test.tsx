@@ -10,7 +10,7 @@ const USER = { kind: "profile", id: "home", name: "Home profile", field: "edges"
 const RECOVERED = { kind: "upstream", id: "secure-dns", name: "Secure DNS", field: "edges", role: "reference", exists: true };
 
 function uses(): HTMLElement {
-  const section = screen.getByRole("heading", { level: 3, name: "Uses" }).closest("section");
+  const section = screen.getByRole("heading", { level: 3, name: "Related" }).closest("section");
   if (!(section instanceof HTMLElement)) throw new Error("Expected the Uses section");
   return section;
 }
@@ -43,7 +43,7 @@ describe("Uses after a failed references refetch (#1585)", () => {
     const refReads = () => api.calls.filter((c) => c.method === "GET" && c.path === "/references").length;
     const { qc } = renderLive("/unifi/e1");
 
-    await screen.findByRole("heading", { level: 3, name: "Uses" });
+    await screen.findByRole("heading", { level: 3, name: "Related" });
     await waitFor(() => expect(within(uses()).getByText(USER.name)).toBeInTheDocument());
     expect(within(uses()).queryByText("Showing last loaded references")).toBeNull();
 

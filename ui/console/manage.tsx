@@ -11,8 +11,7 @@ import { hasTransport, groupServers, presetsFor, presetLabel, supportsPresets } 
 import { createElement, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { LookupOverview, VerdictRules, validateHeader, validateLookup } from "./lookup";
 import { presetOperators } from "../src/test/net-model";
-import { Autocomplete } from "@base-ui/react/autocomplete";
-import { ChevronDown, Database, Plus, X, Settings, FlaskConical, ListFilter, KeyRound, ListOrdered } from "lucide-react";
+import { Database, Plus, X, Settings, FlaskConical, ListFilter, KeyRound, ListOrdered } from "lucide-react";
 import { icons } from "./icons";
 import { MAX_TTL_S, scopeRefusal } from "../src/features/lookup-providers/policy";
 import { escapeControl } from "../src/lib/text";
@@ -40,6 +39,7 @@ import {
   Toggle,
   withUniqueKeys,
 } from "./shared";
+import { SearchChoice } from "./primitives";
 import { catalogPages, fieldName, newKind, ruleId, specs, yes, type Area, type Field, type Entry, type Values } from "./catalog";
 import type { DetailProps } from "./inventory";
 
@@ -481,14 +481,12 @@ function computeScopedBundles(page: Area, id: string, data: DetailProps["data"])
 
 function OperatorFieldControl({
   f,
-  fieldId,
   value,
   edited,
   data,
   change,
 }: Readonly<{
   f: Field;
-  fieldId: string;
   value: string;
   edited: boolean;
   data: DetailProps["data"];
@@ -500,34 +498,19 @@ function OperatorFieldControl({
     const provider = String(values.operator ?? "").trim();
     if (provider) names.add(provider);
   }
-  const options = [...names].sort((a, b) => a.localeCompare(b));
-  const typed = value.trim();
-  const newName = providerName.test(typed) && !names.has(typed) ? typed : undefined;
-  if (newName) options.push(newName);
   return (
     <div key={f.key} className="field">
-      <SettingLabel label={f.label} help={f.help} htmlFor={fieldId + f.key} />
-      <Autocomplete.Root items={options} value={value} onValueChange={(name) => change(name.toLowerCase())} openOnInputClick>
-        <Autocomplete.InputGroup className="provider-input">
-          <Autocomplete.Input id={fieldId + f.key} aria-required="true" aria-label={f.label} aria-description={f.hint}
-            placeholder={f.placeholder} autoCapitalize="none" autoComplete="off" spellCheck={false} {...editMark(edited)} />
-          <Autocomplete.Trigger className="icon" aria-label="Show DNS providers"><ChevronDown size={14} /></Autocomplete.Trigger>
-        </Autocomplete.InputGroup>
-        <Autocomplete.Portal>
-          <Autocomplete.Positioner className="floating" sideOffset={6} align="start" collisionPadding={8}>
-            <Autocomplete.Popup className="popup choices provider-options">
-              <Autocomplete.List>
-                {(provider: string) => (
-                  <Autocomplete.Item className="option" key={provider} value={provider}>
-                    {provider === newName ? <span className="blue">+ Use “{provider}” as a new name</span> : provider}
-                  </Autocomplete.Item>
-                )}
-              </Autocomplete.List>
-            </Autocomplete.Popup>
-          </Autocomplete.Positioner>
-        </Autocomplete.Portal>
-      </Autocomplete.Root>
-      <small aria-hidden="true">{f.hint}</small>
+      <SettingLabel label={f.label} help={f.help} />
+      <SearchChoice
+        label={f.label}
+        noun="DNS providers"
+        value={value}
+        inherited={f.placeholder}
+        edited={edited}
+        options={[...names].sort((a, b) => a.localeCompare(b)).map((name) => ({ value: name, label: name }))}
+        other={(text) => (providerName.test(text.toLowerCase()) ? text.toLowerCase() : undefined)}
+        onChange={change}
+      />
     </div>
   );
 }
@@ -1197,7 +1180,7 @@ export function CatalogEditor({
     const change = (v: string | string[]) => update(field.key, v);
     const edited = !!item && different(field.key);
     if (field.key === "operator") {
-      return <OperatorFieldControl key={field.key} f={field} fieldId={fieldId} value={value} edited={edited} data={data} change={change} />;
+      return <OperatorFieldControl key={field.key} f={field} value={value} edited={edited} data={data} change={change} />;
     }
     if (field.key === "reachableEdges") {
       return (

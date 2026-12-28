@@ -28,8 +28,7 @@ import {
   type ClassifiedUnifiWrite,
 } from "@/features/unifi/writes";
 import { escapeControl } from "@/lib/text";
-import { UnreachableShown } from "../../console/overlay-context";
-import { Action, Choice, type ChoiceOption, InheritedField, InlineEdit, Note, MultiChoice, Section, SettingInput, State } from "../../console/primitives";
+import { Action, Choice, type ChoiceOption, InheritedField, InlineEdit, Note, MultiChoice, PanelScope, Section, SettingInput, State } from "../../console/primitives";
 import { relativeTime } from "../../console/time";
 import { Field } from "./field";
 import type { Rename } from "./inspector-shell";
@@ -471,7 +470,7 @@ function InventoryRefreshErrorNote({
   if (!error) return null;
   // The outcome of a change: it stays beside a notice that Core can't be reached.
   return (
-    <UnreachableShown.Provider value={false}>
+    <PanelScope>
       <ReadErrorNote
         title="Could not refresh controller inventory"
         prefix="The change was confirmed on the controller, but refreshing inventory failed: "
@@ -479,7 +478,7 @@ function InventoryRefreshErrorNote({
         retrying={retrying}
         onRetry={onRetry}
       />
-    </UnreachableShown.Provider>
+    </PanelScope>
   );
 }
 

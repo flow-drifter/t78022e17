@@ -910,7 +910,7 @@ describe("Feed discovery, build failure, safety, and guardrail findings (#1332 c
     expect(screen.getByText("At least 8")).toBeInTheDocument();
     expect(screen.getByText("Lower bound (hit scan limit)")).toBeInTheDocument();
     expect(await screen.findByText("@@||example.org^")).toBeInTheDocument();
-    const related = screen.getByRole("heading", { name: "Related items" }).closest("section");
+    const related = screen.getByRole("heading", { name: "Related" }).closest("section");
     expect(related).not.toBeNull();
     expect(within(related!).getByRole("link", { name: /Allow Feed.*Feed/i })).toHaveAttribute("href", "/feeds/f-allow");
 

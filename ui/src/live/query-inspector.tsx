@@ -56,7 +56,7 @@ import { deviceContextLine, protocolLabel } from "./helpers";
 import { QueryResult, queryResult } from "./query-result";
 import { LivePermanentRule } from "./permanent-rule";
 import { stageValueType } from "./profile-check";
-import { QueryCurrentProfileCheck, type QueryCheckCatalog } from "./query-inspector-checks";
+import { useCurrentProfileCheck, type QueryCheckCatalog } from "./query-inspector-checks";
 import {
   DnssecQuerySection,
   QueryOutcomesSection,
@@ -605,7 +605,7 @@ function BundleHeadExplain({
           className="action secondary"
           onClick={() => setMode(mode === "current" ? "idle" : "current")}
         >
-          <SearchCheck size={15} /> Check current feeds (deciding bundle)
+          <SearchCheck size={15} /> Check this bundle again
         </button>
       </div>
       {mode !== "idle" && explainQuery.isPending && <p>Checking bundle {escapeControl(bundleId)}…</p>}
@@ -613,7 +613,7 @@ function BundleHeadExplain({
         <Note severity="warning" title="Historical bundle version no longer retained">
           <p>
             Core no longer keeps bundle version {escapeControl((recordedHead ?? "").slice(0, 16))}. You can still
-            check current feeds without modifying the recorded decision.
+            check it as it is now.
           </p>
         </Note>
       )}
@@ -782,14 +782,10 @@ function QueryContextSection({
   detail,
   edges,
   bundles,
-  checkCatalog,
-  flagged,
 }: Readonly<{
   detail: LogDetail;
   edges: readonly { id?: string; name?: string }[] | undefined;
   bundles: readonly { id?: string; name?: string }[] | undefined;
-  checkCatalog: QueryCheckCatalog;
-  flagged: ReadonlySet<string>;
 }>) {
   const { context } = detail;
   const edge = edges?.find((e) => e.id === detail.edge);
@@ -864,7 +860,6 @@ function QueryContextSection({
         )}
       </Section>
 
-      <QueryCurrentProfileCheck detail={detail} catalog={checkCatalog} flagged={flagged} />
     </>
   );
 }
@@ -1160,17 +1155,18 @@ function QueryQuickActions({
   detail,
   edges,
   flagged,
+  check,
   onExistingGrant,
 }: Readonly<{
   detail: LogDetail;
   edges: readonly EdgeView[] | undefined;
   flagged: ReadonlySet<string>;
+  check: ReactNode;
   onExistingGrant: (feedback: ExistingGrantFeedback | null) => void;
 }>) {
   const action = queryPermanentAction(detail.decision);
   const showTemporary = detail.decision === "block";
   const showPermanent = Boolean(action && detail.qname);
-  if (!showTemporary && !showPermanent) return null;
   return (
     <QuickActions>
       {showTemporary && (
@@ -1198,6 +1194,7 @@ function QueryQuickActions({
           }}
         />
       )}
+      {check}
     </QuickActions>
   );
 }
@@ -1258,6 +1255,7 @@ function QueryOverviewContent({
     [detail, allAlerts, dnssecEvidence.exactResult, dnssecEvidence.latestResults],
   );
   const reason = uncheckedWords(detail.decision, detail.reason, detail.cold_unchecked) ?? reasonWords(detail.decision, detail.reason, detail.profile, detail.lookups);
+  const check = useCurrentProfileCheck({ detail, catalog: checkCatalog, flagged });
   const displayQname = displayText(detail.qname, flagged);
   const replyNote = [
     detail.response.incomplete ? "Only a preview was retained for this reply." : null,
@@ -1273,6 +1271,15 @@ function QueryOverviewContent({
         <QueryResult record={detail} />{" "}
         · {escapeControl(detail.qtype)} · {escapeControl(detail.rcode)} · {relativeTime(detail.ts)}
       </Identity>
+
+      <QueryQuickActions
+        detail={detail}
+        edges={edges}
+        flagged={flagged}
+        check={check.action}
+        onExistingGrant={setExistingGrantFeedback}
+      />
+      {check.result}
 
       <Section
         title="Recorded decision"
@@ -1300,8 +1307,6 @@ function QueryOverviewContent({
         detail={detail}
         edges={edges}
         bundles={bundles}
-        checkCatalog={checkCatalog}
-        flagged={flagged}
       />
 
       <QueryRelatedResourcesSection
@@ -1367,13 +1372,6 @@ function QueryOverviewContent({
         go={go}
         existingFeedback={existingGrantFeedback}
         onDismissExistingFeedback={() => setExistingGrantFeedback(null)}
-      />
-
-      <QueryQuickActions
-        detail={detail}
-        edges={edges}
-        flagged={flagged}
-        onExistingGrant={setExistingGrantFeedback}
       />
     </>
   );

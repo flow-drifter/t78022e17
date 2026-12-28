@@ -67,11 +67,11 @@ it("shows a feed provider's warnings after its creation and after a save, until 
   ]);
   renderLive("/feed-providers");
   // The live region is there before any warning, so screen readers announce what is added to it.
-  await screen.findByRole("button", { name: "New provider" });
+  await screen.findByRole("link", { name: "New provider" });
   expect(region()).toHaveAttribute("aria-live", "polite");
   expect(region()).toBeEmptyDOMElement();
 
-  fireEvent.click(screen.getByRole("button", { name: "New provider" }));
+  fireEvent.click(screen.getByRole("link", { name: "New provider" }));
   const dialog = await screen.findByRole("dialog", { name: "New feed provider" });
   fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Lists" } });
   fireEvent.change(within(dialog).getByLabelText("Download URL"), { target: { value: "https://lists.example/a.txt" } });

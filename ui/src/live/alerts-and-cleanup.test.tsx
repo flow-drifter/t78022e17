@@ -553,7 +553,7 @@ describe("alert inspector network navigation (#1174)", () => {
 
     renderLive("/alerts/506");
     expect(await screen.findByText(/Picket Guard installation was confirmed absent/i)).toBeInTheDocument();
-    const relatedSection = screen.getByRole("heading", { name: "Related items" }).closest("section");
+    const relatedSection = screen.getByRole("heading", { name: "Related" }).closest("section");
     expect(relatedSection).not.toBeNull();
     expect(within(relatedSection!).getByRole("link", { name: /Home gateway.*Gateway/i })).toHaveAttribute(
       "href",

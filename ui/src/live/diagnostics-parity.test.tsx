@@ -305,7 +305,7 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
 
     // 3. Gateway inspector links for gateway "core" point to /diagnostics/gateways/core.
     const view3 = renderLive("/unifi/core");
-    const openGwLogs = await screen.findByRole("link", { name: /Open gateway logs/i });
+    const openGwLogs = await screen.findByRole("link", { name: "View logs" });
     expect(openGwLogs).toHaveAttribute("href", "/diagnostics/gateways/core");
     view3.unmount();
 

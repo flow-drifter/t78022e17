@@ -11,3 +11,6 @@ export function useShellOverlay(): boolean {
  * don't repeat it. A dialog covers that notice, so its content starts again without one.
  */
 export const UnreachableShown = createContext(false);
+
+/** Where a full page shows the buttons of its changed forms: across its bottom, outside what scrolls. */
+export const SaveDock = createContext<HTMLElement | null>(null);

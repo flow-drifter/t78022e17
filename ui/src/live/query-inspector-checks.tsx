@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { SearchCheck } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useUiEvent } from "@/api/events";
@@ -16,7 +16,8 @@ import { asReason } from "@/features/queries/reason";
 import { assignmentReason } from "@/features/unifi/reasons";
 import { displayText } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
-import { ActionHint, Note, Section, State } from "../../console/primitives";
+import { ActionHint, Note, Section, State, UnavailableAction } from "../../console/primitives";
+import { Loading } from "./loading";
 import {
   asResponseStage,
   checkProfileName,
@@ -67,9 +68,12 @@ export interface QueryCheckCatalog {
   retryPrereqs: () => void;
 }
 
+/** One list for all, so that what is derived from it stays the same. */
+const NONE: never[] = [];
+
 type CheckAvailability =
   | { available: true; qname: string; profile: ProfileDef }
-  | { available: false; severity: "info" | "warning"; reason: string; retry?: () => void; loading?: boolean };
+  | { available: false; severity: "info" | "warning"; reason: string; retry?: () => void };
 
 function stageNoun(target: QueryAnswerTarget): string {
   if (target.stage === "cname") return "CNAME target";
@@ -192,7 +196,7 @@ function resolveCatalogAvailability(
     (!catalog.bundles && catalog.bundlesPending) ||
     (!catalog.feeds && catalog.feedsPending)
   ) {
-    return { available: false, severity: "info", reason: "Loading current profile configuration from Core…", loading: true };
+    return { available: false, severity: "info", reason: "Loading current profile configuration from Core…" };
   }
   const profile = (catalog.profiles ?? []).find((p) => p.id === profileId);
   if (!profile) {
@@ -218,7 +222,6 @@ function resolveCatalogAvailability(
       severity: isErr ? "warning" : "info",
       reason: prereq,
       retry: isErr ? catalog.retryPrereqs : undefined,
-      loading: !isErr && ((!catalog.zones && catalog.zonesPending) || (!catalog.providers && catalog.providersPending)),
     };
   }
   return { available: true, qname: normalizedQname, profile };
@@ -381,46 +384,46 @@ function QueryProfileCheckResultView({
   );
 }
 
-function AvailableQueryProfileCheck({
+/**
+ * What the lists of the query's profile say of it now: a quick action, and its result once it ran. A read that fails
+ * shows in the result's place, since the action can't run without it.
+ */
+export function useCurrentProfileCheck({
   detail,
-  qname,
-  profile,
   catalog,
   flagged,
 }: Readonly<{
   detail: LogDetail;
-  qname: string;
-  profile: ProfileDef;
   catalog: QueryCheckCatalog;
   flagged: ReadonlySet<string>;
-}>) {
-  const [open, setOpen] = useState(false);
+}>): { action: ReactNode; result: ReactNode } {
+  const availability = resolveCheckAvailability(detail, catalog);
+  const profile = availability.available ? availability.profile : undefined;
+  const subject = `${detail.id}:${profile?.id ?? ""}`;
+  const [shown, setShown] = useState<string | null>(null);
+  const open = availability.available && shown === subject;
   const [listRevision, setListRevision] = useState(0);
   const runner = useAsyncCheckRunner<QueryProfileCheckOutcome>();
 
-  const answerTargets = useMemo(() => collectQueryAnswerTargets(detail), [detail]);
+  const answerTargets = useMemo(() => (profile ? collectQueryAnswerTargets(detail) : NONE), [detail, profile]);
   const contextWarnings = useMemo(() => incompleteContextWarnings(detail), [detail]);
-  const bundles = useMemo(() => catalog.bundles ?? [], [catalog.bundles]);
-  const feeds = useMemo(() => catalog.feeds ?? [], [catalog.feeds]);
-  const zones = useMemo(() => catalog.zones ?? [], [catalog.zones]);
-  const groups = useMemo(() => catalog.groups ?? [], [catalog.groups]);
-  const providers = useMemo(() => catalog.providers ?? [], [catalog.providers]);
+  const { bundles = NONE, feeds = NONE, zones = NONE, groups = NONE, providers = NONE } = catalog;
   const scope = useMemo(
-    () => profileCheckScope(profile, zones, bundles, providers),
+    () => profile && profileCheckScope(profile, zones, bundles, providers),
     [profile, zones, bundles, providers],
   );
 
   useUiEvent((ev) => {
-    if (profileCheckEventAffectsScope(ev, scope, { bundlesUnavailable: Boolean(catalog.bundlesError) })) {
+    if (scope && profileCheckEventAffectsScope(ev, scope, { bundlesUnavailable: Boolean(catalog.bundlesError) })) {
       setListRevision((n) => n + 1);
     }
   });
 
   const currentSnapshot = useMemo(
     () =>
+      profile &&
       JSON.stringify({
-        record: detail.id,
-        qname,
+        qname: detail.qname,
         qtype: detail.qtype,
         client: detail.device ?? null,
         sourceAddr: detail.source_addr,
@@ -430,12 +433,11 @@ function AvailableQueryProfileCheck({
         profile: profileCheckSnapshot(profile, zones, groups, providers, { bundles, feeds }),
       }),
     [
-      detail.id,
+      detail.qname,
       detail.qtype,
       detail.device,
       detail.source_addr,
       detail.ctag,
-      qname,
       answerTargets,
       listRevision,
       profile,
@@ -447,146 +449,121 @@ function AvailableQueryProfileCheck({
     ],
   );
 
-  function executeCheck() {
-    setOpen(true);
-    void runner.run((signal) =>
-      runQueryProfileCheck({
-        detail,
-        qname,
-        profile,
-        answerTargets,
-        catalog,
-        snapshot: currentSnapshot,
-        signal,
-      }),
-    );
+  if (!availability.available) {
+    const { reason, retry, severity } = availability;
+    return {
+      action: (
+        <UnavailableAction reason={reason}>
+          <SearchCheck size={15} /> Check again
+        </UnavailableAction>
+      ),
+      result: severity === "warning" && (
+        <Section title="Check with current lists">
+          <Note
+            severity="warning"
+            title="This name can't be checked again"
+            action={
+              retry && (
+                <button type="button" className="text-link" onClick={retry}>
+                  Retry
+                </button>
+              )
+            }
+          >
+            <p>{reason}</p>
+          </Note>
+        </Section>
+      ),
+    };
   }
 
-  function handleHide() {
-    runner.reset();
-    setOpen(false);
-  }
-
-  const profileLabel = escapeControl(profile.name || profile.id || detail.profile || "");
+  const { qname } = availability;
+  const checked = availability.profile;
+  const profileLabel = escapeControl(checked.name || checked.id || detail.profile || "");
   const outcome = runner.data;
   const isStale = Boolean(outcome && outcome.snapshot !== currentSnapshot);
   const refreshErr = backgroundRefreshError(catalog);
 
-  return (
+  const action = (
+    <ActionHint hint="Check this name against the profile's lists as they are now. The recorded decision stays as it is.">
+      <button
+        type="button"
+        className="action secondary"
+        disabled={open && runner.busy}
+        onClick={() => {
+          if (!open) runner.reset();
+          setShown(subject);
+          void runner.run((signal) =>
+            runQueryProfileCheck({
+              detail,
+              qname,
+              profile: checked,
+              answerTargets,
+              catalog,
+              snapshot: currentSnapshot ?? "",
+              signal,
+            }),
+          );
+        }}
+      >
+        <SearchCheck size={15} /> {open && runner.busy ? "Checking…" : "Check again"}
+      </button>
+    </ActionHint>
+  );
+  const result = open && (
     <Section
-      title="Current profile lists"
+      title="Check with current lists"
       action={
-        open ? (
-          <button type="button" className="text-link" onClick={handleHide}>
-            Hide
-          </button>
-        ) : undefined
+        <button
+          type="button"
+          className="text-link"
+          onClick={() => {
+            runner.reset();
+            setShown(null);
+          }}
+        >
+          Hide
+        </button>
       }
     >
-      <div className="live-banner-actions">
-        <ActionHint hint="Check how this profile's current forward zones, allow lists, block lists, and trial bundles would decide this query now. The recorded decision stays unchanged.">
-          <button type="button" className="action secondary" disabled={runner.busy} onClick={executeCheck}>
-            <SearchCheck size={15} /> {runner.busy ? "Checking current profile lists…" : "Check current profile lists"}
-          </button>
-        </ActionHint>
-      </div>
-      {open && (
-        <>
-          <p>
-            Evaluated against current lists for profile <strong>{profileLabel}</strong> (
-            {displayText(qname, flagged)} · {escapeControl(detail.qtype)}). The recorded decision stays unchanged.
-          </p>
-          {refreshErr && (
-            <Note
-              severity="warning"
-              title="Showing cached list metadata"
-              action={
-                <button type="button" className="text-link" onClick={refreshErr.retry}>
-                  Retry
-                </button>
-              }
-            >
-              <p>{refreshErr.reason}</p>
-            </Note>
-          )}
-          {runner.busy && <p>Checking current profile lists for {profileLabel}…</p>}
-          {runner.error && (
-            <Note severity="warning" title="Could not check current profile lists">
-              <p>{runner.error}</p>
-            </Note>
-          )}
-          {isStale && (
-            <Note severity="warning" title="Profile or list contents changed since this check">
-              <p>
-                This profile&apos;s configuration or underlying feed/bundle contents changed after the check ran. Run
-                Check current profile lists again to refresh.
-              </p>
-            </Note>
-          )}
-          {outcome && (
-            <QueryProfileCheckResultView
-              outcome={outcome}
-              bundles={bundles}
-              feeds={feeds}
-              flagged={flagged}
-              contextWarnings={contextWarnings}
-            />
-          )}
-        </>
+      <p>
+        What the lists of profile <strong>{profileLabel}</strong> say now of {displayText(qname, flagged)} ·{" "}
+        {escapeControl(detail.qtype)}.
+      </p>
+      {refreshErr && (
+        <Note
+          severity="warning"
+          title="Showing cached list metadata"
+          action={
+            <button type="button" className="text-link" onClick={refreshErr.retry}>
+              Retry
+            </button>
+          }
+        >
+          <p>{refreshErr.reason}</p>
+        </Note>
+      )}
+      {runner.busy && !outcome && <Loading layout="panel">Checking the current lists of {profileLabel}…</Loading>}
+      {runner.error && (
+        <Note severity="warning" title="Could not check the current lists">
+          <p>{runner.error}</p>
+        </Note>
+      )}
+      {isStale && (
+        <Note severity="warning" title="Profile or list contents changed since this check">
+          <p>Choose Check again for the result with the lists as they are now.</p>
+        </Note>
+      )}
+      {outcome && (
+        <QueryProfileCheckResultView
+          outcome={outcome}
+          bundles={bundles}
+          feeds={feeds}
+          flagged={flagged}
+          contextWarnings={contextWarnings}
+        />
       )}
     </Section>
   );
-}
-
-export function QueryCurrentProfileCheck({
-  detail,
-  catalog,
-  flagged,
-}: Readonly<{
-  detail: LogDetail;
-  catalog: QueryCheckCatalog;
-  flagged: ReadonlySet<string>;
-}>) {
-  const availability = resolveCheckAvailability(detail, catalog);
-  if (!availability.available && availability.loading) {
-    return (
-      <Section title="Current profile lists">
-        <output className="sr">{availability.reason}</output>
-        <div className="live-banner-actions">
-          <button type="button" className="action secondary" disabled>
-            <SearchCheck size={15} /> Check current profile lists
-          </button>
-        </div>
-      </Section>
-    );
-  }
-  if (!availability.available) {
-    return (
-      <Section title="Current profile lists">
-        <Note
-          severity={availability.severity === "warning" ? "warning" : undefined}
-          title="Current profile check unavailable"
-          action={
-            availability.retry ? (
-              <button type="button" className="text-link" onClick={availability.retry}>
-                Retry
-              </button>
-            ) : undefined
-          }
-        >
-          <p>{availability.reason}</p>
-        </Note>
-      </Section>
-    );
-  }
-  return (
-    <AvailableQueryProfileCheck
-      key={`${detail.id}:${availability.profile.id ?? ""}`}
-      detail={detail}
-      qname={availability.qname}
-      profile={availability.profile}
-      catalog={catalog}
-      flagged={flagged}
-    />
-  );
+  return { action, result };
 }

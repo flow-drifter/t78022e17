@@ -1323,12 +1323,21 @@ small .profile {
   min-height: 30px;
   border: 1px solid transparent;
   border-radius: 7px;
+}
+.title-rename {
+  gap: 7px;
+  padding: 2px 10px;
+}
+.title-edit {
   padding: 2px 22px;
 }
-.title-rename svg,
 .title-edit svg {
   position: absolute;
   left: 5px;
+}
+.title-rename svg,
+.title-edit svg {
+  flex: none;
   color: var(--blue);
 }
 .title-rename svg {
@@ -2618,28 +2627,6 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   cursor: pointer;
   outline: none;
 }
-.provider-input {
-  position: relative;
-}
-.provider-input input {
-  width: 100%;
-  padding-right: 34px;
-}
-.provider-input .icon {
-  position: absolute;
-  right: 2px;
-  top: 50%;
-  transform: translateY(-50%);
-}
-.provider-options {
-  width: var(--anchor-width);
-}
-.provider-options:has([role="listbox"]:empty) {
-  display: none;
-}
-.provider-options .option {
-  overflow-wrap: anywhere;
-}
 .choices .option[data-disabled] {
   display: grid;
   gap: 3px;
@@ -3578,6 +3565,9 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   flex-shrink: 1;
   min-width: 0;
 }
+.multi-options .single-check {
+  margin-left: auto;
+}
 .multi-options .option small {
   flex: none;
   max-width: 40%;
@@ -4018,6 +4008,13 @@ input[type="number"]::-webkit-outer-spin-button {
   gap: 8px;
   border-top: 1px solid var(--line);
   padding: 12px 16px;
+}
+.save-dock .inline-footer {
+  position: static;
+  padding-inline: var(--pad);
+}
+.inline-footer > strong {
+  margin-right: auto;
 }
 .inline-footer [role="alert"] {
   flex-basis: 100%;
@@ -5615,53 +5612,14 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   margin-bottom: -3px;
   transform: rotate(225deg);
 }
+.state-row > summary > :first-child {
+  flex: 1;
+}
+.state-row[open] {
+  padding-bottom: 8px;
+}
 .password-help {
   margin: 10px 0;
-}
-.preset-list > h3 {
-  margin: 16px 0 8px;
-}
-.preset-option {
-  border-top: 1px solid var(--line);
-  padding: 0 10px;
-  margin-inline: -10px;
-}
-.preset-option[data-selected] {
-  border-color: transparent;
-  border-radius: 7px;
-  background: var(--wash);
-}
-.preset-option[data-selected] + .preset-option {
-  border-color: transparent;
-}
-.preset-option > label {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 10px 0;
-  cursor: pointer;
-}
-.preset-option input {
-  flex: none;
-  width: 15px;
-  height: 15px;
-  margin: 2px 0 0;
-  accent-color: var(--blue-fill);
-}
-.preset-option label > span:not(.profile) {
-  flex: 1;
-  min-width: 0;
-}
-.preset-option small {
-  display: block;
-  margin-top: 2px;
-  line-height: 1.45;
-}
-.preset-option .profile {
-  flex: none;
-}
-.preset-option > div {
-  padding: 0 0 10px 25px;
 }
 /* Keep bullets and step numbers near their text. Structured rows use their own separators. */
 :where(.section, .note) :where(ul, ol) {

@@ -285,7 +285,7 @@ function TrialActionControls({
           <div className="section-title">
             <h3>{bundleLabel}</h3>
           </div>
-          <Field label="Block bundle">
+          <Field label="Block bundle" help="Where the feed goes when it starts blocking: into a block bundle that the profile uses already, or in one of its own.">
             <Choice
               label="Block bundle"
               value={destination}

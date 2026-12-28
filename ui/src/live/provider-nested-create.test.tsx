@@ -102,7 +102,7 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
     ]);
 
     renderLive("/feed-providers");
-    fireEvent.click(await screen.findByRole("button", { name: "New provider" }));
+    fireEvent.click(await screen.findByRole("link", { name: "New provider" }));
     const parentDialog = await screen.findByRole("dialog", { name: "New feed provider" });
 
     fireEvent.change(within(parentDialog).getByLabelText("Name"), { target: { value: "Nested HTTP Source" } });

@@ -1457,7 +1457,7 @@ function ProfileEditorForm({
             />
           </Field>
           {isNew ? (
-            <Field label="Immutable profile ID (used in Picket:Default:<id> and Picket:Allow:<id>)" error={fieldErrors.id}>
+            <Field label="Profile ID" help="Names this profile in UniFi device tags. It cannot be changed later." error={fieldErrors.id}>
               <SettingInput
                 aria-label="Profile ID"
                 value={activeValues.id}
@@ -1491,7 +1491,7 @@ function ProfileEditorForm({
               ]}
             />
           )}
-          <Field label="DNS name (for DoH / DoT endpoint)" error={fieldErrors.dns_name}>
+          <Field label="DNS name" help="The name devices with encrypted DNS use to get this profile. It becomes part of the server name or address you set on them, so changing it means changing those devices." error={fieldErrors.dns_name}>
             <SettingInput
               aria-label="DNS name"
               value={activeValues.dns_name}
@@ -1520,7 +1520,7 @@ function ProfileEditorForm({
         </Section>
 
         <Section title="DNS routing & lookups">
-          <Field label="Upstream group" error={fieldErrors.upstream_group}>
+          <Field label="Upstream group" help="The DNS servers that answer the names this profile lets through." error={fieldErrors.upstream_group}>
             <Choice
               label="Upstream group"
               value={activeValues.upstream_group}
@@ -2033,7 +2033,7 @@ function ProfileUsesSection({
   const bundleNames = namesOf(bundles);
   const layers = <Layers size={16} />;
   return (
-    <Section title="Uses">
+    <Section title="Related">
       <ResourceReadNote label="upstream groups" status={groupsStatus} />
       <ResourceReadNote label="forward zones" status={zonesStatus} />
       <ResourceReadNote label="bundles" status={bundlesStatus} />

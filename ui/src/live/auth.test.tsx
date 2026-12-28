@@ -1155,10 +1155,12 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     fireEvent.change(idleInput, { target: { value: "95m" } });
 
     // Submitting a password change after expiry triggers 401 session_expired -> Session expired screen.
+    fireEvent.click(await screen.findByRole("button", { name: "Change password" }));
+    const panel = await screen.findByRole("dialog", { name: "Change password" });
     fireEvent.change(screen.getByLabelText("Current password"), { target: { value: "old" } });
     fireEvent.change(screen.getByLabelText("New password"), { target: { value: "new!" } });
     fireEvent.change(screen.getByLabelText("Confirm new password"), { target: { value: "new!" } });
-    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "Change password" }));
     expect(await screen.findByRole("heading", { name: "Session expired" })).toBeInTheDocument();
 
     // Re-authenticating reveals the preserved draft in Administration.
@@ -1342,7 +1344,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     expect(screen.queryByRole("dialog", { name: "Search Picket" })).not.toBeInTheDocument();
 
     // 2. Open New upstream + nested Create trust store with drafts, expire via HTTP 401 -> both hidden, preserved on reauth.
-    fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New upstream/i }));
     const parentDialog = await screen.findByRole("dialog", { name: "New upstream" });
     fireEvent.change(within(parentDialog).getByLabelText("Name"), { target: { value: "Kept Upstream" } });
     fireEvent.click(within(parentDialog).getByRole("combobox", { name: "Trust store" }));
@@ -1627,14 +1629,16 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
 
     renderLive("/admin");
     await screen.findByRole("heading", { name: "Administration" });
+    fireEvent.click(await screen.findByRole("button", { name: "Change password" }));
+    const panel = await screen.findByRole("dialog", { name: "Change password" });
     fireEvent.change(screen.getByLabelText("Current password"), { target: { value: "old" } });
     fireEvent.change(screen.getByLabelText("New password"), { target: { value: "new1" } });
     fireEvent.change(screen.getByLabelText("Confirm new password"), { target: { value: "new1" } });
-    fireEvent.click(screen.getByRole("button", { name: "Change password" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "Change password" }));
 
     expect(await screen.findByText(/changed somewhere else at the same moment/i)).toBeInTheDocument();
     // Stayed signed in with the replacement session from the other tab.
-    expect(screen.getByRole("heading", { name: "Administration" })).toBeInTheDocument();
+    expect(panel).toBeInTheDocument();
     expect(session.view()?.id).toBe("sess-b-from-other-tab");
   });
 
@@ -1890,9 +1894,11 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
       expect(await screen.findByRole("heading", { name: "Set administrator password" })).toBeInTheDocument();
       expect(screen.getByText("Unencrypted connection")).toBeInTheDocument();
 
-      // Skip first-run -> Administration shows offline recovery guidance and plain HTTP banner stays visible.
+      // Skip first-run -> the password panel shows offline recovery guidance.
       fireEvent.click(screen.getByRole("button", { name: "Continue for now" }));
       expect(await screen.findByRole("heading", { name: "Administration" })).toBeInTheDocument();
+      const card = screen.getByRole("heading", { name: "Current session" }).closest("section")!;
+      fireEvent.click(within(card).getByRole("button", { name: "Change password" }));
       expect(
         screen.getByText("sudo -u picket-core picket-core passwd --data-dir /var/lib/picket-core"),
       ).toBeInTheDocument();
@@ -2324,7 +2330,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     resetPageDataset();
     dataset = "d-trust-1";
     const upstreamView = renderLive("/upstreams");
-    fireEvent.click(await screen.findByRole("button", { name: /New upstream/i }));
+    fireEvent.click(await screen.findByRole("link", { name: /New upstream/i }));
     const parentDialog = await screen.findByRole("dialog", { name: "New upstream" });
     await pickCombobox("Trust store", "+ Create trust store", parentDialog);
     const trustDialog = await screen.findByRole("dialog", { name: "New trust store" });

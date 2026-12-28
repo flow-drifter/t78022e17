@@ -140,7 +140,7 @@ async function openNewFeedImport(importedFeedId = "imported", extraRoutes: Route
   ]);
 
   renderLive("/feeds");
-  fireEvent.click(await screen.findByRole("button", { name: "Import feed" }));
+  fireEvent.click(await screen.findByRole("link", { name: "Import feed" }));
   return {
     api,
     fileInput: screen.getByLabelText<HTMLInputElement>("Import file"),
@@ -323,7 +323,7 @@ describe("live feed import input invalidation and latest-choice semantics (#1065
     });
 
     // Reopen before the cancelled file settles, then resolve it.
-    fireEvent.click(screen.getByRole("button", { name: "Import feed" }));
+    fireEvent.click(screen.getByRole("link", { name: "Import feed" }));
     expect(await screen.findByLabelText("Import file")).toBeInTheDocument();
     expect(submitImportButton()).toBeDisabled();
 
@@ -343,7 +343,7 @@ describe("live feed import input invalidation and latest-choice semantics (#1065
       expect(screen.queryByLabelText("Import file")).not.toBeInTheDocument();
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Import feed" }));
+    fireEvent.click(screen.getByRole("link", { name: "Import feed" }));
     expect(await screen.findByLabelText("Import file")).toBeInTheDocument();
 
     cancelledErr.reject("late cancel error");
@@ -881,7 +881,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     });
 
     // 2. Bare plain list passes domains_as=subdomains and strict_hostnames=true.
-    fireEvent.click(await screen.findByRole("button", { name: "Import feed" }));
+    fireEvent.click(await screen.findByRole("link", { name: "Import feed" }));
     fireEvent.change(await screen.findByLabelText("Import content"), { target: { value: "example.org\n" } });
     fireEvent.click(screen.getByRole("combobox", { name: "Import format" }));
     const plainOpt = await screen.findByRole("option", { name: "Plain domains" });
@@ -1162,7 +1162,7 @@ describe("live manual file editor for new feeds, load errors, and version confli
     const mispView = renderLive("/feeds/manual-misp/records");
     expect(await screen.findByText(/MISP warning lists are stored as JSON/i)).toBeInTheDocument();
     await expandAcceptedRule();
-    for (const name of ["Add", "Edit", "Remove"]) expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+    for (const name of ["Add", "Edit", "Disable", "Remove"]) expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
     await openFeedText();
     expect(await screen.findByLabelText("MISP warning list JSON")).toBeInTheDocument();
     mispView.unmount();
@@ -1171,10 +1171,48 @@ describe("live manual file editor for new feeds, load errors, and version confli
     const provView = renderLive("/feeds/prov-ro/records");
     await screen.findByRole("table", { name: "Feed records" });
     await expandAcceptedRule();
-    for (const name of ["Edit as text", "Add", "Edit", "Remove"]) {
+    for (const name of ["Edit as text", "Add", "Edit", "Disable", "Remove"]) {
       expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
     }
     provView.unmount();
+  });
+
+  it("takes a rule out of use as a comment and back", async () => {
+    const core = manualCore("manual-lines", { content: "! my list\n||keep.example^\n||other.example^\n" });
+    const api = mockApi([
+      { method: "GET", path: "/feeds", body: { items: [{ id: "manual-lines", name: "Manual lines", format: "adblock", category: "mixed", enabled: true }], next_cursor: null } },
+      { method: "GET", path: "/feed-status", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/feeds/manual-lines/entries", body: { items: [{ ...accepted, raw: "||keep.example^" }], next_cursor: null } },
+      { method: "GET", path: "/feeds/manual-lines/summaries", body: [] },
+      { method: "GET", path: "/bundles", body: { items: [], next_cursor: null } },
+      { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
+      ...core.routes,
+    ]);
+    const files = () => api.calls.filter((c) => c.method === "PUT" && c.path === "/feeds/manual-lines/file").map((c) => c.body);
+    const change = async (label: string, submit: string) => {
+      fireEvent.click(screen.getByRole("button", { name: /keep\.example/ }));
+      fireEvent.click(screen.getByRole("button", { name: label }));
+      await waitFor(() => expect(screen.getByRole("button", { name: submit })).toBeEnabled());
+      fireEvent.click(screen.getByRole("button", { name: submit }));
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    };
+
+    renderLive("/feeds/manual-lines/records");
+    await screen.findByRole("button", { name: /keep\.example/ });
+    await change("Disable", "Disable rule");
+    expect(files()).toEqual(["! my list\n! ||keep.example^\n||other.example^\n"]);
+
+    fireEvent.click(screen.getByRole("combobox", { name: "Record type" }));
+    const option = await screen.findByRole("option", { name: "Disabled" });
+    fireEvent.pointerDown(option);
+    fireEvent.mouseUp(option);
+    fireEvent.click(option);
+    const table = await screen.findByRole("table", { name: "Disabled rules" });
+    await within(table).findByRole("button", { name: /keep\.example/ });
+    expect(within(table).getAllByRole("button")).toHaveLength(1);
+    await change("Enable", "Enable rule");
+    expect(files().at(-1)).toBe("! my list\n||keep.example^\n||other.example^\n");
+    expect(await screen.findByText("No rule of this feed is disabled.")).toBeInTheDocument();
   });
 
   it("starts a new line where the file lacks its last one, and refuses to add to text Core could not read", async () => {

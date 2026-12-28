@@ -165,7 +165,7 @@ function deleteRow(noun: string): HTMLElement {
 }
 
 function usedBy(): HTMLElement {
-  const section = screen.getByRole("heading", { level: 3, name: "Used by" }).closest("section");
+  const section = screen.getByRole("heading", { level: 3, name: "Related" }).closest("section");
   if (!(section instanceof HTMLElement)) throw new Error("Expected the Used by section");
   return section;
 }

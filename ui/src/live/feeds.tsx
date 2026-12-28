@@ -2,7 +2,6 @@ import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } 
 import { Dialog } from "@base-ui/react/dialog";
 import { Popover } from "@base-ui/react/popover";
 import {
-  ArrowDownUp,
   Check,
   Download,
   List,
@@ -59,6 +58,7 @@ import {
   type ImportSourceValue,
 } from "@/lib/import-file";
 import { CATEGORY, DOMAINS_AS, options, POLICY_OPTION, RULE_TYPE } from "@/lib/terms";
+import { sourceRows as fileRows } from "@/lib/feed-source-lines";
 import { escapeControl } from "@/lib/text";
 import {
   Action,
@@ -78,9 +78,10 @@ import {
   type FactRow,
   type PanelItem,
   type PanelLauncher,
+  type PanelRoute,
 } from "../../console/primitives";
 import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
-import { CursorPagination } from "../../console/table";
+import { CursorPagination, Pagination } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Loading, loadingFacts, loadingPanels } from "./loading";
@@ -96,18 +97,21 @@ import {
 } from "./feed-history";
 import { applicableModesForFeed, type FeedModeKey, FeedSettingsTab, MODE_LABELS } from "./feed-settings";
 import { FeedUsesSummary } from "./feed-uses";
+import { FIELD_HELP } from "./field-help";
 import { Field } from "./field";
 import { asRecord, decisionTone } from "./helpers";
 import { ListPage, ListRow } from "./list-page";
 import type { TrackedManualSave } from "./manual-file";
-import { ManualFileEditorPanel, ManualSaveOutcomeBanner, RemoveRuleAction, type ManualEdit } from "./manual-lines";
+import { isMissingManualFileError } from "./manual-file";
+import { ManualFileEditorPanel, ManualSaveOutcomeBanner, RuleAction, type ManualEdit } from "./manual-lines";
 import { bundleTakesFeedRuleType, LivePermanentRule, type PermanentRuleType } from "./permanent-rule";
+import { useCreateRoute } from "./create-route";
 import { useLiveSession } from "./provider";
 import {
-  InstallPresetPanel,
   PresetInstallOutcomeBanner,
   presetInstallToastMessage,
   type PresetInstallOutcome,
+  useFeedPreset,
 } from "./provider-presets";
 import { PageReadNote, ReadErrorNote } from "./read-note";
 import { LiveStartTrial } from "./trials";
@@ -131,7 +135,10 @@ function stateToneForFeed(state: ReturnType<typeof feedState>): string {
   return "gray";
 }
 
-function CreateManualFeedPanel({ go }: Readonly<{ go: Go }>) {
+function CreateManualFeedPanel({
+  go,
+  onInstalled,
+}: Readonly<{ go: Go; onInstalled: (outcome: PresetInstallOutcome) => void }>) {
   const { notify } = useLiveSession();
   const saveFeed = useSaveEntity("feeds");
   const [generatedId, setGeneratedId] = useState(generateEntityId);
@@ -140,8 +147,14 @@ function CreateManualFeedPanel({ go }: Readonly<{ go: Go }>) {
   const [category, setCategory] = useState<Category>("mixed");
   const [domainsAs, setDomainsAs] = useState<"exact" | "subdomains">("exact");
   const [strictHostnames, setStrictHostnames] = useState(false);
+  const preset = useFeedPreset("feed", (outcome) => {
+    onInstalled(outcome);
+    const [feed] = outcome.installed.feeds;
+    if (feed) go("feeds", feed);
+  });
 
   async function handleCreate() {
+    if (preset.chosen) return preset.install(preset.chosen);
     const trimmedName = name.trim();
     if (!trimmedName) throw new Error("Enter a feed name.");
     const formatOptions = {
@@ -168,12 +181,14 @@ function CreateManualFeedPanel({ go }: Readonly<{ go: Go }>) {
 
   return (
     <PanelAction
+      route={useCreateRoute()}
       label="New feed"
       icon={<Plus size={15} />}
       title="New manual feed"
-      submit="Create feed"
-      submitDisabled={!name.trim()}
+      submit={preset.restores ? "Restore preset" : "Create feed"}
+      submitDisabled={!preset.chosen && !name.trim()}
       onOpen={() => {
+        preset.clear();
         setGeneratedId(generateEntityId());
         setName("");
         setFormat("adblock");
@@ -183,39 +198,44 @@ function CreateManualFeedPanel({ go }: Readonly<{ go: Go }>) {
       }}
       apply={handleCreate}
     >
-      <Field label="Name">
-        <input value={name} maxLength={100} onChange={(e) => setName(e.target.value)} placeholder="My manual list" />
-      </Field>
-      <Field label="Format">
-        <Choice label="Format" value={format} options={FORMAT_OPTIONS} onChange={(v) => setFormat(v as FeedFormat)} />
-      </Field>
-      {formatOptionKeys(format).includes("domains_as") && (
-        <Field label="Domain matching">
-          <Choice
-            label="Domain matching"
-            value={domainsAs}
-            options={[
-              { value: "exact", label: DOMAINS_AS.exact?.label ?? "Exact" },
-              { value: "subdomains", label: DOMAINS_AS.subdomains?.label ?? "Subdomains" },
-            ]}
-            onChange={(v) => setDomainsAs(v as "exact" | "subdomains")}
+      {preset.field}
+      {!preset.chosen && (
+        <>
+          <Field label="Name">
+            <input value={name} maxLength={100} onChange={(e) => setName(e.target.value)} placeholder="My manual list" />
+          </Field>
+          <Field label="Format" help={FIELD_HELP.format}>
+            <Choice label="Format" value={format} options={FORMAT_OPTIONS} onChange={(v) => setFormat(v as FeedFormat)} />
+          </Field>
+          {formatOptionKeys(format).includes("domains_as") && (
+            <Field label="Domain matching" help={FIELD_HELP.domainsAs}>
+              <Choice
+                label="Domain matching"
+                value={domainsAs}
+                options={[
+                  { value: "exact", label: DOMAINS_AS.exact?.label ?? "Exact" },
+                  { value: "subdomains", label: DOMAINS_AS.subdomains?.label ?? "Subdomains" },
+                ]}
+                onChange={(v) => setDomainsAs(v as "exact" | "subdomains")}
+              />
+            </Field>
+          )}
+          <Toggle
+            label="Strict hostnames"
+            help="Require valid IDNA2008 hostname literals when parsing entries."
+            value={strictHostnames}
+            onChange={setStrictHostnames}
           />
-        </Field>
+          <Field label="Category" help={FIELD_HELP.category}>
+            <Choice
+              label="Category"
+              value={category}
+              options={CATEGORY_OPTIONS}
+              onChange={(v) => setCategory(v as Category)}
+            />
+          </Field>
+        </>
       )}
-      <Toggle
-        label="Strict hostnames"
-        help="Require valid IDNA2008 hostname literals when parsing entries."
-        value={strictHostnames}
-        onChange={setStrictHostnames}
-      />
-      <Field label="Category">
-        <Choice
-          label="Category"
-          value={category}
-          options={CATEGORY_OPTIONS}
-          onChange={(v) => setCategory(v as Category)}
-        />
-      </Field>
     </PanelAction>
   );
 }
@@ -326,7 +346,7 @@ function BareListImportOptions({
 }>) {
   return (
     <>
-      <Field label="Format (for plain list files)">
+      <Field label="Format" help={`${FIELD_HELP.format} A Picket export and a MISP file say their own format.`}>
         <Choice
           label="Import format"
           value={format}
@@ -335,7 +355,7 @@ function BareListImportOptions({
         />
       </Field>
       {formatOptionKeys(format).includes("domains_as") && (
-        <Field label="Domain matching">
+        <Field label="Domain matching" help={FIELD_HELP.domainsAs}>
           <Choice
             label="Import domain matching"
             value={domainsAs}
@@ -354,7 +374,7 @@ function BareListImportOptions({
         onChange={onStrictHostnamesChange}
       />
       {supportedPolicyOptions.includes("redirects") && (
-        <Field label="Redirects">
+        <Field label="Redirects" help={FIELD_HELP.redirects}>
           <Choice
             label="Import redirects policy"
             value={redirects}
@@ -364,7 +384,7 @@ function BareListImportOptions({
         </Field>
       )}
       {supportedPolicyOptions.includes("client_rules") && (
-        <Field label="Client-specific rules">
+        <Field label="Client-specific rules" help={FIELD_HELP.clientRules}>
           <Choice
             label="Import client-specific rules policy"
             value={clientRules}
@@ -374,7 +394,7 @@ function BareListImportOptions({
         </Field>
       )}
       {supportedPolicyOptions.includes("browser_changes") && (
-        <Field label="Browser scriptlets and changes">
+        <Field label="Browser scriptlets and changes" help={FIELD_HELP.browserChanges}>
           <Choice
             label="Import browser changes policy"
             value={browserChanges}
@@ -451,10 +471,12 @@ function ImportModesNote({
 
 function ImportFeedPanel({
   launcher,
+  route,
   feed,
   go,
 }: Readonly<{
   launcher?: PanelLauncher;
+  route?: PanelRoute;
   feed?: FeedDef & { id: string };
   go: Go;
 }>) {
@@ -637,6 +659,7 @@ function ImportFeedPanel({
   return (
     <PanelAction
       launcher={launcher}
+      route={route}
       label="Import feed"
       icon={<Upload size={15} />}
       title={feed ? `Import into ${escapeControl(feed.name || feed.id)}` : "Import new feed"}
@@ -699,7 +722,7 @@ function ImportFeedPanel({
             />
           )}
           {showCategoryChoice && (
-            <Field label="Category">
+            <Field label="Category" help={FIELD_HELP.category}>
               <Choice
                 label="Import category"
                 value={category}
@@ -833,6 +856,7 @@ export function LiveFeedsPage({
   onRouteChange?: (patch: { search?: string; filters?: LiveFilters }) => void;
   go: Go;
 }>) {
+  const importRoute = useCreateRoute("Import");
   const feedsQuery = useEntities("feeds");
   const bundlesQuery = useEntities("bundles");
   const statusesQuery = useFeedStatuses();
@@ -937,14 +961,14 @@ export function LiveFeedsPage({
             onChange={(v) => updateFeedFilter("category", v)}
             options={[{ value: "", label: "All categories" }, ...CATEGORY_OPTIONS]}
           />
-          <InstallPresetPanel
+          <CreateManualFeedPanel
+            go={go}
             onInstalled={(outcome) => {
               setPresetOutcome(outcome);
               notify(presetInstallToastMessage(outcome));
             }}
           />
-          <CreateManualFeedPanel go={go} />
-          <ImportFeedPanel go={go} />
+          <ImportFeedPanel route={importRoute} go={go} />
         </>
       }
       notes={
@@ -1457,7 +1481,7 @@ function blockingReachForRuleType(
 }
 
 /** What a manual feed offers beside one of its rules. */
-type EditRule = { open: (raw: string, button: HTMLButtonElement) => void; remove: (raw: string) => ReactNode };
+type EditRule = { open: (raw: string, button: HTMLButtonElement) => void; more: (raw: string) => ReactNode };
 
 function feedEffectTone(entry: EntryView) {
   if (entry.disabled) return "muted";
@@ -1492,7 +1516,7 @@ function FeedEntryDetails({ entry, reach, edit }: Readonly<{ entry: EntryView; r
             <button type="button" className="action secondary" onClick={(event) => edit.open(entry.raw, event.currentTarget)}>
               Edit
             </button>
-            {edit.remove(entry.raw)}
+            {edit.more(entry.raw)}
           </>
         )}
         {allowName && <LivePermanentRule action="allow" name={allowName} blockingReach={reach} />}
@@ -1604,7 +1628,9 @@ function useFeedExport(feedId: string) {
   return { activeKind, progress, statusMessage, errorState, start, cancel };
 }
 
-type FeedRecordRuleType = "" | "dns" | "ip" | "browser" | "suricata";
+type EntryRuleType = "" | "dns" | "ip" | "browser" | "suricata";
+/** `disabled`: the rules of a manual feed that are comments in its file, so Core has no records of them. */
+type FeedRecordRuleType = EntryRuleType | "disabled";
 
 function exportProgressMessage(progress: { received: number; total: number | null } | null): string {
   if (!progress) return "Preparing export…";
@@ -1714,13 +1740,14 @@ function SuricataRecordsNotice({
   );
 }
 
-function feedRecordTypeOptions(isSuricata: boolean) {
+function feedRecordTypeOptions(isSuricata: boolean, canDisable: boolean) {
   return [
     { value: "", label: isSuricata ? "All extracted rules" : "All types" },
     { value: "dns", label: RULE_TYPE.dns?.label ?? "DNS" },
     { value: "ip", label: RULE_TYPE.ip?.label ?? "IP" },
     { value: "browser", label: RULE_TYPE.browser?.label ?? "Browser" },
     ...(isSuricata ? [{ value: "suricata", label: "Original Suricata signatures" }] : []),
+    ...(canDisable ? [{ value: "disabled", label: "Disabled" }] : []),
   ];
 }
 
@@ -1744,7 +1771,7 @@ function FeedTransferMenu({
 }>) {
   const busy = exporter.activeKind !== null;
   return (
-    <Pop label="Import / export" triggerRef={triggerRef} buttonClass="action secondary" trigger={<ArrowDownUp size={15} />}>
+    <Pop label="Import / export" triggerRef={triggerRef} buttonClass="action secondary" trigger="Import / export">
       <div className="record-files">
         <Popover.Close className="action secondary" onClick={onImport}>
           <Upload /> Import
@@ -1760,13 +1787,80 @@ function FeedTransferMenu({
   );
 }
 
-function entriesPage(q: string, ruleType: FeedRecordRuleType, cursor: string | undefined) {
+function entriesPage(q: string, ruleType: EntryRuleType, cursor: string | undefined) {
   return {
     ...(q ? { q } : {}),
     ...(ruleType ? { rule_type: ruleType } : {}),
     ...(cursor ? { cursor } : {}),
     limit: ENTRIES_PAGE_LIMIT,
   };
+}
+
+/** The rules in a manual feed's file that are out of use as comments. */
+function DisabledRules({
+  feed,
+  status,
+  search,
+  onSaved,
+}: Readonly<{
+  feed: FeedDef & { id: string };
+  status: FeedStatus | undefined;
+  search: string;
+  onSaved: (saved: TrackedManualSave) => void;
+}>) {
+  const file = useFeedFile(feed.id);
+  const [expanded, setExpanded] = useState<number | null>(null);
+  const rules = useMemo(() => {
+    if (!file.data) return [];
+    const { content, comment_lines, disabled_lines } = file.data;
+    const disabled = new Set(disabled_lines);
+    const needle = search.toLowerCase();
+    return fileRows(content, feed.format ?? "adblock", comment_lines).rows.flatMap(({ text, lineNo = 0 }) =>
+      disabled.has(lineNo) && text.toLowerCase().includes(needle) ? [{ text, line: lineNo }] : [],
+    );
+  }, [file.data, feed.format, search]);
+  const [page, setPage] = useState(0);
+  const start = page < rules.length ? page : 0;
+  const missing = isMissingManualFileError(file.error);
+  return (
+    <>
+      {file.error && !missing && (
+        <ReadErrorNote title="Could not load records" error={file.error} inCard onRetry={() => void file.refetch()} />
+      )}
+      <div className="grid-scroll">
+        <RecordTable label="Disabled rules" heading="Rule">
+          {rules.slice(start, start + ENTRIES_PAGE_LIMIT).map(({ text, line }) => (
+            <RecordEntry
+              key={line}
+              text={escapeControl(text)}
+              status="disabled"
+              tone="muted"
+              open={expanded === line}
+              onToggle={() => setExpanded(expanded === line ? null : line)}
+            >
+              <FactList rows={[{ label: "Line in the file", value: fmt(line) }]} />
+              <div className="line-tools">
+                <RuleAction change="enable" feed={feed} status={status} raw={text} line={line} onSaved={onSaved} />
+                <RuleAction change="remove" feed={feed} status={status} raw={text} line={line} onSaved={onSaved} />
+              </div>
+            </RecordEntry>
+          ))}
+        </RecordTable>
+        {file.isPending && <Loading layout="list">Loading records…</Loading>}
+        {(file.isSuccess || missing) && rules.length === 0 && (
+          <p className="log-empty">{search ? "No matching records." : "No rule of this feed is disabled."}</p>
+        )}
+      </div>
+      <Pagination
+        noun="records"
+        count={rules.length}
+        total={rules.length}
+        start={start}
+        setPage={setPage}
+        pageSize={ENTRIES_PAGE_LIMIT}
+      />
+    </>
+  );
 }
 
 function FeedRecordsTab({
@@ -1819,8 +1913,8 @@ function FeedRecordsTab({
 
   const entriesQuery = useFeedEntries(
     feed.id,
-    entriesPage(trimmed, ruleType, cursor),
-    active,
+    entriesPage(trimmed, ruleType === "disabled" ? "" : ruleType, cursor),
+    active && ruleType !== "disabled",
   );
   const exportSizeQuery = useFeedExportSize(feed.id, active);
   const exporter = useFeedExport(feed.id);
@@ -1857,7 +1951,7 @@ function FeedRecordsTab({
           label="Record type"
           value={ruleType}
           onChange={(v) => selectRuleType(v as FeedRecordRuleType)}
-          options={feedRecordTypeOptions(isSuricata)}
+          options={feedRecordTypeOptions(isSuricata, canEditRule)}
         />
         <div className="record-actions">
           {!feed.provider && (
@@ -1908,46 +2002,57 @@ function FeedRecordsTab({
           onSelectType={selectRuleType}
         />
       )}
-      {entriesQuery.error && (
-        <ReadErrorNote
-          title="Could not load records"
-          error={entriesQuery.error}
-          inCard={items.length === 0}
-          onRetry={() => void entriesQuery.refetch()}
-        />
+      {ruleType === "disabled" ? (
+        <DisabledRules feed={feed} status={status} search={trimmed} onSaved={onSaved} />
+      ) : (
+        <>
+          {entriesQuery.error && (
+            <ReadErrorNote
+              title="Could not load records"
+              error={entriesQuery.error}
+              inCard={items.length === 0}
+              onRetry={() => void entriesQuery.refetch()}
+            />
+          )}
+
+          <div className="grid-scroll" ref={grid}>
+            <FeedEntryTable
+              items={items}
+              dnsReach={dnsReach}
+              ipReach={ipReach}
+              edit={
+                canEditRule
+                  ? {
+                      open: (raw, trigger) => openEditor({ kind: "rule", raw, format: feed.format ?? "adblock" }, trigger),
+                      more: (raw) => (
+                        <>
+                          <RuleAction change="disable" feed={feed} status={status} raw={raw} onSaved={onSaved} />
+                          <RuleAction change="remove" feed={feed} status={status} raw={raw} onSaved={onSaved} />
+                        </>
+                      ),
+                    }
+                  : undefined
+              }
+            />
+            {entriesQuery.isPending && <Loading layout="list">Loading records…</Loading>}
+            {!entriesQuery.isPending && !entriesQuery.error && items.length === 0 && (
+              <p className="log-empty">No matching records.</p>
+            )}
+          </div>
+
+          <CursorPagination
+            noun="records"
+            always
+            stack={cursorStack}
+            nextCursor={entriesQuery.data?.next_cursor}
+            shown={entriesQuery.isSuccess ? items.length : undefined}
+            onChange={(stack) => {
+              setCursorState({ key: pageKey, stack });
+              grid.current?.scrollIntoView({ block: "start" });
+            }}
+          />
+        </>
       )}
-
-      <div className="grid-scroll" ref={grid}>
-        <FeedEntryTable
-          items={items}
-          dnsReach={dnsReach}
-          ipReach={ipReach}
-          edit={
-            canEditRule
-              ? {
-                  open: (raw, trigger) => openEditor({ kind: "rule", raw, format: feed.format ?? "adblock" }, trigger),
-                  remove: (raw) => <RemoveRuleAction feed={feed} status={status} raw={raw} onSaved={onSaved} />,
-                }
-              : undefined
-          }
-        />
-        {entriesQuery.isPending && <Loading layout="list">Loading records…</Loading>}
-        {!entriesQuery.isPending && !entriesQuery.error && items.length === 0 && (
-          <p className="log-empty">No matching records.</p>
-        )}
-      </div>
-
-      <CursorPagination
-        noun="records"
-        always
-        stack={cursorStack}
-        nextCursor={entriesQuery.data?.next_cursor}
-        shown={entriesQuery.isSuccess ? items.length : undefined}
-        onChange={(stack) => {
-          setCursorState({ key: pageKey, stack });
-          grid.current?.scrollIntoView({ block: "start" });
-        }}
-      />
     </div>
   );
 }

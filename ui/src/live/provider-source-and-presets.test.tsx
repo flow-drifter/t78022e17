@@ -13,6 +13,14 @@ function renderLive(path: string) {
   return { qc, ...render(<LiveApp queryClient={qc} />) };
 }
 
+async function pickPreset(dialog: HTMLElement, name: string) {
+  fireEvent.click(await within(dialog).findByRole("combobox", { name: "Preset" }));
+  const option = await screen.findByRole("option", { name });
+  fireEvent.pointerDown(option);
+  fireEvent.mouseUp(option);
+  fireEvent.click(option);
+}
+
 /**
  * Core for one provider installed from a preset that supplies `inheritedConfig`: its resolved
  * view (no preset layer once detached) and the routes its settings page reads. A save replaces
@@ -166,7 +174,7 @@ describe("HTTP auth schemes, MISP filters, gateway-only proxies, and required fi
     });
 
     // Create a new HTTP provider choosing Bearer before picking the secret.
-    fireEvent.click(screen.getByRole("button", { name: "New provider" }));
+    fireEvent.click(screen.getByRole("link", { name: "New provider" }));
     const dialog = await screen.findByRole("dialog", { name: "New feed provider" });
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "New Auth Source" } });
     fireEvent.change(within(dialog).getByLabelText("Download URL"), { target: { value: "https://auth.example/list.txt" } });
@@ -271,7 +279,7 @@ describe("HTTP auth schemes, MISP filters, gateway-only proxies, and required fi
     expect(screen.getByRole("switch", { name: "Published events only" })).toHaveAttribute("aria-checked", "true");
 
     // Create flow exposes MISP controls too.
-    fireEvent.click(screen.getByRole("button", { name: "New provider" }));
+    fireEvent.click(screen.getByRole("link", { name: "New provider" }));
     const dialog = await screen.findByRole("dialog", { name: "New feed provider" });
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Second MISP" } });
     fireEvent.click(within(dialog).getByRole("combobox", { name: "Module" }));
@@ -338,7 +346,7 @@ describe("HTTP auth schemes, MISP filters, gateway-only proxies, and required fi
     expect(gwOption).toHaveTextContent("Core must be able to reach this proxy");
 
     // Checklist F: required fields checked per source module and rechecked after switching sources.
-    fireEvent.click(screen.getByRole("button", { name: "New provider" }));
+    fireEvent.click(screen.getByRole("link", { name: "New provider" }));
     const dialog = await screen.findByRole("dialog", { name: "New feed provider" });
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Validated Source" } });
 
@@ -470,44 +478,37 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
       },
     ]);
 
-    // 1) Providers page: restore installed preset + inspect pending attachment reason + shared preset 409 conflict.
+    // 1) New provider: restore an installed preset, see why its feeds wait, and a conflict on a shared provider.
     const { unmount } = renderLive("/feed-providers");
-    fireEvent.click(await screen.findByRole("button", { name: "Install preset" }));
-    const dialog = await screen.findByRole("dialog", { name: "Install feed preset" });
-
-    const installedPresets = await within(dialog).findByRole("group", { name: "Installed" });
-    const conflictOpt = within(installedPresets).getByRole("radio", { name: "Shared Conflict Preset" });
-    fireEvent.click(conflictOpt);
-    expect(within(dialog).getByRole("button", { name: "Restore preset" })).toBeEnabled();
+    fireEvent.click(await screen.findByRole("link", { name: "New provider" }));
+    const dialog = await screen.findByRole("dialog", { name: "New feed provider" });
+    expect(window.location.pathname).toBe("/new/feed-providers");
+    await pickPreset(dialog, "Shared Conflict Preset (installed)");
+    expect(within(dialog).queryByLabelText("Name")).not.toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: "Restore preset" }));
     expect(await within(dialog).findByText(/Another preset already owns this provider source/)).toBeInTheDocument();
 
-    // Switch to HaGeZi Pro (installed + pending refused) -> restore and show pending reason banner.
-    fireEvent.click(within(dialog).getByRole("radio", { name: "HaGeZi Pro" }));
+    await pickPreset(dialog, "HaGeZi Pro (installed)");
     expect(within(dialog).getByText("Bundle refused preset feeds")).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: "Restore preset" }));
 
+    await waitFor(() => expect(window.location.pathname).toBe("/feed-providers/hagezi"));
     expect(await screen.findByText(/HaGeZi Pro installed with pending attachment issue/)).toBeInTheDocument();
     expect(screen.getByText("Bundle purpose does not accept this feed format.")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Open provider hagezi" })).toBeInTheDocument();
 
-    // 2) Feeds page: discover Install preset directly and get clickable link to created manual feed.
+    // 2) New feed, by its address: only presets that create a manual feed.
     unmount();
-    renderLive("/feeds");
-    fireEvent.click(await screen.findByRole("button", { name: "Install preset" }));
-    const feedDialog = await screen.findByRole("dialog", { name: "Install feed preset" });
-    const availablePresets = await within(feedDialog).findByRole("group", { name: "Available" });
-    fireEvent.click(within(feedDialog).getByRole("radio", { name: "HaGeZi Pro" }));
-    fireEvent.change(within(feedDialog).getByRole("searchbox", { name: "Search presets" }), { target: { value: "starter" } });
-    expect(within(feedDialog).queryByRole("radio", { name: "HaGeZi Pro" })).not.toBeInTheDocument();
-    // A choice that the search hides can't be installed.
-    expect(within(feedDialog).getByRole("button", { name: "Install preset" })).toBeDisabled();
-    fireEvent.click(within(availablePresets).getByRole("radio", { name: "Starter Allowlist" }));
-    fireEvent.click(within(feedDialog).getByRole("button", { name: "Install preset" }));
+    renderLive("/new/feeds");
+    const feedDialog = await screen.findByRole("dialog", { name: "New manual feed" });
+    fireEvent.click(await within(feedDialog).findByRole("combobox", { name: "Preset" }));
+    await screen.findByRole("option", { name: "Starter Allowlist" });
+    expect(screen.queryByRole("option", { name: /HaGeZi Pro/ })).not.toBeInTheDocument();
+    fireEvent.keyDown(screen.getByRole("listbox"), { key: "Escape" });
+    await pickPreset(feedDialog, "Starter Allowlist");
+    fireEvent.click(within(feedDialog).getByRole("button", { name: "Create feed" }));
 
+    await waitFor(() => expect(window.location.pathname).toBe("/feeds/starter-allow"));
     expect(await screen.findByText("Installed preset Starter Allowlist")).toBeInTheDocument();
-    const feedLink = screen.getByRole("link", { name: "Open feed starter-allow" });
-    expect(feedLink).toHaveAttribute("href", "/feeds/starter-allow");
   });
 
   it("shows resolved overrides, resets overridden fields without pinning defaults, surfaces preset_problem, and detaches cleanly across save and reload", async () => {

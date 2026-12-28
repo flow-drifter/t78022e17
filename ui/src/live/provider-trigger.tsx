@@ -1,12 +1,13 @@
-import { Fragment, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { Plus, Trash2 } from "lucide-react";
 import type { FeedProviderDef, SqsQueueDef } from "@/api/types";
 import { nextRuns } from "@/lib/cron";
 import { CHECK_TRIGGER } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { Choice, Note, type Dependency } from "../../console/primitives";
-import { timestamp } from "../../console/time";
+import { CRON_NEVER_RUNS, Schedule } from "../../console/schedule";
 import { parseCoreDuration } from "@/lib/duration";
+import { Field } from "./field";
 
 export type TriggerKind = "dynamic" | "cron" | "sqs";
 
@@ -36,15 +37,6 @@ const MAX_CRON_BYTES = 128;
 const MIN_INTERVAL_SECS = 60;
 const MAX_INTERVAL_SECS = 7 * 86_400;
 const MAX_JITTER_SECS = 86_400;
-const CRON_NEVER_RUNS = "This schedule never runs: no date matches it.";
-
-const utcPreviewDate = new Intl.DateTimeFormat("en-GB", {
-  timeZone: "UTC",
-  day: "2-digit",
-  month: "short",
-  hour: "2-digit",
-  minute: "2-digit",
-});
 
 let matchRowSeq = 0;
 
@@ -280,35 +272,6 @@ export function describeTriggerKindSwitch(
   return `Switching from ${fromLabel} to ${toLabel} replaces the schedule trigger on save. Minimum interval (${minInterval}) is preserved.`;
 }
 
-function formatUtcCronPreview(expr: string): { valid: boolean; content: ReactNode } {
-  const trimmed = expr.trim();
-  if (!trimmed) {
-    return { valid: false, content: "Use five fields in UTC, e.g. 0 4 * * *" };
-  }
-  const runs = nextRuns(trimmed, 2);
-  if (!runs) {
-    return { valid: true, content: "No preview for this schedule. Core checks it when you save." };
-  }
-  if (runs.length === 0) {
-    return { valid: false, content: CRON_NEVER_RUNS };
-  }
-  return {
-    valid: true,
-    content: (
-      <>
-        Next{" "}
-        {runs.map((d, i) => (
-          <Fragment key={+d}>
-            {i > 0 && " · "}
-            {timestamp(+d, utcPreviewDate.format(d).replace(",", ""))}
-          </Fragment>
-        ))}{" "}
-        UTC
-      </>
-    ),
-  };
-}
-
 export function ProviderTriggerEditor({
   saved,
   draft,
@@ -333,7 +296,6 @@ export function ProviderTriggerEditor({
   const eff = resolveTriggerDraft(saved, draft);
   const switchNotice =
     showKindSwitchNotice && !draft.resetToDefault ? describeTriggerKindSwitch(saved, eff.kind, queues) : null;
-  const cronPreview = eff.kind === "cron" ? formatUtcCronPreview(eff.cron) : null;
 
   const cronErr = fieldErrors["trigger.cron"];
   const jitterErr = fieldErrors["trigger.jitter"];
@@ -409,29 +371,9 @@ export function ProviderTriggerEditor({
 
       {eff.kind === "cron" && (
         <>
-          <label className="field">
-            <span>Cron expression</span>
-            <input
-              aria-label="Cron expression"
-              aria-invalid={Boolean(cronErr || (cronPreview && !cronPreview.valid))}
-              value={eff.cron}
-              placeholder={DEFAULT_CRON}
-              autoComplete="off"
-              spellCheck={false}
-              onChange={(e) => patch({ cron: e.target.value })}
-            />
-            {cronErr ? (
-              <output className="red" role="alert">
-                {cronErr}
-              </output>
-            ) : (
-              cronPreview && (
-                <output className={cronPreview.valid ? "muted" : "red"} aria-label="Schedule preview (UTC)">
-                  {cronPreview.content}
-                </output>
-              )
-            )}
-          </label>
+          <Field label="How often">
+            <Schedule label="How often" value={eff.cron} error={cronErr} onChange={(cron) => patch({ cron })} />
+          </Field>
           <label className="field">
             <span>Jitter</span>
             <input

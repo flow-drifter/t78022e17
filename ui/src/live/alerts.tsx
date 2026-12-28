@@ -1239,7 +1239,7 @@ function VerifiedLookupProviderSection({
   if (!providerId) return null;
   if (knownProvider) {
     return (
-      <Section title="Related lookup provider">
+      <Section title="Related">
         <LinkRow
           go={go}
           page="lookups"
@@ -1253,7 +1253,7 @@ function VerifiedLookupProviderSection({
   }
   if (providersError) {
     return (
-      <Section title="Related lookup provider">
+      <Section title="Related">
         <ReadErrorNote
           title="Could not verify lookup provider"
           error={providersError}
@@ -1265,13 +1265,13 @@ function VerifiedLookupProviderSection({
   }
   if (providersPending) {
     return (
-      <Section title="Related lookup provider">
+      <Section title="Related">
         <Loading layout="text">Checking whether lookup provider {escapeControl(recordedName || providerId)} still exists…</Loading>
       </Section>
     );
   }
   return (
-    <Section title="Related lookup provider">
+    <Section title="Related">
       <Note title="Lookup provider deleted">
         <p>
           Lookup provider <strong>{escapeControl(recordedName || providerId)}</strong> (<code>{escapeControl(providerId)}</code>)
@@ -2268,7 +2268,7 @@ function AlertRelatedItems({
   );
   if (!hasRelated) return null;
   return (
-    <Section title="Related items">
+    <Section title="Related">
       {alert.edge && <GatewayRelatedRow edgeId={alert.edge} edges={edges} go={go} />}
       {alert.edge && networkId && <AlertNetworkLinkRow edgeId={alert.edge} networkId={networkId} go={go} />}
       {alert.bundle && (

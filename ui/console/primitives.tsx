@@ -7,6 +7,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
   useId,
   useLayoutEffect,
   useRef,
@@ -17,6 +18,7 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
 import { Combobox } from "@base-ui/react/combobox";
 import { Select } from "@base-ui/react/select";
 import { Popover } from "@base-ui/react/popover";
@@ -51,7 +53,7 @@ import {
 } from "lucide-react";
 import { ActionHint } from "./hint";
 import { hasDraft, useScopedDiscardDialog } from "./drafts";
-import { UnreachableShown, useShellOverlay } from "./overlay-context";
+import { SaveDock, UnreachableShown, useShellOverlay } from "./overlay-context";
 import { alertTone, fmt, navigationIndex, newKind, type Go, type LinkProps, type LiveFilters, type Page, type SelectTab } from "./routes";
 
 export { ActionHint, alertTone };
@@ -233,88 +235,141 @@ function selectionLabel(options: readonly ChoiceOption[], value: readonly string
   );
 }
 
-/** With more options than this, a list has a search box. */
-const SEARCH_FROM = 8;
+type ListOption = ChoiceOption & { search?: string; detail?: ReactNode };
 
-/** Chooses several of a list. The closed control names what is chosen. */
-export function MultiChoice({
-  label, noun = "options", options, value, onChange, disabled, prompt, edited, unavailable,
-}: Readonly<{
+interface SearchListProps {
   label: string;
   noun?: string;
-  options: readonly (ChoiceOption & { search?: string; detail?: ReactNode })[];
-  value: readonly string[];
-  onChange: (ids: string[]) => void;
+  options: readonly ListOption[];
   disabled?: boolean;
-  prompt?: string;
   edited?: boolean;
   /** Why an option can't be chosen. */
   unavailable?: (id: string) => string | undefined;
-}>) {
-  const active = useShellOverlay();
+  /** A value that is not in the list but valid, read from what was typed in the search. */
+  other?: (text: string) => string | undefined;
+}
+
+/** What a list with a search shows: its options, and a typed value that it does not have. */
+function useSearchList({ options, disabled, other }: SearchListProps, chosen: readonly string[]) {
   const saving = useContext(SavingContext);
+  const [typed, setTyped] = useState("");
+  const byId = new Map<string, ListOption>(options.map((option) => [option.value, option]));
+  if (other) for (const id of chosen) if (id && !byId.has(id)) byId.set(id, { value: id, label: id });
+  const added = other?.(typed.trim());
+  const add = added !== undefined && !byId.has(added) ? added : undefined;
+  return {
+    byId,
+    add,
+    root: {
+      modal: false,
+      autoHighlight: true,
+      disabled: disabled || saving,
+      items: add === undefined ? [...byId.keys()] : [...byId.keys(), add],
+      inputValue: typed,
+      onInputValueChange: setTyped,
+      filter: (id: string, query: string) => {
+        if (id === add) return true;
+        const option = byId.get(id);
+        const text = option?.search ?? (typeof option?.label === "string" ? `${option.label} ${id}` : id);
+        return text.toLowerCase().includes(query.trim().toLowerCase());
+      },
+    },
+  };
+}
+
+function SearchListPopup({
+  label, noun = "options", unavailable, other, list: { byId, add }, several = false, children,
+}: Readonly<SearchListProps & { list: ReturnType<typeof useSearchList>; several?: boolean; children?: ReactNode }>) {
+  return (
+    <Combobox.Portal>
+      <Combobox.Positioner className="floating" sideOffset={6} align="start" collisionPadding={8}>
+        <Combobox.Popup className="popup choices multi-options">
+          <label className="source-search">
+            <Search />
+            <Combobox.Input
+              type="search"
+              aria-label={`Search ${noun}`}
+              placeholder={other ? "Search or type a new one…" : `Search ${noun}…`}
+            />
+          </label>
+          <Combobox.Empty>No matching {noun}</Combobox.Empty>
+          <Combobox.List aria-label={label}>
+            {(id: string) => {
+              const reason = unavailable?.(id);
+              return (
+                <Combobox.Item className="option" key={id} value={id} disabled={Boolean(reason)}>
+                  {several && <MultiCheck />}
+                  {id === add ? <span className="blue">+ Add “{id}”</span> : byId.get(id)?.label}
+                  {reason ? <small>{reason}</small> : byId.get(id)?.detail}
+                  {!several && !reason && <Check className="single-check" aria-hidden size={14} />}
+                </Combobox.Item>
+              );
+            }}
+          </Combobox.List>
+          {children}
+        </Combobox.Popup>
+      </Combobox.Positioner>
+    </Combobox.Portal>
+  );
+}
+
+/** Chooses several of a list. The closed control names what is chosen. */
+export function MultiChoice({
+  value, onChange, prompt, ...props
+}: Readonly<SearchListProps & { value: readonly string[]; onChange: (ids: string[]) => void; prompt?: string }>) {
+  const active = useShellOverlay();
   const clearError = useContext(ClearErrorContext);
   const actions = useRef<Combobox.Root.Actions>(null);
+  const list = useSearchList(props, value);
   if (!active) return null;
-  const byId = new Map(options.map((option) => [option.value, option]));
-  const searchable = options.length > SEARCH_FROM;
-  function matches(id: string, query: string) {
-    const option = byId.get(id);
-    const text = option?.search ?? (typeof option?.label === "string" ? `${option.label} ${id}` : id);
-    return text.toLowerCase().includes(query.trim().toLowerCase());
-  }
   return (
     <Combobox.Root<string, true>
+      {...list.root}
       multiple
-      modal={false}
-      autoHighlight
       actionsRef={actions}
-      disabled={disabled || saving}
-      items={[...byId.keys()]}
       value={value}
-      filter={matches}
       onValueChange={(ids) => {
         clearError?.();
         onChange(ids);
       }}
     >
-      <Combobox.Trigger {...editMark(edited)} className={prompt ? "choice feed-picker" : "choice"} aria-label={prompt ?? label}>
-        {prompt ? <><Search size={15} />{prompt}</> : <span className="choice-value">{selectionLabel(options, value)}</span>}
+      <Combobox.Trigger {...editMark(props.edited)} className={prompt ? "choice feed-picker" : "choice"} aria-label={prompt ?? props.label}>
+        {prompt ? <><Search size={15} />{prompt}</> : <span className="choice-value">{selectionLabel([...list.byId.values()], value)}</span>}
         <ChevronDown size={14} />
       </Combobox.Trigger>
-      <Combobox.Portal>
-        <Combobox.Positioner className="floating" sideOffset={6} align="start" collisionPadding={8}>
-          <Combobox.Popup className="popup choices multi-options">
-            {/* A short list keeps the field for the keyboard alone. */}
-            <label className={searchable ? "source-search" : "sr"}>
-              <Search />
-              <Combobox.Input
-                type="search"
-                inputMode={searchable ? undefined : "none"}
-                aria-label={`Search ${noun}`}
-                placeholder={`Search ${noun}…`}
-              />
-            </label>
-            <Combobox.Empty>No matching {noun}</Combobox.Empty>
-            <Combobox.List aria-label={label}>
-              {(id: string) => {
-                const reason = unavailable?.(id);
-                return (
-                  <Combobox.Item className="option" key={id} value={id} disabled={Boolean(reason)}>
-                    <MultiCheck />
-                    {byId.get(id)?.label}
-                    {reason ? <small>{reason}</small> : byId.get(id)?.detail}
-                  </Combobox.Item>
-                );
-              }}
-            </Combobox.List>
-            <div className="list-foot">
-              <small>{fmt(value.length)} selected</small>
-              <button type="button" className="text-link" onClick={() => actions.current?.close()}>Done</button>
-            </div>
-          </Combobox.Popup>
-        </Combobox.Positioner>
-      </Combobox.Portal>
+      <SearchListPopup {...props} list={list} several>
+        <div className="list-foot">
+          <small>{fmt(value.length)} selected</small>
+          <button type="button" className="text-link" onClick={() => actions.current?.close()}>Done</button>
+        </div>
+      </SearchListPopup>
+    </Combobox.Root>
+  );
+}
+
+/** Chooses one of a list that can be searched, or, with `other`, a new value. */
+export function SearchChoice({
+  value, onChange, inherited, ...props
+}: Readonly<SearchListProps & { value: string; onChange: (id: string) => void; inherited?: string }>) {
+  const active = useShellOverlay();
+  const clearError = useContext(ClearErrorContext);
+  const list = useSearchList(props, [value]);
+  if (!active) return null;
+  return (
+    <Combobox.Root<string>
+      {...list.root}
+      value={value || null}
+      onValueChange={(id) => {
+        if (id === null) return;
+        clearError?.();
+        onChange(id);
+      }}
+    >
+      <Combobox.Trigger {...editMark(props.edited)} className="choice" aria-label={props.label}>
+        <span className="choice-value">{value ? (list.byId.get(value)?.label ?? value) : inherited}</span>
+        <ChevronDown size={14} />
+      </Combobox.Trigger>
+      <SearchListPopup {...props} list={list} />
     </Combobox.Root>
   );
 }
@@ -573,11 +628,6 @@ export function State({ tone = "gray", attention, children }: Readonly<{ tone?: 
       {children}
     </span>
   );
-}
-
-/** A short status or kind shown as a label. Never write it into an object's name. */
-export function Tag({ tone = "gray", children }: Readonly<{ tone?: string; children: ReactNode }>) {
-  return <span className={"profile " + tone}>{children}</span>;
 }
 
 export type ListSearchChangeEvent = {
@@ -1208,7 +1258,18 @@ function finishInlineEdit(
   }
 }
 
+/** What a panel over the page shows: the page's notice and its place for buttons are not the panel's. */
+export function PanelScope({ children }: Readonly<{ children: ReactNode }>) {
+  return (
+    <SaveDock.Provider value={null}>
+      <UnreachableShown.Provider value={false}>{children}</UnreachableShown.Provider>
+    </SaveDock.Provider>
+  );
+}
+
 function InlineEditFooter({
+  form,
+  title,
   footerNote,
   shownError,
   errorTitle = "Changes not saved",
@@ -1216,6 +1277,8 @@ function InlineEditFooter({
   submitDisabled,
   submit,
 }: Readonly<{
+  form: string;
+  title?: string;
   footerNote?: ReactNode;
   shownError: string;
   errorTitle?: string;
@@ -1233,10 +1296,11 @@ function InlineEditFooter({
           </Note>
         </div>
       )}
-      <button type="reset" className="action" disabled={busy}>
+      {title && <strong>{title}</strong>}
+      <button type="reset" form={form} className="action" disabled={busy}>
         Cancel
       </button>
-      <button className="primary action" type="submit" disabled={submitDisabled || busy}>
+      <button className="primary action" type="submit" form={form} disabled={submitDisabled || busy}>
         {submit}
       </button>
     </div>
@@ -1244,6 +1308,7 @@ function InlineEditFooter({
 }
 
 export function InlineEdit({
+  title,
   submit = "Apply Changes",
   submitDisabled = false,
   saving = false,
@@ -1257,6 +1322,8 @@ export function InlineEdit({
   footerNote,
   children,
 }: Readonly<{
+  /** Which form the buttons belong to, on a page with several. */
+  title?: string;
   submit?: string;
   submitDisabled?: boolean;
   /** A save or reload of the draft runs that `apply` didn't start, such as one from a conflict banner. */
@@ -1274,12 +1341,27 @@ export function InlineEdit({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const clearError = useCallback(() => setError(""), []);
+  const id = useId();
+  const dock = useContext(SaveDock);
 
   const shownError = externalError || error;
   const locked = busy || saving;
+  const footer = dirty && (
+    <InlineEditFooter
+      form={id}
+      title={dock ? title : undefined}
+      footerNote={footerNote}
+      shownError={shownError}
+      errorTitle={errorTitle}
+      busy={locked}
+      submitDisabled={submitDisabled}
+      submit={submit}
+    />
+  );
 
   return (
     <form
+      id={id}
       className="inline-edit"
       noValidate={noValidate}
       data-unsaved={(unsaved ?? dirty) || undefined}
@@ -1305,16 +1387,7 @@ export function InlineEdit({
       <ClearErrorContext.Provider value={clearError}>
         <SavingFields saving={locked}>{children}</SavingFields>
       </ClearErrorContext.Provider>
-      {dirty && (
-        <InlineEditFooter
-          footerNote={footerNote}
-          shownError={shownError}
-          errorTitle={errorTitle}
-          busy={locked}
-          submitDisabled={submitDisabled}
-          submit={submit}
-        />
-      )}
+      {dock ? createPortal(footer, dock) : footer}
     </form>
   );
 }
@@ -1329,6 +1402,13 @@ export type PanelLauncher = {
  * Inspector-style overlay dialog for actions with configuration inputs. Awaits async `apply`
  * handlers and keeps the panel open when an error is thrown so `InlineEdit` renders the message.
  */
+/** A panel that opens at an address of its own. */
+export interface PanelRoute {
+  open: boolean;
+  link: LinkProps;
+  close: () => void;
+}
+
 export function PanelAction({
   label,
   hint,
@@ -1345,9 +1425,12 @@ export function PanelAction({
   onOpenChange,
   unsaved = false,
   suspended = false,
-}: ActionProps & { launcher?: PanelLauncher; compact?: boolean; primary?: boolean; onOpen?: () => void; unsaved?: boolean; suspended?: boolean }) {
+  route,
+  errorTitle,
+}: ActionProps & { errorTitle?: string; route?: PanelRoute; launcher?: PanelLauncher; compact?: boolean; primary?: boolean; onOpen?: () => void; unsaved?: boolean; suspended?: boolean }) {
   const active = useShellOverlay();
-  const [open, setOpen] = useState(false);
+  const [opened, setOpen] = useState(false);
+  const open = route ? route.open && (active || suspended) : opened;
   const [busy, setBusy] = useState(false);
   const sessionEpoch = useRef(0);
   const wasOpenRef = useRef(false);
@@ -1370,8 +1453,28 @@ export function PanelAction({
     }
   }, [active, open, onOpenChange, suspended]);
 
+  const started = useEffectEvent((next: boolean) => {
+    if (next) {
+      discard.reset();
+      onOpen?.();
+    }
+    onOpenChange?.(next);
+  });
+  const routed = route ? open : undefined;
+  const wasRouted = useRef(false);
+  useEffect(() => {
+    if (routed === undefined || routed === wasRouted.current) return;
+    wasRouted.current = routed;
+    started(routed);
+  }, [routed]);
+
   function setPanelOpen(next: boolean) {
     if (next === open) return;
+    if (route) {
+      discard.beginClose();
+      route.close();
+      return;
+    }
     if (next) {
       discard.reset();
       onOpen?.();
@@ -1396,7 +1499,15 @@ export function PanelAction({
         else if (!discard.guard(() => setPanelOpen(false))) details.cancel();
       }}
     >
-      {!launcher && (
+      {route && !suspended && (
+        <ActionHint hint={hint}>
+          <a className={buttonClass} {...route.link}>
+            {icon}
+            {label}
+          </a>
+        </ActionHint>
+      )}
+      {!launcher && (!route || suspended) && (
         <ActionHint hint={hint}>
           <Dialog.Trigger
             disabled={suspended}
@@ -1422,29 +1533,30 @@ export function PanelAction({
             </Dialog.Close>
           </div>
           <div ref={discard.bodyRef} className="tab-body">
-            <InlineEdit
-              dirty
-              unsaved={unsaved}
-              submit={submit}
-              submitDisabled={submitDisabled}
-              cancel={() => {
-                if (!busy) setPanelOpen(false);
-              }}
-              apply={async () => {
-                const epoch = sessionEpoch.current;
-                setBusy(true);
-                try {
-                  await apply();
-                  if (sessionEpoch.current === epoch) setPanelOpen(false);
-                } finally {
-                  if (sessionEpoch.current === epoch) setBusy(false);
-                }
-              }}
-            >
-              <UnreachableShown.Provider value={false}>
+            <PanelScope>
+              <InlineEdit
+                dirty
+                unsaved={unsaved}
+                submit={submit}
+                submitDisabled={submitDisabled}
+                errorTitle={errorTitle}
+                cancel={() => {
+                  if (!busy) setPanelOpen(false);
+                }}
+                apply={async () => {
+                  const epoch = sessionEpoch.current;
+                  setBusy(true);
+                  try {
+                    await apply();
+                    if (sessionEpoch.current === epoch) setPanelOpen(false);
+                  } finally {
+                    if (sessionEpoch.current === epoch) setBusy(false);
+                  }
+                }}
+              >
                 <div className="section">{children}</div>
-              </UnreachableShown.Provider>
-            </InlineEdit>
+              </InlineEdit>
+            </PanelScope>
           </div>
         </Dialog.Popup>
       </Dialog.Portal>

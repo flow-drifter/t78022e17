@@ -328,7 +328,24 @@ export const LIVE_CREATE_PAGES: ReadonlySet<Page> = new Set<Page>([
   "stores",
   "proxies",
   "queues",
+  "bundles",
+  "feeds",
+  "providers",
+  "lookups",
+  "upstreams",
+  "groups",
 ]);
+
+/** What opens over a list in a panel at `/new/<path>`, or `/new/<path>/<kind>` for anything but a new record. */
+export type PanelKind = "New" | "Import";
+export const PANEL_PAGES: Partial<Record<Page, readonly PanelKind[]>> = {
+  bundles: ["New"],
+  feeds: ["New", "Import"],
+  providers: ["New"],
+  lookups: ["New"],
+  upstreams: ["New"],
+  groups: ["New"],
+};
 const LIVE_STANDALONE_FIELD_PAGES = new Set<Page>(["admin", "ca"]);
 
 function routeQueryState(page: Page, params: URLSearchParams): Pick<LiveRoute, "filters" | "range"> {
@@ -380,10 +397,10 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
   const third = decodeSegment(thirdRaw);
   const fourth = decodeSegment(fourthRaw);
 
-  const created = first === "new" && segments.length === 2 && [...LIVE_CREATE_PAGES].find((p) => createPath(p) === second);
-  if (created) {
-    const page = created;
-    return { page, id: CREATE_ID, tab: undefined, search, ...routeQueryState(page, params) };
+  const created = first === "new" ? [...LIVE_CREATE_PAGES].find((p) => createPath(p) === second) : undefined;
+  const kind = created && PANEL_PAGES[created]?.find((k) => k !== "New" && k.toLowerCase() === third);
+  if (created && (segments.length === 2 || (segments.length === 3 && kind))) {
+    return { page: created, id: CREATE_ID, tab: kind, search, ...routeQueryState(created, params) };
   }
 
   if (segments.length === 2 && first === "devices" && second) {
@@ -485,7 +502,7 @@ export function livePathOf({ page, id, deviceResolveId, search, filters, tab, fi
     return `/devices/${encodeURIComponent(deviceResolveId)}` + query;
   }
   if (id === CREATE_ID && LIVE_CREATE_PAGES.has(page)) {
-    return `/new/${createPath(page)}` + query;
+    return `/new/${createPath(page)}${tab ? "/" + tab.toLowerCase() : ""}` + query;
   }
   const parts = livePathSegments(page, id, tab, field, copy ?? undefined)
     .filter((s): s is string => Boolean(s))

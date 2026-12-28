@@ -197,11 +197,11 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
     renderLive(`/queries/${recId}`);
 
     // No deciding bundle exists, so BundleHeadExplain is absent while profile-wide check is available.
-    expect(await screen.findByText("Current profile lists")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Check again" })).toBeInTheDocument();
     openSocket();
     expect(screen.queryByRole("button", { name: /Explain at recorded head/i })).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /Check current profile lists/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Check again" }));
 
     // Allow bundle overrides block bundle on the query name, while response_checks="all" also checks the retained CNAME target.
     expect(await screen.findByText(/Matched Manual allow in VIP allow/i)).toBeInTheDocument();
@@ -258,7 +258,7 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
     const api = mockApi(inspectorRoutes(detail, [checkRoute("family", (asked) => nameCheck(asked))]));
 
     renderLive(`/queries/${recId}`);
-    fireEvent.click(await screen.findByRole("button", { name: /Check current profile lists/i }));
+    fireEvent.click(await screen.findByRole("button", { name: "Check again" }));
 
     const checks = await screen.findAllByRole("heading", { name: /Response check ·/i });
     expect(checks).toHaveLength(1);
@@ -316,7 +316,7 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
     );
 
     renderLive(`/queries/${recId}`);
-    fireEvent.click(await screen.findByRole("button", { name: /Check current profile lists/i }));
+    fireEvent.click(await screen.findByRole("button", { name: "Check again" }));
 
     const value = async (name: RegExp) => (await screen.findByRole("heading", { name })).parentElement!;
     const rewritten = await value(/^Response check · CNAME target alias\.example/);
@@ -368,7 +368,7 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
     );
 
     renderLive(`/queries/${recId}`);
-    fireEvent.click(await screen.findByRole("button", { name: /Check current profile lists/i }));
+    fireEvent.click(await screen.findByRole("button", { name: "Check again" }));
 
     if (checked) {
       const heading = await screen.findByRole("heading", { name: /^Response check · answer IP/ });
@@ -412,7 +412,7 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
       ),
     );
     const view2 = renderLive(`/queries/${failedId}`);
-    fireEvent.click(await screen.findByRole("button", { name: /Check current profile lists/i }));
+    fireEvent.click(await screen.findByRole("button", { name: "Check again" }));
     expect(await screen.findByText("Incomplete current-profile check")).toBeInTheDocument();
     expect(screen.getByText(/Result cannot be treated as clean/i)).toBeInTheDocument();
     expect(screen.getByText("Unknown")).toBeInTheDocument();
@@ -438,13 +438,12 @@ describe("Query inspector profile-wide current-feed check (#1249)", () => {
       ]),
     );
     renderLive(`/queries/${retryId}`);
-    const checkSection = (await screen.findByRole("heading", { name: "Current profile lists" })).closest("section")!;
+    const checkSection = (await screen.findByRole("heading", { name: "Check with current lists" })).closest("section")!;
     expect(await within(checkSection).findByText(/Could not load current profiles/i)).toBeInTheDocument();
     failProfiles = false;
     fireEvent.click(within(checkSection).getByRole("button", { name: "Retry" }));
-    expect(
-      await screen.findByRole("button", { name: /Check current profile lists/i }),
-    ).toBeInTheDocument();
+    await waitFor(() => expect(screen.getByRole("button", { name: "Check again" })).not.toHaveAttribute("aria-disabled"));
+    expect(screen.queryByRole("heading", { name: "Check with current lists" })).not.toBeInTheDocument();
   });
 });
 
@@ -639,7 +638,7 @@ describe("Firewall & upstream outcomes, verified related links, and DNSSEC separ
     expect(screen.getByText("Cached (stale · timeout)")).toBeInTheDocument();
 
     // Related resources links: gateway, profile, disambiguated gateway client, bundle, deciding feed, verified alerts only.
-    const related = screen.getByRole("heading", { name: "Related resources" }).closest("section")!;
+    const related = screen.getByRole("heading", { name: "Related" }).closest("section")!;
     expect(within(related).getByRole("link", { name: /^Home gateway/i })).toHaveAttribute("href", "/unifi/e-home");
     expect(within(related).getByRole("link", { name: /Family/i })).toHaveAttribute("href", "/profiles/family");
     const clientLink = within(related).getByRole("link", { name: /Home Apple TV/i });
@@ -759,7 +758,7 @@ describe("Firewall & upstream outcomes, verified related links, and DNSSEC separ
     expect(within(outcomes).getByText(/no firewall refusal recorded/i)).toBeInTheDocument();
     expect(within(outcomes).queryByText(/Not cached/i)).not.toBeInTheDocument();
 
-    const related = screen.getByRole("heading", { name: "Related resources" }).closest("section")!;
+    const related = screen.getByRole("heading", { name: "Related" }).closest("section")!;
     expect(within(related).getByText(/not listed by UniFi on Home gateway/i)).toBeInTheDocument();
     expect(within(related).queryByRole("link", { name: /Wrong Gateway TV/i })).not.toBeInTheDocument();
 
@@ -1287,7 +1286,7 @@ describe("Query inspector deciding-bundle explain question type (#1508)", () => 
     expect(await screen.findByText(`Recorded head ${head.slice(0, 16)}`)).toBeInTheDocument();
     const recorded = explainCalls().find((c) => c.query.get("head") === head);
 
-    fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Check this bundle again" }));
     expect(await screen.findByText("Current feeds")).toBeInTheDocument();
     const current = explainCalls().find((c) => !c.query.has("head"));
 
@@ -1393,7 +1392,7 @@ describe("Query inspector deciding-bundle explain question type (#1508)", () => 
       ]),
     );
     const { qc } = renderLive(`/queries/${target.id}`);
-    fireEvent.click(await screen.findByRole("button", { name: /Check current feeds/i }));
+    fireEvent.click(await screen.findByRole("button", { name: "Check this bundle again" }));
     expect(await screen.findByText("No rules in this bundle matched.")).toBeInTheDocument();
 
     window.history.pushState(null, "", `/queries/${hint.id}`);
@@ -1401,7 +1400,7 @@ describe("Query inspector deciding-bundle explain question type (#1508)", () => 
       window.dispatchEvent(new PopStateEvent("popstate"));
     });
     await waitFor(() => expect(api.calls.some((c) => c.path === `/logs/${hint.id}`)).toBe(true));
-    fireEvent.click(await screen.findByRole("button", { name: /Check current feeds/i }));
+    fireEvent.click(await screen.findByRole("button", { name: "Check this bundle again" }));
     expect(await screen.findByText(range)).toBeInTheDocument();
 
     const calls = api.calls.filter((c) => c.path === "/bundles/block-common/explain");

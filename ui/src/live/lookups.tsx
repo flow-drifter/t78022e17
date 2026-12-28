@@ -91,6 +91,7 @@ import {
   type LookupChoiceQueryState,
   type LookupIntentDraft,
 } from "./lookup-editor";
+import { useCreateRoute } from "./create-route";
 import { useLiveSession } from "./provider";
 import { PageReadNote, ReadErrorNote } from "./read-note";
 import {
@@ -1074,7 +1075,7 @@ function LookupSettingsForm({
 
 function NewLookupProviderDialog({
   open,
-  onOpenChange,
+  onClose,
   modules,
   modulesState,
   groups,
@@ -1088,7 +1089,7 @@ function NewLookupProviderDialog({
   onCreated,
 }: Readonly<{
   open: boolean;
-  onOpenChange: (open: boolean) => void;
+  onClose: () => void;
   modules: LookupModuleInfo[];
   modulesState?: LookupChoiceQueryState;
   groups: UpstreamGroupDef[];
@@ -1181,8 +1182,8 @@ function NewLookupProviderDialog({
       await saveProvider.mutateAsync({ body: buildLookupPayload(createdId, draft) });
       notify("Lookup provider created");
       resetForm();
-      onOpenChange(false);
       onCreated(createdId);
+      onClose();
     } catch (err) {
       const mapped = mapWriteError(err);
       const nextFields = mapLookupWriteErrors(mapped, draft.module, activeHeadersForErrorMap(draft, effective));
@@ -1195,9 +1196,9 @@ function NewLookupProviderDialog({
     <CreatePanel
       open={open}
       title="New lookup provider"
-      onOpenChange={(next) => {
-        if (!next) resetForm();
-        onOpenChange(next);
+      onClose={() => {
+        resetForm();
+        onClose();
       }}
     >
       {(close) => (
@@ -1412,7 +1413,7 @@ export function LiveLookupsPage({
   const bundlesQuery = useEntities("bundles");
   const secretsQuery = useSecrets();
   const trustStoresQuery = useEntities("trust-stores");
-  const [creating, setCreating] = useState(false);
+  const create = useCreateRoute();
 
   const providers = providersQuery.data ?? [];
   const statusByProvider = useMemo(
@@ -1434,9 +1435,9 @@ export function LiveLookupsPage({
               value={search}
               onChange={(e) => onSearchChange(e.target.value)}
             />
-            <button type="button" className="action primary" onClick={() => setCreating(true)}>
+            <a className="action primary" {...create.link}>
               <Plus size={14} /> New lookup provider
-            </button>
+            </a>
           </>
         }
         notes={
@@ -1486,8 +1487,8 @@ export function LiveLookupsPage({
         })}
       </ListPage>
       <NewLookupProviderDialog
-        open={creating}
-        onOpenChange={setCreating}
+        open={create.open}
+        onClose={create.close}
         modules={modulesQuery.data ?? []}
         modulesState={toChoiceState(modulesQuery)}
         groups={groupsQuery.data ?? []}

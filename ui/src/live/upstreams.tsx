@@ -1,6 +1,5 @@
-import { useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { Autocomplete } from "@base-ui/react/autocomplete";
-import { ChevronDown, Globe, Plus, Server } from "lucide-react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
+import { Globe, Plus, Server } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useReferences, useSettings } from "@/api/queries/core";
@@ -45,14 +44,13 @@ import {
   Panels,
   Section,
   SettingInput,
-  SettingLabel,
+  SearchChoice,
   State,
   Toggle,
   editMark,
   type Dependency,
   type FactRow,
 } from "../../console/primitives";
-import { useShellOverlay } from "../../console/overlay-context";
 import { countLabel, fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import {
@@ -90,6 +88,7 @@ import {
   slugify,
   useLatestAsync,
 } from "./helpers";
+import { useCreateRoute } from "./create-route";
 import { useLiveSession } from "./provider";
 import { PageReadNote, ReadErrorNote } from "./read-note";
 import {
@@ -105,12 +104,7 @@ const PRESET_OPERATORS = ["cloudflare", "quad9", "nextdns"] as const;
 const OPERATOR_PATTERN = /^[a-z0-9._-]{1,64}$/;
 
 function validateCustomOperator(raw: unknown): string | null {
-  const normalized = normalizeOperator(asString(raw));
-  if (!normalized) return "Enter a value for DNS provider.";
-  if (!OPERATOR_PATTERN.test(normalized)) {
-    return "Use 1 to 64 letters, digits, dots, underscores or hyphens for DNS provider.";
-  }
-  return null;
+  return normalizeOperator(asString(raw)) ? null : "Enter a value for DNS provider.";
 }
 
 // Core reads the port as a 16-bit integer: a blank, fractional or oversized value fails to parse before Core can
@@ -504,7 +498,7 @@ function PresetParamControls({
 
   return (
     <>
-      <Field label="Preset" error={presetError}>
+      <Field label="Preset" help="A preset fills in the settings and keeps them up to date with Picket. What you change overrides the preset." error={presetError}>
         <Choice
           label="Preset"
           value={preset?.id ?? ""}
@@ -668,67 +662,26 @@ function OperatorFieldControl({
   error?: string;
   onChange: (value: string) => void;
 }>) {
-  const fieldId = useId();
-  const active = useShellOverlay();
-  const [menuOpen, setMenuOpen] = useState(false);
-  if (!active && menuOpen) setMenuOpen(false);
-  const existing = useMemo(() => new Set(operators), [operators]);
-  const typed = normalizeOperator(value);
-  const newName = OPERATOR_PATTERN.test(typed) && !existing.has(typed) ? typed : undefined;
-  const options = useMemo(() => (newName ? [...operators, newName] : [...operators]), [operators, newName]);
-  const hint = "Use the same name for servers run by the same provider.";
-  const help =
-    "Picket uses this name to avoid asking a DNS provider to double-check its own answers. Choose an existing name or enter a new one, such as office-dns.";
-
   return (
-    <div className="field">
-      <SettingLabel label="DNS provider" help={help} htmlFor={fieldId} />
-      <Autocomplete.Root
-        modal={false}
-        open={active && menuOpen}
-        onOpenChange={(next) => setMenuOpen(active && next)}
-        items={options}
-        value={value}
-        onValueChange={(name) => onChange(name.toLowerCase())}
-        openOnInputClick
-      >
-        <Autocomplete.InputGroup className="provider-input">
-          <Autocomplete.Input
-            id={fieldId}
-            aria-required="true"
-            aria-label="DNS provider"
-            aria-description={hint}
-            placeholder="Search or type a new name"
-            autoCapitalize="none"
-            autoComplete="off"
-            spellCheck={false}
-            {...editMark(edited)}
-          />
-          <Autocomplete.Trigger className="icon" aria-label="Show DNS providers">
-            <ChevronDown size={14} />
-          </Autocomplete.Trigger>
-        </Autocomplete.InputGroup>
-        <Autocomplete.Portal>
-          <Autocomplete.Positioner className="floating" sideOffset={6} align="start" collisionPadding={8}>
-            <Autocomplete.Popup className="popup choices provider-options">
-              <Autocomplete.List>
-                {(provider: string) => (
-                  <Autocomplete.Item className="option" key={provider} value={provider}>
-                    {provider === newName ? (
-                      <span className="blue">+ Use “{provider}” as a new name</span>
-                    ) : (
-                      provider
-                    )}
-                  </Autocomplete.Item>
-                )}
-              </Autocomplete.List>
-            </Autocomplete.Popup>
-          </Autocomplete.Positioner>
-        </Autocomplete.Portal>
-      </Autocomplete.Root>
-      <small aria-hidden="true">{hint}</small>
-      <FieldError message={error} />
-    </div>
+    <Field
+      label="DNS provider"
+      help="Picket uses this name to avoid asking a DNS provider to double-check its own answers. Use the same name for servers run by the same provider: choose one, or type a new one, such as office-dns."
+      error={error}
+    >
+      <SearchChoice
+        label="DNS provider"
+        noun="DNS providers"
+        value={normalizeOperator(value)}
+        inherited="Choose or add a provider"
+        edited={edited}
+        options={operators.map((name) => ({ value: name, label: name }))}
+        other={(text) => {
+          const name = normalizeOperator(text);
+          return OPERATOR_PATTERN.test(name) ? name : undefined;
+        }}
+        onChange={onChange}
+      />
+    </Field>
   );
 }
 
@@ -852,6 +805,7 @@ function UpstreamFields({
       <InheritedField
         inline
         label="Protocol"
+        help="How queries travel to the server. DoT and DoH are encrypted; UDP and TCP can be read on the way."
         source={sourceLabel}
         reset={hasPreset && isOverridden("protocol") ? () => onResetField("protocol") : undefined}
       >
@@ -871,6 +825,7 @@ function UpstreamFields({
       <InheritedField
         inline
         label="IP address"
+        help="Picket connects to this address without asking another DNS server for it."
         source={sourceLabel}
         reset={hasPreset && isOverridden("ip") ? () => onResetField("ip") : undefined}
       >
@@ -1192,14 +1147,14 @@ function UpstreamSettingsForm({
 
 function NewUpstreamDialog({
   open,
-  onOpenChange,
+  onClose,
   presets,
   upstreams,
   trustStores,
   onCreated,
 }: Readonly<{
   open: boolean;
-  onOpenChange: (open: boolean) => void;
+  onClose: () => void;
   presets: UpstreamPresetInfo[];
   upstreams: UpstreamDef[];
   trustStores: TrustStoreDef[];
@@ -1324,8 +1279,8 @@ function NewUpstreamDialog({
       await saveUpstream.mutateAsync({ body });
       notify("Upstream created");
       resetForm();
-      onOpenChange(false);
       onCreated(computedId);
+      onClose();
     } catch (err) {
       const mapped = mapWriteError(err);
       if (Object.keys(mapped.fields).length > 0) setFieldErrors(mapped.fields);
@@ -1337,9 +1292,9 @@ function NewUpstreamDialog({
     <CreatePanel
       open={open}
       title="New upstream"
-      onOpenChange={(next) => {
-        if (!next) resetForm();
-        onOpenChange(next);
+      onClose={() => {
+        resetForm();
+        onClose();
       }}
     >
       {(close) => (
@@ -1435,7 +1390,7 @@ export function LiveUpstreamsPage({
   const upstreamsQuery = useEntities("upstreams");
   const presetsQuery = useUpstreamPresets();
   const trustStoresQuery = useEntities("trust-stores");
-  const [creating, setCreating] = useState(false);
+  const create = useCreateRoute();
 
   const upstreams = upstreamsQuery.data ?? [];
   const needle = search.trim().toLowerCase();
@@ -1458,9 +1413,9 @@ export function LiveUpstreamsPage({
               value={search}
               onChange={(e) => onSearchChange(e.target.value)}
             />
-            <button type="button" className="action primary" onClick={() => setCreating(true)}>
+            <a className="action primary" {...create.link}>
               <Plus size={14} /> New upstream
-            </button>
+            </a>
           </>
         }
         notes={<PageReadNote query={upstreamsQuery} severity="critical" title="Could not load upstreams" />}
@@ -1499,8 +1454,8 @@ export function LiveUpstreamsPage({
         })}
       </ListPage>
       <NewUpstreamDialog
-        open={creating}
-        onOpenChange={setCreating}
+        open={create.open}
+        onClose={create.close}
         presets={presetsQuery.data ?? []}
         upstreams={upstreams}
         trustStores={trustStoresQuery.data ?? []}
@@ -2931,20 +2886,20 @@ export function UpstreamGroupCreateForm({
 
 export function NewUpstreamGroupDialog({
   open,
-  onOpenChange,
+  onClose,
   onCreated,
 }: Readonly<{
   open: boolean;
-  onOpenChange: (open: boolean) => void;
+  onClose: () => void;
   onCreated: (id: string) => void;
 }>) {
   return (
-    <CreatePanel open={open} title="New upstream group" onOpenChange={onOpenChange}>
+    <CreatePanel open={open} title="New upstream group" onClose={onClose}>
       {(close) => (
         <UpstreamGroupCreateForm
           onCreated={(id) => {
-            close();
             onCreated(id);
+            close();
           }}
           onCancel={close}
         />
@@ -2971,7 +2926,7 @@ export function LiveUpstreamGroupsPage({
   const groupsQuery = useEntities("upstream-groups");
   const upstreamsQuery = useEntities("upstreams");
   const proxiesQuery = useEntities("proxies");
-  const [creating, setCreating] = useState(false);
+  const create = useCreateRoute();
 
   const groups = groupsQuery.data ?? [];
   const upstreams = upstreamsQuery.data ?? [];
@@ -2996,9 +2951,9 @@ export function LiveUpstreamGroupsPage({
               value={search}
               onChange={(e) => onSearchChange(e.target.value)}
             />
-            <button type="button" className="action primary" onClick={() => setCreating(true)}>
+            <a className="action primary" {...create.link}>
               <Plus size={14} /> New upstream group
-            </button>
+            </a>
           </>
         }
         notes={<PageReadNote query={groupsQuery} severity="critical" title="Could not load upstream groups" />}
@@ -3041,8 +2996,8 @@ export function LiveUpstreamGroupsPage({
         })}
       </ListPage>
       <NewUpstreamGroupDialog
-        open={creating}
-        onOpenChange={setCreating}
+        open={create.open}
+        onClose={create.close}
         onCreated={(id) => go("groups", id)}
       />
     </>

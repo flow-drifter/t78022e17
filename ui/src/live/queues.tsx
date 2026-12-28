@@ -379,7 +379,7 @@ function QueueAccessKeyFields({
         />
       </Field>
       {draft.accessMode === "plain" ? (
-        <Field label="Access key ID" error={fieldErrors.access_key_id}>
+        <Field label="Access key ID" error={fieldErrors.access_key_id} help="The key ID of an AWS access key that may read this queue. It names the key and is not secret in itself.">
           <input
             aria-label="Access key ID"
             required

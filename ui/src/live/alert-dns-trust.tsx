@@ -286,7 +286,7 @@ export function DnssecUnavailableSection({
         {hint && <p>{escapeControl(hint)}</p>}
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
-      <Section title="Related items">
+      <Section title="Related">
         <LinkRow
           go={go}
           page="settings"
@@ -400,7 +400,7 @@ export function CrosscheckPausedSection({
         )}
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
-      <Section title="Related items">
+      <Section title="Related">
         <LinkRow
           go={go}
           page="settings"
@@ -476,7 +476,7 @@ export function ProxyUnreachableSection({
         {steps && <p>{escapeControl(steps)}</p>}
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
-      <Section title="Related items">
+      <Section title="Related">
         {proxyId ? (
           <VerifiedEntityRow
             kind="proxies"
@@ -568,7 +568,7 @@ export function LanCaListenerAlertSection({
         {hint && <p>{escapeControl(hint)}</p>}
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
-      <Section title="Related items">
+      <Section title="Related">
         <LinkRow go={go} page="ca" label="LAN CA" meta="Certificate authority" icon={<ShieldCheck size={16} />} />
         {edgeId && <AlertGatewayRow edgeId={edgeId} edges={edges} go={go} />}
       </Section>
@@ -635,7 +635,7 @@ export function TrustStoreExpirySection({
         )}
         <ResolutionHint kindInfo={kindInfo} />
       </Section>
-      <Section title="Related items">
+      <Section title="Related">
         {storeId ? (
           <VerifiedEntityRow
             kind="trust-stores"

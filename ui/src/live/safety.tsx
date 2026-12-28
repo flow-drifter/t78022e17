@@ -432,6 +432,7 @@ export function LiveSafetySettingsSection({
         <LoadingFields fields={LOADING_FIELDS}>Loading safety settings…</LoadingFields>
       ) : (
         <InlineEdit
+          title="Safety checks"
           dirty={dirty}
           error={saveError}
           saving={!hasSettings || saveSettings.isPending || conflictReload.reloading}

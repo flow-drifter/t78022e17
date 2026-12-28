@@ -3,7 +3,7 @@
 //! it leaves out follows the release's defaults.
 //!
 //! - **Validation.** The intent resolves against the code defaults; an unknown
-//!   setting is refused. A create without an id gets `e-` and random hex. `created_at` is kept.
+//!   setting is refused. A create without an id gets `gw-` and random hex. `created_at` is kept.
 //! - **Storage.** The `edges` row: the effective settings and the intent. A delete takes everything kept for the edge: its listener
 //!   assignments, status, requests, grants, pins, keys, envelopes and manifests.
 //! - **Sets off.** Registering a key ends its pending entry ([`SetOff::EdgeKeyRegistered`]).
@@ -33,7 +33,7 @@ impl Handler for Edge {
             .map_err(|e| unresolved(&e))?
             .0;
         if cx.path_id.is_none() && e.id.is_empty() {
-            e.id = format!("e-{}", crate::util::random_hex(4));
+            e.id = format!("gw-{}", crate::util::random_hex(4));
         }
         Ok(e)
     }

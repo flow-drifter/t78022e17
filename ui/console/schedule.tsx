@@ -1,7 +1,7 @@
-import { Fragment, useState } from "react";
+import { Fragment, useState, type ReactNode } from "react";
 import { timestamp } from "./time";
 import { nextRuns } from "../src/lib/cron";
-import { Choice, editMark, type ChoiceOption } from "./shared";
+import { Choice, editMark, type ChoiceOption } from "./primitives";
 
 const intervals: ChoiceOption[] = [
   { value: "*/15 * * * *", label: "Every 15 minutes" },
@@ -25,12 +25,15 @@ export function Schedule({
   value,
   trigger,
   edited,
+  error,
   onChange,
 }: Readonly<{
   label: string;
   value: string;
   trigger?: string;
-  edited: boolean;
+  edited?: boolean;
+  /** Why the schedule can't be saved. */
+  error?: string | null;
   onChange: (cron: string, trigger: string) => void;
 }>) {
   // Keep a hand-written expression editable even when it matches a shortcut.
@@ -55,7 +58,7 @@ export function Schedule({
     { value: "custom", label: "Custom cron" },
   ];
   if (trigger) options.unshift({ value: "Dynamic", label: "Dynamic" }, { value: "SQS", label: "SQS" });
-  const runs = scheduled ? nextRuns(cron, 2) : null;
+  const next = scheduled ? nextRunText(cron) : null;
   function setTime(time: string, weekday: string) {
     if (!time) return;
     const [hour, minute] = time.split(":");
@@ -99,7 +102,7 @@ export function Schedule({
           aria-label="Cron expression"
           value={value}
           {...editMark(edited)}
-          aria-invalid={!runs}
+          aria-invalid={Boolean(error || next?.invalid)}
           placeholder="Minute hour day month weekday"
           autoComplete="off"
           spellCheck={false}
@@ -109,28 +112,35 @@ export function Schedule({
           }}
         />
       )}
-      {scheduled && (
-        <output className={runs ? "muted" : "red"}>
-          {scheduleStatusMessage(runs)}
-        </output>
+      {error ? (
+        <output className="red" role="alert">{error}</output>
+      ) : (
+        next && <output className={next.invalid ? "red" : "muted"} aria-label="Next runs (UTC)">{next.text}</output>
       )}
     </div>
   );
 }
 
-function scheduleStatusMessage(runs: Date[] | null) {
-  if (!runs) return "Use five fields in UTC, e.g. 0 4 * * *";
-  if (!runs.length) return "No runs in the next two years.";
-  return (
-    <>
-      Next{" "}
-      {runs.map((d, i) => (
-        <Fragment key={+d}>
-          {i > 0 && " · "}
-          {timestamp(+d, date.format(d).replace(",", ""))}
-        </Fragment>
-      ))}{" "}
-      UTC
-    </>
-  );
+export const CRON_NEVER_RUNS = "This schedule never runs: no date matches it.";
+
+function nextRunText(cron: string): { invalid?: boolean; text: ReactNode } {
+  if (!cron) return { invalid: true, text: "Enter five fields in UTC, for example 0 4 * * *" };
+  const runs = nextRuns(cron, 2);
+  // Core reads more forms than the preview does.
+  if (!runs) return { text: "No preview for this schedule. Core checks it when you save." };
+  if (!runs.length) return { invalid: true, text: CRON_NEVER_RUNS };
+  return {
+    text: (
+      <>
+        Next{" "}
+        {runs.map((d, i) => (
+          <Fragment key={+d}>
+            {i > 0 && " · "}
+            {timestamp(+d, date.format(d).replace(",", ""))}
+          </Fragment>
+        ))}{" "}
+        UTC
+      </>
+    ),
+  };
 }

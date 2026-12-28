@@ -413,7 +413,7 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
     expect(explainCall?.query.get("client")).toBe("aa:bb:cc:dd:ee:01");
     expect(explainCall?.query.get("source_addr")).toBe("192.0.2.15");
     expect(explainCall?.query.get("tags")).toBe("family");
-    fireEvent.click(screen.getByRole("button", { name: /Check current feeds/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Check this bundle again" }));
     expect(await screen.findByText("Current feeds")).toBeInTheDocument();
 
     // Exact DNSSEC details (including proof error) render directly without a redundant full-record fetch button.

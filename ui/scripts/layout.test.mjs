@@ -3126,7 +3126,7 @@ test("New provider guards dirty Escape and Close details, including after a fail
   page.setDefaultTimeout(5_000);
   const live = await installLiveCoreStub(page, { startSignedIn: true });
   await page.goto(liveURL + "/feed-providers");
-  const opener = page.getByRole("button", { name: "New provider" });
+  const opener = page.getByRole("link", { name: "New provider" });
   const parent = page.getByRole("dialog", { name: "New feed provider" });
   const prompt = page.getByRole("alertdialog");
   const name = parent.getByLabel("Name", { exact: true });
@@ -3195,7 +3195,7 @@ async function lateProviderSave(t, accepted) {
   page.setDefaultTimeout(5_000);
   const live = await installLiveCoreStub(page, { startSignedIn: true });
   await page.goto(liveURL + "/feed-providers");
-  await page.getByRole("button", { name: "New provider" }).click();
+  await page.getByRole("link", { name: "New provider" }).click();
   const parent = page.getByRole("dialog", { name: "New feed provider" });
   const name = parent.getByLabel("Name", { exact: true });
   await name.fill("Pending draft");
@@ -3242,7 +3242,7 @@ for (const boundary of ["account change", "dataset replacement", "explicit logou
     page.setDefaultTimeout(5_000);
     const live = await installLiveCoreStub(page, { startSignedIn: true });
     await page.goto(liveURL + "/feed-providers");
-    const opener = page.getByRole("button", { name: "New provider" });
+    const opener = page.getByRole("link", { name: "New provider" });
     const parent = page.getByRole("dialog", { name: "New feed provider" });
     const name = parent.getByLabel("Name", { exact: true });
     await opener.click();
@@ -4410,7 +4410,7 @@ test("touch sign-in restores the provider draft without restoring the nested sec
       live.savedTheme = theme;
       await page.goto(liveURL + "/feed-providers");
       await page.locator(`html[data-theme="${theme}"]`).waitFor();
-      await page.getByRole("button", { name: "New provider" }).tap();
+      await page.getByRole("link", { name: "New provider" }).tap();
       const parent = page.getByRole("dialog", { name: "New feed provider" });
       const name = parent.getByLabel("Name", { exact: true });
       await name.fill("Keep this source");
