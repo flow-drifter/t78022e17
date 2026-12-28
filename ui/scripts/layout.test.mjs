@@ -4897,6 +4897,41 @@ test("Files returns focus to the toolbar after closing either feed editor", asyn
   }
 });
 
+test("feed usage shares the file editor padding and keeps its own card elsewhere", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await installRecordTableFixtures(page);
+  const heading = page.getByRole("heading", { name: "What uses this feed" });
+  await page.goto(liveURL + "/feeds/manual-block");
+  const card = page.locator("section").filter({ has: heading });
+  assert.ok((await heading.boundingBox()).x > (await card.boundingBox()).x);
+
+  for (const populated of [true, false]) {
+    if (!populated) {
+      await page.route("**/feeds/manual-block/uses", (route) => route.fulfill({
+        json: { blocks: [], trials: [], allows: [], sent_to: [], kept_from: [], other_bundles: [] },
+      }));
+    }
+    await page.goto(liveURL + "/feeds/manual-block/records");
+    await page.getByRole("button", { name: "Files", exact: true }).click();
+    await page.getByRole("button", { name: "Edit file", exact: true }).click();
+    const panel = page.locator(".action-panel");
+    const usage = panel.locator("section").filter({ has: heading });
+    await usage.getByText(populated ? "Blocks for profiles" : "Nothing uses this feed.").waitFor();
+    await page.evaluate(() => document.fonts.ready);
+    for (const width of [320, 1280]) {
+      await page.setViewportSize({ width, height: 844 });
+      const rules = await panel.getByLabel("Manual feed rules").boundingBox();
+      const title = await usage.getByRole("heading").boundingBox();
+      const box = await usage.boundingBox();
+      assert.equal(title.x, rules.x);
+      assert.equal(box.width, rules.width);
+      assert.ok(title.y >= rules.y + rules.height + 12);
+      assert.equal(await usage.evaluate((el) => getComputedStyle(el).paddingBottom), "0px");
+    }
+  }
+});
+
 test("manual source text and edit controls use the inspector width without clipping", async (t) => {
   const page = await browser.newPage();
   t.after(() => page.close());

@@ -3781,6 +3781,14 @@ input[type="number"]::-webkit-outer-spin-button {
   margin-bottom: 9px;
   padding: 16px;
 }
+/* A section inside a card already shares the outer card's padding. */
+.tab-body .section > .section {
+  padding: 0;
+  margin: 0;
+}
+.tab-body .section > * + .section {
+  margin-top: 16px;
+}
 .tab-body .section > details + details {
   margin-top: 10px;
 }
