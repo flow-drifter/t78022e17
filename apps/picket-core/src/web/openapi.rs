@@ -1690,6 +1690,7 @@ mod tooltip_tests {
             ("edge", 256),
             // At most 32 ids of 128 characters.
             ("lookup_provider", 4127),
+            ("network", 4127),
             ("profile", 4127),
             ("qname", 253),
             ("source_addr", 64),

@@ -278,7 +278,6 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
               from: "2026-07-01T04:00:00.000Z",
               to: range.to,
               total: 3,
-              traced: 0,
               by_decision: { allow: 0, block: 0, refused: 3, rewrite: 0, servfail: 0 },
               complete: true,
               step_s: 300,

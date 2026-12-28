@@ -1355,10 +1355,7 @@ async fn log_ranges_wholly_before_retention_are_not_retained() {
         |from: jiff::Timestamp, to: jiff::Timestamp| format!("from={}&to={}", enc(&ts(from)), enc(&ts(to)));
     for r in [
         range(start - mins(10), start + mins(10)),
-        format!(
-            "{}&lookup_timing=background",
-            range(start - mins(10), start + mins(10))
-        ),
+        format!("{}&lookup_provider=lp", range(start - mins(10), start + mins(10))),
         range(start - mins(10), oldest),
         format!("to={}", enc(&ts(oldest))),
     ] {

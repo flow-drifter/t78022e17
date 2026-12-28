@@ -6278,11 +6278,6 @@ export type LogTotals = {
     step_s: number;
     to: string;
     total: number;
-    /**
-     * Matched records that retained an edge request trace (`has_trace`). Helps distinguish a
-     * traced absence of lookups from queries without trace evidence.
-     */
-    traced: number;
 };
 
 export type LoggingConfig = {
@@ -18308,15 +18303,16 @@ export type SearchLogsData = {
          */
         lookup_provider?: string;
         /**
-         * Filter by recorded lookup timing: `inline` (`before_answer`), `background` (recorded
-         * `after_answer` trace), or `none` (no recorded inline or background lookup).
-         */
-        lookup_timing?: 'inline' | 'background' | 'none';
-        /**
          * How qname matches: exact, suffix (default: the name and every name below it) or
          * substring.
          */
         match?: 'exact' | 'suffix' | 'substring';
+        /**
+         * Comma-separated controller's IDs of UniFi networks, at most 32: the records of queries that
+         * arrived from any of them, as recorded. Without `edge`, on every gateway that uses the ID. One
+         * that no controller lists (any more) isn't refused.
+         */
+        network?: string;
         /**
          * Comma-separated profile ids, at most 32: the records of any of them.
          */
@@ -18403,11 +18399,6 @@ export type GetLogTotalsData = {
          */
         lookup_provider?: string;
         /**
-         * Filter by recorded lookup timing: `inline` (`before_answer`), `background` (recorded
-         * `after_answer` trace), or `none` (no recorded inline or background lookup).
-         */
-        lookup_timing?: 'inline' | 'background' | 'none';
-        /**
          * How qname matches: exact, suffix (default: the name and every name below it) or
          * substring.
          */
@@ -18416,6 +18407,12 @@ export type GetLogTotalsData = {
          * Also the names and devices with the most of them.
          */
         most?: boolean;
+        /**
+         * Comma-separated controller's IDs of UniFi networks, at most 32: the records of queries that
+         * arrived from any of them, as recorded. Without `edge`, on every gateway that uses the ID. One
+         * that no controller lists (any more) isn't refused.
+         */
+        network?: string;
         /**
          * Comma-separated profile ids, at most 32: the records of any of them.
          */

@@ -326,9 +326,7 @@ export function applyEvent(qc: QueryClient, ev: UiEvent) {
       invalidateLogRecordBatch(stale, data);
       const affectedByBgTrace = (arg: unknown): boolean => {
         if (!arg || typeof arg !== "object") return false;
-        const f = arg as { lookup_provider?: unknown; lookup_timing?: unknown };
-        if (f.lookup_timing === "inline") return false;
-        return Boolean(f.lookup_provider || f.lookup_timing);
+        return Boolean((arg as { lookup_provider?: unknown }).lookup_provider);
       };
       invPaged(["logs", "list"], (q) => affectedByBgTrace(q.queryKey[2]));
       stale.push(

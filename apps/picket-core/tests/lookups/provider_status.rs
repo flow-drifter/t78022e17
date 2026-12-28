@@ -1054,11 +1054,11 @@ async fn lookup_provider_status_batch_endpoint_and_flush_request_id() {
     assert_eq!(alpha_offline["flush_state"], "confirmed", "{alpha_offline}");
 }
 
-/// `GET /logs` and `GET /logs/totals` distinguish inline, recorded background, and no-lookup
-/// queries across providers (including deleted providers, late trace results, missing traces,
+/// `GET /logs` and `GET /logs/totals` find the inline and recorded background lookups of
+/// providers (including deleted providers, late trace results, missing traces,
 /// pagination, and post-expiry behavior without fabricating verdicts from `lookup_verdicts`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
+async fn background_trace_filtering_in_logs_and_totals() {
     use common::edge::FakeEdge;
     use jiff::SignedDuration;
 
@@ -1239,7 +1239,6 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
     let (st, bg_totals) = get(&c, "/logs/totals?lookup_provider=prov_bg").await;
     assert_eq!(st, StatusCode::OK, "{bg_totals}");
     assert_eq!(bg_totals["total"], 3);
-    assert_eq!(bg_totals["traced"], 3);
 
     // Unfiltered /logs populates has_background_lookups on traced background rows and leaves untraced q7 unset.
     let (st, all_logs) = get(&c, "/logs").await;
@@ -1271,6 +1270,20 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
             .is_none()
     );
 
+    // A traced query without lookups differs from one whose trace Core never got.
+    for (name, traced) in [
+        ("traced-none.example", true),
+        ("bg-expired.example", true),
+        ("untraced-none.example", false),
+        ("untraced-with-row.example", false),
+    ] {
+        assert_eq!(
+            row_by_qname(name).get("has_trace").is_some_and(|t| *t == true),
+            traced,
+            "{name}"
+        );
+    }
+
     // Detail endpoint agrees with list on has_trace and has_background_lookups.
     let q2_id = q2_row["id"].as_str().unwrap();
     let (st, q2_detail) = get(&c, &format!("/logs/{q2_id}")).await;
@@ -1294,7 +1307,7 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
         .await
         .unwrap();
 
-    let (st, bg_logs_after) = get(&c, "/logs?lookup_provider=prov_bg&lookup_timing=background").await;
+    let (st, bg_logs_after) = get(&c, "/logs?lookup_provider=prov_bg").await;
     assert_eq!(st, StatusCode::OK, "{bg_logs_after}");
     assert_eq!(
         names_of(&bg_logs_after),
@@ -1310,25 +1323,6 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
         1
     );
 
-    // Provider + lookup_timing=none matches queries that had neither inline nor background lookup for that provider,
-    // and list + totals agree.
-    let (st, bg_none) = get(&c, "/logs?lookup_provider=prov_bg&lookup_timing=none").await;
-    assert_eq!(st, StatusCode::OK, "{bg_none}");
-    assert_eq!(
-        names_of(&bg_none),
-        vec![
-            "untraced-with-row.example",
-            "bg-expired.example",
-            "untraced-none.example",
-            "traced-none.example",
-            "inline-only.example"
-        ]
-    );
-    let (st, bg_none_tot) = get(&c, "/logs/totals?lookup_provider=prov_bg&lookup_timing=none").await;
-    assert_eq!(st, StatusCode::OK, "{bg_none_tot}");
-    assert_eq!(bg_none_tot["total"], 5, "{bg_none_tot}");
-    assert_eq!(bg_none_tot["traced"], 3, "{bg_none_tot}");
-
     // Several providers: the records any of them checked, each with the background spans of those named.
     let (st, both) = get(&c, "/logs?lookup_provider=prov_deleted,prov_inline").await;
     assert_eq!(st, StatusCode::OK, "{both}");
@@ -1339,16 +1333,6 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
     for (query, total) in [
         ("lookup_provider=prov_bg,prov_deleted", 3),
         ("lookup_provider=prov_deleted,prov_inline", 3),
-        (
-            "lookup_provider=prov_deleted,prov_inline&lookup_timing=background",
-            1,
-        ),
-        ("lookup_provider=prov_deleted,prov_inline&lookup_timing=inline", 2),
-        ("lookup_provider=prov_deleted,prov_inline&lookup_timing=none", 5),
-        (
-            "lookup_provider=prov_bg,prov_deleted,prov_inline&lookup_timing=none",
-            4,
-        ),
     ] {
         let (st, page) = get(&c, &format!("/logs?{query}")).await;
         assert_eq!(st, StatusCode::OK, "{query}: {page}");
@@ -1370,21 +1354,7 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
     spans.sort_unstable();
     assert_eq!(spans, ["prov_bg", "prov_deleted"]);
 
-    // 3. Provider + inline returns 0 for prov_bg, and q3 + q1 for prov_inline.
-    let (st, bg_inline) = get(&c, "/logs?lookup_provider=prov_bg&lookup_timing=inline").await;
-    assert_eq!(st, StatusCode::OK, "{bg_inline}");
-    assert!(names_of(&bg_inline).is_empty());
-    let (_, bg_inline_tot) = get(&c, "/logs/totals?lookup_provider=prov_bg&lookup_timing=inline").await;
-    assert_eq!(bg_inline_tot["total"], 0);
-
-    let (st, in_logs) = get(&c, "/logs?lookup_timing=inline").await;
-    assert_eq!(st, StatusCode::OK, "{in_logs}");
-    assert_eq!(names_of(&in_logs), vec!["mixed.example", "inline-only.example"]);
-    let (_, in_tot) = get(&c, "/logs/totals?lookup_timing=inline").await;
-    assert_eq!(in_tot["total"], 2);
-    assert_eq!(in_tot["traced"], 2);
-
-    // 4. Deleted provider remains searchable via its recorded background trace.
+    // 3. Deleted provider remains searchable via its recorded background trace.
     let (st, del_logs) = get(&c, "/logs?lookup_provider=prov_deleted").await;
     assert_eq!(st, StatusCode::OK, "{del_logs}");
     assert_eq!(names_of(&del_logs), vec!["bg-only.example"]);
@@ -1393,54 +1363,21 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
         "cached_clean"
     );
 
-    // 5. lookup_timing=none returns q7 (untraced with stale row), q6 (expired trace), q5 (untraced), and q4 (traced-none);
-    //    totals.traced=2 distinguishes traced absence (q4, q6) from missing traces (q5, q7).
-    let (st, none_logs) = get(&c, "/logs?lookup_timing=none").await;
-    assert_eq!(st, StatusCode::OK, "{none_logs}");
-    assert_eq!(
-        names_of(&none_logs),
-        vec![
-            "untraced-with-row.example",
-            "bg-expired.example",
-            "untraced-none.example",
-            "traced-none.example"
-        ]
-    );
-    assert!(none_logs["items"][0].get("has_trace").is_none());
-    assert_eq!(none_logs["items"][1]["has_trace"], json!(true));
-    assert!(none_logs["items"][2].get("has_trace").is_none());
-    assert_eq!(none_logs["items"][3]["has_trace"], json!(true));
-    let (_, none_tot) = get(&c, "/logs/totals?lookup_timing=none").await;
-    assert_eq!(none_tot["total"], 4, "{none_tot}");
-    assert_eq!(none_tot["traced"], 2, "{none_tot}");
-
-    // 6. Cursor pagination under lookup_timing=background returns every page across hours without drops.
-    let (st, p1) = get(&c, "/logs?lookup_timing=background&limit=1").await;
+    // 4. Cursor pagination over background matches returns every page across hours without drops.
+    let (st, p1) = get(&c, "/logs?lookup_provider=prov_bg&limit=1").await;
     assert_eq!(st, StatusCode::OK, "{p1}");
     assert_eq!(names_of(&p1), vec!["mixed.example"]);
     let cur = p1["next_cursor"].as_str().expect("cursor expected");
-    let (st, p2) = get(
-        &c,
-        &format!("/logs?lookup_timing=background&limit=1&cursor={cur}"),
-    )
-    .await;
+    let (st, p2) = get(&c, &format!("/logs?lookup_provider=prov_bg&limit=1&cursor={cur}")).await;
     assert_eq!(st, StatusCode::OK, "{p2}");
     assert_eq!(names_of(&p2), vec!["bg-only.example"]);
     let cur2 = p2["next_cursor"].as_str().expect("second cursor expected");
     let (st, p3) = get(
         &c,
-        &format!("/logs?lookup_timing=background&limit=1&cursor={cur2}"),
+        &format!("/logs?lookup_provider=prov_bg&limit=1&cursor={cur2}"),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{p3}");
     assert_eq!(names_of(&p3), vec!["prev-hour-bg.example"]);
     assert!(p3["next_cursor"].is_null(), "{p3}");
-
-    // 7. Invalid or empty lookup_timing returns 400 on both /logs and /logs/totals.
-    for bad in ["invalid", ""] {
-        let (st, _) = get(&c, &format!("/logs?lookup_timing={bad}")).await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "lookup_timing={bad:?}");
-        let (st, _) = get(&c, &format!("/logs/totals?lookup_timing={bad}")).await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "totals lookup_timing={bad:?}");
-    }
 }

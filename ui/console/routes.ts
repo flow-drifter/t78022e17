@@ -87,7 +87,6 @@ export const LIVE_FILTER_KEYS = [
   "bundle",
   "would_block",
   "lookup_provider",
-  "lookup_timing",
   "show",
   "category",
   "purpose",

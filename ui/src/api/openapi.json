@@ -12259,17 +12259,10 @@
             "format": "uint64",
             "minimum": 0,
             "type": "integer"
-          },
-          "traced": {
-            "description": "Matched records that retained an edge request trace (`has_trace`). Helps distinguish a\ntraced absence of lookups from queries without trace evidence.",
-            "format": "uint64",
-            "minimum": 0,
-            "type": "integer"
           }
         },
         "required": [
           "total",
-          "traced",
           "by_decision",
           "complete",
           "from",
@@ -36994,20 +36987,6 @@
             }
           },
           {
-            "description": "Filter by recorded lookup timing: `inline` (`before_answer`), `background` (recorded\n`after_answer` trace), or `none` (no recorded inline or background lookup).",
-            "in": "query",
-            "name": "lookup_timing",
-            "required": false,
-            "schema": {
-              "enum": [
-                "inline",
-                "background",
-                "none"
-              ],
-              "type": "string"
-            }
-          },
-          {
             "description": "How qname matches: exact, suffix (default: the name and every name below it) or\nsubstring.",
             "in": "query",
             "name": "match",
@@ -37018,6 +36997,16 @@
                 "suffix",
                 "substring"
               ],
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated controller's IDs of UniFi networks, at most 32: the records of queries that\narrived from any of them, as recorded. Without `edge`, on every gateway that uses the ID. One\nthat no controller lists (any more) isn't refused.",
+            "in": "query",
+            "name": "network",
+            "required": false,
+            "schema": {
+              "maxLength": 4127,
               "type": "string"
             }
           },
@@ -37175,20 +37164,6 @@
             }
           },
           {
-            "description": "Filter by recorded lookup timing: `inline` (`before_answer`), `background` (recorded\n`after_answer` trace), or `none` (no recorded inline or background lookup).",
-            "in": "query",
-            "name": "lookup_timing",
-            "required": false,
-            "schema": {
-              "enum": [
-                "inline",
-                "background",
-                "none"
-              ],
-              "type": "string"
-            }
-          },
-          {
             "description": "How qname matches: exact, suffix (default: the name and every name below it) or\nsubstring.",
             "in": "query",
             "name": "match",
@@ -37209,6 +37184,16 @@
             "required": false,
             "schema": {
               "type": "boolean"
+            }
+          },
+          {
+            "description": "Comma-separated controller's IDs of UniFi networks, at most 32: the records of queries that\narrived from any of them, as recorded. Without `edge`, on every gateway that uses the ID. One\nthat no controller lists (any more) isn't refused.",
+            "in": "query",
+            "name": "network",
+            "required": false,
+            "schema": {
+              "maxLength": 4127,
+              "type": "string"
             }
           },
           {

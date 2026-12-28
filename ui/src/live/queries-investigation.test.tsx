@@ -1994,7 +1994,7 @@ describe("Queries and Overview time bounds, retention presets, history, and scop
 });
 
 describe("inline and background lookup history and query investigation (#1190)", () => {
-  it("filters Queries by lookup_timing and lookup_provider with honest trace coverage, links providers in Overview and Timeline, and shows background verdicts on lookup provider pages", async () => {
+  it("filters Queries by lookup_provider with honest trace coverage, links providers in Overview and Timeline, and shows background verdicts on lookup provider pages", async () => {
     const providers = [
       { id: "prov-inline", name: "Inline DNS", module: "dns", category: "security", config: {} },
       { id: "prov-bg", name: "Async Intel", module: "http_json", category: "security", config: {} },
@@ -2146,16 +2146,8 @@ describe("inline and background lookup history and query investigation (#1190)",
         path: "/logs",
         pure: true,
         body: (c: Call) => {
-          const timing = c.query.get("lookup_timing");
-          const prov = c.query.get("lookup_provider");
-          if (prov === "prov-bg" && !timing) {
+          if (c.query.get("lookup_provider") === "prov-bg") {
             return { items: [bgOnlyRec, mixedRec], next_cursor: null };
-          }
-          if (timing === "background") {
-            return { items: [bgOnlyRec, mixedRec], next_cursor: null };
-          }
-          if (timing === "none") {
-            return { items: [untracedRec, tracedEmptyRec], next_cursor: null };
           }
           return { items: [bgOnlyRec, mixedRec, untracedRec, tracedEmptyRec], next_cursor: null };
         },
@@ -2164,21 +2156,15 @@ describe("inline and background lookup history and query investigation (#1190)",
         method: "GET",
         path: "/logs/totals",
         pure: true,
-        body: (c: Call) => {
-          const timing = c.query.get("lookup_timing");
-          const baseTotals = {
-            by_decision: { allow: 2, block: 0, refused: 0, rewrite: 0, servfail: 0 },
-            complete: true,
-            from: "2026-11-23T01:30:00Z",
-            to: "2026-11-24T01:30:00Z",
-            over_time: [],
-            step_s: 3600,
-            most: null,
-          };
-          if (timing === "none") {
-            return { ...baseTotals, total: 5, traced: 2, by_decision: { ...baseTotals.by_decision, allow: 5 } };
-          }
-          return { ...baseTotals, total: 2, traced: 2 };
+        body: {
+          total: 2,
+          by_decision: { allow: 2, block: 0, refused: 0, rewrite: 0, servfail: 0 },
+          complete: true,
+          from: "2026-11-23T01:30:00Z",
+          to: "2026-11-24T01:30:00Z",
+          over_time: [],
+          step_s: 3600,
+          most: null,
         },
       },
       {
@@ -2253,15 +2239,15 @@ describe("inline and background lookup history and query investigation (#1190)",
       { method: "GET", path: "/references", pure: true, body: { used_by: [], uses: [] } },
     ]);
 
-    // 1. Queries with lookup_timing=background shows background rows, coverage notice, and passes lookup_timing to /logs & /logs/totals.
-    const view1 = renderLive("/queries?lookup_timing=background&from=2026-11-23T01%3A30%3A00Z&to=2026-11-24T01%3A30%3A00Z");
+    // 1. Queries with lookup_provider shows its background rows, the coverage notice, and passes lookup_provider to /logs & /logs/totals.
+    const view1 = renderLive("/queries?lookup_provider=prov-bg&from=2026-11-23T01%3A30%3A00Z&to=2026-11-24T01%3A30%3A00Z");
     expect(await screen.findByText("bg-only.example")).toBeInTheDocument();
     expect(screen.getByText(/Background lookup history depends on edge request tracing/i)).toBeInTheDocument();
     expect(screen.getByText(/· Background lookup/i)).toBeInTheDocument();
     expect(screen.getByText(/· Inline \+ background lookup/i)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Clear lookup timing filter Background \(after answer\)/i })).toBeInTheDocument();
-    expect(api.calls.some((c) => c.path === "/logs" && c.query.get("lookup_timing") === "background")).toBe(true);
-    expect(api.calls.some((c) => c.path === "/logs/totals" && c.query.get("lookup_timing") === "background")).toBe(true);
+    expect(screen.getByRole("button", { name: /Clear lookup filter Async Intel/i })).toBeInTheDocument();
+    expect(api.calls.some((c) => c.path === "/logs" && c.query.get("lookup_provider") === "prov-bg")).toBe(true);
+    expect(api.calls.some((c) => c.path === "/logs/totals" && c.query.get("lookup_provider") === "prov-bg")).toBe(true);
 
     // 2. Open mixed query: Overview & Timeline link verified inline & background providers and mark deleted provider safely.
     fireEvent.click(screen.getByRole("link", { name: /mixed\.example/i }));
@@ -2282,13 +2268,9 @@ describe("inline and background lookup history and query investigation (#1190)",
     expect(within(timelinePanel).queryByRole("link", { name: /prov-gone/i })).not.toBeInTheDocument();
     view1.unmount();
 
-    // 3. lookup_timing=none with totals.traced < totals.total explains untraced vs traced rows and distinguishes untraced vs traced-empty in Timeline.
-    const view2 = renderLive("/queries?lookup_timing=none&from=2026-11-23T01%3A30%3A00Z&to=2026-11-24T01%3A30%3A00Z");
-    expect(await screen.findByText("Includes untraced queries")).toBeInTheDocument();
-    expect(screen.getByText(/3 of 5 matching queries have no retained edge request trace/i)).toBeInTheDocument();
-    expect(screen.getByText(/· Untraced/i)).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("link", { name: /untraced\.example/i }));
+    // 3. The Timeline distinguishes untraced vs traced-empty.
+    const view2 = renderLive("/queries?from=2026-11-23T01%3A30%3A00Z&to=2026-11-24T01%3A30%3A00Z");
+    fireEvent.click(await screen.findByRole("link", { name: /untraced\.example/i }));
     const inspUntraced = await screen.findByRole("complementary", { name: "Details" });
     fireEvent.click(await within(inspUntraced).findByRole("tab", { name: "Timeline" }));
     expect(
@@ -2303,7 +2285,7 @@ describe("inline and background lookup history and query investigation (#1190)",
     ).toBeInTheDocument();
     view2.unmount();
 
-    // 4. Lookup provider inspector shows background-only verdicts distinctly from Query outcome plus Inline/Background links.
+    // 4. Lookup provider inspector shows background-only verdicts distinctly from Query outcome plus its one queries link.
     const view3 = renderLive("/lookups/prov-bg");
     const lookupInspector = await screen.findByRole("complementary", { name: "Details" });
     expect(await within(lookupInspector).findByText(/Shows recorded inline verdicts and background lookup traces/i)).toBeInTheDocument();
@@ -2314,18 +2296,12 @@ describe("inline and background lookup history and query investigation (#1190)",
     expect(within(bgCard).getByText(/shared · 1 prior failure · 15 ms/i)).toBeInTheDocument();
     expect(within(bgCard).getByText("Query outcome")).toBeInTheDocument();
     expect(within(bgCard).getByText("Allowed")).toBeInTheDocument();
-    for (const name of ["Inline", "Background", "View queries"]) {
-      const link = within(lookupInspector).getByRole("link", { name });
-      expect(link.querySelectorAll(".lucide-arrow-up-right")).toHaveLength(1);
+    const link = within(lookupInspector).getByRole("link", { name: "View queries" });
+    expect(link.querySelectorAll(".lucide-arrow-up-right")).toHaveLength(1);
+    expect(link).toHaveAttribute("href", "/queries?lookup_provider=prov-bg");
+    for (const name of ["Inline", "Background"]) {
+      expect(within(lookupInspector).queryByRole("link", { name })).not.toBeInTheDocument();
     }
-    expect(within(lookupInspector).getByRole("link", { name: "Background" })).toHaveAttribute(
-      "href",
-      "/queries?lookup_provider=prov-bg&lookup_timing=background",
-    );
-    expect(within(lookupInspector).getByRole("link", { name: "Inline" })).toHaveAttribute(
-      "href",
-      "/queries?lookup_provider=prov-bg&lookup_timing=inline",
-    );
     view3.unmount();
   });
 });
