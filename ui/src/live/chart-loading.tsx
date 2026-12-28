@@ -17,7 +17,7 @@ export function ChartLoading({ message, layout = "panel" }: Readonly<{ message: 
   const plot = (
     <>
       <div className="bars">
-        <span className="chart-loading" role="status"><LoaderCircle size={15} />{message}</span>
+        <output className="chart-loading"><LoaderCircle size={15} />{message}</output>
       </div>
       <div className="ticks" aria-hidden="true">
         <span className="placeholder">&nbsp;</span>
