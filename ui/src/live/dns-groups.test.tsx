@@ -1107,6 +1107,31 @@ describe("live upstream port validation (#1510)", () => {
     expect(updatedBodies[0]).toMatchObject({ id: "q9-preset", preset: { id: "quad9" }, port: 65535 });
   });
 
+  it("marks only settings that differ from the saved upstream, until the change is cancelled", async () => {
+    mockUpstreamIdentityEnv([
+      {
+        id: "q9-preset",
+        name: "Quad9 Preset",
+        preset: { id: "quad9", params: { transport: "dot", address: "v4a" } },
+        port: 8853,
+      },
+    ]);
+    renderLive("/upstreams/q9-preset/settings");
+    const port = await screen.findByLabelText<HTMLInputElement>("Port");
+    expect(port.value).toBe("8853");
+    expect(port).not.toHaveAttribute("data-edited");
+
+    fireEvent.change(port, { target: { value: "8854" } });
+    expect(port).toHaveAttribute("data-edited");
+    expect(screen.getByLabelText("IP address")).not.toHaveAttribute("data-edited");
+    fireEvent.click(screen.getByRole("button", { name: "Reset Port to default" }));
+    expect(port).toHaveAttribute("data-edited");
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(port.value).toBe("8853");
+    expect(port).not.toHaveAttribute("data-edited");
+  });
+
   it("rejects invalid ports in the New upstream dialog and keeps a valid or omitted port", async () => {
     const { createdBodies, api } = mockUpstreamIdentityEnv([]);
 
@@ -2016,6 +2041,24 @@ describe("resetting a group's stored overrides", () => {
     expect(beforeSave).toEqual(shown());
   });
 
+  it("marks only settings that differ from the saved group, until the change is cancelled", async () => {
+    openGroup();
+    const strategy = await screen.findByRole("combobox", { name: "Selection strategy" });
+    const optimistic = screen.getByRole("switch", { name: "Optimistic mode" });
+    const proxy = screen.getByRole("combobox", { name: "Outbound proxy" });
+    const marked = () => [strategy, optimistic, proxy].map((control) => control.hasAttribute("data-edited"));
+    expect(marked()).toEqual([false, false, false]);
+
+    fireEvent.click(optimistic);
+    fireEvent.click(screen.getByRole("button", { name: "Reset Outbound proxy to default" }));
+    expect(marked()).toEqual([false, true, true]);
+    fireEvent.click(optimistic);
+    expect(marked()).toEqual([false, false, true]);
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(marked()).toEqual([false, false, false]);
+  });
+
   it("saves plain members once the stored proxy is reset", async () => {
     const { saved } = openGroup();
     fireEvent.click(await screen.findByRole("button", { name: "Reset Outbound proxy to default" }));
@@ -2054,6 +2097,7 @@ describe("resetting a group's stored overrides", () => {
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Home" } });
     await chooseOption("Preset", "Quad9", dialog);
     await chooseOption("Selection strategy", "Failover (in order)", dialog);
+    expect(within(dialog).getByRole("combobox", { name: "Selection strategy" })).not.toHaveAttribute("data-edited");
     // The preview for the new transport is made with the strategy chosen above.
     await chooseOption("Transport", "DNS over HTTPS (DoH)", dialog);
     await waitFor(() => expect(within(dialog).getAllByRole("switch", { name: /DoH/i }).length).toBeGreaterThan(0));

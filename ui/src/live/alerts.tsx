@@ -84,6 +84,7 @@ import {
 } from "../../console/routes";
 import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { InspectorShell } from "./inspector-shell";
 import { ListCount, Loading } from "./loading";
 import { formatSafeLookupDetail, LiveAlertEvidence } from "./alert-evidence";
 import {
@@ -117,6 +118,7 @@ import {
 import { asRecord, lookupStateLabel, shouldSelectLiveRow, strField } from "./helpers";
 import { alertNetworkId, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
+import { PageReadGap, PageReadNote, ReadErrorNote, useAlreadyShown } from "./read-note";
 import { resolveVerifiedDeviceTarget } from "./unifi-identity";
 import { UnifiLeftBehindMemberships } from "./unifi-writes";
 import { mapWriteError } from "./write-feedback";
@@ -1012,8 +1014,9 @@ function VerifiedQueryLink({
     enabled: Boolean(recordId),
     retry: false,
   });
+  const recordShown = useAlreadyShown(liveRecordQuery.error);
   if (!recordId) return null;
-  if (liveRecordQuery.isSuccess) {
+  if (liveRecordQuery.data && (recordShown || !liveRecordQuery.error)) {
     return <LinkRow go={go} page="queries" id={recordId} label={label} meta={meta} icon={<Globe size={16} />} />;
   }
   const recordExpired = liveRecordQuery.error instanceof ApiError && liveRecordQuery.error.status === 404;
@@ -1038,7 +1041,7 @@ function VerifiedQueryLink({
       </Note>
     );
   }
-  if (recordError) {
+  if (recordError && !recordShown) {
     return (
       <Note
         severity="warning"
@@ -1188,17 +1191,11 @@ function RefusedAllowSection({
         {reason && <p>{escapeControl(reason)}</p>}
         <FactList rows={rows} />
         {grantsQuery.isError && (
-          <Note
-            severity="warning"
+          <ReadErrorNote
             title="Could not load refused allow grants"
-            action={
-              <button type="button" className="text-link" onClick={() => void grantsQuery.refetch()}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(grantsQuery.error)}</p>
-          </Note>
+            error={grantsQuery.error}
+            onRetry={() => void grantsQuery.refetch()}
+          />
         )}
       </Section>
       <Section title="Verified links">
@@ -1282,17 +1279,12 @@ function VerifiedLookupProviderSection({
   if (providersError) {
     return (
       <Section title="Related lookup provider">
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not verify lookup provider"
-          action={
-            <button type="button" className="text-link" onClick={onRetryProviders}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(providersError)}</p>
-        </Note>
+          error={providersError}
+          inCard
+          onRetry={onRetryProviders}
+        />
       </Section>
     );
   }
@@ -1328,19 +1320,10 @@ function LiveLookupSenderStatusSection({
   edges: EdgeView[] | undefined;
   showAuthErrors?: boolean;
 }>) {
-  if (statusError) {
+  const alreadyShown = useAlreadyShown(statusError);
+  if (statusError && !(alreadyShown && status)) {
     return (
-      <Note
-        severity="warning"
-        title="Could not load current live sender status"
-        action={
-          <button type="button" className="text-link" onClick={onRetry}>
-            Retry
-          </button>
-        }
-      >
-        <p>{errorMessage(statusError)}</p>
-      </Note>
+      <ReadErrorNote title="Could not load current live sender status" error={statusError} onRetry={onRetry} />
     );
   }
   if (!status || status.instances.length === 0) return null;
@@ -1729,17 +1712,11 @@ function LookupSelfTestFailedSection({
       </Section>
 
       {statusQuery.error && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not load current live self-test status"
-          action={
-            <button type="button" className="text-link" onClick={() => void statusQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(statusQuery.error)}</p>
-        </Note>
+          error={statusQuery.error}
+          onRetry={() => void statusQuery.refetch()}
+        />
       )}
 
       {statusQuery.data && (
@@ -2112,17 +2089,11 @@ function SecurityProviderAttributionSection({
   return (
     <Section title={title}>
       {providersQuery.error && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not verify lookup providers"
-          action={
-            <button type="button" className="text-link" onClick={() => void providersQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(providersQuery.error)}</p>
-        </Note>
+          error={providersQuery.error}
+          onRetry={() => void providersQuery.refetch()}
+        />
       )}
       {entries.map((entry, idx) => {
         const rows = buildAttributionRows(entry);
@@ -2231,21 +2202,15 @@ function SecurityAlertSection({
       <Section title="Investigation links">
         {coverageState.status === "pending" && <Loading layout="text">Checking query log retention…</Loading>}
         {coverageState.status === "error" && (
-          <Note
-            severity="warning"
+          <ReadErrorNote
             title="Could not check query log retention"
-            action={
-              <button type="button" className="text-link" onClick={coverageState.retry}>
-                Retry
-              </button>
+            error={coverageState.error}
+            detail={
+              "Interval replay bounds are unavailable until retention coverage loads; scoped searches below open recent retained queries" +
+              (keepsEvidence ? ", and preserved copies remain in Recorded evidence." : ".")
             }
-          >
-            <p>
-              {errorMessage(coverageState.error)}. Interval replay bounds are unavailable until retention coverage
-              loads; scoped searches below open recent retained queries
-              {keepsEvidence ? ", and preserved copies remain in Recorded evidence." : "."}
-            </p>
-          </Note>
+            onRetry={coverageState.retry}
+          />
         )}
         {replayWindow.status === "expired" && replayWindow.retainedFrom && (
           <Note title="Original query interval expired">
@@ -2826,14 +2791,7 @@ function AlertInspectorBody({
   if (!detail) {
     return (
       <div className="tab-body">
-        <Note severity="critical" title="Could not load alert">
-          <p>{errorMessage(error)}</p>
-          <div className="live-banner-actions">
-            <button type="button" className="action secondary" onClick={onRetry}>
-              Retry
-            </button>
-          </div>
-        </Note>
+        <ReadErrorNote severity="critical" title="Could not load alert" error={error} inCard onRetry={onRetry} />
       </div>
     );
   }
@@ -2848,17 +2806,7 @@ function AlertInspectorBody({
   const overview = (
     <>
       {isError && (
-        <Note
-          severity="warning"
-          title="Could not refresh alert"
-          action={
-            <button type="button" className="text-link" onClick={onRetry}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(error)}</p>
-        </Note>
+        <ReadErrorNote title="Could not refresh alert" error={error} onRetry={onRetry} />
       )}
       <Identity
         icon={
@@ -3047,37 +2995,29 @@ export function LiveAlertInspector({
   }
 
   return (
-    <>
-      <div className="panel-head">
-        <strong>Alert details</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">
-        <AlertInspectorBody
-          validId={validId}
-          detail={detailQuery.data}
-          isPending={detailQuery.isPending}
-          isError={detailQuery.isError}
-          error={detailQuery.error}
-          onRetry={() => void detailQuery.refetch()}
-          edges={edgesQuery.data}
-          knownDevices={knownDevicesQuery.data}
-          kindInfo={kindInfo}
-          coverageState={coverageState}
-          flagged={flagged}
-          actionError={actionError}
-          busy={busy}
-          onAction={runAction}
-          selectedEvidenceRecord={selectedCopy}
-          selectCopy={selectCopy}
-          tab={tab}
-          setTab={setTab}
-          go={go}
-        />
-      </div>
-    </>
+    <InspectorShell title="Alert details" dismiss={dismiss}>
+      <AlertInspectorBody
+        validId={validId}
+        detail={detailQuery.data}
+        isPending={detailQuery.isPending}
+        isError={detailQuery.isError}
+        error={detailQuery.error}
+        onRetry={() => void detailQuery.refetch()}
+        edges={edgesQuery.data}
+        knownDevices={knownDevicesQuery.data}
+        kindInfo={kindInfo}
+        coverageState={coverageState}
+        flagged={flagged}
+        actionError={actionError}
+        busy={busy}
+        onAction={runAction}
+        selectedEvidenceRecord={selectedCopy}
+        selectCopy={selectCopy}
+        tab={tab}
+        setTab={setTab}
+        go={go}
+      />
+    </InspectorShell>
   );
 }
 
@@ -3156,6 +3096,7 @@ function AlertsFilterBar({
 }>) {
   return (
     <div className="log-tools">
+      <ListSearch label="Filter loaded alerts" value={search} onChange={(e) => onSearchChange(e.target.value)} />
       <Choice
         label="Alert state"
         value={stateFilter}
@@ -3192,7 +3133,6 @@ function AlertsFilterBar({
         ]}
         onChange={(v) => onAreaChange(v as AlertAreaFilter)}
       />
-      <ListSearch label="Filter loaded alerts" value={search} onChange={(e) => onSearchChange(e.target.value)} />
     </div>
   );
 }
@@ -3213,19 +3153,9 @@ function AlertCountsBar({
   if (!counts) {
     if (!isError) return null;
     return (
-      <div className="log-gap">
-        <Note
-          severity="warning"
-          title="Exact alert counts unavailable"
-          action={
-            <button type="button" className="text-link" onClick={onRetry}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(error)}</p>
-        </Note>
-      </div>
+      <PageReadGap error={error}>
+        <ReadErrorNote title="Exact alert counts unavailable" error={error} onRetry={onRetry} />
+      </PageReadGap>
     );
   }
   const crit = counts.by_severity.critical ?? 0;
@@ -3445,18 +3375,7 @@ export function LiveAlertsPage({
         stateFilter={stateFilter}
       />
 
-      {alertsQuery.error && (
-        <div className="log-gap" role="alert">
-          <Note severity="critical" title="Could not load alerts">
-            <p>{errorMessage(alertsQuery.error)}</p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={() => void alertsQuery.refetch()}>
-                Retry
-              </button>
-            </div>
-          </Note>
-        </div>
-      )}
+      <PageReadNote query={alertsQuery} severity="critical" title="Could not load alerts" />
 
       <div className="grid-scroll">
         <table aria-label="Alerts" className="grid alerts">

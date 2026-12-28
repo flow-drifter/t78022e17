@@ -21,7 +21,7 @@ export type ChartThreshold = { value: number; label: string; tone?: "amber" | "b
 export function expiredChartPoints(range: TimeSpan, expiredBefore?: string | null, stepS?: number): ChartPoint[] {
   if (!expiredBefore) return [];
   const cutoff = Math.min(Date.parse(expiredBefore), range.to);
-  if (!(cutoff > range.from)) return [];
+  if (Number.isNaN(cutoff) || cutoff <= range.from) return [];
   const duration = cutoff - range.from;
   const grid = stepS && stepS > 0 ? stepS * 1000 : SHORTEST_RANGE_MS;
   const limit = stepS ? 300 : 100;
@@ -241,6 +241,42 @@ function ChartTooltip({
   );
 }
 
+function pointIndexAt(e: React.PointerEvent<HTMLDivElement>, points: readonly ChartPoint[]) {
+  const box = e.currentTarget.getBoundingClientRect();
+  const last = points.length - 1;
+  if (!points[0]?.expiredBefore) {
+    return Math.min(last, Math.max(0, Math.floor(((e.clientX - box.left) * points.length) / box.width)));
+  }
+  // Respect the rendered widths of clipped buckets and the minimum hit area for tiny gaps.
+  const buckets = e.currentTarget.getElementsByClassName("bucket");
+  let left = 0;
+  let right = last;
+  while (left < right) {
+    const mid = Math.floor((left + right) / 2);
+    const bucket = buckets[mid];
+    if (bucket && e.clientX < bucket.getBoundingClientRect().right) right = mid;
+    else left = mid + 1;
+  }
+  return left;
+}
+
+/** The buckets, with the expired prefix (if any) grouped under one label. */
+function ChartBuckets({ points, buckets }: Readonly<{ points: readonly ChartPoint[]; buckets: readonly React.ReactNode[] }>) {
+  const first = points[0];
+  const count = first?.expiredBefore ? points.findLastIndex((p) => p.expiredBefore) + 1 : 0;
+  const end = points[count - 1]?.end;
+  if (!first || end === undefined) return buckets;
+  return (
+    <>
+      <div className="chart-expired missing" aria-hidden="true" style={{ flexGrow: end - first.time }}>
+        {buckets.slice(0, count)}
+        <b className="chart-expiry">Expired</b>
+      </div>
+      {buckets.slice(count)}
+    </>
+  );
+}
+
 interface SelectionSnapshot {
   kind: "drag" | "key";
   anchor: number;
@@ -289,32 +325,13 @@ export function ChartBars({
   if (!first) return <p>Data unavailable</p>;
   if (mini) return <MiniChartBars points={activePoints} summary={summary} peak={max} />;
 
-  const expiredCount = first.expiredBefore ? activePoints.findLastIndex((p) => p.expiredBefore) + 1 : 0;
-  const expiredEnd = activePoints[expiredCount - 1]?.end;
   const effectiveHover = hover === null ? null : Math.min(activePoints.length - 1, hover);
   const anchor = activeSelection?.anchor ?? null;
   const point = effectiveHover === null ? undefined : activePoints[effectiveHover];
   const lo = anchor !== null && effectiveHover !== null ? Math.min(anchor, effectiveHover) : -1;
   const hi = anchor !== null && effectiveHover !== null ? Math.max(anchor, effectiveHover) : -1;
   const emptyText = empty ?? (unit === "Changes" ? "No record changes" : "No queries recorded");
-  const indexAt = (e: React.PointerEvent<HTMLDivElement>) => {
-    const length = activePoints.length;
-    // Respect the rendered widths of clipped buckets and the minimum hit area for tiny gaps.
-    if (first.expiredBefore) {
-      const buckets = e.currentTarget.getElementsByClassName("bucket");
-      let left = 0;
-      let right = length - 1;
-      while (left < right) {
-        const mid = Math.floor((left + right) / 2);
-        const bucket = buckets[mid];
-        if (bucket && e.clientX < bucket.getBoundingClientRect().right) right = mid;
-        else left = mid + 1;
-      }
-      return left;
-    }
-    const box = e.currentTarget.getBoundingClientRect();
-    return Math.min(length - 1, Math.max(0, Math.floor(((e.clientX - box.left) * length) / box.width)));
-  };
+  const indexAt = (e: React.PointerEvent<HTMLDivElement>) => pointIndexAt(e, activePoints);
   function cancel() {
     setSelection(null);
     setHover(null);
@@ -417,13 +434,7 @@ export function ChartBars({
       onBlur={cancel}
       onKeyDown={handleKeyDown}
     >
-      {first.expiredBefore && expiredEnd !== undefined && (
-        <div className="chart-expired missing" aria-hidden="true" style={{ flexGrow: expiredEnd - first.time }}>
-          {buckets.slice(0, expiredCount)}
-          <b className="chart-expiry">Expired</b>
-        </div>
-      )}
-      {expiredCount ? buckets.slice(expiredCount) : buckets}
+      <ChartBuckets points={activePoints} buckets={buckets} />
       {showThreshold && (
         <>
           <div

@@ -8,7 +8,7 @@ import {
   Radar,
   SearchCheck,
 } from "lucide-react";
-import { ApiError, errorMessage } from "@/api/errors";
+import { ApiError } from "@/api/errors";
 import { client, saveBlob, unwrap } from "@/api/http";
 import { useAllAlerts, useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
@@ -63,6 +63,7 @@ import {
   useQueryDnssecEvidence,
   verifyAssociatedAlerts,
 } from "./query-inspector-evidence";
+import { ReadErrorNote } from "./read-note";
 import { LiveTemporaryAllow, QueryGrantsSection, type ExistingGrantFeedback } from "./temporary-allow";
 
 const OPERATIONS: Record<string, string> = {
@@ -312,6 +313,9 @@ function RequestWaterfallSection({
 
   return (
     <section className="section" aria-label="Request waterfall">
+      <div className="section-title">
+        <h3>Request timing</h3>
+      </div>
       <fieldset
         className={"timing-total " + decisionTone(detail.decision)}
         aria-label={names[detail.decision] ?? escapeControl(detail.decision)}
@@ -622,9 +626,12 @@ function BundleHeadExplain({
         </Note>
       )}
       {mode !== "idle" && explainQuery.error && !gone && (
-        <Note severity="warning" title="Could not explain bundle">
-          <p>{errorMessage(explainQuery.error)}</p>
-        </Note>
+        <ReadErrorNote
+          title="Could not explain bundle"
+          error={explainQuery.error}
+          inCard
+          onRetry={() => void explainQuery.refetch()}
+        />
       )}
       {mode !== "idle" && explainQuery.data && <ExplainResultView data={explainQuery.data} />}
     </div>
@@ -1535,14 +1542,13 @@ export function LiveQueryInspector({
     if (!detailQuery.data) {
       return (
         <div className="tab-body">
-          <Note severity="critical" title="Could not load query record">
-            <p>{errorMessage(detailQuery.error)}</p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={() => void detailQuery.refetch()}>
-                Retry
-              </button>
-            </div>
-          </Note>
+          <ReadErrorNote
+            severity="critical"
+            title="Could not load query record"
+            error={detailQuery.error}
+            inCard
+            onRetry={() => void detailQuery.refetch()}
+          />
         </div>
       );
     }

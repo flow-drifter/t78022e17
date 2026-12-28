@@ -163,12 +163,11 @@ describe("live Forward zones and profile routing (#1057)", () => {
       fallback: "none",
     });
 
-    // Overview shows routing facts, fallback explanation, Uses link, and unused Used by.
+    // Overview shows the Uses link and the unused Used by. The zone's settings are on Settings only.
     const inspector = screen.getByRole("complementary", { name: "Details" });
     const overviewPanel = within(inspector).getByRole("tabpanel");
-    expect(await within(overviewPanel).findByText("Fail the query")).toBeInTheDocument();
-    expect(within(overviewPanel).getByText(/No profile lists this forward zone/i)).toBeInTheDocument();
-    expect(within(overviewPanel).getByRole("link", { name: "Local Router" })).toHaveAttribute("href", "/groups/g-local");
+    expect(await within(overviewPanel).findByText(/No profile lists this forward zone/i)).toBeInTheDocument();
+    expect(within(overviewPanel).queryByText("Fail the query")).toBeNull();
     expect(within(overviewPanel).getByRole("link", { name: /Local Router.*Upstream group/i })).toHaveAttribute(
       "href",
       "/groups/g-local",
@@ -472,17 +471,20 @@ describe("live Forward zones and profile routing (#1057)", () => {
     mockApi(routes);
     const firstRender = renderLive("/profiles/home/settings");
 
-    // An unavailable forward-zone ID renders a removable checkbox so operators can clear it.
+    // An unavailable forward-zone ID stays listed so operators can clear it.
     await screen.findByLabelText("Profile name");
-    const removedZone = await screen.findByLabelText(/removed-zone.*Unavailable/i);
-    expect(removedZone).toBeChecked();
-    fireEvent.click(removedZone);
+    const picker = await screen.findByRole("combobox", { name: "Forward zones" });
+    await waitFor(() => expect(picker).toHaveTextContent("removed-zone (unavailable)"));
+    const toggleZones = async (...names: RegExp[]) => {
+      fireEvent.click(picker);
+      for (const name of names) fireEvent.click(await screen.findByRole("option", { name }));
+      fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    };
+    const zoneB = /home\.arpa.*home-b.*Cloudflare/i;
+    await toggleZones(/removed-zone/, /home\.arpa.*home-a.*Local Router/i, zoneB);
+    expect(picker).not.toHaveTextContent("removed-zone");
 
     // Selecting two zones that route the same DNS domain surfaces Core's 422 duplicate_zone inline.
-    const zoneA = await screen.findByLabelText(/home\.arpa.*home-a.*Local Router/i);
-    const zoneB = screen.getByLabelText(/home\.arpa.*home-b.*Cloudflare/i);
-    fireEvent.click(zoneA);
-    fireEvent.click(zoneB);
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(
       await screen.findByText('forward zones "home-a" and "home-b" both route "home.arpa"', {
@@ -491,8 +493,8 @@ describe("live Forward zones and profile routing (#1057)", () => {
     ).toBeInTheDocument();
     expect(putProfileBodies).toHaveLength(0);
 
-    // Unchecking the duplicate saves cleanly and preserves unrelated stored fields (ttl).
-    fireEvent.click(zoneB);
+    // Deselecting the duplicate saves cleanly and preserves unrelated stored fields (ttl).
+    await toggleZones(zoneB);
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Profile saved")).toBeInTheDocument();
     expect(putProfileBodies).toHaveLength(1);

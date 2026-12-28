@@ -102,7 +102,7 @@ import {
 } from "./network-model";
 import { profileChoice } from "./profile-label";
 import { useLiveSession } from "./provider";
-import { ReadErrorNote } from "./read-note";
+import { PageReadNote, ReadErrorNote } from "./read-note";
 import { EntityConflictBanner } from "./references";
 import { sortAriaValue, SortIcon } from "./sorting";
 import { unifiClientRowId } from "./unifi-identity";
@@ -500,49 +500,21 @@ export function LiveNetworksPage({
         )}
       </div>
 
-      {Boolean(networksQuery.error) && (
-        <div className="log-gap" role="alert">
-          <ReadErrorNote
-            title={
-              networksQuery.data !== undefined ? "Showing last loaded networks" : "Could not load networks"
-            }
-            prefix={networksQuery.data !== undefined ? "Could not refresh networks: " : undefined}
-            error={networksQuery.error}
-            retrying={networksQuery.isFetching}
-            onRetry={() => void networksQuery.refetch()}
-          />
-        </div>
-      )}
-      {Boolean(bindingsQuery.error) && (
-        <div className="log-gap" role="alert">
-          <ReadErrorNote
-            title={
-              bindingsQuery.data !== undefined
-                ? "Showing last loaded network assignments"
-                : "Could not load network assignments"
-            }
-            prefix={bindingsQuery.data !== undefined ? "Could not refresh network assignments: " : undefined}
-            error={bindingsQuery.error}
-            retrying={bindingsQuery.isFetching}
-            onRetry={() => void bindingsQuery.refetch()}
-          />
-        </div>
-      )}
-      {Boolean(policiesQuery.error) && (
-        <div className="log-gap" role="alert">
-          <ReadErrorNote
-            title={
-              policiesQuery.data !== undefined
-                ? "Showing last loaded network policies"
-                : "Could not load network policies"
-            }
-            prefix={policiesQuery.data !== undefined ? "Could not refresh network policies: " : undefined}
-            error={policiesQuery.error}
-            retrying={policiesQuery.isFetching}
-            onRetry={() => void policiesQuery.refetch()}
-          />
-        </div>
-      )}
+      <PageReadNote
+        query={networksQuery}
+        title={networksQuery.data !== undefined ? "Showing last loaded networks" : "Could not load networks"}
+        prefix={networksQuery.data !== undefined ? "Could not refresh networks: " : undefined}
+      />
+      <PageReadNote
+        query={bindingsQuery}
+        title={bindingsQuery.data !== undefined ? "Showing last loaded network assignments" : "Could not load network assignments"}
+        prefix={bindingsQuery.data !== undefined ? "Could not refresh network assignments: " : undefined}
+      />
+      <PageReadNote
+        query={policiesQuery}
+        title={policiesQuery.data !== undefined ? "Showing last loaded network policies" : "Could not load network policies"}
+        prefix={policiesQuery.data !== undefined ? "Could not refresh network policies: " : undefined}
+      />
 
       <div className="grid-scroll">
         <table aria-label="Networks" className="grid networks">
@@ -2776,6 +2748,7 @@ function NetworkInspectorEmptyState({
           <ReadErrorNote
             title="Could not load network details"
             error={firstCoreError}
+            inCard
             retrying={networksQuery.isFetching || bindingsQuery.isFetching || policiesQuery.isFetching}
             onRetry={() => {
               void networksQuery.refetch();

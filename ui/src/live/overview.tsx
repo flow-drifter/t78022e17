@@ -1,6 +1,6 @@
 import { useMemo, useState, type ComponentProps, type ReactNode } from "react";
 import { ArrowUpRight, Monitor, Shield } from "lucide-react";
-import { errorMessage, retainedFromOf } from "@/api/errors";
+import { retainedFromOf } from "@/api/errors";
 import { useAlertKinds, useAttention } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
@@ -42,6 +42,7 @@ import { DEFAULT_PRESET_HOURS, presetRange, rangeLabel, tickTime, type TimeSpan 
 import { edgeName } from "./alerts";
 import { ChartLoading } from "./chart-loading";
 import { Loading } from "./loading";
+import { ReadErrorNote, useLastRead } from "./read-note";
 import { PartialResultsNote, RangeErrorNote } from "./time-range";
 
 const MAX_ATTENTION_GROUPS = 6;
@@ -129,11 +130,11 @@ function DnsActivityCard({
   const metricsQuery = useMetricsRange(OVERVIEW_DNS_SERIES, rangeParams, "all", {
     keepPrevious: Boolean(range.hours),
   });
+  const { data, error } = useLastRead(metricsQuery, range);
   // A previous clipped response belongs to the old window, including its cutoff.
-  const chart = metricsQuery.isPlaceholderData && metricsQuery.data.range.clipped ? undefined : metricsQuery.data;
-  const cutoff = metricsQuery.error
-    ? retainedFromOf(metricsQuery.error)
-    : chart?.range.clipped ? chart.range.retained_from : null;
+  const chart = metricsQuery.isPlaceholderData && data?.range.clipped ? undefined : data;
+  const clippedFrom = chart?.range.clipped ? chart.range.retained_from : null;
+  const cutoff = error ? retainedFromOf(error) : clippedFrom;
   const expired = useMemo(() => expiredChartPoints(range, cutoff, chart?.step_s), [range, cutoff, chart?.step_s]);
 
   const summary = useMemo(
@@ -150,7 +151,7 @@ function DnsActivityCard({
   }, [expired, summary, selected]);
 
   let body: ReactNode;
-  if (metricsQuery.error && expired.at(-1)?.end === range.to) {
+  if (error && expired.at(-1)?.end === range.to) {
     body = (
       <>
         <DnsActivityPlot points={expired} range={range} />
@@ -159,11 +160,12 @@ function DnsActivityCard({
         </button>
       </>
     );
-  } else if (metricsQuery.error) {
+  } else if (error) {
     body = (
       <RangeErrorNote
-        error={metricsQuery.error}
+        error={error}
         title="Could not load DNS activity"
+        inCard
         onRetry={() => void metricsQuery.refetch()}
         onResetRange={onRangeChange}
       />
@@ -355,14 +357,13 @@ function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
   let body: ReactNode;
   if (attentionQuery.error && !attention) {
     body = (
-      <Note severity="critical" title="Could not load attention summary">
-        <p>{errorMessage(attentionQuery.error)}</p>
-        <div className="live-banner-actions">
-          <button type="button" className="action secondary" onClick={() => void attentionQuery.refetch()}>
-            Retry
-          </button>
-        </div>
-      </Note>
+      <ReadErrorNote
+        severity="critical"
+        title="Could not load attention summary"
+        error={attentionQuery.error}
+        inCard
+        onRetry={() => void attentionQuery.refetch()}
+      />
     );
   } else if (attentionQuery.isPending || !attention) {
     body = <Loading>Loading attention summary…</Loading>;
@@ -378,17 +379,11 @@ function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
     body = (
       <>
         {attentionQuery.error && (
-          <Note
-            severity="warning"
+          <ReadErrorNote
             title="Could not refresh attention summary"
-            action={
-              <button type="button" className="text-link" onClick={() => void attentionQuery.refetch()}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(attentionQuery.error)}</p>
-          </Note>
+            error={attentionQuery.error}
+            onRetry={() => void attentionQuery.refetch()}
+          />
         )}
         {attention.state === "partial" && (
           <Note severity="warning" title="Partial alert grouping">
@@ -470,7 +465,7 @@ function RecordChangesCard({
   const metricsQuery = useMetricsRange(OVERVIEW_FEED_CHANGE_SERIES, rangeParams, "all", {
     keepPrevious: Boolean(range.hours),
   });
-  const chart = metricsQuery.data;
+  const { data: chart, error } = useLastRead(metricsQuery, range);
   const summary = useMemo(
     () => (chart ? buildOverviewRecordChangesSummary(chart, range, { completedOnly: true, now: range.to }) : null),
     [chart, range],
@@ -480,11 +475,12 @@ function RecordChangesCard({
   const last = changes.at(-1);
 
   let body: ReactNode;
-  if (metricsQuery.error) {
+  if (error) {
     body = (
       <RangeErrorNote
-        error={metricsQuery.error}
+        error={error}
         title="Could not load record changes"
+        inCard
         onRetry={() => void metricsQuery.refetch()}
         onResetRange={onRangeChange}
       />
@@ -629,33 +625,36 @@ function ActivityCards({
   const unifiClientsQuery = useUnifiClients();
   const profilesQuery = useEntities("profiles");
   const totalsQuery = useLogTotals({ ...rangeParams, most: true }, { keepPrevious });
+  // Named apart from the reads: during an outage they keep the last window's data.
+  const seen = useLastRead(seenQuery, range).data;
+  const totals = useLastRead(totalsQuery, range).data;
 
   const onlineClients = (unifiClientsQuery.data ?? []).filter((c) => c.active).length;
   const unavailableClients = unifiClientsQuery.isPending ? <Loading layout="text">Loading clients…</Loading> : "—";
   const clientSummary = unifiClientsQuery.data
     ? `${fmt(onlineClients)} / ${fmt(unifiClientsQuery.data.length)}`
     : unavailableClients;
-  const topDevices = totalsQuery.data?.most?.devices;
+  const topDevices = totals?.most?.devices;
   const topClients = useMemo(
     () => rankedClients(topDevices ?? [], unifiClientsQuery.data ?? []),
     [topDevices, unifiClientsQuery.data],
   );
-  const activeProfiles = totalsQuery.data?.most?.profiles ?? [];
+  const activeProfiles = totals?.most?.profiles ?? [];
   const partialProfiles = Boolean(
-    totalsQuery.data && (!totalsQuery.data.complete || activeProfiles.length >= 100),
+    totals && (!totals.complete || activeProfiles.length >= 100),
   );
   const logsExpired = useMemo(() => {
-    const t = totalsQuery.data;
+    const t = totals;
     if (!t) return false;
     const fromMs = Date.parse(t.from);
     const toMs = Date.parse(t.to);
     return Number.isFinite(fromMs) && Number.isFinite(toMs) && fromMs >= toMs;
-  }, [totalsQuery.data]);
+  }, [totals]);
 
   const error = seenQuery.error ?? profilesQuery.error ?? totalsQuery.error ?? unifiClientsQuery.error;
-  const rankingReady = !logsExpired && Boolean(totalsQuery.data?.most);
+  const rankingReady = !logsExpired && Boolean(totals?.most);
   const clientsReady = rankingReady && Boolean(unifiClientsQuery.data);
-  const seenRange = seenQuery.data?.range;
+  const seenRange = seen?.range;
   const since = seenRange?.clipped && !logsExpired ? Date.parse(seenRange.from) : null;
   const activityRange = since === null ? rangeLabel(range) : timestamp(since, `Since ${windowTime(since)}`);
 
@@ -680,10 +679,10 @@ function ActivityCards({
           <p>Query log activity for this range is no longer retained.</p>
         </Note>
       )}
-      {!logsExpired && totalsQuery.data && !totalsQuery.data.complete && (
+      {!logsExpired && totals && !totals.complete && (
         <Note severity="warning" title="Partial client and profile activity">
           <p>
-            Core reached its 74-partition query log limit. Client and profile rankings start at {timestamp(totalsQuery.data.from)}.
+            Core reached its 74-partition query log limit. Client and profile rankings start at {timestamp(totals.from)}.
           </p>
         </Note>
       )}
@@ -699,7 +698,7 @@ function ActivityCards({
       >
         <ActivityFigures
           stats={[
-            { label: "Active devices", value: formatSeenDevicesCount(seenQuery.isPending, Boolean(seenQuery.error), seenQuery.data) },
+            { label: "Active devices", value: formatSeenDevicesCount(seenQuery.isPending, Boolean(seenQuery.error), seen) },
             {
               label: "Online / listed now",
               value: clientSummary,
@@ -737,7 +736,7 @@ function ActivityCards({
               label: "Active profiles",
               value: formatActiveProfilesCount(
                 totalsQuery.isPending, Boolean(totalsQuery.error), logsExpired,
-                totalsQuery.data ? activeProfiles.length : undefined, partialProfiles,
+                totals ? activeProfiles.length : undefined, partialProfiles,
               ),
             },
             {

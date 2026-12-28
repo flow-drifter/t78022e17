@@ -54,8 +54,9 @@ import {
   SavingFields,
 } from "../../console/primitives";
 import { useScopedDiscardDialog } from "../../console/drafts";
-import { useShellOverlay } from "../../console/overlay-context";
-import { fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { UnreachableShown, useShellOverlay } from "../../console/overlay-context";
+import { countLabel, fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import {
   classifyLiveDnsGroups,
   encryptedGroupUnavailableReason,
@@ -86,6 +87,7 @@ import {
   useLatestAsync,
 } from "./helpers";
 import { useLiveSession } from "./provider";
+import { PageReadNote, ReadErrorNote } from "./read-note";
 import {
   EntityConflictBanner,
   InspectorErrorState,
@@ -154,6 +156,11 @@ function applyOverridesPatch(
     else next[k] = v;
   }
   return next;
+}
+
+/** Whether `key` differs from the saved draft. A new object has none, so nothing in it is marked. */
+function isEdited<T extends object>(saved: T | undefined, draft: T, key: keyof T): boolean {
+  return saved !== undefined && !sameJson(draft[key], saved[key]);
 }
 
 function comparableUpstreamStored(stored: unknown): Record<string, unknown> {
@@ -234,17 +241,12 @@ function UpstreamHealthSection({
       />
       {healthQuery.isPending && <Loading>Loading endpoint health…</Loading>}
       {healthQuery.error && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not load endpoint health"
-          action={
-            <button type="button" className="text-link" onClick={() => void healthQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(healthQuery.error)}</p>
-        </Note>
+          error={healthQuery.error}
+          inCard={!health}
+          onRetry={() => void healthQuery.refetch()}
+        />
       )}
       {health?.paths.map((p) => <UpstreamPathCard key={`${p.group ?? "direct"}:${p.proxy ?? ""}`} path={p} />)}
     </Section>
@@ -591,6 +593,7 @@ function UpstreamTlsFields({
   sourceLabel,
   fieldErrors,
   isOverridden,
+  edited,
   onPatchOverrides,
   onResetField,
 }: Readonly<{
@@ -603,6 +606,7 @@ function UpstreamTlsFields({
   sourceLabel: string;
   fieldErrors: Record<string, string>;
   isOverridden: (key: string) => boolean;
+  edited: (key: string) => boolean;
   onPatchOverrides: (patch: Record<string, unknown>) => void;
   onResetField: (key: string) => void;
 }>) {
@@ -621,7 +625,7 @@ function UpstreamTlsFields({
           aria-label="TLS hostname"
           placeholder="dns.example.net"
           value={tlsHost}
-          {...editMark(isOverridden("tls_host"))}
+          {...editMark(edited("tls_host"))}
           onChange={(e) => onPatchOverrides({ tls_host: e.target.value })}
         />
       </InheritedField>
@@ -640,7 +644,7 @@ function UpstreamTlsFields({
               aria-label="DoH path"
               placeholder="/dns-query"
               value={dohPath}
-              {...editMark(isOverridden("path"))}
+              {...editMark(edited("path"))}
               onChange={(e) => onPatchOverrides({ path: e.target.value })}
             />
           </InheritedField>
@@ -815,6 +819,7 @@ function buildProtocolChangePatch(params: {
 
 function UpstreamFields({
   draft,
+  saved,
   effective,
   fieldErrors,
   operators,
@@ -823,6 +828,7 @@ function UpstreamFields({
   onResetField,
 }: Readonly<{
   draft: UpstreamDraftState;
+  saved?: UpstreamDraftState;
   effective: Record<string, unknown>;
   fieldErrors: Record<string, string>;
   operators: string[];
@@ -840,7 +846,8 @@ function UpstreamFields({
   const operator = hasPreset ? "" : asString(draft.overrides.operator);
   const trustStore = asString(draft.overrides.trust_store ?? effective.trust_store);
   const isOverridden = (key: string) => Object.hasOwn(draft.overrides, key);
-  const sourceLabel = hasPreset ? "Preset" : "Picket default";
+  const edited = (key: string) => isEdited(saved?.overrides, draft.overrides, key);
+  const sourceLabel = hasPreset ? "Preset" : "Custom";
 
   function handleProtocolChange(nextProto: string) {
     if (nextProto === protocol) return;
@@ -861,7 +868,7 @@ function UpstreamFields({
       {!hasPreset && (
         <OperatorFieldControl
           value={operator}
-          edited={isOverridden("operator")}
+          edited={edited("operator")}
           operators={operators}
           error={fieldErrors.operator}
           onChange={(next) => onPatchOverrides({ operator: next })}
@@ -878,7 +885,7 @@ function UpstreamFields({
           label="Protocol"
           value={protocol}
           options={options(UPSTREAM_PROTOCOL)}
-          edited={isOverridden("protocol")}
+          edited={edited("protocol")}
           onChange={handleProtocolChange}
         />
       </InheritedField>
@@ -897,7 +904,7 @@ function UpstreamFields({
           aria-label="IP address"
           placeholder="1.1.1.1 or 2606:4700:4700::1111"
           value={ip}
-          {...editMark(isOverridden("ip"))}
+          {...editMark(edited("ip"))}
           onChange={(e) => onPatchOverrides({ ip: e.target.value })}
         />
       </InheritedField>
@@ -915,7 +922,7 @@ function UpstreamFields({
           min={1}
           max={65535}
           value={port}
-          {...editMark(isOverridden("port"))}
+          {...editMark(edited("port"))}
           onChange={(e) => {
             const parsed = Number(e.target.value);
             onPatchOverrides({ port: Number.isFinite(parsed) && e.target.value !== "" ? parsed : e.target.value });
@@ -934,6 +941,7 @@ function UpstreamFields({
         sourceLabel={sourceLabel}
         fieldErrors={fieldErrors}
         isOverridden={isOverridden}
+        edited={edited}
         onPatchOverrides={onPatchOverrides}
         onResetField={onResetField}
       />
@@ -1170,44 +1178,47 @@ function UpstreamSettingsForm({
         )
       }
     >
-      <div className="field">
-        <label htmlFor="upstream-name">Name</label>
-        <input
-          id="upstream-name"
-          aria-label="Name"
-          required
-          value={draft.name}
-          onChange={(e) => {
-            snapshotBaseIfClean();
-            clearSaveNotices();
-            setFieldErrors((prev) => clearErrorKeys(prev, ["name"]));
-            setDraftOverride({ ...draft, name: e.target.value });
-          }}
+      <Section title="Upstream settings">
+        <div className="field">
+          <label htmlFor="upstream-name">Name</label>
+          <input
+            id="upstream-name"
+            aria-label="Name"
+            required
+            value={draft.name}
+            onChange={(e) => {
+              snapshotBaseIfClean();
+              clearSaveNotices();
+              setFieldErrors((prev) => clearErrorKeys(prev, ["name"]));
+              setDraftOverride({ ...draft, name: e.target.value });
+            }}
+          />
+          {fieldErrors.name && (
+            <span className="field-error" role="alert">
+              {fieldErrors.name}
+            </span>
+          )}
+        </div>
+        <PresetParamControls
+          preset={draft.preset}
+          presets={presets}
+          presetProblem={presetProblem}
+          presetError={fieldErrors.preset}
+          previewError={previewError}
+          onRetryPreview={draft.preset ? () => refreshPreview(draft) : undefined}
+          onChange={handlePresetChange}
         />
-        {fieldErrors.name && (
-          <span className="field-error" role="alert">
-            {fieldErrors.name}
-          </span>
-        )}
-      </div>
-      <PresetParamControls
-        preset={draft.preset}
-        presets={presets}
-        presetProblem={presetProblem}
-        presetError={fieldErrors.preset}
-        previewError={previewError}
-        onRetryPreview={draft.preset ? () => refreshPreview(draft) : undefined}
-        onChange={handlePresetChange}
-      />
-      <UpstreamFields
-        draft={draft}
-        effective={preview}
-        fieldErrors={fieldErrors}
-        operators={operators}
-        trustStores={trustStores}
-        onPatchOverrides={handlePatchOverrides}
-        onResetField={handleResetField}
-      />
+        <UpstreamFields
+          draft={draft}
+          saved={initialDraft}
+          effective={preview}
+          fieldErrors={fieldErrors}
+          operators={operators}
+          trustStores={trustStores}
+          onPatchOverrides={handlePatchOverrides}
+          onResetField={handleResetField}
+        />
+      </Section>
     </InlineEdit>
   );
 }
@@ -1367,101 +1378,103 @@ function NewUpstreamDialog({
       }}
     >
       <Dialog.Portal keepMounted={open}>
-        <Dialog.Backdrop className="scrim" />
-        <Dialog.Popup className="popup editor" inert={!active || undefined} finalFocus={active ? undefined : false}>
-          <div className="editor-head">
-            <Dialog.Title>New upstream</Dialog.Title>
-            <Dialog.Close className="icon" aria-label="Close dialog">
-              <X />
-            </Dialog.Close>
-          </div>
-          <form noValidate onSubmit={(e) => void handleSubmit(e)}>
-            <SavingFields saving={saveUpstream.isPending}>
-              <div className="field">
-                <label htmlFor="new-upstream-name">Name</label>
-                <input
-                  id="new-upstream-name"
-                  aria-label="Name"
-                  required
-                  placeholder="e.g. Quad9 primary"
-                  value={name}
-                  onChange={(e) => {
-                    setName(e.target.value);
-                    setError("");
-                    setFieldErrors((prev) => clearErrorKeys(prev, ["name", "id"]));
-                  }}
-                />
-                {fieldErrors.name && (
-                  <span className="field-error" role="alert">
-                    {fieldErrors.name}
-                  </span>
-                )}
-              </div>
-              <div className="field">
-                <label htmlFor="new-upstream-id">ID</label>
-                <input
-                  id="new-upstream-id"
-                  aria-label="ID"
-                  placeholder={computedId}
-                  value={idOverride}
-                  onChange={(e) => {
-                    setIdOverride(e.target.value);
-                    setError("");
-                    setFieldErrors((prev) => clearErrorKeys(prev, ["id"]));
-                  }}
-                />
-                {fieldErrors.id && (
-                  <span className="field-error" role="alert">
-                    {fieldErrors.id}
-                  </span>
-                )}
-              </div>
-              <PresetParamControls
-                preset={preset}
-                presets={presets}
-                presetProblem={presetProblem}
-                presetError={fieldErrors.preset}
-                previewError={previewError}
-                onRetryPreview={preset ? () => refreshPreview(preset, overrides) : undefined}
-                onChange={handlePresetChange}
-              />
-              <UpstreamFields
-                draft={{ name, preset, overrides }}
-                effective={preview}
-                fieldErrors={fieldErrors}
-                operators={operators}
-                trustStores={trustStores}
-                onPatchOverrides={(patch) => {
-                  const nextOverrides = applyOverridesPatch(overrides, patch);
-                  setOverrides(nextOverrides);
-                  setError("");
-                  setFieldErrors((prev) => clearErrorKeys(prev, Object.keys(patch)));
-                  refreshPreview(preset, nextOverrides);
-                }}
-                onResetField={(k) => {
-                  const copy = omitKey(overrides, k);
-                  setOverrides(copy);
-                  setError("");
-                  setFieldErrors((prev) => clearErrorKeys(prev, [k]));
-                  refreshPreview(preset, copy);
-                }}
-              />
-            </SavingFields>
-            {error && (
-              <div role="alert">
-                <Note severity="warning" title="Could not create upstream">
-                  <p>{error}</p>
-                </Note>
-              </div>
-            )}
-            <div className="editor-footer">
-              <Dialog.Close className="secondary action">Cancel</Dialog.Close>
-              <button type="submit" className="primary action" disabled={saveUpstream.isPending}>
-                Create upstream
-              </button>
+        <UnreachableShown.Provider value={false}>
+          <Dialog.Backdrop className="scrim" />
+          <Dialog.Popup className="popup editor" inert={!active || undefined} finalFocus={active ? undefined : false}>
+            <div className="editor-head">
+              <Dialog.Title>New upstream</Dialog.Title>
+              <Dialog.Close className="icon" aria-label="Close dialog">
+                <X />
+              </Dialog.Close>
             </div>
-          </form>
-        </Dialog.Popup>
+            <form noValidate onSubmit={(e) => void handleSubmit(e)}>
+              <SavingFields saving={saveUpstream.isPending}>
+                <div className="field">
+                  <label htmlFor="new-upstream-name">Name</label>
+                  <input
+                    id="new-upstream-name"
+                    aria-label="Name"
+                    required
+                    placeholder="e.g. Quad9 primary"
+                    value={name}
+                    onChange={(e) => {
+                      setName(e.target.value);
+                      setError("");
+                      setFieldErrors((prev) => clearErrorKeys(prev, ["name", "id"]));
+                    }}
+                  />
+                  {fieldErrors.name && (
+                    <span className="field-error" role="alert">
+                      {fieldErrors.name}
+                    </span>
+                  )}
+                </div>
+                <div className="field">
+                  <label htmlFor="new-upstream-id">ID</label>
+                  <input
+                    id="new-upstream-id"
+                    aria-label="ID"
+                    placeholder={computedId}
+                    value={idOverride}
+                    onChange={(e) => {
+                      setIdOverride(e.target.value);
+                      setError("");
+                      setFieldErrors((prev) => clearErrorKeys(prev, ["id"]));
+                    }}
+                  />
+                  {fieldErrors.id && (
+                    <span className="field-error" role="alert">
+                      {fieldErrors.id}
+                    </span>
+                  )}
+                </div>
+                <PresetParamControls
+                  preset={preset}
+                  presets={presets}
+                  presetProblem={presetProblem}
+                  presetError={fieldErrors.preset}
+                  previewError={previewError}
+                  onRetryPreview={preset ? () => refreshPreview(preset, overrides) : undefined}
+                  onChange={handlePresetChange}
+                />
+                <UpstreamFields
+                  draft={{ name, preset, overrides }}
+                  effective={preview}
+                  fieldErrors={fieldErrors}
+                  operators={operators}
+                  trustStores={trustStores}
+                  onPatchOverrides={(patch) => {
+                    const nextOverrides = applyOverridesPatch(overrides, patch);
+                    setOverrides(nextOverrides);
+                    setError("");
+                    setFieldErrors((prev) => clearErrorKeys(prev, Object.keys(patch)));
+                    refreshPreview(preset, nextOverrides);
+                  }}
+                  onResetField={(k) => {
+                    const copy = omitKey(overrides, k);
+                    setOverrides(copy);
+                    setError("");
+                    setFieldErrors((prev) => clearErrorKeys(prev, [k]));
+                    refreshPreview(preset, copy);
+                  }}
+                />
+              </SavingFields>
+              {error && (
+                <div role="alert">
+                  <Note severity="warning" title="Could not create upstream">
+                    <p>{error}</p>
+                  </Note>
+                </div>
+              )}
+              <div className="editor-footer">
+                <Dialog.Close className="secondary action">Cancel</Dialog.Close>
+                <button type="submit" className="primary action" disabled={saveUpstream.isPending}>
+                  Create upstream
+                </button>
+              </div>
+            </form>
+          </Dialog.Popup>
+        </UnreachableShown.Provider>
       </Dialog.Portal>
     </Dialog.Root>
   );
@@ -1508,18 +1521,7 @@ export function LiveUpstreamsPage({
           <Plus size={14} /> New upstream
         </button>
       </div>
-      {upstreamsQuery.error && (
-        <div className="log-gap" role="alert">
-          <Note severity="critical" title="Could not load upstreams">
-            <p>{errorMessage(upstreamsQuery.error)}</p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={() => void upstreamsQuery.refetch()}>
-                Retry
-              </button>
-            </div>
-          </Note>
-        </div>
-      )}
+      <PageReadNote query={upstreamsQuery} severity="critical" title="Could not load upstreams" />
       <div className="grid-scroll">
         <table aria-label="Upstreams" className="grid upstreams">
           <thead>
@@ -1594,6 +1596,7 @@ export function LiveUpstreamInspector({
   go: Go;
   dismiss: () => void;
 }>) {
+  const saveName = useRenameEntity("upstreams", upstreamId);
   const { notify } = useLiveSession();
   const upstreamsQuery = useEntities("upstreams");
   const trustStoresQuery = useEntities("trust-stores");
@@ -1715,15 +1718,13 @@ export function LiveUpstreamInspector({
   }
 
   return (
-    <>
-      <div className="panel-head">
-        <strong>{escapeControl(upstream?.name || upstreamId)}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">{renderBody()}</div>
-    </>
+    <InspectorShell
+      title={escapeControl(upstream?.name || upstreamId)}
+      rename={upstream && !upstream.owner ? { id: upstreamId, name: upstream.name || upstreamId, save: saveName } : undefined}
+      dismiss={dismiss}
+    >
+      {renderBody()}
+    </InspectorShell>
   );
 }
 
@@ -1827,17 +1828,12 @@ function GroupHealthSection({
       />
       {healthQuery.isPending && <Loading>Loading group health…</Loading>}
       {healthQuery.error && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not load group health"
-          action={
-            <button type="button" className="text-link" onClick={() => void healthQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(healthQuery.error)}</p>
-        </Note>
+          error={healthQuery.error}
+          inCard={!health}
+          onRetry={() => void healthQuery.refetch()}
+        />
       )}
       {health && (
         <>
@@ -2152,6 +2148,7 @@ function buildGroupProxyOptions(
 
 function GroupEditorFields({
   draft,
+  saved,
   effective,
   presetMembers,
   presets,
@@ -2173,6 +2170,7 @@ function GroupEditorFields({
   onPresetChange,
 }: Readonly<{
   draft: GroupDraftState;
+  saved?: GroupDraftState;
   effective: Record<string, unknown>;
   presetMembers: PresetMemberSummary[];
   presets: UpstreamPresetInfo[];
@@ -2304,7 +2302,7 @@ function GroupEditorFields({
         <Choice
           label="Selection strategy"
           value={effStrategy}
-          edited={draft.strategy !== undefined}
+          edited={isEdited(saved, draft, "strategy")}
           options={options(GROUP_STRATEGY)}
           onChange={(v) => onChange({ strategy: v as GroupStrategy })}
         />
@@ -2321,25 +2319,13 @@ function GroupEditorFields({
           inline
           label="Optimistic mode"
           value={effOptimistic}
-          edited={draft.optimistic !== undefined}
+          edited={isEdited(saved, draft, "optimistic")}
           onChange={(optimistic) => onChange({ optimistic })}
         />
       </InheritedField>
 
       {Boolean(proxiesError) && (
-        <Note
-          severity="warning"
-          title="Could not load proxies"
-          action={
-            onRetryProxies && (
-              <button type="button" className="text-link" onClick={onRetryProxies}>
-                Retry
-              </button>
-            )
-          }
-        >
-          <p>{errorMessage(proxiesError)}</p>
-        </Note>
+        <ReadErrorNote title="Could not load proxies" error={proxiesError} onRetry={onRetryProxies} />
       )}
       <InheritedField
         inline
@@ -2351,7 +2337,7 @@ function GroupEditorFields({
         <Choice
           label="Outbound proxy"
           value={effProxy}
-          edited={draft.proxy !== undefined}
+          edited={isEdited(saved, draft, "proxy")}
           options={proxyOptions}
           unavailable={proxyUnavailable}
           create={
@@ -2753,42 +2739,45 @@ function GroupSettingsForm({
         )
       }
     >
-      <div className="field">
-        <label htmlFor="group-name">Name</label>
-        <input
-          id="group-name"
-          aria-label="Name"
-          required
-          value={draft.name}
-          onChange={(e) => updateDraft({ name: e.target.value })}
+      <Section title="Upstream group settings">
+        <div className="field">
+          <label htmlFor="group-name">Name</label>
+          <input
+            id="group-name"
+            aria-label="Name"
+            required
+            value={draft.name}
+            onChange={(e) => updateDraft({ name: e.target.value })}
+          />
+          {fieldErrors.name && (
+            <span className="field-error" role="alert">
+              {fieldErrors.name}
+            </span>
+          )}
+        </div>
+        <GroupEditorFields
+          draft={draft}
+          saved={initialDraft}
+          effective={effective}
+          presetMembers={presetMembers}
+          presets={presets}
+          standaloneUpstreams={standaloneUpstreams}
+          allUpstreams={upstreams}
+          proxies={proxies}
+          edges={edges}
+          proxiesError={proxiesError}
+          onRetryProxies={onRetryProxies}
+          presetProblem={presetProblem}
+          previewError={previewError}
+          onRetryPreview={draft.preset ? () => refreshPreview(draft) : undefined}
+          fieldErrors={fieldErrors}
+          encryptedRequired={encryptedRequired}
+          coreRequired={coreRequired}
+          edgesRequired={edgesRequired}
+          onChange={updateDraft}
+          onPresetChange={handlePresetChange}
         />
-        {fieldErrors.name && (
-          <span className="field-error" role="alert">
-            {fieldErrors.name}
-          </span>
-        )}
-      </div>
-      <GroupEditorFields
-        draft={draft}
-        effective={effective}
-        presetMembers={presetMembers}
-        presets={presets}
-        standaloneUpstreams={standaloneUpstreams}
-        allUpstreams={upstreams}
-        proxies={proxies}
-        edges={edges}
-        proxiesError={proxiesError}
-        onRetryProxies={onRetryProxies}
-        presetProblem={presetProblem}
-        previewError={previewError}
-        onRetryPreview={draft.preset ? () => refreshPreview(draft) : undefined}
-        fieldErrors={fieldErrors}
-        encryptedRequired={encryptedRequired}
-        coreRequired={coreRequired}
-        edgesRequired={edgesRequired}
-        onChange={updateDraft}
-        onPresetChange={handlePresetChange}
-      />
+      </Section>
     </InlineEdit>
   );
 }
@@ -3212,34 +3201,36 @@ export function NewUpstreamGroupDialog({
       }}
     >
       <Dialog.Portal keepMounted={open}>
-        <Dialog.Backdrop forceRender className="scrim" />
-        <Dialog.Popup
-          ref={popupRef}
-          className="popup editor"
-          inert={!active || undefined}
-          finalFocus={active ? undefined : false}
-          onFocusCapture={onFocusCapture}
-        >
-          <div className="editor-head">
-            <Dialog.Title>New upstream group</Dialog.Title>
-            <Dialog.Close className="icon" aria-label="Close dialog">
-              <X />
-            </Dialog.Close>
-          </div>
-          <div ref={bodyRef}>
-            {open && (
-              <UpstreamGroupCreateForm
-                submitLabel="Create group"
-                footerClassName="editor-footer"
-                onCreated={(id) => {
-                  closeNow();
-                  onCreated(id);
-                }}
-                onCancel={closeNow}
-              />
-            )}
-          </div>
-        </Dialog.Popup>
+        <UnreachableShown.Provider value={false}>
+          <Dialog.Backdrop forceRender className="scrim" />
+          <Dialog.Popup
+            ref={popupRef}
+            className="popup editor"
+            inert={!active || undefined}
+            finalFocus={active ? undefined : false}
+            onFocusCapture={onFocusCapture}
+          >
+            <div className="editor-head">
+              <Dialog.Title>New upstream group</Dialog.Title>
+              <Dialog.Close className="icon" aria-label="Close dialog">
+                <X />
+              </Dialog.Close>
+            </div>
+            <div ref={bodyRef}>
+              {open && (
+                <UpstreamGroupCreateForm
+                  submitLabel="Create group"
+                  footerClassName="editor-footer"
+                  onCreated={(id) => {
+                    closeNow();
+                    onCreated(id);
+                  }}
+                  onCancel={closeNow}
+                />
+              )}
+            </div>
+          </Dialog.Popup>
+        </UnreachableShown.Provider>
       </Dialog.Portal>
       {discardDialog}
     </Dialog.Root>
@@ -3289,18 +3280,7 @@ export function LiveUpstreamGroupsPage({
           <Plus size={14} /> New upstream group
         </button>
       </div>
-      {groupsQuery.error && (
-        <div className="log-gap" role="alert">
-          <Note severity="critical" title="Could not load upstream groups">
-            <p>{errorMessage(groupsQuery.error)}</p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={() => void groupsQuery.refetch()}>
-                Retry
-              </button>
-            </div>
-          </Note>
-        </div>
-      )}
+      <PageReadNote query={groupsQuery} severity="critical" title="Could not load upstream groups" />
       <div className="grid-scroll">
         <table aria-label="Upstream groups" className="grid groups">
           <thead>
@@ -3375,6 +3355,7 @@ export function LiveUpstreamGroupInspector({
   go: Go;
   dismiss: () => void;
 }>) {
+  const saveName = useRenameEntity("upstream-groups", groupId);
   const { notify } = useLiveSession();
   const groupsQuery = useEntities("upstream-groups");
   const upstreamsQuery = useEntities("upstreams");
@@ -3435,7 +3416,7 @@ export function LiveUpstreamGroupInspector({
         <Identity icon={<Globe size={22} />} title={escapeControl(group.name || groupId)}>
           <span>{strategyLabel(group.strategy)}</span>
           {" · "}
-          <span>{fmt(group.upstreams?.length ?? 0)} members</span>
+          <span>{countLabel(group.upstreams?.length ?? 0, "member")}</span>
         </Identity>
         <GroupHealthSection groupId={groupId} edges={edges} go={go} />
         <LiveReferences
@@ -3506,14 +3487,12 @@ export function LiveUpstreamGroupInspector({
   }
 
   return (
-    <>
-      <div className="panel-head">
-        <strong>{escapeControl(group?.name || groupId)}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">{renderBody()}</div>
-    </>
+    <InspectorShell
+      title={escapeControl(group?.name || groupId)}
+      rename={group ? { id: groupId, name: group.name || groupId, save: saveName } : undefined}
+      dismiss={dismiss}
+    >
+      {renderBody()}
+    </InspectorShell>
   );
 }

@@ -344,8 +344,8 @@ describe("console theme palettes (styles.css)", () => {
     expect(strippedCss).not.toMatch(/\.find-input\s+input\s*\{[^}]*outline\s*:\s*(?:0|none)\b/);
     expect(strippedCss).toMatch(/\.find-input\s+input:focus-visible\s*\{[^}]*outline\s*:\s*2px\s+solid\s+var\(--blue\)/);
     expect(strippedCss).toMatch(/\.time-picker\s+\.option:focus-visible\s*\{[^}]*outline\s*:\s*2px\s+solid\s+var\(--blue\)/);
-    expect(strippedCss).not.toMatch(/\.log-lines\s+thead\s*\{[^}]*display\s*:\s*none\b/);
-    expect(strippedCss).toMatch(/\.log-lines\s+thead\s*\{[^}]*clip-path\s*:\s*inset\(50%\)/);
+    expect(strippedCss).not.toMatch(/\.log-lines[^{}]*\sthead\s*\{[^}]*display\s*:\s*none\b/);
+    expect(strippedCss).toMatch(/\.log-lines[^{}]*\sthead\s*\{[^}]*clip-path\s*:\s*inset\(50%\)/);
     expect(strippedCss).toMatch(/\.log-lines\s+td:last-child\s*\{[^}]*white-space\s*:\s*pre-wrap/);
     expect(strippedCss).toMatch(/\.log-lines\s+td:last-child\s*\{[^}]*overflow-wrap\s*:\s*anywhere/);
     expect(strippedCss).toMatch(/\.log-lines\s+small\s*\{[^}]*white-space\s*:\s*normal/);

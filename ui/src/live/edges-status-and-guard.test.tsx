@@ -734,7 +734,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     expect(screen.getAllByText("Home gateway (e1)").length).toBeGreaterThanOrEqual(3);
     expect(screen.getAllByText("Core Switch (02:00:00:00:00:aa)").length).toBeGreaterThanOrEqual(3);
     expect(screen.getByText(/Queued on Core while this gateway is offline/)).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Refusal alert #301/ })).toHaveAttribute("href", "/alerts/301");
+    expect(screen.getByRole("link", { name: "View alert" })).toHaveAttribute("href", "/alerts/301");
 
     // Revoke asks first, naming the gateway, client and scope; Cancel sends nothing.
     fireEvent.click(screen.getByRole("button", { name: "Revoke" }));

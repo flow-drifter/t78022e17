@@ -1,6 +1,5 @@
 import type { ReactNode } from "react";
 import { LockKeyhole } from "lucide-react";
-import { errorMessage } from "@/api/errors";
 import type { ProfileUsage, Settings } from "@/api/types";
 import { dohUrl, dotName, encryptedDns, type EncryptedDns } from "@/features/network/edge-dns";
 import { isDnsLabel } from "@/lib/ids";
@@ -8,6 +7,7 @@ import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
 import { Note, Section } from "../../console/primitives";
 import { Loading } from "./loading";
+import { ReadErrorNote } from "./read-note";
 import { fmt, type Go } from "../../console/routes";
 
 export interface ProfileEncryptedDnsContext {
@@ -82,47 +82,27 @@ function ProfileNamedAccessSummary({
   }
   if (usageError && !usageHasData) {
     return (
-      <Note
-        severity="warning"
+      <ReadErrorNote
         title="Could not check named access permissions"
-        action={
-          <button
-            type="button"
-            className="text-link"
-            aria-label="Retry loading named access permissions"
-            disabled={usageFetching}
-            onClick={onRetryUsage}
-          >
-            {usageFetching ? "Retrying…" : "Retry"}
-          </button>
-        }
-      >
-        <p>
-          {errorMessage(usageError)} Gateways still require a network assignment, <code>Picket:Default:{safeId}</code>,
-          or <code>Picket:Allow:{safeId}</code> to use these named endpoints.
-        </p>
-      </Note>
+        error={usageError}
+        inCard
+        detail={`Gateways still require a network assignment, Picket:Default:${safeId}, or Picket:Allow:${safeId} to use these named endpoints.`}
+        retrying={usageFetching}
+        retryLabel="Retry loading named access permissions"
+        onRetry={onRetryUsage}
+      />
     );
   }
 
   const refreshNote = usageError ? (
-    <Note
-      severity="warning"
+    <ReadErrorNote
       title="Could not refresh named access permissions"
-      action={
-        <button
-          type="button"
-          className="text-link"
-          aria-label="Retry loading named access permissions"
-          disabled={usageFetching}
-          onClick={onRetryUsage}
-        >
-          {usageFetching ? "Retrying…" : "Retry"}
-        </button>
-      }
-    >
-      <p>Showing last loaded access context. {errorMessage(usageError)}</p>
-    </Note>
+      prefix="Showing last loaded access context. "
+      error={usageError}
+      retrying={usageFetching}
+      retryLabel="Retry loading named access permissions"
+      onRetry={onRetryUsage}
+    />
   ) : null;
 
   const parts = namedAccessParts(usage, safeId);
@@ -172,42 +152,23 @@ export function ProfileEncryptedDnsSection({
     content = <Loading layout="fields">Loading encrypted DNS settings…</Loading>;
   } else if (context.settingsError && !context.settings) {
     content = (
-      <Note
-        severity="warning"
+      <ReadErrorNote
         title="Could not load encrypted DNS settings"
-        action={
-          <button
-            type="button"
-            className="text-link"
-            aria-label="Retry loading encrypted DNS settings"
-            onClick={context.onRetrySettings}
-          >
-            Retry
-          </button>
-        }
-      >
-        <p>{errorMessage(context.settingsError)}</p>
-      </Note>
+        error={context.settingsError}
+        inCard
+        retryLabel="Retry loading encrypted DNS settings"
+        onRetry={context.onRetrySettings}
+      />
     );
   } else {
     const dns = encryptedDns(context.settings);
     const refreshWarning = context.settingsError ? (
-      <Note
-        severity="warning"
+      <ReadErrorNote
         title="Could not refresh encrypted DNS settings"
-        action={
-          <button
-            type="button"
-            className="text-link"
-            aria-label="Retry loading encrypted DNS settings"
-            onClick={context.onRetrySettings}
-          >
-            Retry
-          </button>
-        }
-      >
-        <p>{errorMessage(context.settingsError)}</p>
-      </Note>
+        error={context.settingsError}
+        retryLabel="Retry loading encrypted DNS settings"
+        onRetry={context.onRetrySettings}
+      />
     ) : null;
 
     if (!dns) {

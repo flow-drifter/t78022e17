@@ -222,7 +222,8 @@ img.device-art {
 .sr {
   position: absolute;
   clip-path: inset(50%);
-  width: 1px;
+  /* Field styles set a full width, which would widen the page. */
+  width: 1px !important;
   height: 1px;
   overflow: hidden;
 }
@@ -718,12 +719,14 @@ kbd svg {
   font-size: 12px;
   gap: 6px;
   width: auto;
-  min-height: 28px;
+  height: 28px;
   color: var(--muted);
 }
 .section-title > .choice.small {
   flex: none;
   gap: 7px;
+  height: auto;
+  min-height: 0;
 }
 .period:hover,
 .choice.small:hover {
@@ -1224,7 +1227,9 @@ input::placeholder {
   border-radius: 5px;
   line-height: 16px;
 }
-a:hover .profile {
+/* A row opens its first link from anywhere, so its label responds to the whole row. */
+a:hover .profile,
+.grid tbody tr:hover .row-link .profile {
   box-shadow: inset 0 0 0 1px var(--tone);
 }
 .state {
@@ -1268,6 +1273,18 @@ a:hover .profile {
 }
 .inspector.dependency {
   z-index: 5;
+}
+/* The notice comes first in the document, so that every inspector gets it, but shows below the title. */
+.inspector > .panel-head {
+  order: -1;
+}
+.inspector-notice {
+  display: block;
+  flex: none;
+  padding: 0 12px 10px;
+}
+.inspector-notice .note {
+  margin: 0;
 }
 .panel-head {
   min-height: 44px;
@@ -1341,12 +1358,21 @@ a:hover .profile {
   outline: none;
   background: transparent;
 }
-.title-edit [role="alert"] {
+.title-slot {
+  position: relative;
+  min-width: 0;
+}
+:is(.title-slot, .title-edit) [role="alert"] {
   position: absolute;
   top: 100%;
   padding: 6px 9px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  max-width: 280px;
   color: var(--coral);
   background: var(--surface2);
+  border: 1px solid var(--edge);
   border-radius: 5px;
   z-index: 3;
   font-size: 12px;
@@ -1384,9 +1410,6 @@ a:hover .profile {
   overflow: auto;
   min-height: 0;
   overscroll-behavior: contain;
-  /* Bare inspector fields sit directly on --surface. Only cards can use it as an input fill. */
-  --field-fill: var(--canvas);
-  --field-border: var(--edge);
   flex: 1;
   padding: 0 5px 18px;
   scrollbar-width: thin;
@@ -1537,8 +1560,11 @@ a:hover .profile {
   width: fit-content;
   margin-top: 12px;
 }
-.section > :is(p, .status-text):last-child {
+.section > :is(p, .status-text, .note):last-child {
   margin-bottom: 0;
+}
+.section > p:first-child {
+  margin-top: 0;
 }
 .facts,
 .figures,
@@ -1576,8 +1602,35 @@ a:hover .profile {
   font-size: 12.25px;
   line-height: 1.5;
 }
-.facts > div + div {
+.facts > div + div,
+.facts + .facts {
   margin-top: 10px;
+}
+/* Rows never touch what is above or below them. Components with their own margin keep it. */
+:where(.facts + *, h2 + .facts, .facts + .facts, .choice + .facts) {
+  margin-top: 12px;
+}
+:is(h2, .choice) + .facts {
+  margin-top: 12px;
+}
+.note-heading + .facts,
+.check-history + .facts,
+div:has(> strong:only-child) + .facts,
+strong + .facts {
+  margin-top: 8px;
+}
+.facts .copy-text + button {
+  display: inline-grid;
+  place-items: center;
+  vertical-align: middle;
+  width: 24px;
+  height: 24px;
+  margin: -5px -5px -5px 3px;
+  color: var(--blue);
+}
+.facts .copy-text + button svg {
+  width: 15px;
+  height: 15px;
 }
 .facts dt {
   color: var(--muted);
@@ -1615,7 +1668,7 @@ a:hover .profile {
   gap: 9px;
   font-size: 12.5px;
   border-radius: 5px;
-  margin: 0 -4px;
+  margin-inline: -4px;
   min-height: 34px;
 }
 .linkrow > span:not(.feed-emblem) {
@@ -1637,7 +1690,12 @@ a:hover .profile {
   height: 13px;
   color: var(--sub);
 }
-.linkrow:hover,
+.linkrow.static,
+.linkrow.static:hover {
+  color: inherit;
+  background: none;
+}
+.linkrow:not(.static):hover,
 .attention:hover {
   background: var(--hover);
   color: var(--blue);
@@ -1681,6 +1739,19 @@ a:hover .profile {
 .note strong,
 .note p {
   color: inherit;
+}
+/* Actions in a notice take its colour. Blue is for actions on the page itself. */
+.note .action.secondary:not(.danger) {
+  color: inherit;
+  border-color: color-mix(in srgb, var(--tone) 40%, transparent);
+  background: transparent;
+}
+.note .action.secondary:not(.danger):hover {
+  background: color-mix(in srgb, var(--tone) 10%, transparent);
+}
+.note p .text-link {
+  color: inherit;
+  text-decoration: underline;
 }
 .note p {
   margin: 5px 0;
@@ -2089,7 +2160,6 @@ a.primary:hover,
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
   gap: 4px;
-  margin-inline: -8px;
 }
 .decision-figures button {
   border-radius: 6px;
@@ -2115,8 +2185,7 @@ a.primary:hover,
 }
 @container workspace (max-width: 470px) {
   .decision-figures {
-    margin: 0 -6px;
-    gap: 0;
+    gap: 2px;
   }
   .decision-figures small {
     font-size: 11px;
@@ -2150,7 +2219,7 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 .chart-context {display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:9px}
 .decision-figures.change-figures {grid-template-columns:repeat(2,minmax(0,1fr))}
 .decision-figures.lookup-figures {grid-template-columns:1.2fr 1.2fr 0.85fr}
-.decision-figures.panel-figures {grid-template-columns:repeat(5,minmax(0,1fr));gap:1px}
+.decision-figures.panel-figures {grid-template-columns:repeat(5,minmax(0,1fr));gap:2px}
 .panel-figures small,.lookup-figures small {font-size:11px}
 .panel-figures button,.lookup-figures button {padding-inline:0}
 .panel-figures strong,.lookup-figures strong {font-size:16px}
@@ -2282,9 +2351,6 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   min-width: 6px;
   display: flex;
   position: relative;
-}
-.chart-expired:has(+ .bucket) {
-  box-shadow: inset -1px 0 var(--gold);
 }
 .chart-expiry {
   display: none;
@@ -3102,12 +3168,20 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 .delete-row {
   background: var(--surface2);
   border-radius: 9px;
-  margin: 9px 0;
+  margin-bottom: 9px;
 }
 .quick-actions {
   padding: 16px;
 }
-.tab-body > .quick-actions:first-child {margin-top: 0}
+/* Inside a card it shares the card's padding. */
+.section > .quick-actions {
+  margin: 14px 0 0;
+  padding: 0;
+  background: none;
+}
+.section > .quick-actions > h3 {
+  display: none;
+}
 .quick-actions > div {
   display: flex;
   gap: 7px;
@@ -3353,8 +3427,6 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 .source-search input[type="search"] {
   min-width: 0;
   padding-left: 31px;
-  background: var(--surface);
-  border-color: transparent;
 }
 .multi-choice {
   position: relative;
@@ -3601,8 +3673,12 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 .edge-group summary svg {
   color: var(--muted);
 }
-.edge-group summary > :last-child {
+.edge-group summary > small,
+.edge-group summary > svg:last-child {
   margin-left: auto;
+}
+.edge-group summary > small + svg:last-child {
+  margin-left: 0;
 }
 .edge-group[open] summary > svg:last-of-type {
   transform: rotate(180deg);
@@ -3629,7 +3705,7 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 }
 .inherited-field {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 24px;
+  grid-template-columns: minmax(0, 1fr);
   align-items: center;
   gap: 6px;
   margin-top: 10px;
@@ -3649,44 +3725,39 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   margin-bottom: 6px;
 }
 .field-source small {
-  text-align: right;
-  max-width: 60%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   font-size: 11px;
   font-weight: 420;
 }
-/* Keep dropdown edges aligned with the other controls, even when reset appears. */
-.inherited-field:not(.edge-field) {
-  position: relative;
+/* Reset sits with the status it clears, so controls keep the full width of the row. */
+.field-status {
+  display: flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+  max-width: 60%;
 }
-/* Notes, errors and stacked controls must never land in the reset column. */
-.inherited-field:not(.edge-field) > :not(.reset-field),
-.edge-field > :is(.field, .field-error) {
+.reset-field {
+  width: 24px;
+  height: 24px;
+  margin-block: -4px;
+  color: var(--blue);
+}
+.reset-field .lucide {
+  width: 14px;
+  height: 14px;
+}
+.edge-field > :is(p, small, .note, .field, .field-error) {
   grid-column: 1/-1;
 }
-.inherited-field:not(.edge-field):has(.reset-field) .field-source {
-  grid-column: 1;
-}
-.inherited-field:not(.edge-field) .reset-field {
-  position: absolute;
-  right: 0;
-  top: -7px;
-  height: 28px;
-}
 .edge-field {
-  grid-template-columns: minmax(0, 1fr) 138px 24px;
+  grid-template-columns: minmax(0, 1fr) max(138px, 54%);
   container: setting / inline-size;
 }
-.edge-field > .reset-field {
-  grid-area: 1/3;
-}
-@container setting (max-width: 305px) {
-  .edge-field:has(input:is([type="number"], [type="text"])) > .field-source {
-    grid-column: 1/3;
-  }
-  .edge-field > :is(.unit-input, input[type="number"], input[type="text"]) {
+@container setting (max-width: 275px) {
+  .edge-field:not(:has(.switch, .choice)) > :is(.field-source, .unit-input, input) {
     grid-column: 1/-1;
   }
 }
@@ -3722,12 +3793,14 @@ input[type="number"]::-webkit-outer-spin-button {
   color: var(--muted);
   pointer-events: none;
 }
-.edge-field:has(.switch) {
-  grid-template-columns: minmax(0, 1fr) 31px 24px;
+.edge-field:has(> :is(.unit-input, input[type="number"])) {
+  grid-template-columns: minmax(0, 1fr) 138px;
 }
-.edge-field .field-source small {
+.edge-field:has(.switch) {
+  grid-template-columns: minmax(0, 1fr) 31px;
+}
+.edge-field .field-status {
   max-width: 100%;
-  text-align: left;
 }
 .edge-field .field-source {
   grid-column: 1;
@@ -3741,10 +3814,6 @@ input[type="number"]::-webkit-outer-spin-button {
 .edge-field input:is([type="number"], [type="text"]) {
   min-width: 0;
   text-align: right;
-}
-.inherited-field .reset-field {
-  color: var(--blue);
-  width: 24px;
 }
 .meta-row > span {
   color: var(--muted);
@@ -3772,8 +3841,6 @@ input[type="number"]::-webkit-outer-spin-button {
 
 .tab-body .section,
 .name-card {
-  --field-fill: var(--surface);
-  --field-border: transparent;
   background: var(--surface2);
   border: 0;
   border-radius: 9px;
@@ -3799,6 +3866,7 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 .field > legend {
   margin-bottom: 6px;
+  padding: 0;
 }
 .field label.row {
   overflow-wrap: anywhere;
@@ -3813,26 +3881,45 @@ input[type="number"]::-webkit-outer-spin-button {
   gap: 6px;
   color: var(--text);
 }
+.inline-edit .facts + .field,
+.inline-edit .provider-order + .field,
 .inline-edit .field + .facts,
 .inline-edit .field + .note,
 .inline-edit .inherited-field + .field,
+.inline-edit .action + .field,
 .inline-edit .field + .field {
   margin-top: 12px;
 }
-.edge-field input:is([type="number"], [type="text"]),
 .inline-edit .field input:not([type="checkbox"]),
-.inline-edit .choice {
-  background: var(--field-fill, var(--surface));
-  border-color: var(--field-border, transparent);
-}
-.inline-edit .field input:not([type="checkbox"]),
-.inline-edit .choice {
+.inline-edit .choice:not(.small) {
   font-size: 13px;
   color: var(--ink);
 }
-.inline-edit .choice:hover,
-.inline-edit input:not([type="checkbox"]):hover {
-  border-color: var(--edge);
+:is(.inline-edit, .log-tools) :is(.choice:not(.small), input:not([type="checkbox"]), textarea):hover {
+  border-color: color-mix(in srgb, var(--sub) 50%, var(--edge));
+}
+.inline-edit .field input[type="file"] {
+  height: auto;
+  padding: 0;
+  border: 0;
+  background: none;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+.inline-edit input[type="file"]::file-selector-button {
+  height: var(--control-height);
+  margin-right: 10px;
+  padding: 0 11px;
+  border: 1px solid var(--edge);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--blue);
+  font: inherit;
+  font-weight: 540;
+  cursor: pointer;
+}
+.inline-edit .field + .action {
+  margin-top: 8px;
 }
 .inline-edit .section p {
   font-size: 12px;
@@ -4205,8 +4292,8 @@ input[type="number"]::-webkit-outer-spin-button {
   padding: 10px;
   width: 100%;
   min-height: 96px;
-  background: var(--surface);
-  border: 1px solid transparent;
+  background: var(--canvas);
+  border: 1px solid var(--edge);
   border-radius: 6px;
   color: var(--ink);
   font: 12px/1.5 monospace;
@@ -4272,9 +4359,9 @@ input[type="number"]::-webkit-outer-spin-button {
   margin: 0;
   padding: 7px 0;
   border-top: 1px solid var(--line);
-  grid-template-columns: minmax(0, 1fr) clamp(138px, 38%, 172px) 24px;
+  grid-template-columns: minmax(0, 1fr) clamp(138px, 38%, 220px);
 }
-.system-settings .edge-field:has(.switch) {grid-template-columns: minmax(0, 1fr) 31px 24px}
+.system-settings .edge-field:has(.switch) {grid-template-columns: minmax(0, 1fr) 31px}
 .system-settings .field-source .field-description {
   white-space: normal;
   font-size: 12px;
@@ -4284,7 +4371,6 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 .system-settings .edge-field input:is([type="number"], [type="text"]),
 .system-settings .edge-field .choice {
-  background: var(--canvas);
   width: 100%;
 }
 #settings-safety p {
@@ -4297,12 +4383,12 @@ input[type="number"]::-webkit-outer-spin-button {
   overflow-wrap: anywhere;
 }
 #settings-safety .edge-field:not(:has(.switch)) {
-  grid-template-columns: minmax(0, 1fr) min(60%, 310px) 24px;
+  grid-template-columns: minmax(0, 1fr) min(60%, 310px);
 }
 @container workspace (max-width: 500px) {
   .system-settings .edge-field:has(.choice, > .state) .field-source,
   #settings-safety .edge-field:has(> p) .field-source {
-    grid-column: 1/3;
+    grid-column: 1/-1;
   }
   .system-settings .edge-field .choice,
   .system-settings .edge-field > .state,
@@ -4525,6 +4611,7 @@ input[type="number"]::-webkit-outer-spin-button {
   grid-template-columns: minmax(0, 1fr) 32px;
   align-items: center;
   gap: 0 6px;
+  border: 1px solid var(--line);
   border-radius: 6px;
   background: var(--canvas);
   padding: 2px 4px 2px 12px;
@@ -4650,8 +4737,7 @@ input[type="number"]::-webkit-outer-spin-button {
   margin-bottom: calc(var(--footer-control-height) + 25px);
 }
 .feed-records {
-  --pad: 8px;
-  padding: 0 3px;
+  --pad: 0px;
 }
 .traffic-scope {
   margin-bottom: 9px;
@@ -4700,8 +4786,6 @@ input[type="number"]::-webkit-outer-spin-button {
   flex: 1;
 }
 .record-tools .source-search input[type="search"] {
-  background: var(--canvas);
-  border-color: var(--edge);
   height: 33px;
 }
 .feed-record-tools {
@@ -4712,7 +4796,7 @@ input[type="number"]::-webkit-outer-spin-button {
 .feed-record-tools > :is(.source-search, .row, .file-selection) {
   grid-column: 1 / -1;
 }
-.feed-record-tools > .choice {
+.feed-record-tools > :is(.choice, .text-link) {
   justify-self: start;
   max-width: 100%;
 }
@@ -4902,6 +4986,7 @@ input[type="number"]::-webkit-outer-spin-button {
 .admin-page pre {white-space:pre-wrap;overflow-wrap:anywhere;padding:14px;background:var(--canvas);border-radius:6px;font-size:12px;line-height:1.65}
 .admin-line {display:flex;gap:12px;width:100%;align-items:center;justify-content:space-between;padding:12px 0;border-top:1px solid var(--line);text-align:left}
 .admin-line:hover {color:var(--blue)}
+.admin-page .admin-line .row {margin-top:0}
 .provider-files .record-tools {flex-wrap:wrap}
 .provider-files .feed-record-tools > .action {grid-column:2/-1}
 /* An expanded batch editor has variable height. Scroll the column labels with the rows until it closes. */
@@ -4917,7 +5002,7 @@ input[type="number"]::-webkit-outer-spin-button {
 .provider-files .text-link {font-weight:600}
 .admin-page .subscription {margin-top:16px}
 .admin-page .subscription small {display:block;margin-bottom:6px}
-.admin-page .field input {background:var(--canvas);border:1px solid var(--line);border-radius:6px;color:var(--ink);padding:9px 11px;width:100%;min-width:0}
+.admin-page .field input {background:var(--canvas);border:1px solid var(--edge);border-radius:6px;color:var(--ink);padding:9px 11px;width:100%;min-width:0}
 .admin-page .settings-group p {margin-bottom:0}
 
 .rejected-line, .section > .check-advice {
@@ -4962,9 +5047,10 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 
 .administration .inline-footer {position:static;margin-top:14px;padding:12px 0 0}
-.administration .inline-edit input:not([type="checkbox"]) {background:var(--canvas);border:1px solid var(--line)}
 .administration p {color:var(--muted);line-height:1.5}
-.administration .edge-field {padding:8px 0}
+.administration .edge-field {padding:8px 0;grid-template-columns:minmax(0,1fr) clamp(138px,38%,220px)}
+.administration .edge-field:has(.switch) {grid-template-columns:minmax(0,1fr) 31px}
+.administration small + .inline-edit {display:block;margin-top:14px}
 .administration .note {margin:12px 0 0}
 .administration .note .subscription {margin-top:8px}
 .section:has(.domain-scope) .facts dt {flex:1;max-width:none;overflow-wrap:anywhere}
@@ -4974,7 +5060,7 @@ input[type="number"]::-webkit-outer-spin-button {
 .log-tools .segments {flex:0 0 auto;flex-wrap:wrap;max-width:100%}
 .log-tools .setting {gap:8px;margin:0 6px}
 .log-tools .source-search {flex:1 1 170px;min-width:0}
-.log-tools .source-search input {width:100%;background:var(--surface);border:1px solid var(--line)}
+.log-tools .source-search input {width:100%;height:var(--control-height)}
 .log-lines tr {cursor:auto}
 .log-lines th:first-child {width:177px}
 .log-lines th:nth-child(2) {width:86px}
@@ -4982,6 +5068,9 @@ input[type="number"]::-webkit-outer-spin-button {
 .log-lines small {display:block;color:var(--muted);font-family:var(--font-mono);white-space:normal}
 .log-gap {display:block;padding:0 var(--pad) 12px}
 .log-empty {padding:14px var(--pad);color:var(--muted)}
+.dnssec-results {
+  --pad: 8px;
+}
 .dnssec-results td:first-child {
   white-space: normal;
   overflow-wrap: anywhere;
@@ -5017,7 +5106,6 @@ input[type="number"]::-webkit-outer-spin-button {
 .resource-bars .chart-tip .chart-values {grid-template-columns:1fr}
 .access-fields .inline-edit {margin-top:14px}
 .access-fields .note + .field {margin-top:12px}
-.access-fields .choice {background:var(--canvas);border:1px solid var(--line)}
 .inspector .subscription + .subscription {margin-top:12px}
 .inspector .subscription > strong {display:block;margin-bottom:6px}
 /* Keep the trigger mounted for focus restoration when the nested editor closes. */
@@ -5036,7 +5124,6 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
 .filter-panel > .source-search, .pop > .source-search {display:flex; margin-bottom:10px}
 .filter-panel > .source-search input, .pop > .source-search input {width:100%}
 .filter-panel > .table-search {padding-bottom:10px; border-bottom:1px solid var(--line)}
-.filter-panel > .table-search input[type="search"] {background:var(--canvas); border-color:var(--edge)}
 .filter-group-label {font-size:11.5px; font-weight:560; color:var(--muted); margin-bottom:6px}
 .grid.profiles .profile {display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-clamp:2; overflow:hidden}
 .chips.collapsed .choice-tag:only-child .tag-text {white-space:normal}
@@ -5134,7 +5221,6 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   margin: 10px 0 16px;
 }
 .command-block > span {
-  border: 1px solid var(--line);
   margin-top: 9px;
   padding-block: 8px;
 }
@@ -5144,7 +5230,7 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
 .signed-out .field input {
   width: 100%;
   background: var(--canvas);
-  border: 1px solid var(--line);
+  border: 1px solid var(--edge);
   border-radius: 6px;
   color: var(--ink);
   padding: 9px 11px;
@@ -5300,14 +5386,6 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   background: var(--canvas);
   font-size: 12px;
 }
-.list-toolbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  padding: 0 var(--pad) 12px;
-  flex-wrap: wrap;
-}
 .settings-toolbar {
   margin-bottom: 14px;
 }
@@ -5336,11 +5414,32 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   flex-direction: column;
   gap: 12px;
 }
+.allow-card .section-title {
+  align-items: flex-start;
+  margin-bottom: 4px;
+}
+.allow-card .section-title > .text-link {
+  flex: none;
+  line-height: 1.5;
+}
+.allow-card > .under {
+  margin: 0 0 12px;
+}
+.allow-card > p + .facts {
+  margin-top: 0;
+}
+.allow-card .live-banner-actions {
+  margin-top: 14px;
+}
 .cert-card {
-  padding: 10px 12px;
+  padding: 12px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  margin-bottom: 10px;
+}
+.cert-card + .cert-card,
+.live-card + :is(.live-card, .note),
+.note + .live-card {
+  margin-top: 9px;
 }
 .upload-label {
   cursor: pointer;
@@ -5383,6 +5482,109 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
 .run-detail-block {
   display: grid;
   gap: 6px;
+}
+/* Plain disclosures use the same arrow, at the end of the row, as the grouped settings. */
+:is(.tab-body, .admin-page) details:not(.timing-row) > summary:not(:has(svg)) {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 9px;
+  min-height: 28px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+:is(.tab-body, .admin-page) details:not(.timing-row) > summary:not(:has(svg))::after {
+  content: "";
+  flex: none;
+  width: 6px;
+  height: 6px;
+  margin: 0 4px 3px;
+  border: solid var(--muted);
+  border-width: 0 1.5px 1.5px 0;
+  transform: rotate(45deg);
+}
+:is(.tab-body, .admin-page) details:not(.timing-row)[open] > summary:not(:has(svg))::after {
+  margin-bottom: -3px;
+  transform: rotate(225deg);
+}
+.password-help {
+  margin: 10px 0;
+}
+.preset-list > h3 {
+  margin: 16px 0 8px;
+}
+.preset-option {
+  border-top: 1px solid var(--line);
+  padding: 0 10px;
+  margin-inline: -10px;
+}
+.preset-option[data-selected] {
+  border-color: transparent;
+  border-radius: 7px;
+  background: var(--wash);
+}
+.preset-option[data-selected] + .preset-option {
+  border-color: transparent;
+}
+.preset-option > label {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 0;
+  cursor: pointer;
+}
+.preset-option input {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin: 2px 0 0;
+  accent-color: var(--blue-fill);
+}
+.preset-option label > span:not(.profile) {
+  flex: 1;
+  min-width: 0;
+}
+.preset-option small {
+  display: block;
+  margin-top: 2px;
+  line-height: 1.45;
+}
+.preset-option .profile {
+  flex: none;
+}
+.preset-option > div {
+  padding: 0 0 10px 25px;
+}
+.safety-check + .safety-check {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+/* Three columns do not fit an inspector: the rule takes the first line, its source and match the second. */
+.safety-findings thead {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.safety-findings tbody tr {
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+  gap: 4px 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--line);
+}
+.grid.safety-findings td {
+  height: auto;
+  padding: 0;
+  border: 0;
+}
+.safety-findings td:first-child {
+  grid-column: 1/-1;
+}
+.safety-findings td:first-child small {
+  display: block;
 }
 /* Keep bullets and step numbers near their text. Structured rows use their own separators. */
 :where(.section, .note) :where(ul, ol) {
@@ -5453,21 +5655,6 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
 .grid a.row-link > small {
   flex: none;
   color: var(--muted);
-}
-.workspace > .record-tools {
-  flex-wrap: wrap;
-  align-items: center;
-  padding: 0 var(--pad) 12px;
-}
-.workspace > .record-tools .source-search {
-  flex: 1 1 160px;
-}
-.workspace > .record-tools .source-search input[type="search"] {
-  width: 100%;
-}
-.workspace > .record-tools .choice {
-  flex: none;
-  width: auto;
 }
 .grid.clients th button,
 .grid.clients td .state,

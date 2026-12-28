@@ -473,22 +473,15 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     fireEvent.click(await screen.findByRole("button", { name: "Install preset" }));
     const dialog = await screen.findByRole("dialog", { name: "Install feed preset" });
 
-    fireEvent.click(within(dialog).getByRole("combobox", { name: "Preset" }));
-    const conflictOpt = await screen.findByRole("option", { name: /Shared Conflict Preset/ });
-    expect(conflictOpt).not.toHaveAttribute("aria-disabled", "true");
-    fireEvent.pointerDown(conflictOpt);
-    fireEvent.mouseUp(conflictOpt);
+    const installedPresets = await within(dialog).findByRole("group", { name: "Installed" });
+    const conflictOpt = within(installedPresets).getByRole("radio", { name: "Shared Conflict Preset" });
     fireEvent.click(conflictOpt);
     expect(within(dialog).getByRole("button", { name: "Restore preset" })).toBeEnabled();
     fireEvent.click(within(dialog).getByRole("button", { name: "Restore preset" }));
     expect(await within(dialog).findByText(/Another preset already owns this provider source/)).toBeInTheDocument();
 
     // Switch to HaGeZi Pro (installed + pending refused) -> restore and show pending reason banner.
-    fireEvent.click(within(dialog).getByRole("combobox", { name: "Preset" }));
-    const hageziOpt = await screen.findByRole("option", { name: /HaGeZi Pro/ });
-    fireEvent.pointerDown(hageziOpt);
-    fireEvent.mouseUp(hageziOpt);
-    fireEvent.click(hageziOpt);
+    fireEvent.click(within(dialog).getByRole("radio", { name: "HaGeZi Pro" }));
     expect(within(dialog).getByText("Bundle refused preset feeds")).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: "Restore preset" }));
 
@@ -501,11 +494,10 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     renderLive("/feeds");
     fireEvent.click(await screen.findByRole("button", { name: "Install preset" }));
     const feedDialog = await screen.findByRole("dialog", { name: "Install feed preset" });
-    fireEvent.click(within(feedDialog).getByRole("combobox", { name: "Preset" }));
-    const manualOpt = await screen.findByRole("option", { name: "Starter Allowlist" });
-    fireEvent.pointerDown(manualOpt);
-    fireEvent.mouseUp(manualOpt);
-    fireEvent.click(manualOpt);
+    const availablePresets = await within(feedDialog).findByRole("group", { name: "Available" });
+    fireEvent.change(within(feedDialog).getByRole("searchbox", { name: "Search presets" }), { target: { value: "starter" } });
+    expect(within(feedDialog).queryByRole("radio", { name: "HaGeZi Pro" })).not.toBeInTheDocument();
+    fireEvent.click(within(availablePresets).getByRole("radio", { name: "Starter Allowlist" }));
     fireEvent.click(within(feedDialog).getByRole("button", { name: "Install preset" }));
 
     expect(await screen.findByText("Installed preset Starter Allowlist")).toBeInTheDocument();

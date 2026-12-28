@@ -24,6 +24,7 @@ import { Choice, FactList, Note, PanelAction, UnavailableAction } from "../../co
 import { timestamp } from "../../console/time";
 import { sameStringList } from "./helpers";
 import { useLiveSession } from "./provider";
+import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
 
 export type PermanentRuleType = "dns" | "ip";
@@ -795,17 +796,7 @@ function ExistingRuleNotice({
   }
   if (error) {
     return (
-      <Note
-        severity="warning"
-        title="Could not check existing feed rules"
-        action={
-          <button type="button" className="text-link" onClick={onRetry}>
-            Retry
-          </button>
-        }
-      >
-        <p>{errorMessage(error)}</p>
-      </Note>
+      <ReadErrorNote title="Could not check existing feed rules" error={error} onRetry={onRetry} />
     );
   }
   if (!exists) return null;

@@ -8,7 +8,6 @@ import {
   Plus,
   RefreshCw,
   ScanSearch,
-  X,
 } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { nextOrder, readOrder } from "@/api/order";
@@ -83,6 +82,7 @@ import { useShellOverlay } from "../../console/overlay-context";
 import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { CursorPagination, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListCount, Loading } from "./loading";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
 import { allRulesText, bareNamesText, IncludedFilesNote, NothingForDnsNote } from "./feed-history";
@@ -129,7 +129,8 @@ import {
 } from "./provider-trigger";
 import { asRecord } from "./helpers";
 import { describeQueueActivity } from "./queue-activity";
-import { EntityConflictBanner, LiveDeleteSection, RetryNote } from "./references";
+import { PageReadNote, ReadErrorNote } from "./read-note";
+import { EntityConflictBanner, LiveDeleteSection } from "./references";
 import { shouldSelectLiveRow } from "./resources";
 import { RecordRow, RecordTable } from "./record-table";
 import { mapWriteError } from "./write-feedback";
@@ -879,7 +880,7 @@ function CreateProviderPanel({ go }: Readonly<{ go: Go }>) {
     <>
       {panel}
       {suspended && active && identityQuery.isError && (
-        <RetryNote
+        <ReadErrorNote
           title="Could not verify Core data for the provider draft"
           error={identityQuery.error}
           onRetry={() => void identityQuery.refetch()}
@@ -970,36 +971,21 @@ export function LiveProvidersPage({
 
   return (
     <>
-      {providersQuery.error && (
-        <div className="log-gap" role="alert">
-          <Note severity="critical" title="Could not load feed providers">
-            <p>{errorMessage(providersQuery.error)}</p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={() => void providersQuery.refetch()}>
-                Retry
-              </button>
-            </div>
-          </Note>
-        </div>
+      <PageReadNote query={providersQuery} severity="critical" title="Could not load feed providers" />
+      {!providersQuery.error && (
+        <PageReadNote
+          query={statusesQuery}
+          title={statusesQuery.data ? "Could not refresh provider status" : "Could not load provider status"}
+        />
       )}
-      {statusesQuery.isError && !providersQuery.error && (
-        <div className="log-gap" role="alert">
-          <RetryNote
-            title={statusesQuery.data ? "Could not refresh provider status" : "Could not load provider status"}
-            error={statusesQuery.error}
-            onRetry={() => void statusesQuery.refetch()}
-          />
-        </div>
-      )}
-      <div className="record-tools">
+      <div className="log-tools">
         <ListSearch label="Search providers" value={search} onChange={(e) => onSearchChange(e.target.value)} />
         <Choice
-          small
           label="Filter providers"
           value={stateFilter}
           onChange={(v) => setStateFilter(v as "all" | "enabled" | "disabled" | "review")}
           options={[
-            { value: "all", label: "All" },
+            { value: "all", label: "All providers" },
             { value: "enabled", label: "Enabled" },
             { value: "disabled", label: "Disabled" },
             {
@@ -1324,17 +1310,11 @@ function ProviderOverviewTab({
 
       {statusQuery.isError && (
         <div role="alert">
-          <Note
-            severity="warning"
+          <ReadErrorNote
             title={status ? "Could not refresh provider status" : "Could not load provider status"}
-            action={
-              <button type="button" className="text-link" onClick={check.retryStatus}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(statusQuery.error)}</p>
-          </Note>
+            error={statusQuery.error}
+            onRetry={check.retryStatus}
+          />
         </div>
       )}
 
@@ -1462,7 +1442,7 @@ function ProviderOverviewTab({
       <Section title="Feeds from this provider">
         {feedsQuery.isPending && <Loading>Loading feeds from this provider…</Loading>}
         {feedsQuery.isError && !feedsQuery.data && (
-          <RetryNote title="Could not load feeds" error={feedsQuery.error} onRetry={() => void feedsQuery.refetch()} />
+          <ReadErrorNote title="Could not load feeds" error={feedsQuery.error} inCard onRetry={() => void feedsQuery.refetch()} />
         )}
         {feedsQuery.isSuccess && ownedFeeds.length === 0 && (
           <p className="muted">No feeds created yet. Open the Files tab to browse and add files.</p>
@@ -2084,9 +2064,7 @@ function ProviderSkippedFilesSection({
         </Note>
       )}
       {skippedQuery.error && (
-        <Note severity="warning" title="Could not load skipped files">
-          <p>{errorMessage(skippedQuery.error)}</p>
-        </Note>
+        <ReadErrorNote title="Could not load skipped files" error={skippedQuery.error} inCard={!skippedQuery.data} onRetry={() => void skippedQuery.refetch()} />
       )}
       {skippedQuery.isPending && <Loading>Loading skipped files…</Loading>}
       {items.length > 0 && (
@@ -2712,7 +2690,7 @@ function ProviderFilesTab({
         <Loading layout="text">Loading provider status and file-listing capability…</Loading>
       )}
       {listsFilesCapability === "error" && (
-        <RetryNote
+        <ReadErrorNote
           title="Could not load provider status"
           error={statusError}
           detail="File-listing capability and inclusion pattern availability could not be verified."
@@ -2953,9 +2931,7 @@ function ProviderFilesTab({
         </Note>
       )}
       {listingQuery.error && (
-        <Note severity="warning" title="Could not load provider files">
-          <p>{errorMessage(listingQuery.error)}</p>
-        </Note>
+        <ReadErrorNote title="Could not load provider files" error={listingQuery.error} inCard={!listingQuery.data} onRetry={() => void listingQuery.refetch()} />
       )}
       {batchError && !batchOpen && <Note severity="warning">{batchError}</Note>}
 
@@ -3366,51 +3342,53 @@ function ProviderSettingsForm({
           )
         }
       >
-        <ProviderPresetSection
-          provider={activeProvider}
-          detached={detached}
-          deps={{
-            presetProblem: resolved.preset_problem,
-            secrets: secretsQuery.data ?? [],
-            secretsConfirmed,
-            proxies: proxiesQuery.data ?? [],
-            proxiesConfirmed,
-            stores: storesQuery.data ?? [],
-            storesConfirmed,
-            queues: queuesQuery.data ?? [],
-            queuesConfirmed,
-          }}
-          onDetach={() => updateDraft((d) => ({ ...d, detached: true }))}
-          onKeepPreset={() => updateDraft((d) => ({ ...d, detached: false }))}
-        />
-        <label className="field">
-          <span>Name</span>
-          <input value={name} maxLength={100} onChange={(e) => updateDraft((d) => ({ ...d, name: e.target.value }))} />
-        </label>
-        <Toggle label="Enabled" value={enabled} onChange={(v) => updateDraft((d) => ({ ...d, enabled: v }))} />
-        <ProviderSource
-          provider={activeProvider}
-          draft={draft.source ?? {}}
-          fieldErrors={serverErrors}
-          onOpenNested={setNestedReq}
-          inheritance={{
-            presetId: presetIdOf(activeProvider.preset),
-            storedConfig: asRecord(activeStored.config),
-            inheritedConfig: asRecord(liveInherited.config),
-            provenance: resolved.provenance,
-            detached,
-          }}
-          onChange={(source) => updateDraft((d) => ({ ...d, source }))}
-        />
-        <ProviderTriggerEditor
-          saved={activeProvider.trigger}
-          draft={draft.trigger ?? {}}
-          queues={queuesQuery.data ?? []}
-          onOpenNested={setNestedReq}
-          onChange={(trigger) => updateDraft((d) => ({ ...d, trigger }))}
-          fieldErrors={triggerFieldErrors}
-          canResetToPreset={canResetTriggerToPreset}
-        />
+        <Section title="Provider settings">
+          <ProviderPresetSection
+            provider={activeProvider}
+            detached={detached}
+            deps={{
+              presetProblem: resolved.preset_problem,
+              secrets: secretsQuery.data ?? [],
+              secretsConfirmed,
+              proxies: proxiesQuery.data ?? [],
+              proxiesConfirmed,
+              stores: storesQuery.data ?? [],
+              storesConfirmed,
+              queues: queuesQuery.data ?? [],
+              queuesConfirmed,
+            }}
+            onDetach={() => updateDraft((d) => ({ ...d, detached: true }))}
+            onKeepPreset={() => updateDraft((d) => ({ ...d, detached: false }))}
+          />
+          <label className="field">
+            <span>Name</span>
+            <input value={name} maxLength={100} onChange={(e) => updateDraft((d) => ({ ...d, name: e.target.value }))} />
+          </label>
+          <Toggle label="Enabled" value={enabled} onChange={(v) => updateDraft((d) => ({ ...d, enabled: v }))} />
+          <ProviderSource
+            provider={activeProvider}
+            draft={draft.source ?? {}}
+            fieldErrors={serverErrors}
+            onOpenNested={setNestedReq}
+            inheritance={{
+              presetId: presetIdOf(activeProvider.preset),
+              storedConfig: asRecord(activeStored.config),
+              inheritedConfig: asRecord(liveInherited.config),
+              provenance: resolved.provenance,
+              detached,
+            }}
+            onChange={(source) => updateDraft((d) => ({ ...d, source }))}
+          />
+          <ProviderTriggerEditor
+            saved={activeProvider.trigger}
+            draft={draft.trigger ?? {}}
+            queues={queuesQuery.data ?? []}
+            onOpenNested={setNestedReq}
+            onChange={(trigger) => updateDraft((d) => ({ ...d, trigger }))}
+            fieldErrors={triggerFieldErrors}
+            canResetToPreset={canResetTriggerToPreset}
+          />
+        </Section>
       </InlineEdit>
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </>
@@ -3452,17 +3430,12 @@ function ProviderSettingsTab({
     <>
       {resolvedQuery.isPending && <Loading layout="fields" data-settings-loading="true">Loading provider settings…</Loading>}
       {resolvedQuery.error && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not load provider settings"
-          action={
-            <button type="button" className="text-link" onClick={() => void resolvedQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(resolvedQuery.error)}</p>
-        </Note>
+          error={resolvedQuery.error}
+          inCard={!resolvedQuery.data}
+          onRetry={() => void resolvedQuery.refetch()}
+        />
       )}
       {resolvedQuery.data && (
         <ProviderSettingsForm
@@ -3510,6 +3483,7 @@ export function LiveProviderInspector({
   go: Go;
   dismiss: () => void;
 }>) {
+  const saveName = useRenameEntity("feed-providers", providerId);
   const qc = useQueryClient();
   const providersQuery = useEntities("feed-providers");
   const feedsQuery = useEntities("feeds");
@@ -3623,9 +3597,13 @@ export function LiveProviderInspector({
     if (providersQuery.isError && !provider) {
       return (
         <div className="tab-body">
-          <Note severity="critical" title="Could not load provider">
-            <p>{errorMessage(providersQuery.error)}</p>
-          </Note>
+          <ReadErrorNote
+            severity="critical"
+            title="Could not load provider"
+            error={providersQuery.error}
+            inCard
+            onRetry={() => void providersQuery.refetch()}
+          />
         </div>
       );
     }
@@ -3706,16 +3684,13 @@ export function LiveProviderInspector({
   }
 
   return (
-    <>
-      <div className="panel-head">
-        <strong>{escapeControl(provider?.name || providerId)}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body" data-unsaved={settingsDirty || filesDirty || undefined}>
-        {renderContent()}
-      </div>
-    </>
+    <InspectorShell
+      title={escapeControl(provider?.name || providerId)}
+      rename={provider ? { id: providerId, name: provider.name || providerId, save: saveName } : undefined}
+      unsaved={settingsDirty || filesDirty}
+      dismiss={dismiss}
+    >
+      {renderContent()}
+    </InspectorShell>
   );
 }

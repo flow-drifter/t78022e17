@@ -273,9 +273,10 @@ try {
     assert.equal(await history.isVisible(), false);
     const period = panel.locator("summary").getByText("Last 24 hours", { exact: true });
     const rightGap = () => period.evaluate((el) => el.parentElement.getBoundingClientRect().right - el.getBoundingClientRect().right);
-    assert.ok(Math.abs(await rightGap()) < 1);
+    const gap = await rightGap();
+    assert.ok(gap < 30, "the summary sits beside the arrow at the end of the row");
     await expandSettings("Previous checks");
-    assert.ok(Math.abs(await rightGap()) < 1);
+    assert.equal(await rightGap(), gap);
     // HaGeZi has 120 checks, 41 in the last day including the latest.
     assert.equal(await history.locator("li").count(), 5);
     assert.match(await history.innerText(), /Showing 1–5 of 40 checks/);

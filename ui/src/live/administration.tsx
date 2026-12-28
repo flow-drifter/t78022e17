@@ -34,6 +34,7 @@ import { timestamp } from "../../console/time";
 import { Loading } from "./loading";
 import { OfflineCommand } from "./offline-command";
 import { useLiveSession } from "./provider";
+import { ReadErrorNote } from "./read-note";
 import {
   computePendingRestartSummary,
   recordSavedRestartGuidance,
@@ -206,17 +207,12 @@ function SessionSection() {
   } else if (sessionQuery.isError && !sessionQuery.isFetching) {
     body = (
       <div role="alert">
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not load session details"
-          action={
-            <button type="button" className="text-link" onClick={() => void sessionQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(sessionQuery.error)}</p>
-        </Note>
+          error={sessionQuery.error}
+          inCard
+          onRetry={() => void sessionQuery.refetch()}
+        />
       </div>
     );
   } else {
@@ -704,17 +700,7 @@ function SessionLimitsEditor({
         {sessionLimitDefaults.lifetime} maximum (idle–30d). Changes apply immediately to open sessions.
       </p>
       {refreshError != null && (
-        <Note
-          severity="warning"
-          title="Could not refresh settings"
-          action={
-            <button type="button" className="text-link" onClick={onRetryRefresh}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(refreshError)}</p>
-        </Note>
+        <ReadErrorNote title="Could not refresh settings" error={refreshError} onRetry={onRetryRefresh} />
       )}
       <InlineEdit
         dirty={dirty}
@@ -777,14 +763,13 @@ function SessionLimitsSection() {
           <Clock size={16} />
           Session limits
         </h2>
-        <Note severity="critical" title="Could not load settings">
-          <p>{errorMessage(settingsQuery.error)}</p>
-          <div className="live-banner-actions">
-            <button type="button" className="action secondary" onClick={() => void settingsQuery.refetch()}>
-              Retry
-            </button>
-          </div>
-        </Note>
+        <ReadErrorNote
+          severity="critical"
+          title="Could not load settings"
+          error={settingsQuery.error}
+          inCard
+          onRetry={() => void settingsQuery.refetch()}
+        />
       </section>
     );
   }
@@ -2569,14 +2554,13 @@ function CoreAccessAndPortsSection() {
           <Server size={16} />
           HTTPS, DNS and Core ports
         </h2>
-        <Note severity="critical" title="Could not load Core access settings">
-          <p>{errorMessage(settingsQuery.error)}</p>
-          <div className="live-banner-actions">
-            <button type="button" className="action secondary" onClick={() => void settingsQuery.refetch()}>
-              Retry
-            </button>
-          </div>
-        </Note>
+        <ReadErrorNote
+          severity="critical"
+          title="Could not load Core access settings"
+          error={settingsQuery.error}
+          inCard
+          onRetry={() => void settingsQuery.refetch()}
+        />
       </section>
     );
   }
@@ -2612,14 +2596,13 @@ function IdentitySection({ go }: Readonly<{ go?: Go }>) {
           <FingerprintPattern size={16} />
           Instance identity
         </h2>
-        <Note severity="critical" title="Could not load instance identity">
-          <p>{errorMessage(identityQuery.error)}</p>
-          <div className="live-banner-actions">
-            <button type="button" className="action secondary" onClick={() => void identityQuery.refetch()}>
-              Retry
-            </button>
-          </div>
-        </Note>
+        <ReadErrorNote
+          severity="critical"
+          title="Could not load instance identity"
+          error={identityQuery.error}
+          inCard
+          onRetry={() => void identityQuery.refetch()}
+        />
       </section>
     );
   }
@@ -2633,17 +2616,11 @@ function IdentitySection({ go }: Readonly<{ go?: Go }>) {
         Instance identity
       </h2>
       {identityQuery.error && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not refresh instance identity"
-          action={
-            <button type="button" className="text-link" onClick={() => void identityQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(identityQuery.error)}</p>
-        </Note>
+          error={identityQuery.error}
+          onRetry={() => void identityQuery.refetch()}
+        />
       )}
       {(
         [

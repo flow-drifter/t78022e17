@@ -1,25 +1,73 @@
 import type { ReactNode } from "react";
 import { X } from "lucide-react";
+import { useSaveEntity } from "@/api/queries/entities";
+import type { EntityKind, EntityTypes } from "@/api/entities";
+import { escapeControl } from "@/lib/text";
+import { hasDraft } from "../../console/drafts";
+import { TitleEditor } from "../../console/title-editor";
+import { useLiveSession } from "./provider";
+import { mapWriteError } from "./write-feedback";
+
+export type Rename = Readonly<{ id: string; name: string; save: (name: string) => Promise<unknown> }>;
+
+/** Renames one object. Only the name changes, on whatever Core has saved by then. */
+export function useRenameEntity(kind: EntityKind, id: string): Rename["save"] {
+  const save = useSaveEntity(kind);
+  return (name) => {
+    const named = (current: EntityTypes[EntityKind]) => ({ ...current, name });
+    // `over` works out what is sent; the body only names the entity.
+    return save.mutateAsync({ id, body: { id, name }, over: named });
+  };
+}
+
+function RenameTitle({ title, rename }: Readonly<{ title: string; rename: Rename }>) {
+  const { notify } = useLiveSession();
+  return (
+    <TitleEditor
+      saved={rename.name}
+      refusal={() => (hasDraft() ? "Save or cancel your changes first." : undefined)}
+      rename={async (name) => {
+        if (name === rename.name) return;
+        try {
+          await rename.save(name);
+        } catch (e) {
+          throw new Error(mapWriteError(e).message, { cause: e });
+        }
+        notify(`Renamed to ${escapeControl(name)}`);
+      }}
+    >
+      {title}
+    </TitleEditor>
+  );
+}
 
 // Panels owns the tab strip and scrolling pane. Do not wrap it in another tab body.
 export function InspectorShell({
   title,
+  rename,
+  unsaved,
   dismiss,
   children,
 }: Readonly<{
   title: string;
+  /** Leave it out for an object that has no name of its own to change. */
+  rename?: Rename;
+  /** Marks edits kept outside the forms, so leaving asks first. */
+  unsaved?: boolean;
   dismiss: () => void;
   children: ReactNode;
 }>) {
   return (
     <>
       <div className="panel-head">
-        <strong>{title}</strong>
+        {rename ? <RenameTitle key={rename.id} title={title} rename={rename} /> : <strong>{title}</strong>}
         <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
           <X />
         </button>
       </div>
-      <div className="panel-body">{children}</div>
+      <div className="panel-body" data-unsaved={unsaved || undefined}>
+        {children}
+      </div>
     </>
   );
 }

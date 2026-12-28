@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { Download } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useFeedPresets, useInstallFeedPreset } from "@/api/queries/lists";
@@ -13,7 +13,7 @@ import type {
 } from "@/api/types";
 import { secretRefs } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
-import { Choice, Note, PanelAction, State } from "../../console/primitives";
+import { FactList, ListSearch, Note, PanelAction, Tag } from "../../console/primitives";
 import { type Go } from "../../console/routes";
 import { Loading } from "./loading";
 import { secretPresence } from "./references";
@@ -54,11 +54,52 @@ function pendingSummary(pending: Pending): { severity: "warning" | undefined; ti
   };
 }
 
-function presetOptionLabel(preset: PresetView): string {
-  const title = escapeControl(preset.title);
-  if (!preset.installed) return title;
-  if (preset.pending) return `${title} (installed · pending)`;
-  return `${title} (installed)`;
+function PresetOption({
+  preset,
+  selected,
+  onSelect,
+}: Readonly<{ preset: PresetView; selected: boolean; onSelect: () => void }>) {
+  const id = useId();
+  return (
+    <div className="preset-option" data-selected={selected || undefined}>
+      <label>
+        <input
+          type="radio"
+          name="feed-preset"
+          aria-labelledby={`${id}-title`}
+          aria-describedby={`${id}-text`}
+          checked={selected}
+          onChange={onSelect}
+        />
+        <span>
+          <strong id={`${id}-title`}>{escapeControl(preset.title)}</strong>
+          <small id={`${id}-text`}>{escapeControl(preset.description)}</small>
+        </span>
+        {preset.pending && <Tag tone="amber">Pending</Tag>}
+        {preset.installed && !preset.pending && <Tag tone="green">Installed</Tag>}
+      </label>
+      {selected && (
+        <div>
+          <FactList
+            rows={[
+              { label: "Creates", value: preset.provider ? "Feed provider" : "Manual feed" },
+              ...(preset.bundle ? [{ label: "Adds feeds to", value: escapeControl(preset.bundle) }] : []),
+            ]}
+          />
+          {preset.installed && (
+            <p>
+              Restore puts back deleted feeds and file selections. It leaves your other settings as they are.
+            </p>
+          )}
+          {preset.pending && <PendingAttachmentNote pending={preset.pending} />}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function presetMatches(preset: PresetView, needle: string): boolean {
+  return `${preset.title} ${preset.description}`.toLowerCase().includes(needle);
 }
 
 function PendingAttachmentDetails({ pending }: Readonly<{ pending: Pending }>) {
@@ -169,8 +210,11 @@ export function InstallPresetPanel({
   const presetsQuery = useFeedPresets();
   const installPreset = useInstallFeedPreset();
   const [selectedId, setSelectedId] = useState("");
+  const [search, setSearch] = useState("");
 
   const presets = presetsQuery.data ?? [];
+  const needle = search.trim().toLowerCase();
+  const shown = presets.filter((p) => presetMatches(p, needle));
   const chosen = presets.find((p) => p.id === selectedId);
   const restoring = Boolean(chosen?.installed);
 
@@ -191,42 +235,29 @@ export function InstallPresetPanel({
       title="Install feed preset"
       submit={restoring ? "Restore preset" : "Install preset"}
       submitDisabled={!chosen || installPreset.isPending}
-      onOpen={() => setSelectedId("")}
+      onOpen={() => {
+        setSelectedId("");
+        setSearch("");
+      }}
       apply={handleInstall}
     >
       {presetsQuery.isPending && <Loading>Loading presets…</Loading>}
       {presetsQuery.error && <Note severity="warning">{errorMessage(presetsQuery.error)}</Note>}
-      <div className="field">
-        <span>Preset</span>
-        <Choice
-          label="Preset"
-          value={selectedId}
-          inherited="Choose a preset…"
-          options={presets.map((p) => ({
-            value: p.id,
-            label: presetOptionLabel(p),
-          }))}
-          onChange={setSelectedId}
-        />
-      </div>
-      {chosen && (
+      {presetsQuery.data && (
         <>
-          <p>{escapeControl(chosen.description)}</p>
-          <p className="under">
-            <State tone={chosen.provider ? "blue" : "gray"}>
-              {chosen.provider ? "Provider preset" : "Manual feed preset"}
-            </State>
-            {chosen.bundle && <> · Target bundle: {escapeControl(chosen.bundle)}</>}
-          </p>
-          {chosen.installed && (
-            <Note title="Preset already installed">
-              <p>
-                Restoring this preset re-adds deleted preset feeds or removed file selections without overwriting
-                unrelated settings.
-              </p>
-            </Note>
-          )}
-          {chosen.pending && <PendingAttachmentNote pending={chosen.pending} />}
+          <ListSearch label="Search presets" value={search} onChange={(e) => setSearch(e.target.value)} />
+          {[
+            { title: "Available", items: shown.filter((p) => !p.installed) },
+            { title: "Installed", items: shown.filter((p) => p.installed) },
+          ].map(({ title, items }) => items.length > 0 && (
+            <fieldset key={title} className="preset-list" aria-label={title}>
+              <h3>{title}</h3>
+              {items.map((p) => (
+                <PresetOption key={p.id} preset={p} selected={p.id === selectedId} onSelect={() => setSelectedId(p.id)} />
+              ))}
+            </fieldset>
+          ))}
+          {shown.length === 0 && <p>No presets match this search.</p>}
         </>
       )}
     </PanelAction>

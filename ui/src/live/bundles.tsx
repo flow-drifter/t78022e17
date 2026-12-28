@@ -58,6 +58,7 @@ import {
 import { bundlePurpose, fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListCount, Loading } from "./loading";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
 import {
@@ -78,6 +79,7 @@ import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
 import { formatConflictMessage, isIntentChangedError } from "./intent-conflict";
 import { availableFeedRuleTypes, effectiveMemberRuleTypes } from "./permanent-rule";
 import { useLiveSession } from "./provider";
+import { PageReadNote, ReadErrorNote } from "./read-note";
 import { EntityConflictBanner, LiveDeleteSection } from "./references";
 import { shouldSelectLiveRow } from "./resources";
 import { LiveBundleSafetySection } from "./safety";
@@ -397,41 +399,16 @@ export function LiveBundlesPage({
 
   return (
     <>
-      {bundlesQuery.error && (
-        <div className="log-gap" role="alert">
-          <Note severity="critical" title="Could not load bundles">
-            <p>{errorMessage(bundlesQuery.error)}</p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={() => void bundlesQuery.refetch()}>
-                Retry
-              </button>
-            </div>
-          </Note>
-        </div>
+      <PageReadNote query={bundlesQuery} severity="critical" title="Could not load bundles" />
+      {!bundlesQuery.error && (
+        <PageReadNote
+          query={statusesQuery}
+          title={statusesQuery.data ? "Could not refresh bundle statuses — showing last loaded values" : "Could not load bundle statuses"}
+        />
       )}
-      {statusesQuery.error && (
-        <div className="log-gap" role="alert">
-          <Note
-            severity="warning"
-            title={
-              statusesQuery.data
-                ? "Could not refresh bundle statuses — showing last loaded values"
-                : "Could not load bundle statuses"
-            }
-            action={
-              <button type="button" className="text-link" onClick={() => void statusesQuery.refetch()}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(statusesQuery.error)}</p>
-          </Note>
-        </div>
-      )}
-      <div className="record-tools">
+      <div className="log-tools">
         <ListSearch label="Search bundles" value={search} onChange={(e) => onSearchChange(e.target.value)} />
         <Choice
-          small
           label="Filter by purpose"
           value={purposeFilter}
           onChange={setPurposeFilter}
@@ -677,17 +654,12 @@ function BundleVersionsPanel({
       )}
       {versionsQuery.isPending && versions.length === 0 && <Loading>Loading build history…</Loading>}
       {versionsQuery.error && versions.length === 0 && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not load build history"
-          action={
-            <button type="button" className="text-link" onClick={() => void versionsQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(versionsQuery.error)}</p>
-        </Note>
+          error={versionsQuery.error}
+          inCard
+          onRetry={() => void versionsQuery.refetch()}
+        />
       )}
       {!versionsQuery.isPending && !versionsQuery.error && versions.length === 0 && (
         <p className="muted">{emptyVersionsText(purpose, hasEdgeVersions)}</p>
@@ -725,25 +697,15 @@ function BundleVersionsPanel({
             </ol>
           </div>
           {versionsQuery.error && (
-            <Note
-              severity="warning"
+            <ReadErrorNote
               title="Could not load more build history"
-              action={
-                <button
-                  type="button"
-                  className="text-link"
-                  disabled={versionsQuery.isFetching}
-                  onClick={() => {
-                    if (versionsQuery.isFetchNextPageError) void versionsQuery.fetchNextPage();
-                    else void versionsQuery.refetch();
-                  }}
-                >
-                  Retry
-                </button>
-              }
-            >
-              <p>{errorMessage(versionsQuery.error)}</p>
-            </Note>
+              error={versionsQuery.error}
+              retrying={versionsQuery.isFetching}
+              onRetry={() => {
+                if (versionsQuery.isFetchNextPageError) void versionsQuery.fetchNextPage();
+                else void versionsQuery.refetch();
+              }}
+            />
           )}
           {versionsQuery.hasNextPage && (
             <div className="live-banner-actions">
@@ -889,7 +851,8 @@ function BundleMemberRow({
         </small>
       )}
       {supportsMemoryCap && (
-        <div className="field">
+        <div className="row">
+          <small>Storage</small>
           <Choice
             small
             label={`${name}: storage tier`}
@@ -1122,17 +1085,13 @@ function BundleSettingsPanel({
   let memberFeedsContent: ReactNode;
   if (feedsError != null) {
     memberFeedsContent = (
-      <Note
-        severity="warning"
+      <ReadErrorNote
         title="Could not load feeds"
-        action={
-          <button type="button" className="text-link" onClick={onRetryFeeds}>
-            Retry
-          </button>
-        }
-      >
-        <p>{errorMessage(feedsError)}. Retry loading feeds before changing bundle membership.</p>
-      </Note>
+        error={feedsError}
+        detail="Retry loading feeds before changing bundle membership."
+        inCard
+        onRetry={onRetryFeeds}
+      />
     );
   } else if (feedsPending) {
     memberFeedsContent = <Loading layout="fields" data-settings-loading="true">Loading member feeds…</Loading>;
@@ -1325,7 +1284,6 @@ function buildBundleDetailRows(
 ): FactRow[] {
   const rows: FactRow[] = [
     { label: "ID", value: escapeControl(bundle.id) },
-    { label: "Feeds", value: fmt(bundle.feeds?.length ?? 0) },
     { label: "Version", value: formatBundleVersionLabel(bundle.purpose, effectiveStatus?.head) },
     { label: "Last built", value: effectiveStatus?.built_at ? relativeTime(effectiveStatus.built_at) : "—" },
   ];
@@ -1337,12 +1295,6 @@ function buildBundleDetailRows(
   }
   if (isBlock && storage) {
     rows.push({ label: "Storage breakdown", value: formatStorageLine(storage) });
-  }
-  if (isBlock) {
-    rows.push({
-      label: "Memory cap",
-      value: bundle.hot_max_mib != null ? `${fmt(bundle.hot_max_mib)} MiB` : "No cap",
-    });
   }
   if (bundle.revision) {
     rows.push({ label: "Revision", value: escapeControl(bundle.revision.slice(0, 16)) });
@@ -1459,17 +1411,11 @@ function BundleOverviewTab({
       )}
 
       {detailError != null && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title={detail ? "Could not refresh live bundle status" : "Could not load live bundle status"}
-          action={
-            <button type="button" className="text-link" onClick={() => void build.detailQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(detailError)}</p>
-        </Note>
+          error={detailError}
+          onRetry={() => void build.detailQuery.refetch()}
+        />
       )}
 
       {build.error && (
@@ -1646,6 +1592,7 @@ export function LiveBundleInspector({
   go: Go;
   dismiss: () => void;
 }>) {
+  const saveName = useRenameEntity("bundles", bundleId);
   const bundlesQuery = useEntities("bundles");
   const feedsQuery = useEntities("feeds");
   const formatsQuery = useFeedFormats();
@@ -1663,14 +1610,13 @@ export function LiveBundleInspector({
     if (bundlesQuery.isError && !bundle) {
       return (
         <div className="tab-body">
-          <Note severity="critical" title="Could not load bundle">
-            <p>{errorMessage(bundlesQuery.error)}</p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={() => void bundlesQuery.refetch()}>
-                Retry
-              </button>
-            </div>
-          </Note>
+          <ReadErrorNote
+            severity="critical"
+            title="Could not load bundle"
+            error={bundlesQuery.error}
+            inCard
+            onRetry={() => void bundlesQuery.refetch()}
+          />
         </div>
       );
     }
@@ -1727,14 +1673,12 @@ export function LiveBundleInspector({
   }
 
   return (
-    <>
-      <div className="panel-head">
-        <strong>{escapeControl(bundle?.name || bundleId)}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">{renderContent()}</div>
-    </>
+    <InspectorShell
+      title={escapeControl(bundle?.name || bundleId)}
+      rename={bundle ? { id: bundleId, name: bundle.name || bundleId, save: saveName } : undefined}
+      dismiss={dismiss}
+    >
+      {renderContent()}
+    </InspectorShell>
   );
 }

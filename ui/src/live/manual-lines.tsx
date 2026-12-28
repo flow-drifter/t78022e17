@@ -22,6 +22,7 @@ import {
   type TrackedManualSave,
 } from "./manual-file";
 import { useLiveSession } from "./provider";
+import { ReadErrorNote } from "./read-note";
 import { RecordRow, RecordTable } from "./record-table";
 import { mapWriteError } from "./write-feedback";
 
@@ -281,33 +282,20 @@ export function ManualFileEditorPanel({
     >
       {(session.loadingOpen || session.fileQuery.isFetching) && !session.loaded && <Loading layout="text">Loading file…</Loading>}
       {!session.loadingOpen && session.initialLoadError && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not load file"
-          action={
-            <button type="button" className="text-link" onClick={session.retryLoad}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(session.initialLoadError)}</p>
-        </Note>
+          error={session.initialLoadError}
+          inCard
+          onRetry={session.retryLoad}
+        />
       )}
       {!session.loadingOpen && session.backgroundLoadError && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not refresh file"
-          action={
-            <button type="button" className="text-link" onClick={session.retryLoad}>
-              Retry
-            </button>
-          }
-        >
-          <p>
-            {errorMessage(session.backgroundLoadError)}. Your draft is preserved and can still be saved against the
-            loaded version.
-          </p>
-        </Note>
+          error={session.backgroundLoadError}
+          detail="Your draft is preserved and can still be saved against the loaded version."
+          onRetry={session.retryLoad}
+        />
       )}
       {session.externallyChanged && (
         <FileChangeWarning
@@ -446,7 +434,7 @@ function ManualLineRow({
         <code>{escapeControl(row.text)}</code>
       )}
       <div className="line-tools">
-        <State tone={row.comment ? "muted" : "blue"}>{row.comment ? "Comment" : "Rule"}</State>
+        <State tone="muted">{row.comment ? "Comment" : "Rule"}</State>
         <button
           type="button"
           className="text-link"
@@ -647,17 +635,7 @@ export function ManualLinesEditor({
   }
   if (session.initialLoadError) {
     return (
-      <Note
-        severity="warning"
-        title="Could not load file"
-        action={
-          <button type="button" className="text-link" onClick={session.retryLoad}>
-            Retry
-          </button>
-        }
-      >
-        <p>{errorMessage(session.initialLoadError)}</p>
-      </Note>
+      <ReadErrorNote title="Could not load file" error={session.initialLoadError} inCard onRetry={session.retryLoad} />
     );
   }
   if (tooLarge) {
@@ -679,20 +657,12 @@ export function ManualLinesEditor({
       onChange={() => setUnapplied(null)}
     >
       {session.backgroundLoadError && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not refresh file"
-          action={
-            <button type="button" className="text-link" onClick={session.retryLoad}>
-              Retry
-            </button>
-          }
-        >
-          <p>
-            {errorMessage(session.backgroundLoadError)}. Your unsaved line edits are preserved and can still be saved
-            against the loaded version.
-          </p>
-        </Note>
+          error={session.backgroundLoadError}
+          detail="Your unsaved line edits are preserved and can still be saved against the loaded version."
+          onRetry={session.retryLoad}
+        />
       )}
       {session.externallyChanged && (
         <FileChangeWarning

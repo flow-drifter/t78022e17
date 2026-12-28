@@ -63,15 +63,14 @@ export function alertDetailString(alert: Alert, key: string): string | undefined
 
 function refRowMeta(item: RefItem): ReactNode {
   const kind = refKindLabel(item.kind);
-  const role = item.field ? `${kind} · ${item.field}` : kind;
   if (!item.exists) {
     return (
       <State tone="red">
-        <AlertTriangle size={12} aria-hidden /> Missing ({role})
+        <AlertTriangle size={12} aria-hidden /> Missing ({kind})
       </State>
     );
   }
-  return role;
+  return kind;
 }
 
 function RefList({
@@ -87,7 +86,9 @@ function RefList({
   go: Go;
   notice?: ReactNode;
 }>) {
-  const references = useListPage(items, "references");
+  // An object can refer to another from several fields. It gets one row.
+  const unique = [...new Map(items.map((item) => [`${item.kind}:${item.id}`, item])).values()];
+  const references = useListPage(unique, "references");
   return (
     <Section title={title}>
       {notice}
@@ -98,7 +99,7 @@ function RefList({
           const page = KIND_PAGE[item.kind];
           const Icon = icons[page];
           const label = escapeControl(item.name || item.id);
-          const key = `${item.kind}:${item.id}:${item.field}:${item.role}`;
+          const key = `${item.kind}:${item.id}`;
           if (!item.exists) {
             return (
               <div
@@ -135,42 +136,49 @@ export function LiveReferences({
   kind,
   id,
   go,
+  showUsedBy = true,
   showUses = true,
   emptyUsedBy = "Not referenced by any saved resource.",
 }: Readonly<{
   kind: RefEntityKind;
   id: string;
   go: Go;
+  showUsedBy?: boolean;
   showUses?: boolean;
   emptyUsedBy?: string;
 }>) {
   const query = useReferences(kind, id);
   if (query.isPending) {
     return (
-      <Section title="Used by">
+      <Section title={showUsedBy ? "Used by" : "Uses"}>
         <p>Checking references…</p>
       </Section>
     );
   }
   if (query.isError && !query.data) {
     return (
-      <Section title="Used by">
-        <Note
-          severity="warning"
+      <Section title={showUsedBy ? "Used by" : "Uses"}>
+        <ReadErrorNote
           title="Could not check references"
-          action={
-            <button type="button" className="text-link" onClick={() => void query.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(query.error)}</p>
-        </Note>
+          error={query.error} inCard
+          onRetry={() => void query.refetch()}
+        />
       </Section>
     );
   }
   const refs = query.data;
   const missingUses = refs.uses.filter((u) => !u.exists);
+  // A failed refetch keeps the last list; say it may be stale and offer Retry, since pages
+  // without a Delete section have no other way to retry.
+  const staleNotice = query.isError && (
+    <ReadErrorNote
+      title="Showing last loaded references"
+      prefix="Could not refresh references: "
+      error={query.error}
+      retrying={query.isFetching}
+      onRetry={() => void query.refetch()}
+    />
+  );
   return (
     <>
       {missingUses.length > 0 && (
@@ -182,27 +190,17 @@ export function LiveReferences({
           </p>
         </Note>
       )}
-      <RefList
-        title="Used by"
-        items={refs.used_by}
-        emptyText={emptyUsedBy}
-        go={go}
-        notice={
-          // A failed refetch keeps the last list; say it may be stale and offer Retry, since pages
-          // without a Delete section have no other way to retry.
-          query.isError && (
-            <ReadErrorNote
-              title="Showing last loaded references"
-              prefix="Could not refresh references: "
-              error={query.error}
-              retrying={query.isFetching}
-              onRetry={() => void query.refetch()}
-            />
-          )
-        }
-      />
-      {showUses && refs.uses.length > 0 && (
-        <RefList title="Uses" items={refs.uses} emptyText="No dependencies." go={go} />
+      {showUsedBy && (
+        <RefList title="Used by" items={refs.used_by} emptyText={emptyUsedBy} go={go} notice={staleNotice} />
+      )}
+      {showUses && (refs.uses.length > 0 || (!showUsedBy && query.isError)) && (
+        <RefList
+          title="Uses"
+          items={refs.uses}
+          emptyText="No dependencies."
+          go={go}
+          notice={showUsedBy ? undefined : staleNotice}
+        />
       )}
     </>
   );
@@ -410,14 +408,7 @@ export function InspectorErrorState({
   onRetry: () => void;
 }>) {
   return (
-    <Note severity="critical" title={title}>
-      <p>{errorMessage(error)}</p>
-      <div className="live-banner-actions">
-        <button type="button" className="action secondary" onClick={onRetry}>
-          Retry
-        </button>
-      </div>
-    </Note>
+    <ReadErrorNote severity="critical" title={title} error={error} inCard onRetry={onRetry} />
   );
 }
 
@@ -605,35 +596,4 @@ export function coreProxyProblem(
     return `Saved proxy no longer exists. Choose a Core-reachable proxy or ${directLabel}.`;
   }
   return null;
-}
-
-export function RetryNote({
-  title,
-  error,
-  detail,
-  severity = "warning",
-  onRetry,
-}: Readonly<{
-  title: string;
-  error: unknown;
-  detail?: string;
-  severity?: "warning" | "critical";
-  onRetry: () => void;
-}>) {
-  return (
-    <Note
-      severity={severity}
-      title={title}
-      action={
-        <button type="button" className="text-link" onClick={onRetry}>
-          Retry
-        </button>
-      }
-    >
-      <p>
-        {errorMessage(error)}
-        {detail ? ` ${detail}` : ""}
-      </p>
-    </Note>
-  );
 }

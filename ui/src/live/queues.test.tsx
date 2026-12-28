@@ -483,8 +483,9 @@ describe("live SQS queue polling status (#1089)", () => {
     await waitFor(() => {
       expect(within(activity).getByText("Could not refresh queue activity")).toBeInTheDocument();
     });
-    expect(within(activity).getByText("Core status backend temporarily busy")).toBeInTheDocument();
-    expect(within(activity).getByText("Showing the last read status.")).toBeInTheDocument();
+    expect(
+      within(activity).getByText("Core status backend temporarily busy. Showing the last read status."),
+    ).toBeInTheDocument();
     expect(screen.getByText("Refresh failed", { selector: ".state" })).toHaveClass("amber");
     expect(factValue(activity, "Received")).toHaveTextContent("7");
   });
@@ -620,10 +621,7 @@ describe("SQS list parity, subscriber check separation, and WS alert refresh (#1
       expect(screen.queryByText("Could not load SQS alerts")).toBeNull();
     });
 
-    // Inspector shows proxy display name (not raw ID) and separate subscriber check outcomes.
-    const detailsSection = screen.getByRole("heading", { level: 3, name: "Queue details" }).closest("section");
-    expect(detailsSection).not.toBeNull();
-    expect(factValue(detailsSection as HTMLElement, "Proxy")).toHaveTextContent("Core Egress Proxy");
+    // Inspector shows separate subscriber check outcomes.
 
     const subsList = screen.getByRole("list", { name: "Subscribed providers" });
     const items = within(subsList).getAllByRole("listitem");

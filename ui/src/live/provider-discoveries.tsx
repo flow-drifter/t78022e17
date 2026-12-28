@@ -5,7 +5,7 @@ import type {
   ReviewAction,
   ReviewResult,
 } from "@/api/types";
-import { ApiError, errorMessage } from "@/api/errors";
+import { ApiError } from "@/api/errors";
 import { useReviewProviderDiscoveries } from "@/api/queries/lists";
 import { escapeControl } from "@/lib/text";
 import { Choice, Note, Section, State } from "../../console/primitives";
@@ -14,6 +14,7 @@ import { relativeTime } from "../../console/time";
 import { Loading } from "./loading";
 import { bundleAcceptsFormat } from "./download-url";
 import { useLiveSession } from "./provider";
+import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
 
 export type DiscoveryReviewChoice = "keep" | "add_to_bundle" | "disable" | "delete";
@@ -207,17 +208,7 @@ export function ProviderDiscoveryReviewSection({
   return (
     <Section title={`Discovered feeds awaiting review (${fmt(pending.length)})`}>
       {error ? (
-        <Note
-          severity="warning"
-          title="Could not load pending discoveries"
-          action={
-            <button type="button" className="text-link" onClick={onRetry}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(error)}</p>
-        </Note>
+        <ReadErrorNote title="Could not load pending discoveries" error={error} inCard={pending.length === 0} onRetry={onRetry} />
       ) : null}
       {loading && <Loading>Loading discovered feeds…</Loading>}
       {!loading && !error && pending.length === 0 && (

@@ -1094,7 +1094,9 @@ describe("nested dependency creation isolates child forms from parent forms", ()
 
     // Admin can inspect selected gateways and switch back to All gateways.
     await chooseOption("Gateway access", "Selected gateways", proxyDialog);
-    expect(await within(proxyDialog).findByLabelText("Office gateway")).toBeInTheDocument();
+    fireEvent.click(await within(proxyDialog).findByRole("combobox", { name: "Gateways" }));
+    expect(await screen.findByRole("option", { name: "Office gateway" })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
     await chooseOption("Gateway access", "All gateways", proxyDialog);
 
     // Switch to mTLS tunnel and submit empty to verify structured client validation beside each field.
@@ -1334,22 +1336,26 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     ]);
 
     renderLive("/proxies/px-sel/settings");
-    // While /edges fails, show warning with Retry and keep both selected edges visible as unavailable checkboxes.
+    // While /edges fails, show warning with Retry and keep both selected edges visible as unavailable.
     expect(await screen.findByText("Could not load gateways")).toBeInTheDocument();
-    expect(screen.getByLabelText<HTMLInputElement>("gw-live (unavailable)").checked).toBe(true);
-    expect(screen.getByLabelText<HTMLInputElement>("gw-gone (unavailable)").checked).toBe(true);
+    const gateways = screen.getByRole("combobox", { name: "Gateways" });
+    expect(gateways).toHaveTextContent("gw-live (unavailable)");
+    expect(gateways).toHaveTextContent("gw-gone (unavailable)");
 
     // Retry loading gateways -> gw-live resolves to Live Gateway, gw-gone stays visible as (missing).
     edgesFail = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(await screen.findByLabelText<HTMLInputElement>("Live Gateway")).toBeChecked();
+    await waitFor(() => expect(gateways).toHaveTextContent("Live Gateway"));
     expect(screen.queryByText("Could not load gateways")).not.toBeInTheDocument();
-    const missingCheckbox = screen.getByLabelText<HTMLInputElement>("gw-gone (missing)");
-    expect(missingCheckbox.checked).toBe(true);
 
-    // Uncheck missing gateway and save -> PUT drops gw-gone and surfaces persistent save warning banner.
-    fireEvent.click(missingCheckbox);
-    expect(screen.queryByLabelText("gw-gone (missing)")).not.toBeInTheDocument();
+    // Deselect missing gateway and save -> PUT drops gw-gone and surfaces persistent save warning banner.
+    fireEvent.click(gateways);
+    const missingGateway = await screen.findByRole("option", { name: "gw-gone (missing)" });
+    expect(missingGateway).toHaveAttribute("aria-selected", "true");
+    fireEvent.click(missingGateway);
+    expect(screen.queryByRole("option", { name: "gw-gone (missing)" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(gateways).toHaveTextContent(/^Live Gateway$/);
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
 
     expect(await screen.findByText(/^Proxy ".*" saved with a warning$/)).toBeInTheDocument();

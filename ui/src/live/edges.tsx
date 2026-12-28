@@ -151,7 +151,7 @@ import { cleanupOwnershipKind, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
 import { shouldSelectLiveRow } from "./helpers";
 import { ClientsLeftOutNote } from "./clients-left-out";
-import { ReadErrorNote } from "./read-note";
+import { NoteRetry, PageReadNote, ReadErrorNote } from "./read-note";
 import { isSelectableSecret, LiveReferences, secretDisplayName } from "./references";
 import {
   decodeUnifiDeviceId,
@@ -416,52 +416,26 @@ export function LiveUnifiPage({
         </a>
       </div>
 
-      {pendingQuery.error && (
-        <div className="log-gap">
-          <ReadErrorNote
-            title={
-              pendingQuery.data !== undefined
-                ? "Showing last loaded pending gateway keys"
-                : "Could not load pending gateway keys"
-            }
-            prefix={pendingQuery.data !== undefined ? "Could not refresh pending gateway keys: " : ""}
-            error={pendingQuery.error}
-            retrying={pendingQuery.isFetching}
-            onRetry={() => void pendingQuery.refetch()}
-          />
-        </div>
-      )}
+      <PageReadNote
+        query={pendingQuery}
+        title={pendingQuery.data !== undefined ? "Showing last loaded pending gateway keys" : "Could not load pending gateway keys"}
+        prefix={pendingQuery.data !== undefined ? "Could not refresh pending gateway keys: " : ""}
+      />
 
       <PendingKeysBanner pending={pending} onOpenNew={() => go("unifi", CREATE_ID)} />
 
-      {edgesQuery.error && (
-        <div className="log-gap">
-          <ReadErrorNote
-            severity={edgesQuery.data !== undefined ? "warning" : "critical"}
-            title={edgesQuery.data !== undefined ? "Showing last loaded gateways" : "Could not load gateways"}
-            prefix={edgesQuery.data !== undefined ? "Could not refresh gateways: " : ""}
-            error={edgesQuery.error}
-            retrying={edgesQuery.isFetching}
-            onRetry={() => void edgesQuery.refetch()}
-          />
-        </div>
-      )}
+      <PageReadNote
+        query={edgesQuery}
+        severity={edgesQuery.data !== undefined ? "warning" : "critical"}
+        title={edgesQuery.data !== undefined ? "Showing last loaded gateways" : "Could not load gateways"}
+        prefix={edgesQuery.data !== undefined ? "Could not refresh gateways: " : ""}
+      />
 
-      {devicesQuery.error && (
-        <div className="log-gap">
-          <ReadErrorNote
-            title={
-              devicesQuery.data !== undefined
-                ? "Showing last loaded UniFi devices"
-                : "Could not load UniFi devices"
-            }
-            prefix={devicesQuery.data !== undefined ? "Could not refresh UniFi devices: " : ""}
-            error={devicesQuery.error}
-            retrying={devicesQuery.isFetching}
-            onRetry={() => void devicesQuery.refetch()}
-          />
-        </div>
-      )}
+      <PageReadNote
+        query={devicesQuery}
+        title={devicesQuery.data !== undefined ? "Showing last loaded UniFi devices" : "Could not load UniFi devices"}
+        prefix={devicesQuery.data !== undefined ? "Could not refresh UniFi devices: " : ""}
+      />
 
       <div className="grid-scroll">
         <table aria-label="UniFi Devices" className="grid unifi">
@@ -746,162 +720,154 @@ function NewEdgeInspector({ go, dismiss }: Readonly<{ go: Go; dismiss: () => voi
     pendingQuery.isPending || Boolean(pendingQuery.error) || pending.length > 0 || Boolean(expiredNotice);
 
   return (
-    <>
-      <div className="panel-head">
-        <strong>New gateway</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">
-        <div className="tab-body">
-          <CoreEnrolmentSection title="Connect gateways to Core" go={go} />
-          <Note title="Before you add a gateway">
-            <p>{NEW_GATEWAY_NOTE}</p>
-          </Note>
-          {showPendingSection && (
-            <Section title="Pending keys">
-              {expiredNotice && (
-                <div role="alert">
-                  <Note
-                    severity="warning"
-                    title="Pending key no longer available"
-                    action={
-                      <button type="button" className="text-link" onClick={() => setExpiredNotice(null)}>
-                        Dismiss
-                      </button>
-                    }
-                  >
-                    <p>{expiredNotice}</p>
-                  </Note>
-                </div>
-              )}
-              {pendingQuery.error && (
-                <ReadErrorNote
-                  title={
-                    pendingQuery.data !== undefined
-                      ? "Showing last loaded pending gateway keys"
-                      : "Could not load pending gateway keys"
+    <InspectorShell title="New gateway" dismiss={dismiss}>
+      <div className="tab-body">
+        <CoreEnrolmentSection title="Connect gateways to Core" go={go} />
+        <Note title="Before you add a gateway">
+          <p>{NEW_GATEWAY_NOTE}</p>
+        </Note>
+        {showPendingSection && (
+          <Section title="Pending keys">
+            {expiredNotice && (
+              <div role="alert">
+                <Note
+                  severity="warning"
+                  title="Pending key no longer available"
+                  action={
+                    <button type="button" className="text-link" onClick={() => setExpiredNotice(null)}>
+                      Dismiss
+                    </button>
                   }
-                  prefix={pendingQuery.data !== undefined ? "Could not refresh pending gateway keys: " : ""}
-                  error={pendingQuery.error}
-                  retrying={pendingQuery.isFetching}
-                  onRetry={() => void pendingQuery.refetch()}
-                />
-              )}
-              {pendingQuery.isPending && (
-                <Loading layout="text">Checking for pending gateway keys…</Loading>
-              )}
-              {pending.length > 0 && (
-                <>
-                  <p>
-                    Verify each key fingerprint against <code>/data/picket/bin/current/picket-edge key</code> on the gateway
-                    before approving.
-                  </p>
-                  {pending.map((item) => (
-                    <PendingKeyRow
-                      key={item.key_path}
-                      item={item}
-                      onApproved={(id) => {
-                        setExpiredNotice(null);
-                        notify("Gateway approved");
-                        if (id) go("unifi", id);
-                        else go("unifi");
-                      }}
-                      onDismissed={() => {
-                        setExpiredNotice(null);
-                        notify("Pending key dismissed");
-                      }}
-                      onExpired={(fp, detail) =>
-                        setExpiredNotice(
-                          `Key ${escapeControl(fp)} expired or was already handled before this action completed (${detail}).`,
-                        )
-                      }
-                    />
-                  ))}
-                </>
-              )}
-            </Section>
-          )}
-
-          <Section title="Register by fingerprint">
-            <p>
-              Check the fingerprint against <code>/data/picket/bin/current/picket-edge key</code> on the gateway. Untouched
-              settings inherit Picket defaults.
-            </p>
-            <InlineEdit
-              dirty={Boolean(name || key || ackWaitOverride !== null)}
-              cancel={() => {
-                setName("");
-                setKey("");
-                setAckWaitOverride(null);
-                setFieldErrors({});
-                dismiss();
-              }}
-              apply={handleCreate}
-              submit="Register gateway"
-            >
-              <label className="field">
-                Name
-                <SettingInput
-                  aria-label="Gateway name"
-                  value={name}
-                  placeholder="Home gateway"
-                  onChange={(e) => setName(e.target.value)}
-                />
-                {fieldErrors.name && <span className="field-error">{fieldErrors.name}</span>}
-              </label>
-              <label className="field">
-                Key fingerprint
-                <SettingInput
-                  aria-label="Key fingerprint"
-                  value={key}
-                  placeholder="SHA256:…"
-                  onChange={(e) => setKey(e.target.value)}
-                />
-                {fieldErrors.key && <span className="field-error">{fieldErrors.key}</span>}
-              </label>
-              <InheritedField
-                inline
-                label="Firewall acknowledgement wait (ms)"
-                help="How long an answer waits for the firewall to confirm access to its addresses. After that it is sent anyway, unless its network is set to confirm before answering: then the device gets an error."
-                source="Picket default"
-                baseline={inheritedAckWaitText || "Core default"}
-                reset={
-                  ackWaitOverride !== null
-                    ? () => {
-                        setAckWaitOverride(null);
-                        setFieldErrors((prev) => {
-                          const { "firewall.ack_wait_ms": _removed, ...rest } = prev;
-                          return rest;
-                        });
-                      }
-                    : undefined
+                >
+                  <p>{expiredNotice}</p>
+                </Note>
+              </div>
+            )}
+            {pendingQuery.error && (
+              <ReadErrorNote
+                title={
+                  pendingQuery.data !== undefined
+                    ? "Showing last loaded pending gateway keys"
+                    : "Could not load pending gateway keys"
                 }
-              >
-                <SettingInput
-                  aria-label="Firewall acknowledgement wait (ms)"
-                  type="text"
-                  inputMode="numeric"
-                  placeholder={inheritedAckWaitText || "Inherited default"}
-                  value={ackWaitDisplayValue}
-                  onChange={(e) => {
-                    setAckWaitOverride(e.target.value);
-                    setFieldErrors((prev) => {
-                      const { "firewall.ack_wait_ms": _removed, ...rest } = prev;
-                      return rest;
-                    });
-                  }}
-                />
-                {fieldErrors["firewall.ack_wait_ms"] && (
-                  <span className="field-error">{fieldErrors["firewall.ack_wait_ms"]}</span>
-                )}
-              </InheritedField>
-            </InlineEdit>
+                prefix={pendingQuery.data !== undefined ? "Could not refresh pending gateway keys: " : ""}
+                error={pendingQuery.error}
+                retrying={pendingQuery.isFetching}
+                onRetry={() => void pendingQuery.refetch()}
+              />
+            )}
+            {pendingQuery.isPending && (
+              <Loading layout="text">Checking for pending gateway keys…</Loading>
+            )}
+            {pending.length > 0 && (
+              <>
+                <p>
+                  Verify each key fingerprint against <code>/data/picket/bin/current/picket-edge key</code> on the gateway
+                  before approving.
+                </p>
+                {pending.map((item) => (
+                  <PendingKeyRow
+                    key={item.key_path}
+                    item={item}
+                    onApproved={(id) => {
+                      setExpiredNotice(null);
+                      notify("Gateway approved");
+                      if (id) go("unifi", id);
+                      else go("unifi");
+                    }}
+                    onDismissed={() => {
+                      setExpiredNotice(null);
+                      notify("Pending key dismissed");
+                    }}
+                    onExpired={(fp, detail) =>
+                      setExpiredNotice(
+                        `Key ${escapeControl(fp)} expired or was already handled before this action completed (${detail}).`,
+                      )
+                    }
+                  />
+                ))}
+              </>
+            )}
           </Section>
-        </div>
+        )}
+
+        <Section title="Register by fingerprint">
+          <p>
+            Check the fingerprint against <code>/data/picket/bin/current/picket-edge key</code> on the gateway. Untouched
+            settings inherit Picket defaults.
+          </p>
+          <InlineEdit
+            dirty={Boolean(name || key || ackWaitOverride !== null)}
+            cancel={() => {
+              setName("");
+              setKey("");
+              setAckWaitOverride(null);
+              setFieldErrors({});
+              dismiss();
+            }}
+            apply={handleCreate}
+            submit="Register gateway"
+          >
+            <label className="field">
+              Name
+              <SettingInput
+                aria-label="Gateway name"
+                value={name}
+                placeholder="Home gateway"
+                onChange={(e) => setName(e.target.value)}
+              />
+              {fieldErrors.name && <span className="field-error">{fieldErrors.name}</span>}
+            </label>
+            <label className="field">
+              Key fingerprint
+              <SettingInput
+                aria-label="Key fingerprint"
+                value={key}
+                placeholder="SHA256:…"
+                onChange={(e) => setKey(e.target.value)}
+              />
+              {fieldErrors.key && <span className="field-error">{fieldErrors.key}</span>}
+            </label>
+            <InheritedField
+              inline
+              label="Firewall acknowledgement wait (ms)"
+              help="How long an answer waits for the firewall to confirm access to its addresses. After that it is sent anyway, unless its network is set to confirm before answering: then the device gets an error."
+              source="Picket default"
+              baseline={inheritedAckWaitText || "Core default"}
+              reset={
+                ackWaitOverride !== null
+                  ? () => {
+                      setAckWaitOverride(null);
+                      setFieldErrors((prev) => {
+                        const { "firewall.ack_wait_ms": _removed, ...rest } = prev;
+                        return rest;
+                      });
+                    }
+                  : undefined
+              }
+            >
+              <SettingInput
+                aria-label="Firewall acknowledgement wait (ms)"
+                type="text"
+                inputMode="numeric"
+                placeholder={inheritedAckWaitText || "Inherited default"}
+                value={ackWaitDisplayValue}
+                onChange={(e) => {
+                  setAckWaitOverride(e.target.value);
+                  setFieldErrors((prev) => {
+                    const { "firewall.ack_wait_ms": _removed, ...rest } = prev;
+                    return rest;
+                  });
+                }}
+              />
+              {fieldErrors["firewall.ack_wait_ms"] && (
+                <span className="field-error">{fieldErrors["firewall.ack_wait_ms"]}</span>
+              )}
+            </InheritedField>
+          </InlineEdit>
+        </Section>
       </div>
-    </>
+    </InspectorShell>
   );
 }
 
@@ -3166,6 +3132,7 @@ function EdgeDeleteRow({
           <ReadErrorNote
             title="Could not load network policies and cleanup status"
             error={policiesQuery.error}
+            inCard
             retrying={policiesQuery.isFetching}
             onRetry={() => void policiesQuery.refetch()}
           />
@@ -3215,24 +3182,24 @@ function EdgeDeleteRow({
         >
           <p>Core will forget the gateway and its controller inventory. Recorded queries remain in the log.</p>
           {hasUncertainDeleteStatus && (
-            <Note severity="warning" title="Redirect, cleanup, or lease status could not be verified">
-              <p>
-                Some gateway policy or controller status reads are still loading, stale, or unavailable. Retry before
-                deleting if you need to confirm there are no active redirects, pending NAT cleanups, or active leases.
-              </p>
-              <div className="live-banner-actions">
-                <button
-                  type="button"
-                  className="action secondary"
-                  onClick={() => {
+            <Note
+              severity="warning"
+              title="Redirect, cleanup, or lease status could not be verified"
+              action={
+                <NoteRetry
+                  label="Retry status reads"
+                  onRetry={() => {
                     void policiesQuery.refetch();
                     void unifiStatusQuery.refetch();
                     void controllersQuery.refetch();
                   }}
-                >
-                  Retry status reads
-                </button>
-              </div>
+                />
+              }
+            >
+              <p>
+                Some gateway policy or controller status reads are still loading, stale, or unavailable. Retry before
+                deleting if you need to confirm there are no active redirects, pending NAT cleanups, or active leases.
+              </p>
             </Note>
           )}
           <FactList
@@ -3358,6 +3325,7 @@ function ConnectedClientsSection({
         <ReadErrorNote
           title="Could not load connected clients"
           error={clientsQuery.error}
+          inCard
           retrying={clientsQuery.isFetching}
           onRetry={() => void clientsQuery.refetch()}
         />
@@ -3559,7 +3527,7 @@ function EdgeOverviewBody({
         edgeOnline={edgeOnline}
         profiles={profiles}
       />
-      <LiveReferences kind="edge" id={edgeId} go={go} />
+      <LiveReferences kind="edge" id={edgeId} go={go} showUsedBy={false} />
 
       <EdgeConditionsAndAlertsSection
         edgeId={edgeId}
@@ -3622,6 +3590,7 @@ function EdgeGatewaySettingsSlot({
           severity="critical"
           title="Could not load gateways"
           error={edgesQuery.error}
+          inCard
           retrying={edgesQuery.isFetching}
           onRetry={() => void edgesQuery.refetch()}
         />
@@ -3632,6 +3601,7 @@ function EdgeGatewaySettingsSlot({
         severity="critical"
         title="Could not load gateway settings"
         error={resolvedQuery.error}
+        inCard
         retrying={resolvedQuery.isFetching}
         onRetry={() => void resolvedQuery.refetch()}
       />
@@ -3646,6 +3616,7 @@ function EdgeGatewaySettingsSlot({
         severity="critical"
         title="Could not load gateway settings"
         error={resolvedQuery.error}
+        inCard
         retrying={resolvedQuery.isFetching}
         onRetry={() => void resolvedQuery.refetch()}
       />
@@ -3694,6 +3665,7 @@ function EdgeControllerSettingsSlot({
         <ReadErrorNote
           title="Could not load UniFi controller"
           error={controllersQuery.error}
+          inCard
           retrying={controllersQuery.isFetching}
           onRetry={() => void controllersQuery.refetch()}
         />
@@ -3805,6 +3777,7 @@ function EdgeInspectorOverviewTab({
           title={edge ? "Showing last loaded gateway details" : "Could not load gateways"}
           prefix={edge ? "Could not refresh gateways: " : ""}
           error={edgesQuery.error}
+          inCard={!edge}
           retrying={edgesQuery.isFetching}
           onRetry={() => void edgesQuery.refetch()}
         />
@@ -4081,13 +4054,31 @@ function LiveEdgeInspector({
     if (resolvedResult.error) throw resolvedResult.error;
   }
 
+  async function renameGateway(name: string) {
+    await saveEdgeComposed(edgeId, async () => {
+      const current = await unwrap(client.GET("/api/ui/v1/edges/{id}/resolved", { params: { path: { id: edgeId } } }));
+      if (!isPlainObject(current.stored)) {
+        throw new Error("Core could not read what this gateway sets here, so it was not changed.");
+      }
+      return {
+        body: buildEdgeStoredBody(current.stored, edgeId, name, null, {}, {}, {}),
+        revision: current.revision ?? undefined,
+      };
+    });
+    await Promise.all([edgesQuery.refetch(), resolvedQuery.refetch()]);
+  }
+
   async function reloadControllers() {
     const result = await controllersQuery.refetch();
     if (result.error) throw result.error;
   }
 
   return (
-    <InspectorShell title={displayName} dismiss={dismiss}>
+    <InspectorShell
+      title={displayName}
+      rename={edge && { id: edgeId, name: edge.name || edgeId, save: renameGateway }}
+      dismiss={dismiss}
+    >
       <Panels
         tab={tab}
         setTab={setTab}
@@ -4311,6 +4302,7 @@ function LiveUnifiDeviceInspector({
           <ReadErrorNote
             title="Could not load UniFi device"
             error={devicesQuery.error}
+            inCard
             retrying={devicesQuery.isFetching}
             onRetry={() => void devicesQuery.refetch()}
           />

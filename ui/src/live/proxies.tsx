@@ -23,6 +23,7 @@ import {
   Note,
   Panels,
   QuickActions,
+  SearchableMultiChoice,
   Section,
   SettingLabel,
   State,
@@ -32,12 +33,14 @@ import {
   SavingFields,
 } from "../../console/primitives";
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
-import { InspectorShell } from "./inspector-shell";
-import { ListCount, Loading } from "./loading";
+import { InspectorShell, useRenameEntity } from "./inspector-shell";
+import { ListPage, ListRow } from "./list-page";
+import { Loading } from "./loading";
 import { FieldError } from "./field-error";
 import { probeLabel, probeTone } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
+import { PageReadNote, ReadErrorNote } from "./read-note";
 import {
   EntityConflictBanner,
   LiveDeleteSection,
@@ -47,7 +50,6 @@ import {
   buildSecretOptions,
   buildStoreOptions,
   liveCountText,
-  shouldSelectLiveRow,
 } from "./references";
 import { mapWriteError, type WriteFeedback } from "./write-feedback";
 
@@ -125,85 +127,59 @@ export function LiveProxiesPage({
   const openAlerts = openAlertsQuery.data ?? [];
 
   return (
-    <>
-      <div className="list-toolbar">
-        <ListSearch
-          label="Filter proxies"
-          placeholder="Filter proxies by name, ID, or address"
-          value={search}
-          onChange={(e) => onSearchChange(e.target.value)}
-        />
-        <a className="action primary" {...go.link("proxies", CREATE_ID)}>
-          <Plus size={15} />
-          New proxy
-        </a>
-      </div>
-      {proxiesQuery.error && (
-        <div className="log-gap" role="alert">
-          <Note severity="critical" title="Could not load proxies">
-            <p>{errorMessage(proxiesQuery.error)}</p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={() => void proxiesQuery.refetch()}>
-                Retry
-              </button>
-            </div>
-          </Note>
-        </div>
-      )}
-      <div className="grid-scroll">
-        <table aria-label="Proxies" className="grid">
-          <thead>
-            <tr>
-              <th>Proxy</th>
-              <th className="col-secondary">Protocol</th>
-              <th>Address</th>
-              <th className="col-secondary">Reachable from</th>
-            </tr>
-          </thead>
-          <tbody>
-            {proxies.map((p) => {
-              const alerts = alertsForProxy(openAlerts, p.id);
-              const coreAllowed = p.reachable_from?.core !== false;
-              return (
-                <tr
-                  key={p.id}
-                  aria-selected={selectedId === p.id || undefined}
-                  onClick={(event) => {
-                    if (shouldSelectLiveRow(event)) selectRow(p.id);
-                  }}
-                >
-                  <td>
-                    <a className="row-link" {...rowLink(p.id)}>
-                      <Network size={16} />
-                      <span>{escapeControl(p.name || p.id)}</span>
-                    </a>
-                  </td>
-                  <td className="col-secondary">{protocolLabel(p.protocol)}</td>
-                  <td>
-                    <code>{escapeControl(p.address)}</code>
-                  </td>
-                  <td className="col-secondary">
-                    <span className="row">
-                      <span>{coreAllowed ? "Core" : "Edges only"} · {edgeReachLabel(p.reachable_from)}</span>
-                      {alerts.length > 0 && <State tone="amber">Unreachable</State>}
-                    </span>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-        {proxiesQuery.isPending && <Loading layout="list">Loading proxies…</Loading>}
-        {!proxiesQuery.isPending && !proxiesQuery.error && proxies.length === 0 && (
-          <p className="log-empty">
-            {needle ? "No proxies match this filter." : "No outbound proxies configured."}
-          </p>
-        )}
-      </div>
-      <footer className="live-pager">
-        <ListCount pending={proxiesQuery.isPending}>{liveCountText(proxies.length, total, "proxy", "proxies")}</ListCount>
-      </footer>
-    </>
+    <ListPage
+      label="Proxies"
+      tools={
+        <>
+          <ListSearch
+            label="Filter proxies"
+            placeholder="Filter proxies by name, ID, or address"
+            value={search}
+            onChange={(e) => onSearchChange(e.target.value)}
+          />
+          <a className="action primary" {...go.link("proxies", CREATE_ID)}>
+            <Plus size={15} />
+            New proxy
+          </a>
+        </>
+      }
+      notes={<PageReadNote query={proxiesQuery} severity="critical" title="Could not load proxies" />}
+      columns={[
+        "Proxy",
+        { name: "Protocol", className: "col-secondary" },
+        "Address",
+        { name: "Reachable from", className: "col-secondary" },
+      ]}
+      query={proxiesQuery}
+      loading="Loading proxies…"
+      empty={proxies.length === 0 && (needle ? "No proxies match this filter." : "No outbound proxies configured.")}
+      count={liveCountText(proxies.length, total, "proxy", "proxies")}
+    >
+      {proxies.map((p) => (
+        <ListRow
+          key={p.id}
+          id={p.id}
+          selected={selectedId === p.id}
+          link={rowLink(p.id)}
+          select={selectRow}
+          icon={Network}
+          name={escapeControl(p.name || p.id)}
+        >
+          <td className="col-secondary">{protocolLabel(p.protocol)}</td>
+          <td>
+            <code>{escapeControl(p.address)}</code>
+          </td>
+          <td className="col-secondary">
+            <span className="row">
+              <span>
+                {p.reachable_from?.core !== false ? "Core" : "Edges only"} · {edgeReachLabel(p.reachable_from)}
+              </span>
+              {alertsForProxy(openAlerts, p.id).length > 0 && <State tone="amber">Unreachable</State>}
+            </span>
+          </td>
+        </ListRow>
+      ))}
+    </ListPage>
   );
 }
 
@@ -519,7 +495,7 @@ function ProxyGatewayAccessFields({
   edgesQuery,
   fieldErrors,
   onChangeEdgeMode,
-  onToggleEdge,
+  onChangeEdges,
 }: Readonly<{
   draft: ProxyDraftState;
   initialEdgeMode: EdgeReachMode;
@@ -528,12 +504,19 @@ function ProxyGatewayAccessFields({
   edgesQuery: ReturnType<typeof useEdges>;
   fieldErrors: Record<string, string>;
   onChangeEdgeMode: (mode: EdgeReachMode) => void;
-  onToggleEdge: (edgeId: string) => void;
+  onChangeEdges: (edgeIds: string[]) => void;
 }>) {
   const edges = edgesQuery.data ?? [];
   const knownEdgeIds = new Set(edges.map((e) => e.id).filter((id): id is string => Boolean(id)));
-  const missingSelectedEdges = draft.selectedEdges.filter((id) => !knownEdgeIds.has(id));
   const missingSuffix = edgesQuery.isError ? "(unavailable)" : "(missing)";
+  const edgeOptions = [
+    ...edges.flatMap((e) =>
+      e.id ? [{ value: e.id, label: escapeControl(e.name || e.id), search: [e.name, e.id].join(" ") }] : [],
+    ),
+    ...draft.selectedEdges
+      .filter((id) => !knownEdgeIds.has(id))
+      .map((id) => ({ value: id, label: `${escapeControl(id)} ${missingSuffix}` })),
+  ];
 
   return (
     <>
@@ -561,40 +544,23 @@ function ProxyGatewayAccessFields({
         <div className="field">
           <SettingLabel label="Gateways" />
           {edgesQuery.isError && (
-            <Note
-              severity="warning"
+            <ReadErrorNote
               title="Could not load gateways"
-              action={
-                <button type="button" className="text-link" onClick={() => void edgesQuery.refetch()}>
-                  Retry
-                </button>
-              }
-            >
-              <p>{errorMessage(edgesQuery.error)}</p>
-            </Note>
+              error={edgesQuery.error}
+              onRetry={() => void edgesQuery.refetch()}
+            />
           )}
           {edgesQuery.isPending && edges.length === 0 && <Loading>Loading gateways…</Loading>}
-          {edges.map((e) => {
-            const edgeId = e.id ?? "";
-            if (!edgeId) return null;
-            return (
-              <label key={edgeId} className="row">
-                <input
-                  type="checkbox"
-                  checked={draft.selectedEdges.includes(edgeId)}
-                  onChange={() => onToggleEdge(edgeId)}
-                />
-                <span>{escapeControl(e.name || edgeId)}</span>
-              </label>
-            );
-          })}
-          {missingSelectedEdges.map((edgeId) => (
-            <label key={`missing-${edgeId}`} className="row">
-              <input type="checkbox" checked onChange={() => onToggleEdge(edgeId)} />
-              <span>{`${escapeControl(edgeId)} ${missingSuffix}`}</span>
-            </label>
-          ))}
-          {!edgesQuery.isPending && !edgesQuery.isError && edges.length === 0 && missingSelectedEdges.length === 0 && (
+          {edgeOptions.length > 0 && (
+            <SearchableMultiChoice
+              label="Gateways"
+              noun="gateways"
+              options={edgeOptions}
+              value={draft.selectedEdges}
+              onChange={onChangeEdges}
+            />
+          )}
+          {!edgesQuery.isPending && !edgesQuery.isError && edgeOptions.length === 0 && (
             <p>No gateways registered yet.</p>
           )}
           <FieldError message={fieldErrors["reachable_from.edges"]} />
@@ -724,6 +690,9 @@ function ProxyAuthFields({
   );
 }
 
+const CORE_REACH_HELP =
+  "Required if feed providers, SQS queues, Core lookups, or Core's resolver/DNSSEC/crosscheck route through this proxy.";
+
 export function ProxyForm({
   existing,
   coreRequired = false,
@@ -803,18 +772,12 @@ export function ProxyForm({
     });
   }
 
-  function patchDraft(patchOrFn: Partial<ProxyDraftState> | ((current: ProxyDraftState) => Partial<ProxyDraftState>)) {
+  function patchDraft(patch: Partial<ProxyDraftState>) {
     setSaveError("");
     setStaleEntity(null);
-    if (typeof patchOrFn !== "function") {
-      const errorKeys = (Object.keys(patchOrFn) as (keyof ProxyDraftState)[]).flatMap(
-        (key) => DRAFT_TO_ERROR_KEYS[key],
-      );
-      clearFieldErrorsForKeys(errorKeys);
-    }
+    clearFieldErrorsForKeys((Object.keys(patch) as (keyof ProxyDraftState)[]).flatMap((key) => DRAFT_TO_ERROR_KEYS[key]));
     setEditState((prev) => {
       const current = prev?.draft ?? savedDraft;
-      const patch = typeof patchOrFn === "function" ? patchOrFn(current) : patchOrFn;
       const next = { ...current, ...patch };
       if (!isNew) {
         const nextJson = JSON.stringify(next);
@@ -825,15 +788,6 @@ export function ProxyForm({
       }
       return { base: prev?.base ?? existing, draft: next };
     });
-  }
-
-  function toggleEdge(edgeId: string) {
-    clearFieldErrorsForKeys(["reachable_from", "reachable_from.edges"]);
-    patchDraft((current) => ({
-      selectedEdges: current.selectedEdges.includes(edgeId)
-        ? current.selectedEdges.filter((e) => e !== edgeId)
-        : [...current.selectedEdges, edgeId],
-    }));
   }
 
   function handleSaveError(e: unknown) {
@@ -968,25 +922,23 @@ export function ProxyForm({
         />
         <FieldError message={fieldErrors.address} />
       </div>
-      <div className="field">
-        <SettingLabel
-          label="Reachable from Core"
-          help="Required if feed providers, SQS queues, Core lookups, or Core's resolver/DNSSEC/crosscheck route through this proxy."
-        />
-        {coreRequired ? (
+      {coreRequired ? (
+        <div className="field">
+          <SettingLabel label="Reachable from Core" help={CORE_REACH_HELP} />
           <p className="hint">
             <strong>Enabled</strong> — required because Picket Core uses this route.
           </p>
-        ) : (
-          <Toggle
-            label="Reachable from Core"
-            value={draft.core}
-            edited={!isNew && draft.core !== initial.core}
-            onChange={(core) => patchDraft({ core })}
-          />
-        )}
-        <FieldError message={fieldErrors.reachable_from} />
-      </div>
+        </div>
+      ) : (
+        <Toggle
+          label="Reachable from Core"
+          help={CORE_REACH_HELP}
+          value={draft.core}
+          edited={!isNew && draft.core !== initial.core}
+          onChange={(core) => patchDraft({ core })}
+        />
+      )}
+      <FieldError message={fieldErrors.reachable_from} />
       <ProxyGatewayAccessFields
         draft={draft}
         initialEdgeMode={initial.edgeMode}
@@ -995,7 +947,7 @@ export function ProxyForm({
         edgesQuery={edgesQuery}
         fieldErrors={fieldErrors}
         onChangeEdgeMode={(edgeMode) => patchDraft({ edgeMode })}
-        onToggleEdge={toggleEdge}
+        onChangeEdges={(selectedEdges) => patchDraft({ selectedEdges })}
       />
       <ProxyAuthFields
         draft={draft}
@@ -1091,18 +1043,11 @@ export function ProxyForm({
           )
         }
       >
-        {fields}
+        <Section title="Proxy settings">{fields}</Section>
       </InlineEdit>
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </>
   );
-}
-
-function proxyAuthSummary(auth: ProxyAuth | null | undefined): string {
-  if (!auth) return "None";
-  if ("client_certificate" in auth) return "mTLS client certificate";
-  if ("username_secret" in auth) return "Secret username & password";
-  return `Username (${escapeControl(auth.username)}) & secret password`;
 }
 
 function ProxyProbeResults({ result }: Readonly<{ result: ProxyTestResult }>) {
@@ -1186,6 +1131,7 @@ export function LiveProxyInspector({
   go: Go;
   dismiss: () => void;
 }>) {
+  const saveName = useRenameEntity("proxies", proxyId);
   const { notify } = useLiveSession();
   const proxiesQuery = useEntities("proxies");
   const openAlertsQuery = useOpenAlerts();
@@ -1217,14 +1163,13 @@ export function LiveProxyInspector({
     if (proxiesQuery.isPending && !proxy) return <Loading>Loading proxy…</Loading>;
     if (proxiesQuery.isError && !proxy) {
       return (
-        <Note severity="critical" title="Could not load proxy">
-          <p>{errorMessage(proxiesQuery.error)}</p>
-          <div className="live-banner-actions">
-            <button type="button" className="action secondary" onClick={() => void proxiesQuery.refetch()}>
-              Retry
-            </button>
-          </div>
-        </Note>
+        <ReadErrorNote
+          severity="critical"
+          title="Could not load proxy"
+          error={proxiesQuery.error}
+          inCard
+          onRetry={() => void proxiesQuery.refetch()}
+        />
       );
     }
     if (!proxy) {
@@ -1235,33 +1180,20 @@ export function LiveProxyInspector({
       );
     }
 
-    const authSummary = proxyAuthSummary(proxy.authentication);
-
     const overview = (
       <>
         <Identity icon={<Network size={22} />} title={escapeControl(proxy.name || proxy.id)}>
           <span>
             {protocolLabel(proxy.protocol)} · {escapeControl(proxy.address)}
           </span>
+          <span>
+            · <code>{escapeControl(proxy.id)}</code>
+          </span>
         </Identity>
 
         <ResourceAlertsSection alerts={matchingAlerts} go={go} title="Reachability alerts" />
 
         <ProxyReachabilityTestSection key={`probe-${proxy.id}`} proxyId={proxy.id} />
-
-        <Section title="Proxy details">
-          <FactList
-            rows={[
-              { label: "ID", value: escapeControl(proxy.id) },
-              { label: "Protocol", value: protocolLabel(proxy.protocol) },
-              { label: "Address", value: <code>{escapeControl(proxy.address)}</code> },
-              { label: "Reachable from Core", value: proxy.reachable_from?.core !== false ? "Yes" : "No" },
-              { label: "Gateway access", value: edgeReachLabel(proxy.reachable_from) },
-              { label: "Authentication", value: authSummary },
-              ...(proxy.tls_server_name ? [{ label: "TLS server name", value: escapeControl(proxy.tls_server_name) }] : []),
-            ]}
-          />
-        </Section>
 
         <LiveReferences kind="proxy" id={proxy.id} go={go} />
 
@@ -1300,7 +1232,11 @@ export function LiveProxyInspector({
   }
 
   return (
-    <InspectorShell title={escapeControl(proxy?.name || proxyId)} dismiss={dismiss}>
+    <InspectorShell
+      title={escapeControl(proxy?.name || proxyId)}
+      rename={proxy ? { id: proxyId, name: proxy.name || proxyId, save: saveName } : undefined}
+      dismiss={dismiss}
+    >
       {renderBody()}
     </InspectorShell>
   );

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { Popover } from "@base-ui/react/popover";
 import {
@@ -13,7 +13,6 @@ import {
   Plus,
   RefreshCw,
   Upload,
-  X,
 } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { download } from "@/api/http";
@@ -70,7 +69,6 @@ import {
   Choice,
   FactList,
   Identity,
-  LinkRow,
   ListSearch,
   Note,
   PanelAction,
@@ -88,6 +86,7 @@ import {
 import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { CursorPagination } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListCount, Loading } from "./loading";
 import { feedFormatLabel } from "./download-url";
 import {
@@ -113,6 +112,7 @@ import {
   presetInstallToastMessage,
   type PresetInstallOutcome,
 } from "./provider-presets";
+import { PageReadNote, ReadErrorNote } from "./read-note";
 import { shouldSelectLiveRow } from "./resources";
 import { LiveStartTrial } from "./trials";
 import { RecordRow, RecordTable } from "./record-table";
@@ -677,17 +677,11 @@ function ImportFeedPanel({
     >
       <p>Maximum file size: {fmt(maxMib)} MiB (up to 32× for Picket JSON exports).</p>
       {fileReadError && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not check current file version"
-          action={
-            <button type="button" className="text-link" onClick={() => void fileQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(fileQuery.error)}</p>
-        </Note>
+          error={fileQuery.error}
+          onRetry={() => void fileQuery.refetch()}
+        />
       )}
       {!feed && (
         <>
@@ -933,65 +927,27 @@ export function LiveFeedsPage({
 
   return (
     <>
-      {feedsQuery.error && (
-        <div className="log-gap" role="alert">
-          <Note severity="critical" title="Could not load feeds">
-            <p>{errorMessage(feedsQuery.error)}</p>
-            <div className="live-banner-actions">
-              <button type="button" className="action secondary" onClick={() => void feedsQuery.refetch()}>
-                Retry
-              </button>
-            </div>
-          </Note>
-        </div>
+      <PageReadNote query={feedsQuery} severity="critical" title="Could not load feeds" />
+      {!feedsQuery.error && (
+        <PageReadNote
+          query={statusesQuery}
+          title={statusesLoaded ? "Could not refresh feed statuses — showing last loaded values" : "Could not load feed statuses"}
+        />
       )}
-      {statusesQuery.error && (
-        <div className="log-gap" role="alert">
-          <Note
-            severity="warning"
-            title={
-              statusesLoaded
-                ? "Could not refresh feed statuses — showing last loaded values"
-                : "Could not load feed statuses"
-            }
-            action={
-              <button type="button" className="text-link" onClick={() => void statusesQuery.refetch()}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(statusesQuery.error)}</p>
-          </Note>
-        </div>
+      {showFilter === "unused" && !feedsQuery.error && (
+        <PageReadNote
+          query={bundlesQuery}
+          title={bundlesLoaded ? "Could not refresh bundle membership — showing last loaded values" : "Could not load bundle membership"}
+        />
       )}
-      {bundlesQuery.error && showFilter === "unused" && (
-        <div className="log-gap" role="alert">
-          <Note
-            severity="warning"
-            title={
-              bundlesLoaded
-                ? "Could not refresh bundle membership — showing last loaded values"
-                : "Could not load bundle membership"
-            }
-            action={
-              <button type="button" className="text-link" onClick={() => void bundlesQuery.refetch()}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(bundlesQuery.error)}</p>
-          </Note>
-        </div>
-      )}
-      <div className="record-tools">
+      <div className="log-tools">
         <ListSearch label="Search feeds" value={search} onChange={(e) => onSearchChange(e.target.value)} />
         <Choice
-          small
           label="Filter feeds"
           value={showFilter}
           onChange={(v) => updateFeedFilter("show", v)}
           options={[
-            { value: "all", label: "All" },
+            { value: "all", label: "All feeds" },
             { value: "provider", label: "Provider" },
             { value: "manual", label: "Manual" },
             { value: "unused", label: "Unused" },
@@ -1000,7 +956,6 @@ export function LiveFeedsPage({
           ]}
         />
         <Choice
-          small
           label="Filter by category"
           value={categoryFilter}
           onChange={(v) => updateFeedFilter("category", v)}
@@ -1154,9 +1109,6 @@ function buildFeedDetailRows(feed: FeedDef & { id: string }, status: FeedStatus 
       ];
   return [
     { label: "ID", value: escapeControl(feed.id) },
-    { label: "Format", value: feedFormatLabel(feed.format) },
-    { label: "Category", value: CATEGORY[feed.category ?? "mixed"]?.label ?? escapeControl(feed.category ?? "mixed") },
-    { label: "Source", value: feed.provider ? escapeControl(feed.provider) : "Manual" },
     ...sourceRows,
     { label: "Active entries", value: activeEntriesLabel(status) },
     { label: "Last change", value: status?.last_change ? timestamp(status.last_change) : "—" },
@@ -1402,22 +1354,19 @@ function FeedOverviewTab({
     <>
       <Identity icon={<List size={22} />} title={escapeControl(feed.name || feed.id)}>
         <State tone={stateToneForFeed(state)}>{state ? FEED_STATE[state].label : "—"}</State>
-        <span> · {feedFormatLabel(feed.format)}</span>
+        <span>
+          · {feedFormatLabel(feed.format)}
+          {isManual && " · Manual"}
+        </span>
       </Identity>
 
       {statusPending && <Loading>Loading feed status…</Loading>}
       {statusError != null && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title={status ? "Could not refresh feed status" : "Could not load feed status"}
-          action={
-            <button type="button" className="text-link" onClick={onRetryStatus}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(statusError)}</p>
-        </Note>
+          error={statusError}
+          onRetry={onRetryStatus}
+        />
       )}
 
       {actionError && <Note severity="warning">{actionError}</Note>}
@@ -1460,9 +1409,6 @@ function FeedOverviewTab({
 
       <Section title="Details">
         <FactList rows={detailRows} />
-        {feed.provider && (
-          <LinkRow go={go} page="providers" id={feed.provider} label={`Provider · ${escapeControl(feed.provider)}`} />
-        )}
       </Section>
 
       {status && (
@@ -1761,6 +1707,54 @@ function defaultFeedRecordRuleType(
   return isSuricata && status && extractedCount === 0 && originalCount > 0 ? "suricata" : "";
 }
 
+function FeedFilesMenu({
+  manual,
+  triggerRef,
+  exporter,
+  onEditLines,
+  onEditFile,
+  onImport,
+}: Readonly<{
+  manual: boolean;
+  triggerRef: RefObject<HTMLButtonElement | null>;
+  exporter: ReturnType<typeof useFeedExport>;
+  onEditLines?: () => void;
+  onEditFile: () => void;
+  onImport: () => void;
+}>) {
+  const busy = exporter.activeKind !== null;
+  return (
+    <Pop
+      label="Files"
+      triggerRef={triggerRef}
+      buttonClass="action secondary"
+      trigger={<><FileIcon /> Files <ChevronDown /></>}
+    >
+      <div className="record-files">
+        {onEditLines && (
+          <Popover.Close className="action secondary" onClick={onEditLines}>
+            <Pencil /> Edit rules &amp; comments
+          </Popover.Close>
+        )}
+        {manual && (
+          <Popover.Close className="action secondary" onClick={onEditFile}>
+            <FileCode2 /> Edit file
+          </Popover.Close>
+        )}
+        <Popover.Close className="action secondary" onClick={onImport}>
+          <Upload /> Import
+        </Popover.Close>
+        <Popover.Close className="action secondary" disabled={busy} onClick={() => void exporter.start("file")}>
+          <Download /> {exporter.activeKind === "file" ? "Exporting list…" : "Export list"}
+        </Popover.Close>
+        <Popover.Close className="action secondary" disabled={busy} onClick={() => void exporter.start("json")}>
+          <Download /> {exporter.activeKind === "json" ? "Exporting JSON…" : "Export JSON"}
+        </Popover.Close>
+      </div>
+    </Pop>
+  );
+}
+
 function FeedRecordsTab({
   active,
   feed,
@@ -1832,7 +1826,6 @@ function FeedRecordsTab({
   const ipReach = useMemo(() => blockingReachForRuleType(feed, bundles, profiles, "ip"), [feed, bundles, profiles]);
   const items = entriesQuery.data?.items ?? [];
   const sizeWarning = exportSizeWarning(exportSizeQuery.data);
-  const exportBusy = exporter.activeKind !== null;
 
   function openEditor(raw: string | null, trigger: HTMLButtonElement | null) {
     editTrigger.current = trigger;
@@ -1882,34 +1875,14 @@ function FeedRecordsTab({
             <ArrowLeft size={14} /> Accepted records
           </button>
         )}
-        <Pop
-          label="Files"
+        <FeedFilesMenu
+          manual={!feed.provider}
           triggerRef={filesButton}
-          buttonClass="action secondary"
-          trigger={<><FileIcon /> Files <ChevronDown /></>}
-        >
-          <div className="record-files">
-            {isLineEditableManual && effectiveViewMode === "records" && (
-              <Popover.Close className="action secondary" onClick={handleToggleViewMode}>
-                <Pencil /> Edit rules &amp; comments
-              </Popover.Close>
-            )}
-            {!feed.provider && (
-              <Popover.Close className="action secondary" onClick={() => openEditor(null, filesButton.current)}>
-                <FileCode2 /> Edit file
-              </Popover.Close>
-            )}
-            <Popover.Close className="action secondary" onClick={() => importHandle.open(null)}>
-              <Upload /> Import
-            </Popover.Close>
-            <Popover.Close className="action secondary" disabled={exportBusy} onClick={() => void exporter.start("file")}>
-              <Download /> {exporter.activeKind === "file" ? "Exporting list…" : "Export list"}
-            </Popover.Close>
-            <Popover.Close className="action secondary" disabled={exportBusy} onClick={() => void exporter.start("json")}>
-              <Download /> {exporter.activeKind === "json" ? "Exporting JSON…" : "Export JSON"}
-            </Popover.Close>
-          </div>
-        </Pop>
+          exporter={exporter}
+          onEditLines={isLineEditableManual && effectiveViewMode === "records" ? handleToggleViewMode : undefined}
+          onEditFile={() => openEditor(null, filesButton.current)}
+          onImport={() => importHandle.open(null)}
+        />
       </div>
       {!feed.provider && (
         <ManualFileEditorPanel
@@ -1958,17 +1931,12 @@ function FeedRecordsTab({
             />
           )}
           {entriesQuery.error && (
-            <Note
-              severity="warning"
+            <ReadErrorNote
               title="Could not load records"
-              action={
-                <button type="button" className="text-link" onClick={() => void entriesQuery.refetch()}>
-                  Retry
-                </button>
-              }
-            >
-              <p>{errorMessage(entriesQuery.error)}</p>
-            </Note>
+              error={entriesQuery.error}
+              inCard={items.length === 0}
+              onRetry={() => void entriesQuery.refetch()}
+            />
           )}
 
           <div className="grid-scroll" ref={grid}>
@@ -2013,6 +1981,7 @@ export function LiveFeedInspector({
   go: Go;
   dismiss: () => void;
 }>) {
+  const saveName = useRenameEntity("feeds", feedId);
   const feedsQuery = useEntities("feeds");
   const bundlesQuery = useEntities("bundles");
   const profilesQuery = useEntities("profiles");
@@ -2030,9 +1999,13 @@ export function LiveFeedInspector({
     if (feedsQuery.isError && !feed) {
       return (
         <div className="tab-body">
-          <Note severity="critical" title="Could not load feed">
-            <p>{errorMessage(feedsQuery.error)}</p>
-          </Note>
+          <ReadErrorNote
+            severity="critical"
+            title="Could not load feed"
+            error={feedsQuery.error}
+            inCard
+            onRetry={() => void feedsQuery.refetch()}
+          />
         </div>
       );
     }
@@ -2115,14 +2088,12 @@ export function LiveFeedInspector({
   }
 
   return (
-    <>
-      <div className="panel-head">
-        <strong>{escapeControl(feed?.name || feedId)}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">{renderContent()}</div>
-    </>
+    <InspectorShell
+      title={escapeControl(feed?.name || feedId)}
+      rename={feed ? { id: feedId, name: feed.name || feedId, save: saveName } : undefined}
+      dismiss={dismiss}
+    >
+      {renderContent()}
+    </InspectorShell>
   );
 }

@@ -21,6 +21,7 @@ import { Loading } from "./loading";
 import { bundleAcceptsFormat } from "./download-url";
 import { profileChoice } from "./profile-label";
 import { useLiveSession } from "./provider";
+import { ReadErrorNote } from "./read-note";
 import { PartialResultsNote, RangeErrorNote } from "./time-range";
 import { isResourceConflict, mapWriteError } from "./write-feedback";
 
@@ -641,21 +642,16 @@ export function LiveBundleTrialCard({
         </p>
       )}
       {resolvedQuery.error && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not load profile revision"
-          action={
-            <button type="button" className="text-link" onClick={reloadRevisions}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(resolvedQuery.error)}</p>
-        </Note>
+          error={resolvedQuery.error}
+          onRetry={reloadRevisions}
+        />
       )}
       {resultsQuery.error && (
         <RangeErrorNote
           error={resultsQuery.error}
+          inCard={!res}
           title="Could not load trial results"
           onRetry={() => void resultsQuery.refetch()}
           onResetRange={onRangeChange}

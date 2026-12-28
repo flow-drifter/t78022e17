@@ -4,7 +4,7 @@ export function formatSeconds(s: number | null | undefined): string {
   if (s === null || s === undefined || !Number.isFinite(s)) return "—";
   const abs = Math.abs(s);
   if (abs < 1) return `${Math.round(s * 1000)} ms`;
-  if (abs < 90) return `${Math.round(s)} s`;
+  if (abs < 120) return `${Math.round(s)} s`;
   if (abs < 90 * 60) return `${Math.round(s / 60)} min`;
   if (abs < 48 * 3600) return `${(s / 3600).toFixed(abs < 10 * 3600 ? 1 : 0)} h`;
   return `${(s / 86400).toFixed(abs < 10 * 86400 ? 1 : 0)} d`;

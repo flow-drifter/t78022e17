@@ -5,3 +5,9 @@ export const ShellOverlayContext = createContext<boolean>(true);
 export function useShellOverlay(): boolean {
   return useContext(ShellOverlayContext);
 }
+
+/**
+ * Set while a notice in the same column says that Core can't be reached: the notes below it then
+ * don't repeat it. A dialog covers that notice, so its content starts again without one.
+ */
+export const UnreachableShown = createContext(false);

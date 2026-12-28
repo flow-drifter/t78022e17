@@ -330,8 +330,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(await within(actPanel).findByText("Profiles used")).toBeInTheDocument();
     expect(within(actPanel).getByRole("link", { name: /Home.*7 queries/i })).toBeInTheDocument();
     expect(within(actPanel).getByRole("link", { name: /Kids.*4 queries/i })).toBeInTheDocument();
-    expect(within(actPanel).getByText("Observed protection history")).toBeInTheDocument();
-    expect(await within(actPanel).findByText("Observed protection history truncated")).toBeInTheDocument();
+    expect(await within(actPanel).findByText("Older profiles left out")).toBeInTheDocument();
     expect(within(actPanel).queryByText("Showing retained range")).not.toBeInTheDocument();
     expect(within(actPanel).getByText(/Its own profile/)).toBeInTheDocument();
     expect(within(actPanel).getByText(/No profile \(refused\)/)).toBeInTheDocument();
@@ -344,7 +343,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     const logOnlyView = renderLive("/clients/e1%7C192.0.2.90/activity");
     const logAct = await findPanel("Activity");
     expect(await within(logAct).findByText("Address-scoped activity")).toBeInTheDocument();
-    expect(within(logAct).getByText("Observed protection history unavailable")).toBeInTheDocument();
+    expect(within(logAct).getByText("Profiles used")).toBeInTheDocument();
     const addrChoice = within(logAct).getByRole("combobox", { name: "Observed address" });
     fireEvent.click(addrChoice);
     const opt2 = await screen.findByRole("option", { name: "192.0.2.91" });
@@ -656,9 +655,6 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(within(ov).getByText("Wired · Port 4 (Desk Jack)")).toBeInTheDocument();
     const uplinkLink = within(ov).getByRole("link", { name: /Core Switch.*Uplink switch/i });
     expect(uplinkLink).toHaveAttribute("href", "/unifi/dev%3Ae1%3Asw-1");
-    const activity = within(ov).getByRole("link", { name: /DNS activity and protection history/ });
-    expect(activity).toHaveAttribute("href", "/clients/e1%7Cc1/activity");
-    expect(activity.lastElementChild).toHaveClass("lucide-chevron-right");
 
     // Sort Client column descending and verify aria-sort updates.
     const clientHeader = screen.getByRole("columnheader", { name: /Client/i });

@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowUpRight, Copy, FlaskConical, Layers, MonitorSmartphone, Network, Plus, Route, ShieldCheck, Radar, X } from "lucide-react";
+import { ArrowUpRight, Copy, FlaskConical, Globe, Layers, MonitorSmartphone, Network, Plus, Radar, Route, ShieldCheck } from "lucide-react";
 import { ApiError, StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useSettings } from "@/api/queries/core";
@@ -48,12 +48,8 @@ import { parseCoreDuration } from "@/lib/duration";
 import { isProfileId, profileIdFromName } from "@/lib/ids";
 import { deepEqual } from "@/lib/merge";
 import {
-  BLOCK_RESPONSE,
   LOOKUP_TIMING,
-  PRIVATE_REVERSE,
   PROFILE_COLOUR,
-  QUERY_LOG,
-  RESPONSE_CHECKS,
   ZONE_FALLBACK,
   label as termLabel,
 } from "@/lib/terms";
@@ -68,6 +64,7 @@ import {
   ListSearch,
   Note,
   Panels,
+  SearchableMultiChoice,
   Section,
   SettingInput,
   SettingLabel,
@@ -78,6 +75,7 @@ import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type Select
 import { useListPage } from "../../console/table";
 import { timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
+import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { ListCount, Loading } from "./loading";
 import { ChartLoading } from "./chart-loading";
 import { LiveDecisionSummary, LiveTopDomainsSection, scopedQueriesFilters } from "./edge-telemetry";
@@ -103,13 +101,12 @@ import {
 } from "./profile-policy";
 import { ProfileLabel, resolveProfileColour } from "./profile-label";
 import { useLiveSession } from "./provider";
-import { ReadErrorNote } from "./read-note";
+import { PageReadGap, PageReadNote, ReadErrorNote, useLastRead } from "./read-note";
 import {
   MAX_ALLOW_S,
   MIN_ALLOW_S,
   SINGLE_SWITCH_ON_POLICY,
   formatAllowDurationCompact,
-  formatAllowDurationLabel,
   parseProfileTemporaryAllowPolicy,
 } from "./temporary-allow";
 import { RangeErrorNote } from "./time-range";
@@ -303,16 +300,6 @@ function formatOptionalMetric(value: number | undefined, isPending: boolean): Re
   return isPending ? <Loading layout="text">Loading query total…</Loading> : "—";
 }
 
-function formatBlockResponseSummary(br: ProfileValues["block_response"]): string {
-  const label = termLabel(BLOCK_RESPONSE, br.type);
-  const ttl = br.ttl ?? 0;
-  if (br.type === "custom_ip") {
-    const addrs = [br.ipv4, br.ipv6].filter((a): a is string => Boolean(a)).map(escapeControl);
-    return addrs.length > 0 ? `${label} (${addrs.join(", ")}) · ${ttl}s` : `${label} · ${ttl}s`;
-  }
-  return `${label} · ${ttl}s`;
-}
-
 function formatProfileRowAssignments(
   isPending: boolean,
   hasError: boolean,
@@ -374,9 +361,7 @@ function ProfilesTableRow({
       </td>
       <td>{queryCount}</td>
       <td className="col-secondary">{escapeControl(groupLabel)}</td>
-      <td className="col-secondary">
-        <State tone={allowPolicy.enabled ? "green" : "gray"}>{allowLabel}</State>
-      </td>
+      <td className="col-secondary">{allowLabel}</td>
       <td className="col-secondary profile-assignments">{assignmentLabel}</td>
     </tr>
   );
@@ -428,6 +413,7 @@ export function LiveProfilesPage({
   useControllerStatus();
   const usageQuery = useUnifiProfileUsage();
   const totalsQuery = useLogTotals({ ...rangeParams, most: true }, { keepPrevious: Boolean(range.hours) });
+  const totals = useLastRead(totalsQuery, range).data;
   const profiles = useMemo(() => profilesQuery.data ?? [], [profilesQuery.data]);
   const groupNames = useMemo(
     () => new Map((groupsQuery.data ?? []).map((g) => [g.id ?? "", g.name || g.id || ""])),
@@ -437,9 +423,9 @@ export function LiveProfilesPage({
     () => new Map((usageQuery.data ?? []).map((u) => [u.profile, u])),
     [usageQuery.data],
   );
-  const topProfiles = useMemo(() => totalsQuery.data?.most?.profiles ?? [], [totalsQuery.data?.most?.profiles]);
+  const topProfiles = useMemo(() => totals?.most?.profiles ?? [], [totals?.most?.profiles]);
   const truncatedTopProfiles = topProfiles.length >= 100;
-  const partialTotals = Boolean(totalsQuery.data && !totalsQuery.data.complete);
+  const partialTotals = Boolean(totals && !totals.complete);
   const countsByProfile = useMemo(() => {
     const map = new Map<string, number>();
     for (const item of topProfiles) map.set(item.key, item.count);
@@ -471,40 +457,23 @@ export function LiveProfilesPage({
         </a>
       </div>
 
-      {profilesQuery.error && (
-        <div className="log-gap" role="alert">
-          <RangeErrorNote
-            error={profilesQuery.error}
-            title="Could not load profiles"
-            onRetry={() => void profilesQuery.refetch()}
-            onResetRange={onRangeChange}
-          />
-        </div>
-      )}
-      {totalsQuery.error && !profilesQuery.error && (
-        <div className="log-gap">
+      <PageReadNote query={profilesQuery} severity="critical" title="Could not load profiles" />
+      {!profilesQuery.error && (
+        <PageReadGap error={totalsQuery.error}>
           <RangeErrorNote
             error={totalsQuery.error}
             title="Could not load profile activity totals"
             onRetry={() => void totalsQuery.refetch()}
             onResetRange={onRangeChange}
           />
-        </div>
+        </PageReadGap>
       )}
-      {usageQuery.error && !profilesQuery.error && (
-        <div className="log-gap" role="alert">
-          <ReadErrorNote
-            title={
-              usageQuery.data !== undefined
-                ? "Could not refresh profile assignments"
-                : "Could not load profile assignments"
-            }
-            prefix={usageQuery.data !== undefined ? "Showing last loaded assignments. " : undefined}
-            error={usageQuery.error}
-            retrying={usageQuery.isFetching}
-            onRetry={() => void usageQuery.refetch()}
-          />
-        </div>
+      {!profilesQuery.error && (
+        <PageReadNote
+          query={usageQuery}
+          title={usageQuery.data !== undefined ? "Could not refresh profile assignments" : "Could not load profile assignments"}
+          prefix={usageQuery.data !== undefined ? "Showing last loaded assignments. " : undefined}
+        />
       )}
       {truncatedTopProfiles && (
         <div className="log-gap">
@@ -513,12 +482,12 @@ export function LiveProfilesPage({
           </Note>
         </div>
       )}
-      {partialTotals && totalsQuery.data && (
+      {partialTotals && totals && (
         <div className="log-gap">
           <Note severity="warning" title="Partial profile activity">
             <p>
               Core reached its 74-partition query log limit; active profile counts reflect queries from{" "}
-              {timestamp(totalsQuery.data.from)}.
+              {timestamp(totals.from)}.
             </p>
           </Note>
         </div>
@@ -550,7 +519,7 @@ export function LiveProfilesPage({
                   queryCount={formatProfileRowQueries(
                     totalsQuery.isPending,
                     Boolean(totalsQuery.error),
-                    Boolean(totalsQuery.data),
+                    Boolean(totals),
                     truncatedTopProfiles,
                     countsByProfile.get(id),
                   )}
@@ -669,6 +638,7 @@ function ProfileAssignmentsPanel({
         <ReadErrorNote
           title="Could not load profile assignments"
           error={error}
+          inCard
           retrying={isFetching}
           onRetry={onRetry}
         />
@@ -870,28 +840,29 @@ function ProfileForwardZonesField({
     () => new Map(groups.map((g) => [g.id ?? "", g.name || g.id || ""])),
     [groups],
   );
-  const loadedZoneIds = useMemo(() => new Set(zones.map((z) => z.id ?? "")), [zones]);
-  const missingSelected = useMemo(
-    () => Array.from(new Set(forwardZones.filter((zid) => !loadedZoneIds.has(zid)))),
-    [forwardZones, loadedZoneIds],
-  );
-
-  function addZone(zid: string) {
-    onChange(forwardZones.includes(zid) ? [...forwardZones] : [...forwardZones, zid]);
-  }
-
-  function removeZone(zid: string) {
-    onChange(forwardZones.filter((x) => x !== zid));
-  }
+  const loadedZoneIds = new Set(zones.map((z) => z.id));
+  const options = [
+    ...zones.flatMap((z) => {
+      if (!z.id) return [];
+      const meta = formatZoneOptionMeta(z, z.group ? (groupNames.get(z.group) ?? z.group) : "");
+      return [{
+        value: z.id,
+        label: escapeControl(z.zone || z.id),
+        detail: meta && <small>{meta}</small>,
+        search: [z.zone, meta].join(" "),
+      }];
+    }),
+    ...forwardZones
+      .filter((zid) => !loadedZoneIds.has(zid))
+      .map((zid) => ({ value: zid, label: confirmed ? `${escapeControl(zid)} (unavailable)` : escapeControl(zid) })),
+  ];
 
   return (
-    <fieldset className="field">
-      <legend>
-        <SettingLabel
-          label="Forward zones"
-          help="Route matching domains and subdomains to their own upstream groups. Forwarded queries bypass block and allow bundles, lookup providers, and response checks."
-        />
-      </legend>
+    <div className="field">
+      <SettingLabel
+        label="Forward zones"
+        help="Route matching domains and subdomains to their own upstream groups. Forwarded queries bypass block and allow bundles, lookup providers, and response checks."
+      />
       <ResourceReadNote label="forward zones" status={zonesStatus} />
       {confirmed && zones.length === 0 && (
         <p>
@@ -901,41 +872,21 @@ function ProfileForwardZonesField({
           </a>
         </p>
       )}
-      {zones.map((z) => {
-        const zid = z.id ?? "";
-        if (!zid) return null;
-        const checked = forwardZones.includes(zid);
-        const groupName = z.group ? (groupNames.get(z.group) ?? z.group) : "";
-        const meta = formatZoneOptionMeta(z, groupName);
-        return (
-          <label key={zid} className="row">
-            <input
-              type="checkbox"
-              checked={checked}
-              onChange={(e) => (e.target.checked ? addZone(zid) : removeZone(zid))}
-            />
-            <span>
-              {escapeControl(z.zone || zid)}
-              {meta && <small> · {meta}</small>}
-            </span>
-          </label>
-        );
-      })}
-      {missingSelected.map((zid) => (
-        <label key={`missing-${zid}`} className="row">
-          <input type="checkbox" checked onChange={() => removeZone(zid)} />
-          <span>
-            {escapeControl(zid)}
-            {confirmed && <small> · Unavailable</small>}
-          </span>
-        </label>
-      ))}
+      {options.length > 0 && (
+        <SearchableMultiChoice
+          label="Forward zones"
+          noun="forward zones"
+          options={options}
+          value={forwardZones}
+          onChange={onChange}
+        />
+      )}
       {fieldError && (
         <span className="field-error" role="alert">
           {fieldError}
         </span>
       )}
-    </fieldset>
+    </div>
   );
 }
 
@@ -1942,15 +1893,16 @@ function ProfileActivitySection({
   const totalsQuery = useLogTotals({ ...rangeParams, profile: profileId, most: true }, { keepPrevious });
   const knownDevicesQuery = useKnownDevices();
   const edgesQuery = useEdges();
-  const reach = reachQuery.data;
-  const totals = totalsQuery.data;
+  const { data: reach, error: reachError } = useLastRead(reachQuery, range, profileId);
+  const { data: totals, error: totalsError } = useLastRead(totalsQuery, range, profileId);
 
   let activityContent: ReactNode;
-  if (totalsQuery.error && !totals) {
+  if (totalsError && !totals) {
     activityContent = (
       <RangeErrorNote
-        error={totalsQuery.error}
+        error={totalsError}
         title="Could not load profile activity"
+        inCard
         onRetry={() => void totalsQuery.refetch()}
         onResetRange={onRangeChange}
       />
@@ -1960,9 +1912,9 @@ function ProfileActivitySection({
   } else if (totals) {
     activityContent = (
       <>
-        {totalsQuery.error && (
+        {Boolean(totalsError) && (
           <RangeErrorNote
-            error={totalsQuery.error}
+            error={totalsError}
             title="Could not refresh profile activity"
             onRetry={() => void totalsQuery.refetch()}
             onResetRange={onRangeChange}
@@ -1982,9 +1934,9 @@ function ProfileActivitySection({
   return (
     <>
       <Section title="Profile overview" action={<small>{rangeLabel(range)}</small>}>
-        {reachQuery.error && (
+        {Boolean(reachError) && (
           <RangeErrorNote
-            error={reachQuery.error}
+            error={reachError}
             title={reach ? "Could not refresh profile reach" : "Could not load profile reach"}
             onRetry={() => void reachQuery.refetch()}
             onResetRange={onRangeChange}
@@ -2086,6 +2038,7 @@ function ProfileSettingsTabContent({
       <ReadErrorNote
         title="Could not load profile settings"
         error={resolvedQuery.error}
+        inCard
         retrying={resolvedQuery.isFetching}
         onRetry={() => void resolvedQuery.refetch()}
       />
@@ -2127,24 +2080,44 @@ function ProfileSettingsTabContent({
   );
 }
 
-function ProfileForwardZonesSection({
+function ProfileRoutingSection({
+  groupId,
   zoneIds,
   zones,
   groups,
+  groupsStatus,
   zonesPending,
   go,
 }: Readonly<{
+  groupId: string;
   zoneIds: readonly string[];
   zones: readonly ForwardZoneDef[];
   groups: readonly UpstreamGroupDef[];
+  groupsStatus: ResourceReadState;
   zonesPending: boolean;
   go: Go;
 }>) {
-  if (zoneIds.length === 0) return null;
   const zoneById = new Map(zones.map((z) => [z.id ?? "", z]));
   const groupNames = new Map(groups.map((g) => [g.id ?? "", g.name || g.id || ""]));
   return (
-    <Section title="Forward zones">
+    <Section title="DNS routing">
+      <ResourceReadNote label="upstream groups" status={groupsStatus} />
+      {groupId && (
+        <LinkRow
+          go={go}
+          page="groups"
+          id={groupId}
+          label={escapeControl(groupNames.get(groupId) ?? groupId)}
+          meta={
+            isResourceConfirmed(groupsStatus) && !groupNames.has(groupId) ? (
+              <State tone="red">Missing upstream group</State>
+            ) : (
+              "Upstream group"
+            )
+          }
+          icon={<Globe size={16} />}
+        />
+      )}
       {zoneIds.map((zoneId) => {
         const zone = zoneById.get(zoneId);
         let label = escapeControl(zoneId);
@@ -2193,17 +2166,11 @@ function ProfileLookupProvidersSection({
   return (
     <Section title="Lookup providers">
       {Boolean(lookupScopesCtx.error) && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not load effective lookup scopes"
-          action={
-            <button type="button" className="text-link" onClick={lookupScopesCtx.onRetry}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(lookupScopesCtx.error)}</p>
-        </Note>
+          error={lookupScopesCtx.error}
+          onRetry={lookupScopesCtx.onRetry}
+        />
       )}
       {lookupScopesCtx.isPending && !lookupScopesCtx.data && <Loading layout="text">Loading effective lookup scopes…</Loading>}
       {attachments.map((a, idx) => {
@@ -2383,26 +2350,6 @@ function ProfileActiveTrials({
   );
 }
 
-function renderUpstreamGroupFact(
-  groupId: string,
-  groups: readonly UpstreamGroupDef[],
-  groupsStatus: ResourceReadState,
-  go: Go,
-): ReactNode {
-  if (!groupId) return "—";
-  const found = groups.find((g) => g.id === groupId);
-  if (found) {
-    return (
-      <a className="text-link" {...go.link("groups", groupId)}>
-        {escapeControl(found.name || groupId)}
-      </a>
-    );
-  }
-  if (groupsStatus.pending && !groupsStatus.hasData) return `${escapeControl(groupId)} (loading…)`;
-  if (isResourceConfirmed(groupsStatus)) return `${escapeControl(groupId)} (unavailable)`;
-  return escapeControl(groupId);
-}
-
 function ProfileOverviewPanel({
   profileId,
   profile,
@@ -2449,14 +2396,6 @@ function ProfileOverviewPanel({
   const effectiveVals = valuesOf(profile);
   const { colour, label: colourLabel } = resolveProfileColour(effectiveVals.colour);
   const savedDnsName = profile.dns_name || profileId;
-  const allowPolicy = parseProfileTemporaryAllowPolicy(effectiveVals.temporary_allows);
-  let selfServiceText = "Disabled";
-  if (allowPolicy.enabled) {
-    const scope = allowPolicy.ips ? "names and IP addresses" : "names only";
-    selfServiceText = `Up to ${formatAllowDurationLabel(allowPolicy.maxDurationS)} (${scope})`;
-  } else if (allowPolicy.zeroDenied) {
-    selfServiceText = "Disabled (0s max duration)";
-  }
 
   return (
     <>
@@ -2468,37 +2407,15 @@ function ProfileOverviewPanel({
         · <code>{escapeControl(profileId)}</code>
         {profile.system && <> · System profile</>}
       </Identity>
-      <Section title="Profile details">
-        <ResourceReadNote label="upstream groups" status={groupsStatus} />
-        <FactList
-          rows={[
-            {
-              label: "Colour",
-              value: (
-                <span className={`colour-option ${colour}`}>
-                  <i aria-hidden />
-                  {colourLabel}
-                </span>
-              ),
-            },
-            { label: "UniFi default group/tag", value: <code>Picket:Default:{escapeControl(profileId)}</code> },
-            { label: "UniFi allow group/tag", value: <code>Picket:Allow:{escapeControl(profileId)}</code> },
-            { label: "DNS name", value: escapeControl(savedDnsName) },
-            {
-              label: "Upstream group",
-              value: renderUpstreamGroupFact(effectiveVals.upstream_group, groups, groupsStatus, go),
-            },
-            { label: "Query log", value: termLabel(QUERY_LOG, effectiveVals.query_log) },
-            { label: "Block response", value: formatBlockResponseSummary(effectiveVals.block_response) },
-            { label: "Answer TTL", value: `${effectiveVals.ttl.min ?? 0}–${effectiveVals.ttl.max ?? 0} s` },
-            { label: "Answer checks", value: termLabel(RESPONSE_CHECKS, effectiveVals.response_checks) },
-            { label: "Private reverse lookups", value: termLabel(PRIVATE_REVERSE, effectiveVals.private_reverse) },
-            { label: "Forward zones", value: fmt(effectiveVals.forward_zones.length) },
-            { label: "Lookup providers", value: fmt(effectiveVals.lookup_providers.length) },
-            { label: "Self-service temporary allows", value: selfServiceText },
-          ]}
-        />
-      </Section>
+      <ProfileRoutingSection
+        groupId={effectiveVals.upstream_group}
+        zoneIds={profile.forward_zones ?? []}
+        zones={zones}
+        groups={groups}
+        groupsStatus={groupsStatus}
+        zonesPending={zonesPending}
+        go={go}
+      />
       <ProfileFilteringBundlesSection
         profileId={profileId}
         allowIds={effectiveVals.allow}
@@ -2526,13 +2443,6 @@ function ProfileOverviewPanel({
         providers={providers}
         providersPending={providersPending}
         providersError={providersError}
-      />
-      <ProfileForwardZonesSection
-        zoneIds={profile.forward_zones ?? []}
-        zones={zones}
-        groups={groups}
-        zonesPending={zonesPending}
-        go={go}
       />
       <ProfileLookupProvidersSection
         attachments={profile.lookup_providers ?? []}
@@ -2587,36 +2497,28 @@ function ProfileDraftPanel({
   const heading = duplicateFrom ? "Duplicate profile" : "New profile";
   const formKey = duplicateFrom ? `dup:${duplicateFrom.source.id ?? ""}` : "new";
   return (
-    <>
-      <div className="panel-head">
-        <strong>{heading}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
+    <InspectorShell title={heading} dismiss={dismiss}>
+      <div className="tab-body">
+        <ProfileEditorForm
+          key={formKey}
+          profile={undefined}
+          resolved={undefined}
+          isNew
+          duplicateFrom={duplicateFrom ?? undefined}
+          existingProfiles={profiles}
+          groups={groups}
+          groupsStatus={groupsStatus}
+          bundles={bundles}
+          bundlesStatus={bundlesStatus}
+          zones={zones}
+          zonesStatus={zonesStatus}
+          providers={providers}
+          providersStatus={providersStatus}
+          go={go}
+          dismiss={dismiss}
+        />
       </div>
-      <div className="panel-body">
-        <div className="tab-body">
-          <ProfileEditorForm
-            key={formKey}
-            profile={undefined}
-            resolved={undefined}
-            isNew
-            duplicateFrom={duplicateFrom ?? undefined}
-            existingProfiles={profiles}
-            groups={groups}
-            groupsStatus={groupsStatus}
-            bundles={bundles}
-            bundlesStatus={bundlesStatus}
-            zones={zones}
-            zonesStatus={zonesStatus}
-            providers={providers}
-            providersStatus={providersStatus}
-            go={go}
-            dismiss={dismiss}
-          />
-        </div>
-      </div>
-    </>
+    </InspectorShell>
   );
 }
 
@@ -2639,6 +2541,7 @@ export function LiveProfileInspector({
   dismiss: () => void;
   guard?: (action: () => void) => void;
 }>) {
+  const saveName = useRenameEntity("profiles", profileId);
   const isNew = profileId === CREATE_ID;
   const [duplicateFrom, setDuplicateFrom] = useState<DuplicateSeed | null>(null);
   const profilesQuery = useEntities("profiles");
@@ -2739,62 +2642,39 @@ export function LiveProfileInspector({
 
   if (profilesQuery.isPending) {
     return (
-      <>
-        <div className="panel-head">
-          <strong>{escapeControl(profileId)}</strong>
-          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-            <X />
-          </button>
+      <InspectorShell title={escapeControl(profileId)} dismiss={dismiss}>
+        <div className="tab-body">
+          <Loading data-settings-loading="true">Loading profile…</Loading>
         </div>
-        <div className="panel-body">
-          <div className="tab-body">
-            <Loading data-settings-loading="true">Loading profile…</Loading>
-          </div>
-        </div>
-      </>
+      </InspectorShell>
     );
   }
 
   if (!profile && profilesQuery.error) {
     return (
-      <>
-        <div className="panel-head">
-          <strong>Profile unavailable</strong>
-          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-            <X />
-          </button>
+      <InspectorShell title="Profile unavailable" dismiss={dismiss}>
+        <div className="tab-body">
+          <ReadErrorNote
+            title="Could not load profile"
+            error={profilesQuery.error}
+            inCard
+            retrying={profilesQuery.isFetching}
+            onRetry={() => void profilesQuery.refetch()}
+          />
         </div>
-        <div className="panel-body">
-          <div className="tab-body">
-            <ReadErrorNote
-              title="Could not load profile"
-              error={profilesQuery.error}
-              retrying={profilesQuery.isFetching}
-              onRetry={() => void profilesQuery.refetch()}
-            />
-          </div>
-        </div>
-      </>
+      </InspectorShell>
     );
   }
 
   if (!profile) {
     return (
-      <>
-        <div className="panel-head">
-          <strong>Profile not found</strong>
-          <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-            <X />
-          </button>
+      <InspectorShell title="Profile not found" dismiss={dismiss}>
+        <div className="tab-body">
+          <Note severity="warning" title="Profile not found">
+            <p>Core has no profile named {escapeControl(profileId)}.</p>
+          </Note>
         </div>
-        <div className="panel-body">
-          <div className="tab-body">
-            <Note severity="warning" title="Profile not found">
-              <p>Core has no profile named {escapeControl(profileId)}.</p>
-            </Note>
-          </div>
-        </div>
-      </>
+      </InspectorShell>
     );
   }
 
@@ -2855,38 +2735,34 @@ export function LiveProfileInspector({
   );
 
   return (
-    <>
-      <div className="panel-head">
-        <strong>{title}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">
-        <Panels
-          tab={tab}
-          setTab={setTab}
-          items={[
-            { label: "Overview", content: overview },
-            { label: "Settings", content: settingsContent },
-            {
-              label: "Assignments",
-              content: (
-                <ProfileAssignmentsPanel
-                  profileId={profileId}
-                  usage={usage}
-                  isPending={usageQuery.isPending}
-                  isFetching={usageQuery.isFetching}
-                  hasData={usageQuery.data !== undefined}
-                  error={usageQuery.error}
-                  onRetry={() => void usageQuery.refetch()}
-                  go={go}
-                />
-              ),
-            },
-          ]}
-        />
-      </div>
-    </>
+    <InspectorShell
+      title={title}
+      rename={{ id: profileId, name: profile.name || profileId, save: saveName }}
+      dismiss={dismiss}
+    >
+      <Panels
+        tab={tab}
+        setTab={setTab}
+        items={[
+          { label: "Overview", content: overview },
+          { label: "Settings", content: settingsContent },
+          {
+            label: "Assignments",
+            content: (
+              <ProfileAssignmentsPanel
+                profileId={profileId}
+                usage={usage}
+                isPending={usageQuery.isPending}
+                isFetching={usageQuery.isFetching}
+                hasData={usageQuery.data !== undefined}
+                error={usageQuery.error}
+                onRetry={() => void usageQuery.refetch()}
+                go={go}
+              />
+            ),
+          },
+        ]}
+      />
+    </InspectorShell>
   );
 }

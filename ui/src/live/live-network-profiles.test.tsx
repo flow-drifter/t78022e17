@@ -385,8 +385,8 @@ describe("live console #997 and #998 flows", () => {
 
     fireEvent.click(screen.getByRole("link", { name: /Family tablet/i }));
     expect(await screen.findByText("allowed.example")).toBeInTheDocument();
-    expect(screen.getByText("Temporary allow refused")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Open alert/i })).toHaveAttribute("href", "/alerts/99");
+    expect(screen.getByText("Refused")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "View alert" })).toHaveAttribute("href", "/alerts/99");
 
     // Navigate to Profiles -> New profile and verify reserved "none" ID is rejected.
     fireEvent.click(screen.getByRole("link", { name: "Profiles" }));

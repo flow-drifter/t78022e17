@@ -910,15 +910,14 @@ function RotationErrorBanner({
 }>) {
   return (
     <div role="alert">
-      <Note severity="critical" title="Rotation failed">
+      <Note
+        severity="critical"
+        title="Rotation failed"
+        action={
+          lostAnswerPending && <NoteRetry label="Retry refresh" retrying={refreshing} onRetry={onRetryRefresh} />
+        }
+      >
         <p>{error}</p>
-        {lostAnswerPending && (
-          <div className="live-conflict-actions">
-            <button type="button" className="action secondary" disabled={refreshing} onClick={onRetryRefresh}>
-              {refreshing ? "Retrying…" : "Retry refresh"}
-            </button>
-          </div>
-        )}
       </Note>
     </div>
   );
@@ -1474,6 +1473,7 @@ export function LiveLanCaPage({
   const settingsQuery = useSettings({
     refetchInterval: (view) => (view?.lanca.clock_synced === false ? 5_000 : false),
   });
+  const alreadyShown = useAlreadyShown(settingsQuery.error);
   if (settingsQuery.isPending) {
     return (
       <div className="live-scroll admin-scroll" data-settings-loading="true">
@@ -1484,14 +1484,13 @@ export function LiveLanCaPage({
   if (settingsQuery.isError && !settingsQuery.data) {
     return (
       <div className="live-scroll admin-scroll">
-        <Note severity="critical" title="Could not load LAN CA state">
-          <p>{errorMessage(settingsQuery.error)}</p>
-          <div className="live-banner-actions">
-            <button type="button" className="action secondary" onClick={() => void settingsQuery.refetch()}>
-              Retry
-            </button>
-          </div>
-        </Note>
+        <ReadErrorNote
+          severity="critical"
+          title="Could not load LAN CA state"
+          error={settingsQuery.error}
+          inCard
+          onRetry={() => void settingsQuery.refetch()}
+        />
       </div>
     );
   }
@@ -1499,7 +1498,7 @@ export function LiveLanCaPage({
     <div className="live-scroll admin-scroll">
       <LanCaEditor
         view={settingsQuery.data}
-        refreshError={settingsQuery.isError ? settingsQuery.error : null}
+        refreshError={alreadyShown ? null : settingsQuery.error}
         refreshing={settingsQuery.isFetching}
         onRetryRefresh={async () => {
           const res = await settingsQuery.refetch();
@@ -1513,3 +1512,4 @@ export function LiveLanCaPage({
 }
 
 export { LiveBackupPage } from "./backup";
+import { NoteRetry, ReadErrorNote, useAlreadyShown } from "./read-note";

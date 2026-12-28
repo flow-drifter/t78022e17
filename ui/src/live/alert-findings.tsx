@@ -9,7 +9,7 @@ import {
   Settings,
   ShieldAlert,
 } from "lucide-react";
-import { ApiError, errorMessage } from "@/api/errors";
+import { ApiError } from "@/api/errors";
 import type { EntityKind } from "@/api/entities";
 import { useEntities } from "@/api/queries/entities";
 import { useBundleSafetyFindings, useFeedStatus } from "@/api/queries/lists";
@@ -34,6 +34,7 @@ import {
   type PermanentRuleLogContext,
   type PermanentRuleTargetChoice,
 } from "./permanent-rule";
+import { ReadErrorNote } from "./read-note";
 
 type PendingUpdate = NonNullable<FeedStatus["pending_update"]>;
 
@@ -314,17 +315,11 @@ function FeedHeldStatusNotice({
   }
   if (statusQuery.error) {
     return (
-      <Note
-        severity="warning"
+      <ReadErrorNote
         title="Could not check current feed status"
-        action={
-          <button type="button" className="text-link" onClick={() => void statusQuery.refetch()}>
-            Retry
-          </button>
-        }
-      >
-        <p>{errorMessage(statusQuery.error)}</p>
-      </Note>
+        error={statusQuery.error}
+        onRetry={() => void statusQuery.refetch()}
+      />
     );
   }
   if (matchesLive) return null;
@@ -1111,17 +1106,11 @@ function AffectedBlockBundleRows({
   return (
     <>
       {findingsQuery.error && !isNotFound && (
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not load affected block bundles"
-          action={
-            <button type="button" className="text-link" onClick={() => void findingsQuery.refetch()}>
-              Retry
-            </button>
-          }
-        >
-          <p>{errorMessage(findingsQuery.error)}</p>
-        </Note>
+          error={findingsQuery.error}
+          onRetry={() => void findingsQuery.refetch()}
+        />
       )}
       {affectedIds.map((bundleId) => (
         <VerifiedEntityRow

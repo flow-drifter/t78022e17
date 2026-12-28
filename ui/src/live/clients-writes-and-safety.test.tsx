@@ -443,7 +443,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     expect(within(inheritRow).getByText("Home, Work")).toBeInTheDocument();
     const ov = await findPanel("Overview");
     expect(within(ov).getByText("Named DoH / DoT access only")).toBeInTheDocument();
-    expect(within(ov).getByRole("link", { name: /Kids.*Named-only DoH \/ DoT profile/i })).toBeInTheDocument();
+    expect(within(ov).getByRole("link", { name: "Kids" })).toBeInTheDocument();
     namedView.unmount();
 
     const conflictView = renderLive("/clients/e1%7Cc-conflict");

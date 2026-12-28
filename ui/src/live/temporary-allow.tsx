@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Timer } from "lucide-react";
+import { Timer } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
@@ -13,7 +13,7 @@ import {
   Action,
   Choice,
   FactList,
-  LinkRow,
+  HeaderLink,
   Note,
   PanelAction,
   Section,
@@ -24,6 +24,7 @@ import {
 import type { Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { useLiveSession } from "./provider";
+import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
 
 export const MIN_ALLOW_S = 60;
@@ -371,6 +372,52 @@ function revokeConsequenceText(pendingRequest: boolean, edgeOffline: boolean, ga
     return `${gatewayName} is currently offline. Revocation stays pending on Core until the gateway reconnects and acknowledges it.`;
   }
   return "Requests revocation on the gateway. Temporary access ends once the gateway receives and acknowledges the revocation.";
+}
+
+/** One temporary allow or request for one, the same on clients, UniFi devices and queries. */
+export function TemporaryAllowCard({
+  target,
+  status,
+  scope,
+  link,
+  rows,
+  detail,
+  children,
+}: Readonly<{
+  target: string;
+  status: { label: string; tone: string };
+  scope?: string;
+  link?: ReactNode;
+  rows: readonly FactRow[];
+  detail?: string;
+  children?: ReactNode;
+}>) {
+  return (
+    <div className="live-card allow-card">
+      <div className="section-title">
+        <h3>
+          <code>{target}</code>
+        </h3>
+        {link}
+      </div>
+      <div className="under">
+        <State tone={status.tone}>{status.label}</State>
+        {scope && <span>· {scope}</span>}
+      </div>
+      {detail && <p>{detail}</p>}
+      <FactList rows={rows} />
+      {children && <div className="live-banner-actions">{children}</div>}
+    </div>
+  );
+}
+
+/** A refusal is explained by its alert; anything else by the blocked query it was asked from. */
+export function grantLink(grant: AllowGrant, go: Go): ReactNode {
+  return grant.alert_id != null ? (
+    <HeaderLink label="View alert" link={go.link("alerts", String(grant.alert_id))} />
+  ) : (
+    <HeaderLink label="View query" link={go.link("queries", grant.record)} />
+  );
 }
 
 export function RevokeTemporaryAllowAction({
@@ -919,22 +966,14 @@ export function QueryGrantsSection({
             onDismiss={onDismissExistingFeedback}
           />
         )}
-        <Note
-          severity="warning"
+        <ReadErrorNote
           title="Could not load temporary allow requests"
-          action={
-            <button
-              type="button"
-              className="text-link"
-              disabled={grantsQuery.isFetching}
-              onClick={() => void grantsQuery.refetch()}
-            >
-              {grantsQuery.isFetching ? "Retrying…" : "Retry"}
-            </button>
-          }
-        >
-          <p>Existing temporary allow status is unknown: {errorMessage(grantsQuery.error)}</p>
-        </Note>
+          prefix="Existing temporary allow status is unknown: "
+          error={grantsQuery.error}
+          retrying={grantsQuery.isFetching}
+          inCard
+          onRetry={() => void grantsQuery.refetch()}
+        />
       </Section>
     );
   }
@@ -954,60 +993,39 @@ export function QueryGrantsSection({
         const status = describeGrantState(g, edgeOffline, asOfMs);
         const profileLabel = g.profile ? profileNames.get(g.profile) ?? g.profile : null;
         const clientLabel = g.device || clientDisplay || g.source_addr;
-        const rows: FactRow[] = [
-          { label: "Request", value: <code>{escapeControl(g.id)}</code> },
-          {
-            label: "State",
-            value: <State tone={status.tone}>{status.label}</State>,
-          },
-          {
-            label: "Target",
-            value: (
-              <>
-                <code>{displayText(g.target, flagged)}</code>
-                {g.subdomains ? " (and subdomains)" : ""}
-              </>
-            ),
-          },
-          { label: "Device", value: escapeControl(g.device || g.source_addr) },
-          ...(profileLabel ? [{ label: "Profile", value: escapeControl(profileLabel) }] : []),
-          { label: "Requested", value: timestamp(g.requested_at) },
-          { label: "Expires", value: timestamp(status.effectiveExpiresAt) },
-          ...(g.reported_at ? [{ label: "Reported", value: timestamp(g.reported_at) }] : []),
-          ...(g.refusal ? [{ label: "Refusal", value: refusalReasonText(g.refusal) ?? escapeControl(g.refusal) }] : []),
-        ];
         return (
-          <div key={g.id} className="live-card">
-            <FactList rows={rows} />
-            <p>{status.detail}</p>
-            {g.alert_id != null && (
-              <LinkRow
-                go={go}
-                page="alerts"
-                id={String(g.alert_id)}
-                label={`Refused temporary allow alert #${g.alert_id}`}
-                meta="Alert"
-                icon={<AlertTriangle size={16} />}
+          <TemporaryAllowCard
+            key={g.id}
+            target={displayText(g.target, flagged)}
+            status={status}
+            scope={g.subdomains ? "Name and subdomains" : "This name only"}
+            link={g.alert_id != null && grantLink(g, go)}
+            detail={status.detail}
+            rows={[
+              { label: "Device", value: escapeControl(g.device || g.source_addr) },
+              ...(profileLabel ? [{ label: "Profile", value: escapeControl(profileLabel) }] : []),
+              { label: "Requested", value: timestamp(g.requested_at) },
+              { label: "Expires", value: timestamp(status.effectiveExpiresAt) },
+              ...(g.reported_at ? [{ label: "Reported", value: timestamp(g.reported_at) }] : []),
+              { label: "Request", value: <code>{escapeControl(g.id)}</code> },
+            ]}
+          >
+            {status.canRevoke && (
+              <RevokeTemporaryAllowAction
+                edge={g.edge}
+                edgeName={edgeName}
+                edgeOffline={edgeOffline}
+                allowId={g.id}
+                target={g.target}
+                flagged={flagged}
+                subdomains={g.subdomains}
+                clientLabel={clientLabel}
+                pendingRequest={status.kind === "pending"}
+                profileLabel={profileLabel}
+                expiresAt={status.effectiveExpiresAt}
               />
             )}
-            {status.canRevoke && (
-              <div className="live-banner-actions">
-                <RevokeTemporaryAllowAction
-                  edge={g.edge}
-                  edgeName={edgeName}
-                  edgeOffline={edgeOffline}
-                  allowId={g.id}
-                  target={g.target}
-                  flagged={flagged}
-                  subdomains={g.subdomains}
-                  clientLabel={clientLabel}
-                  pendingRequest={status.kind === "pending"}
-                  profileLabel={profileLabel}
-                  expiresAt={status.effectiveExpiresAt}
-                />
-              </div>
-            )}
-          </div>
+          </TemporaryAllowCard>
         );
       })}
     </Section>
