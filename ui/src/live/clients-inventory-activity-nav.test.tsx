@@ -61,6 +61,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
           items: seenRows,
           next_cursor: null,
           total: seenRows.length,
+          range: { clipped: true, from: T0, to: T1, retained_from: T0, complete: true },
           complete: true,
           inventory_complete: true,
         }),
@@ -73,7 +74,8 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(screen.getByRole("link", { name: "192.0.2.2" })).toBeInTheDocument();
 
     expect(screen.queryByText(gw.mac!)).not.toBeInTheDocument();
-    expect(screen.getByText(/Showing 4 clients \(4 active/)).toBeInTheDocument();
+    expect(screen.getByText(/Showing 4 clients \(4 active since /)).toBeInTheDocument();
+    expect(screen.queryByText("Showing retained range")).not.toBeInTheDocument();
 
     // Requested per_edge=true and clients_only=true on /devices for gateway-faithful client counts.
     expect(
