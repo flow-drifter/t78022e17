@@ -63,6 +63,7 @@ class Box:
         self.cpus = min(a.cpus or self.online, self.online)
         self.memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
         self.machines, self.ram, self.stopped = [], 0.0, False
+        self.part = 0.6  # of a step's highest RAM that is kept for it
         self.undo_file = self.dir / "undo.json"
 
     # --- the machine ---
@@ -90,6 +91,15 @@ class Box:
                 old[k] = now
                 sh("sysctl", "-qw", f"{k}={v}")
         self.undo_file.write_text(json.dumps(old))
+        swap = sum(int(x.split()[2]) for x in read("/proc/swaps").splitlines()[1:]) / 2**20
+        if self.memory < 56 and swap < 7 and not self.a.bench_only:
+            # With 63 GB the build takes up to 47 GB. With less RAM the peaks can meet: then some of it moves to the disk.
+            file = self.dir / "swap"
+            file.touch(mode=0o600)
+            if any(sh(*c, check=False).returncode for c in (["fallocate", "-l", "8G", file], ["mkswap", file], ["swapon", file])):
+                file.unlink()
+                self.part = 1
+                say("No swap file possible here: fewer steps side by side.")
 
     def undo(self):
         """What a run changes on the machine, put back. Also after a run that was killed."""
@@ -106,6 +116,9 @@ class Box:
         mounts = [line.split()[1] for line in read("/proc/mounts").splitlines() if line.split()[1].startswith(f"{self.dir}/")]
         for m in sorted(mounts, key=len, reverse=True):
             sh("umount", "-l", m, check=False)
+        if (self.dir / "swap").exists():
+            sh("swapoff", self.dir / "swap", check=False)
+            (self.dir / "swap").unlink()
         if self.undo_file.exists():
             for k, v in json.loads(self.undo_file.read_text()).items():
                 sh("sysctl", "-qw", f"{k}={v}", check=False)
@@ -347,9 +360,8 @@ class Box:
                     del running[name]
                     over[name] = box
                     self.finish(by_id[name], box, over, todo, sampler)
-            # What the running steps have, and part of what they may still take: their peaks seldom meet. Without much RAM
-            # there is no such credit: with 63 GB the build took up to 47 GB.
-            part = 1 if self.memory < 56 else 0.6
+            # What the running steps have, and part of what they may still take: their peaks seldom meet.
+            part = self.part
             in_use, waits = sum(max(sampler.now.get(n, 0) / 2**30, part * by_id[n].mem) for n in running), 0.0
             for s in sorted((s for s in todo if s.id not in over and s.id not in running), key=lambda s: -ahead[s.id]):
                 if bad := [d for d in s.deps if d in over and over[d]["result"] != "passed" and
@@ -476,7 +488,7 @@ def run(box, a):
     box.set_up()
     began = time.time()
     prepared = box.prepare(full=not a.bench_only)
-    state = {"format": 1, "date": stamp, "source": SOURCE, "arguments": {k: v for k, v in vars(a).items() if v and k != "dir"}, "machine": box.facts(),
+    state = {"format": 1, "date": stamp, "source": SOURCE, "ram_part": box.part, "arguments": {k: v for k, v in vars(a).items() if v and k != "dir"}, "machine": box.facts(),
              "prepare_seconds": round(time.time() - began), "prepare": prepared, "left_out": LEFT_OUT[HOST] + ALWAYS_LEFT_OUT, "different": DIFFERENT}
     if a.prepare_only:
         say("Prepared.")
