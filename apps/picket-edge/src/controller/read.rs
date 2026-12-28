@@ -815,6 +815,34 @@ mod tests {
         assert_eq!(read(0), (false, Some(7)), "offline");
     }
 
+    /// Only a wired neighbour on a port that is up and isn't the parent's own uplink takes the place of the port
+    /// UniFi remembers.
+    #[test]
+    fn only_a_live_downlink_takes_the_place_of_the_cached_port() {
+        let read = |wired: bool, row: serde_json::Value| {
+            let devices = serde_json::from_value(serde_json::json!([
+                {"mac":"02:00:00:00:00:11","type":"usw","state":1,
+                 "lldp_table":[{"chassis_id":"02:00:00:00:00:12","is_wired":wired,"local_port_idx":8}],
+                 "port_table":[row]},
+                {"mac":"02:00:00:00:00:12","type":"uap","state":1,
+                 "uplink":{"uplink_mac":"02:00:00:00:00:11","uplink_remote_port":7}}
+            ]))
+            .unwrap();
+            let (devices, _) = site_devices(&SiteLists {
+                devices,
+                ..Default::default()
+            })
+            .unwrap();
+            devices[1].uplink.port
+        };
+        let row = |port: u16, up: bool, uplink: bool| serde_json::json!({"port_idx":port,"up":up,"is_uplink":uplink});
+        assert_eq!(read(true, row(8, true, false)), Some(8));
+        assert_eq!(read(false, row(8, true, false)), Some(7), "not wired");
+        assert_eq!(read(true, row(9, true, false)), Some(7), "another port");
+        assert_eq!(read(true, row(8, false, false)), Some(7), "down");
+        assert_eq!(read(true, row(8, true, true)), Some(7), "the parent's uplink");
+    }
+
     /// A parent that reports one child on two ports (a LAG, redundant links, a cable being moved)
     /// says nothing about which port it is: the child's own cached port stands. One port, even
     /// reported twice, still wins.

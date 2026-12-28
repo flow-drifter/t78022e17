@@ -5654,8 +5654,10 @@ async fn before_a_pattern_change(core: &MockCore, up: &FakeUpstream, d: &Dirs, t
     let r = start(d, t).await;
     wait_live(&r, &cfg1).await;
     wait_head(&r, "b", &id1).await;
-    // Its garbage collection would remove a `patterns.bin` a test puts there.
+    // Its garbage collection would remove a `patterns.bin` a test puts there, and so would the first round
+    // that finds all files on the SSD: it clears the copy on the eMMC.
     activation_ended(&r).await;
+    r.edge.bundles.follow_locations(&r.edge).await;
     let next = build_bundle("b", &["||one.example^", "||ads*.example^"], None);
     let head = publish(core, &next.head, &next.blobs);
     let patterns = next

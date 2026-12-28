@@ -1272,6 +1272,51 @@ async fn the_log_lists_what_a_trial_counted_and_totals_its_filters() {
     assert_eq!(st, StatusCode::BAD_REQUEST);
 }
 
+/// How `match` reads a name: by itself, anywhere in the logged one, or (without it) with what is below it. The
+/// totals over time name the gateway they were asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_log_matches_a_name_as_asked() {
+    let time = picket_core::clock::ManualTime::starting_at("2030-06-01T12:00:00Z".parse().unwrap());
+    let s = common::logs::Setup::new_at(None, &time).await;
+    let now = time.now();
+    time.advance(std::time::Duration::from_secs(90));
+    let names = ["ads.example", "x.ads.example", "loads.example", "ads.example.net"];
+    let records = (1..)
+        .zip(names)
+        .map(|(seq, name)| s.q("b-t", seq, now, name, "allow", Value::Null));
+    s.post(records.collect()).await;
+    s.drain().await;
+    for (how, want) in [
+        ("", vec!["ads.example", "x.ads.example"]),
+        ("&match=exact", vec!["ads.example"]),
+        (
+            "&match=substring",
+            vec!["ads.example", "ads.example.net", "loads.example", "x.ads.example"],
+        ),
+    ] {
+        let (st, v) = get(&s.c, &format!("/logs?qname=ads.example{how}")).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let mut found: Vec<&str> = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["qname"].as_str().unwrap())
+            .collect();
+        found.sort_unstable();
+        assert_eq!(found, want, "{how}");
+        let (_, t) = get(&s.c, &format!("/logs/totals?qname=ads.example{how}")).await;
+        assert_eq!(t["total"], want.len(), "{how}: {t}");
+    }
+    for (query, edge) in [
+        ("", Value::Null),
+        ("?edge=all", Value::Null),
+        (&*format!("?edge={}", s.edge.id), json!(s.edge.id)),
+    ] {
+        let (_, t) = get(&s.c, &format!("/logs/totals{query}")).await;
+        assert_eq!(t["over_time"][0]["edge"], edge, "{query}: {t}");
+    }
+}
+
 /// A-1 on the query log: with an hour of history kept, a range wholly before it (an exclusive
 /// end at its start included) is `422 range_not_retained` with that instant, from the list and
 /// the totals alike; a reversed or empty range is `400`; a range partly before it is read from its
