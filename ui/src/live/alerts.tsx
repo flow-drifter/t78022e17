@@ -1,10 +1,11 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import {
   Check,
   FileText,
   FolderGit2,
   Globe,
+  Inbox,
   Layers,
   List,
   Monitor,
@@ -114,6 +115,8 @@ import {
   TransitionFindingSection,
   UiAuthFailuresSection,
   UpstreamInvalidSpikeSection,
+  EntityName,
+  VerifiedEntityRow,
 } from "./alert-findings";
 import {
   asRecord,
@@ -293,9 +296,9 @@ function activationResourceLabel(
   bundleId: string | undefined,
   lookupId: string | undefined,
   configId: string | undefined,
-): string | undefined {
-  if (bundleId) return `Bundle · ${escapeControl(bundleId)}`;
-  if (lookupId) return `Lookup provider · ${escapeControl(lookupId)}`;
+): ReactNode {
+  if (bundleId) return <>Bundle · <EntityName kind="bundles" id={bundleId} noun="bundle" /></>;
+  if (lookupId) return <>Lookup provider · <EntityName kind="lookup-providers" id={lookupId} noun="lookup provider" /></>;
   if (configId) return `Configuration · ${escapeControl(configId.slice(0, 16))}`;
   return undefined;
 }
@@ -461,7 +464,7 @@ function stripTrailingDots(name: string | undefined): string | undefined {
 function buildActivationFacts(
   stage: string | undefined,
   part: string | undefined,
-  resourceLabel: string | undefined,
+  resourceLabel: ReactNode,
   version: string | undefined,
   edgeId: string | undefined,
   edges: EdgeView[] | undefined,
@@ -743,24 +746,10 @@ function ActivationFailureSection({
       <Section title="Affected resources">
         {edgeId && <GatewayRelatedRow edgeId={edgeId} edges={edges} showOnline go={go} />}
         {bundleId && (
-          <LinkRow
-            go={go}
-            page="bundles"
-            id={bundleId}
-            label={escapeControl(bundleId)}
-            meta="Bundle"
-            icon={<Layers size={16} />}
-          />
+          <VerifiedEntityRow kind="bundles" id={bundleId} page="bundles" meta="Bundle" icon={<Layers size={16} />} go={go} />
         )}
         {lookupId && (
-          <LinkRow
-            go={go}
-            page="lookups"
-            id={lookupId}
-            label={escapeControl(lookupId)}
-            meta="Lookup provider"
-            icon={<Radar size={16} />}
-          />
+          <VerifiedEntityRow kind="lookup-providers" id={lookupId} page="lookups" meta="Lookup provider" icon={<Radar size={16} />} go={go} />
         )}
         <LinkRow
           go={go}
@@ -806,6 +795,12 @@ function asAlertDetails(details: unknown): StructuredAlertDetails {
 function lookupProviderIdOf(alert: Alert, details: StructuredAlertDetails): string | undefined {
   if (!LOOKUP_PROVIDER_KINDS.has(alert.kind)) return undefined;
   return typeof details.provider === "string" && details.provider.length > 0 ? details.provider : undefined;
+}
+
+/** The resource that only the details of the alert's kind record, under `field`. */
+function recordedIdOf(alert: Alert, kind: string, field: string): string | undefined {
+  const id = asRecord(alert.details)[field];
+  return alert.kind === kind && typeof id === "string" && id ? id : undefined;
 }
 
 function alertStepsList(steps: string | string[] | undefined): string[] {
@@ -2230,14 +2225,7 @@ function SecurityAlertSection({
         {edgeId && <GatewayRelatedRow edgeId={edgeId} edges={edges} showOnline go={go} />}
         <TrafficAlertRelatedPolicyLinks alert={alert} go={go} />
         {alert.bundle && (
-          <LinkRow
-            go={go}
-            page="bundles"
-            id={alert.bundle}
-            label={escapeControl(alert.bundle)}
-            meta="Bundle"
-            icon={<Layers size={16} />}
-          />
+          <VerifiedEntityRow kind="bundles" id={alert.bundle} page="bundles" meta="Bundle" icon={<Layers size={16} />} go={go} />
         )}
       </Section>
     </>
@@ -2259,11 +2247,15 @@ function AlertRelatedItems({
 }>) {
   const networkId = alertNetworkId(alert.details);
   const hasNetwork = Boolean(alert.edge && networkId);
+  const queueId = recordedIdOf(alert, "sqs_queue_down", "queue");
+  const groupId = recordedIdOf(alert, "edge_upstream_down", "key");
   const hasRelated = Boolean(
     alert.edge ||
       hasNetwork ||
       alert.bundle ||
       lookupProviderId ||
+      queueId ||
+      groupId ||
       isCrosscheckPaused ||
       alert.feed ||
       alert.feed_provider ||
@@ -2275,24 +2267,16 @@ function AlertRelatedItems({
       {alert.edge && <GatewayRelatedRow edgeId={alert.edge} edges={edges} go={go} />}
       {alert.edge && networkId && <AlertNetworkLinkRow edgeId={alert.edge} networkId={networkId} go={go} />}
       {alert.bundle && (
-        <LinkRow
-          go={go}
-          page="bundles"
-          id={alert.bundle}
-          label={escapeControl(alert.bundle)}
-          meta="Bundle"
-          icon={<Layers size={16} />}
-        />
+        <VerifiedEntityRow kind="bundles" id={alert.bundle} page="bundles" meta="Bundle" icon={<Layers size={16} />} go={go} />
       )}
       {lookupProviderId && (
-        <LinkRow
-          go={go}
-          page="lookups"
-          id={lookupProviderId}
-          label={escapeControl(lookupProviderId)}
-          meta="Lookup provider"
-          icon={<Radar size={16} />}
-        />
+        <VerifiedEntityRow kind="lookup-providers" id={lookupProviderId} page="lookups" meta="Lookup provider" icon={<Radar size={16} />} go={go} />
+      )}
+      {queueId && (
+        <VerifiedEntityRow kind="sqs-queues" id={queueId} page="queues" meta="SQS queue" icon={<Inbox size={16} />} go={go} />
+      )}
+      {groupId && (
+        <VerifiedEntityRow kind="upstream-groups" id={groupId} page="groups" meta="Upstream group" icon={<Globe size={16} />} go={go} />
       )}
       {isCrosscheckPaused && (
         <LinkRow
@@ -2305,24 +2289,10 @@ function AlertRelatedItems({
         />
       )}
       {alert.feed && (
-        <LinkRow
-          go={go}
-          page="feeds"
-          id={alert.feed}
-          label={escapeControl(alert.feed)}
-          meta="Feed"
-          icon={<List size={16} />}
-        />
+        <VerifiedEntityRow kind="feeds" id={alert.feed} page="feeds" meta="Feed" icon={<List size={16} />} go={go} />
       )}
       {alert.feed_provider && (
-        <LinkRow
-          go={go}
-          page="providers"
-          id={alert.feed_provider}
-          label={escapeControl(alert.feed_provider)}
-          meta="Feed provider"
-          icon={<FolderGit2 size={16} />}
-        />
+        <VerifiedEntityRow kind="feed-providers" id={alert.feed_provider} page="providers" meta="Feed provider" icon={<FolderGit2 size={16} />} go={go} />
       )}
       {alert.kind === "feed_added" && alert.feed_provider && (
         <LinkRow
@@ -2413,8 +2383,8 @@ function GenericAlertSummary({
   if (!omitSteps && networkId) {
     rows.push({ label: "Network", value: <AlertNetworkName edgeId={alert.edge} networkId={networkId} /> });
   }
-  if (alert.bundle) rows.push({ label: "Bundle", value: escapeControl(alert.bundle) });
-  if (alert.feed) rows.push({ label: "Feed", value: escapeControl(alert.feed) });
+  if (alert.bundle) rows.push({ label: "Bundle", value: <EntityName kind="bundles" id={alert.bundle} noun="bundle" /> });
+  if (alert.feed) rows.push({ label: "Feed", value: <EntityName kind="feeds" id={alert.feed} noun="feed" /> });
   if (alert.kind === "feed_files_failing" && Array.isArray(d.files)) {
     const more = (d.count ?? 0) - d.files.length;
     const names = d.files.map(escapeControl).join(", ");
@@ -2470,18 +2440,13 @@ function BlockedNameReachedSection({ alert, flagged, go }: Readonly<{ alert: Ale
     "key",
     "last",
   ].map((field) => strField(d, field));
-  const link = (page: "profiles" | "bundles", id: string) => (
-    <a className="text-link" {...go.link(page, id)}>
-      {page === "profiles" ? <ProfileName id={id} /> : escapeControl(id)}
-    </a>
-  );
   const rows: FactRow[] = [];
   if (name) rows.push({ label: "Name", value: displayText(name, flagged) });
   if (server) rows.push({ label: "Server", value: escapeControl(server) });
   if (typeof d.port === "number") rows.push({ label: "Port", value: String(d.port) });
   if (source) rows.push({ label: "Device's address", value: escapeControl(source) });
-  if (profile) rows.push({ label: "Profile", value: link("profiles", profile) });
-  if (bundle) rows.push({ label: "Blocked by bundle", value: link("bundles", bundle) });
+  if (profile) rows.push({ label: "Profile", value: <a className="text-link" {...go.link("profiles", profile)}><ProfileName id={profile} /></a> });
+  if (bundle) rows.push({ label: "Blocked by bundle", value: <EntityName kind="bundles" id={bundle} noun="bundle" link={go.link("bundles", bundle)} /> });
   if (rule) rows.push({ label: "Rule", value: displayText(rule, flagged) });
   if (last) rows.push({ label: "Latest connection", value: timestamp(last) });
   if (rows.length === 0) return null;

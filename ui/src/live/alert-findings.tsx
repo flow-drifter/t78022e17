@@ -32,7 +32,7 @@ import {
   State,
 } from "../../console/primitives";
 import { CopyValue } from "../../console/copy";
-import { fmt, type Go, type Page } from "../../console/routes";
+import { fmt, type Go, type LinkProps, type Page } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { Loading } from "./loading";
 import { BundleCancellations, CAUSES } from "./alert-cancellations";
@@ -84,6 +84,20 @@ export function formatAlertEdgeName(edges: EdgeView[] | undefined, edgeId: strin
   return escapeControl(edge?.name || edgeId);
 }
 
+function useNamed(kind: EntityKind, id: string) {
+  const query = useEntities(kind);
+  const items = query.data as ReadonlyArray<{ id?: string; name?: string }> | undefined;
+  return { query, found: items?.find((item) => item.id === id) };
+}
+
+/** A resource's name where a card lists it, as `link` unless it is deleted. The alert records only its ID. */
+export function EntityName({ kind, id, noun, link }: Readonly<{ kind: EntityKind; id: string; noun: string; link?: LinkProps }>) {
+  const { query, found } = useNamed(kind, id);
+  if (query.isSuccess && !found) return `${escapeControl(id)} (deleted ${noun})`;
+  const name = !found && query.isPending ? <Loading layout="text">Loading {noun} name…</Loading> : escapeControl(found?.name || id);
+  return link ? <a className="text-link" {...link}>{name}</a> : name;
+}
+
 export function VerifiedEntityRow({
   kind,
   id,
@@ -103,9 +117,7 @@ export function VerifiedEntityRow({
   icon: ReactNode;
   go: Go;
 }>) {
-  const query = useEntities(kind);
-  const items = query.data as ReadonlyArray<{ id?: string; name?: string }> | undefined;
-  const found = items?.find((item) => item.id === id);
+  const { query, found } = useNamed(kind, id);
 
   if (query.isSuccess && !found) {
     return (
@@ -115,7 +127,8 @@ export function VerifiedEntityRow({
     );
   }
 
-  const label = escapeControl(found?.name || fallbackName || id);
+  const name = found?.name || fallbackName;
+  const label = !name && query.isPending ? <Loading layout="text">Loading name…</Loading> : escapeControl(name || id);
   return <LinkRow go={go} page={page} id={id} tab={tab} label={label} meta={meta} icon={icon} />;
 }
 
@@ -1031,7 +1044,7 @@ export function BundleBuildFailedSection({
   const facts: FactRow[] = [
     { label: "Previous build", value: previousBuildRetentionLabel(previous) },
   ];
-  if (bundleId) facts.push({ label: "Bundle", value: escapeControl(bundleId) });
+  if (bundleId) facts.push({ label: "Bundle", value: <EntityName kind="bundles" id={bundleId} noun="bundle" /> });
 
   return (
     <>
@@ -1121,9 +1134,9 @@ function buildSafetyFindingFacts(params: {
       value: <State tone={findingTone}>{findingLabel}</State>,
     },
   ];
-  if (byBundle) facts.push({ label: byBundleLabel, value: escapeControl(byBundle) });
-  if (feedId) facts.push({ label: "Affected feed", value: escapeControl(feedId) });
-  if (blockBundleId) facts.push({ label: "Overridden block bundle", value: escapeControl(blockBundleId) });
+  if (byBundle) facts.push({ label: byBundleLabel, value: <EntityName kind="bundles" id={byBundle} noun="bundle" /> });
+  if (feedId) facts.push({ label: "Affected feed", value: <EntityName kind="feeds" id={feedId} noun="feed" /> });
+  if (blockBundleId) facts.push({ label: "Overridden block bundle", value: <EntityName kind="bundles" id={blockBundleId} noun="bundle" /> });
   if (newCount !== undefined) facts.push({ label: "New findings", value: fmt(newCount) });
   if (openFindings !== undefined) facts.push({ label: "Open findings", value: fmt(openFindings) });
   return facts;
@@ -1356,7 +1369,11 @@ function patternsPastLimitsFacts(d: Record<string, unknown>): FactRow[] {
   if (feed) {
     rows.push({
       label: "Most of them in feed",
-      value: `${escapeControl(feed)} (${fmt(numField(d, "feed_count") ?? 0)} of ${fmt(numField(d, "feed_patterns") ?? 0)})`,
+      value: (
+        <>
+          <EntityName kind="feeds" id={feed} noun="feed" /> ({fmt(numField(d, "feed_count") ?? 0)} of {fmt(numField(d, "feed_patterns") ?? 0)})
+        </>
+      ),
     });
   }
   rows.push(
