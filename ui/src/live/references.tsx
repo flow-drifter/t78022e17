@@ -1,12 +1,11 @@
 import { useState, type ReactNode } from "react";
-import { AlertTriangle, Trash2 } from "lucide-react";
+import { AlertTriangle } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { reloadAfterConflict, useReferences } from "@/api/queries/core";
 import type { Alert, ProxyDef, RefEntityKind, RefItem, References, SecretView, TrustStoreDef } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { icons } from "../../console/icons";
-import { AlertIcon, LinkRow, Note, Section, State, UnavailableAction } from "../../console/primitives";
-import { useShellOverlay } from "../../console/overlay-context";
+import { Action, AlertIcon, LinkRow, Note, Section, State, UnavailableAction } from "../../console/primitives";
 import type { Go, Page } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { ReadErrorNote } from "./read-note";
@@ -490,33 +489,6 @@ function unresolvedDeleteReason(
   return references.used_by.length > 0 ? summarizeUsers(references.used_by) : undefined;
 }
 
-function UnavailableDeleteAction({
-  noun,
-  reason,
-  showRetry,
-  onRetry,
-}: Readonly<{
-  noun: string;
-  reason: string;
-  showRetry: boolean;
-  onRetry: () => void;
-}>) {
-  const unavailable = (
-    <UnavailableAction reason={reason}>
-      <Trash2 size={14} /> Delete {noun}
-    </UnavailableAction>
-  );
-  if (!showRetry) return unavailable;
-  return (
-    <div className="live-conflict-actions">
-      {unavailable}
-      <button type="button" className="action secondary" onClick={onRetry}>
-        Retry
-      </button>
-    </div>
-  );
-}
-
 export function LiveDeleteSection({
   noun,
   name,
@@ -536,61 +508,24 @@ export function LiveDeleteSection({
   disabledReason?: string;
   onDelete: () => Promise<void>;
 }>) {
-  const active = useShellOverlay();
-  const [confirming, setConfirming] = useState(false);
-  const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
-  if (!active && confirming) setConfirming(false);
   const blockReason = disabledReason ?? unresolvedDeleteReason(references, referencesPending, referencesError);
+  const showRetry = referencesError && !referencesPending && !disabledReason;
+  const label = `Delete ${noun}`;
 
   async function confirmDelete() {
     setError("");
-    setPending(true);
     try {
       await onDelete();
     } catch (e) {
+      // Keep the error in the inspector even if refreshed references replace the dialog trigger.
       setError(mapWriteError(e).message);
-      setConfirming(false);
       onRetryReferences();
-    } finally {
-      setPending(false);
     }
   }
 
-  let control: ReactNode;
-  if (blockReason) {
-    control = (
-      <UnavailableDeleteAction
-        noun={noun}
-        reason={blockReason}
-        showRetry={Boolean(referencesError && !referencesPending && !disabledReason)}
-        onRetry={onRetryReferences}
-      />
-    );
-  } else if (confirming) {
-    control = (
-      <Note severity="warning" title={`Delete ${noun} "${escapeControl(name)}"?`}>
-        <p>This permanently removes the {noun} from Picket Core.</p>
-        <div className="live-conflict-actions">
-          <button type="button" className="action secondary" disabled={pending} onClick={() => setConfirming(false)}>
-            Cancel
-          </button>
-          <button type="button" className="action danger" disabled={pending} onClick={() => void confirmDelete()}>
-            {pending ? "Deleting…" : "Confirm delete"}
-          </button>
-        </div>
-      </Note>
-    );
-  } else {
-    control = (
-      <button type="button" className="action secondary" onClick={() => setConfirming(true)}>
-        <Trash2 size={14} /> Delete {noun}
-      </button>
-    );
-  }
-
   return (
-    <Section title="Delete">
+    <>
       {error && (
         <div role="alert">
           <Note severity="critical" title={`Could not delete ${noun}`}>
@@ -598,8 +533,28 @@ export function LiveDeleteSection({
           </Note>
         </div>
       )}
-      {control}
-    </Section>
+      <div className={showRetry ? "delete-row row" : "delete-row"}>
+        {blockReason ? (
+          <UnavailableAction reason={blockReason}>{label}</UnavailableAction>
+        ) : (
+          <Action
+            danger
+            deletesRecord
+            label={label}
+            title={`Delete this ${noun}?`}
+            submit="Confirm delete"
+            apply={confirmDelete}
+          >
+            <p>This permanently removes <strong>{escapeControl(name)}</strong> from Picket Core.</p>
+          </Action>
+        )}
+        {showRetry && (
+          <button type="button" className="text-link" onClick={onRetryReferences}>
+            Retry
+          </button>
+        )}
+      </div>
+    </>
   );
 }
 

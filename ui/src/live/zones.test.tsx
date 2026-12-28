@@ -179,6 +179,18 @@ describe("live Forward zones and profile routing (#1057)", () => {
     await pickChoice("While the group is down", "Use the profile's upstream group");
     expect(await within(inspector).findByText(/Private names may reach the profile's usual upstreams/i)).toBeInTheDocument();
 
+    // A draft on the other tab must prevent deletion.
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Overview" }));
+    const remove = await within(inspector).findByRole("button", { name: "Delete forward zone" });
+    expect(remove).toHaveClass("danger");
+    expect(remove.closest(".delete-row")).not.toBeNull();
+    fireEvent.click(remove);
+    const blocked = await screen.findByRole("dialog", { name: "Unsaved changes" });
+    expect(within(blocked).queryByRole("button", { name: "Confirm delete" })).toBeNull();
+    fireEvent.click(within(blocked).getByRole("button", { name: "Close dialog" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
+
     // Simulate concurrent edit elsewhere before saving.
     zones = zones.map((z) => (z.id === "home-arpa" ? { ...z, zone: "lan.home.arpa" } : z));
     fireEvent.click(within(inspector).getByRole("button", { name: "Apply Changes" }));
@@ -192,7 +204,9 @@ describe("live Forward zones and profile routing (#1057)", () => {
     // Delete unused forward zone succeeds and returns to /zones.
     fireEvent.click(within(inspector).getByRole("tab", { name: "Overview" }));
     fireEvent.click(await within(inspector).findByRole("button", { name: /Delete forward zone/i }));
-    fireEvent.click(await within(inspector).findByRole("button", { name: "Confirm delete" }));
+    const dialog = await screen.findByRole("dialog", { name: "Delete this forward zone?" });
+    expect(within(dialog).getByText("lan.home.arpa")).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Confirm delete" }));
     expect(await screen.findByText("Forward zone deleted")).toBeInTheDocument();
     await waitFor(() => expect(window.location.pathname).toBe("/zones"));
     expect(zones.some((z) => z.id === "home-arpa")).toBe(false);
@@ -335,7 +349,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
       expect(btn).not.toHaveAttribute("aria-disabled", "true");
     });
     fireEvent.click(within(inspector).getByRole("button", { name: /Delete forward zone/i }));
-    fireEvent.click(await within(inspector).findByRole("button", { name: "Confirm delete" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Confirm delete" }));
     expect(await within(inspector).findByText("Could not delete forward zone")).toBeInTheDocument();
     expect(within(inspector).getByText(/no forward zone "race-zone"/i)).toBeInTheDocument();
     expect(window.location.pathname).toBe("/zones/race-zone");
