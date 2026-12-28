@@ -347,7 +347,7 @@ class Box:
                     reserved = max(reserved, min(s.mem, budget - in_use) if not reserved else 0)
                     continue
                 busy = sampler.busy[-4:]
-                if s.kind != "light" and running and (time.time() - launched < 4 or not busy or sum(busy) / len(busy) > 0.9 * self.cpus):
+                if s.kind != "light" and running and (time.time() - launched < 2 or not busy or sum(busy) / len(busy) > 0.9 * self.cpus):
                     continue
                 if s.machine not in self.machines:
                     self.boot(s.machine)
@@ -381,7 +381,7 @@ class Box:
             f"export npm_config_fetch_timeout=60000 NEXTEST_NO_FAIL_FAST=true HELPER_KERNEL_DISPOSABLE=1 BOX_CGROUP=/{summary.slice_of(s.id)}\n"
             f'export CARGO_MAKEFLAGS="-j{self.cpus} --jobserver-auth=fifo:/work/jobserver"\n{s.run}\n', encoding="utf-8")
         cmd = self.command(s.machine, "build", summary.slice_of(s.id))
-        with open(log, "w", encoding="utf-8") as f:
+        with open(log, "w", buffering=1, encoding="utf-8") as f:
             p = subprocess.Popen([*cmd, f"/work/steps/{s.id}.sh"], text=True, errors="replace", stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
             timer = threading.Timer(s.timeout, p.terminate)

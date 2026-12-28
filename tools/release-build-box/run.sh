@@ -101,7 +101,7 @@ echo "Installing what is missing on the machine (the rest goes into a container)
 mkdir -p "$dir/box"
 packages=(systemd-container slirp4netns iproute2 kmod curl ca-certificates xz-utils python3 dbus)
 missing=()
-for p in "${packages[@]}"; do dpkg-query -W -f '${Status}' "$p" 2>/dev/null | grep -q 'ok installed' || missing+=("$p"); done
+for p in "${packages[@]}"; do [[ "$(dpkg-query -W -f '${Status}' "$p" 2>/dev/null)" = *"ok installed" ]] || missing+=("$p"); done
 if [ ${#missing[@]} -gt 0 ]; then
 	dpkg-query -W -f '${binary:Package}\n' | sort > "$dir/before"
 	export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1

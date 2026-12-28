@@ -27,7 +27,7 @@ system)
 	rm -f /etc/apt/sources.list /etc/apt/sources.list.d/*
 	for a in $deb $odeb; do
 		printf 'deb [arch=%s] %s noble main universe\ndeb [arch=%s] %s noble-updates main universe\ndeb [arch=%s] %s noble-security main universe\n' \
-			"$a" "$(mirror $a)" "$a" "$(mirror $a)" "$a" "$(security $a)"
+			"$a" "$(mirror "$a")" "$a" "$(mirror "$a")" "$a" "$(security "$a")"
 	done > /etc/apt/sources.list
 	echo 'Acquire::Retries "5";' > /etc/apt/apt.conf.d/80retries
 	printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
@@ -62,7 +62,9 @@ system)
 	chmod +x /usr/local/bin/docker
 	;;
 bench)
+	# shellcheck source=/dev/null
 	. "$here/bench.sh" images
+	# shellcheck disable=SC2154 # set there
 	for i in "${images[@]}"; do again docker pull -q "$i"; done
 	;;
 tools)
