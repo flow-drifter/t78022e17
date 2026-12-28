@@ -265,6 +265,37 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(screen.getByText("Studio Mac")).toBeInTheDocument();
   });
 
+  it("says when no profile answered a client's queries, and from when Core still counts them", async () => {
+    const from = new Date(Date.now() - 3_600_000).toISOString();
+    mockApi(
+      makeClientRoutes({
+        seen: () => ({ items: [makeSeen({ edge: "e1", key: "192.0.2.90", mac: null, id: null, addresses: ["192.0.2.90"] })] }),
+        extra: [
+          {
+            method: "GET",
+            path: "/logs/totals",
+            body: {
+              from,
+              to: new Date().toISOString(),
+              total: 3,
+              traced: 0,
+              by_decision: { allow: 0, block: 0, refused: 3, rewrite: 0, servfail: 0 },
+              complete: true,
+              step_s: 300,
+              over_time: [],
+              most: { names: [], blocked_names: [], devices: [], profiles: [] },
+            },
+          },
+          { method: "GET", path: "/logs", body: { items: [], next_cursor: null } },
+        ],
+      }),
+    );
+    renderLive("/clients/e1%7C192.0.2.90/activity");
+    const activity = within(await findPanel("Activity"));
+    const empty = await activity.findByText("No profile answered the 3 queries in this time range.");
+    expect(within(empty.closest("section")!).getByText(/^Since /)).toBeInTheDocument();
+  });
+
   it("doesn't say that a client had no queries before its totals are read, or when they fail", async () => {
     const totals = deferred();
     mockApi(
