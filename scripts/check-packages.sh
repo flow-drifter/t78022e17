@@ -122,7 +122,7 @@ if [ "$arch" != "$host_arch" ]; then
 	strip_tool=$arch-linux-gnu-strip
 	objcopy_tool=$arch-linux-gnu-objcopy
 	export OBJCOPY="$objcopy_tool"
-	upper=$(echo "$arch" | tr a-z A-Z)
+	upper=$(echo "$arch" | tr '[:lower:]' '[:upper:]')
 	export "CARGO_TARGET_${upper}_UNKNOWN_LINUX_GNU_LINKER=$arch-linux-gnu-gcc"
 fi
 
