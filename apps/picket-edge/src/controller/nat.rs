@@ -98,6 +98,8 @@ pub struct Context {
     /// The creates without an id that earlier passes found no rule for, by marker, and since
     /// when (`boot`): [`Outcome::absent`] of the pass before.
     pub absent: BTreeMap<String, i64>,
+    /// The rules this edge last read back as gone under this generation, by marker: core may not know yet.
+    pub removed: BTreeSet<String>,
     /// [`Outcome::stuck`] of the last pass that read the rules.
     pub stuck: Stuck,
     /// The ids of the last complete read.
@@ -109,7 +111,8 @@ pub struct Context {
 pub type Stuck = BTreeMap<String, (Value, Value)>;
 
 /// How long a create without an id, whose answer was lost, stays `creating` while no rule
-/// matches it: a controller may make it late, and only a rule found can be removed.
+/// matches it: a controller may make it late, and only a rule found can be removed. A rule without an intent
+/// stays recorded as long while the controller doesn't list it.
 pub const LOST_CREATE_S: i64 = 10 * 60;
 
 fn family_text(f: Family) -> &'static str {
@@ -563,10 +566,11 @@ pub fn find_untracked(
 /// The rules the pass works from: core's, with what this edge learnt since (a create's id, a
 /// proof under the generation in force) over them. Only core asks for a removal.
 fn candidates(
+    ctx: &Context,
     known: &[NatRule],
     local: &BTreeMap<String, NatRule>,
-    generation: &str,
 ) -> BTreeMap<String, NatRule> {
+    let generation = ctx.generation.as_str();
     let mut out: BTreeMap<String, NatRule> = BTreeMap::new();
     for k in known.iter().take(MAX_NAT_RULES) {
         if picket_api::unifi_nat::is_marker(&k.marker) && k.state != RuleState::Removed {
@@ -615,6 +619,9 @@ fn candidates(
             }
         }
     }
+    for (_, r) in out.iter_mut().filter(|(m, _)| ctx.removed.contains(*m)) {
+        r.state = RuleState::Removed;
+    }
     out
 }
 
@@ -654,6 +661,15 @@ fn follow_live_targets(
     }
 }
 
+/// Whether a rule still waits to be found ([`unlisted`]) and is looked for again soon. Forgets the others' waits.
+fn still_waits(rules: &BTreeMap<String, NatRule>, absent: &mut BTreeMap<String, i64>) -> bool {
+    absent.retain(|m, _| {
+        let state = rules.get(m).map(|r| r.state);
+        matches!(state, Some(RuleState::Creating | RuleState::Owned))
+    });
+    !absent.is_empty() || rules.values().any(|r| r.state == RuleState::Creating)
+}
+
 /// One pass over `intents` and every rule Picket created (`known`: core's list; `local`: what
 /// `state.json` holds that core hasn't acknowledged).
 pub async fn reconcile(
@@ -669,7 +685,7 @@ pub async fn reconcile(
         .filter(|i| i.generation == ctx.generation)
         .collect();
     let mut out = Outcome {
-        rules: candidates(known, local, &ctx.generation),
+        rules: candidates(ctx, known, local),
         local: local.clone(),
         absent: ctx.absent.clone(),
         ..Default::default()
@@ -695,7 +711,8 @@ pub async fn reconcile(
                     },
                 );
             }
-            for r in out.rules.values_mut() {
+            // One read back as gone before stays so.
+            for r in out.rules.values_mut().filter(|r| r.state != RuleState::Removed) {
                 r.state = RuleState::Unknown;
                 r.error = Some(e.clone());
                 r.at = ctx.now;
@@ -786,10 +803,7 @@ pub async fn reconcile(
             }
             remove(&pass, &m, &mut rules, &mut out).await;
         }
-        // A create still waiting to be found is looked for again soon.
-        out.absent
-            .retain(|m, _| out.rules.get(m).is_some_and(|r| r.state == RuleState::Creating));
-        out.retry |= out.rules.values().any(|r| r.state == RuleState::Creating);
+        out.retry |= still_waits(&out.rules, &mut out.absent);
         out.untracked = find_untracked(&rules, &out.rules, Some(&name));
         out.live_descriptions = rules
             .iter()
@@ -809,6 +823,8 @@ pub async fn reconcile(
                     RuleState::Owned | RuleState::Creating | RuleState::Unknown
                 )
             })
+            // What only `local` holds of a rule that isn't listed waits for it too.
+            .map(|(m, r)| (m, out.absent.get(m).and(local.get(m)).unwrap_or(r)))
             .filter(|(m, r)| {
                 acked.get(m.as_str()).is_none_or(|k| {
                     k.rule_id != r.rule_id || k.generation != r.generation || k.target != r.target
@@ -901,6 +917,30 @@ pub(super) fn renumbered<'a>(
     same.next().filter(|_| same.next().is_none())
 }
 
+/// The state of the recorded rule `r`, which the controller doesn't list. One such list says nothing yet of a
+/// lost create, or of a rule without an intent: Core may still hold it, for a network that UniFi leaves out, or
+/// want it deleted once it is listed.
+fn unlisted(
+    ctx: &Context,
+    intents: &[&NatIntent],
+    absent: &mut BTreeMap<String, i64>,
+    marker: &str,
+    r: &NatRule,
+) -> RuleState {
+    let waiting = match r.rule_id {
+        _ if r.state == RuleState::Removed => return RuleState::Removed,
+        None => RuleState::Creating,
+        Some(_) if intents.iter().all(|i| i.key != r.key) => RuleState::Owned,
+        Some(_) => return RuleState::Removed,
+    };
+    let since = *absent.entry(marker.to_owned()).or_insert(ctx.boot);
+    if ctx.boot.saturating_sub(since) < LOST_CREATE_S {
+        waiting
+    } else {
+        RuleState::Removed
+    }
+}
+
 /// Proves each rule Picket recorded against the rules listed now. Ownership requires matching
 /// controller generation, controller ID, reserved `PicketEdge:DNS:` prefix, network ID, and
 /// family so replacement controllers reusing IDs can never have foreign rules mutated or deleted.
@@ -968,7 +1008,7 @@ fn prove(
                     r.rule_id = Some(x.id.clone());
                     r.state = RuleState::Owned;
                 } else {
-                    r.state = RuleState::Removed;
+                    r.state = unlisted(ctx, intents, absent, m, r);
                 }
             }
         }
@@ -1010,12 +1050,7 @@ fn prove(
                 ));
             }
             LostCreateMatch::None => {
-                let since = *absent.entry(m.clone()).or_insert(ctx.boot);
-                r.state = if ctx.boot.saturating_sub(since) < LOST_CREATE_S {
-                    RuleState::Creating
-                } else {
-                    RuleState::Removed
-                };
+                r.state = unlisted(ctx, intents, absent, m, r);
             }
         }
     }
@@ -1080,6 +1115,8 @@ async fn remove(pass: &PassCtx<'_>, marker: &str, rules: &mut Vec<Rule>, out: &m
         .rules
         .get(marker)
         .filter(|r| r.state == RuleState::Owned && r.generation == pass.ctx.generation)
+        // One that isn't listed waits ([`unlisted`]).
+        .filter(|_| !out.absent.contains_key(marker))
         .and_then(|r| {
             r.rule_id
                 .clone()
@@ -1884,6 +1921,7 @@ mod tests {
             now: 1_700_000_000,
             boot: 100,
             absent: BTreeMap::new(),
+            removed: BTreeSet::new(),
             stuck: BTreeMap::new(),
             ids: Arc::default(),
         };
@@ -1951,6 +1989,7 @@ mod tests {
             now: 200,
             boot: 200,
             absent: BTreeMap::new(),
+            removed: BTreeSet::new(),
             stuck: BTreeMap::new(),
             ids: Arc::default(),
         };
@@ -2032,6 +2071,7 @@ mod tests {
             now: 1_700_000_000,
             boot: 100,
             absent: BTreeMap::new(),
+            removed: BTreeSet::new(),
             stuck: BTreeMap::new(),
             ids: Arc::default(),
         }
@@ -2169,11 +2209,68 @@ mod tests {
         assert_eq!(disk.saved()[M].target, at(T2), "kept without a read");
         disk.controller.with(|s| s.fail.clear());
 
+        // One list without the rule, and the profile gone: the new target stays recorded.
+        let listed = disk
+            .controller
+            .with(|s| std::mem::take(s.sites[0].nat.as_mut().unwrap()));
+        disk.pass(&[], &[removal(mine(Some(R1), T1))]).await;
+        assert_eq!(disk.saved()[M].target, at(T2));
+        disk.controller.with(|s| s.sites[0].nat = Some(listed));
+
         let out = disk.pass(&[], &[removal(mine(Some(R1), T1))]).await;
         assert_eq!(out.rules[M].state, RuleState::Removed);
         assert_eq!(disk.sent(Method::DELETE), 1);
         assert!(disk.live().is_empty());
         assert_eq!(disk.sent(Method::PUT) + disk.sent(Method::POST), 0);
+    }
+
+    /// Core holds the rule of a network that UniFi leaves out, without an intent. One list without the rule changes
+    /// nothing in it, a rule read back as gone stays gone, and one not listed for long is gone too.
+    #[tokio::test]
+    async fn a_rule_without_an_intent_outlasts_a_list_without_it() {
+        let disk = Disk::with_rule_at(T1, BTreeMap::new()).await;
+        let known = [mine(Some(R1), T1)];
+        let listed = disk
+            .controller
+            .with(|s| std::mem::take(s.sites[0].nat.as_mut().unwrap()));
+        let out = disk.pass(&[], &known).await;
+        assert_eq!(out.rules[M].state, RuleState::Owned);
+        assert!(out.retry);
+
+        let pass = async |ctx: Context, known: &[NatRule]| {
+            let client = ControllerClient::with_trust(&disk.controller.url(), KEY, Trust::Loopback).unwrap();
+            reconcile(&client, &ctx, &[], known, &disk.saved(), &disk).await
+        };
+        let late = Context {
+            boot: 100 + LOST_CREATE_S,
+            absent: out.absent,
+            ..pass_ctx()
+        };
+        let out = pass(late, &known).await;
+        assert_eq!(out.rules[M].state, RuleState::Removed);
+        assert!(!out.retry && out.absent.is_empty());
+
+        // Core asks for its removal again, as it hasn't the last report yet.
+        let gone = Context {
+            removed: BTreeSet::from([M.to_owned()]),
+            ..pass_ctx()
+        };
+        let out = pass(gone.clone(), &[removal(mine(Some(R1), T1))]).await;
+        assert_eq!(out.rules[M].state, RuleState::Removed);
+        assert_eq!(disk.sent(Method::DELETE), 0);
+
+        // Nor does a list that can't be read bring it back.
+        disk.controller.with(|s| s.fail.insert("/nat".into(), 500));
+        let out = pass(gone.clone(), &[removal(mine(Some(R1), T1))]).await;
+        assert_eq!(out.rules[M].state, RuleState::Removed);
+        disk.controller.with(|s| s.fail.clear());
+
+        // Listed after all.
+        disk.controller.with(|s| s.sites[0].nat = Some(listed));
+        let out = pass(gone, &[removal(mine(Some(R1), T1))]).await;
+        assert_eq!(out.rules[M].state, RuleState::Removed);
+        assert_eq!(disk.sent(Method::DELETE), 1);
+        assert!(disk.live().is_empty());
     }
 
     /// An update whose read-back fails, and whose own save fails, still leaves its target

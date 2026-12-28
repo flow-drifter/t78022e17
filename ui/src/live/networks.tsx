@@ -1883,12 +1883,19 @@ function buildNetworkInspectorFacts(params: {
   ];
 }
 
-function absentNetworkMessage(gatewayRemoved: boolean, edgeUnifi: UnifiEdgeStatus | undefined): string {
+function absentNetworkMessage(
+  gatewayRemoved: boolean,
+  edgeUnifi: UnifiEdgeStatus | undefined,
+  hasProfile: boolean,
+): string {
   if (gatewayRemoved) {
     return "The gateway that owned this network was removed from Core. Surviving cleanup rules and inactive bindings remain accessible here.";
   }
   if (edgeUnifi && !edgeUnifi.last_complete_read) {
     return "Core has not received a complete inventory read from this controller yet. Incomplete reads do not delete networks; inactive assignments can still be removed in Settings.";
+  }
+  if (hasProfile) {
+    return "UniFi doesn't list this network now, so DNS on it is refused. Its settings are kept and apply again once UniFi lists it. If UniFi leaves it out for an hour (a day after an update that changed UniFi's ids), it counts as deleted and its settings go.";
   }
   return "This network is absent from the latest UniFi inventory read. Surviving cleanup rules, off-only policies, and inactive assignments remain accessible here.";
 }
@@ -1979,7 +1986,7 @@ function NetworkInspectorNotices({
     <>
       {(gatewayRemoved || networkAbsent) && (
         <Note severity="warning" title={gatewayRemoved ? "Gateway removed" : "Not in current UniFi inventory"}>
-          <p>{absentNetworkMessage(gatewayRemoved, edgeUnifi)}</p>
+          <p>{absentNetworkMessage(gatewayRemoved, edgeUnifi, primary?.state === "object_missing")}</p>
         </Note>
       )}
       {renamedBinding && (

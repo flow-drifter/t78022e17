@@ -429,7 +429,8 @@ cleanup.
 - **Removal** happens only when core asks for a rule by marker, as no intent wants it any more,
   or when the edge finds a second rule for the same intent and has verified the one it keeps.
   The rule must still be the recorded redirect, target included. A missing intent removes
-  nothing, so a manifest cut short or out of date can't.
+  nothing, so a manifest cut short or out of date can't. A rule without an intent that UniFi doesn't
+  list stays recorded for ten minutes, as one list may lack it by mistake.
 
 ## While Picket is down
 

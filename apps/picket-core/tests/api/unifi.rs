@@ -3280,20 +3280,14 @@ async fn a_policy_is_turned_off_whatever_became_of_its_network() {
     vpn["purpose"] = json!("site-vpn");
     nets.push(vpn);
     post_read(&c, &e2, &r).await;
-    // IoT was confirmed deleted by a fresh complete inventory and is retired automatically
-    // (its policy is pruned from the edge config), while disabled LAN and routed VPN stay off_only.
+    // Whatever became of them, the policies stay: UniFi may list IoT again.
     until("the new read's rows", || async {
         let rows = policies(&c, &format!("?edge={id2}")).await;
-        !rows.iter().any(|r| r["edge"] == id2 && r["network"] == "iot")
-            && row(&rows, &id2, "lan")["off_only"] == true
+        row(&rows, &id2, "lan")["off_only"] == true
     })
     .await;
     let rows = policies(&c, &format!("?edge={id2}")).await;
-    assert!(
-        !rows.iter().any(|r| r["edge"] == id2 && r["network"] == "iot"),
-        "deleted iot network policy should be reconciled away: {rows:?}"
-    );
-    for n in ["lan", "vpn"] {
+    for n in ["lan", "iot", "vpn"] {
         let r = row(&rows, &id2, n);
         assert_eq!(r["editable"], true, "{r}");
         assert_eq!(r["off_only"], true, "{r}");
@@ -3305,7 +3299,7 @@ async fn a_policy_is_turned_off_whatever_became_of_its_network() {
         StatusCode::CONFLICT,
         "network_disabled",
     );
-    for n in ["lan", "vpn"] {
+    for n in ["lan", "iot", "vpn"] {
         let v = put_policy(&c, &id2, &g, json!({"network": n})).await;
         assert_eq!(
             (v["network"].as_str(), v["policy"]["destination"].as_str()),
@@ -5581,10 +5575,189 @@ async fn no_network_is_deleted_for_a_day_after_new_ids() {
         )
     };
     next(DAY, "lan", "s1").await;
-    next(DAY - 60, "lan-new", "s1").await;
-    assert_eq!(kept().await, (1, 1));
+    next(DAY - 7200, "lan-new", "s1").await;
+    next(7140, "lan-new", "s1").await;
+    assert_eq!(
+        kept().await,
+        (1, 1),
+        "missing for over an hour, but within the day"
+    );
     next(60, "lan-new", "s1").await;
     assert_eq!(kept().await, (0, 0));
+}
+
+/// One read that lacks a network says nothing yet: its settings are kept, and apply again with the next read that
+/// has it. It was deleted once complete reads some minutes apart all lack it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_incomplete_answer_deletes_no_network() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_800_000_000).unwrap());
+    let (c, e1, _e2) = setup_at(json!({}), &time).await;
+    let (generation, url) = (generation(&c, &e1).await, "https://192.168.1.1");
+    let next = async |after_s: u64, listed: bool| {
+        time.advance(Duration::from_secs(after_s));
+        let id = format!("at-{}", time.now().as_second());
+        let mut r = read(&id, time.now(), true, "Emma");
+        (r["generation"], r["url"]) = (json!(generation), json!(url));
+        if !listed {
+            let networks = r["site"]["networks"].as_array_mut().unwrap();
+            networks.retain(|n| n["id"] != "lan");
+            assert!(!networks.is_empty());
+        }
+        let (st, v) = post_read(&c, &e1, &r).await;
+        assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    };
+    next(60, true).await;
+    bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
+    let enforce = json!({"network": "lan", "destination": "enforce"});
+    put_policy(&c, &e1.id, &generation, enforce).await;
+
+    next(60, false).await;
+    next(60, true).await;
+    let (_, bindings) = get(&c, "/unifi/bindings").await;
+    assert_eq!(bindings[0]["state"], "active", "{bindings}");
+    let rows = policies(&c, &format!("?edge={}", e1.id)).await;
+    assert_eq!(row(&rows, &e1.id, "lan")["policy"]["destination"], "enforce");
+
+    // Still gone an hour later: deleted.
+    next(60, false).await;
+    next(1800, false).await;
+    let (_, bindings) = get(&c, "/unifi/bindings").await;
+    assert_eq!(bindings[0]["state"], "object_missing", "{bindings}");
+    next(1800, false).await;
+    let (_, bindings) = get(&c, "/unifi/bindings").await;
+    assert_eq!(bindings, json!([]));
+}
+
+/// Half of the networks are missing from several reads and come back: the redirect is never given up. It goes once
+/// a person takes the profile away, also while the network is missing, or with the settings after an hour.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_networks_redirect_goes_with_its_profile() {
+    for by_hand in [true, false] {
+        let time =
+            picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_800_000_000).unwrap());
+        let (c, e1, _e2) = setup_at(json!({}), &time).await;
+        c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+        let (g, url) = (generation(&c, &e1).await, "https://192.168.1.1");
+        let next = async |after_s: u64, all: bool| {
+            time.advance(Duration::from_secs(after_s));
+            let id = format!("at-{}", time.now().as_second());
+            let mut r = read(&id, time.now(), true, "Emma");
+            (r["generation"], r["url"]) = (json!(g), json!(url));
+            r["capabilities"]["nat"] = json!(true);
+            let networks = r["site"]["networks"].as_array_mut().unwrap();
+            for (id, subnet) in [("office", "192.168.40.1/24"), ("lab", "192.168.50.1/24")] {
+                networks.push(
+                    json!({"id": id, "name": id, "purpose": "corporate", "subnets": [subnet],
+                    "enabled": true}),
+                );
+            }
+            networks.retain(|n| all || !["lan", "office"].contains(&n["id"].as_str().unwrap()));
+            let (st, v) = post_read(&c, &e1, &r).await;
+            assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+        };
+        next(60, true).await;
+        let lan = bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
+        bind(&c, &e1, json!({"object": "office", "profile": "kids"})).await;
+        let (mut ws, _) = e1.session(hello("b1")).await;
+        let mut hb = heartbeat("b1", time.now(), 1000, 0);
+        let rules = ["lan", "office"].map(|n| {
+            let marker = format!("{n:0>16}").replace(|c: char| !c.is_ascii_hexdigit(), "0");
+            let key = picket_api::unifi_nat::nat_key(&e1.id, n, picket_api::unifi_nat::Family::Ipv4);
+            let rule_id = format!("bbbbbbbb{marker}");
+            let rule = json!({"marker": marker, "key": key, "generation": g, "edge": e1.id, "network": n,
+                "family": "ipv4", "rule_id": rule_id, "state": "owned", "at": time.now().as_second()});
+            (marker, rule)
+        });
+        hb["applied"]["controller_nat_rules"] = json!(std::collections::BTreeMap::from(rules));
+        stored_heartbeat(&c, &e1, &mut ws, json!({"type": "heartbeat", "data": hb})).await;
+        // The networks with an intent, and those whose rule is to be removed, of two rules.
+        let asked = async || {
+            let (intents, rules) = nat_requests(&e1).await;
+            assert_eq!(rules.len(), 2, "{rules:?}");
+            let networks = |of: Vec<Value>| -> Vec<String> {
+                of.iter()
+                    .map(|r| r["network"].as_str().unwrap().to_owned())
+                    .collect()
+            };
+            let removed = rules.into_iter().filter(|r| r["remove"] == true).collect();
+            (networks(intents).len(), networks(removed))
+        };
+        until("both redirects", async || asked().await == (2, vec![])).await;
+        for _ in 0..3 {
+            next(60, false).await;
+            until("no intent, the rules kept", async || asked().await == (0, vec![])).await;
+        }
+        next(60, true).await;
+        until("both redirects again", async || asked().await == (2, vec![])).await;
+
+        next(60, false).await;
+        if by_hand {
+            let (st, v) = save_bindings(&c, json!({"delete": [lan["id"]]})).await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            let gone = (0, vec!["lan".to_owned()]);
+            until("the LAN's removal asked for", async || asked().await == gone).await;
+        } else {
+            next(1800, false).await;
+            until("the rules kept for half an hour", async || {
+                asked().await == (0, vec![])
+            })
+            .await;
+            // It also keeps the console's session, which ends after an hour without a request.
+            let (_, bindings) = get(&c, "/unifi/bindings").await;
+            assert_eq!(bindings.as_array().unwrap().len(), 2, "{bindings}");
+            next(1800, false).await;
+            until("both removals asked for", async || asked().await.1.len() == 2).await;
+            let (_, bindings) = get(&c, "/unifi/bindings").await;
+            assert_eq!(bindings, json!([]));
+        }
+    }
+}
+
+/// The hour is Core's own: a read dated by a clock that is ahead or was set back changes nothing in it. A restart
+/// of Core starts it anew, and keeps the settings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_missing_networks_hour_is_cores_own() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_800_000_000).unwrap());
+    let (c, mut e1, _e2) = setup_at(json!({}), &time).await;
+    let (generation, url) = (generation(&c, &e1).await, "https://192.168.1.1");
+    let next = async |c: &common::Core, edge: &FakeEdge, after_s: u64, dated_s: i64, listed: bool| {
+        time.advance(Duration::from_secs(after_s));
+        let id = format!("at-{}", time.now().as_second());
+        let at = Timestamp::from_second(time.now().as_second() + dated_s).unwrap();
+        let mut r = read(&id, at, true, "Emma");
+        (r["generation"], r["url"]) = (json!(generation), json!(url));
+        if !listed {
+            let networks = r["site"]["networks"].as_array_mut().unwrap();
+            networks.retain(|n| n["id"] != "lan");
+        }
+        let (st, v) = post_read(c, edge, &r).await;
+        assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+        let bound = c.state.db.read(|t| {
+            let n = t.query_row("SELECT count(*) FROM unifi_bindings", [], |r| r.get::<_, i64>(0))?;
+            Ok::<_, picket_core::CoreError>(n)
+        });
+        bound.await.unwrap()
+    };
+    next(&c, &e1, 60, -240, true).await;
+    bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
+    // An hour and more by the reads' own times, 50 minutes by Core's.
+    assert_eq!(next(&c, &e1, 1800, -1500, false).await, 1);
+    assert_eq!(next(&c, &e1, 3000, 50, false).await, 1);
+
+    c.stop.cancel();
+    let dir = tempfile::tempdir().unwrap();
+    common::snapshot_dir(c.dir.path(), dir.path());
+    let opts = picket_core::run::StartOptions {
+        time: Some(time.clone()),
+        ..Default::default()
+    };
+    let c = common::start_core_in(dir, c.init.clone(), opts).await;
+    c.state.clock.pin(true);
+    e1.port = c.info.edge.port();
+    assert_eq!(next(&c, &e1, 900, 0, false).await, 1);
+    assert_eq!(next(&c, &e1, 3000, 0, false).await, 1);
+    // Over an hour since the first read after the restart by Core's clock, less by the reads' own times.
+    assert_eq!(next(&c, &e1, 700, -600, false).await, 0);
 }
 
 /// #768: A `multi_site_unsupported` read immediately republishes a manifest withholding

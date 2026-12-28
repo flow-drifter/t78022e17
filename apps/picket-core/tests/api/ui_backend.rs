@@ -3364,6 +3364,17 @@ async fn temporary_allow_grant_allow_state_edge_refusal_profile_delete_and_unifi
     assert_eq!(r_plain["state"], "refused", "{r_plain}");
     assert_eq!(r_plain["refusal"], "bypass_off", "{r_plain}");
     assert!(r_plain["alert_id"].as_i64().is_some(), "{r_plain}");
+    // It counts as deleted an hour later. The console's session doesn't last that long without a request.
+    let an_hour = async || {
+        for _ in 0..2 {
+            time.advance(std::time::Duration::from_secs(1800));
+            assert_eq!(get(c, "/unifi/status").await.0, StatusCode::OK);
+        }
+    };
+    an_hour().await;
+    let nets = json!([net_lan2, net_guest]);
+    let (st, v) = post_site("r-u2-later", "s1", nets, client_on("guest", "10.9.0.30")).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
     let (_, bindings) = get(c, &format!("/unifi/bindings?edge={edge}")).await;
     assert!(
         !bindings.as_array().unwrap().iter().any(|b| b["object"] == "lan"),
@@ -3404,6 +3415,10 @@ async fn temporary_allow_grant_allow_state_edge_refusal_profile_delete_and_unifi
     assert_eq!(r_pol["state"], "refused", "{r_pol}");
     assert_eq!(r_pol["refusal"], "bypass_off", "{r_pol}");
     assert!(r_pol["alert_id"].as_i64().is_some(), "{r_pol}");
+    an_hour().await;
+    let nets = json!([net_guest]);
+    let (st, v) = post_site("r-u4-later", "s1", nets, client_on("guest", "10.9.0.30")).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
     let (_, np) = get(c, &format!("/unifi/network-policies?edge={edge}")).await;
     assert!(
         !np.as_array().unwrap().iter().any(|p| p["network"] == "lan2"),

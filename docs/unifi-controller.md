@@ -140,6 +140,18 @@ Deleting a profile in Picket deletes its groups and tags on every edge's control
 have members. On an edge that is offline this happens once it reconnects. The page lists who loses
 the profile before you confirm. A profile that a network uses cannot be deleted.
 
+## A network that UniFi doesn't list
+
+A complete read that lacks a network isn't yet taken for its deletion, as UniFi may leave one out by mistake.
+DNS on the network is refused meanwhile. Its profile, destination access and redirect stay, and apply again with the
+first read that lists it. Networks shows it as "Not in inventory".
+
+Once every read for an hour has lacked it, the network counts as deleted and its settings go, without an alert. The hour
+is Core's own, and a restart of Core starts it anew. If UniFi leaves out the network's redirect rule too, for more than ten
+minutes, the edge no longer knows the rule as its own: delete it in UniFi once the network is back. For a day after UniFi called the site by another id nothing goes.
+UniFi refuses to delete a network that a NAT rule names. To delete one, first set it to *Unmanaged* in Picket, which
+removes its redirect at once.
+
 ## Replacing the controller
 
 Changing an edge's API key secret, trust store or pin starts a new

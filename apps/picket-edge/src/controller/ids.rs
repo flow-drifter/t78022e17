@@ -19,8 +19,8 @@ use super::client::code;
 #[serde(transparent)]
 pub struct Ids(BTreeMap<LiveId, String>);
 
-/// The ids of the last read core took, in `state.json`: a later read may lack `legacy_id`, and a later UniFi may
-/// drop it.
+/// The ids of the reads core took, in `state.json`: a later read may lack `legacy_id` or a whole network, and a
+/// later UniFi may drop the field.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Memory {
     /// The controller generation they were read under, and the MAC of the gateway connected then: they are of
@@ -71,7 +71,7 @@ impl Ids {
                 pairs.insert((*live).clone(), kept.to_owned());
             }
         }
-        let ids = Self(pairs);
+        let mut ids = Self(pairs);
         if ids.renumbered() && !ids.0.contains_key(&site.id) && !is_old_id(site.id.as_live()) {
             // Core would take the site for another console's, and every network would lose its profile.
             return Err(unclear("the networks have old ones, but the site has none"));
@@ -87,6 +87,17 @@ impl Ids {
             // A client or rule that names it could mean either.
             if ids.0.values().any(|k| k == live.as_live()) {
                 return Err(unclear("one object's old id is another's now"));
+            }
+        }
+        // A network this read lacks may be listed again, and its redirect still is. Only what was there before the
+        // update has a pair.
+        for (live, old) in known
+            .filter(|_| ids.renumbered())
+            .into_iter()
+            .flat_map(|m| &m.ids.0)
+        {
+            if !kept.contains_key(old) {
+                ids.0.entry(live.clone()).or_insert_with(|| old.clone());
             }
         }
         Ok(ids)
@@ -245,6 +256,16 @@ mod tests {
         assert_eq!(
             resolve(&other, Some(&memory), &[]).unwrap_err().code,
             code::INCONSISTENT
+        );
+
+        // A read that lacks a network doesn't forget its old id, but for one that another network has now.
+        let both = resolve(&more, None, &[GW]).unwrap();
+        let memory_of_both = both.remember(None, "g1", &[GW]).unwrap();
+        assert_eq!(resolve(&unnamed, Some(&memory_of_both), &[GW]).unwrap(), both);
+        let moved = resolve(&[network(&new(3), Some(B))], Some(&memory_of_both), &[GW]).unwrap();
+        assert_eq!(
+            [1, 2, 3].map(|n| moved.kept(&new(n))),
+            [A.into(), new(2).0, B.into()]
         );
 
         // Of several gateways, only one that was the only one before is remembered.
