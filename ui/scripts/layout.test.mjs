@@ -20,6 +20,7 @@ const FORBIDDEN_DEMO_MARKERS = [
   "Picket · Demo",
 ];
 
+// The demo's name of each page, its title, and its live path where that differs.
 const ALL_PAGES = [
   ["overview", "Overview"],
   ["queries", "Queries"],
@@ -30,23 +31,23 @@ const ALL_PAGES = [
   ["profiles", "Profiles"],
   ["feeds", "Feeds"],
   ["bundles", "Bundles"],
-  ["providers", "Feed providers"],
-  ["lookups", "Lookup providers"],
+  ["providers", "Feed providers", "feed-providers"],
+  ["lookups", "Lookup providers", "lookup-providers"],
   ["browser", "Browser integration"],
   ["ids", "IDS integration"],
   ["upstreams", "Upstreams"],
-  ["groups", "Upstream groups"],
-  ["zones", "Forward zones"],
-  ["stores", "Trust stores"],
-  ["ca", "LAN CA"],
-  ["health", "System status"],
+  ["groups", "Upstream groups", "upstream-groups"],
+  ["zones", "Forward zones", "forward-zones"],
+  ["stores", "Trust stores", "trust-stores"],
+  ["ca", "LAN CA", "lan-ca"],
+  ["health", "System status", "status"],
   ["diagnostics", "Diagnostics"],
   ["settings", "Settings"],
   ["admin", "Administration"],
   ["backup", "Backup and recovery"],
   ["proxies", "Proxies"],
   ["secrets", "Secrets"],
-  ["queues", "SQS queues"],
+  ["queues", "SQS queues", "sqs-queues"],
 ];
 
 let liveServer;
@@ -1756,8 +1757,8 @@ test("live ui/dist checks 26 routes, unavailable pages, prototype safety, stubbe
   assert.ok(live.sockets.length >= 1, "expected live /api/ui/v1/events WebSocket");
 
   // Verify every registered route renders with the right heading, no demo markers, and clean bounds.
-  for (const [slug, heading] of ALL_PAGES) {
-    const routePath = slug === "diagnostics" ? "/diagnostics/core" : `/${slug}`;
+  for (const [slug, heading, livePath = slug] of ALL_PAGES) {
+    const routePath = slug === "diagnostics" ? "/diagnostics/core" : `/${livePath}`;
     await page.goto(liveURL + routePath);
     await page.getByRole("heading", { name: heading, level: 1 }).waitFor();
     assert.equal(await page.locator("#demo-notice").count(), 0);
@@ -1902,7 +1903,7 @@ async function verifyLiveProviderPhoneFlow(page, width, { navigate = true, timeo
     rowText: "GitHub Lists",
     statusText: "Failing",
     requireTime: true,
-    contextLabel: `live /providers at ${width}px`,
+    contextLabel: `live /feed-providers at ${width}px`,
     timeout,
   });
   await providerRow.locator("a.row-link").tap();
@@ -1913,7 +1914,7 @@ async function verifyLiveProviderPhoneFlow(page, width, { navigate = true, timeo
   await failedCheck.waitFor(waitOpts);
   await failedCheck.getByText("HTTP 503 Service Unavailable from upstream mirror").waitFor(waitOpts);
   await failedCheck.locator("time").first().waitFor(waitOpts);
-  assert.deepEqual(await layoutBoundsViolations(page), [], `live /providers/gh-lists at ${width}px`);
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /feed-providers/gh-lists at ${width}px`);
 
   // Tap the failed check timestamp trigger to verify the touch tooltip stays within the phone viewport.
   await failedCheck.locator("button.time-trigger").first().tap();
@@ -2092,23 +2093,23 @@ async function verifyPopulatedLivePhoneViewport(page, width, live) {
   await page.getByRole("heading", { name: "Forward zones", level: 1 }).waitFor();
   const zoneRow = await assertPopulatedLiveRow(page, {
     rowText: "home.arpa",
-    contextLabel: `live /zones at ${width}px`,
+    contextLabel: `live /forward-zones at ${width}px`,
   });
   await zoneRow.locator("a.row-link").tap();
   await inspector.getByText("home.arpa", { exact: true }).first().waitFor({ state: "visible" });
-  assert.deepEqual(await layoutBoundsViolations(page), [], `live /zones/home-lan at ${width}px`);
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /forward-zones/home-lan at ${width}px`);
   await inspector.getByRole("button", { name: "Close details" }).tap();
   await inspector.waitFor({ state: "detached" });
 
   await page.goto(liveURL + "/new/forward-zones");
   await inspector.getByText("New forward zone", { exact: true }).first().waitFor({ state: "visible" });
-  assert.deepEqual(await layoutBoundsViolations(page), [], `live /new/zones at ${width}px`);
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /new/forward-zones at ${width}px`);
 
   await page.goto(liveURL + "/status");
   await page.getByRole("heading", { name: "System status", level: 1 }).waitFor();
   await page.getByText("Background jobs").first().waitFor({ state: "visible" });
   await page.getByText("v0.2.0").first().waitFor({ state: "visible" });
-  assert.deepEqual(await layoutBoundsViolations(page), [], `live /health at ${width}px`);
+  assert.deepEqual(await layoutBoundsViolations(page), [], `live /status at ${width}px`);
 
   await page.goto(liveURL + "/settings");
   await page.getByRole("heading", { name: "Settings", level: 1 }).waitFor();
@@ -2404,7 +2405,7 @@ test("live long profiles and populated network and secret names fit in both them
       live.savedTheme = theme;
       for (const [route, name, other, id] of [
         ["profiles", "Work & Research Protection Profile", "Kids Restricted Hours", "research"],
-        ["networks", "West Workshop Office Network", "Main Workshop Office Network", "gw-1%3Anet-west"],
+        ["networks", "West Workshop Office Network", "Main Workshop Office Network", "net-west"],
         ["secrets", "West Workshop Credential", "East Workshop Credential", "west-key"],
       ]) {
         await page.goto(liveURL + "/" + route);
@@ -2859,7 +2860,7 @@ test("live New header links open creation routes by click, Enter and new tab, ke
       await page.goto(listURL);
       const newLink = link(page, name);
       await newLink.waitFor();
-      assert.equal(await newLink.getAttribute("href"), "/new/" + slug);
+      assert.equal(liveURL + (await newLink.getAttribute("href")), createURL);
       const box = await newLink.evaluate((el) => {
         const css = getComputedStyle(el);
         return { height: el.getBoundingClientRect().height, minHeight: parseFloat(css.minHeight), cursor: css.cursor, underline: css.textDecorationLine };
@@ -3120,7 +3121,7 @@ test("layoutBoundsViolations fails on clipped status labels and populated live c
     rowText: "GitHub Lists",
     statusText: "Failing",
     requireTime: true,
-    contextLabel: "baseline /providers before inspector clip check",
+    contextLabel: "baseline /feed-providers before inspector clip check",
   });
   await clipProviderRow.locator("a.row-link").tap();
   await clipPage.locator("aside.inspector .check-history li", { hasText: "Failed" }).first().waitFor({ state: "visible" });
@@ -3552,7 +3553,7 @@ for (const mode of ["live", "demo"]) {
     t.after(() => page.close());
     page.setDefaultTimeout(10_000);
     if (mode === "live") await installLiveCoreStub(page, { startSignedIn: true });
-    await page.goto(mode === "live" ? liveURL + "/providers" : demoURL + "#providers");
+    await page.goto(mode === "live" ? liveURL + "/feed-providers" : demoURL + "#providers");
     const manage = page.getByRole("navigation", { name: "Manage" });
     await manage.getByRole("button", { name: "Collapse Manage" }).click();
     await manage.getByRole("link", { name: "Upstreams" }).click();
@@ -5249,10 +5250,11 @@ test("live Queries Follow keeps the last verified window marked while the browse
     }
   };
   const idle = () => inFlight["/logs"] === 0 && inFlight["/logs/totals"] === 0;
-  const urlWindow = () => {
-    const params = new URL(page.url()).searchParams;
-    return { from: params.get("from"), to: params.get("to") };
-  };
+  // The address names only the preset. Its exact times are in the history entry.
+  const shownWindow = () => page.evaluate(() => {
+    const { from, to } = history.state.picketWindow;
+    return { from, to };
+  });
   const sentFor = (endpoint, win) => sent[endpoint].filter((r) => r.from === win.from && r.to === win.to).length;
 
   await page.goto(liveURL + "/queries?window=1h");
@@ -5264,7 +5266,7 @@ test("live Queries Follow keeps the last verified window marked while the browse
   const beforeFollow = sent["/logs"].length;
   await until(() => sent["/logs"].length > beforeFollow, "expected a Follow refresh before going offline");
   await until(idle, "Follow refresh did not settle");
-  const verified = urlWindow();
+  const verified = await shownWindow();
   assert.equal(sentFor("/logs", verified), 1);
   assert.equal(sentFor("/logs/totals", verified), 1);
   const staleNotice = page.locator('[role="alert"]', { hasText: /offline/i });
@@ -5273,11 +5275,11 @@ test("live Queries Follow keeps the last verified window marked while the browse
   const beforeOffline = { logs: sent["/logs"].length, totals: sent["/logs/totals"].length };
   await context.setOffline(true);
   await staleNotice.waitFor();
-  const offline = urlWindow();
+  const offline = await shownWindow();
   await page.waitForTimeout(9_500);
   assert.equal(sent["/logs"].length, beforeOffline.logs, "no list request while offline");
   assert.equal(sent["/logs/totals"].length, beforeOffline.totals, "no totals request while offline");
-  assert.deepEqual(urlWindow(), offline, "Follow does not keep advancing the window while requests are paused");
+  assert.deepEqual(await shownWindow(), offline, "Follow does not keep advancing the window while requests are paused");
   assert.ok(await staleNotice.isVisible(), "offline notice stays visible");
   const bounds = await staleNotice.locator("time").evaluateAll((els) => els.map((el) => el.getAttribute("datetime")));
   assert.deepEqual(bounds, [new Date(verified.from).toISOString(), new Date(verified.to).toISOString()]);

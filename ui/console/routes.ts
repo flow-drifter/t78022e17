@@ -1,5 +1,5 @@
 import type { MouseEventHandler } from "react";
-import { parseRangeSearchOptional, writeRangeSearch, type TimeSpan } from "./time-span";
+import { DEFAULT_PRESET_HOURS, parseRangeSearchOptional, writeRangeSearch, type TimeSpan } from "./time-span";
 
 export { queryTime, windowTime } from "./time-span";
 
@@ -414,19 +414,40 @@ export function readLiveRoute(loc: Pick<Location, "pathname" | "search"> = windo
   };
 }
 
+/** A preset says enough for an address: its exact times stay with the browser's history entry. */
+function addressFilters(page: Page, filters: LiveFilters | undefined): LiveFilters | undefined {
+  if (page !== "queries" || !filters?.window || filters.parentFrom || filters.parentTo) return filters;
+  const { from: _from, to: _to, window, ...rest } = filters;
+  return window === `${DEFAULT_PRESET_HOURS}h` ? rest : { ...rest, window };
+}
+
 function liveQueryString(page: Page, search?: string, filters?: LiveFilters, range?: TimeSpan, closed = false): string {
   const params = new URLSearchParams();
   if (search) params.set("q", search);
   if (closed) params.set("copy", "none");
+  const shown = addressFilters(page, filters);
   const timeScoped = TIME_SCOPED_PAGES.has(page);
   for (const key of LIVE_FILTER_KEYS) {
     if (timeScoped && isRangeFilterKey(key)) continue;
-    const value = filters?.[key];
+    const value = shown?.[key];
     if (value) params.set(key, value);
   }
   if (timeScoped && range) writeRangeSearch(params, range);
-  const qs = params.toString();
+  const qs = readable(params.toString());
   return qs ? "?" + qs : "";
+}
+
+/** What an address leaves readable that needs no encoding there. */
+const readable = (encoded: string) => encoded.replaceAll("%3A", ":").replaceAll("%2C", ",");
+
+/**
+ * Clients, UniFi devices and networks are known by their gateway and an ID. The ID says enough in an
+ * address: a UniFi ID, or a MAC address where UniFi gave none. The page that opens finds the gateway.
+ */
+function addressId(page: Page, id: string): string {
+  if (page === "clients") return id.slice(id.indexOf("|") + 1);
+  if (page === "unifi" && id.startsWith("dev:")) return id.slice(id.indexOf(":", "dev:".length) + 1);
+  return page === "networks" ? id.slice(id.indexOf(":") + 1) : id;
 }
 
 function liveFourthSegment(
@@ -468,7 +489,7 @@ export function livePathOf({ page, id, deviceResolveId, search, filters, tab, fi
   }
   const parts = livePathSegments(page, id, tab, field, copy ?? undefined)
     .filter((s): s is string => Boolean(s))
-    .map(encodeURIComponent);
+    .map((segment, i) => readable(encodeURIComponent(i === 1 && segment === id ? addressId(page, segment) : segment)));
   return "/" + parts.join("/") + query;
 }
 

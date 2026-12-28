@@ -251,7 +251,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     expect(screen.getByText(/Newer configuration held back/)).toBeInTheDocument();
     expect(screen.getByText(/Bundle memory exceeds 64 MiB budget/)).toBeInTheDocument();
     expect(screen.getByText("Reverting failed activation")).toBeInTheDocument();
-    expect(screen.getByText("Recovery unavailable")).toBeInTheDocument();
+    expect(await screen.findByText("Recovery unavailable")).toBeInTheDocument();
     expect(screen.getByText(/rollback helper timeout/i)).toBeInTheDocument();
     expect(screen.getByText(/Recorded attempts: 3/i)).toBeInTheDocument();
     expect(screen.getByText(/Bundle cold-list: No usable SSD/)).toBeInTheDocument();
@@ -340,7 +340,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     expect(screen.getByText(/UniFi port-53 NAT redirect needs attention: conflicts with an existing rule/)).toBeInTheDocument();
 
     // Linked alert on condition vs separate recorded alert evidence section.
-    expect(screen.getByRole("link", { name: /Open alert #101/ })).toHaveAttribute("href", "/alerts/101");
+    expect(await screen.findByRole("link", { name: /Open alert #101/ })).toHaveAttribute("href", "/alerts/101");
     expect(screen.getByText("Recorded open alerts (1)")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Home gateway is offline/ })).toHaveAttribute("href", "/alerts/102");
 
@@ -506,8 +506,8 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     expect(ownHref).toContain("edge=e1");
     expect(ownHref).toContain("device=gw-1");
     expect(ownHref).not.toContain("exclude_device=");
-    expect(ownHref).toContain("from=");
-    expect(ownHref).toContain("to=");
+    // The last 24 hours are what Queries opens with, so the link does not name them.
+    expect(ownHref).not.toContain("from=");
 
     const gwRowLink = await screen.findByRole("link", { name: /gw-self\.example/i });
     expect(gwRowLink.getAttribute("href")).toContain("/queries/rec-gw-1");
@@ -586,7 +586,7 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     expect(guardSection).not.toBeNull();
     // AP Guard alert must NOT be linked as the gateway's own Guard alert; it remains in Recorded open alerts.
     expect(within(guardSection as HTMLElement).queryByRole("link", { name: /Open alert/i })).toBeNull();
-    expect(screen.getByText("Recorded open alerts (1)")).toBeInTheDocument();
+    expect(await screen.findByText("Recorded open alerts (1)")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /picket-unifi-guard-ap-020000000011/i })).toHaveAttribute("href", "/alerts/211");
     // No duplicate "Guard health" section for picket-unifi-guard; independent checks are separate.
     expect(screen.queryByRole("heading", { name: "Guard health" })).toBeNull();

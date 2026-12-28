@@ -3,6 +3,7 @@ import { onlineManager } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as http from "@/api/http";
 import { session } from "@/api/session";
+import { shownFilters } from "@/test/address";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
 import { localTime, parseRangeSearchOptional, presetRange } from "../../console/time-span";
 import { readLiveQueryWindow } from "./queries";
@@ -476,7 +477,7 @@ describe("Queries pagination retry and transient Follow coherence (#1243)", () =
     });
     await waitFor(() => expect(qc.isFetching()).toBe(0));
 
-    const settledParams = new URLSearchParams(window.location.search);
+    const settledParams = shownFilters();
     const expectedFromIso = new Date(settledParams.get("from") ?? "").toISOString();
     const expectedToIso = new Date(settledParams.get("to") ?? "").toISOString();
 
@@ -811,7 +812,7 @@ describe("Queries pagination retry and transient Follow coherence (#1243)", () =
     expect(chartTotal()).toHaveTextContent("7");
 
     // Even after totals settle and TanStack delivers the 88 result, UI keeps coherent t0 totals (7) until logs settle too.
-    const slowParams = new URLSearchParams(window.location.search);
+    const slowParams = shownFilters();
     await act(async () => {
       heldTotals.resolve(
         makeTotals(
@@ -865,7 +866,7 @@ describe("Queries pagination retry and transient Follow coherence (#1243)", () =
     expect(retryLogCalls).toBe(1);
     expect(retryTotalCalls).toBe(1);
 
-    const retryParams = new URLSearchParams(window.location.search);
+    const retryParams = shownFilters();
     await act(async () => {
       heldRetryLogs.resolve({ items: [makeLog({ id: "q-sr", qname: "retry-settled.example", decision: "allow" })], next_cursor: null });
       heldRetryTotals.resolve(
@@ -959,7 +960,7 @@ describe("Queries Follow while the browser is offline (#1436)", () => {
   const offlineTitle = "Follow cannot refresh offline — showing stale results";
   const chartTotal = () => document.querySelector(".chart-total");
 
-  const urlTo = () => new URLSearchParams(window.location.search).get("to");
+  const urlTo = () => shownFilters().get("to");
 
   /** Goes offline for three Follow ticks and returns the window's end after the first and the last. */
   async function goOfflineForThreeTicks() {
@@ -979,7 +980,7 @@ describe("Queries Follow while the browser is offline (#1436)", () => {
   it("keeps the last verified rows, totals and bounds marked offline, resumes one request per endpoint and clears only after both succeed", async () => {
     const state = setupOfflineFollow();
     await startFollow(true);
-    const verified = new URLSearchParams(window.location.search);
+    const verified = shownFilters();
     const verifiedFrom = new Date(verified.get("from") ?? "").toISOString();
     const verifiedTo = new Date(verified.get("to") ?? "").toISOString();
     const before = { logs: state.logCalls, totals: state.totalCalls };
@@ -1073,7 +1074,7 @@ describe("Queries Follow while the browser is offline (#1436)", () => {
   it("marks the verified window when its own refetch pauses offline and resumes it once on reconnect", async () => {
     const state = setupOfflineFollow();
     const { qc } = await startFollow(true);
-    const verified = new URLSearchParams(window.location.search);
+    const verified = shownFilters();
     const before = { logs: state.logCalls, totals: state.totalCalls };
 
     act(() => {
@@ -1113,10 +1114,10 @@ describe("Queries Follow while the browser is offline (#1436)", () => {
     fireEvent.click(followSwitch);
     expect(followSwitch).toHaveAttribute("aria-checked", "false");
     const before = { logs: state.logCalls, totals: state.totalCalls };
-    const url = window.location.search;
+    const url = shownFilters().toString();
 
     await goOfflineForThreeTicks();
-    expect(window.location.search).toBe(url);
+    expect(shownFilters().toString()).toBe(url);
     expect(screen.queryByText(offlineTitle)).not.toBeInTheDocument();
     expect(screen.getByText("verified.example")).toBeInTheDocument();
 
@@ -1150,7 +1151,7 @@ describe("Queries Follow when a list or totals read stalls (#1521)", () => {
 
   const staleTitle = "Follow refresh failed — showing stale results";
   const chartTotal = () => document.querySelector(".chart-total");
-  const urlTo = () => new URLSearchParams(window.location.search).get("to");
+  const urlTo = () => shownFilters().get("to");
   const abortReason = (signal: AbortSignal): Error => {
     const reason: unknown = signal.reason;
     return reason instanceof Error ? reason : new DOMException("The operation was aborted.", "AbortError");
@@ -1261,7 +1262,7 @@ describe("Queries Follow when a list or totals read stalls (#1521)", () => {
     async (endpoint, stage) => {
       const state = setupStallingFollow();
       await startFollow();
-      const verified = new URLSearchParams(window.location.search);
+      const verified = shownFilters();
       const before = { ...state.calls };
 
       // The next tick's read of one endpoint stalls; the other answers.
@@ -1602,7 +1603,7 @@ describe("Queries export cancellation, partial reporting, and click-time stabili
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3_000);
     });
-    expect(new URLSearchParams(window.location.search).get("to")).toBe("2026-11-24T02:00:03Z");
+    expect(shownFilters().get("to")).toBe("2026-11-24T02:00:03Z");
 
     await act(async () => {
       page1Held.resolve({
@@ -1673,7 +1674,7 @@ describe("Queries gateway-disambiguated devices, single-choice fields, and trial
     const activeDeviceGroup = await screen.findByLabelText("Filter by device");
     fireEvent.click(within(activeDeviceGroup).getByRole("button", { name: "Conference TV (Office gateway)" }));
     await waitFor(() => {
-      const p = new URLSearchParams(window.location.search);
+      const p = shownFilters();
       expect(p.get("edge")).toBe("e-office");
       expect(p.get("device")).toBe("dev-shared");
     });
@@ -1719,7 +1720,7 @@ describe("Queries gateway-disambiguated devices, single-choice fields, and trial
     // Clearing the gateway chip while an ambiguous device is active also clears the ambiguous device.
     fireEvent.click(screen.getAllByRole("button", { name: /Clear gateway filter Office gateway/i })[0]!);
     await waitFor(() => {
-      const p = new URLSearchParams(window.location.search);
+      const p = shownFilters();
       expect(p.get("edge")).toBeNull();
       expect(p.get("device")).toBeNull();
     });
@@ -1728,16 +1729,16 @@ describe("Queries gateway-disambiguated devices, single-choice fields, and trial
     fireEvent.click(screen.getByRole("button", { name: /^Filter/i }));
     const deviceGroup2 = await screen.findByLabelText("Filter by device");
     fireEvent.click(within(deviceGroup2).getByRole("button", { name: "Conference TV (Office gateway)" }));
-    await waitFor(() => expect(new URLSearchParams(window.location.search).get("edge")).toBe("e-office"));
+    await waitFor(() => expect(shownFilters().get("edge")).toBe("e-office"));
     fireEvent.click(within(deviceGroup2).getByRole("button", { name: "Family tablet" }));
     await waitFor(() => {
-      const p = new URLSearchParams(window.location.search);
+      const p = shownFilters();
       expect(p.get("edge")).toBeNull();
       expect(p.get("device")).toBe("dev-tablet");
     });
 
     // Several profiles go to Core as one list, and each has a chip of its own.
-    const values = (name: string) => new URLSearchParams(window.location.search).get(name);
+    const values = (name: string) => shownFilters().get(name);
     fireEvent.click(screen.getByRole("button", { name: /^Profiles/ }));
     const profiles = within(await screen.findByLabelText("Filter by profile")).getAllByRole("button").slice(1, 3);
     for (const option of profiles) fireEvent.click(option);
@@ -1923,19 +1924,19 @@ describe("Queries and Overview time bounds, retention presets, history, and scop
     expect(await screen.findByText(/Query logs retained 12 h/i)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Last 24 hours" })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Last 6 hours" }));
-    await waitFor(() => expect(new URLSearchParams(window.location.search).get("window")).toBe("6h"));
+    await waitFor(() => expect(shownFilters().get("window")).toBe("6h"));
 
     // Sidebar re-entry into Queries keeps 6h instead of reverting to Overview's earlier 1h.
     vi.setSystemTime(Date.parse("2026-11-24T03:00:00Z"));
     fireEvent.click(screen.getByRole("link", { name: "Queries" }));
-    await waitFor(() => expect(new URLSearchParams(window.location.search).get("to")).toBe("2026-11-24T03:00:00Z"));
-    expect(new URLSearchParams(window.location.search).get("from")).toBe("2026-11-23T21:00:00Z");
-    expect(new URLSearchParams(window.location.search).get("window")).toBe("6h");
+    await waitFor(() => expect(shownFilters().get("to")).toBe("2026-11-24T03:00:00Z"));
+    expect(shownFilters().get("from")).toBe("2026-11-23T21:00:00Z");
+    expect(shownFilters().get("window")).toBe("6h");
 
     // Leaving Queries for Overview keeps Last 6 hours instead of reverting to Last 24 hours.
     fireEvent.click(screen.getByRole("link", { name: "Overview" }));
     await screen.findByRole("heading", { name: "Overview" });
-    expect(new URLSearchParams(window.location.search).get("window")).toBe("6h");
+    expect(shownFilters().get("window")).toBe("6h");
     expect(screen.getByRole("button", { name: "Time range" })).toHaveTextContent("Last 6 hours");
 
     // Scoped Queries links on Overview carry the active non-default 6h range.
@@ -1949,7 +1950,7 @@ describe("Queries and Overview time bounds, retention presets, history, and scop
     const view = renderLive("/queries");
     fireEvent.click(await screen.findByRole("button", { name: "Time range" }));
     fireEvent.click(await screen.findByRole("button", { name: "Last 6 hours" }));
-    await waitFor(() => expect(new URLSearchParams(window.location.search).get("window")).toBe("6h"));
+    await waitFor(() => expect(shownFilters().get("window")).toBe("6h"));
 
     vi.setSystemTime(Date.parse("2026-11-24T02:05:00Z"));
     fireEvent.click(await screen.findByRole("link", { name: /preset\.example/i }));
@@ -1982,8 +1983,8 @@ describe("Queries and Overview time bounds, retention presets, history, and scop
     fireEvent.click(followSwitch);
     expect(followSwitch).toHaveAttribute("aria-checked", "true");
     expect(pushSpy).toHaveBeenCalledTimes(1);
-    expect(new URLSearchParams(window.location.search).get("parentFrom")).toBeNull();
-    expect(new URLSearchParams(window.location.search).get("window")).toBe("6h");
+    expect(shownFilters().get("parentFrom")).toBeNull();
+    expect(shownFilters().get("window")).toBe("6h");
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(6_000);
@@ -2043,8 +2044,8 @@ describe("Queries and Overview time bounds, retention presets, history, and scop
     const applyBtn = screen.getByRole("button", { name: "Apply" });
     expect(applyBtn).toBeEnabled();
     fireEvent.click(applyBtn);
-    await waitFor(() => expect(new URLSearchParams(window.location.search).get("from")).toBe("2026-11-24T01:29:00Z"));
-    expect(new URLSearchParams(window.location.search).get("to")).toBe("2026-11-24T01:30:00Z");
+    await waitFor(() => expect(shownFilters().get("from")).toBe("2026-11-24T01:29:00Z"));
+    expect(shownFilters().get("to")).toBe("2026-11-24T01:30:00Z");
   });
 });
 

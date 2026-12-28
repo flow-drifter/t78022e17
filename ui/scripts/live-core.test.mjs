@@ -957,7 +957,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   await pickChoice(page, "Upstream group", "Lab Resolver");
   await page.getByRole("button", { name: "Create forward zone" }).click();
   await page.getByText("Forward zone created").waitFor();
-  await page.waitForURL(/\/zones\/lab-example$/);
+  await page.waitForURL(/\/forward-zones\/lab-example$/);
 
   // 4. Edit the existing non-default profile (/profiles/work/settings), check invalid input, and save.
   await page.goto(core.adminUrl + "/profiles/work/settings");
@@ -1050,7 +1050,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   }
   await inspector.getByRole("tab", { name: "Overview" }).click();
   await zoneLink.click();
-  await page.waitForURL(/\/zones\/lab-example$/);
+  await page.waitForURL(/\/forward-zones\/lab-example$/);
   const backToProfile = page.locator(".inspector").getByRole("link", { name: /Work/i });
   await backToProfile.waitFor();
   await backToProfile.click();
@@ -1705,7 +1705,7 @@ test("New provider restores only the parent after same-account session expiry wi
   assert.equal(await url.inputValue(), download);
   await parent.getByRole("button", { name: "Create provider" }).click();
   await parent.waitFor({ state: "detached" });
-  await page.waitForURL("**/providers/*");
+  await page.waitForURL("**/feed-providers/*");
   const providerId = new URL(page.url()).pathname.split("/").at(-1);
   const stored = await apiJson(page, "GET", core.adminUrl + "/api/ui/v1/feed-providers/" + providerId);
   assert.equal(stored.name, "Recovered source");

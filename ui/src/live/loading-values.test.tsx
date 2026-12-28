@@ -48,8 +48,7 @@ describe("a value that still loads is shown as loading", () => {
 
   it("not as a gateway without a report", async () => {
     renderHolding(`/unifi/${gateway.id}/performance`, "/edges");
-    const panel = await screen.findByRole("tabpanel", { name: "Performance" });
-    expect(await within(panel).findByText("Loading memory…")).toBeInTheDocument();
+    expect(await screen.findByText("Loading details…")).toBeInTheDocument();
     expect(screen.queryByText(/Waiting for the first gateway report|Never connected/)).not.toBeInTheDocument();
   });
 

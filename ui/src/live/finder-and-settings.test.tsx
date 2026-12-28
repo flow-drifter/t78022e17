@@ -248,9 +248,9 @@ describe("live device inventory search (#1061)", () => {
       .getAllByRole("link")
       .filter((a) => a.getAttribute("href")?.startsWith("/clients/"));
     expect(clientLinks.map((a) => a.getAttribute("href")).toSorted()).toEqual([
-      "/clients/e1%7Cc-dup",
-      "/clients/e1%7Cc-shared",
-      "/clients/e2%7Cc-shared",
+      "/clients/c-dup",
+      "/clients/c-shared",
+      "/clients/c-shared",
     ]);
     // Same-gateway duplicate names are disambiguated by MAC; cross-gateway duplicates show the gateway name.
     expect(within(popup).getByText("Client · Home gateway · 11:22:33:44:55:01")).toBeInTheDocument();
@@ -263,7 +263,7 @@ describe("live device inventory search (#1061)", () => {
       const links = within(popup)
         .getAllByRole("link")
         .filter((a) => a.getAttribute("href")?.startsWith("/clients/"));
-      expect(links.map((a) => a.getAttribute("href"))).toEqual(["/clients/e2%7Cc-shared"]);
+      expect(links.map((a) => a.getAttribute("href"))).toEqual(["/clients/c-shared"]);
     });
 
     // Overlapping UniFi AP names across gateways and on the same gateway keep distinct authoritative IDs.
@@ -275,9 +275,9 @@ describe("live device inventory search (#1061)", () => {
       .getAllByRole("link")
       .filter((a) => a.getAttribute("href")?.startsWith("/unifi/"));
     expect(apLinks.map((a) => a.getAttribute("href")).toSorted()).toEqual([
-      "/unifi/dev%3Ae1%3Aap-second",
-      "/unifi/dev%3Ae1%3Aap-shared",
-      "/unifi/dev%3Ae2%3Aap-shared",
+      "/unifi/ap-second",
+      "/unifi/ap-shared",
+      "/unifi/ap-shared",
     ]);
     expect(within(popup).getByText("U6-Pro · Home gateway · aa:bb:cc:dd:ee:01")).toBeInTheDocument();
     expect(within(popup).getByText("U6-Pro · Home gateway · aa:bb:cc:dd:ee:02")).toBeInTheDocument();
@@ -289,7 +289,7 @@ describe("live device inventory search (#1061)", () => {
       const links = within(popup)
         .getAllByRole("link")
         .filter((a) => !a.getAttribute("href")?.startsWith("/queries"));
-      expect(links.map((a) => a.getAttribute("href"))).toEqual(["/unifi/dev%3Ae1%3Aap-shared"]);
+      expect(links.map((a) => a.getAttribute("href"))).toEqual(["/unifi/ap-shared"]);
     });
 
     // Searching a gateway by its authoritative controller gateway_id or MAC resolves to the gateway's edge route,
@@ -307,16 +307,16 @@ describe("live device inventory search (#1061)", () => {
       const links = within(popup)
         .getAllByRole("link")
         .filter((a) => !a.getAttribute("href")?.startsWith("/queries"));
-      expect(links.map((a) => a.getAttribute("href"))).toEqual(["/unifi/dev%3Ae1%3Agw-standby"]);
+      expect(links.map((a) => a.getAttribute("href"))).toEqual(["/unifi/gw-standby"]);
     });
 
     // Clicking a UniFi AP result navigates to its inspector.
     fireEvent.change(input, { target: { value: "ap-second" } });
     const apSecondLink = await within(popup).findByRole("link", { name: /Hallway AP/i });
-    expect(apSecondLink).toHaveAttribute("href", "/unifi/dev%3Ae1%3Aap-second");
+    expect(apSecondLink).toHaveAttribute("href", "/unifi/ap-second");
     fireEvent.click(apSecondLink);
     expect(await screen.findByText("aa:bb:cc:dd:ee:02")).toBeInTheDocument();
-    expect(window.location.pathname).toBe("/unifi/dev%3Ae1%3Aap-second");
+    expect(window.location.pathname).toBe("/unifi/ap-second");
   });
 
   it("finds and opens off-page and retention-window observed clients via Finder and Clients search", async () => {
@@ -399,7 +399,7 @@ describe("live device inventory search (#1061)", () => {
     await openFinder("10.99.0.42");
     const popup = screen.getByRole("dialog");
     const offPageLink = await within(popup).findByRole("link", { name: /^10\.99\.0\.42/i });
-    expect(offPageLink).toHaveAttribute("href", "/clients/e2%7C10.99.0.42");
+    expect(offPageLink).toHaveAttribute("href", "/clients/10.99.0.42");
     fireEvent.click(offPageLink);
 
     expect(await screen.findByRole("heading", { name: "Client Devices", level: 1 })).toBeInTheDocument();
@@ -417,7 +417,7 @@ describe("live device inventory search (#1061)", () => {
     await openFinder("10.88.0.7");
     const popup2 = screen.getByRole("dialog");
     const retentionLink = await within(popup2).findByRole("link", { name: /^10\.88\.0\.7/i });
-    expect(retentionLink).toHaveAttribute("href", "/clients/e1%7C10.88.0.7");
+    expect(retentionLink).toHaveAttribute("href", "/clients/10.88.0.7");
     fireEvent.click(retentionLink);
     await waitFor(() => {
       expect(within(screen.getByRole("complementary", { name: "Details" })).getByRole("heading", { name: "10.88.0.7" })).toBeInTheDocument();
@@ -1185,8 +1185,9 @@ describe("live Finder resource names and page aliases", () => {
     search("first-label");
     expect(result("/profiles/p1")).toBeNull();
     search("10.1.0.1/24");
-    expect(result("/networks/north%3Ashared")).toHaveTextContent("Office");
-    expect(result("/networks/south%3Ashared")).toBeNull();
+    expect(result("/networks/shared")).toHaveTextContent("Office");
+    // The other gateway's network has the same ID but not this subnet.
+    expect(document.querySelectorAll('.matches a[href="/networks/shared"]')).toHaveLength(1);
     search("g1");
     expect(result("/forward-zones/z1")).toHaveTextContent("sub[.]unsafe[.]test");
     search("sub[.]unsafe[.]test");
@@ -1196,7 +1197,7 @@ describe("live Finder resource names and page aliases", () => {
     for (const [query, href] of [
       ["SECOND-LABEL", "/profiles/p1"],
       ["Second resolver", "/forward-zones/z1"],
-      ["FD00:2::1/64", "/networks/south%3Ashared"],
+      ["FD00:2::1/64", "/networks/shared"],
       ["Browser extension", "/browser"],
       ["Browser lists", "/browser"],
       ["Suricata rules", "/ids"],

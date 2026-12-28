@@ -203,7 +203,7 @@ describe("gateway NAT cleanup dismissal guard (#1171)", () => {
       expect(within(card).getByText("Removing automatically")).toBeInTheDocument();
       expect(within(card).getByText(/Picket still owns this rule and will remove it automatically/i)).toBeInTheDocument();
       expect(within(card).queryByRole("button", { name: /dismiss/i })).not.toBeInTheDocument();
-      expect(within(card).getByRole("link", { name: "Home LAN" })).toHaveAttribute("href", "/networks/e1%3Alan");
+      expect(within(card).getByRole("link", { name: "Home LAN" })).toHaveAttribute("href", "/networks/lan");
     }
     expect(within(autoRemoveCard!).getByText(/its edge removes it/i)).toBeInTheDocument();
     expect(within(autoRetryCard!).getByText(/controller connection refused/i)).toBeInTheDocument();
@@ -214,9 +214,9 @@ describe("gateway NAT cleanup dismissal guard (#1171)", () => {
     expect(unprovenCard).toBeDefined();
     expect(releasedCard).toBeDefined();
     expect(within(unprovenCard!).getByText("Manual cleanup")).toBeInTheDocument();
-    expect(within(unprovenCard!).getByRole("link", { name: "IoT VLAN" })).toHaveAttribute("href", "/networks/e1%3Aiot");
+    expect(within(unprovenCard!).getByRole("link", { name: "IoT VLAN" })).toHaveAttribute("href", "/networks/iot");
     expect(within(releasedCard!).getByText("Manual cleanup")).toBeInTheDocument();
-    expect(within(releasedCard!).getByRole("link", { name: "Guest" })).toHaveAttribute("href", "/networks/e1%3Aguest");
+    expect(within(releasedCard!).getByRole("link", { name: "Guest" })).toHaveAttribute("href", "/networks/guest");
 
     // Clicking trigger opens confirmation dialog without sending DELETE.
     fireEvent.click(within(unprovenCard!).getByRole("button", { name: "Dismiss cleanup record" }));
@@ -415,7 +415,7 @@ describe("alert inspector network navigation (#1174)", () => {
 
     const first = renderLive("/alerts/501");
     const homeLink = await screen.findByRole("link", { name: /Home LAN.*Network/i });
-    expect(homeLink).toHaveAttribute("href", "/networks/e1%3Alan");
+    expect(homeLink).toHaveAttribute("href", "/networks/lan");
     expect(screen.queryByRole("link", { name: /Office LAN/i })).not.toBeInTheDocument();
     first.unmount();
 
@@ -445,7 +445,7 @@ describe("alert inspector network navigation (#1174)", () => {
 
     renderLive("/alerts/502");
     const officeLink = await screen.findByRole("link", { name: /Office LAN.*Network/i });
-    expect(officeLink).toHaveAttribute("href", "/networks/e2%3Alan");
+    expect(officeLink).toHaveAttribute("href", "/networks/lan");
     expect(screen.queryByRole("link", { name: /Home LAN/i })).not.toBeInTheDocument();
   });
 
@@ -478,7 +478,7 @@ describe("alert inspector network navigation (#1174)", () => {
     expect(await within(cleanupSection!).findByText("IoT VLAN")).toBeInTheDocument();
 
     const networkLink = await screen.findByRole("link", { name: /IoT VLAN.*Network/i });
-    expect(networkLink).toHaveAttribute("href", "/networks/e1%3Aiot");
+    expect(networkLink).toHaveAttribute("href", "/networks/iot");
   });
 
   it("links edge_redirect_missing alerts with details.network and falls back cleanly when network is absent from inventory", async () => {
@@ -503,7 +503,7 @@ describe("alert inspector network navigation (#1174)", () => {
 
     const first = renderLive("/alerts/504");
     const lanLink = await screen.findByRole("link", { name: /Home LAN.*Network/i });
-    expect(lanLink).toHaveAttribute("href", "/networks/e1%3Alan");
+    expect(lanLink).toHaveAttribute("href", "/networks/lan");
     expect(api1.calls.filter((c) => c.path === "/unifi/networks").every((c) => !c.query.has("edge"))).toBe(true);
     first.unmount();
 
@@ -529,12 +529,12 @@ describe("alert inspector network navigation (#1174)", () => {
 
     renderLive("/alerts/505");
     const fallbackLink = await screen.findByRole("link", { name: /net-removed.*Network/i });
-    expect(fallbackLink).toHaveAttribute("href", "/networks/e-gone%3Anet-removed");
+    expect(fallbackLink).toHaveAttribute("href", "/networks/net-removed");
     expect(api2.calls.filter((c) => c.path === "/unifi/networks").every((c) => !c.query.has("edge"))).toBe(true);
 
     // Clicking the fallback link navigates to the composite network route.
     fireEvent.click(fallbackLink);
-    await waitFor(() => expect(window.location.pathname).toBe("/networks/e-gone%3Anet-removed"));
+    await waitFor(() => expect(window.location.pathname).toBe("/networks/net-removed"));
   });
 
   it("does not query UniFi networks or render a Network link for alerts without details.network", async () => {

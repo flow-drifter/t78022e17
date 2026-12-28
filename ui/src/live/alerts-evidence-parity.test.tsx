@@ -330,8 +330,8 @@ describe("alert replay links and verified retention (#1206)", () => {
     expect(await screen.findByText("Answers without retained query records")).toBeInTheDocument();
     // Raised before the answer in the details: the link still covers only the time around that answer.
     const device = await screen.findByRole("link", { name: /Address queries/i });
-    expect(device.getAttribute("href")).toContain("from=2026-12-06T10%3A03%3A00Z");
-    expect(device.getAttribute("href")).toContain("to=2026-12-06T10%3A05%3A00Z");
+    expect(device.getAttribute("href")).toContain("from=2026-12-06T10:03:00Z");
+    expect(device.getAttribute("href")).toContain("to=2026-12-06T10:05:00Z");
     fireEvent.click(screen.getByRole("tab", { name: "History" }));
     expect(await screen.findByText("Query check failed")).toBeInTheDocument();
 
@@ -394,8 +394,8 @@ describe("alert replay links and verified retention (#1206)", () => {
 
     renderLive("/alerts/605");
     const replay = await screen.findByRole("link", { name: /Open in Queries · repeat\[\.\]example/i });
-    expect(replay.getAttribute("href")).toContain("from=2026-12-06T07%3A59%3A00Z");
-    expect(replay.getAttribute("href")).toContain("to=2026-12-06T12%3A01%3A00Z");
+    expect(replay.getAttribute("href")).toContain("from=2026-12-06T07:59:00Z");
+    expect(replay.getAttribute("href")).toContain("to=2026-12-06T12:01:00Z");
   });
 
   it("searches the whole retained log up to a repeated answered alert, and handles refused-grant errors and expired grant logs", async () => {
@@ -528,18 +528,18 @@ describe("alert replay links and verified retention (#1206)", () => {
 
     const first = renderLive("/alerts/602");
     const replay = await screen.findByRole("link", { name: /Open in Queries · malware\[\.\]example/i });
-    expect(replay.getAttribute("href")).toContain("from=2026-12-02T00%3A00%3A00Z");
+    expect(replay.getAttribute("href")).toContain("from=2026-12-02T00:00:00Z");
     // The answer in the details is one of two matches: the others can be anywhere before the alert's last one.
-    expect(replay.getAttribute("href")).toContain("to=2026-12-06T10%3A05%3A00.001Z");
+    expect(replay.getAttribute("href")).toContain("to=2026-12-06T10:05:00.001Z");
     expect(replay.getAttribute("href")).toContain("source_addr=192.0.2.21");
     expect(replay.textContent).toContain("Retained queries for this name; other matches may be for other names");
     const domain = screen.getByRole("link", { name: /Queries under domain · grouped/i });
-    expect(domain.getAttribute("href")).toContain("from=2026-12-02T00%3A00%3A00Z");
-    expect(domain.getAttribute("href")).toContain("to=2026-12-06T10%3A05%3A00.001Z");
+    expect(domain.getAttribute("href")).toContain("from=2026-12-02T00:00:00Z");
+    expect(domain.getAttribute("href")).toContain("to=2026-12-06T10:05:00.001Z");
     expect(domain.textContent).toContain("Retained queries under this domain up to the last alert");
     const device = screen.getByRole("link", { name: /Address queries/i });
-    expect(device.getAttribute("href")).toContain("from=2026-12-02T02%3A59%3A00Z");
-    expect(device.getAttribute("href")).toContain("to=2026-12-02T03%3A01%3A00Z");
+    expect(device.getAttribute("href")).toContain("from=2026-12-02T02:59:00Z");
+    expect(device.getAttribute("href")).toContain("to=2026-12-02T03:01:00Z");
     expect(device.textContent).toContain("Time around one match; other matches may be outside it");
     expect(screen.queryByText("Exact interval replay")).not.toBeInTheDocument();
     expect(await screen.findByRole("link", { name: /Recorded query · malware\[\.\]example/i })).toHaveAttribute(
@@ -1522,13 +1522,13 @@ describe("verified device destination for retained evidence and alerts (#1332 ch
     const { qc } = renderLive("/alerts/1201");
     // Overview links strictly to e-home|dev-1 (not e-office|dev-1).
     const overviewDeviceLink = await screen.findByRole("link", { name: /Family tablet/i });
-    expect(overviewDeviceLink).toHaveAttribute("href", "/clients/e-home%7Cdev-1");
+    expect(overviewDeviceLink).toHaveAttribute("href", "/clients/dev-1");
     openSocket();
 
     // Evidence copy 1 links to verified client and retains recorded MAC label.
     fireEvent.click(screen.getByRole("tab", { name: "Recorded evidence" }));
     const evLink = await screen.findByRole("link", { name: "Family tablet" });
-    expect(evLink).toHaveAttribute("href", "/clients/e-home%7Cdev-1");
+    expect(evLink).toHaveAttribute("href", "/clients/dev-1");
     expect(screen.getByText(/\(02:11:22:33:44:55\)/)).toBeInTheDocument();
 
     // The recorded identity survives inventory removal, but its live destination does not.

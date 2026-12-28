@@ -240,12 +240,12 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
     const cabinApLink = screen.getByRole("link", { name: /Cabin AP/i });
     const gatewayLink = screen.getByRole("link", { name: /Office UDM/i });
 
-    expect(officeTabletLink).toHaveAttribute("href", "/clients/e1%7Ccli-e1");
-    expect(cabinTabletLink).toHaveAttribute("href", "/clients/e2%7Ccli-e2");
-    expect(printerLink).toHaveAttribute("href", "/clients/e1%7Caa%3Abb%3Acc%3Add%3Aee%3A30");
-    expect(officeApLink).toHaveAttribute("href", "/unifi/dev%3Ae1%3Aap-shared");
-    expect(cabinApLink).toHaveAttribute("href", "/unifi/dev%3Ae2%3Aap-shared");
-    expect(gatewayLink).toHaveAttribute("href", "/unifi/dev%3Ae1%3Agw-e1");
+    expect(officeTabletLink).toHaveAttribute("href", "/clients/cli-e1");
+    expect(cabinTabletLink).toHaveAttribute("href", "/clients/cli-e2");
+    expect(printerLink).toHaveAttribute("href", "/clients/aa:bb:cc:dd:ee:30");
+    expect(officeApLink).toHaveAttribute("href", "/unifi/ap-shared");
+    expect(cabinApLink).toHaveAttribute("href", "/unifi/ap-shared");
+    expect(gatewayLink).toHaveAttribute("href", "/unifi/gw-e1");
 
     // 1. Client on e2 (overlapping 192.168.10.20 with e1) opens Cabin Tablet, never Office Tablet or not found.
     fireEvent.click(cabinTabletLink);

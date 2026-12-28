@@ -213,7 +213,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     // Active device & profile counters and links come from Core.
     expect(await screen.findByText("1 / 1")).toBeInTheDocument();
     expect(await screen.findByRole("link", { name: /Work laptop.*151 queries/i })).toHaveAttribute(
-      "href", "/clients/e-home%7Cdev-laptop",
+      "href", "/clients/dev-laptop",
     );
     const family = await screen.findByRole("link", { name: /Family.*151 queries/i });
     expect(family).toHaveAttribute("href", "/profiles/family");

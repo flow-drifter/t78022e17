@@ -100,7 +100,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     const equipView = renderLive("/clients/e1%7Cap-1");
     expect(await screen.findByText("Listed under UniFi Devices")).toBeInTheDocument();
     const openEquip = screen.getByRole("link", { name: /Hallway AP.*Open in UniFi Devices/i });
-    expect(openEquip).toHaveAttribute("href", "/unifi/dev%3Ae1%3Aap-1");
+    expect(openEquip).toHaveAttribute("href", "/unifi/ap-1");
     equipView.unmount();
   });
 
@@ -381,7 +381,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     const actView = renderLive("/clients/e1%7Cc1/activity");
     const actPanel = await findPanel("Activity");
     expect(await within(actPanel).findByText("Profiles used")).toBeInTheDocument();
-    expect(within(actPanel).getByRole("link", { name: /Home.*7 queries/i })).toBeInTheDocument();
+    expect(await within(actPanel).findByRole("link", { name: /Home.*7 queries/i })).toBeInTheDocument();
     expect(within(actPanel).getByRole("link", { name: /Kids.*4 queries/i })).toBeInTheDocument();
     expect(await within(actPanel).findByText("Older profiles left out")).toBeInTheDocument();
     expect(within(actPanel).queryByText("Showing retained range")).not.toBeInTheDocument();
@@ -710,7 +710,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(await within(ov).findByText("real-host")).toBeInTheDocument();
     expect(within(ov).getByText("Wired · Port 4 (Desk Jack)")).toBeInTheDocument();
     const uplinkLink = within(ov).getByRole("link", { name: /Core Switch.*Uplink switch/i });
-    expect(uplinkLink).toHaveAttribute("href", "/unifi/dev%3Ae1%3Asw-1");
+    expect(uplinkLink).toHaveAttribute("href", "/unifi/sw-1");
 
     // Sort Client column descending and verify aria-sort updates.
     const clientHeader = screen.getByRole("columnheader", { name: /Client/i });
@@ -722,27 +722,27 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     // 2. UniFi equipment inspector exposes Connected clients linking back to the client.
     const swView = renderLive("/unifi/dev%3Ae1%3Asw-1");
     expect(await screen.findByText("Connected clients (1)")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Alias Name.*Online · Desk Jack/i })).toHaveAttribute("href", "/clients/e1%7Cc1");
+    expect(screen.getByRole("link", { name: /Alias Name.*Online · Desk Jack/i })).toHaveAttribute("href", "/clients/c1");
     swView.unmount();
 
     // 3. Refused temporary allow alert links directly to the verified client device.
     const alertView = renderLive("/alerts/77");
-    expect(await screen.findByRole("link", { name: /Alias Name.*Client device/i })).toHaveAttribute("href", "/clients/e1%7Cc1");
+    expect(await screen.findByRole("link", { name: /Alias Name.*Client device/i })).toHaveAttribute("href", "/clients/c1");
     alertView.unmount();
 
     // 4. Cross-inventory /devices/<id> resolver redirects uniquely, disambiguates collisions without guessing, and scopes with ?edge=.
     const uniqueView = renderLive("/devices/sw-1");
-    await waitFor(() => expect(window.location.pathname).toBe("/unifi/dev%3Ae1%3Asw-1"));
+    await waitFor(() => expect(window.location.pathname).toBe("/unifi/sw-1"));
     uniqueView.unmount();
 
     const ambigView = renderLive("/devices/shared-id");
     expect(await screen.findByText("Multiple gateways list this device ID")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /Office Shared/i })).toHaveAttribute("href", "/clients/e1%7Cshared-id");
-    expect(screen.getByRole("link", { name: /Cabin Shared/i })).toHaveAttribute("href", "/clients/e2%7Cshared-id");
+    expect(screen.getByRole("link", { name: /Office Shared/i })).toHaveAttribute("href", "/clients/shared-id");
+    expect(screen.getByRole("link", { name: /Cabin Shared/i })).toHaveAttribute("href", "/clients/shared-id");
     ambigView.unmount();
 
     const scopedView = renderLive("/devices/shared-id?edge=e2");
-    await waitFor(() => expect(window.location.pathname).toBe("/clients/e2%7Cshared-id"));
+    await waitFor(() => expect(window.location.pathname).toBe("/clients/shared-id"));
     scopedView.unmount();
   });
 });

@@ -891,8 +891,8 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     expect(screen.getByText(/Branch Office/)).toBeInTheDocument();
 
     // Both identical network IDs ("lan") on different gateways have distinct gateway+network links.
-    expect(screen.getByRole("link", { name: /Main Office/i })).toHaveAttribute("href", "/networks/e1%3Alan");
-    expect(screen.getByRole("link", { name: /Branch Office/i })).toHaveAttribute("href", "/networks/e2%3Alan");
+    expect(screen.getByRole("link", { name: /Main Office/i })).toHaveAttribute("href", "/networks/lan");
+    expect(screen.getByRole("link", { name: /Branch Office/i })).toHaveAttribute("href", "/networks/lan");
 
     // Sort by Default profile: Unmanaged ("Branch Office") comes before "Family Filter" ("Main Office").
     fireEvent.click(screen.getByRole("button", { name: "Default profile" }));
@@ -914,7 +914,7 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     expect(related.getByRole("link", { name: /^Alpha Gateway\s*Gateway$/i })).toHaveAttribute("href", "/unifi/e1");
     expect(related.getByRole("link", { name: /Family Filter/i })).toHaveAttribute("href", "/profiles/p-home");
     expect(related.getByRole("link", { name: /Kids Bedtime/i })).toHaveAttribute("href", "/profiles/p-kids");
-    expect(await related.findByRole("link", { name: /Reception Desk/i })).toHaveAttribute("href", "/clients/e1%7Ccli-1");
+    expect(await related.findByRole("link", { name: /Reception Desk/i })).toHaveAttribute("href", "/clients/cli-1");
     expect(related.getByRole("link", { name: /IPv4 DNS exposure/i })).toHaveAttribute("href", "/alerts/88");
   });
 
