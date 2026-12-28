@@ -1525,7 +1525,9 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     expect(screen.getByText("Assignment activation waiting")).toBeInTheDocument();
     expect(screen.getByText(/Configuration exceeds the gateway memory budget/i)).toBeInTheDocument();
     expect(screen.getByText(/Previous assignment remains in effect until/i)).toBeInTheDocument();
-    expect(screen.getByText("Kids Strict").closest(".profile-names")!.parentElement).toHaveTextContent("Kids Strict (Confirmation required)");
+    expect(
+      screen.getAllByText("Kids Strict").map((el) => el.closest(".profile-names")?.parentElement?.textContent),
+    ).toContain("Kids Strict (Confirmation required)");
 
     // Open Settings: untouched controller_changed + suspended policy MUST NOT set data-unsaved or show Cancel.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
