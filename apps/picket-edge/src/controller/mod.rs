@@ -1634,6 +1634,13 @@ impl Worker {
         self.nat_unread_since
             .retain(|k, _| active_keys.contains(k.as_str()));
 
+        // A rule that UniFi only gave another id is the one verified before.
+        for (_, id, _) in self.nat_verified.values_mut() {
+            if let Some(new) = id.as_ref().and_then(|id| out.new_ids.get(id)) {
+                *id = Some(new.clone());
+            }
+        }
+
         let now_mono = Instant::now();
         let now_ts = picket_api::time::format_micros(&jiff::Timestamp::now());
         let net_statuses = crate::network_dns::report(&self.edge);
