@@ -50,6 +50,7 @@ pub mod client;
 pub mod dns_allow;
 pub mod dns_firewall;
 pub mod hints;
+pub mod ids;
 pub mod nat;
 mod pictures;
 pub mod ports;
@@ -70,6 +71,7 @@ use tokio::sync::{Notify, broadcast};
 use tokio::time::Instant;
 
 use dns_allow::Redirects;
+use ids::Ids;
 use picket_api::session::condition_kind::{UNIFI_CONTROLLER, UNIFI_NAT};
 use picket_api::time::Timestamp;
 use picket_api::unifi::{
@@ -460,6 +462,8 @@ pub struct Worker {
     nat_unread_since: BTreeMap<String, String>,
     /// Creates without an id that no rule answers to yet ([`nat::Context::absent`]).
     nat_absent: BTreeMap<String, i64>,
+    /// What UniFi calls the site and networks of [`Self::last`].
+    ids: Arc<Ids>,
     /// NAT rules and policies that kept a field through Picket's write.
     nat_stuck: nat::Stuck,
     dns_fw_stuck: dns_firewall::Stuck,
@@ -544,6 +548,7 @@ impl Worker {
             nat_unread_since: BTreeMap::new(),
             nat_absent: BTreeMap::new(),
             nat_stuck: BTreeMap::new(),
+            ids: Arc::default(),
             dns_fw_stuck: dns_firewall::Stuck::default(),
             unsaved: BTreeMap::new(),
             unstarted: BTreeSet::new(),
@@ -937,12 +942,15 @@ impl Worker {
         };
         let st = self.edge.state.get();
         let held = self.edge.dns.listeners.held_targets();
-        Redirects::new(
-            &cfg.generation,
-            &req.nat,
-            live_rules(req, &st),
-            held.iter().map(std::net::SocketAddr::port),
-        )
+        Redirects {
+            ids: Arc::clone(&self.ids),
+            ..Redirects::new(
+                &cfg.generation,
+                &req.nat,
+                live_rules(req, &st),
+                held.iter().map(std::net::SocketAddr::port),
+            )
+        }
     }
 
     /// One pass over core's NAT intents and the rules Picket created ([`nat`]).
@@ -984,6 +992,7 @@ impl Worker {
             boot: crate::assignment::Now::read().boot,
             absent: std::mem::take(&mut self.nat_absent),
             stuck: self.nat_stuck.clone(),
+            ids: Arc::clone(&self.ids),
         };
         let store = StateStore(Arc::clone(&self.edge), cfg.clone(), req);
         // Without a target a rule stays where it is: where UniFi's firewall lets it through.
@@ -2134,9 +2143,9 @@ impl Worker {
         let started_boot = crate::assignment::Now::read().boot;
         let clock_synced = self.edge.clock.synced();
         let started_at = Timestamp::now();
-        let (mut inv, live_nat) = match tokio::time::timeout(
+        let (mut inv, found) = match tokio::time::timeout(
             self.t.read_deadline,
-            read::read_with_nat(&client, &cfg, read_id.clone()),
+            read::read_all(&client, &cfg, read_id.clone()),
         )
         .await
         {
@@ -2151,12 +2160,12 @@ impl Worker {
                     error: Some(ControllerError::new(code::TIMEOUT, "the read took too long")),
                     ..Default::default()
                 },
-                None,
+                read::Found::default(),
             ),
         };
         inv.clock_synced = clock_synced;
         let mut batches = if inv.complete {
-            let (batches, history) = self.topology_batches(&client, &inv).await;
+            let (batches, history) = self.topology_batches(&client, &inv, &found.ids).await;
             inv.capabilities.port_history = history;
             batches
         } else {
@@ -2187,6 +2196,7 @@ impl Worker {
             self.remember_devices(&inv);
             self.reverify(&inv).await;
             self.last = Some(Arc::new(inv.clone()));
+            self.ids = Arc::new(found.ids);
             self.last_at = Some(Instant::now());
             // A network may have moved to another firewall zone, which the read doesn't show.
             if self.dns_fw_due.is_none()
@@ -2199,7 +2209,7 @@ impl Worker {
             }
             // The redirects are checked after each complete read, whatever asked for it.
             self.nat_due = Some(Instant::now());
-            if let Some(ref nat_rules) = live_nat {
+            if let Some(ref nat_rules) = found.nat {
                 self.reconcile_live_nat_after_read(&cfg, &inv, nat_rules).await;
             }
         }
@@ -2375,7 +2385,12 @@ impl Worker {
 impl Worker {
     /// The site's topology batch from a complete read (module docs of [`topology`]), with what
     /// core's acknowledgement moves; and whether the site's port timeline could be read.
-    async fn topology_batches(&mut self, client: &ControllerClient, inv: &Inventory) -> (Vec<Batch>, bool) {
+    async fn topology_batches(
+        &mut self,
+        client: &ControllerClient,
+        inv: &Inventory,
+        ids: &Ids,
+    ) -> (Vec<Batch>, bool) {
         let mut cursors = self.edge.state.get().unifi_topology_cursor.clone();
         let generation = inv.generation.as_str();
         let at_ms = inv.observed_at.as_millisecond();
@@ -2399,7 +2414,9 @@ impl Worker {
             );
             let half = end - budget / 2;
             let warned = &mut self.slow_history;
-            let list = match topology::read_history(client, &site.name, since, now_ms, half, warned).await {
+            let list = match topology::read_history(client, &site.name, since, now_ms, half, ids, warned)
+                .await
+            {
                 Ok(h) => Some(h),
                 Err(e) => {
                     tracing::debug!(code = %e.code, "reading the controller history; read again next time");

@@ -43,12 +43,13 @@ use picket_api::unifi::{
 };
 
 use picket_unifi::api::{
-    CLIENTS, Legacy, WClient, WDevice, WGroup, WNetwork, WSite, WSysinfo, WTag, groups_path, legacy,
+    CLIENTS, Legacy, LiveId, WClient, WDevice, WGroup, WNetwork, WSite, WSysinfo, WTag, groups_path, legacy,
     nat_path, networks_path, sites_path, tags_path,
 };
 use picket_unifi::ledger::LedgerConsole;
 
 use super::client::{ControllerClient, code};
+use super::ids::Ids;
 
 /// Most bytes of one client or device list (`stat/sta`, `rest/user`, `stat/device`): a few KiB
 /// per entry at [`MAX_SITE_CLIENTS`].
@@ -164,11 +165,11 @@ pub struct SiteLists {
     pub tags: Option<Vec<WTag>>,
 }
 
-fn site_networks(l: &SiteLists) -> Result<Vec<Network>, ControllerError> {
+fn site_networks(l: &SiteLists, ids: &Ids) -> Result<Vec<Network>, ControllerError> {
     let mut networks = Vec::with_capacity(l.networks.len());
     let mut network_ids = BTreeSet::new();
     for n in &l.networks {
-        if !network_ids.insert(n.id.as_str()) {
+        if !network_ids.insert(&n.id) {
             return Err(twice("networks"));
         }
         let mut subnets = Vec::new();
@@ -183,7 +184,7 @@ fn site_networks(l: &SiteLists) -> Result<Vec<Network>, ControllerError> {
         }
         bound("network subnets", subnets.len(), MAX_SUBNETS)?;
         networks.push(Network {
-            id: object_id("network", &n.id)?,
+            id: object_id("network", &ids.kept(&n.id))?,
             name: clean(&n.name),
             purpose: clean(&n.purpose),
             vlan: n.vlan.filter(|_| n.vlan_enabled != Some(false)),
@@ -348,6 +349,7 @@ fn site_groups(l: &SiteLists) -> Result<(BTreeMap<String, Group>, Vec<Group>), C
 /// something is wrong with the whole list.
 fn listed_clients(
     l: &SiteLists,
+    ids: &Ids,
     groups: &BTreeMap<String, Group>,
     memberships: &BTreeMap<String, BTreeSet<String>>,
 ) -> Result<(BTreeSet<String>, usize), ControllerError> {
@@ -380,7 +382,7 @@ fn listed_clients(
                     ));
                 }
             }
-            client_network(c, active)?;
+            client_network(c, active, ids)?;
             if active {
                 listed.insert(m);
             } else if !listed.contains(&m) {
@@ -407,13 +409,13 @@ fn listed_clients(
 
 /// Assembles one site: bounded, normalised, membership joined. Also says whether its devices
 /// report adoption.
-pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> {
+pub fn assemble(l: SiteLists, ids: &Ids) -> Result<(SiteInventory, bool), ControllerError> {
     bound("networks", l.networks.len(), MAX_SITE_NETWORKS)?;
     bound("devices", l.devices.len(), MAX_SITE_DEVICES)?;
     bound("groups", l.groups.as_ref().map_or(0, Vec::len), MAX_SITE_GROUPS)?;
     bound("tags", l.tags.as_ref().map_or(0, Vec::len), MAX_SITE_GROUPS)?;
 
-    let networks = site_networks(&l)?;
+    let networks = site_networks(&l, ids)?;
     let (groups, tags) = site_groups(&l)?;
     // Membership as the groups list it.
     let mut memberships: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -423,7 +425,7 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
         }
     }
 
-    let (listed, left_out) = listed_clients(&l, &groups, &memberships)?;
+    let (listed, left_out) = listed_clients(&l, ids, &groups, &memberships)?;
     if left_out > 0 {
         tracing::debug!(
             left_out,
@@ -442,7 +444,7 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
                 mac: m,
                 ..Default::default()
             });
-            merge_client(e, c, active)?;
+            merge_client(e, c, active, ids)?;
         }
     }
     for (m, gs) in &memberships {
@@ -482,7 +484,7 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
     }
 
     let site = SiteInventory {
-        id: object_id("site", &l.site.id)?,
+        id: object_id("site", &ids.kept(&l.site.id))?,
         name: clean(&l.site.name),
         desc: clean(&l.site.desc),
         networks,
@@ -496,8 +498,8 @@ pub fn assemble(l: SiteLists) -> Result<(SiteInventory, bool), ControllerError> 
 }
 
 /// The network a client's record places it on.
-fn client_network(c: &WClient, active: bool) -> Result<Option<String>, ControllerError> {
-    let set = |n: &Option<String>| n.clone().filter(|n| !n.is_empty());
+fn client_network(c: &WClient, active: bool, ids: &Ids) -> Result<Option<String>, ControllerError> {
+    let set = |n: &Option<LiveId>| n.clone().filter(|n| !n.as_live().is_empty());
     // The last connection is useful for offline clients only. A live observation
     // without a network must not inherit a prior connection's location.
     let last = || {
@@ -509,11 +511,11 @@ fn client_network(c: &WClient, active: bool) -> Result<Option<String>, Controlle
     };
     set(&c.network_id)
         .or_else(last)
-        .map(|n| object_id("client network", &n))
+        .map(|n| object_id("client network", &ids.kept(&n)))
         .transpose()
 }
 
-fn merge_client(e: &mut ClientInfo, c: &WClient, active: bool) -> Result<(), ControllerError> {
+fn merge_client(e: &mut ClientInfo, c: &WClient, active: bool, ids: &Ids) -> Result<(), ControllerError> {
     let set = |dst: &mut Option<String>, v: Option<&str>| {
         if let Some(v) = clean_opt(v) {
             *dst = Some(v);
@@ -524,7 +526,7 @@ fn merge_client(e: &mut ClientInfo, c: &WClient, active: bool) -> Result<(), Con
     set(&mut e.name, c.name.as_deref());
     set(&mut e.hostname, c.hostname.as_deref());
     set(&mut e.oui, c.oui.as_deref());
-    e.network_id = client_network(c, active)?;
+    e.network_id = client_network(c, active, ids)?;
     if let Some(w) = c.is_wired {
         e.wired = w;
     }
@@ -583,15 +585,23 @@ pub(super) async fn legacy_list<T: serde::de::DeserializeOwned>(
 /// Reads the controller's one site, one request at a time. Never fails: an error leaves the
 /// read incomplete, with what it had read, and says why.
 pub async fn read(client: &ControllerClient, cfg: &ControllerConfig, read_id: String) -> Inventory {
-    read_with_nat(client, cfg, read_id).await.0
+    read_all(client, cfg, read_id).await.0
 }
 
-/// Like [`read`], also returning the parsed NAT rule list when the controller exposes `/nat`.
-pub async fn read_with_nat(
+/// What a read found besides the inventory.
+#[derive(Debug, Default)]
+pub struct Found {
+    /// The parsed NAT rule list, when the controller exposes `/nat`.
+    pub nat: Option<Vec<super::nat::Rule>>,
+    pub ids: Ids,
+}
+
+/// Like [`read`], with what else it [`Found`].
+pub async fn read_all(
     client: &ControllerClient,
     cfg: &ControllerConfig,
     read_id: String,
-) -> (Inventory, Option<Vec<super::nat::Rule>>) {
+) -> (Inventory, Found) {
     let started_at = Timestamp::now();
     let mut inv = Inventory {
         read_id,
@@ -601,10 +611,10 @@ pub async fn read_with_nat(
         observed_at: started_at,
         ..Default::default()
     };
-    let live_nat = match read_sites(client, &mut inv).await {
-        Ok(nat) => {
+    let found = match read_sites(client, &mut inv).await {
+        Ok(found) => {
             inv.complete = true;
-            nat
+            found
         }
         Err(e) => {
             inv.complete = false;
@@ -612,12 +622,12 @@ pub async fn read_with_nat(
                 e.code,
                 crate::diag::truncate(&e.detail, 1024),
             ));
-            None
+            Found::default()
         }
     };
     inv.observed_at = Timestamp::now().max(inv.started_at);
     let inv = checked(inv);
-    (inv, live_nat)
+    (inv, found)
 }
 
 /// `inv`, or, when it fails core's check, incomplete without its site (core would refuse it
@@ -634,10 +644,7 @@ pub fn checked(mut inv: Inventory) -> Inventory {
     inv
 }
 
-async fn read_sites(
-    client: &ControllerClient,
-    inv: &mut Inventory,
-) -> Result<Option<Vec<super::nat::Rule>>, ControllerError> {
+async fn read_sites(client: &ControllerClient, inv: &mut Inventory) -> Result<Found, ControllerError> {
     let path = sites_path();
     let listed: Vec<WSite> = legacy_list(client, &path, MAX_META_BYTES).await?;
     let site = match listed.as_slice() {
@@ -655,7 +662,7 @@ async fn read_sites(
             ));
         }
     };
-    if !is_object_id(&site.id) || !is_object_id(&site.name) {
+    if !is_object_id(site.id.as_live()) || !is_object_id(&site.name) {
         return Err(ControllerError::new(
             code::INCOMPATIBLE,
             "a site id or name this release can't use",
@@ -673,18 +680,29 @@ async fn read_sites(
     if let Ok(s) = legacy_list::<WSysinfo>(client, &p, MAX_META_BYTES).await {
         inv.version = s.into_iter().find_map(|s| clean_opt(s.version.as_deref()));
     }
-    let networks = legacy_list(client, &networks_path(&name, None), MAX_META_BYTES).await?;
+    let networks: Vec<WNetwork> = legacy_list(client, &networks_path(&name, None), MAX_META_BYTES).await?;
     let active = legacy_list(client, &legacy(&name, "stat/sta"), MAX_LIST_BYTES).await?;
     let known = legacy_list(client, &legacy(&name, "rest/user"), MAX_LIST_BYTES).await?;
     let devices = legacy_list(client, &legacy(&name, "stat/device"), MAX_LIST_BYTES).await?;
     let groups = optional::<Vec<WGroup>>(client, &groups_path(&name), MAX_META_BYTES).await?;
     let tags = optional::<Vec<WTag>>(client, &tags_path(&name, None), MAX_META_BYTES).await?;
     let (groups_cap, tags_cap) = (groups.is_some(), tags.is_some());
+    let mut lists = SiteLists {
+        site: site.clone(),
+        networks,
+        active,
+        known,
+        devices,
+        groups,
+        tags,
+    };
+    lists.site.role = None;
+    let ids = Ids::resolve(&lists.site, &lists.networks)?;
     // The NAT rule list, as the redirect work reads it: the capability is what the
     // controller answers, never assumed. A failure here costs only the capability.
     let nat_path = nat_path(&name, None);
     let live_nat = match optional::<serde_json::Value>(client, &nat_path, MAX_META_BYTES).await {
-        Ok(Some(v)) => super::nat::parse_list(&nat_path, v).ok(),
+        Ok(Some(v)) => super::nat::parse_list(&nat_path, v, &ids).ok(),
         Ok(None) => None,
         Err(e) => {
             tracing::debug!(code = %e.code, "reading the NAT rule list for its capability");
@@ -692,20 +710,7 @@ async fn read_sites(
         }
     };
     let nat_cap = live_nat.is_some();
-    let (s, adoption) = assemble(SiteLists {
-        site: WSite {
-            id: site.id.clone(),
-            name,
-            desc: site.desc.clone(),
-            role: None,
-        },
-        networks,
-        active,
-        known,
-        devices,
-        groups,
-        tags,
-    })?;
+    let (s, adoption) = assemble(lists, &ids)?;
     inv.site = Some(s);
     inv.capabilities = Capabilities {
         groups: groups_cap,
@@ -714,28 +719,31 @@ async fn read_sites(
         port_history: false,
         nat: nat_cap,
     };
-    Ok(live_nat)
+    Ok(Found { nat: live_nat, ids })
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
     fn a_delegated_network_does_not_trust_a_saved_static_prefix() {
-        let (site, _) = assemble(SiteLists {
-            site: WSite {
-                id: "site".into(),
-                name: "default".into(),
+        let (site, _) = assemble(
+            SiteLists {
+                site: WSite {
+                    id: LiveId("site".into()),
+                    name: "default".into(),
+                    ..Default::default()
+                },
+                networks: vec![WNetwork {
+                    id: LiveId("lan".into()),
+                    ip_subnet: Some("192.0.2.1/24".into()),
+                    ipv6_interface_type: Some("pd".into()),
+                    ipv6_subnet: Some("2001:db8:1::1/64".into()),
+                    ..Default::default()
+                }],
                 ..Default::default()
             },
-            networks: vec![WNetwork {
-                id: "lan".into(),
-                ip_subnet: Some("192.0.2.1/24".into()),
-                ipv6_interface_type: Some("pd".into()),
-                ipv6_subnet: Some("2001:db8:1::1/64".into()),
-                ..Default::default()
-            }],
-            ..Default::default()
-        })
+            &Ids::default(),
+        )
         .unwrap();
         assert!(site.networks[0].ipv6_pd);
         assert_eq!(site.networks[0].subnets, ["192.0.2.1/24"]);
@@ -798,19 +806,23 @@ mod tests {
                 .iter()
                 .map(|p| serde_json::json!({"chassis_id":child,"is_wired":true,"local_port_idx":p}))
                 .collect();
-            let (site, _) = assemble(SiteLists {
-                site: serde_json::from_value(serde_json::json!({"_id": "site", "name": "default"})).unwrap(),
-                devices: serde_json::from_value(serde_json::json!([
-                    {"mac":"02:00:00:00:00:11","type":"usw","state":1,"lldp_table":lldp,
-                     "port_table":[{"port_idx":3,"up":true,"is_uplink":false,"name":"Desk"},
-                                   {"port_idx":4,"up":true,"is_uplink":false,"name":"Shelf"},
-                                   {"port_idx":7,"name":"Hall"}]},
-                    {"mac":"02:00:00:00:00:12","type":"uap","state":1,
-                     "uplink":{"uplink_mac":"02:00:00:00:00:11","uplink_remote_port":7}}
-                ]))
-                .unwrap(),
-                ..Default::default()
-            })
+            let (site, _) = assemble(
+                SiteLists {
+                    site: serde_json::from_value(serde_json::json!({"_id": "site", "name": "default"}))
+                        .unwrap(),
+                    devices: serde_json::from_value(serde_json::json!([
+                        {"mac":"02:00:00:00:00:11","type":"usw","state":1,"lldp_table":lldp,
+                         "port_table":[{"port_idx":3,"up":true,"is_uplink":false,"name":"Desk"},
+                                       {"port_idx":4,"up":true,"is_uplink":false,"name":"Shelf"},
+                                       {"port_idx":7,"name":"Hall"}]},
+                        {"mac":"02:00:00:00:00:12","type":"uap","state":1,
+                         "uplink":{"uplink_mac":"02:00:00:00:00:11","uplink_remote_port":7}}
+                    ]))
+                    .unwrap(),
+                    ..Default::default()
+                },
+                &Ids::default(),
+            )
             .unwrap();
             let u = &site.devices[1].uplink;
             (u.port, u.port_name.clone())
@@ -841,7 +853,7 @@ mod tests {
             ..Default::default()
         };
         let mut offline = ClientInfo::default();
-        merge_client(&mut offline, &known, false).unwrap();
+        merge_client(&mut offline, &known, false, &Ids::default()).unwrap();
         let ips = |c: &ClientInfo| c.ips.iter().map(ToString::to_string).collect::<Vec<_>>();
         assert_eq!(ips(&offline), ["192.168.1.20", "192.168.1.30", "fd00::20"]);
         let live = WClient {
@@ -851,7 +863,7 @@ mod tests {
             ..Default::default()
         };
         let mut active = offline.clone();
-        merge_client(&mut active, &live, true).unwrap();
+        merge_client(&mut active, &live, true, &Ids::default()).unwrap();
         assert_eq!(ips(&active), ["192.168.1.40", "fd00::40"]);
     }
 
@@ -859,12 +871,12 @@ mod tests {
     fn last_network_is_only_used_offline() {
         let mut info = ClientInfo::default();
         let c = WClient {
-            last_connection_network_id: Some("prior".into()),
+            last_connection_network_id: Some(LiveId("prior".into())),
             ..Default::default()
         };
-        merge_client(&mut info, &c, false).unwrap();
+        merge_client(&mut info, &c, false, &Ids::default()).unwrap();
         assert_eq!(info.network_id.as_deref(), Some("prior"));
-        merge_client(&mut info, &c, true).unwrap();
+        merge_client(&mut info, &c, true, &Ids::default()).unwrap();
         assert_eq!(info.network_id, None);
     }
 
@@ -873,24 +885,27 @@ mod tests {
         fn json<T: serde::de::DeserializeOwned>(v: serde_json::Value) -> T {
             serde_json::from_value(v).unwrap()
         }
-        let (site, _) = assemble(SiteLists {
-            site: json(serde_json::json!({"_id": "site", "name": "default"})),
-            known: json(serde_json::json!([{"_id": "known-1", "mac": "02:00:00:00:00:01"}])),
-            active: json(serde_json::json!([
-                {"_id": "active-1", "mac": "02:00:00:00:00:01"},
-                {"_id": "active-2", "mac": "02:00:00:00:00:02"},
-                {"_id": "not/an id", "mac": "02:00:00:00:00:03"},
-            ])),
-            groups: Some(json(serde_json::json!([
-                {"id": "g1", "type": "CLIENTS", "members": ["02:00:00:00:00:04"]},
-            ]))),
-            devices: json(serde_json::json!([
-                {"_id": "device-1", "mac": "02:00:00:00:00:11", "type": "udm"},
-                {"mac": "02:00:00:00:00:12", "type": "uap"},
-                {"_id": "not/an id", "mac": "02:00:00:00:00:13", "type": "usw"},
-            ])),
-            ..Default::default()
-        })
+        let (site, _) = assemble(
+            SiteLists {
+                site: json(serde_json::json!({"_id": "site", "name": "default"})),
+                known: json(serde_json::json!([{"_id": "known-1", "mac": "02:00:00:00:00:01"}])),
+                active: json(serde_json::json!([
+                    {"_id": "active-1", "mac": "02:00:00:00:00:01"},
+                    {"_id": "active-2", "mac": "02:00:00:00:00:02"},
+                    {"_id": "not/an id", "mac": "02:00:00:00:00:03"},
+                ])),
+                groups: Some(json(serde_json::json!([
+                    {"id": "g1", "type": "CLIENTS", "members": ["02:00:00:00:00:04"]},
+                ]))),
+                devices: json(serde_json::json!([
+                    {"_id": "device-1", "mac": "02:00:00:00:00:11", "type": "udm"},
+                    {"mac": "02:00:00:00:00:12", "type": "uap"},
+                    {"_id": "not/an id", "mac": "02:00:00:00:00:13", "type": "usw"},
+                ])),
+                ..Default::default()
+            },
+            &Ids::default(),
+        )
         .unwrap();
         let clients: Vec<_> = site.clients.iter().map(|c| c.id.as_deref()).collect();
         assert_eq!(
@@ -920,7 +935,7 @@ mod tests {
     fn membership_is_the_groups_and_both_sides_must_agree() {
         let lists = || SiteLists {
             site: WSite {
-                id: "s1".into(),
+                id: LiveId("s1".into()),
                 name: "default".into(),
                 ..Default::default()
             },
@@ -963,7 +978,7 @@ mod tests {
             ]),
             ..Default::default()
         };
-        let (s, _) = assemble(lists()).unwrap();
+        let (s, _) = assemble(lists(), &Ids::default()).unwrap();
         assert_eq!(s.groups.len(), 1, "only client groups");
         assert_eq!(
             s.groups[0].members,
@@ -994,36 +1009,54 @@ mod tests {
         // caught between two lists: the read is refused, never the union of the two.
         let mut stale = lists();
         stale.known[1].network_members_group_ids = Some(vec![]);
-        assert_eq!(assemble(stale).unwrap_err().code, code::INCONSISTENT);
+        assert_eq!(
+            assemble(stale, &Ids::default()).unwrap_err().code,
+            code::INCONSISTENT
+        );
         let mut stale = lists();
         stale.groups.as_mut().unwrap()[0]
             .members
             .as_mut()
             .unwrap()
             .retain(|m| m != "aa:bb:cc:dd:ee:01");
-        assert_eq!(assemble(stale).unwrap_err().code, code::INCONSISTENT);
+        assert_eq!(
+            assemble(stale, &Ids::default()).unwrap_err().code,
+            code::INCONSISTENT
+        );
         // A client group, or a tag, without its member list is refused, never read as empty:
         // that would read as every member removed.
         let mut missing = lists();
         missing.groups.as_mut().unwrap()[0].members = None;
-        assert_eq!(assemble(missing).unwrap_err().code, code::INCOMPATIBLE);
+        assert_eq!(
+            assemble(missing, &Ids::default()).unwrap_err().code,
+            code::INCOMPATIBLE
+        );
         let mut missing = lists();
         missing.tags = Some(vec![WTag {
             id: "t1".into(),
             name: "iot".into(),
             member_device_macs: None,
         }]);
-        assert_eq!(assemble(missing).unwrap_err().code, code::INCOMPATIBLE);
+        assert_eq!(
+            assemble(missing, &Ids::default()).unwrap_err().code,
+            code::INCOMPATIBLE
+        );
         // A device or client whose MAC isn't one, or listed twice, is refused, never skipped.
         let mut bad = lists();
         bad.devices.push(WDevice {
             mac: "nope".into(),
             ..Default::default()
         });
-        assert_eq!(assemble(bad).unwrap_err().code, code::INCOMPATIBLE);
+        assert_eq!(
+            assemble(bad, &Ids::default()).unwrap_err().code,
+            code::INCOMPATIBLE
+        );
         let mut twice = lists();
         twice.known.push(client("aa:bb:cc:dd:ee:02", &["g1"]));
-        assert_eq!(assemble(twice).unwrap_err().code, code::INCOMPATIBLE);
+        assert_eq!(
+            assemble(twice, &Ids::default()).unwrap_err().code,
+            code::INCOMPATIBLE
+        );
     }
 
     fn numbered(i: usize) -> String {
@@ -1043,7 +1076,7 @@ mod tests {
         };
         SiteLists {
             site: WSite {
-                id: "s1".into(),
+                id: LiveId("s1".into()),
                 name: "default".into(),
                 ..Default::default()
             },
@@ -1078,7 +1111,7 @@ mod tests {
             l.known.reverse();
             l
         };
-        let (s, _) = assemble(lists()).unwrap();
+        let (s, _) = assemble(lists(), &Ids::default()).unwrap();
         assert_eq!((s.clients.len(), s.clients_left_out), (MAX_SITE_CLIENTS, 100));
         let has = |i: usize| s.clients.iter().find(|c| c.mac == numbered(i));
         let oldest = has(0).unwrap();
@@ -1091,22 +1124,26 @@ mod tests {
             .collect();
         let expected: Vec<usize> = (1..=98).chain([100, 4_000]).collect();
         assert_eq!(gone, expected);
-        assert_eq!(assemble(lists()).unwrap().0, s, "the same ones again");
+        assert_eq!(
+            assemble(lists(), &Ids::default()).unwrap().0,
+            s,
+            "the same ones again"
+        );
 
         // One that was left out and connects is listed: nothing else about it changes.
         let mut back = lists();
         back.active.push(client(&numbered(5), &[]));
-        let (s, _) = assemble(back).unwrap();
+        let (s, _) = assemble(back, &Ids::default()).unwrap();
         assert!(s.clients.iter().any(|c| c.mac == numbered(5) && c.active));
         assert_eq!((s.clients.len(), s.clients_left_out), (MAX_SITE_CLIENTS, 100));
 
         // The ones that must be listed may take all the room.
-        let (s, _) = assemble(crowd(50, MAX_SITE_CLIENTS)).unwrap();
+        let (s, _) = assemble(crowd(50, MAX_SITE_CLIENTS), &Ids::default()).unwrap();
         assert_eq!((s.clients.len(), s.clients_left_out), (MAX_SITE_CLIENTS, 50));
         assert!(s.clients.iter().all(|c| c.active));
 
         // At the limit, none is left out.
-        let (s, _) = assemble(crowd(MAX_SITE_CLIENTS - 1, 1)).unwrap();
+        let (s, _) = assemble(crowd(MAX_SITE_CLIENTS - 1, 1), &Ids::default()).unwrap();
         assert_eq!((s.clients.len(), s.clients_left_out), (MAX_SITE_CLIENTS, 0));
     }
 
@@ -1119,7 +1156,7 @@ mod tests {
         for c in &mut l.known[..2] {
             c.network_members_group_ids = Some(vec!["g1".into()]);
         }
-        let e = assemble(l).unwrap_err();
+        let e = assemble(l, &Ids::default()).unwrap_err();
         assert_eq!(e.code, code::TRUNCATED);
         assert_eq!(
             e.detail,
@@ -1130,7 +1167,7 @@ mod tests {
             let mut l = crowd(MAX_SITE_CLIENTS + 10, 0);
             l.groups = Some(vec![group(&[])]);
             change(&mut l.known[0]);
-            assemble(l).unwrap_err().code
+            assemble(l, &Ids::default()).unwrap_err().code
         };
         assert_eq!(refused(|c| c.mac = "nope".into()), code::INCOMPATIBLE);
         assert_eq!(
@@ -1138,7 +1175,10 @@ mod tests {
             code::INCOMPATIBLE,
             "listed twice"
         );
-        assert_eq!(refused(|c| c.network_id = Some("a b".into())), code::INCOMPATIBLE);
+        assert_eq!(
+            refused(|c| c.network_id = Some(LiveId("a b".into()))),
+            code::INCOMPATIBLE
+        );
         let stale = |c: &mut WClient| c.network_members_group_ids = Some(vec!["g1".into()]);
         assert_eq!(refused(stale), code::INCONSISTENT);
     }
@@ -1150,17 +1190,20 @@ mod tests {
         assert_eq!(clean("a\u{7}b\nc"), "abc");
         let lists = SiteLists {
             site: WSite {
-                id: "s1".into(),
+                id: LiveId("s1".into()),
                 name: "default".into(),
                 ..Default::default()
             },
             networks: vec![WNetwork {
-                id: "bad/id".into(),
+                id: LiveId("bad/id".into()),
                 ..Default::default()
             }],
             ..Default::default()
         };
-        assert_eq!(assemble(lists).unwrap_err().code, code::INCOMPATIBLE);
+        assert_eq!(
+            assemble(lists, &Ids::default()).unwrap_err().code,
+            code::INCOMPATIBLE
+        );
     }
 
     #[test]
@@ -1173,18 +1216,21 @@ mod tests {
             ..Default::default()
         };
         let site = || WSite {
-            id: "s1".into(),
+            id: LiveId("s1".into()),
             name: "default".into(),
             ..Default::default()
         };
-        let (s, reported) = assemble(SiteLists {
-            site: site(),
-            devices: vec![
-                d("aa:00:00:00:00:01", Some(true)),
-                d("aa:00:00:00:00:02", Some(false)),
-            ],
-            ..Default::default()
-        })
+        let (s, reported) = assemble(
+            SiteLists {
+                site: site(),
+                devices: vec![
+                    d("aa:00:00:00:00:01", Some(true)),
+                    d("aa:00:00:00:00:02", Some(false)),
+                ],
+                ..Default::default()
+            },
+            &Ids::default(),
+        )
         .unwrap();
         assert!(reported);
         assert_eq!(s.devices[0].adoption, Adoption::Adopted);
@@ -1192,18 +1238,24 @@ mod tests {
         assert_eq!(s.devices[1].adoption, Adoption::Pending);
         // One that waits for adoption is not the site's gateway.
         assert!(!s.devices[1].is_gateway);
-        let (_, reported) = assemble(SiteLists {
-            site: site(),
-            devices: vec![d("aa:00:00:00:00:01", None)],
-            ..Default::default()
-        })
+        let (_, reported) = assemble(
+            SiteLists {
+                site: site(),
+                devices: vec![d("aa:00:00:00:00:01", None)],
+                ..Default::default()
+            },
+            &Ids::default(),
+        )
         .unwrap();
         assert!(!reported);
         // A site without devices doesn't hide what the others report.
-        let (_, reported) = assemble(SiteLists {
-            site: site(),
-            ..Default::default()
-        })
+        let (_, reported) = assemble(
+            SiteLists {
+                site: site(),
+                ..Default::default()
+            },
+            &Ids::default(),
+        )
         .unwrap();
         assert!(reported);
     }

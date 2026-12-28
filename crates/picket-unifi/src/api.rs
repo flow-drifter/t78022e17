@@ -182,11 +182,40 @@ impl Meta {
     }
 }
 
+/// The id UniFi gives a site or network now. It is of a type of its own because it can change: UniFi Network 11
+/// gave every object a new one. Picket stores and compares another, which only picket-edge's `controller::ids`
+/// makes of it; this one goes to UniFi alone.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LiveId(pub String);
+
+impl LiveId {
+    /// For a request to UniFi, or to compare with what UniFi says now.
+    pub fn as_live(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Whether `id` has the form of the ids before UniFi Network 11: 24 hex digits.
+pub fn is_old_id(id: &str) -> bool {
+    id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Whether `id` has the form of UniFi Network 11's: a UUID.
+pub fn is_new_id(id: &str) -> bool {
+    let parts: Vec<&str> = id.split('-').collect();
+    parts.iter().map(|p| p.len()).eq([8, 4, 4, 4, 12])
+        && parts.iter().all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct WSite {
     #[serde(rename = "_id")]
-    pub id: String,
+    pub id: LiveId,
+    /// Its id before UniFi Network 11.
+    #[serde(deserialize_with = "loose_text")]
+    pub legacy_id: Option<String>,
     pub name: String,
     pub desc: String,
     pub role: Option<String>,
@@ -202,7 +231,10 @@ pub struct WSysinfo {
 #[serde(default)]
 pub struct WNetwork {
     #[serde(rename = "_id")]
-    pub id: String,
+    pub id: LiveId,
+    /// Its id before UniFi Network 11.
+    #[serde(deserialize_with = "loose_text")]
+    pub legacy_id: Option<String>,
     /// Its id in Integration API v1, which firewall zones and policies name it by.
     pub external_id: Option<String>,
     pub name: String,
@@ -239,8 +271,8 @@ pub struct WClient {
     pub ip: Option<String>,
     pub fixed_ip: Option<String>,
     pub last_ipv6: Vec<String>,
-    pub network_id: Option<String>,
-    pub last_connection_network_id: Option<String>,
+    pub network_id: Option<LiveId>,
+    pub last_connection_network_id: Option<LiveId>,
     pub is_wired: Option<bool>,
     pub last_seen: Option<i64>,
     pub sw_mac: Option<String>,
@@ -631,6 +663,14 @@ pub struct FirewallPolicyOrdering {
 /// Picket's do.
 fn or_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(d: D) -> Result<T, D::Error> {
     Ok(Option::deserialize(d)?.unwrap_or_default())
+}
+
+/// A text, or `None` for anything else.
+fn loose_text<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
+    })
 }
 
 /// A number the API sends as a number or a string; anything else (or out of range) is absent.

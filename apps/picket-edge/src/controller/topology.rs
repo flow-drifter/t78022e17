@@ -47,6 +47,9 @@ use picket_api::unifi::{
 
 use super::client::{ControllerClient, code};
 use super::ports::{Ports, Status};
+use picket_unifi::api::LiveId;
+
+use super::ids::Ids;
 use super::read::{MAX_LIST_BYTES, clean, mac};
 
 #[derive(Deserialize)]
@@ -72,7 +75,7 @@ fn wireless_kind(event: &str) -> Option<TopologyKind> {
     }
 }
 
-fn history_event(w: &LogEntry, kind: TopologyKind, now_ms: i64) -> Option<TopologyEvent> {
+fn history_event(w: &LogEntry, kind: TopologyKind, now_ms: i64, ids: &Ids) -> Option<TopologyEvent> {
     if w.id.is_empty() || w.id.len() > 64 || w.id.chars().any(char::is_control) {
         return None;
     }
@@ -101,7 +104,7 @@ fn history_event(w: &LogEntry, kind: TopologyKind, now_ms: i64) -> Option<Topolo
         network: params["NETWORK"]["id"]
             .as_str()
             .filter(|n| picket_api::unifi::is_object_id(n))
-            .map(str::to_owned),
+            .map(|n| ids.kept(&LiveId(n.to_owned()))),
         wired: Some(false),
         uplink,
         ips: vec![],
@@ -179,6 +182,7 @@ pub async fn read_history(
     since_ms: i64,
     now_ms: i64,
     deadline: Instant,
+    ids: &Ids,
     warned: &mut Option<Instant>,
 ) -> Result<History, ControllerError> {
     let path = picket_unifi::api::system_log_path(site);
@@ -240,7 +244,7 @@ pub async fn read_history(
             fresh = true;
             oldest = oldest.min(w.timestamp);
             if let Some(kind) = wireless_kind(&w.event) {
-                if let Some(event) = history_event(w, kind, now_ms) {
+                if let Some(event) = history_event(w, kind, now_ms, ids) {
                     out.events.push(event);
                 } else {
                     malformed = true;
@@ -792,19 +796,21 @@ mod tests {
                 "WLAN":{"name":"Guest"},"NETWORK":{"id":"n1"}}
         }))
         .unwrap();
-        let ev = history_event(&w, wireless_kind(&w.event).unwrap(), w.timestamp).unwrap();
+        let ev = history_event(&w, wireless_kind(&w.event).unwrap(), w.timestamp, &Ids::default()).unwrap();
         assert_eq!(ev.mac, "02:00:00:00:00:10");
         assert_eq!(ev.network.as_deref(), Some("n1"));
         assert_eq!(ev.uplink.ap_mac.as_deref(), Some("02:00:00:00:00:11"));
         assert_eq!(ev.uplink.essid.as_deref(), Some("Guest"));
         let left = wireless_kind("CLIENT_DISCONNECTED_WIRELESS").unwrap();
         assert_eq!(
-            history_event(&w, left, w.timestamp).unwrap().uplink,
+            history_event(&w, left, w.timestamp, &Ids::default())
+                .unwrap()
+                .uplink,
             Uplink::default()
         );
         assert!(wireless_kind("DEVICE_ONLINE").is_none());
         w.parameters = serde_json::Value::Null;
-        assert!(history_event(&w, left, w.timestamp).is_none());
+        assert!(history_event(&w, left, w.timestamp, &Ids::default()).is_none());
     }
 
     #[test]
@@ -1111,7 +1117,7 @@ mod tests {
         };
         let client = ControllerClient::new(&cfg, KEY).unwrap();
         let later = Instant::now() + std::time::Duration::from_secs(60);
-        let h = read_history(&client, "default", 1000, 3000, later, &mut None)
+        let h = read_history(&client, "default", 1000, 3000, later, &Ids::default(), &mut None)
             .await
             .unwrap();
         assert!(h.events.iter().all(|e| e.at_ms > 2000));

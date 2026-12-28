@@ -263,7 +263,7 @@ fn extract_gateway_ipv4_from_subnet(network: &WNetwork) -> Option<Ipv4Addr> {
 fn enabled_wans(networkconfs: &[WNetwork]) -> Result<Vec<WNetwork>> {
     let wans: Vec<WNetwork> = networkconfs
         .iter()
-        .filter(|n| n.purpose == "wan" && n.enabled != Some(false) && !n.id.is_empty())
+        .filter(|n| n.purpose == "wan" && n.enabled != Some(false) && !n.id.as_live().is_empty())
         .cloned()
         .collect();
     if wans.is_empty() {
@@ -553,7 +553,7 @@ pub fn plan_unifi_nat_rules(
     };
 
     for (wan_idx, wan) in selected.wans.iter().enumerate() {
-        let wan_id = wan.id.as_str();
+        let wan_id = wan.id.as_live();
         let wtag = wan_tag(wan_idx, total_wans);
         push_wan_excludes(cfg, wan_id, &wtag, groups, &mut indices, &mut excludes);
     }
@@ -561,7 +561,7 @@ pub fn plan_unifi_nat_rules(
     let catch_all_start = (indices.last_allow + 1).max(10);
     let mut catch_alls = Vec::new();
     for (wan_idx, wan) in selected.wans.iter().enumerate() {
-        let wan_id = wan.id.as_str();
+        let wan_id = wan.id.as_live();
         let wtag = wan_tag(wan_idx, total_wans);
         catch_alls.push(PlannedNatRule {
             logical_key: format!("{KEY_NAT_BLOCK_GW_PREFIX}{wan_id}"),
@@ -755,8 +755,8 @@ fn detach_and_delete_wan_sla(
 
     let mut prior_wan_slas = prior_wan_slas;
     for wan in networkconfs {
-        if !wan.id.is_empty() && wan.wan_sla.as_deref() == Some(sla_id) {
-            let wan_id = wan.id.as_str();
+        if !wan.id.as_live().is_empty() && wan.wan_sla.as_deref() == Some(sla_id) {
+            let wan_id = wan.id.as_live();
             let restore_id = prior_wan_slas
                 .as_deref()
                 .and_then(|m| m.get(wan_id))
@@ -845,7 +845,7 @@ fn attach_wan_sla_to_wans(
     ctx: &mut WanSlaLedger<'_>,
 ) -> Result<()> {
     for wan in wans {
-        let wan_id = wan.id.as_str();
+        let wan_id = wan.id.as_live();
         let prev_sla = wan.wan_sla.as_deref().unwrap_or("");
         if prev_sla == sla_id {
             continue;
@@ -982,12 +982,12 @@ fn resolve_networks_after_sla_attach(
     if !dry_run {
         return list::<WNetwork>(client, &networks_path(site, None));
     }
-    let attached_ids: BTreeSet<&str> = wans.iter().map(|w| w.id.as_str()).collect();
+    let attached_ids: BTreeSet<&str> = wans.iter().map(|w| w.id.as_live()).collect();
     Ok(networkconfs
         .iter()
         .cloned()
         .map(|mut n| {
-            if attached_ids.contains(n.id.as_str()) {
+            if attached_ids.contains(n.id.as_live()) {
                 n.wan_sla = Some(sla_id.to_string());
             }
             n
@@ -1051,7 +1051,7 @@ fn release_renamed_wan_slas(
         let uses_it = |wan_id: &str| {
             networks
                 .iter()
-                .any(|wan| wan.id == wan_id && wan.wan_sla.as_deref() == Some(live.id.as_str()))
+                .any(|wan| wan.id.as_live() == wan_id && wan.wan_sla.as_deref() == Some(live.id.as_str()))
         };
         let forgotten: BTreeMap<String, String> = ctx
             .ledger
@@ -2423,7 +2423,7 @@ fn describe_forgotten_wan_slas(
     networks
         .iter()
         .filter_map(|wan| {
-            let (now, before) = (wan.wan_sla.as_deref().unwrap_or(""), forgotten.get(&wan.id)?);
+            let (now, before) = (wan.wan_sla.as_deref().unwrap_or(""), forgotten.get(wan.id.as_live())?);
             (now != before).then(|| {
                 format!(
                     "WAN {:?} has another WAN SLA, {}, than before the guard. The guard no longer restores the \
@@ -2874,7 +2874,7 @@ mod tests {
         let target = Ipv4Addr::new(192, 0, 2, 200);
         let cfg = cfg_with_target(target);
         let network = |purpose: &str, enabled, subnet: &str| WNetwork {
-            id: subnet.into(),
+            id: picket_unifi::api::LiveId(subnet.into()),
             purpose: purpose.into(),
             enabled,
             ip_subnet: Some(subnet.into()),

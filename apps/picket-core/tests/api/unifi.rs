@@ -6577,7 +6577,7 @@ async fn the_largest_site_an_edge_reads_is_taken() {
                 .map(|i| of(json!({"_id": id("a0", i), "name": format!("Tag {i}"), "member_device_macs": []})))
                 .collect(),
         ),
-    })
+    }, &Default::default())
     .unwrap();
     let now = time.now();
     let mut inv = read::checked(u::Inventory {

@@ -25,7 +25,7 @@ use picket_api::unifi_nat::{GoneRules, MAX_NAT_RULES, NatRule, RuleState};
 use picket_unifi::Trust;
 use picket_unifi::api::{
     CLIENTS, FirewallPolicy, Legacy, WGroup, WSite, WTag, delete_tag_path, firewall_policies_path,
-    group_path, groups_path, nat_path, sites_path, tags_path,
+    group_path, groups_path, nat_path, networks_path, sites_path, tags_path,
 };
 use picket_unifi::client::Origin;
 use picket_unifi::ledger::{
@@ -44,6 +44,7 @@ use crate::secrets::{self, EdgeSecrets, StoredEnvelope};
 use crate::state::StateStore;
 
 use super::client::{ControllerClient, MAX_SMALL, code, decode, error, parse_hex32};
+use super::ids::Ids;
 use super::read::{self, MAX_META_BYTES};
 use super::secret_name;
 use super::{dns_firewall, nat};
@@ -63,6 +64,8 @@ pub struct CleanupOptions {
 #[derive(Clone, Debug, Default)]
 pub struct CleanupReport {
     pub site: String,
+    /// What UniFi calls the site and networks.
+    pub ids: Ids,
     pub site_id: String,
     pub nat_endpoint_unavailable: bool,
     pub firewall_endpoint_unavailable: bool,
@@ -293,7 +296,7 @@ pub(crate) async fn resolve_single_site(client: &ControllerClient) -> Result<WSi
     }
 }
 
-async fn fetch_live_nat(client: &ControllerClient, site: &str) -> Result<Option<Vec<nat::Rule>>> {
+async fn fetch_live_nat(client: &ControllerClient, site: &str, ids: &Ids) -> Result<Option<Vec<nat::Rule>>> {
     let np = nat_path(site, None);
     let reply = client
         .call(Method::GET, &np, None, MAX_META_BYTES)
@@ -303,9 +306,18 @@ async fn fetch_live_nat(client: &ControllerClient, site: &str) -> Result<Option<
         return Ok(None);
     }
     let val = decode(&np, &reply).map_err(|e| anyhow!("decoding NAT rules: {} ({})", e.detail, e.code))?;
-    let parsed =
-        nat::parse_list(&np, val).map_err(|e| anyhow!("parsing NAT rules: {} ({})", e.detail, e.code))?;
+    let parsed = nat::parse_list(&np, val, ids)
+        .map_err(|e| anyhow!("parsing NAT rules: {} ({})", e.detail, e.code))?;
     Ok(Some(parsed))
+}
+
+/// The ids Picket keeps for `site` and its networks, by what UniFi says of their old ones.
+async fn fetch_ids(client: &ControllerClient, site: &WSite) -> Result<Ids> {
+    let path = networks_path(&site.name, None);
+    read::legacy_list(client, &path, MAX_META_BYTES)
+        .await
+        .and_then(|networks| Ids::resolve(site, &networks))
+        .map_err(|e| anyhow!("reading UniFi's networks: {} ({})", e.detail, e.code))
 }
 
 async fn fetch_live_firewall_policies(
@@ -683,7 +695,7 @@ async fn apply_nat_cleanup(
             if deleted {
                 // UniFi can return 2xx while leaving the rule listed; confirm absence via a fresh
                 // list before removing the tracked ID from the ledger (matching nat.rs).
-                let fresh = fetch_live_nat(client, site).await?.ok_or_else(|| {
+                let fresh = fetch_live_nat(client, site, &report.ids).await?.ok_or_else(|| {
                     anyhow!(
                         "NAT endpoint became unavailable while verifying deletion of rule {}; preserving ledger entry",
                         res.unifi_id
@@ -772,17 +784,16 @@ pub async fn run_cleanup(
 ) -> Result<CleanupReport> {
     let mut ledger = StateLedger::load(state_path, ManagedOwner::Edge)
         .with_context(|| format!("loading {}", state_path.display()))?;
-    let WSite {
-        id: site_id,
-        name: site,
-        ..
-    } = resolve_single_site(client).await?;
+    let wire_site = resolve_single_site(client).await?;
+    let ids = fetch_ids(client, &wire_site).await?;
+    let (site_id, site) = (ids.kept(&wire_site.id), wire_site.name);
     ensure_ledger_matches_target(&ledger, state_path, client, &site_id, &site).await?;
     let live_firewall = fetch_live_firewall_policies(client, &site).await?;
-    let live_nat = fetch_live_nat(client, &site).await?;
+    let live_nat = fetch_live_nat(client, &site, &ids).await?;
 
     let mut report = CleanupReport {
         site: site.clone(),
+        ids,
         site_id,
         nat_endpoint_unavailable: live_nat.is_none(),
         firewall_endpoint_unavailable: live_firewall.is_none(),
@@ -846,7 +857,7 @@ pub async fn tell_core(
     if known.is_empty() {
         return Ok(None);
     }
-    let live = fetch_live_nat(unifi, &report.site).await?;
+    let live = fetch_live_nat(unifi, &report.site, &report.ids).await?;
     let stored = load_stored_controller_config(layout);
     // Another address or trust may reach another console, even one with the same site and rules
     // (restored from a backup): it proves nothing.
