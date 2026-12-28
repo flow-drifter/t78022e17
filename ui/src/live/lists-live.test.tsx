@@ -201,9 +201,9 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     expect(screen.queryByText("Loading result count…")).not.toBeInTheDocument();
   });
 
-  it("connects provider discovery, probe, ambiguous format selection, prospective pattern, and atomic batch apply (#1001)", async () => {
+  it("connects provider discovery, probe, and ambiguous format selection (#1001)", async () => {
     let probed = false;
-    const api = mockApi([
+    mockApi([
       {
         method: "GET",
         path: "/feed-providers",
@@ -334,14 +334,6 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     fireEvent.click(screen.getByRole("button", { name: /Probe formats/i }));
     expect(await screen.findByText(/Ambiguous \(Plain domains \/ Adblock\)/i)).toBeInTheDocument();
 
-    // Update single prospective inclusion pattern.
-    const patternInput = screen.getByLabelText("Inclusion pattern");
-    fireEvent.change(patternInput, { target: { value: "lists/*.txt" } });
-    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    await waitFor(() => {
-      const apply = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/gh-lists/files/apply");
-      expect(apply?.body).toEqual({ inclusion_pattern: "lists/*.txt" });
-    });
   });
 
   it("shows live feed held format_mismatch gate, match-kind counts, daily summaries, and defanged record search (#1001)", async () => {
@@ -1237,8 +1229,8 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     fireEvent.click(await screen.findByLabelText("Select lists/page1.txt"));
     fireEvent.click(screen.getByLabelText("Next files page"));
     fireEvent.click(await screen.findByLabelText("Select lists/page2.txt"));
-    fireEvent.click(screen.getByRole("button", { name: /2 selected/i }));
-    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add as feeds" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add 2 feeds" }));
     await waitFor(() => {
       const call = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/gh-lists/files/apply");
       expect(call?.body).toEqual({
@@ -1404,7 +1396,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     // 2. Files tab restricts manual format choices to Suricata and Plain list.
     renderLive("/providers/emerging-threats/files");
     fireEvent.click(await screen.findByLabelText("Select rules/compromised-ips.txt"));
-    fireEvent.click(screen.getByRole("button", { name: /1 selected/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Add as feed" }));
     fireEvent.click(screen.getByRole("combobox", { name: "Format for rules/compromised-ips.txt" }));
     const optionLabels = (await screen.findAllByRole("option")).map((el) => el.textContent);
     expect(optionLabels).toEqual(["Plain domains", "Suricata rules"]);
@@ -1584,10 +1576,9 @@ describe("live #1001, #1002, and #1003 console flows", () => {
       },
     ]);
 
-    // 1. MISP discovery, prospective inclusion pattern, and probe.
+    // 1. MISP discovery and probe.
     const first = renderLive("/providers/misp-main/files");
     expect(await screen.findByText("Hostname Only")).toBeInTheDocument();
-    expect(await screen.findByLabelText("Inclusion pattern")).toHaveValue("*");
 
     fireEvent.click(screen.getByRole("button", { name: /Probe formats/i }));
     expect(await screen.findAllByText("Plain domains (detected)")).toHaveLength(2);
@@ -1598,10 +1589,10 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     //    empty file, and restricts the picker strictly to Plain domains.
     fireEvent.click(screen.getByLabelText("Select Hostname Only"));
     fireEvent.click(screen.getByLabelText("Select Empty Event"));
-    fireEvent.click(screen.getByRole("button", { name: /2 selected/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Add as feeds" }));
     expect(screen.queryByRole("combobox", { name: "Format for Hostname Only" })).toBeNull();
     const emptyPicker = screen.getByRole("combobox", { name: "Format for Empty Event" });
-    expect(screen.getByRole("button", { name: "Apply selection" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add 2 feeds" })).toBeDisabled();
 
     fireEvent.click(emptyPicker);
     const mispOptions = (await screen.findAllByRole("option")).map((el) => el.textContent);
@@ -1611,7 +1602,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     fireEvent.mouseUp(plainOpt);
     fireEvent.click(plainOpt);
 
-    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add 2 feeds" }));
     await waitFor(() => {
       const apply = api.calls.find(
         (c) => c.method === "POST" && c.path === "/feed-providers/misp-main/files/apply",
@@ -1631,7 +1622,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     expect(screen.getByText("Plain domains (detected)")).toBeInTheDocument();
     expect(screen.getByText("Probe error")).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText("Select Failing Event"));
-    fireEvent.click(screen.getByRole("button", { name: /1 selected/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Add as feed" }));
     fireEvent.click(screen.getByRole("combobox", { name: "Format for Failing Event" }));
     const reloadedOptions = (await screen.findAllByRole("option")).map((el) => el.textContent);
     expect(reloadedOptions).toEqual(["Plain domains"]);
@@ -1641,7 +1632,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
     renderLive("/providers/http-bare/files");
     expect(await screen.findByText("Ambiguous (Plain domains / Adblock)")).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText("Select response"));
-    fireEvent.click(screen.getByRole("button", { name: /1 selected/i }));
+    fireEvent.click(screen.getByRole("button", { name: "Add as feed" }));
     fireEvent.click(screen.getByRole("combobox", { name: "Format for response" }));
     const httpOptions = (await screen.findAllByRole("option")).map((el) => el.textContent);
     expect(httpOptions).toEqual([
@@ -1698,6 +1689,66 @@ describe("live #1001, #1002, and #1003 console flows", () => {
       ...overrides,
     });
 
+    const providers = () => [
+      {
+        id: "http-tar",
+        name: "HTTP Explicit Tar",
+        module: "http",
+        enabled: true,
+        config: { url: "https://lists.example/bundle.tar", archive: "tar" },
+        trigger: { kind: "dynamic" },
+        files: [
+          { match: "lists/one.txt", feed: { format: "hosts" } },
+          ...(tarGlob ? [{ match: tarGlob }] : []),
+        ],
+      },
+      {
+        id: "http-auto",
+        name: "HTTP Auto Archive",
+        module: "http",
+        enabled: true,
+        config: { url: "https://lists.example/auto" },
+        trigger: { kind: "dynamic" },
+        files: [
+          { match: "lists/existing.txt", feed: { format: "hosts" } },
+          ...(autoGlob ? [{ match: autoGlob }] : []),
+        ],
+      },
+      {
+        id: "http-single",
+        name: "HTTP Single File",
+        module: "http",
+        enabled: true,
+        config: { url: "https://lists.example/list.txt", archive: "none" },
+        trigger: { kind: "dynamic" },
+        files: [],
+      },
+    ];
+    // A save of the pattern: Core stores the files it is sent.
+    const patternRoutes = (id: string, save: (pattern: string) => void) => [
+      {
+        method: "GET",
+        path: `/feed-providers/${id}/resolved`,
+        body: () => {
+          const stored = providers().find((p) => p.id === id);
+          return { stored, inherited: {}, effective: stored, provenance: {}, revision: JSON.stringify(stored?.files) };
+        },
+      },
+      {
+        method: "PUT",
+        path: `/feed-providers/${id}`,
+        body: (c: Call) => {
+          const { files } = c.body as { files: { match: string }[] };
+          save(files.find((f) => f.match.includes("*"))?.match ?? "");
+          return { id, entity: providers().find((p) => p.id === id), warnings: [] };
+        },
+      },
+    ];
+    const savedFiles = (id: string) =>
+      api.calls
+        .filter((c) => c.method === "PUT" && c.path === `/feed-providers/${id}`)
+        .map((c) => (c.body as { files: unknown }).files);
+
     const api = mockApi([
       {
         method: "GET",
@@ -1716,41 +1767,7 @@ describe("live #1001, #1002, and #1003 console flows", () => {
         method: "GET",
         path: "/feed-providers",
         body: () => ({
-          items: [
-            {
-              id: "http-tar",
-              name: "HTTP Explicit Tar",
-              module: "http",
-              enabled: true,
-              config: { url: "https://lists.example/bundle.tar", archive: "tar" },
-              trigger: { kind: "dynamic" },
-              files: [
-                { match: "lists/one.txt", feed: { format: "hosts" } },
-                ...(tarGlob ? [{ match: tarGlob }] : []),
-              ],
-            },
-            {
-              id: "http-auto",
-              name: "HTTP Auto Archive",
-              module: "http",
-              enabled: true,
-              config: { url: "https://lists.example/auto" },
-              trigger: { kind: "dynamic" },
-              files: [
-                { match: "lists/existing.txt", feed: { format: "hosts" } },
-                ...(autoGlob ? [{ match: autoGlob }] : []),
-              ],
-            },
-            {
-              id: "http-single",
-              name: "HTTP Single File",
-              module: "http",
-              enabled: true,
-              config: { url: "https://lists.example/list.txt", archive: "none" },
-              trigger: { kind: "dynamic" },
-              files: [],
-            },
-          ],
+          items: providers(),
           next_cursor: null,
         }),
       },
@@ -1784,15 +1801,9 @@ describe("live #1001, #1002, and #1003 console flows", () => {
           listing: tarDiscovered ? { files: 3, whole: true } : null,
         }),
       },
-      {
-        method: "POST",
-        path: "/feed-providers/http-tar/files/apply",
-        body: (c: Call) => {
-          const b = c.body as { inclusion_pattern?: string };
-          if (typeof b.inclusion_pattern === "string") tarGlob = b.inclusion_pattern;
-          return { added: [], removed: [], ignored: [], unignored: [], bundles_updated: [] };
-        },
-      },
+      ...patternRoutes("http-tar", (pattern) => {
+        tarGlob = pattern;
+      }),
       {
         method: "POST",
         path: "/feed-providers/http-auto/check",
@@ -1846,15 +1857,10 @@ describe("live #1001, #1002, and #1003 console flows", () => {
           listing: autoPhase === "archive" ? { files: autoNewMember ? 3 : 2, whole: true } : null,
         }),
       },
-      {
-        method: "POST",
-        path: "/feed-providers/http-auto/files/apply",
-        body: (c: Call) => {
-          const b = c.body as { inclusion_pattern?: string };
-          if (typeof b.inclusion_pattern === "string") autoGlob = b.inclusion_pattern;
-          return { added: [], removed: [], ignored: [], unignored: [], bundles_updated: [] };
-        },
-      },
+      ...patternRoutes("http-single", () => {}),
+      ...patternRoutes("http-auto", (pattern) => {
+        autoGlob = pattern;
+      }),
       {
         method: "GET",
         path: "/feed-providers/http-single/checks",
@@ -1908,94 +1914,79 @@ describe("live #1001, #1002, and #1003 console flows", () => {
       },
     ]);
 
-    // 1. Explicit tar shows inclusion pattern editor even before discovery; save and reload keeps it
-    //    and reflects newly discovered matching members alongside existing feeds.
-    const tarBefore = renderLive("/providers/http-tar/files");
-    const tarInput = await screen.findByLabelText("Inclusion pattern");
+    const settings = () => fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    const files = () => fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+
+    // 1. An explicit tar offers the pattern before anything is listed. Once saved, new matching
+    //    members show up beside the feed there was.
+    const tarBefore = renderLive("/providers/http-tar/settings");
+    const tarInput = await screen.findByLabelText("Files to add");
     expect(tarInput).toHaveValue("");
     fireEvent.change(tarInput, { target: { value: "lists/*.txt" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    await waitFor(() => {
-      const apply = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/http-tar/files/apply");
-      expect(apply?.body).toEqual({ inclusion_pattern: "lists/*.txt" });
-    });
+    await waitFor(() =>
+      expect(savedFiles("http-tar")).toEqual([
+        [{ match: "lists/one.txt", feed: { format: "hosts" } }, { match: "lists/*.txt" }],
+      ]),
+    );
     tarBefore.unmount();
 
     tarDiscovered = true;
-    const tarReloaded = renderLive("/providers/http-tar/files");
-    expect(await screen.findByLabelText("Inclusion pattern")).toHaveValue("lists/*.txt");
+    const tarReloaded = renderLive("/providers/http-tar/settings");
+    expect(await screen.findByLabelText("Files to add")).toHaveValue("lists/*.txt");
+    files();
     expect(await screen.findByText("lists/two.txt")).toBeInTheDocument();
     expect(screen.getByText("http-tar-lists-two")).toBeInTheDocument();
     expect(screen.getByText("http-tar-lists-one")).toBeInTheDocument();
     tarReloaded.unmount();
 
-    // 2. Automatic discovery hides the pattern editor before an archive is identified, then
-    //    surfaces it in the same mounted session once Check now identifies an archive.
+    // 2. Automatic discovery offers no pattern until Check now, in the same session, finds an archive.
     const autoSession = renderLive("/providers/http-auto");
     // Wait for status-backed 24h failures count ("17") so status has definitively loaded and rendered.
     expect(await screen.findByText("17")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
-    expect(await screen.findByText("response")).toBeInTheDocument();
-    expect(screen.queryByLabelText("Inclusion pattern")).toBeNull();
-
-    // Trigger Check now in the same mounted session -> mock transitions http-auto to an archive
-    // and invalidates provider status + listing.
+    settings();
+    expect(await screen.findByText("Provider settings")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Files to add")).toBeNull();
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
     fireEvent.click(await screen.findByRole("button", { name: /Check now/i }));
-    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
-    const autoInput = await screen.findByLabelText("Inclusion pattern");
+    files();
     expect(await screen.findByText("lists/existing.txt")).toBeInTheDocument();
+    settings();
 
-    // 3. Save a glob on the discovered auto archive, reload, and verify newly discovered matching
-    //    member is selected while existing feed membership is preserved.
-    fireEvent.change(autoInput, { target: { value: "lists/*.txt" } });
+    // 3. A pattern saved there selects a new member after a reload and keeps the feed there was.
+    fireEvent.change(await screen.findByLabelText("Files to add"), { target: { value: "lists/*.txt" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    await waitFor(() => {
-      const apply = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/http-auto/files/apply");
-      expect(apply?.body).toEqual({ inclusion_pattern: "lists/*.txt" });
-    });
+    await waitFor(() => expect(savedFiles("http-auto")).toHaveLength(1));
     autoSession.unmount();
 
     autoNewMember = true;
     const autoReloaded = renderLive("/providers/http-auto/files");
-    expect(await screen.findByLabelText("Inclusion pattern")).toHaveValue("lists/*.txt");
     expect(await screen.findByText("lists/new.txt")).toBeInTheDocument();
     expect(screen.getByText("http-auto-lists-new")).toBeInTheDocument();
     expect(screen.getByText("http-auto-lists-existing")).toBeInTheDocument();
     autoReloaded.unmount();
 
-    // 4. Reverting the auto source to a single response keeps the editor reachable while a stale
-    //    glob remains so the operator can clear it, then hides it once cleared.
+    // 4. Back to a single file, a saved pattern stays reachable so that it can be cleared, then goes.
     autoPhase = "reverted";
-    const autoReverted = renderLive("/providers/http-auto/files");
-    expect(await screen.findByText("response")).toBeInTheDocument();
-    expect(await screen.findByText(/currently serves a single file/i)).toBeInTheDocument();
-    const staleInput = screen.getByLabelText("Inclusion pattern");
+    const autoReverted = renderLive("/providers/http-auto/settings");
+    expect(await screen.findByText(/now serves a single file/)).toBeInTheDocument();
+    const staleInput = screen.getByLabelText("Files to add");
     expect(staleInput).toHaveValue("lists/*.txt");
     fireEvent.change(staleInput, { target: { value: "" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    await waitFor(() => {
-      const clearCall = api.calls.find(
-        (c) =>
-          c.method === "POST" &&
-          c.path === "/feed-providers/http-auto/files/apply" &&
-          (c.body as { inclusion_pattern?: string }).inclusion_pattern === "",
-      );
-      expect(clearCall).toBeDefined();
-    });
-    await waitFor(() => {
-      expect(screen.queryByLabelText("Inclusion pattern")).toBeNull();
-    });
+    await waitFor(() => expect(savedFiles("http-auto").at(-1)).toEqual([{ match: "lists/existing.txt", feed: { format: "hosts" } }]));
+    await waitFor(() => expect(screen.queryByLabelText("Files to add")).toBeNull());
     autoReverted.unmount();
 
-    // 5. Explicit single-file HTTP source (archive: none) keeps the pattern editor hidden even
-    //    after its status payload has rendered.
+    // 5. An explicit single file (archive: none) never offers one.
     const single = renderLive("/providers/http-single");
     // Wait for status-backed 24h failures count ("19") so status has definitively loaded and rendered.
     expect(await screen.findByText("19")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+    files();
     expect(await screen.findByText("response")).toBeInTheDocument();
-    expect(screen.queryByLabelText("Inclusion pattern")).toBeNull();
+    settings();
+    expect(await screen.findByText("Provider settings")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Files to add")).toBeNull();
     single.unmount();
   });
 

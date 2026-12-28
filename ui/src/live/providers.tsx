@@ -1,7 +1,6 @@
 import { type Dispatch, type ReactNode, type SetStateAction, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
-  ChevronDown,
   FolderGit2,
   Plus,
   RefreshCw,
@@ -70,6 +69,7 @@ import {
   Panels,
   QuickActions,
   Section,
+  SettingInput,
   State,
   Toggle,
   UnavailableAction,
@@ -1533,45 +1533,36 @@ function fileStateLabel(file: ProviderFile): { label: string; tone: string } {
 
 type FileBatchAction = "add" | "ignore" | "unignore" | "remove";
 
-function batchActionUnavailableReason(
-  chosen: readonly ProviderFile[],
-  action: FileBatchAction,
-): string | null {
-  const hasActiveFeeds = chosen.some((f) => Boolean(f.feed));
-  const canRemove = chosen.length > 0 && chosen.every((f) => Boolean(f.feed));
-  if (action === "ignore" && hasActiveFeeds) {
-    return "Active feeds cannot be ignored. Unselect active feeds, or choose Remove existing feeds.";
-  }
-  if (action === "unignore" && hasActiveFeeds) {
-    return "Active feeds cannot be unignored. Unselect active feeds to unignore excluded files.";
-  }
-  if (action === "remove" && !canRemove) {
-    return "Select only active feeds to remove them, or choose another action.";
-  }
-  return null;
+/** What the selected files can have done to them together, the likeliest last. */
+function batchActions(chosen: readonly ProviderFile[]): FileBatchAction[] {
+  if (chosen.length === 0) return [];
+  if (chosen.every((f) => f.feed)) return ["remove", "add"];
+  if (chosen.some((f) => f.feed)) return ["add"];
+  // A pattern that excludes a file is removed in Settings; only the file's own exclusion can go here.
+  const ownExclusion = chosen.some((f) => f.excluded_by.some((pat) => !hasUnescapedStar(pat)));
+  return [
+    ...(ownExclusion ? (["unignore"] as const) : []),
+    ...(chosen.some((f) => !f.excluded) ? (["ignore"] as const) : []),
+    "add",
+  ];
 }
 
-function batchSubmitLabel(busy: boolean, action: FileBatchAction, removableCount: number): string {
-  if (busy) return "Applying…";
-  if (action === "remove") {
-    const noun = removableCount === 1 ? "feed" : "feeds";
-    return `Remove ${fmt(removableCount)} ${noun}`;
-  }
-  return "Apply selection";
+function batchActionLabel(action: FileBatchAction, chosen: readonly ProviderFile[]): string {
+  if (action === "ignore") return "Ignore";
+  if (action === "unignore") return "Stop ignoring";
+  if (action === "remove") return chosen.length === 1 ? "Remove feed" : "Remove feeds";
+  if (chosen.every((f) => f.feed)) return "Add to bundle";
+  return chosen.length === 1 ? "Add as feed" : "Add as feeds";
 }
 
-function RemoveActiveFeedsConfirm({
+function RemoveFeedsNote({
   removable,
   feeds,
   affectedBundles,
-  confirmed,
-  onConfirmedChange,
 }: Readonly<{
   removable: readonly ProviderFile[];
   feeds: readonly FeedDef[];
   affectedBundles: readonly BundleDef[];
-  confirmed: boolean;
-  onConfirmedChange: (next: boolean) => void;
 }>) {
   const profilesQuery = useEntities("profiles", { enabled: affectedBundles.length > 0 });
   const affectedBundleIds = new Set(affectedBundles.map((b) => b.id).filter((id): id is string => Boolean(id)));
@@ -1596,25 +1587,14 @@ function RemoveActiveFeedsConfirm({
       : "";
   const feedNoun = removable.length === 1 ? "feed" : "feeds";
   const filePronoun = removable.length === 1 ? "its file" : "their files";
-  const activeNoun = removable.length === 1 ? "active feed" : "active feeds";
   return (
     <>
-      <Note severity="warning" title="Confirm active feed removal">
+      <Note severity="warning" title="This removes active feeds">
         <p>
           Remove {fmt(removable.length)} {feedNoun} ({names}) and exclude {filePronoun} from future discovery.
           {bundleSuffix}
         </p>
       </Note>
-      <label className="field checkbox-row">
-        <input
-          type="checkbox"
-          checked={confirmed}
-          onChange={(e) => onConfirmedChange(e.target.checked)}
-        />
-        <span>
-          Confirm removing {fmt(removable.length)} {activeNoun}
-        </span>
-      </label>
     </>
   );
 }
@@ -1719,9 +1699,7 @@ function ProviderFilesBatchPanel({
   bundles,
   formatOptions,
   action,
-  onActionChange,
-  removeConfirmed,
-  onRemoveConfirmedChange,
+  onAction,
   manualFormats,
   onManualFormatChange,
   formatChoices,
@@ -1734,6 +1712,7 @@ function ProviderFilesBatchPanel({
   onRemoveFile,
   onRemoveMissing,
   onClear,
+  onBack,
   onApply,
 }: Readonly<{
   chosen: readonly ProviderFile[];
@@ -1741,10 +1720,11 @@ function ProviderFilesBatchPanel({
   feeds: readonly FeedDef[];
   bundles: readonly BundleDef[];
   formatOptions: readonly { value: string; label: string }[];
-  action: FileBatchAction;
-  onActionChange: (next: FileBatchAction) => void;
-  removeConfirmed: boolean;
-  onRemoveConfirmedChange: (next: boolean) => void;
+  /** The action whose options are open. */
+  action: FileBatchAction | null;
+  /** Opens an action that has options, or runs one that has none. */
+  onAction: (next: FileBatchAction) => void;
+  onBack: () => void;
   manualFormats: ReadonlyMap<string, FeedFormat>;
   onManualFormatChange: (file: string, fmt: FeedFormat) => void;
   formatChoices: BatchFormatOptions;
@@ -1760,23 +1740,12 @@ function ProviderFilesBatchPanel({
   onApply: () => void;
 }>) {
   const removable = chosen.filter((f) => Boolean(f.feed));
-  const hasActiveFeeds = removable.length > 0;
-  const canRemove = removable.length === chosen.length && removable.length > 0;
-  const canIgnore = !hasActiveFeeds;
-  const actionUnavailableReason = batchActionUnavailableReason(chosen, action);
   const missingChosen = chosen.filter((f) => missingFiles.has(f.file));
-  const missingBlocksAction = missingChosen.length > 0 && (action === "add" || action === "ignore");
   // Without a detected format one has to be chosen; a file several formats read can take another.
   const offersFormat = chosen.filter(
     (f) => !f.feed && !missingFiles.has(f.file) && (!fileAutoFormat(f) || f.detect_candidates.length > 1),
   );
   const unresolved = action === "add" && offersFormat.some((f) => !addedFormat(f, manualFormats));
-
-  const globExclusionsOnChosen = Array.from(
-    new Set(
-      chosen.flatMap((f) => f.excluded_by.filter((pat) => hasUnescapedStar(pat))),
-    ),
-  );
 
   const resolvedFormatFor = (f: ProviderFile): FeedFormat | null => {
     if (f.feed) return feeds.find((item) => item.id === f.feed)?.format ?? null;
@@ -1791,14 +1760,8 @@ function ProviderFilesBatchPanel({
     (b.feeds ?? []).some((m) => removable.some((f) => f.feed === m.feed)),
   );
 
-  const actionOptions = [
-    { value: "add", label: "Add feeds (and optionally attach to bundle)" },
-    ...(canIgnore || action === "ignore" ? [{ value: "ignore", label: "Ignore files" }] : []),
-    ...(!hasActiveFeeds || action === "unignore" ? [{ value: "unignore", label: "Unignore files" }] : []),
-    ...(canRemove || action === "remove" ? [{ value: "remove", label: "Remove existing feeds" }] : []),
-  ];
-
-  const removeNeedsConfirm = action === "remove" && !removeConfirmed;
+  const allFeeds = removable.length === chosen.length;
+  const incomplete = action === "add" && (unresolved || (allFeeds && !validBundle));
   const added = action === "add" ? chosen.filter((f) => !f.feed && !missingFiles.has(f.file)) : [];
   const offers = (option: keyof BatchFormatOptions) =>
     added.some((f) => {
@@ -1806,44 +1769,122 @@ function ProviderFilesBatchPanel({
       return format !== null && formatOptionKeys(format).includes(option);
     });
 
+  const blocked = writesBlocked || busy;
+  // Core refuses to add or ignore a file it no longer lists.
+  const needsListing = (next: FileBatchAction) => next === "add" || next === "ignore";
+  const count = `${fmt(chosen.length)} selected`;
+
+  let submitLabel = allFeeds ? "Add to bundle" : `Add ${fmt(chosen.length)} ${chosen.length === 1 ? "feed" : "feeds"}`;
+  if (action === "remove") submitLabel = `Remove ${fmt(chosen.length)} ${chosen.length === 1 ? "feed" : "feeds"}`;
+  if (busy) submitLabel = "Applying…";
+
   return (
-    <div className="file-selection">
-      <div className="row">
-        <strong>Batch file action ({fmt(chosen.length)} selected)</strong>
-        <button type="button" className="text-link" onClick={onClear}>
-          Clear selection
-        </button>
-      </div>
-      <div className="check-history">
-        <ol aria-label="Selected files">
-          {chosen.map((f) => {
-            const isMissing = missingFiles.has(f.file);
-            return (
+    <div className="file-actions" role="group" aria-label="Selected files">
+      {action && (
+        <div className="file-actions-options">
+          <strong>{batchActionLabel(action, chosen)}</strong>
+          <ol>
+            {chosen.map((f) => (
               <li key={f.file}>
-                <div className="row">
-                  <span>
-                    <code>{escapeControl(f.file)}</code>
-                    {isMissing && (
-                      <>
-                        {" "}
-                        <State tone="amber">Not in listing</State>
-                      </>
-                    )}
-                  </span>
-                  <button
-                    type="button"
-                    className="text-link"
-                    aria-label={`Remove ${f.file} from selection`}
-                    onClick={() => onRemoveFile(f.file)}
-                  >
-                    Remove
-                  </button>
-                </div>
+                <span>
+                  <code>{escapeControl(f.file)}</code>
+                  {missingFiles.has(f.file) && (
+                    <>
+                      {" "}
+                      <State tone="amber">Not in listing</State>
+                    </>
+                  )}
+                </span>
+                <button
+                  type="button"
+                  className="text-link"
+                  aria-label={`Unselect ${f.file}`}
+                  disabled={busy}
+                  onClick={() => onRemoveFile(f.file)}
+                >
+                  Unselect
+                </button>
               </li>
+            ))}
+          </ol>
+          {action === "add" &&
+            offersFormat.map((f) => (
+              <div key={f.file} className="field">
+                <span>
+                  {escapeControl(f.file)} · <small>{fileFormatBadge(f)}</small>
+                </span>
+                <Choice
+                  label={`Format for ${f.file}`}
+                  inherited="Choose format…"
+                  options={formatOptions}
+                  value={addedFormat(f, manualFormats) ?? ""}
+                  onChange={(val) => onManualFormatChange(f.file, val as FeedFormat)}
+                />
+              </div>
+            ))}
+          {offers("domains_as") && (
+            <Field label="Domain matching">
+              <Choice
+                label="Domain matching for new feeds"
+                value={formatChoices.domains_as ?? ""}
+                options={[
+                  { value: "", label: "As suggested for each file" },
+                  ...(["exact", "subdomains"] as const).map((v) => ({ value: v, label: DOMAINS_AS[v]?.label ?? v })),
+                ]}
+                onChange={(v) => onFormatChoicesChange({ ...formatChoices, domains_as: (v || undefined) as DomainsAs | undefined })}
+              />
+            </Field>
+          )}
+          {offers("bare_ips") && (
+            <Field label="Lines with only an address">
+              <Choice
+                label="Lines with only an address in new feeds"
+                value={formatChoices.bare_ips ?? ""}
+                options={[
+                  { value: "", label: "As suggested for each file" },
+                  ...(["keep", "ignore"] as const).map((v) => ({ value: v, label: BARE_IPS[v]?.label ?? v })),
+                ]}
+                onChange={(v) => onFormatChoicesChange({ ...formatChoices, bare_ips: (v || undefined) as BareIps | undefined })}
+              />
+            </Field>
+          )}
+          {added.map((f) => {
+            const preview = filePreview(f, resolvedFormatFor(f));
+            return (
+              preview && (
+                <section key={f.file} aria-label={`Preview of ${f.file}`}>
+                  <strong>
+                    <code>{escapeControl(f.file)}</code>
+                  </strong>
+                  <FilePreviewFacts preview={preview} chosen={formatChoices} />
+                  {preview.parse.nothing_for_dns && <NothingForDnsNote />}
+                  <IncludedFilesNote includes={preview.parse.includes} />
+                </section>
+              )
             );
           })}
-        </ol>
-      </div>
+          {action === "add" && !unresolved && (
+            <Field label="Bundle">
+              <Choice
+                label="Target bundle"
+                value={validBundle}
+                onChange={onTargetBundleChange}
+                options={[
+                  { value: "", label: allFeeds ? "Choose a bundle…" : "No bundle" },
+                  ...compatibleBundles.map((b) => ({ value: b.id ?? "", label: escapeControl(b.name || b.id || "") })),
+                ]}
+              />
+            </Field>
+          )}
+          {action === "remove" && (
+            <RemoveFeedsNote
+              removable={removable}
+              feeds={feeds}
+              affectedBundles={affectedBundles}
+            />
+          )}
+        </div>
+      )}
       {missingChosen.length > 0 && (
         <Note
           severity="warning"
@@ -1855,133 +1896,55 @@ function ProviderFilesBatchPanel({
           }
         >
           <p>
-            {fmt(missingChosen.length)} selected{" "}
-            {missingChosen.length === 1 ? "file is" : "files are"} no longer in this provider&apos;s listing. Remove{" "}
-            {missingChosen.length === 1 ? "it" : "them"} from your selection to apply the remaining files without
-            losing format choices.
+            {fmt(missingChosen.length)} selected {missingChosen.length === 1 ? "file is" : "files are"} no longer in this
+            provider&apos;s listing. Remove {missingChosen.length === 1 ? "it" : "them"} from your selection to go on with
+            the others.
           </p>
         </Note>
-      )}
-      <Choice
-        label="File action"
-        value={action}
-        options={actionOptions}
-        onChange={(v) => onActionChange(v as FileBatchAction)}
-      />
-      {actionUnavailableReason && (
-        <Note severity="warning">
-          <p>{actionUnavailableReason}</p>
-        </Note>
-      )}
-      {!actionUnavailableReason && hasActiveFeeds && !canRemove && (
-        <p className="under">
-          Active feeds stay active when ignoring files. Select only existing feeds to remove them, or unselect active
-          feeds to ignore available files.
-        </p>
-      )}
-      {action === "add" &&
-        offersFormat.map((f) => (
-          <div key={f.file} className="field">
-            <span>
-              {escapeControl(f.file)} · <small>{fileFormatBadge(f)}</small>
-            </span>
-            <Choice
-              label={`Format for ${f.file}`}
-              inherited="Choose format…"
-              options={formatOptions}
-              value={addedFormat(f, manualFormats) ?? ""}
-              onChange={(val) => onManualFormatChange(f.file, val as FeedFormat)}
-            />
-          </div>
-        ))}
-      {offers("domains_as") && (
-        <Field label="Domain matching">
-          <Choice
-            label="Domain matching for new feeds"
-            value={formatChoices.domains_as ?? ""}
-            options={[
-              { value: "", label: "As suggested for each file" },
-              ...(["exact", "subdomains"] as const).map((v) => ({ value: v, label: DOMAINS_AS[v]?.label ?? v })),
-            ]}
-            onChange={(v) => onFormatChoicesChange({ ...formatChoices, domains_as: (v || undefined) as DomainsAs | undefined })}
-          />
-        </Field>
-      )}
-      {offers("bare_ips") && (
-        <Field label="Lines with only an address">
-          <Choice
-            label="Lines with only an address in new feeds"
-            value={formatChoices.bare_ips ?? ""}
-            options={[
-              { value: "", label: "As suggested for each file" },
-              ...(["keep", "ignore"] as const).map((v) => ({ value: v, label: BARE_IPS[v]?.label ?? v })),
-            ]}
-            onChange={(v) => onFormatChoicesChange({ ...formatChoices, bare_ips: (v || undefined) as BareIps | undefined })}
-          />
-        </Field>
-      )}
-      {added.map((f) => {
-        const preview = filePreview(f, resolvedFormatFor(f));
-        return (
-          preview && (
-            <section key={f.file} aria-label={`Preview of ${f.file}`}>
-              <strong>
-                <code>{escapeControl(f.file)}</code>
-              </strong>
-              <FilePreviewFacts preview={preview} chosen={formatChoices} />
-              {preview.parse.nothing_for_dns && <NothingForDnsNote />}
-              <IncludedFilesNote includes={preview.parse.includes} />
-            </section>
-          )
-        );
-      })}
-      {action === "add" && !unresolved && (
-        <Choice
-          label="Target bundle"
-          value={validBundle}
-          onChange={onTargetBundleChange}
-          options={[
-            { value: "", label: "No bundle" },
-            ...compatibleBundles.map((b) => ({ value: b.id ?? "", label: escapeControl(b.name || b.id || "") })),
-          ]}
-        />
-      )}
-      {action === "unignore" && !actionUnavailableReason && globExclusionsOnChosen.length > 0 && (
-        <Note>
-          <p>
-            Matched by exclusion {globExclusionsOnChosen.length === 1 ? "pattern" : "patterns"}{" "}
-            {globExclusionsOnChosen.map((p) => escapeControl(p)).join(", ")}. Unignoring individual files only removes
-            literal path exclusions; remove a pattern in Effective exclusions to unexclude every matching file.
-          </p>
-        </Note>
-      )}
-      {action === "remove" && !actionUnavailableReason && (
-        <RemoveActiveFeedsConfirm
-          removable={removable}
-          feeds={feeds}
-          affectedBundles={affectedBundles}
-          confirmed={removeConfirmed}
-          onConfirmedChange={onRemoveConfirmedChange}
-        />
       )}
       {error && <Note severity="warning">{error}</Note>}
-      <button
-        type="button"
-        className={action === "remove" ? "action secondary danger" : "action primary"}
-        disabled={
-          writesBlocked ||
-          busy ||
-          unresolved ||
-          removeNeedsConfirm ||
-          missingBlocksAction ||
-          Boolean(actionUnavailableReason)
-        }
-        onClick={onApply}
-      >
-        {batchSubmitLabel(busy, action, removable.length)}
-      </button>
+      <div className="file-actions-bar">
+        <span>
+          {count}
+          <button type="button" className="text-link" disabled={busy} onClick={onClear}>
+            Clear
+          </button>
+        </span>
+        {action ? (
+          <>
+            <button type="button" className="action secondary" disabled={busy} onClick={onBack}>
+              Cancel
+            </button>
+            <button
+              type="button"
+              className={action === "remove" ? "action secondary danger" : "action primary"}
+              disabled={blocked || incomplete || (needsListing(action) && missingChosen.length > 0)}
+              onClick={onApply}
+            >
+              {submitLabel}
+            </button>
+          </>
+        ) : (
+          batchActions(chosen).map((next) => (
+            <button
+              key={next}
+              type="button"
+              className={actionClass(next)}
+              disabled={blocked || (needsListing(next) && missingChosen.length > 0)}
+              onClick={() => onAction(next)}
+            >
+              {batchActionLabel(next, chosen)}
+            </button>
+          ))
+        )}
+      </div>
     </div>
   );
+}
+
+function actionClass(action: FileBatchAction): string {
+  if (action === "add") return "action primary";
+  return action === "remove" ? "action secondary danger" : "action secondary";
 }
 
 function buildApplyFilesBody(
@@ -2091,16 +2054,14 @@ interface ProviderFilesState {
   // submit cleanly.
   selectedMap: Map<string, ProviderFile>;
   missingFiles: Set<string>;
-  batchOpen: boolean;
-  action: FileBatchAction;
-  removeConfirmed: boolean;
+  /** The action whose options are open for the selected files. */
+  action: FileBatchAction | null;
   manualFormats: Map<string, FeedFormat>;
   formatChoices: BatchFormatOptions;
   targetBundle: string;
   batchError: string;
   sourceNotice: string;
   probeNotice: string;
-  patternDraft: string | null;
   review: DiscoveryReviewState;
 }
 
@@ -2112,25 +2073,21 @@ function initialProviderFilesState(sourceVersion: string | null = null, sourceNo
     cursorStack: [],
     selectedMap: new Map(),
     missingFiles: new Set(),
-    batchOpen: false,
-    action: "add",
-    removeConfirmed: false,
+    action: null,
     manualFormats: new Map(),
     formatChoices: {},
     targetBundle: "",
     batchError: "",
     sourceNotice,
     probeNotice: "",
-    patternDraft: null,
     review: initialDiscoveryReviewState(),
   };
 }
 
-function hasSourceBoundFilesDrafts(state: ProviderFilesState, savedSingleGlob: string): boolean {
+function hasSourceBoundFilesDrafts(state: ProviderFilesState): boolean {
   return (
     state.selectedMap.size > 0 ||
     state.manualFormats.size > 0 ||
-    (state.patternDraft !== null && state.patternDraft.trim() !== savedSingleGlob) ||
     state.review.selected.size > 0
   );
 }
@@ -2239,7 +2196,6 @@ function ProviderFilesTab({
 }>) {
   const qc = useQueryClient();
   const { notify } = useLiveSession();
-  const [removingExclusion, setRemovingExclusion] = useState<string | null>(null);
   const reconciledPairRef = useRef<string | null>(null);
 
   const {
@@ -2249,16 +2205,13 @@ function ProviderFilesTab({
     cursorStack,
     selectedMap,
     missingFiles,
-    batchOpen,
     action,
-    removeConfirmed,
     manualFormats,
     formatChoices,
     targetBundle,
     batchError,
     sourceNotice,
     probeNotice,
-    patternDraft,
     review,
   } = filesState;
 
@@ -2267,17 +2220,6 @@ function ProviderFilesTab({
     () => new Map(pendingReview.map((item) => [item.feed, item])),
     [pendingReview],
   );
-
-  const globEntries = useMemo(
-    () => (provider.files ?? []).filter((f) => hasUnescapedStar(f.match)),
-    [provider.files],
-  );
-  const hasMultipleGlobs = globEntries.length > 1;
-  const singleGlob = globEntries.length === 1 ? globEntries[0] : undefined;
-  const currentGlob = singleGlob?.match ?? "";
-  const singleGlobTemplate = singleGlob ? describeFileTemplate(singleGlob) : null;
-  const effectiveExclusions = provider.exclude ?? [];
-  const effectivePattern = patternDraft ?? currentGlob;
 
   const probeFiles = useProbeProviderFiles();
   const applyFiles = useApplyProviderFiles();
@@ -2373,7 +2315,7 @@ function ProviderFilesTab({
     nextSelected: ReadonlyMap<string, ProviderFile>,
   ): string | null {
     if (nextSelected.size > 0) return prev.sourceVersion ?? activeSourceVersion;
-    return prev.patternDraft !== null || prev.review.selected.size > 0 ? prev.sourceVersion : null;
+    return prev.review.selected.size > 0 ? prev.sourceVersion : null;
   }
 
   function toggleFile(file: ProviderFile) {
@@ -2396,7 +2338,6 @@ function ProviderFilesTab({
         batchError: "",
         sourceNotice: "",
         probeNotice: "",
-        removeConfirmed: false,
       };
     });
   }
@@ -2418,10 +2359,9 @@ function ProviderFilesTab({
         sourceVersion: sourceVersionForNextSelection(prev, nextMap),
         selectedMap: nextMap,
         missingFiles: nextMissing,
-        batchOpen: nextMap.size > 0 ? prev.batchOpen : false,
+        action: nextMap.size > 0 ? prev.action : null,
         batchError: "",
         probeNotice: "",
-        removeConfirmed: false,
       };
     });
   }
@@ -2493,66 +2433,11 @@ function ProviderFilesTab({
     }
   }
 
-  async function handleRemoveExclusion(pattern: string) {
-    if (writesBlocked) return;
-    patchFiles({ batchError: "" });
-    setRemovingExclusion(pattern);
-    try {
-      await applyFiles.mutateAsync({
-        id: provider.id,
-        body: {
-          unignore: [pattern],
-          ...(boundSourceVersion ? { source_version: boundSourceVersion } : {}),
-        },
-      });
-      notify(`Removed exclusion ${pattern}`);
-    } catch (e) {
-      if (isSourceChangedError(e)) {
-        onSourceConflict();
-        return;
-      }
-      patchFiles({ batchError: mapWriteError(e).message });
-    } finally {
-      setRemovingExclusion(null);
-    }
-  }
+  // A changed selection can leave an open action behind that no longer applies to all of it.
+  const openAction = action && batchActions(chosen).includes(action) ? action : null;
 
-  async function handleSavePattern() {
-    if (settingsDirty) {
-      throw new Error("Save or cancel your unsaved Settings changes before updating files.");
-    }
-    if (sourceReconciling) {
-      throw new Error("Refreshing this provider's file list after a source change. Try again in a moment.");
-    }
-    patchFiles({ batchError: "" });
-    try {
-      await applyFiles.mutateAsync({
-        id: provider.id,
-        body: {
-          inclusion_pattern: effectivePattern.trim(),
-          ...(boundSourceVersion ? { source_version: boundSourceVersion } : {}),
-        },
-      });
-      patchFiles({ patternDraft: null });
-      notify("Inclusion pattern updated (prospective only)");
-    } catch (e) {
-      if (isSourceChangedError(e)) {
-        onSourceConflict();
-        return;
-      }
-      throw new Error(mapWriteError(e).message, { cause: e });
-    }
-  }
-
-  async function handleApplyBatch() {
-    if (
-      writesBlocked ||
-      chosen.length === 0 ||
-      batchActionUnavailableReason(chosen, action) ||
-      (effectiveMissingFiles.size > 0 && (action === "add" || action === "ignore"))
-    ) {
-      return;
-    }
+  async function applyBatch(action: FileBatchAction) {
+    if (writesBlocked || chosen.length === 0) return;
     patchFiles({ batchError: "" });
     const body = buildApplyFilesBody(
       chosen,
@@ -2568,7 +2453,7 @@ function ProviderFilesTab({
       // A file ticked while the apply ran stays ticked, with what was chosen for it.
       dropSelected(chosen.map((f) => f.file));
       onFilesStateChange((prev) =>
-        prev.selectedMap.size > 0 ? prev : { ...prev, action: "add", targetBundle: "", manualFormats: new Map() },
+        prev.selectedMap.size > 0 ? prev : { ...prev, action: null, targetBundle: "", manualFormats: new Map() },
       );
     } catch (e) {
       if (isSourceChangedError(e)) {
@@ -2583,7 +2468,6 @@ function ProviderFilesTab({
           return {
             ...prev,
             missingFiles: nextMissing,
-            batchOpen: true,
             batchError: mapWriteError(e).message,
           };
         });
@@ -2660,141 +2544,22 @@ function ProviderFilesTab({
         <ReadErrorNote
           title="Could not load provider status"
           error={statusError}
-          detail="File-listing capability and inclusion pattern availability could not be verified."
+          detail="Whether this provider lists its files could not be verified."
           onRetry={onRetryStatus}
         />
       )}
       <PartialListingNotice status={status} />
-      {listsFilesCapability === "single" && globEntries.length === 0 && (
+      {listsFilesCapability === "single" && (
         <Note title="Single-file provider">
-          <p>
-            This provider serves a single fixed file rather than a browsable file listing. Prospective inclusion
-            patterns are not available.
-          </p>
+          <p>This provider serves a single fixed file rather than a browsable file listing.</p>
         </Note>
       )}
-      {(listsFilesCapability === "lists" || globEntries.length > 0) && (
-        <Section title="Prospective inclusion pattern">
-          {listsFilesCapability === "single" && (
-            <Note severity="warning">
-              <p>
-                This provider currently serves a single file and cannot list members. Clear the pattern below to
-                remove it.
-              </p>
-            </Note>
-          )}
-          {hasMultipleGlobs ? (
-            <Note severity="warning" title="Multiple inclusion patterns configured">
-              <p>
-                This provider uses {fmt(globEntries.length)} inclusion patterns. Single-pattern editing is disabled to
-                avoid dropping unrelated patterns or their feed templates.
-              </p>
-              <ul>
-                {globEntries.map((entry) => {
-                  const tpl = describeFileTemplate(entry);
-                  return (
-                    <li key={entry.match}>
-                      <code>{escapeControl(entry.match)}</code>
-                      {tpl ? ` — ${tpl}` : ""}
-                    </li>
-                  );
-                })}
-              </ul>
-            </Note>
-          ) : (
-            <>
-              <p>
-                Optional single glob pattern for future discoveries. Existing feeds and bundle memberships stay
-                unchanged until you remove them explicitly below.
-              </p>
-              {singleGlobTemplate && effectivePattern.trim() !== "" && (
-                <p className="under">Saved template preserved on rename: {singleGlobTemplate}.</p>
-              )}
-              {singleGlobTemplate && patternDraft !== null && effectivePattern.trim() === "" && (
-                <Note severity="warning" title="Clearing removes saved template">
-                  <p>
-                    Clearing this pattern removes its saved feed template ({singleGlobTemplate}) for future
-                    discoveries. Existing feeds and bundle memberships stay unchanged.
-                  </p>
-                </Note>
-              )}
-              <InlineEdit
-                dirty={patternDraft !== null && patternDraft.trim() !== currentGlob}
-                submitDisabled={writesBlocked}
-                cancel={() => patchFiles({ patternDraft: null })}
-                saving={applyFiles.isPending}
-                apply={handleSavePattern}
-              >
-                <Field label="Inclusion pattern">
-                  <input
-                    aria-label="Inclusion pattern"
-                    value={effectivePattern}
-                    placeholder="e.g. domains/*.txt (empty for manual selection only)"
-                    onChange={(e) =>
-                      onFilesStateChange((prev) => ({
-                        ...prev,
-                        sourceVersion: prev.sourceVersion ?? activeSourceVersion,
-                        patternDraft: e.target.value,
-                      }))
-                    }
-                  />
-                </Field>
-              </InlineEdit>
-            </>
-          )}
-        </Section>
-      )}
-
-      {effectiveExclusions.length > 0 && (
-        <Section title="Effective exclusions">
-          <p className="under">Paths and patterns excluded from selection on this provider.</p>
-          <div className="check-history">
-            <ol>
-              {effectiveExclusions.map((pattern) => {
-                const isGlob = hasUnescapedStar(pattern);
-                return (
-                  <li key={pattern}>
-                    <div className="row">
-                      <span>
-                        <code>{escapeControl(pattern)}</code>{" "}
-                        <State tone="gray">{isGlob ? "Pattern" : "Path"}</State>
-                      </span>
-                      <button
-                        type="button"
-                        className="text-link"
-                        aria-label={`Remove exclusion ${pattern}`}
-                        disabled={writesBlocked || applyFiles.isPending}
-                        onClick={() => void handleRemoveExclusion(pattern)}
-                      >
-                        {removingExclusion === pattern ? "Removing…" : "Remove"}
-                      </button>
-                    </div>
-                  </li>
-                );
-              })}
-            </ol>
-          </div>
-        </Section>
-      )}
-
       <div className="record-tools feed-record-tools">
-        <div className="row">
-          <ListSearch
-            label="Search files"
-            value={search}
-            onChange={(e) => patchFiles({ search: e.target.value, cursorStack: [] })}
-          />
-          {chosen.length > 0 && (
-            <button
-              type="button"
-              className="text-link"
-              aria-expanded={batchOpen}
-              onClick={() => patchFiles({ batchOpen: !batchOpen })}
-            >
-              {fmt(chosen.length)} selected <ChevronDown size={14} />
-            </button>
-          )}
-        </div>
+        <ListSearch
+          label="Search files"
+          value={search}
+          onChange={(e) => patchFiles({ search: e.target.value, cursorStack: [] })}
+        />
         <Choice
           small
           label="Filter file status"
@@ -2816,80 +2581,17 @@ function ProviderFilesTab({
             },
           ]}
         />
-        <button
-          type="button"
-          className="action secondary"
-          disabled={writesBlocked || probeFiles.isPending || probePoolCount === 0}
-          onClick={() => void handleProbeSelected()}
-        >
-          <ScanSearch size={15} /> {probeButtonLabel(probeFiles.isPending, probePoolCount)}
-        </button>
-        {batchOpen && chosen.length > 0 && (
-          <ProviderFilesBatchPanel
-            chosen={chosen}
-            missingFiles={effectiveMissingFiles}
-            feeds={feeds}
-            bundles={bundles}
-            formatOptions={formatOptions}
-            action={action}
-            onActionChange={(next) => patchFiles({ action: next, removeConfirmed: false, batchError: "" })}
-            removeConfirmed={removeConfirmed}
-            onRemoveConfirmedChange={(next) => patchFiles({ removeConfirmed: next })}
-            manualFormats={manualFormats}
-            formatChoices={formatChoices}
-            onFormatChoicesChange={(next) => patchFiles({ formatChoices: next, batchError: "" })}
-            onManualFormatChange={(file, val) => {
-              onFilesStateChange((prev) => {
-                const next = new Map(prev.manualFormats);
-                next.set(file, val);
-                return { ...prev, manualFormats: next, batchError: "" };
-              });
-            }}
-            targetBundle={targetBundle}
-            onTargetBundleChange={(next) => patchFiles({ targetBundle: next })}
-            error={batchError}
-            busy={applyFiles.isPending}
-            writesBlocked={writesBlocked}
-            onRemoveFile={(path) => dropSelected([path])}
-            onRemoveMissing={() => dropSelected(effectiveMissingFiles)}
-            onClear={() =>
-              onFilesStateChange((prev) => {
-                const empty = new Map<string, ProviderFile>();
-                return {
-                  ...prev,
-                  formatChoices: {},
-                  sourceVersion: sourceVersionForNextSelection(prev, empty),
-                  selectedMap: empty,
-                  missingFiles: new Set(),
-                  action: "add",
-                  batchOpen: false,
-                  removeConfirmed: false,
-                  batchError: "",
-                  probeNotice: "",
-                };
-              })
-            }
-            onApply={() => void handleApplyBatch()}
-          />
+        {probePoolCount > 0 && (
+          <button
+            type="button"
+            className="action secondary"
+            disabled={writesBlocked || probeFiles.isPending}
+            onClick={() => void handleProbeSelected()}
+          >
+            <ScanSearch size={15} /> {probeButtonLabel(probeFiles.isPending, probePoolCount)}
+          </button>
         )}
       </div>
-
-      {!batchOpen && effectiveMissingFiles.size > 0 && (
-        <Note
-          severity="warning"
-          title="Selected files no longer in listing"
-          action={
-            <button type="button" className="text-link" onClick={() => dropSelected(effectiveMissingFiles)}>
-              Remove unavailable ({fmt(effectiveMissingFiles.size)})
-            </button>
-          }
-        >
-          <p>
-            {fmt(effectiveMissingFiles.size)} selected{" "}
-            {effectiveMissingFiles.size === 1 ? "file is" : "files are"} no longer in this provider&apos;s listing.
-          </p>
-        </Note>
-      )}
 
       {probeNotice && (
         <Note title="Probe batch limit">
@@ -2899,7 +2601,7 @@ function ProviderFilesTab({
       {listingQuery.error && (
         <ReadErrorNote title="Could not load provider files" error={listingQuery.error} inCard={!listingQuery.data} onRetry={() => void listingQuery.refetch()} />
       )}
-      {batchError && !batchOpen && <Note severity="warning">{batchError}</Note>}
+      {batchError && chosen.length === 0 && <Note severity="warning">{batchError}</Note>}
 
       <div className="grid-scroll" ref={grid}>
         <RecordTable label="Provider files" heading="File" selectable>
@@ -2946,18 +2648,68 @@ function ProviderFilesTab({
         )}
       </div>
 
-      <CursorPagination
-        noun="files"
-        always
-        stack={cursorStack}
-        nextCursor={listingQuery.data?.next_cursor}
-        shown={listingQuery.isSuccess ? visibleItems.length : undefined}
-        pages={listingQuery.isSuccess ? Math.ceil(listingQuery.data.total / LISTING_PAGE_LIMIT) : undefined}
-        onChange={(stack) => {
-          patchFiles({ cursorStack: stack });
-          grid.current?.scrollIntoView({ block: "start" });
-        }}
-      />
+      <div className="files-foot">
+        {chosen.length > 0 && (
+          <ProviderFilesBatchPanel
+            chosen={chosen}
+            missingFiles={effectiveMissingFiles}
+            feeds={feeds}
+            bundles={bundles}
+            formatOptions={formatOptions}
+            action={openAction}
+            onAction={(next) => {
+              if (next === "add" || next === "remove") patchFiles({ action: next, batchError: "" });
+              else void applyBatch(next);
+            }}
+            onBack={() => patchFiles({ action: null, batchError: "" })}
+            manualFormats={manualFormats}
+            formatChoices={formatChoices}
+            onFormatChoicesChange={(next) => patchFiles({ formatChoices: next, batchError: "" })}
+            onManualFormatChange={(file, val) => {
+              onFilesStateChange((prev) => {
+                const next = new Map(prev.manualFormats);
+                next.set(file, val);
+                return { ...prev, manualFormats: next, batchError: "" };
+              });
+            }}
+            targetBundle={targetBundle}
+            onTargetBundleChange={(next) => patchFiles({ targetBundle: next })}
+            error={batchError}
+            busy={applyFiles.isPending}
+            writesBlocked={writesBlocked}
+            onRemoveFile={(path) => dropSelected([path])}
+            onRemoveMissing={() => dropSelected(effectiveMissingFiles)}
+            onClear={() =>
+              onFilesStateChange((prev) => {
+                const empty = new Map<string, ProviderFile>();
+                return {
+                  ...prev,
+                  formatChoices: {},
+                  sourceVersion: sourceVersionForNextSelection(prev, empty),
+                  selectedMap: empty,
+                  missingFiles: new Set(),
+                  action: null,
+                  batchError: "",
+                  probeNotice: "",
+                };
+              })
+            }
+            onApply={() => openAction && void applyBatch(openAction)}
+          />
+        )}
+        <CursorPagination
+          noun="files"
+          always
+          stack={cursorStack}
+          nextCursor={listingQuery.data?.next_cursor}
+          shown={listingQuery.isSuccess ? visibleItems.length : undefined}
+          pages={listingQuery.isSuccess ? Math.ceil(listingQuery.data.total / LISTING_PAGE_LIMIT) : undefined}
+          onChange={(stack) => {
+            patchFiles({ cursorStack: stack });
+            grid.current?.scrollIntoView({ block: "start" });
+          }}
+        />
+      </div>
     </div>
   );
 }
@@ -2968,6 +2720,8 @@ interface ProviderSettingsDraft {
   enabled?: boolean;
   trigger?: TriggerDraft;
   detached?: boolean;
+  /** The pattern of the files that become feeds on their own; empty for none. */
+  pattern?: string;
 }
 
 interface ProviderSettingsState {
@@ -2998,6 +2752,20 @@ function asProviderDef(value: unknown, fallback: FeedProviderDef): FeedProviderD
   return fallback;
 }
 
+/** The entries of `files` that match by pattern. The others each name one file. */
+function filePatterns(provider: FeedProviderDef) {
+  return (provider.files ?? []).filter((f) => hasUnescapedStar(f.match));
+}
+
+/** Puts `pattern` in place of the provider's one pattern, which keeps what it sets for new feeds. */
+function withFilePattern(provider: FeedProviderDef, pattern: string): FeedProviderDef["files"] {
+  const files = provider.files ?? [];
+  const saved = filePatterns(provider)[0];
+  if (!pattern) return files.filter((f) => f !== saved);
+  if (saved) return files.map((f) => (f === saved ? { ...f, match: pattern } : f));
+  return [...files, { match: pattern }];
+}
+
 function isProviderDraftDirty(
   provider: FeedProviderDef,
   draft: ProviderSettingsDraft,
@@ -3007,6 +2775,7 @@ function isProviderDraftDirty(
     Boolean(draft.detached) ||
     (draft.name !== undefined && draft.name.trim() !== (provider.name ?? "").trim()) ||
     (draft.enabled !== undefined && draft.enabled !== (provider.enabled !== false)) ||
+    (draft.pattern !== undefined && draft.pattern.trim() !== (filePatterns(provider)[0]?.match ?? "")) ||
     isTriggerDraftDirty(provider.trigger, draft.trigger, triggerInherited) ||
     isSourceDraftDirty(draft.source)
   );
@@ -3107,6 +2876,7 @@ function buildProviderSaveBody(opts: {
   const mine = applySource(saveTarget, sourceForApply);
   if (draft.name !== undefined) mine.name = draft.name.trim();
   if (draft.enabled !== undefined) mine.enabled = draft.enabled;
+  if (draft.pattern !== undefined) mine.files = withFilePattern(activeProvider, draft.pattern.trim());
   if (draft.trigger?.resetToDefault && !draft.detached) {
     delete mine.trigger;
   } else if (triggerDirty && !(draft.detached && draft.trigger?.resetToDefault)) {
@@ -3115,8 +2885,137 @@ function buildProviderSaveBody(opts: {
   return mine;
 }
 
+function AutomaticFeedsSection({
+  provider,
+  listsFiles,
+  pattern,
+  error,
+  onChange,
+}: Readonly<{
+  provider: FeedProviderDef;
+  /** Undefined until the provider’s status is known. */
+  listsFiles: boolean | undefined;
+  pattern: string | undefined;
+  error: string | undefined;
+  onChange: (next: string) => void;
+}>) {
+  const saved = filePatterns(provider);
+  const only = saved[0];
+  const template = only && describeFileTemplate(only);
+  const value = pattern ?? only?.match ?? "";
+  return (
+    <Section title="Add feeds automatically">
+      {listsFiles === false && (
+        <Note severity="warning">
+          <p>This provider now serves a single file, so nothing is added. Clear the pattern to remove it.</p>
+        </Note>
+      )}
+      {saved.length > 1 ? (
+        <>
+          <p>Files that match one of these patterns become feeds, now and when new files appear.</p>
+          <ul>
+            {saved.map((entry) => {
+              const sets = describeFileTemplate(entry);
+              return (
+                <li key={entry.match}>
+                  <code>{escapeControl(entry.match)}</code>
+                  {sets ? ` — ${sets}` : ""}
+                </li>
+              );
+            })}
+          </ul>
+        </>
+      ) : (
+        <>
+          <Field
+            label="Files to add"
+            help="Every file whose path matches becomes a feed, now and when new files appear, up to the limit per provider. New feeds are in no bundle, so they block nothing until you add them to one. * matches within a folder and ** across folders. Changing the pattern keeps the feeds you have."
+            error={error}
+          >
+            <SettingInput
+              aria-label="Files to add"
+              value={value}
+              placeholder="None, for example lists/*.txt"
+              onChange={(e) => onChange(e.target.value)}
+            />
+          </Field>
+          {template && value.trim() !== "" && <p className="under">New feeds start with {template}.</p>}
+          {template && value.trim() === "" && (
+            <Note severity="warning" title="Clearing removes saved template">
+              <p>New feeds started with {template}. Your current feeds stay as they are.</p>
+            </Note>
+          )}
+        </>
+      )}
+    </Section>
+  );
+}
+
+/** What a provider never makes feeds of. Each entry goes at once: it is not part of the settings draft. */
+function ProviderExclusions({
+  provider,
+  sourceVersion,
+  disabled,
+  onSourceConflict,
+}: Readonly<{
+  provider: FeedProviderDef & { id: string };
+  sourceVersion: string | undefined;
+  disabled: boolean;
+  onSourceConflict: () => void;
+}>) {
+  const { notify } = useLiveSession();
+  const applyFiles = useApplyProviderFiles();
+  const exclusions = provider.exclude ?? [];
+  if (exclusions.length === 0) return null;
+
+  async function remove(pattern: string) {
+    try {
+      await applyFiles.mutateAsync({
+        id: provider.id,
+        body: { unignore: [pattern], ...(sourceVersion ? { source_version: sourceVersion } : {}) },
+      });
+      notify(`Removed exclusion ${pattern}`);
+    } catch (e) {
+      if (isSourceChangedError(e)) onSourceConflict();
+    }
+  }
+
+  const removing = applyFiles.isPending ? applyFiles.variables.body.unignore?.[0] : undefined;
+  return (
+    <Section title="Ignored files">
+      {applyFiles.error && !isSourceChangedError(applyFiles.error) && (
+        <Note severity="warning">{mapWriteError(applyFiles.error).message}</Note>
+      )}
+      <div className="check-history">
+        <ol>
+          {exclusions.map((pattern) => (
+            <li key={pattern}>
+              <div className="row">
+                <span>
+                  <code>{escapeControl(pattern)}</code>{" "}
+                  <State tone="gray">{hasUnescapedStar(pattern) ? "Pattern" : "Path"}</State>
+                </span>
+                <button
+                  type="button"
+                  className="text-link"
+                  aria-label={`Remove exclusion ${pattern}`}
+                  disabled={disabled || applyFiles.isPending}
+                  onClick={() => void remove(pattern)}
+                >
+                  {removing === pattern ? "Removing…" : "Remove"}
+                </button>
+              </div>
+            </li>
+          ))}
+        </ol>
+      </div>
+    </Section>
+  );
+}
+
 function ProviderSettingsForm({
   provider,
+  listsFiles,
   resolved,
   settingsState,
   onSettingsStateChange,
@@ -3124,6 +3023,7 @@ function ProviderSettingsForm({
   onSourceEdited,
 }: Readonly<{
   provider: FeedProviderDef & { id: string };
+  listsFiles: boolean | undefined;
   resolved: ResolvedView;
   settingsState: ProviderSettingsState;
   onSettingsStateChange: Dispatch<SetStateAction<ProviderSettingsState>>;
@@ -3252,6 +3152,9 @@ function ProviderSettingsForm({
         proxiesConfirmed,
       }),
       ...(triggerDirty ? validateTriggerDraft(activeProvider.trigger, draft.trigger) : {}),
+      ...(draft.pattern?.trim() && !hasUnescapedStar(draft.pattern)
+        ? { files: "Use * for the part that varies, for example lists/*.txt. To add one file, select it under Files." }
+        : {}),
     };
     if (Object.keys(validationErrors).length > 0) {
       patchSettings({
@@ -3280,6 +3183,7 @@ function ProviderSettingsForm({
         compose: () => composeProviderSettingsSave(provider.id, base, mine, reviewed),
       });
       if (sourceEdited) onSourceEdited(sourceConfigChanged);
+      if (draft.pattern !== undefined) invalidateProviders(qc);
       resetForm();
       notify("Provider saved");
     } catch (e) {
@@ -3355,6 +3259,15 @@ function ProviderSettingsForm({
             canResetToPreset={canResetTriggerToPreset}
           />
         </Section>
+        {(listsFiles || filePatterns(activeProvider).length > 0) && (
+          <AutomaticFeedsSection
+            provider={activeProvider}
+            listsFiles={listsFiles}
+            pattern={draft.pattern}
+            error={Object.entries(serverErrors).find(([field]) => field.startsWith("files"))?.[1]}
+            onChange={(pattern) => updateDraft((d) => ({ ...d, pattern }))}
+          />
+        )}
       </InlineEdit>
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </>
@@ -3363,17 +3276,21 @@ function ProviderSettingsForm({
 
 function ProviderSettingsTab({
   provider,
+  status,
   settingsState,
   onSettingsStateChange,
   onClearDrafts,
   onSourceEdited,
+  onSourceConflict,
   go,
 }: Readonly<{
   provider: FeedProviderDef & { id: string };
+  status: ProviderStatus | undefined;
   settingsState: ProviderSettingsState;
   onSettingsStateChange: Dispatch<SetStateAction<ProviderSettingsState>>;
   onClearDrafts: () => void;
   onSourceEdited: (sourceConfigChanged: boolean) => void;
+  onSourceConflict: () => void;
   go: Go;
 }>) {
   const { notify } = useLiveSession();
@@ -3406,6 +3323,7 @@ function ProviderSettingsTab({
       {resolvedQuery.data && (
         <ProviderSettingsForm
           provider={provider}
+          listsFiles={status?.lists_files}
           resolved={resolvedQuery.data}
           settingsState={settingsState}
           onSettingsStateChange={onSettingsStateChange}
@@ -3413,6 +3331,13 @@ function ProviderSettingsTab({
           onSourceEdited={onSourceEdited}
         />
       )}
+
+      <ProviderExclusions
+        provider={provider}
+        sourceVersion={status?.source_version}
+        disabled={settingsState.editSnapshot !== null}
+        onSourceConflict={onSourceConflict}
+      />
 
       <LiveDeleteSection
         noun="provider"
@@ -3474,10 +3399,6 @@ export function LiveProviderInspector({
     [mod],
   );
   const settingsDirty = settingsState.editSnapshot !== null;
-  const savedGlobs = (provider?.files ?? []).filter((f) => hasUnescapedStar(f.match));
-  const savedSingleGlob = savedGlobs.length === 1 ? (savedGlobs[0]?.match ?? "") : "";
-  const patternDirty =
-    filesState.patternDraft !== null && filesState.patternDraft.trim() !== savedSingleGlob;
   // A preview reads a file with the options its files entry sets. A selected file that the page no
   // longer lists keeps the one it was selected with: an edit of the entries ends it.
   const entries = provider && JSON.stringify([provider.files, provider.exclude]);
@@ -3495,7 +3416,6 @@ export function LiveProviderInspector({
     pendingReviewIds.has(id),
   ).length;
   const filesDirty =
-    patternDirty ||
     filesState.selectedMap.size > 0 ||
     activeReviewSelectedCount > 0;
 
@@ -3508,7 +3428,7 @@ export function LiveProviderInspector({
   if (statusSourceVersion && filesState.sourceVersion === null) {
     setFilesState({ ...filesState, sourceVersion: statusSourceVersion });
   } else if (statusSourceVersion && filesState.sourceVersion !== statusSourceVersion) {
-    const hadDrafts = hasSourceBoundFilesDrafts(filesState, savedSingleGlob);
+    const hadDrafts = hasSourceBoundFilesDrafts(filesState);
     setFilesState(
       initialProviderFilesState(
         statusSourceVersion,
@@ -3634,6 +3554,7 @@ export function LiveProviderInspector({
           <ProviderSettingsTab
             key={provider.id}
             provider={provider}
+            status={statusQuery.data}
             settingsState={settingsState}
             onSettingsStateChange={setSettingsState}
             onClearDrafts={() => {
@@ -3641,6 +3562,7 @@ export function LiveProviderInspector({
               setFilesState(initialProviderFilesState());
             }}
             onSourceEdited={handleSourceEdited}
+            onSourceConflict={handleSourceConflict}
             go={go}
           />
         ),

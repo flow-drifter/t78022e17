@@ -105,10 +105,10 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     const customBox = await screen.findByRole("checkbox", { name: "Select lists/custom.txt" });
     fireEvent.click(customBox);
     fireEvent.click(screen.getByRole("checkbox", { name: "Select lists/new.txt" }));
-    fireEvent.click(screen.getByRole("button", { name: /2 selected/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Add as feeds" }));
     expect(screen.queryByRole("combobox", { name: "Format for lists/custom.txt" })).toBeNull();
     await choose("Target bundle", "Main block");
-    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add 2 feeds" }));
 
     await waitFor(() => {
       const apply = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/gh/files/apply");
@@ -171,7 +171,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     const queryClient = makeQueryClient({ retry: false });
     render(<LiveApp queryClient={queryClient} />);
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select rules.txt" }));
-    fireEvent.click(screen.getByRole("button", { name: /1 selected/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Add as feed" }));
 
     listed = [makeFile({ file: "other.txt" })];
     await act(() => queryClient.invalidateQueries());
@@ -181,7 +181,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     saved = { ...provider, files: [{ match: "*.rules" }] };
     await act(() => queryClient.invalidateQueries());
     await waitFor(() => expect(screen.queryByRole("region", { name: "Preview of rules.txt" })).toBeNull());
-    expect(screen.getByRole("button", { name: /1 selected/ })).toBeVisible();
+    expect(screen.getByText("1 selected")).toBeVisible();
   });
 
   it("previews what new feeds read and sends only the format options that were chosen", async () => {
@@ -231,7 +231,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     window.history.replaceState(null, "", "/providers/gh/files");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
     for (const f of files) fireEvent.click(await screen.findByRole("checkbox", { name: `Select ${f.file}` }));
-    fireEvent.click(screen.getByRole("button", { name: /3 selected/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Add as feeds" }));
 
     const mixed = screen.getByRole("region", { name: "Preview of mixed.txt" });
     expect(mixed).toHaveTextContent("gihub.com matches, www.gihub.com does not");
@@ -252,14 +252,14 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     await choose("Lines with only an address in new feeds", "Block the address");
     expect(mixed).toHaveTextContent("2 blocked");
     // What was chosen for these files is not for the next ones.
-    fireEvent.click(screen.getByRole("button", { name: "Clear selection" }));
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
     for (const f of files) fireEvent.click(screen.getByRole("checkbox", { name: `Select ${f.file}` }));
-    fireEvent.click(screen.getByRole("button", { name: /3 selected/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Add as feeds" }));
     expect(screen.getByRole("region", { name: "Preview of mixed.txt" })).toHaveTextContent("2 ignored");
     await choose("Domain matching for new feeds", "The name and its subdomains");
     await choose("Lines with only an address in new feeds", "Block the address");
     await choose("Lines with only an address in new feeds", "As suggested for each file");
-    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add 3 feeds" }));
     await waitFor(() => {
       const apply = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/gh/files/apply");
       expect(apply?.body).toEqual({
@@ -304,7 +304,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
     for (const f of files) fireEvent.click(await screen.findByRole("checkbox", { name: `Select ${f.file}` }));
     expect(screen.getByText("Not supported: it is a dnsmasq configuration")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /3 selected/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Add as feeds" }));
     const parts = screen.getByRole("region", { name: "Preview of parts.txt" });
     expect(parts).toHaveTextContent("Their rules are missing: part-1.txt, part-2.txt…");
     expect(parts).not.toHaveTextContent("blocks nothing in DNS");
@@ -313,7 +313,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     expect(zones).not.toHaveTextContent("includes files");
   });
 
-  it("distinguishes excluded files, removes effective exclusions, blocks ignoring active feeds, requires confirmation to remove feeds, and guards templated/multiple globs (#1280)", async () => {
+  it("distinguishes excluded files, offers only what fits the ticked files, and edits the one pattern in Settings (#1280)", async () => {
     let provider: FeedProviderDef = {
       id: "ex",
       name: "Exclusions Provider",
@@ -373,23 +373,32 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
         method: "POST",
         path: "/feed-providers/ex/files/apply",
         body: (c: Call) => {
-          const req = c.body as { unignore?: string[]; inclusion_pattern?: string };
+          const req = c.body as { unignore?: string[] };
           if (req.unignore) {
             provider = {
               ...provider,
               exclude: (provider.exclude ?? []).filter((x) => !req.unignore?.includes(x)),
             };
           }
-          if (req.inclusion_pattern !== undefined) {
-            const pat = req.inclusion_pattern.trim();
-            provider = {
-              ...provider,
-              files: pat ? [{ match: pat, feed: { format: "adblock", category: "security" } }] : [],
-            };
-          }
           return { added: [], removed: [], ignored: [], unignored: req.unignore ?? [], bundles_updated: [], outcome: { revision: 2, warnings: [], effects: [] } };
         },
       },
+      {
+        method: "PUT",
+        path: "/feed-providers/ex",
+        body: (c: Call) => {
+          provider = c.body as FeedProviderDef;
+          return { id: "ex", entity: provider, warnings: [] };
+        },
+      },
+      {
+        path: "/feed-providers/ex/resolved",
+        body: () => ({ stored: provider, inherited: {}, effective: provider, provenance: {}, revision: JSON.stringify(provider.files) }),
+      },
+      { path: "/sqs-queues", body: { items: [] } },
+      { path: "/secrets", body: { items: [] } },
+      { path: "/proxies", body: { items: [] } },
+      { path: "/trust-stores", body: { items: [] } },
       { path: "/feeds", body: { items: feeds } },
       { path: "/bundles", body: { items: bundles } },
     ]);
@@ -408,8 +417,9 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     expect(within(globRow).getByText("Excluded")).toBeVisible();
     expect(within(globRow).getByText(/Excluded by lists\/\*\.bak/)).toBeVisible();
 
-    // 2. Effective exclusions section exposes patterns and removes glob exclusion.
-    fireEvent.click(screen.getByRole("button", { name: "Remove exclusion lists/*.bak" }));
+    // 2. Settings lists what is ignored; a pattern goes there.
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Remove exclusion lists/*.bak" }));
     await waitFor(() => {
       const call = api.calls.find(
         (c) =>
@@ -420,32 +430,31 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       expect(call).toBeDefined();
     });
 
-    // 3a. Choosing Ignore on an available file and then adding an active feed keeps Ignore
-    //     selected with a warning and disables Apply instead of silently switching to Add.
-    fireEvent.click(screen.getByRole("checkbox", { name: "Select lists/open.txt" }));
-    fireEvent.click(screen.getByRole("button", { name: /1 selected/ }));
-    await choose("File action", "Ignore files");
+    // 3. Only what fits the ticked files is offered: an active feed is never ignored.
+    fireEvent.click(screen.getByRole("tab", { name: "Files" }));
+    const actions = () =>
+      within(screen.getByRole("group", { name: "Selected files" }))
+        .getAllByRole("button")
+        .map((b) => b.textContent);
+    fireEvent.click(await screen.findByRole("checkbox", { name: "Select lists/open.txt" }));
+    expect(actions()).toEqual(["Clear", "Ignore", "Add as feed"]);
     fireEvent.click(screen.getByRole("checkbox", { name: "Select lists/active.txt" }));
-    expect(screen.getByRole("combobox", { name: "File action" })).toHaveTextContent("Ignore files");
-    expect(screen.getByText(/Active feeds cannot be ignored/)).toBeVisible();
-    expect(screen.getByRole("button", { name: "Apply selection" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "Clear selection" }));
+    expect(actions()).toEqual(["Clear", "Add as feeds"]);
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
+    expect(screen.queryByRole("group", { name: "Selected files" })).toBeNull();
+    fireEvent.click(screen.getByRole("checkbox", { name: "Select lists/ignored.txt" }));
+    expect(actions()).toEqual(["Clear", "Stop ignoring", "Add as feed"]);
+    fireEvent.click(screen.getByRole("button", { name: "Clear" }));
 
-    // 3b. Active feed selection does not offer Ignore and requires explicit confirmation to remove.
+    // A feed is removed after a warning that names its bundles. Adding one to a bundle needs the bundle.
     fireEvent.click(screen.getByRole("checkbox", { name: "Select lists/active.txt" }));
-    fireEvent.click(screen.getByRole("button", { name: /1 selected/ }));
-    fireEvent.click(screen.getByRole("combobox", { name: "File action" }));
-    expect(screen.queryByRole("option", { name: "Ignore files" })).toBeNull();
-    const removeOpt = await screen.findByRole("option", { name: "Remove existing feeds" });
-    fireEvent.pointerDown(removeOpt);
-    fireEvent.mouseUp(removeOpt);
-    fireEvent.click(removeOpt);
-
+    expect(actions()).toEqual(["Clear", "Remove feed", "Add to bundle"]);
+    fireEvent.click(screen.getByRole("button", { name: "Add to bundle" }));
+    expect(screen.getByRole("button", { name: "Add to bundle" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove feed" }));
     const removeBtn = screen.getByRole("button", { name: "Remove 1 feed" });
-    expect(removeBtn).toBeDisabled();
     expect(screen.getByText(/Affected bundles: Main block/)).toBeVisible();
-    fireEvent.click(screen.getByRole("checkbox", { name: "Confirm removing 1 active feed" }));
-    expect(removeBtn).toBeEnabled();
     fireEvent.click(removeBtn);
 
     await waitFor(() => {
@@ -458,24 +467,26 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
       expect(call).toBeDefined();
     });
 
-    // 4. Single templated glob displays template preservation notice and warns when clearing.
-    expect(screen.getByText(/Saved template preserved on rename: format: Adblock, category: security/)).toBeVisible();
-    const patInput = screen.getByLabelText("Inclusion pattern");
-    fireEvent.change(patInput, { target: { value: "" } });
+    // 4. The one pattern is a setting of the provider, and keeps what it sets for new feeds.
+    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    expect(await screen.findByText(/New feeds start with format: Adblock, category: security/)).toBeVisible();
+    const patInput = screen.getByLabelText("Files to add");
+    const puts = () => api.calls.filter((c) => c.method === "PUT").map((c) => (c.body as FeedProviderDef).files);
+    fireEvent.change(patInput, { target: { value: "lists/one.txt" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect((await screen.findAllByText(/Use \* for the part that varies/)).length).toBeGreaterThan(0);
+    expect(puts()).toEqual([]);
+    fireEvent.change(patInput, { target: { value: "rules/*.txt" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(puts()).toEqual([[{ match: "rules/*.txt", feed: { format: "adblock", category: "security" } }]]));
+    await waitFor(() => expect(screen.getByLabelText("Files to add")).toHaveValue("rules/*.txt"));
+    fireEvent.change(screen.getByLabelText("Files to add"), { target: { value: "" } });
     expect(screen.getByText(/Clearing removes saved template/)).toBeVisible();
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    await waitFor(() => {
-      const clearCall = api.calls.find(
-        (c) =>
-          c.method === "POST" &&
-          c.path === "/feed-providers/ex/files/apply" &&
-          JSON.stringify(c.body) === JSON.stringify({ inclusion_pattern: "", source_version: "1" }),
-      );
-      expect(clearCall).toBeDefined();
-    });
+    await waitFor(() => expect(puts().at(-1)).toEqual([]));
     first.unmount();
 
-    // 5. Multiple templated inclusion patterns disable single-pattern editing to prevent destructive overwrites.
+    // 5. Several patterns are listed, not edited: one field can’t stand for them.
     provider = {
       ...provider,
       files: [
@@ -483,10 +494,10 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
         { match: "rules/*.rules", feed: { format: "suricata" } },
       ],
     };
-    window.history.replaceState(null, "", "/providers/ex/files");
+    window.history.replaceState(null, "", "/providers/ex/settings");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
-    expect(await screen.findByText("Multiple inclusion patterns configured")).toBeVisible();
-    expect(screen.queryByLabelText("Inclusion pattern")).toBeNull();
+    expect(await screen.findByText(/match one of these patterns/)).toBeVisible();
+    expect(screen.queryByLabelText("Files to add")).toBeNull();
     expect(screen.getByText(/lists\/\*\.txt/)).toBeVisible();
     expect(screen.getByText(/rules\/\*\.rules/)).toBeVisible();
   });
@@ -582,10 +593,8 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     window.history.replaceState(null, "", "/providers/src/files");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
 
-    // 1. Select Source 1 file and choose Ignore files, then switch URL in Settings and save.
+    // 1. Select a Source 1 file, then switch URL in Settings and save.
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select only-s1.txt" }));
-    fireEvent.click(screen.getByRole("button", { name: /1 selected/ }));
-    await choose("File action", "Ignore files");
 
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     fireEvent.change(await screen.findByLabelText("Download URL"), {
@@ -597,22 +606,20 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     // Returning to Files must show Source 2's refreshed listing with Source 1's selection cleared.
     fireEvent.click(screen.getByRole("tab", { name: "Files" }));
     expect(await screen.findByText("only-s2.txt")).toBeVisible();
-    expect(screen.queryByRole("button", { name: /selected/ })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Selected files" })).toBeNull();
 
     // 2. Select identical path `common.txt` under source_version "2", then another session changes source to "3".
     fireEvent.click(screen.getByRole("checkbox", { name: "Select common.txt" }));
-    fireEvent.click(screen.getByRole("button", { name: /1 selected/ }));
-    await choose("File action", "Ignore files");
 
     sourceVersion = "3";
     provider = { ...provider, config: { url: "https://lists.example/s3.tar", archive: "tar" } };
 
-    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+    fireEvent.click(screen.getByRole("button", { name: "Ignore" }));
 
     // Core rejects stale source_version with 409 source_changed; UI clears stale selection and refreshes listing.
     expect(await screen.findByText(/provider's source changed/i)).toBeVisible();
     await waitFor(() => {
-      expect(screen.queryByRole("button", { name: /selected/ })).toBeNull();
+      expect(screen.queryByRole("group", { name: "Selected files" })).toBeNull();
     });
     expect(provider.exclude).toEqual([]);
     const firstApply = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/src/files/apply");
@@ -710,7 +717,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     // Select both files and set manual formats.
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select dir/keep.txt" }));
     fireEvent.click(screen.getByRole("checkbox", { name: "Select dir/vanish.txt" }));
-    fireEvent.click(screen.getByRole("button", { name: /2 selected/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Add as feeds" }));
     await choose("Format for dir/keep.txt", "Adblock");
     await choose("Format for dir/vanish.txt", "Hosts");
 
@@ -731,12 +738,12 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
 
     // Vanished file is flagged and individually removable without discarding dir/keep.txt's manual format.
     expect(await screen.findByText("Not in listing")).toBeVisible();
-    fireEvent.click(screen.getByRole("button", { name: "Remove dir/vanish.txt from selection" }));
+    fireEvent.click(screen.getByRole("button", { name: "Unselect dir/vanish.txt" }));
 
-    expect(screen.getByRole("button", { name: /1 selected/ })).toBeVisible();
+    expect(screen.getByText("1 selected")).toBeVisible();
     expect(screen.getByRole("combobox", { name: "Format for dir/keep.txt" })).toHaveTextContent("Adblock");
 
-    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add 1 feed" }));
     await waitFor(() => {
       const apply = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/ghost/files/apply");
       expect(apply?.body).toEqual({
@@ -807,31 +814,31 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     fireEvent.click(screen.getByRole("button", { name: "Previous files page" }));
     await screen.findByRole("checkbox", { name: "Select p1/keep.txt" });
 
-    // Open batch drawer and choose manual formats; p2/vanish.txt is off-page so must NOT be falsely flagged yet.
-    fireEvent.click(screen.getByRole("button", { name: /2 selected/ }));
+    // Open Add and choose manual formats; p2/vanish.txt is off-page so must NOT be falsely flagged yet.
+    fireEvent.click(screen.getByRole("button", { name: "Add as feeds" }));
     expect(screen.queryByText("Not in listing")).toBeNull();
     await choose("Format for p1/keep.txt", "Adblock");
     await choose("Format for p2/vanish.txt", "Hosts");
 
     // p2/vanish.txt disappears upstream; applying from page 1 hits 422 unknown_file.
     page2Removed = true;
-    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add 2 feeds" }));
 
     expect(await screen.findByText("Not in listing")).toBeVisible();
-    expect(screen.getByRole("button", { name: "Apply selection" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add 2 feeds" })).toBeDisabled();
 
-    // If only vanished files remain selected, Probe formats stays disabled instead of probing the whole page.
+    // With only vanished files selected there is nothing to probe, not the whole page.
     fireEvent.click(screen.getByRole("checkbox", { name: "Select p1/keep.txt" }));
-    expect(screen.getByRole("button", { name: "Probe formats" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: "Probe formats" })).toBeNull();
     fireEvent.click(screen.getByRole("checkbox", { name: "Select p1/keep.txt" }));
 
     // Remove unavailable preserves p1/keep.txt and its Adblock manual format.
     fireEvent.click(screen.getByRole("button", { name: /Remove unavailable \(1\)/ }));
-    expect(screen.getByRole("button", { name: /1 selected/ })).toBeVisible();
+    expect(screen.getByText("1 selected")).toBeVisible();
     expect(screen.getByRole("combobox", { name: "Format for p1/keep.txt" })).toHaveTextContent("Adblock");
-    expect(screen.getByRole("button", { name: "Apply selection" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Add 1 feed" })).toBeEnabled();
 
-    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add 1 feed" }));
     await waitFor(() => {
       const applyCalls = api.calls.filter((c) => c.method === "POST" && c.path === "/feed-providers/paged/files/apply");
       expect(applyCalls).toHaveLength(2);
@@ -887,9 +894,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     render(<LiveApp queryClient={qc} />);
 
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select v1.txt" }));
-    fireEvent.click(screen.getByRole("button", { name: /1 selected/ }));
-    await choose("File action", "Ignore files");
-    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+    fireEvent.click(screen.getByRole("button", { name: "Ignore" }));
 
     await waitFor(() => {
       const applyCalls = api.calls.filter((c) => c.method === "POST" && c.path === "/feed-providers/rebind/files/apply");
@@ -901,9 +906,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     sourceVersion = "2";
     await qc.invalidateQueries({ queryKey: ["feed-providers", "rebind", "listing"] });
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select v2.txt" }));
-    fireEvent.click(screen.getByRole("button", { name: /1 selected/ }));
-    await choose("File action", "Ignore files");
-    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+    fireEvent.click(screen.getByRole("button", { name: "Ignore" }));
 
     await waitFor(() => {
       const applyCalls = api.calls.filter((c) => c.method === "POST" && c.path === "/feed-providers/rebind/files/apply");
@@ -957,8 +960,8 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
 
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select first.txt" }));
-    fireEvent.click(screen.getByRole("button", { name: /1 selected/ }));
-    fireEvent.click(screen.getByRole("button", { name: "Apply selection" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add as feed" }));
+    fireEvent.click(screen.getByRole("button", { name: "Add 1 feed" }));
     await waitFor(() => expect(applyCalls()).toHaveLength(1));
 
     fireEvent.click(screen.getByRole("checkbox", { name: "Select second.txt" }));
@@ -967,7 +970,7 @@ describe("Provider Files formats, templates, probe limit, and exclusions (#1279,
 
     await waitFor(() => expect(screen.getByRole("checkbox", { name: "Select first.txt" })).not.toBeChecked());
     expect(screen.getByRole("checkbox", { name: "Select second.txt" })).toBeChecked();
-    const apply = await screen.findByRole("button", { name: "Apply selection" });
+    const apply = await screen.findByRole("button", { name: "Add 1 feed" });
     await waitFor(() => expect(apply).toBeEnabled());
     fireEvent.click(apply);
     await waitFor(() => expect(applyCalls()).toHaveLength(2));
