@@ -1265,7 +1265,7 @@ fn the_stale_window_is_three_refresh_periods_short_or_default() {
         };
         let read = (now - jiff::SignedDuration::from_secs(age_s), 86_400);
         let mut want = BTreeSet::new();
-        snapshot_alert_for_edge(&c, "e1", Some(&read), &[], now, &mut want).map(|s| s.kind)
+        snapshot_alert_for_edge(&c, "e1", Some(&read), &[], now, false, &mut want).map(|s| s.kind)
     };
     let stale = Some("unifi_snapshot_stale".to_owned());
     assert_eq!(raised(60, 179), None);
@@ -1276,4 +1276,28 @@ fn the_stale_window_is_three_refresh_periods_short_or_default() {
     assert_eq!(raised(default, 240), None, "a reboot within the default");
     assert_eq!(raised(default, 899), None);
     assert_eq!(raised(default, 900), stale);
+}
+
+/// Right after a step core's clock may be ahead for a moment: a read that looks old raises nothing then, and
+/// ends nothing.
+#[test]
+fn a_read_that_looks_old_after_a_step_raises_nothing() {
+    let now = Timestamp::now();
+    let c = controller("e1");
+    let read = (now - jiff::SignedDuration::from_hours(240), 86_400);
+    let key = |kind: &str| format!("{kind}:e1");
+    let (expired, stale) = (key("unifi_snapshot_expired"), key("unifi_snapshot_stale"));
+    for (open, stepped, raised, wanted) in [
+        (None, false, true, Some(&expired)),
+        (None, true, false, None),
+        (Some((&stale, true)), true, false, Some(&stale)),
+        (Some((&expired, true)), true, true, Some(&expired)),
+        (Some((&expired, false)), true, false, Some(&expired)),
+    ] {
+        let open: Vec<_> = open.into_iter().map(|(k, o)| (k.clone(), o)).collect();
+        let mut want = BTreeSet::new();
+        let spec = snapshot_alert_for_edge(&c, "e1", Some(&read), &open, now, stepped, &mut want);
+        assert_eq!(spec.is_some(), raised, "{open:?} {stepped}");
+        assert_eq!(want.iter().next(), wanted, "{open:?} {stepped}");
+    }
 }

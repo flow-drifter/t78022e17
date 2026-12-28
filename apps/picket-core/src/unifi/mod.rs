@@ -973,6 +973,7 @@ fn snapshot_alert_for_edge(
     raw_time: Option<&(Timestamp, u64)>,
     open: &[(String, bool)],
     now: Timestamp,
+    just_stepped: bool,
     want: &mut BTreeSet<String>,
 ) -> Option<crate::alerts::RaiseSpec> {
     use crate::alerts::{RaiseSpec, Severity};
@@ -981,13 +982,14 @@ fn snapshot_alert_for_edge(
     // complete read before alerting `unifi_snapshot_expired`, without auto-resolving an alert
     // that is already open (e.g. when editing a failing controller), or settling one resolved by
     // hand.
-    if raw_time.is_none() && in_initial_snapshot_grace(c, now) {
+    let is_open = |key: &str| open.iter().any(|(k, _)| k == key);
+    let keep_open = |want: &mut BTreeSet<String>| {
         for kind in ["unifi_snapshot_expired", "unifi_snapshot_stale"] {
-            let key = format!("{kind}:{edge}");
-            if open.iter().any(|(k, _)| *k == key) {
-                want.insert(key);
-            }
+            want.extend(Some(format!("{kind}:{edge}")).filter(|key| is_open(key)));
         }
+    };
+    if raw_time.is_none() && in_initial_snapshot_grace(c, now) {
+        keep_open(want);
         return None;
     }
     // A snapshot dated ahead of core can't be aged: expired alike.
@@ -1014,6 +1016,12 @@ fn snapshot_alert_for_edge(
         return None;
     };
     let key = format!("{kind}:{edge}");
+    // Core's clock may be ahead for a moment, and every read look old. An edge that does refuse DNS
+    // says so itself. One resolved by hand isn't open.
+    if just_stepped && !open.iter().any(|(k, open)| *open && *k == key) {
+        keep_open(want);
+        return None;
+    }
     want.insert(key.clone());
     let observed_s = observed.map(|o| crate::util::ts(&o));
     let detail = serde_json::json!({"edge": edge, "observed_at": observed_s, "max_age_s": c.max_age_s});
@@ -1049,13 +1057,14 @@ pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
             let controllers = store::controllers(&tx)?;
             let times = store::site_times(&tx)?;
             let open = store::open_alerts(&tx)?;
-            let now = clock.now();
+            let (now, just_stepped) = (clock.now(), clock.just_stepped());
             let mut ch = Changes::default();
             let mut want: BTreeSet<String> = BTreeSet::new();
             for c in controllers.iter().filter(|c| edge_names.contains_key(&c.edge)) {
                 let edge_name = edge_names.get(&c.edge).map_or(c.edge.as_str(), String::as_str);
+                let time = times.get(&c.edge);
                 if let Some(spec) =
-                    snapshot_alert_for_edge(c, edge_name, times.get(&c.edge), &open, now, &mut want)
+                    snapshot_alert_for_edge(c, edge_name, time, &open, now, just_stepped, &mut want)
                 {
                     alerts.raise_or_refresh_in(&tx, &spec, &mut ch)?;
                 }

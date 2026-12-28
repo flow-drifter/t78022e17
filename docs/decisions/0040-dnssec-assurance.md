@@ -110,6 +110,10 @@ unsigned answer from a validating upstream is Insecure, never a failure; the cro
   records that answer the question by themselves: each alias in turn, then the data or the denial at the end.
   The first that is Bogus without a failed request makes the answer Bogus; one without a verdict ends this. A
   check takes at most twice its requests and time for it, waits for the request rate aside.
+- **Core's clock.** Signatures are checked against it. After it stepped by more than a minute the checks wait
+  until it has gone an hour without a step, for a day at the most (`docs/clocks-and-lan-ca.md`), and one during
+  which it stepped is made again. Whoever can move core's clock gains such a pause; the answers that came in
+  meanwhile are checked afterwards.
 - **Fallback** (class `fallback`: the answer is over 4 KiB or missing). Core asks again and validates
   the fresh answer as of now: it says what the name resolves to now, not what the client got.
 - **An upstream's SERVFAIL isn't checked** (#2826; until then core asked about the name itself, #2588, and

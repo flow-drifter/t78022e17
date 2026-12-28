@@ -17,8 +17,8 @@
 //!   its denial whose signature has just ended, is checked once more, after the first backoff, before it
 //!   counts, unless it was already tried again.
 //!   Items older than the retention window, or over the queue's cap, are dropped and counted.
-//!   Validation and dropping by age wait until the wall clock is synchronised (README §2 Clocks:
-//!   signatures are checked against it).
+//!   Validation and dropping by age wait until the wall clock is synchronised (signatures are checked
+//!   against it), and for an hour after it stepped.
 //! - **Validation** ([`validator`]): hickory's `DnssecDnsHandle` over an adapter that answers the
 //!   logged question from the logged wire and sends every other query from core to a member of
 //!   `dnssec.group` ([`resolver`], #72) with DO=1 and CD=1, through the client the cross-check
@@ -756,8 +756,9 @@ async fn restamp(state: &SharedState) -> anyhow::Result<()> {
 }
 
 /// One turn: drops items past the retention window, then validates the due items. Both wait
-/// until the wall clock is synchronised (README §2 Clocks): signatures are checked against it,
-/// and a drop by age can't be undone.
+/// until the wall clock is synchronised: signatures are checked against it, and a drop by age can't
+/// be undone. Validation also waits while the clock may be wrong after a step
+/// ([`crate::clock::Clock::just_stepped`]), or every signature could look expired.
 pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     let settings = state.settings();
     let _turn = state.dnssec.turn.lock().await;
@@ -767,7 +768,7 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
     }
     restamp(state).await?;
     drop_old(state).await?;
-    if !settings.dnssec.audit.enabled || state.scheduler.light.is_full() {
+    if !settings.dnssec.audit.enabled || state.clock.just_stepped() || state.scheduler.light.is_full() {
         return Ok(0);
     }
     let Some(shared) = state.dnssec.shared(&state.clock) else {
@@ -836,7 +837,8 @@ pub async fn turn(state: &SharedState) -> anyhow::Result<usize> {
                     let mut claim = st.dnssec.claims.claim(it.id, limit).ok()?;
                     claim.start();
                     let v = check(&st, &shared, &it).await;
-                    Some((it, v, claim))
+                    // The clock stepped meanwhile: the item waits for a later turn.
+                    (!st.clock.just_stepped()).then_some((it, v, claim))
                 }
             })
             .buffer_unordered(CONCURRENCY)
@@ -911,8 +913,9 @@ async fn check(state: &AppState, shared: &Shared, it: &Item) -> Verdict {
     let query = validator::question(&qname, qtype);
     match (it.kind, &it.wire, &it.answer_id) {
         (Kind::Answer, Some(wire), Some(id)) => {
-            let t = epoch(it.received_at.as_deref(), state.clock.now());
             let now = u64::try_from(state.clock.now().as_second()).unwrap_or(0);
+            // An edge whose clock was ahead as well dated it ahead.
+            let t = epoch(it.received_at.as_deref(), state.clock.now()).min(now);
             if let Some(v) = state.dnssec.memo.get(id, t, now) {
                 return v;
             }
@@ -1532,11 +1535,17 @@ fn add_chain_evidence_in(
     Ok(())
 }
 
-/// Drops items older than the retention window (core.md §8), counting their records `dropped`
-/// (the counts commit with the drop, README §2 Restarts).
+/// Drops items older than the retention window, counting their records `dropped` (the counts commit with
+/// the drop). What waited while the clock may have been wrong after a step has an hour first to be checked:
+/// if the clock was behind, all of it looks old.
 async fn drop_old(state: &SharedState) -> anyhow::Result<()> {
     let window = state.settings().retention.short_term.as_duration();
     let now = state.clock.now();
+    let resumed = state.clock.held_until();
+    if resumed.is_some_and(|t| now < picket_api::time::saturating_add(t, jiff::SignedDuration::from_hours(1)))
+    {
+        return Ok(());
+    }
     let cutoff = crate::queues::expiry_cutoff(&state.clock, window);
     let moved = state.metrics.outbox.clone();
     let clock = state.clock.clone();
@@ -1585,9 +1594,10 @@ async fn drop_old(state: &SharedState) -> anyhow::Result<()> {
 /// group is reachable: then its own admission counts. An open alert follows the group and the
 /// count, and clears when the queue is empty, unless records may be missing
 /// ([`crate::logs::room::may_miss`]), or answers are validated again. The check waits for a
-/// synchronised clock: the stamps it compares are wall-clock times.
+/// synchronised clock: the stamps it compares are wall-clock times. It waits with the checks after the
+/// clock stepped, and then gives them their time anew.
 pub async fn unavailable_check(state: &SharedState) -> anyhow::Result<()> {
-    if !state.clock.synced() {
+    if !state.clock.synced() || state.clock.just_stepped() {
         return Ok(());
     }
     // Items a wrong clock dated are stamped first: before it was synchronised, or while it ran ahead.
@@ -1664,7 +1674,8 @@ pub async fn unavailable_check(state: &SharedState) -> anyhow::Result<()> {
         // One name alone: not held yet, which doesn't clear an open alert either.
         let stuck = stuck.into_iter().filter_map(parse).min().unwrap_or(now);
         let started = state.edges.core_started_at(&state.clock);
-        stuck.max(started).max(last.unwrap_or(started))
+        let resumed = state.clock.held_until().map_or(started, |t| t.min(now));
+        stuck.max(started).max(last.unwrap_or(started)).max(resumed)
     });
     let waiting = state
         .db
