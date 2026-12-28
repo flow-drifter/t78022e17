@@ -1,10 +1,12 @@
 import type { ReactNode } from "react";
-import { LoaderCircle } from "lucide-react";
 import { CORE_RESOURCE_KEYS, EDGE_RESOURCE_KEYS } from "@/features/status/metrics";
 
 type Layout = "panel" | "dashboard" | "change" | "bars";
 
-/** Use the chart's own responsive rows so the loading message never adds a row. */
+/** Heights of the shapes that stand for a chart's bars, in percent. */
+const BARS = [38, 52, 46, 64, 58, 72, 49, 60, 81, 67, 54, 43, 57, 70, 62, 76, 59, 48, 66, 53, 74, 61, 45, 56];
+
+/** A chart's shape while its readings load. Its message is for screen readers. */
 export function ChartLoading({ message, layout = "panel" }: Readonly<{ message: string; layout?: Layout }>) {
   const figures = layout !== "bars" && (
     <fieldset className={`decision-figures figures ${layout}-figures`} disabled aria-hidden="true">
@@ -19,7 +21,10 @@ export function ChartLoading({ message, layout = "panel" }: Readonly<{ message: 
   const plot = (
     <>
       <div className="bars">
-        <output className="chart-loading"><LoaderCircle size={15} />{message}</output>
+        <output className="chart-loading">
+          <span className="sr">{message}</span>
+          {BARS.map((height, bar) => <i key={bar} style={{ height: `${height}%` }} aria-hidden="true" />)}
+        </output>
       </div>
       <div className="ticks" aria-hidden="true">
         <span className="placeholder">&nbsp;</span>

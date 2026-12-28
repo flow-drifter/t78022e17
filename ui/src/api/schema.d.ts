@@ -1036,10 +1036,16 @@ export type BindingBody = {
 };
 
 /**
- * Binding changes, deletions first: `POST unifi/preview` tries them, `POST unifi/bindings` saves
- * them.
+ * Changes to the bindings of one network on one edge, deletions first.
  */
 export type BindingChanges = {
+    /**
+     * The network's bindings the changes started from: the id of each, with its profile. A save is
+     * refused with `intent_changed` when others are stored by now.
+     */
+    base: {
+        [key: string]: string;
+    };
     /**
      * Ids of bindings to remove.
      */
@@ -3204,33 +3210,6 @@ export type EdgeFirewall = {
      * How long an answer waits for the firewall to let its addresses through, in ms (0–2000).
      */
     ack_wait_ms?: number;
-};
-
-/**
- * One edge's part of a preview.
- */
-export type EdgePreview = {
-    after?: string | null;
-    /**
-     * The assignment issued now, and the one the change would issue.
-     */
-    before?: string | null;
-    changes: Array<PreviewChange>;
-    edge: string;
-    /**
-     * The read behind the affected device list (empty without one).
-     */
-    read_id: string;
-    /**
-     * What this preview was worked out from: the edge, its controller generation and read, and
-     * all of its bindings. Send it as `token` to save these changes; the save is refused
-     * (`409 snapshot_changed`) if any of them changed meanwhile.
-     */
-    token: string;
-    /**
-     * More than 500 changes: the rest are left out.
-     */
-    truncated: boolean;
 };
 
 /**
@@ -8237,23 +8216,6 @@ export type PreviewBody = {
     sample_answer?: Array<SampleRecord> | null;
 };
 
-/**
- * What a network, client or device would get differently.
- */
-export type PreviewChange = {
-    after: PreviewOutcome2;
-    before: PreviewOutcome2;
-    /**
-     * The network's id, or the client's or device's MAC.
-     */
-    id: string;
-    /**
-     * `network`, `client` or `device`.
-     */
-    kind: string;
-    name?: string | null;
-};
-
 export type PreviewConfirmation = 'confirmed' | 'unconfirmed';
 
 export type PreviewKind = 'serving' | 'proposed' | 'historical_bundle';
@@ -8268,11 +8230,6 @@ export type PreviewMatch = {
 };
 
 export type PreviewOutcome = 'answer' | 'block_response' | 'servfail' | 'refused' | 'unknown';
-
-export type PreviewOutcome2 = {
-    named: NamedView;
-    ordinary: OrdinaryView;
-};
 
 /**
  * A historical bundle head replaces that bundle in the serving configuration. The profile and
@@ -8399,17 +8356,6 @@ export type PreviewSource = {
 };
 
 export type PreviewStage = 'query' | 'cname' | 'answer_ip' | 'provider_scope';
-
-export type PreviewView = {
-    /**
-     * The bindings as they would be (`state` included).
-     */
-    bindings: Array<BindingView>;
-    /**
-     * Each edge whose bindings would change.
-     */
-    edges: Array<EdgePreview>;
-};
 
 /**
  * What a failed build leaves of the bundle's earlier builds (`bundle_build_failed`'s
@@ -21425,12 +21371,7 @@ export type SaveUnifiBindingsData = {
         'X-Picket-Dataset'?: string;
     };
     path?: never;
-    query: {
-        /**
-         * The edge's `token` from the preview (`EdgePreview.token`).
-         */
-        token: string;
-    };
+    query?: never;
     url: '/api/ui/v1/unifi/bindings';
 };
 
@@ -21440,11 +21381,11 @@ export type SaveUnifiBindingsErrors = {
      */
     401: Error;
     /**
-     * `no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `too_many_networks` (an edge redirects at most 64, each with a profile of its own), `controller_changed` (a binding names another controller), `snapshot_changed` (the edge's controller, snapshot or bindings are no longer those `token` names: preview again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `too_many_networks` (an edge redirects at most 64, each with a profile of its own), `controller_changed` (a binding names another controller), `intent_changed` (the network's bindings aren't `base` any more: read them again), `snapshot_changed` (the edge's controller, snapshot or another network's bindings changed during the save: send it again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**
-     * `invalid`: an unknown edge, profile or binding id, an `id` of another network's binding or given twice, or changes of no edge, of several or of another edge than the token names. Nothing changed.
+     * `invalid`: an unknown edge, profile or binding id, an `id` of another network's binding or given twice, or changes of no network or of several. Nothing changed.
      */
     422: Error;
     /**
@@ -21876,54 +21817,6 @@ export type ListUnifiNetworksResponses = {
 };
 
 export type ListUnifiNetworksResponse = ListUnifiNetworksResponses[keyof ListUnifiNetworksResponses];
-
-export type PreviewUnifiBindingsData = {
-    body: BindingChanges;
-    headers: {
-        'X-Picket-UI': '1';
-        /**
-         * The dataset the page read (`IdentityInfo.dataset`). When it isn't the one core serves, core refuses the change with 409 (`error.code` `dataset_replaced`) before the handler runs. Left out, no dataset is checked.
-         */
-        'X-Picket-Dataset'?: string;
-    };
-    path?: never;
-    query?: never;
-    url: '/api/ui/v1/unifi/preview';
-};
-
-export type PreviewUnifiBindingsErrors = {
-    /**
-     * No current session, by `error.code`: `unauthenticated`: the request carried no session cookie. `session_expired`: its cookie names no current session (signed out, idle or lifetime expiry, a password change, a restart). Neither answer sets a cookie: a `session_expired` may answer a request sent before a sign-in or a password change gave the browser a new one, so only signing out (`DELETE session`) clears it. Sign in again (`POST session`).
-     */
-    401: Error;
-    /**
-     * As `POST unifi/bindings` (other than `snapshot_changed`), for the first refused upsert or removal (such as `has_additional`). `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
-     */
-    409: Error;
-    /**
-     * `invalid`: an unknown binding id, or as `POST unifi/bindings`; the message names the upsert.
-     */
-    422: Error;
-    /**
-     * `starting`: core is finishing an instance recovery (decision record 0240); nothing changed. Try again in a moment.
-     */
-    503: Error;
-    /**
-     * Error
-     */
-    default: Error;
-};
-
-export type PreviewUnifiBindingsError = PreviewUnifiBindingsErrors[keyof PreviewUnifiBindingsErrors];
-
-export type PreviewUnifiBindingsResponses = {
-    /**
-     * Success
-     */
-    200: PreviewView;
-};
-
-export type PreviewUnifiBindingsResponse = PreviewUnifiBindingsResponses[keyof PreviewUnifiBindingsResponses];
 
 export type GetUnifiProfileUsageData = {
     body?: never;
@@ -22916,7 +22809,6 @@ export interface components {
     EdgeDnsSettings: EdgeDnsSettings;
     EdgeDraft: EdgeDraft;
     EdgeFirewall: EdgeFirewall;
-    EdgePreview: EdgePreview;
     EdgeProcess: EdgeProcess;
     EdgeRollout: EdgeRollout;
     EdgeSet: EdgeSet;
@@ -23149,12 +23041,10 @@ export interface components {
     PresetViewList: PresetViewList;
     Preview: Preview;
     PreviewBody: PreviewBody;
-    PreviewChange: PreviewChange;
     PreviewConfirmation: PreviewConfirmation;
     PreviewKind: PreviewKind;
     PreviewMatch: PreviewMatch;
     PreviewOutcome: PreviewOutcome;
-    PreviewOutcome2: PreviewOutcome2;
     PreviewPolicy: PreviewPolicy;
     PreviewPolicyName: PreviewPolicyName;
     PreviewProvider: PreviewProvider;
@@ -23163,7 +23053,6 @@ export interface components {
     PreviewSelection: PreviewSelection;
     PreviewSource: PreviewSource;
     PreviewStage: PreviewStage;
-    PreviewView: PreviewView;
     Previous: Previous;
     PrivateReverse: PrivateReverse;
     ProbeFilesRequest: ProbeFilesRequest;
@@ -23596,7 +23485,6 @@ export interface operations {
   putUnifiNetworkPolicy: { method: "PUT"; data: PutUnifiNetworkPolicyData; response: PutUnifiNetworkPolicyResponse };
   dismissUnifiNatCleanup: { method: "DELETE"; data: DismissUnifiNatCleanupData; response: DismissUnifiNatCleanupResponse };
   listUnifiNetworks: { method: "GET"; data: ListUnifiNetworksData; response: ListUnifiNetworksResponse };
-  previewUnifiBindings: { method: "POST"; data: PreviewUnifiBindingsData; response: PreviewUnifiBindingsResponse };
   getUnifiProfileUsage: { method: "GET"; data: GetUnifiProfileUsageData; response: GetUnifiProfileUsageResponse };
   getUnifiStatus: { method: "GET"; data: GetUnifiStatusData; response: GetUnifiStatusResponse };
   listUnifiWrites: { method: "GET"; data: ListUnifiWritesData; response: ListUnifiWritesResponse };

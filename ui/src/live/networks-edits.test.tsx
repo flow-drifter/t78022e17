@@ -166,11 +166,6 @@ function baseNetworkRoutes(overrides: {
       },
     },
     ...(overrides.extra ?? []),
-    {
-      method: "POST",
-      path: "/unifi/preview",
-      body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
-    },
     { method: "POST", path: "/unifi/bindings", body: [] },
   ];
 }
@@ -178,17 +173,15 @@ function baseNetworkRoutes(overrides: {
 const saveButton = () => screen.queryByRole("button", { name: /^Save( and confirm)? assignment$/ });
 const savedAssignments = (api: { calls: Call[] }) => api.calls.filter((c) => c.method === "POST" && c.path === "/unifi/bindings");
 
-/** Saves the assignment, and gives what was sent. */
+/** Saves the assignment, and gives the changes sent. They say which assignments they started from. */
 async function saveAssignment(api: { calls: Call[] }) {
   const before = savedAssignments(api).length;
   expect(saveButton()).toBeEnabled();
   fireEvent.click(saveButton()!);
   await waitFor(() => expect(savedAssignments(api)).toHaveLength(before + 1));
-  const call = savedAssignments(api).at(-1)!;
-  // Core worked the very same change out first, and the save carries its token.
-  expect(api.calls.findLast((c) => c.path === "/unifi/preview")?.body).toEqual(call.body);
-  expect(call.query.get("token")).toMatch(/^e1:lan:/);
-  return call.body;
+  const { base, ...changes } = savedAssignments(api).at(-1)!.body as { base: unknown };
+  expect(base).toEqual(expect.any(Object));
+  return changes;
 }
 
 describe("live Networks unsafe edits, firewall scope and pending confirmation (#1167-#1170)", () => {
@@ -370,7 +363,7 @@ describe("live Networks unsafe edits, firewall scope and pending confirmation (#
       expect(combo).not.toHaveTextContent("missing profile");
     }
     if (state === "missing") expect(screen.getByRole("button", { name: "Confirm assignment" })).toBeDisabled();
-    await selectChoice("Default profile", "Unmanaged (no network profile)");
+    await selectChoice("Default profile", "Unmanaged");
     expect(await saveAssignment(api)).toEqual({
       upsert: [],
       delete: ["b2", "b1"],
@@ -540,32 +533,6 @@ describe("live Networks unsafe edits, firewall scope and pending confirmation (#
         extra: [
           {
             method: "POST",
-            path: "/unifi/preview",
-            body: () => ({
-              bindings: [],
-              edges: [
-                {
-                  edge: "e1",
-                  read_id: "r1",
-                  token: "e1:lan:rm-tok",
-                  before: "l1",
-                  after: "l2",
-                  changes: [
-                    {
-                      kind: "network",
-                      id: "lan",
-                      name: "Home LAN",
-                      before: { ordinary: { profile: "home" }, named: { profiles: ["home", "kids"] } },
-                      after: { ordinary: { profile: null, refusal: "network_unassigned" }, named: { profiles: [] } },
-                    },
-                  ],
-                  truncated: false,
-                },
-              ],
-            }),
-          },
-          {
-            method: "POST",
             path: "/unifi/bindings",
             body: () => {
               bindings = [];
@@ -583,7 +550,7 @@ describe("live Networks unsafe edits, firewall scope and pending confirmation (#
     const combo = screen.getByRole("combobox", { name: "Default profile" });
     fireEvent.click(combo);
     expect(screen.queryByRole("option", { name: /leave DNS to UniFi/i })).not.toBeInTheDocument();
-    const unmanagedOpt = await screen.findByRole("option", { name: "Unmanaged (no network profile)" });
+    const unmanagedOpt = await screen.findByRole("option", { name: "Unmanaged" });
     fireEvent.pointerDown(unmanagedOpt);
     fireEvent.mouseUp(unmanagedOpt);
     fireEvent.click(unmanagedOpt);
@@ -602,11 +569,11 @@ describe("live Networks unsafe edits, firewall scope and pending confirmation (#
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByText("Removing network profile assignment")).not.toBeInTheDocument();
     expect(
-      api.calls.filter((c) => c.method === "POST" && (c.path === "/unifi/preview" || c.path === "/unifi/bindings")),
+      api.calls.filter((c) => c.method === "POST" && c.path === "/unifi/bindings"),
     ).toHaveLength(0);
 
     // Selecting Unmanaged again and saving deletes both bindings cleanly.
-    await selectChoice("Default profile", "Unmanaged (no network profile)");
+    await selectChoice("Default profile", "Unmanaged");
     fireEvent.click(saveButton()!);
     expect(await screen.findByText("Network assignment saved")).toBeInTheDocument();
     const saveCall = api.calls.find((c) => c.method === "POST" && c.path === "/unifi/bindings");
@@ -644,7 +611,7 @@ describe("live Networks unsafe edits, firewall scope and pending confirmation (#
     await waitFor(() => expect(additionalPicker()).toHaveTextContent("Kids Strict"));
 
     // There and back leaves nothing to save.
-    await selectChoice("Default profile", "Unmanaged (no network profile)");
+    await selectChoice("Default profile", "Unmanaged");
     expect(saveButton()).toBeEnabled();
     await selectChoice("Default profile", "Home Safe");
     expect(additionalPicker()).toHaveTextContent("Kids Strict");
@@ -662,7 +629,7 @@ describe("live Networks unsafe edits, firewall scope and pending confirmation (#
 
     // Selections made before the detour stay as the user left them.
     await toggleAdditional("Kids Strict", "Work DNS");
-    await selectChoice("Default profile", "Unmanaged (no network profile)");
+    await selectChoice("Default profile", "Unmanaged");
     await selectChoice("Default profile", "Home Safe");
     expect(additionalPicker()).not.toHaveTextContent("Kids Strict");
     expect(additionalPicker()).toHaveTextContent("Work DNS");
@@ -674,6 +641,19 @@ describe("live Networks unsafe edits, firewall scope and pending confirmation (#
       const api = mockApi(
         baseNetworkRoutes({
           bindings: () => held.bindings,
+          extra: [{
+            method: "POST",
+            path: "/unifi/bindings",
+            refuses: true,
+            // Core saves only what was changed from the assignments it still has.
+            body: ({ body }: Call) => {
+              const stored = Object.fromEntries(held.bindings.map((b) => [b.id, b.profile]));
+              expect(Object.keys((body as { base: object }).base)).not.toHaveLength(0);
+              return JSON.stringify(Object.entries((body as { base: object }).base).toSorted()) === JSON.stringify(Object.entries(stored).toSorted())
+                ? []
+                : reply(409, { error: { code: "intent_changed", message: "changed since it was read" } });
+            },
+          }],
         }),
       );
       const { qc } = renderLive("/networks/e1%3Alan/settings");
@@ -740,14 +720,14 @@ describe("live Networks unsafe edits, firewall scope and pending confirmation (#
       });
     });
 
-    it("finds a default saved elsewhere before this page read it when saving", async () => {
+    it("is refused when a default was saved elsewhere before this page read it", async () => {
       const { api, saveUnseen } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
       await selectChoice("Default profile", /^None \(/);
       saveUnseen([makeBinding({ id: "b1", profile: "kids" })]);
       fireEvent.click(saveButton()!);
       expect(await screen.findByText("Default profile changed elsewhere")).toBeInTheDocument();
       expect(screen.getByText(/Someone changed this network’s assignment/)).toBeInTheDocument();
-      expect(savedAssignments(api)).toEqual([]);
+      expect(savedAssignments(api)).toHaveLength(1);
       await waitFor(() => expect(saveButton()).toBeDisabled());
     });
 
@@ -1147,7 +1127,7 @@ describe("live Networks unsafe edits, firewall scope and pending confirmation (#
     generation = "g2";
     await qc.invalidateQueries({ queryKey: ["unifi", "networks"] });
     await waitFor(() => expect(saveButton()).toBeNull());
-    expect(screen.getByRole("combobox", { name: "Default profile" })).toHaveTextContent("Unmanaged (no network profile)");
+    expect(screen.getByRole("combobox", { name: "Default profile" })).toHaveTextContent("Unmanaged");
     expect(savedAssignments(api)).toEqual([]);
   });
 
@@ -1214,24 +1194,6 @@ describe("live Networks unsafe edits, firewall scope and pending confirmation (#
           ],
         }),
         extra: [
-          {
-            method: "POST",
-            path: "/unifi/preview",
-            body: () => ({
-              bindings: [],
-              edges: [
-                {
-                  edge: "e1",
-                  read_id: "r2",
-                  token: "e1:lan:tok-reconfirm",
-                  before: null,
-                  after: "l2",
-                  changes: [],
-                  truncated: false,
-                },
-              ],
-            }),
-          },
           {
             method: "POST",
             path: "/unifi/bindings",
@@ -1325,24 +1287,6 @@ describe("live Networks unsafe edits, firewall scope and pending confirmation (#
       baseNetworkRoutes({
         bindings: () => bindingsPromise,
         extra: [
-          {
-            method: "POST",
-            path: "/unifi/preview",
-            body: () => ({
-              bindings: [],
-              edges: [
-                {
-                  edge: "e1",
-                  read_id: "r1",
-                  token: "e1:lan:tok-orphan",
-                  before: null,
-                  after: "l1",
-                  changes: [],
-                  truncated: false,
-                },
-              ],
-            }),
-          },
         ],
       }),
     );
@@ -1402,7 +1346,7 @@ describe("live Networks unsafe edits, firewall scope and pending confirmation (#
     expect(await saveAssignment(api)).toEqual({ upsert: [], delete: ["b-work"] });
 
     // Unmanaged removes every additional profile with the default, whichever were unchecked.
-    await selectChoice("Default profile", "Unmanaged (no network profile)");
+    await selectChoice("Default profile", "Unmanaged");
     expect(await screen.findByText("Removing network profile assignment")).toBeInTheDocument();
     expect(screen.queryByRole("combobox", { name: inactiveLabel })).not.toBeInTheDocument();
     expect(screen.queryByRole("combobox", { name: additionalLabel })).not.toBeInTheDocument();

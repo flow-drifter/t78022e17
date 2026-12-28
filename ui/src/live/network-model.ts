@@ -153,6 +153,9 @@ export function destinationStateLabel(state: string | undefined): string {
   return (state && DESTINATION_STATE_LABELS[state]) || (state ? escapeControl(state) : "Unknown");
 }
 
+/** Every choice of "none" does the same, on a network, a client or a UniFi device. */
+export const NONE_PROFILE_LABEL = "None (refuses DNS)";
+
 export function profileDisplayName(profiles: readonly ProfileDef[], id: string | undefined): string {
   if (!id) return "Unmanaged";
   if (id === NONE_PROFILE) return "None";

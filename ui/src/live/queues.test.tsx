@@ -1053,8 +1053,8 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
     );
 
     fireEvent.click(screen.getByRole("link", { name: "Other Queue" }));
-    expect(await within(inspector).findByRole("heading", { name: "Other Queue" })).toBeInTheDocument();
-    expect(window.location.pathname).toBe("/sqs-queues/other-q");
+    expect(await within(inspector).findByRole("button", { name: "Rename Other Queue" })).toBeInTheDocument();
+    expect(window.location.pathname).toBe("/sqs-queues/other-q/settings");
 
     const getsBeforeEditOk = api.calls.filter((c) => c.method === "GET" && c.path === "/sqs-queues").length;
     await act(async () => {
@@ -1067,7 +1067,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
         getsBeforeEditOk,
       ),
     );
-    expect(window.location.pathname).toBe("/sqs-queues/other-q");
+    expect(window.location.pathname).toBe("/sqs-queues/other-q/settings");
     expect(screen.queryByText(/SQS queue saved/i)).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("link", { name: "Partner events Renamed" }));
@@ -1079,7 +1079,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
     );
 
     fireEvent.click(screen.getByRole("link", { name: "Other Queue" }));
-    expect(await within(inspector).findByRole("heading", { name: "Other Queue" })).toBeInTheDocument();
+    expect(await within(inspector).findByRole("button", { name: "Rename Other Queue" })).toBeInTheDocument();
     const getsBeforeEditFail = api.calls.filter((c) => c.method === "GET" && c.path === "/sqs-queues").length;
     await act(async () => {
       resolveEditFail(reply(422, { error: { code: "invalid", message: "abandoned queue edit error" } }));
@@ -1090,7 +1090,7 @@ describe("SQS queue dependency failures, gateway-only proxies, and editor valida
         getsBeforeEditFail,
       ),
     );
-    expect(window.location.pathname).toBe("/sqs-queues/other-q");
+    expect(window.location.pathname).toBe("/sqs-queues/other-q/settings");
     expect(screen.queryByText(/abandoned queue edit error/i)).not.toBeInTheDocument();
 
     // 4. Delayed failure after replacing New SQS queue with a fresh editor must not leak errors.

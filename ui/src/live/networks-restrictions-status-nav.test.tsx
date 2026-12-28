@@ -417,32 +417,13 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
         extra: [
           {
             method: "POST",
-            path: "/unifi/preview",
-            body: () => ({
-              bindings: [],
-              edges: [
-                {
-                  edge: "e1",
-                  read_id: "",
-                  token: firstSaveStale ? "e1:old-vlan:tok1" : "e1:old-vlan:tok2",
-                  before: null,
-                  after: null,
-                  changes: [],
-                  truncated: false,
-                },
-              ],
-            }),
-          },
-          {
-            method: "POST",
             path: "/unifi/bindings",
             refuses: true,
             body: (c: Call) => {
               if (firstSaveStale) {
                 firstSaveStale = false;
-                return reply(409, { error: { code: "snapshot_changed", message: "Preview expired." } });
+                return reply(409, { error: { code: "snapshot_changed", message: "Changed." } });
               }
-              expect(c.query.get("token")).toBe("e1:old-vlan:tok2");
               deletedPayloads.push(c.body);
               bindings = [];
               return [];
@@ -479,10 +460,10 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     fireEvent.click(screen.getByRole("button", { name: "Remove assignments" }));
     const dialog = within(await screen.findByRole("dialog"));
     fireEvent.click(dialog.getByRole("button", { name: "Remove assignments" }));
-    expect(await dialog.findByText(/changed meanwhile/)).toBeInTheDocument();
+    expect(await dialog.findByText(/changed during the save/)).toBeInTheDocument();
     fireEvent.click(dialog.getByRole("button", { name: "Remove assignments" }));
     expect(await screen.findByText("Inactive network assignments removed")).toBeInTheDocument();
-    expect(deletedPayloads).toEqual([{ upsert: [], delete: ["b-extra", "b-prim"] }]);
+    expect(deletedPayloads).toEqual([{ base: { "b-extra": expect.any(String) as string, "b-prim": expect.any(String) as string }, upsert: [], delete: ["b-extra", "b-prim"] }]);
 
     // Reloading /networks shows the removed orphan row is gone.
     view.unmount();

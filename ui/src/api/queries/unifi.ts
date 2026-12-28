@@ -431,25 +431,11 @@ export function useSaveController() {
   });
 }
 
-/**
- * Saves the assignments of one gateway's networks. Core takes them only with the token of a preview, which it refuses
- * once the inventory or a saved assignment is no longer what the preview was worked out from.
- */
+/** Saves changes to one network's assignments. Core refuses them when their `base` is no longer what is saved. */
 export function useSaveBindings() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: async ({ edge, body, check }: {
-      edge: string;
-      body: BindingChanges;
-      /** Runs between the preview and the save. Throws when what the change was made from is no longer saved. */
-      check?: () => Promise<void>;
-    }) => {
-      const preview = await unwrap(client.POST("/api/ui/v1/unifi/preview", { body }));
-      const token = preview.edges.find((e) => e.edge === edge)?.token;
-      if (!token) throw new Error("Core did not work out this change for the gateway. Try again.");
-      await check?.();
-      return unwrap(client.POST("/api/ui/v1/unifi/bindings", { params: { query: { token } }, body }));
-    },
+    mutationFn: (body: BindingChanges) => unwrap(client.POST("/api/ui/v1/unifi/bindings", { body })),
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: ["unifi"] });
       void qc.invalidateQueries({ queryKey: ["devices"] });

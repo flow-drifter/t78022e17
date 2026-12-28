@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
-  Bell,
   Cpu,
   HardDrive,
   ListChecks,
@@ -13,9 +12,7 @@ import { useMetricsRange, useQueues } from "@/api/queries/metrics";
 import type { RangeUsed } from "@/api/schema";
 import type { Alert, Chart, EdgeView } from "@/api/types";
 import {
-  delayRowsFromCatalogue,
   diskAlertSummary,
-  type CatalogueDelayRow,
   type DiskAlertSummary,
 } from "@/features/status/catalogue";
 import {
@@ -30,7 +27,7 @@ import {
   type StepInterval,
 } from "@/features/status/metrics";
 import { summarizeBackgroundQueues, type BackgroundQueuesSummary } from "@/features/status/queues";
-import { formatBytes, formatSeconds, humanize } from "@/lib/format";
+import { formatBytes } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
 import { ChartBars } from "../../console/charts";
 import { HeaderLink, FactList, Note, SettingLabel, State, type FactRow } from "../../console/primitives";
@@ -48,7 +45,6 @@ import {
   rangeSpanSuffix,
   StatusRow,
 } from "../../console/status-parts";
-import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { isHistoricalRange, rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
 import { ChartFilterLoading, ChartLoading, ResourceChartsLoading } from "./chart-loading";
@@ -69,13 +65,6 @@ function edgeDisplayName(edges: readonly EdgeView[], edgeId: string | null | und
   if (!edgeId) return "Core";
   const found = edges.find((e) => e.id === edgeId);
   return escapeControl(found?.name || edgeId);
-}
-
-function humanizeThresholdSource(source: string): string {
-  if (source === "disk_size") return "Filesystem size";
-  if (source === "configured") return "Configured setting";
-  if (source === "fallback") return "Fallback default";
-  return humanize(escapeControl(source));
 }
 
 /** In place of a reading that failed: quiet while the shell's notice says that Core can't be reached. */
@@ -385,92 +374,6 @@ function LiveStorageRow({
   );
 }
 
-function formatDelaySeconds(seconds: number | null, immediateLabel: string, fallback: string): string {
-  if (seconds === null) return fallback;
-  if (seconds === 0) return immediateLabel;
-  return formatSeconds(seconds);
-}
-
-function delayRowSummaryValue(row: CatalogueDelayRow): string {
-  const effective = formatDelaySeconds(row.effectiveS, "Immediate", "—");
-  if (!row.overridden) return `${effective} (default)`;
-  const def = formatDelaySeconds(row.defaultS, "immediate", "");
-  return def ? `${effective} (override · default ${def})` : `${effective} (override)`;
-}
-
-function LiveCatalogueThresholdsRow({
-  delays,
-  diskAlert,
-  loading,
-  error,
-  onRetry,
-}: Readonly<{
-  delays: CatalogueDelayRow[];
-  diskAlert: DiskAlertSummary;
-  loading: boolean;
-  error: unknown;
-  onRetry: () => void;
-}>) {
-  const overrideCount = delays.filter((d) => d.overridden).length;
-  const thresholdLabel =
-    diskAlert.freeThresholdBytes !== null
-      ? `Low-disk ${formatBytes(diskAlert.freeThresholdBytes)} free`
-      : "Low-disk threshold unavailable";
-
-  let summary: ReactNode;
-  if (error) summary = <Missing error={error} />;
-  else if (loading) summary = loadingValue;
-  else if (overrideCount > 0) {
-    summary = `${fmt(overrideCount)} override${overrideCount === 1 ? "" : "s"} · ${thresholdLabel}`;
-  } else {
-    summary = `Defaults · ${thresholdLabel}`;
-  }
-
-  const { items, pager } = useListPage(delays, "alert delays", 8);
-
-  let body: ReactNode;
-  if (error) {
-    body = <RangeErrorNote error={error} title="Could not load alert catalogue" inCard onRetry={onRetry} />;
-  } else if (loading) {
-    body = <Loading rows={8}>Loading alert catalogue…</Loading>;
-  } else {
-    body = (
-      <>
-        <FactList
-          rows={[
-            {
-              label: "Core low-disk threshold",
-              value:
-                diskAlert.freeThresholdBytes !== null
-                  ? `${formatBytes(diskAlert.freeThresholdBytes)} free`
-                  : "Unavailable",
-            },
-            ...(diskAlert.source ? [{ label: "Threshold source", value: humanizeThresholdSource(diskAlert.source) }] : []),
-          ]}
-        />
-        {items.length > 0 && (
-          <>
-            <FactList
-              rows={items.map((row) => ({
-                key: row.kind,
-                label: escapeControl(row.title),
-                value: delayRowSummaryValue(row),
-              }))}
-            />
-            {pager}
-          </>
-        )}
-      </>
-    );
-  }
-
-  return (
-    <StatusRow icon={Bell} title="Alert thresholds & delays" summary={summary}>
-      {body}
-    </StatusRow>
-  );
-}
-
 const QUEUE_LIVE_REFRESH_MS = 30_000;
 
 export function LiveSystemStatus({
@@ -501,7 +404,6 @@ export function LiveSystemStatus({
   });
   const { data: queues, error: queuesError } = useLastRead(queuesQuery, range);
   const alertKindsQuery = useAlertKinds();
-  const { error: alertKindsError } = useLastRead(alertKindsQuery);
   const openAlertsQuery = useOpenAlerts();
   const edgesQuery = useEdges();
   const { error: edgesError } = useLastRead(edgesQuery);
@@ -532,10 +434,6 @@ export function LiveSystemStatus({
   const diskAlert = useMemo(
     () => diskAlertSummary(alertKindsQuery.data, openAlerts, coreResources?.diskSizeBytes ?? null),
     [alertKindsQuery.data, openAlerts, coreResources?.diskSizeBytes],
-  );
-  const catalogueDelays = useMemo(
-    () => delayRowsFromCatalogue(alertKindsQuery.data),
-    [alertKindsQuery.data],
   );
   const queueSummary = useMemo(
     () => summarizeBackgroundQueues(queues, openAlerts),
@@ -638,13 +536,6 @@ export function LiveSystemStatus({
           metricsError={metricsError}
         />
         <DnssecAuditRow />
-        <LiveCatalogueThresholdsRow
-          delays={catalogueDelays}
-          diskAlert={diskAlert}
-          loading={alertKindsQuery.isPending}
-          error={alertKindsError}
-          onRetry={() => void alertKindsQuery.refetch()}
-        />
       </div>
     </div>
   );

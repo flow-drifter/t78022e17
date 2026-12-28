@@ -73,20 +73,39 @@ pub async fn post_read_as(edge: &FakeEdge, body: &Value) -> (StatusCode, Value) 
     (st, r.json().await.unwrap_or(Value::Null))
 }
 
-/// Binds `body`'s object on `edge`, through its preview.
+/// `body`, a set of binding changes, with the `base` a page that shows the network's bindings now sends.
+pub async fn with_base(c: &Core, mut body: Value) -> Value {
+    let (_, stored) = get(c, "/unifi/bindings").await;
+    let stored = stored.as_array().unwrap();
+    let first = body["upsert"][0].clone();
+    let of = if first.is_null() {
+        stored.iter().find(|b| b["id"] == body["delete"][0]).cloned()
+    } else {
+        Some(first)
+    };
+    let base: serde_json::Map<String, Value> = stored
+        .iter()
+        .filter(|b| {
+            of.as_ref()
+                .is_some_and(|of| b["edge"] == of["edge"] && b["object"] == of["object"])
+        })
+        .map(|b| (b["id"].as_str().unwrap().to_owned(), b["profile"].clone()))
+        .collect();
+    body["base"] = json!(base);
+    body
+}
+
+/// Saves binding changes made from what is stored now.
+pub async fn save_bindings(c: &Core, body: Value) -> (StatusCode, Value) {
+    let body = with_base(c, body).await;
+    send_ui(c, Method::POST, "/unifi/bindings", Some(body)).await
+}
+
+/// Binds `body`'s object on `edge`.
 pub async fn bind(c: &Core, edge: &FakeEdge, mut body: Value) -> Value {
     body["edge"] = json!(edge.id);
     body["generation"] = json!(generation(c, edge).await);
-    let (st, preview) = send_ui(c, Method::POST, "/unifi/preview", Some(json!({"upsert":[body]}))).await;
-    assert_eq!(st, StatusCode::OK, "{preview}");
-    let token = preview["edges"][0]["token"].as_str().unwrap();
-    let (st, v) = send_ui(
-        c,
-        Method::POST,
-        &format!("/unifi/bindings?token={token}"),
-        Some(json!({"upsert":[body]})),
-    )
-    .await;
+    let (st, v) = save_bindings(c, json!({"upsert":[body]})).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     v[0].clone()
 }

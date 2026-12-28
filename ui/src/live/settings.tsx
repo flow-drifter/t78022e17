@@ -1,8 +1,8 @@
-import { useLayoutEffect, useState, type ReactNode } from "react";
+import { useLayoutEffect, useMemo, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ChartNoAxesCombined, Database, FileCheck, Globe, Network, Radar, ShieldCheck, type LucideIcon } from "lucide-react";
+import { Bell, ChartNoAxesCombined, Database, FileCheck, Globe, Network, Radar, ShieldCheck, type LucideIcon } from "lucide-react";
 import { errorMessage } from "@/api/errors";
-import { useOpenAlerts } from "@/api/queries/alerts";
+import { useAlertKinds, useOpenAlerts } from "@/api/queries/alerts";
 import {
   StaleSettings,
   useConfigIssues,
@@ -19,6 +19,7 @@ import type {
   SettingsView,
 } from "@/api/types";
 import { put } from "@/features/lists/inherit";
+import { delayRowsFromCatalogue, type CatalogueDelayRow } from "@/features/status/catalogue";
 import { formatExactDuration, parseCoreDuration, parseRetentionDuration } from "@/lib/duration";
 import { validateBindAddress } from "@/lib/ip";
 import { escapeControl } from "@/lib/text";
@@ -37,10 +38,11 @@ import {
   Toggle,
 } from "../../console/primitives";
 import { countLabel, fmt, type Go, type Page } from "../../console/routes";
+import { useListPage } from "../../console/table";
 import { SettingsConflictBanner, useSettingsConflictReload } from "./administration";
 import { classifyLiveDnsGroups } from "./dns-groups";
 import { FieldError } from "./field-error";
-import { LoadingPageCards, type LoadingField, type LoadingPageCard } from "./loading";
+import { Loading, LoadingPageCards, type LoadingField, type LoadingPageCard } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
 import { NoteRetry, ReadErrorNote, useAlreadyShown } from "./read-note";
@@ -204,7 +206,17 @@ export const LIVE_SETTINGS_FIELDS: readonly LiveSettingFieldMeta[] = [
     label: "Metrics bind address",
     aliases: "prometheus metrics bind address listener",
   },
+  {
+    section: "alerts",
+    sectionTitle: "Alert delays",
+    path: "alerts.delays",
+    label: "Alert delays",
+    aliases: "alert thresholds delay wait before alerting notifications",
+  },
 ];
+
+const ALERT_DELAY = "alerts.delays.";
+const ALERT_DELAY_TEXT = "How long a problem must last before its alert is raised. 0 raises it at once.";
 
 const CROSSCHECK_SUB_FIELDS = [
   "crosscheck.group",
@@ -234,6 +246,7 @@ const SECTION_ICONS: Record<string, LucideIcon> = {
   crosscheck: Radar,
   resolver: Globe,
   metrics: ChartNoAxesCombined,
+  alerts: Bell,
 };
 
 function settingControl(path: string): LoadingField["control"] {
@@ -249,8 +262,9 @@ const LOADING_CARDS: readonly LoadingPageCard[] = Object.entries(SECTION_ICONS).
   return {
     icon,
     title: fields[0]?.sectionTitle ?? section,
-    text: section === "retention" ? RETENTION_TEXT : undefined,
-    fields: fields.map((field) => ({ ...field, control: settingControl(field.path) })),
+    text: { retention: RETENTION_TEXT, alerts: ALERT_DELAY_TEXT }[section],
+    rows: section === "alerts" ? 8 : 0,
+    fields: (section === "alerts" ? [] : fields).map((field) => ({ ...field, control: settingControl(field.path) })),
   };
 });
 
@@ -322,8 +336,23 @@ function readSettingValue(view: SettingsView, path: string): string | boolean {
     case "metrics.bind":
       return s.metrics?.bind ?? "";
     default:
+      if (path.startsWith(ALERT_DELAY)) return formatDelay(s.alerts?.delays?.[path.slice(ALERT_DELAY.length)]);
       return "";
   }
+}
+
+function formatDelay(delay: string | number | undefined): string {
+  if (delay === undefined) return "";
+  const seconds = parseCoreDuration(String(delay));
+  if (seconds === 0) return "0";
+  return seconds === null ? String(delay) : formatExactDuration(seconds);
+}
+
+/** The settings with each alert's own delay where none is set. Core stores only the ones that were changed. */
+function withDefaultDelays(view: SettingsView, delays: readonly CatalogueDelayRow[]): SettingsView {
+  const defaults = Object.fromEntries(delays.map((d) => [d.kind, `${d.defaultS ?? 0}s`]));
+  const alerts = { ...view.settings.alerts, delays: { ...defaults, ...view.settings.alerts?.delays } };
+  return { ...view, settings: { ...view.settings, alerts } };
 }
 
 /** Sets a setting in the patch, in place. The resolver's draft value is a group's id or the system sentinel. */
@@ -440,6 +469,34 @@ function applySettingEdit(patch: Record<string, unknown>, errors: Record<string,
   }
 }
 
+/** The delays are one setting, so a change sends them all: those set before, with the edits over them. */
+function applyDelayEdits(
+  patch: Record<string, unknown>,
+  errors: Record<string, string>,
+  edits: Record<string, EditValue>,
+  saved: SettingsView,
+  delays: readonly CatalogueDelayRow[],
+) {
+  const changed = Object.entries(edits).filter(([path]) => path.startsWith(ALERT_DELAY));
+  if (changed.length === 0) return;
+  const next: Record<string, unknown> = { ...saved.settings.alerts?.delays };
+  for (const [path, edit] of changed) {
+    const kind = path.slice(ALERT_DELAY.length);
+    if (edit === null) {
+      Reflect.deleteProperty(next, kind);
+      continue;
+    }
+    const row = delays.find((d) => d.kind === kind);
+    const min = row?.minS ?? 0;
+    const max = row?.maxS ?? 7 * 86_400;
+    const seconds = parseCoreDuration(String(edit));
+    if (seconds === null || seconds < min || seconds > max) {
+      errors[path] = `${row?.title ?? kind}: enter a duration from ${min === 0 ? "0" : formatExactDuration(min)} to ${formatExactDuration(max)} (for example 5m or 1h30m).`;
+    } else next[kind] = formatExactDuration(seconds);
+  }
+  setNestedPath(patch, "alerts.delays", Object.keys(next).length > 0 ? next : null);
+}
+
 const METRICS_RESTART_PATHS = ["metrics.enabled", "metrics.port", "metrics.bind"] as const;
 
 /**
@@ -540,9 +597,11 @@ function validateDnsGroupEdits(
 function buildSettingsPatch(
   edits: Record<string, EditValue>,
   view: SettingsView,
+  saved: SettingsView,
   metricsEnabled: boolean,
   dnsGroups: LiveDnsGroups,
   readiness: DnsGroupReadiness,
+  delays: readonly CatalogueDelayRow[],
 ): { patch: Record<string, unknown>; errors: Record<string, string> } {
   const patch: Record<string, unknown> = {};
   const errors: Record<string, string> = {};
@@ -558,8 +617,9 @@ function buildSettingsPatch(
   validateDnsGroupEdits(edits, view, errors, dnsGroups, readiness);
 
   for (const [path, edit] of Object.entries(edits)) {
-    applySettingEdit(patch, errors, path, edit);
+    if (!path.startsWith(ALERT_DELAY)) applySettingEdit(patch, errors, path, edit);
   }
+  applyDelayEdits(patch, errors, edits, saved, delays);
   return { patch, errors };
 }
 
@@ -1071,8 +1131,47 @@ function MetricsSettingsSection({
   );
 }
 
+function AlertDelaysSection({
+  ctx,
+  delays,
+  loading,
+  error,
+  onRetry,
+}: Readonly<{
+  ctx: SettingsFormCtx;
+  delays: readonly CatalogueDelayRow[];
+  loading: boolean;
+  error: unknown;
+  onRetry: () => void;
+}>) {
+  const { items, pager } = useListPage(delays, "alerts");
+  return (
+    <section id="settings-alerts">
+      <h2>
+        <Bell size={16} aria-hidden />
+        Alert delays
+      </h2>
+      <p>{ALERT_DELAY_TEXT}</p>
+      {loading && <Loading rows={8}>Loading alert delays…</Loading>}
+      {Boolean(error) && <ReadErrorNote title="Could not load alert delays" error={error} inCard={delays.length === 0} onRetry={onRetry} />}
+      {items.map((row) => (
+        <TypedSettingField
+          key={row.kind}
+          ctx={ctx}
+          path={ALERT_DELAY + row.kind}
+          label={escapeControl(row.title)}
+          help={escapeControl(row.description)}
+          baseline={formatDelay(row.defaultS ?? 0)}
+          example={formatDelay(row.defaultS ?? 0)}
+        />
+      ))}
+      {pager}
+    </section>
+  );
+}
+
 function SettingsEditor({
-  view,
+  view: saved,
   section,
   field,
   go,
@@ -1092,6 +1191,12 @@ function SettingsEditor({
   const profilesQuery = useEntities("profiles");
   const zonesQuery = useEntities("forward-zones");
   const openAlertsQuery = useOpenAlerts();
+  const alertKindsQuery = useAlertKinds();
+  const delays = useMemo(
+    () => delayRowsFromCatalogue(alertKindsQuery.data).toSorted((a, b) => a.title.localeCompare(b.title)),
+    [alertKindsQuery.data],
+  );
+  const view = useMemo(() => withDefaultDelays(saved, delays), [saved, delays]);
 
   const [edits, setEdits] = useState<Record<string, EditValue>>({});
   const [editBaseVersion, setEditBaseVersion] = usePinnedSettingsVersion();
@@ -1106,7 +1211,10 @@ function SettingsEditor({
     if (el && typeof el.scrollIntoView === "function") el.scrollIntoView({ block: "start" });
   }, [section, field]);
 
-  const stored = new Set(view.stored);
+  const stored = new Set([
+    ...saved.stored,
+    ...Object.keys(saved.settings.alerts?.delays ?? {}).map((kind) => ALERT_DELAY + kind),
+  ]);
   const groupsReady =
     groupsQuery.data !== undefined && upstreamsQuery.data !== undefined && proxiesQuery.data !== undefined;
   const crosscheckReady =
@@ -1227,12 +1335,12 @@ function SettingsEditor({
 
   async function submitSave(overwrite: boolean) {
     setSaveError("");
-    const { patch, errors } = buildSettingsPatch(edits, view, metricsEnabled, dnsGroups, {
+    const { patch, errors } = buildSettingsPatch(edits, view, saved, metricsEnabled, dnsGroups, {
       groupsReady,
       crosscheckReady,
       groupsLoading,
       crosscheckLoading,
-    });
+    }, delays);
     if (Object.keys(errors).length > 0) {
       setFieldErrors(errors);
       throw new Error(Object.values(errors)[0] ?? "Check the highlighted settings.");
@@ -1397,6 +1505,13 @@ function SettingsEditor({
           pendingRestart={pendingRestart.metricsPending}
           restartWarning={restartWarning}
         />
+        <AlertDelaysSection
+          ctx={ctx}
+          delays={delays}
+          loading={alertKindsQuery.isPending}
+          error={alertKindsQuery.error}
+          onRetry={() => void alertKindsQuery.refetch()}
+        />
       </InlineEdit>
       <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
     </>
@@ -1445,6 +1560,7 @@ function settingsIssueDestination(id: string): { page: Page; id?: string } | nul
   if (id === "retention" || id.startsWith("retention.")) return { page: "settings", id: "retention" };
   if (id === "feeds" || id.startsWith("feeds.")) return { page: "settings", id: "feeds" };
   if (id === "dnssec" || id.startsWith("dnssec.")) return { page: "settings", id: "dnssec" };
+  if (id === "alerts" || id.startsWith("alerts.")) return { page: "settings", id: "alerts" };
   if (id === "metrics" || id.startsWith("metrics.")) return { page: "settings", id: "metrics" };
   if (id === "safety_checks" || id.startsWith("safety_checks.")) return { page: "settings", id: "safety" };
   if (

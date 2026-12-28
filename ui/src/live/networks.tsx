@@ -91,6 +91,7 @@ import {
   networkRowNeedsAttention,
   networkSearchTokens,
   NONE_PROFILE,
+  NONE_PROFILE_LABEL,
   primaryBindingOf,
   profileDisplayName,
   type NatRuleView,
@@ -117,23 +118,9 @@ function sameSortedStrings(a: readonly string[], b: readonly string[]): boolean 
   return sa.every((v, i) => v === sb[i]);
 }
 
-function bindingChangesFingerprint(
-  generation: string,
-  primary: BindingView | undefined,
-  existingAdditional: readonly BindingView[],
-  changes: BindingChanges,
-): string {
-  const saved = [
-    ...(primary ? [[primary.id, primary.profile, primary.state, false]] : []),
-    ...existingAdditional
-      .map((b) => [b.id, b.profile, b.state, true] as const)
-      .toSorted((a, b) => a[0].localeCompare(b[0])),
-  ];
-  const del = [...(changes.delete ?? [])].toSorted((a, b) => a.localeCompare(b));
-  const upsert = [...(changes.upsert ?? [])]
-    .map((u) => [u.id ?? "", u.generation, u.edge, u.object, u.profile, Boolean(u.additional)] as const)
-    .toSorted((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
-  return JSON.stringify({ generation, saved, del, upsert });
+/** The assignments a change starts from, as Core compares them with what is saved by then. */
+function bindingBase(bindings: readonly BindingView[]): BindingChanges["base"] {
+  return Object.fromEntries(bindings.map((b) => [b.id, b.profile]));
 }
 
 const NETWORK_COLUMNS: readonly { column: NetworkSortColumn; name: string; className?: string }[] = [
@@ -565,6 +552,7 @@ function buildBindingChanges({
 }): BindingChanges {
   const upsert: NonNullable<BindingChanges["upsert"]> = [];
   const del: string[] = [];
+  const base = bindingBase([...(primary ? [primary] : []), ...existingAdditional]);
 
   if (!draftPrimary) {
     // Removing a saved primary removes every additional binding with it: Core refuses to delete a primary that
@@ -575,7 +563,7 @@ function buildBindingChanges({
       if (!desiredSet.has(b.profile)) del.push(b.id);
     }
     if (primary) del.push(primary.id);
-    return { upsert, delete: del };
+    return { base, upsert, delete: del };
   }
 
   if (primary?.profile !== draftPrimary || (reconfirm && primary.state === "controller_changed")) {
@@ -591,7 +579,7 @@ function buildBindingChanges({
 
   const desiredSet = new Set(draftAdditional.filter((p) => p !== draftPrimary && p !== NONE_PROFILE));
   diffAdditionalBindings({ edge, networkId, generation, existingAdditional, desiredSet, reconfirm }, upsert, del);
-  return { upsert, delete: del };
+  return { base, upsert, delete: del };
 }
 
 function NetworkAssignmentImpactHelp({
@@ -663,21 +651,19 @@ function NetworkAssignmentImpactHelp({
 
 /** Why the save was refused, in the words of this page. */
 function assignmentError(error: unknown): Error {
-  const changed = error instanceof ApiError && error.status === 409 && error.code === "snapshot_changed";
-  const message = changed
-    ? "UniFi’s inventory or this network’s assignment changed meanwhile. Check the values and save again."
-    : mapWriteError(error).message;
+  const code = error instanceof ApiError && error.status === 409 ? error.code : undefined;
+  let message = mapWriteError(error).message;
+  if (code === "intent_changed") message = "Someone changed this network’s assignment. Check what is saved now, and save again.";
+  else if (code === "snapshot_changed") message = "UniFi’s inventory changed during the save. Save again.";
   return new Error(message, { cause: error });
 }
 
 function InactiveBindingCleanupEditor({
-  edge,
   networkId,
   primary,
   existingAdditional,
   profiles,
 }: Readonly<{
-  edge: string;
   networkId: string;
   primary: BindingView | undefined;
   existingAdditional: readonly BindingView[];
@@ -689,7 +675,7 @@ function InactiveBindingCleanupEditor({
 
   async function remove() {
     try {
-      await saveMutation.mutateAsync({ edge, body: { upsert: [], delete: allBindings.map((b) => b.id) } });
+      await saveMutation.mutateAsync({ base: bindingBase(allBindings), upsert: [], delete: allBindings.map((b) => b.id) });
     } catch (e) {
       throw assignmentError(e);
     }
@@ -761,8 +747,8 @@ function buildAssignmentProfileOptions(
   selectedPrimary: string,
   upsertsBlocked: boolean,
 ) {
-  const unmanaged = { value: "", label: "Unmanaged (no network profile)" };
-  const noneOption = { value: NONE_PROFILE, label: "None (refuse ordinary DNS, keep interception)" };
+  const unmanaged = { value: "", label: "Unmanaged" };
+  const noneOption = { value: NONE_PROFILE, label: NONE_PROFILE_LABEL };
   if (upsertsBlocked) {
     if (!selectedPrimary) return [unmanaged];
     if (selectedPrimary === NONE_PROFILE) return [unmanaged, noneOption];
@@ -952,7 +938,6 @@ function NetworkAssignmentEditor({
   profiles,
   profilesStatus,
   assignmentsStale,
-  readBindings,
 }: Readonly<{
   network: NetworkView;
   primary: BindingView | undefined;
@@ -960,8 +945,6 @@ function NetworkAssignmentEditor({
   profiles: ProfileDef[];
   profilesStatus: QueryStatus;
   assignmentsStale: boolean;
-  /** Reads the saved bindings again; throws when that fails. */
-  readBindings: () => Promise<readonly BindingView[]>;
 }>) {
   const { notify } = useLiveSession();
   const saveMutation = useSaveBindings();
@@ -1027,23 +1010,8 @@ function NetworkAssignmentEditor({
   const hasChanges = !assignmentsStale && !primaryConflict && (hasUpserts ? !upsertsBlocked && !missingUpsert : hasDeletes);
 
   async function save() {
-    const networkId = network.id ?? "";
-    const savedAs = (p: BindingView | undefined, extra: readonly BindingView[]) =>
-      bindingChangesFingerprint(network.generation, p, extra, changes);
     try {
-      await saveMutation.mutateAsync({
-        edge: network.edge,
-        body: changes,
-        // Core works the preview out from what is saved now, which this page may not have read yet. Read after it, an
-        // assignment saved before the preview shows here, and the token refuses one saved later.
-        check: async () => {
-          const now = await readBindings();
-          const seen = savedAs(primaryBindingOf(now, network.edge, networkId), additionalBindingsOf(now, network.edge, networkId));
-          if (seen !== savedAs(primary, existingAdditional)) {
-            throw new Error("Someone changed this network’s assignment. Your edits are kept: check them and save again.");
-          }
-        },
-      });
+      await saveMutation.mutateAsync(changes);
     } catch (e) {
       throw assignmentError(e);
     }
@@ -1136,7 +1104,7 @@ function NetworkAssignmentEditor({
         {profilesStatus === "pending" && <output className="sr" data-settings-loading="true">Loading profiles…</output>}
           <Field
             label="Default profile"
-            help="Devices on this network use it for ordinary DNS, DoH and DoT, unless they have a profile of their own."
+            help="Devices on this network use it, unless they have a profile of their own. None refuses the DNS of the others. Unmanaged: Picket doesn’t redirect or answer the network’s DNS."
           >
             <Choice
               label="Default profile"
@@ -2161,11 +2129,10 @@ function NetworkInspectorAssignmentPanel({
         profiles={profiles}
         profilesStatus={profilesQuery.status}
         assignmentsStale={stale}
-        readBindings={async () => (await bindingsQuery.refetch({ throwOnError: true })).data ?? []}
       />
     );
   }
-  // Cached inactive bindings can still be removed. Core validates the preview token at save.
+  // Cached inactive bindings can still be removed. Core checks at the save that they are still what is saved.
   if (networksQuery.isLoadingError) return null;
   if (networksQuery.status === "pending") {
     return (
@@ -2177,7 +2144,6 @@ function NetworkInspectorAssignmentPanel({
   return (
     <InactiveBindingCleanupEditor
       key={`cleanup:${parsed.edge}:${parsed.networkId}:${generationForCleanup}`}
-      edge={parsed.edge}
       networkId={parsed.networkId}
       primary={primary}
       existingAdditional={additional}

@@ -3006,17 +3006,7 @@ async fn temporary_allow_grants_enforce_governing_profiles_policy_rechecks_and_s
                 "delete": delete,
                 "upsert": [{"id": lan_default_id, "edge": edge_id, "generation": gen_id, "object": "lan", "profile": profile, "additional": false}]
             });
-            let (st, prev) =
-                common::unifi::send_ui(c, Method::POST, "/unifi/preview", Some(body.clone())).await;
-            assert_eq!(st, StatusCode::OK, "{prev}");
-            let token = prev["edges"][0]["token"].as_str().unwrap();
-            let (st, res) = common::unifi::send_ui(
-                c,
-                Method::POST,
-                &format!("/unifi/bindings?token={token}"),
-                Some(body),
-            )
-            .await;
+            let (st, res) = common::unifi::save_bindings(c, body).await;
             assert_eq!(st, StatusCode::OK, "{res}");
         }
     };

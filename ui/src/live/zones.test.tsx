@@ -345,8 +345,7 @@ describe("live Forward zones and profile routing (#1057)", () => {
 
     // 3. Concurrent server-side 422 delete refusal surfaces error cleanly without closing inspector.
     fireEvent.click(screen.getByRole("link", { name: /lab\.internal/i }));
-    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/race-zone"));
-    fireEvent.click(await within(inspector).findByRole("tab", { name: "Settings" }));
+    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/race-zone/settings"));
     await waitFor(() => {
       const btn = within(inspector).getByRole("button", { name: /Delete forward zone/i });
       expect(btn).not.toHaveAttribute("aria-disabled", "true");
@@ -839,8 +838,7 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
 
     // 2. Unused zone does NOT require edge reachability: Core-only proxied group stays selectable.
     fireEvent.click(screen.getByRole("link", { name: /lab\.internal/i }));
-    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/unused-zone"));
-    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    await waitFor(() => expect(window.location.pathname).toBe("/forward-zones/unused-zone/settings"));
     const unusedCombo = await screen.findByRole("combobox", { name: "Upstream group" });
     fireEvent.click(unusedCombo);
     expect(await screen.findByRole("option", { name: "Core Only Group" })).not.toHaveAttribute("aria-disabled", "true");

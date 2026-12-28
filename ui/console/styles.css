@@ -2009,15 +2009,13 @@ a.primary:hover,
   position: absolute;
   inset: 0;
   display: flex;
-  align-items: center;
-  justify-content: center;
-  gap: 7px;
-  color: var(--blue);
-  font-size: 12px;
-  background: var(--surface);
+  align-items: flex-end;
+  gap: 3px;
 }
-.tab-body .chart-loading {
-  background: var(--surface2);
+.chart-loading > i {
+  flex: 1;
+  background: var(--edge);
+  border-radius: 2px 2px 0 0;
 }
 .placeholder {
   display: inline-block;
@@ -2171,19 +2169,13 @@ a.primary:hover,
   }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .loading-row, .startup-top .placeholder, .startup-rail .placeholder, .startup-heading .placeholder {
+  .loading-row, .chart-loading, .startup-top .placeholder, .startup-rail .placeholder, .startup-heading .placeholder {
     animation: loading-pulse 1.4s ease-in-out infinite alternate;
-  }
-  .chart-loading svg {
-    animation: loading-spin 1s linear infinite;
   }
 }
 @keyframes loading-pulse {
   from { opacity: .45; }
   to { opacity: .85; }
-}
-@keyframes loading-spin {
-  to { transform: rotate(360deg); }
 }
 .bucket:hover {
   background: var(--hover);

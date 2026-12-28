@@ -446,7 +446,7 @@ describe("Networks table DNS column sorting (#1014)", () => {
     // Home=Paused, Cabin LAN=Pending, Guest Wi-Fi=Redirected, Lab=UniFi.
     const afterChange = demo.read();
     const guestNet = afterChange.networks.find((n) => n.name === "Guest Wi-Fi")!;
-    demo.preview(guestNet, "guests", []).save();
+    demo.assignNetwork(guestNet, "guests", []);
     const guestRule = afterChange.policies.find((p) => p.network === guestNet.id && p.edge === guestNet.edge);
     if (guestRule?.suspended) demo.savePolicy(guestNet, guestRule.policy);
 

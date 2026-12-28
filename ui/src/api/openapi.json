@@ -2063,8 +2063,15 @@
       },
       "BindingChanges": {
         "additionalProperties": false,
-        "description": "Binding changes, deletions first: `POST unifi/preview` tries them, `POST unifi/bindings` saves\nthem.",
+        "description": "Changes to the bindings of one network on one edge, deletions first.",
         "properties": {
+          "base": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "The network's bindings the changes started from: the id of each, with its profile. A save is\nrefused with `intent_changed` when others are stored by now.",
+            "type": "object"
+          },
           "delete": {
             "default": [],
             "description": "Ids of bindings to remove.",
@@ -2081,6 +2088,9 @@
             "type": "array"
           }
         },
+        "required": [
+          "base"
+        ],
         "type": "object"
       },
       "BindingState": {
@@ -6406,53 +6416,6 @@
             "type": "integer"
           }
         },
-        "type": "object"
-      },
-      "EdgePreview": {
-        "description": "One edge's part of a preview.",
-        "properties": {
-          "after": {
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "before": {
-            "description": "The assignment issued now, and the one the change would issue.",
-            "type": [
-              "string",
-              "null"
-            ]
-          },
-          "changes": {
-            "items": {
-              "$ref": "#/components/schemas/PreviewChange"
-            },
-            "type": "array"
-          },
-          "edge": {
-            "type": "string"
-          },
-          "read_id": {
-            "description": "The read behind the affected device list (empty without one).",
-            "type": "string"
-          },
-          "token": {
-            "description": "What this preview was worked out from: the edge, its controller generation and read, and\nall of its bindings. Send it as `token` to save these changes; the save is refused\n(`409 snapshot_changed`) if any of them changed meanwhile.",
-            "type": "string"
-          },
-          "truncated": {
-            "description": "More than 500 changes: the rest are left out.",
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "read_id",
-          "token",
-          "edge",
-          "changes",
-          "truncated"
-        ],
         "type": "object"
       },
       "EdgeProcess": {
@@ -17592,38 +17555,6 @@
         ],
         "type": "object"
       },
-      "PreviewChange": {
-        "description": "What a network, client or device would get differently.",
-        "properties": {
-          "after": {
-            "$ref": "#/components/schemas/PreviewOutcome2"
-          },
-          "before": {
-            "$ref": "#/components/schemas/PreviewOutcome2"
-          },
-          "id": {
-            "description": "The network's id, or the client's or device's MAC.",
-            "type": "string"
-          },
-          "kind": {
-            "description": "`network`, `client` or `device`.",
-            "type": "string"
-          },
-          "name": {
-            "type": [
-              "string",
-              "null"
-            ]
-          }
-        },
-        "required": [
-          "kind",
-          "id",
-          "before",
-          "after"
-        ],
-        "type": "object"
-      },
       "PreviewConfirmation": {
         "enum": [
           "confirmed",
@@ -17688,21 +17619,6 @@
           "unknown"
         ],
         "type": "string"
-      },
-      "PreviewOutcome2": {
-        "properties": {
-          "named": {
-            "$ref": "#/components/schemas/NamedView"
-          },
-          "ordinary": {
-            "$ref": "#/components/schemas/OrdinaryView"
-          }
-        },
-        "required": [
-          "ordinary",
-          "named"
-        ],
-        "type": "object"
       },
       "PreviewPolicy": {
         "anyOf": [
@@ -18205,29 +18121,6 @@
           "provider_scope"
         ],
         "type": "string"
-      },
-      "PreviewView": {
-        "properties": {
-          "bindings": {
-            "description": "The bindings as they would be (`state` included).",
-            "items": {
-              "$ref": "#/components/schemas/BindingView"
-            },
-            "type": "array"
-          },
-          "edges": {
-            "description": "Each edge whose bindings would change.",
-            "items": {
-              "$ref": "#/components/schemas/EdgePreview"
-            },
-            "type": "array"
-          }
-        },
-        "required": [
-          "bindings",
-          "edges"
-        ],
-        "type": "object"
       },
       "Previous": {
         "description": "What a failed build leaves of the bundle's earlier builds (`bundle_build_failed`'s\n`previous`, and the bundle's status). Core keeps no publication history: `version` says a\nbuilt head is retained, not that any edge runs it.",
@@ -41975,15 +41868,6 @@
         "operationId": "saveUnifiBindings",
         "parameters": [
           {
-            "description": "The edge's `token` from the preview (`EdgePreview.token`).",
-            "in": "query",
-            "name": "token",
-            "required": true,
-            "schema": {
-              "type": "string"
-            }
-          },
-          {
             "$ref": "#/components/parameters/UiMutationHeader"
           },
           {
@@ -42025,7 +41909,7 @@
                 }
               }
             },
-            "description": "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `too_many_networks` (an edge redirects at most 64, each with a profile of its own), `controller_changed` (a binding names another controller), `snapshot_changed` (the edge's controller, snapshot or bindings are no longer those `token` names: preview again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`no_controller` (the edge has none), `no_snapshot`, `object_missing`, `network_disabled` (a disabled or WAN network), `binding_exists`, `needs_network_profile` (an additional profile before the network's own), `has_additional` (a network's own profile removed before its additional ones), `too_many_bindings`, `too_many_networks` (an edge redirects at most 64, each with a profile of its own), `controller_changed` (a binding names another controller), `intent_changed` (the network's bindings aren't `base` any more: read them again), `snapshot_changed` (the edge's controller, snapshot or another network's bindings changed during the save: send it again). Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "422": {
             "content": {
@@ -42035,7 +41919,7 @@
                 }
               }
             },
-            "description": "`invalid`: an unknown edge, profile or binding id, an `id` of another network's binding or given twice, or changes of no edge, of several or of another edge than the token names. Nothing changed."
+            "description": "`invalid`: an unknown edge, profile or binding id, an `id` of another network's binding or given twice, or changes of no network or of several. Nothing changed."
           },
           "503": {
             "$ref": "#/components/responses/Starting"
@@ -42061,7 +41945,7 @@
             "ui": []
           }
         ],
-        "summary": "Save a previewed set of changes to one edge's bindings, all or none; gives the bindings added or changed",
+        "summary": "Save a set of changes to the bindings of one network on one edge, all or none; gives the bindings added or changed",
         "tags": [
           "unifi"
         ]
@@ -42702,91 +42586,6 @@
           }
         },
         "summary": "The networks of the edges' snapshots (one edge's with edge), with their bindings",
-        "tags": [
-          "unifi"
-        ]
-      }
-    },
-    "/api/ui/v1/unifi/preview": {
-      "post": {
-        "operationId": "previewUnifiBindings",
-        "parameters": [
-          {
-            "$ref": "#/components/parameters/UiMutationHeader"
-          },
-          {
-            "$ref": "#/components/parameters/DatasetHeader"
-          }
-        ],
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/BindingChanges"
-              }
-            }
-          },
-          "required": true
-        },
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/PreviewView"
-                }
-              }
-            },
-            "description": "Success"
-          },
-          "401": {
-            "$ref": "#/components/responses/Unauthenticated"
-          },
-          "409": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "As `POST unifi/bindings` (other than `snapshot_changed`), for the first refused upsert or removal (such as `has_additional`). `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
-          },
-          "422": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "`invalid`: an unknown binding id, or as `POST unifi/bindings`; the message names the upsert."
-          },
-          "503": {
-            "$ref": "#/components/responses/Starting"
-          },
-          "default": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            },
-            "description": "Error"
-          }
-        },
-        "security": [
-          {
-            "session": [],
-            "ui": []
-          },
-          {
-            "sessionPlain": [],
-            "ui": []
-          }
-        ],
-        "summary": "What binding changes would change on each edge they touch (assignment ids, and each network, client and device whose profiles would differ); saves nothing",
         "tags": [
           "unifi"
         ]

@@ -1495,6 +1495,8 @@ function useLiveRouter(
   const rowRoute = (targetPage: Page, rowId: string): LiveRoute => ({
     page: targetPage,
     id: rowId,
+    // Another row opens on the same tab, to look at one thing across several items.
+    tab: targetPage === page && id && id !== CREATE_ID ? route.tab : undefined,
     search,
     filters: targetPage === page ? filters : undefined,
     ...(TIME_SCOPED_PAGES.has(targetPage) && route.range ? { range: route.range } : {}),

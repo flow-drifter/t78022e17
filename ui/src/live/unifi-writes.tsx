@@ -34,12 +34,12 @@ import { relativeTime } from "../../console/time";
 import { Field } from "./field";
 import type { Rename } from "./inspector-shell";
 import { sameStringList } from "./helpers";
+import { NONE_PROFILE, NONE_PROFILE_LABEL } from "./network-model";
 import { profileChoice, ProfileLabel, ProfileName, ProfileNames } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
 
-const NONE_PROFILE = "none";
 const CONFLICT_PROFILE = "__conflict__";
 const DEFAULT_HISTORY_LIMIT = 5;
 
@@ -508,9 +508,9 @@ const PROFILE_COPY = {
     capability: "tags",
     noun: "device",
     collection: "tags",
-    noneDefaultLabel: "No default tag",
-    help: "Stored in UniFi as the tag Picket:Default:<id>. A change applies once UniFi confirms it and the gateway uses it.",
-    conflictError: "Choose a single default profile (or none / no default tag) to resolve the conflict before saving.",
+    noneDefaultLabel: NONE_PROFILE_LABEL,
+    help: "None refuses its DNS, except for an additional profile it asks for by name. Stored in UniFi as the tag Picket:Default:<id>. A change applies once UniFi confirms it and the gateway uses it.",
+    conflictError: "Choose a single default profile, or None, to resolve the conflict before saving.",
     queuedNotice: "Profile change queued for UniFi controller",
   },
   client: {
@@ -519,7 +519,7 @@ const PROFILE_COPY = {
     collection: "groups",
     noneDefaultLabel: "Network default",
     help: "Choosing a profile or None replaces the network’s default and additional profiles. Stored in UniFi as the group Picket:Default:<id>. A change applies once UniFi confirms it and the gateway uses it.",
-    conflictError: "Choose a single default profile (or inherit/none) to resolve the conflict before saving.",
+    conflictError: "Choose a single default profile, None or Network default to resolve the conflict before saving.",
     queuedNotice: "Client profile change queued for UniFi controller",
   },
 } as const;
@@ -599,10 +599,10 @@ function buildProfileOptions(
   if (selectedProfile === CONFLICT_PROFILE) {
     options.push({ value: CONFLICT_PROFILE, label: "Conflicting defaults (choose one)" });
   }
-  options.push(
-    { value: "", label: PROFILE_COPY[kind].noneDefaultLabel },
-    { value: NONE_PROFILE, label: "None (refuse ordinary DNS)" },
-  );
+  if (kind === "client") options.push({ value: "", label: PROFILE_COPY.client.noneDefaultLabel });
+  // A UniFi device has no network's profile to fall back on: without one of its own it is refused, as with None.
+  const none = kind === "device" && selectedProfile !== NONE_PROFILE ? "" : NONE_PROFILE;
+  options.push({ value: none, label: NONE_PROFILE_LABEL });
   for (const p of profiles) {
     if (p.id && p.id !== NONE_PROFILE) {
       options.push(profileChoice(p));
@@ -879,7 +879,6 @@ function DefaultProfileField({
   options,
   inherited,
   disabled,
-  loading,
   onChange,
 }: Readonly<{
   kind: "client" | "device";
@@ -888,7 +887,6 @@ function DefaultProfileField({
   options: readonly ChoiceOption[];
   inherited: ReturnType<typeof inheritedProfiles>;
   disabled: boolean;
-  loading?: boolean;
   onChange: (next: string) => void;
 }>) {
   const label = "Default profile";
@@ -897,7 +895,13 @@ function DefaultProfileField({
       label={label}
       value={value}
       options={options}
-      inherited={inherited?.label ?? inherited?.name}
+      inherited={
+        inherited && (
+          <>
+            {inherited.label ?? inherited.name} <small className="muted">from the network</small>
+          </>
+        )
+      }
       disabled={disabled}
       onChange={onChange}
     />
@@ -914,7 +918,7 @@ function DefaultProfileField({
     <InheritedField
       label={label}
       help={help}
-      source={value && loading ? "Loading…" : noneDefaultLabel}
+      source={value && disabled ? "Overridden" : noneDefaultLabel}
       baseline={inherited?.name}
       reset={value && !disabled ? () => onChange("") : undefined}
     >
@@ -1053,8 +1057,8 @@ function ConflictingDefaultProfilesNote({
     <Note severity="warning" title="Conflicting default profiles">
       <p>
         This {noun} currently belongs to multiple <code>Picket:Default:*</code> {collection} (
-        {savedProfiles.map((p) => escapeControl(p)).join(", ")}). Choose one default profile, None, or{" "}
-        {noneDefaultLabel} before saving changes.
+        {savedProfiles.map((p) => escapeControl(p)).join(", ")}). Choose one default profile
+        {noneDefaultLabel === NONE_PROFILE_LABEL ? " or None" : `, None or ${noneDefaultLabel}`} before saving changes.
       </p>
     </Note>
   );
@@ -1324,7 +1328,6 @@ function UnifiProfileAssignmentSection({
             options={profileOptions}
             inherited={inherited}
             disabled={!canEdit}
-            loading={guard.loading}
             onChange={handleDefaultProfileChange}
           />
           <ProfileAllowedChoice
