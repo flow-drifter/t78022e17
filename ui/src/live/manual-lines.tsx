@@ -17,6 +17,7 @@ import { BroadReviewNote, useBroadReview } from "./broad-review";
 import {
   useManualFileSession,
   useManualSaveOutcome,
+  type ManualFileSnapshot,
   type ManualSaveOutcome,
   type TrackedManualSave,
 } from "./manual-file";
@@ -162,14 +163,48 @@ function FileChangeWarning({
   );
 }
 
+export type ManualRuleTarget = { raw: string; format: FeedFormat };
+
+// Accepted records retain the original spelling and line number. Neither tracks file edits.
+function findRuleLine(snapshot: ManualFileSnapshot | null, rule: ManualRuleTarget | null) {
+  if (!rule || !snapshot?.version) return null;
+  const { raw, format } = rule;
+  const { content, commentLines } = snapshot;
+  if (content.length > MAX_INLINE_FILE_BYTES || new TextEncoder().encode(content).byteLength > MAX_INLINE_FILE_BYTES) return null;
+  // Core replaces invalid UTF-8 on read. Saving those replacements would alter unrelated lines.
+  if (content.includes("\uFFFD")) return null;
+  const parsed = sourceRows(content, format, commentLines);
+  const matches = parsed.rows.filter((row) => !row.comment && row.text === raw);
+  const target = matches[0];
+  if (!target || matches.length !== 1) return null;
+  return {
+    line: target.lineNo,
+    replace(text: string) {
+      return writeSource(parsed.rows.map((row) => row === target ? { ...row, text: text.trim() } : row), format, parsed);
+    },
+  };
+}
+
+function editorLabels(feedName: string, rule: ManualRuleTarget | null, isMisp: boolean) {
+  if (rule !== null) return { title: "Edit rule", submit: "Save rule", caption: feedName, label: "Rule" };
+  return {
+    title: `Edit ${feedName}`,
+    submit: "Save file",
+    caption: isMisp ? "MISP warning list JSON" : "Rules",
+    label: isMisp ? "MISP warning list JSON" : "Manual feed rules",
+  };
+}
+
 export function ManualFileEditorPanel({
   launcher,
+  rule,
   feed,
   status,
   onSaved,
   go,
 }: Readonly<{
   launcher: PanelLauncher;
+  rule: ManualRuleTarget | null;
   go: Go;
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
@@ -185,23 +220,30 @@ export function ManualFileEditorPanel({
 
   const isMisp = feed.format === "misp-warninglist";
   const maxMib = settingsQuery.data?.settings.feeds?.max_download_mib ?? DEFAULT_DOWNLOAD_MIB;
-  const effectiveText = draft ?? session.snapshot?.content ?? "";
+  const labels = editorLabels(escapeControl(feed.name || feed.id), rule, isMisp);
+  const target = useMemo(() => findRuleLine(session.snapshot, rule), [session.snapshot, rule]);
+  const formatChanged = rule !== null && rule.format !== (feed.format ?? "adblock");
+  const effectiveText = draft ?? rule?.raw ?? session.snapshot?.content ?? "";
+  const invalidRule = rule !== null && (!effectiveText.trim() || /[\r\n]/.test(effectiveText));
+  const cannotSaveRule = rule !== null && (!target || formatChanged || invalidRule || effectiveText.trim() === rule.raw);
   // Initial load failure blocks editing so an unreadable file never becomes a blank replacement;
   // background refresh failure after a snapshot is loaded keeps the draft editable against its original version.
-  const reviewed = [session.snapshot?.version, effectiveText];
+  const reviewed = [session.snapshot?.version, rule, effectiveText];
   const review = broad.reviewOf(reviewed);
   const blocked = !session.loaded || session.loadingOpen || Boolean(session.initialLoadError);
 
   async function handleSave() {
     if (!session.snapshot) throw new Error("Wait for the file to finish loading before saving.");
-    const byteLen = new TextEncoder().encode(effectiveText).byteLength;
+    const content = rule === null ? effectiveText : target?.replace(effectiveText);
+    if (content === undefined || cannotSaveRule) throw new Error("Choose a current rule and enter one replacement line.");
+    const byteLen = new TextEncoder().encode(content).byteLength;
     if (byteLen > maxMib * MIB) {
       throw new Error(`File exceeds Core's ${maxMib} MiB limit.`);
     }
     try {
       const result: SaveResult = await saveFile.mutateAsync({
         id: feed.id,
-        content: effectiveText,
+        content,
         baseVersion: session.snapshot.version,
         reviewBroad: review === null,
       });
@@ -228,9 +270,9 @@ export function ManualFileEditorPanel({
     <PanelAction
       label="Edit file"
       launcher={launcher}
-      title={`Edit ${escapeControl(feed.name || feed.id)}`}
-      submit={review ? "Save anyway" : "Save file"}
-      submitDisabled={blocked || saveFile.isPending}
+      title={labels.title}
+      submit={review ? "Save anyway" : labels.submit}
+      submitDisabled={blocked || saveFile.isPending || session.reloadingLatest || cannotSaveRule}
       unsaved={draft !== null}
       onOpenChange={(nextOpen) => {
         setOpened(nextOpen);
@@ -277,8 +319,21 @@ export function ManualFileEditorPanel({
           onLoadLatest={() => void session.loadLatest(() => setDraft(null))}
         />
       )}
-      <p>Maximum size: {fmt(maxMib)} MiB. Saves check the file version to avoid overwriting concurrent edits.</p>
-      {isMisp && (
+      {formatChanged && (
+        <Note severity="warning" title="Feed format changed">
+          <p>Copy your changes and reopen the rule to check it against the new format.</p>
+        </Note>
+      )}
+      {rule !== null && session.loaded && !target && (
+        <Note severity="warning" title="Cannot identify one source line">
+          <p>
+            Editing a rule requires one exact match in a readable source file up to {MAX_INLINE_FILE_BYTES / 1024} KiB.
+            Review the source in Files → Edit file.
+          </p>
+        </Note>
+      )}
+      {rule === null && <p>Maximum size: {fmt(maxMib)} MiB. Saves check the file version to avoid overwriting concurrent edits.</p>}
+      {rule === null && isMisp && (
         <Note title="MISP warning list JSON">
           <p>
             Core requires a valid MISP warninglist JSON object containing <code>type</code> and a <code>list</code>{" "}
@@ -286,17 +341,20 @@ export function ManualFileEditorPanel({
           </p>
         </Note>
       )}
-      <label className="field">
-        <span>{isMisp ? "MISP warning list JSON" : "Rules"}</span>
-        <textarea
-          rows={14}
-          aria-label={isMisp ? "MISP warning list JSON" : "Manual feed rules"}
-          disabled={blocked}
-          readOnly={saveFile.isPending || session.reloadingLatest}
-          value={effectiveText}
-          onChange={(e) => setDraft(e.target.value)}
-        />
-      </label>
+      {(rule === null || target) && (
+        <label className="field">
+          <span>{labels.caption}{target && ` · Line ${target.line}`}</span>
+          <textarea
+            rows={target ? 4 : 14}
+            aria-label={labels.label}
+            disabled={blocked}
+            readOnly={saveFile.isPending || session.reloadingLatest}
+            value={effectiveText}
+            onChange={(e) => setDraft(e.target.value)}
+          />
+          {invalidRule && <span role="alert">Enter one nonempty rule on a single line.</span>}
+        </label>
+      )}
       <FeedUsesSummary feed={feed} go={go} />
       <BroadReviewNote review={review} feedName={() => feed.name || feed.id} />
     </PanelAction>
