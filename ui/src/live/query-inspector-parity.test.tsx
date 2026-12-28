@@ -760,7 +760,7 @@ describe("Firewall & upstream outcomes, verified related links, and DNSSEC separ
     expect(within(outcomes).queryByText(/Not cached/i)).not.toBeInTheDocument();
 
     const related = screen.getByRole("heading", { name: "Related resources" }).closest("section")!;
-    expect(within(related).getByText(/Client unavailable on Home gateway/i)).toBeInTheDocument();
+    expect(within(related).getByText(/not listed by UniFi on Home gateway/i)).toBeInTheDocument();
     expect(within(related).queryByRole("link", { name: /Wrong Gateway TV/i })).not.toBeInTheDocument();
 
     const dnssec = screen.getByRole("heading", { name: "DNSSEC validation" }).closest("section")!;

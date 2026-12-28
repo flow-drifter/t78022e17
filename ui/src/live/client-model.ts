@@ -15,7 +15,6 @@ import { fmt } from "../../console/routes";
 import { encodeNetworkKey } from "./network-model";
 import { describeGrantState } from "./temporary-allow";
 import {
-  encodeClientKey,
   formatVerifiedDeviceTarget,
   normalizedMac,
   unifiClientKey,
@@ -40,7 +39,8 @@ export interface CombinedClientRow {
   /** Deduplicated union of current addresses (first) and observed addresses. */
   ips: string[];
   networkId: string | null;
-  client?: UnifiClientView;
+  client: UnifiClientView;
+  /** What the query log has of it in the range. */
   seen?: SeenDevice;
 }
 
@@ -56,42 +56,6 @@ function dedupeStrings(primary: readonly string[], secondary: readonly string[])
     }
   }
   return out;
-}
-
-export function mergeSeenDevices(...groups: ReadonlyArray<readonly SeenDevice[]>): SeenDevice[] {
-  const seenKeys = new Set<string>();
-  const out: SeenDevice[] = [];
-  for (const group of groups) {
-    for (const d of group) {
-      const id = `${d.edge || "unknown"}|${d.key}`;
-      if (seenKeys.has(id)) continue;
-      seenKeys.add(id);
-      out.push(d);
-    }
-  }
-  return out;
-}
-
-/**
- * Gateway-aware identity check deciding whether an observed log device is known UniFi
- * infrastructure (gateway, access point, or switch) listed in `/unifi/devices`.
- * Matches strictly on `(edge, mac)` or `(edge, controller id)` — never guesses from reused IPs.
- */
-export function isKnownUnifiInfrastructureSeen(
-  seen: SeenDevice,
-  devices: readonly UnifiDeviceView[] | undefined,
-): boolean {
-  if (!devices || devices.length === 0) return false;
-  const edge = seen.edge?.trim() ?? "";
-  const mac = seen.mac?.trim().toLowerCase() ?? "";
-  const id = seen.id?.trim() ?? "";
-  if (!mac && !id) return false;
-  return devices.some((u) => {
-    if (edge && u.edge !== edge) return false;
-    const uMac = u.mac?.trim().toLowerCase() ?? "";
-    const uId = u.id?.trim() ?? "";
-    return Boolean((mac && uMac === mac) || (id && uId === id));
-  });
 }
 
 /** Finds a known UniFi infrastructure device when a `/clients/<key>` link actually addresses equipment. */
@@ -129,70 +93,40 @@ export function unifiDeviceDestination(
   return { page: "unifi", id: unifiDeviceRowId(device) };
 }
 
-export function combineClients(
-  clients: readonly UnifiClientView[],
-  seen: readonly SeenDevice[],
-  unifiDevices?: readonly UnifiDeviceView[],
-): CombinedClientRow[] {
-  const byEdgeMac = new Map<string, CombinedClientRow>();
-  const byEdgeId = new Map<string, CombinedClientRow>();
-  const rows: CombinedClientRow[] = [];
-
-  for (const c of clients) {
+/**
+ * The clients that UniFi lists, with what the query log has of each. A device that UniFi doesn't list
+ * has nothing to show or to set on Client Devices. It is on Queries only, under its address.
+ */
+export function combineClients(clients: readonly UnifiClientView[], seen: readonly SeenDevice[]): CombinedClientRow[] {
+  const seenBy = new Map<string, SeenDevice>();
+  for (const d of seen) {
+    for (const key of [d.id?.trim(), d.mac?.trim().toLowerCase()]) {
+      if (key && !seenBy.has(`${d.edge}|${key}`)) seenBy.set(`${d.edge}|${key}`, d);
+    }
+  }
+  return clients.map((c) => {
     const mac = (c.mac ?? "").trim().toLowerCase();
     const currentIps = dedupeStrings(c.ips ?? [], []);
-    const clientKey = unifiClientKey(c);
-    const row: CombinedClientRow = {
+    const key = unifiClientKey(c);
+    const found = seenBy.get(`${c.edge}|${mac}`) ?? seenBy.get(`${c.edge}|${c.id?.trim() ?? ""}`);
+    const observedIps = dedupeStrings(found?.addresses ?? [], []);
+    return {
       rowId: unifiClientRowId(c),
       edge: c.edge,
-      key: clientKey,
-      name: c.name || c.hostname || currentIps[0] || mac || clientKey,
+      key,
+      name: c.name || c.hostname || currentIps[0] || mac || key,
       mac: mac || null,
       currentIps,
-      observedIps: [],
-      ips: currentIps,
+      observedIps,
+      ips: dedupeStrings(currentIps, observedIps),
       networkId: c.network_id ?? null,
       client: c,
+      seen: found,
     };
-    if (mac) byEdgeMac.set(`${c.edge}|${mac}`, row);
-    const cid = c.id?.trim();
-    if (cid) byEdgeId.set(`${c.edge}|${cid}`, row);
-    rows.push(row);
-  }
-
-  for (const d of mergeSeenDevices(seen)) {
-    if (isKnownUnifiInfrastructureSeen(d, unifiDevices)) continue;
-    const edge = d.edge || "unknown";
-    const mac = d.mac?.trim().toLowerCase() || null;
-    const seenId = d.id?.trim();
-    const observedIps = dedupeStrings(d.addresses, []);
-    const existing =
-      (mac ? byEdgeMac.get(`${edge}|${mac}`) : undefined) ??
-      (seenId ? byEdgeId.get(`${edge}|${seenId}`) : undefined);
-    if (existing) {
-      existing.seen = d;
-      existing.observedIps = observedIps;
-      existing.ips = dedupeStrings(existing.currentIps, observedIps);
-      continue;
-    }
-    rows.push({
-      rowId: encodeClientKey(edge, d.key),
-      edge,
-      key: d.key,
-      name: d.dhcp_name || d.ptr || d.key,
-      mac,
-      currentIps: [],
-      observedIps,
-      ips: observedIps,
-      networkId: null,
-      seen: d,
-    });
-  }
-  return rows;
+  });
 }
 
-export function effectiveForEdge(client: UnifiClientView | undefined) {
-  if (!client) return undefined;
+export function effectiveForEdge(client: UnifiClientView) {
   return client.effective.find((e) => e.edge === client.edge) ?? client.effective[0];
 }
 
@@ -223,15 +157,14 @@ export interface ClientEffectiveSummary {
   conflictProfileLabels: string[];
 }
 
-function buildMissingClientEffective(client: UnifiClientView | undefined): ClientEffectiveSummary {
-  const missingController = !client;
+function buildMissingClientEffective(): ClientEffectiveSummary {
   return {
     hasEffective: false,
     profileIds: [],
     profileLabels: [],
-    tableText: missingController ? "Not listed by Picket" : "Unavailable",
+    tableText: "Unavailable",
     defaultProfileId: null,
-    defaultLabel: missingController ? "Not listed by Picket" : "No effective assignment reported",
+    defaultLabel: "No effective assignment reported",
     defaultSource: null,
     ordinaryRefusal: null,
     namedProfiles: [],
@@ -264,12 +197,12 @@ function resolveDefaultLabel(
 }
 
 export function describeClientEffective(
-  client: UnifiClientView | undefined,
+  client: UnifiClientView,
   profiles: readonly ProfileDef[],
   profilesLoaded = true,
 ): ClientEffectiveSummary {
   const eff = effectiveForEdge(client);
-  if (!client || !eff) return buildMissingClientEffective(client);
+  if (!eff) return buildMissingClientEffective();
 
   const knownIds = new Set(profiles.map((p) => p.id).filter((id): id is string => Boolean(id)));
   const defaultProfileId = eff.ordinary.profile ?? null;
@@ -310,36 +243,23 @@ export function describeClientEffective(
   };
 }
 
-/**
- * Addresses that can authoritatively match an address-only temporary allow/grant for `row`:
- * controller clients use only their current controller IPs; MAC-keyed log-only devices never
- * match address-only records from historical observed IPs; address-keyed log rows match their own address.
- */
-function authoritativeRowIps(row: CombinedClientRow): readonly string[] {
-  if (row.client) return row.currentIps;
-  return row.mac ? [] : row.observedIps;
-}
-
 export function matchesDeviceAllows(row: CombinedClientRow, allow: TempAllowView): boolean {
   if (allow.edge !== row.edge) return false;
   if (allow.device || allow.device_id) {
     if (row.mac && allow.device?.toLowerCase() === row.mac) return true;
-    const rowControllerId = row.client?.id ?? row.seen?.id ?? null;
-    return Boolean(rowControllerId && allow.device_id && allow.device_id === rowControllerId);
+    return Boolean(allow.device_id && allow.device_id === row.client.id);
   }
-  const matchableIps = authoritativeRowIps(row);
-  return Boolean(allow.source_addr && matchableIps.includes(allow.source_addr));
+  // An address it had before can be another device's now.
+  return Boolean(allow.source_addr && row.currentIps.includes(allow.source_addr));
 }
 
 export function matchesDeviceGrant(row: CombinedClientRow, grant: AllowGrant): boolean {
   if (grant.edge !== row.edge) return false;
   if (grant.device || grant.device_id) {
     if (row.mac && grant.device?.toLowerCase() === row.mac) return true;
-    const rowControllerId = row.client?.id ?? row.seen?.id ?? null;
-    return Boolean(rowControllerId && grant.device_id && grant.device_id === rowControllerId);
+    return Boolean(grant.device_id && grant.device_id === row.client.id);
   }
-  const matchableIps = authoritativeRowIps(row);
-  return matchableIps.includes(grant.source_addr);
+  return row.currentIps.includes(grant.source_addr);
 }
 
 export interface ClientAllowCounts {
@@ -382,13 +302,13 @@ export function countClientTemporaryAccess(
   };
 }
 
-export type ClientPresence = "online" | "offline" | "observed";
+export type ClientPresence = "online" | "offline";
 
 export interface ClientConnectionInfo {
   presence: ClientPresence;
   presenceLabel: string;
   presenceTone: "green" | "gray";
-  connectionKind: "wired" | "wireless" | "observed";
+  connectionKind: "wired" | "wireless";
   connectionLabel: string;
   connectionDetail: string | null;
   uplinkMac: string | null;
@@ -420,18 +340,6 @@ export function describeClientConnection(
   edges: readonly EdgeView[] | undefined,
 ): ClientConnectionInfo {
   const client = row.client;
-  if (!client) {
-    return {
-      presence: "observed",
-      presenceLabel: "Observed in logs",
-      presenceTone: "gray",
-      connectionKind: "observed",
-      connectionLabel: "—",
-      connectionDetail: null,
-      uplinkMac: null,
-      uplinkLabel: null,
-    };
-  }
   const presence: ClientPresence = client.active ? "online" : "offline";
   const wired = Boolean(client.wired);
   const connectionKind = wired ? "wired" : "wireless";
@@ -573,48 +481,6 @@ export function buildClientInspectorNotices(
   return notices;
 }
 
-export interface ClientLogFilter {
-  kind: "device" | "source_addr";
-  device?: string;
-  source_addr?: string;
-  edge?: string;
-  availableAddresses: string[];
-  fallbackReason: string | null;
-}
-
-export function resolveClientLogFilter(
-  row: CombinedClientRow,
-  selectedAddress?: string,
-): ClientLogFilter | null {
-  const edge = row.edge !== "unknown" ? row.edge : undefined;
-  const controllerId = row.client?.id?.trim() || row.seen?.id?.trim() || null;
-  const addresses = dedupeStrings(row.observedIps, row.currentIps);
-  if (controllerId) {
-    return {
-      kind: "device",
-      device: controllerId,
-      ...(edge ? { edge } : {}),
-      availableAddresses: addresses,
-      fallbackReason: null,
-    };
-  }
-  const chosen =
-    (selectedAddress && addresses.includes(selectedAddress) ? selectedAddress : undefined) ??
-    addresses[0];
-  if (!chosen) return null;
-  const fallbackReason =
-    addresses.length > 1
-      ? `No controller ID is available for this client, so DNS activity is scoped to observed address ${chosen}. Select another observed address to inspect its traffic.`
-      : `No controller ID is available for this client, so DNS activity is scoped to source address ${chosen}.`;
-  return {
-    kind: "source_addr",
-    source_addr: chosen,
-    ...(edge ? { edge } : {}),
-    availableAddresses: addresses,
-    fallbackReason,
-  };
-}
-
 export type ClientSortColumn =
   | "name"
   | "state"
@@ -631,7 +497,7 @@ export interface ClientSortState {
 }
 
 export interface ClientFilterState {
-  state: "all" | "online" | "offline" | "observed";
+  state: "all" | "online" | "offline";
   connection: "all" | "wired" | "wireless";
   tempAccess: "all" | "any" | "active" | "pending" | "refused";
   profile: string;
@@ -671,21 +537,15 @@ export function clientSearchFields(
   const allows = extra?.allows;
   return [
     row.name,
-    row.client?.hostname,
-    row.client?.id,
-    row.client?.oui,
+    row.client.hostname,
+    row.client.id,
+    row.client.oui,
     row.mac,
     row.key,
-    row.edge !== "unknown" ? row.edge : "",
+    row.edge,
     edgeNames.get(row.edge),
     netLabel,
     ...row.ips,
-    row.seen?.id,
-    row.seen?.key,
-    row.seen?.dhcp_name,
-    row.seen?.ptr,
-    ...(row.seen?.addresses ?? []),
-    ...(row.seen?.macs ?? []),
     ...(eff ? [eff.tableText, eff.defaultLabel, ...eff.profileLabels] : []),
     ...(conn
       ? [
@@ -749,7 +609,7 @@ export function hasActiveClientFilters(filters: ClientFilterState): boolean {
   );
 }
 
-const PRESENCE_RANK: Record<ClientPresence, number> = { online: 0, offline: 1, observed: 2 };
+const PRESENCE_RANK: Record<ClientPresence, number> = { online: 0, offline: 1 };
 
 export function compareClientRows(a: ClientRowContext, b: ClientRowContext, sort: ClientSortState): number {
   let cmp = 0;
@@ -786,59 +646,18 @@ export function compareClientRows(a: ClientRowContext, b: ClientRowContext, sort
   return sort.desc ? -cmp : cmp;
 }
 
-/**
- * How exact an active count is. `atLeast`: Core's scan stopped at its bound or rows remain
- * unloaded. `approximate`: a gateway's UniFi inventory is unread, so Core could not leave out its
- * equipment and the count may include it.
- */
-export interface CountBound {
-  atLeast: boolean;
-  approximate: boolean;
-}
-
-/**
- * Active clients from `GET devices?clients_only=true`: Core leaves out UniFi equipment before it
- * counts, so its `total` counts client devices on pages not loaded yet too.
- */
-export function computeClientActiveSummary(opts: {
-  allRows: readonly CombinedClientRow[];
-  visibleRows: readonly CombinedClientRow[];
-  isFiltered: boolean;
-  firstPageTotal: number | undefined;
-  scanComplete: boolean;
-  hasNextPage: boolean;
-  inventoryComplete: boolean;
-}): { activeCount: number; activeBound: CountBound } {
-  const isActive = (r: CombinedClientRow) => (r.seen?.queries ?? 0) > 0;
-  let activeCount: number;
-  let lowerBound: boolean;
-  if (opts.isFiltered) {
-    activeCount = opts.visibleRows.filter(isActive).length;
-    lowerBound = opts.hasNextPage || !opts.scanComplete;
-  } else {
-    const loadedActive = opts.allRows.filter(isActive).length;
-    activeCount = Math.max(loadedActive, opts.firstPageTotal ?? 0);
-    lowerBound = !opts.scanComplete || (opts.hasNextPage && opts.firstPageTotal === undefined);
-  }
-  return { activeCount, activeBound: { atLeast: lowerBound, approximate: !opts.inventoryComplete } };
-}
-
-function formatCount(n: number, bound: CountBound): string {
-  return `${bound.approximate ? "about " : ""}${fmt(n)}${bound.atLeast ? "+" : ""}`;
-}
-
-export function formatClientsFooter(
-  shown: number,
-  total: number,
-  activeCount: number,
-  activeBound: CountBound,
-  activeWindow: string,
-  totalComplete = true,
-): string {
-  const totalLabel = `${fmt(total)}${totalComplete ? "" : "+"}`;
-  const countPart = shown === total && totalComplete ? fmt(shown) : `${fmt(shown)} of ${totalLabel}`;
-  const noun = total === 1 && totalComplete ? "client" : "clients";
-  return `Showing ${countPart} ${noun} (${formatCount(activeCount, activeBound)} active ${activeWindow})`;
+export function formatClientsFooter(opts: {
+  shown: number;
+  total: number;
+  /** Of those shown, the ones with queries in the range. */
+  active: number;
+  /** Whether some query counts are missing, so that more can be active. */
+  partial: boolean;
+  window: string;
+}): string {
+  const count = opts.shown === opts.total ? fmt(opts.total) : `${fmt(opts.shown)} of ${fmt(opts.total)}`;
+  const noun = opts.total === 1 ? "client" : "clients";
+  return `Showing ${count} ${noun} (${fmt(opts.active)}${opts.partial ? "+" : ""} active ${opts.window})`;
 }
 
 export function connectedClientsForDevice(

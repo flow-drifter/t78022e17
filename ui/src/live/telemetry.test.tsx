@@ -862,7 +862,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     await waitFor(() => expect(seenToValues.some((t) => t > initialTo)).toBe(true));
   });
 
-  it("prevents global top-domains cache leakage in Client inspector, allows MAC+IP fallback, and paginates Clients", async () => {
+  it("prevents global top-domains cache leakage in a client without a UniFi ID", async () => {
     const baseMs = Math.floor(Date.now() / 300_000) * 300_000 - 3_600_000;
     const t0 = Math.floor(baseMs / 1000);
     const totalsCalls: Call[] = [];
@@ -877,68 +877,28 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
           series: [],
         }),
       },
+      { method: "GET", path: "/devices", body: { items: [], total: 0, complete: true, next_cursor: null } },
       {
         method: "GET",
-        path: "/devices",
-        body: (c: Call) => {
-          if (c.query.get("cursor") === "dev-page-2") {
-            return {
-              items: [
-                {
-                  key: "aa:bb:cc:dd:ee:99",
-                  mac: "aa:bb:cc:dd:ee:99",
-                  id: null,
-                  addresses: ["10.0.0.99"],
-                  macs: ["aa:bb:cc:dd:ee:99"],
-                  queries: 5,
-                  blocked: 1,
-                  last_seen: "2026-11-24T01:05:00Z",
-                  edge: "e-home",
-                },
-              ],
-              total: 2,
-              complete: false,
-              next_cursor: null,
-            };
-          }
-          return {
-            items: [
-              {
-                key: "aa:bb:cc:dd:ee:77",
-                mac: "aa:bb:cc:dd:ee:77",
-                id: null,
-                addresses: [],
-                macs: ["aa:bb:cc:dd:ee:77"],
-                queries: 10,
-                blocked: 0,
-                last_seen: "2026-11-24T01:05:00Z",
-                edge: "e-home",
-              },
-            ],
-            total: 2,
-            complete: false,
-            next_cursor: "dev-page-2",
-          };
-        },
+        path: "/unifi/clients",
+        body: [{ edge: "e-home", generation: "g1", id: null, mac: "aa:bb:cc:dd:ee:77", name: "Old printer", active: true, ips: [], groups: [], profiles: [], allowed: [], effective: [] }],
       },
-      { method: "GET", path: "/unifi/clients", body: [] },
       { method: "GET", path: "/profiles", body: { items: [], next_cursor: null } },
       {
         method: "GET",
         path: "/logs/totals",
         body: (c: Call) => {
           totalsCalls.push(c);
-          const src = c.query.get("source_addr");
           return {
-            total: src === "10.0.0.99" ? 5 : 999,
-            by_decision: { allow: src === "10.0.0.99" ? 4 : 999, block: src === "10.0.0.99" ? 1 : 0, refused: 0, rewrite: 0, servfail: 0 },
+            total: 999,
+            by_decision: { allow: 999, block: 0, refused: 0, rewrite: 0, servfail: 0 },
             complete: true,
             from: new Date(t0 * 1000).toISOString(),
             to: new Date((t0 + 300) * 1000).toISOString(),
             over_time: [],
             step_s: 300,
             most: {
-              names: [{ key: src === "10.0.0.99" ? "device-only.example" : "global-secret.example", count: 10 }],
+              names: [{ key: "global-secret.example", count: 10 }],
               blocked_names: [],
               devices: [],
               profiles: [],
@@ -956,22 +916,12 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     await screen.findByRole("heading", { name: "Overview" });
     await waitFor(() => expect(totalsCalls.length).toBeGreaterThanOrEqual(1));
 
-    // Navigate to Clients and open a MAC-only device with no controller ID and no IP.
     fireEvent.click(screen.getByRole("link", { name: "Client Devices" }));
-    await screen.findByRole("heading", { name: "Client Devices" });
-    expect(await screen.findByText(/2\+ active/)).toBeInTheDocument();
-    fireEvent.click(await screen.findByRole("link", { name: /aa:bb:cc:dd:ee:77/i }));
+    fireEvent.click(await screen.findByRole("link", { name: "Old printer" }));
     fireEvent.click(await screen.findByRole("tab", { name: "Activity" }));
-    expect(await screen.findByText(/Controller ID or source address is not available/i)).toBeInTheDocument();
+    expect(await screen.findByText(/UniFi gave this client no ID/)).toBeInTheDocument();
     // Must NEVER display Overview's cached global top domain!
     expect(screen.queryByText("global-secret.example")).not.toBeInTheDocument();
-
-    // Load page 2 of devices -> open observed MAC+IP device -> filters by source_addr!
-    fireEvent.click(screen.getByRole("button", { name: "Load more devices" }));
-    fireEvent.click(await screen.findByRole("link", { name: /aa:bb:cc:dd:ee:99/i }));
-    fireEvent.click(await screen.findByRole("tab", { name: "Activity" }));
-    expect(await screen.findByText("device-only.example")).toBeInTheDocument();
-    expect(totalsCalls.some((c) => c.query.get("source_addr") === "10.0.0.99")).toBe(true);
   });
 
   it("handles top-100 profile truncation honestly and surfaces reach 422 errors without redundant query-summary calls", async () => {

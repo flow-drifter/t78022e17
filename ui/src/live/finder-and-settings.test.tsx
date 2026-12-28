@@ -319,110 +319,21 @@ describe("live device inventory search (#1061)", () => {
     expect(window.location.pathname).toBe("/unifi/ap-second");
   });
 
-  it("finds and opens off-page and retention-window observed clients via Finder and Clients search", async () => {
-    const onPage = {
-      key: "10.0.0.1",
-      mac: null,
-      macs: [],
-      addresses: ["10.0.0.1"],
-      edge: "e1",
-      id: null,
-      queries: 50,
-      blocked: 1,
-      last_seen: T0,
-    };
-    const offPage = {
-      key: "10.99.0.42",
-      mac: null,
-      macs: [],
-      addresses: ["10.99.0.42"],
-      edge: "e2",
-      id: null,
-      queries: 8,
-      blocked: 2,
-      last_seen: T0,
-    };
-    const retentionOnly = {
-      key: "10.88.0.7",
-      mac: null,
-      macs: [],
-      addresses: ["10.88.0.7"],
-      edge: "e1",
-      id: null,
-      queries: 3,
-      blocked: 0,
-      last_seen: "2026-12-17T01:00:00Z",
-    };
-
+  it("finds a client by its address, and looks for any other address on Queries", async () => {
     mockApi([
-      {
-        method: "GET",
-        path: "/edges",
-        body: {
-          items: [
-            { id: "e1", name: "Home gateway" },
-            { id: "e2", name: "Office gateway" },
-          ],
-          next_cursor: null,
-        },
-      },
-      { method: "GET", path: "/unifi/clients", body: [] },
+      { method: "GET", path: "/edges", body: { items: [{ id: "e1", name: "Home gateway" }], next_cursor: null } },
+      { method: "GET", path: "/unifi/clients", body: [makeClientView({ edge: "e1", id: "c-tv", name: "Living room TV", ips: ["192.0.2.50"] })] },
       { method: "GET", path: "/unifi/devices", body: [] },
-      { method: "GET", path: "/unifi/networks", body: [] },
-      { method: "GET", path: "/unifi/status", body: { edges: [] } },
-      { method: "GET", path: "/unifi/writes", body: [] },
-      { method: "GET", path: "/temp-allows", body: { items: [], next_cursor: null } },
-      { method: "GET", path: "/allow-grants", body: { items: [], next_cursor: null } },
-      {
-        method: "GET",
-        path: "/devices",
-        body: (c: Call) => {
-          const q = (c.query.get("q") ?? "").toLowerCase();
-          const hasRange = c.query.has("from");
-          const edge = c.query.get("edge");
-          if (!q) {
-            return { items: [onPage], next_cursor: "o1000", total: 1200, complete: true };
-          }
-          const pool = hasRange ? [onPage, offPage] : [onPage, offPage, retentionOnly];
-          const matched = pool.filter(
-            (d) => (!edge || d.edge === edge) && d.key.toLowerCase().includes(q),
-          );
-          return { items: matched, next_cursor: null, total: matched.length, complete: true };
-        },
-      },
     ]);
-
     renderLive("/overview");
     await screen.findByRole("heading", { name: "Overview", level: 1 });
-
-    // Finder searches server-side /devices?q=... to locate an off-page observed client and opens its inspector.
-    await openFinder("10.99.0.42");
+    await openFinder("192.0.2.50");
     const popup = screen.getByRole("dialog");
-    const offPageLink = await within(popup).findByRole("link", { name: /^10\.99\.0\.42/i });
-    expect(offPageLink).toHaveAttribute("href", "/clients/10.99.0.42");
-    fireEvent.click(offPageLink);
-
-    expect(await screen.findByRole("heading", { name: "Client Devices", level: 1 })).toBeInTheDocument();
-    const inspector = await screen.findByRole("complementary", { name: "Details" });
-    expect(await within(inspector).findByRole("heading", { name: "10.99.0.42" })).toBeInTheDocument();
-    expect(within(inspector).queryByText("Client not found")).not.toBeInTheDocument();
-
-    // Searching on LiveClientsPage also queries off-page observed devices when page 1 has a next_cursor.
-    const tableSearch = screen.getByLabelText("Search client devices");
-    fireEvent.change(tableSearch, { target: { value: "10.99.0.42" } });
-    const table = screen.getByRole("table", { name: "Client Devices" });
-    expect(await within(table).findByRole("link", { name: "10.99.0.42" })).toBeInTheDocument();
-
-    // A retention-window-only client found in Finder also opens its inspector instead of showing Client not found.
-    await openFinder("10.88.0.7");
-    const popup2 = screen.getByRole("dialog");
-    const retentionLink = await within(popup2).findByRole("link", { name: /^10\.88\.0\.7/i });
-    expect(retentionLink).toHaveAttribute("href", "/clients/10.88.0.7");
-    fireEvent.click(retentionLink);
-    await waitFor(() => {
-      expect(within(screen.getByRole("complementary", { name: "Details" })).getByRole("heading", { name: "10.88.0.7" })).toBeInTheDocument();
-    });
-    expect(screen.queryByText("Client not found")).not.toBeInTheDocument();
+    expect(await within(popup).findByRole("link", { name: /Living room TV/ })).toHaveAttribute("href", "/clients/c-tv");
+    fireEvent.change(screen.getByLabelText("Search everywhere"), { target: { value: "192.0.2.77" } });
+    const search = await within(popup).findByRole("link", { name: /Search Queries for/ });
+    expect(search).toHaveAttribute("href", "/queries?source_addr=192.0.2.77");
+    expect(within(popup).getAllByRole("link")).toHaveLength(1);
   });
 });
 

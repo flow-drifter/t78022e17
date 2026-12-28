@@ -12,7 +12,6 @@ import type {
   ProfileDef,
   ProxyDef,
   SecretView,
-  SeenDevice,
   SettingsView,
   SqsQueueDef,
   TrustStoreDef,
@@ -21,6 +20,7 @@ import type {
 } from "@/api/types";
 import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
 import { formatOptionKeys } from "@/lib/feed-formats";
+import { isIpAddress } from "@/lib/ip";
 import { escapeControl } from "@/lib/text";
 import { pageMatchesFinder } from "../../console/finder-input";
 import { deviceKind } from "../../console/art";
@@ -37,11 +37,10 @@ import {
   clientSearchFields,
   combineClients,
   describeClientConnection,
-  isKnownUnifiInfrastructureSeen,
   type CombinedClientRow,
 } from "./client-model";
 import { findGatewayDevice, isPrimaryGatewayDevice } from "./edges";
-import { encodeNetworkKey } from "./network-model";
+import { encodeNetworkKey, networkNames } from "./network-model";
 import { secretDisplayName } from "./references";
 import { LIVE_SETTINGS_FIELDS } from "./settings";
 import { unifiClientKey, unifiClientRowId, unifiDeviceKey, unifiDeviceRowId } from "./unifi-identity";
@@ -81,8 +80,6 @@ export interface FinderData {
   edges?: EdgeView[];
   unifiDevices?: UnifiDeviceView[];
   unifiClients?: UnifiClientView[];
-  seenDevices?: SeenDevice[];
-  seenMore?: boolean;
   profiles?: ProfileDef[];
   networks?: NetworkView[];
   networkBindings?: BindingView[];
@@ -653,8 +650,8 @@ function buildResourceSettingHits(data: FinderData): LiveSettingHit[] {
   return [...map.values()];
 }
 
-function capFinderGroup(page: Page, matches: FinderResult[], term: string, hasMore = false): FinderResult[] {
-  if (matches.length <= 5 && !hasMore) return matches;
+function capFinderGroup(page: Page, matches: FinderResult[], term: string): FinderResult[] {
+  if (matches.length <= 5) return matches;
   return [...matches.slice(0, 5), { page, name: "Show matches in " + pages[page], search: term, detail: "Filter" }];
 }
 
@@ -697,11 +694,8 @@ function disambiguatedDetail(
 function collectClientFinderResults(data: FinderData, needle: string, term: string): FinderResult[] {
   const edges = data.edges ?? [];
   const edgeNames = new Map(edges.map((e) => [e.id ?? "", e.name || e.id || ""]));
-  const netNames = new Map(
-    (data.networks ?? []).map((n) => [encodeNetworkKey(n.edge, n.id ?? ""), n.name || n.id || ""]),
-  );
-  const filteredSeen = (data.seenDevices ?? []).filter((d) => !isKnownUnifiInfrastructureSeen(d, data.unifiDevices));
-  const combined = combineClients(data.unifiClients ?? [], filteredSeen, data.unifiDevices);
+  const netNames = networkNames(data.networks);
+  const combined = combineClients(data.unifiClients ?? [], []);
 
   const ranked: { row: CombinedClientRow; rank: number }[] = [];
   for (const row of combined) {
@@ -712,8 +706,8 @@ function collectClientFinderResults(data: FinderData, needle: string, term: stri
       connection,
     });
     const rank = matchRank(
-      [row.client?.id, row.seen?.id, row.mac, row.key, row.seen?.key, ...row.ips, ...(row.seen?.addresses ?? [])],
-      [row.name, row.client?.hostname, row.seen?.dhcp_name, row.seen?.ptr],
+      [row.client.id, row.mac, row.key, ...row.ips],
+      [row.name, row.client.hostname],
       allFields,
       needle,
     );
@@ -723,7 +717,7 @@ function collectClientFinderResults(data: FinderData, needle: string, term: stri
 
   const multipleEdges = edges.length > 1;
   const nameCounts = countBy(ranked, ({ row }) => row.name.toLowerCase());
-  const edgeLabelOf = (edge: string) => (edge === "unknown" ? "" : escapeControl(edgeNames.get(edge) || edge));
+  const edgeLabelOf = (edge: string) => escapeControl(edgeNames.get(edge) || edge);
   const nameEdgeCounts = countBy(ranked, ({ row }) => `${row.name.toLowerCase()}|${edgeLabelOf(row.edge).toLowerCase()}`);
 
   const matches: FinderResult[] = ranked.map(({ row }) => {
@@ -740,7 +734,7 @@ function collectClientFinderResults(data: FinderData, needle: string, term: stri
     };
   });
 
-  return capFinderGroup("clients", matches, term, Boolean(data.seenMore));
+  return capFinderGroup("clients", matches, term);
 }
 
 interface UnifiRankedEntry {
@@ -1130,7 +1124,8 @@ export function buildFinderResults(term: string, data: FinderData): FinderResult
     {
       page: "queries",
       name: `Search Queries for "${shown}"`,
-      filters: { qname: unfanged },
+      // The search box on Queries reads an address the same way.
+      filters: isIpAddress(unfanged) ? { source_addr: unfanged } : { qname: unfanged },
       detail: "Queries",
     },
   ];

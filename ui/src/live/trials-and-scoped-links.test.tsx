@@ -655,7 +655,7 @@ describe("scoped Queries links from Overview, Client, and Profile DNS activity (
     reloaded.unmount();
   });
 
-  it("links Client DNS activity using controller ID or source_addr fallback with edge, omits link when identity is missing, and links Profile DNS activity", async () => {
+  it("links Client DNS activity using the UniFi ID with its edge, omits the link without one, and links Profile DNS activity", async () => {
     const api = mockApi([
       {
         method: "GET",
@@ -684,40 +684,13 @@ describe("scoped Queries links from Overview, Client, and Profile DNS activity (
             allowed: [],
             effective: [],
           },
+          { edge: "e-home", generation: "g1", id: null, mac: "aa:bb:cc:dd:ee:77", name: "Old printer", active: true, ips: [], groups: [], profiles: [], allowed: [], effective: [] },
         ],
       },
       {
         method: "GET",
         path: "/devices",
-        body: {
-          items: [
-            {
-              key: "aa:bb:cc:dd:ee:99",
-              mac: "aa:bb:cc:dd:ee:99",
-              id: null,
-              addresses: ["10.0.2.99"],
-              macs: ["aa:bb:cc:dd:ee:99"],
-              queries: 12,
-              blocked: 3,
-              last_seen: CUSTOM_TO,
-              edge: "e-office",
-            },
-            {
-              key: "aa:bb:cc:dd:ee:77",
-              mac: "aa:bb:cc:dd:ee:77",
-              id: null,
-              addresses: [],
-              macs: ["aa:bb:cc:dd:ee:77"],
-              queries: 4,
-              blocked: 0,
-              last_seen: CUSTOM_TO,
-              edge: "e-home",
-            },
-          ],
-          total: 2,
-          complete: true,
-          next_cursor: null,
-        },
+        body: { items: [], total: 0, complete: true, next_cursor: null },
       },
       {
         method: "GET",
@@ -802,39 +775,14 @@ describe("scoped Queries links from Overview, Client, and Profile DNS activity (
     expect(await screen.findByRole("heading", { name: "Client Devices", level: 1 })).toBeInTheDocument();
     c1.unmount();
 
-    // 2. Client without controller ID falls back to source_addr + edge.
-    const c2Path = `/clients/aa%3Abb%3Acc%3Add%3Aee%3A99/activity?${rangeQs}`;
-    const c2 = renderLive(c2Path);
+    // 2. A client to which UniFi gave no ID can't be looked up in the query log.
+    const c2 = renderLive(`/clients/aa%3Abb%3Acc%3Add%3Aee%3A77/activity?${rangeQs}`);
     const c2Inspector = await screen.findByRole("complementary", { name: "Details" });
-    const c2Dns = (await within(c2Inspector).findByRole("heading", { name: "DNS activity" })).closest("section")!;
-    fireEvent.click(await within(c2Dns).findByRole("button", { name: /Refused/i }));
-    fireEvent.click(within(c2Dns).getByRole("button", { name: /Failed/i }));
-    const c2Link = within(c2Dns).getByRole("link", { name: /View in Queries/i });
-    const c2Params = new URL(c2Link.getAttribute("href") ?? "", window.location.origin).searchParams;
-    expect(c2Params.get("edge")).toBe("e-office");
-    expect(c2Params.get("device")).toBeNull();
-    expect(c2Params.get("source_addr")).toBe("10.0.2.99");
-    expect(c2Params.get("decision")).toBe("refused,servfail");
-    expect(c2Params.get("from")).toBe(CUSTOM_FROM);
-    expect(c2Params.get("to")).toBe(CUSTOM_TO);
-
-    fireEvent.click(c2Link);
-    expect(await screen.findByText("10.0.2.99.example")).toBeInTheDocument();
-    const c2QueriesUrl = window.location.pathname + window.location.search;
+    expect(await within(c2Inspector).findByText(/UniFi gave this client no ID/)).toBeInTheDocument();
+    expect(within(c2Inspector).queryByRole("link", { name: /View in Queries/i })).toBeNull();
     c2.unmount();
-    const c2Reloaded = renderLive(c2QueriesUrl);
-    expect(await screen.findByText("10.0.2.99.example")).toBeInTheDocument();
-    expect(new URLSearchParams(window.location.search).get("source_addr")).toBe("10.0.2.99");
-    c2Reloaded.unmount();
 
-    // 3. Client with neither controller ID nor IP omits the View in Queries link completely.
-    const c3 = renderLive(`/clients/e-home%7Caa%3Abb%3Acc%3Add%3Aee%3A77/activity?${rangeQs}`);
-    const c3Inspector = await screen.findByRole("complementary", { name: "Details" });
-    expect(await within(c3Inspector).findByText(/Controller ID or source address is not available/i)).toBeInTheDocument();
-    expect(within(c3Inspector).queryByRole("link", { name: /View in Queries/i })).toBeNull();
-    c3.unmount();
-
-    // 4. Profile DNS activity link carries profile scope, custom range, and selected decisions.
+    // 3. Profile DNS activity link carries profile scope, custom range, and selected decisions.
     const pPath = `/profiles/kids?${rangeQs}`;
     const pView = renderLive(pPath);
     const pInspector = await screen.findByRole("complementary", { name: "Details" });
