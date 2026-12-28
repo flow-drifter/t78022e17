@@ -87,6 +87,7 @@ async function chooseOption(label: string, optionText: string) {
   fireEvent.pointerDown(opt);
   fireEvent.pointerUp(opt);
   fireEvent.click(opt);
+  if (trigger.getAttribute("aria-expanded") === "true") fireEvent.keyDown(opt, { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("listbox")).not.toBeInTheDocument());
 }
 
@@ -146,7 +147,7 @@ describe("Safety checks inheritance, overrides, unavailable reads, and sibling s
     const safetySection = (await screen.findByRole("heading", { name: "Safety checks" })).closest("section")!;
 
     // 1. Unchecking warn-common on Security saves explicit empty [] without sending privacy/mixed.
-    fireEvent.click(within(safetySection).getByLabelText("Security: Common warninglist"));
+    await chooseOption("Security reference bundles", "Common warninglist");
     fireEvent.click(within(safetySection).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Safety check settings saved")).toBeInTheDocument();
     expect(puts.at(-1)?.body).toEqual({ safety_checks: { security: [] } });
@@ -155,13 +156,13 @@ describe("Safety checks inheritance, overrides, unavailable reads, and sibling s
     // 2. Overrides only displays Security override and does NOT claim "All settings are using Core defaults".
     fireEvent.click(screen.getByRole("button", { name: "Overrides only (1)" }));
     expect(screen.queryByText("All settings are using Core defaults")).not.toBeInTheDocument();
-    expect(within(safetySection).getByLabelText("Security: Common warninglist")).toBeInTheDocument();
-    expect(within(safetySection).queryByLabelText("Privacy: Common warninglist")).not.toBeInTheDocument();
+    expect(within(safetySection).getByRole("combobox", { name: "Security reference bundles" })).toHaveTextContent("None");
+    expect(within(safetySection).queryByRole("combobox", { name: "Privacy reference bundles" })).not.toBeInTheDocument();
 
     // Turn off Overrides only and exercise mixed changes: Reset Security (null) + enable Privacy.
     fireEvent.click(screen.getByRole("button", { name: "Showing overrides (1)" }));
     fireEvent.click(within(safetySection).getByRole("button", { name: "Reset Security to default" }));
-    fireEvent.click(within(safetySection).getByLabelText("Privacy: Privacy warninglist"));
+    await chooseOption("Privacy reference bundles", "Privacy warninglist");
     fireEvent.click(within(safetySection).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Safety check settings saved")).toBeInTheDocument();
     expect(puts.at(-1)?.body).toEqual({
@@ -172,21 +173,22 @@ describe("Safety checks inheritance, overrides, unavailable reads, and sibling s
     const shortInput = screen.getByLabelText<HTMLInputElement>("Short-term storage");
     const settingsForm = shortInput.closest("form")!;
     fireEvent.change(shortInput, { target: { value: "5d" } });
-    fireEvent.click(within(safetySection).getByLabelText("Mixed: Common warninglist"));
+    await chooseOption("Mixed reference bundles", "Common warninglist");
 
     // Save Settings first, then Safety.
     fireEvent.click(within(settingsForm).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Changes saved")).toBeInTheDocument();
-    expect(within(safetySection).getByLabelText<HTMLInputElement>("Mixed: Common warninglist").checked).toBe(true);
+    expect(within(safetySection).getByRole("combobox", { name: "Mixed reference bundles" })).toHaveTextContent("Common warninglist");
     fireEvent.click(within(safetySection).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Safety check settings saved")).toBeInTheDocument();
     expect(screen.queryByText("Settings changed elsewhere")).not.toBeInTheDocument();
 
     // Reverse order: edit both again, save Safety first, then Settings.
     fireEvent.change(shortInput, { target: { value: "7d" } });
-    fireEvent.click(within(safetySection).getByLabelText("Mixed: Privacy warninglist"));
+    await chooseOption("Mixed reference bundles", "Privacy warninglist");
     fireEvent.click(within(safetySection).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Safety check settings saved")).toBeInTheDocument();
+    await waitFor(() => expect(puts.at(-1)?.body).toEqual({ safety_checks: { mixed: ["warn-common", "warn-privacy"] } }));
     expect(shortInput.value).toBe("7d");
     fireEvent.click(within(settingsForm).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Changes saved")).toBeInTheDocument();
@@ -264,12 +266,12 @@ describe("Safety checks inheritance, overrides, unavailable reads, and sibling s
     for (const btn of within(safetySection).getAllByRole("button", { name: "Retry" })) {
       fireEvent.click(btn);
     }
-    const privacyBox = await within(safetySection).findByLabelText<HTMLInputElement>("Privacy: Common warninglist");
+    const privacyBox = await within(safetySection).findByRole("combobox", { name: "Privacy reference bundles" });
     expect(await within(safetySection).findByText(/2 open · 1 feeds/)).toBeInTheDocument();
 
     // Stage an edit, then fail a background GET /settings refresh.
-    fireEvent.click(privacyBox);
-    expect(privacyBox.checked).toBe(true);
+    await chooseOption("Privacy reference bundles", "Common warninglist");
+    expect(privacyBox).toHaveTextContent("Common warninglist");
     failSettings = true;
     await act(async () => {
       await qc.refetchQueries({ queryKey: qk.settings, exact: true });
@@ -277,8 +279,8 @@ describe("Safety checks inheritance, overrides, unavailable reads, and sibling s
 
     // Draft stays checked and protected by unsaved-draft navigation guard even while background refresh failed.
     expect(await within(safetySection).findByText("Could not refresh settings")).toBeInTheDocument();
-    expect(privacyBox.checked).toBe(true);
-    expect(privacyBox).toHaveAttribute("data-unsaved", "true");
+    expect(privacyBox).toHaveTextContent("Common warninglist");
+    expect(privacyBox).toHaveAttribute("data-edited", "true");
     fireEvent.click(screen.getByRole("link", { name: /^Overview/ }));
     expect(await screen.findByText("Discard unsaved changes?")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));

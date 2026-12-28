@@ -4055,12 +4055,12 @@ input[type="number"]::-webkit-outer-spin-button {
   font-size: 15px;
   padding: 0 0 14px;
 }
-.system-settings .inline-edit {
+.system-settings > .inline-edit {
   overflow: auto;
   padding: 0 var(--pad) 16px;
   scroll-padding-bottom: 76px;
 }
-.system-settings section,
+.system-settings section:not(.section),
 .browser-integration section {
   padding: 16px 20px 6px;
   background: var(--surface);
@@ -4088,7 +4088,7 @@ input[type="number"]::-webkit-outer-spin-button {
   font-size: 13px;
 }
 .system-settings .edge-field input:is([type="number"], [type="text"]),
-.system-settings .choice {
+.system-settings .edge-field .choice {
   background: var(--canvas);
   width: 100%;
 }
@@ -4097,16 +4097,20 @@ input[type="number"]::-webkit-outer-spin-button {
   line-height: 1.5;
   margin: 0 0 12px;
 }
-#settings-safety .edge-field {
+#settings-safety .edge-field > small {
+  grid-column: 1/-1;
+  overflow-wrap: anywhere;
+}
+#settings-safety .edge-field:not(:has(.switch)) {
   grid-template-columns: minmax(0, 1fr) min(60%, 310px) 24px;
 }
 @container workspace (max-width: 500px) {
   .system-settings .edge-field:has(.choice) .field-source,
-  #settings-safety .field-source {
+  #settings-safety .edge-field:has(> p) .field-source {
     grid-column: 1/3;
   }
   .system-settings .edge-field .choice,
-  #settings-safety .multi-choice {
+  #settings-safety .edge-field > p {
     grid-area: 2/1/3/-1;
   }
 }
@@ -4117,8 +4121,8 @@ input[type="number"]::-webkit-outer-spin-button {
   box-shadow: 0 -6px 18px #0001;
 }
 @container workspace (max-width:760px) {
-  .system-settings section,
-.browser-integration section {
+  .system-settings section:not(.section),
+  .browser-integration section {
     padding: 14px 12px 5px;
   }
 }
