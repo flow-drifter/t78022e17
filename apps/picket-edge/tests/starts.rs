@@ -477,13 +477,14 @@ async fn a_closed_edge_answers_no_client_until_core_sends_a_config_that_runs() {
 }
 
 /// A closed edge reaches core, which names the stored config, held back after three killed attempts
-/// (#2393). The stored assignment stays while core names the same one, so a start without core serves
-/// again. One that core replaced meanwhile doesn't come back.
+/// (#2393). The stored assignment stays, so a start without core serves
+/// again. So it does when core names another meanwhile, which the edge can't take while it is closed (#2870), also
+/// one for a new configuration when neither can be used.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_closed_edge_keeps_its_assignment_while_core_names_the_same_one() {
-    use picket_api::session::ActivationState::Blocked;
+async fn a_closed_edge_keeps_its_assignment_for_its_next_start() {
+    use picket_api::session::ActivationState::{Blocked, Retrying};
     use picket_edge::oom::{KILLED_REFUSE_AFTER, KilledAttempts, cause, target_key};
-    for replaced in [false, true] {
+    for (replaced, by_config) in [(false, false), (true, false), (true, true)] {
         let (up, core, d) = (upstream().await, MockCore::start().await, dirs());
         let b = build_bundle("b", &["||blocked.example^"], None);
         let head = publish(&core, &b.head, &b.blobs);
@@ -505,17 +506,26 @@ async fn a_closed_edge_keeps_its_assignment_while_core_names_the_same_one() {
         crashed(&d, 3);
         if replaced {
             cfg["lan"] = json!({"profile": "default", "clients": {"127.0.0.9": {"profiles": ["default"]}}});
+            if by_config {
+                // Its list is missing, and so is its assignment.
+                cfg["bundles"]["b"] = "ab".repeat(32).into();
+                cfg["limits"]["client_inflight"] = 9_999.into();
+                let (next, _) = crate::support::lan_assignment(&mut cfg.clone()).unwrap();
+                let layout = picket_edge::paths::DataLayout::new(&d.data);
+                let fp = picket_edge::identity::load_existing(&layout).unwrap().fp_path();
+                core.with(|s| s.unavailable.insert(format!("assignments/{fp}/{next}.json")));
+            }
             core.set_config(&cfg);
-            assert_eq!(core.config_id(), id, "the same config");
+            assert_eq!(core.config_id() == id, !by_config);
         }
 
         write_edge_json(&d.config, Some(&core), json!({}));
         let r = start(&d).await;
         let edge = Arc::clone(&r.edge);
-        let blocked = |a: &picket_api::session::ActivationStatus| a.state == Blocked;
+        let blocked =
+            |a: &picket_api::session::ActivationStatus| a.state == if by_config { Retrying } else { Blocked };
         let held_back = || edge.convergence.load().activation.as_ref().is_some_and(blocked);
         assert!(wait_until(T, held_back).await);
-        assert!(!replaced || wait_until(T, || edge.assignment.held().is_none()).await);
         // Nor does naming it all again change that. Rounds run one after the other, so a round is over
         // once the next one fetches.
         for again in ["again", "and again"] {
@@ -523,19 +533,17 @@ async fn a_closed_edge_keeps_its_assignment_while_core_names_the_same_one() {
             core.changed(again);
             assert!(wait_until(T, || core.with(|s| s.fetches.len()) > n).await);
         }
-        assert_eq!(edge.assignment.held().is_some(), !replaced);
+        assert!(
+            edge.assignment.held().is_some(),
+            "replaced {replaced}, by a config {by_config}"
+        );
         assert_eq!(edge.active().config, None);
         drop(edge);
         r.shutdown().await;
 
         write_edge_json(&d.config, None, json!({}));
         let r = start(&d).await;
-        if replaced {
-            assert!(wait_until(T, || r.edge.active().config.is_some()).await);
-            assert!(r.edge.assignment.held().is_none());
-        } else {
-            answers(&r).await;
-        }
+        answers(&r).await;
         r.shutdown().await;
     }
 }

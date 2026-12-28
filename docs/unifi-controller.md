@@ -203,6 +203,13 @@ appear to come from the future after a clock correction. It also refuses connect
 history dated more than a minute ahead of its own clock. The edge keeps its place and
 reads that history again.
 
+**A change that the edge can't take doesn't stop DNS.** If a new configuration or UniFi assignment can't be
+fetched or activated, the edge goes on with the old ones, also after a restart. **Access that the change takes
+away lasts that much longer.** Core doesn't renew the old assignment, so without the change DNS on the UniFi
+networks stops when its lease ends, 24 hours after the last complete read by default. After a minute the alert
+`edge_activation_failed` says what can't be used and when DNS stops. Another controller still ends the old
+assignment as soon as the edge has the configuration that names it.
+
 The edge checks both its synchronised wall clock and elapsed time since
 boot, including time suspended. A service restart in the same boot keeps
 that elapsed time. After a reboot or when the boot identity is unknown,
@@ -264,12 +271,11 @@ nothing. With a refresh below two minutes, expect this alert on reboots. It
 resolves at the next complete read.
 
 A controller outage differs from a failed assignment download. When Core
-offers a replacement for the same controller and running configuration, the edge
-can serve the unexpired assignment while it verifies the replacement. A
-failed download or verification stops access and triggers a review of
-temporary permissions. A restart during the download cannot restore the
-superseded assignment. Check connectivity to Core and the applied revision
-on the affected edge before creating a new temporary permission.
+offers a replacement for the same controller, the edge serves the unexpired
+assignment until it has downloaded and verified the replacement, also after a
+restart. A replacement for another controller ends access until it is there.
+Check connectivity to Core and the applied revision on the affected edge before
+creating a new temporary permission: one that needs the replacement waits for it.
 
 Core can also hold an edge's new configuration back, for example when its lists
 need more memory than the edge may use. If you then assign a profile the edge

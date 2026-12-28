@@ -15891,6 +15891,13 @@ async fn a_newer_target_that_loops_from_a_leftover_waits_for_the_revert() {
     unrecoverable_revert(Then::NewerLooping).await;
 }
 
+/// While a new UniFi assignment can't be fetched, nothing is activated, but the revert is tried again all the same
+/// (#2870): once core serves O's files, the edge is back at O with O's assignment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_revert_goes_on_while_a_new_assignment_cant_be_fetched() {
+    unrecoverable_revert(Then::Unassigned).await;
+}
+
 /// What runs after the leftover in [`unrecoverable_revert`].
 #[derive(Clone, Copy, PartialEq)]
 enum Then {
@@ -15904,6 +15911,8 @@ enum Then {
     NewerTooBig,
     /// T2's upstream is its own listener.
     NewerLooping,
+    /// T comes with another UniFi assignment that can't be fetched.
+    Unassigned,
 }
 
 /// T fails and its revert can't run ([`a_revert_that_cant_run_raises_recovery_unavailable_and_the_target_resumes`]);
@@ -16022,6 +16031,46 @@ async fn unrecoverable_revert(then: Then) {
     // Every publication from here on, T2's attempts over the leftover and their reverts to it
     // included, is held to O, T and T2 at once.
     let t2_from = watch.seen.lock().unwrap().len();
+    if then == Then::Unassigned {
+        let edge = Arc::clone(&case.r.edge);
+        let assigned = |edge: &picket_edge::edge::Edge| edge.assignment.held().map(|h| h.lease.id.clone());
+        let first = assigned(&edge);
+        assert!(first.is_some());
+        let mut c2 = cfg(&case.up, &[("b", t_id.clone())]);
+        c2["limits"]["client_inflight"] = 9_999.into();
+        c2["lan"] = json!({"profile": "default", "clients": {"127.0.0.77": {"profiles": ["default"]}}});
+        let (id, _) = crate::support::lan_assignment(&mut c2.clone()).unwrap();
+        let key = format!("assignments/{}/{id}.json", edge.identity.fp_path());
+        case.core.with(|st| st.unavailable.insert(key));
+        let c2 = case.core.set_config(&c2);
+        case.core.changed(&c2);
+        let unassigned = || {
+            let failure = picket_edge::report::have(&edge)
+                .activation
+                .and_then(|a| a.failure);
+            failure.is_some_and(|f| f.component == "assignment")
+        };
+        assert!(wait_until(T, unassigned).await);
+        assert_eq!(reverting(&edge), Some(since), "still going back to O");
+        case.core.with(|st| {
+            for f in &o_files {
+                st.unavailable.remove(&format!("blobs/{f}"));
+            }
+        });
+        assert!(
+            wait_until(T, || !events(&case.core, "activation_reverted").is_empty()).await,
+            "a retry finishes the revert: {:#?}",
+            edge.bundles.executed()
+        );
+        assert!(
+            edge.active().bundles.get("b").is_some_and(|b| b.head() == o_id),
+            "back at O"
+        );
+        assert!(wait_until(T, || reverting(&edge).is_none() && unassigned()).await);
+        assert_eq!(assigned(&edge), first);
+        case.r.shutdown().await;
+        return;
+    }
     if matches!(then, Then::NewerTooBig | Then::NewerLooping) {
         let t2 = excepted("b", 3, 4_000, 3, 700);
         let t2_id = publish(&case.core, &t2.head, &t2.blobs);
@@ -16235,7 +16284,7 @@ async fn unrecoverable_revert(then: Then) {
         Then::Newer => assert_eq!(after_degraded, 1, "T2 from the leftover: {counts:?}"),
         // T2's attempt that failed, and each after it, the last completing.
         Then::NewerFailing => assert!(after_degraded >= 2, "T2 from the leftover: {counts:?}"),
-        Then::NewerTooBig | Then::NewerLooping => unreachable!(),
+        Then::NewerTooBig | Then::NewerLooping | Then::Unassigned => unreachable!(),
     }
     assert_eq!(counts.recovery_unavailable, 1, "{counts:?}");
     if then != Then::Resume {

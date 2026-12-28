@@ -44,6 +44,7 @@ use picket_api::logs::event_kind;
 use picket_api::session::{ActivationFailure, ActivationState, ActivationStatus, Applied};
 use picket_api::time::Timestamp;
 
+use crate::assignment::Now;
 use crate::core_client::{ClientError, CoreClient, ObjectReply};
 use crate::desired::Desired;
 use crate::edge::{ActiveState, ConvergenceStatus, Edge};
@@ -916,10 +917,30 @@ pub fn runs_older_lists(edge: &Edge, hash: &str) -> bool {
     ran.is_some() && wanted.is_some() && ran != wanted
 }
 
+/// When what began at `from` began by the clock as it is now. It stays as it was `told` before, unless the clock
+/// was set since.
+pub(crate) fn began(from: Instant, told: Option<Timestamp>) -> Timestamp {
+    let now = Timestamp::now();
+    let at = now.checked_sub(from.elapsed()).unwrap_or(now);
+    let second = jiff::SignedDuration::from_secs(1);
+    told.filter(|t| at.duration_since(*t).abs() < second)
+        .unwrap_or(at)
+}
+
 /// The time `wait` after `now`, if it can be told.
 fn after(now: Timestamp, wait: Duration) -> Option<Timestamp> {
     let wait = jiff::SignedDuration::try_from(wait).ok()?;
     now.checked_add(wait).ok()
+}
+
+/// What [`Convergence::stage_assignment`] has for an activation.
+#[derive(Default)]
+struct Staging<'a> {
+    staged: Option<crate::assignment::Staged>,
+    /// Why there is none, though the manifest names one.
+    unstaged: Option<anyhow::Error>,
+    /// An update waits meanwhile, as the edge has no pair to start it with.
+    transition: Option<crate::assignment::TransitionGuard<'a>>,
 }
 
 /// The convergence loop.
@@ -969,6 +990,10 @@ pub struct Convergence {
     /// The attempt count the next [`Self::note_failure`] reports in place of its own: kills
     /// counted across restarts (#56).
     attempts_override: Option<u32>,
+    /// When the failure in `status` began. The wall clock may be set meanwhile.
+    failing_from: Option<Instant>,
+    /// Since when, and how many times, no replacement for the UniFi assignment could be taken.
+    assignment_failing: Option<(Instant, u32)>,
 }
 
 impl Convergence {
@@ -1010,12 +1035,15 @@ impl Convergence {
             killed_until: None,
             killed_reported: None,
             attempts_override: None,
+            failing_from: None,
+            assignment_failing: None,
         }
     }
 
     fn publish_status(&self) {
         let mut st = ConvergenceStatus::clone(&self.edge.convergence.load());
         st.activation = Some(self.status.clone());
+        st.failing_from = self.failing_from;
         self.edge.convergence.store(Arc::new(st));
     }
 
@@ -1040,13 +1068,25 @@ impl Convergence {
         reason: &str,
         retry_in: Option<Duration>,
     ) {
-        let now = Timestamp::now();
-        let (since, attempts) = match &self.status.failure {
-            Some(f) if f.component == at.kind && f.id == at.id && f.head == at.head => {
-                (f.since, f.attempts.saturating_add(1))
+        let (now, from) = (Timestamp::now(), Instant::now());
+        if at.kind != "assignment" {
+            self.assignment_failing = None;
+        }
+        let (from, attempts) = match &self.status.failure {
+            // Whichever assignment it is: a new one may come with every change in UniFi.
+            _ if at.kind == "assignment" => {
+                let (from, n) = self.assignment_failing.unwrap_or((from, 0));
+                self.assignment_failing = Some((from, n.saturating_add(1)));
+                (from, n.saturating_add(1))
             }
-            _ => (now, 1),
+            Some(f) if f.component == at.kind && f.id == at.id && f.head == at.head => {
+                (self.failing_from.unwrap_or(from), f.attempts.saturating_add(1))
+            }
+            _ => (from, 1),
         };
+        let told = self.status.failure.as_ref().map(|f| f.since);
+        let since = began(from, told.filter(|_| self.failing_from == Some(from)));
+        self.failing_from = Some(from);
         let attempts = self.attempts_override.take().unwrap_or(attempts);
         self.status.failure = Some(ActivationFailure {
             component: at.kind.to_owned(),
@@ -1143,13 +1183,14 @@ impl Convergence {
         // Apply the assignment before requests and the config attempt so a renewed lease
         // arriving with a granted allow is already in place while requests (revocations,
         // flushes) still run before config activation (#154).
-        self.apply_assignment(&f).await;
+        // It is tried again, and reported, after the config.
+        self.apply_assignment(&f).await.ok();
         if let Err(e) = self.apply_requests().await {
             tracing::warn!("applying requests: {}", crate::diag::cap_chain(&e));
         }
         let assign_before = self.edge.assignment.held();
         let config_before = self.edge.active().config_version.clone();
-        let staged_assignment_failed = self.converge_config(&f).await;
+        let unstaged = self.converge_config(&f).await;
         // The values only the replaced config named go with it.
         if !self.edge.secrets.held().kept.is_empty() {
             self.apply_secrets(&f).await;
@@ -1157,10 +1198,12 @@ impl Convergence {
         // After the activation attempt: the assignment is checked against the config that runs
         // now, whatever became of the one at hand. Skip an immediate duplicate fetch in the same
         // round if pre-staging already failed; the next round retries it.
-        if staged_assignment_failed {
+        if let Some(e) = unstaged {
             self.edge.assignment.changed.notify_one();
+            self.note_assignment(&f, Err(e));
         } else if let Some(f) = self.latest.clone() {
-            self.apply_assignment(&f).await;
+            let applied = self.apply_assignment(&f).await;
+            self.note_assignment(&f, applied);
             let assign_after = self.edge.assignment.held();
             let assign_changed = match (&assign_before, &assign_after) {
                 (Some(a), Some(b)) => !Arc::ptr_eq(a, b),
@@ -1176,17 +1219,46 @@ impl Convergence {
         }
     }
 
-    /// The config at hand, when an attempt is due. Returns `true` when pre-staging a replacement
-    /// UniFi assignment failed during this attempt.
-    async fn converge_config(&mut self, f: &Fetched) -> bool {
+    /// Reports a replacement for the UniFi assignment that can't be taken as a failed activation, and its end.
+    /// Every round tries again.
+    fn note_assignment(&mut self, f: &Fetched, applied: Result<()>) {
+        let named = f.assignment.as_ref().map(|l| l.id.as_str());
+        let of_assignment = |x: &ActivationFailure| x.component == "assignment";
+        let held = self.edge.assignment.held();
+        let runs = self.edge.active().config_version.as_deref() == Some(f.hash.as_str());
+        // One in use that can't be saved, or whose lease is newer than core's, is no failure to take it.
+        if named.is_none() || held.as_ref().map(|h| h.lease.id.as_str()) == named {
+            self.assignment_failing = None;
+            if runs && self.status.failure.as_ref().is_some_and(of_assignment) {
+                self.status.failure = None;
+                self.set_state(Some(&f.id), ActivationState::Applied);
+                self.publish_status();
+            }
+            return;
+        }
+        // While its config doesn't run, what that failed on is reported.
+        if let Err(e) = applied
+            && runs
+            && !self.rejected
+            && self.status.failure.as_ref().is_none_or(of_assignment)
+        {
+            let at = Component::assignment(named.unwrap_or_default());
+            let wait = self.next_fetch.saturating_duration_since(Instant::now());
+            self.note_failure(Some(&f.id), at, "fetch", &crate::diag::cap_chain(&e), Some(wait));
+        }
+    }
+
+    /// The config at hand, when an attempt is due. Returns why a UniFi assignment for the config that now
+    /// runs couldn't be fetched with it.
+    async fn converge_config(&mut self, f: &Fetched) -> Option<anyhow::Error> {
         if self.retry_at.is_none_or(|t| Instant::now() >= t) {
             if self.still_lost(f).await {
-                return false;
+                return None;
             }
             // Targets the edge didn't live through are held back before their config is even
             // fetched or parsed (#56).
             if self.hold_if_killed(f).await {
-                return false;
+                return None;
             }
             // An attempt is marked under way from before its config is fetched and parsed (a
             // parse can be what runs out of memory) until its status is out (#56).
@@ -1206,13 +1278,13 @@ impl Convergence {
                     tracing::warn!("writing state.json: {}", crate::diag::cap_chain(&e));
                 }
             }
-            let (done, staged_failed) = self.fetch_and_converge(f).await;
+            let (done, unstaged) = self.fetch_and_converge(f).await;
             if let Some(key) = &mark {
                 crate::oom::end(&self.edge, key, done).await;
             }
-            return staged_failed;
+            return unstaged;
         }
-        false
+        None
     }
 
     /// A release-only response withdraws the failed target. Finish undoing
@@ -1235,17 +1307,17 @@ impl Convergence {
     }
 
     /// The config at hand (fetched when it isn't), then [`Self::converge`]. Returns
-    /// `(done, staged_assignment_failed)`.
-    async fn fetch_and_converge(&mut self, f: &Fetched) -> (bool, bool) {
+    /// whether it runs, and why its UniFi assignment doesn't.
+    async fn fetch_and_converge(&mut self, f: &Fetched) -> (bool, Option<anyhow::Error>) {
         if f.config.is_none()
             && let Err(e) = self.fetch_config().await
         {
             let reason = crate::diag::cap_chain(&e);
             self.fail(f, None, Component::config(), "fetch", &reason, false);
-            return (false, false);
+            return (false, None);
         }
         let Some(f) = self.latest.clone() else {
-            return (false, false);
+            return (false, None);
         };
         self.converge(&f).await
     }
@@ -1563,17 +1635,15 @@ impl Convergence {
     /// the config the manifest names: an assignment
     /// for a config not active yet (one held back, still downloading or failed) is fetched once
     /// that config runs and never grants under another; the one held keeps granting only under
-    /// the config it was paired with, and stops once the config of another one fails to activate
-    /// ([`crate::assignment`]).
-    async fn apply_assignment(&self, f: &Fetched) {
-        // While no config runs, the stored assignment stays if the manifest names the same one, so a
-        // start without core still serves by it. It grants nothing meanwhile. Any other goes at once.
+    /// the config it was paired with ([`crate::assignment`]).
+    async fn apply_assignment(&self, f: &Fetched) -> Result<()> {
+        // While no config runs, the stored assignment stays if the manifest names one, so the stored config
+        // still serves by it once it runs. It grants nothing meanwhile.
         let active = if self.edge.active().config.is_some() {
             crate::assignment::active_generation(&self.edge)
         } else {
-            let named = f.assignment.as_ref().map(|lease| lease.id.as_str());
             let held = self.edge.assignment.held();
-            held.filter(|h| Some(h.lease.id.as_str()) == named)
+            held.filter(|_| f.assignment.is_some())
                 .map(|h| h.assignment.generation.clone())
         };
         // The manifest's config names another controller generation than the one running: its
@@ -1583,25 +1653,19 @@ impl Convergence {
             Some(Ok(c)) if c.policy.unifi.generation() != active.as_deref() => None,
             _ => active,
         };
-        let failed = matches!(f.config, Some(Err(_)))
-            || (self.status.target.as_deref() == Some(f.id.as_str())
-                && matches!(
-                    self.status.state,
-                    ActivationState::Retrying | ActivationState::Blocked | ActivationState::Reverting
-                ));
         let offer = f.assignment.as_ref().map(|lease| crate::assignment::Offer {
             lease,
             config: &f.hash,
-            failed,
         });
-        if let Err(e) =
+        let applied =
             crate::assignment::converge_and_recheck(&self.edge, &self.client, offer, generation.as_deref())
-                .await
-        {
-            tracing::warn!("UniFi assignment: {}", crate::diag::cap_chain(&e));
+                .await;
+        if let Err(e) = &applied {
+            tracing::warn!("UniFi assignment: {}", crate::diag::cap_chain(e));
         }
         // The lease check looks again now: the active config (its site) may have changed too.
         self.edge.assignment.changed.notify_one();
+        applied
     }
 
     fn current_requests(&self) -> Option<Arc<Requests>> {
@@ -1803,7 +1867,7 @@ impl Convergence {
         Ok(())
     }
 
-    async fn converge(&mut self, f: &Fetched) -> (bool, bool) {
+    async fn converge(&mut self, f: &Fetched) -> (bool, Option<anyhow::Error>) {
         // An object refused for good that core went back to after another: the status moved on
         // with the other object, so this one is tried once more and reports its own failure.
         if !self.rejected
@@ -1822,7 +1886,12 @@ impl Convergence {
             if !self.rejected
                 && converged
                 && (self.status.target.as_deref() != Some(f.id.as_str())
-                    || self.status.state != ActivationState::Applied)
+                    || (self.status.state != ActivationState::Applied
+                        && self
+                            .status
+                            .failure
+                            .as_ref()
+                            .is_none_or(|x| x.component != "assignment")))
             {
                 self.set_state(Some(&f.id), ActivationState::Applied);
                 self.status.failure = None;
@@ -1831,42 +1900,27 @@ impl Convergence {
                 // Core went back from a configuration that waited.
                 crate::bundles::note_held_back(&self.edge, &Activation::Active);
             }
-            return (converged, false);
+            return (converged, None);
         }
         let edge = Arc::clone(&self.edge);
         let config = match &f.config {
             Some(Ok(c)) => Arc::clone(c),
             Some(Err(reason)) => {
                 self.fail(f, None, Component::config(), "parse", reason, true);
-                return (false, false);
+                return (false, None);
             }
             // Not at hand yet: the round fetches it first.
-            None => return (false, false),
+            None => return (false, None),
         };
         // Read and let go: a snapshot held across the activation would keep every part it
         // replaces alive (bundles.md §6: the next swap waits until the replaced part is freed).
         // A config is reported by its own id (decision record 0131).
         let config_changed = edge.active().config_hash.as_deref() != Some(f.hash.as_str());
         let config_version = f.hash.clone();
-        // Pre-stage a replacement UniFi assignment before activating the new config so the old
-        // config keeps answering with its paired assignment during the fetch and both publish
-        // together atomically.
-        let mut staged_assignment = None;
-        let mut staged_assignment_failed = false;
-        let mut assignment_transition = None;
-        if config_changed
-            && let Some(target_gen) = config.policy.unifi.generation()
-            && let Some(lease) = f.assignment.as_ref()
-        {
-            assignment_transition = Some(edge.assignment.begin_transition());
-            match crate::assignment::prepare_for_activation(&edge, &self.client, lease, target_gen).await {
-                Ok(staged) => staged_assignment = staged,
-                Err(e) => {
-                    tracing::warn!("UniFi assignment: {}", crate::diag::cap_chain(&e));
-                    staged_assignment_failed = true;
-                }
-            }
-        }
+        let target_gen = config.policy.unifi.generation();
+        let Some(staging) = self.stage_assignment(f, &edge, config_changed, target_gen).await else {
+            return (false, None);
+        };
         // In progress from here until it runs or is refused, whether the config changed or only
         // the bundle heads it names (#119).
         {
@@ -1894,10 +1948,10 @@ impl Convergence {
             attempt_id: Some(attempt_id.clone()),
             cautious,
             canonical: config_changed.then(|| Arc::clone(&f.canonical)),
-            assignment: staged_assignment,
+            assignment: staging.staged,
         };
         let outcome = edge.hooks.activator().activate(&edge, &target).await;
-        drop(assignment_transition);
+        drop(staging.transition);
         let done = matches!(outcome, Activation::Active);
         match outcome {
             Activation::Active => {
@@ -1951,7 +2005,63 @@ impl Convergence {
                 }
             }
         }
-        (done, staged_assignment_failed)
+        (done, staging.unstaged)
+    }
+
+    /// Pre-stages a replacement UniFi assignment before the new config activates, so the old config keeps
+    /// answering with its paired assignment during the fetch and both publish together. `None`: it can't be
+    /// fetched, so the attempt is over and the old pair goes on.
+    async fn stage_assignment<'a>(
+        &mut self,
+        f: &Fetched,
+        edge: &'a Arc<Edge>,
+        config_changed: bool,
+        target_gen: Option<&str>,
+    ) -> Option<Staging<'a>> {
+        let mut staging = Staging::default();
+        // Another controller ends the held one at once, before anything here can fail.
+        if edge
+            .assignment
+            .held()
+            .is_some_and(|h| target_gen != Some(h.assignment.generation.as_str()))
+            && let Err(e) = crate::assignment::converge_and_recheck(edge, &self.client, None, None).await
+        {
+            tracing::warn!("UniFi assignment: {}", crate::diag::cap_chain(&e));
+        }
+        let (Some(target_gen), Some(lease)) = (target_gen, f.assignment.as_ref().filter(|_| config_changed))
+        else {
+            return Some(staging);
+        };
+        // The old config goes on with its assignment as long as that serves.
+        let goes_on = || {
+            edge.assignment
+                .bridges(&edge.active(), edge.clock.synced(), Now::read())
+        };
+        // The old pair is whole on the disk meanwhile, and the activation takes the lock an update holds.
+        staging.transition = (!goes_on()).then(|| edge.assignment.begin_transition());
+        match crate::assignment::prepare_for_activation(edge, &self.client, lease, target_gen).await {
+            Ok(staged) => staging.staged = staged,
+            Err(e) => {
+                tracing::warn!("UniFi assignment: {}", crate::diag::cap_chain(&e));
+                if goes_on() {
+                    // Only an attempt tries a pending revert again, and this one ends here.
+                    if edge.bundles.has_pending_revert() {
+                        edge.bundles.resume_revert(edge).await;
+                    }
+                    let at = Component::assignment(&lease.id);
+                    self.fail(f, None, at, "fetch", &crate::diag::cap_chain(&e), false);
+                    return None;
+                }
+                // Without a running config, the stored one may still come up, and serves with it then.
+                if edge.active().config.is_some()
+                    && let Err(e) = crate::assignment::drop_held(edge).await
+                {
+                    tracing::warn!("UniFi assignment: {}", crate::diag::cap_chain(&e));
+                }
+                staging.unstaged = Some(e);
+            }
+        }
+        Some(staging)
     }
 
     /// Holds back `f` when the edge didn't live through attempts on its targets (#56). True when

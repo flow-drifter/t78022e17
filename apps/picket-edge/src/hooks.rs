@@ -53,7 +53,7 @@ pub struct ActivationTarget {
 /// What an activation failed on (#119).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Component {
-    /// `config`, `bundle`, `verdict_set` or `firewall`.
+    /// `config`, `bundle`, `verdict_set`, `firewall` or `assignment`.
     pub kind: &'static str,
     /// The bundle or the verdict set's provider.
     pub id: Option<String>,
@@ -66,6 +66,15 @@ impl Component {
     pub fn config() -> Self {
         Self {
             kind: "config",
+            ..Default::default()
+        }
+    }
+
+    /// The UniFi assignment `id` that replaces the one held.
+    pub fn assignment(id: &str) -> Self {
+        Self {
+            kind: "assignment",
+            head: Some(id.to_owned()),
             ..Default::default()
         }
     }

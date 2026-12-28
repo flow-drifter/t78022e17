@@ -42,6 +42,10 @@ pub fn have_in(edge: &Edge, active: &ActiveState, state: &State) -> Have {
                 a.since = since;
                 a.steps = None;
             }
+            // Its age counts, also after the clock was set.
+            if let (Some(f), Some(from)) = (&mut a.failure, conv.failing_from) {
+                f.since = crate::convergence::began(from, Some(f.since));
+            }
             a.not_loaded = hp.not_loaded();
             a
         }),

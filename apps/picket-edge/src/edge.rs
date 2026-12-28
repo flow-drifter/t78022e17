@@ -134,6 +134,9 @@ pub struct ConvergenceStatus {
     pub last_error: Option<String>,
     /// The activation's state, owned by the convergence loop (`have.activation`).
     pub activation: Option<picket_api::session::ActivationStatus>,
+    /// When the failure in `activation` began, for its age by whatever the clock says then.
+    #[serde(skip)]
+    pub failing_from: Option<Instant>,
     #[serde(with = "picket_api::time::micros_opt")]
     pub last_fetch: Option<Timestamp>,
 }

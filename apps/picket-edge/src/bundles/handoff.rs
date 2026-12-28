@@ -30,8 +30,7 @@ impl BundleManager {
     /// closes the socket on failure or restarts this service.
     pub(crate) async fn handoff(&self, edge: &Arc<Edge>, mut stream: UnixStream) -> Result<()> {
         // A new config is stored right before it goes live, but that write can fail and
-        // is tried again, and assignment transitions clear the stored lease while
-        // fetching or staging a replacement. Drop the activation lock while waiting
+        // is tried again, and an assignment and its lease are stored one after the other. Drop the activation lock while waiting
         // so an in-flight pre-staged activation can finish and persist its pair.
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
         let (guard, digest, listeners) = loop {
@@ -40,6 +39,8 @@ impl BundleManager {
             // `state.json`, and the copy in memory then says there was nothing to wait for.
             let before = edge.state.get();
             let active = edge.active();
+            let assigned = || edge.assignment.held().map(|h| h.lease.id.clone());
+            let checked = assigned();
             let waiting = should_wait_for_disk(edge, &before);
             let source = Arc::clone(edge);
             let ssd = edge.storage.ssd.as_ref().filter(|_| edge.storage.ssd_readable());
@@ -51,7 +52,17 @@ impl BundleManager {
                 // trail the policy for a moment. The digest and the mask must both describe
                 // the snapshot sampled above.
                 Ok(digest) => match crate::dns::listeners::bound_mask(edge).await {
-                    Some(mask) if Arc::ptr_eq(&active, &edge.active()) => break (guard, digest, mask),
+                    Some(mask) if Arc::ptr_eq(&active, &edge.active()) => {
+                        // Set before the updater can accept: it restarts this service as soon as it has.
+                        // From here on no other assignment is stored, unless one is right now or was since
+                        // the policy was read.
+                        self.handed_off.store(true, SeqCst);
+                        if !edge.assignment.in_flight() && assigned() == checked {
+                            break (guard, digest, mask);
+                        }
+                        self.handed_off.store(false, SeqCst);
+                        (anyhow::anyhow!("the UniFi assignment is being replaced"), true)
+                    }
                     _ => (
                         anyhow::anyhow!("listeners have not reconciled the active policy"),
                         true,
@@ -69,9 +80,7 @@ impl BundleManager {
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         };
-        // Set before the updater can accept: it restarts this service as soon as it has. Checked
-        // against a stop under way, which stores its floor as stopped unless it sees this.
-        self.handed_off.store(true, SeqCst);
+        // Checked against a stop under way, which stores its floor as stopped unless it sees this.
         if edge.assignment.is_stopping() {
             self.handed_off.store(false, SeqCst);
             anyhow::bail!("the edge is stopping");
@@ -620,7 +629,6 @@ mod tests {
         let offer = Offer {
             lease: &lease,
             config: &config,
-            failed: false,
         };
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
