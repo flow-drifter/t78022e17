@@ -1130,7 +1130,7 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   // 8. Duplicate profile with fresh ID and verify persistence across reload.
   await page.goto(core.adminUrl + "/profiles/work/settings");
   await page.getByRole("button", { name: /Duplicate profile/i }).click();
-  assert.equal(await page.getByLabel("Profile ID").inputValue(), "work-copy");
+  assert.equal(await page.getByLabel("Profile ID", { exact: true }).inputValue(), "work-copy");
   await page.getByRole("button", { name: "Create profile" }).click();
   await page.getByText("Profile duplicated", { exact: true }).waitFor();
   await page.waitForURL(/\/profiles\/work-copy$/);
@@ -2534,6 +2534,7 @@ async function exerciseLiveEdgeSessionAndFlush(page, adminUrl, edgePort, approve
     { desc: "recovered applied activation state" },
   );
   await page.reload();
+  await page.locator("summary", { hasText: "Software" }).click();
   await page.getByText("Applied", { exact: true }).first().waitFor();
   assert.equal(await page.getByText("memory budget exceeded").count(), 0, "Recovered activation must clear failure note");
 
@@ -5713,7 +5714,7 @@ test("LAN CA rotation keeps the verified replacement available until acknowledge
   const before = await readSettings();
   await page.goto(core.adminUrl + "/lan-ca");
   await page.getByText(before.lanca.fingerprint, { exact: true }).waitFor();
-  await page.getByLabel("Permitted zones").fill("branch.test, home.arpa");
+  await page.getByLabel("Permitted zones", { exact: true }).fill("branch.test, home.arpa");
   await page.getByRole("button", { name: "Review zone rotation" }).click();
   await page.getByRole("button", { name: "Replace root" }).click();
   const reminder = page.getByText("Download the replacement root", { exact: true });
@@ -5735,7 +5736,7 @@ test("LAN CA rotation keeps the verified replacement available until acknowledge
   await reminder.waitFor({ state: "hidden" });
   await page.reload();
   await page.getByText(fingerprint, { exact: true }).waitFor();
-  assert.equal(await page.getByLabel("Permitted zones").inputValue(), "branch.test, home.arpa");
+  assert.equal(await page.getByLabel("Permitted zones", { exact: true }).inputValue(), "branch.test, home.arpa");
 });
 
 test("inactive assignments block profile deletion until removed after controller replacement", async (t) => {

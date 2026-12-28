@@ -63,7 +63,7 @@ function SessionSection({ onChangePassword }: Readonly<{ onChangePassword: (from
           { label: "Maximum end", value: timestamp(sessionView.expires_at) },
           { label: "Idle timeout", value: formatSeconds(sessionView.idle_timeout_s) },
           ...(account?.password_changed_at
-            ? [{ label: "Password changed", value: timestamp(account.password_changed_at) }]
+            ? [{ label: "Password last changed", value: timestamp(account.password_changed_at) }]
             : []),
         ]}
       />
