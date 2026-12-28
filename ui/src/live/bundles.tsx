@@ -60,7 +60,7 @@ import {
 import { bundlePurpose, fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
-import { Loading } from "./loading";
+import { ListCount, Loading } from "./loading";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
 import {
   classifyBundleCheck,
@@ -490,9 +490,9 @@ export function LiveBundlesPage({
         )}
       </div>
       <footer className="live-pager">
-        <output>
+        <ListCount pending={bundlesQuery.isPending}>
           Showing {fmt(visible.length)} of {fmt(bundles.length)} {bundles.length === 1 ? "bundle" : "bundles"}
-        </output>
+        </ListCount>
       </footer>
     </>
   );

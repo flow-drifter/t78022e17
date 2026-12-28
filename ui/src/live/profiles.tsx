@@ -78,7 +78,7 @@ import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type Select
 import { useListPage } from "../../console/table";
 import { timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
-import { Loading } from "./loading";
+import { ListCount, Loading } from "./loading";
 import { ChartLoading } from "./chart-loading";
 import { LiveDecisionSummary, LiveTopDomainsSection, scopedQueriesFilters } from "./edge-telemetry";
 import { shouldSelectLiveRow } from "./helpers";
@@ -574,7 +574,7 @@ export function LiveProfilesPage({
         )}
       </div>
       <footer className="live-pager">
-        <output>
+        <ListCount pending={profilesQuery.isPending || (profiles.length > 0 && totalsQuery.isPending)}>
           {formatProfilesFooter(
             visible.length,
             profiles.length,
@@ -582,7 +582,7 @@ export function LiveProfilesPage({
             truncatedTopProfiles || partialTotals,
             range,
           )}
-        </output>
+        </ListCount>
       </footer>
     </>
   );

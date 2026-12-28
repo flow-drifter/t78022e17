@@ -133,7 +133,7 @@ import {
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import type { TimeSpan } from "../../console/time-span";
-import { Loading } from "./loading";
+import { ListCount, Loading } from "./loading";
 import { corePortDefaults } from "./defaults";
 import { ConnectionNamesSection } from "./connection-names";
 import { connectedClientsForDevice } from "./client-model";
@@ -570,10 +570,10 @@ export function LiveUnifiPage({
         )}
       </div>
       <footer className="live-pager">
-        <output>
+        <ListCount pending={listLoading}>
           Showing {fmt(visibleEdges.length)} {gatewayNoun}
           {deviceSummary}
-        </output>
+        </ListCount>
       </footer>
     </>
   );

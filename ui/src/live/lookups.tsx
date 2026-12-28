@@ -65,7 +65,7 @@ import {
 } from "../../console/primitives";
 import { fmt, lowerLabel, names, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
-import { Loading } from "./loading";
+import { ListCount, Loading } from "./loading";
 import { isLookupProviderSync } from "./dns-groups";
 import { lookupDnsRuleIds } from "./finder-index";
 import {
@@ -1672,7 +1672,7 @@ export function LiveLookupsPage({
         )}
       </div>
       <footer className="live-pager">
-        <output>{liveListCount(visible.length, providers.length, "provider", "providers")}</output>
+        <ListCount pending={providersQuery.isPending}>{liveListCount(visible.length, providers.length, "provider", "providers")}</ListCount>
       </footer>
       <NewLookupProviderDialog
         open={creating}

@@ -83,7 +83,7 @@ import { useShellOverlay } from "../../console/overlay-context";
 import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { CursorPagination, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
-import { Loading } from "./loading";
+import { ListCount, Loading } from "./loading";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
 import { allRulesText, bareNamesText, IncludedFilesNote, NothingForDnsNote } from "./feed-history";
 import {
@@ -1082,10 +1082,10 @@ export function LiveProvidersPage({
         {!providersQuery.isPending && !providersQuery.error && visible.length === 0 && emptyMessage}
       </div>
       <footer className="live-pager">
-        <output>
+        <ListCount pending={providersQuery.isPending || (reviewBlocked && statusesQuery.isPending)}>
           Showing {fmt(visible.length)} of {fmt(providers.length)}{" "}
           {providers.length === 1 ? "provider" : "providers"}
-        </output>
+        </ListCount>
       </footer>
     </>
   );

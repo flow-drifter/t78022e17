@@ -32,7 +32,7 @@ import {
 } from "../../console/primitives";
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
-import { Loading } from "./loading";
+import { ListCount, Loading } from "./loading";
 import { useLiveSession } from "./provider";
 import {
   EntityConflictBanner,
@@ -201,7 +201,7 @@ export function LiveSecretsPage({
         )}
       </div>
       <footer className="live-pager">
-        <output>{liveCountText(secrets.length, total, "secret", "secrets")}</output>
+        <ListCount pending={secretsQuery.isPending}>{liveCountText(secrets.length, total, "secret", "secrets")}</ListCount>
       </footer>
     </>
   );

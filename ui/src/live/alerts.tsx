@@ -84,7 +84,7 @@ import {
 } from "../../console/routes";
 import { capitalise, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
-import { Loading } from "./loading";
+import { ListCount, Loading } from "./loading";
 import { formatSafeLookupDetail, LiveAlertEvidence } from "./alert-evidence";
 import {
   CrosscheckPausedSection,
@@ -3488,7 +3488,7 @@ export function LiveAlertsPage({
       </div>
 
       <footer className="live-pager">
-        <output>{pagerSummary}</output>
+        <ListCount pending={alertsQuery.isPending}>{pagerSummary}</ListCount>
         <div className="live-banner-actions">
           {alertsQuery.hasNextPage && (
             <button
