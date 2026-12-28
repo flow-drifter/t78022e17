@@ -1203,6 +1203,8 @@ describe("chart ranges, status windows, and queue labels", () => {
     const hostMemSlider = screen.getByRole("slider", { name: "Host Memory" });
     expect(hostMemSlider.querySelector(".chart-threshold.blue")).toBeNull();
     expect(hostMemSlider).not.toHaveAttribute("aria-describedby");
+    fireEvent.focus(hostMemSlider);
+    expect(hostMemSlider.querySelector(".chart-tip")).toHaveTextContent("Host available 6,192 of 8,192 MiB");
 
     // Isolating "Picket Core" via the native filter button switches to the blue container memory limit.
     const coreFilterBtn = screen.getByRole("button", { name: "Picket Core" });
@@ -1213,6 +1215,8 @@ describe("chart ranges, status windows, and queue labels", () => {
     fireEvent.click(coreFilterBtn);
 
     const coreMemSlider = screen.getByRole("slider", { name: "Picket Core Memory" });
+    fireEvent.focus(coreMemSlider);
+    expect(coreMemSlider.querySelector(".chart-tip")).toHaveTextContent("Host available 6,192 of 8,192 MiB");
     const blueThreshold = coreMemSlider.querySelector<HTMLElement>(".chart-threshold.blue");
     expect(blueThreshold).not.toBeNull();
     expect(blueThreshold).toHaveAttribute("title", "Container memory limit (1.0 GiB)");
@@ -1229,7 +1233,7 @@ describe("chart ranges, status windows, and queue labels", () => {
       { name: "host_cpu_count", labels: {}, edge: edgeId, points: [[b0 / 1000, 2], [b1 / 1000, 2]] },
       { name: "cpu_ms.edge", labels: {}, edge: edgeId, points: [[b0 / 1000, 90_000], [b1 / 1000, 108_000]] },
       { name: "cpu_ms.helper", labels: {}, edge: edgeId, points: [[b0 / 1000, 18_000], [b1 / 1000, 18_000]] },
-      { name: "host_mem_size", labels: {}, edge: edgeId, points: [[b0 / 1000, 2048 * mib], [b1 / 1000, 2048 * mib]] },
+      { name: "host_mem_size", labels: {}, edge: edgeId, points: [[b0 / 1000, 2048 * mib], [b1 / 1000, 4096 * mib]] },
       { name: "mem_available", labels: {}, edge: edgeId, points: [[b0 / 1000, 1048 * mib], [b1 / 1000, 1000 * mib]] },
       { name: "rss", labels: {}, edge: edgeId, points: [[b0 / 1000, 256 * mib], [b1 / 1000, 300 * mib]] },
       { name: "cgroup_mem.helper_rss", labels: {}, edge: edgeId, points: [[b0 / 1000, 32 * mib], [b1 / 1000, 32 * mib]] },
@@ -1249,7 +1253,12 @@ describe("chart ranges, status windows, and queue labels", () => {
       />,
     );
 
-    expect(screen.getByRole("slider", { name: "Router Memory" }).querySelector(".chart-threshold.blue")).toBeNull();
+    const routerMemory = screen.getByRole("slider", { name: "Router Memory" });
+    expect(routerMemory.querySelector(".chart-threshold.blue")).toBeNull();
+    fireEvent.focus(routerMemory);
+    expect(routerMemory.querySelector(".chart-tip")).toHaveTextContent("Router available 1,048 of 2,048 MiB");
+    fireEvent.keyDown(routerMemory, { key: "ArrowRight" });
+    expect(routerMemory).toHaveAttribute("aria-valuetext", expect.stringContaining("Router available 1,000 of 4,096 MiB"));
     fireEvent.click(screen.getByRole("button", { name: "Picket Edge" }));
     const edgeMemSlider = screen.getByRole("slider", { name: "Picket Edge Memory" });
     const edgeBlueThreshold = edgeMemSlider.querySelector<HTMLElement>(".chart-threshold.blue");

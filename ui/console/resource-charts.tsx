@@ -93,16 +93,21 @@ export function ResourceCharts({
       </ChartFilters>
       {metrics.map((key) => {
         const { label, unit } = RESOURCE_META[key];
-        const samples = points.map(({ time, end, [key]: reading }) => {
+        const samples = points.map((point) => {
+          const { time, end, [key]: reading, hostMemAvailableBytes, hostMemTotalBytes } = point;
           if (!reading) return { time, end, total: null, parts: [] };
+          const capacity = key === "memory" && reading.total !== null && hostMemAvailableBytes !== null && hostMemTotalBytes !== null
+            ? `${host} available ${fmt(Math.round(hostMemAvailableBytes / MIB))} of ${fmt(Math.round(hostMemTotalBytes / MIB))} MiB`
+            : undefined;
           if (!selected.length) {
-            return { time, end, total: reading.total, parts: reading.parts, note: reading.note };
+            const note = [reading.note, capacity].filter(Boolean).join(" · ");
+            return { time, end, total: reading.total, parts: reading.parts, note };
           }
           const source = reading.measured ?? reading.parts;
           const parts = source.filter(([, , partLabel]) => selected.includes(partLabel));
           if (parts.length !== selected.length) return { time, end, total: null, parts: [] };
           const total = Math.round(parts.reduce((sum, [, n]) => sum + n, 0) * 100) / 100;
-          return { time, end, total, parts };
+          return { time, end, total, parts, note: capacity };
         });
         const latest = samples.findLast((sample) => sample.total !== null);
         const metricThreshold = activeThreshold(thresholds, key, selected.length, isolatingProcess);
