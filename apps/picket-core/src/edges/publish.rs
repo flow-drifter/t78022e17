@@ -2478,8 +2478,12 @@ async fn over_budget_alerts(
 
 /// Publish a lease only if its assignment is available for download.
 async fn store_assignment(state: &AppState, edge: &str, es: &mut EdgeState) -> CoreResult<()> {
-    let Some(i) = &es.unifi_issued else { return Ok(()) };
-    if let Err(e) = crate::unifi::keep_issued(state, edge, i).await {
+    if let Err(e) = crate::unifi::keep_issued(state, edge, es.unifi_issued.as_deref()).await {
+        if es.unifi_issued.is_none() {
+            // The edge still learns that it has none. The next render notes it.
+            tracing::warn!(edge, error = %e, "noting that no UniFi assignment is issued failed");
+            return Ok(());
+        }
         es.requests.assignment = None;
         es.unifi_issued = None;
         return Err(e);

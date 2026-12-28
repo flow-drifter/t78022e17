@@ -1528,22 +1528,6 @@ fn store_one(
                     };
                     fx.activation_failures
                         .push((kind.into(), e.h.ts.as_millisecond()));
-                    let (target, t) = activation_target_in(tx, edge, e)?;
-                    let spec = RaiseSpec::new(
-                        "edge_activation_failed",
-                        Severity::Warning,
-                        format!("edge_activation_failed:{edge}:{target}"),
-                        format!(
-                            "Edge {}: an activation failed ({})",
-                            ctx.name,
-                            crate::util::sanitize_for_message(&target, 160)
-                        ),
-                        // `boot` and `at` tell a heartbeat made before the failure from a later one.
-                        json!({"edge": edge, "target": t, "part": e.fields.get("part"), "stage": e.fields.get("stage"),
-                               "reason": e.fields.get("reason"), "boot": e.h.boot, "at": crate::util::ts(&e.h.ts)}),
-                    )
-                    .edge(edge);
-                    ctx.alerts.raise_in(tx, &spec, &mut fx.alerts)?;
                     if super::transition_check::record_event_in(tx, edge, e)? {
                         fx.windows_changed = true;
                     }
@@ -1578,7 +1562,7 @@ fn store_one(
                 event_kind::ACTIVATED if !e.fields.contains_key("part") => {
                     // The completion event: every part the target needs is active. A target core
                     // never offered resolves nothing (its failures share the "other" alert).
-                    let (target, _) = activation_target_in(tx, edge, e)?;
+                    let (target, _) = activation_target_in(tx, edge, |k| decode::event_str(e, k))?;
                     if target != OTHER_TARGET {
                         ctx.alerts.resolve_in(
                             tx,
@@ -1994,17 +1978,17 @@ fn committed(ctx: &OthersCtx, fx: &Effects) {
 /// targets come from the edge, so unknown ones share one alert per edge).
 pub const OTHER_TARGET: &str = "other";
 
-/// The target an `activated`/`activation_failed` event names, as its alert keys it, checked
+/// The target whose `field`s an `activated` event or a heartbeat's failure names, as its alert keys it, checked
 /// against what core offered (README §2 Untrusted input): a config core published for this edge,
 /// or a bundle head or verdict-set head core built, by its full id or its 16-character short
 /// form, keyed by the full id. Anything else is [`OTHER_TARGET`], with the claimed target in the
 /// details.
-pub fn activation_target_in(
+pub fn activation_target_in<'a>(
     tx: &Transaction<'_>,
     edge: &str,
-    e: &EventRecord,
+    field: impl Fn(&str) -> Option<&'a str>,
 ) -> rusqlite::Result<(String, serde_json::Value)> {
-    let s = |k: &str| decode::event_str(e, k).unwrap_or_default().to_string();
+    let s = |k: &str| field(k).unwrap_or_default().to_string();
     let id_like = |v: &str| (16..=64).contains(&v.len()) && v.bytes().all(|b| b.is_ascii_hexdigit());
     let full = |sql: &str, a: &str, b: &str| -> rusqlite::Result<Option<String>> {
         if !id_like(b) {
@@ -2013,14 +1997,14 @@ pub fn activation_target_in(
         tx.query_row(sql, params![a, b.to_ascii_lowercase()], |r| r.get(0))
             .optional()
     };
-    let found = if let Some(b) = decode::event_str(e, "bundle") {
+    let found = if let Some(b) = field("bundle") {
         full(
             "SELECT head_id FROM bundle_versions WHERE bundle_id = ?1 AND substr(head_id, 1, length(?2)) = ?2 LIMIT 1",
             b,
             &s("head"),
         )?
         .map(|head| (format!("bundle:{b}:{head}"), json!({"bundle": b, "head": head})))
-    } else if let Some(p) = decode::event_str(e, "verdict_set") {
+    } else if let Some(p) = field("verdict_set") {
         full(
             "SELECT head_id FROM verdict_sets WHERE provider_id = ?1 AND substr(head_id, 1, length(?2)) = ?2 LIMIT 1",
             p,
@@ -2039,8 +2023,7 @@ pub fn activation_target_in(
         let claimed: serde_json::Map<String, serde_json::Value> = ["bundle", "verdict_set", "head", "config"]
             .iter()
             .filter_map(|k| {
-                decode::event_str(e, k)
-                    .map(|v| ((*k).to_string(), json!(crate::util::sanitize_for_message(v, 128))))
+                field(k).map(|v| ((*k).to_string(), json!(crate::util::sanitize_for_message(v, 128))))
             })
             .collect();
         (

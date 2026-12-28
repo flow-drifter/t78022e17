@@ -1031,6 +1031,21 @@ fn a_new_generation_issues_another_assignment_id() {
         .query_row("SELECT generation FROM unifi_assignments", [], |r| r.get(0))
         .unwrap();
     assert_eq!(kept, ctl.generation);
+    // It is the current one until none is issued, or the controller starts anew. Its body stays.
+    let current_id = |c: &rusqlite::Connection| store::edge_states(c).unwrap()["e1"].assignment_id.clone();
+    assert_eq!(current_id(&c), Some(current.lease.id.clone()));
+    store::keep_none(&c, "e1").unwrap();
+    assert_eq!(current_id(&c), None);
+    store::keep_issued(&mut c, "e1", &current, "2026-12-01T00:00:00Z").unwrap();
+    let tx = c.transaction().unwrap();
+    store::console_changed(&tx, i.now, "e1").unwrap();
+    tx.commit().unwrap();
+    assert_eq!(current_id(&c), None);
+    assert!(
+        store::assignment_body(&c, "e1", &current.lease.id)
+            .unwrap()
+            .is_some()
+    );
 }
 
 /// An edge's assignment conflicts ask that edge for one read of its own controller at a time;

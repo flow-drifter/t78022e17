@@ -486,22 +486,33 @@ async fn activation_failures_resolve_on_completion_or_plain_versions_only() {
     let cfg = picket_api::ids::object_id(b"config c1");
     let cfg_short = picket_api::ids::short_id(&cfg).to_string();
     offered(&c, &a.id, "block-common", &head, &cfg).await;
+    let failed = |component: &str, id: Value, head: &str, n: u64| {
+        let at = Timestamp::now();
+        let mut hb = heartbeat("b1", at, 100 * n, 0);
+        let since = ts(at - jiff::SignedDuration::from_mins(2));
+        hb["have"] = json!({"activation": {"state": "retrying", "since": since, "failure": {
+            "component": component, "id": id, "head": head, "part": "shards/1", "stage": "verify",
+            "reason": "blake3 mismatch", "attempts": 3, "since": since, "at": ts(at)}}});
+        json!({"type": "heartbeat", "data": hb})
+    };
+    send(&mut ws, failed("bundle", json!("block-common"), &head, 1)).await;
+    send(&mut ws, failed("config", json!(null), &cfg, 2)).await;
+    // The log's events raise nothing of their own.
     let t = ts(Timestamp::now());
     let r = a
         .post_logs(&[
-            json!({"t": "event", "ts": t, "boot": "b1", "seq": 1, "kind": "activation_failed", "bundle": "block-common",
+            json!({"t": "event", "ts": t, "boot": "b1", "seq": 1, "kind": "activation_failed", "bundle": "other",
                    "head": short, "part": "shards/1", "stage": "verify", "reason": "blake3 mismatch"}),
-            json!({"t": "event", "ts": t, "boot": "b1", "seq": 2, "kind": "activation_failed", "config": cfg,
-                   "stage": "parse", "reason": "bad"}),
             json!({"t": "event", "ts": t, "boot": "b1", "seq": 3, "kind": "panic", "task": "x"}),
         ])
         .await;
     assert_eq!(r.status(), 200);
-    // Keyed by the full id of what core offered, whichever form the edge logged.
+    // Keyed by the full id of what core offered.
     let bkey = format!("edge_activation_failed:{}:bundle:block-common:{head}", a.id);
     let ckey = format!("edge_activation_failed:{}:config:{cfg}", a.id);
+    assert!(eventually(|| alert_open(&c, &ckey)).await);
     assert!(alert_open(&c, &bkey).await);
-    assert!(alert_open(&c, &ckey).await);
+    assert!(!alert_open(&c, &format!("edge_activation_failed:{}:other", a.id)).await);
     assert!(alert_open(&c, &format!("edge_panic:{}", a.id)).await);
     // A matching head inside the object form resolves nothing (a partial retry). The heartbeat's
     // alert effects commit with it, so once it is stored the answer is in.
@@ -878,21 +889,32 @@ async fn alert_effects_follow_their_reports_in_commit_order() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn activation_failures_of_unoffered_targets_share_one_alert() {
-    // README §2 capped shares (A7): targets come from the edge; one core never offered can't make
-    // its own alert key.
+    // Targets come from the edge: one core never offered can't make its own alert key.
     let c = common::start_core(plain()).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
     let a = FakeEdge::registered(&c, "edge-a").await;
-    let lines: Vec<Value> = (1..=20u64)
-        .map(|i| {
-            json!({"t": "event", "ts": ts(Timestamp::now()), "boot": "b1", "seq": i, "kind": "activation_failed",
-                   "bundle": format!("made-up-{i}"), "head": picket_api::ids::object_id(&i.to_be_bytes()),
-                   "part": "head", "stage": "verify", "reason": "x"})
-        })
-        .collect();
-    assert_eq!(a.post_logs(&lines).await.status(), 200);
+    let (mut ws, _) = a.session(hello("b1")).await;
     let other = format!("edge_activation_failed:{}:other", a.id);
-    let al = c.state.alerts.get_by_key(&other).await.unwrap().unwrap();
-    assert_eq!(al.count, 20);
+    let details = async || {
+        let al = c.state.alerts.get_by_key(&other).await.unwrap();
+        al.map(|al| al.details["target"]["claimed"].clone())
+    };
+    for i in 1..=3u64 {
+        let at = Timestamp::now();
+        let since = ts(at - jiff::SignedDuration::from_mins(2));
+        let head = picket_api::ids::object_id(&i.to_be_bytes());
+        let mut hb = heartbeat("b1", at, 1000 * i, 0);
+        hb["have"] = json!({"activation": {"state": "blocked", "since": since, "failure": {
+            "component": "bundle", "id": format!("made-up-{i}"), "head": head, "stage": "verify",
+            "reason": "x", "attempts": 1, "since": since, "at": ts(at)}}});
+        send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+        let named = async || {
+            details()
+                .await
+                .is_some_and(|d| d["bundle"] == format!("made-up-{i}"))
+        };
+        assert!(eventually(named).await);
+    }
     let n: Option<i64> = q1(
         &c,
         "SELECT count(*) FROM alerts WHERE kind = 'edge_activation_failed' AND edge_id = ?1",

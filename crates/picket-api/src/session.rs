@@ -374,7 +374,7 @@ pub struct ActivationSteps {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct ActivationFailure {
-    /// `config`, `bundle`, `verdict_set` or `firewall`.
+    /// `config`, `bundle`, `verdict_set`, `firewall` or `assignment` (the UniFi assignment `head`).
     pub component: String,
     /// The bundle or the verdict set's provider.
     pub id: Option<String>,

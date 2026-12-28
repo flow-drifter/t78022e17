@@ -2,6 +2,7 @@ export interface ActivationTarget {
   config?: string;
   bundle?: string;
   verdict_set?: string;
+  assignment?: string;
   head?: string;
 }
 
@@ -11,6 +12,8 @@ export interface ActivationDetails {
   part?: string;
   stage?: string;
   reason?: string;
+  /** When DNS stops on the gateway's UniFi networks unless the new version runs before. */
+  dns_ends?: string;
 }
 
 function nonEmptyString(value: unknown): string | undefined {
@@ -30,6 +33,7 @@ export function parseActivationDetails(details: unknown): ActivationDetails {
         config: nonEmptyString(rawTarget.config),
         bundle: nonEmptyString(rawTarget.bundle),
         verdict_set: nonEmptyString(rawTarget.verdict_set),
+        assignment: nonEmptyString(rawTarget.assignment),
         head: nonEmptyString(rawTarget.head),
       }
     : undefined;
@@ -38,6 +42,7 @@ export function parseActivationDetails(details: unknown): ActivationDetails {
     stage: nonEmptyString(d.stage),
     part: nonEmptyString(d.part),
     reason: nonEmptyString(d.reason),
+    dns_ends: nonEmptyString(d.dns_ends),
     target,
   };
 }

@@ -241,7 +241,7 @@ const MAX_REASON: usize = 512;
 /// Bounds `have.activation` (#119): ids that are ids, names that could be labels, known
 /// component names, text cut. What doesn't pass is dropped, never a reason to refuse the message.
 fn sanitize_activation(a: &mut ActivationStatus) {
-    const COMPONENTS: [&str; 4] = ["config", "bundle", "verdict_set", "firewall"];
+    const COMPONENTS: [&str; 5] = ["config", "bundle", "verdict_set", "firewall", "assignment"];
     let ActivationStatus {
         target,
         state: _,

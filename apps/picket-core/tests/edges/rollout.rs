@@ -259,12 +259,14 @@ async fn rollout_shows_what_core_names_against_what_each_edge_runs() {
 
 /// The warning about a version that failed resolves once the edge fully runs the version core names
 /// instead. It stays while the edge runs the version before, while the replacement fails or is
-/// only partly active, and through a report made before the failure. The same goes for a bundle core
+/// only partly active. The same goes for a bundle core
 /// no longer names for the edge, once the edge runs the config without it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_versions_warning_ends_when_the_edge_runs_its_replacement() {
     use common::bundles::{build, manual_feed, put_entity, save};
-    let c = common::start_core(plain()).await;
+    let mut settings = plain().unwrap();
+    settings["alerts"] = json!({"delays": {"edge_activation_failed": "0s"}});
+    let c = common::start_core(Some(settings)).await;
     c.state
         .edges
         .hub
@@ -307,16 +309,15 @@ async fn a_failed_versions_warning_ends_when_the_edge_runs_its_replacement() {
         seq.set(seq.get() + 1);
         seq.get()
     };
-    let fail = |fields: Value| {
-        let mut e = json!({"t": "event", "ts": now(), "boot": "b1", "seq": next(), "kind": "activation_failed",
-                           "stage": "fetch", "reason": "core doesn't have it (404)"});
-        e.as_object_mut()
-            .unwrap()
-            .extend(fields.as_object().unwrap().clone());
-        let a = &a;
-        async move { assert_eq!(a.post_logs(&[e]).await.status(), 200) }
+    // What the next report says failed.
+    let failing = std::cell::RefCell::new(json!(null));
+    let fail = |component: &str, id: Value, head: &str| {
+        let at = now();
+        *failing.borrow_mut() = json!({"state": "retrying", "since": at, "failure": {
+            "component": component, "id": id, "head": head, "stage": "fetch",
+            "reason": "core doesn't have it (404)", "attempts": 1, "since": at, "at": at}});
     };
-    let failed_head = |h: &str| fail(json!({"bundle": "rb", "head": h, "part": "shards/1"}));
+    let failed_head = |h: &str| fail("bundle", json!("rb"), h);
     let open = |target: String| {
         let (c, a) = (&c, &a);
         async move {
@@ -330,7 +331,7 @@ async fn a_failed_versions_warning_ends_when_the_edge_runs_its_replacement() {
         ($cfg:expr, $rb:expr, $not_loaded:expr, $at:expr) => {{
             let n = next();
             let bundles: Value = $rb.map_or(json!({}), |v: Value| json!({"rb": v}));
-            let mut hb = report(n, $cfg, bundles, $not_loaded, json!(null));
+            let mut hb = report(n, $cfg, bundles, $not_loaded, failing.take());
             hb["data"]["ts"] = json!($at);
             send(&mut ws, hb).await;
             let stored = || async {
@@ -356,8 +357,7 @@ async fn a_failed_versions_warning_ends_when_the_edge_runs_its_replacement() {
 
     // The new version fails and the edge goes back to the one before.
     let h2 = publish("||two.example^\n").await;
-    let before = now();
-    failed_head(&h2).await;
+    failed_head(&h2);
     let two = format!("bundle:rb:{h2}");
     reports!(&cfg1, Some(short(&h1)), json!({}), now());
     assert!(open(two.clone()).await, "the edge runs the version before");
@@ -365,7 +365,7 @@ async fn a_failed_versions_warning_ends_when_the_edge_runs_its_replacement() {
     let h3 = publish("||three.example^\n").await;
     reports!(&cfg1, Some(short(&h1)), json!({}), now());
     assert!(open(two.clone()).await, "the replacement isn't running yet");
-    failed_head(&h3).await;
+    failed_head(&h3);
     let three = format!("bundle:rb:{h3}");
     let parts = json!({"head": short(&h3), "shards": {"0": short(&h3)}, "ip_shards": {}, "segments": {}});
     reports!(&cfg1, Some(parts), json!({}), now());
@@ -375,21 +375,18 @@ async fn a_failed_versions_warning_ends_when_the_edge_runs_its_replacement() {
     );
     reports!(&cfg1, Some(short(&h3)), json!({"cold": ["rb"]}), now());
     assert!(open(two.clone()).await, "its cold part isn't loaded");
-    // A report from before the failure says nothing about it.
-    failed_head(&h2).await;
-    reports!(&cfg1, Some(short(&h3)), json!({}), before);
-    assert!(open(two.clone()).await, "a report made before the failure");
     reports!(&cfg1, Some(short(&h3)), json!({}), now());
     assert!(!open(two).await && !open(three).await, "the replacement runs");
 
     // A failed version of a bundle core stops naming, and a failed config core replaces.
     let h4 = publish("||four.example^\n").await;
-    failed_head(&h4).await;
+    failed_head(&h4);
+    reports!(&cfg1, Some(short(&h3)), json!({}), now());
     let four = format!("bundle:rb:{h4}");
     put_entity(&c, "profiles", "default", without.clone()).await;
     let (cfg2, gone) = names().await;
     assert_eq!(gone, None);
-    fail(json!({"config": cfg2, "part": null})).await;
+    fail("config", json!(null), &cfg2);
     let config = format!("config:{cfg2}");
     reports!(&cfg1, Some(short(&h3)), json!({}), now());
     assert!(

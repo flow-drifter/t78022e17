@@ -2074,6 +2074,11 @@ pub async fn on_heartbeat(
     let cut = cut_conditions(&mut hb.conditions);
     warn_cut(&edge.id, &cut);
     rebase_conditions(&mut hb.conditions, hb.ts, now, &prev.conditions);
+    let failing_since = hb.have.activation.as_ref().and_then(|a| {
+        // By the edge's own clock, as the conditions.
+        let span = hb.ts.duration_since(a.failure.as_ref()?.since);
+        Some(now.checked_sub(span).unwrap_or(now))
+    });
     // After the rebase, which reads the edge's own time.
     hb.ts = picket_api::time::clamp_to_now(hb.ts, now);
     hb.external_health
@@ -2145,6 +2150,10 @@ pub async fn on_heartbeat(
     let (hub2, lost) = (hub.clone(), interfaces.clone());
     let specs = condition_alerts(state, &edge.id, &hb.conditions, &hb.have);
     let spike = spike_decision(state, &edge.id, prev.heartbeat.as_deref(), &hb);
+    let activation_delay = state
+        .settings()
+        .alerts
+        .threshold(crate::alerts::delayed::EDGE_ACTIVATION_FAILED);
     let alerts = state.alerts.clone();
     let coalesced = state.events.coalesced().clone();
     let fw_ack_late = state.edges.fw_ack_late.clone();
@@ -2319,8 +2328,15 @@ pub async fn on_heartbeat(
                 Some(&json!({"by": "heartbeat"})),
                 &mut ch,
             )?;
+            let failing = activation_alert(&alert_ctx, &tx, &hb2)?;
             if let Some(v) = &hb2.versions {
-                resolve_activations_in(&alerts, &tx, &edge_id, &hb2, v, &mut ch)?;
+                resolve_activations_in(&alerts, &tx, &edge_id, &hb2, v, failing.as_ref(), &mut ch)?;
+            }
+            // Its delay counts from the first failure. An open one is brought up to date.
+            if let Some(spec) = &failing
+                && alerts.condition_in(&tx, spec, failing_since, activation_delay, now, &mut ch)?
+            {
+                alerts.refresh_open_in(&tx, spec, &mut ch)?;
             }
             if let Some((spec, since, threshold)) = &spike {
                 alerts.condition_in(&tx, spec, *since, *threshold, now, &mut ch)?;
@@ -2601,16 +2617,105 @@ async fn fw_drift_gauges(state: &AppState, edge: &str, conditions: &[Condition])
     state.metrics.gauges(&state.metrics_db, &state.clock, items).await;
 }
 
+/// The `edge_activation_failed` alert about the part that the heartbeat `hb` says the edge fails to put into
+/// service.
+fn activation_alert(
+    ctx: &AlertApply<'_>,
+    tx: &Transaction<'_>,
+    hb: &Heartbeat,
+) -> rusqlite::Result<Option<RaiseSpec>> {
+    use picket_api::session::ActivationState as S;
+    let failing = |a: &&picket_api::session::ActivationStatus| {
+        matches!(a.state, S::Retrying | S::Blocked | S::Reverting)
+    };
+    let Some(f) = hb
+        .have
+        .activation
+        .as_ref()
+        .filter(failing)
+        .and_then(|a| a.failure.as_ref())
+    else {
+        return Ok(None);
+    };
+    let field = |k: &str| match k {
+        "head" | "config" => f.head.as_deref(),
+        k if k == f.component => f.id.as_deref(),
+        _ => None,
+    };
+    let assignment = f.component == ASSIGNMENT;
+    let (target, details) = if assignment {
+        (ASSIGNMENT.to_owned(), json!({ASSIGNMENT: f.head}))
+    } else {
+        crate::logs::ingest::activation_target_in(tx, ctx.edge_id, field)?
+    };
+    let id = crate::util::sanitize_for_message(f.id.as_deref().unwrap_or_default(), 128);
+    let what = match f.component.as_str() {
+        "bundle" => format!("the new version of bundle {id}"),
+        "verdict_set" => format!("the new verdicts of lookup provider {id}"),
+        ASSIGNMENT => "its new UniFi assignment".into(),
+        _ => "its new configuration".into(),
+    };
+    let mut title = format!("Edge {} can't put {what} into service", ctx.edge_name);
+    let held = hb.have.assignment.as_ref();
+    let mut ends = None;
+    if hb
+        .conditions
+        .iter()
+        .any(|c| c.kind == condition_kind::UNIFI_ASSIGNMENT)
+        || (assignment && held.is_none())
+    {
+        title.push_str(". It refuses DNS on its UniFi networks");
+    } else {
+        // It serves parts of both while it goes back to the old one.
+        if !hb.have.unfinished_attempt && hb.versions.as_ref().is_some_and(|v| !v.config.is_empty()) {
+            title.push_str("; the settings before it stay in use");
+        }
+        // Core renews only the assignment it names now.
+        let named = named_assignment(tx, ctx.edge_id)?;
+        ends = held
+            .filter(|h| named.as_ref().is_some_and(|n| *n != h.id))
+            .and_then(|h| Timestamp::from_second(h.expires_at).ok());
+        if let Some(at) = ends {
+            let at = at.strftime("%d %b %Y %H:%M UTC");
+            title.push_str(&format!(
+                ". DNS on its UniFi networks stops at {at} if this lasts until then"
+            ));
+        }
+    }
+    let spec = RaiseSpec::new(
+        "edge_activation_failed",
+        Severity::Warning,
+        format!("edge_activation_failed:{}:{target}", ctx.edge_id),
+        title,
+        json!({"edge": ctx.edge_id, "target": details, "part": f.part, "stage": f.stage, "reason": f.reason,
+               "dns_ends": ends.map(|t| crate::util::ts(&t))}),
+    )
+    .edge(ctx.edge_id);
+    Ok(Some(spec))
+}
+
+/// The part of an activation that is the edge's UniFi assignment.
+const ASSIGNMENT: &str = "assignment";
+
+/// The id of the assignment core names for `edge` now.
+fn named_assignment(tx: &Transaction<'_>, edge: &str) -> rusqlite::Result<Option<String>> {
+    tx.prepare_cached("SELECT assignment_id FROM unifi_edge_state WHERE edge_id = ?1")?
+        .query_row([edge], |r| r.get(0))
+        .optional()
+        .map(Option::flatten)
+}
+
 /// Resolves, in `tx`, the `edge_activation_failed` alerts whose cause the heartbeat `hb` shows gone:
 /// - the edge runs the version that failed, every part of it (never on a matching `head` inside the
 ///   object form);
 /// - core names another version of that config, bundle or verdict set now, and the edge fully runs
 ///   that one;
-/// - core names none for the edge any more, and the edge runs the config core names.
+/// - core names none for the edge any more, and the edge runs the config core names;
+/// - for a UniFi assignment: the edge applies the one core names now, or core names none.
 ///
-/// The last two wait while the edge serves what an unfinished attempt published, which can still be
-/// undone. A heartbeat the edge made before the failure, in the boot that reported it, resolves
-/// nothing.
+/// The second and third wait while the edge serves what an unfinished attempt published, which can still be
+/// undone. What `hb` itself says is `failing` stays: the running config's own failure, say. Targets core never
+/// offered share one alert, which ends once nothing fails.
 /// Ids are compared for equality only: core can go back to an older version.
 fn resolve_activations_in(
     alerts: &Alerts,
@@ -2618,6 +2723,7 @@ fn resolve_activations_in(
     edge: &str,
     hb: &Heartbeat,
     v: &Versions,
+    failing: Option<&RaiseSpec>,
     ch: &mut Changes,
 ) -> rusqlite::Result<()> {
     let open: Vec<(String, String)> = {
@@ -2645,15 +2751,24 @@ fn resolve_activations_in(
     };
     for (key, details) in open {
         let details: Value = serde_json::from_str(&details).unwrap_or(Value::Null);
-        let before = details["boot"] == hb.boot.as_str()
-            && details["at"]
-                .as_str()
-                .and_then(crate::util::parse_ts)
-                .is_some_and(|at| hb.ts < at);
-        if before {
+        if failing.is_some_and(|f| f.dedupe_key == key) {
             continue;
         }
         let t = &details["target"];
+        if t["other"] == true {
+            let applied = picket_api::session::ActivationState::Applied;
+            if hb.have.activation.as_ref().is_some_and(|a| a.state == applied) {
+                alerts.resolve_in(tx, &key, Some(&json!({"by": "nothing fails"})), ch)?;
+            }
+            continue;
+        }
+        if !t[ASSIGNMENT].is_null() {
+            let named = named_assignment(tx, edge)?;
+            if named.is_none() || named == hb.have.assignment.as_ref().map(|h| h.id.clone()) {
+                alerts.resolve_in(tx, &key, Some(&json!({"by": "heartbeat versions"})), ch)?;
+            }
+            continue;
+        }
         let (kind, target, failed) = if let Some(b) = t["bundle"].as_str() {
             ("bundle", b, &t["head"])
         } else if let Some(p) = t["verdict_set"].as_str() {
@@ -2661,7 +2776,6 @@ fn resolve_activations_in(
         } else {
             ("config", "", &t["config"])
         };
-        // A target core never offered has none.
         let Some(failed) = failed.as_str() else { continue };
         let by = if runs(kind, target, failed) {
             json!({"by": "heartbeat versions"})
@@ -4340,6 +4454,165 @@ mod tests {
         }
     }
 
+    /// The alert about a new version that the edge can't take (#2870): not for a try that fails once, then with
+    /// what stays in use and, while the edge holds another UniFi assignment than core names, until when.
+    #[test]
+    fn a_failed_activation_says_what_stays_in_use_and_until_when() {
+        use picket_api::session::{ActivationFailure, ActivationState, ActivationStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let opts = crate::db::DbOptions::core(dir.path());
+        crate::db::schema::create_fresh(&opts, &crate::db::schema::CORE).unwrap();
+        let db = crate::db::Db::open(opts).unwrap();
+        let alerts = Alerts::new(db, crate::state::UiEvents::new(), Arc::default());
+        let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut conn, &crate::db::schema::CORE).unwrap();
+        let tx = conn.transaction().unwrap();
+        let id = |s: &str| picket_api::ids::object_id(s.as_bytes());
+        tx.execute(
+            "INSERT INTO unifi_edge_state(edge_id, assignment_id) VALUES ('e1', ?1)",
+            [id("a2")],
+        )
+        .unwrap();
+        tx.execute(
+            "INSERT INTO edge_configs(edge_id, config_id, published_at, body_json) VALUES ('e1', ?1, 'x', '{}')",
+            [id("c2")],
+        )
+        .unwrap();
+        let began = Timestamp::from_second(1_800_000_000).unwrap();
+        // A report `after_s` seconds into a failure of `component`, holding assignment `held`.
+        let report = |component: &str, head: &str, after_s: i64, held: Option<&str>| Heartbeat {
+            ts: began + jiff::SignedDuration::from_secs(after_s),
+            boot: "b1".into(),
+            versions: Some(Versions {
+                config: "c1".into(),
+                ..Default::default()
+            }),
+            have: Have {
+                assignment: held.map(|a| picket_api::unifi::AssignmentLease {
+                    id: id(a),
+                    observed_at: began.as_second(),
+                    expires_at: began.as_second() + 86_400,
+                    read_id: None,
+                }),
+                activation: Some(ActivationStatus {
+                    state: ActivationState::Retrying,
+                    failure: Some(ActivationFailure {
+                        component: component.into(),
+                        head: Some(id(head)),
+                        stage: "fetch".into(),
+                        reason: "core doesn't answer".into(),
+                        since: began,
+                        at: began,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut ch = Changes::default();
+        // The title of the open alert of `target` after `hb`. Core's clock is an hour behind the edge's.
+        let mut title = |hb: &Heartbeat, target: &str| {
+            let ctx = AlertApply {
+                alerts: &alerts,
+                edge_id: "e1",
+                edge_name: "home",
+                now: hb.ts - jiff::SignedDuration::from_hours(1),
+            };
+            let failing = activation_alert(&ctx, &tx, hb).unwrap();
+            let v = hb.versions.as_ref().unwrap();
+            resolve_activations_in(&alerts, &tx, "e1", hb, v, failing.as_ref(), &mut ch).unwrap();
+            let raised = "SELECT count FROM alerts WHERE dedupe_key = ?1";
+            if let Some(spec) = &failing {
+                let since = Some(ctx.now - hb.ts.duration_since(began));
+                let delay = Duration::from_secs(60);
+                if alerts
+                    .condition_in(&tx, spec, since, delay, ctx.now, &mut ch)
+                    .unwrap()
+                {
+                    alerts.refresh_open_in(&tx, spec, &mut ch).unwrap();
+                    let n: i64 = tx.query_row(raised, [&spec.dedupe_key], |r| r.get(0)).unwrap();
+                    assert_eq!(n, 1, "raised once");
+                }
+            }
+            let open = "SELECT title FROM alerts WHERE dedupe_key = ?1 AND state = 'open'";
+            tx.query_row(open, [format!("edge_activation_failed:e1:{target}")], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .unwrap()
+        };
+        let config = format!("config:{}", id("c2"));
+        assert_eq!(title(&report("config", "c2", 59, Some("a1")), &config), None);
+        assert_eq!(
+            title(&report("config", "c2", 60, Some("a1")), &config).unwrap(),
+            "Edge home can't put its new configuration into service; the settings before it stay in use. \
+             DNS on its UniFi networks stops at 16 Jan 2027 08:00 UTC if this lasts until then"
+        );
+        // Core renews the assignment it names itself.
+        assert_eq!(
+            title(&report("config", "c2", 61, Some("a2")), &config).unwrap(),
+            "Edge home can't put its new configuration into service; the settings before it stay in use"
+        );
+        let mut leftover = report("config", "c2", 62, Some("a2"));
+        leftover.have.unfinished_attempt = true;
+        assert_eq!(
+            title(&leftover, &config).unwrap(),
+            "Edge home can't put its new configuration into service"
+        );
+        assert_eq!(
+            title(&report("assignment", "a2", 59, Some("a1")), "assignment"),
+            None
+        );
+        assert_eq!(
+            title(&report("assignment", "a2", 60, Some("a1")), "assignment").unwrap(),
+            "Edge home can't put its new UniFi assignment into service; the settings before it stay in use. \
+             DNS on its UniFi networks stops at 16 Jan 2027 08:00 UTC if this lasts until then"
+        );
+        assert_eq!(
+            title(&report("assignment", "a2", 90_000, None), "assignment").unwrap(),
+            "Edge home can't put its new UniFi assignment into service. It refuses DNS on its UniFi networks"
+        );
+        // The old one's lease ended, or another controller ended it, while the configuration still fails.
+        let mut closed = report("config", "c2", 90_000, None);
+        closed.conditions = vec![Condition {
+            kind: condition_kind::UNIFI_ASSIGNMENT.into(),
+            key: Some("missing".into()),
+            since: began,
+            detail: None,
+        }];
+        assert_eq!(
+            title(&closed, &config).unwrap(),
+            "Edge home can't put its new configuration into service. It refuses DNS on its UniFi networks"
+        );
+        // The running config's own failure, as with a list that doesn't fit, stays while the edge reports it.
+        let mut own = report("config", "c2", 63, Some("a2"));
+        own.versions.as_mut().unwrap().config = picket_api::ids::short_id(&id("c2")).to_owned();
+        for _ in 0..2 {
+            assert!(title(&own, &config).is_some());
+        }
+        own.have.activation.as_mut().unwrap().state = ActivationState::Applied;
+        assert_eq!(title(&own, &config), None);
+        // A manifest the edge refuses is of no target that core knows.
+        let mut refused = report("config", "c2", 64, Some("a2"));
+        refused
+            .have
+            .activation
+            .as_mut()
+            .unwrap()
+            .failure
+            .as_mut()
+            .unwrap()
+            .head = None;
+        assert!(title(&refused, "other").is_some());
+        refused.have.activation.as_mut().unwrap().state = ActivationState::Applied;
+        assert_eq!(title(&refused, "other"), None);
+        let mut taken = report("assignment", "a2", 90_001, Some("a2"));
+        taken.have.activation = None;
+        assert_eq!(title(&taken, "assignment"), None);
+    }
+
     /// A controller the edge can't read ends DNS once its assignment does, so the alert says when, and then
     /// that it has; for a site too large it says how large, and what to do.
     #[test]
@@ -4593,8 +4866,6 @@ mod tests {
         let alerts = Alerts::new(db.clone(), crate::state::UiEvents::new(), Arc::default());
         let id = |s: &str| picket_api::ids::object_id(s.as_bytes());
         let short = |s: &str| picket_api::ids::short_id(&id(s)).to_owned();
-        let failed_at: Timestamp = "2026-06-01T12:00:00Z".parse().unwrap();
-        let later = failed_at + jiff::SignedDuration::from_secs(1);
         // Whether the warning about `failed` of `kind` is open after a heartbeat of an edge that
         // runs config `cfg` and `running` of `kind`, core naming config "c" and `names` of `kind`.
         struct Case {
@@ -4604,8 +4875,6 @@ mod tests {
             cfg: &'static str,
             running: Option<&'static str>,
             not_loaded: bool,
-            at: Timestamp,
-            boot: &'static str,
             unfinished_attempt: bool,
         }
         let open_after = |t: Case| {
@@ -4633,16 +4902,12 @@ mod tests {
                 Severity::Warning,
                 "k",
                 "t",
-                json!({"target": details, "boot": "b1", "at": crate::util::ts(&failed_at)}),
+                json!({"target": details}),
             )
             .edge("e1");
             let mut ch = Changes::default();
             alerts.raise_in(&tx, &spec, &mut ch).unwrap();
-            let mut hb = Heartbeat {
-                ts: t.at,
-                boot: t.boot.into(),
-                ..Default::default()
-            };
+            let mut hb = Heartbeat::default();
             hb.have.unfinished_attempt = t.unfinished_attempt;
             let mut v = Versions {
                 config: short(t.cfg),
@@ -4661,7 +4926,7 @@ mod tests {
                 v.not_loaded.cold.push("x".into());
                 v.not_loaded.verdict_sets.push("x".into());
             }
-            resolve_activations_in(&alerts, &tx, "e1", &hb, &v, &mut ch).unwrap();
+            resolve_activations_in(&alerts, &tx, "e1", &hb, &v, None, &mut ch).unwrap();
             Alerts::is_open_in(&tx, "k").unwrap()
         };
         for kind in ["bundle", "verdict_set"] {
@@ -4672,8 +4937,6 @@ mod tests {
                 cfg: "c",
                 running,
                 not_loaded: false,
-                at: later,
-                boot: "b1",
                 unfinished_attempt: false,
             };
             assert!(
@@ -4700,13 +4963,6 @@ mod tests {
             let mut t = case(Some("n"), Some("n"));
             t.not_loaded = true;
             assert!(open_after(t), "{kind}: not all of it is loaded");
-            let mut t = case(Some("n"), Some("n"));
-            t.at = failed_at - jiff::SignedDuration::from_secs(1);
-            assert!(open_after(t), "{kind}: a heartbeat made before the failure");
-            // Another boot's clock says nothing about this one's.
-            let mut t = case(Some("n"), Some("n"));
-            (t.at, t.boot) = (failed_at - jiff::SignedDuration::from_secs(1), "b2");
-            assert!(!open_after(t), "{kind}: a later boot with its clock behind");
             for names in [Some("n"), None] {
                 let mut t = case(names, names);
                 t.unfinished_attempt = true;
@@ -4723,8 +4979,6 @@ mod tests {
             cfg,
             running: None,
             not_loaded: false,
-            at: later,
-            boot: "b1",
             unfinished_attempt: false,
         };
         assert!(!open_after(config(Some("f"), "f")), "it runs after all");

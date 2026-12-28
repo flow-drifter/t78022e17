@@ -718,9 +718,12 @@ function ActivationFailureSection({
   const bundleId = alert.bundle ?? target?.bundle;
   const lookupId = target?.verdict_set;
   const configId = target?.config;
-  const version = target?.head ?? configId;
-  const resourceLabel = activationResourceLabel(bundleId, lookupId, configId);
+  const version = target?.head ?? target?.assignment ?? configId;
+  const resourceLabel = target?.assignment
+    ? "UniFi assignment"
+    : activationResourceLabel(bundleId, lookupId, configId);
   const facts = buildActivationFacts(d.stage, d.part, resourceLabel, version, edgeId, edges);
+  if (open && d.dns_ends) facts.push({ label: "DNS on UniFi networks stops", value: timestamp(d.dns_ends) });
   const edgeOnline = Boolean(edge?.status?.online && edgeId);
   const clearedByEdgeDeleted = !open && !alert.resolved_by_hand && latestResolvedByEdgeDeleted(history);
 
