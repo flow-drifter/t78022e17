@@ -1234,6 +1234,81 @@ mod tests {
         assert_eq!(after.resources[0].unifi_id, "nat_keep_me");
     }
 
+    /// UniFi gave everything new ids while the edge didn't run: the cleanup still finds the edge's redirect and
+    /// deletes it, and keeps its hands off the same rule on another console.
+    #[tokio::test]
+    async fn cleanup_unifi_finds_its_redirect_under_a_new_id() {
+        const SITE: &str = "000000000000000000000051";
+        const LAN: &str = "0000000000000000000000a1";
+        const RULE: &str = "0000000000000000000000b2";
+        for same_console in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state_path = tmp.path().join("unifi-state.json");
+            let mut site = Site {
+                id: SITE.into(),
+                name: "default".into(),
+                role: "admin".into(),
+                networks: vec![
+                    json!({"_id": LAN, "name": "LAN", "purpose": "corporate", "enabled": true,
+                    "ip_subnet": "192.0.2.1/24"}),
+                ],
+                devices: vec![
+                    json!({"_id": "gateway", "mac": "02:00:00:00:00:01", "name": "Gateway",
+                    "type": "udm", "adopted": true, "state": 1}),
+                ],
+                nat: Some(vec![
+                    json!({"_id": RULE, "type": "DNAT", "description": "PicketEdge:DNS:LAN:IPv4",
+                    "enabled": true, "in_interface": LAN, "ip_version": "IPV4", "protocol": "tcp_udp",
+                    "ip_address": "192.0.2.1", "port": "5353",
+                    "destination_filter": {"filter_type": "ADDRESS_AND_PORT", "port": "53"}, "rule_index": 1}),
+                ]),
+                ..Site::default()
+            };
+            site.to_network_11();
+            let server = Server::start(vec![site], Duration::ZERO).await;
+            let client = ControllerClient::with_trust(&server.url(), KEY, Trust::Loopback).unwrap();
+
+            let mut ledger = StateLedger::new(ManagedOwner::Edge);
+            ledger.controller_url = Some(server.url());
+            ledger.site = Some("default".into());
+            ledger.console = Some(LedgerConsole {
+                site_id: SITE.into(),
+                gateway_mac: if same_console {
+                    "02:00:00:00:00:01"
+                } else {
+                    "02:00:00:00:00:02"
+                }
+                .into(),
+            });
+            ledger.record_resource(TrackedResource {
+                logical_key: format!("nat:{LAN}:ipv4"),
+                kind: ResourceKind::NatRule,
+                unifi_id: RULE.into(),
+                name: Some("PicketEdge:DNS:LAN:IPv4".into()),
+                site: Some("default".into()),
+                marker: Some("0123456789abcdef".into()),
+                released: false,
+                networks: BTreeMap::new(),
+                extra: BTreeMap::from([("target".into(), json!("192.0.2.1:5353"))]),
+            });
+            ledger.save_atomic(&state_path, 0o640).unwrap();
+
+            let opts = CleanupOptions {
+                yes: true,
+                include_untracked: false,
+                include_profile_objects: false,
+            };
+            let done = run_cleanup(&client, &state_path, &BTreeSet::new(), opts)
+                .await
+                .unwrap();
+            let left = server.with(|s| s.sites[0].nat.as_ref().unwrap().len());
+            let (deleted, gone) = (done.deleted_tracked_nat, done.tracked_nat_already_gone.len());
+            let want = if same_console { (0, 1, 0) } else { (1, 0, 1) };
+            assert_eq!((left, deleted, gone), want, "same console: {same_console}");
+            assert!(!state_path.exists(), "nothing is tracked any more");
+        }
+    }
+
     #[tokio::test]
     async fn cleanup_unifi_never_deletes_a_changed_nat_rule_even_with_picket_prefix() {
         let tmp = tempfile::tempdir().unwrap();
