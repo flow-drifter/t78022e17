@@ -5611,7 +5611,11 @@ test("populated Client Devices exercises inventory, Activity, related links, wri
   //    then verify readback -> controller confirmation (Awaiting gateway activation) -> gateway activation separately.
   await inspector.getByRole("combobox", { name: "Default profile" }).click();
   await page.getByRole("option", { name: "Work Profile" }).click();
-  await inspector.getByRole("checkbox", { name: /Kids Profile/ }).check();
+  await inspector.getByRole("combobox", { name: "Additional named DoH / DoT profiles" }).click();
+  await page.getByRole("option", { name: /Kids Profile/ }).waitFor();
+  assert.equal(await page.getByRole("option", { name: /Work Profile/ }).count(), 0);
+  await page.getByRole("option", { name: /Kids Profile/ }).click();
+  await page.keyboard.press("Escape");
   await inspector.getByRole("button", { name: "Queue UniFi change" }).click();
   await inspector.getByText("Queued for gateway").first().waitFor({ state: "visible" });
 

@@ -881,7 +881,7 @@ function ClientNetworkInheritanceNote({
   const isConflict = selectedProfile === CONFLICT_PROFILE;
   const directOverride = Boolean(selectedProfile && !isConflict);
   let inheritanceDetail =
-    "While inheriting Network default, any checked Picket:Allow:* profiles below are added on top of the network’s permitted named profiles. Choosing a direct profile or None replaces both the network default and network additional profiles.";
+    "While inheriting Network default, any selected Picket:Allow:* profiles below are added on top of the network’s permitted named profiles. Choosing a direct profile or None replaces both the network default and network additional profiles.";
   if (isConflict) {
     inheritanceDetail =
       "Conflicting direct default groups currently prevent inheriting the network’s default and additional named profiles. Choose one default profile, None, or Network default to resolve.";
@@ -929,7 +929,7 @@ function WriteGuardAndInventoryNotices({
   );
 }
 
-function ProfileAllowedCheckboxes({
+function ProfileAllowedChoice({
   profiles,
   selectedProfile,
   selectedAllowed,
@@ -942,33 +942,24 @@ function ProfileAllowedCheckboxes({
   canEdit: boolean;
   onChange: (nextAllowed: string[]) => void;
 }>) {
-  const candidates = profiles.filter((p) => p.id && p.id !== NONE_PROFILE && p.id !== selectedProfile);
+  const label = "Additional named DoH / DoT profiles";
+  const options = profiles.flatMap(({ id, name }) =>
+    id && id !== NONE_PROFILE && id !== selectedProfile
+      ? [{ value: id, label: escapeControl(name || id), detail: <code>Picket:Allow:{escapeControl(id)}</code> }]
+      : [],
+  );
   return (
-    <fieldset className="field">
-      <legend>Additional named DoH / DoT profiles</legend>
-      {candidates.map((p) => {
-        const pid = p.id as string;
-        return (
-          <label key={pid} className="row">
-            <input
-              type="checkbox"
-              checked={selectedAllowed.includes(pid)}
-              disabled={!canEdit}
-              onChange={(e) =>
-                onChange(
-                  e.target.checked
-                    ? [...selectedAllowed, pid]
-                    : selectedAllowed.filter((x) => x !== pid),
-                )
-              }
-            />
-            <span>
-              {escapeControl(p.name || pid)} (<code>Picket:Allow:{escapeControl(pid)}</code>)
-            </span>
-          </label>
-        );
-      })}
-    </fieldset>
+    <div className="field">
+      <span>{label}</span>
+      <Choice
+        multiple
+        label={label}
+        value={selectedAllowed}
+        options={options}
+        disabled={!canEdit || options.length === 0}
+        onChange={onChange}
+      />
+    </div>
   );
 }
 
@@ -1357,7 +1348,7 @@ export function UnifiProfileAssignmentSection({
               </div>
             )}
             {showAllowedField && (
-              <ProfileAllowedCheckboxes
+              <ProfileAllowedChoice
                 profiles={profiles}
                 selectedProfile={selectedProfile}
                 selectedAllowed={selectedAllowed}
