@@ -20,8 +20,14 @@ Network 10 comes back.
 - **One place translates:** `apps/picket-edge/src/controller/ids.rs`. UniFi's own id has a type of its own
   (`LiveId`), which only this module turns into the kept one.
 - **Never guessed.** `legacy_id` counts only in the form of the old ids. A read in which two objects claim one kept
-  id, one's old id is another's now, or an old id isn't the one known before, doesn't count: the last snapshot
-  stays in force.
+  id, one's old id is another's now, an old id isn't the one known before, or networks have an old id but the site has
+  none, doesn't count: the last snapshot stays in force.
+- **Remembered.** The edge keeps the pairs of the last read that Core took in `state.json`, in case UniFi drops
+  `legacy_id` later. They count for the same controller generation with the same gateway connected, and for
+  nothing else.
+- **The same console.** Core also gets the site's current id. When it changes, Core takes the read only with the
+  recorded gateway connected: a backup restored on another gateway names the same old ids. The edge itself takes no
+  old id it doesn't remember while no gateway is connected.
 
 ## Considered
 
@@ -35,10 +41,12 @@ Network 10 comes back.
 
 ## Limits
 
-- A network whose `legacy_id` is missing in the very first read after the update counts as a new one: nothing tells it
-  from a network made since. It is refused DNS until a read has the field. Core deletes no network's settings in the
-  read that first shows the new ids, so the profile comes back with that read. Its redirect may be left as a
-  conflict until a person deletes the rule in UniFi.
+- A network whose `legacy_id` is missing in the reads after the update counts as a new one: nothing tells it from a
+  network made since. It is refused DNS until a read has the field. For 24 hours after UniFi called the site by another
+  id, Core deletes no network's settings, so its profile and destination access apply again with that read. Later they
+  are gone. Its redirect may be left as a conflict until a person deletes the rule in UniFi.
+- A first read after the update without any `legacy_id`, not even the site's, looks like a console set up anew: every
+  network has to be confirmed by a person.
 - Client groups and tags are matched by name, so their new ids only show in the history.
 - `cleanup-unifi` goes by `legacy_id` alone. Under a UniFi that no longer has it, the redirects are left for a person.
 

@@ -99,7 +99,10 @@ pub async fn assign_simulated(
     edge: &str,
     profile: &str,
 ) -> picket_unifi::testkit::Server {
-    let server = picket_edge::testkit::controller(&picket_edge::testkit::SUBNETS).await;
+    // Ids as UniFi Network 10 gave them.
+    let (site, network) = ("00000000a1b2c3d4e5f60700", "00000000a1b2c3d4e5f60718");
+    let subnets = &picket_edge::testkit::SUBNETS;
+    let server = picket_edge::testkit::controller_named(subnets, site, network).await;
     let conn = picket_edge::testkit::connection(&server);
     let body =
         json!({"url": conn["url"], "pin_sha256": conn["pin_sha256"], "api_key_secret": "unifi_test_key"});

@@ -72,19 +72,24 @@ pub fn simulate(t: &mut Tuning) {
 /// simulated LAN is listed as a VPN network: one of those is never redirected, and a test edge has
 /// no firewall helper to check a redirect.
 pub async fn controller(subnets: &[&str]) -> Server {
+    controller_named(subnets, "site", NETWORK).await
+}
+
+/// [`controller`] with these ids of its site and network.
+pub async fn controller_named(subnets: &[&str], site: &str, network: &str) -> Server {
     let purpose = if subnets == SUBNETS {
         "remote-user-vpn"
     } else {
         "corporate"
     };
-    let mut lan = json!({"_id": NETWORK, "name": "LAN", "purpose": purpose, "enabled": true,
+    let mut lan = json!({"_id": network, "name": "LAN", "purpose": purpose, "enabled": true,
         "ip_subnet": subnets.first()});
     if let Some(v6) = subnets.get(1) {
         lan["ipv6_interface_type"] = "static".into();
         lan["ipv6_subnet"] = (*v6).into();
     }
     let site = Site {
-        id: "site".into(),
+        id: site.into(),
         name: "default".into(),
         role: "admin".into(),
         networks: vec![lan],
@@ -100,7 +105,8 @@ pub async fn controller(subnets: &[&str]) -> Server {
 
 /// What core needs to connect an edge to `controller` and to assign its network a profile.
 pub fn connection(controller: &Server) -> Value {
-    json!({"url": controller.url(), "api_key": KEY, "network": NETWORK,
+    let network = controller.with(|s| s.sites[0].networks[0]["_id"].clone());
+    json!({"url": controller.url(), "api_key": KEY, "network": network,
         "pin_sha256": controller.leaf_sha256.map(|b| format!("{b:02x}")).concat()})
 }
 

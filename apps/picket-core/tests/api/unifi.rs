@@ -5403,9 +5403,18 @@ async fn another_console_or_other_trust_needs_the_networks_confirmed() {
     let new = "https://console.example";
     let another_site = |r: &mut Value| r["site"]["id"] = json!("s2");
     let another_gateway = |r: &mut Value| r["site"]["devices"][0]["mac"] = json!("dd:00:00:00:00:09");
+    // The old site under a new id, as after the update to UniFi Network 11, but on another gateway.
+    let a_copy = |r: &mut Value| {
+        r["site"]["current_id"] = json!("s1-new");
+        r["site"]["devices"][0]["mac"] = json!("dd:00:00:00:00:09");
+    };
     type Change = fn(&mut Value);
-    let read_there: [(&str, Change); 2] = [("site", another_site), ("gateway", another_gateway)];
-    for (what, change) in read_there {
+    let read_there: [(&str, &str, Change); 3] = [
+        ("site", new, another_site),
+        ("gateway", new, another_gateway),
+        ("gateway with a copy", "https://192.168.1.1", a_copy),
+    ];
+    for (what, url, change) in read_there {
         let time =
             picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_800_000_000).unwrap());
         let (c, e1, _e2) = setup_at(json!({}), &time).await;
@@ -5413,7 +5422,8 @@ async fn another_console_or_other_trust_needs_the_networks_confirmed() {
         post_read(&c, &e1, &read("r1", ago(20), true, "Emma")).await;
         bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
         let g = generation(&c, &e1).await;
-        connect(&c, &e1, json!({"url": new})).await;
+        connect(&c, &e1, json!({"url": url})).await;
+        assert_eq!(generation(&c, &e1).await, g);
         let mut r = read("r2", ago(10), true, "Emma");
         change(&mut r);
         assert_error(
@@ -5462,6 +5472,64 @@ async fn another_console_or_other_trust_needs_the_networks_confirmed() {
         assert_ne!(now, g, "{extra}");
         g = now;
     }
+}
+
+/// Reads after UniFi gave everything new ids lack a network's old one: its settings are kept for a day, and apply
+/// again as soon as a read has it. A network that is still gone then was deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_network_is_deleted_for_a_day_after_new_ids() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_800_000_000).unwrap());
+    let (c, e1, _e2) = setup_at(json!({}), &time).await;
+    let (generation, url) = (generation(&c, &e1).await, "https://192.168.1.1");
+    let next = async |after_s: u64, lan: &str, site: &str| {
+        time.advance(Duration::from_secs(after_s));
+        let mut r = read(
+            &format!("at-{}", time.now().as_second()),
+            time.now(),
+            true,
+            "Emma",
+        );
+        (r["generation"], r["url"]) = (json!(generation), json!(url));
+        r["site"]["current_id"] = json!(site);
+        r["site"]["networks"][0]["id"] = json!(lan);
+        let (st, v) = post_read(&c, &e1, &r).await;
+        assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    };
+    let state = async || get(&c, "/unifi/bindings").await.1[0]["state"].clone();
+    next(60, "lan", "s1").await;
+    bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
+    let enforce = json!({"network": "lan", "destination": "enforce"});
+    put_policy(&c, &e1.id, &generation, enforce).await;
+    for _ in 0..2 {
+        next(60, "lan-new", "s1-new").await;
+        assert_eq!(state().await, "object_missing");
+    }
+    next(60, "lan", "s1-new").await;
+    assert_eq!(state().await, "active");
+    let rows = policies(&c, &format!("?edge={}", e1.id)).await;
+    let lan = row(&rows, &e1.id, "lan");
+    assert_eq!(lan["policy"]["destination"], "enforce");
+    assert_eq!(lan["suspended"], json!(null), "{lan}");
+
+    // The way back to the old ids starts the day again.
+    const DAY: u64 = 86_400;
+    // A console session doesn't last that long.
+    let kept = async || {
+        let bound = c.state.db.read(|t| {
+            let n = t.query_row("SELECT count(*) FROM unifi_bindings", [], |r| r.get::<_, i64>(0))?;
+            Ok::<_, picket_core::CoreError>(n)
+        });
+        let model = c.state.config.model().await.unwrap();
+        (
+            bound.await.unwrap(),
+            model.edges[&e1.id].settings.unifi.networks.len(),
+        )
+    };
+    next(DAY, "lan", "s1").await;
+    next(DAY - 60, "lan-new", "s1").await;
+    assert_eq!(kept().await, (1, 1));
+    next(60, "lan-new", "s1").await;
+    assert_eq!(kept().await, (0, 0));
 }
 
 /// #768: A `multi_site_unsupported` read immediately republishes a manifest withholding

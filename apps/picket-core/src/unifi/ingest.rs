@@ -492,8 +492,7 @@ fn judge_console(
             inv.site = None;
             inv.error = Some(picket_api::unifi::ControllerError::new(
                 "console_unproven",
-                "at the new address UniFi shows no connected gateway, which would tell whether it is the \
-                 same console",
+                "UniFi shows no connected gateway, which would tell whether it is the same console",
             ));
         }
     }
@@ -508,6 +507,9 @@ fn snapshot_time(tx: &rusqlite::Transaction<'_>, edge: &str) -> rusqlite::Result
 fn ahead_of(at: jiff::Timestamp, now: jiff::Timestamp) -> bool {
     at.as_second() > now.as_second().saturating_add(super::MAX_SKEW_S)
 }
+
+/// How long no network counts as deleted after UniFi called the site by another id.
+const NEW_IDS_SETTLE_S: i64 = 86_400;
 
 struct IngestCtx<'a> {
     alerts: &'a crate::alerts::Alerts,
@@ -588,6 +590,9 @@ fn store_complete_site(
         ctx.observed_s,
         ctx.controller.max_age_s,
     )?;
+    // For a while after UniFi gave everything new ids, a network may lack its old one and look like another.
+    let new_ids = super::store::renamed_at(tx, ctx.edge)?
+        .is_some_and(|t| ctx.observed.as_second() < t.as_second().saturating_add(NEW_IDS_SETTLE_S));
     let expires_at = ctx
         .observed
         .as_second()
@@ -596,19 +601,23 @@ fn store_complete_site(
     // Identify candidate deletions only from a fresh, error-free, non-empty authoritative read.
     // Rows are retired atomically with edge config pruning in `retire_deleted_networks` so a crash
     // cannot lose deletion evidence and concurrent controller/inventory changes abort safely.
-    let candidate_deleted =
-        if inv.error.is_none() && !ctx.controller.multi_site_refused && fresh && !s.networks.is_empty() {
-            let live: std::collections::BTreeSet<&str> = s.networks.iter().map(|n| n.id.as_str()).collect();
-            let mut deleted = find_missing_same_gen(tx, ctx.edge, &ctx.controller.generation, &live)?;
-            for id in prev_snapshot_networks {
-                if !live.contains(id.as_str()) {
-                    deleted.insert(id);
-                }
+    let candidate_deleted = if inv.error.is_none()
+        && !ctx.controller.multi_site_refused
+        && fresh
+        && !new_ids
+        && !s.networks.is_empty()
+    {
+        let live: std::collections::BTreeSet<&str> = s.networks.iter().map(|n| n.id.as_str()).collect();
+        let mut deleted = find_missing_same_gen(tx, ctx.edge, &ctx.controller.generation, &live)?;
+        for id in prev_snapshot_networks {
+            if !live.contains(id.as_str()) {
+                deleted.insert(id);
             }
-            deleted
-        } else {
-            std::collections::BTreeSet::new()
-        };
+        }
+        deleted
+    } else {
+        std::collections::BTreeSet::new()
+    };
     if recovered_future {
         super::topology::prune_future_membership(
             tx,

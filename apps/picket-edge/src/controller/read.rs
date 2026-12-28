@@ -49,7 +49,7 @@ use picket_unifi::api::{
 use picket_unifi::ledger::LedgerConsole;
 
 use super::client::{ControllerClient, code};
-use super::ids::Ids;
+use super::ids::{Ids, Memory};
 
 /// Most bytes of one client or device list (`stat/sta`, `rest/user`, `stat/device`): a few KiB
 /// per entry at [`MAX_SITE_CLIENTS`].
@@ -201,14 +201,22 @@ fn site_networks(l: &SiteLists, ids: &Ids) -> Result<Vec<Network>, ControllerErr
 /// Which console lists `devices` on the site `site_id`; `None` unless exactly one gateway is
 /// connected.
 pub(super) fn console(site_id: &str, devices: &[DeviceInfo]) -> Option<LedgerConsole> {
-    let mut gateways = devices.iter().filter(|d| d.is_gateway && d.connected);
+    let mut gateways = connected_gateways(devices);
     let (Some(gateway), None) = (gateways.next(), gateways.next()) else {
         return None;
     };
     Some(LedgerConsole {
         site_id: site_id.to_owned(),
-        gateway_mac: gateway.mac.clone(),
+        gateway_mac: gateway.to_owned(),
     })
+}
+
+/// The MACs of the connected gateways in `devices`.
+pub(super) fn connected_gateways(devices: &[DeviceInfo]) -> impl Iterator<Item = &str> {
+    devices
+        .iter()
+        .filter(|d| d.is_gateway && d.connected)
+        .map(|d| d.mac.as_str())
 }
 
 pub(super) fn site_devices(l: &SiteLists) -> Result<(Vec<DeviceInfo>, bool), ControllerError> {
@@ -485,6 +493,7 @@ pub fn assemble(l: SiteLists, ids: &Ids) -> Result<(SiteInventory, bool), Contro
 
     let site = SiteInventory {
         id: object_id("site", &ids.kept(&l.site.id))?,
+        current_id: object_id("site", l.site.id.as_live())?,
         name: clean(&l.site.name),
         desc: clean(&l.site.desc),
         networks,
@@ -585,7 +594,7 @@ pub(super) async fn legacy_list<T: serde::de::DeserializeOwned>(
 /// Reads the controller's one site, one request at a time. Never fails: an error leaves the
 /// read incomplete, with what it had read, and says why.
 pub async fn read(client: &ControllerClient, cfg: &ControllerConfig, read_id: String) -> Inventory {
-    read_all(client, cfg, read_id).await.0
+    read_all(client, cfg, read_id, None).await.0
 }
 
 /// What a read found besides the inventory.
@@ -596,11 +605,12 @@ pub struct Found {
     pub ids: Ids,
 }
 
-/// Like [`read`], with what else it [`Found`].
+/// Like [`read`], with what else it [`Found`]. `memory`: the ids remembered from earlier reads.
 pub async fn read_all(
     client: &ControllerClient,
     cfg: &ControllerConfig,
     read_id: String,
+    memory: Option<&Memory>,
 ) -> (Inventory, Found) {
     let started_at = Timestamp::now();
     let mut inv = Inventory {
@@ -611,7 +621,7 @@ pub async fn read_all(
         observed_at: started_at,
         ..Default::default()
     };
-    let found = match read_sites(client, &mut inv).await {
+    let found = match read_sites(client, &mut inv, memory).await {
         Ok(found) => {
             inv.complete = true;
             found
@@ -644,7 +654,11 @@ pub fn checked(mut inv: Inventory) -> Inventory {
     inv
 }
 
-async fn read_sites(client: &ControllerClient, inv: &mut Inventory) -> Result<Found, ControllerError> {
+async fn read_sites(
+    client: &ControllerClient,
+    inv: &mut Inventory,
+    memory: Option<&Memory>,
+) -> Result<Found, ControllerError> {
     let path = sites_path();
     let listed: Vec<WSite> = legacy_list(client, &path, MAX_META_BYTES).await?;
     let site = match listed.as_slice() {
@@ -697,7 +711,9 @@ async fn read_sites(client: &ControllerClient, inv: &mut Inventory) -> Result<Fo
         tags,
     };
     lists.site.role = None;
-    let ids = Ids::resolve(&lists.site, &lists.networks)?;
+    let listed = site_devices(&lists)?.0;
+    let gateways: Vec<&str> = connected_gateways(&listed).collect();
+    let ids = Ids::resolve(&lists.site, &lists.networks, memory, &inv.generation, &gateways)?;
     // The NAT rule list, as the redirect work reads it: the capability is what the
     // controller answers, never assumed. A failure here costs only the capability.
     let nat_path = nat_path(&name, None);

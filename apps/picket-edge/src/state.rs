@@ -111,6 +111,10 @@ pub struct State {
     /// overlapping a little. Another generation starts afresh.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unifi_topology_cursor: Option<TopologyCursor>,
+    /// The ids Picket keeps for the site and networks that UniFi gave new ones
+    /// ([`crate::controller::ids`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unifi_ids: Option<crate::controller::ids::Memory>,
     /// The port-53 NAT rules Picket created that core hasn't acknowledged yet (#729,
     /// [`crate::controller::nat`]), by marker: a create's marker is written here before the
     /// create goes out.
