@@ -359,7 +359,7 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
 
     const chart = await screen.findByRole("slider", { name: /1 query/ });
     expect(chart).toContainElement(await screen.findByText("Expired"));
-    expect(chart).toHaveTextContent("Before");
+    expect(chart.querySelector(".chart-expiry")).toHaveTextContent(/^Expired$/);
     expect(screen.queryByText("Partial query log coverage")).not.toBeInTheDocument();
     expect(chart.querySelectorAll(".chart-expired .bucket")).toHaveLength(1);
     fireEvent.focus(chart);
