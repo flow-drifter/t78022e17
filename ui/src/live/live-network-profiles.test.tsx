@@ -750,7 +750,12 @@ describe("live console #997 and #998 flows", () => {
     // Settings tab flags conflicting default profiles and blocks saving until resolved.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     expect(await screen.findByText("Conflicting default profiles")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("checkbox", { name: /Home/i }));
+    fireEvent.click(screen.getByRole("combobox", { name: "Additional named DoH / DoT profiles" }));
+    const home = await screen.findByRole("option", { name: "Home" });
+    fireEvent.pointerDown(home);
+    fireEvent.click(home);
+    expect(home).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(home, { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: "Queue UniFi change" }));
     expect(await screen.findByText(/Choose a single default profile/i)).toBeInTheDocument();
     expect(api.calls.some((c) => c.method === "POST" && c.path === "/unifi/writes")).toBe(false);
