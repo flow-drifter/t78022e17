@@ -1,6 +1,6 @@
 import { useLayoutEffect, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowUpRight, ChartNoAxesCombined, Database, FileCheck, Filter, Globe, Network, Radar, ShieldCheck } from "lucide-react";
+import { ArrowUpRight, ChartNoAxesCombined, Database, FileCheck, Globe, Network, Radar, ShieldCheck } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import {
@@ -46,6 +46,7 @@ import { relativeTime } from "../../console/time";
 import { SettingsConflictBanner, useSettingsConflictReload } from "./administration";
 import { classifyLiveDnsGroups } from "./dns-groups";
 import { NestedCreateDialog } from "./nested-create";
+import { OverridesFilter } from "./overrides-filter";
 import { useLiveSession } from "./provider";
 import {
   computePendingRestartSummary,
@@ -1432,17 +1433,12 @@ function SettingsEditor({
 
   return (
     <div className="system-settings">
-      <div className="row settings-toolbar">
-        <button
-          type="button"
-          className="action secondary"
-          aria-pressed={overridesOnly}
-          onClick={() => setOverridesOnly((v) => !v)}
-        >
-          <Filter size={14} />
-          {overridesOnly ? `Showing overrides (${overrideCount})` : `Overrides only (${overrideCount})`}
-        </button>
-      </div>
+      <OverridesFilter
+        scope="system"
+        enabled={overridesOnly}
+        count={overrideCount}
+        onToggle={() => setOverridesOnly((v) => !v)}
+      />
 
       <InlineEdit
         dirty={dirty}

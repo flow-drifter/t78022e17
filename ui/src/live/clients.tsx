@@ -2,7 +2,6 @@ import { useCallback, useMemo, useState, type ReactNode } from "react";
 import {
   Activity,
   ArrowUpRight,
-  Filter,
   Globe,
   MonitorSmartphone,
   Network,
@@ -110,6 +109,7 @@ import {
 import { shouldSelectLiveRow } from "./helpers";
 import { encodeNetworkKey } from "./network-model";
 import { LivePermanentRule } from "./permanent-rule";
+import { OverridesFilter } from "./overrides-filter";
 import { useLiveSession } from "./provider";
 import { ClientsLeftOutNote } from "./clients-left-out";
 import { ReadErrorNote } from "./read-note";
@@ -2135,17 +2135,12 @@ function ClientSettingsTab({
 
   return (
     <div data-settings-loading={settingsLoading ? "true" : undefined}>
-      <div className="row settings-toolbar">
-        <button
-          type="button"
-          className="action secondary"
-          aria-pressed={overridesOnly}
-          onClick={onToggleOverridesOnly}
-        >
-          <Filter size={14} />
-          {overridesOnly ? `Showing overrides (${overrideCount})` : `Overrides only (${overrideCount})`}
-        </button>
-      </div>
+      <OverridesFilter
+        scope="client"
+        enabled={overridesOnly}
+        count={overrideCount}
+        onToggle={onToggleOverridesOnly}
+      />
       <UnifiProfileAssignmentSection
         key={`profiles:${clientScopeKey}`}
         kind="client"
