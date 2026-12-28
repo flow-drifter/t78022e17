@@ -721,6 +721,7 @@ function GatewaysCard({ go }: Readonly<{ go: Go }>) {
   const edges = edgesQuery.data ?? [];
   useReadAgainWhenSilent(edges.map((e) => e.status ?? undefined), { refreshList: true });
   const onlineEdges = edges.filter((e) => e.status?.online).length;
+  const onlineSummary = edgesQuery.isPending ? "…" : `${fmt(onlineEdges)} / ${fmt(edges.length)} online`;
 
   let body: ReactNode;
   if (edgesQuery.error && !edgesQuery.data) {
@@ -786,7 +787,7 @@ function GatewaysCard({ go }: Readonly<{ go: Go }>) {
 
   return (
     <DashboardCard
-      title={`Gateways (${edgesQuery.isPending ? "…" : `${fmt(onlineEdges)} / ${fmt(edges.length)} online`})`}
+      title={`Gateways (${onlineSummary})`}
       icon={Router}
       action={
         <div className="row">
