@@ -100,6 +100,7 @@ import {
   type ProfileLookupScopesContext,
   type ResourceReadState,
 } from "./profile-policy";
+import { ProfileLabel, resolveProfileColour } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
 import {
@@ -325,11 +326,6 @@ function formatProfileRowAssignments(
   return hasError ? `${label} (stale)` : label;
 }
 
-function resolveProfileColour(raw: string | null | undefined): { colour: ProfileColour; label: string } {
-  const candidate = raw && Object.hasOwn(PROFILE_COLOUR, raw) ? (raw as ProfileColour) : "teal";
-  return { colour: candidate, label: PROFILE_COLOUR[candidate].label };
-}
-
 function ProfilesTableRow({
   profile,
   selected,
@@ -348,7 +344,7 @@ function ProfilesTableRow({
   selectRow: (id: string) => void;
 }>) {
   const id = profile.id ?? "";
-  const { colour, label: colourLabel } = resolveProfileColour(profile.colour);
+  const { label: colourLabel } = resolveProfileColour(profile.colour);
   const allowPolicy = parseProfileTemporaryAllowPolicy(profile.temporary_allows);
   const allowDuration = formatAllowDurationCompact(allowPolicy.maxDurationS);
   let allowLabel = "Off";
@@ -368,7 +364,7 @@ function ProfilesTableRow({
         <span className="row">
           <a className="row-link" {...rowLink(id)}>
             <ShieldCheck size={16} />
-            <span className={`profile ${colour}`}>{escapeControl(profile.name || id)}</span>
+            <ProfileLabel profile={profile} />
           </a>
           <small className="muted">{colourLabel}</small>
         </span>

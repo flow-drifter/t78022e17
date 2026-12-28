@@ -98,6 +98,7 @@ import {
   type NetworkSortState,
   type UnifiedNetworkRow,
 } from "./network-model";
+import { profileChoice } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
 import { EntityConflictBanner } from "./references";
@@ -394,19 +395,19 @@ export function LiveNetworksPage({
   }, [allRows]);
 
   const profileFilterOptions = useMemo(() => {
-    const seen = new Map<string, string>();
+    const seen = new Map<string, ProfileDef | undefined>();
     for (const p of profiles) {
-      if (p.id && p.id !== NONE_PROFILE) seen.set(p.id, p.name || p.id);
+      if (p.id && p.id !== NONE_PROFILE) seen.set(p.id, p);
     }
     for (const b of bindings) {
-      if (b.profile !== NONE_PROFILE && !seen.has(b.profile)) seen.set(b.profile, b.profile);
+      if (b.profile !== NONE_PROFILE && !seen.has(b.profile)) seen.set(b.profile, undefined);
     }
     return [
       { value: "", label: "All profiles" },
       { value: NONE_PROFILE, label: "None" },
       ...[...seen.entries()]
-        .toSorted((a, b) => a[1].localeCompare(b[1]))
-        .map(([value, label]) => ({ value, label })),
+        .toSorted(([a, p], [b, q]) => (p?.name || a).localeCompare(q?.name || b))
+        .map(([value, profile]) => profile ? profileChoice(profile) : { value, label: escapeControl(value) }),
     ];
   }, [profiles, bindings]);
 
@@ -1050,7 +1051,7 @@ function profileChoices(profiles: readonly ProfileDef[], selections: readonly st
   return [
     ...missing.map((value) => ({ value, label: `${escapeControl(value)} (missing profile)` })),
     ...profiles.flatMap((p) => p.id && p.id !== NONE_PROFILE
-      ? [{ value: p.id, label: escapeControl(p.name || p.id) }]
+      ? [profileChoice(p)]
       : []),
   ];
 }
@@ -1060,18 +1061,14 @@ function buildAssignmentProfileOptions(
   savedPrimary: string,
   selectedPrimary: string,
   upsertsBlocked: boolean,
-): Array<{ value: string; label: string }> {
+) {
   const unmanaged = { value: "", label: "Unmanaged (no network profile)" };
   const noneOption = { value: NONE_PROFILE, label: "None (refuse ordinary DNS, keep interception)" };
   if (upsertsBlocked) {
     if (!selectedPrimary) return [unmanaged];
-    return [
-      unmanaged,
-      {
-        value: selectedPrimary,
-        label: selectedPrimary === NONE_PROFILE ? noneOption.label : profileDisplayName(profiles, selectedPrimary),
-      },
-    ];
+    if (selectedPrimary === NONE_PROFILE) return [unmanaged, noneOption];
+    const profile = profiles.find((p) => p.id === selectedPrimary);
+    return [unmanaged, profile ? profileChoice(profile) : { value: selectedPrimary, label: escapeControl(selectedPrimary) }];
   }
   return [unmanaged, noneOption, ...profileChoices(profiles, [savedPrimary, selectedPrimary])];
 }

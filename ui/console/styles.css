@@ -2280,6 +2280,21 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.choice-value:has(.profile) {
+  display: grid;
+  grid-auto-flow: column;
+  align-items: center;
+}
+.choice-value .profile {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.choice-value > small {
+  margin-left: 5px;
+}
 .choices .option > span:first-child {
   min-width: 0;
   text-align: left;

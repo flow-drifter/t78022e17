@@ -90,6 +90,8 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
 
     // Draft an unrelated profile change while the external rename is in flight: it must survive rename reconciliation.
     await selectChoiceOption(settings, /Default profile/i, "Kids");
+    const defaultChoice = within(settings).getByRole("combobox", { name: "Default profile" });
+    expect(within(defaultChoice).getByText("Kids")).toHaveClass("profile", "teal");
     expect(within(settings).getByRole("button", { name: "Queue UniFi change" })).toBeInTheDocument();
 
     // Controller readback (verified_read: null) keeps rename locked and does NOT refresh inventory prematurely.
@@ -468,12 +470,18 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     const additional = () => within(settings).getByRole("combobox", { name: "Additional named DoH / DoT profiles" });
     expect(additional()).toHaveTextContent("None");
     fireEvent.click(additional());
-    const kids = await screen.findByRole("option", { name: /Kids.*Picket:Allow:kids/ });
+    const kids = await screen.findByRole("option", { name: "Kids" });
     toggleProfile(kids);
-    const work = screen.getByRole("option", { name: /Work.*Picket:Allow:work/ });
+    const work = screen.getByRole("option", { name: "Work" });
     toggleProfile(work);
-    expect(additional()).toHaveTextContent("Kids, Work");
+    expect(within(kids).getByText("Kids")).toHaveClass("profile", "teal");
+    expect(within(additional()).getByText("Kids")).toHaveClass("profile", "teal");
+    expect(within(additional()).getByText("Work")).toHaveClass("profile", "teal");
     expect(kids).toHaveAttribute("aria-selected", "true");
+    const home = screen.getByRole("option", { name: "Home" });
+    toggleProfile(home);
+    expect(within(additional()).getByText("+1")).toBeInTheDocument();
+    toggleProfile(home);
     toggleProfile(work);
     fireEvent.keyDown(work, { key: "Escape" });
     expect(within(settings).getByRole("button", { name: "Overrides only (1)" })).toBeInTheDocument();
@@ -489,7 +497,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
 
     // Unchecking Kids keeps pending removal visible until Apply or Cancel (count drops to 0, no premature "No profile overrides").
     fireEvent.click(additional());
-    const savedKids = await screen.findByRole("option", { name: /Kids.*Picket:Allow:kids/, selected: true });
+    const savedKids = await screen.findByRole("option", { name: "Kids", selected: true });
     toggleProfile(savedKids);
     fireEvent.keyDown(savedKids, { key: "Escape" });
     expect(within(settings).getByRole("button", { name: "Showing overrides (0)" })).toBeInTheDocument();

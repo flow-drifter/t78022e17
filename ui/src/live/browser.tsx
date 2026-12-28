@@ -19,6 +19,7 @@ import {
   shouldWarnHttpDownloads,
   unavailableDownloadsMessage,
 } from "./download-url";
+import { profileChoice } from "./profile-label";
 import { useLiveSession } from "./provider";
 
 type BrowserKind = "brave" | "firefox";
@@ -275,7 +276,7 @@ function ProfileSubscriptions({
         <Choice
           label="Profile"
           value={profile.id}
-          options={profiles.map((p) => ({ value: p.id ?? "", label: escapeControl(p.name || p.id || "") }))}
+          options={profiles.map(profileChoice)}
           onChange={onSelectProfile}
         />
         {profileLists && (

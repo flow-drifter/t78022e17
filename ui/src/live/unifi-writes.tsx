@@ -19,9 +19,10 @@ import {
   type ClassifiedUnifiWrite,
 } from "@/features/unifi/writes";
 import { escapeControl } from "@/lib/text";
-import { Action, Choice, FactList, InlineEdit, Note, Section, SettingInput, SettingLabel, State } from "../../console/primitives";
+import { Action, Choice, type ChoiceOption, FactList, InlineEdit, Note, Section, SettingInput, SettingLabel, State } from "../../console/primitives";
 import { relativeTime } from "../../console/time";
 import { sameStringList } from "./helpers";
+import { profileChoice } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
@@ -571,8 +572,8 @@ function buildProfileOptions(
   kind: "client" | "device",
   selectedProfile: string,
   profiles: readonly ProfileDef[],
-): { value: string; label: string }[] {
-  const options: { value: string; label: string }[] = [];
+): ChoiceOption[] {
+  const options: ChoiceOption[] = [];
   if (selectedProfile === CONFLICT_PROFILE) {
     options.push({ value: CONFLICT_PROFILE, label: "Conflicting defaults (choose one)" });
   }
@@ -582,7 +583,7 @@ function buildProfileOptions(
   );
   for (const p of profiles) {
     if (p.id && p.id !== NONE_PROFILE) {
-      options.push({ value: p.id, label: p.name || p.id });
+      options.push(profileChoice(p));
     }
   }
   return options;
@@ -943,11 +944,9 @@ function ProfileAllowedChoice({
   onChange: (nextAllowed: string[]) => void;
 }>) {
   const label = "Additional named DoH / DoT profiles";
-  const options = profiles.flatMap(({ id, name }) =>
-    id && id !== NONE_PROFILE && id !== selectedProfile
-      ? [{ value: id, label: escapeControl(name || id), detail: <code>Picket:Allow:{escapeControl(id)}</code> }]
-      : [],
-  );
+  const options = profiles
+    .filter((p) => p.id && p.id !== NONE_PROFILE && p.id !== selectedProfile)
+    .map(profileChoice);
   return (
     <div className="field">
       <SettingLabel
