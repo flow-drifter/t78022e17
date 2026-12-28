@@ -1518,6 +1518,9 @@ a:hover .profile {
   margin-bottom: 12px;
   gap: 5px;
 }
+.section-title h3 {
+  overflow-wrap: anywhere;
+}
 .section-title:has(> .row),
 .section-title > .row {
   flex-wrap: wrap;
@@ -1670,16 +1673,16 @@ a:hover .profile {
 }
 .note-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 4px 8px;
 }
 .note-heading .text-link {
-  flex-shrink: 0;
+  max-width: 100%;
   align-self: flex-start;
   color: inherit;
   margin-left: auto;
-  white-space: nowrap;
 }
 .note strong,
 .note p {
