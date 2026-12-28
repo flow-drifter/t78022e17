@@ -277,6 +277,9 @@ img.device-art {
   --tone: var(--sub);
   color: var(--tone);
 }
+.row {
+  gap: 8px;
+}
 .row,
 .top,
 .top-actions,
@@ -1512,6 +1515,11 @@ a:hover .profile {
   margin-bottom: 12px;
   gap: 5px;
 }
+.section-title:has(> .row),
+.section-title > .row {
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
 .section > .text-link {
   display: flex;
   width: fit-content;
@@ -1888,6 +1896,42 @@ a.primary:hover,
   align-items: flex-end;
   justify-content: center;
 }
+.chart-loading {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  color: var(--blue);
+  font-size: 12px;
+  background: var(--surface);
+}
+.tab-body .chart-loading {
+  background: var(--surface2);
+}
+.placeholder {
+  display: inline-block;
+  width: 7em;
+  background: var(--edge);
+  border-radius: 4px;
+}
+.decision-figures button.placeholder {
+  width: auto;
+  opacity: 1;
+  pointer-events: none;
+}
+.placeholder > * {
+  visibility: hidden;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .chart-loading svg {
+    animation: loading-spin 1s linear infinite;
+  }
+}
+@keyframes loading-spin {
+  to { transform: rotate(360deg); }
+}
 .bucket:hover {
   background: var(--hover);
 }
@@ -2115,6 +2159,7 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   margin-top: 12px;
 }
 .status-queue-row {
+  overflow-wrap: anywhere;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -2499,7 +2544,7 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   font-size: 14px;
 }
 @container workspace (max-width: 390px) {
-  .attention-list {
+  .dash-card {
     padding-inline: 10px;
   }
   .attention-list h3 {
@@ -3363,7 +3408,7 @@ input[type="number"]::-webkit-outer-spin-button {
   appearance: none;
   margin: 0;
 }
-.inline-edit .unit-input input[type="number"] {
+.unit-input[data-unit] > input:is([type="number"], [type="text"]) {
   padding-right: var(--unit-space);
   text-align: right;
 }
@@ -3434,6 +3479,18 @@ input[type="number"]::-webkit-outer-spin-button {
   border-radius: 9px;
   margin-bottom: 9px;
   padding: 16px;
+}
+.tab-body .section .edge-group {
+  padding: 14px 0 0;
+  margin: 14px 0 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
+}
+.field > legend {
+  margin-bottom: 6px;
+}
+.field label.row {
+  overflow-wrap: anywhere;
 }
 .tab-body .identity {
   padding: 10px 6px 18px;
@@ -4479,7 +4536,7 @@ input[type="number"]::-webkit-outer-spin-button {
 .check-history li:first-child {
   padding-top: 0;
 }
-.check-history li + li, .check-history .list-foot, .section > .linkrow + .list-foot {
+.check-history li + li, .check-history .list-foot, .section > .linkrow + .list-foot, .status-queues + .list-foot {
   border-top: 1px solid var(--soft);
 }
 .check-history ol:last-child li:last-child {
@@ -4493,7 +4550,7 @@ input[type="number"]::-webkit-outer-spin-button {
   justify-content: space-between;
   flex-wrap: wrap;
 }
-.check-history .list-foot, .section > .linkrow + .list-foot {
+.check-history .list-foot, .section > .linkrow + .list-foot, .status-queues + .list-foot {
   padding: 6px 0 0;
   gap: 4px;
 }
@@ -4605,6 +4662,40 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
 .signed-out .field {
   margin: 0;
 }
+.sign-in-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.password-recovery .segments {
+  margin-top: 18px;
+}
+.password-recovery .segments button {
+  flex: 1;
+}
+.password-recovery ol {
+  text-align: left;
+  padding-left: 24px;
+  margin: 16px 0 22px;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.password-recovery li {
+  padding-left: 5px;
+}
+.password-recovery li + li {
+  margin-top: 15px;
+}
+.password-recovery .subscription > span {
+  border: 1px solid var(--line);
+  margin-top: 9px;
+  padding-block: 8px;
+}
+.password-recovery code {
+  text-wrap: wrap;
+}
 .signed-out .field input {
   width: 100%;
   background: var(--canvas);
@@ -4686,11 +4777,6 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
 }
 .live-scroll .admin-page {
   padding: 0;
-}
-.live-card-grid {
-  display: grid;
-  gap: 12px;
-  grid-template-columns: repeat(auto-fit, minmax(min(280px, 100%), 1fr));
 }
 .live-card {
   background: var(--surface);
@@ -4912,10 +4998,34 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   flex: none;
   width: auto;
 }
-.grid.queries td .state {
-  padding-block: 4px;
-  text-align: left;
+.grid.clients th button,
+.grid.clients td .state,
+.grid.profiles th,
+.grid.providers th.col-time {
   white-space: normal;
+  line-height: 1.25;
+  text-align: left;
+}
+.grid.clients th button {
+  height: auto;
+  min-height: 34px;
+}
+.grid.clients td .state {
+  justify-content: start;
+}
+@container workspace (600px < width <= 960px) {
+  .grid:is(.clients, .lookups, .providers, .feeds, .queries):has(.col-secondary) th:first-child {
+    width: 138px;
+  }
+  .grid.profiles:has(.col-secondary) th:first-child {
+    width: 170px;
+  }
+  /* Fold gateway, network and profile ID before folding all secondary columns. */
+  .grid.clients .col-secondary:nth-child(4),
+  .grid.clients .col-secondary:nth-child(5),
+  .grid.profiles .col-secondary:nth-child(2) {
+    display: none;
+  }
 }
 /* Fold marked secondary columns in live tables on phone-width workspaces so row links,
    status badges, and timestamps stay legible without clipping or horizontal scroll. */
