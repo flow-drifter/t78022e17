@@ -48,7 +48,8 @@ system)
 	echo 'build ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/build
 	# The machine's business, not the container's.
 	systemctl mask systemd-binfmt.service proc-sys-fs-binfmt_misc.automount tmp.mount systemd-resolved.service \
-		systemd-networkd.service systemd-networkd-wait-online.service apt-daily.timer apt-daily-upgrade.timer e2scrub_all.timer fstrim.timer >/dev/null 2>&1
+		systemd-networkd.service systemd-networkd-wait-online.service systemd-sysctl.service systemd-modules-load.service \
+		systemd-udevd.service systemd-udev-trigger.service systemd-udevd-control.socket systemd-udevd-kernel.socket apt-daily.timer apt-daily-upgrade.timer e2scrub_all.timer fstrim.timer >/dev/null 2>&1
 	# Docker's containers stay in the cgroup of the step that starts them, where they are measured.
 	mkdir -p /etc/docker
 	echo '{"exec-opts": ["native.cgroupdriver=cgroupfs"], "log-level": "warn"}' > /etc/docker/daemon.json

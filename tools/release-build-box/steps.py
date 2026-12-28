@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 # The commit of the sources, the same for every machine. It is on this branch: main plus the cross-build.
-SOURCE = "d189100a9a65f46ec5aa7e58c8a62900f5c181dc"
+SOURCE = "e538010c8d73b4e423dace935f0d9b65965760f0"
 
 
 @dataclass
@@ -35,6 +35,8 @@ class Step:
     timeout: int = 7200
 
 
+ALWAYS_LEFT_OUT = ["the stress runs and Schemathesis (weekly only)", "the nightly fuzz runs' inputs, which are only in GitHub's cache: "
+                   "the short fuzz runs use the committed ones"]
 LEFT_OUT = {
     "x86_64": [
         "installing, updating and uninstalling the arm64 edge, and the lifecycle and reboot of the arm64 Core: they need an "
@@ -74,7 +76,8 @@ t python3 -B scripts/check-core-test-sleeps.py
 t python3 -B scripts/check-flaky-patterns.py
 t python3 -B scripts/check-python-deps.py
 t zizmor --offline --format=plain .github
-git ls-files -z '*.sh' packaging/docker/picket-core-container | xargs -0 -r shellcheck || t false
+git ls-files -z '*.sh' 'packaging/**/debian/preinst' 'packaging/**/debian/postinst' 'packaging/**/debian/prerm' 'packaging/**/debian/postrm' \
+  packaging/docker/picket-core-container | xargs -0 -r shellcheck || t false
 t actionlint
 git ls-files -z '*Dockerfile*' | xargs -0 -r hadolint || t false
 t ruff check
@@ -200,8 +203,10 @@ docker run --rm --ipc=host -v "$PWD:/w" -v /work/node:/node:ro -v /work/npm-root
     native = root + f"PICKET_PACKAGES_OUT=/work/out/{host}\n"
     pk("core-lifecycle", "Core: install, restart, reinstall, remove, purge", native + check + "core-lifecycle", [f"assemble-{host}"], est=45, kind="light", machine="lifecycle")
     pk("core-reboot", "Core and edge: a real reboot in Debian 13", native + check + "core-reboot", [f"assemble-{host}"], est=70, kind="light", machine="reboot")
-    first = root + f"PICKET_PACKAGES_OUT=/work/edges/{host} PICKET_PACKAGES_REQUIRE_SIGNATURE=1\n"
-    pk("edge-install", "Edge: install", first + check + "edge-install", [f"edge-{host}"], est=65, kind="light", machine="edge")
+    # As in packages.yml: on arm64 the installed edge also filters DNS for a Core, whose package it needs for that.
+    dns, needs = (" PICKET_PACKAGES_EDGE_DNS=1", "assemble") if host == "aarch64" else ("", "edge")
+    first = root + f"PICKET_PACKAGES_OUT=/work/{'out' if dns else 'edges'}/{host} PICKET_PACKAGES_REQUIRE_SIGNATURE=1{dns}\n"
+    pk("edge-install", "Edge: install", first + check + "edge-install", [f"{needs}-{host}"], est=65, kind="light", machine="edge")
     pk("edge-update", "Edge: updates, refusals, rollback, interruption", first + "export PICKET_PACKAGES_FAST_E1=0\n" + check + "edge-update", ["edge-install"],
        est=420, kind="light", machine="edge")
     pk("edge-uninstall", "Edge: uninstall", first + check + "edge-uninstall", ["edge-update"], est=10, kind="light", machine="edge")

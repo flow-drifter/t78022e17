@@ -127,11 +127,12 @@ def scrub(results):
     names |= {a for a in re.findall(r"inet6? ([0-9a-f.:]+)", found) if not a.startswith(("127.", "::1", "172.17.")) and len(a) > 6}
     names = sorted((n for n in names if len(n) > 3 and n not in ("localhost", "ubuntu", "debian")), key=len, reverse=True)
     for f in Path(results).rglob("*"):
-        if f.is_file() and f.suffix != ".gz":
+        # The two results files name neither, and hold words a machine could be called.
+        if f.is_file() and f.suffix != ".gz" and f.name not in ("results.json", "summary.md"):
             text = f.read_text(encoding="utf-8", errors="surrogateescape")
             new = text
             for n in names:
-                new = new.replace(n, "[machine]")
+                new = re.sub(rf"(?<![\w.-]){re.escape(n)}(?![\w-])", "[machine]", new)
             if new != text:
                 f.write_text(new, encoding="utf-8", errors="surrogateescape")
 

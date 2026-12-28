@@ -11,7 +11,7 @@ Measures how long a complete Picket release build with all its tests takes on th
   --bench-only     only the bench (CPU, RAM, disk; about 3 minutes), no build
   --cpus N         use only N CPUs
   --ramdisk        build and temporary folders in RAM, as far as it is large enough
-  --dir DIR        where to work (default /var/lib/picket-build-box; needs the free space)
+  --dir DIR        work in DIR/picket-build-box (default: /var/lib/picket-build-box; needs the free space)
   --only A,B       only these steps and what they need (for trials)
   --no-bench       leave the bench out
   --prepare-only   install and download, then stop
@@ -34,8 +34,17 @@ unit=picket-build-box
 dir=/var/lib/picket-build-box
 args=() follow=1 clean=0 bench_only=0 prev=
 for a; do
-	if [ "$prev" = --dir ]; then dir=$a; fi
+	if [ "$prev" = --dir ]; then
+		# Always a folder of its own, as --clean and a new run delete what is in it.
+		[[ $a =~ ^/[A-Za-z0-9/._-]*$ && $a != *..* ]] || { echo "--dir needs a full path of letters, digits and / . _ -" >&2; exit 1; }
+		dir=${a%/}
+		[ "${dir##*/}" = picket-build-box ] || dir=$dir/picket-build-box
+		prev=
+		continue
+	fi
 	case $a in
+	--dir) ;;
+	--*=*) echo "write ${a%%=*} and its value apart" >&2; exit 1 ;;
 	--no-follow) follow=0 ;;
 	--clean) clean=1 ;;
 	--bench-only) bench_only=1 args+=("$a") ;;
@@ -48,7 +57,6 @@ done
 problems=()
 bad() { problems+=("$1"); }
 [ "$(id -u)" = 0 ] || { echo "Run it as root: … | sudo bash" >&2; exit 1; }
-case $dir in /*) ;; *) echo "--dir needs a full path" >&2; exit 1 ;; esac
 
 show() {
 	echo "Follows the run. Ctrl-C stops only this view, not the run. Later: sudo tail -F $dir/log"
@@ -127,7 +135,8 @@ fi
 
 rm -f "$dir/exit" "$dir/log"
 systemctl reset-failed $unit 2>/dev/null || true
-systemd-run --quiet --collect --unit=$unit --property=KillMode=mixed --property=TimeoutStopSec=60 --setenv=PYTHONUNBUFFERED=1 \
+systemd-run --quiet --collect --unit=$unit --property=KillMode=mixed --property=TimeoutStopSec=300 \
+	--property="ExecStopPost=/usr/bin/python3 -B $dir/box/box.py --dir $dir --undo" --setenv=PYTHONUNBUFFERED=1 \
 	--setenv=PICKET_BOX_SOURCE="${PICKET_BOX_SOURCE:-}" \
 	--property="StandardOutput=append:$dir/log" --property="StandardError=append:$dir/log" \
 	python3 -B "$dir/box/box.py" --dir "$dir" "${args[@]}"

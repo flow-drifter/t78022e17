@@ -22,12 +22,12 @@ from pathlib import Path
 
 import summary
 from sampler import Sampler, cgroup, read
-from steps import LEFT_OUT, SOURCE, steps
+from steps import ALWAYS_LEFT_OUT, LEFT_OUT, SOURCE, steps
 
 HERE = Path(__file__).resolve().parent
 HOST = platform.machine()
 OTHER = "aarch64" if HOST == "x86_64" else "x86_64"
-CGROUPS = Path("/sys/fs/cgroup/box.slice")
+CGROUPS = Path("/sys/fs/cgroup/picketbox.slice")
 BASE = {  # Ubuntu's own base image
     "x86_64": ("amd64", "e77b6f10c2590cef872b33ee9f635a0e3fd1f57fb074c0e52b5c7f56147a0c86"),
     "aarch64": ("arm64", "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"),
@@ -92,12 +92,12 @@ class Box:
 
     def undo(self):
         """What a run changes on the machine, put back. Also after a run that was killed."""
-        for unit in sh("systemctl", "list-units", "--plain", "--no-legend", "--all", "box-*").stdout.split("\n"):
+        for unit in sh("systemctl", "list-units", "--plain", "--no-legend", "--all", "picket-box-*").stdout.split("\n"):
             if unit:
                 sh("systemctl", "stop", unit.split()[0], check=False)
-        sh("systemctl", "reset-failed", "box-*", check=False)
+        sh("systemctl", "reset-failed", "picket-box-*", check=False)
         for ns in sh("ip", "netns", "list").stdout.split("\n"):
-            if ns.startswith("box-"):
+            if ns.startswith("picket-box-"):
                 sh("ip", "netns", "delete", ns.split()[0], check=False)
         binfmt = Path("/proc/sys/fs/binfmt_misc/picket-box")
         if binfmt.exists():
@@ -114,20 +114,25 @@ class Box:
         self.undo()
         for name in ("root", "work", "tmp", "machines", "ram"):
             sh("rm", "-rf", "--one-file-system", self.dir / name)
-        installed = [p for p in read(self.dir / "installed").split() if p]
+        installed, kept = [p for p in read(self.dir / "installed").split() if p], ""
         if installed:
-            sh("apt-get", "purge", "-y", *installed, check=False)
+            # Only what the box installed: if something else needs it by now, it stays.
+            would = re.findall(r"^Purg (\S+)", sh("apt-get", "-s", "purge", *installed, check=False).stdout, re.M)
+            if extra := set(would) - {p.split(":")[0] for p in installed}:
+                kept = f"Kept, as other packages need them now ({' '.join(sorted(extra))}): {' '.join(installed)}"
+            elif sh("apt-get", "-o", "DPkg::Lock::Timeout=300", "purge", "-y", *installed, check=False).returncode:
+                raise SystemExit(f"The packages couldn't be removed; run it again, or: apt-get purge {' '.join(installed)}")
         for name in ("installed", "box", "apt.log", "log", "exit"):
             sh("rm", "-rf", self.dir / name)
         if self.dir.is_dir() and not any(self.dir.iterdir()):
             self.dir.rmdir()
-        print(f"Removed. {f'The results are still in {self.dir}/results' if self.dir.exists() else ''}\nPackages removed: {' '.join(installed) or 'none'}")
+        print(f"Removed. {f'The results are still in {self.dir}/results' if self.dir.exists() else ''}\n{kept or 'Packages removed: ' + (' '.join(installed) or 'none')}")
 
     # --- the containers ---
 
     def boot(self, name):
         """main runs on the prepared system itself, every other container on a throwaway copy."""
-        root, unit = self.root, f"box-{name}"
+        root, unit = self.root, f"picket-box-{name}"
         if name != "main":
             m = self.dir / "machines" / name
             for d in ("upper", "work", "merged"):
@@ -138,10 +143,10 @@ class Box:
         (self.tmp / name).chmod(0o1777)
         sh("ip", "netns", "add", unit)
         sh("ip", "-n", unit, "link", "set", "lo", "up")
-        sh("systemd-run", "--quiet", "--collect", f"--unit={unit}-net", "--slice=box.slice", "slirp4netns", "--configure", "--mtu=65520",
+        sh("systemd-run", "--quiet", "--collect", f"--unit={unit}-net", "--slice=picketbox.slice", "slirp4netns", "--configure", "--mtu=65520",
            "--disable-host-loopback", "--netns-type=path", f"/run/netns/{unit}", "eth0")
         limits = [f"--property=AllowedCPUs=0-{self.cpus - 1}"] if self.cpus < self.online else []
-        sh("systemd-run", "--quiet", "--collect", f"--unit={unit}", "--slice=box.slice", "--property=Delegate=yes", "--property=TasksMax=infinity",
+        sh("systemd-run", "--quiet", "--collect", f"--unit={unit}", "--slice=picketbox.slice", "--property=Delegate=yes", "--property=TasksMax=infinity",
            "--property=LimitNOFILE=1048576", "--property=LimitMEMLOCK=infinity", "--property=KillMode=mixed", "--property=OOMPolicy=continue", *limits,
            "--setenv=SYSTEMD_SECCOMP=0", "--setenv=SYSTEMD_NSPAWN_API_VFS_WRITABLE=1", "--setenv=SYSTEMD_NSPAWN_TMPFS_TMP=0",
            "systemd-nspawn", "--quiet", "--keep-unit", "--boot", f"--directory={root}", f"--machine={unit}", "--hostname=box", "--capability=all",
@@ -160,15 +165,16 @@ class Box:
     def stop(self, name):
         if name in self.machines:
             self.machines.remove(name)
-            sh("systemctl", "stop", f"box-{name}", f"box-{name}-net", check=False)
-            sh("ip", "netns", "delete", f"box-{name}", check=False)
+            sh("systemctl", "stop", f"picket-box-{name}", f"picket-box-{name}-net", check=False)
+            sh("ip", "netns", "delete", f"picket-box-{name}", check=False)
             if name != "main":
                 sh("umount", "-l", self.dir / "machines" / name / "merged", check=False)
                 sh("rm", "-rf", self.dir / "machines" / name, self.tmp / name)
 
-    def command(self, machine, user, slice_=None):
-        return ["systemd-run", f"--machine=box-{machine}", "--quiet", "--pipe", "--wait", "--collect", f"--uid={user}",
-                *([f"--slice={slice_}"] if slice_ else []), "--property=LimitNOFILE=65536:1048576", "--property=TasksMax=infinity", "/bin/bash"]
+    def command(self, machine, user, slice_=None, seconds=0):
+        limit = [f"--property=RuntimeMaxSec={seconds}"] if seconds else []
+        return ["systemd-run", f"--machine=picket-box-{machine}", "--quiet", "--pipe", "--wait", "--collect", f"--uid={user}",
+                *([f"--slice={slice_}"] if slice_ else []), "--property=LimitNOFILE=65536:1048576", "--property=TasksMax=infinity", *limit, "/bin/bash"]
 
     def inside(self, machine, user, script, check=True):
         r = subprocess.run([*self.command(machine, user), "-euo", "pipefail", "-c", script], text=True, stdin=subprocess.DEVNULL,
@@ -233,6 +239,12 @@ class Box:
             wants.parent.mkdir(exist_ok=True)
             if not wants.is_symlink():
                 wants.symlink_to(f"../{name}")
+        # What would change the machine's own kernel settings and devices from inside.
+        for u in ("systemd-sysctl.service", "systemd-modules-load.service", "systemd-udevd.service", "systemd-udev-trigger.service",
+                  "systemd-udevd-control.socket", "systemd-udevd-kernel.socket", "systemd-binfmt.service"):
+            (units / u).unlink(missing_ok=True)
+            (units / u).symlink_to("/dev/null")
+        sh("rm", "-rf", self.tmp / "main")
         self.boot("main")
         sh("chown", "1000:1000", self.work)
         if not self.a.no_bench:
@@ -337,7 +349,7 @@ class Box:
             # What the running steps have, and part of what they may still take: their peaks seldom meet. A machine
             # with little RAM gets no such credit.
             part = 1 if self.memory < 30 else 0.6
-            in_use, reserved = sum(max(sampler.now.get(n, 0) / 2**30, part * by_id[n].mem) for n in running), 0.0
+            in_use, waits = sum(max(sampler.now.get(n, 0) / 2**30, part * by_id[n].mem) for n in running), 0.0
             for s in sorted((s for s in todo if s.id not in over and s.id not in running), key=lambda s: -ahead[s.id]):
                 if bad := [d for d in s.deps if d in over and over[d]["result"] != "passed" and
                            (by_id[d].kind != "test" or over[d]["result"] == "not run")]:
@@ -346,9 +358,9 @@ class Box:
                     continue
                 if any(d not in over for d in s.deps):
                     continue
-                if running and in_use + reserved + s.mem > budget:
-                    # Smaller steps may go first only if they'd fit beside it.
-                    reserved = max(reserved, min(s.mem, budget - in_use) if not reserved else 0)
+                if running and (in_use + s.mem > budget or (waits and s.mem > max(1, budget - waits))):
+                    # It waits for RAM. Smaller steps may go first only if they fit beside it later.
+                    waits = max(waits, s.mem)
                     continue
                 busy = sampler.busy[-4:]
                 if s.kind != "light" and running and (time.time() - launched < 2 or not busy or sum(busy) / len(busy) > 0.9 * self.cpus):
@@ -356,7 +368,7 @@ class Box:
                 if s.machine not in self.machines:
                     self.boot(s.machine)
                 box = {"start": time.time()}
-                sampler.steps[s.id] = str(CGROUPS / f"box-{s.machine}.service/payload" / summary.slice_of(s.id))
+                sampler.steps[s.id] = str(CGROUPS / f"picket-box-{s.machine}.service/payload" / summary.slice_of(s.id))
                 thread = threading.Thread(target=self.step, args=(s, results / "logs" / f"{s.id}.log", box), daemon=True)
                 thread.start()
                 running[s.id] = (thread, box)
@@ -384,21 +396,18 @@ class Box:
             "export CI=true CI_REPEATS=1 CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 CARGO_NET_RETRY=5 RUST_BACKTRACE=1 NO_COLOR=1 LANG=C.UTF-8 TMPDIR=/tmp\n"
             f"export npm_config_fetch_timeout=60000 NEXTEST_NO_FAIL_FAST=true HELPER_KERNEL_DISPOSABLE=1 BOX_CGROUP=/{summary.slice_of(s.id)}\n"
             f'export CARGO_MAKEFLAGS="-j{self.cpus} --jobserver-auth=fifo:/work/jobserver"\n{s.run}\n', encoding="utf-8")
-        cmd = self.command(s.machine, "build", summary.slice_of(s.id))
+        cmd = self.command(s.machine, "build", summary.slice_of(s.id), s.timeout)
         with open(log, "w", buffering=1, encoding="utf-8") as f:
             p = subprocess.Popen([*cmd, f"/work/steps/{s.id}.sh"], text=True, errors="replace", stdout=subprocess.PIPE,
                                  stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-            timer = threading.Timer(s.timeout, p.terminate)
-            timer.start()
             for line in p.stdout:
                 f.write(f"{time.time() - box['start']:.1f} {line}")
             code = p.wait()
-            timer.cancel()
         if "end" not in box:
             box.update(end=time.time(), result="passed" if code == 0 else "failed", code=code)
 
     def finish(self, s, box, over, todo, sampler):
-        c = cgroup(sampler.steps.pop(s.id))
+        c = cgroup(sampler.steps.pop(s.id), sampler.shmem)
         box.update(seconds=round(box["end"] - box["start"], 1), cpu=c["cpu"], io=c["io"], peak=max(c["mem"], sampler.peak.get(s.id, 0)))
         say(f"  {box['result']}: {s.id} after {box['seconds']:.0f} s ({box['cpu'] / max(box['seconds'], 1):.1f} CPUs busy on average)")
         for n in todo:
@@ -433,10 +442,12 @@ def main():
     p.add_argument("--cpus", type=int)
     p.add_argument("--ramdisk", action="store_true")
     p.add_argument("--only")
-    for flag in ("--no-bench", "--bench-only", "--prepare-only", "--clean", "--keep"):
+    for flag in ("--undo", "--no-bench", "--bench-only", "--prepare-only", "--clean", "--keep"):
         p.add_argument(flag, action="store_true")
     a = p.parse_args()
     box = Box(a)
+    if a.undo:
+        return box.undo()
     if a.clean:
         return box.clean()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
@@ -463,7 +474,7 @@ def run(box, a):
     began = time.time()
     prepared = box.prepare(full=not a.bench_only)
     state = {"format": 1, "date": stamp, "source": SOURCE, "arguments": {k: v for k, v in vars(a).items() if v and k != "dir"}, "machine": box.facts(),
-             "prepare_seconds": round(time.time() - began), "prepare": prepared, "left_out": LEFT_OUT[HOST]}
+             "prepare_seconds": round(time.time() - began), "prepare": prepared, "left_out": LEFT_OUT[HOST] + ALWAYS_LEFT_OUT}
     if a.prepare_only:
         say("Prepared.")
         return 0
@@ -483,7 +494,7 @@ def run(box, a):
         sh("sync")
         Path("/proc/sys/vm/drop_caches").write_text("3")
         sampler = Sampler(results / "samples.jsonl", [box.dir, *([box.dir / "ram"] if a.ramdisk else [])])
-        sampler.phase = "build"
+        sampler.phase, sampler.shmem = "build", not a.ramdisk
         sampler.start()
         time.sleep(3)
         say("The clock runs: build and tests ...")
@@ -510,7 +521,7 @@ def run(box, a):
     owner = int(os.environ.get("SUDO_UID", 0)) or None
     if owner:
         sh("chown", "-R", str(owner), results)
-    sh("tar", "-C", results.parent, "-czf", f"{results}.tar.gz", results.name)
+    sh("tar", "-C", results.parent, "--owner=0", "--group=0", "--numeric-owner", "-czf", f"{results}.tar.gz", results.name)
     print("\n" + text)
     say(f"The results are in {results} and, as one file, {results}.tar.gz")
     return 1 if box.stopped else 0

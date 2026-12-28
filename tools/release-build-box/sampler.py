@@ -68,19 +68,24 @@ def used(path):
     return (s.f_blocks - s.f_bfree) * s.f_frsize
 
 
-def cgroup(path):
+def whole_disk(number, known={}):  # noqa: B006 (a cache on purpose)
+    if number not in known:
+        known[number] = bool(DISK.match(os.path.basename(os.path.realpath(f"/sys/dev/block/{number}"))))
+    return known[number]
+
+
+def cgroup(path, shmem=True):
     """What a step has used: CPU seconds, bytes and requests to the disk, and its memory now without the cache."""
     io = [0, 0, 0, 0]
     for line in read(f"{path}/io.stat").splitlines():
         f = dict(x.split("=") for x in line.split()[1:] if "=" in x)
-        # Only whole disks: a partition's or loop device's requests are counted at the disk as well.
-        major = int(line.split(":")[0]) if line[0].isdigit() else 0
-        if major != 7:
+        # Only disks: what goes through a loop device or LVM is counted at the disk as well.
+        if whole_disk(line.split()[0]):
             for i, k in enumerate(("rbytes", "wbytes", "rios", "wios")):
                 io[i] += int(f.get(k, 0))
     stat = pairs(f"{path}/memory.stat")
     return {"cpu": round(pairs(f"{path}/cpu.stat").get("usage_usec", 0) / 1e6, 2), "io": io,
-            "mem": stat.get("anon", 0) + stat.get("shmem", 0)}
+            "mem": stat.get("anon", 0) + (stat.get("shmem", 0) if shmem else 0)}
 
 
 class Sampler(threading.Thread):
@@ -90,6 +95,7 @@ class Sampler(threading.Thread):
         super().__init__(daemon=True)
         self.out = open(path, "a", buffering=1, encoding="utf-8")
         self.spaces, self.steps, self.peak, self.now = spaces, {}, {}, {}
+        self.shmem = True  # not with a RAM disk, whose files count as the shared memory of the step that wrote them
         self.busy, self.phase, self.done = [], "", threading.Event()
 
     def run(self):
@@ -98,7 +104,7 @@ class Sampler(threading.Thread):
             now, cpu = time.time(), cpus()
             steps = {}
             for name, path in list(self.steps.items()):
-                c = cgroup(path)
+                c = cgroup(path, self.shmem)
                 if c["cpu"] or c["mem"]:
                     steps[name] = [c["cpu"], c["mem"], c["io"][0], c["io"][1]]
                     self.now[name] = c["mem"]
