@@ -1221,7 +1221,7 @@ async fn the_assignment_is_verified_stored_and_leased() {
     assert!(d.data.join(format!("assignments/{id}.json")).exists());
     assert!(!edge.conditions.is_set("unifi_assignment", Some("missing")));
 
-    // An assignment that isn't the one named is refused, and the old one stops granting.
+    // An assignment that isn't the one named is refused, and the old one goes on.
     let other = picket_api::unifi::Assignment {
         site: "s1".into(),
         generation: "g1".into(),
@@ -1236,12 +1236,25 @@ async fn the_assignment_is_verified_stored_and_leased() {
     let m = core.set_config(&doc(json!({"unifi": {"controller": {"generation": "g1"}},
         "assignment": {"id": other_id, "observed_at": now - 5, "expires_at": now + 3600}})));
     core.changed(&m);
-    assert!(wait_until(T, || edge.conditions.is_set("unifi_assignment", Some("missing"))).await);
-    assert!(edge.assignment.held().is_none());
+    let refused = |a: &picket_api::session::ActivationStatus| {
+        let failure = a.failure.as_ref();
+        failure.is_some_and(|f| f.component == "assignment" && f.head.as_deref() == Some(other_id.as_str()))
+    };
+    assert!(
+        wait_until(T, || edge
+            .convergence
+            .load()
+            .activation
+            .as_ref()
+            .is_some_and(refused))
+        .await
+    );
+    assert!(picket_edge::assignment::have(&edge).is_some_and(|l| l.id == id));
+    assert!(!edge.conditions.is_set("unifi_assignment", None));
 
     // Back to the first, then a lease that has ended.
     let m = core.set_config(&doc(json!({"unifi": {"controller": {"generation": "g1"}},
-        "assignment": {"id": id, "observed_at": now - 7200, "expires_at": now - 1}})));
+        "assignment": {"id": id, "observed_at": now - 9, "expires_at": now - 1}})));
     core.changed(&m);
     assert!(wait_until(T, || edge.conditions.is_set("unifi_assignment", Some("expired"))).await);
     assert!(picket_edge::assignment::have(&edge).is_none());
@@ -2763,16 +2776,28 @@ async fn a_change_that_cant_be_saved_leaves_no_assignment_to_restart_with() {
         // `state.json` can't be replaced while its directory takes no new files.
         let mode = |m: u32| std::fs::set_permissions(&d.data, std::fs::Permissions::from_mode(m)).unwrap();
         mode(0o500);
+        let other = serde_json::to_vec(&picket_api::unifi::Assignment {
+            adoption_known: true,
+            ..a
+        })
+        .unwrap();
+        let other_id = picket_api::ids::object_id(&other);
+        core.with(|s| {
+            s.objects
+                .insert(format!("assignments/{fp}/{other_id}.json"), other)
+        });
         let next = if replaced {
             // Another assignment, under another config.
             json!({"unifi": {"controller": {"generation": "g1"}}, "edge": {"id": "e-01", "name": "renamed"},
-                "assignment": lease(&"a".repeat(64))})
+                "assignment": lease(&other_id)})
         } else {
             json!({"unifi": {"controller": {"generation": "g1"}}})
         };
         let m = core.set_config(&doc(next));
         core.changed(&m);
-        let gone = wait_until(T, || edge.assignment.held().is_none() && !stored.exists()).await;
+        let now_held = || edge.assignment.held().map(|h| h.lease.id.clone());
+        let expected = replaced.then_some(other_id);
+        let gone = wait_until(T, || now_held() == expected && !stored.exists()).await;
         r.shutdown().await;
         mode(0o700);
         assert!(gone, "replaced {replaced}: it stops, and its stored copy goes");
@@ -2857,6 +2882,19 @@ async fn an_assignment_that_cant_be_saved_is_applied_and_saved_later() {
     offer(&ids[1], 3600, -20, "one");
     assert!(wait_until(T, || applied(&ids[1], 3600)).await);
     assert_eq!(after_restart(), None);
+    // It is in use, so the edge didn't fail to take it. A round is over once the next one fetches.
+    for again in ["again", "and again"] {
+        let n = core.with(|s| s.fetches.len());
+        core.changed(again);
+        assert!(wait_until(T, || core.with(|s| s.fetches.len()) > n).await);
+    }
+    let failure = edge
+        .convergence
+        .load()
+        .activation
+        .as_ref()
+        .and_then(|a| a.failure.clone());
+    assert_eq!(failure, None);
     offer(&ids[2], 3600, -10, "two");
     assert!(wait_until(T, || applied(&ids[2], 3600)).await);
     assert_eq!(after_restart(), None);
@@ -8273,7 +8311,7 @@ mod nat_rules {
             id
         };
         let asgn1 = make_assignment("g1", "s1");
-        let asgn2 = make_assignment("g2", "s2");
+        let asgn2 = make_assignment("g1", "s2");
         let now = jiff::Timestamp::now().as_second();
         let lease1 = json!({"id": asgn1, "observed_at": now - 10, "expires_at": now + 3600, "read_id": "r1"});
         let lease2 = json!({"id": asgn2, "observed_at": now - 5, "expires_at": now + 7200, "read_id": "r2"});
@@ -8297,9 +8335,9 @@ mod nat_rules {
         let state_before = r.edge.state.get();
         let cfg1 = active_before.config_version.clone().unwrap();
 
-        // Activate config 2 paired with assignment 2 (new generation).
+        // Activate config 2 paired with assignment 2. (Of another controller, assignment 1 would end at once.)
         let m2 = core.set_config(&doc(json!({
-            "unifi": {"controller": {"generation": "g2"}},
+            "unifi": {"controller": {"generation": "g1"}}, "edge": {"id": "e-01", "name": "renamed"},
             "assignment": lease2,
         })));
         core.changed(&m2);

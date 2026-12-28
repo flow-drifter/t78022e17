@@ -84,7 +84,8 @@ written as soon as the disk takes it:
 assignment. The edge goes on in memory under what core sends now, and stores it once it can. What a
 restart would apply is kept right all the while:
 
-- A replaced assignment's lease leaves `state.json`. If that write fails, its file is deleted, which
+- An assignment stays stored until the edge has the one that replaces it (#2870). Then its lease leaves
+  `state.json`. If that write fails, its file is deleted, which
   works on a full disk. If that fails too, as on a read-only one, the edge refuses DNS: a restart
   would bring back an assignment that core replaced.
 - After a renewal that can't be stored, a restart applies the same assignment under the earlier end.

@@ -2437,8 +2437,9 @@ impl Bypass {
     /// asked from, is left out as well.
     ///
     /// Core judged the grants by `config`, the one its manifest names. While the edge still runs
-    /// another, a grant that the running policy refuses or would shorten is left out as well, and
-    /// judged again once `config` is active. At its expiry it ends in either case.
+    /// another, or holds another UniFi assignment than the one it names, a grant that the running policy
+    /// refuses or would shorten is left out as well, and
+    /// judged again once both are in use. At its expiry it ends in either case.
     pub async fn grant(
         &self,
         edge: &Edge,
@@ -2462,7 +2463,8 @@ impl Bypass {
         ) {
             anyhow::bail!("no usable UniFi assignment ({why})");
         }
-        let waiting = config.is_some_and(|c| active_state.config_version.as_deref() != Some(c));
+        let waiting = config.is_some_and(|c| active_state.config_version.as_deref() != Some(c))
+            || edge.assignment.is_outdated();
         let now = Timestamp::now();
         let all = edge.allows.list();
         let mut out: Vec<(String, String)> = Vec::new();

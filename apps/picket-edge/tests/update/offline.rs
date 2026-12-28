@@ -1184,8 +1184,54 @@ fn publish_replacement_assignment(
     (new_id, key)
 }
 
+/// The old assignment stays stored until its replacement is there: an update meanwhile starts with it, and the
+/// release before it stores no other one any more.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn handoff_waits_for_in_flight_assignment_fetch_and_boots_offline_with_new_pair() {
+async fn handoff_keeps_the_assignment_whose_replacement_isnt_there_yet() {
+    use picket_edge::release::update_command;
+
+    for (delay, unavailable) in [(Some(Duration::from_secs(3600)), false), (None, true)] {
+        let up = FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)])))
+            .await;
+        let d = dirs();
+        let core = MockCore::start().await;
+        let source = serving(&d, &core, &up, false).await;
+        answers(&source).await;
+        wait_saved(&source).await;
+        let held = |edge: &picket_edge::edge::Edge| edge.assignment.held().map(|h| h.lease.id.clone());
+        let first = held(&source.edge);
+
+        let mac = "02:00:00:00:00:92";
+        let (_, key) = publish_replacement_assignment(&core, &source.edge, mac, delay, unavailable);
+        let asked = || core.with(|s| s.object_gets.get(&key).copied().unwrap_or(0));
+        assert!(wait_until(T, || asked() >= 1).await);
+        let reply = update_command(&source.edge, true).await.unwrap();
+        assert_eq!(reply["handed_off"], true);
+        let policy: [u8; 40] = fs::read(d.data.join("complete")).unwrap().try_into().unwrap();
+        if unavailable {
+            // Now it can be fetched.
+            let n = asked();
+            core.with(|s| s.unavailable.clear());
+            source.edge.fetch_now.notify_one();
+            assert!(wait_until(T, || asked() > n + 1).await);
+            assert_eq!(held(&source.edge), first);
+        }
+        drop(core);
+        source.shutdown().await;
+
+        trial(&d, policy);
+        let candidate = restart(&d, None).await;
+        assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
+        assert_eq!(held(&candidate.edge), first);
+        answers(&candidate).await;
+        candidate.shutdown().await;
+    }
+}
+
+/// An assignment is replaced in two writes, its file first. A start between them has the old one whole, whose file
+/// stays until `state.json` names the new one. An update waits for that and starts with the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assignment_is_whole_at_every_moment_of_its_replacement() {
     use picket_edge::release::update_command;
 
     let up =
@@ -1195,87 +1241,57 @@ async fn handoff_waits_for_in_flight_assignment_fetch_and_boots_offline_with_new
     let source = serving(&d, &core, &up, false).await;
     answers(&source).await;
     wait_saved(&source).await;
+    let id = |held: Option<Arc<picket_edge::assignment::Held>>| held.map(|h| h.lease.id.clone());
+    let first = id(source.edge.assignment.held());
+    // What a start now would hold: only an assignment whose file is the one its lease names.
+    let after_restart = || {
+        let layout = picket_edge::paths::DataLayout::new(&d.data);
+        let state = picket_edge::state::StateStore::load(&layout.state_json()).unwrap();
+        id(picket_edge::assignment::Assignments::load(&layout, &state.get()).held())
+    };
+    let files = || fs::read_dir(d.data.join("assignments")).unwrap().count();
+    assert_eq!((after_restart(), files()), (first.clone(), 1));
 
-    let (a2_id, key) = publish_replacement_assignment(
-        &core,
-        &source.edge,
-        "02:00:00:00:00:91",
-        Some(Duration::from_millis(600)),
-        false,
-    );
-    // Wait until the replacement fetch has cleared the stored lease and is in flight.
+    // No write of `state.json` gets through meanwhile.
+    let (held, is_held) = tokio::sync::oneshot::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let hold = tokio::task::spawn_blocking({
+        let edge = Arc::clone(&source.edge);
+        move || {
+            edge.state.update(|_| {
+                held.send(()).unwrap();
+                // Ends when the test drops the sender, a failed one too.
+                assert!(released.recv().is_err());
+            })
+        }
+    });
+    is_held.await.unwrap();
+    let (next, _) = publish_replacement_assignment(&core, &source.edge, "02:00:00:00:00:94", None, false);
     assert!(
-        wait_until(T, || {
-            core.with(|s| s.object_gets.get(&key).copied().unwrap_or(0) >= 1)
-                && source.edge.state.get().unifi_assignment.is_none()
-        })
-        .await,
-        "replacement assignment fetch should be in flight with cleared stored lease"
+        wait_until(T, || files() == 2).await,
+        "the new one's file is there"
     );
+    assert_eq!(after_restart(), first, "and the old one is whole");
+    assert_eq!(id(source.edge.assignment.held()), first);
 
-    let reply = update_command(&source.edge, true).await.unwrap();
-    assert_eq!(reply["handed_off"], true);
-    assert_eq!(
-        source
-            .edge
-            .state
-            .get()
-            .unifi_assignment
-            .as_ref()
-            .map(|l| l.id.as_str()),
-        Some(a2_id.as_str()),
-        "handoff must wait until the replacement assignment is durable"
-    );
+    let updating = tokio::spawn({
+        let edge = Arc::clone(&source.edge);
+        async move { update_command(&edge, true).await }
+    });
+    drop(release);
+    hold.await.unwrap().unwrap();
+    assert_eq!(updating.await.unwrap().unwrap()["handed_off"], true);
+    assert!(wait_until(T, || after_restart().as_ref() == Some(&next) && files() == 1).await);
     let policy: [u8; 40] = fs::read(d.data.join("complete")).unwrap().try_into().unwrap();
     drop(core);
     source.shutdown().await;
 
-    // Candidate boots offline in trial mode with the new durable assignment pair.
     trial(&d, policy);
     let candidate = restart(&d, None).await;
     assert!(wait_until(T, || d.data.join(READY_FILE).exists()).await);
-    assert_eq!(
-        candidate.edge.assignment.held().map(|h| h.lease.id.clone()),
-        Some(a2_id)
-    );
+    assert_eq!(id(candidate.edge.assignment.held()), Some(next));
     answers(&candidate).await;
     candidate.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn handoff_refuses_after_failed_assignment_fetch_and_never_restores_superseded_lease() {
-    use picket_edge::release::update_command;
-
-    let up =
-        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
-    let d = dirs();
-    let core = MockCore::start().await;
-    let source = serving(&d, &core, &up, false).await;
-    answers(&source).await;
-    wait_saved(&source).await;
-
-    let (_a2_id, key) = publish_replacement_assignment(&core, &source.edge, "02:00:00:00:00:92", None, true);
-    assert!(
-        wait_until(T, || {
-            core.with(|s| s.object_gets.get(&key).copied().unwrap_or(0) >= 1)
-                && source.edge.assignment.held().is_none()
-                && source.edge.state.get().unifi_assignment.is_none()
-        })
-        .await,
-        "failed fetch must clear both disk and in-memory assignment"
-    );
-
-    let err = update_command(&source.edge, true).await.unwrap_err();
-    assert!(
-        format!("{err:#}").contains("UniFi assignment"),
-        "expected assignment refusal, got {err:#}"
-    );
-    assert!(!d.data.join("complete").exists());
-    assert!(
-        source.edge.assignment.held().is_none() && source.edge.state.get().unifi_assignment.is_none(),
-        "superseded lease must never be restored"
-    );
-    source.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

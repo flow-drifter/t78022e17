@@ -8,19 +8,20 @@
 //!   stored, as on a full disk, it applies all the same and is stored later ([`store_lease`]).
 //! - **Lease:** a later manifest naming the same assignment with a new lease renews it without a
 //!   fetch. A manifest naming another assignment replaces the held one once the new one is
-//!   fetched and verified ([`converge`]). Meanwhile the held one, its lease still
-//!   holding, grants as it would have had the manifest come a fetch later, and only for the
-//!   controller generation and config it was paired with. Its lease leaves `state.json` before the fetch and a
-//!   failed fetch stops it, so neither a restart nor an error brings back what core superseded.
-//!   A manifest with none, or a config without a controller, drops it at once.
+//!   fetched and verified ([`converge`]). Until then the held one goes on, also after a restart, until its
+//!   lease ends, and only for the controller generation and config it was paired with: a change the edge
+//!   can't take must not stop the home's DNS. Access that the change takes away lasts that much longer, and
+//!   core raises an alert that says so. A manifest with no assignment, or a config with no controller or
+//!   another one, drops it at once.
 //! - **Pairing:** a lease grants only under a config a manifest named with it ([`Paired`]),
 //!   stored with the lease. When a manifest advances both the config and the assignment, the new
 //!   assignment is fetched and verified only once the new config is verified and ready to activate,
 //!   and the two publish together in a config-local slot so there is no refusal gap and the old
 //!   assignment never grants under the new config. If the config can't be fetched, verified or
 //!   activated (downloading, held back or failed), the new assignment isn't fetched and the held
-//!   one keeps granting under the config it was paired with. If staging the new assignment fails,
-//!   the superseded assignment stops granting and the new config activates fail-closed. The same
+//!   one keeps granting under the config it was paired with. If the new assignment can't be fetched, the
+//!   attempt fails and both old ones go on, as long as the old assignment's lease holds
+//!   ([`Assignments::bridges`]). Without one that does, the new config activates fail-closed. The same
 //!   assignment named with a newer config also grants under that one as soon as it runs.
 //! - **Use:** only under the active config's controller generation, while that config is one it is paired with
 //!   and the clock is synchronised, no earlier than the read the lease rests on
@@ -52,7 +53,7 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{
     AtomicBool, AtomicI64, AtomicUsize,
-    Ordering::{AcqRel, Acquire, Release, SeqCst},
+    Ordering::{Release, SeqCst},
 };
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -182,13 +183,11 @@ impl Paired {
     }
 }
 
-/// What a manifest offers: an assignment's lease, the config it names it with, and whether that
-/// config failed to activate.
+/// What a manifest offers: an assignment's lease and the config it names it with.
 #[derive(Clone, Copy, Debug)]
 pub struct Offer<'a> {
     pub lease: &'a AssignmentLease,
     pub config: &'a str,
-    pub failed: bool,
 }
 
 /// The wall clock and the boot clock read together, Unix and boot-clock seconds.
@@ -244,6 +243,8 @@ pub struct Assignments {
     /// Count of in-flight assignment fetch/persist/activation transitions whose durable pair on
     /// disk may temporarily lag memory; update handoff waits while non-zero.
     in_flight: AtomicUsize,
+    /// Core names another assignment than the held one, which goes on until the edge has that.
+    outdated: AtomicBool,
     /// The held assignment's id and bytes while they aren't stored ([`store_lease`]).
     unstored: Mutex<Option<(String, bytes::Bytes)>>,
     /// The stored lease that ended while neither `state.json` nor its assignment's file could be
@@ -271,6 +272,7 @@ impl Default for Assignments {
             boot_id: None,
             boot_reads: Mutex::new(VecDeque::new()),
             in_flight: AtomicUsize::new(0),
+            outdated: AtomicBool::new(false),
             unstored: Mutex::new(None),
             ended: Mutex::new(None),
         }
@@ -380,6 +382,18 @@ impl Assignments {
             now,
         )
         .map_err(|(why, _)| why)
+    }
+
+    /// Whether the held assignment serves the config that runs until another can replace it: its lease
+    /// hasn't ended, as far as the clock can tell.
+    pub(crate) fn bridges(&self, active: &ActiveState, synced: bool, now: Now) -> bool {
+        let config = active.config.as_ref();
+        let generation = config.and_then(|c| c.policy.unifi.generation());
+        let paired = active.config_version.as_deref();
+        matches!(
+            self.checked_in(active.assignment.as_deref(), generation, paired, synced, now),
+            Ok(_) | Err((refusal::UNVERIFIABLE, _))
+        )
     }
 
     /// Keep the exact expired lease with the refusal for query evidence.
@@ -572,12 +586,16 @@ impl Assignments {
     }
 
     pub(crate) fn begin_transition(&self) -> TransitionGuard<'_> {
-        self.in_flight.fetch_add(1, AcqRel);
+        self.in_flight.fetch_add(1, SeqCst);
         TransitionGuard(self)
     }
 
     pub(crate) fn in_flight(&self) -> bool {
-        self.in_flight.load(Acquire) > 0
+        self.in_flight.load(SeqCst) > 0
+    }
+
+    pub(crate) fn is_outdated(&self) -> bool {
+        self.outdated.load(SeqCst)
     }
 
     fn unstored(&self) -> std::sync::MutexGuard<'_, Option<(String, bytes::Bytes)>> {
@@ -684,7 +702,7 @@ pub fn verify(bytes: &[u8], id: &str, generation: &str) -> Result<Assignment> {
 
 /// Drops the held assignment (and what is stored of it). The stored assignment goes even when
 /// `state.json` can't be saved: a restart then has nothing to apply.
-async fn drop_held(edge: &Edge) -> Result<()> {
+pub(crate) async fn drop_held(edge: &Edge) -> Result<()> {
     if edge.assignment.held().is_none() && edge.state.get().unifi_assignment.is_none() {
         return Ok(());
     }
@@ -736,7 +754,7 @@ pub async fn end_again(edge: &Edge) {
     *edge.assignment.ended() = None;
 }
 
-/// Before another assignment replaces the stored one: a restart applies that no more, as its lease
+/// Ends the stored assignment: a restart applies it no more, as its lease
 /// leaves `state.json` or, on a disk too full for that, its file goes. An error when neither works.
 async fn supersede_stored(edge: &Edge) -> Result<()> {
     if edge.state.get().unifi_assignment.is_none() {
@@ -768,9 +786,10 @@ struct Unstored {
     stale: bool,
 }
 
-/// Stores `lease` with its pairing, and `config` if they come with one, then its assignment if that
-/// isn't stored yet: a lease without its file applies nothing, while a file could join a longer lease
-/// that `state.json` still names. If a write fails, as on a full disk, the edge goes on in memory and the
+/// Stores `lease` with its pairing, and `config` if they come with one, and its assignment if that
+/// isn't stored yet. One that replaces another is stored before its lease, so a stop in between starts with
+/// the one before. Otherwise the lease comes first: its file could join a longer lease that `state.json`
+/// still names. If a write fails, as on a full disk, the edge goes on in memory and the
 /// next round tries again. A restart then applies nothing, or the same assignment under an earlier end.
 async fn store_lease(
     edge: &Edge,
@@ -781,10 +800,11 @@ async fn store_lease(
     let Err(error) = write_lease(edge, lease, paired, config).await else {
         return Ok(());
     };
-    // `state.json` may name this assignment with a later end: its file mustn't stay beside that.
+    // `state.json` may name this assignment with a later end, or still the one it replaces: no file may
+    // stay beside that.
     let stored = edge.state.get().unifi_assignment.clone();
-    let longer = stored.is_some_and(|s| s.id == lease.id && s.expires_at > lease.expires_at);
-    if !longer {
+    let outdated = stored.is_some_and(|s| s.id != lease.id || s.expires_at > lease.expires_at);
+    if !outdated {
         return Err(Unstored { error, stale: false });
     }
     if edge.assignment.to_store(&lease.id).is_none() {
@@ -833,6 +853,13 @@ async fn write_lease(
         })
         .await??;
     }
+    let file = edge.assignment.to_store(&lease.id);
+    let named = edge.state.get().unifi_assignment.clone();
+    let mut stored = file.is_none();
+    if let Some(b) = file.clone().filter(|_| named.is_some_and(|l| l.id != lease.id)) {
+        // Tried again below if it fails.
+        stored = write_file(edge, lease.id.clone(), b).await.is_ok();
+    }
     let (l, p) = (lease.clone(), paired.clone());
     let hash = config.map(|(hash, _)| hash.to_owned());
     let assignments = Arc::clone(&edge.assignment);
@@ -847,7 +874,7 @@ async fn write_lease(
             s.unifi_assignment_paired = Some(p);
         })
         .await?;
-    if let Some(b) = edge.assignment.to_store(&lease.id) {
+    if let Some(b) = file.filter(|_| !stored) {
         write_file(edge, lease.id.clone(), b).await?;
     }
     *edge.assignment.unstored() = None;
@@ -871,11 +898,8 @@ async fn write_lease(
 ///
 /// Another assignment is fetched only once its config runs, so it never grants under another
 /// config. It is fetched and verified before it replaces the held one in a single swap,
-/// so queries see one or the other, never neither. Meanwhile the held one keeps granting only
-/// if its lease still holds for `generation` under a config it was paired with, and not once the
-/// offer's config failed to activate. Its lease is taken out of `state.json` before the fetch,
-/// so a restart meanwhile doesn't bring the superseded one back; a fetch that fails stops it
-/// too.
+/// so queries see one or the other, never neither. Until then the held one goes on, whatever fails, but
+/// only if its lease still holds for `generation` under a config it was paired with.
 pub async fn converge(
     edge: &Edge,
     client: &CoreClient,
@@ -895,6 +919,8 @@ pub async fn converge(
     let active = edge.active().config_version.clone();
     let runs = active.as_deref() == Some(offer.config);
     let held = edge.assignment.held();
+    let outdated = held.as_ref().is_some_and(|h| h.lease.id != lease.id);
+    edge.assignment.outdated.store(outdated, SeqCst);
     if let Some(h) = &held
         && h.lease.id == lease.id
         && h.assignment.generation == generation
@@ -927,48 +953,38 @@ pub async fn converge(
         return Ok(());
     }
     // Another assignment, for a config that doesn't run: fetched once it does. The held one
-    // grants meanwhile only under the config it was paired with, and stops once the offer's
-    // config failed to activate.
+    // grants meanwhile only under the config it was paired with.
     if !runs {
-        if offer.failed {
-            drop_held(edge).await?;
-        }
         return Ok(());
     }
-    // The held one bridges the fetch only for this generation and a config it was paired with.
-    let _transition = edge.assignment.begin_transition();
-    if held
-        .is_some_and(|h| h.assignment.generation != generation || !h.paired.grants_under(active.as_deref()))
-    {
+    // The held one bridges the fetch only for this generation and a config it was paired with. It stays whole
+    // on the disk meanwhile, so an update can start with it.
+    let bridged = held
+        .is_some_and(|h| h.assignment.generation == generation && h.paired.grants_under(active.as_deref()));
+    let _fetching = (!bridged).then(|| edge.assignment.begin_transition());
+    if !bridged {
         edge.assignment.store(None);
+        supersede_stored(edge).await?;
     }
-    if let Err(e) = supersede_stored(edge).await {
-        // It stops as a failed fetch stops it; the next round takes its lease out again.
-        edge.assignment.store(None);
-        return Err(e);
+    let (a, bytes) = fetch_for(edge, client, lease, generation, offer.config).await?;
+    let _storing = edge.assignment.begin_transition();
+    // The update that was handed over checks that it starts with the held one, and fetches this one itself.
+    if edge.bundles.handed_off() {
+        return Ok(());
     }
-    match fetch_for(edge, client, lease, generation, offer.config).await {
-        Ok((a, bytes)) => {
-            *edge.assignment.unstored() = Some((lease.id.clone(), bytes));
-            let paired = Paired::with(offer.config);
-            let saved = store_lease(edge, lease, &paired, None).await;
-            let next = Held {
-                lease: lease.clone(),
-                assignment: Arc::new(a),
-                paired,
-                boot_expires: edge.assignment.boot_expires_for(lease),
-            };
-            let stale = saved.as_ref().is_err_and(|e| e.stale);
-            edge.assignment.store((!stale).then_some(next));
-            saved.map_err(|e| e.error)
-        }
-        Err(e) => {
-            if edge.assignment.held().is_some() {
-                edge.assignment.store(None);
-            }
-            Err(e)
-        }
-    }
+    *edge.assignment.unstored() = Some((lease.id.clone(), bytes));
+    let paired = Paired::with(offer.config);
+    let saved = store_lease(edge, lease, &paired, None).await;
+    let next = Held {
+        lease: lease.clone(),
+        assignment: Arc::new(a),
+        paired,
+        boot_expires: edge.assignment.boot_expires_for(lease),
+    };
+    let stale = saved.as_ref().is_err_and(|e| e.stale);
+    edge.assignment.store((!stale).then_some(next));
+    edge.assignment.outdated.store(false, SeqCst);
+    saved.map_err(|e| e.error)
 }
 
 /// What the edge loads as it starts in boot `boot_id`, its boot clock reading `boot`. Nothing was
@@ -1109,21 +1125,15 @@ async fn fetch_for(
 }
 
 /// Pre-stages a replacement UniFi assignment before its configuration activates, so the active
-/// configuration keeps serving its paired assignment during the fetch and both publish together.
-///
-/// Clears any persisted lease from `state.json` before fetching so a crash cannot resurrect the
-/// superseded assignment, and stops granting in memory (rechecking allows) if staging fails.
+/// configuration keeps serving its paired assignment during the fetch and both publish together. The held
+/// one stays as it is, in memory and stored, until [`commit_for_activation`].
 pub(crate) async fn prepare_for_activation(
     edge: &Edge,
     client: &CoreClient,
     lease: &AssignmentLease,
     generation: &str,
 ) -> Result<Option<Staged>> {
-    let before = in_use(edge);
     if !lease_ok(lease) {
-        let r = drop_held(edge).await;
-        recheck_if_changed(edge, before).await;
-        r?;
         return Err(anyhow!(
             "the manifest's assignment lease isn't one the edge can hold"
         ));
@@ -1135,23 +1145,12 @@ pub(crate) async fn prepare_for_activation(
     {
         return Ok(None);
     }
-    if let Err(e) = supersede_stored(edge).await {
-        edge.assignment.store(None);
-        recheck_if_changed(edge, before).await;
-        return Err(e);
-    }
-    match fetch_and_verify(edge, client, lease, generation).await {
-        Ok((a, bytes)) => Ok(Some(Staged {
-            lease: lease.clone(),
-            assignment: Arc::new(a),
-            bytes,
-        })),
-        Err(e) => {
-            edge.assignment.store(None);
-            recheck_if_changed(edge, before).await;
-            Err(e)
-        }
-    }
+    let (a, bytes) = fetch_and_verify(edge, client, lease, generation).await?;
+    Ok(Some(Staged {
+        lease: lease.clone(),
+        assignment: Arc::new(a),
+        bytes,
+    }))
 }
 
 /// Stores an activating target's config and commits its assignment slot right before publishing
