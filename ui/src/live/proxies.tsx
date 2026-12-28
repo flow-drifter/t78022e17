@@ -934,7 +934,10 @@ export function ProxyForm({
         </label>
       )}
       <div className="field">
-        <SettingLabel label="Protocol" />
+        <SettingLabel
+          label="Protocol"
+          help="Choose how Picket connects to the proxy. HTTPS and mTLS encrypt this connection. An mTLS tunnel also requires a client certificate."
+        />
         <Choice
           label="Protocol"
           value={draft.protocol}
