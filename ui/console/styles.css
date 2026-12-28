@@ -2388,6 +2388,13 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   gap: 8px;
   margin-top: 12px;
 }
+.recent-queries {
+  margin-top: 16px;
+}
+.recent-queries h4 {
+  margin: 0 0 6px;
+  font-size: 12.5px;
+}
 .status-queues > .linkrow {
   padding-block: 6px;
   border-top: 1px solid var(--line);
@@ -4915,6 +4922,9 @@ input[type="number"]::-webkit-outer-spin-button {
   flex: 1;
   min-width: 0;
   overflow-wrap: anywhere;
+}
+.feed-entry code {
+  display: block;
 }
 .feed-entry small {
   max-width: 30%;

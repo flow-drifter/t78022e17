@@ -415,9 +415,11 @@ describe("Guardrail public suffix drill-down and safety alert/check coordination
     expect(await screen.findByText("Current blocked public suffixes (2)")).toBeInTheDocument();
     expect(screen.getByText("||co.uk^")).toBeInTheDocument();
 
-    // Load more suffixes (page 2)
-    fireEvent.click(screen.getByRole("button", { name: "Load more suffixes" }));
+    // The next page of suffixes, and back.
+    fireEvent.click(screen.getByRole("button", { name: "Next public suffixes page" }));
     expect(await screen.findByText("||com.au^")).toBeInTheDocument();
+    expect(screen.queryByText("||co.uk^")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Previous public suffixes page" }));
 
     // Load more rules -> initial failure -> Retry -> page 2 of rules -> page 3 of rules
     fireEvent.click(screen.getByRole("button", { name: /Load more rules/i }));

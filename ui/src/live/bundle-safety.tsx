@@ -62,7 +62,8 @@ function CheckRow({ check, bundleId, names, go }: Readonly<{ check: SafetyCheck;
   const nameOf = (id: string) => escapeControl(names.bundles.get(id) ?? id);
   const blocks = check.unassigned || !check.bundle ? "Unassigned feeds" : nameOf(check.bundle);
   const raisedHere = check.reference === bundleId;
-  const other = raisedHere ? (check.unassigned ? null : check.bundle) : check.reference;
+  const blocking = check.unassigned ? null : check.bundle;
+  const other = raisedHere ? blocking : check.reference;
   const kind = check.kind === "allow" ? "Allow bundle" : "Reference bundle";
   const label = (
     <span className="related-name">

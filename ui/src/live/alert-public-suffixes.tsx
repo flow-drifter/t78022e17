@@ -14,6 +14,7 @@ import { FactList, Note, Section, State, type FactRow } from "../../console/prim
 import { fmt } from "../../console/routes";
 import { Loading } from "./loading";
 import { asRecord, numField, strArrayField, strField } from "./helpers";
+import { useQueryPages } from "./query-pages";
 import { useAlreadyShown } from "./read-note";
 
 const SUFFIXES_PAGE = 50;
@@ -301,7 +302,7 @@ export function PublicSuffixGuardrail({
     retry: false,
   });
 
-  const items = suffixesQuery.data?.pages.flatMap((p) => p.items) ?? [];
+  const { items, pager } = useQueryPages(suffixesQuery, "public suffixes");
   // No build of the bundle as defined now has completed (a bundle id reused, or only failed builds
   // since it was created): an empty list is not a clean scan.
   const unscanned = suffixesQuery.data?.pages[0]?.scanned === false;
@@ -387,18 +388,7 @@ export function PublicSuffixGuardrail({
           </div>
         )}
         {liveBody}
-        {items.length > 0 && suffixesQuery.hasNextPage && (
-          <div className="live-banner-actions">
-            <button
-              type="button"
-              className="action secondary"
-              disabled={suffixesQuery.isFetching}
-              onClick={() => void suffixesQuery.fetchNextPage()}
-            >
-              {suffixesQuery.isFetchingNextPage ? "Loading…" : "Load more suffixes"}
-            </button>
-          </div>
-        )}
+        {pager}
       </Section>
     </>
   );

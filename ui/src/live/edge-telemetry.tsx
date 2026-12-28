@@ -254,7 +254,8 @@ export function useRecentQueries(
   };
 }
 
-export function LiveRecentQueriesSection({
+/** Below the chart of the same queries, in the same card. */
+export function RecentQueries({
   records,
   isPending,
   error,
@@ -329,17 +330,10 @@ export function LiveRecentQueriesSection({
   }
 
   return (
-    <Section
-      title="Recent queries"
-      action={
-        <HeaderLink
-          label="View in Queries"
-          link={go.link("queries", undefined, undefined, undefined, undefined, queryFilters)}
-        />
-      }
-    >
+    <div className="recent-queries">
+      <h4>Recent queries</h4>
       {body}
-    </Section>
+    </div>
   );
 }
 
@@ -515,11 +509,18 @@ export function LiveEdgeActivity({
       )}
       <Section
         title="DNS activity"
-        action={<small>{rangeLabel(range)}</small>}
+        action={
+          <span className="row">
+            <small>{rangeLabel(range)}</small>
+            {queriesFilters && (
+              <HeaderLink label="View in Queries" link={go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)} />
+            )}
+          </span>
+        }
       >
         {activityBody}
+        <RecentQueries {...recentQueries} onResetRange={onRangeChange} go={go} />
       </Section>
-      <LiveRecentQueriesSection {...recentQueries} onResetRange={onRangeChange} go={go} />
       {most && <LiveTopDomainsSection requested={most.names} blocked={most.blocked_names} />}
       {profilesUsed.length > 0 && (
         <Section
