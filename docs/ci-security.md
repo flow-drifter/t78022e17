@@ -311,9 +311,10 @@ values or body to `hooks.py`.
 ## Dependency health
 
 The standalone `dependency-changes.yml` workflow runs alongside normal CI. Existing
-security, licence and updater checks keep their own gates. The metadata job reads
-lockfiles and contacts registries and GitHub. A separate runner installs analysis
-tools and dependencies with npm lifecycle scripts disabled only for relevant changes.
+security, licence and updater checks keep their own gates. Its scan first reads
+lockfiles and contacts registries and GitHub, the only step that gets the token. Then, only for
+relevant changes, it installs analysis tools and dependencies with npm lifecycle scripts disabled.
+The job that comments and opens issues runs none of that code.
 
 - **Same-repository pull requests** compare the merge checkout with its first parent.
   The `Dependency Health` check waits for analysis. It updates one bot comment on

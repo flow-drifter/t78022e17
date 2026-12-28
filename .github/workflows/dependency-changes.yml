@@ -18,58 +18,56 @@ env:
   npm_config_fetch_timeout: '60000'
 
 jobs:
-  metadata:
+  scan:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     # Missing results are handled by the final job, including setup failures.
     continue-on-error: true
     outputs:
-      base: ${{ steps.scan.outputs.base }}
-      scope: ${{ steps.scan.outputs.scope }}
-      status: ${{ steps.scan.outputs.status }}
-      blocked: ${{ steps.scan.outputs.blocked }}
-      warning: ${{ steps.scan.outputs.warning }}
-      details: ${{ steps.scan.outputs.details }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
-      - name: Check dependency changes and upstream metadata
-        id: scan
-        env:
-          GH_TOKEN: ${{ github.token }}
-          BEFORE: ${{ github.event.before }}
-        run: python3 -B tools/dependency-health/changes.py metadata >> "$GITHUB_STEP_SUMMARY"
-
-  usage:
-    needs: metadata
-    if: >-
-      !cancelled() && needs.metadata.outputs.base != '' && needs.metadata.outputs.scope != 'none'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 10
-    continue-on-error: true
-    outputs:
-      status: ${{ steps.scan.outputs.status }}
-      blocked: ${{ steps.scan.outputs.blocked }}
-      warning: ${{ steps.scan.outputs.warning }}
-      details: ${{ steps.scan.outputs.details }}
+      base: ${{ steps.metadata.outputs.base }}
+      scope: ${{ steps.metadata.outputs.scope }}
+      metadata_status: ${{ steps.metadata.outputs.status }}
+      metadata_blocked: ${{ steps.metadata.outputs.blocked }}
+      metadata_warning: ${{ steps.metadata.outputs.warning }}
+      metadata_details: ${{ steps.metadata.outputs.details }}
+      usage_status: ${{ steps.usage.outputs.status }}
+      usage_blocked: ${{ steps.usage.outputs.blocked }}
+      usage_warning: ${{ steps.usage.outputs.warning }}
+      usage_details: ${{ steps.usage.outputs.details }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
           path: head
+          fetch-depth: ${{ github.event_name == 'push' && '0' || '2' }}
+
+      # The only step with the token, and done before any package is installed.
+      - name: Check dependency changes and upstream metadata
+        id: metadata
+        working-directory: head
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: python3 -B tools/dependency-health/changes.py metadata >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Whether the change can affect what is used
+        if: steps.metadata.outputs.base != '' && steps.metadata.outputs.scope != 'none'
+        run: echo USAGE=true >> "$GITHUB_ENV"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        if: env.USAGE == 'true'
         with:
           persist-credentials: false
           path: base
-          ref: ${{ needs.metadata.outputs.base }}
+          ref: ${{ steps.metadata.outputs.base }}
+
       - name: Test dependency checks
+        if: env.USAGE == 'true'
         working-directory: head
         run: python3 -B -m unittest discover -s tools/dependency-health
       - name: Pinned Node and npm cache
-        if: needs.metadata.outputs.scope != 'rust'
+        if: env.USAGE == 'true' && steps.metadata.outputs.scope != 'rust'
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: head/.node-version
@@ -79,7 +77,7 @@ jobs:
             head/ui/package-lock.json
             head/browser-extension/package-lock.json
       - name: Install cargo-machete
-        if: needs.metadata.outputs.scope == '' || contains(needs.metadata.outputs.scope, 'rust')
+        if: env.USAGE == 'true' && (steps.metadata.outputs.scope == '' || contains(steps.metadata.outputs.scope, 'rust'))
         continue-on-error: true
         working-directory: head
         run: |
@@ -88,22 +86,23 @@ jobs:
           (cd ../base && cargo --version)
           cargo --version
       - name: Install Knip
-        if: needs.metadata.outputs.scope != 'rust'
+        if: env.USAGE == 'true' && steps.metadata.outputs.scope != 'rust'
         continue-on-error: true
         working-directory: head/tools/dependency-health
         run: ../../scripts/npm-ci.sh
       - name: Compare unused dependencies and ESLint plugins
-        id: scan
+        if: env.USAGE == 'true'
+        id: usage
         working-directory: head
         env:
-          SCOPE: ${{ needs.metadata.outputs.scope || 'rust,ui,browser-extension' }}
+          SCOPE: ${{ steps.metadata.outputs.scope || 'rust,ui,browser-extension' }}
           RAYON_NUM_THREADS: '8'
         run: python3 -B tools/dependency-health/changes.py usage >> "$GITHUB_STEP_SUMMARY"
 
   # No checkout or package execution here. Treat scanner outputs as untrusted data.
   decision:
     name: ${{ github.event_name == 'pull_request' && 'Dependency Health' || 'Report dependency changes on main' }}
-    needs: [metadata, usage]
+    needs: scan
     if: >-
       !cancelled() && (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-slim
@@ -112,17 +111,17 @@ jobs:
       issues: write
       pull-requests: write
     env:
-      BLOCKED: ${{ needs.metadata.outputs.blocked == 'yes' || needs.usage.outputs.blocked == 'yes' }}
+      BLOCKED: ${{ needs.scan.outputs.metadata_blocked == 'yes' || needs.scan.outputs.usage_blocked == 'yes' }}
       INCOMPLETE: >-
-        ${{ needs.metadata.outputs.base == '' || needs.metadata.outputs.status != 'complete' ||
-            (needs.metadata.outputs.scope != 'none' && needs.usage.outputs.status != 'complete') }}
-      WARN: ${{ needs.metadata.outputs.warning == 'yes' || needs.usage.outputs.warning == 'yes' }}
+        ${{ needs.scan.outputs.base == '' || needs.scan.outputs.metadata_status != 'complete' ||
+            (needs.scan.outputs.scope != 'none' && needs.scan.outputs.usage_status != 'complete') }}
+      WARN: ${{ needs.scan.outputs.metadata_warning == 'yes' || needs.scan.outputs.usage_warning == 'yes' }}
       RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
     steps:
       - name: Explain the decision
         env:
-          METADATA: ${{ needs.metadata.outputs.details || '[]' }}
-          USAGE: ${{ needs.usage.outputs.details || '[]' }}
+          METADATA: ${{ needs.scan.outputs.metadata_details || '[]' }}
+          USAGE: ${{ needs.scan.outputs.usage_details || '[]' }}
         run: |
           if [ "$INCOMPLETE" = true ]; then
             echo "::warning::Dependency analysis incomplete. Review the failed probes in the run summary."
@@ -190,7 +189,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          CHANGED: ${{ needs.metadata.outputs.details != '[]' || needs.usage.outputs.details != '[]' && needs.usage.result != 'skipped' }}
+          CHANGED: ${{ needs.scan.outputs.metadata_details != '[]' || needs.scan.outputs.usage_details != '[]' && needs.scan.outputs.scope != 'none' }}
         run: |
           repo="repos/$GITHUB_REPOSITORY"
           current=$(gh api "$repo/pulls/$PR" --jq .head.sha)
