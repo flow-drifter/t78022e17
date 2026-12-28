@@ -52,6 +52,11 @@ use crate::fsutil::{self, WriteOpts};
 
 /// While steps on the SSD fail, or it can't be listed, its segments are listed again this often at most.
 const RELIST_EVERY: Duration = Duration::from_secs(10);
+/// A segment that can't be read this often, over this time, is stepped over: the later ones go on. It is
+/// tried again after [`STEP_OVER_AGAIN`], once nothing else waits.
+pub(super) const STEP_OVER_TRIES: u32 = 5;
+pub(super) const STEP_OVER_AFTER: Duration = Duration::from_secs(180);
+pub(super) const STEP_OVER_AGAIN: Duration = Duration::from_secs(600);
 /// A segment takes no more appends once it reaches this size.
 pub const SEGMENT_BYTES: u64 = 1 << 20;
 /// ... or once it holds this many decompressed bytes. Typical records compress 5–10×, so this
@@ -267,6 +272,16 @@ pub(crate) struct AppendError {
     error: io::Error,
 }
 
+/// A segment that couldn't be read.
+struct Unread {
+    tries: u32,
+    since: Instant,
+    /// When it was stepped over last.
+    over: Option<Instant>,
+    /// Its records count as dropped already.
+    counted: bool,
+}
+
 /// The spool index and writer. Owned by the shipper task.
 pub struct Spool {
     segs: BTreeMap<SegKey, SegMeta>,
@@ -280,6 +295,8 @@ pub struct Spool {
     /// Its segments are to be listed again ([`Self::ssd_failed`]), and when that was done last.
     relist: bool,
     listed: Option<Instant>,
+    /// Kept while the drive is away: the read itself may be what makes it fail.
+    unread: HashMap<SegKey, Unread>,
     evicting: HashMap<Loc, bool>,
     dropped: Arc<DropCounters>,
     /// Heads a drain POST is shipping from right now ([`Self::begin_flight`]).
@@ -310,6 +327,7 @@ impl Spool {
             ssd_indexed: None,
             relist: false,
             listed: None,
+            unread: HashMap::new(),
             evicting: HashMap::new(),
             dropped,
             in_flight: HashSet::new(),
@@ -380,6 +398,9 @@ impl Spool {
             });
             self.segs.insert(key, seg);
         }
+        let segs = &self.segs;
+        self.unread
+            .retain(|k, _| k.loc != loc || k.class != class || segs.contains_key(k));
     }
 
     /// Brings the SSD part of the index in line with the SSD's state: segments there are
@@ -928,6 +949,7 @@ impl Spool {
             }
         };
         let meta = self.segs.remove(&key)?;
+        self.unread.remove(&key);
         env.disk_delta(key.loc, fsutil::byte_delta(0, meta.alloc));
         if deferred {
             self.evicted_in_flight.push((key, count));
@@ -1008,12 +1030,70 @@ impl Spool {
         Some((*k, m.path.clone()))
     }
 
+    /// Whether `key` is passed by: until it is tried again, and as long as another one can go first.
+    pub fn is_stepped_over(&self, key: &SegKey) -> bool {
+        let over = |k: &SegKey| self.unread.get(k).and_then(|u| u.over);
+        over(key)
+            .is_some_and(|t| t.elapsed() < STEP_OVER_AGAIN || self.segs.keys().any(|k| over(k).is_none()))
+    }
+
+    /// Whether anything waits to be sent, not counting what is stepped over.
+    pub fn has_backlog(&self) -> bool {
+        self.segs.keys().any(|k| !self.is_stepped_over(k))
+    }
+
+    /// The segment `key` can't be read. True once it is stepped over. Its records count as dropped then, at
+    /// least one if it isn't known how many it has.
+    pub fn read_failed(&mut self, key: SegKey) -> bool {
+        // Nothing more goes there.
+        self.seal(key);
+        let another = self
+            .unread
+            .keys()
+            .any(|k| k.loc == key.loc && self.is_stepped_over(k));
+        let u = self.unread.entry(key).or_insert_with(|| Unread {
+            tries: 0,
+            since: Instant::now(),
+            over: None,
+            counted: false,
+        });
+        u.tries += 1;
+        // After one such segment, the next ones there don't take their minutes each.
+        if !another && (u.tries < STEP_OVER_TRIES || u.since.elapsed() < STEP_OVER_AFTER) {
+            return false;
+        }
+        u.over = Some(Instant::now());
+        if !std::mem::replace(&mut u.counted, true)
+            && let Some(m) = self.segs.get_mut(&key)
+        {
+            self.dropped
+                .add(DropReason::Unreadable, m.unshipped.or(m.count).unwrap_or(1));
+            // Not a second time if it goes to make room, or for its age.
+            m.unshipped = Some(0);
+        }
+        true
+    }
+
+    pub fn was_read(&mut self, key: SegKey) {
+        if let Some(u) = self.unread.get_mut(&key) {
+            (u.tries, u.since, u.over) = (0, Instant::now(), None);
+        }
+    }
+
+    #[cfg(test)]
+    pub fn age_unread(&mut self, by: Duration) {
+        for u in self.unread.values_mut() {
+            u.since = u.since.checked_sub(by).unwrap();
+            u.over = u.over.map(|t| t.checked_sub(by).unwrap());
+        }
+    }
+
     /// The oldest segment of each class: a drain merges them by record order. They may be open
     /// ones: draining runs in the same task as appending, which seals a segment being drained
     /// before appending anything while a drain is under way.
     pub fn heads(&self) -> Vec<Head> {
         let mut heads: Vec<Head> = vec![];
-        for (k, m) in &self.segs {
+        for (k, m) in self.segs.iter().filter(|(k, _)| !self.is_stepped_over(k)) {
             match heads.iter_mut().find(|h| h.key.class == k.class) {
                 Some(h) => h.more = true,
                 None => heads.push(Head {

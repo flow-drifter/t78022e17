@@ -298,7 +298,7 @@ impl Shipper {
         }
         let env = Arc::clone(&self.env);
         blocking(|| self.spool.sync_ssd(env.as_ref()));
-        if self.mode == Mode::Memory && !self.spool.is_empty() {
+        if self.mode == Mode::Memory && self.spool.has_backlog() {
             // Segments appeared (an SSD that passed its checks after start, holding an earlier
             // run's spool): they drain first, and new records queue behind them.
             self.mode = Mode::Spool;
@@ -409,7 +409,7 @@ impl Shipper {
         // drained is sealed before anything is appended (see `flush_during_drain`), so its
         // content can't change under the drain.
         let mut read: Vec<(SegKey, Arc<SegContent>)> = vec![];
-        for _ in 0..DRAIN_PER_TICK {
+        'round: for _ in 0..DRAIN_PER_TICK {
             let heads = self.spool.heads();
             if heads.is_empty() {
                 break;
@@ -421,6 +421,11 @@ impl Shipper {
                 }
                 match self.read_head(h) {
                     Some(c) => read.push((h.key, Arc::new(c))),
+                    // Stepped over: the others go on, those on the SSD if it still passes.
+                    None if self.spool.is_stepped_over(&h.key) => {
+                        blocking(|| self.spool.sync_ssd(self.env.as_ref()));
+                        continue 'round;
+                    }
                     None => return,
                 }
             }
@@ -433,11 +438,10 @@ impl Shipper {
                 DrainResult::Stop => return,
             }
         }
-        if self.spool.is_empty() {
+        if !self.spool.has_backlog() {
             // Caught up: whatever is in the buffer is newer than everything shipped.
             self.mode = Mode::Memory;
             self.waiting_since = None;
-            self.progress.clear();
         }
     }
 
@@ -449,7 +453,10 @@ impl Shipper {
         // What it can hold unpacked, as one that hangs may have read all of it.
         let holds = usize::try_from(spool::SEGMENT_RAW).unwrap_or(usize::MAX);
         match blocking(|| spool::on_drive(self.env.as_ref(), &h.path, holds, read)) {
-            Ok(c) => Some(c),
+            Ok(c) => {
+                self.spool.was_read(h.key);
+                Some(c)
+            }
             Err(e) => {
                 tracing::warn!(
                     "can't read spool segment {}: {}",
@@ -459,7 +466,9 @@ impl Shipper {
                 if h.key.loc == spool::Loc::Ssd {
                     self.spool.ssd_failed(self.env.as_ref());
                 }
-                self.note_failure();
+                if !self.spool.read_failed(h.key) {
+                    self.note_failure();
+                }
                 None
             }
         }
@@ -1940,6 +1949,108 @@ mod tests {
             };
             self.storage.run_step(path, holds, Box::new(late))
         }
+    }
+
+    /// The two oldest segments can't be read, though their drive passes. The later one waits for some minutes
+    /// only. They stay, their records count as dropped, and they are sent once they can be read.
+    #[tokio::test]
+    async fn a_segment_that_cannot_be_read_is_stepped_over() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = tempfile::tempdir().unwrap();
+        let sink = Arc::new(ScriptSink::default());
+        *sink.default.lock().unwrap() = Some(PostOutcome::Unreachable("down".into()));
+        let (mut s, p, _env, dropped, _c) = shipper(d.path(), sink.clone());
+        for name in ["one", "two", "three"] {
+            assert!(p.event(name, fields(&[])));
+            s.collect();
+            s.step().await;
+            let last = *s.spool.keys().last().unwrap();
+            s.spool.seal(last);
+        }
+        let keys = s.spool.keys();
+        assert_eq!(keys.len(), 3);
+        let mode = |m| {
+            for key in &keys[..2] {
+                let file = d.path().join(format!("data/spool/security/{}.jsonl.gz", key.n));
+                std::fs::set_permissions(file, std::fs::Permissions::from_mode(m)).unwrap();
+            }
+        };
+        mode(0o000);
+        *sink.default.lock().unwrap() = Some(PostOutcome::Acked);
+        let arrived = || {
+            let batches = sink.batches.lock().unwrap();
+            let lines: Vec<String> = batches.iter().flatten().cloned().collect();
+            names(&lines)
+        };
+        for _ in 0..2 * spool::STEP_OVER_TRIES {
+            s.step().await;
+        }
+        assert!(arrived().is_empty(), "it may pass within some minutes");
+        s.spool.age_unread(spool::STEP_OVER_AFTER);
+        for _ in 0..3 {
+            s.step().await;
+        }
+        assert_eq!(arrived(), ["three"]);
+        assert_eq!(dropped.snapshot()["unreadable"], 2);
+        assert_eq!(s.spool.keys(), keys[..2], "they stay");
+        assert_eq!(s.mode, Mode::Memory, "new records don't wait on disk");
+
+        // One can be read for once, but core is away. It isn't counted again when that is over.
+        *sink.default.lock().unwrap() = Some(PostOutcome::Unreachable("down".into()));
+        for m in [0o600, 0o000] {
+            mode(m);
+            s.spool.age_unread(spool::STEP_OVER_AGAIN);
+            for _ in 0..2 * spool::STEP_OVER_TRIES {
+                s.step().await;
+            }
+        }
+        s.spool.age_unread(spool::STEP_OVER_AFTER);
+        s.step().await;
+        assert_eq!(dropped.snapshot()["unreadable"], 2);
+
+        // What can be read goes first, however long the others waited.
+        assert!(p.event("four", fields(&[])));
+        s.collect();
+        s.step().await;
+        s.spool.age_unread(spool::STEP_OVER_AGAIN);
+        assert_eq!(s.spool.heads()[0].key, *s.spool.keys().last().unwrap());
+        *sink.default.lock().unwrap() = Some(PostOutcome::Acked);
+        for _ in 0..3 {
+            s.step().await;
+        }
+        assert_eq!(arrived(), ["three", "four"]);
+
+        mode(0o600);
+        s.spool.age_unread(spool::STEP_OVER_AGAIN);
+        for _ in 0..2 {
+            s.step().await;
+        }
+        assert_eq!(arrived(), ["three", "four", "one", "two"]);
+        assert!(s.spool.is_empty());
+    }
+
+    /// Nothing is appended to a segment that can't be read, though it was open for more.
+    #[tokio::test]
+    async fn a_segment_that_cannot_be_read_takes_no_more_records() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = tempfile::tempdir().unwrap();
+        let sink = Arc::new(ScriptSink::default());
+        *sink.default.lock().unwrap() = Some(PostOutcome::Unreachable("down".into()));
+        let (mut s, p, _env, _d, _c) = shipper(d.path(), sink);
+        assert!(p.event("one", fields(&[])));
+        s.collect();
+        s.step().await;
+        let first = s.spool.keys()[0];
+        let file = d.path().join(format!("data/spool/security/{}.jsonl.gz", first.n));
+        // It can be written, not read.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o200)).unwrap();
+        s.step().await;
+        assert!(p.event("two", fields(&[])));
+        s.collect();
+        s.step().await;
+        assert_eq!(s.spool.keys().len(), 2);
     }
 
     /// An edge that stops while its SSD hangs, before any check says so: the records go to internal storage in
