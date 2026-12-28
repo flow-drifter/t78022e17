@@ -2327,18 +2327,13 @@ impl Worker {
                 crate::state::TopologyCursor::get(cursors.as_ref(), generation, &site.id),
                 now_ms,
             );
-            let list = match tokio::time::timeout(
-                budget / 2,
-                topology::read_history(client, &site.name, since, now_ms),
-            )
-            .await
-            {
-                Ok(Ok(h)) => Some(h),
-                Ok(Err(e)) => {
+            let half = end - budget / 2;
+            let list = match topology::read_history(client, &site.name, since, now_ms, half).await {
+                Ok(h) => Some(h),
+                Err(e) => {
                     tracing::debug!(code = %e.code, "reading the controller history; read again next time");
                     None
                 }
-                Err(_) => None,
             };
             let devices = site
                 .devices

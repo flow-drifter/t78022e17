@@ -166,6 +166,8 @@ pub struct State {
     pub nat_list_reply: Option<Value>,
     /// One response per window, with a missing response simulating a stalled request.
     pub timeline_replies: VecDeque<Option<Value>>,
+    /// The event list never answers for this page and those after it.
+    pub stall_events_from: Option<u64>,
     /// The next NAT write of this method also takes Picket's prefix off the rule with this id
     /// (an administrator's edit landing during a pass).
     pub strip_on_nat: Option<(Method, String)>,
@@ -1235,6 +1237,11 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Option<Response<Fu
             && let Some(next) = s.timeline_replies.pop_front()
         {
             next.map(ok)
+        } else if path.ends_with("/system-log/all")
+            && s.stall_events_from
+                .is_some_and(|p| body["pageNumber"].as_u64() >= Some(p))
+        {
+            None
         } else {
             Some(s.answer(&method, &path, &query, authorised, body))
         }
