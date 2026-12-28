@@ -11258,7 +11258,16 @@ mod tests {
         f.st().fail_src = vec![x2];
         let r = c.grant_allow("replacement-device", &[x1, x2], ip, 1200).await;
         assert!(r.is_err());
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        // The kernel took the longer time for the first address, and its undo follows on its own.
+        let undone = || {
+            let k = keys.iter().find(|k| k.src == Some(x1)).unwrap();
+            let ops = ops_on(&f, k);
+            ops.iter().any(|(_, t)| *t > 601) && ops.last().is_some_and(|(is_e, t)| *is_e && *t <= 601)
+        };
+        assert!(
+            until(Duration::from_secs(30), undone).await,
+            "the kernel was never put back"
+        );
         for k in &keys {
             let left = c.live_exp(k).unwrap() - c.now_s();
             assert!((590..=601).contains(&left), "shadow map back at 600 s: {left}");
