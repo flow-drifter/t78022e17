@@ -68,6 +68,9 @@ Every read that names one device takes the UniFi controller's ID of it (#804), a
 records, temporary allows and alerts keep the MAC, and core returns the current ID beside it. A source
 without a MAC, or whose MAC no edge's controller lists, has no ID: `source_addr` finds its queries.
 
+`GET /logs` and `GET /logs/totals` take up to 32 comma-separated values in `device`, `profile` and
+`lookup_provider`: a record matches with any of them (#2853). The other reads above take one.
+
 ### References and impact (A-6)
 
 References are worked out from the whole model (`config::refs`), including a profile's

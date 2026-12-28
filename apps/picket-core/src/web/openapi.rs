@@ -1688,8 +1688,9 @@ mod tooltip_tests {
         let log = vec![
             ("bundle", 128),
             ("edge", 256),
-            ("lookup_provider", 128),
-            ("profile", 128),
+            // At most 32 ids of 128 characters.
+            ("lookup_provider", 4127),
+            ("profile", 4127),
             ("qname", 253),
             ("source_addr", 64),
             ("would_block", 128),

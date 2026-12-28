@@ -451,6 +451,7 @@ pub struct Partition {
     /// The partition's log schema version (any; newer is fine).
     pub schema_version: u32,
     columns: HashMap<String, BTreeSet<String>>,
+    indexes: BTreeSet<String>,
 }
 
 impl Partition {
@@ -513,12 +514,13 @@ impl Partition {
             conn,
             schema_version: u32::try_from(v).unwrap_or(0),
             columns: HashMap::new(),
+            indexes: BTreeSet::new(),
         };
         p.refresh_columns()?;
         Ok(p)
     }
 
-    /// Re-reads the partition's tables and columns.
+    /// Re-reads the partition's tables, columns and indexes.
     pub fn refresh_columns(&mut self) -> Result<()> {
         self.columns.clear();
         let tables: Vec<String> = {
@@ -531,7 +533,16 @@ impl Partition {
             let cols = table_columns(&self.conn, &t)?;
             self.columns.insert(t, cols);
         }
+        let mut st = self
+            .conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'index'")?;
+        self.indexes = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
         Ok(())
+    }
+
+    /// Whether `events` has the index of this one of [`CLOSED_INDEXES`].
+    pub(super) fn has_closed_index(&self, column: &str) -> bool {
+        self.indexes.contains(&format!("events_{column}"))
     }
 
     pub fn has_table(&self, table: &str) -> bool {

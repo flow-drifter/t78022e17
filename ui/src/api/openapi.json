@@ -7753,14 +7753,14 @@
             "type": "string"
           },
           "provider_async_lookups": {
-            "description": "Recorded background lookup spans for the `lookup_provider` filter on `GET logs`; omitted\notherwise and when no background lookup trace exists for that provider on this record.",
+            "description": "Recorded background lookup spans for the `lookup_provider` filter on `GET logs`; omitted\notherwise and when this record has no background lookup trace for any provider the filter names.",
             "items": {
               "$ref": "#/components/schemas/AsyncLookup"
             },
             "type": "array"
           },
           "provider_lookups": {
-            "description": "Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise\nand when the record has no lookup entry for that provider.",
+            "description": "Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise\nand when the record has no lookup entry for any provider the filter names.",
             "items": {
               "$ref": "#/components/schemas/LookupView"
             },
@@ -11779,14 +11779,14 @@
             "type": "string"
           },
           "provider_async_lookups": {
-            "description": "Recorded background lookup spans for the `lookup_provider` filter on `GET logs`; omitted\notherwise and when no background lookup trace exists for that provider on this record.",
+            "description": "Recorded background lookup spans for the `lookup_provider` filter on `GET logs`; omitted\notherwise and when this record has no background lookup trace for any provider the filter names.",
             "items": {
               "$ref": "#/components/schemas/AsyncLookup"
             },
             "type": "array"
           },
           "provider_lookups": {
-            "description": "Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise\nand when the record has no lookup entry for that provider.",
+            "description": "Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise\nand when the record has no lookup entry for any provider the filter names.",
             "items": {
               "$ref": "#/components/schemas/LookupView"
             },
@@ -12096,14 +12096,14 @@
             "type": "string"
           },
           "provider_async_lookups": {
-            "description": "Recorded background lookup spans for the `lookup_provider` filter on `GET logs`; omitted\notherwise and when no background lookup trace exists for that provider on this record.",
+            "description": "Recorded background lookup spans for the `lookup_provider` filter on `GET logs`; omitted\notherwise and when this record has no background lookup trace for any provider the filter names.",
             "items": {
               "$ref": "#/components/schemas/AsyncLookup"
             },
             "type": "array"
           },
           "provider_lookups": {
-            "description": "Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise\nand when the record has no lookup entry for that provider.",
+            "description": "Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise\nand when the record has no lookup entry for any provider the filter names.",
             "items": {
               "$ref": "#/components/schemas/LookupView"
             },
@@ -36884,7 +36884,7 @@
             }
           },
           {
-            "description": "The controller's ID of a client or UniFi device (400 when no edge's controller lists it\nnow): the records that name its MAC. `source_addr` finds the rest by their address.",
+            "description": "Comma-separated controller's IDs of clients or UniFi devices, at most 32 (400 when no\nedge's controller lists one of them now): the records that name the MAC of any of them.\n`source_addr` finds the rest by their address.",
             "in": "query",
             "name": "device",
             "required": false,
@@ -36933,12 +36933,12 @@
             }
           },
           {
-            "description": "Records decided by or checked against this lookup provider (inline or background trace).",
+            "description": "Comma-separated lookup provider ids, at most 32: the records decided by or checked against\nany of them (inline or background trace).",
             "in": "query",
             "name": "lookup_provider",
             "required": false,
             "schema": {
-              "maxLength": 128,
+              "maxLength": 4127,
               "type": "string"
             }
           },
@@ -36971,12 +36971,12 @@
             }
           },
           {
-            "description": "A profile id.",
+            "description": "Comma-separated profile ids, at most 32: the records of any of them.",
             "in": "query",
             "name": "profile",
             "required": false,
             "schema": {
-              "maxLength": 128,
+              "maxLength": 4127,
               "type": "string"
             }
           },
@@ -37011,7 +37011,7 @@
             }
           },
           {
-            "description": "The records a trial of this bundle counted (a would-block of it; with `profile=`, that\nprofile's trial): the queries behind a trial's figures.",
+            "description": "The records a trial of this bundle counted (a would-block of it; with `profile=`, those\nprofiles' trials): the queries behind a trial's figures.",
             "in": "query",
             "name": "would_block",
             "required": false,
@@ -37076,7 +37076,7 @@
             }
           },
           {
-            "description": "The controller's ID of a client or UniFi device (400 when no edge's controller lists it\nnow): the records that name its MAC. `source_addr` finds the rest by their address.",
+            "description": "Comma-separated controller's IDs of clients or UniFi devices, at most 32 (400 when no\nedge's controller lists one of them now): the records that name the MAC of any of them.\n`source_addr` finds the rest by their address.",
             "in": "query",
             "name": "device",
             "required": false,
@@ -37114,12 +37114,12 @@
             }
           },
           {
-            "description": "Records decided by or checked against this lookup provider (inline or background trace).",
+            "description": "Comma-separated lookup provider ids, at most 32: the records decided by or checked against\nany of them (inline or background trace).",
             "in": "query",
             "name": "lookup_provider",
             "required": false,
             "schema": {
-              "maxLength": 128,
+              "maxLength": 4127,
               "type": "string"
             }
           },
@@ -37161,12 +37161,12 @@
             }
           },
           {
-            "description": "A profile id.",
+            "description": "Comma-separated profile ids, at most 32: the records of any of them.",
             "in": "query",
             "name": "profile",
             "required": false,
             "schema": {
-              "maxLength": 128,
+              "maxLength": 4127,
               "type": "string"
             }
           },
@@ -37201,7 +37201,7 @@
             }
           },
           {
-            "description": "The records a trial of this bundle counted (a would-block of it; with `profile=`, that\nprofile's trial): the queries behind a trial's figures.",
+            "description": "The records a trial of this bundle counted (a would-block of it; with `profile=`, those\nprofiles' trials): the queries behind a trial's figures.",
             "in": "query",
             "name": "would_block",
             "required": false,
