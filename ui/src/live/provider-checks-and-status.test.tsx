@@ -298,7 +298,7 @@ describe("provider background checks, unread/incomplete status, SQS details, and
 
     // 2) Files tab during failed status read must NOT misclaim a single-file provider.
     fireEvent.click(screen.getByRole("tab", { name: "Files" }));
-    expect(await screen.findByText(/File-listing capability and inclusion pattern availability could not be verified/)).toBeInTheDocument();
+    expect(await screen.findByText(/Whether this provider lists its files could not be verified/)).toBeInTheDocument();
     expect(screen.queryByText("Single-file provider")).toBeNull();
 
     // 3) Recover status reads -> partial listing warning + SQS status/nudge details appear.

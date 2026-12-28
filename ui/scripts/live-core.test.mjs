@@ -6002,8 +6002,6 @@ test("provider files reject stale source writes across concurrent sessions and r
   await pageA.goto(core.adminUrl + "/providers/src-bind/files");
   await pageA.getByRole("checkbox", { name: "Select only-s1.txt" }).waitFor();
   await pageA.getByRole("checkbox", { name: "Select only-s1.txt" }).click();
-  await pageA.getByRole("button", { name: /1 selected/ }).click();
-  await pickChoice(pageA, "File action", /^Ignore files$/);
 
   await pageA.getByRole("tab", { name: "Settings" }).click();
   await pageA.getByLabel("Download URL", { exact: true }).fill(origin + "/s2.tar");
@@ -6019,7 +6017,7 @@ test("provider files reject stale source writes across concurrent sessions and r
 
   await pageA.getByRole("tab", { name: "Files" }).click();
   await pageA.getByRole("checkbox", { name: "Select only-s2.txt" }).waitFor();
-  assert.equal(await pageA.getByRole("button", { name: /selected/ }).count(), 0);
+  assert.equal(await pageA.getByRole("group", { name: "Selected files" }).count(), 0);
   assert.deepEqual((await apiB("GET", "/feed-providers/src-bind")).exclude, []);
 
   // 2. Concurrent second-session source switch (with identical path `common.txt`):
@@ -6044,9 +6042,6 @@ test("provider files reject stale source writes across concurrent sessions and r
   await pageA.goto(core.adminUrl + "/providers/src-race/files");
   await pageA.getByRole("checkbox", { name: "Select common.txt" }).waitFor();
   await pageA.getByRole("checkbox", { name: "Select common.txt" }).click();
-  await pageA.getByRole("button", { name: /1 selected/ }).click();
-  await pickChoice(pageA, "File action", /^Ignore files$/);
-  await pageA.getByRole("button", { name: "Apply selection", exact: true }).waitFor();
 
   const storedRace = (await apiB("GET", "/feed-providers/src-race/resolved")).stored;
   await apiB("PUT", "/feed-providers/src-race", {
@@ -6064,14 +6059,14 @@ test("provider files reject stale source writes across concurrent sessions and r
   const staleRespPromise = pageA.waitForResponse(
     (r) => r.request().method() === "POST" && pathnameOf(r.url()) === "/api/ui/v1/feed-providers/src-race/files/apply",
   );
-  await pageA.getByRole("button", { name: "Apply selection", exact: true }).click();
+  await pageA.getByRole("button", { name: "Ignore", exact: true }).click();
   const staleResp = await staleRespPromise;
   assert.equal(staleResp.status(), 409);
   assert.equal((await staleResp.json()).error.code, "source_changed");
 
   await pageA.getByText("Provider source changed", { exact: true }).waitFor();
   await pageA.getByRole("checkbox", { name: "Select only-s2.txt" }).waitFor();
-  assert.equal(await pageA.getByRole("button", { name: /selected/ }).count(), 0);
+  assert.equal(await pageA.getByRole("group", { name: "Selected files" }).count(), 0);
 
   const persistedAfterConflict = await apiB("GET", "/feed-providers/src-race");
   assert.deepEqual(persistedAfterConflict.exclude, []);
@@ -6079,12 +6074,10 @@ test("provider files reject stale source writes across concurrent sessions and r
 
   // Re-selecting on refreshed Source 2 succeeds and persists cleanly.
   await pageA.getByRole("checkbox", { name: "Select only-s2.txt" }).click();
-  await pageA.getByRole("button", { name: /1 selected/ }).click();
-  await pickChoice(pageA, "File action", /^Ignore files$/);
   const freshRespPromise = pageA.waitForResponse(
     (r) => r.request().method() === "POST" && pathnameOf(r.url()) === "/api/ui/v1/feed-providers/src-race/files/apply",
   );
-  await pageA.getByRole("button", { name: "Apply selection", exact: true }).click();
+  await pageA.getByRole("button", { name: "Ignore", exact: true }).click();
   assert.equal((await freshRespPromise).status(), 200);
   assert.deepEqual((await apiB("GET", "/feed-providers/src-race")).exclude, ["only-s2.txt"]);
 
@@ -6136,7 +6129,7 @@ test("provider files reject stale source writes across concurrent sessions and r
   await pageA.getByRole("checkbox", { name: "Select dir/vanish.txt" }).waitFor();
   await pageA.getByRole("checkbox", { name: "Select dir/keep.txt" }).click();
   await pageA.getByRole("checkbox", { name: "Select dir/vanish.txt" }).click();
-  await pageA.getByRole("button", { name: /2 selected/ }).click();
+  await pageA.getByRole("button", { name: "Add as feeds", exact: true }).click();
   await pickChoice(pageA, "Format for dir/keep.txt", "Adblock");
   await pickChoice(pageA, "Format for dir/vanish.txt", "Hosts");
 
@@ -6146,21 +6139,21 @@ test("provider files reject stale source writes across concurrent sessions and r
   const unknownRespPromise = pageA.waitForResponse(
     (r) => r.request().method() === "POST" && pathnameOf(r.url()) === "/api/ui/v1/feed-providers/ghost-bind/files/apply",
   );
-  await pageA.getByRole("button", { name: "Apply selection", exact: true }).click();
+  await pageA.getByRole("button", { name: "Add 2 feeds", exact: true }).click();
   const unknownResp = await unknownRespPromise;
   assert.equal(unknownResp.status(), 422);
   assert.equal((await unknownResp.json()).error.issues[0].code, "unknown_file");
 
   await pageA.getByText("Not in listing", { exact: true }).waitFor();
-  await pageA.getByRole("button", { name: "Remove dir/vanish.txt from selection" }).click();
+  await pageA.getByRole("button", { name: "Unselect dir/vanish.txt" }).click();
 
-  await pageA.getByRole("button", { name: /1 selected/ }).waitFor();
+  await pageA.getByText("1 selected", { exact: true }).waitFor();
   assert.match(await pageA.getByRole("combobox", { name: "Format for dir/keep.txt" }).innerText(), /Adblock/);
 
   const applyOkPromise = pageA.waitForResponse(
     (r) => r.request().method() === "POST" && pathnameOf(r.url()) === "/api/ui/v1/feed-providers/ghost-bind/files/apply",
   );
-  await pageA.getByRole("button", { name: "Apply selection", exact: true }).click();
+  await pageA.getByRole("button", { name: "Add 1 feed", exact: true }).click();
   assert.equal((await applyOkPromise).status(), 200);
 
   const feedsAfter = (await apiB("GET", "/feeds")).items.filter((f) => f.provider === "ghost-bind");

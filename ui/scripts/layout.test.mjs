@@ -4303,9 +4303,9 @@ test("provider Files keeps selections across pages and tabs after a failed save"
   await page.getByRole("tab", { name: "Settings" }).click();
   await page.getByRole("tab", { name: "Files" }).click();
   assert.ok(await last.isChecked());
-  const selected = page.getByRole("button", { name: /2 selected/ });
-  await selected.click();
-  await page.getByRole("button", { name: "Apply selection" }).click();
+  await page.getByText("2 selected").waitFor();
+  await page.getByRole("button", { name: "Add as feeds" }).click();
+  await page.getByRole("button", { name: "Add 2 feeds" }).click();
   await page.getByText(/Test save refused/).first().waitFor();
   assert.equal(attempts.length, 1);
   assert.deepEqual(attempts[0].add.map((item) => item.file), [files[0].file, files.at(-1).file]);
@@ -4907,10 +4907,13 @@ test("live record tables keep row 1 interactive and headers sticky across themes
       assert.equal(await firstFileBox.isChecked(), true, `${tag}: row-1 provider checkbox toggled by pointer`);
 
       const fileSearch = await page.getByRole("searchbox", { name: "Search files" }).boundingBox();
-      const selection = await page.getByRole("button", { name: "1 selected" }).boundingBox();
       const probe = await page.getByRole("button", { name: /Probe formats/ }).boundingBox();
-      assert.ok(fileSearch.width >= 150 && fileSearch.x + fileSearch.width < selection.x, `${tag}: search fits beside selection`);
+      assert.ok(fileSearch.width >= 150, `${tag}: search uses its own row`);
       assert.ok(fileSearch.y + fileSearch.height < probe.y, `${tag}: probe stays below file search`);
+      const actions = await page.getByRole("group", { name: "Selected files" }).boundingBox();
+      const pager = await page.getByRole("button", { name: "Next files page" }).boundingBox();
+      assert.ok(actions.y + actions.height <= pager.y, `${tag}: the actions stay in sight above the pager`);
+      assert.ok(pager.y + pager.height <= cfg.viewport.height, `${tag}: the pager stays in sight`);
 
       // 2. Feed records: row 1 unobstructed and interactive button clickable.
       await page.goto(liveURL + "/feeds/manual-block/records");

@@ -1221,8 +1221,8 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     tableRender.unmount();
   });
 
-  it("surfaces skipped provider files on Overview and Files while keeping inclusion pattern changes prospective", async () => {
-    const api = mockApi([
+  it("surfaces skipped provider files on Overview and Files", async () => {
+    mockApi([
       {
         method: "GET",
         path: "/feed-providers",
@@ -1365,14 +1365,6 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     fireEvent.click(screen.getByRole("button", { name: "Next skipped files page" }));
     expect(await screen.findByText("domains/over-install.txt")).toBeInTheDocument();
     expect(screen.getByText("Install limit")).toBeInTheDocument();
-
-    // Updating inclusion pattern remains prospective-only (sends only inclusion_pattern).
-    fireEvent.change(screen.getByLabelText("Inclusion pattern"), { target: { value: "lists/*.txt" } });
-    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
-    await waitFor(() => {
-      const apply = api.calls.find((c) => c.method === "POST" && c.path === "/feed-providers/gh-capped/files/apply");
-      expect(apply?.body).toEqual({ inclusion_pattern: "lists/*.txt" });
-    });
   });
 
   it("keeps live disabled provider Check now reachable by keyboard and touch without posting a check", async () => {

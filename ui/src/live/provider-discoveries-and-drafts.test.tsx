@@ -553,35 +553,32 @@ describe("Provider Files & Settings draft preservation and write guard (Checklis
     window.history.replaceState(null, "", "/providers/p1/files");
     render(<LiveApp queryClient={makeQueryClient({ retry: false })} />);
 
-    // 1. Nested path search, cross-page selection, manual format choice, and unsaved inclusion pattern draft.
+    // 1. Nested path search, cross-page selection, and manual format choice.
     const searchInput = await screen.findByRole("searchbox", { name: "Search files" });
     fireEvent.change(searchInput, { target: { value: "region/eu" } });
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select region/eu/ads/list.txt" }));
     fireEvent.click(screen.getByRole("button", { name: "Next files page" }));
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select region/eu/track/extra.txt" }));
-    fireEvent.click(screen.getByRole("button", { name: /2 selected/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Add as feeds" }));
     await choose("Format for region/eu/ads/list.txt", "Adblock");
-    fireEvent.change(screen.getByLabelText("Inclusion pattern"), { target: { value: "region/eu/**/*.txt" } });
 
     // 2. Switch Files -> Overview -> Files: ALL Files state survives intact!
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
     fireEvent.click(screen.getByRole("tab", { name: "Files" }));
     expect(await screen.findByRole("searchbox", { name: "Search files" })).toHaveValue("region/eu");
-    expect(screen.getByLabelText("Inclusion pattern")).toHaveValue("region/eu/**/*.txt");
-    expect(screen.getByRole("button", { name: /2 selected/ })).toBeVisible();
+    expect(screen.getByText("2 selected")).toBeVisible();
     expect(screen.getByRole("checkbox", { name: "Select region/eu/track/extra.txt" })).toBeChecked();
 
     // 3. Edit Settings (dirty) -> switch to Files -> Files writes are blocked with warning & Go to Settings.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     const nameInput = await screen.findByLabelText("Name");
     fireEvent.change(nameInput, { target: { value: "Renamed Nested Repo" } });
+    expect(screen.getByRole("button", { name: "Remove exclusion region/eu/skip.txt" })).toBeDisabled();
     fireEvent.click(screen.getByRole("tab", { name: "Files" }));
 
     expect(await screen.findByText("Unsaved provider settings")).toBeVisible();
     expect(screen.getByRole("button", { name: /Probe formats/ })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Apply selection" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Apply Changes" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Remove exclusion region/eu/skip.txt" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add 2 feeds" })).toBeDisabled();
     expect(api.calls.filter((c) => c.method === "POST" && c.path.includes("/files/"))).toHaveLength(0);
 
     // 4. Jump back to Settings -> failed save preserves draft and keeps Files blocked -> Cancel unblocks Files while keeping Files draft!
@@ -594,8 +591,7 @@ describe("Provider Files & Settings draft preservation and write guard (Checklis
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(screen.getByRole("tab", { name: "Files" }));
     expect(screen.queryByText("Unsaved provider settings")).toBeNull();
-    expect(screen.getByRole("button", { name: "Apply selection" })).toBeEnabled();
-    expect(screen.getByLabelText("Inclusion pattern")).toHaveValue("region/eu/**/*.txt");
+    expect(screen.getByRole("button", { name: "Add 2 feeds" })).toBeEnabled();
     expect(screen.getByRole("searchbox", { name: "Search files" })).toHaveValue("region/eu");
 
     // 5. Switching to a different provider (p2) while Files still has unsaved edits prompts to discard;
@@ -607,6 +603,6 @@ describe("Provider Files & Settings draft preservation and write guard (Checklis
     fireEvent.click(await screen.findByRole("tab", { name: "Files" }));
     expect(await screen.findByText("other/list.txt")).toBeVisible();
     expect(screen.getByRole("searchbox", { name: "Search files" })).toHaveValue("");
-    expect(screen.queryByRole("button", { name: /2 selected/ })).toBeNull();
+    expect(screen.queryByText("2 selected")).toBeNull();
   });
 });
