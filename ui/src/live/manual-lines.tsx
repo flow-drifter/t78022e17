@@ -12,6 +12,7 @@ import { escapeControl } from "@/lib/text";
 import { HeaderLink, Note, PanelAction, SavingFields, State, type PanelLauncher } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
+import { Loading } from "./loading";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
 import {
   useManualFileSession,
@@ -239,7 +240,7 @@ export function ManualFileEditorPanel({
       }}
       apply={handleSave}
     >
-      {(session.loadingOpen || session.fileQuery.isFetching) && !session.loaded && <p>Loading file…</p>}
+      {(session.loadingOpen || session.fileQuery.isFetching) && !session.loaded && <Loading layout="text">Loading file…</Loading>}
       {!session.loadingOpen && session.initialLoadError && (
         <Note
           severity="warning"
@@ -588,7 +589,7 @@ export function ManualLinesEditor({
   }
 
   if (!session.loaded && session.fileQuery.isFetching) {
-    return <p className="log-empty">Loading source lines…</p>;
+    return <Loading layout="list">Loading source lines…</Loading>;
   }
   if (session.initialLoadError) {
     return (

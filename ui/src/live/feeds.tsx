@@ -88,6 +88,7 @@ import {
 import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { CursorPagination } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { Loading } from "./loading";
 import { feedFormatLabel } from "./download-url";
 import {
   acceptOutcomeMessage,
@@ -821,16 +822,16 @@ function feedEmptyListMessage(params: {
   bundlesPending: boolean;
   bundlesError: unknown;
   bundlesLoaded: boolean;
-}): string {
+}): ReactNode {
   if ((params.showFilter === "held" || params.showFilter === "attention") && !params.statusesLoaded) {
-    if (params.statusesPending) return "Loading feed statuses…";
-    if (params.statusesError) return "Feed statuses could not be loaded. Retry above to filter by status.";
+    if (params.statusesPending) return <Loading layout="list">Loading feed statuses…</Loading>;
+    if (params.statusesError) return <p className="log-empty">Feed statuses could not be loaded. Retry above to filter by status.</p>;
   }
   if (params.showFilter === "unused" && !params.bundlesLoaded) {
-    if (params.bundlesPending) return "Loading bundle membership…";
-    if (params.bundlesError) return "Bundle membership could not be loaded. Retry above to filter unused feeds.";
+    if (params.bundlesPending) return <Loading layout="list">Loading bundle membership…</Loading>;
+    if (params.bundlesError) return <p className="log-empty">Bundle membership could not be loaded. Retry above to filter unused feeds.</p>;
   }
-  return "No feeds found.";
+  return <p className="log-empty">No feeds found.</p>;
 }
 
 export function LiveFeedsPage({
@@ -1076,10 +1077,8 @@ export function LiveFeedsPage({
             })}
           </tbody>
         </table>
-        {feedsQuery.isPending && <p className="log-empty">Loading feeds…</p>}
-        {!feedsQuery.isPending && !feedsQuery.error && visible.length === 0 && (
-          <p className="log-empty">{emptyMessage}</p>
-        )}
+        {feedsQuery.isPending && <Loading layout="list">Loading feeds…</Loading>}
+        {!feedsQuery.isPending && !feedsQuery.error && visible.length === 0 && emptyMessage}
       </div>
       <footer className="live-pager">
         <output>
@@ -1367,6 +1366,7 @@ function FeedOverviewTab({
   feed,
   status,
   statusError,
+  statusPending,
   onRetryStatus,
   go,
   onInspectRun,
@@ -1374,6 +1374,7 @@ function FeedOverviewTab({
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
   statusError: unknown;
+  statusPending: boolean;
   onRetryStatus: () => void;
   go: Go;
   onInspectRun: (runId: number) => void;
@@ -1404,6 +1405,7 @@ function FeedOverviewTab({
         <span> · {feedFormatLabel(feed.format)}</span>
       </Identity>
 
+      {statusPending && <Loading>Loading feed status…</Loading>}
       {statusError != null && (
         <Note
           severity="warning"
@@ -1945,7 +1947,7 @@ function FeedRecordsTab({
 
           <div className="grid-scroll" ref={grid}>
             <FeedEntryTable items={items} dnsReach={dnsReach} ipReach={ipReach} />
-            {entriesQuery.isPending && <p className="log-empty">Loading records…</p>}
+            {entriesQuery.isPending && <Loading layout="list">Loading records…</Loading>}
             {!entriesQuery.isPending && !entriesQuery.error && items.length === 0 && (
               <p className="log-empty">No matching records.</p>
             )}
@@ -1993,7 +1995,7 @@ export function LiveFeedInspector({
   const activeTrackedSave = trackedSave?.feedId === feedId ? trackedSave.save : null;
 
   function renderContent() {
-    if (feedsQuery.isPending) return <div className="tab-body"><p data-settings-loading="true">Loading feed…</p></div>;
+    if (feedsQuery.isPending) return <div className="tab-body"><Loading data-settings-loading="true">Loading feed…</Loading></div>;
     if (feedsQuery.isError && !feed) {
       return (
         <div className="tab-body">
@@ -2021,6 +2023,7 @@ export function LiveFeedInspector({
             feed={feed}
             status={statusQuery.data}
             statusError={statusQuery.error}
+            statusPending={statusQuery.isPending}
             onRetryStatus={() => void statusQuery.refetch()}
             go={go}
             onInspectRun={(runId) => {

@@ -9,6 +9,7 @@ import { escapeControl } from "@/lib/text";
 import { Note, Section, SettingsGroup, State } from "../../console/primitives";
 import { fmt } from "../../console/routes";
 import { relativeTime } from "../../console/time";
+import { Loading } from "./loading";
 import { RetryNote } from "./references";
 
 const HISTORY_WINDOW_MS = 24 * 60 * 60 * 1000;
@@ -222,7 +223,7 @@ export function ProviderCheckHistorySection({
           onRetry={() => void checksQuery.refetch()}
         />
       )}
-      {checksQuery.isPending && <p>Loading checks…</p>}
+      {checksQuery.isPending && <Loading>Loading checks…</Loading>}
       {!checksQuery.isPending && !checksQuery.error && firstItems.length === 0 && (
         <p className="muted">No checks recorded yet.</p>
       )}

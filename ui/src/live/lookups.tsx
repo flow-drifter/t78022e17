@@ -65,6 +65,7 @@ import {
 } from "../../console/primitives";
 import { fmt, lowerLabel, names, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import { Loading } from "./loading";
 import { isLookupProviderSync } from "./dns-groups";
 import { lookupDnsRuleIds } from "./finder-index";
 import {
@@ -841,7 +842,7 @@ function RecentVerdictsSection({
           retention are not included in background results.
         </small>
       </p>
-      {logsQuery.isPending && <p>Loading recent provider activity…</p>}
+      {logsQuery.isPending && <Loading>Loading recent provider activity…</Loading>}
       {logsQuery.error && (
         <Note severity="warning" title="Could not load recent queries">
           <p>{errorMessage(logsQuery.error)}</p>
@@ -1478,7 +1479,7 @@ function renderProviderHealthCell(
   statusPending: boolean,
 ): ReactNode {
   if (!summary) {
-    return statusPending ? "Checking…" : <State tone="gray">Unknown</State>;
+    return statusPending ? <Loading layout="text">Checking…</Loading> : <State tone="gray">Unknown</State>;
   }
   const metaParts = collectProviderHealthMeta(summary);
 
@@ -1519,7 +1520,7 @@ function renderProviderSelfTestCell(
   statusPending: boolean,
 ): ReactNode {
   if (!summary) {
-    return statusPending ? "…" : <State tone="gray">Unknown</State>;
+    return statusPending ? <Loading layout="text">Loading self-test status…</Loading> : <State tone="gray">Unknown</State>;
   }
   const result = asString(asRecord(summary.last_self_test).result);
   if (!result) return "Not run";
@@ -1529,8 +1530,8 @@ function renderProviderSelfTestCell(
 function renderProviderActivityCell(
   summary: LookupProviderStatusSummary | undefined,
   statusPending: boolean,
-): string {
-  if (!summary) return statusPending ? "…" : "—";
+): ReactNode {
+  if (!summary) return statusPending ? <Loading layout="text">Loading provider activity…</Loading> : "—";
   const parts: string[] = [];
   const totalCalls = summary.calls + summary.edge_calls;
   if (totalCalls > 0) parts.push(`${fmt(totalCalls)} calls`);
@@ -1663,7 +1664,7 @@ export function LiveLookupsPage({
             })}
           </tbody>
         </table>
-        {providersQuery.isPending && <p className="log-empty">Loading lookup providers…</p>}
+        {providersQuery.isPending && <Loading layout="list">Loading lookup providers…</Loading>}
         {!providersQuery.isPending && !providersQuery.error && visible.length === 0 && (
           <p className="log-empty">
             {providers.length > 0 ? "No matching lookup providers." : "No lookup providers configured."}
@@ -1801,7 +1802,7 @@ export function LiveLookupInspector({
     if (providersQuery.isPending) {
       return (
         <div className="tab-body">
-          <p data-settings-loading="true">Loading lookup provider…</p>
+          <Loading data-settings-loading="true">Loading lookup provider…</Loading>
         </div>
       );
     }
@@ -1837,6 +1838,7 @@ export function LiveLookupInspector({
             </>
           )}
         </Identity>
+        {statusQuery.isPending && <Loading>Loading provider status…</Loading>}
         {statusQuery.error && (
           <Note
             severity="warning"
@@ -1943,7 +1945,7 @@ export function LiveLookupInspector({
         />
       );
     } else {
-      settings = <p data-settings-loading="true">Loading provider settings…</p>;
+      settings = <Loading layout="fields" data-settings-loading="true">Loading provider settings…</Loading>;
     }
 
     return (

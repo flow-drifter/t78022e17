@@ -11,6 +11,7 @@ import { escapeControl } from "@/lib/text";
 import { Choice, Note, Section, State } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { relativeTime } from "../../console/time";
+import { Loading } from "./loading";
 import { bundleAcceptsFormat } from "./download-url";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
@@ -218,7 +219,7 @@ export function ProviderDiscoveryReviewSection({
           <p>{errorMessage(error)}</p>
         </Note>
       ) : null}
-      {loading && <p>Loading discovered feeds…</p>}
+      {loading && <Loading>Loading discovered feeds…</Loading>}
       {!loading && !error && pending.length === 0 && (
         <p className="muted">No discovered feeds are awaiting review.</p>
       )}

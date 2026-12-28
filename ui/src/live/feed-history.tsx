@@ -27,6 +27,7 @@ import { Action, Choice, FactList, HeaderLink, Note, Section, State, type FactRo
 import { fmt, type Go } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
@@ -630,7 +631,7 @@ export function DailySummariesSection({ feedId }: Readonly<{ feedId: string }>) 
       <p className="under">
         Daily summaries stay on long-term retention after short-term run details expire.
       </p>
-      {summariesQuery.isPending && <p>Loading daily summaries…</p>}
+      {summariesQuery.isPending && <Loading>Loading daily summaries…</Loading>}
       {summariesQuery.error && <Note severity="warning">{errorMessage(summariesQuery.error)}</Note>}
       {!summariesQuery.isPending && sorted.length === 0 && (
         <p className="muted">No daily summaries recorded in this window yet.</p>
@@ -720,7 +721,7 @@ function FeedRunDetailPanel({
   if (detailQuery.isPending) {
     return (
       <div className="run-detail">
-        <p>Loading run #{runId} details…</p>
+        <Loading>Loading run #{runId} details…</Loading>
       </div>
     );
   }
@@ -812,7 +813,7 @@ export function FeedHistoryTab({
   return (
     <>
       <Section title="Update history">
-        {runsQuery.isPending && <p>Loading update history…</p>}
+        {runsQuery.isPending && <Loading>Loading update history…</Loading>}
         {runsQuery.error && (
           <Note severity="warning" title="Could not load update history">
             <p>{errorMessage(runsQuery.error)}</p>

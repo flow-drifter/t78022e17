@@ -36,6 +36,7 @@ import {
   lookupGroupUnavailableReason,
   proxyReachabilityProblem,
 } from "./dns-groups";
+import { Loading } from "./loading";
 import { asRecord, asString, generateRuleUuidHex, omitKey } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
 import { isSelectableSecret, secretDisplayName } from "./references";
@@ -2488,7 +2489,7 @@ function LookupPolicySections({
       <Section title="Scope">
         {defaultsLoading && (
           <Note title="Loading inherited defaults">
-            <p>Resolving default scope and settings from Core…</p>
+            <Loading layout="text">Resolving default scope and settings from Core…</Loading>
           </Note>
         )}
         {defaultsError && (

@@ -28,6 +28,7 @@ import {
 } from "../../console/primitives";
 import { CREATE_ID, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime } from "../../console/time";
+import { Loading } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
 import { describeQueueActivity, type QueueActivitySummary } from "./queue-activity";
@@ -217,7 +218,7 @@ export function LiveQueuesPage({
             })}
           </tbody>
         </table>
-        {queuesQuery.isPending && <p className="log-empty">Loading SQS queues…</p>}
+        {queuesQuery.isPending && <Loading layout="list">Loading SQS queues…</Loading>}
         {!queuesQuery.isPending && !queuesQuery.error && queues.length === 0 && (
           <p className="log-empty">
             {needle ? "No SQS queues match this filter." : "No SQS queues configured."}
@@ -358,7 +359,7 @@ function DependencyReadNotice({
   onRetry: () => void;
 }>) {
   if (state === "ready") return null;
-  if (state === "loading") return <p className="muted">Loading {noun}…</p>;
+  if (state === "loading") return <Loading layout="text">Loading {noun}…</Loading>;
   const title = state === "error" ? `Could not load ${noun}` : `Could not refresh ${noun}`;
   const detail =
     state === "error"
@@ -836,7 +837,7 @@ function QueueActivitySection({
             <p>{errorMessage(error)}</p>
           </Note>
         ) : (
-          <p>Loading queue status…</p>
+          <Loading>Loading queue status…</Loading>
         ))}
       {status && (
         <>
@@ -929,7 +930,7 @@ function QueueSubscribersSection({
 
   let body: ReactNode;
   if (!status && statusPending) {
-    body = <p className="muted">Loading subscribers…</p>;
+    body = <Loading>Loading subscribers…</Loading>;
   } else if (!status && statusError) {
     body = <p className="muted">Subscribers unavailable until queue status loads.</p>;
   } else if (subscriberIds.length === 0) {
@@ -1050,7 +1051,7 @@ export function LiveQueueInspector({
   }
 
   function renderBody() {
-    if (queuesQuery.isPending && !queue) return <p>Loading SQS queue…</p>;
+    if (queuesQuery.isPending && !queue) return <Loading>Loading SQS queue…</Loading>;
     if (queuesQuery.isError && !queue) {
       return (
         <Note severity="critical" title="Could not load SQS queue">
