@@ -61,7 +61,7 @@ class Box:
         self.online = os.cpu_count()
         self.cpus = min(a.cpus or self.online, self.online)
         self.memory = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
-        self.machines, self.ram = [], 0.0
+        self.machines, self.ram, self.stopped = [], 0.0, False
         self.undo_file = self.dir / "undo.json"
 
     # --- the machine ---
@@ -171,10 +171,8 @@ class Box:
                 *([f"--slice={slice_}"] if slice_ else []), "--property=LimitNOFILE=65536:1048576", "--property=TasksMax=infinity", "/bin/bash"]
 
     def inside(self, machine, user, script, check=True):
-        r = subprocess.run([*self.command(machine, user), "-euo", "pipefail", "-c", script], text=True, stdout=subprocess.PIPE,
-                           stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, check=False)
-        if r.stdout.strip() and machine == "main":
-            print(r.stdout.rstrip(), flush=True)
+        r = subprocess.run([*self.command(machine, user), "-euo", "pipefail", "-c", script], text=True, stdin=subprocess.DEVNULL,
+                           stderr=subprocess.STDOUT, check=False)
         if check and r.returncode:
             raise SystemExit(f"failed in the container ({r.returncode}): {script[:200]}")
         return r
@@ -238,13 +236,13 @@ class Box:
         self.boot("main")
         sh("chown", "1000:1000", self.work)
         if not self.a.no_bench:
-            once("bench images", lambda: self.inside("main", "root", "/box/prepare.sh bench"))
+            once("bench images", lambda: self.inside("main", "root", "bash /box/prepare.sh bench"))
         if full:
             self.binfmt()
-            once(f"source {SOURCE[:12]}", lambda: self.inside("main", "build", f"rm -rf /work/ci /work/ui /work/pkg; /box/prepare.sh checkout {SOURCE}"))
-            once("toolchains and tools", lambda: self.inside("main", "build", "/box/prepare.sh tools"))
+            once(f"source {SOURCE[:12]}", lambda: self.inside("main", "build", f"rm -rf /work/ci /work/ui /work/pkg; bash /box/prepare.sh checkout {SOURCE}"))
+            once("toolchains and tools", lambda: self.inside("main", "build", "bash /box/prepare.sh tools"))
             once(f"downloads {SOURCE[:12]}", lambda: self.inside(
-                "main", "build", "export PATH=$(paste -sd: /work/path.txt):$PATH; /box/prepare.sh sources"))
+                "main", "build", "export PATH=$(paste -sd: /work/path.txt):$PATH; bash /box/prepare.sh sources"))
             say("Clearing what an earlier build left ...")  # each run is a cold one
             self.inside("main", "root", "rm -rf /work/t /work/edges /work/out /work/keys /work/suricata/zig /work/suricata/build-* /home/build/.cache/zig "
                         "/home/build/.cache/cargo-zigbuild; docker builder prune -af >/dev/null; docker image rm -f picket-provider-run:ci >/dev/null 2>&1 || true\n"
@@ -319,6 +317,17 @@ class Box:
         running, over, launched = {}, {}, 0.0
         start = time.time()
         while len(over) < len(todo):
+            if self.stopped:
+                say("Stopped: writing what there is.")
+                for n in todo:
+                    if n.id in running:
+                        box = running[n.id][1]
+                        box.update(end=time.time(), result="stopped")
+                        over[n.id] = box
+                        self.finish(n, box, over, [], sampler)
+                    elif n.id not in over:
+                        over[n.id] = {"result": "not run", "why": "the run was stopped"}
+                break
             for name, (thread, box) in list(running.items()):
                 if not thread.is_alive():
                     del running[name]
@@ -381,7 +390,8 @@ class Box:
                 f.write(f"{time.time() - box['start']:.1f} {line}")
             code = p.wait()
             timer.cancel()
-        box.update(end=time.time(), result="passed" if code == 0 else "failed", code=code)
+        if "end" not in box:
+            box.update(end=time.time(), result="passed" if code == 0 else "failed", code=code)
 
     def finish(self, s, box, over, todo, sampler):
         c = cgroup(sampler.steps.pop(s.id))
@@ -456,7 +466,7 @@ def run(box, a):
     if not a.no_bench:
         say("Bench ...")
         sh("sync")
-        r = box.inside("main", "root", "mkdir -p /work/bench; nice -n -20 /box/bench.sh run /work/bench", check=False)
+        r = box.inside("main", "root", "rm -rf /work/bench; mkdir -p /work/bench; nice -n -20 bash /box/bench.sh run /work/bench", check=False)
         if r.returncode == 0:
             state["bench"] = json.loads((box.work / "bench/scores.json").read_text())
         shutil.copytree(box.work / "bench", results / "bench", ignore=shutil.ignore_patterns("fio.dat"))
@@ -473,6 +483,7 @@ def run(box, a):
         sampler.start()
         time.sleep(3)
         say("The clock runs: build and tests ...")
+        signal.signal(signal.SIGTERM, lambda *_: setattr(box, "stopped", True))
         seconds, todo, over = box.build(results, sampler)
         t = time.time()
         sh("sync")
@@ -497,7 +508,7 @@ def run(box, a):
     sh("tar", "-C", results.parent, "-czf", f"{results}.tar.gz", results.name)
     print("\n" + text)
     say(f"The results are in {results} and, as one file, {results}.tar.gz")
-    return 0
+    return 1 if box.stopped else 0
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@
 #   . bench.sh images      only names the images
 #
 # CPU: stress-ng div16 with one and with all CPUs (their "SCore"), and PassMark's CPU suite.
-# RAM: lmbench bw_mem with all CPUs, and their membench for the latency.
+# RAM: lmbench bw_mem, reading 256 MB with each CPU at once, and their membench for the latency in 128 MB.
 # Disk: fio with the settings of their storage image (libaio, direct, 2 s of ramp), on a file instead of a raw
 # disk and for a shorter time, and one test of theirs that isn't: a 4 KiB write with fdatasync each time.
 cores=ghcr.io/sparecores
@@ -52,10 +52,9 @@ disk write_4k_fdatasync 4k 1 5 --rw=randwrite --fdatasync=1
 rm -f "$file"
 
 part "RAM"
-for what in rd wr; do
-	"${box[@]}" --entrypoint nice "$lmbench" -n -20 bw_mem -P "$n" 256M $what 2>&1 | sed "s/^/$what /"
-done > bw_mem.txt
-"${box[@]}" "$membench" -H -o latency -s 1048576 -r 1 > membench.txt 2>&1 || true
+# From a shell: as the container's first process it prints nothing.
+"${box[@]}" --entrypoint sh "$lmbench" -c "nice -n -20 bw_mem -P $n 256M rd 2>&1; true" | sed "s/^/rd /" > bw_mem.txt
+"${box[@]}" "$membench" -H -o latency -s 131072 -r 1 > membench.txt 2>&1 || true
 
 part "CPU: stress-ng"
 for c in 1 "$n"; do
@@ -83,7 +82,7 @@ for line in (out / "bw_mem.txt").read_text().splitlines():
 for line in (out / "membench.txt").read_text().splitlines():
     f = line.split(",")
     if len(f) > 3 and f[1] == "latency":
-        scores["membench_latency_1g_ns"] = float(f[3])
+        scores["membench_latency_128m_ns"] = float(f[3])
 for path in sorted(out.glob("fio-*.json")):
     text = path.read_text()
     job = json.loads(text[text.index("{"):])["jobs"][0]

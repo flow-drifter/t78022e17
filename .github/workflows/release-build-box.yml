@@ -1,0 +1,65 @@
+name: release-build-box
+# Throwaway, never merged: a complete release build with its tests on one runner, measured
+# (tools/release-build-box). It starts only when the file that names the runner changes on this branch.
+on:
+  push:
+    branches: [bench/release-build-box]
+    paths: [tools/release-build-box/runner.env]
+permissions:
+  contents: read
+concurrency:
+  group: release-build-box
+  cancel-in-progress: false
+jobs:
+  choose:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      runner: ${{ steps.runner.outputs.runner }}
+      arguments: ${{ steps.runner.outputs.arguments }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - id: runner
+        run: grep -E '^(runner|arguments)=[A-Za-z0-9 ._,-]*$' tools/release-build-box/runner.env >> "$GITHUB_OUTPUT"
+  build:
+    needs: choose
+    runs-on: ${{ needs.choose.outputs.runner }}
+    timeout-minutes: 358
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Make room, and leave the machine to the build
+        run: |
+          df -h / /mnt || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/share/swift /usr/local/share/boost /usr/local/julia* /opt/az /opt/google /opt/microsoft
+          sudo systemctl stop docker docker.socket containerd || true
+          sudo rm -rf /var/lib/docker /var/lib/containerd
+          df -h / /mnt || true
+          free -g
+          nproc
+      - name: Bench, build and tests
+        env:
+          ARGUMENTS: ${{ needs.choose.outputs.arguments }}
+        # Before the job's limit, so that the results so far are kept.
+        run: |
+          read -ra arguments <<< "$ARGUMENTS"
+          status=0
+          sudo PICKET_BOX_DISK=60 timeout --signal=INT 338m bash tools/release-build-box/run.sh "${arguments[@]}" || status=$?
+          sudo systemctl stop picket-build-box || true
+          exit $status
+      - name: The results
+        if: always()
+        run: |
+          cat /var/lib/picket-build-box/results/*/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+          sudo chmod -R a+rX /var/lib/picket-build-box/results || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: release-build-box-${{ needs.choose.outputs.runner }}
+          path: |
+            /var/lib/picket-build-box/results/*.tar.gz
+            /var/lib/picket-build-box/log
+          retention-days: 14
