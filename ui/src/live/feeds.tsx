@@ -116,7 +116,7 @@ import {
 } from "./provider-presets";
 import { PageReadNote, ReadErrorNote } from "./read-note";
 import { LiveStartTrial } from "./trials";
-import { RecordRow, RecordTable } from "./record-table";
+import { RecordEntry, RecordTable } from "./record-table";
 import { mapWriteError } from "./write-feedback";
 
 const ENTRIES_PAGE_LIMIT = 50;
@@ -1451,7 +1451,7 @@ function FeedEntryDetails({ entry, reach, edit }: Readonly<{ entry: EntryView; r
   else if (entry.dropped_at) rows.push({ label: "Retention", value: "Kept indefinitely" });
 
   return (
-    <div className="feed-entry-details">
+    <>
       <FactList rows={rows} />
       <div className="line-tools">
         {edit && entry.source === "manual" && !entry.dropped_at && !entry.disabled && (
@@ -1461,7 +1461,7 @@ function FeedEntryDetails({ entry, reach, edit }: Readonly<{ entry: EntryView; r
         )}
         {allowName && <LivePermanentRule action="allow" name={allowName} blockingReach={reach} />}
       </div>
-    </div>
+    </>
   );
 }
 
@@ -1479,14 +1479,16 @@ function FeedEntryTable({
         const open = expanded === key;
         const effect = entry.disabled ? "disabled" : escapeControl(entry.effect);
         return (
-          <RecordRow key={key}>
-            <button type="button" className="feed-entry" aria-expanded={open} onClick={() => setExpanded(open ? null : key)}>
-              <code>{escapeControl(entry.raw)}</code>
-              <small className={feedEffectTone(entry)}>{effect}</small>
-              <ChevronDown size={15} aria-hidden />
-            </button>
-            {open && <FeedEntryDetails entry={entry} reach={entry.rule_type === "ip" ? ipReach : dnsReach} edit={edit} />}
-          </RecordRow>
+          <RecordEntry
+            key={key}
+            text={escapeControl(entry.raw)}
+            status={effect}
+            tone={feedEffectTone(entry)}
+            open={open}
+            onToggle={() => setExpanded(open ? null : key)}
+          >
+            <FeedEntryDetails entry={entry} reach={entry.rule_type === "ip" ? ipReach : dnsReach} edit={edit} />
+          </RecordEntry>
         );
       })}
     </RecordTable>

@@ -399,7 +399,7 @@ describe("Safety checks inheritance, overrides, unavailable reads, and sibling s
       },
     ]);
 
-    const { unmount } = renderLive("/bundles/block-1");
+    const { unmount } = renderLive("/bundles/block-1/safety");
     const bundleSafetyLink = await screen.findByRole("link", { name: /Safety settings/i });
     expect(bundleSafetyLink.getAttribute("href")).toBe("/settings/safety");
     fireEvent.click(bundleSafetyLink);

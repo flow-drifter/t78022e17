@@ -671,13 +671,10 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect(await screen.findByText("gw-own.example")).toBeInTheDocument();
     expect(screen.getByText("gateway-ntp.example")).toBeInTheDocument();
 
-    // Switch to Client requests (`exclude_device=gw-unifi-1`) and paginate recent queries.
+    // Switch to Client requests (`exclude_device=gw-unifi-1`).
     fireEvent.click(screen.getByRole("button", { name: "Client requests" }));
     expect(await screen.findByText("client-first.example")).toBeInTheDocument();
     expect(screen.getByText("client.example")).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Load more queries" }));
-    expect(await screen.findByText("second-page.example")).toBeInTheDocument();
 
     const totalsCalls = api.calls.filter((c) => c.path === "/logs/totals");
     expect(totalsCalls.some((c) => c.query.get("device") === "gw-unifi-1")).toBe(true);

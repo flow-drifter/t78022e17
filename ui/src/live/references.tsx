@@ -3,11 +3,13 @@ import { AlertTriangle } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { reloadAfterConflict, useReferences } from "@/api/queries/core";
 import type { Alert, ProxyDef, RefEntityKind, RefItem, References, SecretView, TrustStoreDef } from "@/api/types";
+import { alertKindLabel } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { icons } from "../../console/icons";
 import { Action, AlertIcon, LinkRow, Note, Section, State, UnavailableAction } from "../../console/primitives";
 import type { Go, Page } from "../../console/routes";
 import { useListPage } from "../../console/table";
+import { relativeTime } from "../../console/time";
 import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
 
@@ -227,8 +229,14 @@ export function ResourceAlertsSection({
             go={go}
             page="alerts"
             id={String(alert.id)}
-            label={escapeControl(alert.title)}
-            meta={escapeControl(alert.kind)}
+            label={
+              <span className="related-name">
+                {escapeControl(alert.title)}
+                <small>
+                  {alertKindLabel(alert.kind)} · {relativeTime(alert.last_seen)}
+                </small>
+              </span>
+            }
             icon={<AlertIcon severity={severity} state={alert.state} size={16} />}
           />
         );

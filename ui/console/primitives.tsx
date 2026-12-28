@@ -45,6 +45,7 @@ import {
   FileSearch,
   Search,
   RotateCcwClock,
+  ShieldAlert,
   Settings,
   Network,
 } from "lucide-react";
@@ -513,6 +514,7 @@ const panelIcons = {
   Timeline: ChartGantt,
   "Recorded evidence": FileSearch,
   History: RotateCcwClock,
+  Safety: ShieldAlert,
   Activity: ChartColumn,
   Performance: Gauge,
   Records: List,

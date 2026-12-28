@@ -84,7 +84,7 @@ import { availableFeedRuleTypes, effectiveMemberRuleTypes } from "./permanent-ru
 import { useLiveSession } from "./provider";
 import { PageReadNote, ReadErrorNote } from "./read-note";
 import { EntityConflictBanner, LiveDeleteSection } from "./references";
-import { LiveBundleSafetySection } from "./safety";
+import { BundleAlerts, BundleSafetySummary, BundleSafetyTab } from "./bundle-safety";
 import { LiveBundleTrialCard } from "./trials";
 import { mapWriteError } from "./write-feedback";
 
@@ -1566,7 +1566,8 @@ function BundleOverviewTab({
         </Section>
       )}
 
-      <LiveBundleSafetySection bundle={bundle} detail={detail} go={go} />
+      <BundleSafetySummary bundleId={bundle.id} detail={detail} go={go} />
+      <BundleAlerts bundleId={bundle.id} go={go} />
     </>
   );
 }
@@ -1640,6 +1641,9 @@ export function LiveBundleInspector({
           />
         ),
       },
+      ...(bundle.purpose === "ids"
+        ? []
+        : [{ label: "Safety" as const, content: <BundleSafetyTab bundleId={bundle.id} detail={detail} go={go} /> }]),
       {
         label: "History",
         content: <BundleVersionsPanel bundleId={bundle.id} purpose={bundle.purpose} status={detail ?? status} />,

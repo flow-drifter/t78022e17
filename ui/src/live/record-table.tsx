@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { ChevronDown } from "lucide-react";
 
 export function RecordTable({
   label,
@@ -37,5 +38,39 @@ export function RecordRow({
         <div className="record-content">{children}</div>
       </td>
     </tr>
+  );
+}
+
+/** A record that opens to show its details. */
+export function RecordEntry({
+  text,
+  detail,
+  status,
+  tone,
+  open,
+  onToggle,
+  children,
+}: Readonly<{
+  text: string;
+  /** Where it comes from, below the text. */
+  detail?: ReactNode;
+  status: string;
+  tone: string;
+  open: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}>) {
+  return (
+    <RecordRow>
+      <button type="button" className="feed-entry" aria-expanded={open} onClick={onToggle}>
+        <span>
+          <code>{text}</code>
+          {detail && <span className="under">{detail}</span>}
+        </span>
+        <small className={tone}>{status}</small>
+        <ChevronDown size={15} aria-hidden />
+      </button>
+      {open && <div className="feed-entry-details">{children}</div>}
+    </RecordRow>
   );
 }

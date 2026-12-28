@@ -4948,14 +4948,13 @@ test("live record tables keep row 1 interactive and headers sticky across themes
       await page.getByRole("textbox", { name: "Line 1 text" }).waitFor();
       await press(page.getByRole("button", { name: "Cancel edit" }));
 
-      // 4. Safety findings: the rule takes a line of its own. Headers stay available to screen readers.
-      await page.goto(liveURL + "/bundles/core-block");
+      // 4. Safety findings are the same kind of list, and open in place.
+      await page.goto(liveURL + "/bundles/core-block/safety");
       const findings = page.getByRole("table", { name: "Safety findings" });
       await findings.locator("tbody tr").first().waitFor();
-      assert.deepEqual(await findings.getByRole("columnheader").allInnerTexts(), ["Name and rule", "Source", "Match"]);
-      const [rule, source, match] = await findings.locator("tbody tr").first().locator("td").evaluateAll((cells) =>
-        cells.map((el) => el.getBoundingClientRect().toJSON()));
-      assert.ok(source.top >= rule.bottom && source.top === match.top && source.right <= match.left, `${tag} Safety findings`);
+      const entry = findings.getByRole("button").first();
+      await press(entry);
+      assert.equal(await entry.getAttribute("aria-expanded"), "true");
       const firstFindingLink = findings.locator("tbody tr").first().getByRole("link").first();
       await press(firstFindingLink);
       await page.waitForURL(liveURL + "/feeds/manual-block/records");

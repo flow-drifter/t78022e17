@@ -777,7 +777,7 @@ describe("scoped Queries links from Overview, Client, and Profile DNS activity (
     const c1Inspector = await screen.findByRole("complementary", { name: "Details" });
     const c1Dns = (await within(c1Inspector).findByRole("heading", { name: "DNS activity" })).closest("section")!;
     fireEvent.click(await within(c1Dns).findByRole("button", { name: /Blocked/i }));
-    const c1Link = within(c1Dns).getByRole("link", { name: /View in Queries/i });
+    const c1Link = within(c1Inspector).getByRole("link", { name: /View in Queries/i });
     const c1Params = new URL(c1Link.getAttribute("href") ?? "", window.location.origin).searchParams;
     expect(c1Params.get("edge")).toBe("e-home");
     expect(c1Params.get("device")).toBe("dev-tv");
@@ -811,7 +811,7 @@ describe("scoped Queries links from Overview, Client, and Profile DNS activity (
     const c2Dns = (await within(c2Inspector).findByRole("heading", { name: "DNS activity" })).closest("section")!;
     fireEvent.click(await within(c2Dns).findByRole("button", { name: /Refused/i }));
     fireEvent.click(within(c2Dns).getByRole("button", { name: /Failed/i }));
-    const c2Link = within(c2Dns).getByRole("link", { name: /View in Queries/i });
+    const c2Link = within(c2Inspector).getByRole("link", { name: /View in Queries/i });
     const c2Params = new URL(c2Link.getAttribute("href") ?? "", window.location.origin).searchParams;
     expect(c2Params.get("edge")).toBe("e-office");
     expect(c2Params.get("device")).toBeNull();
