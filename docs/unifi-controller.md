@@ -285,6 +285,10 @@ updates. Unsupported or forbidden timelines, unrecognised replies and
 partial results leave explicit gaps. A working inventory alone cannot
 prove that a device was on a particular port at query time.
 
+The client event list may take five seconds in all. If a read of more than a
+day, such as a site's first, takes longer, the edge keeps the pages it has and
+marks the older part as a gap. A shorter one is tried again as a whole.
+
 On restart and on the first complete read at least an hour after the last
 full snapshot, the edge sends Core the full list of connected devices.
 Between these snapshots it sends changes. This rechecks departures that a

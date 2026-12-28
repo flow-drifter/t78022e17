@@ -19,8 +19,8 @@
 //!   last timeline window that wasn't), and only that. The cursor moves, once core acknowledges the batch, to the end the timeline reached
 //!   or reported as a gap; it stays where it was while either list fails for a moment, so the
 //!   next read covers the interval again.
-//! - **Gaps** are explicit: past [`MAX_HISTORY_PAGES`] pages the older part is `truncated`, a
-//!   controller without the event list makes the interval `unsupported` (`forbidden` when it
+//! - **Gaps** are explicit: past [`MAX_HISTORY_PAGES`] pages, or past those a read of more than
+//!   a day got in its time, the older part is `truncated`, a controller without the event list makes the interval `unsupported` (`forbidden` when it
 //!   refuses it), one without a readable
 //!   timeline `ports_unsupported`, `ports_forbidden` or `ports_unrecognised`, and an edge away
 //!   for longer than the backfill leaves `backfill_bound`.
@@ -37,6 +37,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::Deserialize;
+use tokio::time::{Instant, timeout_at};
 
 use picket_api::unifi::{
     CLOCK_TOLERANCE_MS, ControllerError, HISTORY_PAGE, MAX_HISTORY_PAGES, MAX_TOPOLOGY_EVENTS, SiteInventory,
@@ -108,6 +109,10 @@ fn history_event(w: &LogEntry, kind: TopologyKind, now_ms: i64) -> Option<Topolo
     })
 }
 
+/// What a history read may cover and still be tried again as a whole when it was too slow. While it fails,
+/// each covers more, so none fails for ever.
+const LONG_READ_MS: i64 = 24 * 3_600_000;
+
 /// What one site's history read found.
 #[derive(Debug, Default)]
 pub struct History {
@@ -121,13 +126,45 @@ pub struct History {
     pub supported: bool,
 }
 
-/// Reads `site`'s history from `since_ms` to `now_ms`, page by page (module docs). `Err`: the
-/// read failed; nothing it read is used.
+impl History {
+    /// Sets what a read whose oldest event is at `oldest` covered, and its gaps: all of it when it `reached`
+    /// the end of the list.
+    fn cover(&mut self, now_ms: i64, oldest: i64, reached: bool, malformed: bool) {
+        if malformed {
+            self.gaps.push(TopologyGap {
+                from_ms: self.since_ms,
+                to_ms: now_ms,
+                reason: "truncated".into(),
+            });
+        } else if reached {
+            self.covered = Some((self.since_ms, now_ms));
+        } else {
+            // More than the pages read hold: the next one may hold more events sharing `oldest`, so drop
+            // events at `cut` and claim coverage strictly after `cut`.
+            let cut = oldest.max(self.since_ms);
+            self.events.retain(|e| e.at_ms > cut);
+            self.covered = cut
+                .checked_add(1)
+                .filter(|&from| from <= now_ms)
+                .map(|from| (from, now_ms));
+            self.gaps.push(TopologyGap {
+                from_ms: self.since_ms,
+                to_ms: cut,
+                reason: "truncated".into(),
+            });
+        }
+    }
+}
+
+/// Reads `site`'s history from `since_ms` to `now_ms`, page by page (module docs), until `deadline`.
+/// `Err`: the read failed; nothing it read is used. When only the time ran out, a read of more than
+/// [`LONG_READ_MS`] keeps the pages that came: it might never get all of them.
 pub async fn read_history(
     client: &ControllerClient,
     site: &str,
     since_ms: i64,
     now_ms: i64,
+    deadline: Instant,
 ) -> Result<History, ControllerError> {
     let path = picket_unifi::api::system_log_path(site);
     let mut seen = BTreeSet::new();
@@ -143,9 +180,18 @@ pub async fn read_history(
         // This POST queries a bounded interval. It never changes the controller.
         let body = serde_json::json!({"timestampFrom":since_ms, "timestampTo":now_ms,
             "pageNumber":page, "pageSize":HISTORY_PAGE});
-        let reply = client
-            .call(http::Method::POST, &path, Some(&body), MAX_LIST_BYTES)
-            .await?;
+        let call = client.call(http::Method::POST, &path, Some(&body), MAX_LIST_BYTES);
+        let Ok(reply) = timeout_at(deadline, call).await else {
+            tracing::info!(pages = page, "UniFi's client event list took too long to read");
+            if page > 0 && now_ms - since_ms > LONG_READ_MS {
+                break;
+            }
+            return Err(ControllerError::new(
+                code::TIMEOUT,
+                "reading the event list timed out",
+            ));
+        };
+        let reply = reply?;
         let list = match super::client::decode::<LogPage>(&path, &reply) {
             Ok(l) => l.data,
             Err(e) => {
@@ -195,29 +241,7 @@ pub async fn read_history(
             break;
         }
     }
-    if malformed {
-        out.gaps.push(TopologyGap {
-            from_ms: since_ms,
-            to_ms: now_ms,
-            reason: "truncated".into(),
-        });
-    } else if reached {
-        out.covered = Some((since_ms, now_ms));
-    } else {
-        // More than the pages hold: page `MAX_HISTORY_PAGES` may hold more events sharing
-        // `oldest`, so drop events at `cut` and claim coverage strictly after `cut`.
-        let cut = oldest.max(since_ms);
-        out.events.retain(|e| e.at_ms > cut);
-        out.covered = cut
-            .checked_add(1)
-            .filter(|&from| from <= now_ms)
-            .map(|from| (from, now_ms));
-        out.gaps.push(TopologyGap {
-            from_ms: since_ms,
-            to_ms: cut,
-            reason: "truncated".into(),
-        });
-    }
+    out.cover(now_ms, oldest, reached, malformed);
     Ok(out)
 }
 
@@ -1071,7 +1095,8 @@ mod tests {
             ..Default::default()
         };
         let client = ControllerClient::new(&cfg, KEY).unwrap();
-        let h = read_history(&client, "default", 1000, 3000).await.unwrap();
+        let later = Instant::now() + std::time::Duration::from_secs(60);
+        let h = read_history(&client, "default", 1000, 3000, later).await.unwrap();
         assert!(h.events.iter().all(|e| e.at_ms > 2000));
         assert_eq!(h.events.len(), 5);
         assert_eq!(h.covered, Some((2001, 3000)));
