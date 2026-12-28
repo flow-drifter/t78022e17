@@ -1233,7 +1233,10 @@ impl State {
             (_, "wan-slas", _) => site.sla(method, id, &new_id, &body),
             ("POST", "system-log", Some("all")) => site.events(&body),
             ("GET", "ports", Some("history/timeline")) => site.timeline(query),
-            ("GET", "models", None) => site.models.as_ref().map_or_else(|| status(404), |m| ok(json!(m))),
+            ("GET", "models", None) => site
+                .models
+                .as_ref()
+                .map_or_else(|| status(404), |m| ok(json!({"model_list": m}))),
             ("GET", "device-tags", None) => site.tags.as_ref().map_or_else(|| status(404), |t| ok(json!(t))),
             ("POST", "device-tags", None) => match &mut site.tags {
                 Some(t) if body["member_device_macs"] == json!([]) => {
