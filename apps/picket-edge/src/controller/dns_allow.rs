@@ -5,16 +5,20 @@
 //! zone that doesn't allow everything to the gateway (`Hotspot` and `Dmz` by default, or any zone
 //! with an administrator's `Block All`) then drops it, though it allows port 53. The edge keeps
 //! one IPv4 `ALLOW` policy ([`super::dns_firewall::PolicyKind::RedirectDns`]) in each zone that holds
-//! a redirected network, limited to those networks and to the ports redirects go to.
+//! a redirected network, limited to those networks and to the ports redirects go to. UniFi takes no VPN in a
+//! policy's list of networks, so where one is redirected the policy names all of them by their addresses.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
+use picket_api::unifi::parse_subnet;
 use picket_api::unifi_nat::{NatIntent, NatRule, RuleState};
 use picket_unifi::api::{FirewallPolicy, FirewallZone, WNetwork};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::ids::Ids;
+use super::read;
 
 /// The networks Picket redirects and the ports their DNS arrives on.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -90,6 +94,85 @@ pub struct Blocked {
     pub why: String,
 }
 
+/// An IPv4 range: its first address and the length of its prefix.
+pub type Range = (Ipv4Addr, u8);
+
+fn network(addr: Ipv4Addr, len: u8) -> Range {
+    let mask = u32::MAX.checked_shl(32 - u32::from(len)).unwrap_or(0);
+    (Ipv4Addr::from_bits(addr.to_bits() & mask), len)
+}
+
+/// The range that an address with its prefix (`192.168.3.1/24`), or alone, stands for.
+fn range(s: &str) -> Option<Range> {
+    match parse_subnet(s).or_else(|| Some((s.parse().ok()?, 32)))? {
+        (IpAddr::V4(addr), len) => Some(network(addr, len)),
+        _ => None,
+    }
+}
+
+fn inside(r: &Range, outer: &Range) -> bool {
+    outer.1 <= r.1 && network(r.0, outer.1) == *outer
+}
+
+/// The IPv4 ranges of `n`'s devices that a policy can name: never all addresses there are. `None`: UniFi
+/// doesn't say.
+fn ranges(n: &WNetwork) -> Option<BTreeSet<Range>> {
+    let said: Vec<String> = if n.purpose == "site-vpn" {
+        read::remote(n)?
+    } else {
+        n.ip_subnet.iter().map(|s| s.trim().to_owned()).collect()
+    };
+    let usable = said.iter().filter_map(|r| range(r)).filter(|(_, len)| *len > 0);
+    (!said.is_empty()).then(|| usable.collect())
+}
+
+/// Whose traffic Picket's policy lets through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// By their Integration API ids.
+    Networks(BTreeSet<String>),
+    Ranges(BTreeSet<Range>),
+}
+
+impl Source {
+    /// What a policy's source filter names. `None` for one of another kind.
+    pub fn of(filter: &Value) -> Option<Self> {
+        if is(&filter["type"], "NETWORK") {
+            let f = Some(&filter["networkFilter"]).filter(|f| !opposite(f))?;
+            let ids = f["networkIds"].as_array()?.iter();
+            return Some(Self::Networks(
+                ids.map(|i| Some(i.as_str()?.to_owned())).collect::<Option<_>>()?,
+            ));
+        }
+        let f =
+            Some(&filter["ipAddressFilter"]).filter(|f| is(&filter["type"], "IP_ADDRESS") && !opposite(f))?;
+        listed_ranges(f).collect::<Option<_>>().map(Self::Ranges)
+    }
+
+    pub fn filter(&self) -> Value {
+        match self {
+            Self::Networks(ids) => json!({
+                "type": "NETWORK",
+                "networkFilter": {"networkIds": ids, "matchOpposite": false},
+            }),
+            Self::Ranges(ranges) => {
+                let item = |(addr, len): &Range| json!({"type": "SUBNET", "value": format!("{addr}/{len}")});
+                let items: Vec<Value> = ranges.iter().map(item).collect();
+                json!({
+                    "type": "IP_ADDRESS",
+                    "ipAddressFilter": {"type": "IP_ADDRESSES", "matchOpposite": false, "items": items},
+                })
+            }
+        }
+    }
+}
+
+/// The items of an address filter. `None` for one that isn't an IPv4 range.
+fn listed_ranges(filter: &Value) -> impl Iterator<Item = Option<Range>> {
+    let items = filter["items"].as_array().into_iter().flatten();
+    items.map(|i| range(i["value"].as_str()?))
+}
+
 /// The redirected networks of one zone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ZoneRedirects {
@@ -98,10 +181,49 @@ pub struct ZoneRedirects {
     pub ids: BTreeMap<String, String>,
     /// The networks' names by their Integration API id.
     pub networks: BTreeMap<String, String>,
+    /// Their devices' addresses, by the same id, where UniFi says them.
+    pub ranges: BTreeMap<String, BTreeSet<Range>>,
+    /// One of them is a VPN.
+    pub vpn: bool,
     pub ports: BTreeSet<u16>,
 }
 
 impl ZoneRedirects {
+    /// The source of Picket's policy, whose present one is `own`. While UniFi doesn't say all of the
+    /// addresses, what `own` lets through stays so.
+    pub fn source(&self, own: Option<Source>) -> Source {
+        let complete = self.networks.keys().all(|n| self.ranges.contains_key(n));
+        let own = match own {
+            // UniFi left out what the policy has too: nothing may be changed now.
+            Some(Source::Ranges(ranges)) if ranges.is_empty() && !complete => return Source::Ranges(ranges),
+            Some(Source::Ranges(ranges)) => Some(ranges),
+            Some(Source::Networks(mut ids)) => {
+                ids.retain(|n| self.networks.contains_key(n));
+                if self.vpn && ids.iter().any(|n| !self.ranges.contains_key(n)) {
+                    return Source::Networks(ids);
+                }
+                None
+            }
+            None => None,
+        };
+        if !self.vpn && (complete || own.is_none()) {
+            return Source::Networks(self.networks.keys().cloned().collect());
+        }
+        let mut all: BTreeSet<Range> = self.ranges.values().flatten().copied().collect();
+        if !complete {
+            all.extend(own.unwrap_or_default());
+        }
+        Source::Ranges(all)
+    }
+
+    /// Whether `source` has the network with this Integration API id, as far as UniFi says.
+    pub fn in_source(&self, source: &Source, api_id: &str) -> bool {
+        match source {
+            Source::Networks(ids) => ids.is_empty() || ids.contains(api_id),
+            Source::Ranges(all) => self.ranges.get(api_id).is_none_or(|own| covered(own, all)),
+        }
+    }
+
     pub fn blocked(&self, why: &str) -> Blocked {
         Blocked {
             zone: Some(self.zone.name.clone()),
@@ -110,6 +232,11 @@ impl ZoneRedirects {
             why: why.to_owned(),
         }
     }
+}
+
+/// Whether each of `ranges` lies in one of `all`.
+fn covered(ranges: &BTreeSet<Range>, all: &BTreeSet<Range>) -> bool {
+    ranges.iter().all(|r| all.iter().any(|o| inside(r, o)))
 }
 
 /// Finds each redirected network's zone. Picket's intents name a network by its kept id, the zones and
@@ -170,14 +297,43 @@ pub fn by_zone(
                     .to_owned(),
             });
         }
+        let vpn = live.is_some_and(|n| n.vpn_type.is_some() || n.purpose.contains("vpn"));
+        let ranges = live.and_then(ranges);
+        if vpn && ranges.as_ref().is_some_and(BTreeSet::is_empty) {
+            unnamed.push(Blocked {
+                zone: Some(zone.name.clone()),
+                networks: vec![name],
+                ports: redirects.ports.clone(),
+                why:
+                    "it has no IPv4 addresses that a policy can name (0.0.0.0/0 would let in the whole zone)"
+                        .to_owned(),
+            });
+            continue;
+        }
         let entry = found.entry(zone.id.as_str()).or_insert_with(|| ZoneRedirects {
             zone: zone.clone(),
             ids: BTreeMap::new(),
             networks: BTreeMap::new(),
+            ranges: BTreeMap::new(),
+            vpn: false,
             ports: redirects.ports.clone(),
         });
+        entry.vpn |= vpn;
+        if let Some(ranges) = ranges {
+            entry.ranges.insert(api_id.clone(), ranges);
+        }
         entry.ids.insert(id.clone(), api_id.clone());
         entry.networks.insert(api_id.clone(), name);
+    }
+    for z in found.values().filter(|z| z.vpn) {
+        let unsaid = z.networks.iter().filter(|(id, _)| !z.ranges.contains_key(*id));
+        let networks: Vec<_> = unsaid.map(|(_, name)| name.clone()).collect();
+        if !networks.is_empty() {
+            unnamed.push(Blocked {
+                networks,
+                ..z.blocked("UniFi doesn't say which addresses it has, and Picket's policy there needs them")
+            });
+        }
     }
     unnamed.extend(lost.all_blocked("UniFi lists them in no firewall zone Picket manages"));
     (found.into_values().collect(), unnamed)
@@ -195,27 +351,40 @@ fn opposite(v: &Value) -> bool {
     v["matchOpposite"].as_bool().unwrap_or(false)
 }
 
-/// The networks of `z` whose traffic `p`'s source matches. A filter by address, device or port
-/// matches some devices of a network at most, and counts as none.
+/// The networks of `z` whose traffic `p`'s source matches. A filter by device or port, or by addresses that
+/// are only part of a network, matches some of its devices at most, and counts as none.
 fn matched_networks<'a>(p: &FirewallPolicy, z: &'a ZoneRedirects) -> Vec<&'a str> {
     let Some(tf) = present(p.source.traffic_filter.as_ref()) else {
         return z.networks.keys().map(String::as_str).collect();
     };
-    let nf = &tf["networkFilter"];
-    let Some(ids) = nf["networkIds"].as_array() else {
-        return Vec::new();
-    };
-    if !is(&tf["type"], "NETWORK")
-        || present(tf.get("portFilter")).is_some()
-        || present(tf.get("macAddressFilter")).is_some()
-    {
+    if present(tf.get("portFilter")).is_some() || present(tf.get("macAddressFilter")).is_some() {
         return Vec::new();
     }
-    z.networks
-        .keys()
-        .map(String::as_str)
-        .filter(|n| ids.iter().any(|i| i.as_str() == Some(*n)) != opposite(nf))
-        .collect()
+    let networks = z.networks.keys().map(String::as_str);
+    if is(&tf["type"], "IP_ADDRESS") {
+        let f = &tf["ipAddressFilter"];
+        let listed = listed_ranges(f).flatten().collect();
+        let own = |n: &str| z.ranges.get(n).is_some_and(|own| covered(own, &listed));
+        return networks.filter(|n| !opposite(f) && own(n)).collect();
+    }
+    let ids = [
+        ("NETWORK", "networkFilter", "networkIds"),
+        ("VPN_SERVER", "vpnServerFilter", "vpnServerIds"),
+        (
+            "SITE_TO_SITE_VPN_TUNNEL",
+            "siteToSiteVpnTunnelFilter",
+            "siteToSiteVpnTunnelId",
+        ),
+    ];
+    let Some((_, f, ids)) = ids.into_iter().find(|(kind, ..)| is(&tf["type"], kind)) else {
+        return Vec::new();
+    };
+    let (f, ids) = (&tf[f], &tf[f][ids]);
+    if ids.is_null() {
+        return Vec::new();
+    }
+    let named = |n: &str| ids.as_array().map_or(ids == n, |ids| ids.iter().any(|i| i == n));
+    networks.filter(|n| named(n) != opposite(f)).collect()
 }
 
 /// The ports of `z` that `p`'s destination matches. A filter by anything but ports counts as none.
@@ -340,6 +509,8 @@ mod tests {
             },
             ids: BTreeMap::new(),
             networks: BTreeMap::from([("n1".into(), "Lab".into()), ("n2".into(), "Guests".into())]),
+            ranges: BTreeMap::new(),
+            vpn: false,
             ports: BTreeSet::from([5353, 5454]),
         };
         let policy = |change: Value| -> FirewallPolicy {

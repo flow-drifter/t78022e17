@@ -244,6 +244,15 @@ fn status(code: u16) -> Answer {
     (code, Some(json!({})))
 }
 
+/// Whether `s` is an IPv4 network without host bits.
+fn is_network(s: &str) -> bool {
+    let parsed = s.split_once('/').and_then(|(addr, len)| {
+        let addr: std::net::Ipv4Addr = addr.parse().ok()?;
+        Some((addr.to_bits(), len.parse::<u32>().ok().filter(|len| *len <= 32)?))
+    });
+    parsed.is_some_and(|(addr, len)| addr.checked_shl(len).unwrap_or(0) == 0)
+}
+
 fn refused(message: &str) -> Answer {
     (400, Some(json!({"errorCode": 400, "message": message})))
 }
@@ -459,15 +468,45 @@ impl Site {
                 Some(_) => {}
             }
         }
-        let network_ids = obj["source"]["trafficFilter"]["networkFilter"]["networkIds"].as_array();
-        if network_ids
-            .into_iter()
-            .flatten()
-            .any(|id| !self.networks.iter().any(|n| n["external_id"] == *id))
-        {
-            return Some("unknown network id");
-        }
-        None
+        self.source_refusal(&obj["source"]["trafficFilter"])
+    }
+
+    /// Each kind of source filter takes only its own kind of network, by its Integration API id (as Network
+    /// 11.1.65 does): a `NETWORK` filter no VPN.
+    fn source_refusal(&self, filter: &Value) -> Option<&'static str> {
+        let known = |id: &Value, vpn: Option<&str>| {
+            let mut networks = self.networks.iter();
+            let is = |n: &Value| match vpn {
+                Some(kind) => n["vpn_type"] == kind,
+                None => !n["purpose"].as_str().unwrap_or_default().contains("vpn"),
+            };
+            networks.any(|n| n["external_id"] == *id && is(n))
+        };
+        let all = |ids: &Value, vpn| {
+            ids.as_array()
+                .is_some_and(|ids| ids.iter().all(|id| known(id, vpn)))
+        };
+        let tunnel = &filter["siteToSiteVpnTunnelFilter"];
+        let taken = match filter["type"].as_str() {
+            Some("NETWORK") => all(&filter["networkFilter"]["networkIds"], None),
+            Some("VPN_SERVER") => all(
+                &filter["vpnServerFilter"]["vpnServerIds"],
+                Some("wireguard-server"),
+            ),
+            Some("SITE_TO_SITE_VPN_TUNNEL") => {
+                tunnel.get("matchOpposite").is_none()
+                    && known(&tunnel["siteToSiteVpnTunnelId"], Some("ipsec-vpn"))
+            }
+            Some("IP_ADDRESS") => {
+                let network =
+                    |i: &Value| i["type"] != "SUBNET" || i["value"].as_str().is_some_and(is_network);
+                let items = filter["ipAddressFilter"]["items"].as_array();
+                let fine = items.is_some_and(|items| !items.is_empty() && items.iter().all(network));
+                return (!fine).then_some("api.request.error");
+            }
+            _ => true,
+        };
+        (!taken).then_some("api.request.invalid-reference")
     }
 
     fn next_policy_index(&self) -> i64 {
@@ -1150,7 +1189,18 @@ impl State {
                 let zones = site.firewall_zones.as_deref().unwrap_or_default();
                 Self::integration_page(zones, query, cap)
             }
-            ("GET", "firewall/policies") => Self::integration_page(&site.firewall_policies, query, cap),
+            ("GET", "firewall/policies") => {
+                // The addresses of a filter come in another order than they were sent.
+                let mut policies = site.firewall_policies.clone();
+                for p in &mut policies {
+                    let items = p.pointer_mut("/source/trafficFilter/ipAddressFilter/items");
+                    items
+                        .and_then(Value::as_array_mut)
+                        .into_iter()
+                        .for_each(|i| i.reverse());
+                }
+                Self::integration_page(&policies, query, cap)
+            }
             ("POST", "firewall/policies") => {
                 without_zone(site.firewall_policy_write(method, None, &new_id, body, lose_create))
             }

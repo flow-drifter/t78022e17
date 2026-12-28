@@ -5997,6 +5997,291 @@ mod nat_rules {
         assert_eq!(out.tracked.len(), 12);
     }
 
+    const WG: &str = "00000000000000000000000a";
+    const IPSEC: &str = "00000000000000000000000b";
+
+    /// With a WireGuard server's network and an IPsec site's in `Vpn`.
+    async fn with_vpns() -> Fixture {
+        let mut s = site("s1", "default", "admin");
+        s.networks.extend([
+            json!({"_id": WG, "name": "Road", "purpose": "remote-user-vpn", "vpn_type": "wireguard-server",
+                "enabled": true, "ip_subnet": "198.51.100.1/24"}),
+            json!({"_id": IPSEC, "name": "Branch", "purpose": "site-vpn", "vpn_type": "ipsec-vpn",
+                "enabled": true, "ifname": "vti64", "ipsec_dynamic_routing": true,
+                "remote_vpn_subnets": ["203.0.113.0/24", "10.50.0.0/16", "10.50.7.0/24"]}),
+        ]);
+        s.enable_zone_firewall();
+        Fixture::start(vec![s], Duration::ZERO).await
+    }
+
+    fn redirected(networks: &[&str]) -> Redirects {
+        let mut r = kids_redirected("192.168.20.1:5335", &[]);
+        r.networks = networks.iter().map(|n| ((*n).to_owned(), None)).collect();
+        r
+    }
+
+    /// An administrator's block of everything from `zone` to the gateway, limited to `source`.
+    fn block_all(zone: &str, source: Value) -> Value {
+        json!({
+            "id": "block-all", "enabled": true, "name": "Block All", "action": {"type": "BLOCK"},
+            "source": {"zoneId": zone, "trafficFilter": source},
+            "destination": {"zoneId": "zone-gateway"},
+            "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"},
+            "metadata": {"origin": "USER_DEFINED"},
+        })
+    }
+
+    /// Whether Picket's policy `name` for `zone` is above the block of [`block_all`].
+    fn above_the_block(f: &Fixture, name: &str, zone: &str) -> bool {
+        let policies = firewall_policies(f);
+        let own = policies.iter().find(|p| p["name"] == name).unwrap()["id"].clone();
+        let order = f.with(|s| {
+            let pair = (zone.to_owned(), "zone-gateway".to_owned());
+            s.sites[0].firewall_policy_ordering[&pair].0.clone()
+        });
+        let at = |id: &str| order.iter().position(|o| o == id).unwrap();
+        at(own.as_str().unwrap()) < at("block-all")
+    }
+
+    fn address_filter(ranges: &[&str]) -> Value {
+        let items: Vec<_> = ranges
+            .iter()
+            .map(|r| json!({"type": "SUBNET", "value": r}))
+            .collect();
+        json!({"type": "IP_ADDRESS",
+            "ipAddressFilter": {"type": "IP_ADDRESSES", "matchOpposite": false, "items": items}})
+    }
+
+    /// UniFi takes no VPN in a policy's list of networks, so the policy for a VPN's DNS names its addresses. It
+    /// goes above every block of the whole VPN, whatever that one names it by.
+    #[tokio::test]
+    async fn a_vpns_dns_passes_a_block_of_the_vpn() {
+        let server = |opposite: bool| {
+            json!({"type": "VPN_SERVER",
+                "vpnServerFilter": {"vpnServerIds": [format!("ext-{WG}")], "matchOpposite": opposite}})
+        };
+        let tunnel = json!({"type": "SITE_TO_SITE_VPN_TUNNEL",
+            "siteToSiteVpnTunnelFilter": {"siteToSiteVpnTunnelId": format!("ext-{IPSEC}")}});
+        let branch = ["10.50.0.0/16", "10.50.7.0/24", "203.0.113.0/24"];
+        let both = [
+            "10.50.0.0/16",
+            "10.50.7.0/24",
+            "198.51.100.0/24",
+            "203.0.113.0/24",
+        ];
+        for (networks, ranges, block, above) in [
+            (vec![WG], &["198.51.100.0/24"][..], Value::Null, true),
+            (vec![IPSEC], &branch, Value::Null, true),
+            (vec![WG, IPSEC], &both, Value::Null, true),
+            (vec![WG], &["198.51.100.0/24"], server(false), true),
+            (vec![IPSEC], &branch, server(false), false),
+            (vec![IPSEC], &branch, server(true), true),
+            (vec![IPSEC], &branch, tunnel.clone(), true),
+            (vec![WG], &["198.51.100.0/24"], tunnel, false),
+            (
+                vec![WG],
+                &["198.51.100.0/24"],
+                address_filter(&["198.51.0.0/16"]),
+                true,
+            ),
+            (
+                vec![WG],
+                &["198.51.100.0/24"],
+                address_filter(&["fd00::/64", "198.51.100.0/24"]),
+                true,
+            ),
+            // A block of one device isn't one of the network: it stays above Picket's policy.
+            (
+                vec![WG],
+                &["198.51.100.0/24"],
+                address_filter(&["198.51.100.7/32"]),
+                false,
+            ),
+        ] {
+            let case = format!("{networks:?} {block}");
+            let by_name = block["type"] != "IP_ADDRESS";
+            let f = with_vpns().await;
+            f.with(|s| s.sites[0].firewall_policies = vec![block_all("zone-vpn", block)]);
+            let c = client(&f.config());
+            let redirects = redirected(&networks);
+            let out = reconcile(&c, "default", &[], &redirects, &AlwaysGate).await;
+            assert_eq!(out.error, None, "{case}");
+            assert_eq!(out.redirects_blocked, Some(vec![]), "{case}");
+            let policies = allow_policies(&f);
+            assert_eq!(policies.len(), 1, "{case}");
+            assert_eq!(policies[0]["name"], "PicketEdge:DNS-Allow4:Vpn");
+            assert_eq!(
+                policies[0]["source"]["trafficFilter"],
+                address_filter(ranges),
+                "{case}"
+            );
+            let is_above = |name| above_the_block(&f, name, "zone-vpn");
+            assert_eq!(is_above("PicketEdge:DNS-Allow4:Vpn"), above, "{case}");
+            // Picket's own block goes above every block that names no single addresses.
+            assert_eq!(is_above("PicketEdge:DNS-GW:Vpn"), by_name, "{case}");
+
+            let writes = f.writes_seen().len();
+            let out = reconcile(&c, "default", &out.tracked, &redirects, &AlwaysGate).await;
+            assert_eq!((out.error, f.writes_seen().len()), (None, writes), "{case}");
+        }
+    }
+
+    /// The policy follows the networks of its zone in place: a LAN there is named by its addresses while a VPN
+    /// needs that, a changed range replaces the old one, and one that UniFi leaves out of an answer stays.
+    #[tokio::test]
+    async fn the_policy_for_a_vpn_follows_its_addresses_in_place() {
+        let f = with_vpns().await;
+        f.with(|s| s.sites[0].move_to_zone("s1n2", "zone-vpn"));
+        let c = client(&f.config());
+        let pass = async |tracked: &[TrackedResource], networks: &[&str]| {
+            let out = reconcile(&c, "default", tracked, &redirected(networks), &AlwaysGate).await;
+            assert_eq!(out.error, None);
+            let policies = allow_policies(&f);
+            assert_eq!(policies.len(), 1, "{policies:?}");
+            let id = policies[0]["id"].clone();
+            (out, id, policies[0]["source"]["trafficFilter"].clone())
+        };
+        let set = |network: &str, field: &str, value: Value| {
+            f.with(|s| {
+                let mut all = s.sites[0].networks.iter_mut();
+                all.find(|n| n["_id"] == network).unwrap()[field] = value;
+            });
+        };
+        let by_id = json!({"type": "NETWORK",
+            "networkFilter": {"networkIds": ["ext-s1n2"], "matchOpposite": false}});
+        let (out, id, source) = pass(&[], &["s1n2"]).await;
+        assert_eq!(source, by_id);
+        // A VPN joins while UniFi doesn't say the LAN's addresses: the LAN keeps its way, and the VPN, which has
+        // none yet, is named.
+        set("s1n2", "ip_subnet", Value::Null);
+        let (out, _, source) = pass(&out.tracked, &["s1n2", WG]).await;
+        assert_eq!(source, by_id);
+        let blocked = out.redirects_blocked.unwrap();
+        assert!(blocked.iter().any(|b| b.networks == ["Road"]), "{blocked:?}");
+        set("s1n2", "ip_subnet", json!("192.168.20.1/24"));
+        let (out, id2, source) = pass(&out.tracked, &["s1n2", WG]).await;
+        assert_eq!(source, address_filter(&["192.168.20.0/24", "198.51.100.0/24"]));
+        set(WG, "ip_subnet", json!("192.0.2.1/25"));
+        let (out, id3, source) = pass(&out.tracked, &["s1n2", WG]).await;
+        let both = address_filter(&["192.0.2.0/25", "192.168.20.0/24"]);
+        assert_eq!(source, both);
+        assert_eq!((&id2, &id3), (&id, &id));
+
+        // Without its kind, and then without its range and its id too.
+        for field in ["vpn_type", "ip_subnet", "external_id"] {
+            set(WG, field, Value::Null);
+            // An edge that lost its records finds the policy by its marker.
+            if field == "ip_subnet" {
+                pass(&[], &["s1n2", WG]).await;
+            }
+            let (out, _, source) = pass(&out.tracked, &["s1n2", WG]).await;
+            assert_eq!(source, both, "{field}");
+            assert!(out.tracked.iter().any(|t| t.networks.contains_key(WG)));
+        }
+        // Nor does it say what the policy has: that is left alone.
+        let name = "PicketEdge:DNS-Allow4:Vpn";
+        edit_policy(&f, name, |p| {
+            p["source"]["trafficFilter"]["ipAddressFilter"]["items"] = Value::Null
+        });
+        let writes = f.writes_seen().len();
+        pass(&out.tracked, &["s1n2", WG]).await;
+        assert_eq!(f.writes_seen().len(), writes);
+        let (_, id4, source) = pass(&out.tracked, &["s1n2"]).await;
+        assert_eq!((source, id4), (by_id, id));
+    }
+
+    /// A site whose only network is all addresses, or has none of IPv4, is named with the reason and left out. The
+    /// policy for the other VPN follows as ever.
+    #[tokio::test]
+    async fn a_site_without_a_usable_range_doesnt_hold_up_the_others() {
+        for remote in [json!(["0.0.0.0/0"]), json!(["fd00:5::/64"])] {
+            let f = with_vpns().await;
+            f.with(|s| s.sites[0].networks[3]["remote_vpn_subnets"] = remote);
+            let c = client(&f.config());
+            let both = redirected(&[WG, IPSEC]);
+            let out = reconcile(&c, "default", &[], &both, &AlwaysGate).await;
+            f.with(|s| s.sites[0].networks[2]["ip_subnet"] = json!("192.0.2.1/25"));
+            let out = reconcile(&c, "default", &out.tracked, &both, &AlwaysGate).await;
+            assert_eq!(out.error, None);
+            let source = &allow_policies(&f)[0]["source"]["trafficFilter"];
+            assert_eq!(source, &address_filter(&["192.0.2.0/25"]));
+            let blocked = out.redirects_blocked.unwrap();
+            assert_eq!(blocked.len(), 1, "{blocked:?}");
+            assert_eq!(blocked[0].networks, ["Branch"]);
+            assert!(blocked[0].why.contains("no IPv4 addresses"));
+
+            let alone = redirected(&[IPSEC]);
+            reconcile(&c, "default", &out.tracked, &alone, &AlwaysGate).await;
+            assert_eq!(allow_policies(&f), Vec::<Value>::new());
+        }
+    }
+
+    /// UniFi refuses the new range of a VPN, and its next answer leaves out the VPN's id. The policy still has
+    /// the old range, so it stays.
+    #[tokio::test]
+    async fn a_refused_range_doesnt_cost_a_vpn_its_policy() {
+        let f = with_vpns().await;
+        let c = client(&f.config());
+        let vpn = redirected(&[WG]);
+        let out = reconcile(&c, "default", &[], &vpn, &AlwaysGate).await;
+        let policies = allow_policies(&f);
+        let path = format!("/policies/{}", policies[0]["id"].as_str().unwrap());
+        f.with(|s| {
+            s.sites[0].networks[2]["ip_subnet"] = json!("192.0.2.1/25");
+            s.fail.insert(path, 500);
+        });
+        let out = reconcile(&c, "default", &out.tracked, &vpn, &AlwaysGate).await;
+        assert!(out.error.unwrap().detail.contains("PicketEdge:DNS-Allow4:Vpn"));
+        f.with(|s| {
+            s.fail.clear();
+            s.sites[0].networks[2]["external_id"] = Value::Null;
+        });
+        let out = reconcile(&c, "default", &out.tracked, &vpn, &AlwaysGate).await;
+        assert_eq!(out.error, None);
+        let source = &allow_policies(&f)[0]["source"]["trafficFilter"];
+        assert_eq!(source, &address_filter(&["192.0.2.0/25"]));
+    }
+
+    /// A VPN whose addresses UniFi has never said gets no policy, which would have no source, and is named.
+    #[tokio::test]
+    async fn a_vpn_without_addresses_is_reported() {
+        let f = with_vpns().await;
+        f.with(|s| s.sites[0].networks[2]["ip_subnet"] = Value::Null);
+        let c = client(&f.config());
+        let out = reconcile(&c, "default", &[], &redirected(&[WG]), &AlwaysGate).await;
+        assert_eq!(allow_policies(&f), Vec::<Value>::new());
+        let blocked = out.redirects_blocked.unwrap();
+        assert!(
+            blocked
+                .iter()
+                .any(|b| b.networks == ["Road"] && b.why.contains("which addresses"))
+        );
+    }
+
+    /// The allow policies are written first. One that UniFi refuses doesn't hide a block that it refuses too.
+    #[tokio::test]
+    async fn a_refused_allow_doesnt_hide_a_refused_block() {
+        let f = with_zone_firewall().await;
+        f.with(|s| {
+            // By an id that no policy can name.
+            let mut zones = s.sites[0].firewall_zones.iter_mut().flatten();
+            zones.find(|z| z["name"] == "Internal").unwrap()["networkIds"] = json!(["s1n2"]);
+            s.refuse_firewall_policy_zone = Some("zone-dmz".into());
+        });
+        let c = client(&f.config());
+        let kids = redirected(&["s1n2"]);
+        let out = reconcile(&c, "default", &[], &kids, &AlwaysGate).await;
+        let e = out.error.unwrap();
+        assert!(e.detail.starts_with("PicketEdge:DNS-GW:Dmz: "), "{e:?}");
+        assert!(out.redirects_blocked.unwrap()[0].why.contains("http_400"));
+
+        // Alone it is the one that is named.
+        f.with(|s| s.refuse_firewall_policy_zone = None);
+        let out = reconcile(&c, "default", &out.tracked, &kids, &AlwaysGate).await;
+        let e = out.error.unwrap();
+        assert!(e.detail.starts_with("PicketEdge:DNS-Allow4:Internal: "), "{e:?}");
+    }
+
     /// Picket's policy sits below an administrator's own policies and above a `Block All`. One of
     /// theirs that blocks the port stays in force, and is reported.
     #[tokio::test]
