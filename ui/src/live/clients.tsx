@@ -138,19 +138,25 @@ const CLIENT_COLUMNS: readonly { column: ClientSortColumn; name: string; classNa
   { column: "allows", name: "Temporary access", className: "col-secondary" },
 ];
 
-function formatAllowsSummaryBadge(counts: ClientAllowCounts, truncated: boolean, tag: string): ReactNode {
+/** Allows in use are routine, so they are plain text. Only a refusal is marked. */
+function formatAllowsSummary(counts: ClientAllowCounts, truncated: boolean, tag: string): ReactNode {
   const suffix = truncated ? "+" : "";
-  if (counts.refused > 0 && counts.active === 0 && counts.pending === 0 && counts.revokePending === 0) {
-    return <State tone="red">{fmt(counts.refused)}{suffix} refused{tag}</State>;
-  }
   const parts: string[] = [];
   if (counts.active > 0) parts.push(`${fmt(counts.active)}${suffix} active`);
   if (counts.revokePending > 0) parts.push(`${fmt(counts.revokePending)} revoking`);
   if (counts.pending > 0) parts.push(`${fmt(counts.pending)}${suffix} pending`);
-  if (counts.refused > 0) parts.push(`${fmt(counts.refused)}${suffix} refused`);
-  if (parts.length === 0) return tag ? `None${tag}` : "—";
-  const tone = counts.refused > 0 ? "red" : "amber";
-  return <State tone={tone}>{parts.join(" · ")}{tag}</State>;
+  const routine = parts.join(" · ");
+  if (counts.refused === 0) {
+    if (routine) return routine + tag;
+    return tag ? `None${tag}` : "—";
+  }
+  return (
+    <>
+      {routine && `${routine} · `}
+      <State tone="red">{fmt(counts.refused)}{suffix} refused</State>
+      {tag}
+    </>
+  );
 }
 
 function formatClientRowAllows(opts: {
@@ -173,7 +179,7 @@ function formatClientRowAllows(opts: {
   let tag = "";
   if (bothData && anyError) tag = " (stale)";
   else if (!bothData && (anyPending || anyError)) tag = " (partial)";
-  return formatAllowsSummaryBadge(opts.counts, opts.truncated, tag);
+  return formatAllowsSummary(opts.counts, opts.truncated, tag);
 }
 
 function compactStateLabel(presence: "online" | "offline" | "observed"): string {
