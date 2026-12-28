@@ -35,8 +35,8 @@ use crate::state::{
     ControllerLock, acquire_controller_lock, load_ledger, replaced_snat_targets, try_acquire_controller_lock,
 };
 use crate::unifi::{
-    HttpUnifiClient, ProvisionOptions, UnifiTransport, backstop_wan_count, provision_unifi, read_api_key,
-    scan_untracked_unifi_resources,
+    HttpUnifiClient, ProvisionOptions, UnifiTransport, backstop_wan_count, ensure_ledger_controller_matches,
+    gateway_group_problem, provision_unifi, read_api_key, scan_untracked_unifi_resources,
 };
 
 pub const HEALTH_STATUS_VERSION: u32 = 1;
@@ -1907,12 +1907,17 @@ fn format_untracked_unifi_warnings(
         .collect())
 }
 
-/// Read-only Pass 2 scan for untracked UniFi resources matching PicketGuard prefixes.
+/// What UniFi holds of the guard: takes over new ids ([`crate::new_ids`]). A missing group of gateway addresses
+/// is one of `rule_failures`. Untracked objects with the guard's prefix are only `warnings`, and never deleted.
 ///
-/// Alert-only: pushes findings into `warnings` (never failing Layer 1 firewall health and never
-/// auto-deleting). Uses a non-blocking [`crate::state::ControllerLock`] attempt so an in-progress
-/// `provision-unifi` never races and looks like an orphan.
-fn check_untracked_unifi_resources(cfg: &GuardConfig, state_path: &Path, warnings: &mut Vec<String>) {
+/// It doesn't wait for the [`crate::state::ControllerLock`], so an in-progress `provision-unifi` never looks like
+/// an orphan.
+fn check_unifi_objects(
+    cfg: &GuardConfig,
+    state_path: &Path,
+    rule_failures: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
     let key_path = Path::new(&cfg.backstop.api_key_file);
     if !key_path.try_exists().unwrap_or(false) {
         return;
@@ -1925,7 +1930,7 @@ fn check_untracked_unifi_resources(cfg: &GuardConfig, state_path: &Path, warning
             return;
         }
     };
-    let ledger = match load_ledger(state_path) {
+    let mut ledger = match load_ledger(state_path) {
         Ok(l) => l,
         Err(err) => {
             warnings.push(format!("{err:#}"));
@@ -1947,6 +1952,19 @@ fn check_untracked_unifi_resources(cfg: &GuardConfig, state_path: &Path, warning
                 return;
             }
         };
+    let site = &cfg.backstop.site;
+    if let Err(err) = ensure_ledger_controller_matches(&ledger, cfg) {
+        eprintln!("WARNING: {err:#}");
+        return;
+    }
+    if let Err(err) = crate::new_ids::take_over(site, &mut client, &mut ledger, Some(state_path)) {
+        eprintln!("WARNING: cannot look for UniFi's new ids: {err:#}");
+        return;
+    }
+    match gateway_group_problem(cfg, &mut client, &ledger) {
+        Ok(problem) => rule_failures.extend(problem),
+        Err(err) => eprintln!("WARNING: cannot read UniFi's firewall groups: {err:#}"),
+    }
     match format_untracked_unifi_warnings(cfg, &mut client, &ledger) {
         Ok(untracked) => warnings.extend(untracked),
         Err(err) => {
@@ -2243,12 +2261,12 @@ pub fn run_check(
     };
     check_and_repair_managed_files(cfg, repair, config_path, state_path, &mut file_state);
     let ManagedFileCheckState {
-        rule_failures,
+        mut rule_failures,
         mut warnings,
         repaired,
         repaired_issues,
     } = file_state;
-    check_untracked_unifi_resources(cfg, state_path, &mut warnings);
+    check_unifi_objects(cfg, state_path, &mut rule_failures, &mut warnings);
     if cfg.basic {
         warnings.push(boots::PROVISION_HINT.to_string());
     }

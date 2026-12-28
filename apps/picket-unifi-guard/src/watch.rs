@@ -362,6 +362,11 @@ impl LiveWatchBackend {
                 ReconcileStatus::NoChange
             }
             ControllerSync::GroupMissing => {
+                // Said once for these addresses.
+                eprintln!(
+                    "WARNING: watch found no Gateway IPs group in UniFi that the guard knows as its own, so none was \
+                     updated; run 'picket-unifi-guard provision-unifi' unless the backstop was never provisioned"
+                );
                 self.group_missing_for = Some(local_set);
                 ReconcileStatus::NoChange
             }

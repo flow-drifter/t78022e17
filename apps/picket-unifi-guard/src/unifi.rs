@@ -198,7 +198,7 @@ fn load_unifi_ledger(state_path: Option<&Path>) -> Result<StateLedger> {
     }
 }
 
-fn save_unifi_ledger(state_path: Option<&Path>, ledger: &StateLedger) -> Result<()> {
+pub fn save_unifi_ledger(state_path: Option<&Path>, ledger: &StateLedger) -> Result<()> {
     if let Some(p) = state_path {
         persist_unifi_section(p, ledger)?;
     }
@@ -206,7 +206,7 @@ fn save_unifi_ledger(state_path: Option<&Path>, ledger: &StateLedger) -> Result<
 }
 
 /// GETs a legacy list.
-fn list<T: DeserializeOwned>(client: &mut dyn UnifiTransport, path: &str) -> Result<Vec<T>> {
+pub fn list<T: DeserializeOwned>(client: &mut dyn UnifiTransport, path: &str) -> Result<Vec<T>> {
     let resp = client.request("GET", path, None)?;
     entries(resp, path)
 }
@@ -218,7 +218,7 @@ fn entries<T: DeserializeOwned>(resp: Value, path: &str) -> Result<Vec<T>> {
     Ok(reply.ok(path)?)
 }
 
-fn expect_json_array<'a>(resp: &'a Value, endpoint: &str) -> Result<&'a [Value]> {
+pub fn expect_json_array<'a>(resp: &'a Value, endpoint: &str) -> Result<&'a [Value]> {
     resp.as_array()
         .map(Vec::as_slice)
         .with_context(|| format!("unexpected UniFi API response shape from {endpoint} (expected JSON array)"))
@@ -677,7 +677,7 @@ fn normalize_filter(val: &Value, is_destination: bool) -> Value {
     Value::Object(m)
 }
 
-fn normalize_nat_rule(rule: &Value) -> BTreeMap<String, Value> {
+pub fn normalize_nat_rule(rule: &Value) -> BTreeMap<String, Value> {
     const SCALAR_KEYS: [&str; 9] = [
         "type",
         "enabled",
@@ -842,6 +842,7 @@ fn attach_wan_sla_to_wans(
     wans: &[WNetwork],
     sla_id: &str,
     other_slas: &BTreeSet<&str>,
+    slas: &[WanSla],
     ctx: &mut WanSlaLedger<'_>,
 ) -> Result<()> {
     for wan in wans {
@@ -861,6 +862,9 @@ fn attach_wan_sla_to_wans(
         let prior = &mut ctx.ledger.prior.wan_slas;
         if prev_sla.is_empty() || other_slas.contains(prev_sla) || !prior.contains_key(wan_id) {
             prior.insert(wan_id.to_string(), prev_sla.to_string());
+            if let Some(sla) = slas.iter().find(|s| s.id == prev_sla) {
+                ctx.ledger.contents.insert(sla.id.clone(), sla_contents(sla));
+            }
             save_unifi_ledger(ctx.state_path, ctx.ledger)?;
         }
         let body = json!({ "wan_sla": sla_id });
@@ -870,7 +874,7 @@ fn attach_wan_sla_to_wans(
     Ok(())
 }
 
-fn list_wan_slas(site: &str, client: &mut dyn UnifiTransport) -> Result<Vec<WanSla>> {
+pub fn list_wan_slas(site: &str, client: &mut dyn UnifiTransport) -> Result<Vec<WanSla>> {
     let path = wan_slas_path(site, None);
     let resp = client.request("GET", &path, None)?;
     let slas: Vec<WanSla> = serde_json::from_value(resp)
@@ -883,7 +887,7 @@ fn list_wan_slas(site: &str, client: &mut dyn UnifiTransport) -> Result<Vec<WanS
 
 /// Refuses to act on a different UniFi controller URL or site while the ledger still holds
 /// tracked resources, prior settings or untracked SNAT targets from another controller/site.
-fn ensure_ledger_controller_matches(ledger: &StateLedger, cfg: &GuardConfig) -> Result<()> {
+pub fn ensure_ledger_controller_matches(ledger: &StateLedger, cfg: &GuardConfig) -> Result<()> {
     if ledger.resources.is_empty() && ledger.prior.is_empty() && ledger.untracked_snat_targets.is_empty() {
         return Ok(());
     }
@@ -929,6 +933,24 @@ fn is_guard_owned_name(live_name: &str, tracked_name: Option<&str>, cfg: &GuardC
     tracked_name.is_some_and(|n| live_name == n)
 }
 
+/// What the ledger keeps of a WAN SLA ([`StateLedger::contents`]).
+pub fn sla_contents(sla: &WanSla) -> Value {
+    json!(WanSla {
+        id: String::new(),
+        ..sla.clone()
+    })
+}
+
+/// What the ledger keeps of a firewall group.
+pub fn group_contents(group: &FirewallGroup) -> Value {
+    let mut group = FirewallGroup {
+        id: String::new(),
+        ..group.clone()
+    };
+    group.group_members.sort();
+    json!(group)
+}
+
 struct WanSlaLedger<'a> {
     ledger: &'a mut StateLedger,
     state_path: Option<&'a Path>,
@@ -938,7 +960,7 @@ struct WanSlaLedger<'a> {
 fn record_managed_wan_sla(
     site: &str,
     sla_id: &str,
-    sla_name: &str,
+    sla: &WanSla,
     live_sla_ids: &BTreeSet<&str>,
     ctx: &mut WanSlaLedger<'_>,
 ) -> Result<()> {
@@ -961,13 +983,14 @@ fn record_managed_wan_sla(
         logical_key: KEY_WAN_SLA.to_string(),
         kind: ResourceKind::WanSla,
         unifi_id: sla_id.to_string(),
-        name: Some(sla_name.to_string()),
+        name: Some(sla.name.clone()),
         site: Some(site.to_string()),
         marker: None,
         released: false,
         networks: BTreeMap::new(),
         extra: BTreeMap::new(),
     });
+    ctx.ledger.contents.insert(sla_id.to_string(), sla_contents(sla));
     save_unifi_ledger(ctx.state_path, ctx.ledger)
 }
 
@@ -1103,8 +1126,8 @@ fn reconcile_wan_sla(
             .filter(|id| !is_tracked(id))
             .collect();
         let sla_id = ensure_managed_wan_sla(cfg, client, existing_sla, &desired, dry_run)?;
-        record_managed_wan_sla(site, &sla_id, &desired.name, &live_sla_ids, &mut ctx)?;
-        attach_wan_sla_to_wans(site, client, wans, &sla_id, &other_slas, &mut ctx)?;
+        record_managed_wan_sla(site, &sla_id, &desired, &live_sla_ids, &mut ctx)?;
+        attach_wan_sla_to_wans(site, client, wans, &sla_id, &other_slas, &slas, &mut ctx)?;
 
         // Clean up any other superseded tracked WAN SLAs using fresh networkconfs so WANs just
         // switched to `sla_id` are never reverted back to their prior SLA.
@@ -1225,7 +1248,7 @@ fn keep_only_ntp_written(
     save_unifi_ledger(state_path, ledger)
 }
 
-fn list_firewall_groups(site: &str, client: &mut dyn UnifiTransport) -> Result<Vec<FirewallGroup>> {
+pub fn list_firewall_groups(site: &str, client: &mut dyn UnifiTransport) -> Result<Vec<FirewallGroup>> {
     let path = firewall_groups_path(site, None);
     let groups: Vec<FirewallGroup> = list(client, &path)?;
     if groups.iter().any(|g| g.id.is_empty()) {
@@ -1271,12 +1294,13 @@ fn reconcile_firewall_group(
     state_path: Option<&Path>,
     client: &mut dyn UnifiTransport,
 ) -> Result<(String, bool)> {
-    let payload = json!(FirewallGroup {
+    let desired = FirewallGroup {
         id: String::new(),
         name: group_name.to_string(),
         group_type: group_type.to_string(),
         group_members: desired_members.to_vec(),
-    });
+    };
+    let payload = json!(desired);
 
     let live_ids: BTreeSet<&str> = existing_groups.iter().map(|g| g.id.as_str()).collect();
     let tracked = ledger
@@ -1310,6 +1334,7 @@ fn reconcile_firewall_group(
             networks: BTreeMap::new(),
             extra: BTreeMap::new(),
         });
+        ledger.contents.insert(id.to_string(), group_contents(&desired));
         save_unifi_ledger(state_path, ledger)
     };
 
@@ -1980,6 +2005,9 @@ fn reconcile_nat_backstop(
         // Persist each newly created _id immediately before deleting any superseded _id so a crash
         // mid-pass never leaves an untracked rule behind.
         ledger.record_resource(tracked.clone());
+        ledger
+            .contents
+            .insert(tracked.unifi_id.clone(), rule.body.clone());
         save_unifi_ledger(state_path, ledger)?;
         new_active.push(tracked);
     }
@@ -2193,6 +2221,7 @@ pub fn sync_gateway_ip_group(
 ) -> Result<GroupSyncOutcome> {
     let mut ledger = load_unifi_ledger(state_path)?;
     ensure_ledger_controller_matches(&ledger, cfg)?;
+    crate::new_ids::take_over(&cfg.backstop.site, client, &mut ledger, state_path)?;
     let tracked_ids: Vec<String> = ledger
         .resources_for_key(KEY_GROUP_GATEWAY_IPS, ResourceKind::FirewallGroup)
         .into_iter()
@@ -2231,12 +2260,13 @@ pub fn sync_gateway_ip_group(
         return Ok(GroupSyncOutcome::UpToDate);
     }
 
-    let payload = json!(FirewallGroup {
+    let desired = FirewallGroup {
         id: String::new(),
         name: group_name.clone(),
         group_type: ADDRESS_GROUP.to_string(),
         group_members: desired_members.clone(),
-    });
+    };
+    let payload = json!(desired);
     let _ = client.request("PUT", &firewall_groups_path(site, Some(&cur.id)), Some(&payload))?;
     ledger.record_resource(TrackedResource {
         logical_key: KEY_GROUP_GATEWAY_IPS.to_string(),
@@ -2249,12 +2279,43 @@ pub fn sync_gateway_ip_group(
         networks: BTreeMap::new(),
         extra: BTreeMap::new(),
     });
+    ledger.contents.insert(cur.id.clone(), group_contents(&desired));
     save_unifi_ledger(state_path, &ledger)?;
     println!(
         "Updated UniFi Firewall Group '{group_name}' ({}) with {desired_members:?}.",
         cur.id
     );
     Ok(GroupSyncOutcome::Updated)
+}
+
+/// What is wrong with the group of gateway addresses that the backstop's rules go by, if the guard has made
+/// rules: without it they keep the addresses of before.
+pub fn gateway_group_problem(
+    cfg: &GuardConfig,
+    client: &mut dyn UnifiTransport,
+    ledger: &StateLedger,
+) -> Result<Option<String>> {
+    let made = |r: &TrackedResource| matches!(r.kind, ResourceKind::NatRule | ResourceKind::FirewallGroup);
+    if !cfg.backstop.enabled || !ledger.resources.iter().any(made) {
+        return Ok(None);
+    }
+    let live = list_firewall_groups(&cfg.backstop.site, client)?;
+    let there = ledger
+        .resources_for_key(KEY_GROUP_GATEWAY_IPS, ResourceKind::FirewallGroup)
+        .into_iter()
+        .any(|r| {
+            let ours = |g: &FirewallGroup| is_guard_owned_name(&g.name, r.name.as_deref(), cfg);
+            live.iter().any(|g| g.id == r.unifi_id && ours(g))
+        });
+    Ok((!there).then(|| {
+        format!(
+            "UniFi has no firewall group {:?} that the guard knows as its own, so the SNAT backstop's rules don't \
+             follow a change of the gateway's addresses. If UniFi lists one, run 'picket-unifi-guard \
+             cleanup-orphans --unifi' to see what the guard doesn't know, and with --yes to delete it. Then run \
+             'picket-unifi-guard provision-unifi'",
+            gateway_ip_group_name(&cfg.backstop.rule_prefix)
+        )
+    }))
 }
 
 pub fn provision_unifi(
@@ -2289,6 +2350,7 @@ pub fn provision_unifi(
 
     let mut ledger = load_unifi_ledger(state_path)?;
     ensure_ledger_controller_matches(&ledger, cfg)?;
+    crate::new_ids::take_over(site, client, &mut ledger, state_path.filter(|_| !opts.dry_run))?;
     ledger.controller_url = Some(cfg.backstop.controller_url.clone());
     ledger.site = Some(site.clone());
 
@@ -2446,6 +2508,7 @@ pub fn unprovision_unifi(
     let site = &cfg.backstop.site;
     let mut ledger = load_unifi_ledger(state_path)?;
     ensure_ledger_controller_matches(&ledger, cfg)?;
+    crate::new_ids::take_over(site, client, &mut ledger, state_path)?;
     let to_delete = ledger.resources_in_delete_order();
 
     let has_nat = to_delete.iter().any(|r| r.kind == ResourceKind::NatRule);
@@ -2708,6 +2771,157 @@ mod tests {
         ];
         let local_ips = [Ipv4Addr::new(203, 0, 113, 10), Ipv4Addr::new(198, 51, 100, 1)];
         (FakeUnifi::new(ncs, vec![]), local_ips)
+    }
+
+    const WAN: &str = "0000000000000000000000a1";
+    const ADMINS_SLA: &str = "0000000000000000000000b2";
+
+    /// A provisioned guard on Network 10, whose WAN had an SLA of the administrator's, and the update to 11.
+    fn updated_to_network_11(cfg: &GuardConfig, state_path: &Path) -> (FakeUnifi, [Ipv4Addr; 2]) {
+        let (mut fake, local_ips) = backstop_fixture();
+        fake.networks[0]["_id"] = WAN.into();
+        fake.networks[1]["_id"] = "0000000000000000000000c3".into();
+        fake.networks[0]["wan_sla"] = ADMINS_SLA.into();
+        fake.wan_slas = vec![json!({
+            "_id": ADMINS_SLA, "name": "Ours", "monitor_health_type": "ALL",
+            "monitors": [{"type": "ICMP", "target": "192.0.2.53", "interval": 5, "time_period": 30,
+                          "alert": {"threshold_policy": "any", "loss_threshold": 20}}],
+        })];
+        fake.id = "000000000000000000000051".into();
+        provision_unifi(cfg, &mut fake, ready_opts(), &local_ips, Some(state_path)).unwrap();
+        fake.to_network_11();
+        (fake, local_ips)
+    }
+
+    fn held(fake: &FakeUnifi) -> Value {
+        json!([
+            fake.networks,
+            fake.nat_rules(),
+            fake.firewall_groups,
+            fake.wan_slas
+        ])
+    }
+
+    /// After the update to UniFi Network 11 the guard still knows what it made: provisioning finds all in place,
+    /// nothing of it counts as left over, and removing the guard takes it out and gives the WAN the
+    /// administrator's SLA back (#2847).
+    #[test]
+    fn the_guard_keeps_what_it_made_under_new_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+        let cfg = parse_config_str("{}").unwrap();
+        let (mut fake, local_ips) = updated_to_network_11(&cfg, &state_path);
+        // The administrator changed their own SLA meanwhile.
+        fake.wan_slas[0]["monitors"][0]["target"] = "192.0.2.54".into();
+        let before = held(&fake);
+
+        let mut ledger = load_unifi_ledger(Some(&state_path)).unwrap();
+        let old = ledger.clone();
+        crate::new_ids::take_over("default", &mut fake, &mut ledger, None).unwrap();
+        assert!(
+            scan_untracked_unifi_resources(&cfg, &mut fake, &ledger)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            load_unifi_ledger(Some(&state_path)).unwrap(),
+            old,
+            "a dry run saves nothing"
+        );
+
+        provision_unifi(&cfg, &mut fake, ready_opts(), &local_ips, Some(&state_path)).unwrap();
+        assert_eq!(held(&fake), before);
+        let now = load_unifi_ledger(Some(&state_path)).unwrap();
+        assert_eq!(now.resources.len(), old.resources.len());
+        assert!(
+            now.resources
+                .iter()
+                .all(|r| picket_unifi::api::is_new_id(&r.unifi_id)),
+            "{now:?}"
+        );
+        assert_eq!(
+            now.contents.len(),
+            now.resources.len() + 1,
+            "the administrator's SLA too"
+        );
+
+        unprovision_unifi(&cfg, &mut fake, true, Some(&state_path)).unwrap();
+        assert!(fake.nat_rules().is_empty() && fake.firewall_groups.is_empty());
+        assert_eq!(fake.wan_slas.len(), 1);
+        assert_eq!(fake.networks[0]["wan_sla"], fake.wan_slas[0]["_id"]);
+        assert_eq!(fake.wan_slas[0]["name"], "Ours");
+    }
+
+    /// What only looks like the guard's isn't taken over: one of its name that holds something else, and two
+    /// that hold the same.
+    #[test]
+    fn a_look_alike_isnt_taken_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+        let cfg = parse_config_str("{}").unwrap();
+        let (mut fake, _) = updated_to_network_11(&cfg, &state_path);
+        let ours = fake
+            .wan_slas
+            .iter()
+            .position(|s| s["name"] == cfg.backstop.wan_sla_name.as_str())
+            .unwrap();
+        fake.wan_slas[ours]["monitors"][0]["target"] = "192.0.2.99".into();
+        let mut copy = fake.nat_rules()[0].clone();
+        copy["_id"] = "00000000-0000-4000-8000-000000000001".into();
+        copy["rule_index"] = json!(90);
+        fake.nat.as_mut().unwrap().push(copy);
+        let before = held(&fake);
+
+        let mut ledger = load_unifi_ledger(Some(&state_path)).unwrap();
+        assert!(gateway_group_problem(&cfg, &mut fake, &ledger).unwrap().is_some());
+        crate::new_ids::take_over("default", &mut fake, &mut ledger, Some(&state_path)).unwrap();
+        assert_eq!(held(&fake), before);
+        assert_eq!(gateway_group_problem(&cfg, &mut fake, &ledger).unwrap(), None);
+        let old: Vec<ResourceKind> = ledger
+            .resources
+            .iter()
+            .filter(|r| picket_unifi::api::is_old_id(&r.unifi_id))
+            .map(|r| r.kind)
+            .collect();
+        assert_eq!(old.len(), 2, "{ledger:?}");
+        assert!(old.contains(&ResourceKind::WanSla) && old.contains(&ResourceKind::NatRule));
+    }
+
+    /// The first look at the group of gateway addresses after the update brings it up to date as well.
+    #[test]
+    fn the_gateway_group_follows_an_address_right_after_the_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = tmp.path().join("unifi-state.json");
+        let cfg = parse_config_str("{}").unwrap();
+        let (mut fake, mut local_ips) = updated_to_network_11(&cfg, &state_path);
+        let rules = fake.nat_rules().to_vec();
+        local_ips[0] = Ipv4Addr::new(203, 0, 113, 77);
+        let synced = sync_gateway_ip_group(&cfg, &mut fake, &local_ips, Some(&state_path)).unwrap();
+        assert_eq!(synced, GroupSyncOutcome::Updated);
+        let group = fake
+            .firewall_groups
+            .iter()
+            .find(|g| g["name"] == "PicketGuard:Gateway IPs")
+            .unwrap();
+        assert!(
+            group["group_members"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("203.0.113.77")),
+            "{group}"
+        );
+        assert_eq!(fake.nat_rules(), rules);
+
+        // Without the group, or once somebody took it over, a check fails. Before the guard has made anything, there is nothing to miss.
+        let ledger = load_unifi_ledger(Some(&state_path)).unwrap();
+        assert_eq!(gateway_group_problem(&cfg, &mut fake, &ledger).unwrap(), None);
+        let gateway_ips = |g: &&mut Value| g["name"] == "PicketGuard:Gateway IPs";
+        fake.firewall_groups.iter_mut().find(gateway_ips).unwrap()["name"] = "Mine".into();
+        assert!(gateway_group_problem(&cfg, &mut fake, &ledger).unwrap().is_some());
+        fake.firewall_groups.clear();
+        assert!(gateway_group_problem(&cfg, &mut fake, &ledger).unwrap().is_some());
+        let none = StateLedger::new(ManagedOwner::Guard);
+        assert_eq!(gateway_group_problem(&cfg, &mut fake, &none).unwrap(), None);
     }
 
     #[test]
