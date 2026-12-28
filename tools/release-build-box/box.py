@@ -266,6 +266,8 @@ class Box:
         if not self.a.no_bench:
             once("bench images", lambda: self.inside("main", "root", "bash /box/prepare.sh bench"))
         if full:
+            if HOST == "aarch64":
+                once("QEMU", lambda: self.inside("main", "root", "bash /box/prepare.sh qemu"))
             self.binfmt()
             once(f"source {SOURCE[:12]}", lambda: (self.inside("main", "root", "rm -rf /work/{ci,ui,ext,pkg}"),
                                                      self.inside("main", "build", f"bash /box/prepare.sh checkout {SOURCE}")))

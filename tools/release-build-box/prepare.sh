@@ -72,6 +72,16 @@ bench)
 	# shellcheck disable=SC2154 # set there
 	for i in "${images[@]}"; do again docker pull -q "$i"; done
 	;;
+qemu)
+	# Ubuntu 24.04's QEMU (8.2.2) crashes with x86-64 programs on arm64. The other way round it works, and stays.
+	image=docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+	again docker pull -q "$image"
+	docker create --name box-qemu "$image" >/dev/null
+	docker cp box-qemu:/usr/bin/qemu-x86_64 /usr/bin/qemu-x86_64-static.new
+	docker rm box-qemu >/dev/null
+	mv /usr/bin/qemu-x86_64-static.new /usr/bin/qemu-x86_64-static
+	/usr/bin/qemu-x86_64-static --version | head -n 1
+	;;
 tools)
 	cd "$W/ci"
 	. scripts/ci-versions.env
@@ -113,13 +123,22 @@ tools)
 	echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 	say "A program for $other"
 	echo 'int main(void) { return 0; }' | "$other-linux-gnu-gcc" -x c -o /tmp/other -
-	/tmp/other || {
+	cat > /tmp/other.rs <<-'EOF'
+		fn main() {
+		    let threads: Vec<_> = (0..64u64).map(|i| std::thread::spawn(move || (0..200_000).fold(i, |a, b| a.rotate_left(7) ^ (a * 3 + b) % 1_000_003))).collect();
+		    let sum = threads.into_iter().map(|t| t.join().unwrap()).fold(0, u64::wrapping_add);
+		    let maps = std::fs::read_to_string("/proc/self/maps").unwrap().len();
+		    std::process::exit(if sum > 0 && maps > 0 { 0 } else { 1 });
+		}
+	EOF
+	rustc -O --edition 2024 --target "$other-unknown-linux-gnu" -C "linker=$other-linux-gnu-gcc" -o /tmp/other-rust /tmp/other.rs
+	(/tmp/other && for _ in 1 2 3 4 5; do /tmp/other-rust || exit 1; done) || {
 		say "programs for $other don't run here"
 		ls -la /lib64 /usr/lib64/ /lib/ld-linux* || true
 		dpkg-query -W 'libc6*' || true
 		exit 1
 	}
-	rm /tmp/other
+	rm /tmp/other /tmp/other.rs /tmp/other-rust
 	;;
 checkout)
 	# Four copies: Core's tests are built without the UI, the extension's container writes as root, and the
