@@ -140,7 +140,10 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     await screen.findByLabelText("Profile name");
 
     // Trial bundle is disabled in Block bundles; reorder Extra blocks before Common blocks.
-    expect(screen.getByRole("checkbox", { name: /Trial list.*On trial/i })).toBeDisabled();
+    fireEvent.click(screen.getByRole("combobox", { name: "Block bundles" }));
+    const onTrial = await screen.findByRole("option", { name: /Trial list.*On trial/i });
+    expect(onTrial).toHaveAttribute("aria-disabled", "true");
+    fireEvent.keyDown(onTrial, { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: "Move Extra blocks up" }));
 
     // Assign forward zone.
@@ -152,7 +155,8 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     await pickChoice("Add lookup provider", "Cloudflare Security");
     fireEvent.click(screen.getByRole("button", { name: "Move Cloudflare Security up" }));
     await pickChoice("Phase for Quad9 Threat", "After answering");
-    fireEvent.click(screen.getByLabelText("Cloudflare Security include only bundles: Watch scope"));
+    await pickChoice("Cloudflare Security include only bundles", "Watch scope");
+    fireEvent.keyDown(screen.getByRole("option", { name: "Watch scope" }), { key: "Escape" });
     fireEvent.change(screen.getByLabelText("Lookup time budget (ms)"), { target: { value: "250" } });
 
     // Query logging -> Blocked and problem queries.
@@ -1431,12 +1435,14 @@ describe("effective profile lookup scopes (#1188)", () => {
     expect(within(settingsPanel).queryByText("Unsaved scope changes")).not.toBeInTheDocument();
 
     // Edit attachment scope -> shows Unsaved scope changes warning distinguishing saved Core scope from draft.
-    const includeToggle = within(settingsPanel).getByLabelText("Shared Intel include only bundles: Work Include");
-    fireEvent.click(includeToggle);
+    await pickChoice("Shared Intel include only bundles", "Work Include");
+    const includeToggle = screen.getByRole("option", { name: "Work Include", selected: false });
     expect(await within(settingsPanel).findByText("Unsaved scope changes")).toBeInTheDocument();
 
     // Revert attachment edit and make an unrelated rename -> saved include/exclude bundles are preserved on PUT.
+    fireEvent.pointerDown(includeToggle);
     fireEvent.click(includeToggle);
+    fireEvent.keyDown(includeToggle, { key: "Escape" });
     expect(within(settingsPanel).queryByText("Unsaved scope changes")).not.toBeInTheDocument();
     fireEvent.change(nameInput, { target: { value: "Work Renamed" } });
     fireEvent.click(within(settingsPanel).getByRole("button", { name: "Apply Changes" }));

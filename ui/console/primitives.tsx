@@ -204,9 +204,12 @@ function selectionLabel(options: readonly ChoiceOption[], value: readonly string
   const visible = value.slice(0, 2);
   return (
     <>
-      {visible.map((id) => (
-        <Fragment key={id}>{options.find((opt) => opt.value === id)?.label ?? id}</Fragment>
-      ))}
+      {visible.map((id) => {
+        const label = options.find((opt) => opt.value === id)?.label ?? id;
+        return typeof label === "string"
+          ? <span className="choice-tag" key={id} title={label}>{label}</span>
+          : <Fragment key={id}>{label}</Fragment>;
+      })}
       {value.length > visible.length && <small>+{value.length - visible.length}</small>}
     </>
   );

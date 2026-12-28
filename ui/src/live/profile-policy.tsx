@@ -112,6 +112,41 @@ function toggleStringId(list: readonly string[], id: string, checked: boolean): 
   return list.filter((x) => x !== id);
 }
 
+function BundleChoice({
+  label,
+  selected,
+  available,
+  byId,
+  confirmed,
+  empty,
+  unavailable,
+  onChange,
+}: Readonly<{
+  label: string;
+  selected: readonly string[];
+  available: readonly BundleDef[];
+  byId: ReadonlyMap<string, BundleDef>;
+  confirmed: boolean;
+  empty: string;
+  unavailable: (id: string) => string | undefined;
+  onChange: (next: string[]) => void;
+}>) {
+  const options = available.map((bundle) => ({
+    value: bundle.id ?? "",
+    label: escapeControl(bundle.name || bundle.id || "") + (bundle.trial_profile ? " · Generated trial" : ""),
+  }));
+  // A saved selection can outlive the catalogue entry. Keep it removable even while reads fail.
+  const listed = new Set(options.map((opt) => opt.value));
+  for (const id of selected) {
+    if (listed.has(id)) continue;
+    listed.add(id);
+    const name = escapeControl(byId.get(id)?.name || id);
+    options.push({ value: id, label: confirmed ? name + " · Unavailable" : name });
+  }
+  if (!options.length) return confirmed ? <p>{empty}</p> : null;
+  return <Choice multiple label={label} options={options} value={selected} unavailable={unavailable} onChange={onChange} />;
+}
+
 export function OrderedBundleField({
   legend,
   help,
@@ -142,10 +177,6 @@ export function OrderedBundleField({
       }),
     [bundles, selected],
   );
-  const missingSelected = useMemo(
-    () => Array.from(new Set(selected.filter((id) => !byId.has(id)))),
-    [selected, byId],
-  );
   const blockedSet = useMemo(() => new Set(blockedIds), [blockedIds]);
   const confirmed = isResourceConfirmed(bundlesStatus);
 
@@ -155,38 +186,16 @@ export function OrderedBundleField({
         <SettingLabel label={legend} help={help} />
       </legend>
       <ResourceReadNote label={legend.toLowerCase()} status={bundlesStatus} />
-      {confirmed && visibleBundles.length === 0 && missingSelected.length === 0 && (
-        <p>No {legend.toLowerCase()} configured.</p>
-      )}
-      {visibleBundles.map((b) => {
-        const bid = b.id ?? "";
-        const checked = selected.includes(bid);
-        const blocked = !checked && blockedSet.has(bid);
-        return (
-          <label key={bid} className="row">
-            <input
-              type="checkbox"
-              checked={checked}
-              disabled={blocked}
-              onChange={(e) => onChange(toggleStringId(selected, bid, e.target.checked))}
-            />
-            <span>
-              {escapeControl(b.name || bid)}
-              {b.trial_profile && <small> · Generated trial</small>}
-              {blocked && blockedNote && <small> · {blockedNote}</small>}
-            </span>
-          </label>
-        );
-      })}
-      {missingSelected.map((bid) => (
-        <label key={`missing-${bid}`} className="row">
-          <input type="checkbox" checked onChange={() => onChange(selected.filter((x) => x !== bid))} />
-          <span>
-            {escapeControl(bid)}
-            {confirmed && <small> · Unavailable</small>}
-          </span>
-        </label>
-      ))}
+      <BundleChoice
+        label={legend}
+        selected={selected}
+        available={visibleBundles}
+        byId={byId}
+        confirmed={confirmed}
+        empty={`No ${legend.toLowerCase()} configured.`}
+        unavailable={(id) => !selected.includes(id) && blockedSet.has(id) ? blockedNote : undefined}
+        onChange={onChange}
+      />
       {selected.length > 1 && (
         <div className="field" aria-label={`${legend} order`}>
           <small>Evaluation order (first match wins)</small>
@@ -315,17 +324,8 @@ export function ProfileTrialBundlesField({
 }>) {
   const byId = useMemo(() => new Map(bundles.map((b) => [b.id ?? "", b])), [bundles]);
   const selected = values.trial_bundles;
-  const regularBlockBundles = useMemo(
-    () => bundles.filter((b) => Boolean(b.id) && (b.purpose ?? "block") === "block" && !b.trial_profile),
-    [bundles],
-  );
-  const activeGeneratedTrials = useMemo(
-    () => bundles.filter((b) => Boolean(b.id) && Boolean(b.trial_profile) && selected.includes(b.id ?? "")),
-    [bundles, selected],
-  );
-  const missingSelected = useMemo(
-    () => Array.from(new Set(selected.filter((id) => !byId.has(id)))),
-    [selected, byId],
+  const available = bundles.filter((b) =>
+    b.id && (b.trial_profile ? selected.includes(b.id) : (b.purpose ?? "block") === "block"),
   );
   const confirmed = isResourceConfirmed(bundlesStatus);
 
@@ -339,71 +339,19 @@ export function ProfileTrialBundlesField({
       </legend>
       {duplicateSource && <DuplicateTrialsNotice source={duplicateSource} byId={byId} />}
       <ResourceReadNote label="trial bundles" status={bundlesStatus} />
-      {confirmed &&
-        regularBlockBundles.length === 0 &&
-        activeGeneratedTrials.length === 0 &&
-        missingSelected.length === 0 && <p>No block bundles available to trial.</p>}
-      {regularBlockBundles.map((b) => {
-        const bid = b.id ?? "";
-        const label = b.name || bid;
-        const checked = selected.includes(bid);
-        const disableReason = trialDisableReason(bid, checked, values, providers);
-        return (
-          <label key={bid} className="row">
-            <input
-              type="checkbox"
-              aria-label={`Trial bundle: ${label}`}
-              checked={checked}
-              disabled={disableReason !== null}
-              onChange={(e) => onChange(toggleStringId(selected, bid, e.target.checked))}
-            />
-            <span>
-              {escapeControl(label)}
-              {disableReason && <small> · {disableReason}</small>}
-            </span>
-          </label>
-        );
-      })}
-      {activeGeneratedTrials.map((b) => {
-        const bid = b.id ?? "";
-        const label = b.name || bid;
-        const ownedHere = Boolean(profileId && b.trial_profile === profileId);
-        return (
-          <label key={`gen-${bid}`} className="row">
-            <input
-              type="checkbox"
-              aria-label={`Trial bundle: ${label}`}
-              checked
-              disabled={ownedHere}
-              onChange={() => onChange(selected.filter((x) => x !== bid))}
-            />
-            <span>
-              {escapeControl(label)}
-              <small>
-                {" "}
-                ·{" "}
-                {ownedHere
-                  ? "Generated single-feed trial (use Enforce or Stop on Overview)"
-                  : "Generated trial"}
-              </small>
-            </span>
-          </label>
-        );
-      })}
-      {missingSelected.map((bid) => (
-        <label key={`missing-trial-${bid}`} className="row">
-          <input
-            type="checkbox"
-            aria-label={`Trial bundle: ${bid}`}
-            checked
-            onChange={() => onChange(selected.filter((x) => x !== bid))}
-          />
-          <span>
-            {escapeControl(bid)}
-            {confirmed && <small> · Unavailable</small>}
-          </span>
-        </label>
-      ))}
+      <BundleChoice
+        label="Trial bundles"
+        available={available}
+        byId={byId}
+        selected={selected}
+        confirmed={confirmed}
+        empty="No block bundles available to trial."
+        unavailable={(id) => {
+          if (profileId && byId.get(id)?.trial_profile === profileId) return "Use Enforce or Stop on Overview";
+          return trialDisableReason(id, selected.includes(id), values, providers) ?? undefined;
+        }}
+        onChange={onChange}
+      />
       {selected.length > 0 && values.query_log !== "all" && (
         <small>{trialCoverage(values.query_log).text}</small>
       )}
@@ -446,47 +394,19 @@ function LookupAttachmentScopeDetails({
     selected: readonly string[],
     onUpdate: (next: string[]) => void,
   ) {
-    const extraSelected = selected.filter((id) => !eligibleBundles.some((b) => b.id === id));
     return (
       <fieldset className="field">
         <legend>{title}</legend>
-        {confirmed && eligibleBundles.length === 0 && extraSelected.length === 0 && (
-          <p>No eligible bundles available.</p>
-        )}
-        {eligibleBundles.map((b) => {
-          const bid = b.id ?? "";
-          const checked = selected.includes(bid);
-          const blockedByTrial = !checked && isBefore && trialSet.has(bid);
-          return (
-            <label key={bid} className="row">
-              <input
-                type="checkbox"
-                checked={checked}
-                disabled={blockedByTrial}
-                aria-label={`${displayName} ${title.toLowerCase()}: ${b.name || bid}`}
-                onChange={(e) => onUpdate(toggleStringId(selected, bid, e.target.checked))}
-              />
-              <span>
-                {escapeControl(b.name || bid)}
-                {blockedByTrial && <small> · On trial</small>}
-              </span>
-            </label>
-          );
-        })}
-        {extraSelected.map((bid) => (
-          <label key={`extra-${bid}`} className="row">
-            <input
-              type="checkbox"
-              checked
-              aria-label={`${displayName} ${title.toLowerCase()}: ${byId.get(bid)?.name || bid}`}
-              onChange={() => onUpdate(selected.filter((x) => x !== bid))}
-            />
-            <span>
-              {escapeControl(byId.get(bid)?.name || bid)}
-              {confirmed && <small> · Unavailable for scope</small>}
-            </span>
-          </label>
-        ))}
+        <BundleChoice
+          label={`${displayName} ${title.toLowerCase()}`}
+          available={eligibleBundles}
+          byId={byId}
+          selected={selected}
+          confirmed={confirmed}
+          empty="No eligible bundles available."
+          unavailable={(id) => isBefore && trialSet.has(id) && !selected.includes(id) ? "On trial" : undefined}
+          onChange={onUpdate}
+        />
       </fieldset>
     );
   }
