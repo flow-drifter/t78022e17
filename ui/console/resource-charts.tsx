@@ -221,6 +221,7 @@ export function EdgePerformanceView({
   perf,
   stepS,
   range,
+  used,
   online,
   hasReported,
   tail,
@@ -229,6 +230,8 @@ export function EdgePerformanceView({
   perf: EdgePerformanceSummary;
   stepS: number;
   range: TimeSpan;
+  /** What Core answered with, when it doesn't keep the whole range any more. */
+  used?: Parameters<typeof rangeLabel>[1];
   online: boolean;
   hasReported: boolean;
   tail: boolean;
@@ -279,7 +282,7 @@ export function EdgePerformanceView({
 
   return (
     <>
-      <Section title="DNS performance" action={<small>{rangeLabel(range)}</small>}>
+      <Section title="DNS performance" action={<small>{rangeLabel(range, used)}</small>}>
         <p>
           All requests handled by this gateway.
           {!online && " Offline · Showing past readings."}
@@ -354,7 +357,7 @@ export function EdgePerformanceView({
             help="Select one label to isolate it on both charts. Select it again to show all, or select another to compare. CPU is a share of all cores. Memory shares are estimates because processes can share memory. Grey bars show totals or remainders without a full breakdown."
           />
         }
-        action={<small>{rangeLabel(range)}</small>}
+        action={<small>{rangeLabel(range, used)}</small>}
       >
         <ResourceCharts
           points={perf.points}

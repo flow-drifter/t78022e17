@@ -215,7 +215,7 @@ export function InstallPresetPanel({
   const presets = presetsQuery.data ?? [];
   const needle = search.trim().toLowerCase();
   const shown = presets.filter((p) => presetMatches(p, needle));
-  const chosen = presets.find((p) => p.id === selectedId);
+  const chosen = shown.find((p) => p.id === selectedId);
   const restoring = Boolean(chosen?.installed);
 
   async function handleInstall() {

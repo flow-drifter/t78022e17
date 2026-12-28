@@ -495,8 +495,11 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     fireEvent.click(await screen.findByRole("button", { name: "Install preset" }));
     const feedDialog = await screen.findByRole("dialog", { name: "Install feed preset" });
     const availablePresets = await within(feedDialog).findByRole("group", { name: "Available" });
+    fireEvent.click(within(feedDialog).getByRole("radio", { name: "HaGeZi Pro" }));
     fireEvent.change(within(feedDialog).getByRole("searchbox", { name: "Search presets" }), { target: { value: "starter" } });
     expect(within(feedDialog).queryByRole("radio", { name: "HaGeZi Pro" })).not.toBeInTheDocument();
+    // A choice that the search hides can't be installed.
+    expect(within(feedDialog).getByRole("button", { name: "Install preset" })).toBeDisabled();
     fireEvent.click(within(availablePresets).getByRole("radio", { name: "Starter Allowlist" }));
     fireEvent.click(within(feedDialog).getByRole("button", { name: "Install preset" }));
 

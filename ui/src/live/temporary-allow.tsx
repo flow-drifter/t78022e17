@@ -421,6 +421,12 @@ export function grantLink(grant: AllowGrant, go: Go): ReactNode {
   );
 }
 
+/** The query, for a refusal: its card already links to the alert. */
+export function refusedQueryRow(grant: AllowGrant, go: Go): FactRow[] {
+  if (grant.alert_id == null) return [];
+  return [{ label: "Blocked query", value: <a className="text-link" {...go.link("queries", grant.record)}>View query</a> }];
+}
+
 export function RevokeTemporaryAllowAction({
   edge,
   edgeName,

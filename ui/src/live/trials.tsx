@@ -481,6 +481,7 @@ function TrialResultsBody({
     <>
       <PartialResultsNote range={res.range} />
       {covBadge && <State tone={covBadge.tone}>{covBadge.label}</State>}
+      {res.range?.clipped && <p>Older queries are no longer kept. Counted since {timestamp(res.range.from)}.</p>}
       <TrialObservationNote res={res} eff={eff} />
       <div className="trial-stats">
         <span>

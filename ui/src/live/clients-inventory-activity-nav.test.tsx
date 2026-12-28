@@ -265,6 +265,29 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(screen.getByText("Studio Mac")).toBeInTheDocument();
   });
 
+  it("doesn't say that a client had no queries before its totals are read, or when they fail", async () => {
+    const totals = deferred();
+    mockApi(
+      makeClientRoutes({
+        seen: () => ({ items: [makeSeen({ edge: "e1", key: "192.0.2.90", mac: null, id: null, addresses: ["192.0.2.90"] })] }),
+        extra: [
+          { method: "GET", path: "/logs/totals", body: async () => {
+            await totals.promise;
+            return reply(500, { error: { code: "internal", message: "totals broke" } });
+          } },
+          { method: "GET", path: "/logs", body: { items: [], next_cursor: null } },
+        ],
+      }),
+    );
+    renderLive("/clients/e1%7C192.0.2.90/activity");
+    const activity = within(await findPanel("Activity"));
+    expect(await activity.findByText("Loading profiles used…")).toBeInTheDocument();
+    expect(activity.queryByText("No queries in this time range.")).toBeNull();
+    totals.resolve();
+    expect(await activity.findByText("Not available")).toBeInTheDocument();
+    expect(activity.queryByText("No queries in this time range.")).toBeNull();
+  });
+
   it("renders directly addressable Activity tab with Profiles used, Observed protection history, and address-scoped fallback (#1256, #1259)", async () => {
     const api = mockApi(
       makeClientRoutes({
@@ -332,6 +355,9 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(within(actPanel).getByRole("link", { name: /Kids.*4 queries/i })).toBeInTheDocument();
     expect(await within(actPanel).findByText("Older profiles left out")).toBeInTheDocument();
     expect(within(actPanel).queryByText("Showing retained range")).not.toBeInTheDocument();
+    // Core no longer keeps the whole range: the section says from when it counts.
+    const used = within(actPanel).getByRole("heading", { name: "Profiles used" }).closest("section")!;
+    expect(within(used).getByText(/^Since /)).toBeInTheDocument();
     expect(within(actPanel).getByText(/Its own profile/)).toBeInTheDocument();
     expect(within(actPanel).getByText(/No profile \(refused\)/)).toBeInTheDocument();
     expect(within(actPanel).getByText(/No default profile/)).toBeInTheDocument();

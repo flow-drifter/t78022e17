@@ -493,6 +493,7 @@ function DiagnosticsPagerFooter({
   gatewayExists,
   follow,
   initialLoading,
+  firstReadFailed,
   rowCount,
   hasNextPage,
   isFetching,
@@ -504,6 +505,7 @@ function DiagnosticsPagerFooter({
   gatewayExists: boolean;
   follow: boolean;
   initialLoading: boolean;
+  firstReadFailed: boolean;
   rowCount: number;
   hasNextPage: boolean;
   isFetching: boolean;
@@ -514,7 +516,7 @@ function DiagnosticsPagerFooter({
   return (
     // eslint-disable-next-line no-restricted-syntax -- its rows scroll with the live tail, which ListPage has no ref for
     <footer className="live-pager">
-      <ListCount pending={initialLoading}>{pagerSummaryText(rowCount, hasNextPage)}</ListCount>
+      {!firstReadFailed && <ListCount pending={initialLoading}>{pagerSummaryText(rowCount, hasNextPage)}</ListCount>}
       {nextPageError ? (
         <div className="log-gap" role="alert">
           <Note
@@ -572,7 +574,8 @@ function DiagnosticsLogTable({
   const [activeTimeRow, setActiveTimeRow] = useState(0);
   const focusedTimeRow = rows.length > 0 ? Math.min(activeTimeRow, rows.length - 1) : 0;
   const errorCopy = useAlreadyShown(error) || error == null ? null : diagnosticErrorCopy(error, isFetchNextPageError);
-  const topError = isFetchNextPageError ? null : errorCopy;
+  const firstReadFailed = error != null && !isFetchNextPageError;
+  const topError = firstReadFailed ? errorCopy : null;
   const nextPageError = isFetchNextPageError ? errorCopy : null;
   const emptyMessage = hasNextPage
     ? "No matches in the newest scanned log slice. Load more to search older logs."
@@ -614,7 +617,7 @@ function DiagnosticsLogTable({
           </thead>
           <DiagnosticsLogRows rows={rows} focusedTimeRow={focusedTimeRow} onSelectRow={setActiveTimeRow} />
         </table>
-        {!initialLoading && topError == null && rows.length === 0 && <p className="log-empty">{emptyMessage}</p>}
+        {!initialLoading && !firstReadFailed && rows.length === 0 && <p className="log-empty">{emptyMessage}</p>}
         {initialLoading && <Loading layout="list">Loading diagnostic logs…</Loading>}
       </div>
 
@@ -623,6 +626,7 @@ function DiagnosticsLogTable({
         gatewayExists={gatewayExists}
         follow={follow}
         initialLoading={initialLoading}
+        firstReadFailed={firstReadFailed && rows.length === 0}
         rowCount={rows.length}
         hasNextPage={hasNextPage}
         isFetching={isFetching}

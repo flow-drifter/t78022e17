@@ -447,7 +447,7 @@ export function LiveUnifiPage({
         { name: "Guard", className: "col-secondary" },
         { name: "Last seen", className: "col-time" },
       ]}
-      query={{ isPending: listLoading, error: null }}
+      query={{ isPending: listLoading, error: emptyText ? null : (edgesQuery.error ?? devicesQuery.error) }}
       loading="Loading UniFi devices…"
       empty={emptyText}
       count={`Showing ${fmt(visibleEdges.length)} ${gatewayNoun}${deviceSummary}`}

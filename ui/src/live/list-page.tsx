@@ -1,4 +1,4 @@
-import { isValidElement, type ReactElement, type ReactNode } from "react";
+import { Children, isValidElement, type ReactElement, type ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import type { LinkProps } from "../../console/routes";
 import { shouldSelectLiveRow } from "./helpers";
@@ -64,6 +64,7 @@ export function ListPage({
   more?: ReactNode;
   children: ReactNode;
 }>) {
+  const nothingRead = Boolean(query.error) && Children.count(children) === 0;
   return (
     <>
       <div className="log-tools">{tools}</div>
@@ -87,7 +88,7 @@ export function ListPage({
         {!query.isPending && !query.error && empty && <p className="log-empty">{empty}</p>}
       </div>
       <footer className="live-pager">
-        <ListCount pending={countPending}>{count}</ListCount>
+        {!nothingRead && <ListCount pending={countPending}>{count}</ListCount>}
         {more}
       </footer>
     </>

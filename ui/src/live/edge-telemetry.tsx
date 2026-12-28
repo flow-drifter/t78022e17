@@ -678,6 +678,7 @@ export function LiveEdgePerformance({
         perf={perf}
         stepS={chart.step_s}
         range={range}
+        used={chart.range}
         online={online}
         hasReported={hasReported}
         tail={tail}

@@ -97,6 +97,29 @@ describe("Core can't be reached", () => {
     await waitFor(() => expect(screen.queryByText(BANNER)).not.toBeInTheDocument());
   });
 
+  it("never says a list is empty when it could not be read", async () => {
+    const { core, readAgain } = await renderLive("/feeds");
+    expect(await main().findByText("Manual allow")).toBeInTheDocument();
+    core.down = true;
+    await readAgain();
+    const found: string[] = [];
+    for (const page of [
+      "queries", "alerts", "clients", "unifi", "networks", "profiles", "bundles", "providers", "lookups", "upstreams",
+      "groups", "zones", "stores", "proxies", "secrets", "queues", "ids", "diagnostics",
+    ]) {
+      const href = `/${page}`;
+      act(() => {
+        window.history.pushState(null, "", href);
+        window.dispatchEvent(new PopStateEvent("popstate"));
+      });
+      expect(await main().findByText(BANNER)).toBeInTheDocument();
+      await waitFor(() => expect(main().queryAllByText(/^Loading/)).toHaveLength(0));
+      expect(main().getByRole("heading", { level: 1 })).toBeInTheDocument();
+      found.push(...main().queryAllByText(/^(No |Nothing |Showing 0)/).map((el) => `${href}: ${el.textContent}`));
+    }
+    expect(found).toEqual([]);
+  });
+
   it("leaves an error that Core answered to the page", async () => {
     await renderLive("/feeds", [
       { path: "/feeds", body: () => reply(500, { error: { code: "internal", message: "feeds broke" } }) },
