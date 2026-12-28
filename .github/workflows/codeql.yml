@@ -47,11 +47,15 @@ jobs:
         with:
           category: /language:rust
 
-  codeql-js:
-    name: CodeQL (javascript-typescript)
+  codeql-scripts:
+    name: CodeQL (${{ matrix.language }})
     if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.jobs == 'all' || inputs.jobs == 'codeql')
     runs-on: ubuntu-26.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        language: [javascript-typescript, python]
     permissions:
       contents: read
       actions: read  # CodeQL reads the workflow run's details
@@ -64,14 +68,14 @@ jobs:
       - name: Initialize CodeQL
         uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
-          languages: javascript-typescript
+          languages: ${{ matrix.language }}
           build-mode: none
           config-file: ./.github/codeql/codeql-config.yml
 
       - name: Analyze and upload results
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
-          category: /language:javascript-typescript
+          category: /language:${{ matrix.language }}
 
   codeql-fuzz:
     name: CodeQL (rust, fuzz workspaces)

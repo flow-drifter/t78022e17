@@ -391,7 +391,7 @@ review starts the full set of checks selected by its diff, including affected pa
 | Browser extension | `browser-extension/` | build, lint, tests, reproducible packages, Chromium and Firefox tests in the Playwright image |
 | Core container smoke test | Docker packaging or its smoke script | installs a small probe package in the image and checks the runtime user, default arguments, writable data directory and exit codes, and that no Debian package has a known vulnerability with a fix available (`scripts/check-image.sh`) |
 | Review dependency changes | PRs changing manifests, lockfiles or workflows | rejects new high/critical vulnerabilities, and any OSV advisory or malware report for a lockfile the PR changes (`scripts/check-osv.sh`) |
-| CodeQL (rust, javascript-typescript) | `codeql` every night, or manually on `main` | `security-and-quality` for application code outside `fuzz/` (`.github/codeql/codeql-config.yml`) |
+| CodeQL (rust, javascript-typescript, python) | `codeql` every night, or manually on `main` | `security-and-quality` for application code outside `fuzz/` (`.github/codeql/codeql-config.yml`) |
 | CodeQL (rust, fuzz workspaces) | `codeql` every night, or manually on `main` | `security-and-quality` for the harness code in `fuzz/`, under its own category (`.github/codeql/codeql-fuzz-config.yml`) |
 | CI | always | the one check to require: fails if change selection failed or a picked job didn't pass |
 
