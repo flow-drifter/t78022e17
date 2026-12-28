@@ -318,8 +318,9 @@ network.
   learnt by dynamic routing, are refused.
 - **Where its DNS goes:** to the gateway's address in one of the ordinary LANs, the lowest one. It stays there while that
   address exists, also if a LAN with a lower one is added. If it goes, the site has no DNS until the edge has proved
-  another one, usually for a minute or two. Without an ordinary LAN nothing is redirected. UniFi's firewall treats such
-  a query as one to the gateway itself (`Vpn → Gateway`), so it opens no way into that LAN.
+  another one, usually for a minute or two. After the VPN was disabled in UniFi, it may go to another
+  LAN's address, again the lowest one. Without an ordinary LAN nothing is redirected. UniFi's firewall treats such a
+  query as one to the gateway itself (`Vpn → Gateway`), so it opens no way into that LAN.
 
 *Disabling* the VPN in UniFi removes its interface. The redirect rule stays in UniFi and works again once the VPN is
 enabled. UniFi **doesn't delete** a VPN network while a NAT rule names it, and Picket's redirect does. Take the profile
