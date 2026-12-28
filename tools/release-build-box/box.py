@@ -273,7 +273,7 @@ class Box:
             say("Clearing what an earlier build left ...")  # each run is a cold one
             self.inside("main", "root", "rm -rf /work/t /work/edges /work/out /work/keys /work/suricata/zig /work/suricata/build-* /home/build/.cache/zig "
                         "/home/build/.cache/cargo-zigbuild; docker builder prune -af >/dev/null; docker image rm -f picket-provider-run:ci >/dev/null 2>&1 || true\n"
-                        "for d in ci ui ext pkg; do git -c safe.directory='*' -C /work/$d clean -qfdx; done\n"
+                        "for d in ci ui ext pkg; do git -c safe.directory='*' -C /work/$d reset -q --hard && git -c safe.directory='*' -C /work/$d clean -qfdx; done\n"
                         "install -d -o build -g build /work/t /work/edges /work/out /work/steps")
         return times
 
