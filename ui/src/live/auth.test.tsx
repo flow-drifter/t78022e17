@@ -356,6 +356,8 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
   });
 
   it("gates dashboard mounting until GET /account settles and shows retry on account load failure", async () => {
+    let answerAccount!: (value: unknown) => void;
+    const firstAccount = new Promise((resolve) => { answerAccount = resolve; });
     let failAccount = true;
     let initialPassword = true;
     const api = mockApi([
@@ -365,7 +367,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
         refuses: true,
         body: () =>
           failAccount
-            ? reply(500, { error: { code: "internal", message: "account store offline" } })
+            ? firstAccount
             : {
                 user: "admin",
                 provider: "local",
@@ -378,6 +380,11 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
     ]);
 
     renderLive("/");
+    await screen.findByText("Loading your account…");
+    expect(screen.getByRole("status")).toHaveTextContent("Loading your account…");
+    expect(document.querySelector("main.workspace, nav, button, input, a")).toBeNull();
+    expect(api.calls.some((c) => c.path === "/alerts")).toBe(false);
+    answerAccount(reply(500, { error: { code: "internal", message: "account store offline" } }));
     expect(await screen.findByRole("heading", { name: "Unable to load account" })).toBeInTheDocument();
     expect(screen.getByText(/account store offline/i)).toBeInTheDocument();
     // Dashboard must NOT have mounted or fetched alerts while account failed/pending.
@@ -2230,7 +2237,7 @@ describe("live sign-in, first-run setup, expiry, logout, and per-account theme",
       fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
       await waitFor(() => {
         expect(screen.queryByRole("heading", { name: "Session expired" })).not.toBeInTheDocument();
-        expect(screen.queryByRole("heading", { name: "Connecting to Picket" })).not.toBeInTheDocument();
+        expect(document.querySelector("main.workspace")).toBeVisible();
       });
     }
 

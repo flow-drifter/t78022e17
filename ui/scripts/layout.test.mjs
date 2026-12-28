@@ -2276,6 +2276,55 @@ test("Import PEM is in the keyboard path for standalone and nested trust stores"
   assert.deepEqual(live.requests.filter((req) => /^(POST|PUT) \/(upstreams|trust-stores)/.test(req)), []);
 });
 
+test("startup, alert rows and inspector reserve space while requests are pending", async (t) => {
+  for (const width of [1280, 320]) {
+    const page = await browser.newPage({ viewport: { width, height: 820 }, reducedMotion: "reduce" });
+    t.after(() => page.close());
+    await installLiveCoreStub(page, { startSignedIn: true });
+    const session = Promise.withResolvers();
+    const list = Promise.withResolvers();
+    const details = Promise.withResolvers();
+    for (const [path, gate] of [["session", session], ["alerts", list], ["alerts/1", details]]) {
+      await page.route((url) => url.pathname === `/api/ui/v1/${path}`, async (route) => {
+        await gate.promise;
+        await route.fallback();
+      });
+    }
+    try {
+      await page.goto(liveURL + "/alerts");
+      const startup = page.locator(".startup");
+      await startup.getByText("Checking your session with Picket Core…").waitFor();
+      assert.equal(await page.locator("main.workspace, input, button, a").count(), 0);
+      const frame = await startup.locator(".startup-body").boundingBox();
+      assert.equal(await startup.evaluate((el) => el.scrollWidth), width);
+      assert.equal(await startup.evaluate((el) => el.getAnimations({ subtree: true }).length), 0);
+      session.resolve();
+
+      const pendingRows = page.locator("main.workspace .loading-list");
+      await pendingRows.waitFor();
+      assert.deepEqual(await page.locator("main.workspace").boundingBox(), frame);
+      const first = await pendingRows.locator(".loading-row").first().boundingBox();
+      list.resolve();
+      const row = page.locator(".grid.alerts tbody tr").first();
+      await row.waitFor();
+      assert.equal((await row.boundingBox()).y, first.y);
+
+      await row.locator("a.row-link").click();
+      const panel = page.locator("aside.inspector");
+      await panel.locator(".loading-panel").waitFor();
+      const bounds = await panel.boundingBox();
+      details.resolve();
+      await panel.getByText("Workshop gateway offline").first().waitFor();
+      assert.deepEqual(await panel.boundingBox(), bounds);
+      assert.equal(await panel.locator(".loading-panel").count(), 0);
+    } finally {
+      session.resolve();
+      list.resolve();
+      details.resolve();
+    }
+  }
+});
+
 test("live pages align cards, filters and tables to the same gutter as their headings", async (t) => {
   const page = await browser.newPage();
   t.after(() => page.close());
