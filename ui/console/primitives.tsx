@@ -44,7 +44,7 @@ import {
 import { ActionHint } from "./hint";
 import { hasDraft, useScopedDiscardDialog } from "./drafts";
 import { useShellOverlay } from "./overlay-context";
-import { alertTone, navigationIndex, newKind, type Go, type LiveFilters, type Page, type SelectTab } from "./routes";
+import { alertTone, navigationIndex, newKind, type Go, type LinkProps, type LiveFilters, type Page, type SelectTab } from "./routes";
 
 export { ActionHint, alertTone };
 
@@ -702,6 +702,12 @@ function linkType(page: Page) {
   return name && name.charAt(0).toUpperCase() + name.slice(1);
 }
 
+type LinkRowContent = {
+  label: ReactNode;
+  meta?: ReactNode;
+  icon?: ReactNode;
+};
+
 export function LinkRow({
   go,
   page,
@@ -713,20 +719,23 @@ export function LinkRow({
   showType,
   meta = showType ? linkType(page) : undefined,
   icon,
-}: Readonly<{
+}: Readonly<LinkRowContent & {
   go: Go;
   page: Page;
   id?: string;
   search?: string;
   tab?: NonNullable<Parameters<Go["link"]>[3]>;
   filters?: LiveFilters;
-  label: ReactNode;
   showType?: boolean;
-  meta?: ReactNode;
-  icon?: ReactNode;
 }>) {
   return (
-    <a className="linkrow" {...go.link(page, id, search, tab, undefined, filters)}>
+    <LinkRowAnchor link={go.link(page, id, search, tab, undefined, filters)} icon={icon} label={label} meta={meta} />
+  );
+}
+
+export function LinkRowAnchor({ link, icon, label, meta }: Readonly<LinkRowContent & { link: LinkProps }>) {
+  return (
+    <a className="linkrow" {...link}>
       {icon}
       <span>{label}</span>
       {meta && <small>{meta}</small>}

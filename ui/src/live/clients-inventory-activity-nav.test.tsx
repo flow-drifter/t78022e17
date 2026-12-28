@@ -652,6 +652,9 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(within(ov).getByText("Wired · Port 4 (Desk Jack)")).toBeInTheDocument();
     const uplinkLink = within(ov).getByRole("link", { name: /Core Switch.*Uplink switch/i });
     expect(uplinkLink).toHaveAttribute("href", "/unifi/dev%3Ae1%3Asw-1");
+    const activity = within(ov).getByRole("link", { name: /DNS activity and protection history/ });
+    expect(activity).toHaveAttribute("href", "/clients/e1%7Cc1/activity");
+    expect(activity.lastElementChild).toHaveClass("lucide-chevron-right");
 
     // Sort Client column descending and verify aria-sort updates.
     const clientHeader = screen.getByRole("columnheader", { name: /Client/i });
