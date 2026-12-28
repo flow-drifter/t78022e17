@@ -1240,7 +1240,7 @@ dependencies = [
  "parking_lot",
  "rand 0.10.5",
  "rustls",
- "smallvec",
+ "smallvec 1.16.7",
  "thiserror",
  "tokio",
  "tokio-rustls",
@@ -1327,7 +1327,7 @@ dependencies = [
  "httpdate",
  "itoa",
  "pin-project-lite",
- "smallvec",
+ "smallvec 1.16.7",
  "tokio",
  "want",
 ]
@@ -1409,7 +1409,7 @@ dependencies = [
  "icu_normalizer_data",
  "icu_properties",
  "icu_provider",
- "smallvec",
+ "smallvec 1.16.7",
  "zerovec",
 ]
 
@@ -1462,7 +1462,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b0875f23caa03898994f6ddc501886a45c7d3d62d04d2d90788d47be1b1e4de"
 dependencies = [
  "idna_adapter",
- "smallvec",
+ "smallvec 1.16.7",
  "utf8_iter",
 ]
 
@@ -1788,7 +1788,7 @@ dependencies = [
  "equivalent",
  "parking_lot",
  "portable-atomic",
- "smallvec",
+ "smallvec 1.16.7",
  "tagptr",
  "uuid",
 ]
@@ -1974,7 +1974,7 @@ dependencies = [
  "cfg-if",
  "libc",
  "redox_syscall",
- "smallvec",
+ "smallvec 1.16.7",
  "windows-link 0.2.1",
 ]
 
@@ -2065,7 +2065,7 @@ dependencies = [
  "regex-automata",
  "serde",
  "serde_json",
- "smallvec",
+ "smallvec 2.0.0",
  "stats_alloc",
  "thiserror",
  "xorf",
@@ -2326,7 +2326,7 @@ dependencies = [
  "sd-notify",
  "serde",
  "serde_json",
- "smallvec",
+ "smallvec 2.0.0",
  "socket2",
  "stats_alloc",
  "tempfile",
@@ -2634,7 +2634,7 @@ dependencies = [
  "once_cell",
  "picket-api",
  "rand 0.10.5",
- "smallvec",
+ "smallvec 2.0.0",
  "stats_alloc",
  "thiserror",
 ]
@@ -2700,7 +2700,7 @@ dependencies = [
  "either",
  "ipnet",
  "num-traits",
- "smallvec",
+ "smallvec 1.16.7",
 ]
 
 [[package]]
@@ -3009,7 +3009,7 @@ dependencies = [
  "fallible-streaming-iterator",
  "hashlink",
  "libsqlite3-sys",
- "smallvec",
+ "smallvec 1.16.7",
 ]
 
 [[package]]
@@ -3454,6 +3454,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b"
 
 [[package]]
+name = "smallvec"
+version = "2.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67e30a71d94fb456138fe66a47afec4a944113e0ae911e6f58237c089ed39915"
+
+[[package]]
 name = "socket2"
 version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3809,7 +3815,7 @@ dependencies = [
  "once_cell",
  "regex-automata",
  "sharded-slab",
- "smallvec",
+ "smallvec 1.16.7",
  "thread_local",
  "tracing",
  "tracing-core",
