@@ -4447,6 +4447,41 @@ test("live record tables keep row 1 interactive and headers sticky across themes
   }
 });
 
+test("manual source text and edit controls use the inspector width without clipping", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await installRecordTableFixtures(page);
+  const rule = "||" + "long-name.".repeat(8) + "example^";
+  await page.route("**/api/ui/v1/feeds/manual-block/file*", (route) =>
+    route.fulfill({ json: { content: rule + "\n! A comment\n", version: "v1" } }),
+  );
+  await page.goto(liveURL + "/feeds/manual-block/records");
+  await page.getByRole("button", { name: "Files", exact: true }).click();
+  await page.getByRole("button", { name: "Edit rules & comments" }).click();
+  const lines = page.getByRole("table", { name: "Manual source lines" });
+  await lines.getByText(rule).waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  for (const width of [320, 399, 1280]) {
+    await page.setViewportSize({ width, height: 844 });
+    const table = await lines.boundingBox();
+    const add = await page.getByLabel("New rule or comment").boundingBox();
+    const text = await lines.getByText(rule).boundingBox();
+    assert.ok(add.width >= table.width - 12 && text.width >= table.width - 12);
+    for (const row of await lines.locator("tbody tr").all()) {
+      let edge = table.x;
+      for (const button of await row.getByRole("button").all()) {
+        const box = await button.boundingBox();
+        assert.ok(box.x >= edge && box.x + box.width <= table.x + table.width, "actions fit with space between");
+        edge = box.x + box.width + 6;
+      }
+    }
+    await lines.getByRole("button", { name: "Edit line 1" }).click();
+    const edit = await lines.getByLabel("Line 1 text").boundingBox();
+    assert.ok(edit.width >= table.width - 12);
+    await lines.getByRole("button", { name: "Cancel edit" }).click();
+  }
+});
+
 test("demo record tables and independent scroll containers keep sticky headers aligned", async (t) => {
   for (const cfg of [
     { name: "desktop-1280", viewport: { width: 1280, height: 800 }, touch: false },

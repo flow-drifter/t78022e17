@@ -4543,9 +4543,6 @@ input[type="number"]::-webkit-outer-spin-button {
 .tab-body:has(.feed-records .grid.records) {
   scroll-padding-top: 80px;
 }
-.manual-lines-editor > .record-tools {
-  position: static;
-}
 .tab-body .feed-records .grid.records th {
   top: 41px;
   z-index: 1;
@@ -4622,6 +4619,15 @@ input[type="number"]::-webkit-outer-spin-button {
   min-height: 24px;
   gap: 7px;
   font-size: inherit;
+}
+.manual-lines-editor .line-tools {
+  column-gap: 14px;
+}
+.manual-lines-editor .state {
+  margin-right: auto;
+}
+.manual-lines-editor .line-tools .text-link {
+  min-height: 30px;
 }
 .grid.records button.rule-text:hover {
   color: var(--blue);
