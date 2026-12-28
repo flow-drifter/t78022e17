@@ -10,7 +10,8 @@ Differences from the workflows, all because it is one machine:
 - One throwaway signing key for both edges, made at the start, so that the four profile-guided builds (edge and
   Core for both architectures) can run side by side. They are trained beside one plain Core and one test edge.
 - The UI's checks have a checkout of their own (/work/ui, and /work/ext for the extension), as Core's tests are built without the UI.
-- The other architecture is cross-compiled with gcc, and its programs run under QEMU's user mode for the training.
+- The other architecture is cross-compiled with gcc, and its programs run under QEMU's user mode for the training,
+  which asks the console's pages 10 times instead of 40.
 - Every test that changes a system has a container of its own.
 """
 from __future__ import annotations

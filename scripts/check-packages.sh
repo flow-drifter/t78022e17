@@ -577,7 +577,10 @@ ask_console() ( # core, data directory
 		set -- "$@" -o /dev/null "$api/$page"
 	done
 	round=0
-	while [ "$round" -lt 40 ]; do
+	rounds=40
+	# A quarter through QEMU, where each takes ten seconds: which code is busy shows all the same.
+	[ "$arch" = "$host_arch" ] || rounds=10
+	while [ "$round" -lt "$rounds" ]; do
 		"$root/scripts/core-curl.sh" -sSf --fail-early --max-time 60 -b "$pgo/cookies" "$@" || return 1
 		round=$((round + 1))
 	done
