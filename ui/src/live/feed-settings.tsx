@@ -1,6 +1,6 @@
 import { useId, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ListFilter, ShieldAlert, ShieldCheck, Trash2 } from "lucide-react";
+import { ListFilter, ShieldAlert, ShieldCheck } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useReferences } from "@/api/queries/core";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
@@ -27,7 +27,6 @@ import {
   InheritedField,
   InlineEdit,
   Note,
-  QuickActions,
   Section,
   SettingInput,
   SettingLabel,
@@ -1693,6 +1692,14 @@ function FeedSettingsForm({
   );
 }
 
+function unavailableFeedDelete(reason: string) {
+  return (
+    <div className="delete-row">
+      <UnavailableAction reason={reason}>Delete feed</UnavailableAction>
+    </div>
+  );
+}
+
 function FeedDeleteSection({
   feed,
   active,
@@ -1707,15 +1714,7 @@ function FeedDeleteSection({
   const refsQuery = useReferences("feed", active ? feed.id : undefined);
   const profilesQuery = useEntities("profiles", { enabled: active });
 
-  if (feed.system) {
-    return (
-      <Section title="Delete">
-        <UnavailableAction reason="Built-in system feeds cannot be deleted.">
-          <Trash2 size={14} /> Delete feed
-        </UnavailableAction>
-      </Section>
-    );
-  }
+  if (feed.system) return unavailableFeedDelete("Built-in system feeds cannot be deleted.");
 
   const affectedBundles = (refsQuery.data?.used_by ?? []).filter((u) => u.kind === "bundle");
   const affectedBundleIds = new Set(affectedBundles.map((b) => b.id));
@@ -1752,7 +1751,7 @@ function FeedDeleteSection({
 
   if (refsError) {
     return (
-      <Section title="Delete">
+      <>
         <Note
           severity="warning"
           title="Could not check affected bundles"
@@ -1764,22 +1763,12 @@ function FeedDeleteSection({
         >
           <p>{errorMessage(refsQuery.error)}</p>
         </Note>
-        <UnavailableAction reason="Could not check references. Retry loading references before deleting.">
-          <Trash2 size={14} /> Delete feed
-        </UnavailableAction>
-      </Section>
+        {unavailableFeedDelete("Could not check references. Retry loading references before deleting.")}
+      </>
     );
   }
 
-  if (refsPending) {
-    return (
-      <Section title="Delete">
-        <UnavailableAction reason="Checking affected bundles…">
-          <Trash2 size={14} /> Delete feed
-        </UnavailableAction>
-      </Section>
-    );
-  }
+  if (refsPending) return unavailableFeedDelete("Checking affected bundles…");
 
   const bundleNames = affectedBundles.map((b) => escapeControl(b.name || b.id)).join(", ");
   const bundleNoun = affectedBundles.length === 1 ? "bundle" : "bundles";
@@ -1787,14 +1776,13 @@ function FeedDeleteSection({
   const profileSuffix = profilesQuery.data ? ` Affects ${fmt(affectedProfiles.length)} ${profileNoun}.` : "";
 
   return (
-    <QuickActions>
+    <div className="delete-row">
       <Action
         label="Delete feed"
         title="Delete this feed?"
         submit="Delete feed"
         danger
         deletesRecord
-        icon={<Trash2 size={15} />}
         apply={handleDelete}
       >
         <p>Delete {escapeControl(feed.name || feed.id)}.</p>
@@ -1813,7 +1801,7 @@ function FeedDeleteSection({
           <p>Not used by any bundle.</p>
         )}
       </Action>
-    </QuickActions>
+    </div>
   );
 }
 
