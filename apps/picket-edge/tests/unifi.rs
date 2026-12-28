@@ -4183,7 +4183,6 @@ mod nat_rules {
         let out = sim.pass(&c, &x, &both).await;
         assert_eq!(out.results["kids"].state, NatState::Verified, "{:?}", out.results);
         assert_eq!(out.results["guests"].state, NatState::Conflict);
-        assert_eq!(sim.owned().len(), 1);
         assert_ne!(sim.owned()["kids"], old["kids"]);
         assert_eq!(f.writes_seen().len(), writes);
 
@@ -4230,7 +4229,10 @@ mod nat_rules {
             assert_eq!(out.results["kids"].state, NatState::Verified, "{:?}", out.results);
             assert_eq!(sim.owned()["kids"], old["kids"]);
         }
-        assert_eq!(f.writes_seen().len(), writes);
+        // The guests' rule is known again too, and nothing wants it any more.
+        assert_eq!(f.writes_seen().len(), writes + 1);
+        assert_eq!(count(&f, Method::DELETE), 1);
+        assert_eq!(sim.owned().len(), 1);
 
         // A rule left over from another controller doesn't hold up the redirects of this one.
         let mut other = sim.core.values().next().unwrap().clone();
@@ -4249,7 +4251,7 @@ mod nat_rules {
         assert_eq!(out.results["kids"].state, NatState::Verified, "{:?}", out.results);
         sim.pass(&c, &x, &[]).await;
         assert!(sim.owned().is_empty(), "{:?}", sim.core);
-        assert_eq!(rules(&f).len(), 2, "the guests' and the other one");
+        assert_eq!(rules(&f).len(), 1, "the other one");
     }
 
     /// A managed redirect is created, read back, updated in place, left alone when it is right,
@@ -4501,8 +4503,17 @@ mod nat_rules {
         assert!(out.results["k"].drift);
         assert_eq!(sim.owned()["k"], id);
         assert_eq!(rules(&f)[0]["protocol"], "tcp_udp");
+        // One that isn't listed is made again once a later list lacks it too.
         f.with(|s| s.sites[0].nat.as_mut().unwrap().clear());
         let out = sim.pass_one(&c, &x, &i).await;
+        assert_eq!(out.results["k"].state, NatState::Accepted);
+        assert!(out.retry && rules(&f).is_empty());
+        let later = nat::Context {
+            boot: x.boot + nat::UNLISTED_S,
+            absent: out.absent,
+            ..x
+        };
+        let out = sim.pass_one(&c, &later, &i).await;
         assert_eq!(out.results["k"].state, NatState::Verified);
         assert_ne!(sim.owned()["k"], id, "recreated");
         assert_eq!(sim.core.len(), 1, "the removed one is forgotten");
@@ -4561,6 +4572,52 @@ mod nat_rules {
         assert!(out.retry);
         assert_eq!(sim.core.len(), 1);
         assert_eq!(count(&f, Method::DELETE), 0);
+    }
+
+    /// Two empty lists with a restart of the edge between them, which forgets since when the rule is missing: the
+    /// redirect is neither made twice nor left behind.
+    #[tokio::test]
+    async fn empty_lists_around_a_restart_leave_the_redirect_as_it_was() {
+        for wanted in [true, false] {
+            let (f, c, mut sim, x) = nat_setup(vec![]).await;
+            let i = managed("k", "192.168.20.1:53");
+            sim.pass_one(&c, &x, &i).await;
+            let (id, made) = (sim.owned()["k"].clone(), count(&f, Method::POST));
+            let intents = if wanted { vec![i] } else { vec![] };
+            let listed = f.with(|s| std::mem::take(s.sites[0].nat.as_mut().unwrap()));
+            for boot in [x.boot, x.boot + nat::UNLISTED_S] {
+                let started = nat::Context { boot, ..ctx() };
+                let out = sim.pass(&c, &started, &intents).await;
+                assert!(out.retry);
+                assert_eq!(sim.owned()["k"], id);
+            }
+            f.with(|s| s.sites[0].nat = Some(listed));
+            let out = sim.pass(&c, &x, &intents).await;
+            assert_eq!(count(&f, Method::POST), made);
+            if wanted {
+                assert_eq!(out.results["k"].state, NatState::Verified, "{:?}", out.results);
+                assert_eq!(sim.owned()["k"], id);
+            }
+            assert_eq!(rules(&f).len(), usize::from(wanted));
+        }
+    }
+
+    /// Two lists in a row lack a redirect that is still wanted: a pass's, and the one it reads its own write back
+    /// from. Once UniFi lists it again, one redirect is left, and it works.
+    #[tokio::test]
+    async fn two_lists_without_a_wanted_rule_leave_one_redirect() {
+        let (f, c, mut sim, x) = nat_setup(vec![]).await;
+        let i = managed("k", "192.168.20.1:53");
+        sim.pass_one(&c, &x, &i).await;
+        let listed = f.with(|s| std::mem::take(s.sites[0].nat.as_mut().unwrap()));
+        sim.pass_one(&c, &x, &i).await;
+        f.with(|s| s.sites[0].nat.as_mut().unwrap().extend(listed));
+        let mut out = sim.pass_one(&c, &x, &i).await;
+        for _ in 0..2 {
+            out = sim.pass_one(&c, &x, &i).await;
+        }
+        assert_eq!(rules(&f).len(), 1);
+        assert_eq!(out.results["k"].state, NatState::Verified, "{:?}", out.results);
     }
 
     /// One empty list of rules doesn't make Picket forget its own: a redirect that nothing wants any more is still
@@ -4726,6 +4783,13 @@ mod nat_rules {
                 .detail
                 .contains("Picket's label")
         );
+        let later = nat::Context {
+            boot: x.boot + nat::UNLISTED_S,
+            absent: out.absent,
+            ..x
+        };
+        let out = sim.pass_one(&c, &later, &i).await;
+        assert_eq!(out.results["k"].state, NatState::Conflict);
         assert!(sim.core.is_empty(), "Picket's own was read back as gone");
         assert_eq!(count(&f, Method::POST), 1);
         assert_eq!(count(&f, Method::PUT) + count(&f, Method::DELETE), 0);

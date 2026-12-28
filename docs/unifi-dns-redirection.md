@@ -430,7 +430,9 @@ cleanup.
   or when the edge finds a second rule for the same intent and has verified the one it keeps.
   The rule must still be the recorded redirect, target included. A missing intent removes
   nothing, so a manifest cut short or out of date can't. A rule without an intent that UniFi doesn't
-  list stays recorded for ten minutes, as one list may lack it by mistake.
+  list stays recorded for ten minutes, as one list may lack it by mistake. One that an intent wants is
+  made again when the lists have lacked it for a minute. Until then the network has no DNS if the rule
+  really is gone.
 
 ## While Picket is down
 
