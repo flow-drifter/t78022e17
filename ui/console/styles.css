@@ -2850,14 +2850,6 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   .grid th {
     padding-inline: 6px;
   }
-  .grid td:first-child,
-  .grid th:first-child {
-    padding-left: 15px;
-  }
-  .grid td:last-child,
-  .grid th:last-child {
-    padding-right: 15px;
-  }
 }
 @container workspace (max-width:630px) {
   .large .figures strong {
@@ -2907,19 +2899,8 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   .grid th {
     padding-inline: 4px;
   }
-  .page-heading,
-  .toolbar {
-    padding-inline: 12px;
-  }
-}
-@container workspace (max-width:340px) {
-  .grid td:first-child,
-  .grid th:first-child {
-    padding-left: 10px;
-  }
-  .grid td:last-child,
-  .grid th:last-child {
-    padding-right: 8px;
+  .workspace > * {
+    --pad: 12px;
   }
 }
 
@@ -5011,7 +4992,9 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
 .live-scroll.admin-scroll {
   padding-top: 0;
 }
-.live-scroll .admin-page {
+/* The outer scroller already provides the page gutter. */
+.live-scroll > .browser-integration,
+.live-scroll .system-settings > .inline-edit {
   padding: 0;
 }
 .live-card {
