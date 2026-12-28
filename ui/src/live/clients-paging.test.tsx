@@ -213,7 +213,14 @@ it.each([
   newest = "third.example";
   await nextRefresh();
   expect(screen.getByText("second.example")).toBeInTheDocument();
-  expect(screen.getByText("older.example")).toBeInTheDocument();
+  const older = screen.getByRole("link", { name: /older\.example/ });
+  expect(older.lastElementChild).toHaveClass("lucide-chevron-right");
+  const target = new URL(older.getAttribute("href")!, window.location.href);
+  expect(target.pathname).toBe("/queries/rec-older.example");
+  const read = api.calls.find((call) => call.path === "/logs" && call.query.has("cursor"))!;
+  for (const key of ["edge", "device", "from", "to"]) {
+    expect(target.searchParams.get(key)).toBe(read.query.get(key));
+  }
 
   fireEvent.click(screen.getByRole("button", { name: "Show newest queries" }));
   await screen.findByText("third.example");
