@@ -5,6 +5,7 @@ import type { ProfileUsage } from "@/api/types";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { presetRange } from "../../console/time-span";
 import {
+  chooseComboboxOption,
   emptyProfileSupportRoutes,
   makeTestProfile,
   makeTestResolved as makeResolved,
@@ -112,33 +113,36 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
     await screen.findByLabelText("Profile name");
 
     // Generated trial bundles are NOT offered as ordinary Block bundle choices.
-    const blockFieldset = screen.getByRole("group", { name: /Block bundles/i });
-    expect(within(blockFieldset).queryByText("Generated Social Trial")).not.toBeInTheDocument();
-    expect(within(blockFieldset).queryByText("Other Profile Trial")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("combobox", { name: "Block bundles" }));
+    const block = await screen.findByRole("option", { name: "Core Block", selected: true });
+    expect(screen.queryByRole("option", { name: /Generated Social Trial/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /Other Profile Trial/ })).not.toBeInTheDocument();
+    fireEvent.keyDown(block, { key: "Escape" });
 
-    // Trial bundles fieldset shows mutual exclusion, lookup-scope exclusion, and protected generated trial.
-    const trialFieldset = screen.getByRole("group", { name: /Trial bundles/i });
-    expect(within(trialFieldset).getByRole("checkbox", { name: "Trial bundle: Core Block" })).toBeDisabled();
-    expect(within(trialFieldset).getByText(/Blocks for this profile/i)).toBeInTheDocument();
-    expect(within(trialFieldset).getByRole("checkbox", { name: "Trial bundle: Lookup Scope Block" })).toBeDisabled();
-    expect(within(trialFieldset).getByText(/In scope of before-answering lookup lp-sync/i)).toBeInTheDocument();
-    const genBox = within(trialFieldset).getByRole("checkbox", { name: "Trial bundle: Generated Social Trial" });
-    expect(genBox).toBeChecked();
-    expect(genBox).toBeDisabled();
-    expect(within(trialFieldset).getByText(/Generated single-feed trial \(use Enforce or Stop on Overview\)/i)).toBeInTheDocument();
-    expect(within(trialFieldset).queryByText("Other Profile Trial")).not.toBeInTheDocument();
+    // Trial selection shows mutual exclusion, lookup-scope exclusion and the protected generated trial.
+    const trials = screen.getByRole("combobox", { name: "Trial bundles" });
+    fireEvent.click(trials);
+    const refused = await screen.findByRole("option", { name: /Core Block.*Blocks for this profile/ });
+    expect(refused).toHaveAttribute("aria-disabled", "true");
+    expect(screen.getByRole("option", { name: /Lookup Scope Block.*In scope of before-answering lookup lp-sync/ }))
+      .toHaveAttribute("aria-disabled", "true");
+    const generated = screen.getByRole("option", { name: /Generated Social Trial.*Use Enforce or Stop on Overview/, selected: true });
+    expect(generated).toHaveAttribute("aria-disabled", "true");
+    expect(screen.queryByRole("option", { name: /Other Profile Trial/ })).not.toBeInTheDocument();
 
     // Selecting Multi-feed Ads then Cancel resets the draft cleanly.
-    const multiTrialBox = within(trialFieldset).getByRole("checkbox", { name: "Trial bundle: Multi-feed Ads" });
-    fireEvent.click(multiTrialBox);
-    expect(multiTrialBox).toBeChecked();
+    const ads = screen.getByRole("option", { name: "Multi-feed Ads" });
+    fireEvent.pointerDown(ads);
+    fireEvent.click(ads);
+    expect(ads).toHaveAttribute("aria-selected", "true");
+    fireEvent.keyDown(ads, { key: "Escape" });
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(within(trialFieldset).getByRole("checkbox", { name: "Trial bundle: Multi-feed Ads" })).not.toBeChecked();
+    expect(trials).not.toHaveTextContent("Multi-feed Ads");
     expect(putCalls).toHaveLength(0);
 
-    // Re-select Multi-feed Ads: concurrent revision change elsewhere surfaces conflict banner without overwriting blindly;
-    // saving mine over it then sends the latest revision and preserves the enrolled trial.
-    fireEvent.click(within(trialFieldset).getByRole("checkbox", { name: "Trial bundle: Multi-feed Ads" }));
+    // Re-select after a concurrent edit, preserving the enrolled trial on overwrite.
+    await chooseComboboxOption("Trial bundles", "Multi-feed Ads");
+    fireEvent.keyDown(screen.getByRole("option", { name: "Multi-feed Ads" }), { key: "Escape" });
     rev = "rev-remote";
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Profile changed elsewhere")).toBeInTheDocument();
@@ -163,10 +167,10 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
     expect(await screen.findByText("Active trials are not copied automatically")).toBeInTheDocument();
     expect(screen.getByText(/Existing block bundle from source: Multi-feed Ads/i)).toBeInTheDocument();
     expect(screen.getByText(/Generated single-feed trial owned by source: Generated Social Trial/i)).toBeInTheDocument();
-    const dupTrialFieldset = screen.getByRole("group", { name: /Trial bundles/i });
-    const dupMultiBox = within(dupTrialFieldset).getByRole("checkbox", { name: "Trial bundle: Multi-feed Ads" });
-    expect(dupMultiBox).not.toBeChecked();
-    expect(within(dupTrialFieldset).queryByText("Generated Social Trial")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("combobox", { name: "Trial bundles" }));
+    const duplicate = await screen.findByRole("option", { name: "Multi-feed Ads", selected: false });
+    expect(screen.queryByRole("option", { name: /Generated Social Trial/ })).not.toBeInTheDocument();
+    fireEvent.keyDown(duplicate, { key: "Escape" });
 
     // Submitting without opting in sends trial_bundles: [].
     fireEvent.click(screen.getByRole("button", { name: "Create profile" }));
@@ -198,9 +202,11 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
       { method: "GET", path: "/unifi/profile-usage", body: [] },
     ]);
     renderLive("/profiles/capped/settings");
-    const capTrialFieldset = await screen.findByRole("group", { name: /Trial bundles/i });
-    expect(within(capTrialFieldset).getByRole("checkbox", { name: "Trial bundle: Bundle 65" })).toBeDisabled();
-    expect(within(capTrialFieldset).getByText(/Trial limit reached \(64\)/i)).toBeInTheDocument();
+    const capped = await screen.findByRole("combobox", { name: "Trial bundles" });
+    expect(capped).toHaveTextContent("+62");
+    fireEvent.click(capped);
+    expect(await screen.findByRole("option", { name: /Bundle 65.*Trial limit reached \(64\)/ }))
+      .toHaveAttribute("aria-disabled", "true");
   });
 
   it("identifies multiple trials on Profile Overview, follows selected range & observation period, marks partial/unknown counts, avoids polling 422, and chains sequential Stop safely (#1288)", async () => {

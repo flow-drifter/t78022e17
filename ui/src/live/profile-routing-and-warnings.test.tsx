@@ -116,8 +116,9 @@ describe("profile routing dependencies, nested upstream group create, and warnin
     expect(screen.queryByText(/No block bundles configured/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/Unavailable/i)).not.toBeInTheDocument();
     expect(screen.getByRole("combobox", { name: "Upstream group" })).toHaveTextContent("cf");
-    expect(screen.getByLabelText("ads")).toBeChecked();
-    expect(screen.getByLabelText("ghost-bundle")).toBeChecked();
+    const blocks = screen.getByRole("combobox", { name: "Block bundles" });
+    expect(within(blocks).getByText("ads")).toBeInTheDocument();
+    expect(within(blocks).getByText("ghost-bundle")).toBeInTheDocument();
 
     // Saving while dependencies are failed still submits the saved upstream_group and bundle IDs in order.
     fireEvent.change(screen.getByLabelText("Profile name"), { target: { value: "Home Updated" } });
@@ -137,7 +138,9 @@ describe("profile routing dependencies, nested upstream group create, and warnin
       expect(screen.getByRole("combobox", { name: "Upstream group" })).toHaveTextContent("Cloudflare"),
     );
     expect((await screen.findAllByText("Ads Block")).length).toBeGreaterThan(0);
-    expect((await screen.findAllByText(/Unavailable/i)).length).toBeGreaterThan(0);
+    expect(blocks).toHaveTextContent("ghost-bundle · Unavailable");
+    await chooseOption("Block bundles", /ghost-bundle.*Unavailable/);
+    expect(blocks).not.toHaveTextContent("ghost-bundle");
   });
 
   it("allows nested upstream group creation from a profile even when upstream groups are empty (#1334)", async () => {

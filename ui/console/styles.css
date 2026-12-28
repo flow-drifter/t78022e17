@@ -2280,18 +2280,19 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.choice-value:has(.profile) {
+.choice-value:has(.profile, .choice-tag) {
   display: grid;
   grid-auto-flow: column;
   align-items: center;
 }
-.choice-value .profile {
+.choice-value :is(.profile, .choice-tag) {
   display: block;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.choice-value .choice-tag + .choice-tag,
 .choice-value > small {
   margin-left: 5px;
 }
@@ -3257,6 +3258,16 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   max-width: 40%;
   margin-left: auto;
   text-align: right;
+}
+.multi-options .option[data-disabled] {
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 2px 8px;
+}
+.multi-options .option[data-disabled] small {
+  grid-column: 2;
+  max-width: none;
+  margin-left: 0;
+  text-align: left;
 }
 .multi-check {
   display: grid;
