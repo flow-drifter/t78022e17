@@ -389,16 +389,21 @@ fn runtime() -> Result<tokio::runtime::Runtime, ExitError> {
         .map_err(|e| ExitError::new(1, format!("cannot start the runtime: {e}")))
 }
 
-/// SQLite spills to `<data_dir>/tmp` (`SQLITE_TMPDIR`) and glibc keeps two arenas
-/// (`MALLOC_ARENA_MAX=2`, security.md §4). The units set both; when either is missing (a manual
-/// start), `run` re-executes itself once with them set, since both are read at process start.
+/// How glibc's allocator runs in core, as in the units and the image: four arenas and a fixed threshold, so
+/// freed large blocks go back to the system (docs/benchmarks/core-build-settings.md).
+const ALLOCATOR: [(&str, &str); 2] = [("MALLOC_ARENA_MAX", "4"), ("MALLOC_MMAP_THRESHOLD_", "1048576")];
+
+/// SQLite spills to `<data_dir>/tmp` (`SQLITE_TMPDIR`), and glibc runs as in [`ALLOCATOR`]. The units set all of
+/// it; when something is missing (a manual start), `run` re-executes itself once with it set, since it is read
+/// at process start.
 fn reexec_with_env(data_dir: &Path) -> Result<(), ExitError> {
     use std::os::unix::process::CommandExt;
     let tmp = data_dir.join("tmp");
     let want_tmp = tmp.to_string_lossy().into_owned();
     let tmp_ok = std::env::var("SQLITE_TMPDIR").is_ok_and(|v| v == want_tmp);
-    let arena_ok = std::env::var_os("MALLOC_ARENA_MAX").is_some();
-    if (tmp_ok && arena_ok) || std::env::var_os("PICKET_CORE_REEXEC").is_some() {
+    let unset = ALLOCATOR.map(|(name, value)| (std::env::var_os(name).is_none(), name, value));
+    if (tmp_ok && !unset.iter().any(|(unset, ..)| *unset)) || std::env::var_os("PICKET_CORE_REEXEC").is_some()
+    {
         return Ok(());
     }
     // Without the marker there is nothing to re-execute for: report it now.
@@ -408,8 +413,8 @@ fn reexec_with_env(data_dir: &Path) -> Result<(), ExitError> {
     cmd.args(std::env::args_os().skip(1))
         .env("PICKET_CORE_REEXEC", "1")
         .env("SQLITE_TMPDIR", &want_tmp);
-    if !arena_ok {
-        cmd.env("MALLOC_ARENA_MAX", "2");
+    for (_, name, value) in unset.into_iter().filter(|(unset, ..)| *unset) {
+        cmd.env(name, value);
     }
     let err = cmd.exec();
     Err(ExitError::new(

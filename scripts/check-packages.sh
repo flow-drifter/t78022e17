@@ -1551,6 +1551,8 @@ core_lifecycle() {
 		getent passwd picket-core | awk -F: '\$3 < 1000 && \$6 == \"/var/lib/picket-core\" && \$7 == \"/usr/sbin/nologin\" { ok = 1 } END { exit !ok }'"
 	check "data directory 0750 picket-core:picket-core" test "$(mode_owner /var/lib/picket-core)" = "750 picket-core:picket-core"
 	check "init ran once and core is active" wait_core 90
+	check "the running core has the unit's allocator settings, and glibc may read them" \
+		allocator_settings picket-core.service 4 1048576
 	check "instance marker present" as_root test -f /var/lib/picket-core/.picket-core-instance
 	check "initial password 0600 picket-core" test "$(mode_owner /var/lib/picket-core/initial-password)" = "600 picket-core:picket-core"
 	check "the password never reached the journal" sh -c "
@@ -1734,7 +1736,8 @@ edge_install() {
 	# shellcheck disable=SC2086 # the unit list
 	check "units pass systemd-analyze verify" sh -c "cd /etc/systemd/system && $SUDO systemd-analyze verify --man=no $EDGE_UNITS > '$work/verify' 2>&1; s=\$?; cat '$work/verify' >&2; [ \$s -eq 0 ] && [ ! -s '$work/verify' ]"
 	check "helper, edge and update path active" wait_active 60 picket-edge-helper.service picket-edge.service picket-edge-update.path
-	check "the running edge has the unit's allocator settings, and glibc may read them" edge_allocator_settings
+	check "the running edge has the unit's allocator settings, and glibc may read them" \
+		allocator_settings picket-edge.service 4 262144
 	check "clock sync request path active" wait_active 10 picket-edge-timesync.path
 	check "a clock sync request runs one restart check, and one made within 15 s is dropped" timesync_request
 	check "the reader of connection names: its sandbox, a name, faults, off" as_root python3 -I "$root/scripts/package-names-reader.py"
@@ -1803,12 +1806,17 @@ timesync_request() (
 # The running edge's environment holds the unit's MALLOC_* settings. glibc ignores them without a word
 # in a process started in secure mode (AT_SECURE, 23 in the auxiliary vector), which a service given
 # capabilities could be, so that has to be off.
-edge_allocator_settings() {
-	as_root python3 -I - "$(systemctl show -P MainPID picket-edge.service)" <<-'EOF'
+allocator_settings() { # unit, arenas, threshold
+	alloc_unit=$1
+	alloc_arenas=$2
+	alloc_threshold=$3
+	as_root python3 -I - "$(systemctl show -P MainPID "$alloc_unit")" "$alloc_arenas" "$alloc_threshold" <<-'EOF'
 		import struct, sys
-		proc = "/proc/" + sys.argv[1]
+		pid, arenas, threshold = sys.argv[1:]
+		proc = "/proc/" + pid
 		have = open(proc + "/environ", "rb").read().split(b"\0")
-		missing = [v for v in (b"MALLOC_ARENA_MAX=4", b"MALLOC_MMAP_THRESHOLD_=262144") if v not in have]
+		want = (f"MALLOC_ARENA_MAX={arenas}", f"MALLOC_MMAP_THRESHOLD_={threshold}")
+		missing = [v for v in want if v.encode() not in have]
 		secure = dict(struct.iter_unpack("@LL", open(proc + "/auxv", "rb").read()))[23]
 		print("missing:", missing, "AT_SECURE:", secure)
 		sys.exit(1 if missing or secure else 0)

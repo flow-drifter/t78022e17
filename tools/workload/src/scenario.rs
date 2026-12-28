@@ -917,7 +917,8 @@ impl Instance {
             .env("PICKET_CLOCK_SYNCED", "1")
             // What the service unit sets; `run` would otherwise re-exec itself to set them.
             .env("SQLITE_TMPDIR", self.core_dir.join("tmp"))
-            .env("MALLOC_ARENA_MAX", "2")
+            .env("MALLOC_ARENA_MAX", "4")
+            .env("MALLOC_MMAP_THRESHOLD_", "1048576")
             // A plain log: the churn's stages read its build lines.
             .env("NO_COLOR", "1")
             .env("RUST_LOG", "info")

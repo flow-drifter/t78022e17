@@ -12,7 +12,9 @@ Type=simple
 User=picket-core
 Group=picket-core
 ExecStart=/usr/bin/picket-core run --data-dir /var/lib/picket-core
-Environment=MALLOC_ARENA_MAX=2
+# docs/benchmarks/core-build-settings.md
+Environment=MALLOC_ARENA_MAX=4
+Environment=MALLOC_MMAP_THRESHOLD_=1048576
 Environment=SQLITE_TMPDIR=/var/lib/picket-core/tmp
 # 78 (EX_CONFIG) is for what core's files say: no instance, an unsupported one, or an upgrade that was
 # rolled back. Restarting can't fix any of them, so systemd leaves core stopped. After a read or write
