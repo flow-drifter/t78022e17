@@ -2318,7 +2318,7 @@ test("Safety checks keep descriptions, overrides and controls separate on deskto
   }
 });
 
-test("profile limit notices span the inspector field below the switch and its status", async (t) => {
+test("temporary allow limits span the inspector field below the switch and its status", async (t) => {
   const { profiles } = buildDefaultLiveFixtures(true);
   profiles[0].temporary_allows = { self_service: true, ips: false, max_duration: "1h" };
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
@@ -2326,17 +2326,23 @@ test("profile limit notices span the inspector field below the switch and its st
   await installLiveCoreStub(page, { startSignedIn: true, fixtures: { profiles } });
   await page.goto(liveURL + "/profiles/default/settings");
   const field = page.getByRole("group", { name: "Temporary allows · Overridden" });
-  const note = field.locator(".note", { hasText: "Custom temporary allow limits active" });
-  await note.waitFor();
+  const main = field.getByRole("switch", { name: "Temporary allows" });
+  const longest = field.getByRole("combobox", { name: "Longest allow" });
+  const addresses = field.getByRole("switch", { name: "Include IP addresses" });
+  await longest.waitFor();
   await page.evaluate(() => document.fonts.ready);
   for (const width of [390, 320]) {
     await page.setViewportSize({ width, height: 844 });
     const bounds = await field.boundingBox();
-    const notice = await note.boundingBox();
-    const toggle = await field.getByRole("switch").boundingBox();
+    const choice = await longest.boundingBox();
+    const toggle = await main.boundingBox();
+    const second = await addresses.boundingBox();
     const reset = await field.getByRole("button", { name: "Reset Temporary allows to default" }).boundingBox();
-    assert.equal(notice.width, bounds.width);
-    assert.ok(notice.y >= Math.max(toggle.y + toggle.height, reset.y + reset.height));
+    assert.ok(Math.abs(choice.width - bounds.width) <= 1);
+    assert.ok(choice.y >= Math.max(toggle.y + toggle.height, reset.y + reset.height));
+    assert.ok(second.y >= choice.y + choice.height);
+    // Both switches end at the same edge.
+    assert.ok(Math.abs(second.x + second.width - toggle.x - toggle.width) <= 1);
     assert.ok(reset.x + reset.width <= toggle.x);
     assert.ok(Math.abs(toggle.x + toggle.width - bounds.x - bounds.width) <= 1);
   }

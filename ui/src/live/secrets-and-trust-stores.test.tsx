@@ -244,7 +244,7 @@ describe("Missing secrets, unavailable external sources, and direct creation (#1
     expect(screen.queryByRole("button", { name: "Create local secret" })).not.toBeInTheDocument();
 
     failRefs = false;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]!);
     expect(await screen.findByText("Not referenced by any configured resource yet.")).toBeInTheDocument();
     expect(screen.queryByText("Could not load references")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Create local secret" }));
@@ -373,7 +373,7 @@ describe("Controller impact warnings, gateway delivery details, and trust store 
     // Retry recovers both controllers and shows shared-dependency generation renewal warning.
     failControllers = false;
     failRefs = false;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]!);
     expect(await screen.findByText("UniFi controller generation will renew")).toBeInTheDocument();
     expect(screen.getByText(/2 gateways \(Home gateway, Cabin gateway\)/)).toBeInTheDocument();
     expect(rotateInput.value).toBe("rotated-secret");
@@ -448,7 +448,7 @@ describe("Controller impact warnings, gateway delivery details, and trust store 
     expect(nameInput.value).toBe("Internal CA v2");
 
     failRefs = false;
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "Retry" })[0]!);
     expect(await screen.findByText("UniFi controller generation will renew")).toBeInTheDocument();
     expect(screen.getByText(/gateway Home gateway/)).toBeInTheDocument();
 

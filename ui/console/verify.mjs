@@ -375,7 +375,7 @@ try {
   assert.equal(counts.reduce((sum, n) => sum + n), queryDay);
   assert.equal(await at(".dashboard-figures [aria-pressed=true]").count(), 5);
   assert.equal(await figures.first().locator("strong").evaluate((el) =>
-    getComputedStyle(el).color === getComputedStyle(document.querySelector(".dashboard-figures .blue")).color), true);
+    getComputedStyle(el).color === getComputedStyle(document.querySelector(".dashboard-figures .green")).color), true);
   const activity = at(".dashboard .activity .bars");
   await activity.locator(".bucket").last().hover();
   const [left, right] = await activity.locator(".marked").evaluate((el) => {

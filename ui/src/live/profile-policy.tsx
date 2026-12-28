@@ -965,14 +965,12 @@ function TemporaryAllowsPolicyField({
               onChange={(next) => onEdit("temporary_allows.max_duration", formatAllowDurationCompact(Number(next)))}
             />
           </Field>
-          <div className="field">
-            <Toggle
-              label="Include IP addresses"
-              help="Without this, only blocked names can be allowed."
-              value={allowPolicy.ips}
-              onChange={(next) => onEdit("temporary_allows.ips", next)}
-            />
-          </div>
+          <Toggle
+            label="Include IP addresses"
+            help="Without this, only blocked names can be allowed."
+            value={allowPolicy.ips}
+            onChange={(next) => onEdit("temporary_allows.ips", next)}
+          />
         </>
       )}
       {allowPolicy.zeroDenied && (
