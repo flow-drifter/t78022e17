@@ -325,6 +325,12 @@ pub fn persist_unifi_section(state_path: &Path, source: &StateLedger) -> Result<
         }
         disk.resources = source.resources.clone();
         disk.prior = source.prior.clone();
+        let named = |id: &String| {
+            let own = source.resources.iter().any(|r| r.unifi_id == *id);
+            own || source.prior.wan_slas.values().any(|sla| sla == id)
+        };
+        disk.contents = source.contents.clone();
+        disk.contents.retain(|id, _| named(id));
         disk.nat_rules_unfinished = source.nat_rules_unfinished;
         disk.sort_entries();
         Ok(())

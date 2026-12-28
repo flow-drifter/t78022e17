@@ -294,8 +294,8 @@ impl Site {
         }
     }
 
-    /// What the update from UniFi Network 10 does to the ids: the site, networks, NAT rules and client groups get
-    /// new ones, and the site and networks name their old one. The Integration API's stay.
+    /// What the update from UniFi Network 10 does to the ids: the site, networks, NAT rules, client groups,
+    /// firewall groups and WAN SLAs get new ones, and the site and networks name their old one. The Integration API's stay.
     pub fn to_network_11(&mut self) {
         let old = std::mem::take(&mut self.id);
         self.id = new_id(&old);
@@ -317,7 +317,12 @@ impl Site {
 
     fn renumber(&mut self, new: impl Fn(&str) -> String) {
         let mut ids = BTreeMap::new();
-        let own_id = self.networks.iter_mut().chain(self.nat.iter_mut().flatten());
+        let own_id = self
+            .networks
+            .iter_mut()
+            .chain(self.nat.iter_mut().flatten())
+            .chain(&mut self.firewall_groups)
+            .chain(&mut self.wan_slas);
         for o in own_id {
             let id = o["_id"].as_str().unwrap_or_default().to_owned();
             o["_id"] = new(&id).into();
@@ -341,8 +346,20 @@ impl Site {
                 }
             }
         }
+        for n in &mut self.networks {
+            rename(n, "wan_sla", &ids);
+        }
         for rule in self.nat.iter_mut().flatten() {
             rename(rule, "in_interface", &ids);
+            rename(rule, "out_interface", &ids);
+            for filter in ["source_filter", "destination_filter"] {
+                let groups = rule[filter]["firewall_group_ids"].as_array_mut();
+                for id in groups.into_iter().flatten() {
+                    if let Some(new) = id.as_str().and_then(|id| ids.get(id)) {
+                        *id = new.as_str().into();
+                    }
+                }
+            }
         }
     }
 

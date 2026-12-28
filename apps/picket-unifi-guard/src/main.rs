@@ -12,6 +12,7 @@ mod fail_fast;
 mod files;
 mod install;
 mod iptables;
+mod new_ids;
 mod state;
 mod unifi;
 mod version;
@@ -869,7 +870,13 @@ fn cleanup_unifi_orphans(
     } else {
         None
     };
-    let ledger = load_ledger(state_path)?;
+    let mut ledger = load_ledger(state_path)?;
+    new_ids::take_over(
+        &cfg.backstop.site,
+        &mut client,
+        &mut ledger,
+        yes.then_some(state_path),
+    )?;
     let items = cleanup_untracked_unifi_resources(&cfg, &mut client, &ledger, dry_run)?;
     if yes {
         refresh_untracked_snat_targets(&cfg, &mut client, &ledger, state_path)?;

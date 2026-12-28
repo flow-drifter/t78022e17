@@ -348,6 +348,10 @@ pub struct StateLedger {
     /// missing, such as an allow rule that UniFi refused.
     #[serde(default, skip_serializing_if = "is_false")]
     pub nat_rules_unfinished: bool,
+    /// Guard only: what the objects held that the ledger names, by their id: the guard's as it wrote them, and
+    /// an administrator's WAN SLAs in `prior`. It tells which is which once UniFi gave them new ids.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub contents: BTreeMap<String, serde_json::Value>,
     /// Preserved unknown top-level fields for forward/backward rollback compatibility.
     #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -369,6 +373,7 @@ impl StateLedger {
             backstop_snat_targets: BTreeSet::new(),
             untracked_snat_targets: BTreeSet::new(),
             nat_rules_unfinished: false,
+            contents: BTreeMap::new(),
             extra: BTreeMap::new(),
         }
     }

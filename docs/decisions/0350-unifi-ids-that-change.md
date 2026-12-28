@@ -33,6 +33,18 @@ Network 10 comes back.
   exists, neither is touched, and the edge reports a conflict. A pass between the update and the first complete read
   changes nothing. The firewall policies are found by the marker in their description.
 
+**The guard takes over the new ids.** `picket-unifi-guard` knows its firewall groups, WAN SLA and NAT rules by
+their ids alone, and UniFi names the old ones of none of them. It would have made all of them again, and its group
+of gateway addresses no longer followed a change of address.
+
+- It records what it writes into each object (`contents` in `unifi-state.json`), and the administrator's WAN SLA
+  that an uninstall brings back. The object under a new id is the recorded one if it is the only one that holds exactly
+  that and isn't recorded already. A name alone proves nothing.
+- Every command that goes by the records does this first, so `cleanup-orphans` doesn't delete rules in use. Taking
+  over an id changes nothing in UniFi.
+- If UniFi has no group of gateway addresses that the guard knows as its own, the regular check fails, whatever the
+  cause.
+
 ## Considered
 
 | | Core moves the ids | `external_id` as the key | the edge keeps the old id |
@@ -51,6 +63,10 @@ Network 10 comes back.
   are gone. Its redirect may be left as a conflict until a person deletes the rule in UniFi.
 - A first read after the update without any `legacy_id`, not even the site's, looks like a console set up anew: every
   network has to be confirmed by a person.
+- The guard doesn't follow the way back to Network 10. A person removes its objects with `cleanup-orphans` and
+  provisions them again. The WAN then has UniFi's default SLA, not the one the administrator had before the guard.
 - Client groups and tags are matched by name, so their new ids only show in the history.
+- What the guard can't tell for certain stays for a person: the check names the commands. An administrator's WAN SLA
+  that was changed since is found by its name.
 - `cleanup-unifi` goes by `legacy_id` alone. Under a UniFi that no longer has it, the redirects are left for a person.
 - If the console does count as another one, `unifi_profiles_lost` names the networks that lost their settings.
