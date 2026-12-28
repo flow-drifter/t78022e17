@@ -6,7 +6,6 @@ import {
   Network,
   Router,
   ShieldCheck,
-  X,
 } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
@@ -68,6 +67,7 @@ import {
 } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { InspectorShell } from "./inspector-shell";
 import { ListCount, Loading } from "./loading";
 import { liveListCount, shouldSelectLiveRow } from "./helpers";
 import { isIntentChangedError } from "./intent-conflict";
@@ -2263,28 +2263,6 @@ function NetworkRelatedSection({
   );
 }
 
-function NetworkInspectorFrame({
-  heading,
-  dismiss,
-  children,
-}: Readonly<{
-  heading: string;
-  dismiss: () => void;
-  children: ReactNode;
-}>) {
-  return (
-    <>
-      <div className="panel-head">
-        <strong>{heading}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">{children}</div>
-    </>
-  );
-}
-
 function NetworkInspectorIdentityState({
   network,
   gatewayRemoved,
@@ -2783,17 +2761,17 @@ function NetworkInspectorEmptyState({
 }>) {
   if (networksQuery.isPending || bindingsQuery.isPending || policiesQuery.isPending) {
     return (
-      <NetworkInspectorFrame heading={title} dismiss={dismiss}>
+      <InspectorShell title={title} dismiss={dismiss}>
         <div className="tab-body">
           <Loading data-settings-loading="true">Loading network…</Loading>
         </div>
-      </NetworkInspectorFrame>
+      </InspectorShell>
     );
   }
   const firstCoreError = networksQuery.error ?? bindingsQuery.error ?? policiesQuery.error;
   if (firstCoreError) {
     return (
-      <NetworkInspectorFrame heading="Network unavailable" dismiss={dismiss}>
+      <InspectorShell title="Network unavailable" dismiss={dismiss}>
         <div className="tab-body">
           <ReadErrorNote
             title="Could not load network details"
@@ -2806,11 +2784,11 @@ function NetworkInspectorEmptyState({
             }}
           />
         </div>
-      </NetworkInspectorFrame>
+      </InspectorShell>
     );
   }
   return (
-    <NetworkInspectorFrame heading="Network not found" dismiss={dismiss}>
+    <InspectorShell title="Network not found" dismiss={dismiss}>
       <div className="tab-body">
         <Note severity="warning" title="Network not found">
           <p>
@@ -2819,7 +2797,7 @@ function NetworkInspectorEmptyState({
           </p>
         </Note>
       </div>
-    </NetworkInspectorFrame>
+    </InspectorShell>
   );
 }
 
@@ -2891,13 +2869,13 @@ export function LiveNetworkInspector({
 
   if (!parsed) {
     return (
-      <NetworkInspectorFrame heading="Invalid network" dismiss={dismiss}>
+      <InspectorShell title="Invalid network" dismiss={dismiss}>
         <div className="tab-body">
           <Note severity="warning" title="Invalid network route">
             <p>Network routes require both gateway and network identifiers.</p>
           </Note>
         </div>
-      </NetworkInspectorFrame>
+      </InspectorShell>
     );
   }
 
@@ -3054,7 +3032,7 @@ export function LiveNetworkInspector({
   );
 
   return (
-    <NetworkInspectorFrame heading={title} dismiss={dismiss}>
+    <InspectorShell title={title} dismiss={dismiss}>
       <Panels
         tab={tab}
         setTab={setTab}
@@ -3063,6 +3041,6 @@ export function LiveNetworkInspector({
           { label: "Settings", content: settings },
         ]}
       />
-    </NetworkInspectorFrame>
+    </InspectorShell>
   );
 }

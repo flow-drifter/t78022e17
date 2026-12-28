@@ -7,7 +7,6 @@ import {
   Layers,
   Radar,
   SearchCheck,
-  X,
 } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, saveBlob, unwrap } from "@/api/http";
@@ -50,6 +49,7 @@ import {
 } from "../../console/primitives";
 import { fmt, names, type Go, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import { InspectorShell } from "./inspector-shell";
 import { Loading } from "./loading";
 import { DecodedMessageSection } from "./dns-message";
 import { decisionTone, protocolLabel } from "./helpers";
@@ -1595,14 +1595,8 @@ export function LiveQueryInspector({
   }
 
   return (
-    <>
-      <div className="panel-head">
-        <strong>Query details</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">{renderBody()}</div>
-    </>
+    <InspectorShell title="Query details" dismiss={dismiss}>
+      {renderBody()}
+    </InspectorShell>
   );
 }

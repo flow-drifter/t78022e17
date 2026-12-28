@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { KeyRound, Lock, Plus, Router, X } from "lucide-react";
+import { KeyRound, Lock, Plus, Router } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import {
   StaleSecret,
@@ -32,6 +32,7 @@ import {
 } from "../../console/primitives";
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import { InspectorShell } from "./inspector-shell";
 import { ListCount, Loading } from "./loading";
 import { useLiveSession } from "./provider";
 import {
@@ -250,74 +251,66 @@ function CreateSecretPanel({ go, dismiss }: Readonly<{ go: Go; dismiss: () => vo
   }
 
   return (
-    <>
-      <div className="panel-head">
-        <strong>New secret</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
+    <InspectorShell title="New secret" dismiss={dismiss}>
+      <div className="tab-body">
+        <p>
+          Secret values are encrypted at rest on Core and never returned to the browser. You can rename a local
+          secret's display name later without rotating its value or changing references.
+        </p>
+        <InlineEdit
+          dirty={Boolean(displayName || name || value)}
+          error={saveError}
+          submit="Create secret"
+          cancel={dismiss}
+          apply={submitCreate}
+        >
+          <div className="field">
+            <SettingLabel
+              label="Display name"
+              help="Optional human-readable label (1–128 characters). References still use the secret key below."
+            />
+            <input
+              aria-label="Display name"
+              placeholder="e.g. Partner feed token"
+              value={displayName}
+              onChange={(e) => {
+                const next = e.target.value;
+                setDisplayName(next);
+                if (!nameEdited) setName(slugFromName(next));
+              }}
+            />
+          </div>
+          <div className="field">
+            <SettingLabel
+              label="Secret key"
+              help="Permanent reference key used in ${secret:name} across providers, proxies, queues and controllers."
+            />
+            <input
+              aria-label="Secret key"
+              required
+              spellCheck={false}
+              placeholder="partner-feed-token"
+              value={name}
+              onChange={(e) => {
+                setNameEdited(true);
+                setName(e.target.value);
+              }}
+            />
+          </div>
+          <div className="field">
+            <SettingLabel label="Secret value" help="Stored encrypted on Core; never readable again." />
+            <input
+              aria-label="Secret value"
+              type="password"
+              autoComplete="new-password"
+              required
+              value={value}
+              onChange={(e) => setValue(e.target.value)}
+            />
+          </div>
+        </InlineEdit>
       </div>
-      <div className="panel-body">
-        <div className="tab-body">
-          <p>
-            Secret values are encrypted at rest on Core and never returned to the browser. You can rename a local
-            secret's display name later without rotating its value or changing references.
-          </p>
-          <InlineEdit
-            dirty={Boolean(displayName || name || value)}
-            error={saveError}
-            submit="Create secret"
-            cancel={dismiss}
-            apply={submitCreate}
-          >
-            <div className="field">
-              <SettingLabel
-                label="Display name"
-                help="Optional human-readable label (1–128 characters). References still use the secret key below."
-              />
-              <input
-                aria-label="Display name"
-                placeholder="e.g. Partner feed token"
-                value={displayName}
-                onChange={(e) => {
-                  const next = e.target.value;
-                  setDisplayName(next);
-                  if (!nameEdited) setName(slugFromName(next));
-                }}
-              />
-            </div>
-            <div className="field">
-              <SettingLabel
-                label="Secret key"
-                help="Permanent reference key used in ${secret:name} across providers, proxies, queues and controllers."
-              />
-              <input
-                aria-label="Secret key"
-                required
-                spellCheck={false}
-                placeholder="partner-feed-token"
-                value={name}
-                onChange={(e) => {
-                  setNameEdited(true);
-                  setName(e.target.value);
-                }}
-              />
-            </div>
-            <div className="field">
-              <SettingLabel label="Secret value" help="Stored encrypted on Core; never readable again." />
-              <input
-                aria-label="Secret value"
-                type="password"
-                autoComplete="new-password"
-                required
-                value={value}
-                onChange={(e) => setValue(e.target.value)}
-              />
-            </div>
-          </InlineEdit>
-        </div>
-      </div>
-    </>
+    </InspectorShell>
   );
 }
 
@@ -901,16 +894,8 @@ export function LiveSecretInspector({
   }
 
   return (
-    <>
-      <div className="panel-head">
-        <strong>{escapeControl(secret ? secretDisplayName(secret) : secretName)}</strong>
-        <button type="button" className="icon" aria-label="Close details" onClick={dismiss}>
-          <X />
-        </button>
-      </div>
-      <div className="panel-body">
-        <div className="tab-body">{renderBody()}</div>
-      </div>
-    </>
+    <InspectorShell title={escapeControl(secret ? secretDisplayName(secret) : secretName)} dismiss={dismiss}>
+      {renderBody()}
+    </InspectorShell>
   );
 }
