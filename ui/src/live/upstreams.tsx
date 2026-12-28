@@ -67,6 +67,7 @@ import {
   type ProposedGroupRequirements,
   type ProxyReachRequirement,
 } from "./dns-groups";
+import { Loading } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
 import {
   asRecord,
@@ -231,7 +232,7 @@ function UpstreamHealthSection({
           ...(upstream.protocol === "doh" ? [{ label: "DoH path", value: escapeControl(upstream.path || "/dns-query") }] : []),
         ]}
       />
-      {healthQuery.isPending && <p>Loading endpoint health…</p>}
+      {healthQuery.isPending && <Loading>Loading endpoint health…</Loading>}
       {healthQuery.error && (
         <Note
           severity="warning"
@@ -1558,7 +1559,7 @@ export function LiveUpstreamsPage({
             })}
           </tbody>
         </table>
-        {upstreamsQuery.isPending && <p className="log-empty">Loading upstreams…</p>}
+        {upstreamsQuery.isPending && <Loading layout="list">Loading upstreams…</Loading>}
         {!upstreamsQuery.isPending && !upstreamsQuery.error && visible.length === 0 && (
           <p className="log-empty">
             {upstreams.length > 0 ? "No matching upstreams." : "No upstreams configured."}
@@ -1606,7 +1607,7 @@ export function LiveUpstreamInspector({
   const upstream = upstreams.find((u) => u.id === upstreamId);
 
   function renderBody() {
-    if (upstreamsQuery.isPending) return <div className="tab-body"><p>Loading upstream…</p></div>;
+    if (upstreamsQuery.isPending) return <div className="tab-body"><Loading>Loading upstream…</Loading></div>;
     if (upstreamsQuery.isError && !upstream) {
       return (
         <div className="tab-body">
@@ -1698,7 +1699,7 @@ export function LiveUpstreamInspector({
         />
       );
     } else {
-      settings = <p>Loading upstream settings…</p>;
+      settings = <Loading layout="fields">Loading upstream settings…</Loading>;
     }
 
     return (
@@ -1824,7 +1825,7 @@ function GroupHealthSection({
         options={senderOptions(edges)}
         onChange={setSender}
       />
-      {healthQuery.isPending && <p>Loading group health…</p>}
+      {healthQuery.isPending && <Loading>Loading group health…</Loading>}
       {healthQuery.error && (
         <Note
           severity="warning"
@@ -3342,7 +3343,7 @@ export function LiveUpstreamGroupsPage({
             })}
           </tbody>
         </table>
-        {groupsQuery.isPending && <p className="log-empty">Loading upstream groups…</p>}
+        {groupsQuery.isPending && <Loading layout="list">Loading upstream groups…</Loading>}
         {!groupsQuery.isPending && !groupsQuery.error && visible.length === 0 && (
           <p className="log-empty">
             {groups.length > 0 ? "No matching upstream groups." : "No upstream groups configured."}
@@ -3407,7 +3408,7 @@ export function LiveUpstreamGroupInspector({
   );
 
   function renderBody() {
-    if (groupsQuery.isPending) return <div className="tab-body"><p>Loading upstream group…</p></div>;
+    if (groupsQuery.isPending) return <div className="tab-body"><Loading>Loading upstream group…</Loading></div>;
     if (groupsQuery.isError && !group) {
       return (
         <div className="tab-body">
@@ -3489,7 +3490,7 @@ export function LiveUpstreamGroupInspector({
         />
       );
     } else {
-      settings = <p>Loading upstream group settings…</p>;
+      settings = <Loading layout="fields">Loading upstream group settings…</Loading>;
     }
 
     return (

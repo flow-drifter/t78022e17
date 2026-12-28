@@ -15,6 +15,7 @@ import { secretRefs } from "@/lib/secret-refs";
 import { escapeControl } from "@/lib/text";
 import { Choice, Note, PanelAction, State } from "../../console/primitives";
 import { type Go } from "../../console/routes";
+import { Loading } from "./loading";
 import { secretPresence } from "./references";
 import { mapWriteError } from "./write-feedback";
 
@@ -193,7 +194,7 @@ export function InstallPresetPanel({
       onOpen={() => setSelectedId("")}
       apply={handleInstall}
     >
-      {presetsQuery.isPending && <p>Loading presets…</p>}
+      {presetsQuery.isPending && <Loading>Loading presets…</Loading>}
       {presetsQuery.error && <Note severity="warning">{errorMessage(presetsQuery.error)}</Note>}
       <div className="field">
         <span>Preset</span>

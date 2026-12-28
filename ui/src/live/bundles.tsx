@@ -60,6 +60,7 @@ import {
 import { bundlePurpose, fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { Loading } from "./loading";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
 import {
   classifyBundleCheck,
@@ -483,7 +484,7 @@ export function LiveBundlesPage({
             })}
           </tbody>
         </table>
-        {bundlesQuery.isPending && <p className="log-empty">Loading bundles…</p>}
+        {bundlesQuery.isPending && <Loading layout="list">Loading bundles…</Loading>}
         {!bundlesQuery.isPending && !bundlesQuery.error && visible.length === 0 && (
           <p className="log-empty">No matching bundles.</p>
         )}
@@ -676,7 +677,7 @@ function BundleVersionsPanel({
           </p>
         </Note>
       )}
-      {versionsQuery.isPending && versions.length === 0 && <p>Loading build history…</p>}
+      {versionsQuery.isPending && versions.length === 0 && <Loading>Loading build history…</Loading>}
       {versionsQuery.error && versions.length === 0 && (
         <Note
           severity="warning"
@@ -940,6 +941,7 @@ function BundleSettingsPanel({
   feeds,
   formats,
   feedsError,
+  feedsPending,
   onRetryFeeds,
   go,
 }: Readonly<{
@@ -947,6 +949,7 @@ function BundleSettingsPanel({
   feeds: readonly FeedDef[];
   formats?: readonly FormatInfo[];
   feedsError: unknown;
+  feedsPending: boolean;
   onRetryFeeds: () => void;
   go: Go;
 }>) {
@@ -1164,6 +1167,8 @@ function BundleSettingsPanel({
         <p>{errorMessage(feedsError)}. Retry loading feeds before changing bundle membership.</p>
       </Note>
     );
+  } else if (feedsPending) {
+    memberFeedsContent = <Loading layout="fields" data-settings-loading="true">Loading member feeds…</Loading>;
   } else if (compatibleFeeds.length === 0) {
     memberFeedsContent = <p className="muted">No compatible feeds available.</p>;
   } else {
@@ -1480,6 +1485,7 @@ function BundleOverviewTab({
         {effectiveStatus?.built_at && <span> · {relativeTime(effectiveStatus.built_at)}</span>}
       </Identity>
 
+      {build.detailQuery.isPending && !effectiveStatus && <Loading>Loading bundle status…</Loading>}
       {effectiveStatus?.pattern_notice && (
         <PatternNotice bundle={bundle} notice={effectiveStatus.pattern_notice} alertId={detail?.pattern_alert_id}
           building={effectiveStatus.building} go={go} />
@@ -1686,7 +1692,7 @@ export function LiveBundleInspector({
   const status = statusesQuery.data?.find((s) => s.bundle === bundleId);
   const detail = detailQuery.data;
   function renderContent() {
-    if (bundlesQuery.isPending) return <div className="tab-body"><p data-settings-loading="true">Loading bundle…</p></div>;
+    if (bundlesQuery.isPending) return <div className="tab-body"><Loading data-settings-loading="true">Loading bundle…</Loading></div>;
     if (bundlesQuery.isError && !bundle) {
       return (
         <div className="tab-body">
@@ -1742,6 +1748,7 @@ export function LiveBundleInspector({
             feeds={feedsQuery.data ?? []}
             formats={formatsQuery.data}
             feedsError={feedsQuery.error}
+            feedsPending={feedsQuery.isPending}
             onRetryFeeds={() => void feedsQuery.refetch()}
             go={go}
           />

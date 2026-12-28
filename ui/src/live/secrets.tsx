@@ -32,6 +32,7 @@ import {
 } from "../../console/primitives";
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
+import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
 import {
   EntityConflictBanner,
@@ -192,7 +193,7 @@ export function LiveSecretsPage({
             })}
           </tbody>
         </table>
-        {secretsQuery.isPending && <p className="log-empty">Loading secrets…</p>}
+        {secretsQuery.isPending && <Loading layout="list">Loading secrets…</Loading>}
         {!secretsQuery.isPending && !secretsQuery.error && secrets.length === 0 && (
           <p className="log-empty">
             {needle ? "No secrets match this filter." : "No secrets stored in Core yet."}
@@ -815,7 +816,7 @@ export function LiveSecretInspector({
   }
 
   function renderBody() {
-    if (secretsQuery.isPending && !secret) return <p>Loading secret…</p>;
+    if (secretsQuery.isPending && !secret) return <Loading>Loading secret…</Loading>;
     if (secretsQuery.isError && !secret) {
       return (
         <InspectorErrorState
@@ -838,7 +839,7 @@ export function LiveSecretInspector({
           </Note>
         );
       }
-      if (refsQuery.isPending) return <p>Checking secret references…</p>;
+      if (refsQuery.isPending) return <Loading>Checking secret references…</Loading>;
       if (refsFailed) {
         return (
           <InspectorErrorState

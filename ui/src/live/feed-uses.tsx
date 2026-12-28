@@ -5,6 +5,7 @@ import type { FeedDef, FeedUses } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { FactList, Note, Section, type FactRow } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
+import { Loading } from "./loading";
 import { ProfileLabel } from "./profile-label";
 
 type Kind = "bundles" | "lookup-providers";
@@ -104,7 +105,7 @@ export function FeedUsesSummary({ feed, go }: Readonly<{ feed: FeedDef & { id: s
 
   return (
     <Section title="What uses this feed">
-      {query.isPending && <p className="muted">Loading what uses this feed…</p>}
+      {query.isPending && <Loading>Loading what uses this feed…</Loading>}
       {query.error && (
         <Note
           severity="warning"

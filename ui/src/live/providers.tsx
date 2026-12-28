@@ -83,6 +83,7 @@ import { useShellOverlay } from "../../console/overlay-context";
 import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { CursorPagination, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { Loading } from "./loading";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
 import { allRulesText, bareNamesText, IncludedFilesNote, NothingForDnsNote } from "./feed-history";
 import {
@@ -960,11 +961,11 @@ export function LiveProvidersPage({
         );
       });
 
-  let emptyMessage = "No feed providers configured.";
+  let emptyMessage = <p className="log-empty">No feed providers configured.</p>;
   if (reviewBlocked) {
     emptyMessage = statusesQuery.isPending
-      ? "Loading provider statuses…"
-      : "Provider statuses could not be loaded. Retry above to filter by review state.";
+      ? <Loading layout="list">Loading provider statuses…</Loading>
+      : <p className="log-empty">Provider statuses could not be loaded. Retry above to filter by review state.</p>;
   }
 
   return (
@@ -1077,10 +1078,8 @@ export function LiveProvidersPage({
             })}
           </tbody>
         </table>
-        {providersQuery.isPending && <p className="log-empty">Loading feed providers…</p>}
-        {!providersQuery.isPending && !providersQuery.error && visible.length === 0 && (
-          <p className="log-empty">{emptyMessage}</p>
-        )}
+        {providersQuery.isPending && <Loading layout="list">Loading feed providers…</Loading>}
+        {!providersQuery.isPending && !providersQuery.error && visible.length === 0 && emptyMessage}
       </div>
       <footer className="live-pager">
         <output>
@@ -1275,8 +1274,8 @@ function ProviderSqsSection({
   );
 }
 
-function statusPlaceholder(readState: StatusReadState): string {
-  return readState === "loading" ? "Loading…" : "Unavailable";
+function statusPlaceholder(readState: StatusReadState): ReactNode {
+  return readState === "loading" ? <Loading layout="text">Loading…</Loading> : "Unavailable";
 }
 
 function ProviderOverviewTab({
@@ -1306,6 +1305,9 @@ function ProviderOverviewTab({
   const badge = providerStatusBadge(provider, status, readState, check.progress);
   const ownedFeeds = (feedsQuery.data ?? []).filter((f) => f.provider === provider.id);
   const feedPage = useListPage(ownedFeeds, "feeds");
+  const feedCount = feedsQuery.data
+    ? fmt(ownedFeeds.length)
+    : statusPlaceholder(statusReadState(feedsQuery.isPending, feedsQuery.isError));
   const checks = checksQuery.data?.items ?? [];
   const skipped = status?.skipped;
   const skippedCount = skippedTotal(skipped);
@@ -1422,7 +1424,7 @@ function ProviderOverviewTab({
             { label: "Schedule", value: triggerSummary(provider) },
             { label: "Next check", value: formatStatusTimestamp(status, status?.next_check, readState) },
             { label: "Last check", value: formatStatusRelative(status, status?.last_check, readState) },
-            { label: "Feeds", value: fmt(ownedFeeds.length) },
+            { label: "Feeds", value: feedCount },
             ...(pendingReview.length > 0 ? [{ label: "Pending review", value: fmt(pendingReview.length) }] : []),
             ...(skippedCount > 0 ? [{ label: "Skipped files", value: fmt(skippedCount) }] : []),
             { label: "24h failures", value: status ? fmt(status.failures_24h) : missingStatusText },
@@ -1458,20 +1460,23 @@ function ProviderOverviewTab({
       </QuickActions>
 
       <Section title="Feeds from this provider">
-        {ownedFeeds.length === 0 ? (
-          <p className="muted">No feeds created yet. Open the Files tab to browse and add files.</p>
-        ) : (
-          feedPage.items.map((f) => (
-            <LinkRow
-              key={f.id}
-              go={go}
-              page="feeds"
-              id={f.id ?? ""}
-              label={escapeControl(f.name || f.id || "")}
-              meta={feedFormatLabel(f.format)}
-            />
-          ))
+        {feedsQuery.isPending && <Loading>Loading feeds from this provider…</Loading>}
+        {feedsQuery.isError && !feedsQuery.data && (
+          <RetryNote title="Could not load feeds" error={feedsQuery.error} onRetry={() => void feedsQuery.refetch()} />
         )}
+        {feedsQuery.isSuccess && ownedFeeds.length === 0 && (
+          <p className="muted">No feeds created yet. Open the Files tab to browse and add files.</p>
+        )}
+        {feedPage.items.map((f) => (
+          <LinkRow
+            key={f.id}
+            go={go}
+            page="feeds"
+            id={f.id ?? ""}
+            label={escapeControl(f.name || f.id || "")}
+            meta={feedFormatLabel(f.format)}
+          />
+        ))}
         {feedPage.pager}
       </Section>
 
@@ -2083,7 +2088,7 @@ function ProviderSkippedFilesSection({
           <p>{errorMessage(skippedQuery.error)}</p>
         </Note>
       )}
-      {skippedQuery.isPending && <p>Loading skipped files…</p>}
+      {skippedQuery.isPending && <Loading>Loading skipped files…</Loading>}
       {items.length > 0 && (
         <div className="check-history">
           <ol>
@@ -2704,7 +2709,7 @@ function ProviderFilesTab({
         <ProviderSkippedFilesSection providerId={provider.id} statusSkipped={skippedInfo} />
       )}
       {listsFilesCapability === "loading" && (
-        <p className="muted">Loading provider status and file-listing capability…</p>
+        <Loading layout="text">Loading provider status and file-listing capability…</Loading>
       )}
       {listsFilesCapability === "error" && (
         <RetryNote
@@ -2990,7 +2995,7 @@ function ProviderFilesTab({
             );
           })}
         </RecordTable>
-        {listingQuery.isPending && <p className="log-empty">Loading files…</p>}
+        {listingQuery.isPending && <Loading layout="list">Loading files…</Loading>}
         {!listingQuery.isPending && items.length === 0 && (
           <p className="log-empty">No files discovered yet. Run Check now to fetch the listing.</p>
         )}
@@ -3445,7 +3450,7 @@ function ProviderSettingsTab({
 
   return (
     <>
-      {resolvedQuery.isPending && <p data-settings-loading="true">Loading provider settings…</p>}
+      {resolvedQuery.isPending && <Loading layout="fields" data-settings-loading="true">Loading provider settings…</Loading>}
       {resolvedQuery.error && (
         <Note
           severity="warning"
@@ -3614,7 +3619,7 @@ export function LiveProviderInspector({
   }
 
   function renderContent() {
-    if (providersQuery.isPending) return <div className="tab-body"><p>Loading provider…</p></div>;
+    if (providersQuery.isPending) return <div className="tab-body"><Loading>Loading provider…</Loading></div>;
     if (providersQuery.isError && !provider) {
       return (
         <div className="tab-body">

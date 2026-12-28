@@ -17,6 +17,7 @@ import { Action, Choice, FactList, HeaderLink, Note, PanelAction, Section, State
 import { fmt, type Go, type LiveFilters } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
+import { Loading } from "./loading";
 import { bundleAcceptsFormat } from "./download-url";
 import { profileChoice } from "./profile-label";
 import { useLiveSession } from "./provider";
@@ -659,7 +660,7 @@ export function LiveBundleTrialCard({
           onResetRange={onRangeChange}
         />
       )}
-      {resultsQuery.isPending && !res && <p>Loading trial results…</p>}
+      {resultsQuery.isPending && !res && <Loading>Loading trial results…</Loading>}
       {res && <TrialResultsBody res={res} eff={eff} />}
       <TrialActionControls
         profile={profile}

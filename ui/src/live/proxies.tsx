@@ -32,6 +32,7 @@ import {
   SavingFields,
 } from "../../console/primitives";
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { Loading } from "./loading";
 import { FieldError } from "./field-error";
 import { probeLabel, probeTone } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
@@ -191,7 +192,7 @@ export function LiveProxiesPage({
             })}
           </tbody>
         </table>
-        {proxiesQuery.isPending && <p className="log-empty">Loading proxies…</p>}
+        {proxiesQuery.isPending && <Loading layout="list">Loading proxies…</Loading>}
         {!proxiesQuery.isPending && !proxiesQuery.error && proxies.length === 0 && (
           <p className="log-empty">
             {needle ? "No proxies match this filter." : "No outbound proxies configured."}
@@ -571,7 +572,7 @@ function ProxyGatewayAccessFields({
               <p>{errorMessage(edgesQuery.error)}</p>
             </Note>
           )}
-          {edgesQuery.isPending && edges.length === 0 && <p>Loading gateways…</p>}
+          {edgesQuery.isPending && edges.length === 0 && <Loading>Loading gateways…</Loading>}
           {edges.map((e) => {
             const edgeId = e.id ?? "";
             if (!edgeId) return null;
@@ -1220,7 +1221,7 @@ export function LiveProxyInspector({
   }
 
   function renderBody() {
-    if (proxiesQuery.isPending && !proxy) return <p>Loading proxy…</p>;
+    if (proxiesQuery.isPending && !proxy) return <Loading>Loading proxy…</Loading>;
     if (proxiesQuery.isError && !proxy) {
       return (
         <Note severity="critical" title="Could not load proxy">

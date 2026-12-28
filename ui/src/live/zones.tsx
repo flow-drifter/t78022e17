@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { Plus, Route, X } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { useReferences } from "@/api/queries/core";
@@ -24,6 +24,7 @@ import {
   type Dependency,
 } from "../../console/primitives";
 import { CREATE_ID, countLabel, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { Loading } from "./loading";
 import { classifyLiveDnsGroups } from "./dns-groups";
 import { omitKey } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
@@ -80,13 +81,13 @@ function formatZoneProfileCount(
   profiles: ProfileDef[] | undefined,
   isPending: boolean,
   isError: boolean,
-): string {
+): ReactNode {
   if (profiles !== undefined) {
     const count = zoneUsers(zoneId, profiles).length;
     return count === 0 ? "Unused" : countLabel(count, "profile");
   }
   if (isError) return "—";
-  return isPending ? "…" : "Unused";
+  return isPending ? <Loading layout="text">Loading profiles…</Loading> : "Unused";
 }
 
 export function LiveForwardZonesPage({
@@ -191,7 +192,7 @@ export function LiveForwardZonesPage({
             })}
           </tbody>
         </table>
-        {zonesQuery.isPending && <p className="log-empty">Loading forward zones…</p>}
+        {zonesQuery.isPending && <Loading layout="list">Loading forward zones…</Loading>}
         {!zonesQuery.isPending && !zonesQuery.error && visible.length === 0 && (
           <p className="log-empty">
             {needle ? "No forward zones match this filter." : "No forward zones configured."}
@@ -643,7 +644,7 @@ export function LiveForwardZoneInspector({
   }
 
   function renderBody() {
-    if (zonesQuery.isPending && !zone) return <p>Loading forward zone…</p>;
+    if (zonesQuery.isPending && !zone) return <Loading>Loading forward zone…</Loading>;
     if (zonesQuery.isError && !zone) {
       return (
         <InspectorErrorState

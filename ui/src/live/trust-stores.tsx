@@ -24,6 +24,7 @@ import {
 } from "../../console/primitives";
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { timestamp } from "../../console/time";
+import { Loading } from "./loading";
 import { useLiveSession } from "./provider";
 import {
   EntityConflictBanner,
@@ -236,7 +237,7 @@ export function LiveTrustStoresPage({
             })}
           </tbody>
         </table>
-        {storesQuery.isPending && <p className="log-empty">Loading trust stores…</p>}
+        {storesQuery.isPending && <Loading layout="list">Loading trust stores…</Loading>}
         {!storesQuery.isPending && !storesQuery.error && stores.length === 0 && (
           <p className="log-empty">
             {needle ? "No trust stores match this filter." : "No custom trust stores configured."}
@@ -575,7 +576,7 @@ export function LiveTrustStoreInspector({
   }
 
   function renderBody() {
-    if (storesQuery.isPending && !store) return <p>Loading trust store…</p>;
+    if (storesQuery.isPending && !store) return <Loading>Loading trust store…</Loading>;
     if (storesQuery.isError && !store) {
       return (
         <Note severity="critical" title="Could not load trust store">

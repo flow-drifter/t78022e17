@@ -449,7 +449,9 @@ describe("live SQS queue polling status (#1089)", () => {
     });
     expect(getHeaderState()).toHaveClass("gray");
     const activity = getActivitySection();
-    expect(within(activity).getByText("Loading queue status…")).toBeInTheDocument();
+    const loading = within(activity).getByRole("status");
+    expect(loading).toHaveTextContent("Loading queue status…");
+    expect(loading).toHaveClass("loading-panel");
     expect(screen.queryByText("Idle")).not.toBeInTheDocument();
 
     // 2. Initial load fails: header shows Status unavailable (amber), never Idle.
@@ -462,6 +464,7 @@ describe("live SQS queue polling status (#1089)", () => {
     expect(getHeaderState()).toHaveClass("amber");
     expect(within(activity).getByText("Could not load queue activity")).toBeInTheDocument();
     expect(within(activity).getByText("status query failed")).toBeInTheDocument();
+    expect(loading).not.toBeInTheDocument();
     expect(screen.queryByText("Idle")).not.toBeInTheDocument();
 
     // 3. Retry succeeds: transitions cleanly to confirmed Polling.
