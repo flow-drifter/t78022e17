@@ -2441,6 +2441,32 @@ test("startup, alert rows and inspector reserve space while requests are pending
   }
 });
 
+test("the DNSSEC outcome filter keeps its icons and full selection on narrow screens", async (t) => {
+  const page = await browser.newPage({ viewport: { width: 320, height: 844 } });
+  t.after(() => page.close());
+  await installLiveCoreStub(page, { startSignedIn: true });
+  await page.goto(liveURL + "/settings");
+  const filter = page.getByRole("combobox", { name: "Filter DNSSEC outcomes" });
+  await filter.getByText("All outcomes").waitFor();
+  await filter.press("Enter");
+  await page.getByRole("listbox").waitFor();
+  await page.keyboard.press("End");
+  const request = page.waitForRequest((r) => new URL(r.url()).searchParams.get("outcome") === "indeterminate");
+  await page.keyboard.press("Enter");
+  await request;
+  const selected = filter.getByText("Indeterminate");
+  await selected.waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  for (const width of [320, 390, 1280]) {
+    await page.setViewportSize({ width, height: 844 });
+    const icon = await filter.locator(".lucide-funnel").boundingBox();
+    const value = await selected.boundingBox();
+    const arrow = await filter.locator(".lucide-chevron-down").boundingBox();
+    assert.ok(icon.x + icon.width < value.x && value.x + value.width < arrow.x);
+    assert.ok(await selected.evaluate((el) => el.scrollWidth <= el.clientWidth));
+  }
+});
+
 test("live pages align cards, filters and tables to the same gutter as their headings", async (t) => {
   const page = await browser.newPage();
   t.after(() => page.close());

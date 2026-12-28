@@ -1,6 +1,6 @@
 import { useLayoutEffect, useState, type ReactNode } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowUpRight, ChartNoAxesCombined, Database, FileCheck, Globe, Network, Radar, ShieldCheck } from "lucide-react";
+import { ArrowUpRight, ChartNoAxesCombined, Database, FileCheck, Funnel, Globe, Network, Radar, ShieldCheck } from "lucide-react";
 import { errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
 import {
@@ -869,6 +869,7 @@ function DnssecActivityCard({
         action={
           <Choice
             small
+            icon={Funnel}
             label="Filter DNSSEC outcomes"
             value={outcome}
             options={[
