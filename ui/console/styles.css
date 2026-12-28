@@ -3389,6 +3389,17 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   justify-content: flex-start;
   color: var(--ink);
 }
+/* Extend the summary into the collapsed card’s padding, behind any hints in its text. */
+.edge-group:not([open]) {
+  position: relative;
+  isolation: isolate;
+}
+.edge-group:not([open]) > summary::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+}
 .edge-group summary::-webkit-details-marker {
   display: none;
 }
