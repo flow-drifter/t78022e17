@@ -128,7 +128,10 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     expect(factValue(document.body, "Full query logging")).toBe("Unconfirmed");
     expect(screen.queryByText("Evidence retained")).not.toBeInTheDocument();
     expect(screen.queryByText("Answers without retained query records")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("link", { name: "Recorded evidence" }));
+    const recorded = screen.getByRole("link", { name: "Recorded evidence" });
+    expect(recorded.querySelectorAll(".lucide-arrow-up-right")).toHaveLength(1);
+    expect(recorded.lastElementChild).toHaveClass("lucide-arrow-up-right");
+    fireEvent.click(recorded);
     if (total === 0) {
       expect(await screen.findByText("No evidence copies are retained for this alert.")).toBeInTheDocument();
       return;

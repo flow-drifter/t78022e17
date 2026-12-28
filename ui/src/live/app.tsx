@@ -35,7 +35,7 @@ import { handleFinderInputKey } from "../../console/finder-input";
 import { isComposingKey } from "../../console/keyboard";
 import { icons } from "../../console/icons";
 import { ShellOverlayContext, useShellOverlay } from "../../console/overlay-context";
-import { AlertIcon, LinkRow, Note, Section, Toggle } from "../../console/primitives";
+import { AlertIcon, HeaderLink, LinkRow, Note, Section, Toggle } from "../../console/primitives";
 import {
   cleanLiveFilters,
   CREATE_ID,
@@ -459,11 +459,7 @@ function LiveBanners({
         <Note
           severity="warning"
           title="Still using the initial password"
-          action={
-            <a className="text-link" {...go.link("admin")}>
-              Change password
-            </a>
-          }
+          action={<HeaderLink link={go.link("admin")} label="Change password" />}
         >
           <p>Replace the setup password in Administration so Core removes its initial-password file.</p>
         </Note>

@@ -15,7 +15,7 @@ import {
 } from "@/lib/recovery";
 import { escapeControl } from "@/lib/text";
 import { CopyValue } from "../../console/copy";
-import { FactList, Note, State, type FactRow } from "../../console/primitives";
+import { FactList, HeaderLink, Note, State, type FactRow } from "../../console/primitives";
 import type { Go, Page } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import {
@@ -303,11 +303,7 @@ export function BackupTransferBanner({ page, go }: Readonly<{ page: Page; go: Go
       <div aria-live="polite">
         <Note
           title="Instance backup downloading"
-          action={
-            <a className="text-link" {...go.link("backup")}>
-              Open Backup
-            </a>
-          }
+          action={<HeaderLink link={go.link("backup")} label="Open Backup" />}
         >
           <p>
             Received {formatBytes(transfer.received)}

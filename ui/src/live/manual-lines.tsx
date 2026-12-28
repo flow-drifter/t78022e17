@@ -9,7 +9,7 @@ import { sum } from "@/features/feeds/state";
 import { DEFAULT_DOWNLOAD_MIB } from "@/lib/import-file";
 import { exampleRule, sourceRows, writeSource, type SourceRow } from "@/lib/feed-source-lines";
 import { escapeControl } from "@/lib/text";
-import { Note, PanelAction, SavingFields, State } from "../../console/primitives";
+import { HeaderLink, Note, PanelAction, SavingFields, State } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
@@ -109,9 +109,7 @@ export function ManualSaveOutcomeBanner({
       action={
         <span className="row">
           {runId !== undefined && onInspectRun && (
-            <button type="button" className="text-link" onClick={() => onInspectRun(runId)}>
-              Inspect run #{runId}
-            </button>
+            <HeaderLink label={`Inspect run #${runId}`} onClick={() => onInspectRun(runId)} />
           )}
           {dismissBtn}
         </span>

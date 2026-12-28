@@ -991,7 +991,9 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     expect(screen.getByText(/Earliest confirmation:/i)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Accept update" })).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "View run #53 details" }));
+    const jump = screen.getByRole("button", { name: "View run #53 details" });
+    expect(jump.querySelectorAll(".lucide-arrow-up-right")).toHaveLength(1);
+    fireEvent.click(jump);
     expect(await screen.findByText("Run #53 details")).toBeInTheDocument();
     expect(screen.getByText(/Superseded by run #54/i)).toBeInTheDocument();
 
