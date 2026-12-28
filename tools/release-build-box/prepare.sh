@@ -113,7 +113,12 @@ tools)
 	echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
 	say "A program for $other"
 	echo 'int main(void) { return 0; }' | "$other-linux-gnu-gcc" -x c -o /tmp/other -
-	/tmp/other || { say "programs for $other don't run here"; exit 1; }
+	/tmp/other || {
+		say "programs for $other don't run here"
+		ls -la /lib64 /usr/lib64/ /lib/ld-linux* || true
+		dpkg-query -W 'libc6*' || true
+		exit 1
+	}
 	rm /tmp/other
 	;;
 checkout)
