@@ -4513,14 +4513,14 @@ input[type="number"]::-webkit-outer-spin-button {
   grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
 }
-.feed-record-tools .source-search {
+.feed-record-tools > :is(.source-search, .row, .file-selection) {
   grid-column: 1 / -1;
 }
-.feed-record-tools .choice {
+.feed-record-tools > .choice {
   justify-self: start;
   max-width: 100%;
 }
-.feed-record-tools .action {
+.feed-record-tools > .action {
   grid-column: 3;
   padding-inline: 7px;
 }
@@ -4686,6 +4686,9 @@ input[type="number"]::-webkit-outer-spin-button {
 .admin-line {display:flex;gap:12px;width:100%;align-items:center;justify-content:space-between;padding:12px 0;border-top:1px solid var(--line);text-align:left}
 .admin-line:hover {color:var(--blue)}
 .provider-files .record-tools {flex-wrap:wrap}
+.provider-files .feed-record-tools > .action {grid-column:2/-1}
+/* An expanded batch editor has variable height. Scroll the column labels with the rows until it closes. */
+.provider-files:has(.feed-record-tools > .file-selection) .grid.records th {position:static}
 .provider-files .record-tools [aria-expanded="true"] .lucide-chevron-down {transform:rotate(180deg)}
 .file-selection {flex:0 0 100%;max-height:calc(100dvh - 240px);overflow:auto;padding:12px;background:var(--surface2);border-radius:8px;display:grid;gap:8px}
 .file-selection .row {justify-content:space-between}

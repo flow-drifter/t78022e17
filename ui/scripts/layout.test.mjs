@@ -4445,6 +4445,12 @@ test("live record tables keep row 1 interactive and headers sticky across themes
       await press(firstFileBox);
       assert.equal(await firstFileBox.isChecked(), true, `${tag}: row-1 provider checkbox toggled by pointer`);
 
+      const fileSearch = await page.getByRole("searchbox", { name: "Search files" }).boundingBox();
+      const selection = await page.getByRole("button", { name: "1 selected" }).boundingBox();
+      const probe = await page.getByRole("button", { name: /Probe formats/ }).boundingBox();
+      assert.ok(fileSearch.width >= 150 && fileSearch.x + fileSearch.width < selection.x, `${tag}: search fits beside selection`);
+      assert.ok(fileSearch.y + fileSearch.height < probe.y, `${tag}: probe stays below file search`);
+
       // 2. Feed records: row 1 unobstructed and interactive button clickable.
       await page.goto(liveURL + "/feeds/manual-block/records");
       await assertRecordTableHeaderAndScroll(page, { tableName: "Feed records", expectTools: true, label: `${tag} Feed records` });
