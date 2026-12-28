@@ -183,7 +183,7 @@ describe("grouped cross-feed cancellation alerts (#1345)", () => {
     expect(screen.queryByText("||tracker.example^$badfilter")).not.toBeInTheDocument();
 
     // A failed next page keeps what was loaded and offers Retry, which reads that page again.
-    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    fireEvent.click(screen.getByRole("button", { name: "Next cancelling rules page" }));
     expect(await screen.findByText("Could not refresh or load more cancelling rules")).toBeInTheDocument();
     expect(screen.getByText("@@||example.org^")).toBeInTheDocument();
     failNext = false;
@@ -191,7 +191,10 @@ describe("grouped cross-feed cancellation alerts (#1345)", () => {
     expect(await screen.findByText("||tracker.example^$badfilter")).toBeInTheDocument();
     expect(reads.at(-1)?.query.get("cursor")).toBe("page-2");
     expect(screen.queryByText("Could not refresh or load more cancelling rules")).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
+    expect(screen.queryByText("@@||example.org^")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Next cancelling rules page" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Previous cancelling rules page" }));
+    expect(screen.getByText("@@||example.org^")).toBeInTheDocument();
   });
 
   it("reads every loaded page again after an event, once per ALERT_PAGES_GAP_MS, so removed rules and old counts go", async () => {
@@ -221,7 +224,7 @@ describe("grouped cross-feed cancellation alerts (#1345)", () => {
           <BundleCancellations alert={ALERT} />
         </QueryClientProvider>,
       );
-      fireEvent.click(await screen.findByRole("button", { name: "Load more" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Next cancelling rules page" }));
       expect(await screen.findByText("@@||a2.example^")).toBeInTheDocument();
       expect(reads).toHaveLength(2);
 

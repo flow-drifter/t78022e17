@@ -617,14 +617,14 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     expect(screen.getByText(/compiler limit hit/i)).toBeInTheDocument();
 
     // Load more fails on page 2: page 1 stays visible and Retry recovers page 2 (version #31).
-    fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+    fireEvent.click(screen.getByRole("button", { name: "Next builds page" }));
     expect(await screen.findByText("Could not load more build history")).toBeInTheDocument();
     expect(screen.getByText("head-01-abcdef12")).toBeInTheDocument();
 
     failPage2 = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByText("head-31-olderver")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Load more" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Next builds page" })).toBeDisabled();
   });
 
   it("blocks bundle deletion on failed references with Retry recovery and blocks built-in system bundles (#1302)", async () => {

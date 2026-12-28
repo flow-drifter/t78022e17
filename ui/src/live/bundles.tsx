@@ -83,6 +83,7 @@ import { ListPage, ListRow } from "./list-page";
 import { availableFeedRuleTypes, effectiveMemberRuleTypes } from "./permanent-rule";
 import { useLiveSession } from "./provider";
 import { PageReadNote, ReadErrorNote } from "./read-note";
+import { useQueryPages } from "./query-pages";
 import { EntityConflictBanner, LiveDeleteSection } from "./references";
 import { BundleAlerts, BundleSafetySummary, BundleSafetyTab } from "./bundle-safety";
 import { LiveBundleTrialCard } from "./trials";
@@ -633,8 +634,10 @@ function BundleVersionsPanel({
   status: Pick<BundleStatus, "status" | "error" | "failed_at" | "head"> | undefined;
 }>) {
   const versionsQuery = useInfiniteBundleVersions(bundleId);
-  const versions = (versionsQuery.data?.pages ?? []).flatMap((p) => p.items);
-  const hasCurrent = status ? Boolean(status.head) : versions.some((v) => v.current);
+  const { items: versions, pager } = useQueryPages(versionsQuery, "builds");
+  const hasCurrent = status
+    ? Boolean(status.head)
+    : Boolean(versionsQuery.data?.pages.some((page) => page.items.some((v) => v.current)));
   const hasEdgeVersions = purposeHasEdgeVersions(purpose);
 
   return (
@@ -690,6 +693,7 @@ function BundleVersionsPanel({
                 );
               })}
             </ol>
+            {pager}
           </div>
           {versionsQuery.error && (
             <ReadErrorNote
@@ -701,18 +705,6 @@ function BundleVersionsPanel({
                 else void versionsQuery.refetch();
               }}
             />
-          )}
-          {versionsQuery.hasNextPage && (
-            <div className="live-banner-actions">
-              <button
-                type="button"
-                className="action secondary"
-                disabled={versionsQuery.isFetching}
-                onClick={() => void versionsQuery.fetchNextPage()}
-              >
-                {versionsQuery.isFetchingNextPage ? "Loading more…" : "Load more"}
-              </button>
-            </div>
           )}
         </Section>
       )}

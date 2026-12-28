@@ -210,7 +210,7 @@ it.each([
 
   // The rest is on Queries, with the same scope.
   expect(screen.queryByRole("button", { name: /Load more/ })).not.toBeInTheDocument();
-  const section = within(screen.getByRole("heading", { name: "Recent queries" }).closest("section")!);
+  const section = within(screen.getByRole("heading", { name: "DNS activity" }).closest("section")!);
   const all = new URL(section.getByRole("link", { name: "View in Queries" }).getAttribute("href")!, window.location.href);
   expect(all.pathname).toBe("/queries");
   for (const key of ["edge", "device"]) expect(all.searchParams.get(key)).toBe(read.query.get(key));

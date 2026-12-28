@@ -103,7 +103,7 @@ import {
 } from "./client-model";
 import {
   LiveDecisionSummary,
-  LiveRecentQueriesSection,
+  RecentQueries,
   LiveTopDomainsSection,
   scopedQueriesFilters,
   useRecentQueries,
@@ -1516,9 +1516,17 @@ function ClientActivityTab({
 
       <Section
         title="DNS activity"
-        action={<small>{rangeLabel(range)}</small>}
+        action={
+          <span className="row">
+            <small>{rangeLabel(range)}</small>
+            {logFilter && (
+              <HeaderLink label="View in Queries" link={go.link("queries", undefined, undefined, undefined, undefined, queriesFilters)} />
+            )}
+          </span>
+        }
       >
         {summaryBody}
+        {logFilter && <RecentQueries {...recentQueries} onResetRange={onRangeChange} go={go} />}
       </Section>
 
       <ProfilesUsedSection
@@ -1534,10 +1542,6 @@ function ClientActivityTab({
         onResetRange={onRangeChange}
         go={go}
       />
-
-      {logFilter && (
-        <LiveRecentQueriesSection {...recentQueries} onResetRange={onRangeChange} go={go} />
-      )}
 
       {logFilter && totals?.most && (
         <LiveTopDomainsSection

@@ -11,6 +11,7 @@ import type { Alert, CancellerItem } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { Section } from "../../console/primitives";
 import { Loading } from "./loading";
+import { useQueryPages } from "./query-pages";
 import { ReadErrorNote } from "./read-note";
 import { fmt } from "../../console/routes";
 
@@ -73,7 +74,7 @@ export function BundleCancellations({
   });
   const noun = unsupported ? "unsupported exceptions" : "cancelling rules";
   const heading = unsupported ? "Unsupported exceptions" : "Cancelling rules";
-  const items = query.data?.pages.flatMap((p) => p.items) ?? [];
+  const { items, pager } = useQueryPages(query, noun);
   // No build of the bundle as defined now has completed (a bundle id reused, or only failed builds
   // since it was created): an empty list is not a clean scan.
   const unscanned = query.data?.pages[0]?.scanned === false;
@@ -141,18 +142,7 @@ export function BundleCancellations({
         </div>
       )}
       {body}
-      {items.length > 0 && query.hasNextPage && (
-        <div className="live-banner-actions">
-          <button
-            type="button"
-            className="action secondary"
-            disabled={query.isFetching}
-            onClick={() => void query.fetchNextPage()}
-          >
-            {query.isFetchingNextPage ? "Loading…" : "Load more"}
-          </button>
-        </div>
-      )}
+      {pager}
     </Section>
   );
 }
