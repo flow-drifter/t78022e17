@@ -15,5 +15,9 @@ export function ProfileLabel({ profile }: Readonly<{ profile: ProfileDef }>) {
 }
 
 export function profileChoice(profile: ProfileDef) {
-  return { value: profile.id ?? "", label: <ProfileLabel profile={profile} /> };
+  return {
+    value: profile.id ?? "",
+    label: <ProfileLabel profile={profile} />,
+    search: [profile.name, profile.id].join(" "),
+  };
 }

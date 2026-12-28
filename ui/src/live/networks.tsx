@@ -55,6 +55,7 @@ import {
   Toggle,
   type FactRow,
   SavingFields,
+  SearchableMultiChoice,
 } from "../../console/primitives";
 import {
   fmt,
@@ -1175,76 +1176,53 @@ function isSnapshotChangedError(error: unknown): boolean {
   return error instanceof ApiError && error.status === 409 && error.code === "snapshot_changed";
 }
 
-function OrphanedAdditionalFieldset({
-  existingAdditional,
-  draftAdditional,
-  profiles,
-  onToggle,
+function NetworkAdditionalProfiles({
+  profiles, existingAdditional, draftPrimary, draftAdditional, removalOnly, onChange,
 }: Readonly<{
+  profiles: readonly ProfileDef[];
   existingAdditional: readonly BindingView[];
-  draftAdditional: readonly string[];
-  profiles: readonly ProfileDef[];
-  onToggle: (profileId: string, checked: boolean) => void;
-}>) {
-  return (
-    <fieldset className="field">
-      <legend>Saved additional profiles (inactive without default profile)</legend>
-      <p>
-        These additional profiles are inactive until a default profile is assigned. Uncheck any profile to remove it, or
-        select a default profile above.
-      </p>
-      {existingAdditional.map((b) => (
-        <label key={b.id} className="row">
-          <input
-            type="checkbox"
-            checked={draftAdditional.includes(b.profile)}
-            onChange={(e) => onToggle(b.profile, e.target.checked)}
-          />
-          <span>
-            {profileDisplayName(profiles, b.profile)} <State tone="amber">{bindingStateLabel(b.state)}</State>
-          </span>
-        </label>
-      ))}
-    </fieldset>
-  );
-}
-
-function NamedAdditionalProfilesFieldset({
-  profiles,
-  removalOnly,
-  draftPrimary,
-  savedAdditional,
-  draftAdditional,
-  onToggle,
-}: Readonly<{
-  profiles: readonly ProfileDef[];
-  removalOnly: boolean;
   draftPrimary: string;
-  savedAdditional: readonly string[];
   draftAdditional: readonly string[];
-  onToggle: (profileId: string, checked: boolean) => void;
+  removalOnly: boolean;
+  onChange: (ids: string[]) => void;
 }>) {
-  const selected = [...new Set([...savedAdditional, ...draftAdditional])];
-  const choices = removalOnly
-    ? selected.map((value) => ({ value, label: profileDisplayName(profiles, value) }))
-    : profileChoices(profiles, selected);
+  const orphaned = !draftPrimary;
+  const label = orphaned
+    ? "Saved additional profiles (inactive without default profile)"
+    : "Additional profiles (named DoH / DoT)";
+  const saved = existingAdditional.map((b) => b.profile);
+  const selected = new Set([...saved, ...draftAdditional]);
+  const options = removalOnly
+    ? [...selected].map((value) => {
+        const profile = profiles.find((p) => p.id === value);
+        const binding = orphaned && existingAdditional.find((b) => b.profile === value);
+        return {
+          ...(profile ? profileChoice(profile) : { value, label: escapeControl(value) }),
+          detail: binding && <small className="amber">{bindingStateLabel(binding.state)}</small>,
+        };
+      })
+    : profileChoices(profiles, [...selected]);
+  const choices = options.filter(({ value }) => value !== draftPrimary);
+
   if (!choices.length) return null;
   return (
-    <fieldset className="field">
-      <legend>Additional profiles (named DoH / DoT)</legend>
-      {choices
-        .filter(({ value }) => value !== draftPrimary)
-        .map(({ value, label }) => (
-          <label key={value} className="row">
-            <input
-              type="checkbox"
-              checked={draftAdditional.includes(value)}
-              onChange={(e) => onToggle(value, e.target.checked)}
-            />
-            <span>{label}</span>
-          </label>
-        ))}
-    </fieldset>
+    <div className="field">
+      <span>{label}</span>
+      {orphaned && (
+        <p>
+          These additional profiles are inactive until a default profile is assigned. Deselect a profile to remove it,
+          or select a default profile above.
+        </p>
+      )}
+      <SearchableMultiChoice
+        label={label}
+        noun="profiles"
+        options={choices}
+        value={draftAdditional.filter((id) => id !== draftPrimary)}
+        // Keep the hidden selection in the draft in case the default change is undone.
+        onChange={(ids) => onChange(draftAdditional.includes(draftPrimary) ? [...ids, draftPrimary] : ids)}
+      />
+    </div>
   );
 }
 
@@ -1562,30 +1540,16 @@ function NetworkAssignmentEditor({
             profiles={profiles}
           />
 
-          {canClearOrphanedAdditional && (
-            <OrphanedAdditionalFieldset
+          {(canClearOrphanedAdditional || (draftPrimary && !isWan && !isDisabled && profilesStatus !== "pending")) && (
+            <NetworkAdditionalProfiles
+              profiles={profiles}
               existingAdditional={existingAdditional}
-              draftAdditional={draftAdditional}
-              profiles={profiles}
-              onToggle={(pid, checked) => {
-                editDraft("", checked ? [...draftAdditional, pid] : draftAdditional.filter((x) => x !== pid));
-              }}
-            />
-          )}
-
-          {draftPrimary && !isWan && !isDisabled && profilesStatus !== "pending" && (
-            <NamedAdditionalProfilesFieldset
-              savedAdditional={savedAdditional}
-              profiles={profiles}
-              removalOnly={upsertsBlocked}
+              removalOnly={upsertsBlocked || !draftPrimary}
               draftPrimary={draftPrimary}
               draftAdditional={draftAdditional}
-              onToggle={(pid, checked) => {
-                editDraft(draftPrimary, checked ? [...draftAdditional, pid] : draftAdditional.filter((x) => x !== pid));
-              }}
+              onChange={(ids) => editDraft(draftPrimary, ids)}
             />
           )}
-
         </SavingFields>
         {activeReviewed && (
           <NetworkPreviewSummary
