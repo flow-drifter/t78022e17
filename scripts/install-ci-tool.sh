@@ -22,6 +22,11 @@ case "$tool:$platform" in
         checksum=f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
         url="https://github.com/EmbarkStudios/cargo-deny/releases/download/$tag/cargo-deny-$tag-x86_64-unknown-linux-musl.tar.gz"
         ;;
+    cargo-deny:Linux-aarch64)
+        tag=0.22.3
+        checksum=7058ed596d0c395c793f8b9da2a5f9c1701bcf80988bead0e3774b30fc15b68d
+        url="https://github.com/EmbarkStudios/cargo-deny/releases/download/$tag/cargo-deny-$tag-aarch64-unknown-linux-musl.tar.gz"
+        ;;
     cargo-zigbuild:Linux-x86_64)
         tag=v0.25.1
         checksum=20a4b392889ff06823585df5df214db0ba10d083763efe2aa52f097f3fbb6715
@@ -57,25 +62,50 @@ case "$tool:$platform" in
         checksum=e9f7ad767336661a22b4977e929bdb8fef3d3d1ddb630e0cace651058e762681
         url="https://github.com/crate-ci/typos/releases/download/$tag/typos-$tag-x86_64-unknown-linux-musl.tar.gz"
         ;;
+    typos:Linux-aarch64)
+        tag=v1.53.0
+        checksum=836dc050ba38f728ec8ed35ecb6d47d2959a8a6a9f22003c2dac0e08e605f7e6
+        url="https://github.com/crate-ci/typos/releases/download/$tag/typos-$tag-aarch64-unknown-linux-musl.tar.gz"
+        ;;
     zizmor:Linux-x86_64)
         tag=v1.33.1
         checksum=3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43
         url="https://github.com/zizmorcore/zizmor/releases/download/$tag/zizmor-x86_64-unknown-linux-gnu.tar.gz"
+        ;;
+    zizmor:Linux-aarch64)
+        tag=v1.33.1
+        checksum=aa487c792a7cbbe86e4f8dccd3b66de33b3b51813c090aaa0842d7ea08a3fc35
+        url="https://github.com/zizmorcore/zizmor/releases/download/$tag/zizmor-aarch64-unknown-linux-gnu.tar.gz"
         ;;
     shellcheck:Linux-x86_64)
         tag=v0.12.0
         checksum=28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
         url="https://github.com/koalaman/shellcheck/releases/download/$tag/shellcheck-$tag.linux.x86_64.tar.xz"
         ;;
+    shellcheck:Linux-aarch64)
+        tag=v0.12.0
+        checksum=ce1d8583a588c1065afc6808ee2d80746d463228323281e625300b3c5df35491
+        url="https://github.com/koalaman/shellcheck/releases/download/$tag/shellcheck-$tag.linux.aarch64.tar.xz"
+        ;;
     actionlint:Linux-x86_64)
         tag=v1.7.12
         checksum=8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
         url="https://github.com/rhysd/actionlint/releases/download/$tag/actionlint_${tag#v}_linux_amd64.tar.gz"
         ;;
+    actionlint:Linux-aarch64)
+        tag=v1.7.12
+        checksum=325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6
+        url="https://github.com/rhysd/actionlint/releases/download/$tag/actionlint_${tag#v}_linux_arm64.tar.gz"
+        ;;
     osv-scanner:Linux-x86_64)
         tag=v2.8.1
         checksum=57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f
         url="https://github.com/google/osv-scanner/releases/download/$tag/osv-scanner_linux_amd64"
+        ;;
+    osv-scanner:Linux-aarch64)
+        tag=v2.8.1
+        checksum=883a9bd165b837e92a745ec87d7a307d663420009f553d1a78415a399a7d63fc
+        url="https://github.com/google/osv-scanner/releases/download/$tag/osv-scanner_linux_arm64"
         ;;
     cargo-auditable:Linux-x86_64)
         tag=v0.7.8
@@ -92,15 +122,30 @@ case "$tool:$platform" in
         checksum=f6b18723466c74b16396a3d9a7018a7822592978a7246ddb6f4e2de1357706b3
         url="https://github.com/hadolint/hadolint/releases/download/$tag/hadolint-linux-x86_64"
         ;;
+    hadolint:Linux-aarch64)
+        tag=v2.17.0
+        checksum=10253e832d05a2a0abeae267260d2b046517b7e6249340f55672b6eb300f6ecf
+        url="https://github.com/hadolint/hadolint/releases/download/$tag/hadolint-linux-arm64"
+        ;;
     ruff:Linux-x86_64)
         tag=0.17.8
         checksum=fdd7fac9ac7658db5c045c6683438e08e3f524f9bad68ed7e898b96e3915b96e
         url="https://github.com/astral-sh/ruff/releases/download/$tag/ruff-x86_64-unknown-linux-musl.tar.gz"
         ;;
+    ruff:Linux-aarch64)
+        tag=0.17.8
+        checksum=4c2f3c40d424e66fb888fad9b4fdae1f08459f45ddd09bb5b517cbdeac41e2aa
+        url="https://github.com/astral-sh/ruff/releases/download/$tag/ruff-aarch64-unknown-linux-musl.tar.gz"
+        ;;
     uv:Linux-x86_64)
         tag=0.14.0
         checksum=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
         url="https://github.com/astral-sh/uv/releases/download/$tag/uv-x86_64-unknown-linux-gnu.tar.gz"
+        ;;
+    uv:Linux-aarch64)
+        tag=0.14.0
+        checksum=8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef
+        url="https://github.com/astral-sh/uv/releases/download/$tag/uv-aarch64-unknown-linux-gnu.tar.gz"
         ;;
     cargo-machete:* | cargo-hawk:* | cargo-deny:* | cargo-zigbuild:* | cargo-nextest:* | cargo-llvm-cov:* | cargo-auditable:* | typos:* | zizmor:* | shellcheck:* | actionlint:* | hadolint:* | osv-scanner:* | ruff:* | uv:*)
         echo "no pinned $tool binary for $platform" >&2

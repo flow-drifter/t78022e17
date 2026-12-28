@@ -30,7 +30,7 @@ set -eu
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-triple=x86_64-unknown-linux-gnu
+triple=$(uname -m)-unknown-linux-gnu
 out=${FUZZ_OUT:-target/fuzz-out}
 corpus_root=${FUZZ_CORPUS:-$out/corpus}
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target/fuzz}"

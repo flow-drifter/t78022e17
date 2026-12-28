@@ -111,7 +111,20 @@ x86_64 | amd64) arch=x86_64 ;;
 aarch64 | arm64) arch=aarch64 ;;
 *) die "unsupported architecture: ${PICKET_PACKAGES_ARCH:-$host_arch}" ;;
 esac
-[ "$arch" = "$host_arch" ] || die "PICKET_PACKAGES_ARCH=$arch does not match native host architecture $host_arch"
+# Throwaway, for tools/release-build-box: with PICKET_PACKAGES_CROSS=1 the other architecture is cross-compiled
+# with GNU binutils and gcc, and its programs run through binfmt_misc and QEMU.
+target_args=""
+target_dir=release
+if [ "$arch" != "$host_arch" ]; then
+	[ "${PICKET_PACKAGES_CROSS:-}" = 1 ] || die "PICKET_PACKAGES_ARCH=$arch does not match native host architecture $host_arch"
+	target_args="--target $arch-unknown-linux-gnu"
+	target_dir=$arch-unknown-linux-gnu/release
+	strip_tool=$arch-linux-gnu-strip
+	objcopy_tool=$arch-linux-gnu-objcopy
+	export OBJCOPY="$objcopy_tool"
+	upper=$(echo "$arch" | tr a-z A-Z)
+	export "CARGO_TARGET_${upper}_UNKNOWN_LINUX_GNU_LINKER=$arch-linux-gnu-gcc"
+fi
 
 version() {
 	sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' "$root/Cargo.toml"
@@ -225,7 +238,8 @@ assemble() {
 	rm -rf "$out"
 	mkdir -p "$out/deb" "$out/edge" "$out/edge-dbgsym" "$out/unifi-guard" "$out/unifi-guard-dbgsym" "$out/extension" "$out/ui"
 	export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
-	tdir=$CARGO_TARGET_DIR/release
+	tdir=$CARGO_TARGET_DIR/$target_dir
+	mkdir -p "$tdir"
 	epoch=$(git log -1 --format=%ct)
 	if [ -n "$edges" ]; then
 		vn=$(next_version "$v")
@@ -233,8 +247,10 @@ assemble() {
 		# Before core, which has to trust the keys that signed them.
 		check "edge releases of both architectures, built from this commit" take_edges
 	fi
-	check "UI built (ui/dist)" sh -c 'cd ui && ../scripts/npm-ci.sh && npm run build'
-	check "browser extension packaged" package_browser_extension "$v"
+	if [ "${PICKET_PACKAGES_BUILT:-}" != 1 ]; then
+		check "UI built (ui/dist)" sh -c 'cd ui && ../scripts/npm-ci.sh && npm run build'
+		check "browser extension packaged" package_browser_extension "$v"
+	fi
 	# Core after the UI, so the release binary embeds this ui/dist.
 	if [ -n "${PICKET_CONSUMER_MANIFEST:-}" ]; then
 		check "composed core and edge built with embedded UI" cargo_release_build \
@@ -245,7 +261,9 @@ assemble() {
 		# Separate invocations keep Cargo feature unification from compiling core's features into
 		# the edge binaries or picket-edge's `envelope`/unicode features into picket-edge-helper.
 		if [ -n "$edges" ]; then
-			if [ "${PICKET_PACKAGES_PGO:-}" = 1 ]; then
+			if [ "${PICKET_PACKAGES_BUILT:-}" = 1 ]; then
+				check "core built with a profile before" test -x "$tdir/picket-core"
+			elif [ "${PICKET_PACKAGES_PGO:-}" = 1 ]; then
 				# It is trained beside the test edge.
 				install -D -m 0755 "$out/test/picket-test-edge" "$tdir/picket-test-edge"
 				check "core built with a profile (release, UI embedded)" build_core_pgo --features picket-api/package-ci
@@ -260,7 +278,8 @@ assemble() {
 			[ "${PICKET_PACKAGES_PGO:-}" != 1 ] || check "core built again with a profile" build_core_pgo
 		fi
 	fi
-	check "core .deb built" cargo deb -p picket-core --no-build --locked -o "$out/deb/"
+	# shellcheck disable=SC2086 # an option and its value, or nothing
+	check "core .deb built" cargo deb -p picket-core --no-build --locked $target_args -o "$out/deb/"
 	if [ -n "$edges" ]; then
 		check "test copy of core stamped and packaged as $vn" stamp_next_core "$vn"
 		check "bundle both signed releases in core $v" bundle_releases "$v" "$(deb_file)" "$out/edge"
@@ -298,6 +317,19 @@ assemble() {
 	} > "$out/BUILD-INFO.tsv"
 	write_manifest
 	say "artifacts of $(git rev-parse --short HEAD) in $out"
+}
+
+# Only core, optimised with a profile, into the target directory: beside the edges on one machine, whose key
+# is made before. `assemble` with PICKET_PACKAGES_BUILT=1 packages it.
+build_core_stage() {
+	cd "$root"
+	refuse_release_keys
+	export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
+	tdir=$CARGO_TARGET_DIR/$target_dir
+	mkdir -p "$tdir"
+	PICKET_RELEASE_PUB=$(sed -n 2p "$PICKET_PACKAGES_KEYS/release.pub")
+	export PICKET_RELEASE_PUB
+	check "core built with a profile (release, UI embedded, $arch)" build_core_pgo --features picket-api/package-ci
 }
 
 # Every artifact in $out, for the stages that read them.
@@ -395,6 +427,8 @@ release_build() {
 # Embed `.dep-v0` dependency SBOM metadata in shipped release binaries when cargo-auditable is
 # installed (CI installs the pinned binary via scripts/install-ci-tool.sh cargo-auditable).
 cargo_release_build() {
+	# shellcheck disable=SC2086 # an option and its value, or nothing
+	case " $* " in *" --target "*) ;; *) set -- "$@" $target_args ;; esac
 	if command -v cargo-auditable >/dev/null 2>&1; then
 		cargo auditable build --release --locked "$@"
 	else
@@ -414,7 +448,8 @@ build_edge() { # further cargo arguments
 
 # The edge on a simulated UniFi LAN, and the UniFi controller the stages' edges read.
 build_test_edge() { # further cargo arguments
-	cargo build --release --locked -p picket-edge --features testkit --bin picket-test-edge "$@"
+	# shellcheck disable=SC2086 # an option and its value, or nothing
+	cargo build --release --locked -p picket-edge --features testkit --bin picket-test-edge $target_args "$@"
 }
 
 # The edge optimised with a profile. Its `testkit` feature stays on in the final build, as a profile fits
@@ -487,13 +522,13 @@ train() { # core, test edge, load, further arguments of picket-workload
 
 train_edge() {
 	for load in standard tls; do
-		train "$CARGO_TARGET_DIR/release/picket-core" "$pgo_bin/picket-test-edge" "$load" || return 1
+		train "${PICKET_PACKAGES_PARTNERS:-$CARGO_TARGET_DIR/release}/picket-core" "$pgo_bin/picket-test-edge" "$load" || return 1
 	done
 }
 
 train_core() {
-	train "$pgo_bin/picket-core" "$tdir/picket-test-edge" tls || return 1
-	train "$pgo_bin/picket-core" "$tdir/picket-test-edge" standard --keep-work || return 1
+	train "$pgo_bin/picket-core" "${PICKET_PACKAGES_PARTNERS:-$tdir}/picket-test-edge" tls || return 1
+	train "$pgo_bin/picket-core" "${PICKET_PACKAGES_PARTNERS:-$tdir}/picket-test-edge" standard --keep-work || return 1
 	# What the load doesn't do: lists of every format, the console's pages and a backup.
 	trained_data=$pgo/train-standard/work/run-1/core
 	mkdir "$pgo/lists" && (cd "$pgo/lists" && "$root/scripts/training-lists.py") || return 1
@@ -884,7 +919,9 @@ sign_next_guard_release() ( # version, next version
 	staging=$(mktemp -d) || return 1
 	trap 'rm -rf "$staging"' EXIT
 	printf '%s' "$next" > "$staging/version" || return 1
-	objcopy --add-section ".picket_version=$staging/version" \
+	guard_objcopy=objcopy
+	[ "$host_arch" = aarch64 ] || guard_objcopy=aarch64-linux-gnu-objcopy
+	"$guard_objcopy" --add-section ".picket_version=$staging/version" \
 		--set-section-flags .picket_version=readonly,contents \
 		"$(unifi_guard_target_dir)/picket-unifi-guard" "$staging/picket-unifi-guard" || return 1
 	GUARD_TARGET_DIR=$staging sign_guard_release "$next" "$out/next/edge" || return 1
@@ -894,7 +931,7 @@ sign_next_guard_release() ( # version, next version
 		say "the guard releases $release_version and $next are the same binary"
 		return 1
 	fi
-	objcopy --dump-section ".picket_version=$staging/stamped" "$packaged" "$staging/scratch" || return 1
+	"$guard_objcopy" --dump-section ".picket_version=$staging/stamped" "$packaged" "$staging/scratch" || return 1
 	if ! cmp -s "$staging/stamped" "$staging/version"; then
 		say "the guard release $next isn't stamped with $next: '$(cat "$staging/stamped")'"
 		return 1
@@ -937,8 +974,9 @@ stamp_next_core() ( # version
 	staging=$(mktemp -d) || return 1
 	trap 'rm -rf "$staging"' EXIT
 	next=$1
-	stamp "$next" "$staging/release" picket-core || return 1
-	CARGO_TARGET_DIR="$staging" cargo deb -p picket-core --no-build --locked \
+	stamp "$next" "$staging/$target_dir" picket-core || return 1
+	# shellcheck disable=SC2086 # an option and its value, or nothing
+	CARGO_TARGET_DIR="$staging" cargo deb -p picket-core --no-build --locked $target_args \
 		--deb-version "$next-1" --strip --no-dbgsym --no-separate-debug-symbols --no-compress-debug-symbols -o "$out/next/deb/"
 )
 
@@ -1286,7 +1324,7 @@ contents() {
 	trap 'rm -rf "$work"; [ -z "${core_pid:-}" ] || kill "$core_pid" 2>/dev/null || true; write_summary' EXIT
 	dpkg-deb -I "$deb" > "$work/info"
 	dpkg-deb -c "$deb" > "$work/list"
-	deb_arch=$(dpkg --print-architecture)
+	case "$arch" in x86_64) deb_arch=amd64 ;; *) deb_arch=arm64 ;; esac
 	check "control: picket-core $v, $deb_arch, depends on adduser" sh -c "
 		grep -q '^ Package: picket-core\$' '$work/info' &&
 		grep -q '^ Version: $v' '$work/info' &&
@@ -1308,7 +1346,7 @@ contents() {
 	mkdir "$work/root" "$work/control"
 	dpkg-deb -x "$deb" "$work/root"
 	dpkg-deb -e "$deb" "$work/control"
-	tdir=${CARGO_TARGET_DIR:-$root/target}/release
+	tdir=${CARGO_TARGET_DIR:-$root/target}/$target_dir
 	# The .deb ships the binary stripped and its debug symbols in the -dbgsym .ddeb (cargo-deb's
 	# dbgsym): stripping leaves the code alone, so the code sections must be the build's.
 	check "the packaged binary is the assembled one (same code)" same_code "$work/root/usr/bin/picket-core" "$tdir/picket-core" "$work"
@@ -2652,17 +2690,22 @@ assemble_edge() {
 	rm -rf "$out"
 	mkdir -p "$out/edge" "$out/edge-dbgsym" "$out/next/edge"
 	export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
-	tdir=$CARGO_TARGET_DIR/release
+	tdir=$CARGO_TARGET_DIR/$target_dir
+	mkdir -p "$tdir"
 	epoch=$(git log -1 --format=%ct)
 	# Core offers an edge only a release it verifies with a key compiled into it, and the edge's updater
 	# takes the same compiled-in key. The secret half never leaves this stage.
 	keydir=$(mktemp -d)
 	trap 'rm -rf "$keydir"; write_summary' EXIT
-	minisign -G -W -p "$keydir/release.pub" -s "$keydir/release.key" > /dev/null
+	if [ -n "${PICKET_PACKAGES_KEYS:-}" ]; then
+		cp "$PICKET_PACKAGES_KEYS/release.pub" "$PICKET_PACKAGES_KEYS/release.key" "$keydir/"
+	else
+		minisign -G -W -p "$keydir/release.pub" -s "$keydir/release.key" > /dev/null
+	fi
 	PICKET_RELEASE_PUB=$(sed -n 2p "$keydir/release.pub")
 	export PICKET_RELEASE_PUB
 	unset PICKET_RELEASE_PUB_FILE
-	[ "${PICKET_PACKAGES_PGO:-}" != 1 ] || check "core built, to train the edge beside it" cargo_release_build -p picket-core
+	[ "${PICKET_PACKAGES_PGO:-}" != 1 ] || [ -n "${PICKET_PACKAGES_PARTNERS:-}" ] || check "core built, to train the edge beside it" cargo_release_build -p picket-core
 	# One cargo invocation per binary, so feature unification never compiles picket-edge's
 	# `envelope`/unicode features into picket-edge-helper.
 	check "edge and test edge built ($arch, release)" build_edge --features picket-api/package-ci
@@ -3477,6 +3520,7 @@ trap write_summary EXIT
 case "$stage" in
 assemble) assemble ;;
 assemble-edge) assemble_edge ;;
+build-core) build_core_stage ;;
 contents) contents ;;
 core-lifecycle) core_lifecycle ;;
 core-reboot) core_reboot ;;
