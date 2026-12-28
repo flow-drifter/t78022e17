@@ -75,8 +75,10 @@ import {
   type Dependency,
 } from "../../console/primitives";
 import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { useListPage } from "../../console/table";
 import { timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
+import { ChartLoading } from "./chart-loading";
 import { LiveDecisionSummary, LiveTopDomainsSection, scopedQueriesFilters } from "./edge-telemetry";
 import { shouldSelectLiveRow } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
@@ -656,6 +658,8 @@ function ProfileAssignmentsPanel({
   onRetry: () => void;
   go: Go;
 }>) {
+  const networksPage = useListPage(usage?.bindings ?? [], "networks");
+  const devicesPage = useListPage(usage?.members ?? [], "devices");
   if (isPending && !hasData) {
     return (
       <Section title="Assignments">
@@ -715,7 +719,7 @@ function ProfileAssignmentsPanel({
       )}
       {usage.bindings.length > 0 && (
         <Section title="Networks">
-          {usage.bindings.map((b) => (
+          {networksPage.items.map((b) => (
             <LinkRow
               key={b.id}
               go={go}
@@ -726,11 +730,12 @@ function ProfileAssignmentsPanel({
               icon={<Network size={16} />}
             />
           ))}
+          {networksPage.pager}
         </Section>
       )}
       {usage.members.length > 0 && (
         <Section title="Clients and UniFi devices">
-          {usage.members.map((m) => {
+          {devicesPage.items.map((m) => {
             const target = profileMemberTarget(m);
             return (
               <LinkRow
@@ -744,6 +749,7 @@ function ProfileAssignmentsPanel({
               />
             );
           })}
+          {devicesPage.pager}
         </Section>
       )}
     </>
@@ -1954,7 +1960,7 @@ function ProfileActivitySection({
       />
     );
   } else if (totalsQuery.isPending && !totals) {
-    activityContent = <p>Loading profile DNS activity…</p>;
+    activityContent = <ChartLoading message="Loading profile DNS activity…" />;
   } else if (totals) {
     activityContent = (
       <>
