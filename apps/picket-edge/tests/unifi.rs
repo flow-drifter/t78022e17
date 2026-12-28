@@ -3094,6 +3094,7 @@ mod nat_rules {
             now: 1_800_000_000,
             boot: 1_000,
             absent: BTreeMap::new(),
+            removed: std::collections::BTreeSet::new(),
             stuck: BTreeMap::new(),
             ids: Arc::default(),
         }
@@ -4117,7 +4118,8 @@ mod nat_rules {
     /// alone (#2847).
     #[tokio::test]
     async fn redirects_outlive_new_ids() {
-        use picket_edge::controller::ids::Ids;
+        use picket_edge::controller::ids::{Ids, Memory};
+        use picket_unifi::testkit::State;
         const KIDS: &str = "0000000000000000000000a1";
         const GUESTS: &str = "0000000000000000000000b2";
         let mut s = site("s1", "default", "admin");
@@ -4161,19 +4163,21 @@ mod nat_rules {
         );
         assert_eq!(f.writes_seen().len(), writes);
 
-        let ids = f.with(|s| {
+        let resolve = |s: &mut State, memory: Option<&Memory>| {
             let networks: Vec<picket_unifi::api::WNetwork> =
                 serde_json::from_value(json!(s.sites[0].networks)).unwrap();
             let site = json!({"_id": s.sites[0].id, "legacy_id": s.sites[0].legacy_id});
             Ids::resolve(
                 &serde_json::from_value(site).unwrap(),
                 &networks,
-                None,
+                memory,
                 "g1",
                 &["gw"],
             )
             .unwrap()
-        });
+        };
+        let ids = f.with(|s| resolve(s, None));
+        let memory = ids.remember(None, "g1", &["gw"]);
         x.ids = Arc::new(ids);
         let before_core = sim.core.clone();
         let out = sim.pass(&c, &x, &both).await;
@@ -4181,6 +4185,20 @@ mod nat_rules {
         assert_eq!(out.results["guests"].state, NatState::Conflict);
         assert_eq!(sim.owned().len(), 1);
         assert_ne!(sim.owned()["kids"], old["kids"]);
+        assert_eq!(f.writes_seen().len(), writes);
+
+        // One read lacks its network: the rule is still known by it, wanted or not.
+        let lacking = f.with(|s| {
+            let all = s.sites[0].networks.clone();
+            s.sites[0].networks.remove(1);
+            let ids = resolve(s, memory.as_ref());
+            s.sites[0].networks = all;
+            ids
+        });
+        assert_eq!(lacking, *x.ids);
+        x.ids = Arc::new(lacking);
+        let out = sim.pass(&c, &x, &both).await;
+        assert_eq!(out.results["kids"].state, NatState::Verified, "{:?}", out.results);
         assert_eq!(f.writes_seen().len(), writes);
 
         let out = sim.pass(&c, &x, &[kids("192.168.20.1:5400")]).await;
@@ -4543,6 +4561,22 @@ mod nat_rules {
         assert!(out.retry);
         assert_eq!(sim.core.len(), 1);
         assert_eq!(count(&f, Method::DELETE), 0);
+    }
+
+    /// One empty list of rules doesn't make Picket forget its own: a redirect that nothing wants any more is still
+    /// deleted once UniFi lists the rules again.
+    #[tokio::test]
+    async fn one_empty_list_leaves_no_rule_behind() {
+        let (f, c, mut sim, x) = nat_setup(vec![]).await;
+        let i = managed("k", "192.168.20.1:53");
+        sim.pass_one(&c, &x, &i).await;
+        assert_eq!(rules(&f).len(), 1);
+        // Nothing wants the redirect any more, and this answer lists no rules.
+        let listed = f.with(|s| std::mem::take(s.sites[0].nat.as_mut().unwrap()));
+        sim.pass(&c, &x, &[]).await;
+        f.with(|s| s.sites[0].nat = Some(listed));
+        sim.pass(&c, &x, &[]).await;
+        assert_eq!(rules(&f), Vec::<Value>::new(), "left behind");
     }
 
     /// Only intents of the config's controller generation are acted on: core's manifest may run

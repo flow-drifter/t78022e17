@@ -320,7 +320,8 @@ pub fn cleanup_pending(inputs: &Inputs, model: &Model, def: &EdgeDef) -> bool {
 
 /// The keys whose rules `def` wants: every intent's, and that of a network whose profile
 /// doesn't apply now or whose policy is suspended. Its rules stay as they are until an operator
-/// decides, so its DNS fails closed.
+/// decides, so its DNS fails closed. Those of a network UniFi doesn't list go with its profile, once it
+/// counts as deleted ([`super::missing`]).
 pub fn wanted_keys(inputs: &Inputs, model: &Model, def: &EdgeDef) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = intents(inputs, model, def).into_iter().map(|i| i.key).collect();
     if inputs.controller(&def.id).is_none() {
@@ -334,19 +335,6 @@ pub fn wanted_keys(inputs: &Inputs, model: &Model, def: &EdgeDef) -> BTreeSet<St
             &inputs.bindings,
             inputs.generation(&b.edge),
         );
-        // Only a fresh, non-empty authoritative snapshot for a valid single-site controller can
-        // release a missing network's rules for NAT cleanup; stale or empty snapshots fail closed.
-        let authoritative_delete = inputs.controller(&b.edge).is_some_and(|c| {
-            !c.multi_site_refused
-                && inputs.snapshots.get(&b.edge).is_some_and(|s| {
-                    !s.ahead_of(inputs.now)
-                        && s.expires_at(c) > inputs.now.as_second()
-                        && !s.inventory.networks.is_empty()
-                })
-        });
-        if state == BindingState::ObjectMissing && authoritative_delete {
-            return false;
-        }
         let policy = def.settings.unifi.networks.iter().find(|p| p.network == b.object);
         state != BindingState::Active || policy.is_some_and(|p| suspended(inputs, def, p).is_some())
     };
@@ -2131,7 +2119,7 @@ mod tests {
     }
 
     #[test]
-    fn wanted_keys_holds_missing_network_when_snapshot_is_stale_or_empty() {
+    fn a_missing_networks_redirect_stays_as_long_as_its_profile() {
         let m = model();
         let mut i = inputs(vec![controller("a")]);
         i.now = jiff::Timestamp::now();
@@ -2150,17 +2138,12 @@ mod tests {
         let def = &m.edges["a"];
         let k_missing = nat_key("a", "n_deleted", Family::Ipv4);
 
-        // Fresh, non-empty snapshot releases confirmed-missing network for cleanup.
-        assert!(!wanted_keys(&i, &m, def).contains(&k_missing));
+        assert!(wanted_keys(&i, &m, def).contains(&k_missing));
+        let mut gone = i.clone();
+        gone.bindings.pop();
+        assert!(!wanted_keys(&gone, &m, def).contains(&k_missing));
 
-        // Expired snapshot must fail closed and hold the rule.
-        let mut stale = i.clone();
-        stale.now =
-            jiff::Timestamp::from_second(stale.snapshots["a"].expires_at(&stale.controllers["a"]) + 10)
-                .unwrap();
-        assert!(wanted_keys(&stale, &m, def).contains(&k_missing));
-
-        // Empty network list snapshot must also fail closed and hold the rule.
+        // Nor does an empty list release it.
         let mut empty = i.clone();
         let mut inv = (*empty.snapshots["a"].inventory).clone();
         inv.networks.clear();

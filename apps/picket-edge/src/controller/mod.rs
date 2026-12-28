@@ -994,6 +994,13 @@ impl Worker {
             now: jiff::Timestamp::now().as_second(),
             boot: crate::assignment::Now::read().boot,
             absent: std::mem::take(&mut self.nat_absent),
+            removed: st
+                .applied
+                .controller_nat_rules
+                .iter()
+                .filter(|(_, r)| r.state == RuleState::Removed && r.generation == cfg.generation)
+                .map(|(m, _)| m.clone())
+                .collect(),
             stuck: self.nat_stuck.clone(),
             ids: Arc::clone(&self.ids),
         };

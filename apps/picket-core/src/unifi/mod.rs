@@ -42,6 +42,7 @@ pub mod api;
 mod icons;
 pub mod ingest;
 mod lost;
+mod missing;
 pub mod nat;
 pub mod objects;
 mod orphans;
@@ -303,6 +304,7 @@ pub struct Runtime {
     /// The edges whose last read core refused because its own clock isn't synchronised.
     clock_refused: std::sync::Mutex<BTreeSet<String>>,
     pictures: Arc<pictures::Asked>,
+    missing: missing::Missing,
 }
 
 impl Runtime {
