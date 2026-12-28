@@ -289,8 +289,10 @@ class Box:
                             r"\xff\xff\xff\xff\xff\xfe\xfe\x00\xff\xff\xff\xff\xff\xff\xff\xff\xfe\xff\xff\xff")}[OTHER]
         if not Path("/proc/sys/fs/binfmt_misc/register").exists():
             sh("mount", "-t", "binfmt_misc", "binfmt_misc", "/proc/sys/fs/binfmt_misc")
-        # F: the kernel opens QEMU now, so that it is found in every container.
-        Path("/proc/sys/fs/binfmt_misc/register").write_text(f":picket-box:M::{magic[0]}:{magic[1]}:{self.root}/usr/bin/qemu-{OTHER}-static:F")
+        # F: the kernel opens QEMU now, so that it is found in every container. P: it also passes the program's name as it
+        # was called, which the newer QEMU on arm64 takes for granted.
+        flags = "FP" if HOST == "aarch64" else "F"
+        Path("/proc/sys/fs/binfmt_misc/register").write_text(f":picket-box:M::{magic[0]}:{magic[1]}:{self.root}/usr/bin/qemu-{OTHER}-static:{flags}")
 
     def ramdisk(self):
         """As many of the build's folders as fit in half of the RAM."""

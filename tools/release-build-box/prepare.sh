@@ -128,11 +128,13 @@ tools)
 		    let threads: Vec<_> = (0..64u64).map(|i| std::thread::spawn(move || (0..200_000).fold(i, |a, b| a.rotate_left(7) ^ (a * 3 + b) % 1_000_003))).collect();
 		    let sum = threads.into_iter().map(|t| t.join().unwrap()).fold(0, u64::wrapping_add);
 		    let maps = std::fs::read_to_string("/proc/self/maps").unwrap().len();
-		    std::process::exit(if sum > 0 && maps > 0 { 0 } else { 1 });
+		    let args: Vec<_> = std::env::args().collect();
+		    let right = sum > 0 && maps > 0 && args.len() == 3 && args[0].ends_with("other-rust") && args[1] == "--one" && args[2] == "two";
+		    std::process::exit(if right { 0 } else { 1 });
 		}
 	EOF
 	rustc -O --edition 2024 --target "$other-unknown-linux-gnu" -C "linker=$other-linux-gnu-gcc" -o /tmp/other-rust /tmp/other.rs
-	(/tmp/other && for _ in 1 2 3 4 5; do /tmp/other-rust || exit 1; done) || {
+	(/tmp/other && for _ in 1 2 3 4 5; do /tmp/other-rust --one two || exit 1; done) || {
 		say "programs for $other don't run here"
 		ls -la /lib64 /usr/lib64/ /lib/ld-linux* || true
 		dpkg-query -W 'libc6*' || true
