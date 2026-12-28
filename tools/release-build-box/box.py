@@ -322,6 +322,10 @@ class Box:
             if unknown := wanted - {s.id for s in todo}:
                 raise SystemExit(f"no such step: {', '.join(unknown)}. There are: {' '.join(s.id for s in todo)}")
             todo = [s for s in todo if s.id in wanted]
+        if self.a.forty_rounds:  # production's number, for a run of this step alone: it changes the checkout
+            for s in todo:
+                if s.id == f"core-{OTHER}":
+                    s.run = "sed -i 's/ rounds=10$/ rounds=40/' /work/pkg/scripts/check-packages.sh\ngrep -q ' rounds=40$' /work/pkg/scripts/check-packages.sh\n" + s.run
         by_id = {s.id: s for s in todo}
         # How long the chain is that waits for a step: the longest first.
         ahead = {}
@@ -457,7 +461,7 @@ def main():
     p.add_argument("--cpus", type=int)
     p.add_argument("--ramdisk", action="store_true")
     p.add_argument("--only")
-    for flag in ("--undo", "--no-bench", "--bench-only", "--prepare-only", "--clean", "--keep"):
+    for flag in ("--undo", "--forty-rounds", "--no-bench", "--bench-only", "--prepare-only", "--clean", "--keep"):
         p.add_argument(flag, action="store_true")
     a = p.parse_args()
     box = Box(a)
