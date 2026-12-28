@@ -4332,11 +4332,20 @@ async function installRecordTableFixtures(page) {
     purpose: "allow",
     feeds: [{ feed: "manual-allow" }],
   };
+  const linkedFeed = {
+    ...base.feeds[0],
+    id: "regional-threat-data-compromised-hosts",
+    name: "Compromised hosts",
+    file: "rules/regional/network-protection/compromised-domains-and-hosts.txt",
+  };
   const live = await installLiveCoreStub(page, {
     startSignedIn: true,
     fixtures: {
-      feeds: [...base.feeds, manualFeed, allowFeed],
-      feedStatuses: [...base.feedStatuses, manualStatus, { ...manualStatus, feed: "manual-allow", name: "Manual Allow" }],
+      feeds: [...base.feeds, manualFeed, allowFeed, linkedFeed],
+      feedStatuses: [
+        ...base.feedStatuses, manualStatus, { ...manualStatus, feed: "manual-allow", name: "Manual Allow" },
+        { ...base.feedStatuses[0], feed: linkedFeed.id, name: linkedFeed.name, file: linkedFeed.file },
+      ],
       bundles: [blockBundle, refBundle, allowBundle],
       profiles: [
         { ...base.profiles[0], block: ["core-block"], allow: ["allow-own"], trial_bundles: [] },
@@ -4358,6 +4367,7 @@ async function installRecordTableFixtures(page) {
       previews: [],
       confirmed_format: null,
     }));
+    items[1] = { ...items[1], file: linkedFeed.file, feed: linkedFeed.id };
     return route.fulfill({ json: { items, prefixes: [], next_cursor: null, listing: { files: items.length, whole: true } } });
   });
   await page.route("**/api/ui/v1/feeds/manual-block/entries*", (route) => {
@@ -4412,6 +4422,29 @@ async function installRecordTableFixtures(page) {
   });
   return live;
 }
+
+test("provider file paths and feed links share the row width above status and format", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await installRecordTableFixtures(page);
+  await page.goto(liveURL + "/providers/gh-lists/files");
+  const table = page.getByRole("table", { name: "Provider files" });
+  const row = table.getByRole("row", { name: /compromised-domains-and-hosts/ });
+  const feed = row.getByRole("link", { name: "regional-threat-data-compromised-hosts" });
+  assert.equal(await feed.getAttribute("href"), "/feeds/regional-threat-data-compromised-hosts");
+  await page.evaluate(() => document.fonts.ready);
+  for (const width of [320, 399, 1280]) {
+    await page.setViewportSize({ width, height: 844 });
+    const path = await row.locator("code").boundingBox();
+    const link = await feed.boundingBox();
+    const status = await row.getByText("Feed", { exact: true }).boundingBox();
+    const format = await row.getByText(/detected/).boundingBox();
+    assert.ok(link.width >= (await table.boundingBox()).width - 44, "only the checkbox and gutters use extra space");
+    assert.ok(link.y >= path.y + path.height);
+    assert.ok(Math.min(status.y, format.y) >= link.y + link.height);
+    assert.ok(await row.evaluate((el) => [...el.cells].every((cell) => cell.scrollWidth <= cell.clientWidth)));
+  }
+});
 
 test("live record tables keep row 1 interactive and headers sticky across themes, widths, and scrolling", async (t) => {
   const configs = [
