@@ -885,8 +885,8 @@ describe("live temporary allows from blocked queries (#1059)", () => {
   });
 });
 
-describe("single-switch profile temporary allows reconciliation (#1059)", () => {
-  it("uses one switch for names and IP addresses up to 72h while preserving stricter API policies on unrelated edits", async () => {
+describe("profile temporary allow settings", () => {
+  it("sets the longest allow and IP addresses below the switch, keeps them on unrelated edits, and starts at 72h with both", async () => {
     let rev = "rev-1";
     let stored: Record<string, unknown> = {
       id: "home",
@@ -955,9 +955,8 @@ describe("single-switch profile temporary allows reconciliation (#1059)", () => 
 
     const toggle = await screen.findByRole("switch", { name: "Temporary allows" });
     expect(toggle).toHaveAttribute("aria-checked", "true");
-    expect(screen.queryByRole("switch", { name: /IP address/i })).not.toBeInTheDocument();
-    expect(screen.queryByLabelText(/Maximum temporary allow duration/i)).not.toBeInTheDocument();
-    expect(screen.getByText("Custom temporary allow limits active")).toBeInTheDocument();
+    expect(screen.getByRole("switch", { name: "Include IP addresses" })).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByRole("combobox", { name: "Longest allow" })).toHaveTextContent("1 hour");
 
     fireEvent.change(screen.getByLabelText("Profile name"), { target: { value: "Home Strict" } });
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
@@ -968,6 +967,7 @@ describe("single-switch profile temporary allows reconciliation (#1059)", () => 
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(puts).toHaveLength(2));
     expect(puts[1]?.temporary_allows).toBeUndefined();
+    expect(screen.queryByRole("combobox", { name: "Longest allow" })).not.toBeInTheDocument();
 
     await waitFor(() =>
       expect(screen.getByRole("switch", { name: "Temporary allows" })).toHaveAttribute("aria-checked", "false"),
@@ -976,5 +976,11 @@ describe("single-switch profile temporary allows reconciliation (#1059)", () => 
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
     await waitFor(() => expect(puts).toHaveLength(3));
     expect(puts[2]?.temporary_allows).toEqual({ self_service: true, ips: true, max_duration: "72h" });
+
+    fireEvent.click(screen.getByRole("switch", { name: "Include IP addresses" }));
+    await selectChoiceOption("Longest allow", "4 hours");
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    await waitFor(() => expect(puts).toHaveLength(4));
+    expect(puts[3]?.temporary_allows).toEqual({ self_service: true, ips: false, max_duration: "4h" });
   });
 });

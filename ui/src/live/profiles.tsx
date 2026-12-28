@@ -106,7 +106,7 @@ import { PageReadGap, PageReadNote, ReadErrorNote, useLastRead } from "./read-no
 import {
   MAX_ALLOW_S,
   MIN_ALLOW_S,
-  SINGLE_SWITCH_ON_POLICY,
+  TEMPORARY_ALLOWS_ON,
   formatAllowDurationCompact,
   parseProfileTemporaryAllowPolicy,
 } from "./temporary-allow";
@@ -335,9 +335,7 @@ function ProfilesTableRow({
   const allowPolicy = parseProfileTemporaryAllowPolicy(profile.temporary_allows);
   const allowDuration = formatAllowDurationCompact(allowPolicy.maxDurationS);
   let allowLabel = "Off";
-  if (allowPolicy.isStandardSingleSwitch) {
-    allowLabel = "Up to 72h";
-  } else if (allowPolicy.enabled) {
+  if (allowPolicy.enabled) {
     allowLabel = allowPolicy.ips ? `Up to ${allowDuration}` : `Up to ${allowDuration} (names only)`;
   }
   const link = { ...rowLink(id), "aria-description": `Profile colour ${colourLabel}` };
@@ -1275,17 +1273,17 @@ function ProfileEditorForm({
         );
       }
       let next = withOverride(
-        withValueAt(cur, "temporary_allows.self_service", SINGLE_SWITCH_ON_POLICY.self_service),
+        withValueAt(cur, "temporary_allows.self_service", TEMPORARY_ALLOWS_ON.self_service),
         "temporary_allows.self_service",
         true,
       );
       next = withOverride(
-        withValueAt(next, "temporary_allows.ips", SINGLE_SWITCH_ON_POLICY.ips),
+        withValueAt(next, "temporary_allows.ips", TEMPORARY_ALLOWS_ON.ips),
         "temporary_allows.ips",
         true,
       );
       next = withOverride(
-        withValueAt(next, "temporary_allows.max_duration", SINGLE_SWITCH_ON_POLICY.max_duration),
+        withValueAt(next, "temporary_allows.max_duration", TEMPORARY_ALLOWS_ON.max_duration),
         "temporary_allows.max_duration",
         true,
       );

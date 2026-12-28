@@ -4,6 +4,7 @@ import type { AllowGrant } from "@/api/types";
 import {
   describeGrantState,
   durationOptionsForMax,
+  longestAllowOptions,
   formatAllowDurationCompact,
   formatAllowDurationLabel,
   parseProfileTemporaryAllowPolicy,
@@ -59,15 +60,19 @@ describe("a temporary allow", () => {
     ] as const) {
       const p = policy({ max_duration: max });
       expect([p.maxDurationS, p.enabled, p.zeroDenied], max).toEqual([seconds, enabled, !enabled]);
-      expect(p.isStandardSingleSwitch, max).toBe(seconds === 72 * 3600);
-      expect(p.isRestricted, max).toBe(enabled && seconds !== 72 * 3600);
     }
     const namesOnly = policy({ ips: false, max_duration: "72h" });
-    expect([namesOnly.enabled, namesOnly.isStandardSingleSwitch, namesOnly.isRestricted]).toEqual([true, false, true]);
+    expect([namesOnly.enabled, namesOnly.ips]).toEqual([true, false]);
     for (const max_duration of ["0s", "1d", "72h"]) {
       const off = policy({ self_service: false, max_duration });
-      expect([off.enabled, off.zeroDenied, off.isRestricted], max_duration).toEqual([false, false, false]);
+      expect([off.enabled, off.zeroDenied], max_duration).toEqual([false, false]);
     }
+
+    // A profile's longest allow offers no very short ones, but always what it has now.
+    const longest = (now: number) => longestAllowOptions(now).map((o) => Number(o.value));
+    expect(longest(3600)).toEqual([900, 1800, 3600, 14_400, 28_800, 86_400, 172_800, 259_200]);
+    expect(longest(120)[0]).toBe(120);
+    expect(longest(5400).slice(0, 4)).toEqual([900, 1800, 3600, 5400]);
 
     const options = (max: number) => durationOptionsForMax(max).map((o) => Number(o.value));
     expect(options(60)).toEqual([60]);

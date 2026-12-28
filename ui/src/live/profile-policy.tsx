@@ -54,7 +54,7 @@ import {
 } from "../../console/primitives";
 import type { Go } from "../../console/routes";
 import { ReadErrorNote } from "./read-note";
-import { formatAllowDurationLabel, parseProfileTemporaryAllowPolicy } from "./temporary-allow";
+import { formatAllowDurationCompact, longestAllowOptions, parseProfileTemporaryAllowPolicy } from "./temporary-allow";
 
 export interface ResourceReadState {
   pending: boolean;
@@ -931,11 +931,13 @@ function TemporaryAllowsPolicyField({
   values,
   defaults,
   fieldError,
+  onEdit,
   onToggle,
 }: Readonly<{
   values: ProfileValues;
   defaults: ProfileValues;
   fieldError: string | undefined;
+  onEdit: (path: string, next: unknown) => void;
   onToggle: (enabled: boolean) => void;
 }>) {
   const allowPolicy = parseProfileTemporaryAllowPolicy(values.temporary_allows);
@@ -944,26 +946,34 @@ function TemporaryAllowsPolicyField({
     isSet("temporary_allows.self_service", values) ||
     isSet("temporary_allows.ips", values) ||
     isSet("temporary_allows.max_duration", values);
-  const scopeLabel = allowPolicy.ips ? "names and IP addresses" : "names only";
   return (
     <InheritedField
       inline
       label="Temporary allows"
-      help="Allow temporary exceptions for blocked names and IP addresses on this profile for up to 72 hours."
+      help="Lets devices on this profile ask for a temporary exception when a name is blocked."
       baseline={defaultPolicy.enabled ? "On" : "Off"}
       reset={hasOverride ? () => onToggle(false) : undefined}
     >
       <Toggle inline label="Temporary allows" value={allowPolicy.enabled} onChange={onToggle} />
-      {allowPolicy.isRestricted && (
-        <div className="field">
-          <Note title="Custom temporary allow limits active">
-            <p>
-              This profile currently limits temporary allows to {formatAllowDurationLabel(allowPolicy.maxDurationS)} (
-              {scopeLabel}). Unrelated edits preserve these API limits; toggling this switch off and back on resets it
-              to names and IP addresses up to 72 hours.
-            </p>
-          </Note>
-        </div>
+      {allowPolicy.enabled && (
+        <>
+          <Field label="Longest allow">
+            <Choice
+              label="Longest allow"
+              value={String(allowPolicy.maxDurationS)}
+              options={longestAllowOptions(allowPolicy.maxDurationS)}
+              onChange={(next) => onEdit("temporary_allows.max_duration", formatAllowDurationCompact(Number(next)))}
+            />
+          </Field>
+          <div className="field">
+            <Toggle
+              label="Include IP addresses"
+              help="Without this, only blocked names can be allowed."
+              value={allowPolicy.ips}
+              onChange={(next) => onEdit("temporary_allows.ips", next)}
+            />
+          </div>
+        </>
       )}
       {allowPolicy.zeroDenied && (
         <div className="field">
@@ -1136,6 +1146,7 @@ export function ProfileDnsPolicySections({
           values={values}
           defaults={defaults}
           fieldError={fieldErrors["temporary_allows.max_duration"] || fieldErrors.temporary_allows}
+          onEdit={onEdit}
           onToggle={onToggleTemporaryAllows}
         />
       </Section>
