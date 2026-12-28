@@ -32,8 +32,8 @@ on:
 permissions:
   contents: read
 concurrency:
-  # Each main commit can build as soon as runners are available.
-  group: ci-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}-${{ inputs.jobs || github.event.schedule }}
+  # On main, finish the running build and keep only the newest pending push.
+  group: ci-${{ github.event_name }}-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.sha }}-${{ inputs.jobs || github.event.schedule }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: never
