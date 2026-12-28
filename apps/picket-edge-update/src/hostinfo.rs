@@ -544,15 +544,22 @@ garbage line
         let mins = firmware_minimums();
         assert_eq!(
             mins,
-            vec![FirmwareMin {
-                target: "UCGF".into(),
-                min: "6.0.17".into()
-            }]
+            vec![
+                FirmwareMin {
+                    target: "UCGF".into(),
+                    min: "6.0.19".into()
+                },
+                // Core compares it with what the controller says.
+                FirmwareMin {
+                    target: "UniFi Network".into(),
+                    min: "11.1.65".into()
+                }
+            ]
         );
-        assert_eq!(firmware_warning(Some("UCGF.ipq9574.v6.0.17.x"), &mins), None);
+        assert_eq!(firmware_warning(Some("UCGF.ipq9574.v6.0.19.x"), &mins), None);
         assert_eq!(firmware_warning(Some("UCGF.ipq9574.v6.1.2.x"), &mins), None);
         assert!(
-            firmware_warning(Some("UCGF.ipq9574.v6.0.16.x"), &mins)
+            firmware_warning(Some("UCGF.ipq9574.v6.0.18.x"), &mins)
                 .unwrap()
                 .contains("below the minimum")
         );

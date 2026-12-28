@@ -54,6 +54,19 @@ pub fn load_inputs(c: &Connection) -> CoreResult<InputRows> {
     Ok(out)
 }
 
+/// The version of the Network application that `edge`'s snapshot was read from.
+pub fn snapshot_version(c: &Connection, edge: &str) -> rusqlite::Result<Option<String>> {
+    let version = c
+        .query_row(
+            "SELECT r.version FROM unifi_sites s JOIN unifi_reads r ON r.read_id = s.read_id
+             WHERE s.edge_id = ?1",
+            [edge],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(version.flatten())
+}
+
 /// The read each edge's snapshot is, by edge.
 pub fn snapshot_reads(c: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
     c.prepare("SELECT edge_id, read_id FROM unifi_sites")?
@@ -1041,7 +1054,7 @@ pub fn open_alerts(c: &Connection) -> CoreResult<Vec<(String, bool)>> {
     let mut st = c.prepare(
         "SELECT dedupe_key, state = 'open' FROM alerts WHERE (state = 'open' OR resolved_by_hand = 1)
            AND kind IN ('unifi_snapshot_stale', 'unifi_snapshot_expired', 'unifi_profile_object',
-                        'unifi_profiles_lost')",
+                        'unifi_profiles_lost', 'unifi_version_unsupported')",
     )?;
     Ok(st
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?

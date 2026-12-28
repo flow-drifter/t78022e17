@@ -864,7 +864,7 @@ impl World {
         write_mode(tmp.path().join("etc/group"), "root:x:0:\n", 0o644);
         write_mode(
             tmp.path().join("usr/lib/version"),
-            "UCGF.ipq9574.v6.0.17.1a2b3c4.250430.1720\n",
+            "UCGF.ipq9574.v6.0.19.1a2b3c4.250430.1720\n",
             0o644,
         );
         let sys = FakeSystem::new(tmp.path(), &layout);

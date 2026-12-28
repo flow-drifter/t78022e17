@@ -5519,6 +5519,34 @@ async fn another_console_or_other_trust_needs_the_networks_confirmed() {
     }
 }
 
+/// An older Network application than supported is warned about, until a read shows a newer one. A version that
+/// can't be read says nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_network_application_is_warned_about() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_800_000_000).unwrap());
+    let (c, e1, _e2) = setup_at(json!({}), &time).await;
+    for (i, (version, open)) in [
+        (json!("10.6.109"), 1),
+        (json!("11.1.65"), 0),
+        (json!("11.1.64"), 1),
+        (json!("12.0.1"), 0),
+        (Value::Null, 0),
+        (json!("beta"), 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        time.advance(Duration::from_secs(60));
+        let mut r = read(&format!("v{i}"), time.now(), true, "Emma");
+        r["version"] = version.clone();
+        let (st, v) = post_read(&c, &e1, &r).await;
+        assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+        check(&c).await;
+        let (_, a) = get(&c, "/alerts?kind=unifi_version_unsupported&state=open").await;
+        assert_eq!(a["items"].as_array().unwrap().len(), open, "{version}: {a}");
+    }
+}
+
 /// Reads after UniFi gave everything new ids lack a network's old one: its settings are kept for a day, and apply
 /// again as soon as a read has it. A network that is still gone then was deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

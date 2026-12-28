@@ -1416,6 +1416,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "unifi_version_unsupported",
+  "title": "UniFi Network version unsupported",
+  "description": "An edge's UniFi Network application is older than the oldest version this release supports. Picket goes on working with it as far as it can.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised by core's check every 15 seconds, from the version in the last complete read."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when a complete read shows a supported version."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "unifi_profile_object",
   "title": "UniFi group or tag needs attention",
   "description": "A client group or device tag on an edge's controller has one of Picket's name prefixes (Picket:Default: or Picket:Allow:) but not exactly a profile's ID (or Picket:Default:none) after it, so Picket leaves it alone; or Picket couldn't create, merge or delete one of its own. The detail says which.",

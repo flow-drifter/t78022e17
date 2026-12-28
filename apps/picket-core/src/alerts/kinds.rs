@@ -935,6 +935,16 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
+        "unifi_version_unsupported",
+        O,
+        H,
+        "UniFi Network version unsupported",
+        "An edge's UniFi Network application is older than the oldest version this release supports. Picket goes on working with it as far as it can.",
+        Now("Raised by core's check every 15 seconds, from the version in the last complete read."),
+        Condition(None, "Resolved when a complete read shows a supported version."),
+        NotRaised,
+    ),
+    k(
         "unifi_profile_object",
         O,
         H,

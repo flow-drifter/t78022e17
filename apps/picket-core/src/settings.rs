@@ -632,12 +632,12 @@ impl SafetyChecksSettings {
     }
 }
 
-/// The oldest UniFi OS this release supports on one device model.
+/// The oldest UniFi OS this release supports on one device model, or the oldest UniFi Network application.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct FirmwareMin {
-    /// The UniFi hardware target (e.g. `UCGF`).
+    /// The UniFi hardware target (e.g. `UCGF`), or `UniFi Network`.
     pub target: String,
-    /// The minimum UniFi OS version.
+    /// The minimum version.
     pub min: String,
 }
 
@@ -648,6 +648,12 @@ pub struct FirmwareMin {
 )]
 pub fn compiled_min_firmware() -> Vec<FirmwareMin> {
     serde_json::from_str(FIRMWARE_JSON).expect("build.rs validated firmware.json")
+}
+
+/// The oldest UniFi Network application this release supports.
+pub fn min_network_version() -> Option<String> {
+    let mut mins = compiled_min_firmware().into_iter();
+    mins.find(|m| m.target == "UniFi Network").map(|m| m.min)
 }
 
 /// Compiled-in release keys (minisign public key lines), for display and verification.

@@ -1031,9 +1031,34 @@ fn snapshot_alert_for_edge(
     Some(RaiseSpec::new(kind, severity, key, title, detail).edge(edge))
 }
 
+/// The alert for a UniFi Network application older than this release supports. A version that can't be read
+/// raises none: a read that fails has an alert of its own.
+fn version_alert(edge: &str, edge_name: &str, version: Option<&str>) -> Option<crate::alerts::RaiseSpec> {
+    let have = crate::settings::parse_firmware_version(version?)?;
+    let min = crate::settings::min_network_version()?;
+    if have >= crate::settings::parse_firmware_version(&min)? {
+        return None;
+    }
+    let version = version.unwrap_or_default();
+    let spec = crate::alerts::RaiseSpec::new(
+        "unifi_version_unsupported",
+        crate::alerts::Severity::Warning,
+        format!("unifi_version_unsupported:{edge}"),
+        format!("Edge {edge_name}: UniFi Network {version} is older than Picket supports ({min} or later)"),
+        serde_json::json!({
+            "edge": edge, "version": version, "min": min,
+            "steps": "Update the Network application in UniFi's Control Plane. A factory reset of the gateway \
+                      brings back the older version it came with. Behind picket-unifi-guard UniFi offers no \
+                      update: see \"Supported versions\" in docs/unifi-controller.md.",
+        }),
+    );
+    Some(spec.edge(edge))
+}
+
 /// One round of the integration's checks (from the edge watcher): Picket's groups and tags are
 /// reconciled ([`objects`]), and its alerts raised and resolved: `unifi_snapshot_stale` and
-/// `unifi_snapshot_expired` and `unifi_profiles_lost` per edge, and `unifi_profile_object`.
+/// `unifi_snapshot_expired`, `unifi_profiles_lost` and `unifi_version_unsupported` per edge, and
+/// `unifi_profile_object`.
 ///
 /// Waits for clock synchronisation and rechecks snapshot times inside the transaction that raises
 /// or resolves alerts so a concurrent read or unsynced clock cannot raise a false critical alert.
@@ -1071,7 +1096,12 @@ pub async fn watch(state: &AppState, model: &Model) -> CoreResult<()> {
                 {
                     alerts.raise_or_refresh_in(&tx, &spec, &mut ch)?;
                 }
-                if let Some(spec) = lost::alert(&tx, c, edge_name)? {
+                let version = store::snapshot_version(&tx, &c.edge)?;
+                let more = [
+                    lost::alert(&tx, c, edge_name)?,
+                    version_alert(&c.edge, edge_name, version.as_deref()),
+                ];
+                for spec in more.into_iter().flatten() {
                     want.insert(spec.dedupe_key.clone());
                     alerts.raise_or_refresh_in(&tx, &spec, &mut ch)?;
                 }
