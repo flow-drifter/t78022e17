@@ -14,7 +14,8 @@
 //!   and while no fresh read is at hand the last resolution stays (the jumps and IPv6 reject in
 //!   force stay in force), but it proves nothing: no network is reported verified and no
 //!   target is offered until a fresh read resolves it again. Without an assignment only the IPv6
-//!   reject stays ([`Ingress::unassigned`]).
+//!   reject stays ([`Ingress::unassigned`]). An IPsec tunnel's interface has no such address: UniFi names it
+//!   ([`crate::dns::assigned::tunnels`]), and its redirect goes to the address of a LAN.
 //! - **Helper** ([`apply_parts`]): each resolved network's destination mode becomes its
 //!   interface's [`FwMode`]; each redirected network gets a redirect check toward the port of the
 //!   edge's `dns` listener, for its IPv4 DNS, and the reject of its IPv6 DNS. The helper alone
@@ -40,7 +41,7 @@ use std::time::Duration;
 
 use picket_api::edge_config::{EdgeConfig, FwMode, Listener, ListenerProto};
 use picket_api::helper::{
-    AFTER_SIGN_IN, Conditions as HelperConditions, DnsCoverage, InterfaceMode, RedirectCheck,
+    AFTER_SIGN_IN, Conditions as HelperConditions, DnsCoverage, InterfaceMode, RedirectCheck, RemoteNets,
 };
 use picket_api::unifi::Assignment;
 use picket_api::unifi_nat::{
@@ -55,8 +56,11 @@ use crate::edge::Edge;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Link {
     pub interface: String,
-    /// The network's gateway addresses configured on it.
+    /// The network's gateway addresses configured on it. For an IPsec tunnel, whose interface has none, the
+    /// address of a LAN here that its DNS is redirected to.
     pub gateways: Vec<IpAddr>,
+    /// The networks behind the tunnel.
+    pub remote: Vec<String>,
 }
 
 /// Each policy network's link, or why it has none.
@@ -123,6 +127,9 @@ fn gateway(subnet: &str) -> Option<IpAddr> {
 /// network; it grants nothing here).
 pub fn ingress(cfg: &EdgeConfig, assignment: Option<&Assignment>, table: &Table) -> Ingress {
     let mut out = Ingress::default();
+    let tunnels = assignment
+        .map(|a| crate::dns::assigned::tunnels(a, table))
+        .unwrap_or_default();
     let mut by_link: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for p in policies(cfg) {
         let r = (|| {
@@ -132,6 +139,27 @@ pub fn ingress(cfg: &EdgeConfig, assignment: Option<&Assignment>, table: &Table)
                 .ok_or("the network isn't in the site's last complete read")?;
             if n.routed && p.destination != FwMode::Off {
                 return Err("Picket can't limit the destinations of a VPN network");
+            }
+            if let Some(tunnel) = a
+                .networks
+                .iter()
+                .position(|x| x.id == n.id)
+                .and_then(|i| tunnels.get(&i))
+            {
+                let link = (*tunnel)?;
+                let here = |ip: &&IpAddr| table.addrs.contains_key(*ip) && !table.shared.contains(*ip);
+                let target = n.dns_targets.iter().find(here);
+                let name = table
+                    .names
+                    .get(&link)
+                    .ok_or("the tunnel's interface has no name")?;
+                return Ok(Link {
+                    interface: name.to_string(),
+                    gateways: vec![
+                        *target.ok_or("no LAN has an address here that the VPN's DNS could go to")?,
+                    ],
+                    remote: n.tunnel.iter().flat_map(|t| t.remote.clone()).collect(),
+                });
             }
             let mut links: BTreeMap<u32, Vec<IpAddr>> = BTreeMap::new();
             for gw in n.subnets.iter().filter_map(|s| gateway(s)) {
@@ -155,7 +183,11 @@ pub fn ingress(cfg: &EdgeConfig, assignment: Option<&Assignment>, table: &Table)
                 .get(&index)
                 .map(|n| n.to_string())
                 .ok_or("the interface holding the gateway address has no name")?;
-            Ok(Link { interface, gateways })
+            Ok(Link {
+                interface,
+                gateways,
+                remote: Vec::new(),
+            })
         })()
         .map_err(str::to_string);
         if let Ok(l) = &r {
@@ -223,6 +255,7 @@ pub fn apply_parts(cfg: &EdgeConfig, ing: &Ingress) -> (Vec<InterfaceMode>, Vec<
     let mut modes = Vec::new();
     let port = dns_listener(cfg).map(|(_, port)| port);
     let mut redirected = BTreeSet::new();
+    let mut remote = Vec::new();
     for p in policies(cfg) {
         let link = ing.link(&p.network).ok();
         if p.destination != FwMode::Off
@@ -237,6 +270,12 @@ pub fn apply_parts(cfg: &EdgeConfig, ing: &Ingress) -> (Vec<InterfaceMode>, Vec<
             && let Some(interface) = link.map(|l| &l.interface).or_else(|| ing.kept.get(&p.network))
         {
             redirected.insert(interface.clone());
+            if let Some(l) = link.filter(|l| !l.remote.is_empty()) {
+                remote.push(RemoteNets {
+                    interface: interface.clone(),
+                    nets: l.remote.clone(),
+                });
+            }
         }
     }
     let checks = port
@@ -244,6 +283,7 @@ pub fn apply_parts(cfg: &EdgeConfig, ing: &Ingress) -> (Vec<InterfaceMode>, Vec<
         .map(|port| RedirectCheck {
             interfaces: redirected.into_iter().collect(),
             port,
+            remote,
         })
         .into_iter()
         .collect();
@@ -855,6 +895,50 @@ mod tests {
         }
     }
 
+    /// Its DNS goes to the first address Core prefers that is on one interface here. Without the tunnel or
+    /// such an address nothing is redirected.
+    #[test]
+    fn an_ipsec_tunnels_dns_goes_to_a_lans_address() {
+        let targets = ["192.168.20.1", "192.168.10.1"]
+            .map(|a| a.parse().unwrap())
+            .to_vec();
+        let mut a = assignment();
+        a.networks.push(NetworkAssignment {
+            routed: true,
+            tunnel: Some(picket_api::unifi::Tunnel {
+                interface: "vti64".into(),
+                remote: vec!["203.0.113.0/24".into()],
+            }),
+            dns_targets: targets,
+            ..net("site", &[])
+        });
+        let c = cfg(vec![pol("site", true, FwMode::Off)], "[::]:53");
+        let both = [("192.168.10.1", 10), ("192.168.20.1", 20)];
+        let names = [(10, "br10"), (20, "br20"), (64, "vti64")];
+        let at = |t: &Table| {
+            let ing = ingress(&c, Some(&a), t);
+            let l = ing.link("site")?.clone();
+            assert_eq!(l.interface, "vti64");
+            let remote = RemoteNets {
+                interface: "vti64".into(),
+                nets: vec!["203.0.113.0/24".into()],
+            };
+            assert_eq!(apply_parts(&c, &ing).1[0].remote, [remote]);
+            Ok::<_, String>(l.gateways[0].to_string())
+        };
+        assert_eq!(at(&table(&both, &names)).unwrap(), "192.168.20.1");
+        assert_eq!(at(&table(&both[..1], &names)).unwrap(), "192.168.10.1");
+        let mut shared = table(&both, &names);
+        shared.shared.insert("192.168.20.1".parse().unwrap());
+        assert_eq!(at(&shared).unwrap(), "192.168.10.1");
+        assert!(at(&table(&[], &names)).unwrap_err().contains("no LAN"));
+        assert!(
+            at(&table(&both, &names[..2]))
+                .unwrap_err()
+                .contains("isn't on this gateway")
+        );
+    }
+
     #[test]
     fn ingress_comes_from_the_link_holding_the_gateway_address() {
         let t = table(
@@ -909,7 +993,8 @@ mod tests {
             checks,
             [RedirectCheck {
                 interfaces: vec!["br10".into(), "br20".into(), "wgsrv1".into()],
-                port: 53
+                port: 53,
+                remote: vec![],
             }]
         );
     }
@@ -996,6 +1081,7 @@ mod tests {
             Ok(Link {
                 interface: "br10".into(),
                 gateways: vec!["fd10::1".parse().unwrap(), "192.168.10.1".parse().unwrap()],
+                remote: vec![],
             }),
         );
         let helper = HelperConditions {
@@ -1072,6 +1158,7 @@ mod tests {
             Ok(Link {
                 interface: "br10".into(),
                 gateways: vec!["192.168.10.1".parse().unwrap(), "fd10::1".parse().unwrap()],
+                remote: vec![],
             }),
         );
         ing

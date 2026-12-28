@@ -14,7 +14,7 @@
 //!   in that edge's manifest. Their target is the listener the edge last proved answering for
 //!   that network and family ([`note_targets`]), never one core works out from the config, and
 //!   only when that report was made under the generation in force and names one of the
-//!   network's gateway addresses in the edge's latest read: a new listener is used only once the
+//!   network's gateway addresses in the edge's latest read (for an IPsec tunnel, one of a LAN's): a new listener is used only once the
 //!   edge proves it, a target from another controller or an address the network no longer has is
 //!   never used, and an edge that stops reporting keeps its last target, so the redirect stays
 //!   and its queries fail closed.
@@ -101,24 +101,26 @@ fn parse<T: serde::de::DeserializeOwned + Default>(s: &str) -> T {
 // ---------------------------------------------------------------------------------------------
 // Intents and rules for an edge
 
-/// The network's gateway addresses in `edge`'s snapshot.
+/// The addresses `network`'s DNS may be redirected to in `edge`'s snapshot: its gateway addresses, or
+/// those of the LANs for a tunnel, whose interface has none.
 fn gateways(inputs: &Inputs, edge: &str, network: &str) -> Vec<IpAddr> {
-    inputs
-        .snapshots
-        .get(edge)
-        .and_then(|s| s.inventory.networks.iter().find(|n| n.id == network))
-        .map(|n| {
-            n.subnets
-                .iter()
-                .filter_map(|s| picket_api::unifi::parse_subnet(s))
-                .map(|(a, _)| a.to_canonical())
-                .collect()
-        })
-        .unwrap_or_default()
+    let Some(inv) = inputs.snapshots.get(edge).map(|s| &s.inventory) else {
+        return Vec::new();
+    };
+    match inv.networks.iter().find(|n| n.id == network) {
+        Some(n) if n.tunnel.is_some() => super::lan_addresses(inv),
+        Some(n) => n
+            .subnets
+            .iter()
+            .filter_map(|s| picket_api::unifi::parse_subnet(s))
+            .map(|(a, _)| a.to_canonical())
+            .collect(),
+        None => Vec::new(),
+    }
 }
 
 /// The target `edge` proved for `network` in `family`, when it was reported under `generation`
-/// and is one of the network's gateway addresses now.
+/// and is one of the addresses it may be now ([`gateways`]).
 fn target(
     inputs: &Inputs,
     edge: &str,
@@ -1387,6 +1389,64 @@ mod tests {
             it.iter().all(|x| x.target.is_none()),
             "proven under another generation"
         );
+    }
+
+    /// The DNS of an IPsec tunnel goes to a LAN's address, which no other network's may. The one it goes to
+    /// now stays first while it is one, though a lower address was added.
+    #[test]
+    fn a_tunnels_dns_goes_to_a_lans_address() {
+        let m = model();
+        let mut i = inputs(vec![controller("a")]);
+        i.now = i.snapshots["a"].observed_at;
+        approve_all(&mut i, &m, "g1");
+        let nets = |i: &mut Inputs, f: &dyn Fn(&mut Vec<Network>)| {
+            let snap = i.snapshots.get_mut("a").unwrap();
+            f(&mut Arc::make_mut(&mut snap.inventory).networks);
+        };
+        nets(&mut i, &|n| {
+            (n[1].purpose, n[1].vpn) = ("site-vpn".into(), Some(Vpn::IpsecSite));
+            n[1].subnets.clear();
+            n[1].tunnel = Some(picket_api::unifi::Tunnel {
+                interface: "vti64".into(),
+                remote: vec!["203.0.113.0/24".into()],
+            });
+        });
+        let proven = |i: &mut Inputs, network: &str, t: &str| {
+            let key = ("a".into(), network.into(), Family::Ipv4);
+            i.nat_targets.insert(key, ("g1".into(), t.parse().unwrap()));
+        };
+        let state = |i: &Inputs| {
+            let (it, _) = requests(i, &m, &m.edges["a"]);
+            let target = it.iter().find(|x| x.network == "n2").unwrap().target;
+            let a = super::super::issue(i, &m, &m.edges["a"]).unwrap().assignment;
+            let targets: Vec<String> = a.networks[1]
+                .dns_targets
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            assert!(a.networks[0].dns_targets.is_empty() && a.networks[0].tunnel.is_none());
+            (target.map(|t| t.ip().to_string()), targets)
+        };
+        let all = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(state(&i), (None, all(&["192.168.1.1", "192.168.3.1"])));
+        proven(&mut i, "n2", "192.168.3.1:5335");
+        let now = Some("192.168.3.1".to_owned());
+        assert_eq!(state(&i), (now.clone(), all(&["192.168.3.1", "192.168.1.1"])));
+        // Not the address of a guest network, a disabled one or the site's own.
+        nets(&mut i, &|n| n[0].purpose = "guest".into());
+        assert_eq!(state(&i), (now, all(&["192.168.3.1"])));
+        nets(&mut i, &|n| n[2].enabled = false);
+        assert_eq!(state(&i), (None, vec![]));
+        proven(&mut i, "n2", "203.0.113.1:5335");
+        assert_eq!(state(&i).0, None);
+        // A LAN's own redirect goes to its own address only.
+        nets(&mut i, &|n| {
+            n[0].purpose = "corporate".into();
+            n[2].enabled = true;
+        });
+        proven(&mut i, "n1", "192.168.3.1:5335");
+        let (it, _) = requests(&i, &m, &m.edges["a"]);
+        assert_eq!(it.iter().find(|x| x.network == "n1").unwrap().target, None);
     }
 
     fn owned(network: &str) -> RuleRow {

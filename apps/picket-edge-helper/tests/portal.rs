@@ -87,6 +87,7 @@ fn check(interfaces: &[&str], port: u16) -> ApplyRequest {
         redirect: vec![RedirectCheck {
             interfaces: interfaces.iter().map(|s| s.to_string()).collect(),
             port,
+            ..Default::default()
         }],
         ..req(&[("br0", FwMode::Enforce)])
     }

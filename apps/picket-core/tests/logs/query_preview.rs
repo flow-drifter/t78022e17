@@ -1771,7 +1771,7 @@ async fn preview_resolves_named_profile_by_dns_name_across_proposed_rename() {
 /// #809 Query preview:
 /// - Overlapping routed networks match the edge's `unknown_network` refusal instead of falling back
 ///   to the client's LAN network.
-/// - Routed sources explain route-back proof and that UDP datagrams cannot supply it.
+/// - Routed sources explain that only the VPN's own interface proves them.
 /// - Routed selection drops the LAN client's MAC (`$client`) and receives only the routed
 ///   network's selected profile `$ctag`.
 /// - When the newest inventory places the client differently from the assignment being served, the
@@ -1874,7 +1874,7 @@ async fn routed_preview_matches_edge_ambiguity_drops_mac_explains_proof_and_expo
 
     // 1b. Equally specific overlapping local networks (198.51.100.200 in both dup-a and dup-b):
     //     must refuse `unknown_network` without falling back to the client's inventory LAN or
-    //     emitting a routed-source route-back proof warning.
+    //     emitting the routed source's warning.
     let local_ambig = ask(CHILD, Some("198.51.100.200"), "vpn-tag.preview.demo").await;
     assert_eq!(local_ambig["before"]["outcome"], "refused", "{local_ambig}");
     assert_eq!(
@@ -1885,13 +1885,13 @@ async fn routed_preview_matches_edge_ambiguity_drops_mac_explains_proof_and_expo
         !local_ambig["before"]["unknowns"]
             .to_string()
             .to_ascii_lowercase()
-            .contains("route-back"),
+            .contains("own interface"),
         "local ambiguity must not emit routed proof warning: {local_ambig}"
     );
 
     // 2. Non-overlapping routed address (203.0.113.9 in vpn-a only) with CHILD's LAN MAC:
     //    - selects vpn-profile (`routed_network`)
-    //    - explains route-back proof and datagram refusal in `unknowns`
+    //    - says in `unknowns` that the VPN's own interface decides
     //    - drops CHILD's MAC (`$client=<MAC>` does NOT match)
     //    - gets ONLY vpn-profile's `$ctag` (`picket_vpn_profile`), not `picket_preview_profile`
     let routed_mac = ask(CHILD, Some("203.0.113.9"), "mac-only.preview.demo").await;
@@ -1909,8 +1909,8 @@ async fn routed_preview_matches_edge_ambiguity_drops_mac_explains_proof_and_expo
     );
     let unknowns_text = routed_mac["before"]["unknowns"].to_string().to_ascii_lowercase();
     assert!(
-        unknowns_text.contains("route-back") && unknowns_text.contains("datagram"),
-        "routed preview must explain route-back proof and datagram limitation: {routed_mac}"
+        unknowns_text.contains("own interface"),
+        "routed preview must say what it can't tell: {routed_mac}"
     );
 
     let routed_lan_tag = ask(CHILD, Some("203.0.113.9"), "lan-tag.preview.demo").await;

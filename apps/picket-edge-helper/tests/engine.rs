@@ -638,6 +638,7 @@ fn redirects_to_the_edge_are_seen_behind_the_bypass_until_they_go() {
     r.redirect = vec![RedirectCheck {
         interfaces: vec!["br0".into()],
         port: 5335,
+        ..Default::default()
     }];
     g.apply(&r);
     g.b.st().addrs = vec![IfAddr {
@@ -704,6 +705,7 @@ fn a_port_redirect_to_the_edge_is_seen_until_it_goes() {
     r.redirect = vec![RedirectCheck {
         interfaces: vec!["br0".into()],
         port: 5335,
+        ..Default::default()
     }];
     g.apply(&r);
     let mut left = |port: u16| {
@@ -2534,6 +2536,7 @@ fn the_bypass_opens_only_lan_interfaces_and_keeps_its_rules() {
     r.redirect = vec![RedirectCheck {
         interfaces: vec!["br0".into(), "br66".into(), "eth4".into()],
         port: 5335,
+        ..Default::default()
     }];
     g.apply(&r);
     g.e.dns_bypass(true);

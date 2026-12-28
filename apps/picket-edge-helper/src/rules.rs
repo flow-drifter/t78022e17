@@ -8,8 +8,8 @@
 
 use std::collections::BTreeSet;
 
-use picket_helper_api::FwMode;
 use picket_helper_api::helper::{ApplyRequest, IfName, InterfaceMode, RedirectCheck};
+use picket_helper_api::{FwMode, TUNNEL_NETS};
 use serde::{Deserialize, Serialize};
 
 /// Most protected or redirect interfaces in one `apply`: core refuses more at save time
@@ -74,9 +74,19 @@ impl Desired {
             if seen.len() > MAX_INTERFACES {
                 return Err(format!("redirect: more than {MAX_INTERFACES} interfaces"));
             }
+            if rd.remote.len() > MAX_INTERFACES
+                || rd.remote.iter().any(|r| {
+                    !names.contains(&r.interface)
+                        || r.nets.len() > TUNNEL_NETS
+                        || r.nets.iter().any(|n| n.parse::<ipnet::IpNet>().is_err())
+                })
+            {
+                return Err("redirect: invalid remote networks".into());
+            }
             redirect.push(RedirectCheck {
                 interfaces: names.into_iter().collect(),
                 port: rd.port,
+                remote: rd.remote.clone(),
             });
         }
         Ok(Self {

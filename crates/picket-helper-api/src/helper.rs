@@ -237,6 +237,18 @@ pub struct RedirectCheck {
     pub interfaces: Vec<String>,
     /// The `dns` listener's port: the redirect must reach it at one of the gateway's own addresses.
     pub port: u16,
+    /// The networks behind those of the interfaces that are tunnels: their clients aren't in the interface's
+    /// own subnets.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub remote: Vec<RemoteNets>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteNets {
+    pub interface: String,
+    /// Each an address with its prefix length.
+    pub nets: Vec<String>,
 }
 
 /// The `dns` listener a redirect was proven to reach.

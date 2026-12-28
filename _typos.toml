@@ -26,6 +26,8 @@ extend-ignore-re = [
 ede = "ede"
 # The incoming interface of a routing rule (`ip rule`).
 iif = "iif"
+# The outgoing interface of a route.
+oif = "oif"
 # A Mozilla root's name, in Spanish ("Autoridad de Certificacion Firmaprofesional").
 certificacion = "certificacion"
 # Spellings in use: field names, error kinds, "extendible hashing".

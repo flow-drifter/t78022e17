@@ -17,6 +17,7 @@
 //! ([`AssignmentLease::expires_at`]); an edge refuses DNS once it ends or when it
 //! can't tell (an unsynchronised clock), never falling back to broader permissions.
 
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use schemars::JsonSchema;
@@ -110,6 +111,9 @@ pub const MAX_GROUP_MEMBERS: usize = 8192;
 pub const MAX_ADDRESSES: usize = 16;
 /// Most subnets per network.
 pub const MAX_SUBNETS: usize = 8;
+/// Most networks of another site behind one tunnel, and behind all of a site's tunnels.
+pub const MAX_TUNNEL_RANGES: usize = picket_helper_api::TUNNEL_NETS;
+pub const MAX_SITE_TUNNEL_RANGES: usize = 1024;
 /// Most bytes of a decoded inventory body core reads.
 pub const MAX_INVENTORY_BYTES: usize = 32 << 20;
 /// The JSON of an inventory. Nothing an edge reads from a controller comes near: the client groups and
@@ -373,6 +377,29 @@ pub struct SiteInventory {
 pub enum Vpn {
     /// The gateway's own WireGuard server: its peers are on an interface with the gateway's address.
     WireguardServer,
+    /// A route-based IPsec tunnel to another site.
+    IpsecSite,
+}
+
+/// Where the devices of another site come from: a tunnel's interface has no IPv4 address that would tell.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct Tunnel {
+    /// The tunnel's interface on the gateway (`vti64`).
+    pub interface: String,
+    /// The site's networks, as address and prefix.
+    pub remote: Vec<String>,
+}
+
+impl Tunnel {
+    /// The site's networks, as address and prefix length.
+    pub fn ranges(&self) -> impl Iterator<Item = (IpAddr, u8)> {
+        self.remote.iter().filter_map(|r| parse_subnet(r))
+    }
+
+    pub fn holds(&self, ip: IpAddr) -> bool {
+        self.ranges().any(|r| overlap(r, (ip, 128)))
+    }
 }
 
 /// A network (VLAN) of the site.
@@ -386,6 +413,9 @@ pub struct Network {
     /// Which VPN it is, if it is one whose DNS Picket redirects.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vpn: Option<Vpn>,
+    /// Of a route-based IPsec tunnel to another site.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<Tunnel>,
     pub vlan: Option<u16>,
     /// The network's gateway address with its prefix (`192.168.1.1/24`), IPv4 then IPv6.
     pub subnets: Vec<String>,
@@ -562,6 +592,12 @@ pub struct NetworkAssignment {
     pub ipv6_pd: bool,
     /// Remote-user VPN or site-to-site: its clients arrive routed.
     pub routed: bool,
+    /// Another site's network: its clients come through this tunnel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tunnel: Option<Tunnel>,
+    /// With `tunnel`, the gateway's addresses its DNS can be redirected to, the preferred one first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dns_targets: Vec<IpAddr>,
     pub profile: Option<String>,
     /// Profiles a client of the network may name (DoH path, DoT name) beside `profile`.
     pub additional: Vec<String>,
@@ -1013,6 +1049,28 @@ impl Topology {
 }
 
 impl Assignment {
+    /// The networks with a tunnel, by index, whose interface another one names too or of whose ranges another
+    /// network has addresses. Nothing tells whose a query is then, so these sites' DNS is refused.
+    pub fn ambiguous_tunnels(&self) -> BTreeSet<usize> {
+        let each = || self.networks.iter().enumerate();
+        let behind = |n: &NetworkAssignment| n.tunnel.iter().flat_map(Tunnel::ranges).collect::<Vec<_>>();
+        let tunnels: Vec<_> = each()
+            .flat_map(|(i, n)| behind(n).into_iter().map(move |r| (i, r)))
+            .collect();
+        let own = each().flat_map(|(i, n)| n.subnets.iter().filter_map(move |s| Some((i, parse_subnet(s)?))));
+        let held: Vec<_> = own.chain(tunnels.iter().copied()).collect();
+        let interface = |i: usize| self.networks[i].tunnel.as_ref().map(|t| &t.interface);
+        let shared = |i: usize, r| {
+            let same = |&(o, h)| o != i && (overlap(r, h) || interface(o) == interface(i));
+            held.iter().any(same)
+        };
+        tunnels
+            .iter()
+            .filter(|&&(i, r)| shared(i, r))
+            .map(|&(i, _)| i)
+            .collect()
+    }
+
     /// Every real profile it names (excluding the reserved `none` sentinel), repeated as often as
     /// it names it.
     pub fn profiles(&self) -> impl Iterator<Item = &str> {
@@ -1069,6 +1127,16 @@ impl Assignment {
     }
 }
 
+/// Whether two networks, each an address and its prefix length, have an address in common.
+pub fn overlap(a: (IpAddr, u8), b: (IpAddr, u8)) -> bool {
+    let len = u32::from(a.1.min(b.1));
+    match (a.0.to_canonical(), b.0.to_canonical()) {
+        (IpAddr::V4(x), IpAddr::V4(y)) => (x.to_bits() ^ y.to_bits()).leading_zeros() >= len,
+        (IpAddr::V6(x), IpAddr::V6(y)) => (x.to_bits() ^ y.to_bits()).leading_zeros() >= len,
+        _ => false,
+    }
+}
+
 /// `addr/len` with the address and prefix length (`192.168.1.1/24`).
 pub fn parse_subnet(s: &str) -> Option<(IpAddr, u8)> {
     let (a, l) = s.split_once('/')?;
@@ -1099,7 +1167,7 @@ fn mac(what: &str, s: &str) -> Result<(), String> {
     Ok(())
 }
 fn unique<'a>(what: &str, ids: impl Iterator<Item = &'a str>) -> Result<(), String> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for i in ids {
         if !seen.insert(i) {
             return Err(format!("{what} {i:?} is listed twice"));
@@ -1181,6 +1249,12 @@ impl Inventory {
         unique("device", s.devices.iter().map(|d| d.mac.as_str()))?;
         unique("group", s.groups.iter().map(|g| g.id.as_str()))?;
         unique("tag", s.tags.iter().map(|g| g.id.as_str()))?;
+        let ranges = s
+            .networks
+            .iter()
+            .filter_map(|n| Some(n.tunnel.as_ref()?.remote.len()))
+            .sum();
+        bound("networks.tunnel.remote", ranges, MAX_SITE_TUNNEL_RANGES)?;
         for n in &s.networks {
             id("network.id", &n.id)?;
             text("network.name", &n.name)?;
@@ -1190,6 +1264,13 @@ impl Inventory {
                 return Err(format!(
                     "network.subnets: {bad:?} is not an address with its prefix"
                 ));
+            }
+            if let Some(t) = &n.tunnel {
+                text("network.tunnel.interface", &t.interface)?;
+                bound("network.tunnel.remote", t.remote.len(), MAX_TUNNEL_RANGES)?;
+                if t.ranges().count() != t.remote.len() {
+                    return Err("network.tunnel.remote: not an address with its prefix".into());
+                }
             }
         }
         Ok(())
@@ -1255,7 +1336,7 @@ fn check_memberships(s: &SiteInventory) -> Result<(), String> {
             by_member.entry(m.as_str()).or_default().insert(g.id.as_str());
         }
     }
-    let empty = std::collections::BTreeSet::new();
+    let empty = BTreeSet::new();
     for c in &s.clients {
         let listed: std::collections::BTreeSet<&str> = c.groups.iter().map(String::as_str).collect();
         if listed.len() != c.groups.len() || &listed != by_member.get(c.mac.as_str()).unwrap_or(&empty) {
@@ -1751,6 +1832,7 @@ mod tests {
             routed: id != "lan" && id != "iot",
             profile: profile.map(Into::into),
             additional: additional.iter().map(|s| (*s).into()).collect(),
+            ..Default::default()
         };
         let client = |mac: &str, profiles: &[&str]| ClientAssignment {
             mac: mac.into(),
@@ -1989,6 +2071,32 @@ mod tests {
             select(&no_adoption, local("lan", "dd:00:00:00:00:01"), None),
             Err(R::AdoptionUnknown)
         );
+    }
+
+    #[test]
+    fn networks_overlap_when_one_holds_the_other() {
+        let net = |s: &str| parse_subnet(s).unwrap();
+        for (a, b, want) in [
+            ("10.50.0.0/16", "10.50.3.0/24", true),
+            ("10.50.3.0/24", "10.48.0.0/12", true),
+            ("10.50.0.0/16", "10.51.0.0/16", false),
+            ("192.168.1.1/24", "192.168.1.200/32", true),
+            ("192.168.1.0/25", "192.168.1.128/25", false),
+            ("0.0.0.0/0", "203.0.113.0/24", true),
+            ("fd00::/64", "fd00::5/128", true),
+            ("::/0", "10.0.0.0/8", false),
+        ] {
+            assert_eq!(
+                (overlap(net(a), net(b)), overlap(net(b), net(a))),
+                (want, want),
+                "{a} {b}"
+            );
+        }
+        let t = Tunnel {
+            interface: "vti64".into(),
+            remote: vec!["203.0.113.0/24".into()],
+        };
+        assert!(t.holds("203.0.113.9".parse().unwrap()) && !t.holds("203.0.112.9".parse().unwrap()));
     }
 
     #[test]

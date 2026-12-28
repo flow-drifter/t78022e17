@@ -3246,6 +3246,107 @@ mod nat_rules {
         assert_eq!(delete(), 200);
     }
 
+    /// A route-based IPsec tunnel is read with its interface and the other site's networks. Whatever isn't as
+    /// known is no such tunnel, and never fails the read.
+    #[tokio::test]
+    async fn only_a_route_based_ipsec_tunnel_is_read_as_one() {
+        let ipsec = |change: Value| {
+            let mut n = json!({"_id": "00000000000000000000000a", "name": "Branch", "purpose": "site-vpn",
+                "vpn_type": "ipsec-vpn", "enabled": true, "ifname": "vti64", "ipsec_dynamic_routing": true,
+                "remote_vpn_subnets": ["203.0.113.0/24", "10.50.0.0/16"]});
+            for (k, v) in change.as_object().unwrap() {
+                n[k] = v.clone();
+            }
+            n
+        };
+        let many: Vec<String> = (0..65).map(|i| format!("10.{i}.0.0/16")).collect();
+        for (change, known) in [
+            (json!({}), true),
+            (json!({"ipsec_dynamic_routing": false}), false),
+            (json!({"ipsec_dynamic_routing": null}), false),
+            (json!({"vpn_type": "openvpn-site-to-site"}), false),
+            (json!({"ifname": ""}), false),
+            (json!({"ifname": "vti64;x"}), false),
+            (json!({"ifname": 64}), false),
+            (json!({"remote_vpn_subnets": []}), false),
+            (json!({"remote_vpn_subnets": ["203.0.113.0/24", "branch"]}), false),
+            (json!({"remote_vpn_subnets": "203.0.113.0/24"}), false),
+            (json!({"remote_vpn_subnets": many}), false),
+        ] {
+            let mut s = site("s1", "default", "admin");
+            s.networks = vec![ipsec(change.clone())];
+            let f = Fixture::start(vec![s], Duration::ZERO).await;
+            let read = read::read(&client(&f.config()), &f.config(), "r1".into()).await;
+            assert!(read.complete, "{change}: {:?}", read.error);
+            assert_eq!(read.check(), Ok(()), "{change}");
+            let n = read.site.unwrap().networks.swap_remove(0);
+            assert_eq!(
+                n.vpn,
+                known.then_some(picket_api::unifi::Vpn::IpsecSite),
+                "{change}"
+            );
+            let want = picket_api::unifi::Tunnel {
+                interface: "vti64".into(),
+                remote: vec!["203.0.113.0/24".into(), "10.50.0.0/16".into()],
+            };
+            assert_eq!(n.tunnel, known.then_some(want), "{change}");
+        }
+
+        // Another VPN between sites that has no such tunnel, and its networks.
+        for (other, known) in [
+            (json!({"remote_vpn_subnets": ["10.50.3.0/24"]}), false),
+            (
+                json!({"remote_vpn_subnets": ["10.60.0.0/16", "10.0.0.0/8"]}),
+                false,
+            ),
+            (
+                json!({"remote_vpn_subnets": ["10.50.3.0/24"], "vpn_type": "openvpn-site-to-site"}),
+                false,
+            ),
+            (json!({"remote_vpn_subnets": ["branch"]}), false),
+            (json!({"remote_vpn_subnets": null}), false),
+            (json!({"remote_vpn_subnets": ["10.60.0.0/16"]}), true),
+            (
+                json!({"remote_vpn_subnets": ["10.50.3.0/24"], "enabled": false}),
+                true,
+            ),
+        ] {
+            let mut s = site("s1", "default", "admin");
+            let mut policy_based =
+                ipsec(json!({"_id": "00000000000000000000000b", "ipsec_dynamic_routing": false}));
+            for (k, v) in other.as_object().unwrap() {
+                policy_based[k] = v.clone();
+            }
+            s.networks = vec![policy_based, ipsec(json!({}))];
+            let f = Fixture::start(vec![s], Duration::ZERO).await;
+            let read = read::read(&client(&f.config()), &f.config(), "r1".into()).await;
+            assert_eq!((read.complete, read.check()), (true, Ok(())), "{:?}", read.error);
+            let told = read
+                .site
+                .unwrap()
+                .networks
+                .iter()
+                .map(|n| n.tunnel.is_some())
+                .collect::<Vec<_>>();
+            assert_eq!(told, [known, false], "{other}");
+        }
+
+        // More ranges than an inventory may hold: none of the tunnels, whatever order UniFi lists them in.
+        for (tunnels, known) in [(16, 16), (17, 0)] {
+            let mut s = site("s1", "default", "admin");
+            let each = (0..tunnels).map(|i| {
+                let id = format!("{i:024x}");
+                ipsec(json!({"_id": id, "ifname": format!("vti{i}"), "remote_vpn_subnets": many[..64]}))
+            });
+            s.networks = each.collect();
+            let f = Fixture::start(vec![s], Duration::ZERO).await;
+            let read = read::read(&client(&f.config()), &f.config(), "r1".into()).await;
+            assert_eq!((read.complete, read.check()), (true, Ok(())), "{:?}", read.error);
+            let networks = read.site.unwrap().networks;
+            assert_eq!(networks.iter().filter(|n| n.tunnel.is_some()).count(), known);
+        }
+    }
+
     /// Core grants writes and asks for `intents`, then ends the grant alone as the edge asks it to
     /// confirm the write that follows. The edge isn't told, so the manifest it holds still grants
     /// it. Returns once the pass that asked is over.

@@ -15995,6 +15995,17 @@
             },
             "type": "array"
           },
+          "tunnel": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Tunnel"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Of a route-based IPsec tunnel to another site."
+          },
           "vlan": {
             "default": null,
             "format": "uint16",
@@ -25502,6 +25513,25 @@
         },
         "type": "object"
       },
+      "Tunnel": {
+        "description": "Where the devices of another site come from: a tunnel's interface has no IPv4 address that would tell.",
+        "properties": {
+          "interface": {
+            "default": "",
+            "description": "The tunnel's interface on the gateway (`vti64`).",
+            "type": "string"
+          },
+          "remote": {
+            "default": [],
+            "description": "The site's networks, as address and prefix.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "type": "object"
+      },
       "TypeChange": {
         "description": "One rule type's change against the content in use.",
         "properties": {
@@ -26689,6 +26719,11 @@
           {
             "const": "wireguard_server",
             "description": "The gateway's own WireGuard server: its peers are on an interface with the gateway's address.",
+            "type": "string"
+          },
+          {
+            "const": "ipsec_site",
+            "description": "A route-based IPsec tunnel to another site.",
             "type": "string"
           }
         ]

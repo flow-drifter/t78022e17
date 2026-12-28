@@ -4,8 +4,10 @@
 use std::fmt;
 use std::marker::PhantomData;
 
+use ipnet::IpNet;
 use picket_helper_api::FwMode;
-use picket_helper_api::helper::{ApplyRequest, IfName, InterfaceMode, RedirectCheck};
+use picket_helper_api::TUNNEL_NETS;
+use picket_helper_api::helper::{ApplyRequest, IfName, InterfaceMode, RedirectCheck, RemoteNets};
 use serde::de::{self, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
@@ -38,6 +40,8 @@ where
     d.deserialize_seq(List(what, PhantomData))
 }
 
+const _: () = assert!(TUNNEL_NETS == MAX_INTERFACES);
+
 fn interfaces<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
@@ -54,6 +58,14 @@ where
     bounded(d, "redirect checks")
 }
 
+fn remotes<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    bounded(d, "remote networks")
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Interface {
@@ -67,6 +79,27 @@ struct Redirect {
     #[serde(deserialize_with = "interfaces")]
     interfaces: Vec<IfName>,
     port: u16,
+    #[serde(deserialize_with = "remotes")]
+    remote: Vec<Remote>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Remote {
+    interface: Option<IfName>,
+    #[serde(deserialize_with = "remotes")]
+    nets: Vec<Net>,
+}
+
+struct Net(IpNet);
+
+impl<'de> Deserialize<'de> for Net {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d)?
+            .parse()
+            .map(Self)
+            .map_err(de::Error::custom)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -98,6 +131,14 @@ impl Apply {
                 .map(|r| RedirectCheck {
                     interfaces: r.interfaces.iter().map(IfName::to_string).collect(),
                     port: r.port,
+                    remote: r
+                        .remote
+                        .into_iter()
+                        .map(|n| RemoteNets {
+                            interface: n.interface.map(|i| i.to_string()).unwrap_or_default(),
+                            nets: n.nets.iter().map(|n| n.0.to_string()).collect(),
+                        })
+                        .collect(),
                 })
                 .collect(),
             unifi_dot_managed: self.unifi_dot_managed,

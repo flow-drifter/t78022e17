@@ -50,6 +50,7 @@ pub mod store;
 pub mod topology;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use jiff::Timestamp;
@@ -58,6 +59,7 @@ use picket_api::unifi::{
     Adoption, Assignment, AssignmentLease, ClientAssignment, ControllerConfig, ControllerWrite,
     DeviceAssignment, NetworkAssignment, SiteInventory,
 };
+use picket_api::unifi_nat::Family;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -439,16 +441,40 @@ pub(crate) fn routed(purpose: &str) -> bool {
     matches!(purpose, "remote-user-vpn" | "site-vpn" | "vpn-client")
 }
 
+/// The gateway's IPv4 addresses in the site's ordinary LANs, lowest first: the DNS of an IPsec tunnel is
+/// redirected to one of them, as its interface has none.
+pub fn lan_addresses(inv: &SiteInventory) -> Vec<IpAddr> {
+    let lans = inv
+        .networks
+        .iter()
+        .filter(|n| n.enabled && n.purpose == "corporate");
+    let mut out: Vec<IpAddr> = lans
+        .flat_map(|n| {
+            n.subnets
+                .iter()
+                .filter_map(|s| picket_api::unifi::parse_subnet(s))
+        })
+        .map(|(a, _)| a.to_canonical())
+        .filter(IpAddr::is_ipv4)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// The assignment of an edge from its snapshot, its bindings and Picket's groups and tags (module
-/// docs). Only active bindings count; unrelated memberships are left out.
+/// docs). Only active bindings count; unrelated memberships are left out. `target`: where a network's DNS
+/// is redirected to now, which a tunnel's stays at while it can.
 pub fn build(
     snapshot: &Snapshot,
     bindings: &[Binding],
     edge: &str,
     model: &Model,
     generation: &str,
+    target: impl Fn(&str) -> Option<IpAddr>,
 ) -> Assignment {
     let inv = &snapshot.inventory;
+    let addresses = lan_addresses(inv);
     let mine: Vec<&Binding> = bindings
         .iter()
         .filter(|b| {
@@ -471,11 +497,19 @@ pub fn build(
             let mut additional: Vec<String> = of(true).filter(|p| Some(p) != profile.as_ref()).collect();
             additional.sort();
             additional.dedup();
+            let mut dns_targets = Vec::new();
+            if n.tunnel.is_some() {
+                dns_targets.clone_from(&addresses);
+                let current = target(&n.id);
+                dns_targets.sort_by_key(|a| Some(*a) != current);
+            }
             NetworkAssignment {
                 id: n.id.clone(),
                 subnets: n.subnets.clone(),
                 ipv6_pd: n.ipv6_pd,
                 routed: routed(&n.purpose),
+                tunnel: n.tunnel.clone(),
+                dns_targets,
                 profile,
                 additional,
             }
@@ -534,7 +568,12 @@ pub fn issue(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Option<Issued> {
         );
         return None;
     }
-    let assignment = build(snapshot, &inputs.bindings, &def.id, model, &c.generation);
+    let target = |network: &str| {
+        let key = (def.id.clone(), network.to_owned(), Family::Ipv4);
+        let (generation, target) = inputs.nat_targets.get(&key)?;
+        (*generation == c.generation).then_some(target.ip())
+    };
+    let assignment = build(snapshot, &inputs.bindings, &def.id, model, &c.generation, target);
     let bytes = assignment.canonical_bytes();
     if let Err(e) = picket_api::edge_limits::check_object(&bytes) {
         tracing::warn!(edge = %def.id, error = %e, "the UniFi assignment is larger than an edge accepts");
@@ -710,8 +749,8 @@ pub fn ap_guard_targets(inputs: &Inputs, edge: &str) -> Option<Vec<picket_api::e
         .filter(|d| picket_api::unifi::is_tested_ap_guard_device(d))
         .filter_map(|d| {
             let ip = d.ips.iter().find_map(|ip| match ip {
-                std::net::IpAddr::V4(v4) => Some(*v4),
-                std::net::IpAddr::V6(_) => None,
+                IpAddr::V4(v4) => Some(*v4),
+                IpAddr::V6(_) => None,
             })?;
             Some(picket_api::edge_config::ApGuardTarget {
                 mac: d.mac.clone(),

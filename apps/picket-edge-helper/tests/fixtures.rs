@@ -21,8 +21,9 @@ use picket_edge_helper::ipset::{SetFamily, SetType};
 use picket_edge_helper::iptables::nat::IfAddr;
 use picket_edge_helper::iptables::plan::chain_rules;
 use picket_edge_helper::iptables::{ExecError, Family, TableName};
+use picket_edge_helper::rules::Desired;
 use picket_helper_api::FwMode;
-use picket_helper_api::helper::{ApplyRequest, CatchAllFinding, Conditions, RedirectCheck};
+use picket_helper_api::helper::{ApplyRequest, CatchAllFinding, Conditions, RedirectCheck, RemoteNets};
 
 const WAN: &str = "UBIOS_LAN_WAN_USER";
 
@@ -818,6 +819,7 @@ fn ids_redirect(nat4: &str, interfaces: &[&str], port: u16) -> Vec<String> {
         redirect: vec![RedirectCheck {
             interfaces: interfaces.iter().map(|s| s.to_string()).collect(),
             port,
+            ..Default::default()
         }],
         ..req(&[("br0", FwMode::Enforce)])
     };
@@ -863,6 +865,7 @@ fn ucgf_6019_block_all_reject_all_three_logging_modes() {
     with_dns6.redirect = vec![RedirectCheck {
         interfaces: vec!["br0".into(), "br99".into()],
         port: 5335,
+        ..Default::default()
     }];
     g.b.set_table(
         Family::V4,
@@ -1076,6 +1079,7 @@ fn ucgf_6019_nat_prerouting_order_and_dnsfilter() {
         redirect: vec![RedirectCheck {
             interfaces: vec!["br0".into(), "br99".into()],
             port: 5335,
+            ..Default::default()
         }],
         ..req(&[("br0", FwMode::Enforce), ("br99", FwMode::Enforce)])
     };
@@ -1202,6 +1206,7 @@ fn redirect_transitions_and_dns_bypass_flush_conntrack() {
     r5335.redirect = vec![RedirectCheck {
         interfaces: vec!["br0".into()],
         port: 5335,
+        ..Default::default()
     }];
     g.apply(&r5335);
     assert!(g.b.st().conntrack_flushes.is_empty());
@@ -1224,6 +1229,7 @@ fn redirect_transitions_and_dns_bypass_flush_conntrack() {
     r5336.redirect = vec![RedirectCheck {
         interfaces: vec!["br0".into()],
         port: 5336,
+        ..Default::default()
     }];
     g.apply(&r5336);
     let flushes = std::mem::take(&mut g.b.st().conntrack_flushes);
@@ -1250,6 +1256,55 @@ fn redirect_transitions_and_dns_bypass_flush_conntrack() {
     assert_eq!(flushes[0].1, vec!["192.0.2.0/24".parse().unwrap()]);
 }
 
+/// Its clients are in the networks behind it, not in one of its own.
+#[test]
+fn a_tunnels_redirect_flushes_the_networks_behind_it() {
+    let mut g = ucgf(
+        "filter-block-all-reject-log-and-flow.rules",
+        "filter6-block-all-reject-log-and-flow.rules",
+    );
+    let nat = |dnat: &str| {
+        format!(
+            "*nat
+:PREROUTING ACCEPT [0:0]
+:UBIOS_PREROUTING_USER_HOOK - [0:0]
+-A PREROUTING -j              UBIOS_PREROUTING_USER_HOOK
+{dnat}COMMIT
+"
+        )
+    };
+    let dnat = ["udp", "tcp"].map(|p| {
+        format!(
+            "-A UBIOS_PREROUTING_USER_HOOK -i vti64 -p {p} -m {p} --dport 53 -j DNAT --to-destination              192.0.2.1:5335
+"
+        )
+    });
+    let nets = vec!["203.0.113.1/24".to_string()];
+    let flushed = vec![(Family::V4, vec!["203.0.113.0/24".parse().unwrap()])];
+    let mut r = req(&[("br0", FwMode::Enforce)]);
+    r.redirect = vec![RedirectCheck {
+        interfaces: vec!["vti64".into()],
+        port: 5335,
+        remote: vec![RemoteNets {
+            interface: "vti64".into(),
+            nets,
+        }],
+    }];
+    g.b.set_table(Family::V4, TableName::Nat, &nat(&dnat.concat()));
+    let resp = g.apply(&r);
+    assert!(resp.conditions.redirect_missing.is_empty(), "{resp:?}");
+    assert_eq!(std::mem::take(&mut g.b.st().conntrack_flushes), flushed);
+
+    // Still known when UniFi removes the rule after the redirect was given up.
+    g.apply(&req(&[("br0", FwMode::Enforce)]));
+    g.b.set_table(Family::V4, TableName::Nat, &nat(""));
+    g.e.pass(Mode::Reassert);
+    assert_eq!(std::mem::take(&mut g.b.st().conntrack_flushes), flushed);
+
+    r.redirect[0].remote[0].interface = "vti65".into();
+    assert!(Desired::from_request(&r).is_err());
+}
+
 #[test]
 fn conntrack_flush_retries_missing_subnets_and_failures_until_it_works() {
     let mut g = ucgf(
@@ -1266,6 +1321,7 @@ fn conntrack_flush_retries_missing_subnets_and_failures_until_it_works() {
     r.redirect = vec![RedirectCheck {
         interfaces: vec!["br0".into()],
         port: 5335,
+        ..Default::default()
     }];
     let br0 = || vec![(Family::V4, vec!["192.0.2.0/24".parse().unwrap()])];
     let resp = g.apply(&r);
@@ -1322,6 +1378,7 @@ fn conntrack_flush_retries_missing_subnets_and_failures_until_it_works() {
     r_br10.redirect = vec![RedirectCheck {
         interfaces: vec!["br10".into()],
         port: 5336,
+        ..Default::default()
     }];
     let resp = g.apply(&r_br10);
     assert!(!g.e.settled());
@@ -1370,6 +1427,7 @@ fn conntrack_flush_retries_missing_subnets_and_failures_until_it_works() {
     r.redirect = vec![RedirectCheck {
         interfaces: vec!["br0".into()],
         port: 5337,
+        ..Default::default()
     }];
     let v4 = |c: &Conditions| {
         let d = c
