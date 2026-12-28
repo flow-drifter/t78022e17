@@ -8,7 +8,9 @@
 //!
 //! - It ends when the edge lets go of the connection.
 //! - Suricata prints its counters every few seconds. If none come for [`FROZEN`], or it reads no
-//!   more packets while the kernel drops new ones, it is killed, and the service starts again.
+//!   more packets while the kernel drops new ones, it is killed, and the service starts again. So it is
+//!   when it no longer looks for old connections to forget, as after the clock was ahead and is set back: it
+//!   plans that by the clock, and would fill its memory until the wrong time comes.
 //! - Nothing here can hold up a connection: the kernel drops copies nobody reads.
 
 use std::io::{self, Read as _, Write as _};
@@ -23,8 +25,9 @@ use picket_helper_api::names::{Connection, Counters, Kind, NFLOG_GROUP, Report};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde::Deserialize;
 
-/// Suricata counts as frozen after this long without a sign of life ([`Life`]). It runs at the lowest priority,
-/// so a busy gateway can delay them.
+/// Suricata counts as frozen after this long without a sign of life ([`Life`]), or without looking for old
+/// connections, which it does all the time ([`Event::looked`]). It runs at the lowest priority, so a busy gateway
+/// can delay them.
 pub const FROZEN: Duration = Duration::from_secs(60);
 /// The edge must take a report within this.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -64,6 +67,7 @@ pub fn run(o: &Options) -> anyhow::Result<()> {
     let mut buf = vec![0u8; 64 << 10];
     let mut alive = Instant::now();
     let mut life = Life::default();
+    let mut search = Search::default();
     loop {
         let left = o.frozen.saturating_sub(alive.elapsed());
         if left.is_zero() {
@@ -100,8 +104,14 @@ pub fn run(o: &Options) -> anyhow::Result<()> {
             bail!("Suricata ended: {}", suricata.0.wait()?);
         }
         let mut reports = Vec::new();
+        let mut stalled = false;
         lines.push(&buf[..n], |line| {
-            let Some(mut report) = report(line) else { return };
+            let Some(event) = event(line) else { return };
+            // The latest counters count, should several lines have come at once.
+            if let Some(n) = event.looked() {
+                stalled = search.stands_still(n, o.frozen);
+            }
+            let Some(mut report) = report(event) else { return };
             if let Report::Alive(c) = &mut report {
                 c.lost = overruns(pid);
                 if !life.shows(*c) {
@@ -115,6 +125,12 @@ pub fn run(o: &Options) -> anyhow::Result<()> {
         });
         edge.write_all(&reports)
             .context("the edge doesn't take the names")?;
+        if stalled {
+            bail!(
+                "Suricata forgot no old connections for {} s and was stopped (was the clock set back?)",
+                o.frozen.as_secs()
+            );
+        }
     }
 }
 
@@ -133,6 +149,23 @@ impl Life {
             self.last = now;
         }
         now.lost == self.last.lost
+    }
+}
+
+/// How much Suricata has looked for old connections ([`Event::looked`]), and when that last grew.
+#[derive(Default)]
+struct Search(Option<(u64, Instant)>);
+
+impl Search {
+    /// Whether it hasn't grown for `long`, now that a line of counters has come.
+    fn stands_still(&mut self, looked: u64, long: Duration) -> bool {
+        match self.0 {
+            Some((last, at)) if last == looked => at.elapsed() >= long,
+            _ => {
+                self.0 = Some((looked, Instant::now()));
+                false
+            }
+        }
     }
 }
 
@@ -238,6 +271,18 @@ struct Http {
 struct Stats {
     #[serde(default)]
     decoder: Decoder,
+    flow: Option<FlowStats>,
+}
+
+#[derive(Deserialize)]
+struct FlowStats {
+    mgr: Option<FlowManager>,
+}
+
+#[derive(Deserialize)]
+struct FlowManager {
+    full_hash_pass: u64,
+    flows_checked: u64,
 }
 
 #[derive(Default, Deserialize)]
@@ -246,9 +291,22 @@ struct Decoder {
     pkts: u64,
 }
 
+impl Event {
+    /// A number that grows while Suricata looks for old connections to forget: its passes through its table,
+    /// about one in 10 seconds, and the connections it looked at. Without traffic only the first grows. While
+    /// its memory for them is full only the second does, as each round is a whole pass then and isn't counted.
+    fn looked(&self) -> Option<u64> {
+        let m = self.stats.as_ref()?.flow.as_ref()?.mgr.as_ref()?;
+        Some(m.full_hash_pass.wrapping_add(m.flows_checked))
+    }
+}
+
+fn event(line: &[u8]) -> Option<Event> {
+    serde_json::from_slice(line).ok()
+}
+
 /// The report for a line of Suricata's, if it is one for the edge.
-pub fn report(line: &[u8]) -> Option<Report> {
-    let e: Event = serde_json::from_slice(line).ok()?;
+fn report(e: Event) -> Option<Report> {
     if e.event_type == "stats" {
         return Some(Report::Alive(Counters {
             packets: e.stats?.decoder.pkts,
@@ -297,6 +355,10 @@ mod tests {
 
     /// What packaging/suricata's build prints for fixtures/suricata/names.pcap.
     const EVENTS: &str = include_str!("../../../fixtures/suricata/names.json");
+
+    fn report(line: &[u8]) -> Option<Report> {
+        super::report(event(line)?)
+    }
 
     #[test]
     fn only_client_server_kind_and_name_go_on() {
@@ -370,6 +432,22 @@ mod tests {
         assert!(!shows(20, 6), "nothing is read, and more is dropped");
         assert!(!shows(20, 6));
         assert!(shows(21, 9), "it goes on");
+    }
+
+    #[test]
+    fn either_counter_of_the_search_for_old_connections_shows_progress() {
+        let looked = |passes, checked| {
+            let mgr = serde_json::json!({"full_hash_pass": passes, "flows_checked": checked});
+            let line = serde_json::json!({"event_type": "stats", "stats": {"flow": {"mgr": mgr}}});
+            event(line.to_string().as_bytes()).unwrap().looked().unwrap()
+        };
+        let mut search = Search::default();
+        let mut stands_still = |passes, checked| search.stands_still(looked(passes, checked), Duration::ZERO);
+        assert!(!stands_still(0, 0));
+        assert!(stands_still(0, 0));
+        assert!(!stands_still(1, 0), "no traffic");
+        assert!(!stands_still(1, 5), "its memory is full");
+        assert!(stands_still(1, 5));
     }
 
     #[test]
