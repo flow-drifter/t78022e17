@@ -2605,6 +2605,45 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   background: var(--surface);
   padding: 0 19px;
 }
+.activity-cards {
+  grid-column: 1/-1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+@container workspace (max-width: 680px) {
+  .activity-cards { grid-template-columns: minmax(0, 1fr); }
+}
+.activity-cards > :not(.dash-card) {
+  grid-column: 1/-1;
+}
+.activity-cards .figures > div + div {
+  padding-left: 14px;
+  border-left: 1px solid var(--line);
+}
+.activity-cards .figures strong {
+  font-size: 23px;
+}
+.activity-caption {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  border-top: 1px solid var(--line);
+  margin: 14px 0 5px;
+  padding: 12px 22px 0 0;
+}
+.activity-cards .linkrow {
+  min-height: 39px;
+  font-variant-numeric: tabular-nums;
+}
+.activity-cards .linkrow > span {
+  white-space: normal;
+}
+.activity-cards .linkrow + .linkrow {
+  border-top: 1px solid var(--soft);
+}
 .dashboard .record-changes {
   grid-column: 1/-1;
 }

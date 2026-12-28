@@ -655,7 +655,8 @@ test("embedded live UI completes first login, short password setup, theme save, 
   await page.getByRole("heading", { name: "Overview" }).waitFor();
   await page.getByRole("heading", { name: /DNS activity/ }).waitFor();
   await page.getByRole("heading", { name: "Record changes" }).waitFor();
-  await page.getByRole("heading", { name: "Devices & profiles" }).waitFor();
+  await page.getByRole("heading", { name: "Devices", exact: true }).waitFor();
+  await page.getByRole("heading", { name: "Profiles", exact: true }).waitFor();
 
   // Switch time range preset and confirm URL + real metrics query succeed with zero 4xx/5xx.
   const presetMetrics = page.waitForResponse(

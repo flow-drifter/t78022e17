@@ -1,16 +1,13 @@
 import { useMemo, useState, type ComponentProps, type ReactNode } from "react";
-import { ArrowUpRight, Monitor, Router, Server, Shield } from "lucide-react";
+import { ArrowUpRight, Monitor, Shield } from "lucide-react";
 import { errorMessage } from "@/api/errors";
-import type { ConnectionState } from "@/api/events";
 import { useAlertKinds, useAttention } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { useMetricsRange } from "@/api/queries/metrics";
 import { useLogTotals, useSeenDevices } from "@/api/queries/telemetry";
 import { useUnifiClients } from "@/api/queries/unifi";
-import type { AlertGroup, Waiting, WatchedCondition } from "@/api/types";
-import { connectionWords } from "@/features/edges/facts";
-import { useReadAgainWhenSilent } from "@/features/network/freshness";
+import type { AlertGroup, TopItem, UnifiClientView, Waiting, WatchedCondition } from "@/api/types";
 import {
   buildOverviewDnsMetrics,
   buildOverviewRecordChangesSummary,
@@ -25,28 +22,29 @@ import { humanize } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { ChangeChart, ChartBars, type ChartPart, type ChartPoint } from "../../console/charts";
-import { guardDisplay } from "@/features/edges/guard";
+import { DeviceArt } from "../../console/art";
+import { combineClients } from "./client-model";
+import { ProfileLabel } from "./profile-label";
+import { normalizedMac } from "./unifi-identity";
 import { scopedQueriesFilters } from "./edge-telemetry";
 import {
   AlertIcon,
-  FactList,
+  HeaderLink,
+  type FactRow,
   LinkRow,
   Note,
   Section,
-  State,
   type AlertSeverity,
 } from "../../console/primitives";
 import { CREATE_ID, fmt, type Go, type LinkProps } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
 import { edgeName } from "./alerts";
-import { useLiveSession } from "./provider";
 import { ChartLoading } from "./chart-loading";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 
 const MAX_ATTENTION_GROUPS = 6;
 const MAX_WATCHED_CONDITIONS = 4;
-const MAX_GATEWAY_PREVIEW = 6;
 
 function DashboardCard({ className, ...section }: ComponentProps<typeof Section> & { className?: string }) {
   return (
@@ -80,18 +78,6 @@ const DNS_DECISIONS = [
 function asSeverity(s: string): AlertSeverity {
   if (s === "critical" || s === "warning" || s === "info") return s;
   return "info";
-}
-
-function connectionTone(connection: ConnectionState): string {
-  if (connection === "open") return "green";
-  if (connection === "connecting") return "amber";
-  return "red";
-}
-
-function connectionLabel(connection: ConnectionState): string {
-  if (connection === "open") return "Connected";
-  if (connection === "connecting") return "Connecting";
-  return "Disconnected";
 }
 
 function buildDnsChartPoint(p: OverviewDnsBucket, selected: readonly string[]): ChartPoint {
@@ -584,7 +570,40 @@ function formatActiveProfilesCount(
   return `${fmt(n)}${partial ? "+" : ""}`;
 }
 
-function ActiveDevicesAndProfilesCard({
+// Totals combine gateways by MAC. Do not guess a client from a reused address or a controller ID alone.
+function rankedClients(devices: readonly TopItem[], inventory: readonly UnifiClientView[]) {
+  const wanted = new Set(devices.map((item) => item.key));
+  const clients = combineClients(inventory.filter((client) => wanted.has(client.mac?.toLowerCase() ?? "")), []);
+  return devices.flatMap((item) => {
+    const mac = normalizedMac(item.key);
+    if (!mac) return [];
+    const matches = clients.filter((row) => row.mac === mac);
+    const row = matches[0];
+    if (!row || matches.length !== 1 || (item.id && item.id !== row.client?.id)) return [];
+    return [{ row, count: item.count }];
+  }).slice(0, 4);
+}
+
+function ActivityFigures({ stats, caption }: Readonly<{ stats: FactRow[]; caption: string }>) {
+  return (
+    <>
+      <div className="figures">
+        {stats.map(({ label, value }) => (
+          <div key={label}>
+            <small>{label}</small>
+            <strong>{value}</strong>
+          </div>
+        ))}
+      </div>
+      <div className="activity-caption">
+        <span>{caption}</span>
+        <small>Queries</small>
+      </div>
+    </>
+  );
+}
+
+function ActivityCards({
   range,
   onRangeChange,
   go,
@@ -595,15 +614,22 @@ function ActiveDevicesAndProfilesCard({
 }>) {
   const rangeParams = useMemo(() => metricsRangeParams(range), [range]);
   const keepPrevious = Boolean(range.hours);
-  // Only the total is shown, not the devices.
+  // The device list is ordered by recency. Query rankings come from the log totals.
   const seenQuery = useSeenDevices({ ...rangeParams, limit: 1 }, { keepPrevious });
   const unifiClientsQuery = useUnifiClients();
   const profilesQuery = useEntities("profiles");
   const totalsQuery = useLogTotals({ ...rangeParams, most: true }, { keepPrevious });
 
   const onlineClients = (unifiClientsQuery.data ?? []).filter((c) => c.active).length;
-  const totalClients = unifiClientsQuery.data?.length ?? 0;
-  const profiles = useMemo(() => profilesQuery.data ?? [], [profilesQuery.data]);
+  const unavailableClients = unifiClientsQuery.isPending ? "…" : "—";
+  const clientSummary = unifiClientsQuery.data
+    ? `${fmt(onlineClients)} / ${fmt(unifiClientsQuery.data.length)}`
+    : unavailableClients;
+  const topDevices = totalsQuery.data?.most?.devices;
+  const topClients = useMemo(
+    () => rankedClients(topDevices ?? [], unifiClientsQuery.data ?? []),
+    [topDevices, unifiClientsQuery.data],
+  );
   const activeProfiles = totalsQuery.data?.most?.profiles ?? [];
   const partialProfiles = Boolean(
     totalsQuery.data && (!totalsQuery.data.complete || activeProfiles.length >= 100),
@@ -616,31 +642,12 @@ function ActiveDevicesAndProfilesCard({
     return Number.isFinite(fromMs) && Number.isFinite(toMs) && fromMs >= toMs;
   }, [totalsQuery.data]);
 
-  const profileNames = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const p of profiles) {
-      if (p.id) map.set(p.id, escapeControl(p.name || p.id));
-    }
-    return map;
-  }, [profiles]);
-
   const error = seenQuery.error ?? profilesQuery.error ?? totalsQuery.error ?? unifiClientsQuery.error;
+  const rankingReady = !logsExpired && Boolean(totalsQuery.data?.most);
+  const clientsReady = rankingReady && Boolean(unifiClientsQuery.data);
 
   return (
-    <DashboardCard
-      title="Devices &amp; profiles"
-      icon={Monitor}
-      action={
-        <div className="row">
-          <a className="text-link" {...go.link("clients")}>
-            Client devices <ArrowUpRight size={14} />
-          </a>
-          <a className="text-link" {...go.link("profiles")}>
-            Profiles <ArrowUpRight size={14} />
-          </a>
-        </div>
-      }
-    >
+    <div className="activity-cards">
       {Boolean(error) && (
         <RangeErrorNote
           error={error}
@@ -655,218 +662,94 @@ function ActiveDevicesAndProfilesCard({
         />
       )}
       <ClippedRangeNote range={seenQuery.data?.range} />
-      {logsExpired && totalsQuery.data && (
+      {logsExpired && (
         <Note severity="warning" title="Query logs outside retention">
           <p>Query log activity for this range is no longer retained.</p>
         </Note>
       )}
       {!logsExpired && totalsQuery.data && !totalsQuery.data.complete && (
-        <Note severity="warning" title="Partial profile activity">
+        <Note severity="warning" title="Partial client and profile activity">
           <p>
-            Core reached its 74-partition query log limit; active profile counts reflect queries from{" "}
-            {timestamp(totalsQuery.data.from)}.
+            Core reached its 74-partition query log limit. Client and profile rankings start at {timestamp(totalsQuery.data.from)}.
           </p>
         </Note>
       )}
-      <FactList
-        rows={[
-          {
-            label: `Active devices (${rangeLabel(range)})`,
-            value: formatSeenDevicesCount(seenQuery.isPending, Boolean(seenQuery.error), seenQuery.data),
-          },
-          ...(totalClients > 0
-            ? [{ label: "Online / listed clients", value: `${fmt(onlineClients)} / ${fmt(totalClients)}` }]
-            : []),
-          {
-            label: "Configured profiles",
-            value: formatConfiguredProfilesCount(
-              profilesQuery.isPending,
-              Boolean(profilesQuery.error),
-              profilesQuery.data?.length,
-            ),
-          },
-          {
-            label: `Active profiles (${rangeLabel(range)})`,
-            value: formatActiveProfilesCount(
-              totalsQuery.isPending,
-              Boolean(totalsQuery.error),
-              logsExpired,
-              totalsQuery.data ? activeProfiles.length : undefined,
-              partialProfiles,
-            ),
-          },
-        ]}
-      />
-      {activeProfiles.length > 0 && (
-        <>
-          {activeProfiles.slice(0, 4).map((item) => (
+      <DashboardCard
+        title="Devices"
+        icon={Monitor}
+        action={
+          <div className="row">
+            <small>{rangeLabel(range)}</small>
+            <HeaderLink link={go.link("clients")} label="Clients" />
+          </div>
+        }
+      >
+        <ActivityFigures
+          stats={[
+            { label: "Active devices", value: formatSeenDevicesCount(seenQuery.isPending, Boolean(seenQuery.error), seenQuery.data) },
+            {
+              label: "Online / listed now",
+              value: clientSummary,
+            },
+          ]}
+          caption={topDevices?.length === 10 ? "Clients in the top 10 devices" : "Most active clients"}
+        />
+        {clientsReady && topClients.length === 0 && <p>No listed clients among the most active devices.</p>}
+        {clientsReady && topClients.map(({ row, count }) => (
+          <LinkRow
+            key={row.rowId}
+            go={go}
+            page="clients"
+            id={row.rowId}
+            label={escapeControl(row.name)}
+            icon={<DeviceArt device={{ name: row.name }} thumbnail={row.client?.icon} size={20} />}
+            meta={<>{fmt(count)} <span className="sr">queries</span></>}
+          />
+        ))}
+      </DashboardCard>
+      <DashboardCard
+        title="Profiles"
+        icon={Shield}
+        action={
+          <div className="row">
+            <small>{rangeLabel(range)}</small>
+            <HeaderLink link={go.link("profiles")} label="All profiles" />
+          </div>
+        }
+      >
+        <ActivityFigures
+          stats={[
+            {
+              label: "Active profiles",
+              value: formatActiveProfilesCount(
+                totalsQuery.isPending, Boolean(totalsQuery.error), logsExpired,
+                totalsQuery.data ? activeProfiles.length : undefined, partialProfiles,
+              ),
+            },
+            {
+              label: "Configured profiles",
+              value: formatConfiguredProfilesCount(profilesQuery.isPending, Boolean(profilesQuery.error), profilesQuery.data?.length),
+            },
+          ]}
+          caption="Most active profiles"
+        />
+        {rankingReady && activeProfiles.length === 0 && <p>No profile activity recorded.</p>}
+        {rankingReady && activeProfiles.slice(0, 4).map((item) => {
+          const profile = profilesQuery.data?.find((p) => p.id === item.key);
+          return (
             <LinkRow
               key={item.key}
               go={go}
               page="profiles"
               id={item.key}
-              label={profileNames.get(item.key) ?? escapeControl(item.key)}
-              meta={`${fmt(item.count)} queries`}
-              icon={<Shield size={16} />}
+              label={profile ? <ProfileLabel profile={profile} /> : escapeControl(item.key)}
+              meta={<>{fmt(item.count)} <span className="sr">queries</span></>}
             />
-          ))}
-        </>
-      )}
-    </DashboardCard>
-  );
-}
-
-function GatewaysCard({ go }: Readonly<{ go: Go }>) {
-  const edgesQuery = useEdges();
-  const edges = edgesQuery.data ?? [];
-  useReadAgainWhenSilent(edges.map((e) => e.status ?? undefined), { refreshList: true });
-  const onlineEdges = edges.filter((e) => e.status?.online).length;
-  const onlineSummary = edgesQuery.isPending ? "…" : `${fmt(onlineEdges)} / ${fmt(edges.length)} online`;
-
-  let body: ReactNode;
-  if (edgesQuery.error && !edgesQuery.data) {
-    body = (
-      <Note severity="critical" title="Could not load gateways">
-        <p>{errorMessage(edgesQuery.error)}</p>
-        <div className="live-banner-actions">
-          <button type="button" className="action secondary" onClick={() => void edgesQuery.refetch()}>
-            Retry
-          </button>
-        </div>
-      </Note>
-    );
-  } else if (edgesQuery.isPending) {
-    body = <p>Loading gateways…</p>;
-  } else {
-    body = (
-      <>
-        {edgesQuery.error && (
-          <Note
-            severity="warning"
-            title="Could not refresh gateways"
-            action={
-              <button type="button" className="text-link" onClick={() => void edgesQuery.refetch()}>
-                Retry
-              </button>
-            }
-          >
-            <p>{errorMessage(edgesQuery.error)}</p>
-          </Note>
-        )}
-        {edges.length === 0 ? (
-          <p>No gateways registered.</p>
-        ) : (
-          <>
-            {edges.slice(0, MAX_GATEWAY_PREVIEW).map((e) => {
-              const id = e.id ?? "";
-              const conn = connectionWords(e.status?.online, e.status?.last_seen);
-              const guard = guardDisplay(e.status?.guard);
-              const statusText = `${conn.word} · Guard: ${guard.label}`;
-              return (
-                <LinkRow
-                  key={id}
-                  go={go}
-                  page="unifi"
-                  id={id}
-                  label={escapeControl(e.name || id)}
-                  meta={statusText}
-                  icon={<Router size={16} />}
-                />
-              );
-            })}
-            {edges.length > MAX_GATEWAY_PREVIEW && (
-              <p className="muted">
-                Showing {fmt(MAX_GATEWAY_PREVIEW)} of {fmt(edges.length)} gateways.
-              </p>
-            )}
-          </>
-        )}
-      </>
-    );
-  }
-
-  return (
-    <DashboardCard
-      title={`Gateways (${onlineSummary})`}
-      icon={Router}
-      action={
-        <div className="row">
-          <a className="text-link" {...go.link("unifi")}>
-            UniFi Devices <ArrowUpRight size={14} />
-          </a>
-        </div>
-      }
-    >
-      {body}
-    </DashboardCard>
-  );
-}
-
-function CoreIdentityCard({ go }: Readonly<{ go: Go }>) {
-  const { identity, identityQuery, connection } = useLiveSession();
-  const versionText = identity ? escapeControl(identity.version) : "Loading…";
-  const instanceText = identity ? escapeControl(identity.instance_id) : "—";
-
-  return (
-    <DashboardCard
-      title="Picket Core"
-      icon={Server}
-      action={
-        <div className="row">
-          <a className="text-link" {...go.link("health")}>
-            System status <ArrowUpRight size={14} />
-          </a>
-          <a className="text-link" {...go.link("admin")}>
-            Administration <ArrowUpRight size={14} />
-          </a>
-          <a className="text-link" {...go.link("diagnostics", "core")}>
-            Core logs <ArrowUpRight size={14} />
-          </a>
-        </div>
-      }
-    >
-      {identityQuery.error && !identity ? (
-        <Note severity="critical" title="Could not load Core identity">
-          <p>{errorMessage(identityQuery.error)}</p>
-          <div className="live-banner-actions">
-            <button type="button" className="action secondary" onClick={() => void identityQuery.refetch()}>
-              Retry
-            </button>
-          </div>
-        </Note>
-      ) : (
-        <>
-          {identityQuery.error && (
-            <Note
-              severity="warning"
-              title="Could not refresh Core identity"
-              action={
-                <button type="button" className="text-link" onClick={() => void identityQuery.refetch()}>
-                  Retry
-                </button>
-              }
-            >
-              <p>{errorMessage(identityQuery.error)}</p>
-            </Note>
-          )}
-          <FactList
-            rows={[
-              { label: "Version", value: versionText },
-              {
-                label: "Live events",
-                value: (
-                  <State key="conn" tone={connectionTone(connection)}>
-                    {connectionLabel(connection)}
-                  </State>
-                ),
-              },
-              ...(identity?.started_at ? [{ label: "Started", value: relativeTime(identity.started_at) }] : []),
-              { label: "Instance ID", value: instanceText },
-            ]}
-          />
-        </>
-      )}
-    </DashboardCard>
+          );
+        })}
+      </DashboardCard>
+      {seenQuery.data?.range?.clipped && <small className="muted">Rankings use retained query logs. Online status is current.</small>}
+    </div>
   );
 }
 
@@ -884,9 +767,7 @@ export function LiveOverview({
       <DnsActivityCard range={range} onRangeChange={onRangeChange} go={go} />
       <NeedsAttentionCard go={go} />
       <RecordChangesCard range={range} onRangeChange={onRangeChange} go={go} />
-      <ActiveDevicesAndProfilesCard range={range} onRangeChange={onRangeChange} go={go} />
-      <GatewaysCard go={go} />
-      <CoreIdentityCard go={go} />
+      <ActivityCards range={range} onRangeChange={onRangeChange} go={go} />
     </div>
   );
 }

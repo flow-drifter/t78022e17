@@ -2313,23 +2313,37 @@ test("live pages align cards, filters and tables to the same gutter as their hea
 test("live Overview aligns card edges and spaces header links, including at tablet widths", async (t) => {
   const page = await browser.newPage();
   t.after(() => page.close());
-  await installLiveCoreStub(page, { startSignedIn: true });
+  const fixtures = buildDefaultLiveFixtures(true);
+  fixtures.logTotals.most.devices = fixtures.seenDevices.map(({ id, key, queries }) => ({ id, key, count: queries }));
+  fixtures.logTotals.most.profiles = [{ key: "work", count: 38 }];
+  await installLiveCoreStub(page, { startSignedIn: true, fixtures });
+  await page.route("**/api/ui/v1/devices?*", (route) => route.fulfill({
+    json: { items: fixtures.seenDevices.slice(0, 1), total: fixtures.seenDevices.length, complete: true, range: { clipped: true } },
+  }));
   await page.goto(liveURL + "/overview");
   await page.getByRole("link", { name: "View in Queries" }).waitFor();
   await page.evaluate(() => document.fonts.ready);
-  for (const width of [1920, 768, 360]) {
+  const cards = page.locator(".activity-cards .dash-card");
+  await cards.first().getByRole("link", { name: /Engineering Architecture/ }).waitFor();
+  await cards.last().locator(".profile").waitFor();
+  await page.locator(".activity-cards").getByText("Showing retained range").waitFor();
+  assert.equal(await cards.first().locator(".linkrow").count(), 1);
+  for (const width of [1920, 768, 399, 320]) {
     await page.setViewportSize({ width, height: 820 });
     const first = await page.locator(".record-changes").boundingBox();
-    const last = await page.locator(".dash-card").last().boundingBox();
-    const devices = await page.getByRole("heading", { name: "Devices & profiles" }).evaluate((el) =>
-      el.closest(".dash-card").getBoundingClientRect().left);
-    assert.equal(devices, first.x);
-    assert.equal(last.x + last.width, first.x + first.width);
+    const devices = await cards.first().boundingBox();
+    const profiles = await cards.last().boundingBox();
+    assert.equal(devices.x, first.x);
+    assert.equal(profiles.x + profiles.width, first.x + first.width);
+    assert.equal(devices.width, profiles.width);
+    if (width === 1920) assert.equal(devices.y, profiles.y);
+    if (width <= 399) assert.ok(profiles.y > devices.y);
+    assert.deepEqual(await layoutBoundsViolations(page), [], `Overview at ${width}px`);
     const actions = page.locator(".dash-card.wide .section-title");
     const range = await actions.locator("small").last().boundingBox();
     const link = await actions.getByRole("link").boundingBox();
     assert.ok(link.x >= range.x + range.width + 6 || link.y >= range.y + range.height);
-    assert.equal(await page.locator(".dash-card .section-title a", { hasText: "Core logs" }).count(), 1);
+    assert.equal(await cards.locator(".section-title a .lucide-arrow-up-right").count(), 2);
   }
   await page.setViewportSize({ width: 768, height: 820 });
   for (const path of ["/clients", "/profiles"]) {
