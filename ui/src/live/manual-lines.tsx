@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
-import { Check, FileCode2, MessageSquare, Pencil, Plus, Trash2 } from "lucide-react";
+import { Check, FileCode2, Plus } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { useSettings } from "@/api/queries/core";
 import { useSaveFeedFile } from "@/api/queries/lists";
@@ -347,8 +347,8 @@ function ManualLineRow({
   if (isEditing) {
     return (
       <tr>
-        <td colSpan={3}>
-          <div className="field">
+        <td>
+          <div className="record-editor">
             {unapplied && <UnappliedNote text={unapplied} />}
             <input
               ref={inputRef}
@@ -356,8 +356,8 @@ function ManualLineRow({
               value={editText}
               onChange={(e) => onEditTextChange(e.target.value)}
             />
-            <div className="row">
-              <label className="checkbox-row">
+            <div className="line-tools">
+              <label className="setting">
                 <input
                   type="checkbox"
                   checked={editComment}
@@ -365,17 +365,19 @@ function ManualLineRow({
                 />
                 <span>Comment</span>
               </label>
-              <button
-                type="button"
-                className="action primary"
-                disabled={!editText.trim()}
-                onClick={onApplyEdit}
-              >
-                <Check size={14} /> Apply line
-              </button>
-              <button type="button" className="action secondary" onClick={onCancelEdit}>
-                Cancel edit
-              </button>
+              <div className="note-actions">
+                <button
+                  type="button"
+                  className="action primary"
+                  disabled={!editText.trim()}
+                  onClick={onApplyEdit}
+                >
+                  <Check size={14} /> Apply line
+                </button>
+                <button type="button" className="action secondary" onClick={onCancelEdit}>
+                  Cancel edit
+                </button>
+              </div>
             </div>
           </div>
         </td>
@@ -385,41 +387,39 @@ function ManualLineRow({
   return (
     <tr>
       <td>
-        {row.comment ? (
-          <span className="muted">{escapeControl(`${row.marker ?? "# "}${row.text}`)}</span>
-        ) : (
-          <code>{escapeControl(row.text)}</code>
-        )}
-      </td>
-      <td>
-        <State tone={row.comment ? "muted" : "blue"}>{row.comment ? "Comment" : "Rule"}</State>
-      </td>
-      <td>
-        <div className="row">
-          <button
-            type="button"
-            className="text-link"
-            aria-label={`Edit line ${lineNumber}`}
-            onClick={onStartEdit}
-          >
-            <Pencil size={13} /> Edit
-          </button>
-          <button
-            type="button"
-            className="text-link"
-            aria-label={row.comment ? `Uncomment line ${lineNumber}` : `Comment out line ${lineNumber}`}
-            onClick={onToggleComment}
-          >
-            <MessageSquare size={13} /> {row.comment ? "Uncomment" : "Comment"}
-          </button>
-          <button
-            type="button"
-            className="text-link danger"
-            aria-label={`Remove line ${lineNumber}`}
-            onClick={onRemove}
-          >
-            <Trash2 size={13} /> Remove
-          </button>
+        <div className="record-editor">
+          {row.comment ? (
+            <span className="muted">{escapeControl(`${row.marker ?? "# "}${row.text}`)}</span>
+          ) : (
+            <code>{escapeControl(row.text)}</code>
+          )}
+          <div className="line-tools">
+            <State tone={row.comment ? "muted" : "blue"}>{row.comment ? "Comment" : "Rule"}</State>
+            <button
+              type="button"
+              className="text-link"
+              aria-label={`Edit line ${lineNumber}`}
+              onClick={onStartEdit}
+            >
+              Edit
+            </button>
+            <button
+              type="button"
+              className="text-link"
+              aria-label={row.comment ? `Uncomment line ${lineNumber}` : `Comment out line ${lineNumber}`}
+              onClick={onToggleComment}
+            >
+              {row.comment ? "Uncomment" : "Comment"}
+            </button>
+            <button
+              type="button"
+              className="text-link danger"
+              aria-label={`Remove line ${lineNumber}`}
+              onClick={onRemove}
+            >
+              Remove
+            </button>
+          </div>
         </div>
       </td>
     </tr>
@@ -614,7 +614,7 @@ export function ManualLinesEditor({
     return (
       <Note title="Large manual file">
         <p>
-          This file has {fmt(parsed.rows.length)} nonblank lines ({fmt(byteSize)} bytes). Use <strong>Edit file</strong>{" "}
+          This file has {fmt(parsed.rows.length)} nonblank lines ({fmt(byteSize)} bytes). Use <strong>Files → Edit file</strong>{" "}
           to edit the raw text or switch back to <strong>Accepted records</strong> for server-paged search.
         </p>
       </Note>
@@ -623,7 +623,7 @@ export function ManualLinesEditor({
 
   return (
     <SavingFields
-      className="manual-lines-editor"
+      className="manual-lines-editor inline-edit"
       data-unsaved={unsaved || undefined}
       saving={saveFile.isPending || session.reloadingLatest}
       onChange={() => setUnapplied(null)}
@@ -661,31 +661,33 @@ export function ManualLinesEditor({
       {unapplied?.at === "new" && <UnappliedNote text={unapplied.text} />}
       <BroadReviewNote review={review} feedName={() => feed.name || feed.id} />
 
-      <div className="record-tools">
+      <div className="record-editor">
         <input
           aria-label="New rule or comment"
           placeholder={newIsComment ? "Comment text…" : exampleRule(format)}
           value={newText}
           onChange={(e) => setNewText(e.target.value)}
         />
-        <label className="checkbox-row">
-          <input
-            type="checkbox"
-            checked={newIsComment}
-            onChange={(e) => setNewIsComment(e.target.checked)}
-          />
-          <span>Add as comment</span>
-        </label>
-        <button
-          type="button"
-          className="action secondary"
-          disabled={!newText.trim()}
-          onClick={handleAddLine}
-        >
-          <Plus size={14} /> Add line
-        </button>
+        <div className="line-tools">
+          <label className="setting">
+            <input
+              type="checkbox"
+              checked={newIsComment}
+              onChange={(e) => setNewIsComment(e.target.checked)}
+            />
+            <span>Add as comment</span>
+          </label>
+          <button
+            type="button"
+            className="action secondary"
+            disabled={!newText.trim()}
+            onClick={handleAddLine}
+          >
+            <Plus size={14} /> Add line
+          </button>
+        </div>
         {dirty && (
-          <>
+          <div className="note-actions">
             <button
               type="button"
               className="action primary"
@@ -697,7 +699,7 @@ export function ManualLinesEditor({
             <button type="button" className="action secondary" disabled={saveFile.isPending} onClick={resetDraft}>
               Discard changes
             </button>
-          </>
+          </div>
         )}
       </div>
 
@@ -705,9 +707,7 @@ export function ManualLinesEditor({
         <table aria-label="Manual source lines" className="grid records">
           <thead>
             <tr>
-              <th>Line</th>
-              <th>Kind</th>
-              <th>Actions</th>
+              <th>Source lines</th>
             </tr>
           </thead>
           <tbody>
