@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowUpRight, FlaskConical } from "lucide-react";
+import { ArrowUpRight, Clock3, FlaskConical } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { useEntities, useProfileResolved } from "@/api/queries/entities";
 import {
@@ -619,6 +619,7 @@ export function LiveBundleTrialCard({
   ) : (
     <Choice
       small
+      icon={Clock3}
       label="Trial window"
       value={window}
       onChange={(v) => setWindow(v as TrialWindow)}

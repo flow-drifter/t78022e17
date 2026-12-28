@@ -721,6 +721,10 @@ kbd svg {
   min-height: 28px;
   color: var(--muted);
 }
+.section-title > .choice.small {
+  flex: none;
+  gap: 7px;
+}
 .period:hover,
 .choice.small:hover {
   color: var(--blue);

@@ -301,6 +301,7 @@ export function Choice({
   label,
   onChange,
   small = false,
+  icon: Icon,
   create,
   unavailable,
   inherited,
@@ -310,6 +311,7 @@ export function Choice({
   options: readonly ChoiceOption[];
   label: string;
   small?: boolean;
+  icon?: LucideIcon;
   unavailable?: (id: string) => string | undefined;
   inherited?: ReactNode;
   edited?: boolean;
@@ -339,6 +341,7 @@ export function Choice({
   const controls = (
     <>
       <Select.Trigger ref={trigger} {...editMark(edited)} className={"choice" + (small ? " small" : "")} aria-label={label}>
+        {Icon && <Icon size={15} aria-hidden />}
         <Select.Value className="choice-value" title={typeof selected === "string" ? selected : undefined} placeholder={inherited}>
           {multiple ? selected : inheritedLabel}
         </Select.Value>

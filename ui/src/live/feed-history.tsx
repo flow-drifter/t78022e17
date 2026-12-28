@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { ArrowLeft, ArrowRight, Check, ChevronDown } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, ChevronDown, Clock3 } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import {
   useAcceptFeedRun,
@@ -617,6 +617,7 @@ export function DailySummariesSection({ feedId }: Readonly<{ feedId: string }>) 
       action={
         <Choice
           small
+          icon={Clock3}
           label="Summary range"
           value={String(days)}
           onChange={(v) => setDays(Number(v))}
