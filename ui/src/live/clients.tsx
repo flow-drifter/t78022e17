@@ -992,7 +992,7 @@ function ClientAllowsSection({
           </p>
         </Note>
       )}
-      {loadingText && <Loading layout={hasItems ? "text" : "panel"}>{loadingText}</Loading>}
+      {loadingText && <Loading layout="text">{loadingText}</Loading>}
       {!hasItems && allLoaded && !anyError && <p>No active temporary allows or recent grants.</p>}
       {!hasItems && allLoaded && anyStale && (
         <p>No active temporary allows or recent grants were listed in the last loaded results.</p>
@@ -1071,15 +1071,10 @@ function buildClientFacts(
     ),
   });
   if (row.seen) {
-    facts.push({
-      label: `DNS activity (${rangeLabel(range)})`,
-      value: (
-        <>
-          {fmt(row.seen.queries)} queries ({fmt(row.seen.blocked)} blocked)
-          {row.seen.last_seen ? <> · last query {relativeTime(row.seen.last_seen)}</> : null}
-        </>
-      ),
-    });
+    facts.push(
+      { label: `Queries (${rangeLabel(range)})`, value: queriesText(row) },
+      { label: "Last query", value: row.seen.last_seen ? relativeTime(row.seen.last_seen) : "—" },
+    );
   }
   return facts;
 }
@@ -1705,7 +1700,7 @@ function ClientInspectorOverview({
 }>) {
   const client = row.client;
   const facts = buildClientFacts(row, uplinkPending ? { ...connection, uplinkLabel: null } : connection, range);
-  if (!row.seen && countsPending) facts.push(...loadingFacts([`DNS activity (${rangeLabel(range)})`]));
+  if (!row.seen && countsPending) facts.push(...loadingFacts([`Queries (${rangeLabel(range)})`, "Last query"]));
   const statusNotices = buildClientInspectorNotices(edgeUnifi, edgeOnline);
   const aliasedSubtitle =
     client.name && client.hostname && client.name !== client.hostname ? escapeControl(client.hostname) : null;

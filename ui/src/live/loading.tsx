@@ -1,8 +1,7 @@
 import type { ReactNode } from "react";
 import type { LucideIcon } from "lucide-react";
 import { Brand } from "../../console/art";
-import { Identity, Panels, Section, settingCaption, type FactRow, type PanelItem } from "../../console/primitives";
-import type { SelectTab } from "../../console/routes";
+import { Identity, Section, settingCaption, type FactRow, type PanelItem } from "../../console/primitives";
 
 const ROWS = { text: 1, panel: 3, fields: 3, list: 6 };
 const slots = (count: number) => Array.from({ length: count }, (_, slot) => slot);
@@ -134,15 +133,6 @@ export function loadingPanels(tabs: readonly PanelItem["label"][], tab: string, 
     );
   };
   return tabs.map((label) => ({ label, content: content(label) }));
-}
-
-export function LoadingPanels({
-  tabs,
-  tab,
-  setTab,
-  children,
-}: Readonly<{ tabs: readonly PanelItem["label"][]; tab: string; setTab: SelectTab; children: string }>) {
-  return <Panels tab={tab} setTab={setTab} items={loadingPanels(tabs, tab, children)} />;
 }
 
 /** The facts of a card whose values still load. */
