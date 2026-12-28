@@ -58,8 +58,18 @@ fn unlisted(edge: Option<&str>) -> &'static str {
 
 /// The MAC of the device a filter names by its controller's ID; the log names devices by MAC.
 async fn filter_mac(s: &SharedState, field: &str, edge: Option<&str>, id: &str) -> ApiResult<String> {
+    mac_among(crate::unifi::known_devices(s).await?.as_ref(), field, edge, id)
+}
+
+/// [`filter_mac`] among the devices `known`.
+fn mac_among(
+    known: &crate::unifi::KnownDevices,
+    field: &str,
+    edge: Option<&str>,
+    id: &str,
+) -> ApiResult<String> {
     let edge = edge.filter(|e| !e.is_empty() && *e != "all");
-    match crate::unifi::known_devices(s).await?.mac_for(edge, id) {
+    match known.mac_for(edge, id) {
         Ok(Some(mac)) => Ok(mac.to_owned()),
         Ok(None) => Err(ApiError::bad_request(format!("{field}: {}", unlisted(edge)))),
         Err(crate::unifi::AmbiguousDevice) => Err(ApiError::bad_request(format!(
@@ -148,7 +158,19 @@ async fn resolve_device_filters(s: &SharedState, q: &mut query::LogFilters) -> A
         ));
     }
     let edge = q.edge.clone();
-    q.device = device_filter(s, edge.as_deref(), q.device.take()).await?;
+    let ids = q.devices().map_err(map_err)?;
+    q.device = if !has_device {
+        None
+    } else if ids.is_empty() {
+        // Only spaces: no device's ID, as any other that isn't listed.
+        return Err(ApiError::bad_request(format!("device: {}", unlisted(None))));
+    } else {
+        let known = crate::unifi::known_devices(s).await?;
+        let macs = ids
+            .iter()
+            .map(|id| mac_among(&known, "device", edge.as_deref(), id));
+        Some(macs.collect::<ApiResult<Vec<_>>>()?.join(","))
+    };
     q.exclude_device =
         device_filter_named(s, "exclude_device", edge.as_deref(), q.exclude_device.take()).await?;
     Ok(())
@@ -170,13 +192,7 @@ async fn search(
     } else {
         None
     };
-    let lp = q
-        .filters
-        .lookup_provider
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let providers = q.filters.lookup_providers().map_err(map_err)?;
     let mut page =
         tokio::task::spawn_blocking(move || query::search_with_bg(&store, &q, retention, now, bg.as_ref()))
             .await
@@ -186,7 +202,7 @@ async fn search(
         let mut items = std::mem::take(&mut page.items);
         items =
             s.db.read(move |c| {
-                query::enrich_page_async_lookups(c, &mut items, lp.as_deref())?;
+                query::enrich_page_async_lookups(c, &mut items, &providers)?;
                 Ok::<_, anyhow::Error>(items)
             })
             .await

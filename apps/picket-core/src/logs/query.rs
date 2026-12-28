@@ -114,7 +114,7 @@ pub struct LogRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trial_bundles: Vec<String>,
     /// Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise
-    /// and when the record has no lookup entry for that provider.
+    /// and when the record has no lookup entry for any provider the filter names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_lookups: Vec<LookupView>,
     /// True when the edge retained a request trace for this query. Background lookup activity is
@@ -129,7 +129,7 @@ pub struct LogRecord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub has_background_lookups: bool,
     /// Recorded background lookup spans for the `lookup_provider` filter on `GET logs`; omitted
-    /// otherwise and when no background lookup trace exists for that provider on this record.
+    /// otherwise and when this record has no background lookup trace for any provider the filter names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub provider_async_lookups: Vec<crate::lookups::waterfall::AsyncLookup>,
 }
@@ -326,6 +326,11 @@ const MAX_SOURCE_ADDR: usize = 64;
 const MAX_QNAME: usize = 253;
 /// Of a profile, bundle or lookup provider id.
 pub const MAX_ID: usize = 128;
+const MAX_DEVICE: usize = 256;
+/// The most values `profile`, `device` and `lookup_provider` take each; their descriptions state it.
+const MAX_VALUES: usize = 32;
+/// The longest comma-separated list of ids.
+const MAX_IDS: usize = MAX_VALUES * (MAX_ID + 1) - 1;
 
 /// The filters of `GET logs` and `GET logs/totals`.
 #[derive(Clone, Debug, Default, Deserialize, JsonSchema)]
@@ -343,8 +348,9 @@ pub struct LogFilters {
     /// The client's address.
     #[schemars(length(max = MAX_SOURCE_ADDR))]
     pub source_addr: Option<String>,
-    /// The controller's ID of a client or UniFi device (400 when no edge's controller lists it
-    /// now): the records that name its MAC. `source_addr` finds the rest by their address.
+    /// Comma-separated controller's IDs of clients or UniFi devices, at most 32 (400 when no
+    /// edge's controller lists one of them now): the records that name the MAC of any of them.
+    /// `source_addr` finds the rest by their address.
     pub device: Option<String>,
     /// Exclude the controller's ID of a client or UniFi device (for example a gateway's own
     /// requests when viewing client traffic served by that gateway); not with `device`.
@@ -360,23 +366,36 @@ pub struct LogFilters {
     pub match_: Option<String>,
     /// Comma-separated decisions: allow, block, rewrite, refused or servfail.
     pub decision: Option<String>,
-    /// A profile id.
-    #[schemars(length(max = MAX_ID))]
+    /// Comma-separated profile ids, at most 32: the records of any of them.
+    #[schemars(length(max = MAX_IDS))]
     pub profile: Option<String>,
     /// The deciding bundle.
     #[schemars(length(max = MAX_ID))]
     pub bundle: Option<String>,
-    /// The records a trial of this bundle counted (a would-block of it; with `profile=`, that
-    /// profile's trial): the queries behind a trial's figures.
+    /// The records a trial of this bundle counted (a would-block of it; with `profile=`, those
+    /// profiles' trials): the queries behind a trial's figures.
     #[schemars(length(max = MAX_ID))]
     pub would_block: Option<String>,
-    /// Records decided by or checked against this lookup provider (inline or background trace).
-    #[schemars(length(max = MAX_ID))]
+    /// Comma-separated lookup provider ids, at most 32: the records decided by or checked against
+    /// any of them (inline or background trace).
+    #[schemars(length(max = MAX_IDS))]
     pub lookup_provider: Option<String>,
     /// Filter by recorded lookup timing: `inline` (`before_answer`), `background` (recorded
     /// `after_answer` trace), or `none` (no recorded inline or background lookup).
     #[schemars(extend("enum" = ["inline", "background", "none"]))]
     pub lookup_timing: Option<String>,
+}
+
+impl LogFilters {
+    /// The device IDs of the `device` filter.
+    pub(super) fn devices(&self) -> Result<Vec<String>> {
+        list("device", &self.device, MAX_DEVICE)
+    }
+
+    /// The provider ids of the `lookup_provider` filter.
+    pub(super) fn lookup_providers(&self) -> Result<Vec<String>> {
+        list("lookup_provider", &self.lookup_provider, MAX_ID)
+    }
 }
 
 /// `GET logs`: query log search.
@@ -392,21 +411,22 @@ pub struct LogQuery {
     pub limit: Option<usize>,
 }
 
-/// The filters of `GET logs`, read and checked once; `device` is the MAC its ID named.
+/// The filters of `GET logs`, read and checked once; `devices` are the MACs their IDs named. An
+/// empty list filters nothing.
 struct Filters {
     from: Timestamp,
     to: Timestamp,
     edge: Option<String>,
     source_addr: Option<String>,
-    device: Option<String>,
+    devices: Vec<String>,
     exclude_device: Option<String>,
     qname: Option<String>,
     mode: String,
     decisions: Vec<LogDecision>,
-    profile: Option<String>,
+    profiles: Vec<String>,
     bundle: Option<String>,
     would_block: Option<String>,
-    lookup_provider: Option<String>,
+    lookup_providers: Vec<String>,
     lookup_timing: Option<LogLookupTiming>,
 }
 
@@ -444,22 +464,27 @@ pub fn load_bg_traces(
     let needs_bg = match f.lookup_timing {
         Some(LogLookupTiming::Inline) => false,
         Some(LogLookupTiming::Background | LogLookupTiming::None) => true,
-        None => f.lookup_provider.is_some(),
+        None => !f.lookup_providers.is_empty(),
     };
     if !needs_bg {
         return Ok(None);
     }
     let sql_from = crate::util::ts(&hour_start(&f.from));
     let sql_to = crate::util::ts(&(f.to.checked_add(SignedDuration::from_secs(1)).unwrap_or(f.to)));
-    let mut st = core.prepare(
+    let mut args: Vec<Box<dyn rusqlite::ToSql>> =
+        vec![Box::new(sql_from), Box::new(sql_to), Box::new(f.edge.clone())];
+    let provider = match f.lookup_providers.as_slice() {
+        [] => String::new(),
+        ids => format!(" AND provider IN ({})", places(ids, &mut args)),
+    };
+    let mut st = core.prepare(&format!(
         "SELECT DISTINCT query_ts, edge || char(31) || boot || char(31) || seq
          FROM lookup_trace_queries
          WHERE query_ts >= ?1 AND query_ts < ?2
-           AND (?3 IS NULL OR edge = ?3)
-           AND (?4 IS NULL OR provider = ?4)",
-    )?;
+           AND (?3 IS NULL OR edge = ?3){provider}"
+    ))?;
     let mut by_hour: HashMap<Timestamp, Vec<String>> = HashMap::new();
-    let mut rows = st.query(params![sql_from, sql_to, f.edge, f.lookup_provider])?;
+    let mut rows = st.query(rusqlite::params_from_iter(args))?;
     while let Some(r) = rows.next()? {
         let ts_raw: String = r.get(0)?;
         let key: String = r.get(1)?;
@@ -478,12 +503,12 @@ pub fn load_bg_traces(
     Ok(Some(BgTraceIndex { by_hour }))
 }
 
-/// Attaches recorded background lookup flags and, when `lookup_provider` is set, matching
+/// Attaches recorded background lookup flags and, when `lookup_providers` are given, their
 /// background waterfall spans to a page of log records.
 pub fn enrich_page_async_lookups(
     core: &Connection,
     items: &mut [LogRecord],
-    lookup_provider: Option<&str>,
+    lookup_providers: &[String],
 ) -> Result<()> {
     if items.is_empty() {
         return Ok(());
@@ -498,13 +523,17 @@ pub fn enrich_page_async_lookups(
         let has_bg: bool = has_bg_st.query_row(params![item.edge, item.boot, item.seq], |r| r.get(0))?;
         item.has_background_lookups = has_bg;
         if has_bg
-            && let Some(lp) = lookup_provider
+            && !lookup_providers.is_empty()
             && let Some(wf) = crate::lookups::waterfall::best_effort(crate::lookups::waterfall::read(
                 core, &item.edge, &item.boot, item.seq,
             ))
             .flatten()
         {
-            item.provider_async_lookups = wf.spans.into_iter().filter(|s| s.provider == lp).collect();
+            item.provider_async_lookups = wf
+                .spans
+                .into_iter()
+                .filter(|s| lookup_providers.contains(&s.provider))
+                .collect();
         }
     }
     Ok(())
@@ -533,9 +562,9 @@ impl Filters {
         }
         .to_string();
         let decisions = parse_decisions(q.decision.as_deref())?;
-        let device = short("device", &q.device, 256)?;
-        let exclude_device = short("exclude_device", &q.exclude_device, 256)?;
-        if device.is_some() && exclude_device.is_some() {
+        let devices = q.devices()?;
+        let exclude_device = short("exclude_device", &q.exclude_device, MAX_DEVICE)?;
+        if !devices.is_empty() && exclude_device.is_some() {
             return Err(bad("send either device or exclude_device, not both"));
         }
         let lookup_timing = match q.lookup_timing.as_deref() {
@@ -551,15 +580,15 @@ impl Filters {
             to: time("to", &q.to)?.unwrap_or(now),
             edge: short("edge", &q.edge, MAX_EDGE_ID)?.filter(|e| e != "all"),
             source_addr: short("source_addr", &q.source_addr, MAX_SOURCE_ADDR)?,
-            device,
+            devices,
             exclude_device,
             qname: short("qname", &q.qname, MAX_QNAME)?.map(|n| logged_name(&n)),
             mode,
             decisions,
-            profile: short("profile", &q.profile, MAX_ID)?,
+            profiles: list("profile", &q.profile, MAX_ID)?,
             bundle: short("bundle", &q.bundle, MAX_ID)?,
             would_block: short("would_block", &q.would_block, MAX_ID)?,
-            lookup_provider: short("lookup_provider", &q.lookup_provider, MAX_ID)?,
+            lookup_providers: q.lookup_providers()?,
             lookup_timing,
         };
         // Half-open `[from, to)`: an explicit range must not be empty or reversed, and one that
@@ -571,6 +600,17 @@ impl Filters {
             return Err(anyhow::Error::new(RangeNotRetained(oldest)));
         }
         Ok(f)
+    }
+
+    /// What goes before the columns that match far more records than a few devices do: a gateway, a
+    /// decision or a bundle. SQLite can take their index for narrower than the device index; a `+`
+    /// leaves the column without its index.
+    fn wide(&self, p: &super::partition::Partition) -> &'static str {
+        if !self.devices.is_empty() && p.has_closed_index("device") {
+            "+"
+        } else {
+            ""
+        }
     }
 
     /// The `WHERE` clause of these filters on partition `p` and its arguments; `None` when no
@@ -598,15 +638,18 @@ impl Filters {
             args.push(v);
             clause.push_str(&cond.replace('?', &format!("?{}", args.len())));
         };
+        let wide = self.wide(p);
         if let Some(e) = &self.edge {
-            add(" AND e.edge_id = ?", Box::new(e.clone()), &mut clause);
+            add(
+                &format!(" AND {wide}e.edge_id = ?"),
+                Box::new(e.clone()),
+                &mut clause,
+            );
         }
         if let Some(c) = &self.source_addr {
             add(" AND e.client_ip = ?", Box::new(c.clone()), &mut clause);
         }
-        if let Some(d) = &self.device {
-            add(" AND e.device = ?", Box::new(d.clone()), &mut clause);
-        }
+        any_of("e.device", &self.devices, &mut add, &mut clause);
         if let Some(d) = &self.exclude_device {
             add(
                 " AND (e.device IS NULL OR e.device != ?)",
@@ -628,29 +671,15 @@ impl Filters {
                 }
             }
         }
-        match self.decisions.as_slice() {
-            [] => {}
-            [d] => add(
-                " AND e.decision = ?",
-                Box::new(d.as_str().to_string()),
-                &mut clause,
-            ),
-            many => {
-                clause.push_str(" AND e.decision IN (");
-                for (i, d) in many.iter().enumerate() {
-                    if i > 0 {
-                        clause.push_str(", ");
-                    }
-                    add("?", Box::new(d.as_str().to_string()), &mut clause);
-                }
-                clause.push(')');
-            }
-        }
-        if let Some(pr) = &self.profile {
-            add(" AND e.profile = ?", Box::new(pr.clone()), &mut clause);
-        }
+        let decisions: Vec<String> = self.decisions.iter().map(|d| d.as_str().to_owned()).collect();
+        any_of(&format!("{wide}e.decision"), &decisions, &mut add, &mut clause);
+        any_of("e.profile", &self.profiles, &mut add, &mut clause);
         if let Some(b) = &self.bundle {
-            add(" AND e.bundle = ?", Box::new(b.clone()), &mut clause);
+            add(
+                &format!(" AND {wide}e.bundle = ?"),
+                Box::new(b.clone()),
+                &mut clause,
+            );
         }
         if let Some(b) = &self.would_block {
             add(
@@ -673,22 +702,29 @@ impl Filters {
         clause: &mut String,
         args: &mut Vec<Box<dyn rusqlite::ToSql>>,
     ) -> bool {
-        if self.lookup_provider.is_none() && self.lookup_timing.is_none() {
+        if self.lookup_providers.is_empty() && self.lookup_timing.is_none() {
             return true;
         }
         let bg_keys = bg.and_then(|idx| idx.keys_for(hour));
         let trace_sql = record::trace_present_sql(p, "events");
-        let inline_sql = match &self.lookup_provider {
-            Some(lp) => {
-                args.push(Box::new(lp.clone()));
-                let n = args.len();
+        let inline_sql = match self.lookup_providers.as_slice() {
+            ids @ [_, ..] => {
+                let places = places(ids, args);
+                // Never NULL, as `lookup_timing=none` negates it: no provider reads as an empty id.
+                // One id is compared with `IS`, which is a few percent faster.
+                let is_named = |provider: &str| match ids {
+                    [_] => format!("{provider} IS {places}"),
+                    _ => format!("coalesce({provider}, '') IN ({places})"),
+                };
                 format!(
-                    "((e.reason_json IS NOT NULL AND json_valid(e.reason_json) AND json_extract(e.reason_json, '$.provider') IS ?{n}) \
+                    "((e.reason_json IS NOT NULL AND json_valid(e.reason_json) AND {}) \
                      OR (e.lookups_json IS NOT NULL AND json_valid(e.lookups_json) AND json_type(e.lookups_json) = 'array' \
-                         AND EXISTS (SELECT 1 FROM json_each(e.lookups_json) j WHERE json_extract(j.value, '$.provider') IS ?{n})))"
+                         AND EXISTS (SELECT 1 FROM json_each(e.lookups_json) j WHERE {})))",
+                    is_named("json_extract(e.reason_json, '$.provider')"),
+                    is_named("json_extract(j.value, '$.provider')"),
                 )
             }
-            None => String::from(
+            [] => String::from(
                 "((e.reason_json IS NOT NULL AND json_valid(e.reason_json) AND json_extract(e.reason_json, '$.provider') IS NOT NULL) \
                  OR (e.lookups_json IS NOT NULL AND json_valid(e.lookups_json) AND json_type(e.lookups_json) = 'array' \
                      AND coalesce(json_array_length(e.lookups_json), 0) > 0))",
@@ -858,7 +894,7 @@ pub fn totals_with_bg(
             count_into(
                 blocked,
                 &p,
-                &format!("{clause} AND e.decision = 'block'"),
+                &format!("{clause}{}", blocked_only(&f, &p)),
                 &refs,
                 "qname",
             )?;
@@ -945,6 +981,61 @@ fn short(field: &str, v: &Option<String>, max: usize) -> Result<Option<String>> 
             Err(bad(format!("{field}: at most {max} printable characters")))
         }
         Some(s) => Ok(Some(s.to_string())),
+    }
+}
+
+/// The values of a comma-separated filter, each once; none when it is left out or empty.
+fn list(field: &str, v: &Option<String>, max: usize) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let Some(raw) = v.as_deref().filter(|s| !s.trim().is_empty()) else {
+        return Ok(out);
+    };
+    if raw.split(',').count() > MAX_VALUES {
+        return Err(bad(format!("{field}: at most {MAX_VALUES} values")));
+    }
+    for part in raw.split(',') {
+        let Some(value) = short(field, &Some(part.to_owned()), max)? else {
+            return Err(bad(format!("{field}: an empty value in the list")));
+        };
+        if !out.contains(&value) {
+            out.push(value);
+        }
+    }
+    Ok(out)
+}
+
+/// The condition that narrows what `f` matches in `p` to the blocked records.
+fn blocked_only(f: &Filters, p: &Partition) -> String {
+    format!(" AND {}e.decision = 'block'", f.wide(p))
+}
+
+/// The placeholders of `values`, which go to the end of `args`.
+fn places(values: &[String], args: &mut Vec<Box<dyn rusqlite::ToSql>>) -> String {
+    let mut places = Vec::new();
+    for v in values {
+        args.push(Box::new(v.clone()));
+        places.push(format!("?{}", args.len()));
+    }
+    places.join(", ")
+}
+
+/// Adds the condition that `column` is one of `values`; none when there are none.
+fn any_of(
+    column: &str,
+    values: &[String],
+    add: &mut impl FnMut(&str, Box<dyn rusqlite::ToSql>, &mut String),
+    clause: &mut String,
+) {
+    for (i, v) in values.iter().enumerate() {
+        clause.push_str(&if i == 0 {
+            format!(" AND {column} IN (")
+        } else {
+            ", ".into()
+        });
+        add("?", Box::new(v.clone()), clause);
+    }
+    if !values.is_empty() {
+        clause.push(')');
     }
 }
 
@@ -1056,8 +1147,11 @@ pub fn search_with_bg(
                 break;
             }
             let mut rec = record_view(&r);
-            if let Some(lp) = &f.lookup_provider {
-                rec.provider_lookups = lookups_of(&r).into_iter().filter(|l| l.provider == *lp).collect();
+            if !f.lookup_providers.is_empty() {
+                rec.provider_lookups = lookups_of(&r)
+                    .into_iter()
+                    .filter(|l| f.lookup_providers.contains(&l.provider))
+                    .collect();
             }
             items.push(rec);
             last = Some(r);
@@ -4477,6 +4571,286 @@ mod totals_tests {
                 totals(&store, &q(bad), false, retention, end).is_err(),
                 "totals should refuse decision={bad:?}"
             );
+        }
+    }
+
+    /// `profile`, `device` and `lookup_provider` take several values: any of them matches, and the
+    /// filters still narrow each other. The pages and the totals hold the same records.
+    #[test]
+    fn list_filters_match_any_of_their_values() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let now: Timestamp = "2026-11-13T10:00:00Z".parse().unwrap();
+        let end = now + SignedDuration::from_hours(1);
+        let retention = std::time::Duration::from_secs(24 * 3600);
+        let by = |p: &str| format!(r#"{{"stage":"lookup","provider":"{p}"}}"#);
+        let checked = |p: &str| format!(r#"[{{"provider":"other"}},{{"provider":"{p}"}}]"#);
+        let rows = [
+            ("kids", Some("d1"), "block", Some(by("lp-a")), None),
+            ("guests", Some("d2"), "allow", None, Some(checked("lp-b"))),
+            (
+                "adults",
+                Some("d3"),
+                "block",
+                Some(r#"{"stage":"default"}"#.into()),
+                None,
+            ),
+            ("kids", None, "allow", None, None),
+            ("guests", Some("d1"), "block", None, Some(checked("lp-c"))),
+        ];
+        // The same five records in two hours.
+        for (h, hour) in [now - SignedDuration::from_hours(1), now].into_iter().enumerate() {
+            let p = store.open(&hour, true).unwrap().unwrap();
+            for (i, (profile, device, decision, reason, lookups)) in rows.iter().enumerate() {
+                let ts = crate::util::ts(&(hour + SignedDuration::from_secs(10 * (i as i64 + 1))));
+                p.conn
+                    .execute(
+                        "INSERT INTO events(edge_id, boot, seq, ts, qname, profile, device, decision, reason_json, lookups_json)
+                         VALUES ('e', 'b', ?1, ?2, 'a.example', ?3, ?4, ?5, ?6, ?7)",
+                        params![h * 10 + i + 1, ts, profile, device, decision, reason, lookups],
+                    )
+                    .unwrap();
+            }
+        }
+        let some = |v: &str| Some(v.to_string());
+        let none = LogFilters::default;
+        let seqs = |filters: LogFilters| {
+            let (mut seqs, mut cursor) = (Vec::new(), None);
+            loop {
+                let q = LogQuery {
+                    filters: filters.clone(),
+                    cursor,
+                    limit: Some(2),
+                };
+                let page = super::search(&store, &q, retention, end).unwrap();
+                seqs.extend(page.items.iter().map(|r| r.seq));
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            let t = totals(&store, &filters, true, retention, end).unwrap();
+            assert_eq!(t.total, seqs.len() as u64, "{filters:?}");
+            let drawn: f64 = t
+                .over_time
+                .iter()
+                .flat_map(|l| &l.points)
+                .filter_map(|p| p.1)
+                .sum();
+            assert_eq!(drawn, seqs.len() as f64, "{filters:?}");
+            let named: i64 = t.most.unwrap().names.iter().map(|n| n.count).sum();
+            assert_eq!(named, seqs.len() as i64, "{filters:?}");
+            seqs
+        };
+        let cases = [
+            (
+                LogFilters {
+                    profile: some("kids"),
+                    ..none()
+                },
+                vec![14, 11, 4, 1],
+            ),
+            (
+                LogFilters {
+                    profile: some("kids,guests,kids"),
+                    ..none()
+                },
+                vec![15, 14, 12, 11, 5, 4, 2, 1],
+            ),
+            (
+                LogFilters {
+                    profile: some(""),
+                    ..none()
+                },
+                vec![15, 14, 13, 12, 11, 5, 4, 3, 2, 1],
+            ),
+            (
+                LogFilters {
+                    device: some("d2, d3"),
+                    ..none()
+                },
+                vec![13, 12, 3, 2],
+            ),
+            (
+                LogFilters {
+                    exclude_device: some("d1"),
+                    profile: some("kids,guests"),
+                    ..none()
+                },
+                vec![14, 12, 4, 2],
+            ),
+            (
+                LogFilters {
+                    profile: some("kids,guests"),
+                    device: some("d1,d3"),
+                    decision: some("block,refused"),
+                    ..none()
+                },
+                vec![15, 11, 5, 1],
+            ),
+            (
+                LogFilters {
+                    lookup_provider: some("lp-a,lp-b"),
+                    ..none()
+                },
+                vec![12, 11, 2, 1],
+            ),
+            (
+                LogFilters {
+                    lookup_provider: some("lp-a,lp-b"),
+                    lookup_timing: some("inline"),
+                    ..none()
+                },
+                vec![12, 11, 2, 1],
+            ),
+            (
+                LogFilters {
+                    lookup_provider: some("lp-a"),
+                    lookup_timing: some("none"),
+                    ..none()
+                },
+                vec![15, 14, 13, 12, 5, 4, 3, 2],
+            ),
+            // A record whose reason names no provider was checked by neither.
+            (
+                LogFilters {
+                    lookup_provider: some("lp-a,lp-b"),
+                    lookup_timing: some("none"),
+                    ..none()
+                },
+                vec![15, 14, 13, 5, 4, 3],
+            ),
+        ];
+        for (filters, expected) in cases {
+            assert_eq!(seqs(filters.clone()), expected, "{filters:?}");
+        }
+
+        let page = search(
+            &store,
+            &LogFilters {
+                lookup_provider: some("other,lp-b"),
+                ..none()
+            },
+            retention,
+            end,
+        )
+        .unwrap();
+        let shown: Vec<Vec<&str>> = page
+            .items
+            .iter()
+            .map(|r| r.provider_lookups.iter().map(|l| l.provider.as_str()).collect())
+            .collect();
+        assert_eq!(shown[..2], [vec!["other"], vec!["other", "lp-b"]]);
+    }
+
+    /// A closed hour is read by its device index, however many devices are named and whatever else
+    /// narrows them. The open hour has none yet, and is read by the others.
+    #[test]
+    fn several_devices_are_read_by_their_index() {
+        const LIST: &str = "SELECT e.* FROM events e {} ORDER BY e.ts DESC, e.edge_id DESC, e.boot DESC, e.seq DESC LIMIT 101";
+        const STEPS: &str = "SELECT e.decision, count(*), CAST(strftime('%s', substr(e.ts, 1, 19)) AS INTEGER) / 60 AS time_step
+             FROM events e {} GROUP BY e.decision, time_step";
+        const NAMES: &str = "SELECT qname AS k, bundle AS b, count(*) FROM events e {} GROUP BY k, b";
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let hour: Timestamp = "2026-11-13T10:00:00Z".parse().unwrap();
+        let end = hour + SignedDuration::from_hours(1);
+        let plan = |device: &str, [decision, bundle, edge]: [Option<&str>; 3], sql: &str| -> String {
+            let q = LogFilters {
+                device: Some(device.into()),
+                decision: decision.map(Into::into),
+                bundle: bundle.map(Into::into),
+                edge: edge.map(Into::into),
+                profile: Some("p1,p2".into()),
+                ..LogFilters::default()
+            };
+            let p = store.open(&hour, false).unwrap().unwrap();
+            let f = Filters::of(&q, std::time::Duration::from_secs(24 * 3600), end).unwrap();
+            let (mut clause, args) = f.clause(&p, &hour, None).unwrap();
+            if sql == NAMES {
+                clause.push_str(&blocked_only(&f, &p));
+            }
+            p.conn
+                .query_row(
+                    &format!("EXPLAIN QUERY PLAN {}", sql.replace("{}", &clause)),
+                    rusqlite::params_from_iter(args.iter()),
+                    |r| r.get(3),
+                )
+                .unwrap()
+        };
+        let p = store.open(&hour, true).unwrap().unwrap();
+        let open = plan("d1,d2", [None, Some("b1"), None], LIST);
+        assert!(open.contains("events_bundle (bundle=?)"), "{open}");
+        for column in crate::logs::partition::CLOSED_INDEXES {
+            p.conn
+                .execute_batch(&crate::logs::partition::closed_index(column))
+                .unwrap();
+        }
+        for device in ["d1", "d1,d2", "d1,d2,d3,d4,d5"] {
+            for others in [
+                [None, None, None],
+                [Some("allow"), None, None],
+                [Some("block,refused"), None, None],
+                [None, Some("b1"), None],
+                [None, None, Some("e1")],
+                [Some("block"), Some("b1"), Some("e1")],
+            ] {
+                for sql in [LIST, STEPS, NAMES] {
+                    let got = plan(device, others, sql);
+                    assert!(
+                        got.contains("events_device (device=?)"),
+                        "{device} {others:?}: {got}: {sql}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Core refuses a list with an empty or an overlong value, and one with more values than the limit.
+    #[test]
+    fn list_filters_refuse_bad_lists() {
+        let d = tempfile::tempdir().unwrap();
+        let store = LogStore::new(d.path());
+        let retention = std::time::Duration::from_secs(24 * 3600);
+        let list = |n: usize| (0..n).map(|i| format!("v{i}")).collect::<Vec<_>>().join(",");
+        let filters = |v: &str| {
+            let v = Some(v.to_string());
+            [
+                LogFilters {
+                    profile: v.clone(),
+                    ..LogFilters::default()
+                },
+                LogFilters {
+                    device: v.clone(),
+                    ..LogFilters::default()
+                },
+                LogFilters {
+                    lookup_provider: v,
+                    ..LogFilters::default()
+                },
+            ]
+        };
+        let ok = |q: &LogFilters| {
+            let now: Timestamp = "2026-11-13T10:00:00Z".parse().unwrap();
+            let read = search(&store, q, retention, now).is_ok();
+            assert_eq!(totals(&store, q, false, retention, now).is_ok(), read, "{q:?}");
+            read
+        };
+        for q in filters(&list(32)) {
+            assert!(ok(&q), "{q:?}");
+        }
+        for bad in [
+            "a,",
+            ",a",
+            "a,,b",
+            ",",
+            "a, ,b",
+            &list(33),
+            &format!("a,{}", "x".repeat(257)),
+        ] {
+            for q in filters(bad) {
+                assert!(!ok(&q), "{q:?}");
+            }
         }
     }
 

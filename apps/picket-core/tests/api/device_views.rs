@@ -179,6 +179,35 @@ async fn the_device_filters_take_the_controllers_id() {
     }
     let (_, v) = get(&c, &format!("/logs?device=c-roaming-1&edge={}", e2.id)).await;
     assert_eq!(names(&v), ["d.example"]);
+    // Several IDs: the records of any of these devices, each found as it is alone.
+    for (query, expected) in [
+        (
+            "device=c-roaming-1,c-other".to_string(),
+            vec!["b.example", "c.example", "d.example"],
+        ),
+        (
+            "device=c-roaming-1,c-roaming-2".to_string(),
+            vec!["b.example", "d.example"],
+        ),
+        (
+            format!("device=c-roaming-2,c-other&edge={}", e1.id),
+            vec!["b.example", "c.example"],
+        ),
+        (
+            "device=c-roaming-1,c-other&profile=kids".to_string(),
+            vec!["b.example", "d.example"],
+        ),
+        (
+            "profile=kids,adults&edge=all".to_string(),
+            vec!["a.example", "b.example", "c.example", "d.example"],
+        ),
+    ] {
+        let (st, v) = get(&c, &format!("/logs?{query}")).await;
+        assert_eq!(st, StatusCode::OK, "{query}: {v}");
+        assert_eq!(names(&v), expected, "{query}");
+        let (_, v) = get(&c, &format!("/logs/totals?{query}")).await;
+        assert_eq!(v["total"], expected.len(), "{query}: {v}");
+    }
     let (st, v) = get(&c, &format!("/logs?exclude_device=c-roaming-1&edge={}", e1.id)).await;
     assert_eq!(st, StatusCode::OK, "{v}");
     assert_eq!(names(&v), ["a.example", "c.example"]);
@@ -205,6 +234,8 @@ async fn the_device_filters_take_the_controllers_id() {
             "/logs/totals?device=c-roaming-1&exclude_device=c-roaming-1&edge={}",
             e1.id
         ),
+        "/logs?device=c-other,c-roaming-1&exclude_device=c-roaming-1".to_string(),
+        "/logs?exclude_device=c-other,c-roaming-1".to_string(),
         "/logs?exclude_device=nope".to_string(),
         "/logs/totals?exclude_device=nope".to_string(),
     ] {
@@ -213,7 +244,16 @@ async fn the_device_filters_take_the_controllers_id() {
     }
     let (_, v) = get(&c, "/logs?source_addr=192.168.1.141").await;
     assert_eq!(names(&v), ["a.example", "b.example"]);
-    for id in ["nope", ROAMING, "192.168.1.141"] {
+    let too_many = vec!["c-other"; 33].join(",");
+    for id in [
+        "nope",
+        ROAMING,
+        "192.168.1.141",
+        "c-other,nope",
+        "c-other,",
+        "%20",
+        &too_many,
+    ] {
         for path in [
             format!("/logs?device={id}"),
             format!("/logs/totals?device={id}"),

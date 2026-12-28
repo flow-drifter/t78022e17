@@ -3898,12 +3898,12 @@ export type EvidenceRecord = {
     proto: string;
     /**
      * Recorded background lookup spans for the `lookup_provider` filter on `GET logs`; omitted
-     * otherwise and when no background lookup trace exists for that provider on this record.
+     * otherwise and when this record has no background lookup trace for any provider the filter names.
      */
     provider_async_lookups?: Array<AsyncLookup>;
     /**
      * Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise
-     * and when the record has no lookup entry for that provider.
+     * and when the record has no lookup entry for any provider the filter names.
      */
     provider_lookups?: Array<LookupView>;
     qname: string;
@@ -6019,12 +6019,12 @@ export type LogDetail = {
     proto: string;
     /**
      * Recorded background lookup spans for the `lookup_provider` filter on `GET logs`; omitted
-     * otherwise and when no background lookup trace exists for that provider on this record.
+     * otherwise and when this record has no background lookup trace for any provider the filter names.
      */
     provider_async_lookups?: Array<AsyncLookup>;
     /**
      * Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise
-     * and when the record has no lookup entry for that provider.
+     * and when the record has no lookup entry for any provider the filter names.
      */
     provider_lookups?: Array<LookupView>;
     qname: string;
@@ -6191,12 +6191,12 @@ export type LogRecord = {
     proto: string;
     /**
      * Recorded background lookup spans for the `lookup_provider` filter on `GET logs`; omitted
-     * otherwise and when no background lookup trace exists for that provider on this record.
+     * otherwise and when this record has no background lookup trace for any provider the filter names.
      */
     provider_async_lookups?: Array<AsyncLookup>;
     /**
      * Recorded lookup results for the `lookup_provider` filter on `GET logs`; omitted otherwise
-     * and when the record has no lookup entry for that provider.
+     * and when the record has no lookup entry for any provider the filter names.
      */
     provider_lookups?: Array<LookupView>;
     qname: string;
@@ -18257,8 +18257,9 @@ export type SearchLogsData = {
          */
         decision?: string;
         /**
-         * The controller's ID of a client or UniFi device (400 when no edge's controller lists it
-         * now): the records that name its MAC. `source_addr` finds the rest by their address.
+         * Comma-separated controller's IDs of clients or UniFi devices, at most 32 (400 when no
+         * edge's controller lists one of them now): the records that name the MAC of any of them.
+         * `source_addr` finds the rest by their address.
          */
         device?: string;
         /**
@@ -18279,7 +18280,8 @@ export type SearchLogsData = {
          */
         limit?: number;
         /**
-         * Records decided by or checked against this lookup provider (inline or background trace).
+         * Comma-separated lookup provider ids, at most 32: the records decided by or checked against
+         * any of them (inline or background trace).
          */
         lookup_provider?: string;
         /**
@@ -18293,7 +18295,7 @@ export type SearchLogsData = {
          */
         match?: 'exact' | 'suffix' | 'substring';
         /**
-         * A profile id.
+         * Comma-separated profile ids, at most 32: the records of any of them.
          */
         profile?: string;
         /**
@@ -18311,8 +18313,8 @@ export type SearchLogsData = {
          */
         to?: string;
         /**
-         * The records a trial of this bundle counted (a would-block of it; with `profile=`, that
-         * profile's trial): the queries behind a trial's figures.
+         * The records a trial of this bundle counted (a would-block of it; with `profile=`, those
+         * profiles' trials): the queries behind a trial's figures.
          */
         would_block?: string;
     };
@@ -18354,8 +18356,9 @@ export type GetLogTotalsData = {
          */
         decision?: string;
         /**
-         * The controller's ID of a client or UniFi device (400 when no edge's controller lists it
-         * now): the records that name its MAC. `source_addr` finds the rest by their address.
+         * Comma-separated controller's IDs of clients or UniFi devices, at most 32 (400 when no
+         * edge's controller lists one of them now): the records that name the MAC of any of them.
+         * `source_addr` finds the rest by their address.
          */
         device?: string;
         /**
@@ -18372,7 +18375,8 @@ export type GetLogTotalsData = {
          */
         from?: string;
         /**
-         * Records decided by or checked against this lookup provider (inline or background trace).
+         * Comma-separated lookup provider ids, at most 32: the records decided by or checked against
+         * any of them (inline or background trace).
          */
         lookup_provider?: string;
         /**
@@ -18390,7 +18394,7 @@ export type GetLogTotalsData = {
          */
         most?: boolean;
         /**
-         * A profile id.
+         * Comma-separated profile ids, at most 32: the records of any of them.
          */
         profile?: string;
         /**
@@ -18408,8 +18412,8 @@ export type GetLogTotalsData = {
          */
         to?: string;
         /**
-         * The records a trial of this bundle counted (a would-block of it; with `profile=`, that
-         * profile's trial): the queries behind a trial's figures.
+         * The records a trial of this bundle counted (a would-block of it; with `profile=`, those
+         * profiles' trials): the queries behind a trial's figures.
          */
         would_block?: string;
     };

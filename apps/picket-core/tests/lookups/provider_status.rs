@@ -1329,6 +1329,47 @@ async fn lookup_timing_and_background_trace_filtering_in_logs_and_totals() {
     assert_eq!(bg_none_tot["total"], 5, "{bg_none_tot}");
     assert_eq!(bg_none_tot["traced"], 3, "{bg_none_tot}");
 
+    // Several providers: the records any of them checked, each with the background spans of those named.
+    let (st, both) = get(&c, "/logs?lookup_provider=prov_deleted,prov_inline").await;
+    assert_eq!(st, StatusCode::OK, "{both}");
+    assert_eq!(
+        names_of(&both),
+        ["mixed.example", "bg-only.example", "inline-only.example"].map(String::from)
+    );
+    for (query, total) in [
+        ("lookup_provider=prov_bg,prov_deleted", 3),
+        ("lookup_provider=prov_deleted,prov_inline", 3),
+        (
+            "lookup_provider=prov_deleted,prov_inline&lookup_timing=background",
+            1,
+        ),
+        ("lookup_provider=prov_deleted,prov_inline&lookup_timing=inline", 2),
+        ("lookup_provider=prov_deleted,prov_inline&lookup_timing=none", 5),
+        (
+            "lookup_provider=prov_bg,prov_deleted,prov_inline&lookup_timing=none",
+            4,
+        ),
+    ] {
+        let (st, page) = get(&c, &format!("/logs?{query}")).await;
+        assert_eq!(st, StatusCode::OK, "{query}: {page}");
+        assert_eq!(names_of(&page).len(), total, "{query}: {page}");
+        let (_, t) = get(&c, &format!("/logs/totals?{query}")).await;
+        assert_eq!(t["total"], total, "{query}: {t}");
+    }
+    let (_, two) = get(
+        &c,
+        "/logs?lookup_provider=prov_bg,prov_deleted&qname=bg-only.example",
+    )
+    .await;
+    let mut spans: Vec<&str> = two["items"][0]["provider_async_lookups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["provider"].as_str().unwrap())
+        .collect();
+    spans.sort_unstable();
+    assert_eq!(spans, ["prov_bg", "prov_deleted"]);
+
     // 3. Provider + inline returns 0 for prov_bg, and q3 + q1 for prov_inline.
     let (st, bg_inline) = get(&c, "/logs?lookup_provider=prov_bg&lookup_timing=inline").await;
     assert_eq!(st, StatusCode::OK, "{bg_inline}");
