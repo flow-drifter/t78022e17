@@ -2826,12 +2826,24 @@ function ProviderFilesTab({
         </Section>
       )}
 
-      <div className="record-tools">
-        <ListSearch
-          label="Search files"
-          value={search}
-          onChange={(e) => patchFiles({ search: e.target.value, cursorStack: [] })}
-        />
+      <div className="record-tools feed-record-tools">
+        <div className="row">
+          <ListSearch
+            label="Search files"
+            value={search}
+            onChange={(e) => patchFiles({ search: e.target.value, cursorStack: [] })}
+          />
+          {chosen.length > 0 && (
+            <button
+              type="button"
+              className="text-link"
+              aria-expanded={batchOpen}
+              onClick={() => patchFiles({ batchOpen: !batchOpen })}
+            >
+              {fmt(chosen.length)} selected <ChevronDown size={14} />
+            </button>
+          )}
+        </div>
         <Choice
           small
           label="Filter file status"
@@ -2861,16 +2873,6 @@ function ProviderFilesTab({
         >
           <ScanSearch size={15} /> {probeButtonLabel(probeFiles.isPending, probePoolCount)}
         </button>
-        {chosen.length > 0 && (
-          <button
-            type="button"
-            className="text-link"
-            aria-expanded={batchOpen}
-            onClick={() => patchFiles({ batchOpen: !batchOpen })}
-          >
-            {fmt(chosen.length)} selected <ChevronDown size={14} />
-          </button>
-        )}
         {batchOpen && chosen.length > 0 && (
           <ProviderFilesBatchPanel
             chosen={chosen}
