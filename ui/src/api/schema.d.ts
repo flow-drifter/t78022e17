@@ -1954,10 +1954,6 @@ export type ClientView = {
     groups?: Array<string>;
     hostname?: string | null;
     /**
-     * SHA-256 of the local thumbnail, when available.
-     */
-    icon?: string | null;
-    /**
      * The controller's `_id` of its record, which addresses its page; `None` when the controller
      * gave none. Everything else keys by MAC.
      */

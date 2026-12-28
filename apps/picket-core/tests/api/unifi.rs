@@ -4,6 +4,7 @@
 
 use crate::common;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use common::bundles::{get, put_entity};
@@ -2564,45 +2565,125 @@ async fn an_assignment_conflict_asks_the_edge_for_one_refresh() {
     .await;
 }
 
-/// A selector from a controller can choose local artwork, never a path or a server to fetch.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn thumbnails_use_local_content_and_ignore_supplied_urls() {
-    use sha2::{Digest, Sha256};
-    let (c, e, _) = setup(json!({})).await;
-    let dir = c.state.data_dir.join("unifi-icons");
-    std::fs::create_dir(&dir).unwrap();
-    // A one pixel PNG.
-    let png = hex::decode(concat!(
+/// A PNG of `side` pixels as its header says, which is all that core looks at.
+fn png(side: u8) -> Vec<u8> {
+    let mut png = hex::decode(concat!(
         "89504e470d0a1a0a0000000d4948445200000001000000010804000000b51c0c02",
         "0000000b4944415478da6364f80f00010501012718e3660000000049454e44ae426082"
     ))
     .unwrap();
-    let hash = hex::encode(Sha256::digest(&png));
-    let file = dir.join(format!("{hash}.png"));
-    std::fs::write(&file, &png).unwrap();
-    let chosen = "b".repeat(64);
-    let detected = "c".repeat(64);
-    let index = json!({
-        "custom/up-1": hash, "model/Lab": hash, "fingerprint/7": chosen, "fingerprint/9": detected
+    png[19] = side;
+    png
+}
+
+fn digest(png: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(png))
+}
+
+fn picture(key: &str, png: &[u8]) -> Value {
+    use base64::Engine as _;
+    let data = base64::engine::general_purpose::STANDARD.encode(png);
+    let version = json!({"file": format!("{key}.png"), "etag": "v1"});
+    json!({"model": key, "found": {"png": {"version": version, "data": data}}})
+}
+
+async fn post_pictures(c: &common::Core, edge: &FakeEdge, pictures: Value) {
+    post_pictures_of(edge, &generation(c, edge).await, pictures).await;
+}
+
+async fn post_pictures_of(edge: &FakeEdge, generation: &str, pictures: Value) {
+    let r = edge
+        .http
+        .post(edge.url(picket_api::edge_api::paths::UNIFI_PICTURES))
+        .body(json!({"generation": generation, "pictures": pictures}).to_string())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+}
+
+/// Sends a read of a console with a device of each of `models`, and returns what core asks for.
+async fn read_models(c: &common::Core, e: &FakeEdge, id: &str, network: &str, models: &[&str]) -> Vec<Value> {
+    let mut body = read(id, c.state.clock.now(), true, "Guest");
+    if !network.is_empty() {
+        body["version"] = json!(network);
+    }
+    let gateway = body["site"]["devices"][0].clone();
+    let devices = models.iter().enumerate().map(|(i, model)| {
+        let mut d = gateway.clone();
+        d["model"] = json!(model);
+        if i > 0 {
+            d["id"] = json!(format!("d-{i}x"));
+            d["mac"] = json!(format!("dd:00:00:00:01:{i:02x}"));
+            d["is_gateway"] = json!(false);
+        }
+        // What an edge says of an icon counts for nothing.
+        d["icon"] = json!("f".repeat(64));
+        d
     });
-    std::fs::write(dir.join("index.json"), index.to_string()).unwrap();
-    let mut body = read("images", c.state.clock.now(), true, "Guest");
-    let site = &mut body["site"];
-    let upload = "https://img.svc.ui.com/up-1.png";
-    site["clients"][0]["artwork"] = json!({"keys": ["custom/up-1", "fingerprint/7"], "custom_url": upload});
-    // An upload nobody imported yet: the next icon in order.
-    site["clients"][1]["artwork"] = json!({"keys": ["custom/up-2", "fingerprint/7", "fingerprint/9"]});
-    site["clients"][1]["icon"] = json!("https://example.test/guest");
-    site["devices"][0]["artwork"] = json!({"keys": ["model/Lab"]});
-    assert_eq!(post_read(&c, &e, &body).await.0, StatusCode::OK);
-    let clients = get(&c, "/unifi/clients").await.1;
-    assert_eq!(clients[0]["icon"], hash);
-    assert!(clients[0].get("artwork").is_none());
-    assert_eq!(clients[1]["icon"], chosen);
-    // Where the upload is, for the importer; Core itself requests nothing.
-    let listed: Value = serde_json::from_slice(&std::fs::read(dir.join("uploads.json")).unwrap()).unwrap();
-    assert_eq!(listed, json!({(e.id.clone()): {"custom/up-1": upload}}));
-    assert_eq!(get(&c, "/unifi/devices").await.1[0]["icon"], hash);
+    body["site"]["devices"] = devices.collect();
+    let (st, ack) = post_read(c, e, &body).await;
+    assert_eq!((st, &ack["stored"]), (StatusCode::OK, &json!(true)), "{ack}");
+    ack["pictures"].as_array().cloned().unwrap_or_default()
+}
+
+fn models(wanted: &[Value]) -> Vec<&str> {
+    wanted.iter().map(|w| w["model"].as_str().unwrap()).collect()
+}
+
+/// The icons of `e`'s devices, by model.
+async fn icons(c: &common::Core, e: &FakeEdge) -> BTreeMap<String, Value> {
+    let (_, v) = get(c, "/unifi/devices").await;
+    let of_edge = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| d["edge"] == e.id.as_str());
+    of_edge
+        .map(|d| (d["model"].as_str().unwrap().to_owned(), d["icon"].clone()))
+        .collect()
+}
+
+/// Core asks an edge for its devices' pictures, keeps only those, and shows them from its own copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_pictures_come_from_the_console_through_its_edge() {
+    let time = picket_core::clock::ManualTime::new();
+    let (c, e, other) = setup_at(json!({}), &time).await;
+    let dir = c.state.data_dir.join("unifi-icons");
+    let wanted = read_models(&c, &e, "r1", "10.6", &["A", "B", "C"]).await;
+    assert_eq!(models(&wanted), ["A", "B", "C"]);
+    assert!(wanted[0].get("held").is_none());
+
+    // Of another controller, not asked for, too large, no PNG; and from an edge that wasn't asked.
+    let (a, big) = (png(64), png(130));
+    connect(&c, &other, json!({"url": "https://other.example"})).await;
+    post_pictures(&c, &other, json!([picture("A", &png(1))])).await;
+    post_pictures_of(&e, "old", json!([picture("A", &png(1))])).await;
+    let sent = json!([
+        picture("A", &a),
+        picture("B", &big),
+        picture("C", b"<svg/>"),
+        picture("D", &a)
+    ]);
+    post_pictures(&c, &e, sent).await;
+    // Once each.
+    post_pictures(&c, &e, json!([picture("A", &png(2))])).await;
+    let files = || {
+        let names = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name());
+        names.map(|n| n.into_string().unwrap()).collect::<BTreeSet<_>>()
+    };
+    let hash = digest(&a);
+    let one = BTreeSet::from(["index.json".to_owned(), format!("{hash}.png")]);
+    assert_eq!(files(), one);
+
+    // The next read shows it, and a device that is new is asked for at once.
+    time.advance(Duration::from_secs(60));
+    let wanted = read_models(&c, &e, "r2", "10.6", &["A", "B", "C", "D"]).await;
+    assert_eq!(models(&wanted), ["D"]);
+    let shown = icons(&c, &e).await;
+    assert_eq!((&shown["A"], &shown["B"]), (&json!(hash), &Value::Null));
+
     let path = format!("/unifi/icons/{hash}");
     let image = || common::client().get(format!("{}/api/ui/v1{path}", c.base("http")));
     assert_eq!(image().send().await.unwrap().status(), StatusCode::UNAUTHORIZED);
@@ -2610,18 +2691,117 @@ async fn thumbnails_use_local_content_and_ignore_supplied_urls() {
     let r = image().header("cookie", c.cookie()).send().await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(r.headers()["content-type"], "image/png");
-    assert_eq!(r.bytes().await.unwrap(), png);
-    let mut oversized = png.clone();
-    oversized[19] = 130;
-    let digest = hex::encode(Sha256::digest(&oversized));
-    std::fs::write(dir.join(format!("{digest}.png")), oversized).unwrap();
+    assert_eq!(r.bytes().await.unwrap(), a);
+    std::fs::write(dir.join(format!("{}.png", digest(&big))), &big).unwrap();
+    let served = async |hash: &str| get(&c, &format!("/unifi/icons/{hash}")).await.0;
+    assert_eq!(served(&digest(&big)).await, StatusCode::NOT_FOUND);
+    std::fs::write(dir.join(format!("{hash}.png")), b"<svg/>").unwrap();
+    assert_eq!(served(&hash).await, StatusCode::NOT_FOUND);
+    assert_eq!(served("bad").await, StatusCode::NOT_FOUND);
+}
+
+/// Pictures that the edge never sends don't keep others from their turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_pictures_take_turns() {
+    let time = picket_core::clock::ManualTime::new();
+    let (c, e, _) = setup_at(json!({}), &time).await;
+    let names: Vec<String> = (0..22).map(|i| format!("M{i:02}")).collect();
+    let all: Vec<&str> = names.iter().map(String::as_str).collect();
+    let wanted = read_models(&c, &e, "r1", "10.6", &all).await;
+    assert_eq!(models(&wanted), all[..20]);
+    time.advance(Duration::from_secs(3600));
+    let wanted = read_models(&c, &e, "r2", "10.6", &all).await;
+    assert_eq!(models(&wanted)[..2], ["M20", "M21"]);
+}
+
+/// A known picture is checked daily, one the console hasn't got only under another Network version,
+/// and each console for itself. Pictures nothing names any more go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_pictures_are_checked_daily_and_dropped_when_unused() {
+    let time = picket_core::clock::ManualTime::new();
+    let (mut c, e, other) = setup_at(json!({}), &time).await;
+    connect(&c, &other, json!({"url": "https://other.example"})).await;
+    let hour = Duration::from_secs(3600);
+    assert_eq!(read_models(&c, &e, "r1", "10.6", &["A", "B", "C"]).await.len(), 3);
+    let none = |key: &str| json!({"model": key, "found": "none"});
+    let (a1, a2) = (png(1), png(2));
+    // C isn't answered: asked for again, but not at each read.
+    post_pictures(&c, &e, json!([picture("A", &a1), none("B")])).await;
+    time.advance(hour / 2);
+    assert!(read_models(&c, &e, "r2", "", &["A", "B", "C"]).await.is_empty());
+    time.advance(hour);
     assert_eq!(
-        get(&c, &format!("/unifi/icons/{digest}")).await.0,
-        StatusCode::NOT_FOUND
+        models(&read_models(&c, &e, "r3", "10.6", &["A", "B", "C"]).await),
+        ["C"]
     );
-    std::fs::write(&file, b"<svg/>").unwrap();
-    assert_eq!(get(&c, &path).await.0, StatusCode::NOT_FOUND);
-    assert_eq!(get(&c, "/unifi/icons/bad").await.0, StatusCode::NOT_FOUND);
+    post_pictures(&c, &e, json!([none("C")])).await;
+    // What one console hasn't got, another may have.
+    assert_eq!(read_models(&c, &other, "o1", "11.0", &["A", "B"]).await.len(), 2);
+    post_pictures(&c, &other, json!([none("A"), picture("B", &a1)])).await;
+    time.advance(hour);
+    read_models(&c, &other, "o2", "11.0", &["A", "B"]).await;
+    assert_eq!(icons(&c, &e).await["A"], digest(&a1));
+    assert_eq!(icons(&c, &other).await["A"], Value::Null);
+
+    time.advance(hour * 24);
+    c.session = common::new_session(&c.state);
+    let wanted = read_models(&c, &e, "r4", "10.6", &["A", "B", "C"]).await;
+    let held = json!([{"model": "A", "held": {"file": "A.png", "etag": "v1"}}]);
+    assert_eq!(json!(wanted), held);
+    // An answer that is no picture leaves the one there is, and core asks again later.
+    post_pictures(&c, &e, json!([picture("A", b"<html>")])).await;
+    time.advance(hour);
+    let wanted = read_models(&c, &e, "r4b", "10.6", &["A", "B", "C"]).await;
+    assert_eq!(json!(wanted), held);
+    post_pictures(&c, &e, json!([{"model": "A", "found": "unchanged"}])).await;
+    time.advance(hour * 2);
+    c.session = common::new_session(&c.state);
+    let wanted = read_models(&c, &e, "r5", "10.7", &["A", "B", "C"]).await;
+    assert_eq!(models(&wanted), ["B", "C"], "another Network version");
+    assert_eq!(icons(&c, &e).await["A"], digest(&a1));
+
+    // A changed picture takes the old one's place; the old one stays while something names it.
+    time.advance(hour * 24);
+    c.session = common::new_session(&c.state);
+    read_models(&c, &e, "r6", "10.7", &["A"]).await;
+    post_pictures(&c, &e, json!([picture("A", &a2)])).await;
+    time.advance(hour);
+    read_models(&c, &e, "r7", "10.7", &["A"]).await;
+    assert_eq!(icons(&c, &e).await["A"], digest(&a2));
+    let held = |png: &[u8]| {
+        c.state
+            .data_dir
+            .join(format!("unifi-icons/{}.png", digest(png)))
+            .exists()
+    };
+    common::logs::run_retention(&c).await;
+    assert!(held(&a1) && held(&a2), "the other console has the first");
+    read_models(&c, &other, "o3", "11.0", &["A"]).await;
+    let name = digest(&a1);
+    c.state
+        .db
+        .write(move |db| {
+            db.execute(
+                "INSERT INTO unifi_membership(generation, site_id, mac, at_ms, at, read_id, objects, icon, listed)
+                 VALUES ('old', 's1', 'dd:00:00:00:00:09', ?1, ?2, 'r1', '', ?3, 1)",
+                rusqlite::params![i64::MAX, "9999-01-01T00:00:00.000000Z", name],
+            )
+            .map_err(anyhow::Error::from)
+        })
+        .await
+        .unwrap();
+    common::logs::run_retention(&c).await;
+    assert!(held(&a1), "the history shows it");
+    c.state
+        .db
+        .write(|db| {
+            db.execute("DELETE FROM unifi_membership", [])
+                .map_err(anyhow::Error::from)
+        })
+        .await
+        .unwrap();
+    common::logs::run_retention(&c).await;
+    assert!(!held(&a1) && held(&a2));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

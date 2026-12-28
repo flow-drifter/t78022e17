@@ -158,7 +158,9 @@ UniFi's `Gateway IPs` group in sync on DHCP WAN IP or VLAN changes without polli
      fallbacks for bundled UniFi Network device icons (checking the exact requested size first,
      then falling back to `_96.png` / `_64.png`, and covering the `/network/<site>/undefined/...`
      fallback bug). Set `"console_csp": { "report_only": true }` to audit blocks in DevTools first,
-     or `"console_csp": { "enabled": false }` to disable.
+     or `"console_csp": { "enabled": false }` to disable. With this policy and the console's Internet
+     access blocked, UniFi's own pages show no real pictures of clients and an empty **Change Icon**
+     list, because UniFi loads both from `static.ui.com`.
    - **Local Console Status Badge (`console_badge`):** writes an add-only nginx snippet at
      `/data/unifi-core/config/http/shared-runnable-picket-ui.conf` (when nginx is compiled with
      `http_sub_module`) and a self-contained Shadow DOM script at

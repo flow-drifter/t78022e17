@@ -2,7 +2,6 @@
 //!
 //! - [`client`]: one bounded HTTPS connection with the API key, and how the controller is trusted.
 //! - [`api`]: the endpoints' paths, and the fields Picket reads of their replies.
-//! - [`icons`]: which icon a client or a UniFi device shows.
 //! - [`ledger`]: managed resource state ledger and alert-only orphan detection.
 //! - `testkit` (feature): one fake controller for every program's tests.
 //!
@@ -21,7 +20,6 @@
 
 pub mod api;
 pub mod client;
-pub mod icons;
 pub mod ledger;
 #[cfg(feature = "testkit")]
 pub mod testkit;

@@ -2555,6 +2555,122 @@ async fn a_refresh_waits_for_a_read_core_stores() {
     r.shutdown().await;
 }
 
+/// Core gets the pictures it asks for from the console, by the names in the console's own list of
+/// models, and nothing it didn't ask for. Whatever the console answers, the read itself is done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_edge_fetches_the_pictures_core_asks_for() {
+    use picket_api::unifi::{FoundPicture, PictureReport, PictureVersion, WantedPicture};
+    let core = MockCore::start().await;
+    let d = dirs();
+    let hash = "0123456789abcdef0123456789abcdef";
+    let id = "f1a5c0de-0000-4000-8000-000000000001";
+    let mut s1 = site("s1", "default", "admin");
+    s1.models = Some(vec![
+        json!({"model_name": "TEST-GW", "id": id, "default_image_id": hash, "topology_image_id": "x"}),
+        json!({"model_name": "U7", "id": "f1a5c0de-2", "default_image_id": hash}),
+        json!({"model_name": "PATH", "id": "../../../../api", "default_image_id": hash}),
+        json!({"model_name": "BARE", "id": "f1a5c0de-3"}),
+        json!({"model_name": "PAGE", "id": "f1a5c0de-4", "default_image_id": hash}),
+    ]);
+    let f = Fixture::start(vec![s1], Duration::ZERO).await;
+    let file = format!("{id}_default_{hash}_64.png");
+    f.with(|s| {
+        s.pictures.insert(file.clone(), b"\x89PNG".to_vec());
+        s.pictures
+            .insert(format!("f1a5c0de-4_default_{hash}_64.png"), b"<html>".to_vec());
+    });
+    let (r, env) = integrated(&core, &d, &f, tuning(&d)).await;
+    let edge = Arc::clone(&r.edge);
+    let mut n = 0;
+    // What the edge sends after a read whose answer asks for `keys`.
+    let mut fetched = async |keys: &[&str], held: Option<PictureVersion>| {
+        n += 1;
+        let before = core.with(|s| {
+            s.wanted_pictures = keys
+                .iter()
+                .map(|k| WantedPicture {
+                    model: (*k).to_owned(),
+                    held: held.clone(),
+                })
+                .collect();
+            s.pictures.len()
+        });
+        let refresh = format!("{n:016x}");
+        core.changed(&core.set_config(&doc(json!({
+            "secrets": {"id": env}, "unifi": {"controller": f.config()},
+            "controller_refresh": refresh, "controller_authority": grant("gen1"),
+        }))));
+        assert!(
+            wait_until(T, || edge.state.get().applied.controller_refresh.as_ref()
+                == Some(&refresh))
+            .await
+        );
+        (before, core.with(|s| s.wanted_pictures.is_empty()))
+    };
+    let sent = async |at: usize| {
+        assert!(wait_until(T, || core.with(|s| s.pictures.len() > at)).await);
+        core.with(|s| s.pictures[at].pictures.clone())
+    };
+    let report = |key: &str, found| PictureReport {
+        model: key.to_owned(),
+        found,
+    };
+    let none = |keys: &[&str]| {
+        keys.iter()
+            .map(|k| report(k, FoundPicture::None))
+            .collect::<Vec<_>>()
+    };
+
+    let (at, _) = fetched(&["TEST-GW", "PAGE", "U7", "PATH", "BARE", "GONE"], None).await;
+    let version = PictureVersion {
+        file: file.clone(),
+        etag: format!("\"{file}\""),
+    };
+    let png = FoundPicture::Png {
+        version: version.clone(),
+        data: "iVBORw==".into(),
+    };
+    let mut all = vec![report("TEST-GW", png.clone())];
+    all.extend(none(&["U7", "PATH", "BARE", "GONE"]));
+    assert_eq!(sent(at).await, all);
+    f.with(|s| {
+        let asked: Vec<_> = s.requests.iter().filter(|(_, p)| p.contains("uidb")).collect();
+        assert_eq!(
+            asked.len(),
+            3,
+            "a picture, a page and one that isn't there: {asked:?}"
+        );
+    });
+
+    // The one core has: only whether it changed. Under another name it is another picture.
+    let (at, _) = fetched(&["TEST-GW"], Some(version.clone())).await;
+    assert_eq!(sent(at).await, [report("TEST-GW", FoundPicture::Unchanged)]);
+    let old = PictureVersion {
+        file: "old.png".into(),
+        ..version.clone()
+    };
+    let (at, _) = fetched(&["TEST-GW"], Some(old)).await;
+    assert_eq!(sent(at).await, [report("TEST-GW", png)]);
+    f.with(|s| assert_eq!(s.picture_checks[3..], [Some(version.etag.clone()), None]));
+
+    // A console that fails or refuses says nothing of its pictures, and the read is done all the same.
+    f.with(|s| s.fail.insert("_64.png".into(), 401));
+    let (failed, answered) = fetched(&["TEST-GW", "U7"], None).await;
+    assert!(answered);
+    assert!(wait_until(T, || f.with(|s| s.picture_checks.len() == 6)).await);
+    // An older console has no list of models.
+    f.with(|s| s.sites[0].models = None);
+    // One that had a list before isn't ready now, and says nothing of the picture core has.
+    let lists = f.reads_of("/models");
+    fetched(&["TEST-GW"], Some(version)).await;
+    assert!(wait_until(T, || f.reads_of("/models") > lists).await);
+    let (at, _) = fetched(&["TEST-GW"], None).await;
+    assert_eq!(at, failed, "nothing was sent of the failures");
+    assert_eq!(sent(at).await, none(&["TEST-GW"]));
+    f.with(|s| assert_eq!(s.picture_checks.len(), 6, "the first refusal ended it"));
+    r.shutdown().await;
+}
+
 /// A withdrawal, or a replacement that comes with a new config, that `state.json` can't keep
 /// still takes the stored assignment away: a restart without core applies none, rather than the
 /// superseded one until its lease ends.

@@ -1210,7 +1210,7 @@ describe("Query inspector saved device thumbnail (#1388)", () => {
           {
             method: "GET",
             path: "/unifi/clients",
-            body: [{ edge: "e-home", id: "c1", mac: "aa:bb:cc:dd:ee:01", name: "Family tablet", icon: "4".repeat(64) }],
+            body: [{ edge: "e-home", id: "c1", mac: "aa:bb:cc:dd:ee:01", name: "Family tablet" }],
           },
         ]),
       );

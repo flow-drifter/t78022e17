@@ -51,6 +51,7 @@ pub mod dns_allow;
 pub mod dns_firewall;
 pub mod hints;
 pub mod nat;
+mod pictures;
 pub mod ports;
 pub mod read;
 pub mod topology;
@@ -469,6 +470,8 @@ pub struct Worker {
     unstarted: BTreeSet<String>,
     /// Startup interrupted-write recovery succeeded (or found nothing left from an earlier run).
     interrupted_recovered: bool,
+    /// The fetch of the pictures core asked for, one at a time and never waited for.
+    pictures: tokio::task::JoinSet<()>,
 }
 
 /// Wakes `heartbeat_now` once when dropped if any controller write result was persisted.
@@ -545,6 +548,7 @@ impl Worker {
             unsaved: BTreeMap::new(),
             unstarted: BTreeSet::new(),
             interrupted_recovered: false,
+            pictures: tokio::task::JoinSet::new(),
         }
     }
 
@@ -725,6 +729,7 @@ impl Worker {
         let Some(cfg) = cfg else {
             self.built = None;
             self.client = None;
+            self.pictures.abort_all();
             self.next_read = None;
             self.v6.clear_pending();
             self.redirect_reads.clear_pending();
@@ -751,6 +756,7 @@ impl Worker {
             return Ok(());
         }
         self.client = None;
+        self.pictures.abort_all();
         self.last = None;
         self.last_at = None;
         self.topology.clear();
@@ -2197,13 +2203,15 @@ impl Worker {
                 self.reconcile_live_nat_after_read(&cfg, &inv, nat_rules).await;
             }
         }
-        let (sent, stored) = match body {
+        let ack = match body {
             Ok(body) => self.post_inventory(&core, body).await,
             Err(e) => {
                 tracing::warn!("encoding the controller read: {}", crate::diag::cap(e));
-                (false, false)
+                None
             }
         };
+        let (sent, stored) = (ack.is_some(), ack.as_ref().is_some_and(|a| a.stored));
+        self.fetch_pictures(&client, &core, &inv, ack);
         if inv.error.is_none() {
             let refused = self.refused.clone();
             self.set_condition(refused.as_ref());
@@ -2244,13 +2252,53 @@ impl Worker {
         }
     }
 
-    /// Sends a read to core: whether core took it, and whether it replaced the snapshot with it.
-    async fn post_inventory(&mut self, core: &crate::core_client::CoreClient, body: Bytes) -> (bool, bool) {
+    /// Fetches the pictures core would like, on a connection of their own, unless it still does so.
+    /// Core asks again for those it isn't sent.
+    fn fetch_pictures(
+        &mut self,
+        client: &ControllerClient,
+        core: &Arc<crate::core_client::CoreClient>,
+        inv: &Inventory,
+        ack: Option<picket_api::unifi::InventoryAck>,
+    ) {
+        let (Some(site), Some(wanted)) = (&inv.site, ack.map(|a| a.pictures)) else {
+            return;
+        };
+        while self.pictures.try_join_next().is_some() {}
+        if wanted.is_empty() || !self.pictures.is_empty() {
+            return;
+        }
+        let (client, core, site) = (client.separate(), Arc::clone(core), site.name.clone());
+        let generation = inv.generation.clone();
+        self.pictures.spawn(async move {
+            let found = pictures::fetch(&client, generation, &site, wanted).await;
+            if found.pictures.is_empty() {
+                return;
+            }
+            let sent = match serde_json::to_vec(&found)
+                .map_err(Into::into)
+                .and_then(|b| gzip(&b))
+            {
+                Ok(body) => core.post_unifi_pictures(body).await.map_err(crate::diag::cap),
+                Err(e) => Err(crate::diag::cap(e)),
+            };
+            if let Err(e) = sent {
+                tracing::debug!("sending the pictures of UniFi devices: {e}");
+            }
+        });
+    }
+
+    /// Sends a read to core: its acknowledgement, once it took the read.
+    async fn post_inventory(
+        &mut self,
+        core: &crate::core_client::CoreClient,
+        body: Bytes,
+    ) -> Option<picket_api::unifi::InventoryAck> {
         match core.post_unifi_inventory(body).await {
             Ok(ack) => {
                 self.clock_refused = false;
                 self.refused = None;
-                (true, ack.stored)
+                Some(ack)
             }
             Err(e @ ClientError::Rejected { .. }) => {
                 tracing::warn!("sending the controller read: {e}; reading again later");
@@ -2261,7 +2309,7 @@ impl Worker {
                     e => e.to_string(),
                 };
                 self.refused = Some(ControllerError::new(CORE_REFUSED, why));
-                (false, false)
+                None
             }
             // Said once, not on every retry: nothing else on the edge names the cause.
             Err(e @ ClientError::CoreClock) if !self.clock_refused => {
@@ -2269,11 +2317,11 @@ impl Worker {
                 tracing::warn!(
                     "core refused the controller read; it can't renew the UniFi assignment, and DNS is refused once that expires: {e}"
                 );
-                (false, false)
+                None
             }
             Err(e) => {
                 tracing::debug!("sending the controller read: {e}");
-                (false, false)
+                None
             }
         }
     }

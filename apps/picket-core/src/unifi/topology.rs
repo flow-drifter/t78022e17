@@ -84,7 +84,7 @@ pub async fn ingest(
     body: Body,
 ) -> Response {
     let take = take_topology(state.clone(), peer.clone(), headers, body);
-    super::ingest::one_upload(&state, &peer, take).await
+    super::ingest::one_upload(&state, "unifi", &peer, take).await
 }
 
 async fn take_topology(state: SharedState, peer: EdgePeer, headers: HeaderMap, body: Body) -> Response {
@@ -1069,7 +1069,7 @@ pub fn store_membership(
             .filter(|n| !n.is_empty())
             .or_else(|| cl.hostname.as_deref().filter(|n| !n.is_empty()))
             .map(str::to_owned);
-        now.insert(cl.mac.clone(), (g.join(" "), cl.icon.clone(), name, true));
+        now.insert(cl.mac.clone(), (g.join(" "), None, name, true));
     }
     let mut tags: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for t in &site.tags {

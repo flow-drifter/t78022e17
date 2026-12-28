@@ -35,6 +35,14 @@ pub fn group_path(site: &str, id: Option<&str>) -> String {
 pub fn tags_path(site: &str, id: Option<&str>) -> String {
     v2(site, "device-tags", id)
 }
+/// The models of the site's adopted devices, with the ids of their pictures.
+pub fn models_path(site: &str) -> String {
+    v2(site, "models", None)
+}
+/// A picture of a device model, as the console's own page shows it.
+pub fn model_picture_path(file: &str) -> String {
+    format!("/app-assets/network/react/images/uidb/{file}")
+}
 /// Deletes a device tag by id (Network 11.1.61 serves `DELETE` without the site segment;
 /// `DELETE /v2/api/site/<site>/device-tags/<id>` returns 405).
 pub fn delete_tag_path(id: &str) -> String {
@@ -210,16 +218,19 @@ pub struct WNetwork {
     pub wan_sla: Option<String>,
 }
 
+/// A device model, from [`models_path`].
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct WModel {
+    pub model_name: String,
+    pub id: String,
+    pub default_image_id: Option<String>,
+}
+
 /// A client, from `stat/sta` (active) or `rest/user` (known).
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct WClient {
-    // What its icon is chosen by ([`crate::icons`]). These have changed type across controller
-    // releases, and a malformed one must never invalidate a membership read.
-    pub ai_icon: serde_json::Value,
-    pub icon_filename: serde_json::Value,
-    pub dev_id_override: serde_json::Value,
-    pub dev_id: serde_json::Value,
     #[serde(rename = "_id")]
     pub id: Option<String>,
     pub mac: String,

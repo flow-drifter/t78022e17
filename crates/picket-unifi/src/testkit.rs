@@ -64,6 +64,8 @@ pub struct Site {
     /// a read gets those within its `start` and `end`. `None`: none (404). The reply format is
     /// synthetic: no raw controller reply was kept.
     pub timeline: Option<Vec<Value>>,
+    /// `None`: no v2 `models` (404).
+    pub models: Option<Vec<Value>>,
     /// `None`: no v2 `nat` (404).
     pub nat: Option<Vec<Value>>,
     pub firewall_groups: Vec<Value>,
@@ -139,6 +141,10 @@ pub fn standard_dpi_applications() -> Vec<Value> {
 #[derive(Debug, Default)]
 pub struct State {
     pub sites: Vec<Site>,
+    /// The device pictures, by file name; the `ETag` is the name in quotes.
+    pub pictures: BTreeMap<String, Vec<u8>>,
+    /// Every `If-None-Match` that came with a request for a picture.
+    pub picture_checks: Vec<Option<String>>,
     /// Path suffix → status answered instead.
     pub fail: BTreeMap<String, u16>,
     /// Every request: method and path.
@@ -825,6 +831,33 @@ impl State {
     }
 
     /// What a fault, or an endpoint of no site, answers.
+    fn picture(
+        &mut self,
+        method: &Method,
+        path: &str,
+        authorised: bool,
+        file: &str,
+        known: Option<&http::HeaderValue>,
+    ) -> Response<Full<Bytes>> {
+        self.picture_checks
+            .push(known.map(|k| k.to_str().unwrap().to_owned()));
+        let etag = format!("\"{file}\"");
+        let (status, png) = match (
+            self.before_sites(method, path, authorised),
+            self.pictures.get(file),
+        ) {
+            (Some((status, _)), _) => (status, Vec::new()),
+            (None, None) => (404, Vec::new()),
+            (None, Some(_)) if known.is_some_and(|k| k == etag.as_str()) => (304, Vec::new()),
+            (None, Some(png)) => (200, png.clone()),
+        };
+        Response::builder()
+            .status(status)
+            .header("etag", etag)
+            .body(Full::new(Bytes::from(png)))
+            .unwrap()
+    }
+
     fn before_sites(&mut self, method: &Method, path: &str, authorised: bool) -> Option<Answer> {
         if !authorised {
             self.unauthorised += 1;
@@ -1061,6 +1094,7 @@ impl State {
             (_, "wan-slas", _) => site.sla(method, id, &new_id, &body),
             ("POST", "system-log", Some("all")) => site.events(&body),
             ("GET", "ports", Some("history/timeline")) => site.timeline(query),
+            ("GET", "models", None) => site.models.as_ref().map_or_else(|| status(404), |m| ok(json!(m))),
             ("GET", "device-tags", None) => site.tags.as_ref().map_or_else(|| status(404), |t| ok(json!(t))),
             ("POST", "device-tags", None) => match &mut site.tags {
                 Some(t) if body["member_device_macs"] == json!([]) => {
@@ -1228,6 +1262,7 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Option<Response<Fu
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let authorised = api_key.as_deref() == Some(KEY);
+    let known = req.headers().get("if-none-match").cloned();
     let body = req.into_body().collect().await.ok()?.to_bytes();
     let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
     let mut lost = false;
@@ -1236,6 +1271,9 @@ async fn handle(req: Request<Incoming>, st: &Mutex<State>) -> Option<Response<Fu
         let mut s = st.lock().unwrap();
         s.api_keys.push(api_key);
         s.log(&method, &path, &query);
+        if let Some(file) = path.strip_prefix(&crate::api::model_picture_path("")) {
+            return Some(s.picture(&method, &path, authorised, file, known.as_ref()));
+        }
         if method != Method::GET && s.lose_write_reply {
             s.lose_write_reply = false;
             lost = true;

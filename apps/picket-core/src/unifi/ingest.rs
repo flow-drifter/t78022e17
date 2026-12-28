@@ -81,13 +81,15 @@ pub(super) fn clock_unsynced(what: &str) -> Response {
 /// Runs `upload`, which reads and stores one of `peer`'s UniFi uploads, once the one before it has
 /// ended (`503` `busy` when that takes too long). It then runs to its end even when the edge hangs
 /// up: what it has read stays in memory until it is stored, so only then may the next one start.
+/// Uploads of another `kind` have a turn of their own.
 pub(super) async fn one_upload(
     state: &SharedState,
+    kind: &str,
     peer: &EdgePeer,
     upload: impl Future<Output = Response> + Send + 'static,
 ) -> Response {
     // An edge's log batches have a turn of their own: a backlog of them never delays a read.
-    let Ok(turn) = state.logs.admit(&format!("unifi/{}", peer.edge_id)).await else {
+    let Ok(turn) = state.logs.admit(&format!("{kind}/{}", peer.edge_id)).await else {
         return retry(error(
             StatusCode::SERVICE_UNAVAILABLE,
             "busy",
@@ -218,12 +220,12 @@ pub async fn inventory(
     body: Body,
 ) -> Response {
     let take = take_inventory(state.clone(), peer.clone(), headers, body);
-    one_upload(&state, &peer, take).await
+    one_upload(&state, "unifi", &peer, take).await
 }
 
 async fn take_inventory(state: SharedState, peer: EdgePeer, headers: HeaderMap, body: Body) -> Response {
-    let dir = state.data_dir.join("unifi-icons");
-    let (inv, uploads) = match decode_upload(
+    let (dir, edge) = (super::pictures::dir(&state), peer.edge_id.clone());
+    let (inv, needs) = match decode_upload(
         &state,
         &peer,
         &headers,
@@ -236,8 +238,8 @@ async fn take_inventory(state: SharedState, peer: EdgePeer, headers: HeaderMap, 
         move |mut inv: Inventory| {
             inv.check()
                 .map_err(|e| (StatusCode::UNPROCESSABLE_ENTITY, "invalid", e))?;
-            let uploads = super::icons::resolve(&dir, &mut inv);
-            Ok((inv, uploads))
+            let needs = super::pictures::resolve(&dir, &edge, &mut inv);
+            Ok((inv, needs))
         },
     )
     .await
@@ -271,19 +273,21 @@ async fn take_inventory(state: SharedState, peer: EdgePeer, headers: HeaderMap, 
         .as_ref()
         .is_some_and(|e| e.code == picket_api::unifi::MULTI_SITE);
     match store(&state, &peer.edge_id, &peer.fingerprint, inv, now, synced).await {
-        Ok(Some(ack)) => {
+        Ok(Some(mut ack)) => {
             state.unifi.note_clock_refusal(&peer.edge_id, false);
             // One that isn't stored may still have proven the console.
             if complete || is_multi_site {
                 state.edges.publisher.trigger(Some(&peer.edge_id));
             }
             if ack.stored {
-                let (dir, edge) = (state.data_dir.join("unifi-icons"), peer.edge_id.clone());
-                let listed =
-                    tokio::task::spawn_blocking(move || super::icons::list_uploads(&dir, &edge, &uploads))
-                        .await;
-                if let Ok(Err(e)) = listed {
-                    tracing::warn!(error = %e, "the uploaded UniFi icons weren't listed for the importer");
+                let (dir, edge) = (super::pictures::dir(&state), peer.edge_id.clone());
+                let pictures = std::sync::Arc::clone(&state.unifi.pictures);
+                match tokio::task::spawn_blocking(move || pictures.wanted(&dir, &edge, &needs, now)).await {
+                    Ok(Ok(wanted)) => ack.pictures = wanted,
+                    Ok(Err(e)) => {
+                        tracing::info!(error = %format!("{e:#}"), "asking for no pictures of UniFi devices");
+                    }
+                    Err(_) => {}
                 }
             }
             (StatusCode::OK, Json(ack)).into_response()
@@ -339,6 +343,7 @@ async fn store(
             let mut ack = InventoryAck {
                 read_id: inv.read_id.clone(),
                 stored: false,
+                pictures: Vec::new(),
             };
             // The controller as this transaction sees it: one replaced since the read was made
             // never takes it.

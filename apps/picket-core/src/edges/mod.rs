@@ -220,6 +220,9 @@ pub async fn start(state: &crate::state::SharedState) -> anyhow::Result<()> {
     state
         .retention
         .register(Arc::new(releases::ReleaseRetention::of(state)));
+    state
+        .retention
+        .register(Arc::new(crate::unifi::pictures::Cleanup::of(state)));
     Ok(())
 }
 
