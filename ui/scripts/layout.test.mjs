@@ -2366,8 +2366,12 @@ test("live Overview aligns card edges and spaces header links, including at tabl
   fixtures.logTotals.most.devices = fixtures.seenDevices.map(({ id, key, queries }) => ({ id, key, count: queries }));
   fixtures.logTotals.most.profiles = [{ key: "work", count: 38 }];
   await installLiveCoreStub(page, { startSignedIn: true, fixtures });
+  const retained = relativeIso(-600);
   await page.route("**/api/ui/v1/devices?*", (route) => route.fulfill({
-    json: { items: fixtures.seenDevices.slice(0, 1), total: fixtures.seenDevices.length, complete: true, range: { clipped: true } },
+    json: {
+      items: fixtures.seenDevices.slice(0, 1), total: fixtures.seenDevices.length, complete: true,
+      range: { clipped: true, from: retained, retained_from: retained, to: relativeIso(0), complete: true },
+    },
   }));
   await page.goto(liveURL + "/overview");
   await page.getByRole("link", { name: "View in Queries" }).waitFor();
@@ -2375,7 +2379,10 @@ test("live Overview aligns card edges and spaces header links, including at tabl
   const cards = page.locator(".activity-cards .dash-card");
   await cards.first().getByRole("link", { name: /Engineering Architecture/ }).waitFor();
   await cards.last().locator(".profile").waitFor();
-  await page.locator(".activity-cards").getByText("Showing retained range").waitFor();
+  const periods = cards.locator(".section-title time");
+  await periods.nth(1).waitFor();
+  assert.deepEqual(await periods.evaluateAll((els) => els.map((el) => el.dateTime)), [retained, retained]);
+  assert.equal(await page.locator(".activity-cards").getByText(/Showing retained range|Rankings use retained/).count(), 0);
   assert.equal(await cards.first().locator(".linkrow").count(), 1);
   for (const width of [1920, 768, 399, 320]) {
     await page.setViewportSize({ width, height: 820 });
@@ -2398,6 +2405,10 @@ test("live Overview aligns card edges and spaces header links, including at tabl
   for (const path of ["/clients", "/profiles"]) {
     await page.goto(liveURL + path);
     await page.locator("tbody .row-link").first().waitFor();
+    if (path === "/clients") {
+      await page.locator(".live-pager").getByText(/active since /).waitFor();
+      assert.equal(await page.getByText("Showing retained range").count(), 0);
+    }
     assert.deepEqual(await layoutBoundsViolations(page, { checkTableHorizontalFit: true }), [], path);
     assert.equal(await page.locator("table.grid th, table.grid th button").evaluateAll((items) =>
       items.some((el) => el.clientWidth && el.scrollWidth > el.clientWidth + 1)), false);
