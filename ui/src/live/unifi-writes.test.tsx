@@ -590,6 +590,10 @@ describe("live UniFi rename, left-behind cleanup, write lifecycle and #738 fixes
     ]);
 
     const first = renderLive("/clients/e1%7Cc1/settings");
+    const help = await screen.findByRole("button", { name: "Help for Additional named DoH / DoT profiles" });
+    fireEvent.click(help);
+    expect(await screen.findByText(/DoH URL or DoT server name.*default profile stays the same/)).toBeInTheDocument();
+    fireEvent.click(help);
     await selectChoiceOption(document.body, /Default profile/i, "Kids");
     fireEvent.click(screen.getByRole("button", { name: "Queue UniFi change" }));
 

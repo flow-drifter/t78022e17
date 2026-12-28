@@ -19,7 +19,7 @@ import {
   type ClassifiedUnifiWrite,
 } from "@/features/unifi/writes";
 import { escapeControl } from "@/lib/text";
-import { Action, Choice, FactList, InlineEdit, Note, Section, SettingInput, State } from "../../console/primitives";
+import { Action, Choice, FactList, InlineEdit, Note, Section, SettingInput, SettingLabel, State } from "../../console/primitives";
 import { relativeTime } from "../../console/time";
 import { sameStringList } from "./helpers";
 import { useLiveSession } from "./provider";
@@ -950,7 +950,10 @@ function ProfileAllowedChoice({
   );
   return (
     <div className="field">
-      <span>{label}</span>
+      <SettingLabel
+        label={label}
+        help="Allow this device to use the selected profiles by naming one in the DoH URL or DoT server name. The default profile stays the same."
+      />
       <Choice
         multiple
         label={label}

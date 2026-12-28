@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
 import type { UseQueryResult } from "@tanstack/react-query";
 import { Dialog } from "@base-ui/react/dialog";
 import {
@@ -113,6 +113,7 @@ import {
   Section,
   SavingFields,
   SettingInput,
+  SettingLabel,
   State,
   Toggle,
   type Dependency,
@@ -1740,6 +1741,7 @@ function EdgeSettingsForm({
   );
   const initName = effective.name || "";
   const initKey = effective.key || "";
+  const fingerprintId = useId();
   const initOverrides = useMemo(() => extractStoredOverrides(loadedStored), [loadedStored]);
 
   const [draft, setDraft] = useState<EdgeDraft | null>(null);
@@ -2142,11 +2144,20 @@ function EdgeSettingsForm({
           <SettingInput aria-label="Gateway name" value={name} onChange={(e) => patchIdentity({ name: e.target.value })} />
           {fieldErrors.name && <span className="field-error">{fieldErrors.name}</span>}
         </label>
-        <label className="field">
-          Key fingerprint
-          <SettingInput aria-label="Key fingerprint" value={key} onChange={(e) => patchIdentity({ key: e.target.value })} />
+        <div className="field">
+          <SettingLabel
+            label="Key fingerprint"
+            htmlFor={fingerprintId}
+            help="Change this only when the gateway gets a new key. Verify the fingerprint on the gateway with /data/picket/bin/current/picket-edge key. Once you confirm, Core disconnects the old session and rejects the old key."
+          />
+          <SettingInput
+            id={fingerprintId}
+            aria-label="Key fingerprint"
+            value={key}
+            onChange={(e) => patchIdentity({ key: e.target.value })}
+          />
           {fieldErrors.key && <span className="field-error">{fieldErrors.key}</span>}
-        </label>
+        </div>
         {EDGE_SETTING_GROUPS.map((group) => {
           const groupHasError = group.settings.some((s) => Boolean(fieldErrors[s.path]));
           const isOpen = Boolean(openGroups[group.title]) || groupHasError;
