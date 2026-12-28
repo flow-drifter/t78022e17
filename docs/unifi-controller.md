@@ -17,6 +17,21 @@ Changing a profile itself affects every edge using it. Changing a binding
 affects only its edge. Changing a membership in UniFi affects every consumer
 of that object, including other applications.
 
+## Supported versions
+
+UniFi OS 6.0.19 and UniFi Network 11.1.65, or later (`packaging/firmware.json`). Picket works with older ones as
+far as it can and warns: Core raises `edge_firmware_unsupported` or `unifi_version_unsupported`, and
+`picket-edge-update install` prints a warning about UniFi OS.
+
+- **The Network application is updated apart from UniFi OS.** A factory reset brings back the version the
+  gateway came with, 10.6.109 with UniFi OS 6.0.19.
+- **Updating Network 10 to 11 with Picket running is fine.** It takes about five minutes, and DNS goes on. UniFi gives
+  its objects new ids then, and Picket keeps the old ones ([0350](decisions/0350-unifi-ids-that-change.md)).
+- **Behind `picket-unifi-guard`** the console can't reach Ubiquiti's update server, so it offers no update. Download
+  the packages from Ubiquiti on another machine, copy them to the gateway and install them there with
+  `apt-get install ./<package>.deb`. For Network 11.1.65 on UniFi OS 6.0.19 these were `unifi-native` and
+  `unifi-matter-controller`, which it needs.
+
 ## First connection
 
 1. Give the edge a route to the console HTTPS address and a way to resolve its
