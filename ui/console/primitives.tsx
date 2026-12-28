@@ -1342,6 +1342,7 @@ export function PanelAction({
   children,
   apply,
   compact,
+  primary = false,
   launcher,
   submitDisabled,
   icon,
@@ -1349,7 +1350,7 @@ export function PanelAction({
   onOpenChange,
   unsaved = false,
   suspended = false,
-}: ActionProps & { launcher?: PanelLauncher; compact?: boolean; onOpen?: () => void; unsaved?: boolean; suspended?: boolean }) {
+}: ActionProps & { launcher?: PanelLauncher; compact?: boolean; primary?: boolean; onOpen?: () => void; unsaved?: boolean; suspended?: boolean }) {
   const active = useShellOverlay();
   const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -1387,6 +1388,7 @@ export function PanelAction({
   }
 
   const visible = active && open && !suspended;
+  const buttonClass = primary ? "action primary" : "action secondary";
 
   return (
     <Dialog.Root
@@ -1404,7 +1406,7 @@ export function PanelAction({
           <Dialog.Trigger
             disabled={suspended}
             data-unsaved={(active && suspended && unsaved) || undefined}
-            className={compact ? "text-link" : "action secondary"}
+            className={compact ? "text-link" : buttonClass}
           >
             {icon}
             {label}

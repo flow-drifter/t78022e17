@@ -56,6 +56,7 @@ import { generateEntityId } from "@/lib/ids";
 import { BARE_IPS, CHECK_TRIGGER, DOMAINS_AS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
+  Action,
   ActionHint,
   Choice,
   FactList,
@@ -1692,14 +1693,12 @@ function FilePreviewFacts({
   return <FactList rows={rows} />;
 }
 
-function ProviderFilesBatchPanel({
+function ProviderFileActions({
   chosen,
   missingFiles,
   feeds,
   bundles,
   formatOptions,
-  action,
-  onAction,
   manualFormats,
   onManualFormatChange,
   formatChoices,
@@ -1708,23 +1707,19 @@ function ProviderFilesBatchPanel({
   onTargetBundleChange,
   error,
   busy,
-  writesBlocked = false,
+  writesBlocked,
+  settingsDirty,
   onRemoveFile,
   onRemoveMissing,
   onClear,
-  onBack,
   onApply,
+  onRun,
 }: Readonly<{
   chosen: readonly ProviderFile[];
   missingFiles: ReadonlySet<string>;
   feeds: readonly FeedDef[];
   bundles: readonly BundleDef[];
   formatOptions: readonly { value: string; label: string }[];
-  /** The action whose options are open. */
-  action: FileBatchAction | null;
-  /** Opens an action that has options, or runs one that has none. */
-  onAction: (next: FileBatchAction) => void;
-  onBack: () => void;
   manualFormats: ReadonlyMap<string, FeedFormat>;
   onManualFormatChange: (file: string, fmt: FeedFormat) => void;
   formatChoices: BatchFormatOptions;
@@ -1733,11 +1728,15 @@ function ProviderFilesBatchPanel({
   onTargetBundleChange: (id: string) => void;
   error: string;
   busy: boolean;
-  writesBlocked?: boolean;
+  writesBlocked: boolean;
+  settingsDirty: boolean;
   onRemoveFile: (file: string) => void;
   onRemoveMissing: () => void;
   onClear: () => void;
-  onApply: () => void;
+  /** Fails with what to say about it. */
+  onApply: (action: FileBatchAction) => Promise<void>;
+  /** For an action without a panel or dialog, which has nowhere of its own to show an error. */
+  onRun: (action: FileBatchAction) => void;
 }>) {
   const removable = chosen.filter((f) => Boolean(f.feed));
   const missingChosen = chosen.filter((f) => missingFiles.has(f.file));
@@ -1745,7 +1744,7 @@ function ProviderFilesBatchPanel({
   const offersFormat = chosen.filter(
     (f) => !f.feed && !missingFiles.has(f.file) && (!fileAutoFormat(f) || f.detect_candidates.length > 1),
   );
-  const unresolved = action === "add" && offersFormat.some((f) => !addedFormat(f, manualFormats));
+  const unresolved = offersFormat.some((f) => !addedFormat(f, manualFormats));
 
   const resolvedFormatFor = (f: ProviderFile): FeedFormat | null => {
     if (f.feed) return feeds.find((item) => item.id === f.feed)?.format ?? null;
@@ -1761,8 +1760,7 @@ function ProviderFilesBatchPanel({
   );
 
   const allFeeds = removable.length === chosen.length;
-  const incomplete = action === "add" && (unresolved || (allFeeds && !validBundle));
-  const added = action === "add" ? chosen.filter((f) => !f.feed && !missingFiles.has(f.file)) : [];
+  const added = chosen.filter((f) => !f.feed && !missingFiles.has(f.file));
   const offers = (option: keyof BatchFormatOptions) =>
     added.some((f) => {
       const format = resolvedFormatFor(f);
@@ -1770,181 +1768,186 @@ function ProviderFilesBatchPanel({
     });
 
   const blocked = writesBlocked || busy;
-  // Core refuses to add or ignore a file it no longer lists.
-  const needsListing = (next: FileBatchAction) => next === "add" || next === "ignore";
-  const count = `${fmt(chosen.length)} selected`;
+  const feedsWord = chosen.length === 1 ? "feed" : "feeds";
+  const missing = missingChosen.length > 0 && (
+    <Note
+      severity="warning"
+      title="Selected files no longer in listing"
+      action={
+        <button type="button" className="text-link" onClick={onRemoveMissing}>
+          Remove unavailable ({fmt(missingChosen.length)})
+        </button>
+      }
+    >
+      <p>
+        {fmt(missingChosen.length)} selected {missingChosen.length === 1 ? "file is" : "files are"} no longer in this
+        provider&apos;s listing. Remove {missingChosen.length === 1 ? "it" : "them"} from your selection to go on with
+        the others.
+      </p>
+    </Note>
+  );
 
-  let submitLabel = allFeeds ? "Add to bundle" : `Add ${fmt(chosen.length)} ${chosen.length === 1 ? "feed" : "feeds"}`;
-  if (action === "remove") submitLabel = `Remove ${fmt(chosen.length)} ${chosen.length === 1 ? "feed" : "feeds"}`;
-  if (busy) submitLabel = "Applying…";
+  function renderAdd() {
+    const label = batchActionLabel("add", chosen);
+    return (
+      <PanelAction
+        key="add"
+        primary
+        label={label}
+        title={allFeeds ? label : `Add ${fmt(chosen.length)} ${feedsWord}`}
+        submit={allFeeds ? label : `Add ${fmt(chosen.length)} ${feedsWord}`}
+        submitDisabled={blocked || unresolved || missingChosen.length > 0 || (allFeeds && !validBundle)}
+        apply={() => onApply("add")}
+      >
+        {missing}
+        <ul className="chosen-files" aria-label="Files to add">
+          {chosen.map((f) => (
+            <li key={f.file}>
+              <span>
+                <code>{escapeControl(f.file)}</code>
+                {missingFiles.has(f.file) && (
+                  <>
+                    {" "}
+                    <State tone="amber">Not in listing</State>
+                  </>
+                )}
+              </span>
+              <button
+                type="button"
+                className="text-link"
+                aria-label={`Unselect ${f.file}`}
+                onClick={() => onRemoveFile(f.file)}
+              >
+                Unselect
+              </button>
+            </li>
+          ))}
+        </ul>
+        {offersFormat.map((f) => (
+            <div key={f.file} className="field">
+              <span>
+                {escapeControl(f.file)} · <small>{fileFormatBadge(f)}</small>
+              </span>
+              <Choice
+                label={`Format for ${f.file}`}
+                inherited="Choose format…"
+                options={formatOptions}
+                value={addedFormat(f, manualFormats) ?? ""}
+                onChange={(val) => onManualFormatChange(f.file, val as FeedFormat)}
+              />
+            </div>
+          ))}
+        {offers("domains_as") && (
+          <Field label="Domain matching">
+            <Choice
+              label="Domain matching for new feeds"
+              value={formatChoices.domains_as ?? ""}
+              options={[
+                { value: "", label: "As suggested for each file" },
+                ...(["exact", "subdomains"] as const).map((v) => ({ value: v, label: DOMAINS_AS[v]?.label ?? v })),
+              ]}
+              onChange={(v) => onFormatChoicesChange({ ...formatChoices, domains_as: (v || undefined) as DomainsAs | undefined })}
+            />
+          </Field>
+        )}
+        {offers("bare_ips") && (
+          <Field label="Lines with only an address">
+            <Choice
+              label="Lines with only an address in new feeds"
+              value={formatChoices.bare_ips ?? ""}
+              options={[
+                { value: "", label: "As suggested for each file" },
+                ...(["keep", "ignore"] as const).map((v) => ({ value: v, label: BARE_IPS[v]?.label ?? v })),
+              ]}
+              onChange={(v) => onFormatChoicesChange({ ...formatChoices, bare_ips: (v || undefined) as BareIps | undefined })}
+            />
+          </Field>
+        )}
+        {added.map((f) => {
+          const preview = filePreview(f, resolvedFormatFor(f));
+          return (
+            preview && (
+              <section key={f.file} aria-label={`Preview of ${f.file}`}>
+                <strong>
+                  <code>{escapeControl(f.file)}</code>
+                </strong>
+                <FilePreviewFacts preview={preview} chosen={formatChoices} />
+                {preview.parse.nothing_for_dns && <NothingForDnsNote />}
+                <IncludedFilesNote includes={preview.parse.includes} />
+              </section>
+            )
+          );
+        })}
+        {!unresolved && (
+          <Field label="Bundle">
+            <Choice
+              label="Target bundle"
+              value={validBundle}
+              onChange={onTargetBundleChange}
+              options={[
+                { value: "", label: allFeeds ? "Choose a bundle…" : "No bundle" },
+                ...compatibleBundles.map((b) => ({ value: b.id ?? "", label: escapeControl(b.name || b.id || "") })),
+              ]}
+            />
+          </Field>
+        )}
+      </PanelAction>
+    );
+  }
+
+  function renderAction(next: FileBatchAction) {
+    if (settingsDirty) {
+      return (
+        <UnavailableAction key={next} reason="Save or cancel your changes in Settings first.">
+          {batchActionLabel(next, chosen)}
+        </UnavailableAction>
+      );
+    }
+    if (next === "add") return renderAdd();
+    if (next === "remove") {
+      return (
+        <Action
+          key={next}
+          danger
+          label={batchActionLabel(next, chosen)}
+          title={`Remove ${fmt(chosen.length)} ${feedsWord}?`}
+          submit={batchActionLabel(next, chosen)}
+          submitDisabled={blocked}
+          apply={() => onApply("remove")}
+        >
+          <RemoveFeedsNote removable={removable} feeds={feeds} affectedBundles={affectedBundles} />
+        </Action>
+      );
+    }
+    return (
+      <button
+        key={next}
+        type="button"
+        className="action secondary"
+        // Core refuses to ignore a file it no longer lists.
+        disabled={blocked || (next === "ignore" && missingChosen.length > 0)}
+        onClick={() => onRun(next)}
+      >
+        {batchActionLabel(next, chosen)}
+      </button>
+    );
+  }
 
   return (
     <div className="file-actions" role="group" aria-label="Selected files">
-      {action && (
-        <div className="file-actions-options">
-          <strong>{batchActionLabel(action, chosen)}</strong>
-          <ol>
-            {chosen.map((f) => (
-              <li key={f.file}>
-                <span>
-                  <code>{escapeControl(f.file)}</code>
-                  {missingFiles.has(f.file) && (
-                    <>
-                      {" "}
-                      <State tone="amber">Not in listing</State>
-                    </>
-                  )}
-                </span>
-                <button
-                  type="button"
-                  className="text-link"
-                  aria-label={`Unselect ${f.file}`}
-                  disabled={busy}
-                  onClick={() => onRemoveFile(f.file)}
-                >
-                  Unselect
-                </button>
-              </li>
-            ))}
-          </ol>
-          {action === "add" &&
-            offersFormat.map((f) => (
-              <div key={f.file} className="field">
-                <span>
-                  {escapeControl(f.file)} · <small>{fileFormatBadge(f)}</small>
-                </span>
-                <Choice
-                  label={`Format for ${f.file}`}
-                  inherited="Choose format…"
-                  options={formatOptions}
-                  value={addedFormat(f, manualFormats) ?? ""}
-                  onChange={(val) => onManualFormatChange(f.file, val as FeedFormat)}
-                />
-              </div>
-            ))}
-          {offers("domains_as") && (
-            <Field label="Domain matching">
-              <Choice
-                label="Domain matching for new feeds"
-                value={formatChoices.domains_as ?? ""}
-                options={[
-                  { value: "", label: "As suggested for each file" },
-                  ...(["exact", "subdomains"] as const).map((v) => ({ value: v, label: DOMAINS_AS[v]?.label ?? v })),
-                ]}
-                onChange={(v) => onFormatChoicesChange({ ...formatChoices, domains_as: (v || undefined) as DomainsAs | undefined })}
-              />
-            </Field>
-          )}
-          {offers("bare_ips") && (
-            <Field label="Lines with only an address">
-              <Choice
-                label="Lines with only an address in new feeds"
-                value={formatChoices.bare_ips ?? ""}
-                options={[
-                  { value: "", label: "As suggested for each file" },
-                  ...(["keep", "ignore"] as const).map((v) => ({ value: v, label: BARE_IPS[v]?.label ?? v })),
-                ]}
-                onChange={(v) => onFormatChoicesChange({ ...formatChoices, bare_ips: (v || undefined) as BareIps | undefined })}
-              />
-            </Field>
-          )}
-          {added.map((f) => {
-            const preview = filePreview(f, resolvedFormatFor(f));
-            return (
-              preview && (
-                <section key={f.file} aria-label={`Preview of ${f.file}`}>
-                  <strong>
-                    <code>{escapeControl(f.file)}</code>
-                  </strong>
-                  <FilePreviewFacts preview={preview} chosen={formatChoices} />
-                  {preview.parse.nothing_for_dns && <NothingForDnsNote />}
-                  <IncludedFilesNote includes={preview.parse.includes} />
-                </section>
-              )
-            );
-          })}
-          {action === "add" && !unresolved && (
-            <Field label="Bundle">
-              <Choice
-                label="Target bundle"
-                value={validBundle}
-                onChange={onTargetBundleChange}
-                options={[
-                  { value: "", label: allFeeds ? "Choose a bundle…" : "No bundle" },
-                  ...compatibleBundles.map((b) => ({ value: b.id ?? "", label: escapeControl(b.name || b.id || "") })),
-                ]}
-              />
-            </Field>
-          )}
-          {action === "remove" && (
-            <RemoveFeedsNote
-              removable={removable}
-              feeds={feeds}
-              affectedBundles={affectedBundles}
-            />
-          )}
-        </div>
-      )}
-      {missingChosen.length > 0 && (
-        <Note
-          severity="warning"
-          title="Selected files no longer in listing"
-          action={
-            <button type="button" className="text-link" onClick={onRemoveMissing}>
-              Remove unavailable ({fmt(missingChosen.length)})
-            </button>
-          }
-        >
-          <p>
-            {fmt(missingChosen.length)} selected {missingChosen.length === 1 ? "file is" : "files are"} no longer in this
-            provider&apos;s listing. Remove {missingChosen.length === 1 ? "it" : "them"} from your selection to go on with
-            the others.
-          </p>
-        </Note>
-      )}
+      {missing}
       {error && <Note severity="warning">{error}</Note>}
       <div className="file-actions-bar">
         <span>
-          {count}
+          {fmt(chosen.length)} selected
           <button type="button" className="text-link" disabled={busy} onClick={onClear}>
             Clear
           </button>
         </span>
-        {action ? (
-          <>
-            <button type="button" className="action secondary" disabled={busy} onClick={onBack}>
-              Cancel
-            </button>
-            <button
-              type="button"
-              className={action === "remove" ? "action secondary danger" : "action primary"}
-              disabled={blocked || incomplete || (needsListing(action) && missingChosen.length > 0)}
-              onClick={onApply}
-            >
-              {submitLabel}
-            </button>
-          </>
-        ) : (
-          batchActions(chosen).map((next) => (
-            <button
-              key={next}
-              type="button"
-              className={actionClass(next)}
-              disabled={blocked || (needsListing(next) && missingChosen.length > 0)}
-              onClick={() => onAction(next)}
-            >
-              {batchActionLabel(next, chosen)}
-            </button>
-          ))
-        )}
+        {batchActions(chosen).map(renderAction)}
       </div>
     </div>
   );
-}
-
-function actionClass(action: FileBatchAction): string {
-  if (action === "add") return "action primary";
-  return action === "remove" ? "action secondary danger" : "action secondary";
 }
 
 function buildApplyFilesBody(
@@ -2054,8 +2057,6 @@ interface ProviderFilesState {
   // submit cleanly.
   selectedMap: Map<string, ProviderFile>;
   missingFiles: Set<string>;
-  /** The action whose options are open for the selected files. */
-  action: FileBatchAction | null;
   manualFormats: Map<string, FeedFormat>;
   formatChoices: BatchFormatOptions;
   targetBundle: string;
@@ -2073,7 +2074,6 @@ function initialProviderFilesState(sourceVersion: string | null = null, sourceNo
     cursorStack: [],
     selectedMap: new Map(),
     missingFiles: new Set(),
-    action: null,
     manualFormats: new Map(),
     formatChoices: {},
     targetBundle: "",
@@ -2205,7 +2205,6 @@ function ProviderFilesTab({
     cursorStack,
     selectedMap,
     missingFiles,
-    action,
     manualFormats,
     formatChoices,
     targetBundle,
@@ -2359,7 +2358,6 @@ function ProviderFilesTab({
         sourceVersion: sourceVersionForNextSelection(prev, nextMap),
         selectedMap: nextMap,
         missingFiles: nextMissing,
-        action: nextMap.size > 0 ? prev.action : null,
         batchError: "",
         probeNotice: "",
       };
@@ -2433,9 +2431,7 @@ function ProviderFilesTab({
     }
   }
 
-  // A changed selection can leave an open action behind that no longer applies to all of it.
-  const openAction = action && batchActions(chosen).includes(action) ? action : null;
-
+  /** Fails with what to say about it, for the panel or dialog it was started from. */
   async function applyBatch(action: FileBatchAction) {
     if (writesBlocked || chosen.length === 0) return;
     patchFiles({ batchError: "" });
@@ -2453,7 +2449,7 @@ function ProviderFilesTab({
       // A file ticked while the apply ran stays ticked, with what was chosen for it.
       dropSelected(chosen.map((f) => f.file));
       onFilesStateChange((prev) =>
-        prev.selectedMap.size > 0 ? prev : { ...prev, action: null, targetBundle: "", manualFormats: new Map() },
+        prev.selectedMap.size > 0 ? prev : { ...prev, targetBundle: "", manualFormats: new Map() },
       );
     } catch (e) {
       if (isSourceChangedError(e)) {
@@ -2465,16 +2461,11 @@ function ProviderFilesTab({
         onFilesStateChange((prev) => {
           const nextMissing = new Set(prev.missingFiles);
           for (const path of unknownPaths) nextMissing.add(path);
-          return {
-            ...prev,
-            missingFiles: nextMissing,
-            batchError: mapWriteError(e).message,
-          };
+          return { ...prev, missingFiles: nextMissing };
         });
         void qc.invalidateQueries({ queryKey: qk.provider(provider.id, "listing") });
-        return;
       }
-      patchFiles({ batchError: mapWriteError(e).message });
+      throw new Error(mapWriteError(e).message, { cause: e });
     }
   }
 
@@ -2650,18 +2641,12 @@ function ProviderFilesTab({
 
       <div className="files-foot">
         {chosen.length > 0 && (
-          <ProviderFilesBatchPanel
+          <ProviderFileActions
             chosen={chosen}
             missingFiles={effectiveMissingFiles}
             feeds={feeds}
             bundles={bundles}
             formatOptions={formatOptions}
-            action={openAction}
-            onAction={(next) => {
-              if (next === "add" || next === "remove") patchFiles({ action: next, batchError: "" });
-              else void applyBatch(next);
-            }}
-            onBack={() => patchFiles({ action: null, batchError: "" })}
             manualFormats={manualFormats}
             formatChoices={formatChoices}
             onFormatChoicesChange={(next) => patchFiles({ formatChoices: next, batchError: "" })}
@@ -2677,6 +2662,7 @@ function ProviderFilesTab({
             error={batchError}
             busy={applyFiles.isPending}
             writesBlocked={writesBlocked}
+            settingsDirty={settingsDirty}
             onRemoveFile={(path) => dropSelected([path])}
             onRemoveMissing={() => dropSelected(effectiveMissingFiles)}
             onClear={() =>
@@ -2688,13 +2674,13 @@ function ProviderFilesTab({
                   sourceVersion: sourceVersionForNextSelection(prev, empty),
                   selectedMap: empty,
                   missingFiles: new Set(),
-                  action: null,
                   batchError: "",
                   probeNotice: "",
                 };
               })
             }
-            onApply={() => openAction && void applyBatch(openAction)}
+            onApply={applyBatch}
+            onRun={(next) => void applyBatch(next).catch((e: unknown) => patchFiles({ batchError: errorMessage(e) }))}
           />
         )}
         <CursorPagination

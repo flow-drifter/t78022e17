@@ -561,6 +561,8 @@ describe("Provider Files & Settings draft preservation and write guard (Checklis
     fireEvent.click(await screen.findByRole("checkbox", { name: "Select region/eu/track/extra.txt" }));
     fireEvent.click(screen.getByRole("button", { name: "Add as feeds" }));
     await choose("Format for region/eu/ads/list.txt", "Adblock");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 
     // 2. Switch Files -> Overview -> Files: ALL Files state survives intact!
     fireEvent.click(screen.getByRole("tab", { name: "Overview" }));
@@ -578,7 +580,7 @@ describe("Provider Files & Settings draft preservation and write guard (Checklis
 
     expect(await screen.findByText("Unsaved provider settings")).toBeVisible();
     expect(screen.getByRole("button", { name: /Probe formats/ })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Add 2 feeds" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add as feeds" })).toHaveAttribute("aria-disabled", "true");
     expect(api.calls.filter((c) => c.method === "POST" && c.path.includes("/files/"))).toHaveLength(0);
 
     // 4. Jump back to Settings -> failed save preserves draft and keeps Files blocked -> Cancel unblocks Files while keeping Files draft!
@@ -591,7 +593,10 @@ describe("Provider Files & Settings draft preservation and write guard (Checklis
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(screen.getByRole("tab", { name: "Files" }));
     expect(screen.queryByText("Unsaved provider settings")).toBeNull();
-    expect(screen.getByRole("button", { name: "Add 2 feeds" })).toBeEnabled();
+    fireEvent.click(screen.getByRole("button", { name: "Add as feeds" }));
+    expect(await screen.findByRole("combobox", { name: "Format for region/eu/ads/list.txt" })).toHaveTextContent("Adblock");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(screen.getByRole("searchbox", { name: "Search files" })).toHaveValue("region/eu");
 
     // 5. Switching to a different provider (p2) while Files still has unsaved edits prompts to discard;
