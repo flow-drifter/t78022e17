@@ -5672,11 +5672,18 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   justify-content: start;
 }
 @container workspace (600px < width <= 960px) {
-  .grid:is(.clients, .lookups, .providers, .feeds, .queries):has(.col-secondary) th:first-child {
-    width: 138px;
+  /* Names identify the row, so they get the room that short columns don't need. */
+  .grid:has(.col-secondary) th:first-child {
+    width: 30%;
   }
   .grid.profiles:has(.col-secondary) th:first-child {
-    width: 170px;
+    width: 22%;
+  }
+  .grid:has(.col-secondary) :is(.col-status, .col-time) {
+    width: 100px;
+  }
+  .grid.feeds .col-status {
+    width: 116px;
   }
   /* Fold gateway, network and profile ID before folding all secondary columns. */
   .grid.clients .col-secondary:nth-child(4),
