@@ -1,6 +1,8 @@
 import {
+  cloneElement,
   createContext,
   Fragment,
+  isValidElement,
   useCallback,
   useContext,
   useEffect,
@@ -143,7 +145,11 @@ export function InheritedField({
   inline?: boolean;
 }>) {
   const status = reset ? "Overridden" : source;
-  const caption = <SettingLabel label={label} help={help} />;
+  // The field already supplies the caption. Link it to the switch instead of
+  // rendering a second label in the narrow control column.
+  const id = useId();
+  const toggle = inline && isValidElement<ComponentProps<typeof Toggle>>(children) && children.type === Toggle;
+  const caption = <SettingLabel label={label} help={help} htmlFor={toggle ? id : undefined} />;
   const { unit } = settingCaption(label);
   const resetTitle = formatResetTitle(source, baseline, unit);
   return (
@@ -162,7 +168,7 @@ export function InheritedField({
           {status}
         </small>
       </div>
-      {children}
+      {toggle ? cloneElement(children, { inline: true, controlId: id }) : children}
       {reset && (
         <button
           type="button"
@@ -442,6 +448,7 @@ export function Pop({
 }
 
 export function Toggle({
+  controlId,
   value,
   onChange,
   label,
@@ -449,6 +456,7 @@ export function Toggle({
   inline,
   edited,
 }: Readonly<{
+  controlId?: string;
   value: boolean;
   onChange: (v: boolean) => void;
   label: string;
@@ -461,7 +469,7 @@ export function Toggle({
   const saving = useContext(SavingContext);
   const control = (
     <Switch.Root
-      id={help ? id : undefined}
+      id={controlId ?? (help ? id : undefined)}
       disabled={saving}
       aria-label={label}
       className="switch"

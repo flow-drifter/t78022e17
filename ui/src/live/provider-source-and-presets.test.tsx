@@ -615,6 +615,10 @@ describe("preset restoration, pending attachment reporting, Feeds discovery, ove
     // Core defaults are labelled "Picket default", NOT "Preset".
     expect(await screen.findByRole("group", { name: "IDS-flagged attributes only · Picket default" })).toBeInTheDocument();
     expect(screen.getByRole("group", { name: "Published events only · Picket default" })).toBeInTheDocument();
+    for (const name of ["IDS-flagged attributes only", "Published events only"]) {
+      expect(screen.getByText(name)).toHaveAttribute("for");
+      expect(screen.getByRole("switch", { name })).toBeEnabled();
+    }
 
     // Reset overridden preset URL and detach in the same draft: preset URL is materialized, Core defaults are NOT pinned.
     const urlFieldset = screen.getByRole("group", { name: "MISP base URL · Overridden" });
