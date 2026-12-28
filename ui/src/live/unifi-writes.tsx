@@ -29,7 +29,7 @@ import {
 } from "@/features/unifi/writes";
 import { escapeControl } from "@/lib/text";
 import { UnreachableShown } from "../../console/overlay-context";
-import { Action, Choice, type ChoiceOption, InheritedField, InlineEdit, Note, SearchableMultiChoice, Section, SettingInput, State } from "../../console/primitives";
+import { Action, Choice, type ChoiceOption, InheritedField, InlineEdit, Note, MultiChoice, Section, SettingInput, State } from "../../console/primitives";
 import { relativeTime } from "../../console/time";
 import { Field } from "./field";
 import type { Rename } from "./inspector-shell";
@@ -975,7 +975,7 @@ function ProfileAllowedChoice({
       label={label}
       help="Other profiles this device can request by name, in the DoH URL or the DoT server name. The default profile stays the same."
     >
-      <SearchableMultiChoice
+      <MultiChoice
         noun="profiles"
         label={label}
         value={selectedAllowed}

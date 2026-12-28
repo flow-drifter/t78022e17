@@ -9,6 +9,7 @@ import {
 import type { Alert, AlertKindView, EdgeView } from "@/api/types";
 import { displayText } from "@/lib/defang";
 import { escapeControl } from "@/lib/text";
+import { CopyValue } from "../../console/copy";
 import { FactList, type FactRow, HeaderLink, LinkRow, Note, Section } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { timestamp } from "../../console/time";
@@ -522,7 +523,7 @@ export function LanCaListenerAlertSection({
 
   const facts: FactRow[] = [];
   if (edgeId) facts.push({ label: "Gateway", value: formatAlertEdgeName(edges, edgeId) });
-  if (currentRoot) facts.push({ label: "Current LAN CA root", value: <code>{escapeControl(currentRoot)}</code> });
+  if (currentRoot) facts.push({ label: "Current LAN CA root", value: <CopyValue label="Copy LAN CA root" value={currentRoot} /> });
   if (clockSynced !== undefined) {
     facts.push({
       label: "Core clock",
@@ -611,7 +612,7 @@ export function TrustStoreExpirySection({
   if (subject) facts.push({ label: "Certificate subject", value: escapeControl(subject) });
   if (issuer) facts.push({ label: "Issuer", value: escapeControl(issuer) });
   if (notAfter) facts.push({ label: isExpired ? "Expired at" : "Expires at", value: timestamp(notAfter) });
-  if (fingerprint) facts.push({ label: "Fingerprint", value: <code>{escapeControl(fingerprint)}</code> });
+  if (fingerprint) facts.push({ label: "Fingerprint", value: <CopyValue label="Copy fingerprint" value={fingerprint} /> });
 
   return (
     <>

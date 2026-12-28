@@ -806,8 +806,8 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     fireEvent.click(screen.getByRole("link", { name: "Profiles" }));
     await screen.findByRole("heading", { name: "Profiles" });
     fireEvent.click(await screen.findByRole("link", { name: /Kids/i }));
-    expect(await screen.findByText("Active devices reached")).toBeInTheDocument();
-    expect(await screen.findByText("84")).toBeInTheDocument();
+    const observed = (await screen.findByRole("heading", { name: "Observed devices" })).closest("section")!;
+    await waitFor(() => expect(observed).toHaveTextContent(/^Observed devices1 · .*84 queries$/));
   });
 
   it("advances relative preset windows periodically while leaving fixed historical ranges stationary", async () => {

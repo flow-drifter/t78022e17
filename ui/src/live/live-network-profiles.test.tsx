@@ -150,7 +150,7 @@ describe("live console #997 and #998 flows", () => {
     expect(api.calls.some((c) => c.path === "/edges/e1/status")).toBe(true);
   });
 
-  it("enforces single-network preview token and preserves draft on 409 snapshot_changed", async () => {
+  it("saves with the token of a fresh preview and keeps the draft on 409 snapshot_changed", async () => {
     let firstSave = true;
     const api = mockApi([
       {
@@ -254,19 +254,11 @@ describe("live console #997 and #998 flows", () => {
     fireEvent.mouseUp(kidsOption);
     fireEvent.click(kidsOption);
 
-    await waitFor(() => expect(screen.getByRole("button", { name: "Preview changes" })).toBeEnabled());
-    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
-    expect(await screen.findByText(/Preview ready/i)).toBeInTheDocument();
-
-    // First save hits 409 snapshot_changed: draft is kept and stale banner prompts fresh preview.
-    fireEvent.click(screen.getByRole("button", { name: "Apply assignment" }));
-    expect(await screen.findByText("Preview out of date")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Apply assignment" })).toBeDisabled();
-
-    // Preview again and save succeeds cleanly.
-    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
-    expect(await screen.findByText(/Preview ready/i)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Apply assignment" }));
+    // The first save hits 409 snapshot_changed: the draft is kept, and saving again takes a new token.
+    fireEvent.click(screen.getByRole("button", { name: "Save assignment" }));
+    expect(await screen.findByText(/changed meanwhile. Check the values and save again/)).toBeInTheDocument();
+    expect(combo).toHaveTextContent("Kids");
+    fireEvent.click(screen.getByRole("button", { name: "Save assignment" }));
     expect(await screen.findByText("Network assignment saved")).toBeInTheDocument();
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/unifi/bindings")).toHaveLength(2);
   });

@@ -1636,9 +1636,9 @@ strong + .facts {
   display: inline-grid;
   place-items: center;
   vertical-align: middle;
-  width: 24px;
+  width: 20px;
   height: 24px;
-  margin: -5px -5px -5px 3px;
+  margin: -5px -1px -5px 3px;
   color: var(--blue);
 }
 .facts .copy-text + button svg {
@@ -1768,6 +1768,13 @@ strong + .facts {
 }
 .note p {
   margin: 5px 0;
+}
+/* Without a title the text lines up with the icon. */
+.note > div > p:first-child {
+  margin-top: 0;
+}
+.note > div > p:last-child {
+  margin-bottom: 0;
 }
 .change,
 .indent,
@@ -4792,9 +4799,22 @@ input[type="number"]::-webkit-outer-spin-button {
   color: var(--muted);
   flex: none;
 }
-/* Keep the pager at the scroll boundary, with the action bar outside it. */
-.tab-body:is([data-panel="Records"],[data-panel="Files"]) {
+/* A table with its own tools and pager fills its tab. The pager stays at the bottom, with the action bar outside it. */
+.tab-body:not([inert]):has(> .feed-records) {
+  display: flex;
+  flex-direction: column;
   padding-bottom: 0;
+}
+.tab-body:has(> .feed-records) > * {
+  flex: none;
+}
+.tab-body > .feed-records {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+}
+.feed-records > .grid-scroll {
+  flex: 1;
 }
 .tab-body[data-panel="Records"]:has(.inline-footer) {
   /* Buttons, 12px padding on both sides and the top border. */
@@ -4837,6 +4857,8 @@ input[type="number"]::-webkit-outer-spin-button {
 .trial-actions .text-link { margin-right: auto; }
 .trial-actions .action { padding-inline: 8px; }
 .record-tools {
+  /* The table's header sticks right below. */
+  min-height: var(--record-tools-height, 41px);
   position: sticky;
   top: 0;
   background: var(--surface);
@@ -4869,6 +4891,7 @@ input[type="number"]::-webkit-outer-spin-button {
   padding-inline: 7px;
 }
 .safety-tools {
+  padding-top: 4px;
   align-items: center;
   justify-content: space-between;
 }
@@ -5051,6 +5074,7 @@ input[type="number"]::-webkit-outer-spin-button {
 
 .admin-page section + section {margin-top:12px}
 .admin-page .row {margin-top:14px;flex-wrap:wrap;gap:8px}
+.admin-page section > .row:has(> .action) {justify-content:flex-end}
 .admin-page input {width:100%}
 .admin-page .settings-group {padding:12px 0 0;border-top:1px solid var(--line);margin-top:16px}
 .admin-page .segments {width:fit-content}
@@ -5482,11 +5506,25 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   gap: 8px;
   margin-top: 8px;
 }
-.live-subcard {
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 10px 12px;
+/* One of several groups in a card. A line sets it apart from what is above it. */
+.section > .live-card {
+  background: none;
+  border: 0;
+  border-radius: 0;
+  padding: 0;
+}
+:is(.live-subcard, .section > .live-card):not(:first-child) {
+  border-top: 1px solid var(--soft);
+  padding-top: 10px;
+  margin-top: 10px;
+}
+.live-subcard > strong + * {
   margin-top: 8px;
+}
+.section > .section-title + :is(.live-subcard, .live-card) {
+  border: 0;
+  padding: 0;
+  margin: 0;
 }
 .discard-scrim,
 .discard-dialog {

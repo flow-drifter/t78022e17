@@ -253,6 +253,49 @@ export function useRecentQueries(
   };
 }
 
+/** One row for each query, which opens it. `detail` says what matters on this page, else the profile. */
+export function QueryRows({
+  records,
+  filters,
+  detail = (rec) => rec.profile && <ProfileName id={rec.profile} />,
+  go,
+}: Readonly<{
+  records: readonly LogRecord[];
+  filters?: LiveFilters;
+  detail?: (rec: LogRecord) => ReactNode;
+  go: Go;
+}>) {
+  const openAlerts = useOpenAlerts().data;
+  const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
+  return (
+    <div className="status-queues">
+      {records.map((rec) => {
+        const more = detail(rec);
+        return (
+          <LinkRow
+            key={rec.id}
+            go={go}
+            page="queries"
+            id={rec.id}
+            filters={filters}
+            label={
+              <span className="endpoint-name">
+                <strong>{displayText(rec.qname, flagged)}</strong>
+                <br />
+                <small>
+                  {relativeTime(rec.ts)} · {rec.qtype}
+                  {more && <> · {more}</>}
+                </small>
+              </span>
+            }
+            meta={<QueryResult record={rec} />}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
 /** Below the chart of the same queries, in the same card. */
 export function RecentQueries({
   records,
@@ -271,8 +314,6 @@ export function RecentQueries({
   go: Go;
   queryFilters: LiveFilters;
 }>) {
-  const openAlerts = useOpenAlerts().data;
-  const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
   let body: ReactNode;
   if (error && records.length === 0) {
     body = (
@@ -291,35 +332,7 @@ export function RecentQueries({
   } else {
     body = (
       <>
-        <div className="status-queues">
-          {records.map((rec) => {
-            return (
-              <LinkRow
-                key={rec.id}
-                go={go}
-                page="queries"
-                id={rec.id}
-                filters={queryFilters}
-                label={
-                  <span className="endpoint-name">
-                    <strong>{displayText(rec.qname, flagged)}</strong>
-                    <br />
-                    <small>
-                      {relativeTime(rec.ts)} · {rec.qtype}
-                      {rec.profile && (
-                        <>
-                          {" · "}
-                          <ProfileName id={rec.profile} />
-                        </>
-                      )}
-                    </small>
-                  </span>
-                }
-                meta={<QueryResult record={rec} />}
-              />
-            );
-          })}
-        </div>
+        <QueryRows records={records} filters={queryFilters} go={go} />
         {Boolean(error) && (
           <RangeErrorNote
             error={error}

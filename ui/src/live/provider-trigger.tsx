@@ -237,7 +237,7 @@ export function validateTriggerDraft(
 function triggerKindLabel(kind: TriggerKind): string {
   if (kind === "cron") return CHECK_TRIGGER.cron?.label ?? "On a schedule";
   if (kind === "sqs") return CHECK_TRIGGER.sqs?.label ?? "SQS queue";
-  return CHECK_TRIGGER.dynamic?.label ?? "Learned";
+  return CHECK_TRIGGER.dynamic?.label ?? "Automatic";
 }
 
 function describeSqsClearedFields(

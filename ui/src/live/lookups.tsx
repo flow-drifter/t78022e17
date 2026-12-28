@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Eraser, FlaskConical, Globe, Plus, Radar } from "lucide-react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Eraser, FlaskConical, Plus, Radar } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
-import { useOpenAlerts } from "@/api/queries/alerts";
 import { useReferences, useSecrets } from "@/api/queries/core";
 import { useEdges } from "@/api/queries/edges";
 import { useDeleteEntity, useEntities, useSaveEntity } from "@/api/queries/entities";
@@ -39,8 +38,6 @@ import type {
   UpstreamGroupDef,
 } from "@/api/types";
 import { LOOKUP_PROVIDER_LAYERS, overIntent, sameJson } from "@/features/lists/inherit";
-import { asReason, reasonWords } from "@/features/queries/reason";
-import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { generateEntityId } from "@/lib/ids";
 import { label, SELF_TEST_RESULT } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
@@ -50,7 +47,6 @@ import {
   HeaderLink,
   Identity,
   InlineEdit,
-  LinkRow,
   ListSearch,
   Note,
   Panels,
@@ -63,7 +59,9 @@ import {
 import { fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
+import { RecentQueriesLoading } from "./chart-loading";
 import { CreatePanel } from "./create-panel";
+import { QueryRows } from "./edge-telemetry";
 import { Field } from "./field";
 import { ListPage, ListRow } from "./list-page";
 import { Loading, LoadingCards, loadingPanels } from "./loading";
@@ -79,7 +77,6 @@ import {
   useLatestAsync,
   type PresetRef,
 } from "./helpers";
-import { QueryResult } from "./query-result";
 import {
   LookupFormFields,
   buildLookupPayload,
@@ -647,24 +644,6 @@ function lookupVerdictPresentation(lookup: LookupView): { label: string; tone: s
   }
 }
 
-function queryOutcomeDetail(
-  log: LogRecord,
-  providerId: string,
-  providerNames: ReadonlyMap<string, string>,
-): string | null {
-  if (!asReason(log.reason)) return null;
-  const words = reasonWords(log.decision, log.reason, log.profile);
-  if (words.subject?.kind === "provider") {
-    if (words.subject.id === providerId) return "decided by this provider";
-    return `decided by ${escapeControl(providerNames.get(words.subject.id) ?? words.subject.id)}`;
-  }
-  if (words.subject?.kind === "bundle") {
-    return `${words.short} (${escapeControl(words.subject.id)})`;
-  }
-  if (words.short === "No rule matched" || words.short === "Not reported") return null;
-  return words.short;
-}
-
 function formatLookupMeta(lookup: LookupView): string[] {
   const meta: string[] = [];
   if (lookup.source === "cache") meta.push("cached");
@@ -709,122 +688,41 @@ function formatAsyncLookupMeta(entry: AsyncLookup): string[] {
   return meta;
 }
 
-function buildRecentVerdictRows(
-  log: LogRecord,
-  providerId: string,
-  providerNames: ReadonlyMap<string, string>,
-  flagged: ReadonlySet<string>,
-): FactRow[] {
-  const inlineEntries = (log.provider_lookups ?? []).filter((l) => l.provider === providerId);
-  const bgEntries = (log.provider_async_lookups ?? []).filter((l) => l.provider === providerId);
-  const rows: FactRow[] = [];
-
-  if (inlineEntries.length === 0 && bgEntries.length === 0) {
-    rows.push({
-      key: "verdict-missing",
-      label: "Provider verdict",
-      value: <State tone="gray">No verdict available</State>,
-    });
-  }
-
-  inlineEntries.forEach((lookup, idx) => {
-    const suffix = inlineEntries.length > 1 ? ` #${idx + 1}` : "";
-    const verdict = lookupVerdictPresentation(lookup);
-    const meta = formatLookupMeta(lookup);
-    rows.push({
-      key: `verdict-${idx}`,
-      label: `Provider verdict${suffix}`,
-      value: (
-        <span>
-          <State tone={verdict.tone}>{verdict.label}</State>
-          {meta.length > 0 ? ` · ${meta.join(" · ")}` : ""}
-        </span>
-      ),
-    });
-    if (typeof lookup.score === "number" && Number.isFinite(lookup.score)) {
-      rows.push({
-        key: `score-${idx}`,
-        label: `Score${suffix}`,
-        value: String(lookup.score),
-      });
-    }
-    if (typeof lookup.reason === "string" && lookup.reason.trim()) {
-      rows.push({
-        key: `reason-${idx}`,
-        label: `Reason${suffix}`,
-        value: displayText(lookup.reason, flagged),
-      });
-    }
-  });
-
-  bgEntries.forEach((entry, idx) => {
-    const suffix = bgEntries.length > 1 ? ` #${idx + 1}` : "";
-    const pres = asyncOutcomePresentation(entry.outcome);
-    const meta = formatAsyncLookupMeta(entry);
-    rows.push({
-      key: `bg-${idx}`,
-      label: `Background lookup${suffix}`,
-      value: (
-        <span>
-          <State tone={pres.tone}>{pres.label}</State>
-          {meta.length > 0 ? ` · ${meta.join(" · ")}` : ""}
-        </span>
-      ),
-    });
-  });
-
-  const outcomeDetail = queryOutcomeDetail(log, providerId, providerNames);
-  rows.push(
-    {
-      key: "query-outcome",
-      label: "Query outcome",
-      value: (
-        <span>
-          <QueryResult record={log} />
-          {outcomeDetail ? ` · ${outcomeDetail}` : ""}
-        </span>
-      ),
-    },
-    {
-      key: "time",
-      label: "Time",
-      value: relativeTime(log.ts),
-    },
-  );
-  return rows;
+/** What the provider said about a query: before the answer, after it, or both. */
+function ProviderVerdicts({ record, providerId }: Readonly<{ record: LogRecord; providerId: string }>) {
+  const verdicts = [
+    ...(record.provider_lookups ?? [])
+      .filter((l) => l.provider === providerId)
+      .map((l) => ({ ...lookupVerdictPresentation(l), meta: formatLookupMeta(l) })),
+    ...(record.provider_async_lookups ?? [])
+      .filter((l) => l.provider === providerId)
+      .map((l) => ({ ...asyncOutcomePresentation(l.outcome), meta: ["after answering", ...formatAsyncLookupMeta(l)] })),
+  ];
+  if (verdicts.length === 0) return "No verdict available";
+  return verdicts.map(({ label: word, tone, meta }, i) => (
+    <Fragment key={i}>
+      {i > 0 && " · "}
+      <State tone={tone}>{word}</State>
+      {meta.length > 0 && ` · ${meta.join(" · ")}`}
+    </Fragment>
+  ));
 }
 
-function RecentVerdictsSection({
-  providerId,
-  providerNames,
-  go,
-}: Readonly<{
-  providerId: string;
-  providerNames: ReadonlyMap<string, string>;
-  go: Go;
-}>) {
-  const logsQuery = useLookupProviderLogs(providerId, 10);
-  const openAlerts = useOpenAlerts().data;
-  const flagged = useMemo(() => flaggedDomainsOf(openAlerts), [openAlerts]);
-  const logs: LogRecord[] = logsQuery.data?.items ?? [];
+function RecentLookupsSection({ providerId, go }: Readonly<{ providerId: string; go: Go }>) {
+  const logsQuery = useLookupProviderLogs(providerId, 5);
+  const logs = logsQuery.data?.items ?? [];
 
   return (
     <Section
-      title="Recent provider activity"
+      title="Recent queries"
       action={
         <HeaderLink
-          label="View queries"
+          label="View in Queries"
           link={go.link("queries", undefined, undefined, undefined, undefined, { lookup_provider: providerId })}
         />
       }
     >
-      <p>
-        <small>
-          Shows recorded inline verdicts and background lookup traces. Queries without edge request tracing or past trace
-          retention are not included in background results.
-        </small>
-      </p>
-      {logsQuery.isPending && <Loading rows={6}>Loading recent provider activity…</Loading>}
+      {logsQuery.isPending && <RecentQueriesLoading />}
       {logsQuery.error && (
         <ReadErrorNote
           title="Could not load recent queries"
@@ -833,22 +731,8 @@ function RecentVerdictsSection({
           onRetry={() => void logsQuery.refetch()}
         />
       )}
-      {!logsQuery.isPending && !logsQuery.error && logs.length === 0 && (
-        <p>No logged queries matched this lookup provider yet.</p>
-      )}
-      {logs.map((log) => (
-        <div key={log.id} className="live-subcard">
-          <LinkRow
-            go={go}
-            page="queries"
-            id={log.id}
-            label={displayText(log.qname, flagged)}
-            meta={escapeControl(log.qtype)}
-            icon={<Globe size={16} />}
-          />
-          <FactList rows={buildRecentVerdictRows(log, providerId, providerNames, flagged)} />
-        </div>
-      ))}
+      {logsQuery.isSuccess && logs.length === 0 && <p>No logged query used this provider yet.</p>}
+      <QueryRows records={logs} go={go} detail={(rec) => <ProviderVerdicts record={rec} providerId={providerId} />} />
     </Section>
   );
 }
@@ -1662,10 +1546,6 @@ export function LiveLookupInspector({
   const [flushingEdges, setFlushingEdges] = useState<Set<string>>(() => new Set());
 
   const provider = providersQuery.data?.find((p) => p.id === providerId);
-  const providerNames = useMemo(
-    () => new Map((providersQuery.data ?? []).map((p) => [p.id ?? "", p.name || p.id || ""])),
-    [providersQuery.data],
-  );
   const status = statusQuery.data;
   const edges = edgesQuery.data ?? [];
   const edgesLoaded = edgesQuery.isSuccess;
@@ -1821,7 +1701,7 @@ export function LiveLookupInspector({
             />
           </>
         )}
-        <RecentVerdictsSection providerId={providerId} providerNames={providerNames} go={go} />
+        <RecentLookupsSection providerId={providerId} go={go} />
         <LiveReferences
           kind="lookup_provider"
           id={providerId}

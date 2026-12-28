@@ -24,6 +24,7 @@ import {
 } from "@/features/edges/rollout";
 import { REQUEST_RETIRED, alertKindLabel, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
+import { CopyValue } from "../../console/copy";
 import { Action, FactList, HeaderLink, LinkRow, Note, QuickActions, Section, State, type FactRow } from "../../console/primitives";
 import { diagEdgeRouteId, fmt, type Go } from "../../console/routes";
 import { useListPage } from "../../console/table";
@@ -86,7 +87,7 @@ function buildStatusRows(
   }
 
   const rows: FactRow[] = [
-    { label: "Gateway ID", value: escapeControl(edgeId) },
+    { label: "Gateway ID", value: <CopyValue label="Copy gateway ID" value={edgeId} /> },
     { label: "Running release", value: runningValue },
     { label: "Offered release", value: formatOfferedValue(guidance) },
     { label: "Core serves config", value: <code>{servedValue}</code> },

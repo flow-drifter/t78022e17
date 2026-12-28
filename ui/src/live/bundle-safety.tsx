@@ -127,13 +127,14 @@ function SafetyFindings({ bundleId, names, go }: Readonly<{ bundleId: string; na
   });
   const items = query.data?.findings.items ?? [];
   const counts = query.data?.counts;
+  const total = counts && counts.warn + counts.allow;
   const count = (n: number | undefined) => (n === undefined ? "" : ` (${fmt(n)})`);
 
   return (
     <div className="feed-records" ref={top}>
       <div className="record-tools safety-tools">
         <h3>Findings</h3>
-        <Choice
+        {total !== 0 && <Choice
           small
           label="Finding type"
           value={kind}
@@ -142,11 +143,11 @@ function SafetyFindings({ bundleId, names, go }: Readonly<{ bundleId: string; na
             setStack([]);
           }}
           options={[
-            { value: "", label: `All${count(counts && counts.warn + counts.allow)}` },
+            { value: "", label: `All${count(total)}` },
             { value: "warn", label: `On a reference list${count(counts?.warn)}` },
             { value: "allow", label: `Overridden by an allow${count(counts?.allow)}` },
           ]}
-        />
+        />}
       </div>
       {query.error && (
         <ReadErrorNote

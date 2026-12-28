@@ -33,6 +33,7 @@ import { resolverRaces, rowOutcome, words, type Span } from "@/features/queries/
 import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { matchRoleLabel } from "@/lib/terms";
 import { displayValue, escapeControl } from "@/lib/text";
+import { assignmentReason } from "@/features/unifi/reasons";
 import { DeviceArt } from "../../console/art";
 import {
   ActionHint,
@@ -77,17 +78,6 @@ const OPERATIONS: Record<string, string> = {
   firewall: "Firewall",
   reply: "Build reply",
   provider: "Lookup provider",
-};
-
-const SELECTION_LABELS: Record<string, string> = {
-  network_profile: "Network profile",
-  group_profile: "Client group profile",
-  groups_include_network: "Group and network profile",
-  device_tag: "Device tag profile",
-  routed_network: "Routed network profile",
-  named_network: "Named network profile",
-  named_group: "Named group profile",
-  named_tag: "Named tag profile",
 };
 
 function formatUs(us: number): string {
@@ -683,7 +673,7 @@ function buildQueryContextFacts(
   const { context } = detail;
   const selectionReason = context.profile_selection.reason;
   const selectionLabel = selectionReason
-    ? (SELECTION_LABELS[selectionReason] ?? escapeControl(selectionReason))
+    ? escapeControl(assignmentReason(selectionReason))
     : "None recorded";
   const rows: FactRow[] = [
     { label: "Gateway", value: escapeControl(edge?.name || detail.edge) },

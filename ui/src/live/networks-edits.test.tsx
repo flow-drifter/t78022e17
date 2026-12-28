@@ -166,10 +166,32 @@ function baseNetworkRoutes(overrides: {
       },
     },
     ...(overrides.extra ?? []),
+    {
+      method: "POST",
+      path: "/unifi/preview",
+      body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
+    },
+    { method: "POST", path: "/unifi/bindings", body: [] },
   ];
 }
 
-describe("live Networks unsafe edits, previews, firewall scope and pending confirmation (#1167-#1170)", () => {
+const saveButton = () => screen.queryByRole("button", { name: /^Save( and confirm)? assignment$/ });
+const savedAssignments = (api: { calls: Call[] }) => api.calls.filter((c) => c.method === "POST" && c.path === "/unifi/bindings");
+
+/** Saves the assignment, and gives what was sent. */
+async function saveAssignment(api: { calls: Call[] }) {
+  const before = savedAssignments(api).length;
+  expect(saveButton()).toBeEnabled();
+  fireEvent.click(saveButton()!);
+  await waitFor(() => expect(savedAssignments(api)).toHaveLength(before + 1));
+  const call = savedAssignments(api).at(-1)!;
+  // Core worked the very same change out first, and the save carries its token.
+  expect(api.calls.findLast((c) => c.path === "/unifi/preview")?.body).toEqual(call.body);
+  expect(call.query.get("token")).toMatch(/^e1:lan:/);
+  return call.body;
+}
+
+describe("live Networks unsafe edits, firewall scope and pending confirmation (#1167-#1170)", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
@@ -193,23 +215,17 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     expect(screen.queryByText("Loading networks…")).not.toBeInTheDocument();
   });
 
-  it("keeps both drafts through failed refreshes and requires a fresh preview after retry (#1423)", async () => {
+  it("keeps both drafts through failed refreshes and saves after a retry (#1423)", async () => {
     const routes = baseNetworkRoutes({
       bindings: () => [makeBinding({ id: "b1", profile: "home" })],
-      extra: [{
-        method: "POST",
-        path: "/unifi/preview",
-        body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
-      }],
     });
-    mockApi(routes);
+    const api = mockApi(routes);
     const { qc } = renderLive("/networks/e1%3Alan/settings");
     const panel = within(await screen.findByRole("tabpanel", { name: "Settings" }));
     await panel.findByText("Home Safe");
     await selectChoice("Default profile", "Kids Strict");
     await selectChoice("Destination firewall", "Monitor");
-    fireEvent.click(panel.getByRole("button", { name: "Preview changes" }));
-    await panel.findByText(/Preview ready/);
+    expect(saveButton()).toBeEnabled();
 
     routes.unshift({
       method: "GET",
@@ -219,8 +235,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     });
     await qc.invalidateQueries({ queryKey: ["config", "profiles"] });
     await panel.findByText("Showing last loaded profiles");
-    expect(panel.getByRole("button", { name: "Preview changes" })).toBeDisabled();
-    expect(panel.getByRole("button", { name: "Apply assignment" })).toBeDisabled();
+    expect(saveButton()).toBeDisabled();
     expect(panel.getByRole("button", { name: "Save policy" })).toBeEnabled();
 
     await qc.invalidateQueries({ queryKey: ["unifi"] });
@@ -229,8 +244,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     expect(panel.getByRole("combobox", { name: "Destination firewall" })).toHaveTextContent("Monitor");
     expect(document.querySelectorAll("[data-unsaved]")).toHaveLength(2);
     expect(panel.getByRole("button", { name: "Save policy" })).toBeDisabled();
-    expect(panel.getByRole("button", { name: "Preview changes" })).toBeDisabled();
-    expect(panel.getByRole("button", { name: "Apply assignment" })).toBeDisabled();
+    expect(saveButton()).toBeDisabled();
 
     routes.shift();
     for (const button of panel.getAllByRole("button", { name: "Retry" })) fireEvent.click(button);
@@ -238,11 +252,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     expect(panel.getByRole("combobox", { name: "Default profile" })).toHaveTextContent("Kids Strict");
     expect(panel.getByRole("combobox", { name: "Destination firewall" })).toHaveTextContent("Monitor");
     expect(panel.getByRole("button", { name: "Save policy" })).toBeEnabled();
-    expect(panel.queryByText(/Preview ready/)).not.toBeInTheDocument();
-    expect(panel.getByRole("button", { name: "Apply assignment" })).toBeDisabled();
-    fireEvent.click(panel.getByRole("button", { name: "Preview changes" }));
-    await panel.findByText(/Preview ready/);
-    expect(panel.getByRole("button", { name: "Apply assignment" })).toBeEnabled();
+    expect(await saveAssignment(api)).toMatchObject({ upsert: [{ id: "b1", profile: "kids" }], delete: [] });
   });
 
   it("only reports missing related profiles after a successful read (#1423)", async () => {
@@ -266,38 +276,6 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     await waitFor(() => expect(panel.getAllByText(/no longer present in Core/)).toHaveLength(2));
   });
 
-  it("says that offline clients Picket doesn't list may be affected too", async () => {
-    let leftOut = 12;
-    const routes = baseNetworkRoutes({
-      bindings: () => [makeBinding({ id: "b1", profile: "home" })],
-      status: () => ({
-        edges: [{
-          edge: "e1",
-          name: "Home gateway",
-          controller: { edge: "e1", url: "https://unifi.example", generation: "g1" },
-          ready: true,
-          state: "active",
-          site: { freshness: "fresh", clients_left_out: leftOut },
-        }],
-      }),
-      extra: [{
-        method: "POST",
-        path: "/unifi/preview",
-        body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
-      }],
-    });
-    mockApi(routes);
-    const { qc } = renderLive("/networks/e1%3Alan/settings");
-    const panel = within(await screen.findByRole("tabpanel", { name: "Settings" }));
-    await panel.findByText("Home Safe");
-    await selectChoice("Default profile", "Kids Strict");
-    fireEvent.click(panel.getByRole("button", { name: "Preview changes" }));
-    expect(await panel.findByText(/Offline clients that Picket doesn't list may be affected too/)).toBeInTheDocument();
-    leftOut = 0;
-    await qc.invalidateQueries({ queryKey: ["unifi", "status"] });
-    await waitFor(() => expect(panel.queryByText(/Offline clients that Picket/)).not.toBeInTheDocument());
-  });
-
   it.each(["active", "controller_changed"])("removes only the selected binding during a profile outage with %s assignments", async (state) => {
     const routes = baseNetworkRoutes({
       profiles: () => ({
@@ -314,11 +292,6 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
         makeBinding({ id: "b2", profile: "kids", additional: true, state }),
         makeBinding({ id: "b3", profile: "office", additional: true, state }),
       ],
-      extra: [{
-        method: "POST",
-        path: "/unifi/preview",
-        body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
-      }],
     });
     const api = mockApi(routes);
     const { qc } = renderLive("/networks/e1%3Alan/settings");
@@ -332,25 +305,18 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     fireEvent.click(screen.getByRole("option", { name: "Kids Strict", selected: true }));
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
     expect(screen.getByRole("combobox", { name: "Default profile" })).toHaveTextContent("Home Safe");
-    expect(screen.getByRole("button", { name: "Preview changes" })).toBeEnabled();
-    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
-    await screen.findByText(/Preview ready/);
-    expect(api.calls.find((c) => c.path === "/unifi/preview")?.body).toEqual({ upsert: [], delete: ["b2"] });
-    expect(screen.getByRole("button", { name: "Apply assignment" })).toBeEnabled();
     if (state === "controller_changed") {
-      // Recovery would also reconfirm retained assignments. The removal token cannot cover those.
+      // Once profiles are read again, the save also confirms what is kept.
       routes.shift();
       await qc.invalidateQueries({ queryKey: ["config", "profiles"] });
       await waitFor(() => expect(screen.queryByText("Showing last loaded profiles")).not.toBeInTheDocument());
-      expect(screen.queryByText(/Preview ready/)).not.toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Apply assignment" })).toBeDisabled();
-      fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
-      await screen.findByText(/Preview ready/);
-      expect(api.calls.filter((c) => c.path === "/unifi/preview").at(-1)?.body).toEqual({
+      expect(await saveAssignment(api)).toEqual({
         upsert: [expect.objectContaining({ id: "b1" }), expect.objectContaining({ id: "b3" })],
         delete: ["b2"],
       });
+      return;
     }
+    expect(await saveAssignment(api)).toEqual({ upsert: [], delete: ["b2"] });
   });
 
   it("can remove just a missing additional profile and reconfirm the default after a refresh failure", async () => {
@@ -359,11 +325,6 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
         makeBinding({ id: "b1", profile: "home", state: "controller_changed" }),
         makeBinding({ id: "b2", profile: "gone", state: "controller_changed", additional: true }),
       ],
-      extra: [{
-        method: "POST",
-        path: "/unifi/preview",
-        body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
-      }],
     });
     const api = mockApi(routes);
     const { qc } = renderLive("/networks/e1%3Alan");
@@ -378,11 +339,9 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     fireEvent.click(overview.getByRole("button", { name: "Retry" }));
     await overview.findByText(/no longer present in Core/);
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
-    expect(screen.getByRole("button", { name: "Preview confirmation" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Confirm assignment" })).toBeDisabled();
     await toggleAdditional("gone (missing profile)");
-    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
-    await screen.findByText(/Preview ready/);
-    expect(api.calls.find((c) => c.path === "/unifi/preview")?.body).toEqual({
+    expect(await saveAssignment(api)).toEqual({
       upsert: [expect.objectContaining({ id: "b1", profile: "home", additional: false })],
       delete: ["b2"],
     });
@@ -396,11 +355,6 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
         makeBinding({ id: "b2", profile: "kids", additional: true }),
       ],
       profiles: () => profiles.promise,
-      extra: [{
-        method: "POST",
-        path: "/unifi/preview",
-        body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
-      }],
     }));
     renderLive("/networks/e1%3Alan/settings");
     const combo = await screen.findByRole("combobox", { name: "Default profile" });
@@ -415,11 +369,9 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       await screen.findByText("Could not load profiles");
       expect(combo).not.toHaveTextContent("missing profile");
     }
-    expect(screen.getByRole("button", { name: /Preview/ })).toBeDisabled();
+    if (state === "missing") expect(screen.getByRole("button", { name: "Confirm assignment" })).toBeDisabled();
     await selectChoice("Default profile", "Unmanaged (no network profile)");
-    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
-    await screen.findByText(/Preview ready/);
-    expect(api.calls.find((c) => c.path === "/unifi/preview")?.body).toEqual({
+    expect(await saveAssignment(api)).toEqual({
       upsert: [],
       delete: ["b2", "b1"],
     });
@@ -477,10 +429,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     );
 
     const first = renderLive("/networks/e1%3Alan");
-    // Overview displays existing gateway-wide global policy accurately.
-    expect(await screen.findByText(/Enforce · Everyone on the gateway/i)).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
+    fireEvent.click(await screen.findByRole("tab", { name: "Settings" }));
     expect(await screen.findByRole("combobox", { name: "Firewall scope" })).toHaveTextContent(
       "Everyone on the gateway",
     );
@@ -639,7 +588,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     fireEvent.mouseUp(unmanagedOpt);
     fireEvent.click(unmanagedOpt);
 
-    // Warning appears before preview and apply, naming removed profiles and DNS loss risk.
+    // Warning appears before saving, naming removed profiles and DNS loss risk.
     expect(screen.getByText("Removing network profile assignment")).toBeInTheDocument();
     expect(screen.getByText(/Removes the default profile/i)).toHaveTextContent("Home Safe");
     expect(screen.getByText(/Removes the default profile/i)).toHaveTextContent("Kids Strict");
@@ -649,18 +598,16 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     expect(screen.queryByRole("combobox", { name: inactiveLabel })).not.toBeInTheDocument();
     expect(screen.queryByRole("combobox", { name: additionalLabel })).not.toBeInTheDocument();
 
-    // Cancel discards removal without calling preview or save.
+    // Cancel discards removal without calling Core.
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByText("Removing network profile assignment")).not.toBeInTheDocument();
     expect(
       api.calls.filter((c) => c.method === "POST" && (c.path === "/unifi/preview" || c.path === "/unifi/bindings")),
     ).toHaveLength(0);
 
-    // Selecting Unmanaged again, previewing and applying deletes both bindings cleanly.
+    // Selecting Unmanaged again and saving deletes both bindings cleanly.
     await selectChoice("Default profile", "Unmanaged (no network profile)");
-    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
-    expect(await screen.findByText(/Preview ready · 1 affected/i)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Apply assignment" }));
+    fireEvent.click(saveButton()!);
     expect(await screen.findByText("Network assignment saved")).toBeInTheDocument();
     const saveCall = api.calls.find((c) => c.method === "POST" && c.path === "/unifi/bindings");
     expect((saveCall?.body as { delete: string[] }).delete).toEqual(["b2", "b1"]);
@@ -698,11 +645,11 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
 
     // There and back leaves nothing to save.
     await selectChoice("Default profile", "Unmanaged (no network profile)");
-    expect(screen.getByRole("button", { name: "Preview changes" })).toBeEnabled();
+    expect(saveButton()).toBeEnabled();
     await selectChoice("Default profile", "Home Safe");
     expect(additionalPicker()).toHaveTextContent("Kids Strict");
     expect(document.querySelector("[data-unsaved]")).toBeNull();
-    expect(screen.getByRole("button", { name: "Preview changes" })).toBeDisabled();
+    expect(saveButton()).toBeNull();
 
     // Nothing is left of the draft: a profile removed elsewhere is not offered for adding again.
     const extra = bindings.pop()!;
@@ -727,16 +674,12 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       const api = mockApi(
         baseNetworkRoutes({
           bindings: () => held.bindings,
-          extra: [{
-            method: "POST",
-            path: "/unifi/preview",
-            body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
-          }],
         }),
       );
       const { qc } = renderLive("/networks/e1%3Alan/settings");
       await screen.findByRole("combobox", { name: additionalLabel });
       return {
+        api,
         saveUnseen: (next: ReturnType<typeof makeBinding>[]) => {
           held.bindings = next;
         },
@@ -744,17 +687,13 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
           held.bindings = next;
           await qc.refetchQueries({ queryKey: ["unifi"] });
         },
-        preview: async () => {
-          fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
-          await screen.findByText(/Preview ready/);
-          return api.calls.findLast((c) => c.path === "/unifi/preview")?.body;
-        },
+        save: () => saveAssignment(api),
       };
     }
     const defaultProfile = () => screen.getByRole("combobox", { name: "Default profile" });
 
     it("adds a profile here without undoing a default and an additional profile saved there", async () => {
-      const { saveElsewhere, preview } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
+      const { saveElsewhere, save } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
       await toggleAdditional("Work DNS");
       await saveElsewhere([
         makeBinding({ id: "b1", profile: "none" }),
@@ -763,14 +702,14 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       await waitFor(() => expect(defaultProfile()).toHaveTextContent("None"));
       expect(additionalPicker()).toHaveTextContent("Kids Strict");
       expect(screen.queryByText("Default profile changed elsewhere")).not.toBeInTheDocument();
-      expect(await preview()).toEqual({
+      expect(await save()).toEqual({
         upsert: [{ id: null, generation: "g1", edge: "e1", object: "lan", profile: "work", additional: true }],
         delete: [],
       });
     });
 
     it("removes a profile here and changes the default without undoing profiles added and removed there", async () => {
-      const { saveElsewhere, preview } = await openDraft([
+      const { saveElsewhere, save } = await openDraft([
         makeBinding({ id: "b1", profile: "home" }),
         makeBinding({ id: "b2", profile: "kids", additional: true }),
       ]);
@@ -782,42 +721,42 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
         makeBinding({ id: "b3", profile: "work", additional: true }),
       ]);
       await waitFor(() => expect(additionalPicker()).toHaveTextContent("Work DNS"));
-      expect(await preview()).toEqual({
+      expect(await save()).toEqual({
         upsert: [{ id: "b1", generation: "g1", edge: "e1", object: "lan", profile: "none", additional: false }],
         delete: ["b2"],
       });
     });
 
     it("takes a default chosen again under the conflict, the original one too", async () => {
-      const { saveElsewhere, preview } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
+      const { saveElsewhere, save } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
       await selectChoice("Default profile", /^None \(/);
       await saveElsewhere([makeBinding({ id: "b1", profile: "kids" })]);
       await screen.findByText("Default profile changed elsewhere");
       await selectChoice("Default profile", "Home Safe");
       expect(defaultProfile()).toHaveTextContent("Home Safe");
-      expect(await preview()).toEqual({
+      expect(await save()).toEqual({
         upsert: [{ id: "b1", generation: "g1", edge: "e1", object: "lan", profile: "home", additional: false }],
         delete: [],
       });
     });
 
-    it("finds a default saved elsewhere before this page read it when previewing", async () => {
-      const { saveUnseen } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
+    it("finds a default saved elsewhere before this page read it when saving", async () => {
+      const { api, saveUnseen } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
       await selectChoice("Default profile", /^None \(/);
       saveUnseen([makeBinding({ id: "b1", profile: "kids" })]);
-      fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
+      fireEvent.click(saveButton()!);
       expect(await screen.findByText("Default profile changed elsewhere")).toBeInTheDocument();
       expect(screen.getByText(/Someone changed this network’s assignment/)).toBeInTheDocument();
-      expect(screen.queryByText(/Preview ready/)).not.toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Apply assignment" })).toBeDisabled();
+      expect(savedAssignments(api)).toEqual([]);
+      await waitFor(() => expect(saveButton()).toBeDisabled());
     });
 
     it("adds the old default as an additional profile beside a new default", async () => {
-      const { preview } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
+      const { save } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
       await selectChoice("Default profile", "Kids Strict");
       await toggleAdditional("Home Safe");
       expect(additionalPicker()).toHaveTextContent("Home Safe");
-      expect(await preview()).toEqual({
+      expect(await save()).toEqual({
         upsert: [
           { id: "b1", generation: "g1", edge: "e1", object: "lan", profile: "kids", additional: false },
           { id: null, generation: "g1", edge: "e1", object: "lan", profile: "home", additional: true },
@@ -851,20 +790,20 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
         upsert: [{ id: "b1", generation: "g1", edge: "e1", object: "lan", profile: "none", additional: false }],
       },
     ])("asks which default to keep when both changed it: $keep", async ({ keep, shown, upsert }) => {
-      const { saveElsewhere, preview } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
+      const { saveElsewhere, save } = await openDraft([makeBinding({ id: "b1", profile: "home" })]);
       await selectChoice("Default profile", /^None \(/);
       await saveElsewhere([makeBinding({ id: "b1", profile: "kids" })]);
       expect(await screen.findByText("Default profile changed elsewhere")).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Preview changes" })).toBeDisabled();
+      expect(saveButton()).toBeDisabled();
       // Another edit doesn't settle it.
       await toggleAdditional("Work DNS");
       expect(screen.getByText("Default profile changed elsewhere")).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Preview changes" })).toBeDisabled();
+      expect(saveButton()).toBeDisabled();
 
       fireEvent.click(screen.getByRole("button", { name: keep }));
       expect(screen.queryByText("Default profile changed elsewhere")).not.toBeInTheDocument();
       expect(defaultProfile()).toHaveTextContent(shown);
-      expect(await preview()).toEqual({
+      expect(await save()).toEqual({
         upsert: [...upsert, { id: null, generation: "g1", edge: "e1", object: "lan", profile: "work", additional: true }],
         delete: [],
       });
@@ -877,20 +816,13 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
       baseNetworkRoutes({
         bindings: () => [makeBinding({ id: "b1", profile: "home" })],
         extra: [
-          {
-            method: "POST",
-            path: "/unifi/preview",
-            body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
-          },
           { method: "POST", path: "/unifi/bindings", body: () => applying.promise },
         ],
       }),
     );
     renderLive("/networks/e1%3Alan/settings");
     await toggleAdditional("Work DNS");
-    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
-    await screen.findByText(/Preview ready/);
-    fireEvent.click(screen.getByRole("button", { name: "Apply assignment" }));
+    fireEvent.click(saveButton()!);
     await waitFor(() => expect(additionalPicker()).toBeDisabled());
     expect(screen.getByRole("combobox", { name: "Default profile" })).toBeDisabled();
     applying.resolve([]);
@@ -1202,207 +1134,21 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     });
   });
 
-  it("ignores delayed preview responses/failures after draft edits, cancellation and controller replacement (#1169)", async () => {
-    const firstPreview = deferred<unknown>();
-    const secondPreview = deferred<unknown>();
-    let previewCalls = 0;
-    let currentGen = "g1";
+  it("drops a draft when the controller is replaced (#1169)", async () => {
+    let generation = "g1";
     const api = mockApi(
       baseNetworkRoutes({
-        networks: () => [
-          {
-            edge: "e1",
-            generation: currentGen,
-            id: "lan",
-            name: "Home LAN",
-            purpose: "corporate",
-            enabled: true,
-            vlan: 10,
-            subnets: ["192.168.10.0/24"],
-            ipv6_pd: false,
-            bindings: [],
-          },
-        ],
-        extra: [
-          {
-            method: "POST",
-            path: "/unifi/preview",
-            body: () => {
-              previewCalls += 1;
-              if (previewCalls === 1) return firstPreview.promise;
-              if (previewCalls === 2) return secondPreview.promise;
-              return {
-                bindings: [],
-                edges: [
-                  {
-                    edge: "e1",
-                    read_id: "r3",
-                    token: "e1:lan:tok-work",
-                    before: null,
-                    after: "l3",
-                    changes: [],
-                    truncated: false,
-                  },
-                ],
-              };
-            },
-          },
-          {
-            method: "POST",
-            path: "/unifi/bindings",
-            body: () => [],
-          },
-        ],
+        networks: () => [{ edge: "e1", generation, id: "lan", name: "Home LAN", purpose: "corporate", enabled: true, vlan: 10, subnets: [], ipv6_pd: false, bindings: [] }],
       }),
     );
-
     const { qc } = renderLive("/networks/e1%3Alan/settings");
-    expect(await screen.findByRole("heading", { name: "Profiles" })).toBeInTheDocument();
-
-    // Start preview for "Home Safe", then edit draft to "Kids Strict" before first preview finishes.
-    await selectChoice("Default profile", "Home Safe");
-    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
-    await waitFor(() => expect(previewCalls).toBe(1));
-
-    await selectChoice("Default profile", "Kids Strict");
-    // Late response from the first preview must NOT install or enable Apply.
-    firstPreview.resolve({
-      bindings: [],
-      edges: [
-        {
-          edge: "e1",
-          read_id: "r1",
-          token: "e1:lan:stale-tok",
-          before: null,
-          after: "l1",
-          changes: [],
-          truncated: false,
-        },
-      ],
-    });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(screen.queryByText(/Preview ready/i)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Apply assignment" })).toBeDisabled();
-
-    // Start preview #2 for "Kids Strict", then click Cancel before it fails late.
-    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
-    await waitFor(() => expect(previewCalls).toBe(2));
-    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
-    secondPreview.resolve(reply(500, { error: { code: "internal", message: "Late preview boom" } }));
-    await new Promise((r) => setTimeout(r, 20));
-    expect(screen.queryByText(/Late preview boom/i)).not.toBeInTheDocument();
-    expect(screen.queryByText("Assignment failed")).not.toBeInTheDocument();
-
-    // Preview #3 for "Work DNS", then simulate controller replacement (generation g1 -> g2) with same network ID.
+    await screen.findByRole("heading", { name: "Profiles" });
     await selectChoice("Default profile", "Work DNS");
-    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
-    expect(await screen.findByText(/Preview ready/i)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Apply assignment" })).toBeEnabled();
-
-    currentGen = "g2";
+    generation = "g2";
     await qc.invalidateQueries({ queryKey: ["unifi", "networks"] });
-    await waitFor(() => {
-      expect(screen.queryByText(/Preview ready/i)).not.toBeInTheDocument();
-    });
-    // Draft and preview were NOT carried over to the replaced controller.
-    expect(screen.getByRole("combobox", { name: "Default profile" })).toHaveTextContent(
-      "Unmanaged (no network profile)",
-    );
-    expect(screen.getByRole("button", { name: "Apply assignment" })).toBeDisabled();
-    expect(api.calls.filter((c) => c.method === "POST" && c.path === "/unifi/bindings")).toHaveLength(0);
-  });
-
-  it("renders named-only changes with readable names, local >10 overflow and Core truncated notice (#1169)", async () => {
-    let bindings = [makeBinding({ id: "b1", profile: "home" })];
-    const twelveChanges = Array.from({ length: 12 }, (_, i) => ({
-      kind: "client",
-      id: `aa:bb:cc:dd:ee:${String(i + 1).padStart(2, "0")}`,
-      name: `Device ${i + 1}`,
-      before: {
-        ordinary: { profile: "home" },
-        named: { profiles: ["home"], refusal: null },
-      },
-      after: {
-        ordinary: { profile: "home" },
-        named: { profiles: ["home", "kids"], refusal: null },
-      },
-    }));
-
-    mockApi(
-      baseNetworkRoutes({
-        bindings: () => bindings,
-        extra: [
-          {
-            method: "POST",
-            path: "/unifi/preview",
-            body: () => ({
-              bindings: [],
-              edges: [
-                {
-                  edge: "e1",
-                  read_id: "r1",
-                  token: "e1:lan:tok-named",
-                  before: "l1",
-                  after: "l2",
-                  changes: twelveChanges,
-                  truncated: true,
-                },
-              ],
-            }),
-          },
-          {
-            method: "POST",
-            path: "/unifi/bindings",
-            body: () => {
-              bindings = [
-                ...bindings,
-                {
-                  id: "b2",
-                  edge: "e1",
-                  object: "lan",
-                  profile: "kids",
-                  additional: true,
-                  name: "Home LAN",
-                  name_at_bind: "Home LAN",
-                  renamed: false,
-                  state: "active",
-                  created_at: "2026-12-19T04:05:00Z",
-                  updated_at: "2026-12-19T04:05:00Z",
-                },
-              ];
-              return bindings;
-            },
-          },
-        ],
-      }),
-    );
-
-    const view = renderLive("/networks/e1%3Alan/settings");
-    expect(await screen.findByRole("heading", { name: "Profiles" })).toBeInTheDocument();
-
-    // Add only additional profile "Kids Strict" (no ordinary change).
-    await toggleAdditional("Kids Strict");
-    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
-
-    expect(await screen.findByText("Preview ready · 12+ affected")).toBeInTheDocument();
-    // Named-only change does NOT show redundant "Ordinary DNS: Home Safe → Home Safe".
-    expect(screen.queryByText(/Ordinary DNS:/i)).not.toBeInTheDocument();
-    expect(screen.getAllByText(/Named DoH \/ DoT: Home Safe → Home Safe, Kids Strict/i)).toHaveLength(10);
-    // Local display limit is clearly distinguished from Core truncation.
-    expect(screen.getByText(/Showing 10 of 12 returned items/i)).toBeInTheDocument();
-    expect(screen.getByText(/Core truncated this preview at 12 items/i)).toBeInTheDocument();
-    expect(screen.queryByText("Device 11")).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Show all 12" }));
-    expect(screen.getByText("Device 12")).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Apply assignment" }));
-    expect(await screen.findByText("Network assignment saved")).toBeInTheDocument();
-
-    // Reload shows persisted additional profile.
-    view.unmount();
-    renderLive("/networks/e1%3Alan/settings");
-    await waitFor(() => expect(additionalPicker()).toHaveTextContent("Kids Strict"));
+    await waitFor(() => expect(saveButton()).toBeNull());
+    expect(screen.getByRole("combobox", { name: "Default profile" })).toHaveTextContent("Unmanaged (no network profile)");
+    expect(savedAssignments(api)).toEqual([]);
   });
 
   it("separates pending confirmation from unsaved edits, guards real edits, and shows held configuration (#1170)", async () => {
@@ -1525,16 +1271,14 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     expect(screen.getByText("Assignment activation waiting")).toBeInTheDocument();
     expect(screen.getByText(/Configuration exceeds the gateway memory budget/i)).toBeInTheDocument();
     expect(screen.getByText(/Previous assignment remains in effect until/i)).toBeInTheDocument();
-    expect(
-      screen.getAllByText("Kids Strict").map((el) => el.closest(".profile-names")?.parentElement?.textContent),
-    ).toContain("Kids Strict (Confirmation required)");
+    expect(screen.getByRole("link", { name: /Kids Strict.*Additional profile · Confirmation required/ })).toBeInTheDocument();
 
     // Open Settings: untouched controller_changed + suspended policy MUST NOT set data-unsaved or show Cancel.
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
     expect(await screen.findByText("Controller changed — confirmation required")).toBeInTheDocument();
     expect(document.querySelector("[data-unsaved]")).toBeNull();
     expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Preview confirmation" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Confirm assignment" })).toBeEnabled();
     expect(screen.getByRole("button", { name: "Confirm policy" })).toBeEnabled();
 
     // Making a local edit sets data-unsaved and triggers navigation guard; Cancel clears it cleanly.
@@ -1551,10 +1295,8 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
     expect(confirmSpy).not.toHaveBeenCalled();
     // Explicit reconfirmation stays available without edits.
-    fireEvent.click(screen.getByRole("button", { name: "Preview confirmation" }));
-    expect(await screen.findByText(/Preview ready/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Confirm assignment" }));
-    expect(await screen.findByText("Network assignment saved")).toBeInTheDocument();
+    expect(await screen.findByText("Network assignment confirmed")).toBeInTheDocument();
 
     // Confirm suspended policy without edits.
     fireEvent.click(screen.getByRole("button", { name: "Confirm policy" }));
@@ -1610,7 +1352,6 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     const waiting = (await screen.findByText("Loading network assignments…")).closest("output");
     expect(waiting).toHaveClass("loading-fields");
     expect(waiting).toHaveAttribute("data-settings-loading", "true");
-    expect(screen.queryByRole("button", { name: "Preview changes" })).not.toBeInTheDocument();
 
     // Resolve bindings with an orphaned additional binding and no primary.
     releaseBindings([
@@ -1621,21 +1362,13 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     const saved = await screen.findByRole("option", { name: /Kids Strict/i, selected: true });
     expect(saved).toHaveTextContent("Needs default profile");
     expect(document.querySelector("[data-unsaved]")).toBeNull();
-    expect(screen.getByRole("button", { name: "Preview changes" })).toBeDisabled();
+    expect(saveButton()).toBeNull();
 
-    // Explicit removal marks unsaved and previews deleting only b-orphan.
+    // Explicit removal marks unsaved and deletes only b-orphan.
     fireEvent.click(saved);
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
     expect(document.querySelector("[data-unsaved]")).not.toBeNull();
-    const previewBtn = screen.getByRole("button", { name: "Preview changes" });
-    expect(previewBtn).toBeEnabled();
-    fireEvent.click(previewBtn);
-    expect(await screen.findByText(/Preview ready/i)).toBeInTheDocument();
-    const previewCall = api.calls.find((c) => c.method === "POST" && c.path === "/unifi/preview");
-    expect(previewCall?.body).toMatchObject({
-      upsert: [],
-      delete: ["b-orphan"],
-    });
+    expect(await saveAssignment(api)).toEqual({ upsert: [], delete: ["b-orphan"] });
   });
 
   it("deletes every additional binding when a stale orphan selection meets a saved default profile (#1509)", async () => {
@@ -1646,11 +1379,6 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     const api = mockApi(
       baseNetworkRoutes({
         bindings: () => bindings,
-        extra: [{
-          method: "POST",
-          path: "/unifi/preview",
-          body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
-        }],
       }),
     );
     const { qc } = renderLive("/networks/e1%3Alan/settings");
@@ -1671,18 +1399,14 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     await waitFor(() => expect(screen.getByRole("combobox", { name: "Default profile" })).toHaveTextContent("Home Safe"));
     expect(additionalPicker()).toHaveTextContent("Kids Strict");
     expect(additionalPicker()).not.toHaveTextContent("Work DNS");
-    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
-    await screen.findByText(/Preview ready/);
-    expect(api.calls.findLast((c) => c.path === "/unifi/preview")?.body).toEqual({ upsert: [], delete: ["b-work"] });
+    expect(await saveAssignment(api)).toEqual({ upsert: [], delete: ["b-work"] });
 
     // Unmanaged removes every additional profile with the default, whichever were unchecked.
     await selectChoice("Default profile", "Unmanaged (no network profile)");
     expect(await screen.findByText("Removing network profile assignment")).toBeInTheDocument();
     expect(screen.queryByRole("combobox", { name: inactiveLabel })).not.toBeInTheDocument();
     expect(screen.queryByRole("combobox", { name: additionalLabel })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
-    await screen.findByText(/Preview ready/);
-    expect(api.calls.findLast((c) => c.path === "/unifi/preview")?.body).toEqual({
+    expect(await saveAssignment(api)).toEqual({
       upsert: [],
       delete: ["b-orphan", "b-work", "b1"],
     });
@@ -1696,11 +1420,6 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
           makeBinding({ id: "b-work", profile: "work", additional: true, state: "needs_network_profile" }),
         ],
         profiles: () => reply(503, { error: { code: "unavailable", message: "Unavailable" } }),
-        extra: [{
-          method: "POST",
-          path: "/unifi/preview",
-          body: { bindings: [], edges: [{ edge: "e1", token: "e1:lan:token", changes: [] }] },
-        }],
       }),
     );
     renderLive("/networks/e1%3Alan/settings");
@@ -1714,9 +1433,7 @@ describe("live Networks unsafe edits, previews, firewall scope and pending confi
     fireEvent.click(saved);
     expect(screen.getByRole("option", { name: /work/i, selected: true })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
-    fireEvent.click(screen.getByRole("button", { name: "Preview changes" }));
-    await screen.findByText(/Preview ready/);
-    expect(api.calls.find((c) => c.path === "/unifi/preview")?.body).toEqual({
+    expect(await saveAssignment(api)).toEqual({
       upsert: [],
       delete: ["b-orphan"],
     });

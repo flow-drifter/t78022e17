@@ -79,18 +79,24 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     vi.restoreAllMocks();
   });
 
-  it("keeps the global grace value on Overview and only a Settings link in the editor", async () => {
+  it("shows no value of Settings on Overview, and links to the shared grace only while the firewall is on", async () => {
+    const policy = { network: "lan", destination: "off", add_entries: true, granularity: "per_device", on_full: "reply_anyway", confirm_before_answer: false };
+    let destination = "off";
     mockApi(baseRoutes({
       networks: () => [{ edge: "e1", id: "lan", name: "Home", generation: "g1", enabled: true, bindings: [] }],
+      policies: () => [{ edge: "e1", network: "lan", name: "Home", generation: "g1", policy: { ...policy, destination }, redirect: false, nat: [], editable: true, off_only: false }],
     }));
-    renderLive("/networks/e1%3Alan");
-    const grace = await screen.findByText("DNS expiry grace (global)");
-    await waitFor(() => expect(grace.nextElementSibling).toHaveTextContent("120 s Default"));
+    const { qc } = renderLive("/networks/e1%3Alan");
+    const facts = (await screen.findByRole("heading", { name: "Network details" })).closest("section")!;
+    for (const label of ["Default profile", "Additional profiles", "Destination firewall"]) {
+      expect(within(facts).queryByText(label)).not.toBeInTheDocument();
+    }
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));
-    const card = (await screen.findByRole("heading", { name: "Global firewall grace" })).closest("section")!;
-    expect(card.children).toHaveLength(2);
-    const link = within(card).getByRole("link", { name: /^Edit grace period\s*Settings$/ });
-    expect(link).toHaveAttribute("href", "/settings/firewall");
+    await screen.findByRole("combobox", { name: "Destination firewall" });
+    expect(screen.queryByRole("link", { name: /Grace after DNS expiry/ })).not.toBeInTheDocument();
+    destination = "enforce";
+    await qc.invalidateQueries({ queryKey: ["unifi"] });
+    expect(await screen.findByRole("link", { name: /Grace after DNS expiry/ })).toHaveAttribute("href", "/settings/firewall");
   });
 
   it("enforces WAN, disabled, routed, read-only, off-only and eligible cleanup dismissal with still_owned handling (#1171)", async () => {
@@ -289,11 +295,10 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
       }),
     );
 
-    // 1. WAN network cannot be assigned or previewed.
+    // 1. WAN network cannot be assigned.
     const v1 = renderLive("/networks/e1%3Awan-1/settings");
     expect(await screen.findByText("WAN network cannot be assigned")).toBeInTheDocument();
     expect(screen.getByRole("combobox", { name: "Default profile" })).toBeDisabled();
-    expect(screen.getByRole("button", { name: "Preview changes" })).toBeDisabled();
     v1.unmount();
 
     // 2. Disabled network explains limitation separately and disables read-only policy inputs.
@@ -464,9 +469,7 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     // Reconfirmation is kept separate — no Confirm assignment button while network is absent.
     expect(screen.queryByRole("button", { name: /Confirm assignment/i })).not.toBeInTheDocument();
 
-    // Preview removal, hit 409 snapshot_changed, re-preview, and remove both bindings together.
-    fireEvent.click(screen.getByRole("button", { name: "Preview removal" }));
-    expect(await screen.findByText(/Preview ready/i)).toBeInTheDocument();
+    // It works while the inventory can't be read. A 409 snapshot_changed asks to try again, then both go together.
     refreshFailed = true;
     await view.qc.invalidateQueries({ queryKey: ["unifi"] });
     await screen.findByText("Showing last loaded network inventory");
@@ -474,12 +477,10 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     expect(screen.getByRole("button", { name: "Remove assignments" })).toBeEnabled();
     refreshFailed = false;
     fireEvent.click(screen.getByRole("button", { name: "Remove assignments" }));
-    expect(await screen.findByText("Preview out of date")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Remove assignments" })).toBeDisabled();
-
-    fireEvent.click(screen.getByRole("button", { name: "Preview removal" }));
-    expect(await screen.findByText(/Preview ready/i)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Remove assignments" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    fireEvent.click(dialog.getByRole("button", { name: "Remove assignments" }));
+    expect(await dialog.findByText(/changed meanwhile/)).toBeInTheDocument();
+    fireEvent.click(dialog.getByRole("button", { name: "Remove assignments" }));
     expect(await screen.findByText("Inactive network assignments removed")).toBeInTheDocument();
     expect(deletedPayloads).toEqual([{ upsert: [], delete: ["b-extra", "b-prim"] }]);
 

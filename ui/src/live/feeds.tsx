@@ -87,7 +87,6 @@ import { Loading, loadingFacts, loadingPanels } from "./loading";
 import { feedFormatLabel } from "./download-url";
 import {
   acceptOutcomeMessage,
-  DailySummariesSection,
   FeedHistoryTab,
   FeedParserAction,
   FeedParserNote,
@@ -1439,7 +1438,6 @@ function FeedOverviewTab({
 
       <FeedUsesSummary feed={feed} go={go} />
 
-      <DailySummariesSection feedId={feed.id} />
     </>
   );
 }

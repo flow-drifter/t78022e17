@@ -529,31 +529,30 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
 
     const inspector = await screen.findByRole("complementary", { name: "Details" });
     expect(within(inspector).getByRole("link", { name: /Quad9 Encrypted.*Upstream group/ }).getAttribute("href")).toContain("/upstream-groups/grp-quad9");
-    const filteringSection = within(inspector).getByRole("heading", { name: "Filtering bundles" }).closest("section")!;
-    expect(within(filteringSection).getByRole("link", { name: /School Allow/i }).getAttribute("href")).toContain("/bundles/a-school");
-    expect(within(filteringSection).getByRole("link", { name: /Social Block/i }).getAttribute("href")).toContain("/bundles/b-social");
-    expect(within(filteringSection).getByRole("link", { name: /Gaming Trial/i }).getAttribute("href")).toContain("/bundles/b-trial-gen");
-    expect(within(filteringSection).getByText("b-absent")).toBeInTheDocument();
-    expect(within(filteringSection).getByText(/2 · Block · Unavailable/i)).toBeInTheDocument();
+    const uses = within(within(inspector).getByRole("heading", { name: "Uses" }).closest("section")!);
+    expect(uses.getByRole("link", { name: /School Allow.*Allow bundle/ }).getAttribute("href")).toContain("/bundles/a-school");
+    expect(uses.getByRole("link", { name: /Social Block.*Block bundle/ }).getAttribute("href")).toContain("/bundles/b-social");
+    expect(uses.getByRole("link", { name: /Gaming Trial.*Trial bundle/ }).getAttribute("href")).toContain("/bundles/b-trial-gen");
+    expect(uses.getByText("b-absent").closest(".linkrow")).toHaveTextContent("Block bundle · Missing");
 
     // Observed devices & reasons appear separately from current assignments, with + for incomplete reach, repeated device rows,
-    // unique MAC link, ambiguous cross-gateway MAC unlinked, and plain IP with "Selection reason not recorded".
-    expect(await within(inspector).findByText("4+")).toBeInTheDocument();
-    expect(within(inspector).getByText("Group policy (network included)")).toBeInTheDocument();
-    expect(within(inspector).getByText("Selection reason not recorded")).toBeInTheDocument();
+    // unique MAC link, ambiguous cross-gateway MAC unlinked, and an unknown address with "Selection reason not recorded".
+    expect(await within(inspector).findByText(/^4\+ · /)).toBeInTheDocument();
+    expect(within(inspector).getByText(/^Set on the device and its network · /)).toBeInTheDocument();
+    expect(within(inspector).getByText(/^Selection reason not recorded/)).toBeInTheDocument();
     const tabletLinks = within(inspector).getAllByRole("link", { name: /Kids Tablet/i });
     expect(tabletLinks).toHaveLength(2);
     expect(tabletLinks[0]?.getAttribute("href")).toContain("/clients/");
     expect(within(inspector).getByText("aa:bb:cc:dd:ee:20")).toBeInTheDocument();
     expect(within(inspector).getByText(/Matches 2 gateways \(unlinked\)/i)).toBeInTheDocument();
     expect(within(inspector).queryByRole("link", { name: /Phone Home/i })).not.toBeInTheDocument();
-    expect(within(inspector).getByText("192.0.2.88")).toBeInTheDocument();
+    expect(within(inspector).getByRole("link", { name: /Unknown device · 192\.0\.2\.88/ })).toBeInTheDocument();
 
     // Background reach refresh failure preserves last-loaded observed devices alongside Retry.
     failReach = true;
     await qc.refetchQueries({ queryKey: ["profiles", "kids", "reach"] });
-    expect(await within(inspector).findByText("Could not refresh profile reach")).toBeInTheDocument();
-    expect(within(inspector).getByText("192.0.2.88")).toBeInTheDocument();
+    expect(await within(inspector).findByText("Could not refresh observed devices")).toBeInTheDocument();
+    expect(within(inspector).getByRole("link", { name: /Unknown device · 192\.0\.2\.88/ })).toBeInTheDocument();
 
     // Background usage refresh failure preserves stale named access context alongside Retry.
     failUsage = true;
@@ -737,10 +736,8 @@ describe("explicit bundle trial enrollment, overview trial range & counts, and o
       const { qc } = renderLive("/profiles/home?window=48h");
       const inspector = await screen.findByRole("complementary", { name: "Details" });
 
-      // Duplicate-label reasons are disambiguated and same-gateway ambiguous MAC reports known devices (not gateways).
-      expect(await within(inspector).findByText("Its own profile (client group)")).toBeInTheDocument();
-      expect(within(inspector).getByText("Its own profile (device tag)")).toBeInTheDocument();
-      expect(within(inspector).getByText(/Matches 2 known devices \(unlinked\)/i)).toBeInTheDocument();
+      // A MAC that two devices of one gateway have reports known devices (not gateways).
+      expect(await within(inspector).findByText(/Matches 2 known devices \(unlinked\)/i)).toBeInTheDocument();
 
       // Assignments renders both Default and Allow missing client groups on the same gateway without duplicate React keys.
       fireEvent.click(within(inspector).getByRole("tab", { name: "Assignments" }));

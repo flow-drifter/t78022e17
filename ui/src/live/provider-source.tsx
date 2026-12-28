@@ -6,7 +6,7 @@ import { deepEqual, merge3 } from "@/lib/merge";
 import { LITERAL_HEADERS, schemedReference, schemedSecretOf } from "@/lib/secret-refs";
 import { ARCHIVE_FORMATS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Choice, InheritedField, Note, Toggle, type Dependency } from "../../console/primitives";
+import { Choice, InheritedField, MultiChoice, Note, Toggle, type Dependency } from "../../console/primitives";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { asRecord, asString, generateRuleUuidHex, omitKey } from "./helpers";
@@ -438,21 +438,15 @@ function MispFiltersSection({
     onChange(nextDraft);
   }
 
-  function toggleType(typeName: string) {
-    const nextTypes = selectedTypes.includes(typeName)
-      ? selectedTypes.filter((t) => t !== typeName)
-      : MISP_ATTRIBUTE_TYPES.filter((t) => selectedTypes.includes(t) || t === typeName);
-    patchMisp({ ...draft.misp, types: nextTypes }, "types");
-  }
-
   const typesControls = (
     <div>
-      {MISP_ATTRIBUTE_TYPES.map((t) => (
-        <label key={t} className="check-row">
-          <input type="checkbox" checked={selectedTypes.includes(t)} onChange={() => toggleType(t)} />
-          <span>{t}</span>
-        </label>
-      ))}
+      <MultiChoice
+        label="Attribute types"
+        noun="attribute types"
+        value={selectedTypes}
+        onChange={(next) => patchMisp({ ...draft.misp, types: MISP_ATTRIBUTE_TYPES.filter((t) => next.includes(t)) }, "types")}
+        options={MISP_ATTRIBUTE_TYPES.map((t) => ({ value: t, label: t }))}
+      />
       <FieldError
         message={
           fieldErrors["config.types"] ??

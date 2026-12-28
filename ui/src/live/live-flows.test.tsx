@@ -1162,6 +1162,7 @@ describe("live Core writes, conflicts, dataset replacement, activation alerts, a
     fireEvent.click(screen.getByRole("link", { name: "Bundles" }));
     expect(await screen.findByText("Common blocks")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("link", { name: /Common blocks/ }));
-    expect(await screen.findByRole("heading", { name: "Block bundle", level: 2 })).toBeInTheDocument();
+    const heading = await within(screen.getByRole("tabpanel", { name: "Overview" })).findByRole("heading", { name: "Common blocks" });
+    expect(heading.closest(".identity")).toHaveTextContent("Block bundle");
   });
 });

@@ -164,7 +164,6 @@ export type UnifiDeviceView = S["DeviceView"];
 export type UnifiClientView = S["ClientView"];
 export type BindingView = S["BindingView"];
 export type BindingChanges = S["BindingChanges"];
-export type PreviewView = S["PreviewView"];
 export type PolicyRow = S["PolicyRow"];
 export type NetworkPolicy = S["NetworkPolicy"];
 export type NetworkPolicyBody = S["NetworkPolicyBody"];

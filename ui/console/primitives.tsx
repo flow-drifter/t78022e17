@@ -233,17 +233,23 @@ function selectionLabel(options: readonly ChoiceOption[], value: readonly string
   );
 }
 
-/** Keep the selected labels in the trigger while filtering the open list. */
-export function SearchableMultiChoice({
-  label, noun, options, value, onChange, disabled, prompt,
+/** With more options than this, a list has a search box. */
+const SEARCH_FROM = 8;
+
+/** Chooses several of a list. The closed control names what is chosen. */
+export function MultiChoice({
+  label, noun = "options", options, value, onChange, disabled, prompt, edited, unavailable,
 }: Readonly<{
   label: string;
-  noun: string;
+  noun?: string;
   options: readonly (ChoiceOption & { search?: string; detail?: ReactNode })[];
   value: readonly string[];
   onChange: (ids: string[]) => void;
   disabled?: boolean;
   prompt?: string;
+  edited?: boolean;
+  /** Why an option can't be chosen. */
+  unavailable?: (id: string) => string | undefined;
 }>) {
   const active = useShellOverlay();
   const saving = useContext(SavingContext);
@@ -251,6 +257,12 @@ export function SearchableMultiChoice({
   const actions = useRef<Combobox.Root.Actions>(null);
   if (!active) return null;
   const byId = new Map(options.map((option) => [option.value, option]));
+  const searchable = options.length > SEARCH_FROM;
+  function matches(id: string, query: string) {
+    const option = byId.get(id);
+    const text = option?.search ?? (typeof option?.label === "string" ? `${option.label} ${id}` : id);
+    return text.toLowerCase().includes(query.trim().toLowerCase());
+  }
   return (
     <Combobox.Root<string, true>
       multiple
@@ -260,32 +272,41 @@ export function SearchableMultiChoice({
       disabled={disabled || saving}
       items={[...byId.keys()]}
       value={value}
-      filter={(id, query) => (byId.get(id)?.search ?? id).toLowerCase().includes(query.trim().toLowerCase())}
+      filter={matches}
       onValueChange={(ids) => {
         clearError?.();
         onChange(ids);
       }}
     >
-      <Combobox.Trigger className={prompt ? "choice feed-picker" : "choice"} aria-label={prompt ?? label}>
+      <Combobox.Trigger {...editMark(edited)} className={prompt ? "choice feed-picker" : "choice"} aria-label={prompt ?? label}>
         {prompt ? <><Search size={15} />{prompt}</> : <span className="choice-value">{selectionLabel(options, value)}</span>}
         <ChevronDown size={14} />
       </Combobox.Trigger>
       <Combobox.Portal>
         <Combobox.Positioner className="floating" sideOffset={6} align="start" collisionPadding={8}>
           <Combobox.Popup className="popup choices multi-options">
-            <label className="source-search">
+            {/* A short list keeps the field for the keyboard alone. */}
+            <label className={searchable ? "source-search" : "sr"}>
               <Search />
-              <Combobox.Input type="search" aria-label={`Search ${noun}`} placeholder={`Search ${noun}…`} />
+              <Combobox.Input
+                type="search"
+                inputMode={searchable ? undefined : "none"}
+                aria-label={`Search ${noun}`}
+                placeholder={`Search ${noun}…`}
+              />
             </label>
             <Combobox.Empty>No matching {noun}</Combobox.Empty>
             <Combobox.List aria-label={label}>
-              {(id: string) => (
-                <Combobox.Item className="option" key={id} value={id}>
-                  <MultiCheck />
-                  {byId.get(id)?.label}
-                  {byId.get(id)?.detail}
-                </Combobox.Item>
-              )}
+              {(id: string) => {
+                const reason = unavailable?.(id);
+                return (
+                  <Combobox.Item className="option" key={id} value={id} disabled={Boolean(reason)}>
+                    <MultiCheck />
+                    {byId.get(id)?.label}
+                    {reason ? <small>{reason}</small> : byId.get(id)?.detail}
+                  </Combobox.Item>
+                );
+              }}
             </Combobox.List>
             <div className="list-foot">
               <small>{fmt(value.length)} selected</small>
@@ -298,20 +319,7 @@ export function SearchableMultiChoice({
   );
 }
 
-type ChoiceMode = {
-  multiple?: false;
-  value: string;
-  onChange: (id: string) => void;
-  create?: Omit<Dependency, "select" | "trigger"> & { open: (request: Dependency) => void };
-} | {
-  multiple: true;
-  value: readonly string[];
-  onChange: (ids: string[]) => void;
-  create?: never;
-};
-
 export function Choice({
-  multiple,
   value,
   options,
   label,
@@ -323,9 +331,12 @@ export function Choice({
   inherited,
   edited,
   disabled = false,
-}: Readonly<ChoiceMode & {
+}: Readonly<{
+  value: string;
   options: readonly ChoiceOption[];
   label: string;
+  onChange: (id: string) => void;
+  create?: Omit<Dependency, "select" | "trigger"> & { open: (request: Dependency) => void };
   small?: boolean;
   icon?: LucideIcon;
   unavailable?: (id: string) => string | undefined;
@@ -340,9 +351,7 @@ export function Choice({
   useEffect(() => {
     if (!shellActive) setOpen(false);
   }, [shellActive]);
-  const selected = multiple
-    ? selectionLabel(options, value)
-    : options.find((opt) => opt.value === value)?.label;
+  const selected = options.find((opt) => opt.value === value)?.label;
   const items: ChoiceOption[] = create
     ? [...options, { value: "$create", label: <span className="blue">+ Create {newKind(create.page)}</span> }]
     : [...options];
@@ -359,7 +368,7 @@ export function Choice({
       <Select.Trigger ref={trigger} {...editMark(edited)} className={"choice" + (small ? " small" : "")} aria-label={label}>
         {Icon && <Icon size={15} aria-hidden />}
         <Select.Value className="choice-value" title={typeof selected === "string" ? selected : undefined} placeholder={inherited}>
-          {multiple ? selected : inheritedLabel}
+          {inheritedLabel}
         </Select.Value>
         <Select.Icon>
           <ChevronDown size={14} />
@@ -367,16 +376,15 @@ export function Choice({
       </Select.Trigger>
       <Select.Portal>
         <Select.Positioner className="floating" sideOffset={6} align="start" alignItemWithTrigger={false}>
-          <Select.Popup className={multiple ? "popup choices multi-options" : "popup choices"}>
+          <Select.Popup className="popup choices">
             <Select.List>
               {items.map((opt) => {
                 const reason = opt.value === "$create" ? undefined : unavailable?.(opt.value);
                 return (
                   <Select.Item className="option" key={opt.value} value={opt.value} disabled={!!reason}>
-                    {multiple && <MultiCheck />}
                     <Select.ItemText>{opt.label}</Select.ItemText>
                     {reason && <small>{reason}</small>}
-                    {!multiple && !reason && <Check className="single-check" aria-hidden size={14} />}
+                    {!reason && <Check className="single-check" aria-hidden size={14} />}
                   </Select.Item>
                 );
               })}
@@ -386,21 +394,6 @@ export function Choice({
       </Select.Portal>
     </>
   );
-  if (multiple) {
-    return (
-      <Select.Root<string, true>
-        {...root}
-        multiple
-        value={value}
-        onValueChange={(ids) => {
-          clearError?.();
-          onChange(ids);
-        }}
-      >
-        {controls}
-      </Select.Root>
-    );
-  }
   return (
     <Select.Root
       {...root}

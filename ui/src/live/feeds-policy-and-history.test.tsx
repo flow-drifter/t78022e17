@@ -2309,7 +2309,7 @@ describe("daily change summary range (#1473)", () => {
     const reads = () => api.calls.filter((c) => c.method === "GET" && c.path === "/feeds/manual-block/summaries");
     const lastFrom = () => reads().at(-1)?.query.get("from");
 
-    renderLive("/feeds/manual-block");
+    renderLive("/feeds/manual-block/history");
     // The default, 30 days: 2026-11-21 through 2026-12-20.
     await waitFor(() => {
       expect(lastFrom()).toBe("2026-11-21");

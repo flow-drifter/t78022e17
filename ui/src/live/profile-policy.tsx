@@ -13,7 +13,7 @@ import type {
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { loadingFacts } from "./loading";
-import { OrderedRow, useOrderedRows, type KeepFocus } from "./ordered-row";
+import { OrderedRow, useOrderedRows } from "./ordered-row";
 import { lookupProviderRouteProblem } from "./dns-groups";
 import { scopeRefusal } from "@/features/lookup-providers/policy";
 import {
@@ -50,7 +50,7 @@ import {
   SettingLabel,
   Toggle,
   type FactRow,
-  SearchableMultiChoice,
+  MultiChoice,
 } from "../../console/primitives";
 import type { Go } from "../../console/routes";
 import { ReadErrorNote } from "./read-note";
@@ -113,11 +113,6 @@ function asChoiceOptions(terms: Parameters<typeof termOptions>[0]) {
   return termOptions(terms).map((opt) => ({ value: opt.value, label: opt.label }));
 }
 
-function toggleStringId(list: readonly string[], id: string, checked: boolean): string[] {
-  if (checked) return list.includes(id) ? [...list] : [...list, id];
-  return list.filter((x) => x !== id);
-}
-
 export function BundleChoice({
   label,
   selected,
@@ -152,7 +147,7 @@ export function BundleChoice({
     options.push({ value: id, label: confirmed ? name + " · Unavailable" : name });
   }
   if (!options.length) return confirmed ? <p>{empty}</p> : null;
-  return <Choice multiple label={label} options={options} value={selected} edited={edited} unavailable={unavailable} onChange={onChange} />;
+  return <MultiChoice noun="bundles" label={label} options={options} value={selected} edited={edited} unavailable={unavailable} onChange={onChange} />;
 }
 
 export function OrderedBundleField({
@@ -562,8 +557,6 @@ function isAttachmentChanged(current: Attachment, saved: Attachment | undefined)
 
 function LookupAttachmentRow({
   attachment,
-  index,
-  total,
   provider,
   isUnavailable,
   routeProblem,
@@ -576,14 +569,9 @@ function LookupAttachmentRow({
   profiles,
   trialBundles,
   go,
-  keepFocus,
-  onMove,
-  onRemove,
   onUpdate,
 }: Readonly<{
   attachment: Attachment;
-  index: number;
-  total: number;
   provider: LookupProviderDef | undefined;
   isUnavailable: boolean;
   routeProblem?: string | null;
@@ -596,26 +584,17 @@ function LookupAttachmentRow({
   profiles?: readonly ProfileDef[];
   trialBundles: readonly string[];
   go: Go;
-  keepFocus: KeepFocus;
-  onMove: (step: -1 | 1) => void;
-  onRemove: () => void;
   onUpdate: (next: Attachment) => void;
 }>) {
   const displayName = provider?.name || attachment.provider;
   const timingOptions = useMemo(() => asChoiceOptions(LOOKUP_TIMING), []);
 
   return (
-    <div className="verdict-rule">
-      <OrderedRow
-        name={displayName}
-        meta={isUnavailable && <small> · Unavailable</small>}
-        position={index + 1}
-        index={index}
-        total={total}
-        keepFocus={keepFocus}
-        onMove={onMove}
-        onRemove={onRemove}
-      />
+    <div className="live-subcard">
+      <strong>
+        {escapeControl(displayName)}
+        {isUnavailable && <small> · Unavailable</small>}
+      </strong>
       <Field label="Phase">
         <Choice
           label={`Phase for ${displayName}`}
@@ -694,7 +673,6 @@ export function ProfileLookupProvidersField({
   onResetBudget: () => void;
   go: Go;
 }>) {
-  const { listRef, addRef, keepFocus } = useOrderedRows<HTMLFieldSetElement>();
   const providersConfirmed = isResourceConfirmed(providersStatus);
   const byId = useMemo(() => new Map(providers.map((p) => [p.id ?? "", p])), [providers]);
   const scopeByProvider = useMemo(
@@ -705,16 +683,15 @@ export function ProfileLookupProvidersField({
     () => new Map((savedAttachments ?? []).map((a) => [a.provider, a])),
     [savedAttachments],
   );
-  const attachedIds = useMemo(
-    () => new Set(values.lookup_providers.map((a) => a.provider)),
-    [values.lookup_providers],
-  );
-  const availableToAdd = useMemo(
-    () =>
-      providers
-        .filter((p) => Boolean(p.id) && !attachedIds.has(p.id ?? ""))
-        .map((p) => ({ value: p.id ?? "", label: escapeControl(p.name || p.id || "") })),
-    [providers, attachedIds],
+  // A saved provider that is gone stays listed, so that it can be removed.
+  const providerOptions = useMemo(
+    () => [
+      ...providers.flatMap((p) => (p.id ? [{ value: p.id, label: escapeControl(p.name || p.id), search: `${p.name} ${p.id}` }] : [])),
+      ...values.lookup_providers
+        .filter((a) => !byId.has(a.provider))
+        .map((a) => ({ value: a.provider, label: escapeControl(a.provider) + (providersConfirmed ? " (unavailable)" : "") })),
+    ],
+    [providers, values.lookup_providers, byId, providersConfirmed],
   );
 
   const hasBeforeAnswer = values.lookup_providers.some((a) => a.timing === "before_answer");
@@ -737,11 +714,11 @@ export function ProfileLookupProvidersField({
 
   return (
     <>
-      <fieldset ref={listRef} tabIndex={-1} className="field">
+      <fieldset className="field">
         <legend>
           <SettingLabel
             label="Lookup providers"
-            help="Consulted in this order. Providers asked before answering run on the edge within the lookup time budget and can block; providers asked after answering run on Core and only raise alerts."
+            help="All are asked at the same time. Those asked before answering run on the gateway within the lookup time budget and can block. Those asked after answering run on Core and only raise alerts."
           />
         </legend>
         <ResourceReadNote label="lookup providers" status={providersStatus} />
@@ -759,6 +736,23 @@ export function ProfileLookupProvidersField({
               Manage lookup providers
             </a>
           </p>
+        )}
+        {providerOptions.length > 0 && (
+          <MultiChoice
+            label="Lookup providers"
+            noun="lookup providers"
+            options={providerOptions}
+            value={values.lookup_providers.map((a) => a.provider)}
+            onChange={(ids) =>
+              onChangeAttachments(
+                ids.map(
+                  (id) =>
+                    values.lookup_providers.find((a) => a.provider === id) ??
+                    savedByProvider.get(id) ?? { provider: id, timing: "before_answer", include_bundles: [], exclude_bundles: [] },
+                ),
+              )
+            }
+          />
         )}
         {values.lookup_providers.map((attachment, idx) => {
           const provider = byId.get(attachment.provider);
@@ -781,8 +775,6 @@ export function ProfileLookupProvidersField({
             <LookupAttachmentRow
               key={attachment.provider}
               attachment={attachment}
-              index={idx}
-              total={values.lookup_providers.length}
               provider={provider}
               isUnavailable={isUnavailable}
               routeProblem={routeProblem}
@@ -795,37 +787,12 @@ export function ProfileLookupProvidersField({
               profiles={profiles}
               trialBundles={values.trial_bundles}
               go={go}
-              keepFocus={keepFocus}
-              onMove={(step) => onChangeAttachments(moved(values.lookup_providers, idx, step))}
-              onRemove={() =>
-                onChangeAttachments(values.lookup_providers.filter((_, i) => i !== idx))
-              }
               onUpdate={(next) =>
                 onChangeAttachments(values.lookup_providers.map((item, i) => (i === idx ? next : item)))
               }
             />
           );
         })}
-        {availableToAdd.length > 0 && (
-          <div ref={addRef}>
-            <Field label="Add lookup provider">
-              <Choice
-                label="Add lookup provider"
-                inherited="Attach a lookup provider…"
-                value=""
-                options={availableToAdd}
-                onChange={(pid) => {
-                  if (!pid || attachedIds.has(pid)) return;
-                  if (availableToAdd.length === 1) keepFocus("remove", values.lookup_providers.length);
-                  onChangeAttachments([
-                    ...values.lookup_providers,
-                    { provider: pid, timing: "before_answer", include_bundles: [], exclude_bundles: [] },
-                  ]);
-                }}
-              />
-            </Field>
-          </div>
-        )}
         <FieldError message={lookupError} />
       </fieldset>
 
@@ -913,7 +880,7 @@ function TrafficAlertsLookupField({
       {selected !== null && (
         <div className="field">
           <ResourceReadNote label="lookup providers" status={providersStatus} />
-          <SearchableMultiChoice
+          <MultiChoice
             label="Alert for lookup providers"
             noun="lookup providers"
             value={selected}
@@ -1234,25 +1201,13 @@ export function ProfileDnsPolicySections({
           }
         >
           <div className="field">
-            {FEED_CATEGORY_IDS.map((cat) => {
-              const checked = values.traffic_alerts.feed_categories.includes(cat);
-              return (
-                <label key={cat} className="row">
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    aria-label={`Alert on ${termLabel(CATEGORY, cat)} feeds`}
-                    onChange={(e) =>
-                      onEdit(
-                        "traffic_alerts.feed_categories",
-                        toggleStringId(values.traffic_alerts.feed_categories, cat, e.target.checked),
-                      )
-                    }
-                  />
-                  <span>{termLabel(CATEGORY, cat)}</span>
-                </label>
-              );
-            })}
+            <MultiChoice
+              label="Feed categories that alert"
+              noun="categories"
+              value={values.traffic_alerts.feed_categories}
+              onChange={(next) => onEdit("traffic_alerts.feed_categories", FEED_CATEGORY_IDS.filter((cat) => next.includes(cat)))}
+              options={FEED_CATEGORY_IDS.map((cat) => ({ value: cat, label: termLabel(CATEGORY, cat) }))}
+            />
             {values.traffic_alerts.feed_categories.length === 0 && (
               <small>No feed categories will raise traffic alerts.</small>
             )}

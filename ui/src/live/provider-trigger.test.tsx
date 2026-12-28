@@ -258,8 +258,8 @@ describe("provider trigger live editor (#1278)", () => {
     expect(screen.getByLabelText("Condition 1 path")).toHaveValue("$.list");
     expect(screen.getByLabelText("Condition 1 comparison")).toHaveValue('== "malware"');
 
-    // Preview explicit reset notice when temporarily switching kind to Learned, then switch back without losing conditions.
-    await choose("Check schedule", "Learned");
+    // Preview explicit reset notice when temporarily switching kind to Automatic, then switch back without losing conditions.
+    await choose("Check schedule", "Automatic");
     expect(await screen.findByText(/will clear the saved SQS queue \(Queue One\), backstop \(6h\), 1 message match condition/)).toBeVisible();
     await choose("Check schedule", "When a queue says so");
     expect(screen.getByLabelText("Condition 1 path")).toHaveValue("$.list");

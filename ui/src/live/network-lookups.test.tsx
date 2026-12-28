@@ -736,11 +736,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(screen.getByRole("link", { name: /Open alert/i })).toHaveAttribute("href", "/alerts/91");
     const phishLink = screen.getByRole("link", { name: /phish\.example/i });
     expect(phishLink).toHaveAttribute("href", "/queries/2026112401:e-home:b1:1");
-    const phishCard = phishLink.closest(".live-subcard") as HTMLElement;
-    expect(within(phishCard).getByText("Block")).toBeInTheDocument();
-    expect(within(phishCard).getByText("9.2")).toBeInTheDocument();
-    expect(within(phishCard).getByText(/\$\.score >= 7\.0/i)).toBeInTheDocument();
-    expect(within(phishCard).getByText(/decided by this provider/i)).toBeInTheDocument();
+    expect(phishLink).toHaveTextContent(/Block · .*Blocked$/);
 
     // Live self-test
     fireEvent.click(screen.getByRole("button", { name: /Test now/i }));
@@ -1531,51 +1527,20 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     ]);
 
     renderLive("/lookup-providers/prov-a");
+    // Each row has what this provider said, and how the query ended.
+    const row = (name: string) => screen.getByRole("link", { name: new RegExp(name.replace(".", "\\.")) });
     const dualLink = await screen.findByRole("link", { name: /dual\.example/i });
     expect(dualLink).toHaveAttribute("href", "/queries/q-dual");
-    const dualCard = dualLink.closest(".live-subcard") as HTMLElement;
-    expect(within(dualCard).getByText("Clean")).toBeInTheDocument();
-    expect(within(dualCard).getByText(/cached · 0 ms/i)).toBeInTheDocument();
-    expect(within(dualCard).getByText("Blocked")).toBeInTheDocument();
-    expect(within(dualCard).getByText(/decided by Risk Blocker/i)).toBeInTheDocument();
-    expect(within(dualCard).queryByText("8.5")).not.toBeInTheDocument();
-    expect(within(dualCard).queryByText(/\$\.risk >= 7/)).not.toBeInTheDocument();
+    expect(dualLink).toHaveTextContent(/Clean · cached · 0 msBlocked$/);
+    expect(row("cached.example")).toHaveTextContent(/Clean · cached · 0 msAllowed$/);
+    expect(row("missing-entry.example")).toHaveTextContent(/No verdict availableBlocked$/);
+    expect(row("bundle-blocked.example")).toHaveTextContent(/Clean.*Blocked$/);
+    expect(row("slow.example")).toHaveTextContent(/Timed out · retry · 150 ms · Clean · 8 msAllowed$/);
 
-    const cachedCard = screen.getByRole("link", { name: /cached\.example/i }).closest(".live-subcard") as HTMLElement;
-    expect(within(cachedCard).getByText("Clean")).toBeInTheDocument();
-    expect(within(cachedCard).getByText(/cached · 0 ms/i)).toBeInTheDocument();
-    expect(within(cachedCard).getByText("Allowed")).toBeInTheDocument();
-    expect(within(cachedCard).queryByText("Score")).not.toBeInTheDocument();
-    expect(within(cachedCard).queryByText("Reason")).not.toBeInTheDocument();
-
-    const missingCard = screen.getByRole("link", { name: /missing-entry\.example/i }).closest(".live-subcard") as HTMLElement;
-    expect(within(missingCard).getByText("No verdict available")).toBeInTheDocument();
-    expect(within(missingCard).getByText("Blocked")).toBeInTheDocument();
-    expect(within(missingCard).getByText(/decided by this provider/i)).toBeInTheDocument();
-
-    const bundleCard = screen.getByRole("link", { name: /bundle-blocked\.example/i }).closest(".live-subcard") as HTMLElement;
-    expect(within(bundleCard).getByText("Clean")).toBeInTheDocument();
-    expect(within(bundleCard).getByText("Blocked")).toBeInTheDocument();
-    expect(within(bundleCard).getByText(/Block bundle \(ads\)/i)).toBeInTheDocument();
-
-    const multiEntryCard = screen.getByRole("link", { name: /slow\.example/i }).closest(".live-subcard") as HTMLElement;
-    expect(within(multiEntryCard).getByText("Provider verdict #1")).toBeInTheDocument();
-    expect(within(multiEntryCard).getByText("Timed out")).toBeInTheDocument();
-    expect(within(multiEntryCard).getByText(/retry · 150 ms/i)).toBeInTheDocument();
-    expect(within(multiEntryCard).getByText("Provider verdict #2")).toBeInTheDocument();
-    expect(within(multiEntryCard).getByText("Clean")).toBeInTheDocument();
-    expect(within(multiEntryCard).getByText(/8 ms/)).toBeInTheDocument();
-    expect(within(multiEntryCard).getByText("Allowed")).toBeInTheDocument();
-
-    // Switch to prov-b: same query now displays prov-b's block verdict, score and reason.
+    // On prov-b, the same query shows prov-b's verdict.
     fireEvent.click(screen.getByRole("link", { name: /Risk Blocker/i }));
-    const dualLinkB = await screen.findByRole("link", { name: /dual\.example/i });
-    const dualCardB = dualLinkB.closest(".live-subcard") as HTMLElement;
-    expect(within(dualCardB).getByText("Block")).toBeInTheDocument();
-    expect(within(dualCardB).getByText(/12 ms/)).toBeInTheDocument();
-    expect(within(dualCardB).getByText("8.5")).toBeInTheDocument();
-    expect(within(dualCardB).getByText("$.risk >= 7")).toBeInTheDocument();
-    expect(within(dualCardB).getByText(/decided by this provider/i)).toBeInTheDocument();
+    await waitFor(() => expect(row("dual.example")).toHaveTextContent(/Block · 12 msBlocked$/));
+    const dualLinkB = row("dual.example");
 
     // Clicking the query link navigates to the original query inspector.
     fireEvent.click(dualLinkB);

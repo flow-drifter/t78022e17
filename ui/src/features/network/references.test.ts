@@ -119,7 +119,7 @@ describe("network address helpers, proxy protocols, and UniFi assignment reasons
   });
 
   it("maps known UniFi assignment reasons without matching Object.prototype keys and identifies key refusals", () => {
-    expect(assignmentReason("network_profile")).toBe("Network profile");
+    expect(assignmentReason("network_profile")).toBe("Set on the network");
     expect(assignmentReason("named_not_permitted")).toBe("Named profile refused");
     expect(assignmentReason("toString")).toBe("toString");
     expect(assignmentReason("constructor")).toBe("constructor");

@@ -1,5 +1,5 @@
 import type { QueryStatus, UseQueryResult } from "@tanstack/react-query";
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   MonitorSmartphone,
@@ -9,13 +9,11 @@ import {
 } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
-import { useSettings } from "@/api/queries/core";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import {
   useControllerStatus,
   useDismissNatCleanup,
-  usePreviewBindings,
   useSaveBindings,
   useSaveNetworkPolicy,
   useUnifiBindings,
@@ -30,19 +28,18 @@ import type {
   NetworkPolicy,
   NetworkView,
   PolicyRow,
-  PreviewView,
   ProfileDef,
   UnifiClientView,
   UnifiEdgeStatus,
 } from "@/api/types";
 import { sameJson } from "@/features/lists/inherit";
-import { assignmentReason } from "@/features/unifi/reasons";
 import { FW_GRANULARITY, FW_MODE, FW_ON_FULL, options } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
   Action,
   Choice,
   FactList,
+  HeaderLink,
   Identity,
   InlineEdit,
   LinkRow,
@@ -53,8 +50,7 @@ import {
   State,
   Toggle,
   type FactRow,
-  SavingFields,
-  SearchableMultiChoice,
+  MultiChoice,
 } from "../../console/primitives";
 import {
   fmt,
@@ -65,6 +61,7 @@ import {
   type LiveFilters,
   type SelectTab,
 } from "../../console/routes";
+import { CopyValue } from "../../console/copy";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { Field } from "./field";
@@ -111,46 +108,13 @@ import { mapWriteError } from "./write-feedback";
 
 export { encodeNetworkKey } from "./network-model";
 
-const PREVIEW_DISPLAY_LIMIT = 10;
 const RELATED_CLIENTS_LIMIT = 10;
-
-type PreviewChange = PreviewView["edges"][number]["changes"][number];
-type PreviewOrdinary = PreviewChange["before"]["ordinary"];
-type PreviewNamed = PreviewChange["before"]["named"];
-
-interface ReviewedPreview {
-  preview: PreviewView;
-  changes: BindingChanges;
-  key: string;
-  generation: string;
-}
 
 function sameSortedStrings(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;
   const sa = a.toSorted((x, y) => x.localeCompare(y));
   const sb = b.toSorted((x, y) => x.localeCompare(y));
   return sa.every((v, i) => v === sb[i]);
-}
-
-function formatPreviewKind(kind: string): string {
-  if (kind === "network") return "Network";
-  if (kind === "client") return "Client";
-  if (kind === "device") return "UniFi device";
-  return escapeControl(kind);
-}
-
-function formatOrdinaryOutcome(side: PreviewOrdinary, profiles: readonly ProfileDef[]): string {
-  if (side.profile) return profileDisplayName(profiles, side.profile);
-  if (side.refusal) return assignmentReason(side.refusal);
-  return "Unassigned";
-}
-
-function formatNamedOutcome(side: PreviewNamed, profiles: readonly ProfileDef[]): string {
-  if (side.refusal) return assignmentReason(side.refusal);
-  if (side.profiles.length > 0) {
-    return side.profiles.map((pid) => profileDisplayName(profiles, pid)).join(", ");
-  }
-  return "None";
 }
 
 function bindingChangesFingerprint(
@@ -697,213 +661,39 @@ function NetworkAssignmentImpactHelp({
   return null;
 }
 
-function NetworkPreviewChangeItem({
-  change,
-  profiles,
-}: Readonly<{
-  change: PreviewChange;
-  profiles: readonly ProfileDef[];
-}>) {
-  const ordinaryChanged =
-    change.before.ordinary.profile !== change.after.ordinary.profile ||
-    change.before.ordinary.refusal !== change.after.ordinary.refusal;
-  const namedChanged =
-    !sameSortedStrings(change.before.named.profiles, change.after.named.profiles) ||
-    change.before.named.refusal !== change.after.named.refusal;
-  const showOrdinary = ordinaryChanged || !namedChanged;
-
-  return (
-    <li>
-      <strong>{escapeControl(change.name || change.id)}</strong> <small>({formatPreviewKind(change.kind)})</small>
-      {showOrdinary && (
-        <div>
-          Ordinary DNS: {formatOrdinaryOutcome(change.before.ordinary, profiles)} →{" "}
-          {formatOrdinaryOutcome(change.after.ordinary, profiles)}
-        </div>
-      )}
-      {namedChanged && (
-        <div>
-          Named DoH / DoT: {formatNamedOutcome(change.before.named, profiles)} →{" "}
-          {formatNamedOutcome(change.after.named, profiles)}
-        </div>
-      )}
-    </li>
-  );
-}
-
-function NetworkPreviewSummary({
-  edge,
-  changes,
-  coreTruncated,
-  profiles,
-  showAll,
-  onToggleShowAll,
-}: Readonly<{
-  edge: string;
-  changes: readonly PreviewChange[];
-  coreTruncated: boolean;
-  profiles: readonly ProfileDef[];
-  showAll: boolean;
-  onToggleShowAll: () => void;
-}>) {
-  const status = useControllerStatus().data?.edges.find((e) => e.edge === edge);
-  const locallyLimited = changes.length > PREVIEW_DISPLAY_LIMIT;
-  const shown = showAll ? changes : changes.slice(0, PREVIEW_DISPLAY_LIMIT);
-  const titleCount = coreTruncated ? `${fmt(changes.length)}+` : fmt(changes.length);
-
-  return (
-    <Note title={`Preview ready · ${titleCount} affected`}>
-      {changes.length === 0 && !coreTruncated ? (
-        <p>No active device effective assignments change immediately.</p>
-      ) : (
-        <>
-          <ul className="plain-list">
-            {shown.map((c) => (
-              <NetworkPreviewChangeItem key={`${c.kind}:${c.id}`} change={c} profiles={profiles} />
-            ))}
-          </ul>
-          {locallyLimited && (
-            <p>
-              Showing {showAll ? fmt(changes.length) : fmt(PREVIEW_DISPLAY_LIMIT)} of {fmt(changes.length)} returned{" "}
-              {changes.length === 1 ? "item" : "items"}.{" "}
-              <button type="button" className="text-link" onClick={onToggleShowAll}>
-                {showAll ? `Show first ${PREVIEW_DISPLAY_LIMIT}` : `Show all ${fmt(changes.length)}`}
-              </button>
-            </p>
-          )}
-          {coreTruncated && (
-            <p>
-              Core truncated this preview at {fmt(changes.length)} items; more devices on this gateway may also change
-              when applied.
-            </p>
-          )}
-        </>
-      )}
-      {(status?.site.clients_left_out ?? 0) > 0 && (
-        <p>Offline clients that Picket doesn&apos;t list may be affected too.</p>
-      )}
-    </Note>
-  );
+/** Why the save was refused, in the words of this page. */
+function assignmentError(error: unknown): Error {
+  const changed = error instanceof ApiError && error.status === 409 && error.code === "snapshot_changed";
+  const message = changed
+    ? "UniFi’s inventory or this network’s assignment changed meanwhile. Check the values and save again."
+    : mapWriteError(error).message;
+  return new Error(message, { cause: error });
 }
 
 function InactiveBindingCleanupEditor({
   edge,
   networkId,
-  generation,
   primary,
   existingAdditional,
   profiles,
 }: Readonly<{
   edge: string;
   networkId: string;
-  generation: string;
   primary: BindingView | undefined;
   existingAdditional: readonly BindingView[];
   profiles: readonly ProfileDef[];
 }>) {
   const { notify } = useLiveSession();
-  const previewMutation = usePreviewBindings();
   const saveMutation = useSaveBindings();
+  const allBindings = [...existingAdditional, ...(primary ? [primary] : [])];
 
-  const [reviewed, setReviewed] = useState<ReviewedPreview | null>(null);
-  const [pendingPreviewSeq, setPendingPreviewSeq] = useState<number | null>(null);
-  const [showAllPreview, setShowAllPreview] = useState(false);
-  const [error, setError] = useState("");
-  const [staleMessage, setStaleMessage] = useState("");
-
-  const allBindings = useMemo(
-    () => [...existingAdditional, ...(primary ? [primary] : [])],
-    [existingAdditional, primary],
-  );
-  const removalChanges = useMemo<BindingChanges>(
-    () => ({ upsert: [], delete: allBindings.map((b) => b.id) }),
-    [allBindings],
-  );
-  const changesKey = useMemo(
-    () => bindingChangesFingerprint(generation, primary, existingAdditional, removalChanges),
-    [generation, primary, existingAdditional, removalChanges],
-  );
-
-  const previewSeqRef = useRef(0);
-  const latestContextRef = useRef({ key: changesKey, generation });
-
-  useLayoutEffect(() => {
-    latestContextRef.current = { key: changesKey, generation };
-  }, [changesKey, generation]);
-
-  useEffect(
-    () => () => {
-      previewSeqRef.current += 1;
-    },
-    [],
-  );
-
-  const activeReviewed =
-    reviewed && reviewed.key === changesKey && reviewed.generation === generation ? reviewed : null;
-  const isPreviewing = pendingPreviewSeq !== null;
-  const edgePreview = activeReviewed?.preview.edges.find((e) => e.edge === edge);
-  const previewToken = edgePreview?.token;
-  const previewChanges = edgePreview?.changes ?? [];
-  const coreTruncated = Boolean(edgePreview?.truncated);
-
-  async function runRemovalPreview() {
-    if (allBindings.length === 0) return;
-    const seq = ++previewSeqRef.current;
-    const snapshotChanges = removalChanges;
-    const snapshotKey = changesKey;
-    const snapshotGen = generation;
-    setPendingPreviewSeq(seq);
-    setError("");
-    setStaleMessage("");
-    setShowAllPreview(false);
+  async function remove() {
     try {
-      const res = await previewMutation.mutateAsync(snapshotChanges);
-      if (
-        previewSeqRef.current !== seq ||
-        latestContextRef.current.key !== snapshotKey ||
-        latestContextRef.current.generation !== snapshotGen
-      ) {
-        return;
-      }
-      setReviewed({ preview: res, changes: snapshotChanges, key: snapshotKey, generation: snapshotGen });
+      await saveMutation.mutateAsync({ edge, body: { upsert: [], delete: allBindings.map((b) => b.id) } });
     } catch (e) {
-      if (
-        previewSeqRef.current !== seq ||
-        latestContextRef.current.key !== snapshotKey ||
-        latestContextRef.current.generation !== snapshotGen
-      ) {
-        return;
-      }
-      setReviewed(null);
-      setError(mapWriteError(e).message);
-    } finally {
-      if (previewSeqRef.current === seq) setPendingPreviewSeq(null);
+      throw assignmentError(e);
     }
-  }
-
-  async function applyRemoval() {
-    if (!activeReviewed || !previewToken) return;
-    setError("");
-    setStaleMessage("");
-    try {
-      await saveMutation.mutateAsync({ token: previewToken, body: activeReviewed.changes });
-      previewSeqRef.current += 1;
-      setPendingPreviewSeq(null);
-      setReviewed(null);
-      setShowAllPreview(false);
-      notify("Inactive network assignments removed");
-    } catch (e) {
-      if (e instanceof ApiError && e.status === 409 && e.code === "snapshot_changed") {
-        previewSeqRef.current += 1;
-        setPendingPreviewSeq(null);
-        setReviewed(null);
-        setStaleMessage(
-          "Controller state or bindings changed since this preview. Review a fresh preview before removing.",
-        );
-        return;
-      }
-      setError(mapWriteError(e).message);
-    }
+    notify("Inactive network assignments removed");
   }
 
   if (allBindings.length === 0) {
@@ -915,7 +705,7 @@ function InactiveBindingCleanupEditor({
   }
 
   return (
-    <div data-unsaved={activeReviewed !== null || undefined}>
+    <div>
       <Section title="Inactive network assignments">
         <Note severity="warning" title="Network absent from current inventory">
           <p>
@@ -924,7 +714,7 @@ function InactiveBindingCleanupEditor({
             controller, but they still block deleting their referenced profiles.
           </p>
           <p>
-            You can preview and remove these inactive assignments now — even before a complete inventory read — without
+            You can remove these inactive assignments now — even before a complete inventory read — without
             recreating the network.
           </p>
         </Note>
@@ -942,63 +732,12 @@ function InactiveBindingCleanupEditor({
             </li>
           ))}
         </ul>
-        {staleMessage && (
-          <div role="alert">
-            <Note severity="warning" title="Preview out of date">
-              <p>{staleMessage}</p>
-            </Note>
-          </div>
-        )}
-        {error && (
-          <div role="alert">
-            <Note severity="warning" title="Removal failed">
-              <p>{error}</p>
-            </Note>
-          </div>
-        )}
-        {activeReviewed && (
-          <NetworkPreviewSummary
-            edge={edge}
-            changes={previewChanges}
-            coreTruncated={coreTruncated}
-            profiles={profiles}
-            showAll={showAllPreview}
-            onToggleShowAll={() => setShowAllPreview((v) => !v)}
-          />
-        )}
-        <div className="live-banner-actions">
-          <button
-            type="button"
-            className="action secondary"
-            disabled={isPreviewing}
-            onClick={() => void runRemovalPreview()}
-          >
-            {isPreviewing ? "Previewing…" : "Preview removal"}
-          </button>
-          <button
-            type="button"
-            className="action primary"
-            disabled={!previewToken || !activeReviewed || saveMutation.isPending}
-            onClick={() => void applyRemoval()}
-          >
-            {saveMutation.isPending ? "Removing…" : "Remove assignments"}
-          </button>
-          {activeReviewed && (
-            <button
-              type="button"
-              className="text-link"
-              onClick={() => {
-                previewSeqRef.current += 1;
-                setPendingPreviewSeq(null);
-                setReviewed(null);
-                setError("");
-                setStaleMessage("");
-              }}
-            >
-              Cancel
-            </button>
-          )}
-        </div>
+        <Action label="Remove assignments" title="Remove these assignments?" submit="Remove assignments" danger apply={remove}>
+          <p>
+            Core removes {allBindings.length === 1 ? "the saved assignment" : `all ${fmt(allBindings.length)} saved assignments`} of
+            this network. If the network comes back to UniFi, it starts without a profile.
+          </p>
+        </Action>
       </Section>
     </div>
   );
@@ -1033,16 +772,6 @@ function buildAssignmentProfileOptions(
   return [unmanaged, noneOption, ...profileChoices(profiles, [savedPrimary, selectedPrimary])];
 }
 
-function assignmentPreviewButtonLabel(isPreviewing: boolean, confirmOnly: boolean): string {
-  if (isPreviewing) return "Previewing…";
-  return confirmOnly ? "Preview confirmation" : "Preview changes";
-}
-
-function assignmentApplyButtonLabel(isSaving: boolean, confirmOnly: boolean): string {
-  if (isSaving) return "Saving…";
-  return confirmOnly ? "Confirm assignment" : "Apply assignment";
-}
-
 function NetworkAssignmentRestrictions({
   isWan,
   isDisabled,
@@ -1052,8 +781,11 @@ function NetworkAssignmentRestrictions({
   needsReconfirm,
   reconfirmPrimary,
   reconfirmAdditional,
+  confirm,
   profiles,
 }: Readonly<{
+  /** Confirms the saved assignments as they are. Left out while they are being edited. */
+  confirm: ReactNode;
   isWan: boolean;
   isDisabled: boolean;
   isRouted: boolean;
@@ -1126,29 +858,11 @@ function NetworkAssignmentRestrictions({
               </>
             ) : null}
           </p>
-          <p>Preview and confirm these assignments as-is, or edit them before applying.</p>
+          {confirm}
         </Note>
       )}
     </>
   );
-}
-
-function isPreviewSnapshotStale(
-  previewSeqRef: { current: number },
-  latestContextRef: { current: { key: string; generation: string } },
-  seq: number,
-  key: string,
-  generation: string,
-): boolean {
-  return (
-    previewSeqRef.current !== seq ||
-    latestContextRef.current.key !== key ||
-    latestContextRef.current.generation !== generation
-  );
-}
-
-function isSnapshotChangedError(error: unknown): boolean {
-  return error instanceof ApiError && error.status === 409 && error.code === "snapshot_changed";
 }
 
 function NetworkAdditionalProfiles({
@@ -1191,7 +905,7 @@ function NetworkAdditionalProfiles({
           or select a default profile above.
         </p>
       )}
-      <SearchableMultiChoice
+      <MultiChoice
         label={label}
         noun="profiles"
         options={choices}
@@ -1238,7 +952,6 @@ function NetworkAssignmentEditor({
   profiles,
   profilesStatus,
   assignmentsStale,
-  readFailures,
   readBindings,
 }: Readonly<{
   network: NetworkView;
@@ -1247,12 +960,10 @@ function NetworkAssignmentEditor({
   profiles: ProfileDef[];
   profilesStatus: QueryStatus;
   assignmentsStale: boolean;
-  readFailures: number;
   /** Reads the saved bindings again; throws when that fails. */
   readBindings: () => Promise<readonly BindingView[]>;
 }>) {
   const { notify } = useLiveSession();
-  const previewMutation = usePreviewBindings();
   const saveMutation = useSaveBindings();
 
   const isWan = network.purpose === "wan";
@@ -1277,13 +988,9 @@ function NetworkAssignmentEditor({
     const unchanged = primaryProfile === savedPrimary && sameSortedStrings(additional, savedAdditional);
     const basePrimary = primaryConflict && primaryProfile === draft.primary ? draft.base.primary : savedPrimary;
     setDraft(unchanged ? null : { base: { ...saved, primary: basePrimary }, primary: primaryProfile, additional });
-    invalidatePreview();
+    setConfirmError("");
   }
-  const [reviewed, setReviewed] = useState<ReviewedPreview | null>(null);
-  const [pendingPreviewSeq, setPendingPreviewSeq] = useState<number | null>(null);
-  const [showAllPreview, setShowAllPreview] = useState(false);
-  const [error, setError] = useState("");
-  const [staleMessage, setStaleMessage] = useState("");
+  const [confirmError, setConfirmError] = useState("");
 
   const { primary: draftPrimary, additional: draftAdditional } = useMemo(
     () => assignmentOver(draft, { primary: savedPrimary, additional: savedAdditional }),
@@ -1312,126 +1019,54 @@ function NetworkAssignmentEditor({
       }),
     [network.edge, network.id, network.generation, needsReconfirm, primary, existingAdditional, draftPrimary, draftAdditional],
   );
-  // A successful retry must not revive a preview reviewed or requested before a read failed.
-  const changesKey = useMemo(
-    () => `${readFailures}:${bindingChangesFingerprint(network.generation, primary, existingAdditional, changes)}`,
-    [readFailures, network.generation, primary, existingAdditional, changes],
-  );
-
-  const previewSeqRef = useRef(0);
-  const latestContextRef = useRef({ key: changesKey, generation: network.generation });
-
-  useLayoutEffect(() => {
-    latestContextRef.current = { key: changesKey, generation: network.generation };
-  }, [changesKey, network.generation]);
-
-  useEffect(
-    () => () => {
-      previewSeqRef.current += 1;
-    },
-    [],
-  );
-
-  const activeReviewed =
-    reviewed && reviewed.key === changesKey && reviewed.generation === network.generation ? reviewed : null;
-  const hasUnsavedChanges = hasLocalEdits || activeReviewed !== null;
-  const isPreviewing = pendingPreviewSeq !== null;
-
   const hasUpserts = (changes.upsert?.length ?? 0) > 0;
   const hasDeletes = (changes.delete?.length ?? 0) > 0;
   const missingUpsert = changes.upsert?.some(
     (u) => u.profile !== NONE_PROFILE && !profiles.some((p) => p.id === u.profile),
   );
   const hasChanges = !assignmentsStale && !primaryConflict && (hasUpserts ? !upsertsBlocked && !missingUpsert : hasDeletes);
-  const edgePreview = activeReviewed?.preview.edges.find((e) => e.edge === network.edge);
-  const previewToken = edgePreview?.token;
-  const previewChanges = edgePreview?.changes ?? [];
-  const coreTruncated = Boolean(edgePreview?.truncated);
 
-  function invalidatePreview() {
-    previewSeqRef.current += 1;
-    setPendingPreviewSeq(null);
-    setReviewed(null);
-    setShowAllPreview(false);
-    setStaleMessage("");
-    setError("");
-  }
-
-  async function runPreview() {
-    if (!hasChanges) return;
-    const seq = ++previewSeqRef.current;
-    const snapshotChanges = changes;
-    const snapshotKey = changesKey;
-    const snapshotGeneration = network.generation;
-    setPendingPreviewSeq(seq);
-    setError("");
-    setStaleMessage("");
-    setShowAllPreview(false);
+  async function save() {
+    const networkId = network.id ?? "";
+    const savedAs = (p: BindingView | undefined, extra: readonly BindingView[]) =>
+      bindingChangesFingerprint(network.generation, p, extra, changes);
     try {
-      const res = await previewMutation.mutateAsync(snapshotChanges);
-      if (isPreviewSnapshotStale(previewSeqRef, latestContextRef, seq, snapshotKey, snapshotGeneration)) return;
-      // Core works the preview out from what is saved now, which this page may not have read yet. Read after it,
-      // an assignment saved before the preview shows here, and the token refuses one saved later.
-      const now = await readBindings();
-      const networkId = network.id ?? "";
-      const savedAs = (p: BindingView | undefined, extra: readonly BindingView[]) =>
-        bindingChangesFingerprint(snapshotGeneration, p, extra, snapshotChanges);
-      if (
-        savedAs(primary, existingAdditional) !==
-        savedAs(primaryBindingOf(now, network.edge, networkId), additionalBindingsOf(now, network.edge, networkId))
-      ) {
-        if (previewSeqRef.current === seq) {
-          setStaleMessage("Someone changed this network’s assignment. Your edits are kept: check them and preview again.");
-        }
-        return;
-      }
-      if (isPreviewSnapshotStale(previewSeqRef, latestContextRef, seq, snapshotKey, snapshotGeneration)) return;
-      setReviewed({ preview: res, changes: snapshotChanges, key: snapshotKey, generation: snapshotGeneration });
+      await saveMutation.mutateAsync({
+        edge: network.edge,
+        body: changes,
+        // Core works the preview out from what is saved now, which this page may not have read yet. Read after it, an
+        // assignment saved before the preview shows here, and the token refuses one saved later.
+        check: async () => {
+          const now = await readBindings();
+          const seen = savedAs(primaryBindingOf(now, network.edge, networkId), additionalBindingsOf(now, network.edge, networkId));
+          if (seen !== savedAs(primary, existingAdditional)) {
+            throw new Error("Someone changed this network’s assignment. Your edits are kept: check them and save again.");
+          }
+        },
+      });
     } catch (e) {
-      if (isPreviewSnapshotStale(previewSeqRef, latestContextRef, seq, snapshotKey, snapshotGeneration)) return;
-      setReviewed(null);
-      setError(mapWriteError(e).message);
-    } finally {
-      if (previewSeqRef.current === seq) setPendingPreviewSeq(null);
+      throw assignmentError(e);
     }
-  }
-
-  async function applyReviewed() {
-    if (!activeReviewed || !previewToken || !hasChanges) return;
-    setError("");
-    setStaleMessage("");
-    try {
-      await saveMutation.mutateAsync({ token: previewToken, body: activeReviewed.changes });
-      previewSeqRef.current += 1;
-      setPendingPreviewSeq(null);
-      setDraft(null);
-      setReviewed(null);
-      setShowAllPreview(false);
-      notify("Network assignment saved");
-    } catch (e) {
-      if (isSnapshotChangedError(e)) {
-        // Keep the draft intact and require a fresh preview against the updated inventory/bindings.
-        previewSeqRef.current += 1;
-        setPendingPreviewSeq(null);
-        setReviewed(null);
-        setStaleMessage(
-          "Inventory or assignments changed since this preview. Review a fresh preview before saving; your draft was kept.",
-        );
-        return;
-      }
-      setError(mapWriteError(e).message);
-    }
+    setDraft(null);
+    setConfirmError("");
+    notify(hasLocalEdits ? "Network assignment saved" : "Network assignment confirmed");
   }
 
   const profileOptions = buildAssignmentProfileOptions(profiles, savedPrimary, draftPrimary, upsertsBlocked);
   const canSelectUnmanagedToClear = upsertsBlocked && Boolean(primary);
   const canClearOrphanedAdditional = !primary && !draftPrimary && existingAdditional.length > 0;
   const choiceDisabled = profilesStatus === "pending" || (upsertsBlocked && !canSelectUnmanagedToClear);
-  const confirmOnly = needsReconfirm && !hasLocalEdits;
 
   return (
-    <div data-unsaved={hasUnsavedChanges || undefined}>
-      <Section title="Profiles">
+    <Section title="Profiles">
+      <InlineEdit
+        dirty={hasLocalEdits}
+        submitDisabled={!hasChanges}
+        submit={needsReconfirm ? "Save and confirm assignment" : "Save assignment"}
+        cancel={() => setDraft(null)}
+        saving={saveMutation.isPending}
+        apply={save}
+      >
         <NetworkAssignmentRestrictions
           isWan={isWan}
           isDisabled={isDisabled}
@@ -1441,19 +1076,29 @@ function NetworkAssignmentEditor({
           needsReconfirm={needsReconfirm}
           reconfirmPrimary={reconfirmPrimary}
           reconfirmAdditional={reconfirmAdditional}
+          confirm={
+            !hasLocalEdits && (
+              <div className="live-banner-actions">
+                <button
+                  type="button"
+                  className="action primary"
+                  disabled={!hasChanges || saveMutation.isPending}
+                  onClick={() => {
+                    setConfirmError("");
+                    save().catch((e: unknown) => setConfirmError(errorMessage(e)));
+                  }}
+                >
+                  {saveMutation.isPending ? "Confirming…" : "Confirm assignment"}
+                </button>
+              </div>
+            )
+          }
           profiles={profiles}
         />
-        {staleMessage && (
+        {confirmError && (
           <div role="alert">
-            <Note severity="warning" title="Preview out of date">
-              <p>{staleMessage}</p>
-            </Note>
-          </div>
-        )}
-        {error && (
-          <div role="alert">
-            <Note severity="warning" title="Assignment failed">
-              <p>{error}</p>
+            <Note severity="warning" title="Could not confirm the assignment">
+              <p>{confirmError}</p>
             </Note>
           </div>
         )}
@@ -1463,7 +1108,7 @@ function NetworkAssignmentEditor({
             <Note severity="warning" title="Default profile changed elsewhere">
               <p>
                 You chose <strong>{profileDisplayName(profiles, draftPrimary)}</strong>, but someone has since saved{" "}
-                <strong>{profileDisplayName(profiles, savedPrimary)}</strong>. Choose which one to keep before you preview.
+                <strong>{profileDisplayName(profiles, savedPrimary)}</strong>. Choose which one to keep before you save.
               </p>
               <div className="live-conflict-actions">
                 <button type="button" className="action secondary" onClick={() => editDraft(savedPrimary, draftAdditional)}>
@@ -1486,13 +1131,12 @@ function NetworkAssignmentEditor({
           </p>
         )}
         {!upsertsBlocked && missingUpsert && (
-          <p role="alert">Replace or remove missing profiles before previewing this assignment.</p>
+          <p role="alert">Replace or remove missing profiles before you save this assignment.</p>
         )}
         {profilesStatus === "pending" && <output className="sr" data-settings-loading="true">Loading profiles…</output>}
-        <SavingFields saving={saveMutation.isPending}>
           <Field
             label="Default profile"
-            help="Devices on this network use it for ordinary DNS, DoH and DoT, unless they have a profile of their own. Preview shows which devices a change affects."
+            help="Devices on this network use it for ordinary DNS, DoH and DoT, unless they have a profile of their own."
           >
             <Choice
               label="Default profile"
@@ -1529,50 +1173,8 @@ function NetworkAssignmentEditor({
               onChange={(ids) => editDraft(draftPrimary, ids)}
             />
           )}
-        </SavingFields>
-        {activeReviewed && (
-          <NetworkPreviewSummary
-            edge={network.edge}
-            changes={previewChanges}
-            coreTruncated={coreTruncated}
-            profiles={profiles}
-            showAll={showAllPreview}
-            onToggleShowAll={() => setShowAllPreview((v) => !v)}
-          />
-        )}
-
-        <div className="live-banner-actions">
-          <button
-            type="button"
-            className="action secondary"
-            disabled={!hasChanges || isPreviewing}
-            onClick={() => void runPreview()}
-          >
-            {assignmentPreviewButtonLabel(isPreviewing, confirmOnly)}
-          </button>
-          <button
-            type="button"
-            className="action primary"
-            disabled={!previewToken || !activeReviewed || !hasChanges || saveMutation.isPending}
-            onClick={() => void applyReviewed()}
-          >
-            {assignmentApplyButtonLabel(saveMutation.isPending, confirmOnly)}
-          </button>
-          {hasUnsavedChanges && (
-            <button
-              type="button"
-              className="text-link"
-              onClick={() => {
-                setDraft(null);
-                invalidatePreview();
-              }}
-            >
-              Cancel
-            </button>
-          )}
-        </div>
-      </Section>
-    </div>
+      </InlineEdit>
+    </Section>
   );
 }
 
@@ -1690,7 +1292,8 @@ function NetworkPolicyEditor({
   policies,
   stale,
   onReload,
-}: Readonly<{ policyRow: PolicyRow; policies: readonly PolicyRow[]; stale: boolean; onReload: () => Promise<void> }>) {
+  go,
+}: Readonly<{ policyRow: PolicyRow; policies: readonly PolicyRow[]; stale: boolean; onReload: () => Promise<void>; go: Go }>) {
   const { notify } = useLiveSession();
   const savePolicy = useSaveNetworkPolicy();
   const saved = policyFields(policyRow.policy);
@@ -1794,7 +1397,10 @@ function NetworkPolicyEditor({
     );
 
   return (
-    <Section title="Destination firewall">
+    <Section
+      title="Destination firewall"
+      action={policyRow.policy.destination && policyRow.policy.destination !== "off" && <HeaderLink link={go.link("settings", "firewall")} label="Grace after DNS expiry" />}
+    >
       {policyRow.suspended && (
         <Note severity="warning" title="Policy suspended">
           <p>
@@ -2054,7 +1660,7 @@ function NatRuleCard({
     { label: "Family", value: (rule.family ?? "ipv4").toUpperCase() },
     { label: "Controller state", value: natStateLabel(rule.state) },
     ...(rule.rule_description ? [{ label: "Rule", value: <code>{escapeControl(rule.rule_description)}</code> }] : []),
-    ...(rule.rule_id ? [{ label: "Rule ID", value: <code>{escapeControl(rule.rule_id)}</code> }] : []),
+    ...(rule.rule_id ? [{ label: "Rule ID", value: <CopyValue label="Copy rule ID" value={rule.rule_id} /> }] : []),
     ...(rule.target ? [{ label: "Target", value: <code>{escapeControl(rule.target)}</code> }] : []),
     ...(rule.at ? [{ label: "Reported", value: timestamp(new Date(rule.at * 1000).toISOString()) }] : []),
     ...(rule.conflicts && rule.conflicts.length > 0
@@ -2184,7 +1790,9 @@ function NetworkRelatedSection({
       )}
       {assignedProfiles.length > 0 && profilesStatus === "error" && profiles.length === 0 && <p>Profiles unavailable.</p>}
       {assignedProfiles.map((binding) => {
-        const role = binding.additional ? "Additional profile" : "Default profile";
+        const role =
+          (binding.additional ? "Additional profile" : "Default profile") +
+          (binding.state === "active" ? "" : ` · ${bindingStateLabel(binding.state)}`);
         if (!profileIds.has(binding.profile)) {
           return profilesStatus === "success" && (
             <p key={binding.id}>
@@ -2266,83 +1874,6 @@ function NetworkInspectorIdentityState({
   return <State tone="red">Inventory unavailable</State>;
 }
 
-function formatDefaultProfileFact(
-  profiles: readonly ProfileDef[],
-  primary: BindingView | undefined,
-  statusBadge: { label: string; tone: string } | null,
-  state: { pending: boolean; error: boolean; hasData: boolean },
-): ReactNode {
-  if (state.pending) return <Loading layout="text">Loading…</Loading>;
-  if (state.error && !state.hasData) return "Unavailable";
-  return (
-    <>
-      {primary ? <ProfileNames ids={[primary.profile]} profiles={profiles} /> : profileDisplayName(profiles, undefined)}
-      {statusBadge && (
-        <>
-          {" "}
-          <State tone={statusBadge.tone}>{statusBadge.label}</State>
-        </>
-      )}
-    </>
-  );
-}
-
-function formatAdditionalProfilesFact(
-  profiles: readonly ProfileDef[],
-  additional: readonly BindingView[],
-  state: { pending: boolean; error: boolean; hasData: boolean },
-): ReactNode {
-  if (state.pending) return <Loading layout="text">Loading…</Loading>;
-  if (state.error && !state.hasData) return "Unavailable";
-  if (additional.length === 0) return "None";
-  return (
-    <span className="profile-names">
-      {additional.map((b) => (
-        <span key={b.id}>
-          <ProfileNames ids={[b.profile]} profiles={profiles} />
-          {b.state !== "active" && ` (${bindingStateLabel(b.state)})`}
-        </span>
-      ))}
-    </span>
-  );
-}
-
-function formatPolicyFact(
-  policyRow: PolicyRow | undefined,
-  format: (policy: NetworkPolicy) => string,
-  state: { pending: boolean; error: boolean; hasData: boolean },
-): ReactNode {
-  if (state.pending) return <Loading layout="text">Loading…</Loading>;
-  if (state.error && !state.hasData) return "Unavailable";
-  if (!policyRow) return "—";
-  return (
-    <>
-      {format(policyRow.policy)}
-      {policyRow.suspended && (
-        <>
-          {" "}
-          <State tone="amber">Suspended</State>
-        </>
-      )}
-    </>
-  );
-}
-
-function formatGraceFact(
-  graceS: number | undefined,
-  overridden: boolean,
-  state: { pending: boolean; error: boolean; hasData: boolean },
-): ReactNode {
-  if (state.pending) return <Loading layout="text">Loading…</Loading>;
-  if (state.error && !state.hasData) return "Unavailable";
-  if (graceS === undefined) return "—";
-  return (
-    <>
-      {fmt(graceS)} s <State tone={overridden ? "amber" : "gray"}>{overridden ? "Overridden" : "Default"}</State>
-    </>
-  );
-}
-
 function buildNetworkInspectorFacts(params: {
   networkId: string;
   network: NetworkView | undefined;
@@ -2351,13 +1882,8 @@ function buildNetworkInspectorFacts(params: {
   additional: readonly BindingView[];
   policyRow: PolicyRow | undefined;
   edgeUnifi: UnifiEdgeStatus | undefined;
-  profiles: readonly ProfileDef[];
   protection: NetworkProtectionSummary;
   bindingsState: { pending: boolean; error: boolean; hasData: boolean };
-  policiesState: { pending: boolean; error: boolean; hasData: boolean };
-  settingsState: { pending: boolean; error: boolean; hasData: boolean };
-  graceS: number | undefined;
-  graceOverridden: boolean;
 }): FactRow[] {
   const {
     networkId,
@@ -2367,32 +1893,23 @@ function buildNetworkInspectorFacts(params: {
     additional,
     policyRow,
     edgeUnifi,
-    profiles,
     protection,
     bindingsState,
-    policiesState,
-    settingsState,
-    graceS,
-    graceOverridden,
   } = params;
   const netSubnets = network?.subnets ?? [];
   const bindingsUnavailable = (bindingsState.pending || bindingsState.error) && !bindingsState.hasData;
   const statusBadge = bindingsUnavailable ? null : assignmentStatusBadge(primary, additional, edgeUnifi);
 
   return [
-    { label: "Network ID", value: <code>{escapeControl(networkId)}</code> },
+    { label: "Network ID", value: <CopyValue label="Copy network ID" value={networkId} /> },
     ...(network?.purpose ? [{ label: "Purpose", value: escapeControl(network.purpose) }] : []),
     ...(!network && networksPending ? loadingFacts(["Purpose", "VLAN", "Subnets"]) : []),
     ...(network ? [{ label: "VLAN", value: network.vlan != null ? String(network.vlan) : "Default" }] : []),
     ...(network ? [{ label: "Subnets", value: netSubnets.length > 0 ? netSubnets.join(", ") : "—" }] : []),
-    { label: "Default profile", value: formatDefaultProfileFact(profiles, primary, statusBadge, bindingsState) },
-    { label: "Additional profiles", value: formatAdditionalProfilesFact(profiles, additional, bindingsState) },
-    {
-      label: "Destination firewall",
-      value: formatPolicyFact(policyRow, (p) => formatFirewallSummary(p), policiesState),
-    },
+    // What is assigned is on Settings and in Related. Here is only what keeps it from being in force.
+    ...(statusBadge ? [{ label: "Profile assignment", value: <State tone={statusBadge.tone}>{statusBadge.label}</State> }] : []),
+    ...(policyRow?.suspended ? [{ label: "Destination firewall", value: <State tone="amber">Suspended</State> }] : []),
     { label: "Redirect verification", value: <ProtectionState summary={protection} /> },
-    { label: "DNS expiry grace (global)", value: formatGraceFact(graceS, graceOverridden, settingsState) },
   ];
 }
 
@@ -2644,7 +2161,6 @@ function NetworkInspectorAssignmentPanel({
         profiles={profiles}
         profilesStatus={profilesQuery.status}
         assignmentsStale={stale}
-        readFailures={networksQuery.errorUpdateCount + bindingsQuery.errorUpdateCount + profilesQuery.errorUpdateCount}
         readBindings={async () => (await bindingsQuery.refetch({ throwOnError: true })).data ?? []}
       />
     );
@@ -2663,7 +2179,6 @@ function NetworkInspectorAssignmentPanel({
       key={`cleanup:${parsed.edge}:${parsed.networkId}:${generationForCleanup}`}
       edge={parsed.edge}
       networkId={parsed.networkId}
-      generation={generationForCleanup}
       primary={primary}
       existingAdditional={additional}
       profiles={profiles}
@@ -2807,7 +2322,6 @@ export function LiveNetworkInspector({
   const statusQuery = useControllerStatus();
   const edgesQuery = useEdges();
   const profilesQuery = useEntities("profiles");
-  const settingsQuery = useSettings();
   const clientsQuery = useUnifiClients();
   const openAlertsQuery = useOpenAlerts();
   const dismissCleanup = useDismissNatCleanup();
@@ -2893,25 +2407,12 @@ export function LiveNetworkInspector({
     additional,
     policyRow,
     edgeUnifi,
-    profiles,
     protection,
     bindingsState: {
       pending: bindingsQuery.isPending,
       error: Boolean(bindingsQuery.error),
       hasData: bindingsQuery.data !== undefined,
     },
-    policiesState: {
-      pending: policiesQuery.isPending,
-      error: Boolean(policiesQuery.error),
-      hasData: policiesQuery.data !== undefined,
-    },
-    settingsState: {
-      pending: settingsQuery.isPending,
-      error: Boolean(settingsQuery.error),
-      hasData: settingsQuery.data !== undefined,
-    },
-    graceS: settingsQuery.data?.settings.firewall?.grace_s,
-    graceOverridden: Boolean(settingsQuery.data?.stored.includes("firewall.grace_s")),
   });
 
   const readErrors = (
@@ -3012,18 +2513,9 @@ export function LiveNetworkInspector({
             const result = await policiesQuery.refetch();
             if (result.error) throw result.error;
           }}
+          go={go}
         />
       )}
-      <Section title="Global firewall grace">
-        <LinkRow
-          go={go}
-          page="settings"
-          id="firewall"
-          label="Edit grace period"
-          meta="Settings"
-          icon={<ShieldCheck size={16} />}
-        />
-      </Section>
     </>
   );
 

@@ -780,7 +780,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
 
     const protection = (await within(inspector).findByRole("heading", { name: "Protection" })).closest("section") as HTMLElement;
     // Readable profile names + named refusal + pending adoption + held assignment + pending activation.
-    expect(within(protection).getByText(/Family \(Its own profile\)/i)).toBeInTheDocument();
+    expect(within(protection).getByText("Set on the device")).toBeInTheDocument();
     expect(within(protection).getByText("Kids")).toBeInTheDocument();
     expect(within(protection).getByText("Named profile refused")).toBeInTheDocument();
     expect(within(protection).getByText("Assignment held back")).toBeInTheDocument();

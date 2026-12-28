@@ -306,7 +306,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     const copySection = screen.getByRole("heading", { name: /Evidence copy · rec-exp-1/i }).closest("section")!;
     expect(factValue(copySection, "Recorded decision")).toBe("Blocked");
     expect(factValue(copySection, "Profile")).toBe("Kids");
-    expect(factValue(copySection, "Assignment")).toBe("Client group profile");
+    expect(factValue(copySection, "Assignment")).toBe("Set on the device");
     expect(factValue(copySection, "Assignment ID")).toBe("asgn-kids-42");
     expect(factValue(copySection, "Block bundle")).toBe("Block common · version 27184aadb4dd");
     expect(factValue(copySection, "Matched key")).toBe("malware[.]example");
@@ -561,7 +561,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
     )!;
     expect(within(copy1Section).getByText("Copy 1 of 2")).toBeInTheDocument();
     expect(factValue(copy1Section, "Recorded decision")).toBe("Allowed");
-    expect(factValue(copy1Section, "Assignment")).toBe("Network profile");
+    expect(factValue(copy1Section, "Assignment")).toBe("Set on the network");
     await waitFor(() =>
       expect(factValue(copy1Section, "Matching feed")).toBe("HaGeZi Threat Intelligence (security · run #7)"),
     );
@@ -588,7 +588,7 @@ describe("live alert evidence current feed checks and retained context (#1069)",
       "section",
     )!;
     expect(factValue(copy2Section, "Profile")).toBe("retired-kids (deleted)");
-    expect(factValue(copy2Section, "Assignment")).toBe("Device tag profile");
+    expect(factValue(copy2Section, "Assignment")).toBe("Set on the device");
     expect(factValue(copy2Section, "Matching feed")).toBeNull();
     expect(within(copy2Section).queryByText("||tracker.badcdn.example^")).not.toBeInTheDocument();
     expect(await screen.findByText("Current feed check unavailable")).toBeInTheDocument();

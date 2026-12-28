@@ -601,7 +601,7 @@ export function FeedPendingUpdateBanner({
   );
 }
 
-export function DailySummariesSection({ feedId }: Readonly<{ feedId: string }>) {
+function DailySummariesSection({ feedId }: Readonly<{ feedId: string }>) {
   const [days, setDays] = useState(30);
   // Core's `from` is inclusive and summary days are UTC days, so N days end with today.
   const from = useMemo(() => isoDayDaysAgo(days - 1), [days]);

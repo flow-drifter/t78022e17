@@ -2341,23 +2341,12 @@ describe("inline and background lookup history and query investigation (#1190)",
     ).toBeInTheDocument();
     view2.unmount();
 
-    // 4. Lookup provider inspector shows background-only verdicts distinctly from Query outcome plus its one queries link.
+    // 4. Lookup provider inspector shows background-only verdicts beside the outcome of the query.
     const view3 = renderLive("/lookup-providers/prov-bg");
     const lookupInspector = await screen.findByRole("complementary", { name: "Details" });
-    expect(await within(lookupInspector).findByText(/Shows recorded inline verdicts and background lookup traces/i)).toBeInTheDocument();
     const bgLink = await within(lookupInspector).findByRole("link", { name: /bg-only\.example/i });
-    const bgCard = bgLink.closest(".live-subcard") as HTMLElement;
-    expect(within(bgCard).getByText("Background lookup")).toBeInTheDocument();
-    expect(within(bgCard).getByText("Block")).toBeInTheDocument();
-    expect(within(bgCard).getByText(/shared · 1 prior failure · 15 ms/i)).toBeInTheDocument();
-    expect(within(bgCard).getByText("Query outcome")).toBeInTheDocument();
-    expect(within(bgCard).getByText("Allowed")).toBeInTheDocument();
-    const link = within(lookupInspector).getByRole("link", { name: "View queries" });
-    expect(link.querySelectorAll(".lucide-arrow-up-right")).toHaveLength(1);
-    expect(link).toHaveAttribute("href", "/queries?lookup_provider=prov-bg");
-    for (const name of ["Inline", "Background"]) {
-      expect(within(lookupInspector).queryByRole("link", { name })).not.toBeInTheDocument();
-    }
+    expect(bgLink).toHaveTextContent(/Block · after answering · shared · 1 prior failure · 15 msAllowed$/);
+    expect(within(lookupInspector).getByRole("link", { name: "View in Queries" })).toHaveAttribute("href", "/queries?lookup_provider=prov-bg");
     view3.unmount();
   });
 });
