@@ -3,6 +3,7 @@ import { CursorPagination } from "../../console/table";
 
 type PagedQuery<T> = Readonly<{
   data: { pages: readonly Readonly<{ items: T[]; next_cursor?: string | null }>[] } | undefined;
+  isFetching: boolean;
   fetchNextPage: () => Promise<unknown>;
 }>;
 
@@ -25,6 +26,7 @@ export function useQueryPages<T>(query: PagedQuery<T>, noun: string): { items: r
         stack={Array.from({ length: at }, () => "")}
         nextCursor={page.next_cursor}
         shown={page.items.length}
+        disabled={query.isFetching}
         onChange={(stack) => {
           if (stack.length >= pages.length) void query.fetchNextPage();
           setWanted(stack.length);

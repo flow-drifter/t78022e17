@@ -1,3 +1,4 @@
+import { useEntities } from "@/api/queries/entities";
 import type { ProfileDef } from "@/api/types";
 import type { ProfileColour } from "@/features/profiles/model";
 import { PROFILE_COLOUR } from "@/lib/terms";
@@ -20,4 +21,21 @@ export function profileChoice(profile: ProfileDef) {
     label: <ProfileLabel profile={profile} />,
     search: [profile.name, profile.id].join(" "),
   };
+}
+
+/** Profiles known by their ids, such as from a log record. One that is gone keeps its id as plain text. */
+export function ProfileNames({ ids, profiles }: Readonly<{ ids: readonly string[]; profiles: readonly ProfileDef[] }>) {
+  return (
+    <span className="profile-names">
+      {ids.map((id) => {
+        const profile = profiles.find((p) => p.id === id);
+        if (profile) return <ProfileLabel key={id} profile={profile} />;
+        return <span key={id}>{id === "none" ? "None" : escapeControl(id)}</span>;
+      })}
+    </span>
+  );
+}
+
+export function ProfileName({ id }: Readonly<{ id: string }>) {
+  return <ProfileNames ids={[id]} profiles={useEntities("profiles").data ?? []} />;
 }

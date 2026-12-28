@@ -102,7 +102,7 @@ import {
   type NetworkSortState,
   type UnifiedNetworkRow,
 } from "./network-model";
-import { profileChoice } from "./profile-label";
+import { profileChoice, ProfileNames } from "./profile-label";
 import { useLiveSession } from "./provider";
 import { PageReadNote, ReadErrorNote } from "./read-note";
 import { EntityConflictBanner } from "./references";
@@ -189,7 +189,7 @@ function tableProfileText(
 ): ReactNode {
   if (pending && !hasData) return <Loading layout="text">Loading…</Loading>;
   if (error && !hasData) return "Unavailable";
-  return profileDisplayName(profiles, primary?.profile);
+  return primary ? <ProfileNames ids={[primary.profile]} profiles={profiles} /> : profileDisplayName(profiles, undefined);
 }
 
 function NetworksTableRow({
@@ -2189,7 +2189,7 @@ function NetworkRelatedSection({
             go={go}
             page="profiles"
             id={binding.profile}
-            label={profileDisplayName(profiles, binding.profile)}
+            label={<ProfileNames ids={[binding.profile]} profiles={profiles} />}
             meta={role}
             icon={<ShieldCheck size={16} />}
           />
@@ -2267,7 +2267,7 @@ function formatDefaultProfileFact(
   if (state.error && !state.hasData) return "Unavailable";
   return (
     <>
-      {profileDisplayName(profiles, primary?.profile)}
+      {primary ? <ProfileNames ids={[primary.profile]} profiles={profiles} /> : profileDisplayName(profiles, undefined)}
       {statusBadge && (
         <>
           {" "}
@@ -2286,12 +2286,16 @@ function formatAdditionalProfilesFact(
   if (state.pending) return <Loading layout="text">Loading…</Loading>;
   if (state.error && !state.hasData) return "Unavailable";
   if (additional.length === 0) return "None";
-  return additional
-    .map((b) => {
-      const label = profileDisplayName(profiles, b.profile);
-      return b.state === "active" ? label : `${label} (${bindingStateLabel(b.state)})`;
-    })
-    .join(", ");
+  return (
+    <span className="profile-names">
+      {additional.map((b) => (
+        <span key={b.id}>
+          <ProfileNames ids={[b.profile]} profiles={profiles} />
+          {b.state !== "active" && ` (${bindingStateLabel(b.state)})`}
+        </span>
+      ))}
+    </span>
+  );
 }
 
 function formatPolicyFact(

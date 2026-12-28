@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { hashKey, useInfiniteQuery, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Download, Funnel, Globe, X } from "lucide-react";
 import { ApiError, errorMessage, isRangeNotRetained, isUnreachable, retainedFromOf } from "@/api/errors";
@@ -41,6 +41,7 @@ import { QueryResult } from "./query-result";
 import { ListRow } from "./list-page";
 import { useLiveSession } from "./provider";
 import { PageReadGap, ReadErrorNote, useAlreadyShown } from "./read-note";
+import { ProfileLabel, ProfileName } from "./profile-label";
 
 type DecisionValue = (typeof DECISIONS)[number]["id"];
 type MatchMode = "suffix" | "exact" | "substring";
@@ -648,7 +649,10 @@ function buildFilterGroups(params: {
       mode: "single",
       options: collectFilterOptions(
         params.profiles,
-        (p) => namedFilterOption(p.id, p.name),
+        (p) => {
+          const option = namedFilterOption(p.id, p.name);
+          return option && { ...option, label: <ProfileLabel profile={p} /> };
+        },
         params.activeProfile,
       ),
     },
@@ -676,7 +680,7 @@ function buildFilterGroups(params: {
 
 interface FilterChipItem {
   key: string;
-  label: string;
+  label: ReactNode;
   ariaLabel: string;
   onClear: () => void;
 }
@@ -767,14 +771,16 @@ function buildActiveChips(params: {
       })()
     : null;
 
+  const profileChip = makeNamedChip(params.profile, params.profileLabelById, {
+    keyPrefix: "profile",
+    labelPrefix: "Profile",
+    ariaPrefix: "profile",
+    clear: () => params.onPatch({ profile: undefined }),
+  });
+
   const primaryCandidates = [
     deviceChip,
-    makeNamedChip(params.profile, params.profileLabelById, {
-      keyPrefix: "profile",
-      labelPrefix: "Profile",
-      ariaPrefix: "profile",
-      clear: () => params.onPatch({ profile: undefined }),
-    }),
+    profileChip && { ...profileChip, label: <ProfileName id={params.profile} /> },
     makeNamedChip(params.lookupProvider, params.lookupLabelById, {
       keyPrefix: "lookup",
       labelPrefix: "Lookup",

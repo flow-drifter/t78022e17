@@ -27,6 +27,7 @@ import { numField } from "./helpers";
 import { Loading } from "./loading";
 import { ReadErrorNote } from "./read-note";
 import { resolveVerifiedDeviceTarget, unifiClientRowId } from "./unifi-identity";
+import { ProfileName } from "./profile-label";
 
 interface ParsedFwInfo {
   added?: number;
@@ -771,7 +772,7 @@ function RelatedNamedEntity({
   if (!id) return null;
   const found = items?.find((item) => item.id === id);
   if (found?.id) {
-    return <LinkRow go={go} page={page} id={found.id} label={escapeControl(found.name || found.id)} meta={meta} icon={icon} />;
+    return <LinkRow go={go} page={page} id={found.id} label={page === "profiles" ? <ProfileName id={found.id} /> : escapeControl(found.name || found.id)} meta={meta} icon={icon} />;
   }
   if (items === undefined) return null;
   return (

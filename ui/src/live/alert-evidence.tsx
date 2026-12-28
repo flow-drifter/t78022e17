@@ -74,6 +74,7 @@ import {
 } from "./profile-check";
 import { ReadErrorNote } from "./read-note";
 import { resolveVerifiedDeviceTarget } from "./unifi-identity";
+import { ProfileLabel, ProfileName } from "./profile-label";
 
 const SELECTION_LABELS: Record<string, string> = {
   network_profile: "Network profile",
@@ -350,11 +351,11 @@ function formatProfileLabel(
   profileId: string | null | undefined,
   profiles: readonly ProfileDef[],
   profilesLoaded: boolean,
-): string {
+): ReactNode {
   if (!profileId) return "None";
   if (!profilesLoaded) return escapeControl(profileId);
   const found = profiles.find((p) => p.id === profileId);
-  return found ? escapeControl(found.name || profileId) : `${escapeControl(profileId)} (deleted)`;
+  return found ? <ProfileLabel profile={found} /> : `${escapeControl(profileId)} (deleted)`;
 }
 
 async function runEvidenceCopyCheck(params: {
@@ -1922,7 +1923,12 @@ function RetainedCopiesListSection({
                   <small>
                     {" "}
                     · {escapeControl(item.qtype)} · {escapeControl(item.device || item.source_addr)}
-                    {item.profile ? ` · ${escapeControl(item.profile)}` : ""}
+                    {item.profile && (
+                      <>
+                        {" · "}
+                        <ProfileName id={item.profile} />
+                      </>
+                    )}
                     {item.response ? " · DNS wire preserved" : ""}
                   </small>
                 </div>
