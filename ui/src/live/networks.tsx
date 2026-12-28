@@ -2022,7 +2022,7 @@ function GlobalFirewallGraceStatus({
     <FactList
       rows={[
         {
-          label: "Grace after DNS expiry (global)",
+          label: "Grace period",
           value: (
             <>
               {fmt(graceS)} s{" "}
@@ -2048,8 +2048,8 @@ function GlobalFirewallGraceReference({
   return (
     <Section title="Global firewall grace">
       <p>
-        Applies across all gateways and networks (0–86,400 seconds, Core default 120 s). Edit this global setting under
-        Settings → Destination firewall.
+        This sets how long the firewall allows an IP address after its DNS answer expires.
+        It applies to all networks and gateways.
       </p>
       {Boolean(settingsQuery.error) && (
         <ReadErrorNote
@@ -2070,8 +2070,7 @@ function GlobalFirewallGraceReference({
         go={go}
         page="settings"
         id="firewall"
-        label="Edit global grace in Settings → Destination firewall"
-        meta="Global setting"
+        label="Edit grace period"
         icon={<ShieldCheck size={16} />}
       />
     </Section>

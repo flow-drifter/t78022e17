@@ -1093,6 +1093,7 @@ async function installLiveCoreStub(
           downloads: { port: 8444 },
           edge_api: { port: 7443 },
           edge_dns: edgeDns,
+          firewall: { grace_s: 120 },
           retention: { short_term: "3d", long_term: "60d", raw_downloads_previous: 2 },
           feeds: { max_download_mib: 256, max_per_provider: 50 },
           dnssec: { audit: { enabled: true }, group: "cloudflare", dedupe_window: "1d", max_per_minute: 120 },
@@ -2125,6 +2126,22 @@ test("inspector controls stand out against both settings cards and the bare pane
       assert.notEqual(await input.evaluate((el) => getComputedStyle(el).backgroundColor), surface);
     }
   }
+});
+
+test("network settings show the firewall grace value and edit link at phone width", async (t) => {
+  const page = await browser.newPage({ viewport: { width: 320, height: 844 } });
+  t.after(() => page.close());
+  await installLiveCoreStub(page, { startSignedIn: true });
+  await page.goto(liveURL + "/networks/gw-1%3Anet-lan/settings");
+  const card = page.locator("section").filter({ has: page.getByRole("heading", { name: "Global firewall grace" }) });
+  await card.getByText("120 s").waitFor();
+  await card.getByText("Default", { exact: true }).waitFor();
+  const edit = card.getByRole("link", { name: "Edit grace period", exact: true });
+  await page.evaluate(() => document.fonts.ready);
+  assert.ok(await edit.locator("span").evaluate((el) => el.scrollWidth <= el.clientWidth));
+  await edit.click();
+  await page.getByRole("heading", { name: "Destination firewall" }).waitFor();
+  assert.equal(await page.getByLabel("Grace after DNS expiry (seconds)", { exact: true }).inputValue(), "120");
 });
 
 test("Safety checks keep descriptions, overrides and controls separate on desktop and phone", async (t) => {
