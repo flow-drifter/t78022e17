@@ -756,7 +756,7 @@ function NetworkPreviewChangeItem({
 
   return (
     <li>
-      <strong>{escapeControl(change.name || change.id)}</strong> ({formatPreviewKind(change.kind)})
+      <strong>{escapeControl(change.name || change.id)}</strong> <small>({formatPreviewKind(change.kind)})</small>
       {showOrdinary && (
         <div>
           Ordinary DNS: {formatOrdinaryOutcome(change.before.ordinary, profiles)} →{" "}
@@ -799,7 +799,7 @@ function NetworkPreviewSummary({
         <p>No active device effective assignments change immediately.</p>
       ) : (
         <>
-          <ul>
+          <ul className="plain-list">
             {shown.map((c) => (
               <NetworkPreviewChangeItem key={`${c.kind}:${c.id}`} change={c} profiles={profiles} />
             ))}
@@ -970,7 +970,7 @@ function InactiveBindingCleanupEditor({
             recreating the network.
           </p>
         </Note>
-        <ul>
+        <ul className="plain-list">
           {primary && (
             <li>
               <strong>{profileDisplayName(profiles, primary.profile)}</strong> · Default profile ·{" "}

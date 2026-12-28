@@ -1666,7 +1666,7 @@ function ConfigIssuesBanner({
     >
       <p>{formatIssueSummary(errorCount, warningCount)}</p>
       {query.error && <p>Could not refresh configuration issues: {errorMessage(query.error)}</p>}
-      <ul>
+      <ul className="plain-list">
         {sorted.slice(0, MAX_CONFIG_ISSUES).map((issue, idx) => {
           const dest = issueDestination(issue);
           const entityLabel = ISSUE_ENTITY_LABEL[issue.entity] ?? escapeControl(issue.entity);
