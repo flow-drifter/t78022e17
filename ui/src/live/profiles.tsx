@@ -361,13 +361,10 @@ function ProfilesTableRow({
       }}
     >
       <td>
-        <span className="row">
-          <a className="row-link" {...rowLink(id)}>
-            <ShieldCheck size={16} />
-            <ProfileLabel profile={profile} />
-          </a>
-          <small className="muted">{colourLabel}</small>
-        </span>
+        <a className="row-link" {...rowLink(id)} aria-description={`Profile colour ${colourLabel}`}>
+          <ShieldCheck size={16} />
+          <ProfileLabel profile={profile} />
+        </a>
       </td>
       <td className="col-secondary">
         <code>{escapeControl(id)}</code>
