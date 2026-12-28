@@ -1278,8 +1278,7 @@ async fn assign(inst: &Instance) -> Result<()> {
         // The network has no assignment yet, so there is none to start from.
         let change = json!({"upsert": [{"edge": e.id, "generation": controller["generation"],
                 "object": c["network"], "profile": "default"}], "base": {}});
-        a.send(reqwest::Method::POST, "/unifi/bindings", &change)
-        .await?;
+        a.send(reqwest::Method::POST, "/unifi/bindings", &change).await?;
     }
     Ok(())
 }
