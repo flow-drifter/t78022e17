@@ -27938,6 +27938,7 @@
                 "unifi_read_failed",
                 "unifi_snapshot_stale",
                 "unifi_snapshot_expired",
+                "unifi_profiles_lost",
                 "unifi_profile_object",
                 "unifi_member_without_client",
                 "edge_proxy_unreachable",

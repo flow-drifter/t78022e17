@@ -365,12 +365,13 @@ async fn store(
             // the old one (snapshot, writes, topology, NAT rules) carries over, and the edge reads
             // again under the new one.
             if !judge_console(&tx, &mut controller, &mut inv)? {
-                super::store::console_changed(&tx, now, &edge)?;
+                let ch = start_anew(&tx, &alerts, now, &edge, &edge_name)?;
                 let grant_edges = crate::edges::grants::recheck_pending_for_stored_model_in(&tx, now)?;
                 tx.commit()?;
+                alerts.committed(&ch);
                 return Ok(Some((
                     ack,
-                    crate::alerts::Changes::default(),
+                    ch,
                     controller.generation,
                     std::collections::BTreeSet::new(),
                     grant_edges,
@@ -456,17 +457,35 @@ async fn store(
         return Ok(None);
     };
     crate::edges::grants::notify_rechecked(state, &grant_edges).await;
+    state.alerts.announce(ch);
     if console_changed {
         return Err(CoreError::ConflictCode(
             STALE_GENERATION,
             "another console answers: it is read again under a new generation".into(),
         ));
     }
-    state.alerts.announce(ch);
     if !candidate_deleted.is_empty() {
         retire_deleted_networks(state, &edge_id, &generation, &candidate_deleted).await;
     }
     Ok(Some(ack))
+}
+
+/// Starts a new controller generation for `edge`, and says at once which networks lose their settings with it.
+fn start_anew(
+    tx: &rusqlite::Transaction<'_>,
+    alerts: &crate::alerts::Alerts,
+    now: jiff::Timestamp,
+    edge: &str,
+    edge_name: &str,
+) -> Result<crate::alerts::Changes, CoreError> {
+    super::store::console_changed(tx, now, edge)?;
+    let mut ch = crate::alerts::Changes::default();
+    if let Some(c) = super::store::controller(tx, edge)?
+        && let Some(spec) = super::lost::alert(tx, &c, edge_name)?
+    {
+        alerts.raise_or_refresh_in(tx, &spec, &mut ch)?;
+    }
+    Ok(ch)
 }
 
 /// Whether `inv` may be of the console `controller`'s generation is of. A complete read that shows it at a

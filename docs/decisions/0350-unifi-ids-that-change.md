@@ -53,4 +53,4 @@ Network 10 comes back.
   network has to be confirmed by a person.
 - Client groups and tags are matched by name, so their new ids only show in the history.
 - `cleanup-unifi` goes by `legacy_id` alone. Under a UniFi that no longer has it, the redirects are left for a person.
-
+- If the console does count as another one, `unifi_profiles_lost` names the networks that lost their settings.

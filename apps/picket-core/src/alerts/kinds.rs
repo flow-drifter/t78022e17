@@ -922,6 +922,19 @@ pub const KINDS: &[KindDef] = &[
         NotRaised,
     ),
     k(
+        "unifi_profiles_lost",
+        O,
+        H,
+        "UniFi networks lost their profiles",
+        "An edge's UniFi controller, its API key or its certificate setting changed, so the profiles and the destination access set before don't apply any more. DNS is refused on those networks, and nothing is opened for them. The details name the networks and say what to do.",
+        Now("Raised when a read shows another console, otherwise by core's check every 15 seconds."),
+        Condition(
+            None,
+            "Resolved when each of these networks' settings was confirmed for the new controller or removed.",
+        ),
+        NotRaised,
+    ),
+    k(
         "unifi_profile_object",
         O,
         H,

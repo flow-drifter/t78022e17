@@ -740,6 +740,8 @@ async fn dns_goes_on_while_unifi_gives_everything_new_ids() {
         let office = policies.iter().find(|p| p["network"] == network).unwrap();
         assert_eq!(office["policy"]["destination"], "enforce");
         assert_eq!(office["suspended"], json!(null), "{office}");
+        let (_, alerts) = get(&c, "/alerts?kind=unifi_profiles_lost").await;
+        assert_eq!(alerts["items"], json!([]));
     };
     let update = async {
         // The application restarts, then its first answers come before it has seen the gateway.

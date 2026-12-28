@@ -1391,6 +1391,31 @@
   "keeps_evidence": false
  },
  {
+  "kind": "unifi_profiles_lost",
+  "title": "UniFi networks lost their profiles",
+  "description": "An edge's UniFi controller, its API key or its certificate setting changed, so the profiles and the destination access set before don't apply any more. DNS is refused on those networks, and nothing is opened for them. The details name the networks and say what to do.",
+  "area": "health",
+  "type": "operational",
+  "delay": {
+   "applicable": false,
+   "default_s": null,
+   "effective_s": null,
+   "overridden": false,
+   "min_s": null,
+   "max_s": null,
+   "measures": null,
+   "reason": "Raised when a read shows another console, otherwise by core's check every 15 seconds."
+  },
+  "boundary": null,
+  "resolves": {
+   "how": "condition",
+   "condition": null,
+   "when": "Resolved when each of these networks' settings was confirmed for the new controller or removed."
+  },
+  "from_query_records": false,
+  "keeps_evidence": false
+ },
+ {
   "kind": "unifi_profile_object",
   "title": "UniFi group or tag needs attention",
   "description": "A client group or device tag on an edge's controller has one of Picket's name prefixes (Picket:Default: or Picket:Allow:) but not exactly a profile's ID (or Picket:Default:none) after it, so Picket leaves it alone; or Picket couldn't create, merge or delete one of its own. The detail says which.",
