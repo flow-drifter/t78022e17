@@ -43,7 +43,7 @@ use crate::api::{INTEGRATION_V1, NETWORK};
 /// The API key it accepts.
 pub const KEY: &str = "fixture-api-key";
 /// The version it reports.
-pub const VERSION: &str = "11.1.61";
+pub const VERSION: &str = "11.1.65";
 
 /// A site's objects, as the controller holds them.
 #[derive(Clone, Debug, Default)]
@@ -81,6 +81,8 @@ pub struct Site {
     pub firewall_policy_ordering: BTreeMap<(String, String), (Vec<String>, Vec<String>)>,
     /// A `PUT` without this field of a policy, or of a NAT rule's source filter, keeps it.
     pub kept_by_put: Option<&'static str>,
+    /// A policy field Picket doesn't know, which is `true` where a write leaves it out.
+    pub policy_default: Option<&'static str>,
 }
 
 /// Copies the field `kept` of `before` that `after` leaves out.
@@ -90,6 +92,15 @@ fn keep_field(kept: Option<&str>, before: &Value, after: &mut Value) {
         && after.get(k).is_none()
     {
         after[k] = v.clone();
+    }
+}
+
+/// Sets the fields to `true` that UniFi adds to a policy where a write leaves them out.
+fn add_policy_defaults(more: Option<&str>, policy: &mut Value) {
+    for field in ["reportFlowEnabled"].into_iter().chain(more) {
+        if policy.get(field).is_none() {
+            policy[field] = true.into();
+        }
     }
 }
 
@@ -375,6 +386,7 @@ impl Site {
                 stored["id"] = new_id.into();
                 stored["index"] = self.next_policy_index().into();
                 stored["metadata"] = json!({"origin": "USER_DEFINED"});
+                add_policy_defaults(self.policy_default, &mut stored);
                 if let Some(pair) = Self::policy_zone_pair(&stored) {
                     let (mut before, after) = self.effective_policy_ordering(&pair.0, &pair.1);
                     before.push(new_id.to_owned());
@@ -401,6 +413,7 @@ impl Site {
                 updated["index"] = index;
                 updated["metadata"] = metadata;
                 keep_field(self.kept_by_put, existing, &mut updated);
+                add_policy_defaults(self.policy_default, &mut updated);
                 *existing = updated.clone();
                 ok(updated)
             }

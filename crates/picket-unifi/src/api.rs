@@ -571,8 +571,11 @@ pub struct FirewallPolicy {
     pub destination: FirewallPolicyEndpoint,
     pub ip_protocol_scope: FirewallIpProtocolScope,
     pub connection_state_filter: Option<serde_json::Value>,
+    pub ipsec_filter: Option<serde_json::Value>,
     pub schedule: Option<serde_json::Value>,
     pub logging_enabled: bool,
+    /// Whether UniFi lists matching traffic among its flows. It is `true` where a write leaves it out.
+    pub report_flow_enabled: Option<bool>,
     pub metadata: IntegrationMetadata,
     /// Fields Picket doesn't know, by name.
     #[serde(flatten)]

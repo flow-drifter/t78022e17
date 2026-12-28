@@ -127,7 +127,7 @@ async fn reads_the_site_one_request_at_a_time() {
     assert!(inv.complete, "{:?}", inv.error);
     assert_eq!(f.max_inflight.load(SeqCst), 1, "never two requests at once");
     assert_eq!(f.inflight.load(SeqCst), 0);
-    assert_eq!(inv.version.as_deref(), Some("11.1.61"));
+    assert_eq!(inv.version.as_deref(), Some(picket_unifi::testkit::VERSION));
     let s = inv.site.as_ref().unwrap();
     assert_eq!(s.id, "s1");
     let caps = &inv.capabilities;
@@ -5836,6 +5836,130 @@ mod nat_rules {
             let mut policies = s.sites[0].firewall_policies.iter_mut();
             change(policies.find(|p| p["name"] == name).unwrap());
         });
+    }
+
+    /// A field Picket doesn't know that UniFi sets in every policy, as a later version may: each policy is
+    /// written once, counts as in place, and the field is named while it is there. `reportFlowEnabled`,
+    /// which UniFi also sets by itself, changes nothing (#2848).
+    #[tokio::test]
+    async fn a_field_picket_doesnt_know_is_named_and_its_policy_counts() {
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let redirects = kids_redirected("192.168.20.1:5335", &[]);
+        let none = Default::default();
+        let no_fields = std::collections::BTreeSet::<String>::new();
+        let mut out = dns_firewall::reconcile(&c, "default", &[], &redirects, &none, &AlwaysGate).await;
+        assert_eq!(firewall_policies(&f)[0]["reportFlowEnabled"], true);
+        let in_place = |out: &dns_firewall::Outcome| {
+            assert_eq!(out.error, None);
+            assert!(!out.retry && out.external_dot_armed && out.gateway_dns_armed);
+            assert_eq!(out.redirects_blocked, Some(vec![]));
+            assert!(out.redirects_outdated.is_empty());
+        };
+        in_place(&out);
+        assert_eq!(out.unknown_fields, Some(no_fields.clone()));
+        let writes = f.writes_seen().len();
+
+        f.with(|s| {
+            let site = &mut s.sites[0];
+            site.policy_default = Some("laterEnabled");
+            for p in &mut site.firewall_policies {
+                p["laterEnabled"] = true.into();
+            }
+        });
+        let policies = firewall_policies(&f).len();
+        for _ in 0..3 {
+            out = dns_firewall::reconcile(&c, "default", &out.tracked, &redirects, &out.stuck, &AlwaysGate)
+                .await;
+            in_place(&out);
+            assert_eq!(
+                out.unknown_fields,
+                Some(std::collections::BTreeSet::from(["laterEnabled".to_owned()]))
+            );
+            assert_eq!(f.writes_seen().len(), writes + policies, "one write each");
+        }
+
+        // Another change of such a policy is still put back, and the write isn't repeated.
+        for _ in 0..2 {
+            edit_policy(&f, "PicketEdge:DNS-GW:Internal", |p| p["enabled"] = false.into());
+            out = dns_firewall::reconcile(&c, "default", &out.tracked, &redirects, &out.stuck, &AlwaysGate)
+                .await;
+            in_place(&out);
+        }
+        edit_policy(&f, "PicketEdge:DNS-GW:Internal", |p| {
+            p["reportFlowEnabled"] = false.into()
+        });
+        out = dns_firewall::reconcile(&c, "default", &out.tracked, &redirects, &out.stuck, &AlwaysGate).await;
+        in_place(&out);
+        assert_eq!(f.writes_seen().len(), writes + policies + 2);
+
+        // A field known to narrow a policy still counts as a change.
+        f.with(|s| s.sites[0].kept_by_put = Some("ipsecFilter"));
+        edit_policy(&f, "PicketEdge:DNS-GW:Internal", |p| {
+            p["ipsecFilter"] = json!("MATCH_ENCRYPTED");
+        });
+        out = dns_firewall::reconcile(&c, "default", &out.tracked, &redirects, &out.stuck, &AlwaysGate).await;
+        assert!(out.error.as_ref().unwrap().detail.contains("ipsecFilter"));
+        assert!(!out.gateway_dns_armed);
+        f.with(|s| s.sites[0].kept_by_put = None);
+
+        // Gone from UniFi, or set by somebody and taken out by Picket's write.
+        f.with(|s| {
+            let site = &mut s.sites[0];
+            site.policy_default = None;
+            for p in &mut site.firewall_policies {
+                p.as_object_mut().unwrap().remove("laterEnabled");
+            }
+        });
+        edit_policy(&f, "PicketEdge:DNS-Ext:Internal", |p| {
+            p["laterFilter"] = json!("X")
+        });
+        out = dns_firewall::reconcile(
+            &c,
+            "default",
+            &out.tracked,
+            &redirects,
+            &Default::default(),
+            &AlwaysGate,
+        )
+        .await;
+        in_place(&out);
+        assert_eq!(out.unknown_fields, Some(no_fields.clone()));
+    }
+
+    /// UniFi refuses the write that would clear a field Picket doesn't know: the policy stays in place, and
+    /// the write isn't repeated.
+    #[tokio::test]
+    async fn a_refused_write_for_an_unknown_field_leaves_the_policy_in_place() {
+        let f = with_zone_firewall().await;
+        let c = client(&f.config());
+        let mut out = reconcile(&c, "default", &[], &Default::default(), &AlwaysGate).await;
+        edit_policy(&f, "PicketEdge:DNS-GW:Internal", |p| {
+            p["laterEnabled"] = true.into()
+        });
+        let policies = firewall_policies(&f);
+        let id = policies.iter().find(|p| p["laterEnabled"] == true).unwrap()["id"]
+            .as_str()
+            .unwrap();
+        f.with(|s| s.fail.insert(id.to_owned(), 400));
+        let writes = f.writes_seen().len();
+        let mut stuck = dns_firewall::Stuck::default();
+        for _ in 0..2 {
+            out = dns_firewall::reconcile(
+                &c,
+                "default",
+                &out.tracked,
+                &Default::default(),
+                &stuck,
+                &AlwaysGate,
+            )
+            .await;
+            assert_eq!(out.error, None);
+            assert!(!out.retry && out.gateway_dns_armed);
+            assert_eq!(out.unknown_fields.as_ref().unwrap().len(), 1);
+            assert_eq!(f.writes_seen().len(), writes + 1);
+            stuck = out.stuck.clone();
+        }
     }
 
     /// Whatever else is set on one of Picket's policies may narrow it, so it is put back. Fields a

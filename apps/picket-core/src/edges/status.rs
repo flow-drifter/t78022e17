@@ -169,6 +169,21 @@ pub fn condition_key(alert_kind: &str, edge: &str, key: Option<&str>) -> String 
     }
 }
 
+/// The fields of Picket's UniFi policies that it doesn't know, and what to do.
+fn unknown_field_title(detail: Option<&Value>) -> String {
+    let fields: Vec<String> = detail
+        .and_then(|d| d["fields"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(|f| format!("\"{}\"", crate::util::sanitize_for_message(f, 64)))
+        .collect();
+    format!(
+        "Picket's UniFi firewall policies have a setting it doesn't know ({}). It may let some DNS past Picket",
+        fields.join(", ")
+    )
+}
+
 /// Which redirected networks UniFi's firewall may cut off from Picket, why, and the policy to add.
 fn redirect_blocked_title(detail: Option<&Value>) -> String {
     const MOST: usize = 8;
@@ -351,6 +366,7 @@ fn condition_title(c: &Condition, name: &str) -> String {
                 "this UniFi controller does not expose zone-based firewall policies for Picket's DNS/DoT/DoH block rules"
                     .into()
             }
+            "dns_firewall_unknown_field" => unknown_field_title(c.detail.as_ref()),
             "dns_firewall_redirect_blocked" => redirect_blocked_title(c.detail.as_ref()),
             "dns_firewall_untracked" => {
                 "untracked UniFi firewall policies carry the PicketEdge: prefix without being tracked in Picket; inspect and remove them in UniFi. Or stop picket-edge.service, run `/data/picket/bin/current/picket-edge cleanup-unifi --include-untracked --yes` and start it again: that removes Picket's current rules too, so nothing is filtered until the edge has made them again"
@@ -758,6 +774,12 @@ fn condition_steps(c: &Condition, dns: &crate::settings::EdgeDnsSettings) -> Opt
             "The gateway's date and time look wrong: it is not a fault in UniFi's groups or networks. Check the time \
              servers (NTP) in UniFi's settings; `date` on the gateway shows its time. DNS comes back by itself once \
              the time is right."
+                .into(),
+        ),
+        "unifi_nat" if c.key.as_deref() == Some("dns_firewall_unknown_field") => Some(
+            "If UniFi was updated, look for a newer version of Picket. Otherwise check in UniFi whether somebody \
+             changed a policy whose name starts with PicketEdge:. The policies work as before as far as Picket can \
+             tell."
                 .into(),
         ),
         "unifi_nat" => Some(format!(
@@ -4204,6 +4226,7 @@ mod tests {
         for (key, needle) in [
             ("dns_firewall_failed", "DNS/DoT/DoH"),
             ("dns_firewall_dpi_disabled", "DPI"),
+            ("dns_firewall_unknown_field", "a setting it doesn't know"),
             ("dns_firewall_unsupported", "zone-based firewall"),
             ("conflict", "another UniFi NAT rule"),
             (

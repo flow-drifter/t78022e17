@@ -218,6 +218,7 @@ const UNIFI_NAT_KEYS: Record<string, string> = {
   unverified: "read-back did not match",
   missing: "redirect rule missing",
   unsupported: "unsupported by controller",
+  dns_firewall_unknown_field: "unknown setting in a firewall policy",
 };
 
 function conditionKeyLabel(kind: string, key: string | null): string | null {

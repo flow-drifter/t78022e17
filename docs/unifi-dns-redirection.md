@@ -42,10 +42,16 @@ queried domain name).
 
 The edge puts back any change that may narrow one of its policies or redirects. That includes fields
 Picket doesn't know, unless they are `null`, `false` or empty: any in a policy outside its action, and
-those in the filters of a redirect. Until then the rule doesn't count as protection. If UniFi keeps the field through the
-write, the edge raises `unifi_nat:dns_firewall_failed`, which names the policy and the field, or
-`unifi_nat:unverified` for a redirect, and doesn't write again until the rule changes or the edge
-restarts.
+those in the filters of a redirect. It writes once, and again only when the rule changes or the edge restarts.
+What it does about a field that UniFi keeps through the write depends on the field:
+
+- **One that narrows the rule:** the schedule, the connection states, IPsec, and anything in the filters of a policy or
+  redirect. The rule doesn't count as protection, and the edge raises `unifi_nat:dns_firewall_failed`, which
+  names the policy and the field, or `unifi_nat:unverified` for a redirect.
+- **Any other field of a policy that Picket doesn't know:** the policy counts as in place, and the edge raises
+  `unifi_nat:dns_firewall_unknown_field`, which names the field, until it is gone or Picket knows it. UniFi adds
+  fields with its updates and may set them in every policy, as Network 11 does with `reportFlowEnabled`. If such a
+  field did narrow the policy, somebody could weaken Picket's block with it and Picket would only warn.
 
 An edge also sets the destination access of each UniFi network, by the network's controller id:
 `destination` is `off` (default), `monitor` or `enforce`. Monitor counts misses without opening
