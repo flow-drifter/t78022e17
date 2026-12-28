@@ -35,6 +35,7 @@ import {
   tickTime,
   type TimeSpan,
 } from "../../console/time-span";
+import { Loading } from "./loading";
 import { ChartLoading } from "./chart-loading";
 import { decisionTone, shouldSelectLiveRow } from "./helpers";
 import { useLiveSession } from "./provider";
@@ -1598,7 +1599,7 @@ function QueriesResultsTable({
       {!isPending && !hasError && validBounds && rows.length === 0 && (
         <p className="log-empty">No matching queries in this interval.</p>
       )}
-      {isPending && validBounds && <p className="log-empty">Loading queries…</p>}
+      {isPending && validBounds && rows.length === 0 && <Loading layout="list">Loading queries…</Loading>}
     </>
   );
 }
