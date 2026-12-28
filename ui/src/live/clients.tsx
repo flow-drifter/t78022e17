@@ -59,6 +59,7 @@ import {
   FactList,
   Identity,
   LinkRow,
+  LinkRowAnchor,
   ListSearch,
   Note,
   Panels,
@@ -67,8 +68,10 @@ import {
   type FactRow,
 } from "../../console/primitives";
 import { fmt, lowerLabel, pages, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
+import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
+import { ChartLoading } from "./chart-loading";
 import {
   buildClientInspectorNotices,
   combineClients,
@@ -1519,6 +1522,7 @@ function ClientProfilesUsedSection({
   range: TimeSpan;
   go: Go;
 }>) {
+  const profilePage = useListPage(profilesUsed, "profiles");
   if (profilesUsed.length === 0) return null;
   return (
     <Section
@@ -1526,7 +1530,7 @@ function ClientProfilesUsedSection({
       action={<small>{profilesUsed.length >= 100 ? "Top 100 profiles" : rangeLabel(range)}</small>}
     >
       <p>Profiles recorded on queries in this range (historical activity, separate from current Settings).</p>
-      {profilesUsed.map((item) => {
+      {profilePage.items.map((item) => {
         const label = profileLabel(profiles, item.key);
         const exists = !profilesLoaded || knownProfileIds.has(item.key);
         if (!exists) {
@@ -1551,6 +1555,7 @@ function ClientProfilesUsedSection({
           />
         );
       })}
+      {profilePage.pager}
     </Section>
   );
 }
@@ -1602,7 +1607,7 @@ function ClientActivityTab({
     [profiles],
   );
 
-  let summaryBody = <p>Loading device DNS activity…</p>;
+  let summaryBody = <ChartLoading message="Loading device DNS activity…" />;
   if (!logFilter) {
     summaryBody = <p>Controller ID or source address is not available for detailed log filtering.</p>;
   } else if (totalsQuery.error) {
@@ -1746,11 +1751,12 @@ function ClientRelatedSection({
 
   return (
     <Section title="Related">
-      <a className="linkrow" {...setTab.link("Activity")}>
-        <Activity size={16} />
-        <span>DNS activity and protection history</span>
-        <small>Activity</small>
-      </a>
+      <LinkRowAnchor
+        link={setTab.link("Activity")}
+        icon={<Activity size={16} />}
+        label="DNS activity and protection history"
+        meta="Activity"
+      />
       {row.edge !== "unknown" && (
         <LinkRow
           go={go}
