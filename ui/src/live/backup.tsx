@@ -14,7 +14,6 @@ import {
   startCoreCommand,
 } from "@/lib/recovery";
 import { escapeControl } from "@/lib/text";
-import { CopyValue } from "../../console/copy";
 import { FactList, HeaderLink, Note, State, type FactRow } from "../../console/primitives";
 import type { Go, Page } from "../../console/routes";
 import { timestamp } from "../../console/time";
@@ -26,7 +25,7 @@ import {
   useBackupTransferShellLifecycle,
   type BackupTransferSnapshot,
 } from "./backup-transfer";
-import { InstallationSelector, OfflineCommand } from "./offline-command";
+import { CommandBlock, InstallationSelector } from "./offline-command";
 import { useLiveSession } from "./provider";
 
 function isUpgradeOperation(op: RecoveryOperation): boolean {
@@ -96,6 +95,18 @@ function outcomeSummary(op: RecoveryOperation): string {
   }
 }
 
+function InstallationCommands({
+  action,
+  command,
+}: Readonly<{ action: string; command: (container: boolean) => string }>) {
+  return (
+    <>
+      <CommandBlock caption="Systemd" label={`Copy Systemd ${action} command`} value={command(false)} />
+      <CommandBlock caption="Docker" label={`Copy Docker ${action} command`} value={command(true)} />
+    </>
+  );
+}
+
 function retentionNote(op: RecoveryOperation): ReactNode {
   const upgrade = isUpgradeOperation(op);
   if (op.previous_kept_until) {
@@ -111,9 +122,10 @@ function retentionNote(op: RecoveryOperation): ReactNode {
     if (upgrade) {
       return (
         <>
-          No failed copy is kept on disk. Fix the startup cause, install that release again and stop Core. Then
-          run <OfflineCommand command={(container) => offlineCommand(container, "retry-upgrade")} /> with that release&apos;s
-          version, and start Core.
+          No failed copy is kept on disk. Fix the startup cause, install that release again and stop Core.
+          Run the command for your installation with that release’s version.
+          <InstallationCommands action="retry-upgrade" command={(container) => offlineCommand(container, "retry-upgrade")} />
+          Then start Core again.
         </>
       );
     }
@@ -236,46 +248,42 @@ function OperationHistoryRow({ op }: Readonly<{ op: RecoveryOperation }>) {
   const upgrade = isUpgradeOperation(op);
 
   return (
-    <div className="admin-line">
-      <div>
+    <div>
+      <div className="note-heading">
         <div>
           <strong>{operationTitle(op)}</strong> · <code>{escapeControl(op.id)}</code> ·{" "}
           {timestamp(op.updated_at, undefined, { inline: true })}
         </div>
-        <p>{outcomeSummary(op)}</p>
-        {op.error && <p>{escapeControl(op.error)}</p>}
-        {provenance && <small>{provenance}</small>}
-        <div>
-          <small>
-            {upgrade ? "Started " : "Received "}
-            {timestamp(op.received_at, undefined, { inline: true })}
-            {op.accepted_at ? (
-              <>
-                {" "}
-                · Accepted {timestamp(op.accepted_at, undefined, { inline: true })}
-              </>
-            ) : null}
-            {op.installed_at ? (
-              <>
-                {" "}
-                · Installed {timestamp(op.installed_at, undefined, { inline: true })}
-              </>
-            ) : null}
-            {op.dataset ? (
-              <>
-                {" "}
-                · Dataset <code>{escapeControl(op.dataset)}</code>
-              </>
-            ) : null}
-          </small>
-        </div>
-        {retention && (
-          <div>
-            <small>{retention}</small>
-          </div>
-        )}
+        <State tone={badge.tone}>{badge.label}</State>
       </div>
-      <State tone={badge.tone}>{badge.label}</State>
+      <p>{outcomeSummary(op)}</p>
+      {op.error && <p>{escapeControl(op.error)}</p>}
+      {provenance && <small>{provenance}</small>}
+      <div>
+        <small>
+          {upgrade ? "Started " : "Received "}
+          {timestamp(op.received_at, undefined, { inline: true })}
+          {op.accepted_at ? (
+            <>
+              {" "}
+              · Accepted {timestamp(op.accepted_at, undefined, { inline: true })}
+            </>
+          ) : null}
+          {op.installed_at ? (
+            <>
+              {" "}
+              · Installed {timestamp(op.installed_at, undefined, { inline: true })}
+            </>
+          ) : null}
+          {op.dataset ? (
+            <>
+              {" "}
+              · Dataset <code>{escapeControl(op.dataset)}</code>
+            </>
+          ) : null}
+        </small>
+      </div>
+      {retention && <div className="hint">{retention}</div>}
     </div>
   );
 }
@@ -367,46 +375,41 @@ function BackupDownloadSection({
         <ArchiveArrowUp size={16} />
         Instance backup
       </h2>
-      <p>
-        Downloads a compressed <code>.tar.zst</code> snapshot of Core's database, instance identity, LAN CA,
-        configuration, encrypted secrets, feeds, bundles, alerts, and evidence without stopping Core.
-      </p>
-      <Note severity="warning" title="Archive is unencrypted">
-        <p>
-          The <code>.tar.zst</code> file itself is unencrypted and carries <code>secrets.key</code> alongside the
-          encrypted secrets it decrypts, plus Core's identity private key and the LAN CA private key. Keep it as
-          private as Core's data directory and encrypt it at rest (for example with <code>age</code>) before storing or
-          copying it off-host.
-        </p>
-      </Note>
-      <FactList
-        rows={[
-          {
-            label: "Excluded from backups",
-            value: (
-              <>
-                Query logs (<code>logs/</code>) and log-progress tables, metrics (<code>metrics.db</code>), generated
-                browser lists (<code>lists/</code>, rebuilt automatically at start),
-                temporary/staged/recovery files (<code>tmp/</code>, <code>staging/</code>, <code>recovery/</code>),{" "}
-                <code>initial-password</code>, and the separate local UniFi icon catalogue (<code>unifi-icons/</code>;
-                repopulate on a fresh host with <code>scripts/unifi-icons.py</code> per{" "}
-                <code>docs/unifi-controller.md</code>).
-              </>
-            ),
-          },
-          {
-            label: "Large instances",
-            value: (
-              <>
-                Browser downloads buffer the archive in memory/storage before handing it to your browser's downloads
-                manager. For large instances, stop Core and write the archive directly to its data directory with{" "}
-                <OfflineCommand command={offlineBackupCommand} />. Then start Core again, and move the
-                file out of that directory (this needs <code>sudo</code>).
-              </>
-            ),
-          },
-        ]}
-      />
+      <div className="backup-guidance">
+        <div>
+          <p>
+            Downloads a compressed <code>.tar.zst</code> snapshot of Core's database, instance identity, LAN CA,
+            configuration, encrypted secrets, feeds, bundles, alerts, and evidence without stopping Core.
+          </p>
+          <Note severity="warning" title="Archive is unencrypted">
+            <p>
+              The <code>.tar.zst</code> file itself is unencrypted and carries <code>secrets.key</code> alongside the
+              encrypted secrets it decrypts, plus Core's identity private key and the LAN CA private key. Keep it as
+              private as Core's data directory and encrypt it at rest (for example with <code>age</code>) before storing or
+              copying it off-host.
+            </p>
+          </Note>
+          <h3>Excluded from backups</h3>
+          <p>
+            Query logs (<code>logs/</code>) and log-progress tables, metrics (<code>metrics.db</code>), generated
+            browser lists (<code>lists/</code>, rebuilt automatically at start),
+            temporary/staged/recovery files (<code>tmp/</code>, <code>staging/</code>, <code>recovery/</code>),{" "}
+            <code>initial-password</code>, and the separate local UniFi icon catalogue (<code>unifi-icons/</code>;
+            repopulate on a fresh host with <code>scripts/unifi-icons.py</code> per{" "}
+            <code>docs/unifi-controller.md</code>).
+          </p>
+        </div>
+        <div>
+          <h3>Large instances</h3>
+          <p>
+            Browser downloads buffer the archive in memory/storage before handing it to your browser's downloads
+            manager. For large instances, stop Core and use the command for your installation to write the archive
+            directly to its data directory.
+          </p>
+          <InstallationCommands action="backup" command={offlineBackupCommand} />
+          <p>Then start Core again and use <code>sudo</code> to move the file out of that directory.</p>
+        </div>
+      </div>
       <div className="row">
         <button
           type="button"
@@ -552,125 +555,111 @@ function OfflineRecoverySection({
       </h2>
       <p>
         Restores run offline with Core stopped (there is no browser upload restore). Use a Core release with the same
-        database schema version. On a fresh host,{" "}
-        {container ? (
-          <>
-            build the image first, as <code>packaging/docker/Dockerfile</code> in Picket's source code describes. Then
-            create the data directory with <code>{CREATE_DATA_DIR}</code> and initialize it with{" "}
-            <code>{offlineCommand(true, "init")}</code>, with your own values as described below. In the commands below,{" "}
-            <code>docker stop</code> then says that there is no such container; that is fine.
-          </>
-        ) : (
-          "install the Debian package first: it initializes the data directory."
-        )}
+        database schema version.
       </p>
       <InstallationSelector container={container} onSelectContainer={onSelectContainer} />
-      <p>
-        {container ? (
-          <>
-            In all commands, replace <code>&lt;data-dir&gt;</code> and the archive path with full paths on your host
-            (starting with <code>/</code>), and <code>&lt;version&gt;</code> with the matching image tag. Ensure the
-            mounted data directory and archive are readable by the container
-            user (UID/GID <code>7443:7443</code> by default). Use the same <code>--network</code> and <code>-v</code>{" "}
-            options as your Core container: <code>recover</code> checks listener addresses and TLS files as it sees them.
-          </>
-        ) : (
-          <>
-            Replace the example paths if needed. Run <code>recover</code> as the <code>picket-core</code> service user,
-            and ensure that account can read the archive.
-          </>
-        )}
-      </p>
-      <CopyValue key={container ? "docker" : "systemd"} label="Copy recovery commands" value={command} />
-      <p>
-        <code>recover</code> warns if this host doesn't have a listener address or TLS file that the backup names. Core
-        can't start with the backup then: first reset its listeners. They listen on every address afterwards, so check
-        the host firewall.
-      </p>
-      <CopyValue
-        key={container ? "docker-reset" : "systemd-reset"}
-        label="Copy listener reset command"
-        value={resetListenersCommand(container)}
-      />
-      <p>Start Core to install the backup:</p>
-      <CopyValue
-        key={container ? "docker-start" : "systemd-start"}
-        label="Copy start command"
-        value={startCoreCommand(container)}
-      />
-      {container && (
-        <>
+      <div className="backup-guidance">
+        <div>
+          <h3>Prepare the host</h3>
           <p>
-            On a fresh host there is no container to start yet. Create it instead. If Core needs more folders, such as one
-            with TLS files, add their <code>-v</code> options here too:
+            {container ? (
+              <>
+                In all commands, replace <code>&lt;data-dir&gt;</code> and the archive path with full paths on your host
+                (starting with <code>/</code>), and <code>&lt;version&gt;</code> with the matching image tag. Ensure the
+                mounted data directory and archive are readable by the container
+                user (UID/GID <code>7443:7443</code> by default). Use the same <code>--network</code> and <code>-v</code>{" "}
+                options as your Core container: <code>recover</code> checks listener addresses and TLS files as it sees them.
+              </>
+            ) : (
+              <>
+                On a fresh host, install the Debian package first. It initializes the data directory.
+                Replace the example paths if needed. Run <code>recover</code> as the <code>picket-core</code> service user,
+                and ensure that account can read the archive.
+              </>
+            )}
           </p>
-          <CopyValue label="Copy create command" value={CREATE_CONTAINER} />
-        </>
-      )}
-      <FactList
-        rows={[
-          {
-            label: "Archive refused",
-            value: (
-              <>
-                <code>recover</code> exits <code>0</code> when it accepts the archive. It exits <code>1</code> when the archive is refused or another recovery is pending,{" "}
-                <code>75</code> while Core is running, and <code>78</code> if the release is unsupported, blocked after
-                a rolled-back upgrade, or a previous install was interrupted. If the archive is refused, leave Core
-                stopped, check the error output, and fix the archive or release mismatch before retrying — or start the
-                existing instance explicitly if you decide not to restore.
-              </>
-            ),
-          },
-          {
-            label: "Accepted, awaiting startup",
-            value: (
-              <>
-                An accepted archive is staged as a candidate for the next start to install. Until then,{" "}
-                <code>picket-core reset-listeners</code> changes the listeners of the archive, not of the current
-                instance, and <code>picket-core edges add</code> is refused (exit <code>78</code>).
-              </>
-            ),
-          },
-          {
-            label: "Failed first start",
-            value: (
-              <>
-                After installing the candidate, Core confirms startup only once its listeners bind and the database
-                writer answers. If the first start fails before confirming, Core exits <code>1</code> (never{" "}
-                <code>78</code>). Inspect the service logs:{" "}
-                <code>{container ? "docker logs picket-core" : "journalctl -u picket-core"}</code>. The next
-                compatible start automatically rolls back to the previous instance and keeps the failed copy under{" "}
-                <code>recovery/failed/&lt;op&gt;</code> for 7 days. Completed restores keep{" "}
-                <code>recovery/previous/&lt;op&gt;</code> for 7 days (72 hours for automatic release upgrades).
-              </>
-            ),
-          },
-          {
-            label: "Listener lockouts",
-            value: (
-              <>
-                If restored listener or TLS settings prevented startup, start Core once more so that it rolls back. Then
-                run the recovery commands above again, and the listener reset command before the next start. After a
-                rollback without a new <code>recover</code>, it changes the previous instance. It also
-                resets the names and addresses the console answers to. In a container, pass the host's address with{" "}
-                <code>--web-addresses</code>.
-              </>
-            ),
-          },
-          {
-            label: "What changes and survives",
-            value: (
-              <>
-                Recovery replaces Core's database, instance identity, LAN CA, configuration, secrets, feeds, bundles,
-                alerts, and evidence, and starts with empty query logs, charts, and rebuilt browser lists.
-                It preserves the current admin password (sign in again after restart) and, for matching gateways with
-                the same ID and key, their reported status, external guard health, keys and boot records, pending
-                requests, temporary allows, and allow grants.
-              </>
-            ),
-          },
-        ]}
-      />
+          {container && (
+            <>
+              <p>
+                On a fresh host, build the image first, as <code>packaging/docker/Dockerfile</code> in Picket's source
+                code describes. Then create the data directory and initialize it.
+              </p>
+              <CommandBlock label="Copy data directory creation command" value={CREATE_DATA_DIR} />
+              <CommandBlock label="Copy initialization command" value={offlineCommand(true, "init")} />
+              <p>On a fresh host, you can ignore the <code>docker stop</code> message that there is no such container.</p>
+            </>
+          )}
+          <h3>Stop Core and recover the archive</h3>
+          <CommandBlock label="Copy recovery commands" value={command} />
+          <h3>Reset listeners if needed</h3>
+          <p>
+            <code>recover</code> warns if this host doesn't have a listener address or TLS file that the backup names. Core
+            can't start with the backup then: first reset its listeners. They listen on every address afterwards, so check
+            the host firewall.
+          </p>
+          <CommandBlock label="Copy listener reset command" value={resetListenersCommand(container)} />
+          <h3>Start Core to install the backup</h3>
+          <CommandBlock label="Copy start command" value={startCoreCommand(container)} />
+          {container && (
+            <>
+              <p>
+                On a fresh host there is no container to start yet. Create it instead. If Core needs more folders, such as one
+                with TLS files, add their <code>-v</code> options here too:
+              </p>
+              <CommandBlock label="Copy create command" value={CREATE_CONTAINER} />
+            </>
+          )}
+        </div>
+        <div>
+          <h3>Archive refused</h3>
+          <p>
+            <code>recover</code> exits <code>0</code> when it accepts the archive. It exits <code>1</code> when the
+            archive is refused or another recovery is pending,{" "}
+            <code>75</code> while Core is running, and <code>78</code> if the release is unsupported, blocked after
+            a rolled-back upgrade, or a previous install was interrupted.
+          </p>
+          <p>
+            If the archive is refused, leave Core stopped, check the error output, and fix the archive or release
+            mismatch before retrying — or start the existing instance explicitly if you decide not to restore.
+          </p>
+          <h3>Accepted, awaiting startup</h3>
+          <p>
+            An accepted archive is staged as a candidate for the next start to install. Until then,{" "}
+            <code>picket-core reset-listeners</code> changes the listeners of the archive, not of the current
+            instance, and <code>picket-core edges add</code> is refused (exit <code>78</code>).
+          </p>
+          <h3>Failed first start</h3>
+          <p>
+            After installing the candidate, Core confirms startup only once its listeners bind and the database
+            writer answers. If the first start fails before confirming, Core exits <code>1</code> (never{" "}
+            <code>78</code>). Inspect the service logs.
+          </p>
+          <CommandBlock label="Copy log command" value={container ? "docker logs picket-core" : "journalctl -u picket-core"} />
+          <p>
+            The next compatible start automatically rolls back to the previous instance and keeps the failed copy under{" "}
+            <code>recovery/failed/&lt;op&gt;</code> for 7 days. Completed restores keep{" "}
+            <code>recovery/previous/&lt;op&gt;</code> for 7 days (72 hours for automatic release upgrades).
+          </p>
+          <h3>Listener lockouts</h3>
+          <p>
+            If restored listener or TLS settings prevented startup, start Core once more so that it rolls back. Then
+            run the recovery commands again, and the listener reset command before the next start. After a
+            rollback without a new <code>recover</code>, it changes the previous instance. It also
+            resets the names and addresses the console answers to. In a container, pass the host's address with{" "}
+            <code>--web-addresses</code>.
+          </p>
+          <h3>What changes and survives</h3>
+          <p>
+            Recovery replaces Core's database, instance identity, LAN CA, configuration, secrets, feeds, bundles,
+            alerts, and evidence, and starts with empty query logs, charts, and rebuilt browser lists.
+          </p>
+          <p>
+            It preserves the current admin password (sign in again after restart) and, for matching gateways with
+            the same ID and key, their reported status, external guard health, keys and boot records, pending
+            requests, temporary allows, and allow grants.
+          </p>
+        </div>
+      </div>
     </section>
   );
 }
@@ -694,7 +683,7 @@ export function LiveBackupPage() {
 
   return (
     <div className="live-scroll admin-scroll">
-      <div className="browser-integration admin-page">
+      <div className="browser-integration admin-page backup-page">
         <BackupDownloadSection
           transfer={transfer}
           datasetReplaced={datasetReplaced}

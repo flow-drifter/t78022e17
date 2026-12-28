@@ -21,11 +21,10 @@ import {
   validateNewPassword,
 } from "@/lib/password";
 import { offlineCommand } from "@/lib/recovery";
-import { CopyValue } from "../../console/copy";
 import { isComposingKey } from "../../console/keyboard";
 import { Note } from "../../console/primitives";
 import { SignedOutFrame } from "../../console/shell";
-import { InstallationSelector, OfflineCommand } from "./offline-command";
+import { CommandBlock, InstallationSelector, OfflineCommand } from "./offline-command";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
@@ -315,12 +314,10 @@ function PasswordRecovery({ onBack }: Readonly<{ onBack: () => void }>) {
                 <code>&lt;version&gt;</code> with your Core image tag.
               </p>
             )}
-            <div className="subscription">
-              <CopyValue
-                label={container ? "Copy Docker command template" : "Copy password reset command"}
-                value={offlineCommand(container, "passwd")}
-              />
-            </div>
+            <CommandBlock
+              label={container ? "Copy Docker command template" : "Copy password reset command"}
+              value={offlineCommand(container, "passwd")}
+            />
           </li>
           <li>Start Picket Core again, then sign in with the new password.</li>
         </ol>
