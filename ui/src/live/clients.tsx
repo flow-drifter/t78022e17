@@ -67,7 +67,7 @@ import {
 import { fmt, lowerLabel, pages, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
-import { rangeLabel, windowTime, type TimeSpan } from "../../console/time-span";
+import { rangeLabel, windowTime, type RangeAnswered, type TimeSpan } from "../../console/time-span";
 import { Field } from "./field";
 import { InspectorShell } from "./inspector-shell";
 import { ListPage, ListRow } from "./list-page";
@@ -512,6 +512,20 @@ function ClientsPageAlerts({
   );
 }
 
+function activeWindowText(range: TimeSpan, used: RangeAnswered | null | undefined): string {
+  return used?.clipped ? `since ${windowTime(Date.parse(used.from))}` : `in ${rangeLabel(range)}`;
+}
+
+function listLoadingText(inventoryPending: boolean): string {
+  return inventoryPending ? "Loading client devices…" : "Searching client devices…";
+}
+
+/** A second click turns the order round. Counts start with the largest. */
+function nextClientSort(prev: ClientSortState, column: ClientSortColumn): ClientSortState {
+  if (prev.column === column) return { column, desc: !prev.desc };
+  return { column, desc: column === "queries" || column === "allows" };
+}
+
 export function LiveClientsPage({
   selectedId,
   rowLink,
@@ -649,15 +663,11 @@ export function LiveClientsPage({
     seenError,
     seenHasData: firstPage !== undefined,
   });
-  const activeWindow = firstPage?.range?.clipped
-    ? `since ${windowTime(Date.parse(firstPage.range.from))}`
-    : `in ${rangeLabel(range)}`;
+  const activeWindow = activeWindowText(range, firstPage?.range);
   const totalComplete = !hasNextObservedPage && scanComplete && !seenError && !clientsQuery.error;
 
   function toggleSort(column: ClientSortColumn) {
-    setSort((prev) =>
-      prev.column === column ? { column, desc: !prev.desc } : { column, desc: column === "queries" || column === "allows" },
-    );
+    setSort((prev) => nextClientSort(prev, column));
   }
 
   const listPending = anyInventoryPending || searchingOffPage;
@@ -726,7 +736,7 @@ export function LiveClientsPage({
         isPending: visibleContexts.length === 0 && listPending,
         error: emptyText ? null : (clientsQuery.error ?? seenError),
       }}
-      loading={anyInventoryPending ? "Loading client devices…" : "Searching client devices…"}
+      loading={listLoadingText(anyInventoryPending)}
       empty={visibleContexts.length === 0 && emptyText}
       count={
         <>

@@ -27,8 +27,13 @@ export function presetRange(hours: number, end = Date.now()): TimeSpan {
   return { from: end - hours * 3_600_000, to: end, hours };
 }
 
-/** Names a range. `used`, what Core answered with, counts when it no longer keeps the whole range. */
-export function rangeLabel({ hours }: TimeSpan, used?: { clipped: boolean; from: string } | null): string {
+/** What Core answered with; `clipped` when it no longer keeps the whole range. */
+export interface RangeAnswered {
+  clipped: boolean;
+  from: string;
+}
+
+export function rangeLabel({ hours }: TimeSpan, used?: RangeAnswered | null): string {
   if (used?.clipped) return `Since ${windowTime(Date.parse(used.from))}`;
   if (hours === 1) return "Last hour";
   if (hours) return `Last ${hours} hours`;

@@ -1743,6 +1743,15 @@ function FeedFilesMenu({
   );
 }
 
+function entriesPage(q: string, ruleType: FeedRecordRuleType, cursor: string | undefined) {
+  return {
+    ...(q ? { q } : {}),
+    ...(ruleType ? { rule_type: ruleType } : {}),
+    ...(cursor ? { cursor } : {}),
+    limit: ENTRIES_PAGE_LIMIT,
+  };
+}
+
 function FeedRecordsTab({
   active,
   feed,
@@ -1799,12 +1808,7 @@ function FeedRecordsTab({
 
   const entriesQuery = useFeedEntries(
     feed.id,
-    {
-      ...(trimmed ? { q: trimmed } : {}),
-      ...(ruleType ? { rule_type: ruleType } : {}),
-      ...(cursor ? { cursor } : {}),
-      limit: ENTRIES_PAGE_LIMIT,
-    },
+    entriesPage(trimmed, ruleType, cursor),
     active && effectiveViewMode === "records",
   );
   const exportSizeQuery = useFeedExportSize(feed.id, active);
