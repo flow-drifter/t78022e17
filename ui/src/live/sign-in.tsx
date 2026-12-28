@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useEffectEvent, useRef, useState, type RefObject } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { ArrowLeft } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
@@ -22,6 +22,7 @@ import {
 } from "@/lib/password";
 import { offlineCommand } from "@/lib/recovery";
 import { CopyValue } from "../../console/copy";
+import { isComposingKey } from "../../console/keyboard";
 import { Note } from "../../console/primitives";
 import { SignedOutFrame } from "../../console/shell";
 import { InstallationSelector, OfflineCommand } from "./offline-command";
@@ -287,18 +288,21 @@ function signInErrorMessage(err: unknown): string {
 function PasswordRecovery({ onBack }: Readonly<{ onBack: () => void }>) {
   const [container, setContainer] = useState(false);
   const intro = useRef<HTMLParagraphElement>(null);
+  const goBack = useEffectEvent(onBack);
   useEffect(() => {
-    intro.current?.focus();
+    const paragraph = intro.current;
+    if (!paragraph) return;
+    paragraph.focus();
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented && !isComposingKey(event)) goBack();
+    };
+    paragraph.ownerDocument.addEventListener("keydown", onKey);
+    return () => paragraph.ownerDocument.removeEventListener("keydown", onKey);
   }, []);
 
   return (
     <SignedOutFrame title="Reset password">
-      <div
-        className="password-recovery"
-        onKeyDown={(e) => {
-          if (e.key === "Escape") onBack();
-        }}
-      >
+      <div className="password-recovery">
         <p ref={intro} tabIndex={-1}>You’ll need terminal access to the Picket Core host.</p>
         <InstallationSelector container={container} onSelectContainer={setContainer} />
         <ol>
