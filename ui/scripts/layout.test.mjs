@@ -2432,6 +2432,39 @@ test("live Overview aligns card edges and spaces header links, including at tabl
   }
 });
 
+test("additional profile search keeps multiple choices on networks, clients and UniFi equipment", async (t) => {
+  const page = await browser.newPage({ viewport: { width: 320, height: 820 }, hasTouch: true });
+  t.after(() => page.close());
+  page.setDefaultTimeout(5_000);
+  const fixtures = buildDefaultLiveFixtures(true);
+  fixtures.edges[0].gateway_id = "gw-dev-1";
+  fixtures.profiles.push({ id: "visitors", name: "Guest devices", colour: "pink" });
+  await installLiveCoreStub(page, { startSignedIn: true, fixtures });
+  const inspector = page.locator("aside.inspector");
+  for (const path of ["/networks/gw-1%3Anet-lan", "/clients/gw-1%7Cc-long", "/unifi/gw-1", "/unifi/dev%3Agw-1%3Aap-hall"]) {
+    await page.goto(liveURL + path + "/settings");
+    const picker = inspector.getByRole("combobox", { name: /^Additional / });
+    await picker.tap();
+    const search = page.getByLabel("Search profiles", { exact: true });
+    await search.fill("guest");
+    const guest = page.getByRole("option", { name: "Guest devices" });
+    await guest.locator(".profile.pink").waitFor();
+    await page.getByRole("option").nth(1).waitFor({ state: "hidden" });
+    await guest.tap();
+    await page.getByRole("option", { name: "Guest devices", selected: true }).waitFor();
+    await page.getByRole("button", { name: "Done", exact: true }).tap();
+    await picker.locator(".profile.pink").waitFor();
+    await picker.tap();
+    await page.getByRole("option", { name: "Guest devices", selected: true }).waitFor();
+    if (path.startsWith("/clients")) {
+      await page.getByRole("option", { name: "Kids", selected: true }).waitFor();
+    }
+    await page.keyboard.press("Escape");
+    await search.waitFor({ state: "hidden" });
+    await inspector.getByRole("button", { name: "Cancel", exact: true }).click();
+  }
+});
+
 test("gateway activity reserves chart space, events wrap and settings keep units clear", async (t) => {
   const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
   t.after(() => page.close());
