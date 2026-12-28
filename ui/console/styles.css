@@ -5011,6 +5011,10 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   display: block;
   flex: 0 1 auto;
 }
+.grid td.profile-assignments {
+  white-space: normal;
+  text-wrap: balance;
+}
 .grid a.row-link > small {
   flex: none;
   color: var(--muted);

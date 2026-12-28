@@ -233,6 +233,7 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
 
     const { unmount } = renderLive("/profiles/kids/assignments");
     const officeTabletLink = await screen.findByRole("link", { name: /Office Tablet/i });
+    expect(await screen.findByText("0 networks, 6 devices")).toBeInTheDocument();
     const cabinTabletLink = screen.getByRole("link", { name: /Cabin Tablet/i });
     const printerLink = screen.getByRole("link", { name: /Legacy Printer/i });
     const officeApLink = screen.getByRole("link", { name: /Office AP/i });
@@ -428,14 +429,14 @@ describe("profile member links and unknown-vs-empty access states (#1063)", () =
       fireEvent.click(btn);
     }
     expect(await screen.findByRole("link", { name: /Office Tablet/i })).toBeInTheDocument();
-    expect(await within(profileRow).findByText("1 net · 1 dev")).toBeInTheDocument();
+    expect(await within(profileRow).findByText("1 network, 1 device")).toBeInTheDocument();
 
     // 4. Failed refresh keeps stale results visibly marked and offers Retry.
     mode = "fail-refresh";
     await qc.invalidateQueries({ queryKey: ["unifi", "profile-usage"] });
     expect(await screen.findByText("Could not refresh profile assignments")).toBeInTheDocument();
     expect(await screen.findByText("Showing last loaded assignments")).toBeInTheDocument();
-    expect(within(profileRow).getByText("1 net · 1 dev (stale)")).toBeInTheDocument();
+    expect(within(profileRow).getByText("1 network, 1 device (stale)")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Office Tablet/i })).toBeInTheDocument();
 
     // 5. Retry recovers to confirmed zero assignments.
