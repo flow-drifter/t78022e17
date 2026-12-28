@@ -202,7 +202,11 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
 
     // DNS totals sum raw floats once (100.4 + 50.4 = 150.8 -> 151), surface stale gap, and show real record changes.
     expect(await screen.findByRole("heading", { name: /DNS activity.*151 queries/ })).toBeInTheDocument();
-    expect(await screen.findByText(/Stale data · Stripes mark missing readings/i)).toBeInTheDocument();
+    const dns = screen.getByRole("slider", { name: /DNS activity/ });
+    expect(screen.queryByText(/Stripes mark missing readings/i)).not.toBeInTheDocument();
+    fireEvent.keyDown(dns, { key: "End" });
+    expect(dns.getAttribute("aria-valuetext")).toContain("Stale data");
+    expect(dns.querySelector(".chart-tip")).toHaveTextContent("Data unavailable · Stale data");
     expect(await screen.findByText("+50")).toBeInTheDocument();
     expect(screen.queryByText(/Illustrative/i)).not.toBeInTheDocument();
 
@@ -229,6 +233,63 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
 
     const metricCalls = api.calls.filter((c) => c.path === "/metrics");
     expect(metricCalls.every((c) => c.query.has("from") && c.query.has("to"))).toBe(true);
+  });
+
+  it("marks each expired DNS step before the clipped reading, leaving gaps and zeroes distinct", async () => {
+    const from = "2026-11-24T00:00:00Z";
+    const to = "2026-11-24T00:26:00Z";
+    const cutoff = "2026-11-24T00:10:01.234567Z";
+    const start = Date.parse(from) / 1000;
+    mockApi(makeOverviewRoutes({
+      from, to,
+      metrics: (c) => {
+        if (!c.query.get("series")?.includes("queries")) {
+          return { step_s: 300, series: [], range: makeChartRange(from, to, 300) };
+        }
+        const points = [[start + 600, 7], [start + 900, null], [start + 1200, 0], [start + 1500, 8]];
+        return {
+          step_s: 300,
+          range: { ...makeChartRange(cutoff, to, 300), retained_from: cutoff, clipped: true, complete: false },
+          series: ["queries", "by_decision.allow"].map((name) => ({ name, labels: {}, edge: null, points })),
+        };
+      },
+    }));
+    renderLive(`/overview?from=${from}&to=${to}`);
+    const chart = await screen.findByRole("slider", { name: /DNS activity/ });
+    expect(screen.getByRole("heading", { name: /DNS activity.*7 queries/ })).toBeInTheDocument();
+    expect(screen.getByText("Partial results")).toBeInTheDocument();
+    expect(screen.queryByText(/Showing retained range|Stripes mark missing readings/)).not.toBeInTheDocument();
+    expect(chart.querySelectorAll(".chart-expiry")).toHaveLength(1);
+    expect(chart.querySelectorAll(".chart-expired .bucket")).toHaveLength(3);
+    const ticks = chart.nextElementSibling?.querySelectorAll("time");
+    expect(ticks?.[0]).toHaveAttribute("datetime", new Date(from).toISOString());
+    expect(ticks?.[1]).toHaveAttribute("datetime", "2026-11-24T00:25:00.000Z");
+    fireEvent.focus(chart);
+    const first = chart.getAttribute("aria-valuetext");
+    expect(first).toContain("00:10:01.234567");
+    fireEvent.keyDown(chart, { key: "ArrowRight" });
+    expect(chart.getAttribute("aria-valuetext")).not.toBe(first);
+    expect(chart.querySelector(".chart-tip")).toHaveTextContent("Expired before");
+    for (const expected of ["Expired before", "Queries 7", "Data unavailable", "Queries 0"]) {
+      fireEvent.keyDown(chart, { key: "ArrowRight" });
+      expect(chart.getAttribute("aria-valuetext")).toContain(expected);
+    }
+  });
+
+  it("offers reset with a fully expired DNS plot when Core rejects only the metrics window", async () => {
+    const from = "2026-11-24T00:00:00Z";
+    const to = "2026-11-24T02:00:00Z";
+    mockApi(makeOverviewRoutes({
+      from, to,
+      metrics: (c) => c.query.get("series")?.includes("queries")
+        ? reply(422, { error: { code: "range_not_retained", message: "Expired", details: { retained_from: to } } })
+        : { step_s: 300, series: [], range: makeChartRange(from, to, 300) },
+    }));
+    renderLive(`/overview?from=${from}&to=${to}`);
+    const chart = await screen.findByRole("slider", { name: /DNS activity/ });
+    expect(chart.getAttribute("aria-valuetext")).toContain("Expired before");
+    expect(screen.getByRole("button", { name: "Reset to last 24 hours" })).toBeInTheDocument();
+    expect(screen.queryByText("Outside retained history")).not.toBeInTheDocument();
   });
 
   it("counts the active devices by the total of a read of one", async () => {

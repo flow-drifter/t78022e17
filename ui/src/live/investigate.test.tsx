@@ -361,9 +361,9 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
     expect(chart).toContainElement(await screen.findByText("Expired"));
     expect(chart).toHaveTextContent("Before");
     expect(screen.queryByText("Partial query log coverage")).not.toBeInTheDocument();
-    expect(chart.querySelectorAll(".bucket.missing")).toHaveLength(1);
+    expect(chart.querySelectorAll(".chart-expired .bucket")).toHaveLength(1);
     fireEvent.focus(chart);
-    expect(chart.getAttribute("aria-valuetext")).toContain("Logs expired before");
+    expect(chart.getAttribute("aria-valuetext")).toContain("Expired before");
     fireEvent.keyDown(chart, { key: "ArrowRight" });
     expect(chart.getAttribute("aria-valuetext")).toContain("Queries 1");
 
@@ -464,7 +464,7 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
     fireEvent.keyDown(chart, { key: "ArrowRight" });
     expect(chart.getAttribute("aria-valuetext")).toContain("Queries 0");
     fireEvent.keyDown(chart, { key: "Home" });
-    expect(chart.getAttribute("aria-valuetext")).toContain("Logs expired before");
+    expect(chart.getAttribute("aria-valuetext")).toContain("Expired before");
   });
 
   it("keeps partial coverage visible with zero matches and distinguishes uncounted partitions", async () => {
@@ -486,7 +486,7 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
     renderLive(`/queries?from=${from}&to=${to}`);
     const chart = await screen.findByRole("slider", { name: /0 queries/ });
     expect(screen.getByText("Totals cover newest partitions")).toBeInTheDocument();
-    expect(chart.getAttribute("aria-valuetext")).toContain("Logs expired before");
+    expect(chart.getAttribute("aria-valuetext")).toContain("Expired before");
     fireEvent.keyDown(chart, { key: "ArrowRight" });
     expect(chart.getAttribute("aria-valuetext")).toContain("Data unavailable");
     fireEvent.keyDown(chart, { key: "ArrowRight" });
@@ -503,10 +503,23 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
     ]);
     renderLive(`/queries?from=2026-11-24T00:00:00Z&to=${cutoff}`);
     const chart = await screen.findByRole("slider", { name: "Query logs expired" });
-    expect(chart).toHaveAttribute("aria-valuemax", "1");
-    expect(chart).toHaveTextContent("Expired");
+    const count = Number(chart.getAttribute("aria-valuemax"));
+    expect(count).toBeGreaterThan(1);
+    expect(count).toBeLessThanOrEqual(101);
+    expect(chart.querySelectorAll(".chart-expiry")).toHaveLength(1);
+    fireEvent.focus(chart);
+    const first = chart.getAttribute("aria-valuetext");
+    fireEvent.keyDown(chart, { key: "End" });
+    expect(chart.getAttribute("aria-valuetext")).not.toBe(first);
+    expect(chart.getAttribute("aria-valuetext")).toContain("Expired before");
     expect(chart.getAttribute("aria-valuetext")).not.toContain("Queries 0");
     expect(screen.queryByText(/Could not load quer|No matching queries/)).not.toBeInTheDocument();
+
+    fireEvent.keyDown(chart, { key: "ArrowLeft", shiftKey: true });
+    fireEvent.keyDown(chart, { key: "Enter" });
+    const params = new URLSearchParams(window.location.search);
+    expect(params.get("parentTo")).toBe(cutoff);
+    expect(params.get("from")).toBe("2026-11-24T01:56:00Z");
   });
 
   it("handles expired query record lookup by ID (404) with retention coverage notice", async () => {

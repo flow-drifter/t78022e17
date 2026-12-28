@@ -16,6 +16,25 @@ export type ChartPoint = {
 };
 export type ChartThreshold = { value: number; label: string; tone?: "amber" | "blue" };
 
+// Keep the server's step grid across the expired prefix. A long historical range
+// can dwarf the retained part, so coarsen only the prefix to bound the bucket count.
+export function expiredChartPoints(range: TimeSpan, expiredBefore?: string | null, stepS?: number): ChartPoint[] {
+  if (!expiredBefore) return [];
+  const cutoff = Math.min(Date.parse(expiredBefore), range.to);
+  if (!(cutoff > range.from)) return [];
+  const duration = cutoff - range.from;
+  const grid = stepS && stepS > 0 ? stepS * 1000 : SHORTEST_RANGE_MS;
+  const limit = stepS ? 300 : 100;
+  const step = grid * Math.ceil(duration / grid / limit);
+  const points: ChartPoint[] = [];
+  for (let time = range.from; time < cutoff;) {
+    const end = Math.min(cutoff, (Math.floor(time / step) + 1) * step);
+    points.push({ time, end, total: null, parts: [], expiredBefore });
+    time = end;
+  }
+  return points;
+}
+
 const day = new Intl.DateTimeFormat("en-GB", { day: "2-digit", month: "short" });
 const clock = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 
@@ -54,7 +73,7 @@ function isMissingPoint(p: ChartPoint): boolean {
 function describePointTotal(p: ChartPoint, unit: string): string | undefined {
   if (p.expiredBefore) {
     const fraction = /\.\d+/.exec(p.expiredBefore)?.[0] ?? "";
-    return "Logs expired before " + fullTime(p.expiredBefore).replaceAll(" UTC", fraction + " UTC");
+    return "Expired before " + fullTime(p.expiredBefore).replaceAll(" UTC", fraction + " UTC");
   }
   if (isMissingPoint(p)) return "Data unavailable";
   if (p.total === null) return undefined;
@@ -101,7 +120,7 @@ function ChartTooltipPoint({ point, unit }: Readonly<{ point: ChartPoint; unit: 
     <>
       <strong>{interval(point)}</strong>
       {isMissingPoint(point) ? (
-        <span className="chart-gap">{describePointTotal(point, unit)}</span>
+        <span className="chart-gap">{[describePointTotal(point, unit), point.note].filter(Boolean).join(" · ")}</span>
       ) : (
         <>
           {point.total !== null && (
@@ -270,6 +289,8 @@ export function ChartBars({
   if (!first) return <p>Data unavailable</p>;
   if (mini) return <MiniChartBars points={activePoints} summary={summary} peak={max} />;
 
+  const expiredCount = first.expiredBefore ? activePoints.findLastIndex((p) => p.expiredBefore) + 1 : 0;
+  const expiredEnd = activePoints[expiredCount - 1]?.end;
   const effectiveHover = hover === null ? null : Math.min(activePoints.length - 1, hover);
   const anchor = activeSelection?.anchor ?? null;
   const point = effectiveHover === null ? undefined : activePoints[effectiveHover];
@@ -280,11 +301,12 @@ export function ChartBars({
     const length = activePoints.length;
     // Respect the rendered widths of clipped buckets and the minimum hit area for tiny gaps.
     if (first.expiredBefore) {
+      const buckets = e.currentTarget.getElementsByClassName("bucket");
       let left = 0;
       let right = length - 1;
       while (left < right) {
         const mid = Math.floor((left + right) / 2);
-        const bucket = e.currentTarget.children[mid];
+        const bucket = buckets[mid];
         if (bucket && e.clientX < bucket.getBoundingClientRect().right) right = mid;
         else left = mid + 1;
       }
@@ -329,6 +351,19 @@ export function ChartBars({
     e.preventDefault();
     e.stopPropagation();
   }
+  const buckets = activePoints.map((p, i) => {
+    const marked = i === effectiveHover || (lo >= 0 && i >= lo && i <= hi);
+    const missing = !p.expiredBefore && isMissingPoint(p);
+    return (
+      <div
+        key={`${p.time}-${p.end ?? ""}`}
+        className={"bucket" + (missing ? " missing" : "") + (marked ? " marked" : "")}
+        style={first.expiredBefore && p.end !== undefined ? { flexGrow: p.end - p.time } : undefined}
+      >
+        <BarStack peak={max} values={p.parts} />
+      </div>
+    );
+  });
   const valueText =
     (selectable && lo >= 0 && hi > lo
       ? describeSelection(activePoints, activeRange, zoom.range, lo, hi)
@@ -382,24 +417,16 @@ export function ChartBars({
       onBlur={cancel}
       onKeyDown={handleKeyDown}
     >
-      {activePoints.map((p, i) => {
-        const marked = i === effectiveHover || (lo >= 0 && i >= lo && i <= hi);
-        return (
-          <div
-            key={`${p.time}-${p.end ?? ""}`}
-            className={"bucket" + (isMissingPoint(p) ? " missing" : "") + (marked ? " marked" : "")}
-            style={first.expiredBefore && p.end !== undefined ? { flexGrow: p.end - p.time } : undefined}
-          >
-            {p.expiredBefore && (
-              <span className="chart-expiry" aria-hidden="true">
-                <b>Expired</b>
-                Before {windowTime(Date.parse(p.expiredBefore))}
-              </span>
-            )}
-            <BarStack peak={max} values={p.parts} />
-          </div>
-        );
-      })}
+      {first.expiredBefore && expiredEnd !== undefined && (
+        <div className="chart-expired missing" aria-hidden="true" style={{ flexGrow: expiredEnd - first.time }}>
+          {buckets.slice(0, expiredCount)}
+          <span className="chart-expiry">
+            <b>Expired</b>
+            Before {windowTime(Date.parse(first.expiredBefore))}
+          </span>
+        </div>
+      )}
+      {expiredCount ? buckets.slice(expiredCount) : buckets}
       {showThreshold && (
         <>
           <div

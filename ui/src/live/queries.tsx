@@ -20,7 +20,7 @@ import { displayText, flaggedDomainsOf, unfangDomain } from "@/lib/defang";
 import { failedUpstream } from "@/features/queries/reason";
 import { DECISION, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { ChartBars, type ChartPart, type ChartPoint } from "../../console/charts";
+import { ChartBars, expiredChartPoints, type ChartPart, type ChartPoint } from "../../console/charts";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { ListSearch, Note, Pop, State } from "../../console/primitives";
 import { cleanLiveFilters, fmt, names, type LinkProps, type LiveFilters } from "../../console/routes";
@@ -398,20 +398,13 @@ function queryChartCoverage(
   totals: LogTotals | undefined,
   range: TimeSpan,
   retainedFrom: string | null | undefined,
-): { countedFrom: number; expired?: ChartPoint } {
+): { countedFrom: number; expired: ChartPoint[] } {
   // Core clips complete totals to retention. Incomplete totals can start later
   // because of the partition limit, which is unrelated to expiry.
   const countedFrom = totals ? Date.parse(totals.from) : range.from;
   const floor = retainedFrom ? Date.parse(retainedFrom) : range.from;
   const expiredBefore = totals?.complete && countedFrom > floor ? totals.from : retainedFrom;
-  const cutoff = expiredBefore ? Date.parse(expiredBefore) : range.from;
-  if (expiredBefore && cutoff > range.from) {
-    return {
-      countedFrom,
-      expired: { time: range.from, end: Math.min(cutoff, range.to), total: null, parts: [], expiredBefore },
-    };
-  }
-  return { countedFrom };
+  return { countedFrom, expired: expiredChartPoints(range, expiredBefore, totals?.step_s) };
 }
 
 function buildQueryChartPoints(
@@ -421,7 +414,8 @@ function buildQueryChartPoints(
   retainedFrom: string | null | undefined,
 ): ChartPoint[] {
   const { countedFrom, expired } = queryChartCoverage(totals, range, retainedFrom);
-  if (expired?.end === range.to) return [expired];
+  const start = expired.at(-1)?.end ?? range.from;
+  if (start === range.to) return expired;
   if (!totals || !Number.isFinite(totals.step_s) || totals.step_s <= 0) return [];
   const stepMs = totals.step_s * 1000;
   const active = selectedDecisions.length > 0 ? new Set<string>(selectedDecisions) : null;
@@ -430,9 +424,8 @@ function buildQueryChartPoints(
     addLineToBuckets(buckets, line, range.to);
   }
   const sortedTimes = [...buckets.keys()].sort((a, b) => a - b);
-  const points: ChartPoint[] = expired ? [expired] : [];
-  const start = expired?.end ?? range.from;
-  if (expired && countedFrom > start) {
+  const points = [...expired];
+  if (expired.length && countedFrom > start) {
     points.push({ time: start, end: countedFrom, total: null, parts: [] });
   }
   for (const tSec of sortedTimes) {
@@ -444,7 +437,7 @@ function buildQueryChartPoints(
     const { parts, total } = buildDecisionParts(buckets.get(tSec) ?? {}, active);
     points.push({ time, end, total, parts });
   }
-  if (expired && points.length === 1) {
+  if (expired.length && points.length === expired.length) {
     points.push({ time: start, end: range.to, total: totals.total === 0 ? 0 : null, parts: [] });
   }
   return points;
@@ -954,7 +947,7 @@ function QueriesVolumeChart({
     const tick = expired || !bucket ? range.from + ((range.to - range.from) * slot) / 4 : bucket.time;
     return <span key={slot}>{timestamp(tick, time(tick), { inline: true })}</span>;
   });
-  const summary = expired && points.length === 1
+  const summary = points.at(-1)?.expiredBefore
     ? "Query logs expired"
     : buildChartSummary(totals, range, selectedDecisions, visibleTotal);
 
@@ -2440,8 +2433,8 @@ export function LiveQueriesPage({
     () => (validBounds ? buildQueryChartPoints(totals, displayedSpan, selectedDecisions, retainedFrom) : []),
     [validBounds, totals, displayedSpan, selectedDecisions, retainedFrom],
   );
-  const fullyExpired = chartPoints.length === 1 && !!chartPoints[0]?.expiredBefore;
-  const canZoom = !fullyExpired && canZoomQuerySpan(validBounds, usingFollowFallback, displayedSpan);
+  const fullyExpired = !!chartPoints.at(-1)?.expiredBefore;
+  const canZoom = canZoomQuerySpan(validBounds, usingFollowFallback, displayedSpan);
 
   return (
     <>
