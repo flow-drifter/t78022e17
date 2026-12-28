@@ -23,6 +23,7 @@ import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { ChangeChart, ChartBars, expiredChartPoints, type ChartPart, type ChartPoint } from "../../console/charts";
 import { DeviceArt } from "../../console/art";
+import { DECISIONS } from "../../console/decisions";
 import { combineClients } from "./client-model";
 import { ProfileLabel } from "./profile-label";
 import { normalizedMac } from "./unifi-identity";
@@ -70,28 +71,20 @@ function formatChartTick(t: number, range: TimeSpan): string {
   return t % 60_000 !== 0 ? tickWithSeconds.format(t).replace(",", "") : tickTime(range)(t);
 }
 
-const DNS_DECISIONS = [
-  { id: "Allowed", colour: "blue", bar: "blue-fill", field: "allowed" },
-  { id: "Blocked", colour: "red", bar: "coral", field: "blocked" },
-  { id: "Refused", colour: "amber", bar: "gold", field: "refused" },
-  { id: "Failed", colour: "violet", bar: "violet", field: "failed" },
-  { id: "Rewritten", colour: "teal", bar: "teal", field: "rewritten" },
-] as const;
-
 function buildDnsChartPoint(p: OverviewDnsBucket, selected: readonly string[]): ChartPoint {
   if (p.total === null) {
     return { time: p.time, end: p.end, total: null, parts: [], missing: true };
   }
   const activeItems =
-    selected.length > 0 ? DNS_DECISIONS.filter((d) => selected.includes(d.id)) : DNS_DECISIONS;
-  const parts: ChartPart[] = activeItems.map((d) => [d.bar, p[d.field], d.id]);
+    selected.length > 0 ? DECISIONS.filter((d) => selected.includes(d.label)) : DECISIONS;
+  const parts: ChartPart[] = activeItems.map((d) => [d.bar, p[d.field], d.label]);
   const total = selected.length > 0 ? parts.reduce((sum, [, count]) => sum + count, 0) : p.total;
   return { time: p.time, end: p.end, total, parts };
 }
 
 function visibleDnsTotal(summary: OverviewDnsSummary, selected: readonly string[]): number {
   if (selected.length === 0) return summary.totals.total;
-  return DNS_DECISIONS.filter((d) => selected.includes(d.id)).reduce(
+  return DECISIONS.filter((d) => selected.includes(d.label)).reduce(
     (sum, d) => sum + summary.totals[d.field],
     0,
   );
@@ -183,12 +176,12 @@ function DnsActivityCard({
           <ChartFilters
             className="decision-figures figures dashboard-figures"
             label="Filter by decision"
-            items={DNS_DECISIONS.map(({ id, colour }) => ({ id, colour }))}
+            items={DECISIONS.map(({ label, colour }) => ({ id: label, colour }))}
             selected={selected}
             onChange={setSelected}
           >
             {(name) => {
-              const def = DNS_DECISIONS.find((d) => d.id === name);
+              const def = DECISIONS.find((d) => d.label === name);
               const count = def ? summary.totals[def.field] : 0;
               return (
                 <>

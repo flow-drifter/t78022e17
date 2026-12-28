@@ -6,6 +6,7 @@ import { FeedHistory } from "./checks";
 import { FeedRecords } from "./records";
 import { checksFor } from "./safety";
 import { icons } from "./icons";
+import { decisionColours } from "./decisions";
 import { isArea } from "./catalog";
 import { CatalogDetails } from "./manage";
 import { enforceTrial, stopTrial } from "../src/features/profiles/model";
@@ -44,7 +45,6 @@ import {
 } from "./model";
 import {
   Activity,
-  decisionColours,
   AlertLink,
   DeviceLabel,
   FeedIdentity,

@@ -5,6 +5,7 @@ import { NO_DEFAULT } from "../demo/unifi";
 import { DecisionFilters } from "./chart-filters";
 import { capitalise, FilterPanel, DataTable, limit, toggle, type FilterKind, type FilterGroup, type Selections } from "./table";
 import { supportsPresets, presetLabel } from "./layers";
+import { decisionColours } from "./decisions";
 import { newKind, catalogPages, isArea, specs, fieldName, fieldValue } from "./catalog";
 import { icons } from "./icons";
 import { saveFile } from "./recovery";
@@ -63,7 +64,6 @@ import {
   Toggle,
   ProfileLabel,
   ProfileList,
-  decisionColours,
   Outcome,
   Activity,
 } from "./shared";

@@ -1,4 +1,5 @@
-import { ChartTotal, DecisionFilters, decisionColours } from "./chart-filters";
+import { ChartTotal, DecisionFilters } from "./chart-filters";
+import { decisionColours } from "./decisions";
 import { ChartBars, type ChartPart } from "./charts";
 export {
   ChangeChart,
@@ -393,7 +394,6 @@ export function OfflineNotice({ edge, ctx, children }: Readonly<{ edge: string; 
   );
 }
 
-export { decisionColours };
 export const decisionTone = (l: Log) => decisionColours[names[l.decision] ?? ""] ?? "gray";
 export function Outcome({ l }: Readonly<{ l: Log }>) {
   return <State tone={decisionTone(l)}>{names[l.decision] || l.decision}</State>;
@@ -438,12 +438,14 @@ function activitySummary(
 
 function buildActivityParts(p: ReturnType<typeof buckets>[number], lookup: boolean): ChartPart[] {
   const parts: ChartPart[] = [
-    ["blue-fill", p.total - p.blocked - p.refused - p.failed - p.rewritten, lookup ? "Other verdicts" : "Allowed"],
+    lookup
+      ? ["blue-fill", p.total - p.blocked - p.refused - p.failed - p.rewritten, "Other verdicts"]
+      : ["green", p.total - p.blocked - p.refused - p.failed - p.rewritten, "Allowed"],
     ["coral", p.blocked, lookup ? "Block verdicts" : "Blocked"],
   ];
   if (!lookup) parts.push(["gold", p.refused, "Refused"]);
   parts.push(["violet", p.failed, "Failed"]);
-  if (!lookup) parts.push(["teal", p.rewritten, "Rewritten"]);
+  if (!lookup) parts.push(["blue-fill", p.rewritten, "Rewritten"]);
   return parts;
 }
 
