@@ -203,8 +203,7 @@ free version sees one function at a time: it doesn't find blocking work behind a
   (dependabot/dependabot-core#15936) fails the whole Cargo job there. The daily advisories workflow
   still checks its lockfile.
 - The npm manifests and lockfiles in `ui`, `browser-extension` and `tools/dependency-health`.
-- The Python `uv` environments: `pyproject.toml` / `uv.lock` at the root (currently `Pillow` for
-  `scripts/unifi-icons.py`) and in `tools/schemathesis`.
+- The Python `uv` environment in `tools/schemathesis`.
 - The base images (pinned by `@sha256` digest) in `packaging/docker/Dockerfile`,
   `packaging/docker/provider-run/Dockerfile`, and `packaging/docker/provider-run/compose.proxy-test.yml`.
   The second one's Rust image follows `rust-toolchain.toml`: change both in the same PR.
@@ -265,8 +264,7 @@ needs an id and a reason in `osv-scanner.toml`. OSV-Scanner reads lockfiles, not
 so it also reports optional dependencies that no build uses. It knows only reported malware: the
 cooldown above, `npm ci --ignore-scripts` and pinned versions cover the time before a report.
 
-Picket's repository scripts are stdlib-only except `scripts/unifi-icons.py`, which uses `Pillow`
-declared in `pyproject.toml` and locked in `uv.lock`, and `tools/schemathesis`, which has its own
+Picket's repository scripts are stdlib-only except `tools/schemathesis`, which has its own
 `pyproject.toml` and `uv.lock`. To keep every Python dependency visible to
 OSV-Scanner and Dependabot, `scripts/check-python-deps.py` runs on every PR and fails on:
 - install commands that bypass or mutate a lockfile (`pip install`, `uv pip sync`, `uvx`, `pipx`,
@@ -277,8 +275,7 @@ OSV-Scanner and Dependabot, `scripts/check-python-deps.py` runs on every PR and 
   `uv.lock`.
 
 Declare any new Python package in `pyproject.toml`, commit its `uv.lock`, and run with
-`uv run --locked` / `uv sync --locked`. `ci.yml` executes `scripts/test_unifi_icons.py` via pinned
-`uv run --locked` so it is never silently skipped.
+`uv run --locked` / `uv sync --locked`.
 
 `scripts/check-image.sh` runs OSV-Scanner over both container images: core's in `ci.yml`'s container
 job (with a probe package in place of core's `.deb`) and the provider runner's in `packages.yml`. It
