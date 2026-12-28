@@ -74,7 +74,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures_util::stream::{self, BoxStream};
 use hickory_net::dnssec::DnssecDnsHandle;
-use hickory_net::proto::dnssec::rdata::{DNSSECRData, NSEC3, RRSIG};
+use hickory_net::proto::dnssec::rdata::{DNSSECRData, NSEC3, RRSIG, SigInput};
 use hickory_net::proto::dnssec::{Proof, TrustAnchors};
 use hickory_net::proto::op::{
     DnsRequest, DnsRequestOptions, DnsResponse, Edns, Message, Query, ResponseCode,
@@ -277,9 +277,9 @@ pub struct Verdict {
     pub reused: bool,
     /// The name or type can't be queried: Indeterminate, and trying again wouldn't change that.
     pub unaskable: bool,
-    /// Bogus, and the replies about the keys or the DS of the zone it broke at, or of one above, all had nothing
-    /// in them. A later check may get them.
-    pub keys_empty: bool,
+    /// Bogus for what core fetched itself and may get right at a later check: all replies about the keys or a
+    /// DS it needs had nothing in them, or those about a DS only signatures that have just ended.
+    pub chain_unfit: bool,
 }
 
 impl Verdict {
@@ -493,6 +493,25 @@ fn lacks_signatures(m: &Message) -> bool {
         let signs = |s: &Record| matches!(&s.data, RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().type_covered == r.record_type());
         let mut all = m.answers.iter().chain(&m.authorities);
         matches!(r.record_type(), DNSKEY | DS | NSEC | NSEC3) && !all.any(|s| s.name == r.name && signs(s))
+    })
+}
+
+/// Whether a DS set in `m`, or a proof with its SOA, has only signatures that ended shortly
+/// before `now` ([`SigWindow::just_ended`]).
+fn just_ended(m: &Message, now: u64) -> bool {
+    use RecordType::{DS, NSEC, NSEC3, SOA};
+    let records = || m.answers.iter().chain(&m.authorities);
+    let mut sets = records().filter(|r| matches!(r.record_type(), DS | NSEC | NSEC3 | SOA));
+    sets.any(|r| {
+        let mut signed = records()
+            .filter(|s| s.name == r.name)
+            .filter_map(|s| match &s.data {
+                RData::DNSSEC(DNSSECRData::RRSIG(g)) if g.input().type_covered == r.record_type() => {
+                    Some(SigWindow::of(g.input(), now).just_ended())
+                }
+                _ => None,
+            });
+        signed.next().is_some_and(|first| first && signed.all(|s| s))
     })
 }
 
@@ -915,6 +934,21 @@ pub struct SigWindow {
     pub at: u64,
 }
 
+impl SigWindow {
+    fn of(i: &SigInput, at: u64) -> Self {
+        Self {
+            inception: u64::from(i.sig_inception.get()),
+            expiration: u64::from(i.sig_expiration.get()),
+            at,
+        }
+    }
+
+    /// Whether it ended within the day before: a resolver may still have the record beside a newer one.
+    fn just_ended(&self) -> bool {
+        self.expiration < self.at && self.at - self.expiration <= 86_400
+    }
+}
+
 /// What one validation may take, in all its judgements together, and once more for a second round
 /// ([`validate_logged`]). Over it the check ends and counts as failed.
 #[derive(Clone, Copy, Debug)]
@@ -1139,11 +1173,7 @@ impl Adapter {
                             signer: i.signer_name.to_lowercase(),
                             covered: i.type_covered,
                             key_tag: i.key_tag,
-                            window: SigWindow {
-                                inception: inc,
-                                expiration: exp,
-                                at,
-                            },
+                            window: SigWindow::of(i, at),
                             chain: of == Of::Chain,
                         });
                     }
@@ -1363,10 +1393,10 @@ impl Adapter {
             return Err(self.fail(format!("{} {}: {rcode}", q.name(), q.query_type())));
         }
         if !is_fallback {
-            // Without its signatures it is cached only when the check ends Insecure ([`validate`]): the next check
-            // may get them.
-            if !lacks_signatures(&msg) {
-                let now = clock_secs(&self.shared.clock);
+            // Without its signatures it is cached only when the check ends Insecure ([`validate`]), with old ones
+            // never: the next check may get them.
+            let now = clock_secs(&self.shared.clock);
+            if !lacks_signatures(&msg) && !just_ended(&msg, now) {
                 self.shared.cache.put(key, wire.clone(), by, &msg, now);
             }
             self.record_chain(&q, &wire);
@@ -1379,8 +1409,8 @@ impl Adapter {
     }
 
     /// Sends `q`, and again while the reply is empty ([`is_empty_reply`]) or lacks its signatures
-    /// ([`lacks_signatures`]): a DNSKEY or DS query at most `retries` times, an NS query once, until one was
-    /// silent twice ([`Trace::silent`]). Resolvers sometimes answer so for a zone that has them (issues #2595,
+    /// ([`lacks_signatures`]) or has old ones ([`just_ended`]): a DNSKEY or DS query at most `retries` times,
+    /// an NS query once, until one was silent twice ([`Trace::silent`]). Resolvers sometimes answer so for a zone that has them (issues #2595,
     /// #2632), and hickory calls a signed zone without them Bogus. Such a reply stands when all are so; a failure
     /// among them is returned, so that the check is tried again. A reply without a record or its signatures is remembered for this check:
     /// hickory asks for a zone's keys for every signature and walks up a name more than once, which mustn't use
@@ -1396,12 +1426,12 @@ impl Adapter {
         let read = |wire: &[u8]| Message::from_vec(wire).ok().filter(usable_rcode);
         let ns = q.query_type() == RecordType::NS;
         let empty = |wire: &[u8]| read(wire).is_some_and(|m| is_empty_reply(&m));
+        let now = clock_secs(&self.shared.clock);
+        let unsigned = |m: &Message| lacks_signatures(m) || just_ended(m, now);
         let bare = |wire: &[u8]| {
-            read(wire)
-                .is_some_and(|m| m.answers.is_empty() && m.authorities.is_empty() || lacks_signatures(&m))
+            read(wire).is_some_and(|m| m.answers.is_empty() && m.authorities.is_empty() || unsigned(&m))
         };
-        let short =
-            |wire: &[u8]| read(wire).is_some_and(|m| is_empty_reply(&m) || (!ns && lacks_signatures(&m)));
+        let short = |wire: &[u8]| read(wire).is_some_and(|m| is_empty_reply(&m) || (!ns && unsigned(&m)));
         let again = match q.query_type() {
             RecordType::DNSKEY | RecordType::DS => retries,
             RecordType::NS => u8::from(self.trace.lock().is_ok_and(|t| !t.silent)).into(),
@@ -1424,10 +1454,12 @@ impl Adapter {
                 t.silent = true;
             }
         }
-        if bare(&got.0)
-            && let Ok(mut t) = self.trace.lock()
-        {
-            t.empty.insert(key, (retries, got.clone()));
+        if let Ok(mut t) = self.trace.lock() {
+            if bare(&got.0) {
+                t.empty.insert(key, (retries, got.clone()));
+            } else {
+                t.empty.remove(&key);
+            }
         }
         Ok(got)
     }
@@ -1527,8 +1559,8 @@ impl Adapter {
             }
             return false;
         };
-        if !lacks_signatures(&m) {
-            let now = clock_secs(&self.shared.clock);
+        let now = clock_secs(&self.shared.clock);
+        if !lacks_signatures(&m) && !just_ended(&m, now) {
             self.shared.cache.put(key, wire, by, &m, now);
         }
         delegation_claimed(&m, name)
@@ -2811,7 +2843,7 @@ impl CryptoMemo {
 
     /// Keeps a verdict a validation found, unless it can't be reused (its chain cell is empty).
     pub fn put(&self, answer_id: &str, v: &Verdict) {
-        if v.retry() || v.keys_empty || v.unreachable || v.chain_cell.0 >= v.chain_cell.1 {
+        if v.retry() || v.chain_unfit || v.unreachable || v.chain_cell.0 >= v.chain_cell.1 {
             return;
         }
         let Ok(mut g) = self.inner.lock() else { return };
@@ -3276,8 +3308,11 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
     // Below an unsigned zone a DS never has a signature, so it needn't be asked for again and again.
     if outcome == Some(Outcome::Insecure) && t.failed.is_none() {
         for (key, (_, (wire, by))) in std::mem::take(&mut t.empty) {
-            if let Ok(m) = Message::from_vec(&wire) {
-                shared.cache.put(key, wire, by, &m, clock_secs(&shared.clock));
+            let now = clock_secs(&shared.clock);
+            if let Ok(m) = Message::from_vec(&wire)
+                && !just_ended(&m, now)
+            {
+                shared.cache.put(key, wire, by, &m, now);
             }
         }
     }
@@ -3407,24 +3442,33 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
             .and_then(|z| names.iter().find_map(|n| zone_above(n, &z)))
             .or_else(|| covering.iter().find_map(|s| signer(s)))
             .or_else(|| original.and_then(|m| m.authorities.iter().find_map(soa)));
-        let empty = |name: &Name| {
+        let now = clock_secs(&shared.clock);
+        let unfit = |name: &Name| {
             [RecordType::DNSKEY, RecordType::DS].iter().any(|qtype| {
                 let reply = t.empty.get(&(name.to_string(), u16::from(*qtype)));
                 reply
                     .and_then(|(_, (wire, _))| Message::from_vec(wire).ok())
-                    .is_some_and(|m| is_empty_reply(&m))
+                    .is_some_and(|m| is_empty_reply(&m) || just_ended(&m, now))
             })
         };
+        // Or the denial of a delegation, which is of the zone above the name it is about.
+        let old = covering.iter().all(|s| s.chain)
+            && covering.iter().any(|s| s.window.just_ended())
+            && t.empty
+                .values()
+                .any(|(_, (wire, _))| Message::from_vec(wire).is_ok_and(|m| just_ended(&m, now)));
         // Where no zone is told, it may be that of any name in question.
         let broken = v
             .zone
             .as_deref()
             .and_then(parse_name)
             .map_or_else(|| names.clone(), |z| vec![z]);
-        v.keys_empty = outcome == Some(Outcome::Bogus)
-            && broken.into_iter().any(|n| {
-                std::iter::successors(Some(n), |n| (!n.is_root()).then(|| n.base_name())).any(|n| empty(&n))
-            });
+        v.chain_unfit = outcome == Some(Outcome::Bogus)
+            && (old
+                || broken.into_iter().any(|n| {
+                    std::iter::successors(Some(n), |n| (!n.is_root()).then(|| n.base_name()))
+                        .any(|n| unfit(&n))
+                }));
         // hickory reports a zone whose DNSKEYs all lack the Zone Key bit as having no DNSKEY
         // (their signatures can't verify, so none counts): with keys fetched for that zone and
         // none a zone key, it is No Zone Key Bit Set (11) (RFC 8914 §4.12).
@@ -3475,7 +3519,7 @@ fn question_in(qname: &Name, qtype: RecordType, class: DNSClass) -> Query {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hickory_net::proto::dnssec::rdata::{NSEC, SigInput};
+    use hickory_net::proto::dnssec::rdata::NSEC;
     use hickory_net::proto::dnssec::{Algorithm, Proof};
     use hickory_net::proto::op::{MessageType, OpCode};
     use hickory_net::proto::rr::SerialNumber;

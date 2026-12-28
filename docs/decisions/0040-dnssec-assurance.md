@@ -94,6 +94,12 @@ unsigned answer from a validating upstream is Insecure, never a failure; the cro
   too, at most twice for the name itself, and once for an NS query. One that still lacks a signature is kept for
   the next check only when this one ends Insecure without a failed
   request.
+  A reply that Core fetches itself counts like one without its signature, and is asked for again as often, when every
+  signature of its DS records, or of a proof or the SOA in it, ended within the last day: a resolver may hand
+  out an old copy beside the new one. It is never kept for the next check. An answer that is Bogus for such a
+  signature in all those replies is checked once more too, as in the next paragraph. Whoever replays an old
+  record, or forges one with such a date, gains that half minute, since the same replies then raise the alert. A signature that ended earlier,
+  or in the logged answer itself before that was received, raises it at once.
   A Bogus answer that rests on DNSKEY or DS replies which all came with nothing in them is checked once more,
   about 30 seconds later, before it raises an alert, unless it was already tried again: some resolvers answer
   so now and then for keys that are there. Whoever can suppress the keys gains that half minute, since the same

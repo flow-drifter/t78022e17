@@ -2081,11 +2081,12 @@ async fn a_chain_expired_by_cores_clock_is_judged_again() {
     let r = s.results("www.test").await;
     assert_eq!(r.len(), 1, "{r:?}");
     assert_eq!(r[0].0, "secure", "{r:?}");
-    // Two hours on by core's clock (the host's hasn't moved): the DS's signature expired.
-    time.step_wall(jiff::SignedDuration::from_hours(2));
+    // 26 hours on by core's clock (the host's hasn't moved): the DS's signature ended more than a day ago, so
+    // the reply counts as it is.
+    time.step_wall(jiff::SignedDuration::from_hours(26));
     let chain = || [("test.", "DNSKEY"), ("test.", "DS"), (".", "DNSKEY")].map(|(n, t)| w.asked(n, t));
     let asked = chain();
-    s.post(vec![a.clone(), q(received(7200 + 30))]).await;
+    s.post(vec![a.clone(), q(received(26 * 3600 + 30))]).await;
     s.run().await;
     let r = s.results("www.test").await;
     assert_eq!(r.len(), 2, "{r:?}");
@@ -2097,7 +2098,7 @@ async fn a_chain_expired_by_cores_clock_is_judged_again() {
     assert_eq!(again, [1, 2, 2], "what the root signed is asked for again: {r:?}");
     // It had expired as it came: until its TTL ends no check asks for it once more.
     s.c.state.dnssec.memo.clear();
-    s.post(vec![a, q(received(7200 + 20))]).await;
+    s.post(vec![a, q(received(26 * 3600 + 20))]).await;
     s.run().await;
     assert_eq!(s.results("www.test").await.len(), 3);
     assert_eq!(chain(), again);
@@ -2776,7 +2777,7 @@ async fn empty_key_replies_count_where_the_answer_needs_the_keys() {
             }
         });
         let v = checked(&w, &m.to_vec().unwrap(), Limits::default(), empty).await;
-        let got = (v.outcome, &v.failed, v.keys_empty);
+        let got = (v.outcome, &v.failed, v.chain_unfit);
         assert_eq!(
             got,
             (Some(want), &None, again),
@@ -2784,6 +2785,143 @@ async fn empty_key_replies_count_where_the_answer_needs_the_keys() {
             v.zone,
             v.proof
         );
+    }
+}
+
+/// The first `old` replies about `question` carry the signatures of `test.` as they were at `window`. With
+/// `nsec3` they deny the DS by an NSEC3, and only its signature is that old.
+fn signed_before(
+    w: &Arc<World>,
+    (qname, qtype): (&'static str, RecordType),
+    nsec3: bool,
+    window: (u32, u32),
+    old: usize,
+) -> Rewrite {
+    use hickory_proto::dnssec::rdata::DNSSECRData;
+    let world = w.clone();
+    Arc::new(move |n, t, m| {
+        if *n != name(qname) || t != qtype {
+            return;
+        }
+        let test = name("test.");
+        if nsec3 {
+            m.authorities
+                .retain(|r| r.name == test && r.record_type() != RecordType::NSEC);
+            m.authorities.retain(|r| match &r.data {
+                RData::DNSSEC(DNSSECRData::RRSIG(g)) => g.input().type_covered == RecordType::SOA,
+                _ => true,
+            });
+            assert_eq!(m.authorities.len(), 2, "the SOA and its signature: {m}");
+            m.authorities
+                .extend(world.nsec3_at(&test, n, Some(&[RecordType::NS])));
+        }
+        if world.asked(qname, &t.to_string()) > old {
+            return;
+        }
+        let z = world.zones.iter().find(|z| z.apex == test).unwrap();
+        let before = Zone {
+            apex: z.apex.clone(),
+            key: z.key.clone(),
+            published: None,
+            ds_key: None,
+            window,
+            data_window: Some(window),
+            records: vec![],
+        };
+        for section in [&mut m.answers, &mut m.authorities] {
+            let sets = section.clone();
+            for r in section.iter_mut() {
+                let RData::DNSSEC(DNSSECRData::RRSIG(g)) = &r.data else {
+                    continue;
+                };
+                let of = g.input().type_covered;
+                if nsec3 && of == RecordType::SOA {
+                    continue;
+                }
+                let set: Vec<Record> = sets
+                    .iter()
+                    .filter(|s| s.name == r.name && s.record_type() == of)
+                    .cloned()
+                    .collect();
+                *r = World::sign(&before, &r.name, &set).unwrap();
+            }
+        }
+    })
+}
+
+/// A resolver may go on giving a DS or a proof whose signature ended shortly before, beside newer ones. So
+/// such a reply is asked for again, and an answer that is Bogus for it is checked once more before the alert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_signature_that_has_just_ended_is_asked_for_again() {
+    let t = now();
+    let recent = (t - 20 * 86_400, t - 2 * 3600);
+    let long_ago = (t - 20 * 86_400, t - 3 * 86_400);
+    let denial = ("unsigned.test.", RecordType::DS);
+    let signed = ("other.test.", RecordType::DS);
+    // How many old replies come first, and whether the alert waits for a second check.
+    for (qname, question, nsec3, window, old, waits, want) in [
+        ("www.unsigned.test", denial, true, recent, 1, false, "insecure"),
+        ("www.unsigned.test", denial, true, recent, 5, true, "insecure"),
+        (
+            "www.unsigned.test",
+            denial,
+            true,
+            recent,
+            usize::MAX,
+            true,
+            "bogus",
+        ),
+        ("www.unsigned.test", denial, false, recent, 1, false, "insecure"),
+        ("www.unsigned.test", denial, false, recent, 5, true, "insecure"),
+        (
+            "www.unsigned.test",
+            denial,
+            false,
+            recent,
+            usize::MAX,
+            true,
+            "bogus",
+        ),
+        (
+            "www.unsigned.test",
+            denial,
+            false,
+            long_ago,
+            usize::MAX,
+            false,
+            "bogus",
+        ),
+        ("www.other.test", signed, false, recent, 4, false, "secure"),
+        ("www.other.test", signed, false, recent, 5, true, "secure"),
+        ("www.other.test", signed, false, recent, usize::MAX, true, "bogus"),
+    ] {
+        let case = format!(
+            "{question:?}, nsec3: {nsec3}, {old} old replies until {}",
+            window.1
+        );
+        let s = Setup::new(None).await;
+        let chain = signed_before(&s.world, question, nsec3, window, old);
+        s.c.state
+            .dnssec
+            .set_resolver(Arc::new(Changed(ZoneResolver(s.world.clone()), chain)));
+        let wire = s.world.answer(&name(&format!("{qname}.")), RecordType::A);
+        s.post(s.logged(qname, "A", wire, s.c.state.clock.now())).await;
+        s.run().await;
+        if waits {
+            let ended = s.results(qname).await;
+            assert!(ended.is_empty(), "{case}: it waits: {ended:?}");
+            due_now(&s, "dnssec_queue").await;
+            s.run().await;
+        }
+        let r = s.results(qname).await;
+        assert_eq!(r[0].0, want, "{case}: {r:?}");
+        if want == "bogus" {
+            assert_eq!(r[0].1["ede"], json!(7), "{case}: {r:?}");
+        }
+        let alerts: i64 = s
+            .sql("SELECT count(*) FROM alerts WHERE kind = 'dnssec_bogus'")
+            .await;
+        assert_eq!(alerts, i64::from(want == "bogus"), "{case}");
     }
 }
 
@@ -7836,7 +7974,9 @@ async fn a_bogus_root_raises_an_alert_with_its_own_records() {
     let s = Setup::new(None).await;
     let t = now();
     let good = (t - 2 * 86_400, t + 30 * 86_400);
-    let w = two_zones(&Key::generate(), &Key::generate(), good, (t - 7200, t - 3600));
+    // One that has just ended would be asked for once more first.
+    let ended = (t - 3 * 86_400, t - 2 * 86_400);
+    let w = two_zones(&Key::generate(), &Key::generate(), good, ended);
     s.c.state.dnssec.set_trust_anchors(w.anchors());
     s.c.state.dnssec.set_resolver(Arc::new(ZoneResolver(w.clone())));
     let root = |qname: &str| {

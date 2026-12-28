@@ -14,8 +14,9 @@
 //!   request wait without using an attempt. A request that fails after a member was reached
 //!   (timeout, SERVFAIL, REFUSED, HTTP 403, Indeterminate) is retried with backoff (30 s → 30 min,
 //!   at most 10 attempts), then the outcome is Indeterminate; a SERVFAIL candidate's query isn't
-//!   retried. A logged answer that is Bogus for DNSKEY or DS replies with nothing in them is checked once
-//!   more, after the first backoff, before it counts, unless it was already tried again.
+//!   retried. A logged answer that is Bogus for DNSKEY or DS replies with nothing in them, or for a DS or
+//!   its denial whose signature has just ended, is checked once more, after the first backoff, before it
+//!   counts, unless it was already tried again.
 //!   Items older than the retention window, or over the queue's cap, are dropped and counted.
 //!   Validation and dropping by age wait until the wall clock is synchronised (README §2 Clocks:
 //!   signatures are checked against it).
@@ -1053,9 +1054,10 @@ fn apply_one(
         }
         return Ok(());
     }
-    // A resolver may answer with nothing for keys that are there, so a logged answer that is Bogus for that is
-    // checked once more before it raises an alert. Core's own query would get another answer then.
-    let retry = v.retry() || v.keys_empty && it.attempts == 0 && it.kind == Kind::Answer;
+    // A resolver may answer with nothing for keys that are there, or with a signature that has just ended, so a
+    // logged answer that is Bogus for that is checked once more before it raises an alert. Core's own query
+    // would get another answer then.
+    let retry = v.retry() || v.chain_unfit && it.attempts == 0 && it.kind == Kind::Answer;
     let attempts = it.attempts + i64::from(retry);
     if retry
         && it.kind != Kind::Servfail
