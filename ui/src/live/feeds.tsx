@@ -1,10 +1,14 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Dialog } from "@base-ui/react/dialog";
+import { Popover } from "@base-ui/react/popover";
 import {
   ArrowLeft,
   ArrowRight,
-  ChevronDown,
   Check,
+  ChevronDown,
   Download,
+  FileCode2,
+  FileIcon,
   List,
   Pencil,
   Plus,
@@ -72,6 +76,7 @@ import {
   Note,
   PanelAction,
   Panels,
+  Pop,
   QuickActions,
   Section,
   State,
@@ -79,6 +84,7 @@ import {
   UnavailableAction,
   type FactRow,
   type PanelItem,
+  type PanelLauncher,
 } from "../../console/primitives";
 import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
@@ -455,9 +461,11 @@ function ImportModesNote({
 }
 
 function ImportFeedPanel({
+  launcher,
   feed,
   go,
 }: Readonly<{
+  launcher?: PanelLauncher;
   feed?: FeedDef & { id: string };
   go: Go;
 }>) {
@@ -639,7 +647,8 @@ function ImportFeedPanel({
 
   return (
     <PanelAction
-      label={feed ? "Import" : "Import feed"}
+      launcher={launcher}
+      label="Import feed"
       icon={<Upload size={15} />}
       title={feed ? `Import into ${escapeControl(feed.name || feed.id)}` : "Import new feed"}
       submit="Import"
@@ -1767,6 +1776,9 @@ function FeedRecordsTab({
   setLinesDirty: (dirty: boolean) => void;
   go: Go;
 }>) {
+  const filesButton = useRef<HTMLButtonElement>(null);
+  const [editHandle] = useState(() => Dialog.createHandle());
+  const [importHandle] = useState(() => Dialog.createHandle());
   const [search, setSearch] = useState("");
   const [pickedRuleType, setPickedRuleType] = useState<FeedRecordRuleType | null>(null);
   const [cursorState, setCursorState] = useState<{ key: string; stack: string[] }>({ key: "", stack: [] });
@@ -1821,7 +1833,7 @@ function FeedRecordsTab({
 
   return (
     <div className="feed-records">
-      <div className="record-tools">
+      <div className="record-tools feed-record-tools">
         <ListSearch
           label="Search records (literal or defanged)"
           value={search}
@@ -1830,39 +1842,61 @@ function FeedRecordsTab({
             setCursorState({ key: `${feed.id}\0${ruleType}\0${e.target.value.trim()}`, stack: [] });
           }}
         />
-        {effectiveViewMode === "records" && (
-          <Choice
-            small
-            label="Record type"
-            value={ruleType}
-            onChange={(v) => selectRuleType(v as FeedRecordRuleType)}
-            options={feedRecordTypeOptions(isSuricata)}
-          />
-        )}
-        {isLineEditableManual && (
-          <button type="button" className="action secondary" onClick={handleToggleViewMode}>
-            <Pencil size={14} /> {effectiveViewMode === "lines" ? "Accepted records" : "Edit rules & comments"}
+        {effectiveViewMode === "records" ? (
+          <>
+            <Choice
+              small
+              label="Record type"
+              value={ruleType}
+              onChange={(v) => selectRuleType(v as FeedRecordRuleType)}
+              options={feedRecordTypeOptions(isSuricata)}
+            />
+            {entriesQuery.isSuccess && <small>{fmt(items.length)} shown</small>}
+          </>
+        ) : (
+          <button type="button" className="text-link" onClick={handleToggleViewMode}>
+            <ArrowLeft size={14} /> Accepted records
           </button>
         )}
-        {!feed.provider && <ManualFileEditorPanel feed={feed} status={status} onSaved={onSaved} go={go} />}
-        <ImportFeedPanel feed={feed} go={go} />
-        <button
-          type="button"
-          className="action secondary"
-          disabled={exportBusy}
-          onClick={() => void exporter.start("file")}
+        <Pop
+          label="Files"
+          triggerRef={filesButton}
+          buttonClass="action secondary"
+          trigger={<><FileIcon /> Files <ChevronDown /></>}
         >
-          <Download size={14} /> {exporter.activeKind === "file" ? "Exporting list…" : "Export list"}
-        </button>
-        <button
-          type="button"
-          className="action secondary"
-          disabled={exportBusy}
-          onClick={() => void exporter.start("json")}
-        >
-          <Download size={14} /> {exporter.activeKind === "json" ? "Exporting JSON…" : "Export JSON"}
-        </button>
+          <div className="record-files">
+            {isLineEditableManual && effectiveViewMode === "records" && (
+              <Popover.Close className="action secondary" onClick={handleToggleViewMode}>
+                <Pencil /> Edit rules &amp; comments
+              </Popover.Close>
+            )}
+            {!feed.provider && (
+              <Popover.Close className="action secondary" onClick={() => editHandle.open(null)}>
+                <FileCode2 /> Edit file
+              </Popover.Close>
+            )}
+            <Popover.Close className="action secondary" onClick={() => importHandle.open(null)}>
+              <Upload /> Import
+            </Popover.Close>
+            <Popover.Close className="action secondary" disabled={exportBusy} onClick={() => void exporter.start("file")}>
+              <Download /> {exporter.activeKind === "file" ? "Exporting list…" : "Export list"}
+            </Popover.Close>
+            <Popover.Close className="action secondary" disabled={exportBusy} onClick={() => void exporter.start("json")}>
+              <Download /> {exporter.activeKind === "json" ? "Exporting JSON…" : "Export JSON"}
+            </Popover.Close>
+          </div>
+        </Pop>
       </div>
+      {!feed.provider && (
+        <ManualFileEditorPanel
+          launcher={{ handle: editHandle, returnFocus: filesButton }}
+          feed={feed}
+          status={status}
+          onSaved={onSaved}
+          go={go}
+        />
+      )}
+      <ImportFeedPanel launcher={{ handle: importHandle, returnFocus: filesButton }} feed={feed} go={go} />
 
       {!feed.provider && (
         <ManualSaveOutcomeBanner
@@ -1875,7 +1909,7 @@ function FeedRecordsTab({
       )}
       {!feed.provider && feed.format === "misp-warninglist" && (
         <Note>
-          <p>MISP warning lists are stored as JSON. Use <strong>Edit file</strong> to edit the JSON source.</p>
+          <p>MISP warning lists are stored as JSON. Use <strong>Files → Edit file</strong> to edit the JSON source.</p>
         </Note>
       )}
       <FeedExportStatusBanners sizeWarning={sizeWarning} exporter={exporter} />

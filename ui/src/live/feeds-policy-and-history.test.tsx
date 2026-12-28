@@ -7,6 +7,7 @@ import { makeQueryClient } from "@/lib/query-client";
 import { manualCore } from "@/test/manual-core";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { queryTime } from "../../console/routes";
+import { clickFeedFileAction, openFeedFiles } from "@/test/feed-files";
 import { LiveApp } from "./app";
 import {
   RESET_FIELD,
@@ -1185,7 +1186,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
 
     // Save a manual edit from Records tab.
     const editView = renderLive("/feeds/manual-check/records");
-    fireEvent.click(await screen.findByRole("button", { name: "Edit file" }));
+    await clickFeedFileAction("Edit file");
     const textarea = await screen.findByLabelText<HTMLTextAreaElement>("Manual feed rules");
     await waitFor(() => expect(textarea.value).toContain("||one.example^"));
     fireEvent.change(textarea, { target: { value: "||one.example^\n||two.example^\n||three.example^\n" } });
@@ -1595,7 +1596,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     ]);
     const puts = () => api.calls.filter((c) => c.method === "PUT");
     renderLive("/feeds/manual-format/records");
-    fireEvent.click(await screen.findByRole("button", { name: "Edit rules & comments" }));
+    await clickFeedFileAction("Edit rules & comments");
     fireEvent.click(await screen.findByRole("button", { name: "Edit line 1" }));
     fireEvent.change(screen.getByLabelText("Line 1 text"), { target: { value: "edited.example" } });
 
@@ -1971,6 +1972,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     // 2. Mixed Suricata feed surfaces extracted page 1 -> page 2, then switches to originals without carrying extracted cursor.
     const mixedView = renderLive("/feeds/sig-mixed/records");
     expect(await screen.findByText("a.example")).toBeInTheDocument();
+    expect(screen.getByText("1 shown")).toBeInTheDocument();
     expect(screen.getByText(/1 original Suricata signature is stored separately/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Next records page" }));
@@ -2121,14 +2123,15 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
       expect(await screen.findByText(/Export exceeds reimport limits/i)).toBeInTheDocument();
 
       // 2. Starting an export disables both buttons and supports cancellation.
-      fireEvent.click(screen.getByRole("button", { name: "Export list" }));
+      await clickFeedFileAction("Export list");
       expect(await screen.findByRole("button", { name: "Cancel export" })).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Exporting list…" })).toBeDisabled();
+      const busyFiles = await openFeedFiles();
+      expect(busyFiles.getByRole("button", { name: "Exporting list…" })).toBeDisabled();
       expect(screen.getByRole("button", { name: "Export JSON" })).toBeDisabled();
 
       fireEvent.click(screen.getByRole("button", { name: "Cancel export" }));
       expect(await screen.findByText("Export cancelled.")).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Export list" })).toBeEnabled();
+      expect((await openFeedFiles()).getByRole("button", { name: "Export list" })).toBeEnabled();
 
       // 3. 429 busy response surfaces retry-after and recovers on Retry export.
       exportMode = "429";

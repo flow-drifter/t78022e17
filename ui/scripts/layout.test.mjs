@@ -4494,6 +4494,22 @@ test("live record tables keep row 1 interactive and headers sticky across themes
   }
 });
 
+test("Files returns focus to the toolbar after closing either feed editor", async (t) => {
+  const page = await browser.newPage({ viewport: { width: 320, height: 844 } });
+  t.after(() => page.close());
+  await installRecordTableFixtures(page);
+  await page.goto(liveURL + "/feeds/manual-block/records");
+  const files = page.getByRole("button", { name: "Files", exact: true });
+  for (const [action, field] of [["Edit file", "Manual feed rules"], ["Import", "Import content"]]) {
+    await files.press("Enter");
+    await page.getByRole("button", { name: action, exact: true }).press("Enter");
+    await page.getByLabel(field).waitFor();
+    assert.equal(await page.locator(".feed-record-tools button[aria-label=Files]").getAttribute("aria-expanded"), "false");
+    await page.keyboard.press("Escape");
+    await page.locator(".feed-record-tools button[aria-label=Files]:focus").waitFor();
+  }
+});
+
 test("manual source text and edit controls use the inspector width without clipping", async (t) => {
   const page = await browser.newPage();
   t.after(() => page.close());
