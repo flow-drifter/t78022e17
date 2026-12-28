@@ -395,6 +395,8 @@ export function usePagedList<P extends ListPage>({
     isFetchNextPageError: q.isFetchNextPageError,
     hasNextPage: q.hasNextPage,
     isFetching: q.isFetching,
+    // Load more reads the loaded pages again after a failed refresh.
+    isFetchingNextPage: q.isFetchingNextPage || (loadedPagesFailed && q.isFetching),
     refetch,
     fetchNextPage,
   };

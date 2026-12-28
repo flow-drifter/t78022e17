@@ -3344,9 +3344,10 @@ export function LiveAlertsPage({
               type="button"
               className="action secondary"
               disabled={alertsQuery.isFetching}
+              aria-busy={alertsQuery.isFetchingNextPage}
               onClick={() => void alertsQuery.fetchNextPage()}
             >
-              {alertsQuery.isFetching ? "Loading…" : "Load more"}
+              {alertsQuery.isFetchingNextPage ? "Loading…" : "Load more"}
             </button>
           )}
         </div>

@@ -444,7 +444,7 @@ describe("live in-flight Load more guard and API error isolation", () => {
 
     // Load more must be disabled while the event refresh is in flight so it cannot overtake it.
     await waitFor(() => {
-      expect(screen.getByRole("button", { name: "Loading…" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "Load more" })).toBeDisabled();
     });
 
     act(() => {
