@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { PROFILE_COLOUR } from "../src/lib/terms";
+import { DECISIONS } from "./decisions";
 
 const css = readFileSync(path.resolve(import.meta.dirname, "styles.css"), "utf8");
 const strippedCss = css.replace(/\/\*[\s\S]*?\*\//g, "");
@@ -354,6 +355,16 @@ describe("console theme palettes (styles.css)", () => {
   it("maps every Core ProfileColour value to a colour class in console/styles.css", () => {
     for (const colour of Object.keys(PROFILE_COLOUR)) {
       expect(css, `missing .${colour} tone rule`).toMatch(new RegExp(`\\.${colour}\\b[^{]*\\{[^}]*--tone:`));
+    }
+  });
+
+  it("has a tone and a visible bar colour in both themes for every decision", () => {
+    for (const { label, colour, bar } of DECISIONS) {
+      expect(css, `${label}: .${colour}`).toMatch(new RegExp(`\\.${colour}\\b[^{]*\\{[^}]*--tone:`));
+      for (const palette of [dark, light]) {
+        expect(palette[bar], `${label}: --${bar}`).toBeDefined();
+        expect(contrast(palette[bar]!, palette.surface!)).toBeGreaterThanOrEqual(3);
+      }
     }
   });
 

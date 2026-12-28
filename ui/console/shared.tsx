@@ -440,7 +440,7 @@ function buildActivityParts(p: ReturnType<typeof buckets>[number], lookup: boole
   const parts: ChartPart[] = [
     lookup
       ? ["blue-fill", p.total - p.blocked - p.refused - p.failed - p.rewritten, "Other verdicts"]
-      : ["green", p.total - p.blocked - p.refused - p.failed - p.rewritten, "Allowed"],
+      : ["mint", p.total - p.blocked - p.refused - p.failed - p.rewritten, "Allowed"],
     ["coral", p.blocked, lookup ? "Block verdicts" : "Blocked"],
   ];
   if (!lookup) parts.push(["gold", p.refused, "Refused"]);
