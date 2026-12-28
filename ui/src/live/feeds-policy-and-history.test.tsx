@@ -1765,7 +1765,9 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     // 1. Feed delete: unread refs block delete with Retry; retry loads cascade preview; cancel keeps feed; confirm deletes.
     const feedView = renderLive("/feeds/prov-feed/settings");
     expect(await screen.findByText("Could not check affected bundles")).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Delete feed" })).toHaveAttribute("aria-disabled", "true");
+    const unavailable = screen.getByRole("button", { name: "Delete feed" });
+    expect(unavailable).toHaveAttribute("aria-disabled", "true");
+    expect(unavailable.closest(".delete-row")).not.toBeNull();
 
     feedRefsFail = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
@@ -1773,7 +1775,10 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
       expect(screen.getByRole("button", { name: "Delete feed" })).not.toHaveAttribute("aria-disabled");
     });
 
-    fireEvent.click(screen.getByRole("button", { name: "Delete feed" }));
+    const remove = screen.getByRole("button", { name: "Delete feed" });
+    expect(remove).toHaveClass("danger");
+    expect(remove.closest(".delete-row")).not.toBeNull();
+    fireEvent.click(remove);
     expect(await screen.findByText(/Main Block/)).toBeInTheDocument();
     expect(screen.getByText(/Affects 1 profile/i)).toBeInTheDocument();
     expect(screen.getByText(/lists\/ads\.txt/)).toBeInTheDocument();
