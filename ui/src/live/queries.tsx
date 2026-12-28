@@ -36,6 +36,7 @@ import {
   tickTime,
   type TimeSpan,
 } from "../../console/time-span";
+import { ChartLoading } from "./chart-loading";
 import { decisionTone, shouldSelectLiveRow } from "./helpers";
 import { useLiveSession } from "./provider";
 
@@ -927,6 +928,7 @@ function renderChips(chips: readonly FilterChipItem[]) {
 }
 
 function QueriesVolumeChart({
+  loading,
   points,
   totals,
   range,
@@ -937,6 +939,7 @@ function QueriesVolumeChart({
   following,
   onZoom,
 }: Readonly<{
+  loading: boolean;
   points: readonly ChartPoint[];
   totals: LogTotals | undefined;
   range: TimeSpan;
@@ -947,6 +950,14 @@ function QueriesVolumeChart({
   following: boolean;
   onZoom: (span: TimeSpan) => void;
 }>) {
+  if (loading) {
+    return (
+      <section className="volume" aria-label="Queries over time">
+        <div className="scale" aria-hidden="true" />
+        <ChartLoading layout="bars" message="Loading query volume…" />
+      </section>
+    );
+  }
   if (points.length === 0 || (visibleTotal === 0 && !zoomed)) return null;
   const max = Math.max(1, ...points.map((p) => p.total ?? 0));
   const time = tickTime(range);
@@ -2513,6 +2524,7 @@ export function LiveQueriesPage({
         onScroll={(e) => pauseFollowOnScroll(following, e.currentTarget.scrollTop, onPauseFollow)}
       >
         <QueriesVolumeChart
+          loading={queryEnabled && totalsQuery.isLoading && !totals}
           points={chartPoints}
           totals={totals}
           range={displayedSpan}
