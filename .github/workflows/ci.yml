@@ -44,6 +44,9 @@ env:
   # A silent request, tried three times (scripts/npm-ci.sh stops a slow one). The default is 5 minutes.
   npm_config_fetch_timeout: '60000'
   RUST_BACKTRACE: '1'
+  # The cache actions compress with zstd at this level: files a quarter smaller than at the default 3, for
+  # a slower save, which only main does and only when a key changes. Restores are as fast.
+  ZSTD_CLEVEL: '19'
   # nextest's ci profile stops at the first failure. Every run but a PR's sets this, and the test
   # steps pass `--no-fail-fast`, so main reports every failing test.
   NEXTEST_NO_FAIL_FAST: ${{ github.event_name != 'pull_request' && 'true' || '' }}
@@ -1134,6 +1137,8 @@ jobs:
     env:
       # One target directory: the workspaces share most of their crates.
       CARGO_TARGET_DIR: ${{ github.workspace }}/target/fuzz
+      # Its cache is by far the largest: 19 would take many minutes.
+      ZSTD_CLEVEL: '12'
     # bash with pipefail: a failing script piped into tee or tr fails its step.
     defaults:
       run:
