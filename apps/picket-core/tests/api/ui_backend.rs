@@ -1312,7 +1312,9 @@ async fn the_log_matches_a_name_as_asked() {
         ("?edge=all", Value::Null),
         (&*format!("?edge={}", s.edge.id), json!(s.edge.id)),
     ] {
-        let (_, t) = get(&s.c, &format!("/logs/totals{query}")).await;
+        let (st, t) = get(&s.c, &format!("/logs/totals{query}")).await;
+        assert_eq!(st, StatusCode::OK, "{t}");
+        assert!(t["over_time"][0].is_object(), "{t}");
         assert_eq!(t["over_time"][0]["edge"], edge, "{query}: {t}");
     }
 }

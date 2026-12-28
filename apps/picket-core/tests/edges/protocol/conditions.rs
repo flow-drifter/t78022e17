@@ -533,14 +533,27 @@ async fn activation_failures_resolve_on_completion_or_plain_versions_only() {
         .await
     );
     assert!(alert_open(&c, &bkey).await);
+    // So does the event of one part.
+    let r = a
+        .post_logs(&[
+            json!({"t": "event", "ts": t, "boot": "b1", "seq": 4, "kind": "activated",
+                            "bundle": "block-common", "head": short, "part": "shards/0"}),
+        ])
+        .await;
+    assert_eq!(r.status(), 200);
+    assert!(alert_open(&c, &bkey).await);
     // The plain form (every part active) resolves it.
     let mut hb = heartbeat("b1", Timestamp::now(), 2000, 0);
     hb["versions"] = json!({"config": cfg_short, "bundles": {"block-common": short}});
     send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
     assert!(eventually(|| async { !alert_open(&c, &bkey).await }).await);
-    // The completion event resolves the config's.
+    // The completion event resolves the config's. That heartbeat did so already, so it fails anew first.
+    send(&mut ws, failed("config", json!(null), &cfg, 30)).await;
+    assert!(eventually(|| alert_open(&c, &ckey)).await);
     let r = a
-        .post_logs(&[json!({"t": "event", "ts": ts(Timestamp::now()), "boot": "b1", "seq": 4, "kind": "activated", "config": cfg_short})])
+        .post_logs(&[
+            json!({"t": "event", "ts": ts(Timestamp::now()), "boot": "b1", "seq": 5, "kind": "activated", "config": cfg_short}),
+        ])
         .await;
     assert_eq!(r.status(), 200);
     assert!(!alert_open(&c, &ckey).await);
