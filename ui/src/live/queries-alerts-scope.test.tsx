@@ -1,6 +1,7 @@
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as http from "@/api/http";
+import { shownFilters } from "@/test/address";
 import { mockApi, reply, type Call } from "@/test/mock-api";
 import { baseQueryRoutes, makeLog, makeTotals, renderLive } from "./queries-test-helpers";
 
@@ -81,11 +82,11 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     // Select Blocked, then add Failed -> URL carries decision=block,servfail.
     const decisionGroup = screen.getByRole("group", { name: "Filter by decision" });
     fireEvent.click(within(decisionGroup).getByRole("button", { name: /3 blocked/i }));
-    await waitFor(() => expect(new URLSearchParams(window.location.search).get("decision")).toBe("block"));
+    await waitFor(() => expect(shownFilters().get("decision")).toBe("block"));
     expect(within(chartSection).getByRole("slider")).toHaveAttribute("aria-label", expect.stringContaining("3 queries"));
 
     fireEvent.click(within(decisionGroup).getByRole("button", { name: /2 failed/i }));
-    await waitFor(() => expect(new URLSearchParams(window.location.search).get("decision")).toBe("block,servfail"));
+    await waitFor(() => expect(shownFilters().get("decision")).toBe("block,servfail"));
     expect(await screen.findByText("broken.example")).toBeInTheDocument();
     expect(screen.queryByText("ok.example")).not.toBeInTheDocument();
     expect(within(decisionGroup).getByText(/5 of/i)).toBeInTheDocument();
@@ -149,7 +150,7 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     fireEvent.click(await screen.findByRole("switch", { name: "Follow" }));
     fireEvent.click(screen.getByRole("button", { name: "Export matching queries" }));
     await act(async () => { await vi.advanceTimersByTimeAsync(3_000); });
-    expect(new URLSearchParams(window.location.search).get("to")).toBe("2026-11-24T02:00:03Z");
+    expect(shownFilters().get("to")).toBe("2026-11-24T02:00:03Z");
     release();
     await waitFor(() => expect(save).toHaveBeenCalledOnce());
 
@@ -259,8 +260,8 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3_000);
     });
-    expect(new URLSearchParams(window.location.search).get("to")).toBe("2026-11-24T02:00:03Z");
-    expect(new URLSearchParams(window.location.search).get("from")).toBe("2026-11-24T01:00:03Z");
+    expect(shownFilters().get("to")).toBe("2026-11-24T02:00:03Z");
+    expect(shownFilters().get("from")).toBe("2026-11-24T01:00:03Z");
     expect(pushSpy).not.toHaveBeenCalled();
     await waitFor(() =>
       expect(api.calls.some((c) => c.path === "/logs" && c.query.get("to") === "2026-11-24T02:00:03Z")).toBe(true),
@@ -272,7 +273,7 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     await act(async () => {
       await vi.advanceTimersByTimeAsync(6_000);
     });
-    expect(new URLSearchParams(window.location.search).get("to")).toBe("2026-11-24T02:00:03Z");
+    expect(shownFilters().get("to")).toBe("2026-11-24T02:00:03Z");
 
     // Turn Follow ON again, then pause via scrolling the table down.
     fireEvent.click(followSwitch);
@@ -304,14 +305,14 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     fireEvent.click(screen.getByRole("button", { name: "Time range" }));
     fireEvent.click(await screen.findByRole("button", { name: "Last 6 hours" }));
     expect(followSwitch).toHaveAttribute("aria-checked", "false");
-    expect(new URLSearchParams(window.location.search).get("window")).toBe("6h");
+    expect(shownFilters().get("window")).toBe("6h");
 
     // Clicking the sidebar Queries link while already on Queries refreshes the chosen 6h window to current time.
     vi.setSystemTime(Date.parse("2026-11-24T04:00:00Z"));
     fireEvent.click(screen.getByRole("link", { name: "Queries" }));
-    await waitFor(() => expect(new URLSearchParams(window.location.search).get("to")).toBe("2026-11-24T04:00:00Z"));
-    expect(new URLSearchParams(window.location.search).get("from")).toBe("2026-11-23T22:00:00Z");
-    expect(new URLSearchParams(window.location.search).get("window")).toBe("6h");
+    await waitFor(() => expect(shownFilters().get("to")).toBe("2026-11-24T04:00:00Z"));
+    expect(shownFilters().get("from")).toBe("2026-11-23T22:00:00Z");
+    expect(shownFilters().get("window")).toBe("6h");
   });
 
   it("zooms via chart keyboard selection, restores via Reset zoom and Browser Back/Forward", async () => {
@@ -344,8 +345,8 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     fireEvent.keyDown(slider, { key: "ArrowRight", shiftKey: true });
     fireEvent.keyDown(slider, { key: "Enter" });
 
-    await waitFor(() => expect(new URLSearchParams(window.location.search).get("parentFrom")).toBe("2026-11-23T20:00:00Z"));
-    const zoomedParams = new URLSearchParams(window.location.search);
+    await waitFor(() => expect(shownFilters().get("parentFrom")).toBe("2026-11-23T20:00:00Z"));
+    const zoomedParams = shownFilters();
     expect(zoomedParams.get("parentTo")).toBe("2026-11-24T02:00:00Z");
     expect(zoomedParams.get("from")).toBe("2026-11-23T20:00:00Z");
     expect(zoomedParams.get("to")).toBe("2026-11-23T23:00:00Z");
@@ -353,10 +354,10 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
 
     // Reset zoom restores the parent window and clears parentFrom/parentTo.
     fireEvent.click(screen.getByRole("button", { name: "Reset zoom" }));
-    await waitFor(() => expect(new URLSearchParams(window.location.search).get("parentFrom")).toBeNull());
-    expect(new URLSearchParams(window.location.search).get("from")).toBe("2026-11-23T20:00:00Z");
-    expect(new URLSearchParams(window.location.search).get("to")).toBe("2026-11-24T02:00:00Z");
-    expect(new URLSearchParams(window.location.search).get("window")).toBe("6h");
+    await waitFor(() => expect(shownFilters().get("parentFrom")).toBeNull());
+    expect(shownFilters().get("from")).toBe("2026-11-23T20:00:00Z");
+    expect(shownFilters().get("to")).toBe("2026-11-24T02:00:00Z");
+    expect(shownFilters().get("window")).toBe("6h");
 
     // Browser Back returns to the zoomed interval cleanly via popstate.
     window.history.replaceState(
@@ -433,7 +434,7 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     fireEvent.click(screen.getByRole("button", { name: "Filter" }));
     fireEvent.click(await screen.findByRole("button", { name: "Lookup" }));
     fireEvent.click(await screen.findByRole("button", { name: "Quad9 Threat" }));
-    await waitFor(() => expect(new URLSearchParams(window.location.search).get("lookup_provider")).toBe("q9"));
+    await waitFor(() => expect(shownFilters().get("lookup_provider")).toBe("q9"));
     await waitFor(() =>
       expect(api.calls.some((c) => c.path === "/logs" && c.query.get("lookup_provider") === "q9")).toBe(true),
     );
@@ -444,7 +445,7 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     expect(await screen.findByRole("button", { name: "Clients only, not the gateway itself" })).toHaveAttribute("aria-pressed", "true");
     fireEvent.click(screen.getByRole("button", { name: "Family tablet" }));
     await waitFor(() => {
-      const sp = new URLSearchParams(window.location.search);
+      const sp = shownFilters();
       expect(sp.get("device")).toBe("dev-tablet");
       expect(sp.get("exclude_device")).toBeNull();
     });
@@ -452,27 +453,27 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     const domainInput = screen.getByLabelText("Filter by domain or client IP");
     fireEvent.change(domainInput, { target: { value: "other.example" } });
     await waitFor(() => {
-      const sp = new URLSearchParams(window.location.search);
+      const sp = shownFilters();
       expect(sp.get("qname")).toBe("other.example");
       expect(sp.get("match")).toBeNull();
     });
 
     // Clear a direct-link chip individually.
     fireEvent.click(screen.getAllByRole("button", { name: /Clear source address filter 192\.0\.2\.15/i })[0]!);
-    await waitFor(() => expect(new URLSearchParams(window.location.search).get("source_addr")).toBeNull());
+    await waitFor(() => expect(shownFilters().get("source_addr")).toBeNull());
 
     // An address typed in the box is the client's, not a domain.
     fireEvent.click(screen.getByRole("button", { name: "Filter" }));
     const box = await screen.findByLabelText("Filter by domain or client IP");
     fireEvent.change(box, { target: { value: "192.0.2.77" } });
     await waitFor(() => {
-      const sp = new URLSearchParams(window.location.search);
+      const sp = shownFilters();
       expect(sp.get("source_addr")).toBe("192.0.2.77");
       expect(sp.get("qname")).toBeNull();
     });
     expect(box).toHaveValue("192.0.2.77");
     fireEvent.change(box, { target: { value: "ads.example" } });
-    await waitFor(() => expect(new URLSearchParams(window.location.search).get("source_addr")).toBeNull());
+    await waitFor(() => expect(shownFilters().get("source_addr")).toBeNull());
   });
 
   it("links from a Lookup provider inspector straight into lookup-filtered Queries", async () => {
@@ -618,24 +619,24 @@ describe("alert replay links across retained, partially retained, and expired co
     renderLive("/alerts/401");
     const nameLink = await screen.findByRole("link", { name: /Open in Queries · sub\[\.\]malware\[\.\]example/i });
     const nameHref = nameLink.getAttribute("href") ?? "";
-    expect(nameHref).toContain("from=2026-11-24T09%3A59%3A00Z");
-    expect(nameHref).toContain("to=2026-11-24T10%3A06%3A00Z");
+    expect(nameHref).toContain("from=2026-11-24T09:59:00Z");
+    expect(nameHref).toContain("to=2026-11-24T10:06:00Z");
     expect(nameHref).toContain("edge=e-home");
     expect(nameHref).toContain("device=dev-tablet");
     expect(nameHref).toContain("qname=sub.malware.example");
 
     const domainLink = screen.getByRole("link", { name: /Queries under domain · malware\[\.\]example/i });
     const domainHref = domainLink.getAttribute("href") ?? "";
-    expect(domainHref).toContain("from=2026-11-24T09%3A59%3A00Z");
-    expect(domainHref).toContain("to=2026-11-24T10%3A06%3A00Z");
+    expect(domainHref).toContain("from=2026-11-24T09:59:00Z");
+    expect(domainHref).toContain("to=2026-11-24T10:06:00Z");
     expect(domainHref).toContain("edge=e-home");
     expect(domainHref).toContain("qname=malware.example");
     expect(domainHref).not.toContain("device=");
 
     const deviceLink = screen.getByRole("link", { name: /Device queries · Family tablet/i });
     const deviceHref = deviceLink.getAttribute("href") ?? "";
-    expect(deviceHref).toContain("from=2026-11-24T09%3A59%3A00Z");
-    expect(deviceHref).toContain("to=2026-11-24T10%3A06%3A00Z");
+    expect(deviceHref).toContain("from=2026-11-24T09:59:00Z");
+    expect(deviceHref).toContain("to=2026-11-24T10:06:00Z");
     expect(deviceHref).toContain("edge=e-home");
     expect(deviceHref).toContain("device=dev-tablet");
     expect(deviceHref).not.toContain("qname=");
@@ -654,8 +655,8 @@ describe("alert replay links across retained, partially retained, and expired co
     const deviceLink = screen.getByRole("link", { name: /Device queries · Family tablet/i });
     for (const el of [nameLink, domainLink, deviceLink]) {
       const href = el.getAttribute("href") ?? "";
-      expect(href).toContain("from=2026-11-24T06%3A00%3A00Z");
-      expect(href).toContain("to=2026-11-24T10%3A06%3A00Z");
+      expect(href).toContain("from=2026-11-24T06:00:00Z");
+      expect(href).toContain("to=2026-11-24T10:06:00Z");
       expect(el.textContent).toContain("Retained part of alert interval");
     }
   });

@@ -643,7 +643,7 @@ describe("Firewall & upstream outcomes, verified related links, and DNSSEC separ
     expect(within(related).getByRole("link", { name: /^Home gateway/i })).toHaveAttribute("href", "/unifi/e-home");
     expect(within(related).getByRole("link", { name: /Family/i })).toHaveAttribute("href", "/profiles/family");
     const clientLink = within(related).getByRole("link", { name: /Home Apple TV/i });
-    expect(clientLink).toHaveAttribute("href", "/clients/e-home%7Cshared-client-id");
+    expect(clientLink).toHaveAttribute("href", "/clients/shared-client-id");
     expect(within(related).queryByText(/Office Screen/i)).not.toBeInTheDocument();
     expect(within(related).getByRole("link", { name: /Manual block/i })).toHaveAttribute("href", "/feeds/block-manual");
     expect(within(related).queryByRole("link", { name: /Manual allow/i })).not.toBeInTheDocument();

@@ -401,8 +401,8 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
 
     // "Same name" preserves the active investigation window.
     const sameNameHref = screen.getByRole("link", { name: /Same name/i }).getAttribute("href") ?? "";
-    expect(sameNameHref).toContain("from=2026-11-24T00%3A00%3A00Z");
-    expect(sameNameHref).toContain("to=2026-11-24T02%3A00%3A00Z");
+    expect(sameNameHref).toContain("from=2026-11-24T00:00:00Z");
+    expect(sameNameHref).toContain("to=2026-11-24T02:00:00Z");
 
     // Pruned bundle version (head: null, recorded: deadbeef01234567) still allows explaining at recorded head with full query context.
     fireEvent.click(screen.getByRole("button", { name: /Explain at recorded head/i }));
@@ -803,8 +803,8 @@ describe("live alert evidence, snapshot export, defanging, replay, and correlati
     expect(replayHref).toContain("edge=e-home");
     expect(replayHref).toContain("device=dev-tablet");
     expect(replayHref).toContain("qname=malware.example");
-    expect(replayHref).toContain("from=2026-11-24T01%3A59%3A00Z");
-    expect(replayHref).toContain("to=2026-11-24T02%3A01%3A00Z");
+    expect(replayHref).toContain("from=2026-11-24T01:59:00Z");
+    expect(replayHref).toContain("to=2026-11-24T02:01:00Z");
 
     // History tab detects expired query rec-ev-1 (no broken View query link) while keeping View evidence copy link.
     fireEvent.click(screen.getByRole("tab", { name: "History" }));

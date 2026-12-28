@@ -38,7 +38,7 @@ describe("Client writes reconciliation, safety guards, and effective inheritance
     clients.push(makeClient({ id: "c2", name: "New tablet", mac: "02:00:00:00:02:02" }));
     status.last_complete_read!.read_id = "r2";
     heartbeat();
-    expect(await screen.findByRole("link", { name: "New tablet" })).toHaveAttribute("href", "/clients/e1%7Cc2");
+    expect(await screen.findByRole("link", { name: "New tablet" })).toHaveAttribute("href", "/clients/c2");
     expect(reads("/unifi/clients")).toBe(before + 1);
   });
 

@@ -1,0 +1,103 @@
+import { useMemo, useState } from "react";
+import { MonitorSmartphone, Network, Router } from "lucide-react";
+import { useEdges } from "@/api/queries/edges";
+import { useKnownDevices, useUnifiBindings, useUnifiNetworkPolicies, useUnifiNetworks } from "@/api/queries/unifi";
+import type { EdgeView } from "@/api/types";
+import { escapeControl } from "@/lib/text";
+import { LinkRow, Note, Section } from "../../console/primitives";
+import { CREATE_ID, type Go, type Page } from "../../console/routes";
+import { resolveCrossInventoryDevice } from "./client-model";
+import { InspectorShell } from "./inspector-shell";
+import { encodeNetworkKey } from "./network-model";
+
+type ShortIdPage = "clients" | "unifi" | "networks";
+type Match = { page: ShortIdPage; id: string; label: string; gateway: string };
+
+/** An address names a client, device or network by its UniFi ID or MAC address alone. This finds the gateway it is on. */
+function isShort(page: Page, id: string | undefined): page is ShortIdPage {
+  if (!id || id === CREATE_ID) return false;
+  if (page === "clients") return !id.includes("|");
+  if (page === "unifi") return !id.startsWith("dev:");
+  return page === "networks" && !id.includes(":");
+}
+
+function gatewayNames(edges: readonly EdgeView[] | undefined): (edge: string) => string {
+  const names = new Map((edges ?? []).map((e) => [e.id, e.name]));
+  return (edge) => escapeControl(names.get(edge) || edge);
+}
+
+export function useShortId(page: Page, id: string | undefined): { matches: readonly Match[]; pending: boolean } {
+  const short = isShort(page, id);
+  const gateways = useEdges();
+  const edges = gateways.data;
+  // A gateway has an ID of its own, so it needs no lookup.
+  const lookup = short && (page !== "unifi" || (edges !== undefined && !edges.some((e) => e.id === id)));
+  const device = lookup && page !== "networks";
+  const network = lookup && page === "networks";
+  const known = useKnownDevices({ enabled: device });
+  const networks = useUnifiNetworks(undefined, { enabled: network });
+  const bindings = useUnifiBindings(undefined, { enabled: network });
+  const policies = useUnifiNetworkPolicies(undefined, { enabled: network });
+
+  const matches = useMemo<Match[]>(() => {
+    if (!id) return [];
+    const gateway = gatewayNames(edges);
+    if (device && known.data) {
+      const found = resolveCrossInventoryDevice(id, undefined, known.data, edges);
+      if (found.kind === "not_found") return [];
+      const all = found.kind === "unique" ? [found.target] : found.candidates;
+      return all.map((c) => ({ page: c.destination.page, id: c.destination.id, label: c.destination.label, gateway: c.edgeLabel }));
+    }
+    if (!network) return [];
+    // A network that left UniFi can still have an assignment or a policy to clean up.
+    const onEdges = new Map<string, string>();
+    for (const b of bindings.data ?? []) if (b.object === id) onEdges.set(b.edge, id);
+    for (const p of policies.data ?? []) if (p.network === id) onEdges.set(p.edge, id);
+    for (const n of networks.data ?? []) if (n.id === id) onEdges.set(n.edge, n.name || id);
+    return [...onEdges].map(([edge, name]) => ({
+      page,
+      id: encodeNetworkKey(edge, id),
+      label: escapeControl(name),
+      gateway: gateway(edge),
+    }));
+  }, [id, page, device, network, edges, known.data, networks.data, bindings.data, policies.data]);
+
+  // A read that failed is over, too.
+  const reads = device ? [known] : network ? [networks, bindings, policies] : [];
+  const pending = (short && page === "unifi" && !gateways.isFetched) || reads.some((read) => !read.isFetched);
+  // Once a page is open, a later read must not take it away.
+  const [settled, setSettled] = useState<string>();
+  if (!pending && id !== settled) setSettled(id);
+  return { matches: pending ? [] : matches, pending: pending && id !== settled };
+}
+
+const ICONS = { clients: MonitorSmartphone, unifi: Router, networks: Network } as const;
+
+/** The same UniFi ID on two gateways, such as after one console's backup was restored on another. */
+export function ShortIdChoice({ matches, go, dismiss }: Readonly<{ matches: readonly Match[]; go: Go; dismiss: () => void }>) {
+  return (
+    <InspectorShell title="Choose a gateway" dismiss={dismiss}>
+      <div className="tab-body">
+        <Note title="More than one gateway has this ID">
+          <p>Choose the one you want to open.</p>
+        </Note>
+        <Section title="Matches">
+          {matches.map((match) => {
+            const Icon = ICONS[match.page];
+            return (
+              <LinkRow
+                key={match.id}
+                go={go}
+                page={match.page}
+                id={match.id}
+                label={match.label}
+                meta={match.gateway}
+                icon={<Icon size={16} />}
+              />
+            );
+          })}
+        </Section>
+      </div>
+    </InspectorShell>
+  );
+}

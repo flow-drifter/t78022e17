@@ -255,7 +255,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
     // Read-only retention and verdict memory impact warning (24 MiB sync providers > 16 MiB budget).
     expect(within(gwSection).getByText("Retention set by Core")).toBeInTheDocument();
     expect(within(gwSection).getByText("72 hours")).toBeInTheDocument();
-    expect(within(gwSection).getByText("Lookup verdict memory budget exceeded")).toBeInTheDocument();
+    expect(await within(gwSection).findByText("Lookup verdict memory budget exceeded")).toBeInTheDocument();
     expect(within(gwSection).getByText(/24 MiB of RAM tier/i)).toBeInTheDocument();
 
     // All 17 inheritable settings are present and Finder resolves + opens/focuses collapsed fields.
@@ -509,7 +509,7 @@ describe("PR 1 · gateway settings inheritance, firewall wait defaults, controll
 
     // 1. New controller: omits refresh_s/max_age_s (system defaults), validates malformed PEM, derives SHA-256 pin from valid PEM.
     const { qc } = renderLive("/unifi/e1/settings");
-    const ctlSection = (await screen.findByRole("heading", { name: "UniFi controller" })).closest("section") as HTMLElement;
+    const ctlSection = (await screen.findByLabelText("Console URL")).closest("section") as HTMLElement;
     expect(within(ctlSection).queryByLabelText("Refresh interval (seconds)")).not.toBeInTheDocument();
     expect(within(ctlSection).queryByLabelText("Assignment max age (seconds)")).not.toBeInTheDocument();
 

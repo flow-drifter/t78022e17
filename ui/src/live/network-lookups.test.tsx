@@ -735,7 +735,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(await screen.findByText("Provider refusing requests")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /Open alert/i })).toHaveAttribute("href", "/alerts/91");
     const phishLink = screen.getByRole("link", { name: /phish\.example/i });
-    expect(phishLink).toHaveAttribute("href", "/queries/2026112401%3Ae-home%3Ab1%3A1");
+    expect(phishLink).toHaveAttribute("href", "/queries/2026112401:e-home:b1:1");
     const phishCard = phishLink.closest(".live-subcard") as HTMLElement;
     expect(within(phishCard).getByText("Block")).toBeInTheDocument();
     expect(within(phishCard).getByText("9.2")).toBeInTheDocument();

@@ -118,6 +118,7 @@ import {
   LiveUpstreamsPage,
 } from "./upstreams";
 import { LiveForwardZoneInspector, LiveForwardZonesPage } from "./zones";
+import { ShortIdChoice, useShortId } from "./short-id";
 
 function moveFinderFocus(e: ReactKeyboardEvent<HTMLElement>, input: HTMLInputElement | null) {
   if (isComposingKey(e.nativeEvent) || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
@@ -1105,10 +1106,31 @@ function inspectorListEntry(): ListEntry | undefined {
   return (history.state as { picketList?: ListEntry } | null)?.picketList;
 }
 
+type QueryWindow = Pick<LiveFilters, "window" | "from" | "to">;
+
+/** The exact times of a preset on Queries, which its address leaves out. Back and a reload read the same list again. */
+function pinnedWindow({ page, filters }: LiveRoute): QueryWindow | undefined {
+  if (page !== "queries" || !filters?.window || !filters.from || !filters.to) return undefined;
+  return { window: filters.window, from: filters.from, to: filters.to };
+}
+
+/** The route of the address, with what its history entry keeps beside it. */
+function currentRoute(): LiveRoute {
+  const route = readLiveRoute();
+  const pinned = (history.state as { picketWindow?: QueryWindow } | null)?.picketWindow;
+  if (route.page !== "queries" || !pinned || route.filters?.from || route.filters?.to) return route;
+  if ((route.filters?.window ?? `${DEFAULT_PRESET_HOURS}h`) !== pinned.window) return route;
+  return { ...route, filters: { ...route.filters, ...pinned } };
+}
+
 function syncHistoryUrl(current: LiveRoute, next: LiveRoute, replace: boolean) {
   const nextPath = livePathOf(next);
   const curPath = window.location.pathname + window.location.search;
-  if (nextPath === curPath) return;
+  const picketWindow = pinnedWindow(next);
+  if (nextPath === curPath) {
+    if (picketWindow) history.replaceState({ ...(history.state as object | null), picketWindow }, "");
+    return;
+  }
   // Keep the opening list across tabs and row switches. Back can still revisit
   // clicked rows, while Close returns directly to the list that opened them.
   let list: ListEntry | undefined;
@@ -1119,7 +1141,7 @@ function syncHistoryUrl(current: LiveRoute, next: LiveRoute, replace: boolean) {
     }
   }
   if (!replace) liveHistoryIndex++;
-  const state = { picketIndex: liveHistoryIndex, ...(list && { picketList: list }) };
+  const state = { picketIndex: liveHistoryIndex, ...(list && { picketList: list }), ...(picketWindow && { picketWindow }) };
   history[replace ? "replaceState" : "pushState"](state, "", nextPath);
 }
 
@@ -1137,7 +1159,7 @@ function handleLivePopState(
   const nextIndex = previousIndex ?? liveHistoryIndex + 1;
   if (nextIndex === liveHistoryIndex) return;
   if (previousIndex === undefined) history.replaceState({ picketIndex: nextIndex }, "");
-  const next = readLiveRoute();
+  const next = currentRoute();
   const blocksRoot = current.page === "ca" && next.page !== "ca" && hasPendingRoot() && !window.confirm(LEAVE_PENDING_ROOT_CONFIRM);
   const discarded = approvedClose?.index === nextIndex && approvedClose.path === livePathOf(next);
   const blocksDraft = !blocksRoot && !discarded && leavesLiveEditor(current, next) && hasDraft() &&
@@ -1171,7 +1193,7 @@ function useLiveRouter(
   onCloseMenus: () => void,
 ) {
   const qc = useQueryClient();
-  const [route, setRoute] = useState<LiveRoute>(() => readLiveRoute());
+  const [route, setRoute] = useState<LiveRoute>(() => currentRoute());
   const [revealSeq, setRevealSeq] = useState(() => (route.field ? 1 : 0));
   const latestRouteRef = useRef(route);
   const approvedClose = useRef<ListEntry | undefined>(undefined);
@@ -1306,6 +1328,16 @@ function useLiveRouter(
     },
     [onClearManageMode, queriesFallbackSpan, syncRangeForRoute],
   );
+
+  // An address opened with a UniFi ID alone gets its gateway here. The address itself stays short.
+  const shortId = useShortId(route.page, route.id);
+  const target = shortId.matches.length === 1 ? shortId.matches[0] : undefined;
+  useEffect(() => {
+    const current = latestRouteRef.current;
+    if (!target || current.id === target.id) return;
+    const next = { ...current, page: target.page, id: target.id };
+    applyCommittedRoute(current, target.page === current.page ? next : { ...next, tab: undefined }, true, false);
+  }, [target, applyCommittedRoute]);
 
   function commitRoute(next: LiveRoute, replace = false, reveal = false) {
     applyCommittedRoute(route, next, replace, reveal);
@@ -1571,6 +1603,7 @@ function useLiveRouter(
     selectRow,
     updateRoute,
     replaceDeviceTarget,
+    shortId,
   };
 }
 
@@ -1803,6 +1836,7 @@ function LiveAuthenticatedShell({
     selectRow,
     updateRoute,
     replaceDeviceTarget,
+    shortId,
   } = useLiveRouter(
     active,
     unreachable,
@@ -1871,6 +1905,31 @@ function LiveAuthenticatedShell({
     ? sessionView.user.charAt(0).toUpperCase() + sessionView.user.slice(1)
     : "Admin";
 
+  let inspectorContent: ReactNode = null;
+  if (shortId.matches.length > 1) {
+    inspectorContent = <ShortIdChoice matches={shortId.matches} go={go} dismiss={dismissInspector} />;
+  } else if (shortId.pending && page !== "clients") {
+    inspectorContent = <div className="panel-body"><Loading>Loading details…</Loading></div>;
+  } else if (id) {
+    inspectorContent = (
+      <LiveInspectorContent
+        page={page}
+        id={id}
+        tab={tab}
+        copy={route.copy}
+        filters={route.filters}
+        setTab={setTab}
+        selectCopy={selectCopy}
+        range={range}
+        onRangeChange={setRange}
+        go={go}
+        dismiss={dismissInspector}
+        onAlertDeleted={onAlertDeleted}
+        guard={guard}
+      />
+    );
+  }
+
   const inspector =
     inspecting && id ? (
       <aside className="inspector" tabIndex={-1} ref={panel} aria-label="Details">
@@ -1880,21 +1939,7 @@ function LiveAuthenticatedShell({
           </output>
         )}
         <UnreachableShown.Provider value={unreachable}>
-          <LiveInspectorContent
-            page={page}
-            id={id}
-            tab={tab}
-            copy={route.copy}
-            filters={route.filters}
-            setTab={setTab}
-            selectCopy={selectCopy}
-            range={range}
-            onRangeChange={setRange}
-            go={go}
-            dismiss={dismissInspector}
-            onAlertDeleted={onAlertDeleted}
-            guard={guard}
-          />
+          {inspectorContent}
         </UnreachableShown.Provider>
       </aside>
     ) : null;

@@ -332,14 +332,12 @@ describe("trial match links and matched trial rules (#1247)", () => {
     expect(kidsParams.get("to")).toBe("2026-12-20T00:00:00Z");
     expect(kidsParams.get("window")).toBeNull();
 
-    // Guest trial covers full unclipped 24h -> keeps exact from/to AND window=24h.
+    // Guest trial covers the full last 24h, which Queries opens with: the link names no time.
     const guestLink = within(guestSection!).getByRole("link", { name: /View matches/i });
     const guestParams = new URL(guestLink.getAttribute("href") ?? "", window.location.origin).searchParams;
     expect(guestParams.get("profile")).toBe("guest");
     expect(guestParams.get("would_block")).toBe("shared-trial");
-    expect(guestParams.get("window")).toBe("24h");
-    expect(guestParams.get("from")).toBe("2026-12-19T00:00:00Z");
-    expect(guestParams.get("to")).toBe("2026-12-20T00:00:00Z");
+    for (const key of ["window", "from", "to"]) expect(guestParams.has(key)).toBe(false);
 
     // Clicking Kids View matches scopes Queries strictly to kids + shared-trial without leaking guest matches.
     fireEvent.click(kidsLink);
@@ -772,7 +770,7 @@ describe("scoped Queries links from Overview, Client, and Profile DNS activity (
     const rangeQs = `from=${encodeURIComponent("2026-11-22T00:00:00.000Z")}&to=${encodeURIComponent("2026-11-22T03:00:00.000Z")}`;
 
     // 1. Client with controller ID + edge.
-    const c1Path = `/clients/e-home%7Cdev-tv/activity?${rangeQs}`;
+    const c1Path = `/clients/dev-tv/activity?${rangeQs}`;
     const c1 = renderLive(c1Path);
     const c1Inspector = await screen.findByRole("complementary", { name: "Details" });
     const c1Dns = (await within(c1Inspector).findByRole("heading", { name: "DNS activity" })).closest("section")!;
@@ -805,7 +803,7 @@ describe("scoped Queries links from Overview, Client, and Profile DNS activity (
     c1.unmount();
 
     // 2. Client without controller ID falls back to source_addr + edge.
-    const c2Path = `/clients/e-office%7Caa%3Abb%3Acc%3Add%3Aee%3A99/activity?${rangeQs}`;
+    const c2Path = `/clients/aa%3Abb%3Acc%3Add%3Aee%3A99/activity?${rangeQs}`;
     const c2 = renderLive(c2Path);
     const c2Inspector = await screen.findByRole("complementary", { name: "Details" });
     const c2Dns = (await within(c2Inspector).findByRole("heading", { name: "DNS activity" })).closest("section")!;
