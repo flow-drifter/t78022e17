@@ -115,6 +115,8 @@ def write(results):
             else:
                 out.append(f"| {k} | not run: {v['why']} | | | | | | |")
         out += ["", "Left out on this machine: " + "; ".join(state["left_out"]) + "."]
+        if d := state.get("different"):
+            out += ["", "Otherwise than in production:", "", *(f"- {x}" for x in d)]
         (results / "results.json").write_text(json.dumps(state, indent=1) + "\n")
     text = "\n".join(out) + "\n"
     (results / "summary.md").write_text(text)

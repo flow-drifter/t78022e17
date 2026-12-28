@@ -23,7 +23,7 @@ from pathlib import Path
 
 import summary
 from sampler import Sampler, cgroup, read
-from steps import ALWAYS_LEFT_OUT, LEFT_OUT, SOURCE, steps
+from steps import ALWAYS_LEFT_OUT, DIFFERENT, LEFT_OUT, SOURCE, steps
 
 HERE = Path(__file__).resolve().parent
 HOST = platform.machine()
@@ -477,7 +477,7 @@ def run(box, a):
     began = time.time()
     prepared = box.prepare(full=not a.bench_only)
     state = {"format": 1, "date": stamp, "source": SOURCE, "arguments": {k: v for k, v in vars(a).items() if v and k != "dir"}, "machine": box.facts(),
-             "prepare_seconds": round(time.time() - began), "prepare": prepared, "left_out": LEFT_OUT[HOST] + ALWAYS_LEFT_OUT}
+             "prepare_seconds": round(time.time() - began), "prepare": prepared, "left_out": LEFT_OUT[HOST] + ALWAYS_LEFT_OUT, "different": DIFFERENT}
     if a.prepare_only:
         say("Prepared.")
         return 0

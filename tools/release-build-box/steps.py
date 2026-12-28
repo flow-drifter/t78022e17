@@ -38,6 +38,15 @@ class Step:
     timeout: int = 7200
 
 
+# What is done otherwise than in packages.yml, for the results.
+DIFFERENT = [
+    "The cross-built Core's training asks the console's pages 10 times, not 40: through QEMU a round takes long, on the longest chain.",
+    "Core is trained beside a plain test edge; production uses the profile-guided one, which it builds before. The same work, but side by side.",
+    "One plain Core serves the training of both edges. Production builds one on each of its two machines.",
+    "The UI and the browser extension are built once for both packages. Production builds them for each.",
+    "One throwaway key signs both edges. Production's test builds have one for each.",
+    "The arm64 packages (x86-64 ones on an arm64 machine) are cross-compiled. Production builds each on its own CPU type.",
+]
 ALWAYS_LEFT_OUT = ["the stress runs and Schemathesis (weekly only)", "the nightly fuzz runs' inputs, which are only in GitHub's cache: "
                    "the short fuzz runs use the committed ones"]
 LEFT_OUT = {
