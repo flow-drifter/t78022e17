@@ -1378,6 +1378,9 @@ a:hover .profile {
   flex-direction: column;
 }
 .tab-body {
+  /* Bare inspector fields sit directly on --surface. Only cards can use it as an input fill. */
+  --field-fill: var(--canvas);
+  --field-border: var(--edge);
   flex: 1;
   padding: 0 5px 18px;
   scrollbar-width: thin;
@@ -3474,8 +3477,6 @@ input[type="number"]::-webkit-outer-spin-button {
 .edge-field input:is([type="number"], [type="text"]) {
   min-width: 0;
   text-align: right;
-  background: var(--surface);
-  border-color: transparent;
 }
 .inherited-field .reset-field {
   color: var(--blue);
@@ -3507,6 +3508,8 @@ input[type="number"]::-webkit-outer-spin-button {
 
 .tab-body .section,
 .name-card {
+  --field-fill: var(--surface);
+  --field-border: transparent;
   background: var(--surface2);
   border: 0;
   border-radius: 9px;
@@ -3544,10 +3547,14 @@ input[type="number"]::-webkit-outer-spin-button {
 .inline-edit .field + .field {
   margin-top: 12px;
 }
+.edge-field input:is([type="number"], [type="text"]),
 .inline-edit .field input:not([type="checkbox"]),
 .inline-edit .choice {
-  background: var(--surface);
-  border-color: transparent;
+  background: var(--field-fill, var(--surface));
+  border-color: var(--field-border, transparent);
+}
+.inline-edit .field input:not([type="checkbox"]),
+.inline-edit .choice {
   font-size: 13px;
   color: var(--ink);
 }

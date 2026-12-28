@@ -1,6 +1,6 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowUpRight, Layers, Plus, RefreshCw, Search, X } from "lucide-react";
+import { ArrowUpRight, Gauge, Layers, Plus, RefreshCw, Search, X } from "lucide-react";
 import { getEntity } from "@/api/entities";
 import { errorMessage, StaleEntity } from "@/api/errors";
 import { JOB_KIND, useConnection, useJobReports, type JobReport } from "@/api/events";
@@ -47,6 +47,8 @@ import {
   Panels,
   QuickActions,
   Section,
+  SettingInput,
+  SettingLabel,
   SettingsGroup,
   State,
   type FactRow,
@@ -1126,39 +1128,52 @@ function BundleSettingsPanel({
           </>
         }
       >
-        <label className="field">
-          <span>Name</span>
-          <input value={name} maxLength={128} onChange={(e) => patchDraft((d) => ({ ...d, name: e.target.value }))} />
-        </label>
-        {supportsMemoryCap && (
+        <Section title="Bundle settings">
           <label className="field">
-            <span>Memory cap (MiB)</span>
-            <input
-              type="number"
-              min={1}
-              max={65536}
-              step={1}
-              value={hotMaxMib}
-              placeholder="No cap"
-              onChange={(e) => patchDraft((d) => ({ ...d, hotMaxMib: e.target.value }))}
+            Name
+            <SettingInput
+              aria-label="Name"
+              value={name}
+              maxLength={128}
+              onChange={(e) => patchDraft((d) => ({ ...d, name: e.target.value }))}
             />
-            <small>
-              Governs feeds set to <strong>{label(TIER, "auto")}</strong>. When their names don’t all fit, they fill 95%
-              of the cap, which leaves room for new names.
-            </small>
           </label>
-        )}
-        {bundle.purpose !== "ids" && (
-          <details>
-            <summary>Pattern budget</summary>
+          {supportsMemoryCap && (
             <label className="field">
-              <span>Pattern budget (MiB)</span>
-              <input type="number" min={1} max={1024} step={1} value={patternBudget}
-                onChange={(e) => patchDraft((d) => ({ ...d, patternBudget: e.target.value }))} />
-              <small>Rebuilds this bundle from stored rules. Gateway memory limits stay unchanged.</small>
+              <SettingLabel label="Memory cap (MiB)" />
+              <SettingInput
+                aria-label="Memory cap (MiB)"
+                type="number"
+                min={1}
+                max={65536}
+                step={1}
+                value={hotMaxMib}
+                placeholder="No cap"
+                onChange={(e) => patchDraft((d) => ({ ...d, hotMaxMib: e.target.value }))}
+              />
+              <small>
+                Governs feeds set to <strong>{label(TIER, "auto")}</strong>. When their names don’t all fit, they fill 95%
+                of the cap, which leaves room for new names.
+              </small>
             </label>
-          </details>
-        )}
+          )}
+          {bundle.purpose !== "ids" && (
+            <SettingsGroup title="Pattern budget" icon={Gauge}>
+              <div className="field">
+                <SettingInput
+                  aria-label="Pattern budget (MiB)"
+                  type="number"
+                  min={1}
+                  max={1024}
+                  step={1}
+                  value={patternBudget}
+                  onChange={(e) => patchDraft((d) => ({ ...d, patternBudget: e.target.value }))}
+                />
+                <small>Rebuilds this bundle from stored rules. Gateway memory limits stay unchanged.</small>
+              </div>
+            </SettingsGroup>
+          )}
+        </Section>
         <Section title="Member feeds">{memberFeedsContent}</Section>
       </InlineEdit>
 
