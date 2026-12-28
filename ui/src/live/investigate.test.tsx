@@ -18,7 +18,7 @@ afterEach(() => {
 });
 
 describe("live query investigations, timelines, expired logs, and coverage (#1004)", () => {
-  it("pins explicit UTC bounds, warns on partial coverage, applies would_block to totals/logs/export, and preserves exact trace & async_waterfall", async () => {
+  it("pins explicit UTC bounds, marks expired logs on the chart, applies would_block to totals/logs/export, and preserves exact trace & async_waterfall", async () => {
     const savedBlobs: { name: string; text: string }[] = [];
     vi.spyOn(http, "saveBlob").mockImplementation((blob, name) => {
       void blob.text().then((text) => savedBlobs.push({ name, text }));
@@ -193,8 +193,11 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
           complete: true,
           from: c.query.get("from") ?? "2026-11-24T00:00:00Z",
           to: c.query.get("to") ?? "2026-11-24T02:00:00Z",
-          over_time: [],
-          step_s: 300,
+          over_time: [{
+            labels: { decision: "allow" },
+            points: [[Date.parse("2026-11-24T00:00:00Z") / 1000, 0], [Date.parse("2026-11-24T01:00:00Z") / 1000, 1]],
+          }],
+          step_s: 3600,
           most: null,
         }),
       },
@@ -354,8 +357,15 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
     renderLive("/queries?from=2026-11-24T00:00:00Z&to=2026-11-24T02:00:00Z&would_block=trial-strict");
     await screen.findByRole("heading", { name: "Queries" });
 
-    // Partial coverage warning from /coverage is displayed.
-    expect(await screen.findByText("Partial query log coverage")).toBeInTheDocument();
+    const chart = await screen.findByRole("slider", { name: /1 query/ });
+    expect(chart).toContainElement(await screen.findByText("Expired"));
+    expect(chart).toHaveTextContent("Before");
+    expect(screen.queryByText("Partial query log coverage")).not.toBeInTheDocument();
+    expect(chart.querySelectorAll(".bucket.missing")).toHaveLength(1);
+    fireEvent.focus(chart);
+    expect(chart.getAttribute("aria-valuetext")).toContain("Logs expired before");
+    fireEvent.keyDown(chart, { key: "ArrowRight" });
+    expect(chart.getAttribute("aria-valuetext")).toContain("Queries 1");
 
     // Flagged domain is defanged for display only.
     expect(await screen.findByText("bad[.]evil[.]example")).toBeInTheDocument();
@@ -425,6 +435,78 @@ describe("live query investigations, timelines, expired logs, and coverage (#100
       trace: exactTrace,
       async_waterfall: exactAsync,
     });
+  });
+
+  it("splits a tiny expired prefix off a counted bucket and keeps retained zeroes distinct", async () => {
+    const from = "2026-11-24T00:00:00Z";
+    const to = "2026-11-24T02:00:00Z";
+    const cutoff = "2026-11-24T00:00:01.234567Z";
+    const start = Date.parse(from) / 1000;
+    mockApi([
+      { path: "/coverage", body: { query_logs: { retained_from: null, retention_s: 86400 }, metrics: {} } },
+      { path: "/logs", body: { items: [], next_cursor: null } },
+      {
+        path: "/logs/totals",
+        body: {
+          total: 3, by_decision: { allow: 3, block: 0 }, complete: true, from: cutoff, to, step_s: 3600,
+          over_time: [{ labels: { decision: "allow" }, points: [[start, 3], [start + 3600, 0]] }],
+        },
+      },
+    ]);
+    renderLive(`/queries?from=${from}&to=${to}`);
+    const chart = await screen.findByRole("slider", { name: /3 queries/ });
+    expect(chart.querySelectorAll(".bar-stack")).toHaveLength(1);
+    fireEvent.focus(chart);
+    expect(chart.getAttribute("aria-valuetext")).toContain("00:00:01.234567");
+    expect(chart.querySelector(".chart-tip")).toHaveTextContent("00:00:01.234567");
+    fireEvent.keyDown(chart, { key: "ArrowRight" });
+    expect(chart.getAttribute("aria-valuetext")).toContain("Queries 3");
+    fireEvent.keyDown(chart, { key: "ArrowRight" });
+    expect(chart.getAttribute("aria-valuetext")).toContain("Queries 0");
+    fireEvent.keyDown(chart, { key: "Home" });
+    expect(chart.getAttribute("aria-valuetext")).toContain("Logs expired before");
+  });
+
+  it("keeps partial coverage visible with zero matches and distinguishes uncounted partitions", async () => {
+    const from = "2026-11-24T00:00:00Z";
+    const to = "2026-11-24T02:00:00Z";
+    const retained = "2026-11-24T00:30:00Z";
+    const counted = "2026-11-24T01:15:00Z";
+    mockApi([
+      { path: "/coverage", body: { query_logs: { retained_from: retained, retention_s: 86400 }, metrics: {} } },
+      { path: "/logs", body: { items: [], next_cursor: null } },
+      {
+        path: "/logs/totals",
+        body: {
+          total: 0, by_decision: {}, complete: false, from: counted, to, step_s: 3600,
+          over_time: [{ labels: { decision: "allow" }, points: [[Date.parse("2026-11-24T01:00:00Z") / 1000, 0]] }],
+        },
+      },
+    ]);
+    renderLive(`/queries?from=${from}&to=${to}`);
+    const chart = await screen.findByRole("slider", { name: /0 queries/ });
+    expect(screen.getByText("Totals cover newest partitions")).toBeInTheDocument();
+    expect(chart.getAttribute("aria-valuetext")).toContain("Logs expired before");
+    fireEvent.keyDown(chart, { key: "ArrowRight" });
+    expect(chart.getAttribute("aria-valuetext")).toContain("Data unavailable");
+    fireEvent.keyDown(chart, { key: "ArrowRight" });
+    expect(chart.getAttribute("aria-valuetext")).toContain("Queries 0");
+  });
+
+  it("shows a wholly expired window once when both log requests reject the range", async () => {
+    const cutoff = "2026-11-24T02:00:00Z";
+    const error = { code: "range_not_retained", message: "Outside retention", details: { retained_from: cutoff } };
+    mockApi([
+      { path: "/coverage", body: { query_logs: { retained_from: null, retention_s: 86400 }, metrics: {} } },
+      { path: "/logs", status: 422, body: { error } },
+      { path: "/logs/totals", status: 422, body: { error } },
+    ]);
+    renderLive(`/queries?from=2026-11-24T00:00:00Z&to=${cutoff}`);
+    const chart = await screen.findByRole("slider", { name: "Query logs expired" });
+    expect(chart).toHaveAttribute("aria-valuemax", "1");
+    expect(chart).toHaveTextContent("Expired");
+    expect(chart.getAttribute("aria-valuetext")).not.toContain("Queries 0");
+    expect(screen.queryByText(/Could not load quer|No matching queries/)).not.toBeInTheDocument();
   });
 
   it("handles expired query record lookup by ID (404) with retention coverage notice", async () => {
