@@ -16,7 +16,7 @@
 #   docker run -d -v provider-data:/data -e PICKET_SECRET_API_KEY=... picket-provider-run \
 #       collect --module http --config /data/cfg.json --db /data/example.sqlite --every 1h
 
-FROM docker.io/library/rust:1.100.1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e AS build
+FROM docker.io/library/rust:1.101.0-slim-trixie@sha256:dd77d35fe86fff5409f650e7af7a216f5d9aa7b13ce1f28d2c964335b6aacb4c AS build
 WORKDIR /src
 COPY . .
 ARG MANIFEST=apps/picket-provider-run/Cargo.toml

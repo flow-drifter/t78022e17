@@ -8264,11 +8264,9 @@ async fn a_refused_object_stays_reported_while_an_older_one_is_tried_and_goes_li
     let seen = t.core.with(|s| s.heartbeats.len());
     assert!(wait_until(T, || t.core.with(|s| s.heartbeats.len()) >= seen + 3).await);
     assert!(
-        t.core.with(|s| s.heartbeats[seen..].iter().all(|h| h
-            .have
-            .activation
-            .as_ref()
-            .is_some_and(&refused))),
+        t.core.with(|s| s.heartbeats[seen..]
+            .iter()
+            .all(|h| h.have.activation.as_ref().is_some_and(refused))),
         "{:#?}",
         last_heartbeat(&t.core).map(|h| h.have)
     );
@@ -8278,7 +8276,7 @@ async fn a_refused_object_stays_reported_while_an_older_one_is_tried_and_goes_li
     let seen = t.core.with(|s| s.heartbeats.len());
     assert!(wait_until(T, || t.core.with(|s| s.heartbeats.len()) >= seen + 2).await);
     let h = last_heartbeat(&t.core).unwrap();
-    assert!(h.have.activation.as_ref().is_some_and(&refused), "{:#?}", h.have);
+    assert!(h.have.activation.as_ref().is_some_and(refused), "{:#?}", h.have);
     assert_eq!(h.have.in_progress.config, None);
 
     // Core serves the object again in a form the edge can take: applied.
