@@ -41,6 +41,7 @@ import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
 import { edgeName } from "./alerts";
 import { ChartLoading } from "./chart-loading";
+import { Loading } from "./loading";
 import { ClippedRangeNote, RangeErrorNote } from "./time-range";
 
 const MAX_ATTENTION_GROUPS = 6;
@@ -332,7 +333,7 @@ function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
   const alertLinkLabel = totalOpen === 1 ? "View 1 alert" : `View all ${fmt(totalOpen)} alerts`;
 
   let action: ReactNode = <small>No open alerts</small>;
-  if (attentionQuery.isPending) action = <small>Loading…</small>;
+  if (attentionQuery.isPending) action = <small aria-hidden="true" className="placeholder">&nbsp;</small>;
   else if (attentionQuery.error && !attention) action = <small>Status unavailable</small>;
   else if (totalOpen > 0) {
     action = (
@@ -355,7 +356,7 @@ function NeedsAttentionCard({ go }: Readonly<{ go: Go }>) {
       </Note>
     );
   } else if (attentionQuery.isPending || !attention) {
-    body = <p>Loading attention summary…</p>;
+    body = <Loading>Loading attention summary…</Loading>;
   } else if (waitingRows.length === 0 && groups.length === 0 && watched.length === 0) {
     body = (
       <p>
@@ -540,8 +541,8 @@ function formatSeenDevicesCount(
   isPending: boolean,
   hasError: boolean,
   data: { total: number; complete: boolean } | undefined,
-): string {
-  if (isPending) return "…";
+): ReactNode {
+  if (isPending) return <Loading layout="text">Loading active devices…</Loading>;
   if (hasError && !data) return "—";
   if (!data) return "0";
   return `${fmt(data.total)}${data.complete ? "" : "+"}`;
@@ -551,8 +552,8 @@ function formatConfiguredProfilesCount(
   isPending: boolean,
   hasError: boolean,
   count: number | undefined,
-): string {
-  if (isPending) return "…";
+): ReactNode {
+  if (isPending) return <Loading layout="text">Loading configured profiles…</Loading>;
   if (hasError && count === undefined) return "—";
   return fmt(count ?? 0);
 }
@@ -563,8 +564,8 @@ function formatActiveProfilesCount(
   expired: boolean,
   count: number | undefined,
   partial: boolean,
-): string {
-  if (isPending) return "…";
+): ReactNode {
+  if (isPending) return <Loading layout="text">Loading active profiles…</Loading>;
   if ((hasError && count === undefined) || expired) return "—";
   const n = count ?? 0;
   return `${fmt(n)}${partial ? "+" : ""}`;
@@ -621,7 +622,7 @@ function ActivityCards({
   const totalsQuery = useLogTotals({ ...rangeParams, most: true }, { keepPrevious });
 
   const onlineClients = (unifiClientsQuery.data ?? []).filter((c) => c.active).length;
-  const unavailableClients = unifiClientsQuery.isPending ? "…" : "—";
+  const unavailableClients = unifiClientsQuery.isPending ? <Loading layout="text">Loading clients…</Loading> : "—";
   const clientSummary = unifiClientsQuery.data
     ? `${fmt(onlineClients)} / ${fmt(unifiClientsQuery.data.length)}`
     : unavailableClients;
@@ -694,6 +695,7 @@ function ActivityCards({
           ]}
           caption={topDevices?.length === 10 ? "Clients in the top 10 devices" : "Most active clients"}
         />
+        {(unifiClientsQuery.isPending || totalsQuery.isPending) && <Loading>Loading client rankings…</Loading>}
         {clientsReady && topClients.length === 0 && <p>No listed clients among the most active devices.</p>}
         {clientsReady && topClients.map(({ row, count }) => (
           <LinkRow
@@ -733,6 +735,7 @@ function ActivityCards({
           ]}
           caption="Most active profiles"
         />
+        {totalsQuery.isPending && <Loading>Loading profile rankings…</Loading>}
         {rankingReady && activeProfiles.length === 0 && <p>No profile activity recorded.</p>}
         {rankingReady && activeProfiles.slice(0, 4).map((item) => {
           const profile = profilesQuery.data?.find((p) => p.id === item.key);

@@ -76,6 +76,7 @@ import {
   type LiveSettingHit,
 } from "./finder-index";
 import { LiveIdsPage } from "./ids";
+import { Loading, Startup } from "./loading";
 import { LiveLookupInspector, LiveLookupsPage } from "./lookups";
 import { LiveNetworkInspector, LiveNetworksPage } from "./networks";
 import { LiveOverview } from "./overview";
@@ -559,7 +560,7 @@ function LiveDeviceResolver({
   }
 
   if (knownQuery.isPending || !resolution || readyToRedirect) {
-    return <p className="log-empty">Resolving device…</p>;
+    return <Loading layout="list">Resolving device…</Loading>;
   }
 
   if (resolution.kind === "ambiguous") {
@@ -2029,11 +2030,7 @@ function renderBootstrapStep(
       />
     );
   }
-  return (
-    <SignedOutFrame title="Connecting to Picket">
-      <p>{loadingText}</p>
-    </SignedOutFrame>
-  );
+  return <Startup message={loadingText} />;
 }
 
 function renderBootstrapFrame(ctx: ReturnType<typeof useLiveSession>) {

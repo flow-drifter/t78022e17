@@ -254,10 +254,10 @@ export function expirableSession() {
     async signIn() {
       fireEvent.change(screen.getByLabelText("Password"), { target: { value: "pw" } });
       fireEvent.click(screen.getByRole("button", { name: "Sign in" }));
-      // The shell stays hidden behind "Connecting to Picket" until Core has answered for the new session.
+      // The previous workspace stays hidden until Core has answered for the new session.
       await waitFor(() => {
         expect(screen.queryByRole("heading", { name: "Session expired" })).not.toBeInTheDocument();
-        expect(screen.queryByRole("heading", { name: "Connecting to Picket" })).not.toBeInTheDocument();
+        expect(document.querySelector("main.workspace")).toBeVisible();
       });
     },
   };
