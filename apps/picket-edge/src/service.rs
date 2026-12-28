@@ -872,6 +872,9 @@ fn spawn_core(
     }
 }
 
+/// How long a stop waits for the answers under way, most of which take far less.
+const ANSWERS_WAIT: Duration = Duration::from_millis(250);
+
 impl Running {
     /// Stops every task and flushes the log buffer to the spool.
     pub async fn shutdown(self) {
@@ -887,12 +890,22 @@ impl Running {
         let flush = sensor.flush(&self.edge, tokio::time::Instant::now(), true);
         let (Ok(()) | Err(_)) = tokio::time::timeout(crate::sensor::STOP_WAIT, flush).await;
         self.edge.storage.stopping();
+        // Then the answers under way, while there is a shipper for their records. Nothing listens again: a
+        // stopping edge skips that ([`crate::oom::stop`]).
+        let until = tokio::time::Instant::now() + ANSWERS_WAIT;
+        let mut stop_all = std::pin::pin!(self.edge.dns.listeners.stop_all());
+        let stopped = tokio::time::timeout_at(until, &mut stop_all).await.is_ok();
+        while stopped && self.edge.dns.limiter.busy() && tokio::time::Instant::now() < until {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         #[expect(
             clippy::let_underscore_must_use,
             reason = "best-effort channel send; receiver may have dropped"
         )]
         let _ = self.shutdown.send(true);
-        self.edge.dns.listeners.stop_all().await;
+        if !stopped {
+            stop_all.await;
+        }
         // A pending allow recheck would mistake the shutdown refusal for a lost lease.
         self.edge.supervisor.wait_for_shutdown().await;
         self.edge.state.saved().await;

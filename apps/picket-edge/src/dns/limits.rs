@@ -211,6 +211,15 @@ impl DeviceLimiter {
         Arc::clone(&g.devices.get(key).unwrap_or(&g.overflow).inflight)
     }
 
+    /// Whether any device has a query in flight.
+    pub fn busy(&self) -> bool {
+        self.shards.iter().any(|s| {
+            let g = s.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut all = g.devices.values().chain([&g.overflow]);
+            all.any(|b| b.inflight.load(Relaxed) > 0)
+        })
+    }
+
     /// Whether one more refused query may be logged, all sources together: `qps` of them, with
     /// the burst that goes with it.
     pub fn log_refusal(&self, qps: u32, now: Instant) -> bool {
