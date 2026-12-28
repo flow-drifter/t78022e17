@@ -311,7 +311,9 @@ pgo_state() { if [ "${PICKET_PACKAGES_PGO:-}" = 1 ]; then echo yes; else echo no
 
 # A value of the BUILD-INFO.tsv that assemble-edge wrote on <arch>.
 edge_info() { # arch, name
-	sed -n "s/^$2	//p" "$edges/$1/BUILD-INFO.tsv"
+	info_arch=$1
+	info_name=$2
+	sed -n "s/^$info_name	//p" "$edges/$info_arch/BUILD-INFO.tsv"
 }
 
 # What assemble-edge built on each architecture. Each run of it signed with a key of its own, whose secret
@@ -353,11 +355,12 @@ refuse_release_keys() {
 
 # This machine's edge release with its debug symbols, and the test edge.
 package_edge() { # version
-	edge_release "$1" "$out/edge" || die "edge release tarball (picket-edge-$1-$arch.tar.gz)"
+	edge_v=$1
+	edge_release "$edge_v" "$out/edge" || die "edge release tarball (picket-edge-$edge_v-$arch.tar.gz)"
 	install -D -m 0755 "$tdir/picket-test-edge" "$out/test/picket-test-edge"
-	record "edge release tarball (picket-edge-$1-$arch.tar.gz)" pass
-	edge_symbols "$1"
-	check "edge release is stripped; its code and debug symbols are the build's" edge_symbols_match "$1"
+	record "edge release tarball (picket-edge-$edge_v-$arch.tar.gz)" pass
+	edge_symbols "$edge_v"
+	check "edge release is stripped; its code and debug symbols are the build's" edge_symbols_match "$edge_v"
 }
 
 package_browser_extension() { # version
@@ -589,7 +592,8 @@ edge_release() { # version, dir
 
 build_suricata() { # arch
 	suricata_dir=$CARGO_TARGET_DIR/suricata/out
-	"$root/scripts/build-suricata.sh" "$1" "$suricata_dir/$1"
+	suricata_arch=$1
+	"$root/scripts/build-suricata.sh" "$suricata_arch" "$suricata_dir/$suricata_arch"
 }
 
 # The debug symbols of the edge release of <version>, one <binary>.debug each, for gdb and addr2line.
@@ -932,17 +936,19 @@ stamp() { # version, directory, programs
 stamp_next_core() ( # version
 	staging=$(mktemp -d) || return 1
 	trap 'rm -rf "$staging"' EXIT
-	stamp "$1" "$staging/release" picket-core || return 1
+	next=$1
+	stamp "$next" "$staging/release" picket-core || return 1
 	CARGO_TARGET_DIR="$staging" cargo deb -p picket-core --no-build --locked \
-		--deb-version "$1-1" --strip --no-dbgsym --no-separate-debug-symbols --no-compress-debug-symbols -o "$out/next/deb/"
+		--deb-version "$next-1" --strip --no-dbgsym --no-separate-debug-symbols --no-compress-debug-symbols -o "$out/next/deb/"
 )
 
 stamp_next_edge() ( # version
 	staging=$(mktemp -d) || return 1
 	trap 'rm -rf "$staging"' EXIT
-	stamp "$1" "$staging/release" picket-edge picket-edge-helper picket-edge-update || return 1
+	next=$1
+	stamp "$next" "$staging/release" picket-edge picket-edge-helper picket-edge-update || return 1
 	tdir="$staging/release"
-	edge_release "$1" "$out/next/edge"
+	edge_release "$next" "$out/next/edge"
 )
 
 # --- B: contents ---------------------------------------------------------------------------------
