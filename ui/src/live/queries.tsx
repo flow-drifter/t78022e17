@@ -35,7 +35,7 @@ import {
   tickTime,
   type TimeSpan,
 } from "../../console/time-span";
-import { Loading } from "./loading";
+import { ListCount, Loading } from "./loading";
 import { ChartLoading } from "./chart-loading";
 import { decisionTone, shouldSelectLiveRow } from "./helpers";
 import { useLiveSession } from "./provider";
@@ -1409,7 +1409,7 @@ function namedLabelMap(items: readonly { id?: string; name?: string }[] | undefi
 function QueriesToolbar({
   selectedDecisions,
   totals,
-  scopeTotal,
+  loadingTotals,
   visibleTotal,
   showZoomActions,
   canZoom,
@@ -1429,7 +1429,7 @@ function QueriesToolbar({
 }: Readonly<{
   selectedDecisions: DecisionValue[];
   totals: LogTotals | undefined;
-  scopeTotal: number;
+  loadingTotals: boolean;
   visibleTotal: number;
   showZoomActions: boolean;
   canZoom: boolean;
@@ -1455,10 +1455,14 @@ function QueriesToolbar({
         items={DECISION_ITEMS}
         selected={selectedDecisions}
         onChange={onChangeDecisions}
-        summary={<ChartTotal total={scopeTotal} visible={visibleTotal} />}
+        summary={loadingTotals ? (
+          <small className="chart-total"><Loading layout="text">Loading query total…</Loading></small>
+        ) : (
+          <ChartTotal total={totals?.total ?? 0} visible={visibleTotal} />
+        )}
       >
         {(id) => {
-          const count = fmt(totals?.by_decision[id] ?? 0);
+          const count = loadingTotals ? <Loading layout="text">Loading</Loading> : fmt(totals?.by_decision[id] ?? 0);
           const label = (names[id] ?? id).toLowerCase();
           return (
             <>
@@ -1922,12 +1926,14 @@ function QueriesLogsErrorBanner({
 
 function QueriesPagerFooter({
   rowCount,
+  pending,
   usingFollowFallback,
   hasNextPage,
   isFetching,
   onLoadMore,
 }: Readonly<{
   rowCount: number;
+  pending: boolean;
   usingFollowFallback: boolean;
   hasNextPage: boolean;
   isFetching: boolean;
@@ -1936,11 +1942,11 @@ function QueriesPagerFooter({
   const showMore = !usingFollowFallback && hasNextPage;
   return (
     <footer className="live-pager">
-      <output>
+      <ListCount pending={pending}>
         Showing {fmt(rowCount)} {usingFollowFallback ? "stale " : ""}
         {rowCount === 1 ? "query" : "queries"}
         {showMore ? " (more available)" : ""}
-      </output>
+      </ListCount>
       {showMore && (
         <button type="button" className="action secondary" disabled={isFetching} onClick={onLoadMore}>
           {isFetching ? "Loading…" : "Load more"}
@@ -2423,7 +2429,7 @@ export function LiveQueriesPage({
   });
 
   const totals = displayedTotals;
-  const scopeTotal = totals?.total ?? 0;
+  const loadingTotals = queryEnabled && totalsQuery.isLoading && !totals;
   const visibleTotal = useMemo(
     () => computeVisibleTotal(totals, selectedDecisions),
     [totals, selectedDecisions],
@@ -2442,7 +2448,7 @@ export function LiveQueriesPage({
       <QueriesToolbar
         selectedDecisions={selectedDecisions}
         totals={totals}
-        scopeTotal={scopeTotal}
+        loadingTotals={loadingTotals}
         visibleTotal={visibleTotal}
         showZoomActions={showQueryZoomActions(chartPoints.length, visibleTotal, zoomed)}
         canZoom={canZoom}
@@ -2500,7 +2506,7 @@ export function LiveQueriesPage({
         onScroll={(e) => pauseFollowOnScroll(following, e.currentTarget.scrollTop, onPauseFollow)}
       >
         <QueriesVolumeChart
-          loading={queryEnabled && totalsQuery.isLoading && !totals}
+          loading={loadingTotals}
           points={chartPoints}
           totals={totals}
           range={displayedSpan}
@@ -2529,6 +2535,7 @@ export function LiveQueriesPage({
 
       <QueriesPagerFooter
         rowCount={rows.length}
+        pending={queryEnabled && logsQuery.isPending && !usingFollowFallback}
         usingFollowFallback={usingFollowFallback}
         hasNextPage={logsQuery.hasNextPage}
         isFetching={logsQuery.isFetching}
