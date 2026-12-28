@@ -387,6 +387,8 @@ pub struct Worker {
     refused: Option<ControllerError>,
     /// Core refused the last topology batch it answered.
     topology_refused: bool,
+    /// When the log last said that the client event list took too long.
+    slow_history: Option<Instant>,
     /// The last complete read.
     last: Option<Arc<Inventory>>,
     /// When `last` was read.
@@ -497,6 +499,7 @@ impl Worker {
             clock_refused: false,
             refused: None,
             topology_refused: false,
+            slow_history: None,
             last: None,
             last_at: None,
             known_macs: HashSet::new(),
@@ -2347,7 +2350,8 @@ impl Worker {
                 now_ms,
             );
             let half = end - budget / 2;
-            let list = match topology::read_history(client, &site.name, since, now_ms, half).await {
+            let warned = &mut self.slow_history;
+            let list = match topology::read_history(client, &site.name, since, now_ms, half, warned).await {
                 Ok(h) => Some(h),
                 Err(e) => {
                     tracing::debug!(code = %e.code, "reading the controller history; read again next time");
