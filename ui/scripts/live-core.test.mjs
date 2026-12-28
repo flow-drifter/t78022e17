@@ -368,7 +368,7 @@ async function verifyLiveBundleVersionUpdate(
   await page.getByRole("heading", { name: "Bundles" }).waitFor({ timeout });
   await page.waitForFunction(() => !document.querySelector(".live-status"), undefined, { timeout });
   await page.locator(".inspector").getByText("Bundle details").waitFor({ timeout });
-  assert.match(await page.locator(".inspector .identity").innerText(), /Block bundle/);
+  await page.locator(".inspector .identity", { hasText: "Block bundle" }).waitFor({ timeout });
 
   // Wait for the known initial published head to render (never accept placeholder "—").
   await waitForBundleVersionText(page, initialShort, timeout);
@@ -642,9 +642,9 @@ test("embedded live UI completes first login, short password setup, theme save, 
     context.waitForEvent("page"),
     bundleRowLink.click({ button: "middle" }),
   ]);
-  await bundleTab.locator(".inspector .identity h2").waitFor();
+  // The placeholder shown while the bundle loads has a heading too: wait for the bundle's own text.
+  await bundleTab.locator(".inspector .identity", { hasText: "Block bundle" }).waitFor();
   assert.equal(new URL(bundleTab.url()).pathname + new URL(bundleTab.url()).search, "/bundles/e2e-block?q=e2e");
-  assert.match(await bundleTab.locator(".inspector .identity").innerText(), /Block bundle/);
   await bundleTab.getByLabel("Close details").click();
   assert.equal(new URL(bundleTab.url()).pathname + new URL(bundleTab.url()).search, "/bundles?q=e2e");
   assert.equal(await bundleTab.getByLabel("Search bundles", { exact: true }).inputValue(), "e2e");
