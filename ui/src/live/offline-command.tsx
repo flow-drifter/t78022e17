@@ -1,3 +1,14 @@
+import { CopyValue } from "../../console/copy";
+
+export function CommandBlock({ label, value, caption }: Readonly<{ label: string; value: string; caption?: string }>) {
+  return (
+    <div className="subscription command-block">
+      {caption && <small>{caption}</small>}
+      <CopyValue label={label} value={value} />
+    </div>
+  );
+}
+
 /** A command to run on Core's host, as the Debian package needs it and as a container does. */
 export function OfflineCommand({ command }: Readonly<{ command: (container: boolean) => string }>) {
   return (

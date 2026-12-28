@@ -4841,12 +4841,38 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
 .password-recovery li + li {
   margin-top: 15px;
 }
-.password-recovery .subscription > span {
+.backup-guidance {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr));
+  column-gap: 32px;
+}
+.backup-page :is(p, .hint, .note, .command-block) {
+  max-width: 86ch;
+}
+.backup-page h3 {
+  margin-top: 20px;
+}
+.backup-page h3 + p {
+  margin-top: 5px;
+}
+.backup-page .facts,
+.recovery-history-list {
+  margin-top: 14px;
+}
+.recovery-history-list > div {
+  border-top: 1px solid var(--line);
+  padding-top: 12px;
+  overflow-wrap: anywhere;
+}
+.backup-page .command-block {
+  margin: 10px 0 16px;
+}
+.command-block > span {
   border: 1px solid var(--line);
   margin-top: 9px;
   padding-block: 8px;
 }
-.password-recovery code {
+.command-block code {
   text-wrap: wrap;
 }
 .signed-out .field input {

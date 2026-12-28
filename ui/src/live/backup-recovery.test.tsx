@@ -119,8 +119,8 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
 
     const downloadBtn = screen.getByRole("button", { name: "Download backup" });
     const unencryptedWarning = screen.getByText(/Archive is unencrypted/i);
-    const exclusionsLabel = screen.getByText("Excluded from backups");
-    const largeLabel = screen.getByText("Large instances");
+    const exclusionsLabel = screen.getByRole("heading", { name: "Excluded from backups" });
+    const largeLabel = screen.getByRole("heading", { name: "Large instances" });
 
     // Sensitivity, exclusions, and large-backup guidance appear BEFORE the download button in document order.
     expect(unencryptedWarning.compareDocumentPosition(downloadBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
@@ -145,6 +145,8 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
 
     // Large-instance buffering and offline CLI option.
     expect(screen.getByText(/buffer the archive/i)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy Systemd backup command" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy Docker backup command" })).toBeInTheDocument();
     expect(
       screen.getByText(
         "sudo -u picket-core picket-core backup --data-dir /var/lib/picket-core --output /var/lib/picket-core/backup-$(date +%Y%m%d-%H%M%S).tar.zst",
@@ -179,7 +181,7 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
     expect(screen.getByText(/install the Debian package first/)).toBeInTheDocument();
 
     // Distinct phases: refused (exit 1 / 75 / 78), accepted awaiting start, failed first start (exit 1 + rollback).
-    expect(screen.getByText("Archive refused")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Archive refused" })).toBeInTheDocument();
     expect(screen.getByText(/If the archive is refused, leave Core stopped/i)).toBeInTheDocument();
     expect(screen.getByText("75")).toBeInTheDocument();
     expect(screen.getAllByText("78").length).toBeGreaterThanOrEqual(2);
@@ -189,20 +191,22 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
     expect(screen.getByText(/^sudo -u picket-core picket-core reset-listeners/)).toBeInTheDocument();
     expect(screen.getByText("sudo systemctl start picket-core")).toBeInTheDocument();
 
-    expect(screen.getByText("Accepted, awaiting startup")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Accepted, awaiting startup" })).toBeInTheDocument();
     expect(screen.getByText("picket-core edges add")).toBeInTheDocument();
 
-    expect(screen.getByText("Failed first start")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "Failed first start" })).toBeInTheDocument();
     expect(screen.getByText(/automatically rolls back to the previous instance/i)).toBeInTheDocument();
     expect(screen.getByText("recovery/failed/<op>")).toBeInTheDocument();
     expect(screen.getByText("recovery/previous/<op>")).toBeInTheDocument();
     expect(screen.getByText(/72 hours for automatic release upgrades/i)).toBeInTheDocument();
 
     // After a failed first start: roll back, recover again, then reset the archive's listeners.
+    expect(screen.getByRole("heading", { name: "Listener lockouts" })).toBeInTheDocument();
     expect(screen.getByText(/start Core once more so that it rolls back/i)).toBeInTheDocument();
     expect(screen.getByText(/it changes the previous instance/i)).toBeInTheDocument();
 
     // Preserved local state for admin and matching gateways.
+    expect(screen.getByRole("heading", { name: "What changes and survives" })).toBeInTheDocument();
     expect(
       screen.getByText(/external guard health, keys and boot records, pending requests, temporary allows, and allow grants/i),
     ).toBeInTheDocument();
@@ -218,6 +222,28 @@ describe("LiveBackupPage guidance and archive disclosures (#1194, #1196)", () =>
     expect(screen.getByText(/reset-listeners .*--web-addresses <host-address>/)).toBeInTheDocument();
     expect(screen.getAllByText(/7443:7443/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/docker logs picket-core/)).toBeInTheDocument();
+  });
+
+  it("copies the displayed recovery commands and clears feedback when switching installation", async () => {
+    mockApi([{ path: "/instance/recovery", body: emptyRecovery() }]);
+    renderLive();
+    await screen.findByRole("heading", { name: "Offline recovery" });
+    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      for (const [start, next] of [[/^sudo systemctl stop/, "Docker"], [/^docker stop picket-core/, "Systemd"]] as const) {
+        const commands = screen.getByText(start).textContent;
+        fireEvent.click(screen.getByRole("button", { name: "Copy recovery commands" }));
+        expect(writeText).toHaveBeenLastCalledWith(commands);
+        expect(await screen.findByText("Copied")).toBeInTheDocument();
+        fireEvent.click(screen.getByRole("button", { name: next }));
+        expect(screen.queryByText("Copied")).not.toBeInTheDocument();
+      }
+    } finally {
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
   });
 });
 
