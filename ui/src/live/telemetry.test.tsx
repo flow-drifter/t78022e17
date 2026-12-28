@@ -240,6 +240,23 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect(api.calls.filter((c) => c.path === "/devices").map((c) => c.query.get("limit"))).toEqual(["1"]);
   });
 
+  it("keeps storage loading when the alert catalogue arrives before metrics", async () => {
+    let answer!: (value: unknown) => void;
+    const metrics = new Promise((resolve) => { answer = resolve; });
+    mockApi([{ method: "GET", path: "/metrics", body: () => metrics }]);
+    renderLive("/health");
+    fireEvent.click(await screen.findByText("Storage"));
+    const threshold = await screen.findByText("Core low-disk threshold");
+    expect(threshold.nextElementSibling).toHaveTextContent(/free/);
+    expect(screen.getByText("Loading storage metrics…")).toBeInTheDocument();
+    expect(screen.queryByText("Disk capacity")).not.toBeInTheDocument();
+
+    answer(reply(400, { error: { code: "invalid", message: "Metrics unavailable." } }));
+    expect(await screen.findByText("Storage metrics are unavailable for this range.")).toBeInTheDocument();
+    expect(screen.queryByText("Loading storage metrics…")).not.toBeInTheDocument();
+    expect(threshold).toBeInTheDocument();
+  });
+
   it("shows the lanes as loading, never as empty, until Core has answered, and says when it can't", async () => {
     let answer: (v: unknown) => void = () => undefined;
     let first = true;
