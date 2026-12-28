@@ -1601,7 +1601,7 @@ fn store_one(
                             "Edge {} could not read or verify a page file for {named}",
                             ctx.name,
                         ),
-                        json!({"edge": edge, "event": e.fields}),
+                        json!({"edge": edge, "event": e.fields, "provider": decode::event_str(e, "provider")}),
                     )
                     .edge(edge);
                     spec.bundle_id = bundle.map(str::to_owned);

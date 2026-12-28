@@ -32,7 +32,7 @@ import {
   State,
 } from "../../console/primitives";
 import { CopyValue } from "../../console/copy";
-import { fmt, type Go, type LinkProps, type Page } from "../../console/routes";
+import { fmt, type Go, type Page } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { Loading } from "./loading";
 import { BundleCancellations, CAUSES } from "./alert-cancellations";
@@ -44,6 +44,7 @@ import {
   type PermanentRuleLogContext,
   type PermanentRuleTargetChoice,
 } from "./permanent-rule";
+import { EntityName, useNamed } from "./entity-name";
 import { ReadErrorNote } from "./read-note";
 
 type PendingUpdate = NonNullable<FeedStatus["pending_update"]>;
@@ -82,20 +83,6 @@ export function formatZoneDisplay(zone: string | undefined, flagged: ReadonlySet
 export function formatAlertEdgeName(edges: EdgeView[] | undefined, edgeId: string): string {
   const edge = edges?.find((e) => e.id === edgeId);
   return escapeControl(edge?.name || edgeId);
-}
-
-function useNamed(kind: EntityKind, id: string) {
-  const query = useEntities(kind);
-  const items = query.data as ReadonlyArray<{ id?: string; name?: string }> | undefined;
-  return { query, found: items?.find((item) => item.id === id) };
-}
-
-/** A resource's name where a card lists it, as `link` unless it is deleted. The alert records only its ID. */
-export function EntityName({ kind, id, noun, link }: Readonly<{ kind: EntityKind; id: string; noun: string; link?: LinkProps }>) {
-  const { query, found } = useNamed(kind, id);
-  if (query.isSuccess && !found) return `${escapeControl(id)} (deleted ${noun})`;
-  const name = !found && query.isPending ? <Loading layout="text">Loading {noun} name…</Loading> : escapeControl(found?.name || id);
-  return link ? <a className="text-link" {...link}>{name}</a> : name;
 }
 
 export function VerifiedEntityRow({

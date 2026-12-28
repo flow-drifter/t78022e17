@@ -3,7 +3,8 @@
 //! A title is mostly built where only the resource's ID is at hand (a bundle's build, a record's
 //! effects), and the ID of most resources is a UUID, which tells an admin nothing. So a title is given
 //! the resource, by the functions here, and [`Alerts`](super::Alerts) writes its name as it is when the
-//! title is stored. The ID stays in the alert's dedupe key and details.
+//! title is stored. The ID stays in the alert's dedupe key and details. Any other text built with these
+//! functions has to go through [`written`] before it leaves its module.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -70,15 +71,17 @@ pub(super) fn shown_id<'a>(
         .join(" ");
     for r in about {
         let mut words = outside.split(|c: char| !(c.is_alphanumeric() || "-_.".contains(c)));
-        if words.any(|w| w == r.id) && written(c, &r.to_string())? != r.id {
+        // A name can have the ID in it, which can be any word.
+        if words.any(|w| w == r.id) && !written(c, &r.to_string())?.contains(r.id) {
             return Ok(Some(r.id));
         }
     }
     Ok(None)
 }
 
-/// `title` with the name of each resource in it, or its ID if there is no such resource (any more).
-pub(super) fn written<'a>(c: &Connection, title: &'a str) -> rusqlite::Result<Cow<'a, str>> {
+/// `title`, or another text with resources in it, with the name of each, or its ID if there is no such
+/// resource (any more).
+pub(crate) fn written<'a>(c: &Connection, title: &'a str) -> rusqlite::Result<Cow<'a, str>> {
     let mut out = String::new();
     let mut rest = title;
     while let Some((before, after)) = rest.split_once(START) {
@@ -201,5 +204,11 @@ mod tests {
         assert!(found(format!("Feed {} in {ID}", feed(ID))));
         assert!(!found(format!("Bundle {}: x", bundle(ID))));
         assert!(!found("Bundle Name of bundles: x".into()));
+        c.execute("INSERT INTO edges VALUES ('home', 'home 2')", [])
+            .unwrap();
+        assert_eq!(
+            shown_id(&c, "Edge home 2 is offline", [edge("home")]).unwrap(),
+            None
+        );
     }
 }

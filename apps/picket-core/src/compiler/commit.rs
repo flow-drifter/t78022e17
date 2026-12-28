@@ -28,7 +28,7 @@ use crate::alerts::{Changes, RaiseSpec, Severity, names};
 use crate::store::publish::Decision;
 use crate::util::sat_i64;
 
-/// How many rules a build leaves out for its limits, and which, for a message.
+/// How many rules a build leaves out for its limits, and which, for a message ([`names::written`]).
 fn rules_left_out(ctx: &Ctx) -> (i64, String) {
     let (mut count, mut which) = (0i64, Vec::new());
     let mut add = |n: i64, what: String| {
@@ -46,7 +46,10 @@ fn rules_left_out(ctx: &Ctx) -> (i64, String) {
         );
     }
     for (feed, n) in &ctx.wide.past_rich {
-        add(sat_i64(*n), format!("with conditions of feed {feed}"));
+        add(
+            sat_i64(*n),
+            format!("with conditions of feed {}", names::feed(feed)),
+        );
     }
     add(sat_i64(ctx.wide.refused.len()), "with $denyallow entities".into());
     (count, which.join("; "))
@@ -459,7 +462,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                 }
                 return Err(anyhow!(
                     "the bundle is a lookup exclusion, and not all its exceptions are sure to apply in full, so it could keep names from lookups that its feeds don't block. Its previous version stays, and the changes of all its feeds wait until the feeds no longer have these exceptions or the blocks they meet, the feeds that have them leave the bundle, or it is no longer a lookup exclusion (a lookup scope bundle of the same feeds can be one instead): {}",
-                    named.join("; ")
+                    names::written(tx, &named.join("; "))?
                 ));
             }
             let is_scope = purpose == crate::config::model::BundlePurpose::LookupScope;
@@ -469,6 +472,7 @@ pub async fn commit(cx: &BuildCx, bundle: &str, ctx: Ctx, started: std::time::In
                 } else {
                     ("exclusion", "names they block", ", or until it is no longer a lookup exclusion")
                 };
+                let which_rules = names::written(tx, &which_rules)?;
                 return Err(anyhow!(
                     "the bundle is a lookup {what}, and {rules_left_out} rule(s) of its feeds have no effect in it, so {harm} could be sent to the lookup provider. Its previous version stays, and the changes of all its feeds wait until the feeds no longer have these rules or leave the bundle{or}: {which_rules}"
                 ));

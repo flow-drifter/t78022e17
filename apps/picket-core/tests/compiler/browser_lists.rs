@@ -31,6 +31,44 @@ async fn fetch(c: &Core, path: &str, headers: &[(&str, &str)]) -> reqwest::Respo
     r.send().await.unwrap()
 }
 
+/// #2875: a list's title has the name of its bundle or profile, and follows a rename.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rename_renames_the_lists() {
+    let c = core().await;
+    browser_feed(&c, "bf").await;
+    let bundle = |name: &str| json!({"id": "bl", "name": name, "feeds": [{"feed": "bf"}]});
+    put_entity(&c, "bundles", "bl", bundle("Ads")).await;
+    save(&c, "bf", "||cdn.example/x.js\n").await;
+    build(&c, "bl").await;
+    let (_, mut p) = get(&c, "/profiles/default").await;
+    p["block"] = json!(["bl"]);
+    p["name"] = json!("Home");
+    put_entity(&c, "profiles", "default", p.clone()).await;
+    picket_core::lists::build_bundle_list(&c.state, "bl")
+        .await
+        .unwrap();
+    picket_core::lists::build_profile_lists(&c.state, "default")
+        .await
+        .unwrap();
+    let titled = async |path: &str, title: &str| {
+        wait(title, async || {
+            let list = fetch(&c, path, &[]).await.text().await.unwrap();
+            list.starts_with(&format!("! Title: {title}\n"))
+        })
+        .await;
+    };
+    titled("/lists/bl.txt", "Picket Ads").await;
+    titled("/lists/profiles/default.txt", "Picket profile Home").await;
+    titled("/lists/profiles/default-all.txt", "Picket profile Home (all)").await;
+
+    put_entity(&c, "bundles", "bl", bundle("Adverts")).await;
+    p["name"] = json!("House");
+    put_entity(&c, "profiles", "default", p).await;
+    titled("/lists/bl.txt", "Picket Adverts").await;
+    titled("/lists/profiles/default.txt", "Picket profile House").await;
+    titled("/lists/profiles/default-all.txt", "Picket profile House (all)").await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn bundle_and_profile_lists() {
     let c = core().await;
@@ -136,8 +174,8 @@ async fn bundle_and_profile_lists() {
         .text()
         .await
         .unwrap();
-    assert!(pruned.starts_with("! Title: Picket profile default\n"));
-    assert!(full.starts_with("! Title: Picket profile default (all)\n"));
+    assert!(pruned.starts_with("! Title: Picket profile Default\n"));
+    assert!(full.starts_with("! Title: Picket profile Default (all)\n"));
     // The allow's exception first; the block it cancels exactly left out of both.
     assert!(full.contains("@@||good.example/ads.js\n") && !full.contains("\n||good.example/ads.js\n"));
     // DNS blocks tracker.example and its subdomains: the pruned list leaves out its network and
