@@ -24,7 +24,7 @@ import {
   type Dependency,
 } from "../../console/primitives";
 import { CREATE_ID, countLabel, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
-import { Loading } from "./loading";
+import { ListCount, Loading } from "./loading";
 import { classifyLiveDnsGroups } from "./dns-groups";
 import { omitKey } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
@@ -200,7 +200,7 @@ export function LiveForwardZonesPage({
         )}
       </div>
       <footer className="live-pager">
-        <output>{liveCountText(visible.length, allZones.length, "forward zone", "forward zones")}</output>
+        <ListCount pending={zonesQuery.isPending}>{liveCountText(visible.length, allZones.length, "forward zone", "forward zones")}</ListCount>
       </footer>
     </>
   );

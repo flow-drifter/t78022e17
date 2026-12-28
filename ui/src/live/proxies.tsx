@@ -32,7 +32,7 @@ import {
   SavingFields,
 } from "../../console/primitives";
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
-import { Loading } from "./loading";
+import { ListCount, Loading } from "./loading";
 import { FieldError } from "./field-error";
 import { probeLabel, probeTone } from "./helpers";
 import { NestedCreateDialog } from "./nested-create";
@@ -200,7 +200,7 @@ export function LiveProxiesPage({
         )}
       </div>
       <footer className="live-pager">
-        <output>{liveCountText(proxies.length, total, "proxy", "proxies")}</output>
+        <ListCount pending={proxiesQuery.isPending}>{liveCountText(proxies.length, total, "proxy", "proxies")}</ListCount>
       </footer>
     </>
   );

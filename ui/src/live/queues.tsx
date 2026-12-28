@@ -28,7 +28,7 @@ import {
 } from "../../console/primitives";
 import { CREATE_ID, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime } from "../../console/time";
-import { Loading } from "./loading";
+import { ListCount, Loading } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
 import { useLiveSession } from "./provider";
 import { describeQueueActivity, type QueueActivitySummary } from "./queue-activity";
@@ -226,7 +226,7 @@ export function LiveQueuesPage({
         )}
       </div>
       <footer className="live-pager">
-        <output>{liveCountText(queues.length, total, "SQS queue", "SQS queues")}</output>
+        <ListCount pending={queuesQuery.isPending}>{liveCountText(queues.length, total, "SQS queue", "SQS queues")}</ListCount>
       </footer>
     </>
   );

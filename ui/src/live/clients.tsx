@@ -70,7 +70,7 @@ import { fmt, lowerLabel, pages, type Go, type LinkProps, type LiveFilters, type
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, windowTime, type TimeSpan } from "../../console/time-span";
-import { Loading } from "./loading";
+import { ListCount, Loading } from "./loading";
 import { ChartLoading } from "./chart-loading";
 import {
   buildClientInspectorNotices,
@@ -376,11 +376,13 @@ function ClientsTableEmptyNotice({
 }
 
 function ClientsListFooter({
+  pending,
   summary,
   activePager,
   heldAt,
   onShowNewest,
 }: Readonly<{
+  pending: boolean;
   summary: string;
   activePager: {
     hasNextPage: boolean;
@@ -394,10 +396,10 @@ function ClientsListFooter({
 }>) {
   return (
     <footer className="live-pager">
-      <output>
+      <ListCount pending={pending}>
         {summary}
         {heldAt && <> · DNS activity up to {timestamp(heldAt)}</>}
-      </output>
+      </ListCount>
       {heldAt && (
         <button type="button" className="action secondary" onClick={onShowNewest}>
           Show newest devices
@@ -835,6 +837,7 @@ export function LiveClientsPage({
         />
       </div>
       <ClientsListFooter
+        pending={anyInventoryPending || searchingOffPage}
         summary={formatClientsFooter(visibleContexts.length, rows.length, activeCount, activeBound, activeWindow, totalComplete)}
         activePager={{
           hasNextPage: moreFound || moreSeen,

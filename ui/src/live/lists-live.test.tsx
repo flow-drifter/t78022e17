@@ -180,6 +180,27 @@ describe("live download URL validation and permanent-rule eligibility (#1002, #1
 });
 
 describe("live #1001, #1002, and #1003 console flows", () => {
+  it("waits for both the feed list and its status filter before reporting zero matches", async () => {
+    let finishFeeds!: () => void;
+    let finishStatuses!: () => void;
+    const feeds = new Promise<void>((resolve) => { finishFeeds = resolve; });
+    const statuses = new Promise<void>((resolve) => { finishStatuses = resolve; });
+    mockApi([
+      { path: "/feeds", body: () => feeds.then(() => ({ items: [{ id: "sample", name: "Sample" }], next_cursor: null })) },
+      { path: "/feed-status", body: () => statuses.then(() => ({ items: [], next_cursor: null })) },
+    ]);
+    renderLive("/feeds?show=held");
+    await screen.findByText("Loading feeds…");
+    expect(screen.getByText("Loading result count…")).toBeInTheDocument();
+    expect(screen.queryByText(/Showing 0 of/)).not.toBeInTheDocument();
+    finishFeeds();
+    await screen.findByText("Loading feed statuses…");
+    expect(screen.getByText("Loading result count…")).toBeInTheDocument();
+    finishStatuses();
+    expect(await screen.findByText("Showing 0 of 1 feed")).toBeInTheDocument();
+    expect(screen.queryByText("Loading result count…")).not.toBeInTheDocument();
+  });
+
   it("connects provider discovery, probe, ambiguous format selection, prospective pattern, and atomic batch apply (#1001)", async () => {
     let probed = false;
     const api = mockApi([

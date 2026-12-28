@@ -67,7 +67,7 @@ import {
 } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
-import { Loading } from "./loading";
+import { ListCount, Loading } from "./loading";
 import { liveListCount, shouldSelectLiveRow } from "./helpers";
 import { isIntentChangedError } from "./intent-conflict";
 import {
@@ -582,7 +582,7 @@ export function LiveNetworksPage({
         )}
       </div>
       <footer className="live-pager">
-        <output>{liveListCount(visible.length, allRows.length, "network", "networks")}</output>
+        <ListCount pending={initialLoading}>{liveListCount(visible.length, allRows.length, "network", "networks")}</ListCount>
       </footer>
     </>
   );

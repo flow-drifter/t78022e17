@@ -88,7 +88,7 @@ import {
 import { fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
 import { CursorPagination } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
-import { Loading } from "./loading";
+import { ListCount, Loading } from "./loading";
 import { feedFormatLabel } from "./download-url";
 import {
   acceptOutcomeMessage,
@@ -1081,9 +1081,9 @@ export function LiveFeedsPage({
         {!feedsQuery.isPending && !feedsQuery.error && visible.length === 0 && emptyMessage}
       </div>
       <footer className="live-pager">
-        <output>
+        <ListCount pending={feedsQuery.isPending || (statusBlocked && statusesQuery.isPending) || (bundlesBlocked && bundlesQuery.isPending)}>
           Showing {fmt(visible.length)} of {fmt(feeds.length)} {feeds.length === 1 ? "feed" : "feeds"}
-        </output>
+        </ListCount>
       </footer>
     </>
   );

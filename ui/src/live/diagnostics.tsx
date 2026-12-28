@@ -33,7 +33,7 @@ import {
 } from "../../console/routes";
 import { capitalise } from "../../console/table";
 import { nextTimeRowIndex, relativeTime, timestamp } from "../../console/time";
-import { Loading } from "./loading";
+import { ListCount, Loading } from "./loading";
 
 const SEARCH_DEBOUNCE_MS = 300;
 
@@ -505,6 +505,7 @@ function DiagnosticsPagerFooter({
   sourceRef,
   gatewayExists,
   follow,
+  initialLoading,
   rowCount,
   hasNextPage,
   isFetching,
@@ -515,6 +516,7 @@ function DiagnosticsPagerFooter({
   sourceRef: DiagSourceRef;
   gatewayExists: boolean;
   follow: boolean;
+  initialLoading: boolean;
   rowCount: number;
   hasNextPage: boolean;
   isFetching: boolean;
@@ -524,7 +526,7 @@ function DiagnosticsPagerFooter({
 }>) {
   return (
     <footer className="live-pager">
-      <output>{pagerSummaryText(rowCount, hasNextPage)}</output>
+      <ListCount pending={initialLoading}>{pagerSummaryText(rowCount, hasNextPage)}</ListCount>
       {nextPageError ? (
         <div className="log-gap" role="alert">
           <Note severity={nextPageError.severity} title={nextPageError.title}>
@@ -635,6 +637,7 @@ function DiagnosticsLogTable({
         sourceRef={sourceRef}
         gatewayExists={gatewayExists}
         follow={follow}
+        initialLoading={initialLoading}
         rowCount={rows.length}
         hasNextPage={hasNextPage}
         isFetching={isFetching}

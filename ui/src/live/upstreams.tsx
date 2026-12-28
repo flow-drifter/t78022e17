@@ -67,7 +67,7 @@ import {
   type ProposedGroupRequirements,
   type ProxyReachRequirement,
 } from "./dns-groups";
-import { Loading } from "./loading";
+import { ListCount, Loading } from "./loading";
 import { NestedCreateDialog } from "./nested-create";
 import {
   asRecord,
@@ -1567,7 +1567,7 @@ export function LiveUpstreamsPage({
         )}
       </div>
       <footer className="live-pager">
-        <output>{liveListCount(visible.length, upstreams.length, "upstream", "upstreams")}</output>
+        <ListCount pending={upstreamsQuery.isPending}>{liveListCount(visible.length, upstreams.length, "upstream", "upstreams")}</ListCount>
       </footer>
       <NewUpstreamDialog
         open={creating}
@@ -3351,7 +3351,7 @@ export function LiveUpstreamGroupsPage({
         )}
       </div>
       <footer className="live-pager">
-        <output>{liveListCount(visible.length, groups.length, "group", "groups")}</output>
+        <ListCount pending={groupsQuery.isPending}>{liveListCount(visible.length, groups.length, "group", "groups")}</ListCount>
       </footer>
       <NewUpstreamGroupDialog
         open={creating}

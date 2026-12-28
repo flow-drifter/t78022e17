@@ -24,7 +24,7 @@ import {
 } from "../../console/primitives";
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { timestamp } from "../../console/time";
-import { Loading } from "./loading";
+import { ListCount, Loading } from "./loading";
 import { useLiveSession } from "./provider";
 import {
   EntityConflictBanner,
@@ -245,7 +245,7 @@ export function LiveTrustStoresPage({
         )}
       </div>
       <footer className="live-pager">
-        <output>{liveCountText(stores.length, total, "trust store", "trust stores")}</output>
+        <ListCount pending={storesQuery.isPending}>{liveCountText(stores.length, total, "trust store", "trust stores")}</ListCount>
       </footer>
     </>
   );
