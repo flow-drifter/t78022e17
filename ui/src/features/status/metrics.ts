@@ -26,6 +26,8 @@ export interface ResourceSample {
   end: number;
   cpu: ResourceReading;
   memory: ResourceReading;
+  hostMemTotalBytes: number | null;
+  hostMemAvailableBytes: number | null;
   disk?: ResourceReading;
 }
 
@@ -41,16 +43,12 @@ export interface CoreResourceSummary {
   diskUsedBytes: number | null;
 }
 
-export interface EdgeDnsPoint {
-  time: number;
-  end: number;
+export interface EdgeDnsPoint extends ResourceSample {
   hits: number | null;
   misses: number | null;
   hitRate: number | null;
   noLookups: boolean;
   latencyMs: number | null;
-  cpu: ResourceReading;
-  memory: ResourceReading;
 }
 
 export interface EdgePerformanceSummary {
@@ -545,6 +543,8 @@ export function buildCoreResources(
       time,
       end,
       cpu: resourceUsage("core", hostCpuPercent(busy), normalizeProcessCpuPercent(cpuMs, end - time, cores)),
+      hostMemTotalBytes: memTotal,
+      hostMemAvailableBytes: memAvail,
       memory: resourceUsage(
         "core",
         hostUsedMemoryMib(memTotal, memAvail),
@@ -592,6 +592,8 @@ function emptyEdgeDnsPoint(time: number, end: number): EdgeDnsPoint {
     latencyMs: null,
     cpu: { total: null, parts: [] },
     memory: { total: null, parts: [] },
+    hostMemTotalBytes: null,
+    hostMemAvailableBytes: null,
   };
 }
 
@@ -656,6 +658,8 @@ export function buildEdgePerformance(
       noLookups,
       latencyMs,
       cpu: resourceUsage("edge", hostCpuPercent(busy), edgeCpu, helperCpu),
+      hostMemTotalBytes: memTotal,
+      hostMemAvailableBytes: memAvail,
       memory: resourceUsage(
         "edge",
         hostUsedMemoryMib(memTotal, memAvail),
