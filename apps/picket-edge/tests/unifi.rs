@@ -2003,7 +2003,9 @@ async fn a_refused_event_list_is_a_gap() {
     ] {
         f.with(|s| s.fail.insert("system-log/all".into(), status));
         let later = tokio::time::Instant::now() + Duration::from_secs(60);
-        let read = picket_edge::controller::topology::read_history(&c, "default", 1_000, 2_000, later).await;
+        let read =
+            picket_edge::controller::topology::read_history(&c, "default", 1_000, 2_000, later, &mut None)
+                .await;
         match reason {
             Some(reason) => {
                 let h = read.unwrap();
@@ -2035,11 +2037,19 @@ async fn a_slow_history_read_of_days_keeps_the_pages_it_got() {
     s.events = Some((0..2_500).map(event).collect());
     let f = Fixture::start(vec![s], Duration::ZERO).await;
     let c = client(&f.config());
+    let mut warned = None;
     for (stalled, hours, kept) in [(2, 72, Some(2_000)), (2, 12, None), (0, 72, None)] {
+        let before = warned;
         f.with(|s| s.stall_events_from = Some(stalled));
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         let since = now - hours * HOUR;
-        let read = picket_edge::controller::topology::read_history(&c, "default", since, now, deadline).await;
+        let read =
+            picket_edge::controller::topology::read_history(&c, "default", since, now, deadline, &mut warned)
+                .await;
+        assert!(
+            warned.is_some() && (before.is_none() || before == warned),
+            "logged once"
+        );
         let Some(kept) = kept else {
             assert_eq!(read.unwrap_err().code, code::TIMEOUT, "{stalled} {hours}");
             continue;

@@ -112,6 +112,8 @@ fn history_event(w: &LogEntry, kind: TopologyKind, now_ms: i64) -> Option<Topolo
 /// What a history read may cover and still be tried again as a whole when it was too slow. While it fails,
 /// each covers more, so none fails for ever.
 const LONG_READ_MS: i64 = 24 * 3_600_000;
+/// How often a list that takes too long is logged.
+const WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
 
 /// What one site's history read found.
 #[derive(Debug, Default)]
@@ -156,15 +158,28 @@ impl History {
     }
 }
 
+/// Logs that the list took too long, unless it did so within the hour (`warned`).
+fn warn_slow(pages: usize, warned: &mut Option<Instant>) {
+    if warned.is_none_or(|at| at.elapsed() >= WARN_EVERY) {
+        *warned = Some(Instant::now());
+        tracing::warn!(
+            pages,
+            "UniFi's client event list took too long to read; some wireless moves may be missing"
+        );
+    }
+}
+
 /// Reads `site`'s history from `since_ms` to `now_ms`, page by page (module docs), until `deadline`.
 /// `Err`: the read failed; nothing it read is used. When only the time ran out, a read of more than
-/// [`LONG_READ_MS`] keeps the pages that came: it might never get all of them.
+/// [`LONG_READ_MS`] keeps the pages that came: it might never get all of them. That it ran out is logged
+/// once an hour; `warned`: when it last was.
 pub async fn read_history(
     client: &ControllerClient,
     site: &str,
     since_ms: i64,
     now_ms: i64,
     deadline: Instant,
+    warned: &mut Option<Instant>,
 ) -> Result<History, ControllerError> {
     let path = picket_unifi::api::system_log_path(site);
     let mut seen = BTreeSet::new();
@@ -182,7 +197,7 @@ pub async fn read_history(
             "pageNumber":page, "pageSize":HISTORY_PAGE});
         let call = client.call(http::Method::POST, &path, Some(&body), MAX_LIST_BYTES);
         let Ok(reply) = timeout_at(deadline, call).await else {
-            tracing::info!(pages = page, "UniFi's client event list took too long to read");
+            warn_slow(page, warned);
             if page > 0 && now_ms - since_ms > LONG_READ_MS {
                 break;
             }
@@ -1096,7 +1111,9 @@ mod tests {
         };
         let client = ControllerClient::new(&cfg, KEY).unwrap();
         let later = Instant::now() + std::time::Duration::from_secs(60);
-        let h = read_history(&client, "default", 1000, 3000, later).await.unwrap();
+        let h = read_history(&client, "default", 1000, 3000, later, &mut None)
+            .await
+            .unwrap();
         assert!(h.events.iter().all(|e| e.at_ms > 2000));
         assert_eq!(h.events.len(), 5);
         assert_eq!(h.covered, Some((2001, 3000)));
