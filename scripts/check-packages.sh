@@ -36,10 +36,10 @@
 #                                minisign; not with PICKET_CONSUMER_MANIFEST, nor with a release
 #                                key or PICKET_REQUIRE_RELEASE_KEYS set. Its builds are test builds
 #                                (BUILD-INFO.tsv: release_key_kind test-run-only), never releases
-#   PICKET_PACKAGES_PGO          1: assemble and assemble-edge optimise picket-edge with a profile made
-#                                on the spot (docs/benchmarks/edge-build-settings.md): about ten
-#                                minutes more on CI's runners, and as much again for an arm64 edge built
-#                                on x86_64, which runs under QEMU. Needs the toolchain's llvm-tools, and
+#   PICKET_PACKAGES_PGO          1: assemble and assemble-edge optimise picket-edge and picket-core with
+#                                profiles made on the spot (docs/benchmarks/edge-build-settings.md and
+#                                core-build-settings.md): up to an hour more on CI's runners. An arm64
+#                                edge built on x86_64 runs under QEMU. Needs the toolchain's llvm-tools, and
 #                                qemu-user-static for the latter; not with PICKET_CONSUMER_MANIFEST. A
 #                                build with PICKET_REQUIRE_RELEASE_KEYS needs it
 #   PICKET_PACKAGES_FAST_E1      1: use the short readiness wait in package-CI binaries for E1
@@ -211,7 +211,7 @@ assemble() {
 	check_safe_out_dir
 	pair=${PICKET_PACKAGES_PAIR:-}
 	[ "${PICKET_PACKAGES_PGO:-}" != 1 ] || [ -z "${PICKET_CONSUMER_MANIFEST:-}" ] ||
-		die "PICKET_PACKAGES_PGO builds this workspace's edge: unset PICKET_CONSUMER_MANIFEST"
+		die "PICKET_PACKAGES_PGO builds this workspace's edge and Core: unset PICKET_CONSUMER_MANIFEST"
 	if [ "$pair" = 1 ]; then
 		[ -z "${PICKET_CONSUMER_MANIFEST:-}" ] || die "PICKET_PACKAGES_PAIR builds this workspace's core and edge: unset PICKET_CONSUMER_MANIFEST"
 		# Its binaries trust only a key made for the run, whose secret half is then destroyed:
@@ -222,7 +222,7 @@ assemble() {
 		command -v minisign >/dev/null || die "PICKET_PACKAGES_PAIR needs minisign (apt-get install minisign)"
 	fi
 	if release_build && [ -z "${PICKET_CONSUMER_MANIFEST:-}" ] && [ "${PICKET_PACKAGES_PGO:-}" != 1 ]; then
-		die "a release needs the edge optimised with a profile: set PICKET_PACKAGES_PGO=1"
+		die "a release needs the edge and Core optimised with profiles: set PICKET_PACKAGES_PGO=1"
 	fi
 	rm -rf "$out"
 	mkdir -p "$out/deb" "$out/edge" "$out/edge-dbgsym" "$out/unifi-guard" "$out/unifi-guard-dbgsym" "$out/extension" "$out/ui"
@@ -266,6 +266,10 @@ assemble() {
 			check "edge updater built (release)" cargo_release_build -p picket-edge-update
 		fi
 	fi
+	if [ "${PICKET_PACKAGES_PGO:-}" = 1 ]; then
+		if [ "$pair" = 1 ]; then set -- --features picket-api/package-ci; else set --; fi
+		check "core built again with a profile" build_core_pgo "$@"
+	fi
 	if [ "$pair" = 1 ]; then edge_arches="x86_64 aarch64"; else edge_arches=$arch; fi
 	# shellcheck disable=SC2086 # the list of architectures
 	check "Suricata built for the gateway's reader of names" build_suricata $edge_arches
@@ -306,6 +310,7 @@ assemble() {
 		else
 			printf 'release_key_kind\t%s\n' "$(release_key_kind)"
 		fi
+		printf 'core_pgo\t%s\n' "$([ "${PICKET_PACKAGES_PGO:-}" = 1 ] && echo yes || echo no)"
 		for a in $edge_arches; do
 			printf 'edge_pgo_%s\t%s\n' "$a" "$(edge_pgo "$a" && echo yes || echo no)"
 		done
@@ -347,6 +352,7 @@ release_key_kind() {
 release_build() {
 	case "$(printf '%s' "${PICKET_REQUIRE_RELEASE_KEYS:-}" | tr -d ' \t\n' | tr '[:upper:]' '[:lower:]')" in
 	'' | 0 | false) return 1 ;;
+	*) return 0 ;;
 	esac
 }
 
@@ -378,16 +384,31 @@ build_test_edge() { # further cargo arguments
 # Whether the edge for <arch> is optimised with a profile. Gateways are arm64, so that edge always is, on
 # either machine; an x86_64 edge built on arm64 isn't.
 edge_pgo() { # arch
-	[ "${PICKET_PACKAGES_PGO:-}" = 1 ] && { [ "$1" = "$host_arch" ] || [ "$1" = aarch64 ]; }
+	pgo_arch=$1
+	[ "${PICKET_PACKAGES_PGO:-}" = 1 ] && { [ "$pgo_arch" = "$host_arch" ] || [ "$pgo_arch" = aarch64 ]; }
 }
 
-# The same, optimised with a profile: built with counters, run under tools/workload's load, then
-# built again with what the counters recorded. The profile is made afresh each time: functions are
-# matched by symbol name, and those change with any dependency's version or build setting. That is
-# why the final build has the `testkit` feature too: only picket-test-edge runs its code. They also
-# depend on the machine that builds, so an edge for the other architecture needs a profile from here,
-# made under QEMU.
-build_edge_pgo() ( # further cargo arguments
+# The edge optimised with a profile. Its `testkit` feature stays on in the final build, as a profile fits
+# only the same features: only picket-test-edge runs its code.
+build_edge_pgo() { # further cargo arguments
+	build_pgo picket-edge "picket-edge picket-test-edge" train_edge --features testkit "$@"
+}
+
+# Core optimised with a profile. Core and the test edge must be built already: the edge is trained beside
+# Core, and Core beside the edge.
+build_core_pgo() { # further cargo arguments
+	build_pgo picket-core picket-core train_core "$@"
+}
+
+# Builds a package's programs with counters, runs the training, and builds them again with what the counters
+# recorded, into $tdir. The profile is made afresh each time: functions are matched by symbol name, and those
+# change with any dependency's version or build setting. They also depend on the machine that builds, so an
+# edge for the other architecture needs a profile from here, made under QEMU.
+build_pgo() ( # package, its programs, training, further cargo arguments
+	package=$1
+	programs=$2
+	training=$3
+	shift 3
 	triple=$arch-unknown-linux-gnu
 	llvm=$(rustc --print sysroot)/lib/rustlib/$host_arch-unknown-linux-gnu/bin
 	[ -x "$llvm/llvm-profdata" ] || {
@@ -400,7 +421,43 @@ build_edge_pgo() ( # further cargo arguments
 	mkdir "$pgo/raw" || return 1
 	pgo_bin=$pgo/$triple/release
 	(cd "$root/tools/workload" && CARGO_TARGET_DIR=$pgo/workload cargo build --release --locked) || return 1
-	pgo_cargo "$pgo" -Cprofile-generate "$@" || return 1
+	pgo_cargo -Cprofile-generate "$@" || return 1
+	export LLVM_PROFILE_FILE="$pgo/raw/%p.profraw"
+	"$training" >&2 || return 1
+	unset LLVM_PROFILE_FILE
+	"$llvm/llvm-profdata" merge -o "$pgo/profdata" "$pgo"/raw/*.profraw || return 1
+	pgo_cargo "-Cprofile-use=$pgo/profdata" "$@" || return 1
+	"$llvm/llvm-profdata" show --all-functions "$pgo/profdata" > "$pgo/profile.txt" || return 1
+	"$llvm/llvm-nm" "$pgo_bin/$package" > "$pgo/symbols.txt" || return 1
+	profile_matches "$pgo/profile.txt" "$pgo/symbols.txt" "$(echo "$package" | tr - _)" || return 1
+	for program in $programs; do mv "$pgo_bin/$program" "$tdir/" || return 1; done
+)
+
+# With --target, cargo gives RUSTFLAGS to the package's own crates and not to build scripts.
+pgo_cargo() { # rustc flag, further cargo arguments
+	pgo_flag=$1
+	shift
+	CARGO_TARGET_DIR=$pgo RUSTFLAGS="${RUSTFLAGS:-} $pgo_flag" \
+		cargo_release_build --target "$triple" -p "$package" "$@"
+}
+
+train() { # core, test edge, load, further arguments of picket-workload
+	train_core_bin=$1
+	train_edge_bin=$2
+	train_load=$3
+	shift 3
+	"$pgo/workload/release/picket-workload" run --core-bin "$train_core_bin" --edge-bin "$train_edge_bin" \
+		--profile "$train_load" --repeat 1 --label train --out "$pgo/train-$train_load" "$@" || return 1
+	# The harness goes on without the encrypted DNS, or after it had to kill core, whose profile is lost then.
+	python3 -I - "$pgo/train-$train_load/run-1.json" <<-'EOF'
+		import json, sys
+		errors = json.load(open(sys.argv[1])).get("errors", [])
+		lost = [e for e in errors if e.startswith(("tls:", "restart:", "shutdown:"))]
+		sys.exit("the training wasn't complete: " + "; ".join(lost) if lost else 0)
+	EOF
+}
+
+train_edge() {
 	trained=$pgo_bin/picket-test-edge
 	if [ "$arch" != "$host_arch" ]; then
 		trained=$pgo/picket-test-edge
@@ -408,41 +465,83 @@ build_edge_pgo() ( # further cargo arguments
 			"$arch" "$arch" "$pgo_bin/picket-test-edge" > "$trained" && chmod +x "$trained" || return 1
 	fi
 	for load in standard tls; do
-		LLVM_PROFILE_FILE=$pgo/raw/edge-%p.profraw "$pgo/workload/release/picket-workload" run \
-			--core-bin "$CARGO_TARGET_DIR/release/picket-core" --edge-bin "$trained" --profile "$load" --repeat 1 \
-			--label train --out "$pgo/train-$load" >&2 || return 1
+		train "$CARGO_TARGET_DIR/release/picket-core" "$trained" "$load" || return 1
 	done
-	"$llvm/llvm-profdata" merge -o "$pgo/edge.profdata" "$pgo"/raw/*.profraw || return 1
-	pgo_cargo "$pgo" "-Cprofile-use=$pgo/edge.profdata" "$@" || return 1
-	"$llvm/llvm-profdata" show --all-functions "$pgo/edge.profdata" > "$pgo/profile.txt" || return 1
-	"$llvm/llvm-nm" "$pgo_bin/picket-edge" > "$pgo/symbols.txt" || return 1
-	profile_matches "$pgo/profile.txt" "$pgo/symbols.txt" || return 1
-	mv "$pgo_bin/picket-edge" "$pgo_bin/picket-test-edge" "$tdir/"
-)
-
-# With --target, cargo gives RUSTFLAGS to the edge's own crates and not to build scripts.
-pgo_cargo() { # target directory, rustc flag, further cargo arguments
-	pgo_target=$1
-	pgo_flag=$2
-	shift 2
-	CARGO_TARGET_DIR=$pgo_target RUSTFLAGS="${RUSTFLAGS:-} $pgo_flag" \
-		cargo_release_build --target "$arch-unknown-linux-gnu" -p picket-edge --features testkit "$@"
 }
 
+train_core() {
+	train "$pgo_bin/picket-core" "$tdir/picket-test-edge" tls || return 1
+	train "$pgo_bin/picket-core" "$tdir/picket-test-edge" standard --keep-work || return 1
+	# What the load doesn't do: lists of every format, the console's pages and a backup.
+	trained_data=$pgo/train-standard/work/run-1/core
+	mkdir "$pgo/lists" && (cd "$pgo/lists" && "$root/scripts/training-lists.py") || return 1
+	for list in "$pgo"/lists/*; do
+		"$pgo_bin/picket-core" check-feed --format "${list##*/}" "$list" > /dev/null || return 1
+	done
+	ask_console "$pgo_bin/picket-core" "$trained_data" || return 1
+	"$pgo_bin/picket-core" backup --data-dir "$trained_data" --output "$pgo/backup.tar.zst"
+}
+
+# Runs core on a data directory and asks what the console's pages ask, 40 times.
+ask_console() ( # core, data directory
+	core=$1
+	data=$2
+	log=$pgo/console.log
+	# Whatever the caller sets, the line with the port has to be in the log.
+	NO_COLOR=1 PICKET_CORE_LOG=info "$core" run --any-port --data-dir "$data" > "$log" 2>&1 &
+	core_pid=$!
+	trap 'kill "$core_pid" 2>/dev/null || :' EXIT
+	port=""
+	tries=0
+	while [ -z "$port" ]; do
+		if [ "$tries" -ge 300 ] || ! kill -0 "$core_pid" 2>/dev/null; then
+			say "core didn't start:"
+			cat "$log"
+			return 1
+		fi
+		tries=$((tries + 1))
+		sleep 0.2
+		port=$(sed -n 's/.*picket-core started .*[^a-z]admin: [^ ]*:\([0-9][0-9]*\),.*/\1/p' "$log")
+	done
+	api=https://127.0.0.1:$port/api/ui/v1
+	export PICKET_CORE_TLS="$data/lanca"
+	sed -n '1s/^\([^ ]*\).*/{"user": "admin", "password": "\1"}/p' "$data/initial-password" |
+		"$root/scripts/core-curl.sh" -sSf --max-time 20 -c "$pgo/cookies" -H 'X-Picket-UI: 1' \
+			-H 'Content-Type: application/json' --data-binary @- -o /dev/null "$api/session" || return 1
+	set --
+	for page in alerts bundle-status 'devices?limit=50' 'diagnostics/core?limit=100' edges feed-status feeds \
+		'logs?limit=100' 'logs?limit=100&decision=block' 'logs?limit=100&qname=ads&match=substring' logs/totals \
+		'query-summary?window=24h&profile=default' 'top?window=24h&kind=blocked' openapi.json settings; do
+		set -- "$@" -o /dev/null "$api/$page"
+	done
+	round=0
+	while [ "$round" -lt 40 ]; do
+		"$root/scripts/core-curl.sh" -sSf --fail-early --max-time 60 -b "$pgo/cookies" "$@" || return 1
+		round=$((round + 1))
+	done
+	# It writes the profile at a normal end.
+	trap - EXIT
+	if ! kill "$core_pid" || ! wait "$core_pid"; then
+		say "core didn't end normally: its profile may be missing"
+		return 1
+	fi
+)
+
 # The profile was recorded under load (the busiest function ran over a million times) and is of this
-# build: picket-edge's symbols carry a hash of its version, dependencies and settings. The profile
+# build: a package's symbols carry a hash of its version, dependencies and settings. The profile
 # has the library's functions, not those of the binary's own crate, which only starts it.
-profile_matches() { # llvm-profdata show --all-functions, nm
+profile_matches() { # llvm-profdata show --all-functions, nm, crate
 	profile=$1
 	symbols=$2
+	crate=$3
 	runs=$(sed -n 's/^Maximum function count: //p' "$profile")
 	[ "${runs:-0}" -gt 1000000 ] || {
 		say "the profile has no load in it (maximum function count: ${runs:-none})"
 		return 1
 	}
-	crates=$(grep -oE 'Cs[0-9A-Za-z]*_11picket_edge' "$symbols" | sed 's/.*Cs/Cs/' | sort -u)
+	crates=$(grep -oE "Cs[0-9A-Za-z]*_${#crate}$crate" "$symbols" | sed 's/.*Cs/Cs/' | sort -u)
 	[ -n "$crates" ] || {
-		say "no picket_edge symbols in the edge binary"
+		say "no $crate symbols in the program"
 		return 1
 	}
 	for c in $crates; do
@@ -2569,8 +2668,9 @@ assemble_edge() {
 	# the edge binaries or picket-edge's `envelope`/unicode features into picket-edge-helper. Core
 	# (with embedded UI) and its .deb are for the DNS and reboot checks.
 	check "picket-core built ($arch, release, UI embedded)" cargo_release_build -p picket-core
-	check "core .deb built ($arch)" cargo deb -p picket-core --no-build --locked -o "$out/deb/"
 	check "edge and test edge built ($arch, release)" build_edge
+	[ "${PICKET_PACKAGES_PGO:-}" != 1 ] || check "core built again with a profile" build_core_pgo
+	check "core .deb built ($arch)" cargo deb -p picket-core --no-build --locked -o "$out/deb/"
 	check "edge helper built ($arch, release)" cargo_release_build -p picket-edge-helper
 	check "edge updater built ($arch, release)" cargo_release_build -p picket-edge-update --features picket-edge-update/package-ci
 	check "edge binaries ($arch): ELF, glibc <= 2.41, NEEDED allowlist" check_edge_elf "$tdir" "$arch"
@@ -2601,6 +2701,7 @@ assemble_edge() {
 		printf 'arch\t%s\n' "$arch"
 		printf 'release_key_kind\ttest-run-only\n'
 		printf 'release_key\t%s\n' "$PICKET_RELEASE_PUB"
+		printf 'core_pgo\t%s\n' "$([ "${PICKET_PACKAGES_PGO:-}" = 1 ] && echo yes || echo no)"
 		for a in $edge_arches; do
 			printf 'edge_pgo_%s\t%s\n' "$a" "$(edge_pgo "$a" && echo yes || echo no)"
 		done

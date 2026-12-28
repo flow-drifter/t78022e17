@@ -77,8 +77,8 @@ env:
   # A silent request, tried three times (scripts/npm-ci.sh stops a slow one). The default is 5 minutes.
   npm_config_fetch_timeout: '60000'
   PICKET_PACKAGES_OUT: ${{ github.workspace }}/target/packages
-  # Runs by hand and the weekly run optimise picket-edge with a profile (#476), which takes each
-  # build job about ten minutes more; a push to main doesn't wait for it.
+  # Runs by hand and the weekly run optimise picket-edge and picket-core with profiles (#476, #2712),
+  # which takes each build job up to an hour more; a push to main doesn't wait for it.
   PICKET_PACKAGES_PGO: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && '1' || '0' }}
 jobs:
   assemble:
@@ -369,7 +369,7 @@ jobs:
     # core-reboot in a Debian 13 (trixie) arm64 systemd-nspawn container on the host's kernel.
     # Runs in parallel with the x86_64 assemble pipeline.
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
