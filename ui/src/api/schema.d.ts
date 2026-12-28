@@ -7439,6 +7439,10 @@ export type NetworkView = {
      */
     subnets?: Array<string>;
     vlan?: number | null;
+    /**
+     * Which VPN it is, if it is one whose DNS Picket redirects.
+     */
+    vpn?: Vpn | null;
 };
 
 /**
@@ -12291,6 +12295,11 @@ export type View = {
      */
     stored: unknown;
 };
+
+/**
+ * The gateway's own WireGuard server: its peers are on an interface with the gateway's address.
+ */
+export type Vpn = 'wireguard_server';
 
 /**
  * What waits for a person without being an alert.
@@ -23341,6 +23350,7 @@ export interface components {
     VersionView: VersionView;
     VersionViewPage: VersionViewPage;
     View: View;
+    Vpn: Vpn;
     Waiting: Waiting;
     WaitingReason: WaitingReason;
     WatchedCondition: WatchedCondition;

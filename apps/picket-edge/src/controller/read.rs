@@ -39,7 +39,7 @@ use picket_api::time::Timestamp;
 use picket_api::unifi::{
     Adoption, Capabilities, ClientInfo, ControllerConfig, ControllerError, DeviceInfo, Group, Inventory,
     MAX_ADDRESSES, MAX_GROUP_MEMBERS, MAX_SITE_CLIENTS, MAX_SITE_DEVICES, MAX_SITE_GROUPS, MAX_SITE_NETWORKS,
-    MAX_SUBNETS, MAX_TEXT, MULTI_SITE, Network, SiteInventory, Uplink, is_mac, is_object_id,
+    MAX_SUBNETS, MAX_TEXT, MULTI_SITE, Network, SiteInventory, Uplink, Vpn, is_mac, is_object_id,
 };
 
 use picket_unifi::api::{
@@ -187,6 +187,10 @@ fn site_networks(l: &SiteLists, ids: &Ids) -> Result<Vec<Network>, ControllerErr
             id: object_id("network", &ids.kept(&n.id))?,
             name: clean(&n.name),
             purpose: clean(&n.purpose),
+            vpn: match (n.purpose.as_str(), n.vpn_type.as_deref()) {
+                ("remote-user-vpn", Some("wireguard-server")) => Some(Vpn::WireguardServer),
+                _ => None,
+            },
             vlan: n.vlan.filter(|_| n.vlan_enabled != Some(false)),
             subnets,
             ipv6_pd: n.ipv6_interface_type.as_deref() == Some("pd"),

@@ -123,7 +123,7 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
         nat: [],
         editable: true,
         off_only: true,
-        reason: "a routed (VPN) network has no local ingress to redirect or filter: its policy can only be turned off",
+        reason: "Picket can't limit the destinations of a VPN network: its policy can only be turned off",
       },
       {
         edge: "e1",
@@ -224,8 +224,20 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
             id: "vpn-1",
             name: "WireGuard VPN",
             purpose: "remote-user-vpn",
+            vpn: "wireguard_server",
             enabled: true,
             subnets: ["10.99.0.0/24"],
+            ipv6_pd: false,
+            bindings: [],
+          },
+          {
+            edge: "e1",
+            generation: "g1",
+            id: "vpn-2",
+            name: "OpenVPN",
+            purpose: "remote-user-vpn",
+            enabled: true,
+            subnets: ["10.98.0.0/24"],
             ipv6_pd: false,
             bindings: [],
           },
@@ -292,9 +304,13 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
     expect(screen.getByRole("combobox", { name: "Destination firewall" })).toBeDisabled();
     v2.unmount();
 
-    // 3. Routed VPN network explains routed limitation and allows turning off-only policy off.
+    // 3. A VPN network says what it can't have, and allows turning off-only policy off.
+    const other = renderLive("/networks/e1%3Avpn-2/settings");
+    expect(await screen.findByText(/doesn't redirect the DNS of this kind of VPN/)).toBeInTheDocument();
+    other.unmount();
     const v3 = renderLive("/networks/e1%3Avpn-1/settings");
-    expect(await screen.findByText("Routed (VPN) network")).toBeInTheDocument();
+    expect(await screen.findByText(/The default profile applies to the whole VPN network/)).toBeInTheDocument();
+    expect(screen.getByText(/UniFi can delete this VPN only once/)).toBeInTheDocument();
     expect(screen.getByText("Policy can only be turned off")).toBeInTheDocument();
     expect(screen.getByRole("combobox", { name: "Destination firewall" })).toBeDisabled();
     policyReadFailed = true;

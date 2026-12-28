@@ -33,10 +33,9 @@ Picket enforces a fail-closed DNS posture on UniFi gateways using two complement
    queries reach it. IPv6 port 53 is rejected on these networks instead, see
    [IPv6 DNS](#ipv6-dns).
 
-Unassigned networks and routed VPN/Teleport networks have no port-53 DNAT redirect, so the
-zone-wide firewall policies intentionally fail closed on them: unassigned networks cannot fall back
-to UniFi's `dnsmasq` or external resolvers, and VPN/Teleport clients are blocked from direct DNS
-as a safeguard until dedicated VPN DNS redirection is implemented. Because all managed policies set
+Networks without a profile, and VPNs of a kind Picket doesn't redirect ([VPN networks](#vpn-networks)),
+have no port-53 DNAT redirect, so the zone-wide firewall policies intentionally fail closed on them:
+their devices cannot fall back to UniFi's `dnsmasq` or external resolvers. Because all managed policies set
 `loggingEnabled: true`, blocked attempts are recorded in UniFi Flows (client IP and port, not the
 queried domain name).
 
@@ -62,9 +61,7 @@ destination: UniFi's `Block All` does, and Enforce lets through what a lookup op
 ([Guest networks](#guest-networks)).
 
 An edge sets at most 64 network policies and redirects at most 64 networks; each redirected network
-is one NAT intent in that edge's own manifest. A routed (VPN) network is never redirected over
-DNAT; its zone (`Vpn`) is still covered by the managed DNS/DoT/DoH block policies until VPN DNS
-redirection is built.
+is one NAT intent in that edge's own manifest.
 
 ### IPv6 DNS
 
@@ -245,7 +242,7 @@ Networks, including those whose settings did not change.
 The edge resolves a network to the one interface that holds its gateway address in a fresh
 interface read. A network with no such interface, with addresses on several interfaces, or
 sharing an interface with another configured network gets nothing applied. Its status says why.
-A routed (VPN) network has no local ingress to redirect.
+A WireGuard server's network is found the same way, on `wgsrv<n>`.
 
 The edge looks networks up as a config goes live, and again when its interfaces or its UniFi
 assignment change. While it can't read its interfaces, each network stays on the interface last
@@ -276,6 +273,45 @@ IPv6 NAT table, to show that no rule there sends port 53 past it. Filter scopes
 (inclusive) after a failed refresh while reporting the address failure as pending; once the cache
 exceeds 180 seconds, filter scopes also become unverified. A failed filter table read always
 leaves the family unverified. A missing helper makes every family unavailable.
+
+### VPN networks
+
+**A WireGuard server on the gateway** (UniFi's *VPN Server*) is redirected like a LAN once its network
+has a DNS profile. That profile is for the whole VPN network. As on a LAN, a device can name one of the network's
+additional profiles over DoH or DoT.
+
+- **Without a profile Picket gives its devices no DNS.** Port 53 stays blocked, to the gateway and to the internet,
+  as on any network without one. A DNS server in one of your LANs stays reachable if UniFi lets the VPN go there.
+- **There are no settings per device.** VPN devices have no MAC address, and UniFi lists them in no group.
+  The query log shows the address in the tunnel.
+- **No temporary allows.** They need a verified MAC address.
+- **No destination access.** Monitor and Enforce aren't available.
+- **Limits go by address.** Each address in the tunnel counts as one device. A whole site behind one address
+  shares the places of one: 64 questions that wait for an answer at a time (`limits.client_inflight`), and in a flood it
+  gives way first.
+- **Only the VPN's own devices get its profile.** A query has to come in on the VPN's interface from an address
+  of the VPN. From any other network such an address is refused, and so is a LAN's address from the VPN.
+- The redirect opens the edge's DNS port to the VPN, and nothing else.
+
+Networks behind a peer (its *allowed IPs*) are refused as `unknown_network`: UniFi doesn't list them with the network.
+
+*Disabling* the VPN in UniFi removes its interface. The redirect rule stays in UniFi and works again once the VPN is
+enabled. UniFi **doesn't delete** a VPN network while a NAT rule names it, and Picket's redirect does. Take the profile
+away first (*Unmanaged*), wait until the page shows no redirect, then delete the VPN.
+
+**Not redirected**, so port 53 stays blocked on them, with a profile too: OpenVPN, L2TP, Teleport, IPsec, and the
+gateway as a **WireGuard client**. UniFi treats the client as an internet connection. Devices on this side of it are
+ordinary LAN devices and filtered as usual. To serve the devices on the *remote* side, Picket would need all of this:
+
+1. **The zone:** the network is in `External`, and UniFi refuses to move it. Everything that comes in from the tunnel
+   is dropped, DNS too.
+2. **A firewall policy** that allows the DNS port from `External` to `Gateway`. The real internet connections share that
+   chain, so the policy alone doesn't tie the remote addresses to the tunnel.
+3. **The redirect** on `wgclt<n>`. This part works as for other networks.
+4. **The remote addresses.** They aren't in the network, only in a static route the administrator makes.
+5. **A switch, off by default:** most people use this for a VPN provider, to which nothing should be opened.
+
+Make this gateway the WireGuard *server* instead.
 
 ### Guest networks
 

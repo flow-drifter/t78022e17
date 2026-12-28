@@ -1397,6 +1397,46 @@ mod tests {
         assert_eq!(sel(&b, s, None), Err(Refusal::UnknownNetwork));
     }
 
+    /// Whichever of a VPN's and a LAN's profile is the stricter: a device of one that sends with an address
+    /// of the other gets neither's. In a datagram the link tells; a stream's answer goes to the address's own
+    /// link, so only a device there completes the handshake, over plain TCP, DoT and DoH alike.
+    #[test]
+    fn neither_a_lan_nor_a_vpn_device_gets_the_others_profile() {
+        let (peer, lan) = ("192.168.30.5", "192.168.1.50");
+        let nb = Neighbours::new();
+        nb.apply_on(&[(
+            Change::Upsert {
+                ip: ip(lan),
+                mac: mac(50),
+            },
+            LAN,
+        )]);
+        let (nb, t) = (nb.snapshot(), table());
+        for (of_vpn, of_lan) in [("strict", "loose"), ("loose", "strict")] {
+            let mut a = assignment();
+            a.networks[0].profile = Some(of_lan.into());
+            a.networks[2].profile = Some(of_vpn.into());
+            // UDP, with and without a neighbour entry for the forged address.
+            for m in [None, Some(mac(50)), Some(mac(1))] {
+                for (link, forged) in [(LAN, peer), (WAN, peer), (VPN, lan)] {
+                    let got = sel(&a, on(link, forged, m), None);
+                    assert_eq!(got, Err(Refusal::UnknownNetwork), "{forged} on {link}");
+                }
+            }
+            let got = |s: Source, named| sel(&a, s, named).map(|(p, _)| p);
+            assert_eq!(got(on(VPN, peer, None), None), Ok(of_vpn));
+            assert_eq!(got(on(LAN, lan, Some(mac(50))), None), Ok(of_lan));
+            // Streams.
+            for (addr, link, own, other) in [(peer, VPN, of_vpn, of_lan), (lan, LAN, of_lan, of_vpn)] {
+                let s = identify(ip(addr), None, &nb, &t, false);
+                assert_eq!(s.link, Some(link));
+                assert_eq!(got(s, None), Ok(own));
+                assert_eq!(got(s, Some(own)), Ok(own));
+                assert_eq!(got(s, Some(other)), Err(Refusal::NamedNotPermitted));
+            }
+        }
+    }
+
     /// A routed network is behind a route only while its gateway is on no local link: one on two
     /// links places nobody.
     #[test]

@@ -239,6 +239,9 @@ pub struct WNetwork {
     pub external_id: Option<String>,
     pub name: String,
     pub purpose: String,
+    /// Which VPN a network of a VPN purpose is (`wireguard-server`).
+    #[serde(deserialize_with = "loose_text")]
+    pub vpn_type: Option<String>,
     #[serde(deserialize_with = "loose_u16")]
     pub vlan: Option<u16>,
     pub vlan_enabled: Option<bool>,

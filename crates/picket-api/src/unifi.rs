@@ -364,6 +364,14 @@ pub struct SiteInventory {
     pub tags: Vec<Group>,
 }
 
+/// A VPN whose DNS Picket redirects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Vpn {
+    /// The gateway's own WireGuard server: its peers are on an interface with the gateway's address.
+    WireguardServer,
+}
+
 /// A network (VLAN) of the site.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -372,6 +380,9 @@ pub struct Network {
     pub name: String,
     /// `corporate`, `guest`, `vlan-only`, `remote-user-vpn`, `site-vpn`, `wan`, …
     pub purpose: String,
+    /// Which VPN it is, if it is one whose DNS Picket redirects.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vpn: Option<Vpn>,
     pub vlan: Option<u16>,
     /// The network's gateway address with its prefix (`192.168.1.1/24`), IPv4 then IPv6.
     pub subnets: Vec<String>,

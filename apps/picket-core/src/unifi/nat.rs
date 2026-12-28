@@ -2,7 +2,8 @@
 //! its own controller, every NAT rule Picket created, and what edges report back.
 //!
 //! - **Redirected networks** ([`applied`]): those with a DNS profile in force, unless the network is
-//!   routed. The edge gets them with the policies in force, in its config.
+//!   a VPN of a kind Picket doesn't redirect ([`picket_api::unifi::Vpn`]). The edge gets them with the
+//!   policies in force, in its config. A VPN network has no destination policy.
 //! - **Confirmation** ([`suspended`]): a network policy applies only as an operator confirmed
 //!   it through `PUT unifi/network-policies`, under the edge's controller generation in force
 //!   (`unifi_network_approvals`). A new controller generation, or a change of the policy saved
@@ -260,14 +261,14 @@ fn active(inputs: &Inputs, model: &Model, b: &super::Binding) -> bool {
     binding_state(b, snapshot, model, &inputs.bindings, inputs.generation(&b.edge)) == BindingState::Active
 }
 
-/// Whether `b`'s network is redirected: the binding applies, and the network has a local ingress.
+/// Whether `b`'s network is redirected: the binding applies, and the network isn't a VPN of another kind.
 fn redirects(inputs: &Inputs, model: &Model, b: &super::Binding) -> bool {
     active(inputs, model, b)
         && inputs.snapshots.get(&b.edge).is_some_and(|s| {
             s.inventory
                 .networks
                 .iter()
-                .any(|n| n.id == b.object && !routed(&n.purpose))
+                .any(|n| n.id == b.object && (n.vpn.is_some() || !routed(&n.purpose)))
         })
 }
 
@@ -278,6 +279,8 @@ pub fn applied(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Vec<AppliedNetw
         network: network.to_owned(),
         ..Default::default()
     };
+    let networks = inputs.snapshots.get(&def.id).map(|s| &s.inventory.networks);
+    let vpn = |id: &str| networks.is_some_and(|l| l.iter().any(|n| n.id == id && routed(&n.purpose)));
     let mut out: BTreeMap<&str, AppliedNetwork> = def
         .settings
         .unifi
@@ -285,8 +288,8 @@ pub fn applied(inputs: &Inputs, model: &Model, def: &EdgeDef) -> Vec<AppliedNetw
         .iter()
         .map(|p| {
             let n = match suspended(inputs, def, p) {
-                None => p.clone().into(),
-                Some(_) => off(&p.network),
+                None if !vpn(&p.network) => p.clone().into(),
+                _ => off(&p.network),
             };
             (p.network.as_str(), n)
         })
@@ -992,7 +995,7 @@ fn fit(
         return off_only("the network is disabled in UniFi");
     }
     if super::routed(&n.purpose) {
-        return off_only("a routed (VPN) network has no local ingress to redirect or filter");
+        return off_only("Picket can't limit the destinations of a VPN network");
     }
     let no_nat = reports.capabilities.get(edge).is_some_and(|k| !k.nat);
     Fit {
@@ -1148,9 +1151,7 @@ pub fn rows(inputs: &Inputs, model: &Model, reports: &Reports, edge: Option<&str
                 generation: generation.clone(),
                 editable: f.editable,
                 off_only: f.off_only,
-                reason: f
-                    .reason
-                    .or_else(|| (now.redirect && full).then(|| FULL.to_owned())),
+                reason: (now.redirect && full).then(|| FULL.to_owned()).or(f.reason),
                 enforce_warning: n
                     .filter(|n| n.purpose == "guest")
                     .map(|_| GUEST_ENFORCE.to_owned()),
@@ -1212,7 +1213,7 @@ mod tests {
     use super::*;
     use crate::config::model::ProfileDef;
     use picket_api::edge_config::FwMode;
-    use picket_api::unifi::{Network, SiteInventory};
+    use picket_api::unifi::{Network, SiteInventory, Vpn};
     use picket_api::unifi_nat::{DestinationState, DnsState, FamilyStatus};
     use std::sync::Arc;
 
@@ -1430,15 +1431,39 @@ mod tests {
         i.bindings[0].generation = "g0".into();
         assert!(redirected(&i, &m).is_empty() && requests(&i, &m, a).0.is_empty());
         assert!(!removed(&i));
-        // A VPN network has no local ingress: one that became a VPN loses its rules.
+        // A WireGuard server's network is redirected as any other. Another VPN isn't: one that became
+        // such loses its rules.
         i.bindings[0].generation = "g1".into();
-        let snap = i.snapshots.get_mut("a").unwrap();
-        Arc::make_mut(&mut snap.inventory).networks[0].purpose = "remote-user-vpn".into();
-        assert!(redirected(&i, &m).is_empty());
-        assert!(removed(&i));
+        let vpn = |i: &mut Inputs, purpose: &str, vpn| {
+            let snap = i.snapshots.get_mut("a").unwrap();
+            let n = &mut Arc::make_mut(&mut snap.inventory).networks[0];
+            (n.purpose, n.vpn) = (purpose.into(), vpn);
+        };
+        vpn(&mut i, "remote-user-vpn", Some(Vpn::WireguardServer));
+        assert_eq!(redirected(&i, &m), ["n1"]);
+        assert!(!removed(&i));
+        for purpose in ["remote-user-vpn", "site-vpn", "vpn-client"] {
+            vpn(&mut i, purpose, None);
+            assert!(redirected(&i, &m).is_empty(), "{purpose}");
+            assert!(removed(&i), "{purpose}");
+        }
         // No profile any more.
         i.bindings.clear();
         assert!(removed(&i));
+    }
+
+    /// A network that became a VPN keeps its redirect, but no destination policy confirmed before.
+    #[test]
+    fn a_vpn_network_has_no_destination_policy() {
+        let m = model();
+        let mut i = inputs(vec![controller("a")]);
+        approve_all(&mut i, &m, "g1");
+        let n1 = |i: &Inputs| applied(i, &m, &m.edges["a"]).swap_remove(0);
+        assert_eq!(n1(&i), net("n1", true, FwMode::Enforce));
+        let snap = i.snapshots.get_mut("a").unwrap();
+        let n = &mut Arc::make_mut(&mut snap.inventory).networks[0];
+        (n.purpose, n.vpn) = ("remote-user-vpn".into(), Some(Vpn::WireguardServer));
+        assert_eq!(n1(&i), net("n1", true, FwMode::Off));
     }
 
     /// A policy applies only as confirmed under the edge's controller generation in force.

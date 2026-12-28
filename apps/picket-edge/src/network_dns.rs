@@ -130,8 +130,8 @@ pub fn ingress(cfg: &EdgeConfig, assignment: Option<&Assignment>, table: &Table)
             let n = a
                 .network(&p.network)
                 .ok_or("the network isn't in the site's last complete read")?;
-            if n.routed {
-                return Err("a routed (VPN) network has no local ingress to redirect");
+            if n.routed && p.destination != FwMode::Off {
+                return Err("Picket can't limit the destinations of a VPN network");
             }
             let mut links: BTreeMap<u32, Vec<IpAddr>> = BTreeMap::new();
             for gw in n.subnets.iter().filter_map(|s| gateway(s)) {
@@ -846,6 +846,10 @@ mod tests {
                     routed: true,
                     ..net("vpn", &["10.8.0.1/24"])
                 },
+                NetworkAssignment {
+                    routed: true,
+                    ..net("vpn-enforced", &["10.9.0.1/24"])
+                },
             ],
             ..Default::default()
         }
@@ -854,8 +858,14 @@ mod tests {
     #[test]
     fn ingress_comes_from_the_link_holding_the_gateway_address() {
         let t = table(
-            &[("192.168.10.1", 10), ("fd10::1", 10), ("192.168.20.1", 20)],
-            &[(10, "br10"), (20, "br20")],
+            &[
+                ("192.168.10.1", 10),
+                ("fd10::1", 10),
+                ("192.168.20.1", 20),
+                ("10.8.0.1", 30),
+                ("10.9.0.1", 31),
+            ],
+            &[(10, "br10"), (20, "br20"), (30, "wgsrv1"), (31, "wgsrv2")],
         );
         let c = cfg(
             vec![
@@ -863,6 +873,7 @@ mod tests {
                 pol("n20", true, FwMode::Off),
                 pol("n30", true, FwMode::Off),
                 pol("vpn", true, FwMode::Off),
+                pol("vpn-enforced", true, FwMode::Enforce),
                 pol("gone", true, FwMode::Off),
                 pol("idle", false, FwMode::Off),
             ],
@@ -875,7 +886,8 @@ mod tests {
         assert_eq!(l.gateways.len(), 2);
         assert_eq!(ing.link("n20").unwrap().interface, "br20");
         assert!(ing.link("n30").unwrap_err().contains("configured on this edge"));
-        assert!(ing.link("vpn").unwrap_err().contains("routed"));
+        assert_eq!(ing.link("vpn").unwrap().interface, "wgsrv1");
+        assert!(ing.link("vpn-enforced").unwrap_err().contains("destinations"));
         assert!(ing.link("gone").unwrap_err().contains("last complete read"));
         assert!(!ing.networks.contains_key("idle"));
         assert!(
@@ -896,7 +908,7 @@ mod tests {
         assert_eq!(
             checks,
             [RedirectCheck {
-                interfaces: vec!["br10".into(), "br20".into()],
+                interfaces: vec!["br10".into(), "br20".into(), "wgsrv1".into()],
                 port: 53
             }]
         );

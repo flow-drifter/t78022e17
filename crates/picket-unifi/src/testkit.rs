@@ -274,19 +274,23 @@ impl Site {
     /// enabled in `rest/setting`.
     pub fn enable_zone_firewall(&mut self) {
         if self.firewall_zones.is_none() {
-            // Every network starts in `Internal`, under its Integration API id.
-            let ids: Vec<Value> = self
-                .networks
-                .iter_mut()
-                .map(|n| {
-                    if n["external_id"].is_null() {
-                        n["external_id"] = format!("ext-{}", n["_id"].as_str().unwrap_or_default()).into();
-                    }
-                    n["external_id"].clone()
-                })
-                .collect();
+            // A network starts in `Internal`, a VPN in `Vpn` and the gateway's WireGuard client in `External`, each
+            // under its Integration API id.
             let mut zones = standard_firewall_zones();
-            zones[0]["networkIds"] = ids.into();
+            for n in &mut self.networks {
+                if n["external_id"].is_null() {
+                    n["external_id"] = format!("ext-{}", n["_id"].as_str().unwrap_or_default()).into();
+                }
+                let name = match n["vpn_type"].as_str() {
+                    Some("wireguard-client") => "External",
+                    Some(_) => "Vpn",
+                    None => "Internal",
+                };
+                let zone = zones.iter_mut().find(|z| z["name"] == name);
+                if let Some(ids) = zone.and_then(|z| z["networkIds"].as_array_mut()) {
+                    ids.push(n["external_id"].clone());
+                }
+            }
             self.firewall_zones = Some(zones);
         }
         if !self.settings.iter().any(|s| s["key"] == "dpi") {
@@ -646,6 +650,22 @@ impl Site {
                 merge(n, body);
                 legacy(std::slice::from_ref(n))
             }),
+            // The rules that name it are in the reply, shortened here.
+            ("DELETE", "networkconf", Some(id)) => {
+                if by_id(&mut self.networks, id).is_none() {
+                    return invalid();
+                }
+                let used = |r: &&Value| r["in_interface"] == id || r["out_interface"] == id;
+                if let Some(rule) = self.nat.iter().flatten().find(used) {
+                    let resource = json!({"_id": rule["_id"], "description": rule["description"]});
+                    let reference =
+                        json!({"reference_type": "NETWORK_IS_USED_IN_NAT_RULES", "resource": resource});
+                    let meta = json!({"rc": "error", "referred_resource_id": id, "reference_resources": [reference]});
+                    return (400, Some(json!({"meta": meta, "data": []})));
+                }
+                self.networks.retain(|n| n["_id"] != id);
+                legacy(&[])
+            }
             ("PUT", "setting", Some(key)) => {
                 let Some(s) = self.settings.iter_mut().find(|s| s["key"] == key) else {
                     return invalid();
