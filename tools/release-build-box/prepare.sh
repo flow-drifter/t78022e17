@@ -43,6 +43,8 @@ system)
 	again apt-get update -qq
 	again apt-get install -y -qq --no-install-recommends "${packages[@]}" > /var/log/box-apt.log 2>&1 || { tail -n 30 /var/log/box-apt.log; exit 1; }
 	rm /usr/sbin/policy-rc.d
+	# x86-64 programs look for their loader there; Ubuntu's arm64 image has no such link.
+	[ -e /lib64 ] || ln -s usr/lib64 /lib64
 	apt-get clean
 	id build >/dev/null 2>&1 || useradd --create-home --shell /bin/bash --uid 1000 build
 	usermod -aG docker build

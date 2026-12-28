@@ -7,9 +7,6 @@ on:
     paths: [tools/release-build-box/runner.env]
 permissions:
   contents: read
-concurrency:
-  group: release-build-box
-  cancel-in-progress: false
 jobs:
   choose:
     runs-on: ubuntu-24.04
