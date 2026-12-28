@@ -64,6 +64,12 @@ updates:
       - dependency-name: nix
         update-types:
           - version-update:semver-major
+      # smallvec 2.0 stands beside the 1.x that nine other crates need, among them hyper, idna and
+      # rusqlite, which fails cargo deny too. Lift once all of them have a release on 2.x (#2872). Update
+      # types, not versions, so security updates still come.
+      - dependency-name: smallvec
+        update-types:
+          - version-update:semver-major
   - package-ecosystem: npm
     directories:
       - /ui
