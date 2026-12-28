@@ -661,8 +661,9 @@ build_unifi_guard() {
 	[ "$stage" != assemble-edge ] || set -- --features package-ci
 	# Zig's lld omits .note.gnu.build-id unless explicitly requested; both debug-symbol checks
 	# match stripped binaries to their .debug files by GNU build ID.
+	# Without the linker that a cross-build names, which cargo-zigbuild would leave in place of zig's.
 	RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,--build-id=sha1" \
-		cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.31 -p picket-unifi-guard "$@"
+		env -u CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER cargo zigbuild --release --locked --target aarch64-unknown-linux-gnu.2.31 -p picket-unifi-guard "$@"
 }
 
 unifi_guard_target_dir() {
