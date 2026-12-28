@@ -81,7 +81,7 @@ import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectT
 import { CursorPagination, useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
-import { Loading } from "./loading";
+import { Loading, LoadingPanels } from "./loading";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
 import { allRulesText, bareNamesText, IncludedFilesNote, NothingForDnsNote } from "./feed-history";
 import { Field } from "./field";
@@ -3559,7 +3559,7 @@ export function LiveProviderInspector({
   }
 
   function renderContent() {
-    if (providersQuery.isPending) return <div className="tab-body"><Loading>Loading provider…</Loading></div>;
+    if (providersQuery.isPending) return <LoadingPanels tabs={["Overview", "Files", "Settings"]} tab={tab} setTab={setTab}>Loading provider…</LoadingPanels>;
     if (providersQuery.isError && !provider) {
       return (
         <div className="tab-body">
