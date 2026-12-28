@@ -5092,6 +5092,12 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   gap: 10px;
   flex-wrap: wrap;
 }
+.run-row {
+  column-gap: 12px;
+}
+.run-row-end [aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
 .run-row-end {
   display: inline-flex;
   align-items: center;

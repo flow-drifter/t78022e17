@@ -1,5 +1,5 @@
 import { useMemo, useState, type ReactNode } from "react";
-import { ArrowLeft, ArrowRight, Check } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, ChevronDown } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import {
   useAcceptFeedRun,
@@ -843,7 +843,7 @@ export function FeedHistoryTab({
                   const expanded = selectedRunId === row.id;
                   return (
                     <li key={row.id}>
-                      <div className="row">
+                      <div className="row run-row">
                         <span>
                           <strong>#{row.id}</strong> · {kindLabel}
                           {when ? <> · {timestamp(when)}</> : null}
@@ -854,10 +854,10 @@ export function FeedHistoryTab({
                             type="button"
                             className="text-link"
                             aria-expanded={expanded}
-                            aria-label={expanded ? `Hide details for run #${row.id}` : `Details for run #${row.id}`}
+                            aria-label={`Details for run #${row.id}`}
                             onClick={() => onSelectRun(expanded ? null : row.id)}
                           >
-                            {expanded ? "Hide details" : "Details"}
+                            Details <ChevronDown size={14} aria-hidden />
                           </button>
                         </span>
                       </div>
