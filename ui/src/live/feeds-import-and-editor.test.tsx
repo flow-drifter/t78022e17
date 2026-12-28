@@ -475,6 +475,18 @@ describe("editing one accepted rule from Feed records", () => {
     expect(core.st.content).toBe(newer);
   });
 
+  it("retains the draft but blocks saving after the feed format changes", async () => {
+    const { qc, editor } = await openRule("! header\n||target.example^\n");
+    const input = await editor.findByRole("textbox", { name: "Rule" });
+    fireEvent.change(input, { target: { value: "||draft.example^" } });
+    const save = editor.getByRole("button", { name: "Save rule" });
+    expect(save).toBeEnabled();
+    qc.setQueryData(qk.config("feeds"), [{ id: "manual-edit", name: "Manual rules", format: "plain", enabled: true }]);
+    await editor.findByText("Feed format changed");
+    expect(input).toHaveValue("||draft.example^");
+    expect(save).toBeDisabled();
+  });
+
   it("blocks blank and multi-line changes and cancels without writing", async () => {
     const { api, editor } = await openRule("! header\n||target.example^\n");
     const input = await editor.findByRole("textbox", { name: "Rule" });
