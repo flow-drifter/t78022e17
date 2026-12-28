@@ -372,6 +372,10 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     renderLive("/unifi/e1/settings");
     const nameInput = await screen.findByLabelText("Gateway name");
     const keyInput = screen.getByLabelText("Key fingerprint");
+    const help = screen.getByRole("button", { name: "Help for Key fingerprint" });
+    fireEvent.click(help);
+    expect(await screen.findByText(/picket-edge key.*rejects the old key/)).toBeInTheDocument();
+    fireEvent.click(help);
 
     // The same key without padding is no edit: it saves inline without confirmation dialog and stays as stored.
     fireEvent.change(nameInput, { target: { value: "Primary gateway" } });
