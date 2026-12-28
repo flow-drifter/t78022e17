@@ -26,7 +26,7 @@ import {
   useBackupTransferShellLifecycle,
   type BackupTransferSnapshot,
 } from "./backup-transfer";
-import { OfflineCommand } from "./offline-command";
+import { InstallationSelector, OfflineCommand } from "./offline-command";
 import { useLiveSession } from "./provider";
 
 function isUpgradeOperation(op: RecoveryOperation): boolean {
@@ -568,18 +568,7 @@ function OfflineRecoverySection({
           "install the Debian package first: it initializes the data directory."
         )}
       </p>
-      <fieldset className="segments" aria-label="Installation">
-        {(["Systemd", "Docker"] as const).map((name, i) => (
-          <button
-            key={name}
-            type="button"
-            aria-pressed={container === (i === 1)}
-            onClick={() => onSelectContainer(i === 1)}
-          >
-            {name}
-          </button>
-        ))}
-      </fieldset>
+      <InstallationSelector container={container} onSelectContainer={onSelectContainer} />
       <p>
         {container ? (
           <>

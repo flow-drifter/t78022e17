@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { ArrowLeft } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { request } from "@/api/http";
 import { qk } from "@/api/queries/keys";
@@ -20,9 +21,10 @@ import {
   validateNewPassword,
 } from "@/lib/password";
 import { offlineCommand } from "@/lib/recovery";
+import { CopyValue } from "../../console/copy";
 import { Note } from "../../console/primitives";
 import { SignedOutFrame } from "../../console/shell";
-import { OfflineCommand } from "./offline-command";
+import { InstallationSelector, OfflineCommand } from "./offline-command";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
@@ -282,7 +284,58 @@ function signInErrorMessage(err: unknown): string {
   return mapWriteError(err).message;
 }
 
+function PasswordRecovery({ onBack }: Readonly<{ onBack: () => void }>) {
+  const [container, setContainer] = useState(false);
+  const intro = useRef<HTMLParagraphElement>(null);
+  useEffect(() => {
+    intro.current?.focus();
+  }, []);
+
+  return (
+    <SignedOutFrame title="Reset password">
+      <div
+        className="password-recovery"
+        onKeyDown={(e) => {
+          if (e.key === "Escape") onBack();
+        }}
+      >
+        <p ref={intro} tabIndex={-1}>You’ll need terminal access to the Picket Core host.</p>
+        <InstallationSelector container={container} onSelectContainer={setContainer} />
+        <ol>
+          <li>Stop Picket Core on the machine where it runs.</li>
+          <li>
+            Run this command there and enter a new password when prompted.
+            {container && (
+              <p>
+                Replace <code>&lt;data-dir&gt;</code> with the full path to Core’s data folder on the host and{" "}
+                <code>&lt;version&gt;</code> with your Core image tag.
+              </p>
+            )}
+            <div className="subscription">
+              <CopyValue
+                label={container ? "Copy Docker command template" : "Copy password reset command"}
+                value={offlineCommand(container, "passwd")}
+              />
+            </div>
+          </li>
+          <li>Start Picket Core again, then sign in with the new password.</li>
+        </ol>
+        <button type="button" className="text-link" onClick={onBack}>
+          <ArrowLeft /> Back to sign in
+        </button>
+      </div>
+    </SignedOutFrame>
+  );
+}
+
 export function SignInScreen() {
+  const [recovering, setRecovering] = useState(false);
+  return recovering
+    ? <PasswordRecovery onBack={() => setRecovering(false)} />
+    : <SignInForm onRecover={() => setRecovering(true)} />;
+}
+
+function SignInForm({ onRecover }: Readonly<{ onRecover: () => void }>) {
   const qc = useQueryClient();
   const { sessionState } = useLiveSession();
   const passwordRef = useRef<HTMLInputElement>(null);
@@ -362,9 +415,15 @@ export function SignInScreen() {
       <IncompleteSignOutBanner />
       <form onSubmit={(e) => void onSubmit(e)} noValidate>
         <HiddenUsernameField />
-        <label className="field">
-          <span>Password</span>
+        <div className="field">
+          <div className="sign-in-label">
+            <label htmlFor="sign-in-password">Password</label>
+            <button type="button" className="text-link" disabled={pending} onClick={onRecover}>
+              Forgot password?
+            </button>
+          </div>
           <input
+            id="sign-in-password"
             ref={passwordRef}
             type="password"
             name="password"
@@ -376,7 +435,7 @@ export function SignInScreen() {
               if (errorState) setErrorState(null);
             }}
           />
-        </label>
+        </div>
         {errorState && (
           <div role="alert">
             <Note severity="warning" title={errorState.title}>
@@ -387,7 +446,6 @@ export function SignInScreen() {
         <button type="submit" className="primary full" disabled={pending}>
           {pending ? "Signing in…" : "Sign in"}
         </button>
-        <OfflineRecoveryGuidance />
       </form>
     </SignedOutFrame>
   );
