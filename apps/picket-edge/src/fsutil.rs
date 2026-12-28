@@ -101,13 +101,17 @@ fn keep_owner(fd: &impl AsFd, dir: &OwnedFd, name: &str) -> io::Result<()> {
 /// meanwhile. The caller waits for it, so unlike with a detached job nothing overtakes it and no
 /// cancelled task leaves it running.
 pub fn blocking<R>(f: impl FnOnce() -> R) -> R {
-    let multi = tokio::runtime::Handle::try_current()
-        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
-    if multi {
+    if on_many_threads() {
         tokio::task::block_in_place(f)
     } else {
         f()
     }
+}
+
+/// Whether the caller runs on a runtime with several threads.
+pub fn on_many_threads() -> bool {
+    tokio::runtime::Handle::try_current()
+        .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
 }
 
 /// Options for [`atomic_write_at`]. Without an `owner`, a file that is replaced keeps the one it has.
@@ -439,6 +443,11 @@ pub fn annotate(e: io::Error, path: &Path) -> io::Error {
             format!("{} is a symlink; refusing to follow it", path.display()),
         );
     }
+    path_error(&e, path)
+}
+
+/// `e` with the path. Asks the file system nothing.
+pub fn path_error(e: &io::Error, path: &Path) -> io::Error {
     io::Error::new(e.kind(), format!("{}: {e}", path.display()))
 }
 

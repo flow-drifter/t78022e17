@@ -172,6 +172,15 @@ it without a limit:
   ends early.
 - A task of its own keeps the time, so a caller that was cancelled changes nothing.
 
+*The log shipper* gives each step of its file work on the SSD to such a thread too: listing the segments, making
+one, an append with its sync, a read, a delete, the free space. The index of the segments and what core has of them
+stay with the shipper. Records of an append that is given up go to internal storage or core. If the late thread
+still writes them, they are sent twice, and core drops them by edge, boot and number, for as long as it keeps that
+hour; it takes none that are older. Nothing is appended to a segment after an append there was given up, so what a
+power cut leaves of it hides no other record. A segment that a late delete takes to make room isn't counted as
+dropped. Records wait in memory meanwhile, 10,000 at most. A Semgrep rule keeps the shipper's file work in such
+steps.
+
 *Moving back to the SSD:* first the record is saved there, then the copy's goes, then the copy. At each point a
 start finds one complete record, and it prefers the copy's.
 

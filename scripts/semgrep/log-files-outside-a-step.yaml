@@ -1,0 +1,34 @@
+rules:
+  - id: log-files-outside-a-step
+    languages: [rust]
+    severity: ERROR
+    message: >-
+      File work of the log shipper outside a step. It holds up the shipper, and a thread that serves DNS
+      too, for as long as the drive hangs (#2722). Pass it to `on_drive` as a closure. Work on internal
+      storage alone says so.
+    paths:
+      include:
+        - "/apps/picket-edge/src/logs/spool.rs"
+        - "/apps/picket-edge/src/logs/shipper.rs"
+        - "/scripts/semgrep/**"
+      exclude: ["**/tests/**", "**/tests.rs"]
+    patterns:
+      - pattern-either:
+          - pattern: std::fs::$F(...)
+          - pattern: tokio::fs::$F(...)
+          - pattern: OpenOptions::new()
+          - pattern: fsutil::sweep_temp_files(...)
+          # It looks at the file again.
+          - pattern: fsutil::annotate(...)
+          - pattern: fsutil::read_nofollow_bounded(...)
+          - pattern: fsutil::atomic_write(...)
+          - pattern: read_segment(...)
+          - pattern: spool::read_segment(...)
+          - pattern: list_segments(...)
+          - pattern: create_file(...)
+          - pattern: append_to(...)
+      # The functions that do the work are free ones; the index and the shipper only call them.
+      - pattern-either:
+          - pattern-inside: "impl Spool { ... }"
+          - pattern-inside: "impl Shipper { ... }"
+      - pattern-not-inside: "move || $STEP"

@@ -419,7 +419,7 @@ impl Shipper {
                 if read.iter().any(|(k, _)| *k == h.key) {
                     continue;
                 }
-                match self.read_head(h).await {
+                match self.read_head(h) {
                     Some(c) => read.push((h.key, Arc::new(c))),
                     None => return,
                 }
@@ -443,24 +443,22 @@ impl Shipper {
 
     /// Reads a head segment. A failure is transient (EIO, unmounted, permissions): the segment
     /// is kept and the drain retried later.
-    async fn read_head(&mut self, h: &Head) -> Option<SegContent> {
+    fn read_head(&mut self, h: &Head) -> Option<SegContent> {
         let p = h.path.clone();
-        match tokio::task::spawn_blocking(move || spool::read_segment(&p, spool::MAX_SEGMENT_RAW)).await {
-            Ok(Ok(c)) => Some(c),
-            Ok(Err(e)) => {
+        let read = move || spool::read_segment(&p, spool::MAX_SEGMENT_RAW);
+        // What it can hold unpacked, as one that hangs may have read all of it.
+        let holds = usize::try_from(spool::SEGMENT_RAW).unwrap_or(usize::MAX);
+        match blocking(|| spool::on_drive(self.env.as_ref(), &h.path, holds, read)) {
+            Ok(c) => Some(c),
+            Err(e) => {
                 tracing::warn!(
                     "can't read spool segment {}: {}",
                     h.path.display(),
                     crate::diag::cap(&e)
                 );
                 if h.key.loc == spool::Loc::Ssd {
-                    self.env.ssd_failed();
+                    self.spool.ssd_failed(self.env.as_ref());
                 }
-                self.note_failure();
-                None
-            }
-            Err(e) => {
-                tracing::warn!("spool read task: {}", crate::diag::cap(e));
                 self.note_failure();
                 None
             }
@@ -753,7 +751,7 @@ impl Shipper {
             buffered: self.buffer.len(),
             spool_bytes: self.spool.bytes(),
             spool_segments: self.spool.segment_count(),
-            oldest_ts: self.spool.oldest_ts(),
+            oldest_ts: blocking(|| self.spool.oldest_ts(self.env.as_ref())),
         };
         self.control.status.store(Arc::new(s));
     }
@@ -1119,6 +1117,7 @@ mod tests {
     use super::*;
     use crate::logs::spool::tests::FakeEnv;
     use crate::logs::{LogProducer, event_record, fields};
+    use crate::storage::Storage;
     use std::io::Read;
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
@@ -1896,6 +1895,130 @@ mod tests {
         assert!(s.spool.is_empty());
         let lines: Vec<String> = sink.batches.lock().unwrap().iter().flatten().cloned().collect();
         assert_eq!(names(&lines), vec!["q", "e1", "q", "e2"]);
+    }
+
+    /// An edge's storage, whose SSD hangs at the `at`th step of the shipper there until `hung` is closed.
+    struct HangingDrive {
+        storage: Arc<Storage>,
+        at: std::sync::atomic::AtomicUsize,
+        hung: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        began: tokio::sync::mpsc::UnboundedSender<()>,
+    }
+
+    impl SpoolEnv for HangingDrive {
+        fn dirs(&self) -> spool::SpoolDirs {
+            self.storage.dirs()
+        }
+        fn ssd_space(&self) -> Option<spool::SsdSpace> {
+            let root = self.storage.ssd.as_ref()?.spool_dir();
+            // However full this machine's disk is.
+            let space = spool::SsdSpace {
+                avail: 100 << 30,
+                floor: 1 << 30,
+            };
+            spool::on_drive(self, &root, 0, move || Ok(space)).ok()
+        }
+        fn ssd_failed(&self) {}
+        fn clock_synced(&self) -> bool {
+            true
+        }
+        fn run_step(
+            &self,
+            path: &std::path::Path,
+            holds: usize,
+            step: Box<dyn FnOnce() + Send>,
+        ) -> std::io::Result<()> {
+            let on_ssd = self.storage.on_ssd(path) && self.storage.ssd_passing();
+            if !on_ssd || self.at.fetch_sub(1, Ordering::SeqCst) != 1 {
+                return self.storage.run_step(path, holds, step);
+            }
+            let (hung, began) = (self.hung.lock().unwrap().take().unwrap(), self.began.clone());
+            let late = move || {
+                began.send(()).unwrap();
+                assert!(hung.recv().is_err());
+                step();
+            };
+            self.storage.run_step(path, holds, Box::new(late))
+        }
+    }
+
+    /// The SSD hangs at one step of the shipper after the other. Records go on to core meanwhile, and once the
+    /// drive answers, all of them have arrived, also those of a step that ended late.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_ssd_that_hangs_at_any_step_neither_stops_nor_loses_logs() {
+        use crate::storage::{SsdFailure, SsdState};
+
+        const LONG: Duration = Duration::from_secs(30);
+        let all = ["one", "two", "three", "four", "five"];
+        for at in 1.. {
+            let d = tempfile::tempdir().unwrap();
+            let storage = crate::ssd_jobs::tests::storage(d.path());
+            let (release, hung) = std::sync::mpsc::channel::<()>();
+            let (began, mut begins) = tokio::sync::mpsc::unbounded_channel();
+            let env = Arc::new(HangingDrive {
+                storage: Arc::clone(&storage),
+                at: at.into(),
+                hung: Mutex::new(Some(hung)),
+                began,
+            });
+            let sink = Arc::new(ScriptSink::default());
+            *sink.default.lock().unwrap() = Some(PostOutcome::Unreachable("down".into()));
+            let (p, rx) = LogProducer::new("b00t".into(), Arc::default());
+            let timings = Timings {
+                tick: Duration::from_millis(10),
+                retry_min: Duration::ZERO,
+                retry_max: Duration::ZERO,
+                expire_every: Duration::ZERO,
+            };
+            let core = Arc::clone(&sink);
+            let mut work = tokio::spawn(async move {
+                let mut s = Shipper::new(rx, env, core.clone(), Arc::default(), Arc::default(), timings);
+                for name in all {
+                    if name == "three" {
+                        *core.default.lock().unwrap() = Some(PostOutcome::Acked);
+                    }
+                    assert!(p.event(name, fields(&[])));
+                    s.collect();
+                    s.step().await;
+                    s.publish_status();
+                }
+                s
+            });
+            let arrived = || -> HashSet<String> {
+                let batches = sink.batches.lock().unwrap();
+                let lines: Vec<String> = batches.iter().flatten().cloned().collect();
+                names(&lines).into_iter().map(|n| n.to_string()).collect()
+            };
+            let mut s = tokio::select! {
+                s = &mut work => {
+                    // Fewer steps than that.
+                    s.unwrap();
+                    assert_eq!(arrived().len(), all.len());
+                    assert!(at > 10, "{at} steps on the SSD");
+                    return;
+                }
+                began = begins.recv() => {
+                    began.unwrap();
+                    storage.publish_check(SsdState::Failing(SsdFailure::Stalled));
+                    tokio::time::timeout(LONG, work).await.expect("goes on").unwrap()
+                }
+            };
+            assert!(arrived().contains("five"), "step {at}: {:?}", arrived());
+            drop(release);
+            let ended = async {
+                while storage.given_up().jobs > 0 {
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::time::timeout(LONG, ended).await.unwrap();
+            storage.check_now();
+            assert!(storage.ssd_passing());
+            for _ in 0..3 {
+                s.step().await;
+            }
+            assert!(s.spool.is_empty(), "step {at}");
+            assert_eq!(arrived().len(), all.len(), "step {at}: {:?}", arrived());
+        }
     }
 
     #[tokio::test]
