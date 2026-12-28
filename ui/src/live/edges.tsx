@@ -128,6 +128,7 @@ import {
   type LinkProps,
   type SelectTab,
 } from "../../console/routes";
+import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import type { TimeSpan } from "../../console/time-span";
 import { corePortDefaults } from "./defaults";
@@ -3340,6 +3341,7 @@ function ConnectedClientsSection({
     () => connectedClientsForDevice(device, clientsQuery.data),
     [device, clientsQuery.data],
   );
+  const clientPage = useListPage(connected, "clients");
   if (clientsQuery.error && clientsQuery.data === undefined) {
     return (
       <Section title="Connected clients">
@@ -3363,7 +3365,7 @@ function ConnectedClientsSection({
 
   return (
     <Section title={`Connected clients (${fmt(connected.length)})`}>
-      {connected.map((client) => {
+      {clientPage.items.map((client) => {
         const label = escapeControl(client.name || client.hostname || client.ips?.[0] || client.mac || client.id || "Client");
         const connDetail = formatConnectedClientDetail(client);
         const meta = `${client.active ? "Online" : "Offline"} · ${escapeControl(connDetail)}`;
@@ -3379,6 +3381,7 @@ function ConnectedClientsSection({
           />
         );
       })}
+      {clientPage.pager}
     </Section>
   );
 }

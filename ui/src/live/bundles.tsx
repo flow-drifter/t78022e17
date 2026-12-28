@@ -53,6 +53,7 @@ import {
   type PanelItem,
 } from "../../console/primitives";
 import { bundlePurpose, fmt, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
+import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { BroadReviewNote, useBroadReview } from "./broad-review";
 import {
@@ -1345,6 +1346,8 @@ function BundleOverviewTab({
     Boolean(p.id && (p.trial_bundles ?? []).includes(bundle.id)),
   );
   const refSummary = isReference ? (refFindingsQuery.data ?? []).find((r) => r.bundle === bundle.id) : undefined;
+  const memberPage = useListPage(memberFeeds, "feeds");
+  const checkedPage = useListPage(refSummary?.checked_feeds ?? [], "feeds");
   const showLastBuildError = Boolean(effectiveStatus?.error) && build.progress?.state !== "failed";
   const showSuricataLink = bundle.purpose === "ids" || Boolean(effectiveStatus?.rules_file);
   const detailRows = buildBundleDetailRows(bundle, effectiveStatus, storage, isBlock);
@@ -1492,7 +1495,7 @@ function BundleOverviewTab({
         {memberFeeds.length === 0 ? (
           <p className="muted">No feeds assigned.</p>
         ) : (
-          memberFeeds.map(({ member, feed }) => (
+          memberPage.items.map(({ member, feed }) => (
             <LinkRow
               key={member.feed}
               go={go}
@@ -1503,6 +1506,7 @@ function BundleOverviewTab({
             />
           ))
         )}
+        {memberPage.pager}
       </Section>
 
       {refSummary && (
@@ -1514,7 +1518,7 @@ function BundleOverviewTab({
               { label: "Open findings", value: fmt(refSummary.open_findings) },
             ]}
           />
-          {refSummary.checked_feeds.map((fid) => {
+          {checkedPage.items.map((fid) => {
             const f = feeds.find((item) => item.id === fid);
             return (
               <LinkRow
@@ -1527,6 +1531,7 @@ function BundleOverviewTab({
               />
             );
           })}
+          {checkedPage.pager}
         </Section>
       )}
 

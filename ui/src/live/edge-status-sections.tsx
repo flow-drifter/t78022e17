@@ -1,4 +1,3 @@
-import { useState } from "react";
 import { AlertTriangle, ArrowUpRight, Layers, Radar, RefreshCw } from "lucide-react";
 import { useFlushEdgeCache } from "@/api/queries/edges";
 import type { ActivationFailure, Alert, EdgeStatusView } from "@/api/types";
@@ -27,6 +26,7 @@ import { REQUEST_RETIRED, alertKindLabel, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { Action, FactList, LinkRow, Note, QuickActions, Section, State, type FactRow } from "../../console/primitives";
 import { diagEdgeRouteId, fmt, type Go } from "../../console/routes";
+import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
@@ -506,6 +506,7 @@ export function EdgeStatusAndRolloutSections({
 }
 
 const EVENTS_PAGE_SIZE = 10;
+const ALERT_PREVIEW_SIZE = 6;
 
 function diagLogBadgeTone(tone: "ok" | "neutral" | "attention"): string {
   if (tone === "ok") return "green";
@@ -647,9 +648,19 @@ export function EdgeConditionsAndAlertsSection({
       )}
 
       {unlinkedAlerts.length > 0 && (
-        <Section title={`Recorded open alerts (${fmt(unlinkedAlerts.length)})`}>
+        <Section
+          title={`Recorded open alerts (${fmt(unlinkedAlerts.length)})`}
+          action={unlinkedAlerts.length > ALERT_PREVIEW_SIZE && (
+            <a
+              className="text-link"
+              {...go.link("alerts", undefined, "", undefined, undefined, { state: "open", edge: edgeId })}
+            >
+              All gateway alerts <ArrowUpRight size={14} />
+            </a>
+          )}
+        >
           <p>Recorded by Core as alert evidence, separate from the gateway’s current heartbeat conditions.</p>
-          {unlinkedAlerts.map((alert) => (
+          {unlinkedAlerts.slice(0, ALERT_PREVIEW_SIZE).map((alert) => (
             <LinkRow
               key={alert.id}
               go={go}
@@ -700,15 +711,13 @@ function RecentGatewayEvents({
 }: Readonly<{
   events: NonNullable<EdgeStatusView["events"]>;
 }>) {
-  const [visibleEventCount, setVisibleEventCount] = useState(EVENTS_PAGE_SIZE);
+  const { items, pager } = useListPage(events, "events", EVENTS_PAGE_SIZE);
   if (events.length === 0) return null;
-  const shownEvents = events.slice(0, visibleEventCount);
-  const remainingEvents = events.length - shownEvents.length;
   return (
     <details>
       <summary>Recent gateway events ({fmt(events.length)})</summary>
       <div className="status-queues">
-        {shownEvents.map((ev, idx) => {
+        {items.map((ev, idx) => {
           const words = eventWords(ev.kind, ev.detail);
           return (
             <div className="status-queue-row" key={`${ev.at}:${ev.kind}:${idx}`}>
@@ -725,17 +734,7 @@ function RecentGatewayEvents({
           );
         })}
       </div>
-      {remainingEvents > 0 && (
-        <div className="live-banner-actions">
-          <button
-            type="button"
-            className="action secondary"
-            onClick={() => setVisibleEventCount((n) => n + EVENTS_PAGE_SIZE)}
-          >
-            Show more events ({fmt(remainingEvents)} remaining)
-          </button>
-        </div>
-      )}
+      {pager}
     </details>
   );
 }

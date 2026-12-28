@@ -271,6 +271,24 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     expect(screen.queryByText(/Newer configuration held back/)).toBeNull();
   });
 
+  it("bounds the recorded alert preview and opens the gateway’s open alerts with a removable filter", async () => {
+    const alerts = Array.from({ length: 12 }, (_, i) =>
+      makeAlert({ id: i + 1, kind: "dnssec_bogus", area: "traffic", type: "security", title: `Gateway alert ${i + 1}` }),
+    );
+    const api = mockApi(makeGatewayRoutes({ status: () => makeEdgeStatus(), alerts: () => alerts }));
+    renderLive("/unifi/e1");
+    const title = await screen.findByText("Recorded open alerts (12)");
+    const preview = within(title.closest("section")!);
+    expect(preview.getAllByRole("link", { name: /Gateway alert / })).toHaveLength(6);
+    fireEvent.click(preview.getByRole("link", { name: "All gateway alerts" }));
+    await waitFor(() => expect(api.calls.some(({ path, query }) =>
+      path === "/alerts" && query.get("state") === "open" && query.get("edge") === "e1",
+    )).toBe(true));
+    expect(await screen.findByText("Gateway alert 12")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Clear gateway filter for Home gateway" }));
+    await waitFor(() => expect(window.location.search).toBe("?state=open"));
+  });
+
   it("preserves critical vs warning condition severities, separates recorded alerts, and renders operational stats and paginated events (#1227, #1328 check #2)", async () => {
     const events = Array.from({ length: 14 }, (_, i) => ({
       at: `2026-12-20T00:${String(59 - i).padStart(2, "0")}:00Z`,
@@ -335,11 +353,13 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     expect(screen.getByText("2.0 KiB")).toBeInTheDocument();
     expect(screen.getByText(/evicted: 7/)).toBeInTheDocument();
 
-    // Long event history paginates cleanly with Show more.
+    // Paging replaces the previous rows instead of extending the inspector.
     fireEvent.click(screen.getByText("Recent gateway events (14)"));
     expect(screen.getByText(/Reverted version cfg-rev-1234: helper busy/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Show more events \(4 remaining\)/ }));
-    expect(screen.queryByRole("button", { name: /Show more events/ })).toBeNull();
+    const eventsList = within(screen.getByText("Recent gateway events (14)").closest("details")!);
+    fireEvent.click(eventsList.getByRole("button", { name: "Next page" }));
+    expect(eventsList.getByText(/Showing 11–14 of 14 events/)).toBeInTheDocument();
+    expect(eventsList.queryByText(/Reverted version/)).not.toBeInTheDocument();
   });
 
   it("confirms DNS cache flush, prevents duplicates across reload and offline transitions, handles failure/retry, acknowledgement, and retirement (#1228)", async () => {
