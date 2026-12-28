@@ -4324,20 +4324,20 @@ test("collapsed feed settings open from the card edges or keyboard", async (t) =
   }
 });
 
-test("live feed history keeps status and toggle fixed on expansion", async (t) => {
-  const page = await browser.newPage();
-  t.after(() => page.close());
-  await installLiveCoreStub(page, { startSignedIn: true });
+async function openFeedHistory(page) {
   const run = {
     id: 52,
     kind: "import",
     status: "accepted",
-    updated_at: "2026-09-09T12:34:56Z",
+    updated_at: "2026-04-09T12:34:56Z",
     added: { dns: 1 },
     removed: {},
     total: { dns: 1 },
     policy_dropped: {},
   };
+  const fixtures = buildDefaultLiveFixtures(true);
+  fixtures.feedStatuses[0].last_change = run.updated_at;
+  await installLiveCoreStub(page, { startSignedIn: true, fixtures });
   await page.route("**/api/ui/v1/feeds/hagezi-pro/runs?*", (route) =>
     route.fulfill({ json: { items: [run], next_cursor: null } }),
   );
@@ -4345,6 +4345,48 @@ test("live feed history keeps status and toggle fixed on expansion", async (t) =
     route.fulfill({ json: { run, policy_drops: [] } }),
   );
   await page.goto(liveURL + "/feeds/hagezi-pro/history");
+}
+
+test("timestamp hints let users select and copy either time without opening the row", async (t) => {
+  const page = await browser.newPage({ timezoneId: "Asia/Kolkata", permissions: ["clipboard-read", "clipboard-write"] });
+  t.after(() => page.close());
+  await openFeedHistory(page);
+  const hint = page.locator(".time-hint");
+  async function copyLine(line, expected) {
+    await hint.waitFor();
+    const { x, y, width, height } = await hint.evaluate((el, index) => {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      return [...range.getClientRects()].filter((rect) => rect.width)[index].toJSON();
+    }, line);
+    // Cross the gap from the trigger and drag through one line of text.
+    await page.mouse.move(x + width / 2, y + height / 2, { steps: 10 });
+    await page.mouse.move(x - 1, y + height / 2, { steps: 6 });
+    await page.mouse.down();
+    await page.mouse.move(x + width + 1, y + height / 2, { steps: 10 });
+    await page.mouse.up();
+    assert.equal(await page.evaluate(() => document.getSelection().toString()), expected);
+    await page.keyboard.press("Control+c");
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), expected);
+    await page.keyboard.press("Escape");
+    await hint.waitFor({ state: "hidden" });
+  }
+  const trigger = page.locator(".check-history .time-trigger").first();
+  await trigger.hover();
+  await copyLine(0, "09 Apr 2026 18:04:56 UTC+05:30");
+  await trigger.click();
+  await copyLine(1, "09 Apr 2026 12:34:56 UTC");
+
+  await page.goto(liveURL + "/feeds");
+  await page.getByRole("table", { name: "Feeds" }).locator("time").first().hover();
+  await copyLine(0, "09 Apr 2026 18:04:56 UTC+05:30");
+  assert.equal(page.url(), liveURL + "/feeds");
+});
+
+test("live feed history keeps status and toggle fixed on expansion", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await openFeedHistory(page);
   const toggle = page.getByRole("button", { name: "Details for run #52" });
   await toggle.waitFor();
   await page.evaluate(() => document.fonts.ready);

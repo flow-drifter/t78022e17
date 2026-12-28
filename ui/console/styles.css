@@ -3013,6 +3013,10 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   z-index: 110;
   pointer-events: none;
 }
+.action-description.selectable {
+  pointer-events: auto;
+  user-select: text;
+}
 .time-hint {
   white-space: pre-line;
   font-variant-numeric: tabular-nums;

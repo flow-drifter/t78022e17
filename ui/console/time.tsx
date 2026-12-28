@@ -39,10 +39,10 @@ export function timestamp(value: Instant, label?: string, options?: TimeOptions)
     </time>
   );
   if (options?.inline) {
-    return <ActionHint hint={<span className="time-hint">{title}</span>}>{element}</ActionHint>;
+    return <ActionHint selectable hint={<span className="time-hint">{title}</span>}>{element}</ActionHint>;
   }
   return (
-    <TouchHint hint={<span className="time-hint">{title}</span>}>
+    <TouchHint selectable hint={<span className="time-hint">{title}</span>}>
       <button
         type="button"
         className="time-trigger"
