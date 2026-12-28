@@ -2276,6 +2276,40 @@ test("Import PEM is in the keyboard path for standalone and nested trust stores"
   assert.deepEqual(live.requests.filter((req) => /^(POST|PUT) \/(upstreams|trust-stores)/.test(req)), []);
 });
 
+test("live pages align cards, filters and tables to the same gutter as their headings", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await installLiveCoreStub(page, { startSignedIn: true });
+  const gutters = new Map();
+  for (const [path, content] of [
+    ["/overview", ".record-changes"],
+    ["/queries", ".toolbar > .decisions"],
+    ["/settings", "#settings-retention"],
+    ["/browser", ".browser-integration section"],
+    ["/ids", ".browser-integration section"],
+  ]) {
+    await page.goto(liveURL + path);
+    const first = page.locator(content).first();
+    await first.waitFor();
+    for (const width of [1920, 390, 320]) {
+      await page.setViewportSize({ width, height: 820 });
+      const workspace = await page.locator("main.workspace").boundingBox();
+      const title = await page.locator(".page-heading h1").boundingBox();
+      const body = await first.boundingBox();
+      const gutter = title.x - workspace.x;
+      if (path === "/overview") gutters.set(width, gutter);
+      assert.equal(gutter, gutters.get(width), path);
+      assert.equal(body.x, title.x, path);
+      if (path === "/queries") {
+        const inset = await page.locator(".grid.queries th").first().evaluate((el) => parseFloat(getComputedStyle(el).paddingLeft));
+        assert.equal(inset, gutter);
+      } else {
+        assert.equal(workspace.x + workspace.width - body.x - body.width, gutter, path);
+      }
+    }
+  }
+});
+
 test("live Overview aligns card edges and spaces header links, including at tablet widths", async (t) => {
   const page = await browser.newPage();
   t.after(() => page.close());
