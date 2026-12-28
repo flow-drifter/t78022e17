@@ -69,7 +69,7 @@ use super::keyset::{BuildKeys, ChangedPage};
 use super::source::{LocalByFeed, Row, View, badfilter_effects};
 use super::spec::{self, Member, Runs, Spec};
 use super::warn_names::{Count, Names};
-use crate::alerts::{Changes, RaiseSpec, Severity};
+use crate::alerts::{Changes, RaiseSpec, Severity, names};
 use crate::config::model::{BundlePurpose, FeedFormat, Model, Tier};
 use crate::entries::seg::{NUMERIC_PREPARE_PER_STEP, OrderedEntries};
 use crate::entries::{self, Entries, EntrySource, KeyCursor, KeyFilter};
@@ -1451,7 +1451,7 @@ async fn record_checks(
                             "safety_check_incomplete",
                             Severity::Warning,
                             key,
-                            format!("Safety check against {reference} could not run"),
+                            format!("Safety check against {} could not run", names::bundle(&reference)),
                             json!({
                                 "reference": reference,
                                 "reason": "reference_too_large",
@@ -1867,9 +1867,17 @@ pub fn apply(
         }
         if let Some(values) = new.get(&(by.clone(), kind, pair.clone())) {
             let title = if kind == "warn" {
-                format!("Feed {pair} lists names warn bundle {by} warns about")
+                format!(
+                    "Feed {} lists names warn bundle {} warns about",
+                    names::feed(&pair),
+                    names::bundle(&by)
+                )
             } else {
-                format!("Allow bundle {by} overrides blocks of bundle {pair}")
+                format!(
+                    "Allow bundle {} overrides blocks of bundle {}",
+                    names::bundle(&by),
+                    names::bundle(&pair)
+                )
             };
             let mut spec = RaiseSpec::new(
                 alert_kind,

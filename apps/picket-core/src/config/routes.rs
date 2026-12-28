@@ -570,7 +570,10 @@ pub fn spawn_reach_alerts(state: crate::state::SharedState) {
                                 "proxy_unreachable",
                                 crate::alerts::Severity::Warning,
                                 key,
-                                format!("Core can't reach proxy {id}; its connections through it fail (check the proxy's reachable_from)"),
+                                format!(
+                                    "Core can't reach proxy {}; its connections through it fail (check the proxy's reachable_from)",
+                                    crate::alerts::names::proxy(&id)
+                                ),
                                 serde_json::json!({"proxy": id, "error": crate::util::sanitize_for_message(&error, 300)}),
                             ))
                             .await

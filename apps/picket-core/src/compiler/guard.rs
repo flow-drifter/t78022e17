@@ -82,7 +82,7 @@ use super::build::Ctx;
 use super::keyset::{BuildKeys, ChangedPage};
 use super::source::{KeyCursor, LocalByFeed, OrderKey, Row, View, badfilter_effects, domain_key};
 use super::spec::{Member, Runs, Spec, isolates_feeds};
-use crate::alerts::{Changes, RaiseSpec, Severity};
+use crate::alerts::{Changes, RaiseSpec, Severity, names};
 use crate::config::model::BundlePurpose;
 use crate::entries::seg::OrderedEntries;
 use crate::entries::{Entry, EntrySource, HEAD, Ident, Special};
@@ -723,6 +723,7 @@ pub fn broad_block_severity(rule: &Rule, downloaded: bool) -> Severity {
 /// A broad finding's title and extra detail: a scoped warning says the breadth concerns the
 /// audience its `$client` / `$ctag` conditions select.
 fn broad_text(kind: &str, severity: Severity, bundle: &str, feed: &str) -> (String, Value) {
+    let (bundle, feed) = (names::bundle(bundle), names::feed(feed));
     match (kind, severity) {
         ("broad_allow", _) => (
             format!("A broad allow in bundle {bundle} from feed {feed}"),
@@ -1008,7 +1009,10 @@ pub async fn cancellations_step(cx: &BuildCx, ctx: &mut Ctx) -> Result<bool> {
                             "bundle_guardrail",
                             Severity::Warning,
                             skip_key,
-                            format!("Bundle {bundle}: exceptions not checked (more than {n})"),
+                            format!(
+                                "Bundle {}: exceptions not checked (more than {n})",
+                                names::bundle(&bundle)
+                            ),
                             json!({"bundle": bundle, "warning": "cancel_scan_skipped", "limit": n}),
                         )
                         .bundle(bundle.clone()),
@@ -1463,7 +1467,11 @@ fn left_out_condition(ctx: &mut Ctx) {
         &bundle,
         "too_many_exceptions",
         !parts.is_empty(),
-        format!("Bundle {bundle} leaves out exceptions: {}", parts.join("; ")),
+        format!(
+            "Bundle {} leaves out exceptions: {}",
+            names::bundle(&bundle),
+            parts.join("; ")
+        ),
         json!({"feeds": many.feeds, "blocks": many.blocks.len(), "conditional": many.conditional.len(), "sample": sample}),
     );
     ctx.findings.condition(key, spec);
@@ -1488,7 +1496,8 @@ fn incomplete_condition(
             Severity::Warning,
             key,
             format!(
-                "Bundle {bundle}: exceptions only partly checked, so some may be unreported ({})",
+                "Bundle {}: exceptions only partly checked, so some may be unreported ({})",
+                names::bundle(bundle),
                 words.join("; ")
             ),
             json!({"bundle": bundle, "warning": "cancel_scan_incomplete", "reasons": gaps}),
@@ -2487,14 +2496,15 @@ fn psl_summarise_section(
         "suffix_digest": digest,
     });
     let or_more = if at_least { "at least " } else { "" };
+    let (named, by) = (names::bundle(bundle), names::feed(feed));
     let title = if icann {
         format!(
-            "Bundle {bundle} blocks {or_more}{total} public suffix{} (feed {feed})",
+            "Bundle {named} blocks {or_more}{total} public suffix{} (feed {by})",
             if total == 1 { "" } else { "es" }
         )
     } else {
         format!(
-            "Bundle {bundle} blocks {or_more}{total} private public suffix{} (feed {feed})",
+            "Bundle {named} blocks {or_more}{total} private public suffix{} (feed {by})",
             if total == 1 { "" } else { "es" }
         )
     };
@@ -2898,6 +2908,7 @@ pub fn cause_of(identity_json: &str) -> Option<Unsupported> {
 /// a block of a name one of the rules names, or may; the others miss only names below theirs that a
 /// wildcard or regular expression also reaches.
 fn unsupported_title(bundle: &str, feed: &str, own: usize, total: usize) -> String {
+    let (bundle, feed) = (names::bundle(bundle), names::feed(feed));
     let count = |n: usize| format!("{n} exception{}", if n == 1 { "" } else { "s" });
     let rest = total.saturating_sub(own);
     let some = "every name they match";
@@ -2932,6 +2943,7 @@ fn cancel_title(
     let proven = total.saturating_sub(unproven);
     let may = "may cancel rules of other feeds";
     let why = "not proven within the scan's limits";
+    let (bundle, feed) = (names::bundle(bundle), names::feed(feed));
     if proven == 0 {
         return format!(
             "{} in feed {feed} {may} in bundle {bundle} ({why})",
@@ -3312,39 +3324,47 @@ mod tests {
     #[test]
     fn the_unsupported_title_leads_with_the_exceptions_whose_own_name_stays() {
         let some = "every name they match";
+        let (b, f) = (names::bundle("b"), names::feed("f"));
         assert_eq!(
             unsupported_title("b", "f", 1, 1),
-            "1 exception in feed f can't fully apply in bundle b: the blocks stay"
+            format!("1 exception in feed {f} can't fully apply in bundle {b}: the blocks stay")
         );
         assert_eq!(
             unsupported_title("b", "f", 2, 195),
             format!(
-                "2 exceptions in feed f can't fully apply in bundle b: the blocks stay; 193 more can't exempt {some}"
+                "2 exceptions in feed {f} can't fully apply in bundle {b}: the blocks stay; 193 more can't exempt {some}"
             )
         );
         assert_eq!(
             unsupported_title("b", "f", 0, 4),
-            format!("4 exceptions in feed f can't exempt {some} in bundle b")
+            format!("4 exceptions in feed {f} can't exempt {some} in bundle {b}")
         );
     }
 
     #[test]
     fn the_grouped_cancellation_title_says_how_many_and_when_a_count_is_a_lower_bound() {
+        let (b, f) = (names::bundle("b"), names::feed("f"));
         assert_eq!(
             cancel_title("b", "f", 1, 0, 1, true),
-            "1 rule in feed f cancels rules of other feeds in bundle b (1 cancellation)"
+            format!("1 rule in feed {f} cancels rules of other feeds in bundle {b} (1 cancellation)")
         );
         assert_eq!(
             cancel_title("b", "f", 3, 0, 40, false),
-            "3 rules in feed f cancel rules of other feeds in bundle b (at least 40 cancellations; the scan couldn't check them all)"
+            format!(
+                "3 rules in feed {f} cancel rules of other feeds in bundle {b} (at least 40 cancellations; the scan couldn't check them all)"
+            )
         );
         assert_eq!(
             cancel_title("b", "f", 3, 1, 7, false),
-            "2 rules in feed f cancel rules of other feeds in bundle b (at least 7 cancellations); 1 more may cancel rules of other feeds (not proven within the scan's limits)"
+            format!(
+                "2 rules in feed {f} cancel rules of other feeds in bundle {b} (at least 7 cancellations); 1 more may cancel rules of other feeds (not proven within the scan's limits)"
+            )
         );
         assert_eq!(
             cancel_title("b", "f", 2, 2, 0, false),
-            "2 rules in feed f may cancel rules of other feeds in bundle b (not proven within the scan's limits)"
+            format!(
+                "2 rules in feed {f} may cancel rules of other feeds in bundle {b} (not proven within the scan's limits)"
+            )
         );
     }
 }

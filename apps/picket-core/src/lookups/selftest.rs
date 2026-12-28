@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::Notify;
 
+use crate::alerts::names;
 use crate::state::{AppState, SharedState};
 
 /// A self-test's last result, as `last_self_test_json` and the API hold it.
@@ -435,12 +436,13 @@ async fn run_test(
             "why": view.why,
         });
         let why = view.why.as_deref().unwrap_or("no reason given");
+        let named = names::lookup_provider(provider);
         let title = match (view.result == "error", view.wrong_since_pass) {
-            (true, false) => format!("Lookup provider {provider}'s self-test call failed twice: {why}"),
+            (true, false) => format!("Lookup provider {named}'s self-test call failed twice: {why}"),
             (true, true) => format!(
-                "Lookup provider {provider} failed its self-test twice: a wrong verdict, then a failed call: {why}"
+                "Lookup provider {named} failed its self-test twice: a wrong verdict, then a failed call: {why}"
             ),
-            _ => format!("Lookup provider {provider} failed its self-test twice"),
+            _ => format!("Lookup provider {named} failed its self-test twice"),
         };
         // Cached verdicts are what a wrong-filtering provider left behind: offered when a test
         // since the last pass got a wrong verdict (a failed call alone left none).

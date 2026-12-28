@@ -51,10 +51,10 @@ use picket_rules::{Flags, RuleName};
 use rusqlite::{Connection, params};
 use serde_json::json;
 
-use crate::alerts::{Changes, RaiseSpec, Severity};
+use crate::alerts::{Changes, RaiseSpec, Severity, names};
 use crate::compiler::keyset::{KeySet, Keys};
 use crate::compiler::spec::{self, Spec};
-use crate::config::model::{BundlePurpose, Model};
+use crate::config::model::{BundlePurpose, EntityKind, Model};
 use crate::entries::{Entries, EntrySource, Special};
 use crate::scheduler::{Debouncer, Priority};
 use crate::state::{AppState, SharedState};
@@ -1037,6 +1037,15 @@ impl ListJob {
         }
     }
 
+    /// The name for a list's title, on one line.
+    fn name(&self, kind: EntityKind, id: &str) -> String {
+        let name = self
+            .model
+            .as_ref()
+            .and_then(|m| crate::config::refs::name_of(m, kind, id));
+        crate::util::sanitize_for_message(name.as_deref().unwrap_or(id), 256)
+    }
+
     async fn write_bundle(&self, out: render::BundleList) -> Result<()> {
         let bundle = self.key.trim_start_matches("bundle:").to_string();
         let mut warnings: Vec<_> = out
@@ -1045,8 +1054,9 @@ impl ListJob {
             .map(|w| {
                 (
                     format!(
-                        "Bundle {bundle}'s browser list: a rule of feed {} cancels rules of other feeds",
-                        w.feed
+                        "Bundle {}'s browser list: a rule of feed {} cancels rules of other feeds",
+                        names::bundle(&bundle),
+                        names::feed(&w.feed)
                     ),
                     None,
                     w.clone(),
@@ -1055,7 +1065,8 @@ impl ListJob {
             .collect();
         if out.more_warnings > 0 {
             let title = format!(
-                "Bundle {bundle}'s browser list has more warnings than the {} listed",
+                "Bundle {}'s browser list has more warnings than the {} listed",
+                names::bundle(&bundle),
                 render::MAX_WARNINGS
             );
             warnings.push((title, None, more_warnings(&bundle)));
@@ -1067,7 +1078,7 @@ impl ListJob {
                 kind: "bundle",
                 target: bundle.clone(),
                 lines: out.lines,
-                title: format!("Picket {bundle}"),
+                title: format!("Picket {}", self.name(EntityKind::Bundle, &bundle)),
                 extra: json!({"dropped": out.dropped, "more_warnings": out.more_warnings}),
                 input_blake3: None,
             }],
@@ -1099,12 +1110,14 @@ impl ListJob {
             .map(|w| {
                 let title = match w.kind {
                     "allow_defeated" => format!(
-                        "Profile {profile}: an allow in bundle {} is defeated by DNS; allow the name in an allow bundle",
-                        w.bundle
+                        "Profile {}: an allow in bundle {} is defeated by DNS; allow the name in an allow bundle",
+                        names::profile(&profile),
+                        names::bundle(&w.bundle)
                     ),
                     _ => format!(
-                        "Profile {profile}: an exception in bundle {} cancels rules of another block bundle",
-                        w.bundle
+                        "Profile {}: an exception in bundle {} cancels rules of another block bundle",
+                        names::profile(&profile),
+                        names::bundle(&w.bundle)
                     ),
                 };
                 (title, Some(profile.clone()), w.clone())
@@ -1112,7 +1125,8 @@ impl ListJob {
             .collect();
         if out.more_warnings > 0 {
             let title = format!(
-                "Profile {profile}'s browser list has more warnings than the {} listed",
+                "Profile {}'s browser list has more warnings than the {} listed",
+                names::profile(&profile),
                 render::MAX_WARNINGS
             );
             warnings.push((title, Some(profile.clone()), more_warnings("")));
@@ -1124,13 +1138,14 @@ impl ListJob {
             // Some depend on DNS, for which the full list isn't written again.
             o.insert("more_warnings".into(), json!(out.more_warnings));
         }
+        let name = self.name(EntityKind::Profile, &profile);
         let full_path = format!("lists/profiles/{profile}-all.txt");
         let mut to_write = vec![Written {
             path: format!("lists/profiles/{profile}.txt"),
             kind: "not_covered_by_dns",
             target: profile.clone(),
             lines: out.pruned,
-            title: format!("Picket profile {profile}"),
+            title: format!("Picket profile {name}"),
             extra: pruned_extra,
             input_blake3: None,
         }];
@@ -1145,7 +1160,7 @@ impl ListJob {
                 kind: "all",
                 target: profile.clone(),
                 lines: out.full,
-                title: format!("Picket profile {profile} (all)"),
+                title: format!("Picket profile {name} (all)"),
                 extra,
                 input_blake3: self.full_input_blake3.clone(),
             });

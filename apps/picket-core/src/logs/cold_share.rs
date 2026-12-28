@@ -33,7 +33,7 @@ use jiff::Timestamp;
 use rusqlite::params;
 use serde_json::json;
 
-use crate::alerts::{Changes, RaiseSpec, Severity};
+use crate::alerts::{Changes, RaiseSpec, Severity, names};
 use crate::scheduler::{BoxFuture, HeavyJob, Priority, Step};
 use crate::state::SharedState;
 
@@ -258,7 +258,8 @@ impl ColdShareJob {
                     let key = format!("bundle_cold_share:{b}");
                     let share = if t.blocks > 0 { t.cold as f64 / t.blocks as f64 } else { 0.0 };
                     let title = format!(
-                        "Bundle {b}: {:.1} % of its blocks in the last 24 h came from its cold part",
+                        "Bundle {}: {:.1} % of its blocks in the last 24 h came from its cold part",
+                        names::bundle(b),
                         share * 100.0
                     );
                     let spec =

@@ -60,6 +60,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use tokio::sync::Notify;
 
+use crate::alerts::names;
 use crate::compiler::budget::Hold;
 use crate::config::sources::Read;
 use crate::edges::render::{
@@ -2379,6 +2380,7 @@ async fn over_budget_alerts(
             let mut ch = crate::alerts::Changes::default();
             for (edge, r) in &budgets {
                 let prefix = format!("bundle_over_budget:{edge}:");
+                let edge_name = names::edge(edge);
                 if let Some(required) = r.verdict_directory_hold {
                     let key = format!("{prefix}verdict:directories");
                     let details = serde_json::json!({"edge": edge, "directory_bytes": required,
@@ -2387,7 +2389,7 @@ async fn over_budget_alerts(
                         "bundle_over_budget",
                         crate::alerts::Severity::Warning,
                         key,
-                        format!("The verdict sets edge {edge}'s lookup providers need don't fit its bundle budget. Its configuration changes are waiting."),
+                        format!("The verdict sets edge {edge_name}'s lookup providers need don't fit its bundle budget. Its configuration changes are waiting."),
                         details,
                     )
                     .edge(edge.clone());
@@ -2408,7 +2410,7 @@ async fn over_budget_alerts(
                         "bundle_over_budget",
                         crate::alerts::Severity::Warning,
                         key,
-                        format!("The overlays of the verdict sets edge {edge}'s lookup providers need don't fit its overlay budget. Its configuration changes are waiting."),
+                        format!("The overlays of the verdict sets edge {edge_name}'s lookup providers need don't fit its overlay budget. Its configuration changes are waiting."),
                         serde_json::json!({"edge": edge, "overlay_bytes": r.sets_overlay,
                             "overlay_budget_bytes": r.overlay_budget, "changes_waiting": true}),
                     )
@@ -2424,12 +2426,13 @@ async fn over_budget_alerts(
                         (false, true) => "overlay budget",
                         _ => "bundle budget",
                     };
+                    let named = names::bundle(bundle);
                     let title = if waiting {
-                        format!("Bundle {bundle} doesn't fit edge {edge}'s {which}; config changes for the edge are waiting")
+                        format!("Bundle {named} doesn't fit edge {edge_name}'s {which}; config changes for the edge are waiting")
                     } else if kept.is_empty() {
-                        format!("Bundle {bundle} doesn't fit edge {edge}'s {which}; the edge runs without it for now")
+                        format!("Bundle {named} doesn't fit edge {edge_name}'s {which}; the edge runs without it for now")
                     } else {
-                        format!("Bundle {bundle}'s new version doesn't fit edge {edge}'s {which}; the edge stays on its version")
+                        format!("Bundle {named}'s new version doesn't fit edge {edge_name}'s {which}; the edge stays on its version")
                     };
                     let spec = crate::alerts::RaiseSpec::new(
                         "bundle_over_budget",

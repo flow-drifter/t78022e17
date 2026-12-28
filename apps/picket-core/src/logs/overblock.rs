@@ -36,7 +36,7 @@ use serde_json::json;
 use super::attribution::{Env, decides, stage_str};
 use super::record::{self, Rec, ValueSource};
 use super::replay::{self, BundleAt, Candidates, ClientCtx, Value};
-use crate::alerts::{Alerts, Changes, RaiseSpec, Severity};
+use crate::alerts::{Alerts, Changes, RaiseSpec, Severity, names};
 use crate::compiler::guard::Identity;
 use crate::compiler::source::Row;
 use crate::compiler::spec::{self, Spec};
@@ -612,7 +612,7 @@ pub fn raise_in(
             latest[field] = o[field].clone();
         }
     }
-    let (feed, bundle) = (shown(&c.feed), shown(&c.bundle));
+    let (feed, bundle) = (names::feed(&c.feed), names::bundle(&c.bundle));
     let (title, severity) = match c.cause {
         Cause::AnswerPolicy => (
             format!("Feed {feed} in bundle {bundle} blocked the answer of a name it exempts"),

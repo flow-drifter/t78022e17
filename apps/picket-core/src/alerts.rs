@@ -59,6 +59,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::state::UiEvents;
 
 pub mod kinds;
+pub mod names;
 
 pub use kinds::{Area, Delayed, KINDS, delayed};
 
@@ -169,6 +170,7 @@ pub struct RaiseSpec {
     pub alert_type: AlertType,
     pub severity: Severity,
     pub dedupe_key: String,
+    /// Names a resource with a function of [`names`], never by its ID.
     pub title: String,
     pub details: Value,
     pub edge_id: Option<String>,
@@ -277,6 +279,18 @@ impl RaiseSpec {
     pub fn bundle(mut self, id: impl Into<String>) -> Self {
         self.bundle_id = Some(id.into());
         self
+    }
+
+    /// The resources that the alert is about.
+    fn about(&self) -> impl Iterator<Item = names::Named<'_>> {
+        [
+            self.edge_id.as_deref().map(names::edge),
+            self.feed_provider_id.as_deref().map(names::feed_provider),
+            self.feed_id.as_deref().map(names::feed),
+            self.bundle_id.as_deref().map(names::bundle),
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
@@ -527,9 +541,13 @@ struct Prepared {
     details: String,
 }
 
-fn prepare(spec: &RaiseSpec) -> Option<Prepared> {
-    if spec.dedupe_key.is_empty() || spec.dedupe_key.len() > MAX_KEY {
-        return None;
+fn usable_key(spec: &RaiseSpec) -> bool {
+    !spec.dedupe_key.is_empty() && spec.dedupe_key.len() <= MAX_KEY
+}
+
+fn prepare(c: &rusqlite::Connection, spec: &RaiseSpec) -> rusqlite::Result<Option<Prepared>> {
+    if !usable_key(spec) {
+        return Ok(None);
     }
     let mut details = spec.details.clone();
     let size = serde_json::to_string(&details).map(|s| s.len()).unwrap_or(0);
@@ -537,10 +555,18 @@ fn prepare(spec: &RaiseSpec) -> Option<Prepared> {
         // A-61: what was dropped, by size, so the page can say how much.
         details = serde_json::json!({"truncated": true, "bytes": size, "limit": MAX_DETAILS});
     }
-    Some(Prepared {
-        title: crate::util::sanitize_for_message(&spec.title, MAX_TITLE),
+    Ok(Some(Prepared {
+        title: stored_title(c, &spec.title)?,
         details: serde_json::to_string(&details).unwrap_or_else(|_| "null".into()),
-    })
+    }))
+}
+
+/// `title` with the names of its resources ([`names`]), bounded for storage.
+fn stored_title(c: &rusqlite::Connection, title: &str) -> rusqlite::Result<String> {
+    Ok(crate::util::sanitize_for_message(
+        &names::written(c, title)?,
+        MAX_TITLE,
+    ))
 }
 
 /// The `edge_id` and `several_edges` assignments of a repeat of `spec`'s alert (core.md §9 record
@@ -740,7 +766,7 @@ impl Alerts {
     /// Raises (or re-raises) an alert. Same `dedupe_key`: `count` + 1, `last_seen` now, state
     /// open; the title, severity and details take the latest values.
     pub async fn raise(&self, spec: RaiseSpec) -> CoreResult<Alert> {
-        if prepare(&spec).is_none() {
+        if !usable_key(&spec) {
             return Err(CoreError::Invalid(
                 "an alert needs a dedupe key of at most 1024 bytes".into(),
             ));
@@ -799,10 +825,16 @@ impl Alerts {
         exact_count: Option<i64>,
         ch: &mut Changes,
     ) -> rusqlite::Result<Option<Alert>> {
-        let Some(prep) = prepare(spec) else {
+        let Some(prep) = prepare(tx, spec)? else {
             tracing::warn!(kind = %spec.kind, "alert with an unusable dedupe key ignored");
             return Ok(None);
         };
+        debug_assert_eq!(
+            names::shown_id(tx, &spec.title, spec.about())?,
+            None,
+            "the title of a {} alert shows an ID: use `alerts::names`",
+            spec.kind
+        );
         let now = self.clock.now_ts();
         let existing: Option<(i64, String)> = tx
             .query_row(
@@ -1081,7 +1113,7 @@ impl Alerts {
         spec: &RaiseSpec,
         ch: &mut Changes,
     ) -> rusqlite::Result<bool> {
-        let Some(prep) = prepare(spec) else {
+        let Some(prep) = prepare(tx, spec)? else {
             return Ok(false);
         };
         let n = tx.execute(
@@ -1172,7 +1204,7 @@ impl Alerts {
         if d.len() > MAX_DETAILS {
             return Ok(false);
         }
-        let title = crate::util::sanitize_for_message(title, MAX_TITLE);
+        let title = stored_title(tx, title)?;
         let n = tx.execute(
             "UPDATE alerts SET title = ?2, details_json = ?3 WHERE dedupe_key = ?1",
             params![dedupe_key, title, d],
@@ -1228,7 +1260,7 @@ impl Alerts {
         }
         let d = serde_json::to_string(&d).unwrap_or_else(|_| "null".into());
         let details = if d.len() > MAX_DETAILS { details } else { d };
-        let title: String = title.chars().take(MAX_TITLE).collect();
+        let title = stored_title(tx, title)?;
         tx.execute(
             "UPDATE alerts SET severity = ?2, title = ?3, details_json = ?4 WHERE id = ?1",
             params![id, s(severity), title, details],
@@ -1620,27 +1652,27 @@ impl Alerts {
         if since.is_none() || self.cached(&spec.dedupe_key).await? != Some(true) {
             return self.condition(spec, since, threshold, now).await;
         }
-        let Some(prep) = prepare(&spec) else {
-            return Ok(true);
-        };
         let key = spec.dedupe_key.clone();
-        let (k, t, d) = (key.clone(), prep.title.clone(), prep.details.clone());
-        let same = self
+        let changed = self
             .db
             .read(move |c| {
+                let Some(prep) = prepare(c, &spec)? else {
+                    return Ok(None);
+                };
                 let row: Option<(String, String)> = c
                     .query_row(
                         "SELECT title, details_json FROM alerts WHERE dedupe_key = ?1 AND state = 'open'",
-                        [k],
+                        [&spec.dedupe_key],
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
-                Ok::<_, CoreError>(row.is_none_or(|(title, details)| title == t && details == d))
+                let same = row.is_none_or(|(title, details)| title == prep.title && details == prep.details);
+                Ok::<_, CoreError>((!same).then_some(prep))
             })
             .await?;
-        if same {
+        let Some(prep) = changed else {
             return Ok(true);
-        }
+        };
         let details: Value = serde_json::from_str(&prep.details).unwrap_or(Value::Null);
         let me = self.clone();
         let ch = self
@@ -2570,6 +2602,45 @@ mod tests {
         }
         a.raise(spec("category_blocked", "d1", 3)).await.unwrap();
         assert!(omitted().await.is_empty());
+    }
+
+    /// #2875: the title has the resource's name, and the alert is found by the ID after a rename.
+    #[tokio::test]
+    async fn a_title_shows_the_name_of_its_resource() {
+        let (_d, a, _rx) = engine();
+        let rename = async |name: &'static str| {
+            a.db.write(move |c| {
+                c.execute(
+                    "INSERT INTO bundles(id, name, purpose, max_shard_keys) VALUES ('id-1', ?1, 'block', 1)
+                     ON CONFLICT(id) DO UPDATE SET name = ?1",
+                    [name],
+                )?;
+                Ok::<_, CoreError>(())
+            })
+            .await
+            .unwrap();
+        };
+        rename("Kids").await;
+        let spec = RaiseSpec::new(
+            "bundle_cold_share",
+            Severity::Warning,
+            "bundle_cold_share:id-1",
+            format!("Bundle {}: slow", names::bundle("id-1")),
+            serde_json::json!({}),
+        )
+        .bundle("id-1");
+        let first = a.raise(spec.clone()).await.unwrap();
+        assert_eq!(first.title, "Bundle Kids: slow");
+        rename("Children").await;
+        let now = a.clock.now();
+        a.condition_following(spec, Some(now), std::time::Duration::ZERO, now)
+            .await
+            .unwrap();
+        let same = a.get_by_key("bundle_cold_share:id-1").await.unwrap().unwrap();
+        assert_eq!(
+            (same.id, same.title.as_str(), same.count),
+            (first.id, "Bundle Children: slow", 1)
+        );
     }
 
     #[tokio::test]

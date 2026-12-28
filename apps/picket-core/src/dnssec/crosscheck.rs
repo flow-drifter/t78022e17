@@ -1212,7 +1212,7 @@ fn raise_disagreement(
         });
         let title = format!(
             "Upstream group {} answered {} {} {} where the cross-check resolver returned {}",
-            crate::util::sanitize_for_message(&g, 64),
+            crate::alerts::names::upstream_group(&g),
             crate::util::sanitize_for_message(&it.qname, 128),
             it.qtype,
             if it.check == Check::Negative {

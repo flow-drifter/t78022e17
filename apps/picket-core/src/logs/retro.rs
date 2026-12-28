@@ -90,7 +90,7 @@ use super::evidence::EvidenceRule;
 use super::partition::{CLOSED_INDEXES, LogStore, Partition, closed_index, hour_key};
 use super::record::Rec;
 use super::replay::{BundleNow, ClientCtx, ReplayCaches, Value, names_client, row_bytes};
-use crate::alerts::{self as alerts_mod, Changes, RaiseSpec};
+use crate::alerts::{self as alerts_mod, Changes, RaiseSpec, names};
 use crate::compiler::guard::Identity;
 use crate::compiler::source::{Row, cuts};
 use crate::compiler::spec::{Spec, rule_type};
@@ -1567,7 +1567,7 @@ fn apply_hits_in(
                 "{} got an answer for {}, which feed {} now blocks",
                 crate::util::sanitize_for_message(&title_device, 128),
                 crate::util::sanitize_for_message(&domain, 256),
-                crate::util::sanitize_for_message(&g.run.feed, 128)
+                names::feed(&g.run.feed)
             ),
             details,
         )

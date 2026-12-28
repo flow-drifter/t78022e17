@@ -62,7 +62,7 @@ use rusqlite::{OptionalExtension, Transaction, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use crate::alerts::{Alerts, Changes, RaiseSpec, Severity};
+use crate::alerts::{Alerts, Changes, RaiseSpec, Severity, names};
 use crate::edges::hub::{EdgeLive, HelloInfo, Registered, SessionInfo, UpdateRecord};
 use crate::error::{CoreError, CoreResult};
 use crate::state::{AppState, SharedState};
@@ -291,7 +291,7 @@ const AP_GUARD_RECEIVER: &str = "receiver";
 fn condition_title(c: &Condition, name: &str) -> String {
     let key = c.key.as_deref().unwrap_or("");
     let what = match c.kind.as_str() {
-        "upstream_down" => format!("every upstream of group {key} is down"),
+        "upstream_down" => format!("every upstream of group {} is down", names::upstream_group(key)),
         "redirect_missing" => {
             let d = c.detail.as_ref();
             let nets: Vec<String> = d
@@ -436,7 +436,8 @@ fn condition_title(c: &Condition, name: &str) -> String {
         "fw_drift" => "kernel firewall entries differ from the edge's own".into(),
         "firmware_check_failed" => "the self-check after a firmware change failed".into(),
         "cold_unchecked" => format!(
-            "it can't check names against bundle {key}, and REFUSES those that may be blocked ({})",
+            "it can't check names against bundle {}, and REFUSES those that may be blocked ({})",
+            names::bundle(key),
             match c.detail.as_ref().and_then(|d| d["reason"].as_str()) {
                 Some("storage_unavailable") => "the edge has no version of the bundle, or its files aren't loaded or can't be read",
                 Some("page_file_bad") => "a file is missing or damaged and is being fetched again",
@@ -478,7 +479,8 @@ fn condition_title(c: &Condition, name: &str) -> String {
             format!("DNS is off on purpose: {why}")
         }
         "proxy_unreachable" => format!(
-            "it can't reach proxy {key}; the upstream groups and lookup providers that route through it fail there (check the proxy's reachable_from)"
+            "it can't reach proxy {}; the upstream groups and lookup providers that route through it fail there (check the proxy's reachable_from)",
+            names::proxy(key)
         ),
         "diag_off_ssd" => format!(
             "diagnostics can't be written to its SSD and go to the gateway's own storage ({})",
@@ -906,7 +908,7 @@ impl ConditionContext {
                     title.push_str(&format!("; without a complete read it refuses DNS from {at}"));
                 }
             }
-            let spec = RaiseSpec::new(
+            let mut spec = RaiseSpec::new(
                 kind,
                 severity,
                 condition_key(kind, edge, c.key.as_deref()),
@@ -914,6 +916,9 @@ impl ConditionContext {
                 details,
             )
             .edge(edge);
+            if c.kind == condition_kind::COLD_UNCHECKED {
+                spec.bundle_id.clone_from(&c.key);
+            }
             out.push(ConditionAlert {
                 spec,
                 kind: c.kind.clone(),
@@ -2648,10 +2653,13 @@ fn activation_alert(
     } else {
         crate::logs::ingest::activation_target_in(tx, ctx.edge_id, field)?
     };
-    let id = crate::util::sanitize_for_message(f.id.as_deref().unwrap_or_default(), 128);
+    let id = f.id.as_deref().unwrap_or_default();
     let what = match f.component.as_str() {
-        "bundle" => format!("the new version of bundle {id}"),
-        "verdict_set" => format!("the new verdicts of lookup provider {id}"),
+        "bundle" => format!("the new version of bundle {}", names::bundle(id)),
+        "verdict_set" => format!(
+            "the new verdicts of lookup provider {}",
+            names::lookup_provider(id)
+        ),
         ASSIGNMENT => "its new UniFi assignment".into(),
         _ => "its new configuration".into(),
     };
@@ -3037,7 +3045,10 @@ fn spike_decision(
         "upstream_invalid_spike",
         Severity::Warning,
         format!("upstream_invalid_spike:{edge}"),
-        format!("Edge {edge}: invalid upstream answers above 1 % of misses"),
+        format!(
+            "Edge {}: invalid upstream answers above 1 % of misses",
+            names::edge(edge)
+        ),
         json!({"edge": edge, "invalid": d_invalid, "misses": d_misses}),
     )
     .edge(edge);
