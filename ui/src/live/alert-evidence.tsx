@@ -50,7 +50,8 @@ import { fmt, names, type Go, type SelectCopy } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { Loading } from "./loading";
 import { DecodedDnsMessage } from "./dns-message";
-import { asRecord, decisionTone, numField, protocolLabel } from "./helpers";
+import { asRecord, numField, protocolLabel } from "./helpers";
+import { QueryResult } from "./query-result";
 import {
   asResponseStage,
   checkProfileName,
@@ -937,11 +938,7 @@ function buildCopyFactRows(params: {
     { label: "Type / Rcode", value: `${escapeControl(item.qtype)} · ${escapeControl(item.rcode)}` },
     {
       label: "Recorded decision",
-      value: (
-        <State tone={decisionTone(item.decision)}>
-          {names[item.decision] ?? escapeControl(item.decision)}
-        </State>
-      ),
+      value: <QueryResult record={item} />,
     },
     { label: "Reason", value: displayText(words.short, flagged) },
     { label: "Timestamp", value: timestamp(item.ts) },
@@ -1921,9 +1918,7 @@ function RetainedCopiesListSection({
                   >
                     <FileText size={14} /> {displayText(item.qname, flagged)}
                   </a>{" "}
-                  <State tone={decisionTone(item.decision)}>
-                    {names[item.decision] ?? escapeControl(item.decision)}
-                  </State>
+                  <QueryResult record={item} />
                   <small>
                     {" "}
                     · {escapeControl(item.qtype)} · {escapeControl(item.device || item.source_addr)}

@@ -15,13 +15,13 @@ import { DECISION, label } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
 import { ChartBars, expiredChartPoints, type ChartPart, type ChartPoint } from "../../console/charts";
-import { FactList, HeaderLink, LinkRow, Note, Section, State } from "../../console/primitives";
+import { FactList, HeaderLink, LinkRow, Note, Section } from "../../console/primitives";
 import { EdgePerformanceView } from "../../console/resource-charts";
-import { cleanLiveFilters, fmt, names, type Go, type LiveFilters } from "../../console/routes";
+import { cleanLiveFilters, fmt, type Go, type LiveFilters } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
-import { decisionTone } from "./helpers";
+import { QueryResult } from "./query-result";
 import { Loading } from "./loading";
 import { ChartLoading, RecentQueriesLoading } from "./chart-loading";
 import { buildQueryWindowFilters } from "./queries";
@@ -237,11 +237,6 @@ export function LiveDecisionSummary({
   );
 }
 
-function decisionLabelAndTone(decision: string): { label: string; tone: string } {
-  const label = names[decision] ?? decision;
-  return { label, tone: decisionTone(decision) };
-}
-
 export interface RecentQueriesPaging {
   hasNextPage: boolean;
   loading: boolean;
@@ -340,7 +335,6 @@ export function LiveRecentQueriesSection({
       <>
         <div className="status-queues">
           {records.map((rec) => {
-            const { label, tone } = decisionLabelAndTone(rec.decision);
             const metaParts = [rec.qtype, rec.profile ? `profile ${escapeControl(rec.profile)}` : null].filter(Boolean);
             return (
               <LinkRow
@@ -359,7 +353,7 @@ export function LiveRecentQueriesSection({
                     </small>
                   </span>
                 }
-                meta={<State tone={tone}>{label}</State>}
+                meta={<QueryResult record={rec} />}
               />
             );
           })}

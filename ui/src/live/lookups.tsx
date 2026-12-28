@@ -63,7 +63,7 @@ import {
   type FactRow,
   SavingFields,
 } from "../../console/primitives";
-import { fmt, lowerLabel, names, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
+import { fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import { Field } from "./field";
@@ -74,7 +74,6 @@ import { lookupDnsRuleIds } from "./finder-index";
 import {
   asRecord,
   asString,
-  decisionTone,
   liveListCount,
   lookupStateLabel,
   lookupStateTone,
@@ -82,6 +81,7 @@ import {
   useLatestAsync,
   type PresetRef,
 } from "./helpers";
+import { QueryResult } from "./query-result";
 import {
   LookupFormFields,
   buildLookupPayload,
@@ -775,7 +775,6 @@ function buildRecentVerdictRows(
     });
   });
 
-  const outcomeLabel = names[log.decision] ?? escapeControl(log.decision);
   const outcomeDetail = queryOutcomeDetail(log, providerId, providerNames);
   rows.push(
     {
@@ -783,7 +782,7 @@ function buildRecentVerdictRows(
       label: "Query outcome",
       value: (
         <span>
-          <State tone={decisionTone(log.decision)}>{outcomeLabel}</State>
+          <QueryResult record={log} />
           {outcomeDetail ? ` · ${outcomeDetail}` : ""}
         </span>
       ),
