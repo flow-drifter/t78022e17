@@ -427,7 +427,7 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     expect(screen.getByRole("button", { name: /Clear gateway filter Home gateway/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Clear source address filter 192\.0\.2\.15/i })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Clear bundle filter Block common/i })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /Clear excluded device filter Gateway self/i })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /Clear excluded device filter Gateway self/i })).toHaveTextContent("Clients only");
 
     // Open Filter popover: select Lookup provider, select Device (which clears exclude_device), and edit domain (which resets exact match).
     fireEvent.click(screen.getByRole("button", { name: "Filter" }));
@@ -439,15 +439,17 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
     );
     expect(api.calls.some((c) => c.path === "/logs/totals" && c.query.get("lookup_provider") === "q9")).toBe(true);
 
-    fireEvent.click(screen.getByRole("button", { name: "Devices" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Family tablet" }));
+    // Leaving the gateway out is a choice like any other, so what the link set shows as chosen.
+    fireEvent.click(screen.getByRole("button", { name: /^Devices/ }));
+    expect(await screen.findByRole("button", { name: "Clients only, not the gateway itself" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByRole("button", { name: "Family tablet" }));
     await waitFor(() => {
       const sp = new URLSearchParams(window.location.search);
       expect(sp.get("device")).toBe("dev-tablet");
       expect(sp.get("exclude_device")).toBeNull();
     });
 
-    const domainInput = screen.getByLabelText("Filter by domain");
+    const domainInput = screen.getByLabelText("Filter by domain or client IP");
     fireEvent.change(domainInput, { target: { value: "other.example" } });
     await waitFor(() => {
       const sp = new URLSearchParams(window.location.search);
@@ -457,6 +459,17 @@ describe("live Queries Follow mode, chart zoom, multi-decision, lookup filtering
 
     // Clear a direct-link chip individually.
     fireEvent.click(screen.getAllByRole("button", { name: /Clear source address filter 192\.0\.2\.15/i })[0]!);
+    await waitFor(() => expect(new URLSearchParams(window.location.search).get("source_addr")).toBeNull());
+
+    // An address typed in the box is the client's, not a domain.
+    fireEvent.change(domainInput, { target: { value: "192.0.2.77" } });
+    await waitFor(() => {
+      const sp = new URLSearchParams(window.location.search);
+      expect(sp.get("source_addr")).toBe("192.0.2.77");
+      expect(sp.get("qname")).toBeNull();
+    });
+    expect(domainInput).toHaveValue("192.0.2.77");
+    fireEvent.change(domainInput, { target: { value: "ads.example" } });
     await waitFor(() => expect(new URLSearchParams(window.location.search).get("source_addr")).toBeNull());
   });
 

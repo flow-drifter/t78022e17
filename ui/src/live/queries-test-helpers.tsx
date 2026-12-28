@@ -85,6 +85,7 @@ const DEFAULT_EDGES = [
   {
     id: "e-home",
     name: "Home gateway",
+    gateway_id: "dev-gw",
     status: { edge: "e-home", online: true, last_seen: "2026-11-24T02:00:00Z", conditions: [] },
   },
 ];
