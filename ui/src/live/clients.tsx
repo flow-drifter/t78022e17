@@ -240,7 +240,7 @@ function ClientsTableRow({
       <td className="col-secondary">
         {row.seen ? `${fmt(row.seen.queries)} (${fmt(row.seen.blocked)} blocked)` : "—"}
       </td>
-      <td className="col-secondary">{allowsCell}</td>
+      <td className="col-secondary wrap">{allowsCell}</td>
     </ListRow>
   );
 }
