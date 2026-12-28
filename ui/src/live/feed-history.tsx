@@ -844,63 +844,61 @@ export function FeedHistoryTab({
           </p>
         )}
         {runs.length > 0 && (
-          <>
-            <div className="check-history">
-              <ol>
-                {runs.map((row) => {
-                  const statusKey = row.status ?? "";
-                  const kindKey = row.kind ?? "";
-                  const statusLabel = statusKey
-                    ? (UPDATE_STATUS[statusKey]?.label ?? escapeControl(statusKey))
-                    : "Unknown";
-                  const kindLabel = kindKey ? (UPDATE_KIND[kindKey]?.label ?? escapeControl(kindKey)) : "Update";
-                  const gLabel = gateLabel(row.gate);
-                  const when = runTimestamp(row);
-                  const expanded = selectedRunId === row.id;
-                  return (
-                    <li key={row.id}>
-                      <div className="row run-row">
-                        <span>
-                          <strong>#{row.id}</strong> · {kindLabel}
-                          {when ? <> · {timestamp(when)}</> : null}
-                        </span>
-                        <span className="run-row-end">
-                          <State tone={runStatusTone(statusKey)}>{statusLabel}</State>
-                          <button
-                            type="button"
-                            className="text-link"
-                            aria-expanded={expanded}
-                            aria-label={`Details for run #${row.id}`}
-                            onClick={() => onSelectRun(expanded ? null : row.id)}
-                          >
-                            Details <ChevronDown size={14} aria-hidden />
-                          </button>
-                        </span>
-                      </div>
-                      <div className="under">
-                        {runCountsLine(row)}
-                        {gLabel ? ` · Gate: ${gLabel}` : ""}
-                      </div>
-                      {row.error && <div className="under">{escapeControl(row.error)}</div>}
-                      {expanded && (
-                        <FeedRunDetailPanel
-                          feedId={feedId}
-                          runId={row.id}
-                          onClose={() => onSelectRun(null)}
-                        />
-                      )}
-                    </li>
-                  );
-                })}
-              </ol>
-              <CursorPagination
-                noun="history"
-                stack={cursorStack}
-                nextCursor={runsQuery.data?.next_cursor}
-                onChange={setCursorStack}
-              />
-            </div>
-          </>
+          <div className="check-history">
+            <ol>
+              {runs.map((row) => {
+                const statusKey = row.status ?? "";
+                const kindKey = row.kind ?? "";
+                const statusLabel = statusKey
+                  ? (UPDATE_STATUS[statusKey]?.label ?? escapeControl(statusKey))
+                  : "Unknown";
+                const kindLabel = kindKey ? (UPDATE_KIND[kindKey]?.label ?? escapeControl(kindKey)) : "Update";
+                const gLabel = gateLabel(row.gate);
+                const when = runTimestamp(row);
+                const expanded = selectedRunId === row.id;
+                return (
+                  <li key={row.id}>
+                    <div className="row run-row">
+                      <span>
+                        <strong>#{row.id}</strong> · {kindLabel}
+                        {when ? <> · {timestamp(when)}</> : null}
+                      </span>
+                      <span className="run-row-end">
+                        <State tone={runStatusTone(statusKey)}>{statusLabel}</State>
+                        <button
+                          type="button"
+                          className="text-link"
+                          aria-expanded={expanded}
+                          aria-label={`Details for run #${row.id}`}
+                          onClick={() => onSelectRun(expanded ? null : row.id)}
+                        >
+                          Details <ChevronDown size={14} aria-hidden />
+                        </button>
+                      </span>
+                    </div>
+                    <div className="under">
+                      {runCountsLine(row)}
+                      {gLabel ? ` · Gate: ${gLabel}` : ""}
+                    </div>
+                    {row.error && <div className="under">{escapeControl(row.error)}</div>}
+                    {expanded && (
+                      <FeedRunDetailPanel
+                        feedId={feedId}
+                        runId={row.id}
+                        onClose={() => onSelectRun(null)}
+                      />
+                    )}
+                  </li>
+                );
+              })}
+            </ol>
+            <CursorPagination
+              noun="history"
+              stack={cursorStack}
+              nextCursor={runsQuery.data?.next_cursor}
+              onChange={setCursorStack}
+            />
+          </div>
         )}
       </Section>
 

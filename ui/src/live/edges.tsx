@@ -289,6 +289,17 @@ export function isPrimaryGatewayDevice(device: UnifiDeviceView, edges: readonly 
   return edge.gateway_id ? edge.gateway_id === device.id : Boolean(device.is_gateway);
 }
 
+function adoptionWords(adoption: UnifiDeviceView["adoption"]): string {
+  if (adoption === "adopted") return "adopted";
+  return adoption === "pending" ? "pending adoption" : "adoption unverified";
+}
+
+function devicesEmptyText(shown: number, total: number, readsComplete: boolean): string | undefined {
+  if (shown > 0) return undefined;
+  if (total > 0) return "No matching gateways or UniFi devices.";
+  return readsComplete ? "No gateways or UniFi devices registered." : undefined;
+}
+
 export function LiveUnifiPage({
   selectedId,
   rowLink,
@@ -361,16 +372,13 @@ export function LiveUnifiPage({
       nonGatewayDevices.filter((d) => {
         if (!needle) return true;
         const label = d.name || d.model || d.mac || d.id || "";
-        let adoptionWord = "adoption unverified";
-        if (d.adoption === "adopted") adoptionWord = "adopted";
-        else if (d.adoption === "pending") adoptionWord = "pending adoption";
         return [
           d.name,
           d.id,
           d.model,
           d.type,
           d.adoption,
-          adoptionWord,
+          adoptionWords(d.adoption),
           deviceKind({ name: label, model: d.model, is_gateway: Boolean(d.is_gateway) }),
           d.mac,
           d.edge,
@@ -391,11 +399,11 @@ export function LiveUnifiPage({
   // Without a complete read of both, an empty list proves nothing.
   const readsComplete =
     !edgesQuery.isPending && !devicesQuery.isPending && !edgesQuery.error && !devicesQuery.error;
-  let emptyText: string | undefined;
-  if (visibleEdges.length === 0 && visibleDevices.length === 0) {
-    if (edges.length > 0 || nonGatewayDevices.length > 0) emptyText = "No matching gateways or UniFi devices.";
-    else if (readsComplete) emptyText = "No gateways or UniFi devices registered.";
-  }
+  const emptyText = devicesEmptyText(
+    visibleEdges.length + visibleDevices.length,
+    edges.length + nonGatewayDevices.length,
+    readsComplete,
+  );
 
   return (
     <ListPage

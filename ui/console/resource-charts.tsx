@@ -13,7 +13,7 @@ import { ChartFilters } from "./chart-filters";
 import { Section, SettingLabel } from "./primitives";
 import { fmt } from "./routes";
 import { timestamp } from "./time";
-import { rangeLabel, tickTime, type TimeSpan } from "./time-span";
+import { rangeLabel, tickTime, type RangeAnswered, type TimeSpan } from "./time-span";
 
 const MIB = 1024 * 1024;
 const GIB = 1024 * 1024 * 1024;
@@ -230,8 +230,7 @@ export function EdgePerformanceView({
   perf: EdgePerformanceSummary;
   stepS: number;
   range: TimeSpan;
-  /** What Core answered with, when it doesn't keep the whole range any more. */
-  used?: Parameters<typeof rangeLabel>[1];
+  used?: RangeAnswered;
   online: boolean;
   hasReported: boolean;
   tail: boolean;
