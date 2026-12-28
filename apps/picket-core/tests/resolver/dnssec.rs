@@ -2101,7 +2101,7 @@ async fn a_chain_expired_by_cores_clock_is_judged_again() {
     assert_eq!(r[0].0, "secure", "{r:?}");
     // 26 hours on by core's clock (the host's hasn't moved): the DS's signature ended more than a day ago, so
     // the reply counts as it is.
-    time.step_wall(jiff::SignedDuration::from_hours(26));
+    time.advance(Duration::from_hours(26));
     let chain = || [("test.", "DNSKEY"), ("test.", "DS"), (".", "DNSKEY")].map(|(n, t)| w.asked(n, t));
     let asked = chain();
     s.post(vec![a.clone(), q(received(26 * 3600 + 30))]).await;
@@ -4545,10 +4545,82 @@ async fn checks_queued_by_a_clock_behind_are_made_once_it_is_corrected() {
     };
     s.c.state.db.write(set).await.unwrap();
     time.step_wall(jiff::SignedDuration::from_mins(2));
+    s.c.state.clock.last_step();
+    // Neither right after the step, nor an hour later, when the signatures are checked.
     picket_core::dnssec::drain(&s.c.state).await.unwrap();
     picket_core::dnssec::crosscheck::drain(&s.c.state).await.unwrap();
+    time.advance(Duration::from_secs(3600));
+    picket_core::dnssec::drain(&s.c.state).await.unwrap();
     assert_eq!(s.outcome("www.expired.test").await, "bogus");
     assert_eq!(f.asked.lock().unwrap().len(), 1);
+}
+
+/// While core's clock is wrong for a moment, no signature is judged by it: what comes in waits until an hour
+/// after the clock is right again, and nobody is told that validation stalls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn checks_wait_while_the_clock_may_be_wrong_after_a_step() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::with_time(None, Some(&time)).await;
+    s.c.state.edges.backdate_start(Duration::from_hours(12));
+    s.c.state.clock.last_step();
+    let post = async |n: &str| {
+        let wire = s.world.answer(&name(&format!("{n}.")), RecordType::A);
+        let mut lines = s.logged(n, "A", wire, time.now());
+        lines[1]["ts"] = json!(ts(time.now()));
+        s.post(lines).await;
+        picket_core::logs::analysis::drain(&s.c.state).await.unwrap();
+    };
+    post("www.test").await;
+    post("mail.test").await;
+    let kinds = "SELECT coalesce(group_concat(DISTINCT kind), '') FROM alerts WHERE kind LIKE 'dnssec%'";
+    let results = "SELECT count(*) FROM dnssec_results";
+    let queued = async || picket_core::dnssec::queue_depth(&s.c.state).await.unwrap();
+    // The world's signatures end in 30 days.
+    time.step_wall(jiff::SignedDuration::from_hours(24 * 40));
+    // An edge on the same host dates its records by the same clock.
+    post("bits.test").await;
+    s.run().await;
+    assert_eq!((queued().await, s.sql::<i64>(results).await), (3, 0));
+    time.advance(Duration::from_secs(180));
+    time.step_wall(jiff::SignedDuration::from_hours(-24 * 40));
+    s.c.state.clock.last_step();
+    for _ in 0..59 {
+        time.advance(Duration::from_secs(60));
+        s.run().await;
+        picket_core::dnssec::unavailable_check(&s.c.state).await.unwrap();
+    }
+    assert_eq!((queued().await, s.sql::<i64>(results).await), (3, 0));
+    // The hour is over: the next look finds them waiting, but not for long, and then they are checked.
+    time.advance(Duration::from_secs(60));
+    picket_core::dnssec::unavailable_check(&s.c.state).await.unwrap();
+    s.run().await;
+    for n in ["www.test", "mail.test", "bits.test"] {
+        assert_eq!(s.outcome(n).await, "secure", "{n}");
+    }
+    assert_eq!(s.sql::<String>(kinds).await, "");
+}
+
+/// A step of the clock during a check: its result doesn't count, and the check is made again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_check_during_which_the_clock_steps_is_made_again() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::with_time(None, Some(&time)).await;
+    s.c.state.clock.last_step();
+    s.c.state.dnssec.set_resolver(Arc::new(StepAtRoot {
+        world: ZoneResolver(s.world.clone()),
+        time: time.clone(),
+        by: jiff::SignedDuration::from_hours(24 * 40),
+        stepped: Default::default(),
+    }));
+    let wire = s.world.answer(&name("www.test."), RecordType::A);
+    s.post(s.logged("www.test", "A", wire, Timestamp::now())).await;
+    s.run().await;
+    assert!(s.results("www.test").await.is_empty());
+    time.step_wall(jiff::SignedDuration::from_hours(-24 * 40));
+    s.c.state.clock.last_step();
+    time.advance(Duration::from_secs(3600));
+    s.run().await;
+    assert_eq!(s.outcome("www.test").await, "secure");
 }
 
 /// Issue #2498: an open `dnssec_unavailable` follows what holds now, and resolves once answers are
@@ -8858,7 +8930,7 @@ async fn a_cached_chain_answer_is_not_used_past_its_signature() {
     assert_eq!(r.len(), 1, "{r:?}");
     assert_eq!(r[0].0, "secure", "{r:?}");
     // Three minutes on, within the TTL: the root has signed again, and the resolver has it.
-    time.step_wall(jiff::SignedDuration::from_secs(180));
+    time.advance(Duration::from_secs(180));
     let w2 = two_zones(&root, &test, (t - 86_400, t + 30 * 86_400), (t, t + 30 * 86_400));
     s.c.state.dnssec.set_resolver(Arc::new(ZoneResolver(w2.clone())));
     s.post(vec![a, q(received(5))]).await;

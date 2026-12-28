@@ -151,6 +151,16 @@ impl Clock {
         })
     }
 
+    /// Until when the clock's last step held things off ([`Clock::just_stepped`]); none without a step, or
+    /// if it held nothing off any more.
+    pub fn held_until(&self) -> Option<Timestamp> {
+        let (step, _) = self.step();
+        let since = step.mono.saturating_duration_since(step.first?);
+        let left = LONGEST_HOLD.checked_sub(since).filter(|l| !l.is_zero())?;
+        let hold = SignedDuration::try_from(left.min(STEADY)).unwrap_or(SignedDuration::MAX);
+        Some(picket_api::time::saturating_add(step.wall, hold))
+    }
+
     /// The start of `window` up to now, for what goes when it is older. Right after a step, nothing is
     /// ([`Clock::just_stepped`]).
     pub fn window_start(&self, window: Duration) -> Timestamp {
@@ -515,6 +525,7 @@ mod tests {
             for step in 0..60 * 48 / minutes {
                 time.step_wall(SignedDuration::from_mins(2));
                 assert_eq!(held(0), step * minutes < 24 * 60, "{minutes}: step {step}");
+                assert_eq!(clock.held_until().is_some(), held(0), "{minutes}: step {step}");
                 let half = minutes / 2;
                 assert_eq!(
                     held(half),

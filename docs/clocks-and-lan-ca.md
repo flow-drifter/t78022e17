@@ -20,9 +20,10 @@ Even a synchronised clock can be wrong for a moment. For an hour after core sees
 step by more than a minute (`Clock::just_stepped`), nothing is deleted or dropped for its age:
 retention's wall-clock deletes and the expiry of list entries wait, queued checks and lookups get
 their turn, and a batch of logs that holds a record past the window or from a later hour waits as it
-does without synchronisation. On a host whose clock steps again and again, this ends after a day, so
-that the disk doesn't fill up. If the clock is still wrong after that hour, or core starts with a wrong
-one, core can't tell.
+does without synchronisation. The DNSSEC checks wait as well, or a clock that is ahead would make every
+signature look expired, and a UniFi read that looks old raises no alert. On a host whose clock steps
+again and again, this ends after a day, so that the disk doesn't fill up. If the clock is still wrong
+after that hour, or core starts with a wrong one, core can't tell.
 
 ### UniFi controller reads
 

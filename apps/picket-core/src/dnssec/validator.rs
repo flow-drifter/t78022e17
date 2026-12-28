@@ -569,9 +569,10 @@ fn unix_now() -> u64 {
     u64::try_from(crate::clock::host_now().as_second()).unwrap_or(0)
 }
 
-/// Core's wall clock in Unix seconds (README §2 Clocks).
+/// Core's wall clock in Unix seconds. A step is noted, so that the verdict doesn't count even if the clock
+/// is put right before the check ends.
 fn clock_secs(clock: &Clock) -> u64 {
-    u64::try_from(clock.now().as_second()).unwrap_or(0)
+    u64::try_from(clock.now_noted().as_second()).unwrap_or(0)
 }
 
 /// Sets the time hickory checks the next response against.
