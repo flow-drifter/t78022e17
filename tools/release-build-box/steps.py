@@ -17,7 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 # The commit of the sources, the same for every machine. It is on this branch: main plus the cross-build.
-SOURCE = "e538010c8d73b4e423dace935f0d9b65965760f0"
+SOURCE = "22b51debfd7c8a1254f3b8ca3bfc8c53847135eb"
 
 
 @dataclass
@@ -27,6 +27,7 @@ class Step:
     what: str
     run: str
     deps: list[str] = field(default_factory=list)
+    beside: list[str] = field(default_factory=list)  # these need only have started: the step waits for them itself
     mem: float = 1.0  # GB at its highest, to decide what fits side by side
     est: int = 30  # seconds on 16 CPUs, roughly: only for the order of starting
     kind: str = "compile"  # compile, test (gets the CPU first) or light (hardly uses the CPU)
@@ -172,19 +173,20 @@ docker run --rm --ipc=host -v "$PWD:/w" -v /work/node:/node:ro -v /work/npm-root
        "v=$(sed -n '/^\\[workspace.package\\]/,/^\\[/s/^version = \"\\(.*\\)\"/\\1/p' Cargo.toml)\n"
        "(cd ui && ../scripts/npm-ci.sh && npm run build)\n(cd browser-extension && ../scripts/npm-ci.sh && PICKET_VERSION=$v npm run package)", mem=2, est=30)
     # A Core and a test edge to train the four profile-guided programs beside.
-    pk("partners", "Plain Core and test edge, to train beside", "cd /work/ci\nexport CARGO_TARGET_DIR=/work/t/partners\n"
-       "cargo auditable build --release --locked -p picket-core\ncargo build --release --locked -p picket-edge --features testkit --bin picket-test-edge",
+    pk("partners", "Plain Core and test edge, to train beside", "cd /work/ci\nexport CARGO_TARGET_DIR=/work/t/partners\ntrap 'touch /work/t/partners/release.failed' ERR\n"
+       "cargo auditable build --release --locked -p picket-core\ncargo build --release --locked -p picket-edge --features testkit --bin picket-test-edge\n"
+       "touch /work/t/partners/release.ready",
        mem=11.5, est=260)
     for a in (host, other):
         cross = "" if a == host else f"export PICKET_PACKAGES_CROSS=1 PICKET_PACKAGES_ARCH={a}\n"
         slower = 1 if a == host else 1.5
-        pk(f"suricata-{a}", f"Suricata for {a}", f"SURICATA_CACHE=/work/suricata SURICATA_JOBS={cpus} scripts/build-suricata.sh {a} /work/t/edge-{a}/suricata/out/{a}",
+        pk(f"suricata-{a}", f"Suricata for {a}", f"SURICATA_CACHE=/work/suricata SURICATA_JOBS={cpus} flock /work/t/suricata-{a}.lock scripts/build-suricata.sh {a} /work/t/edge-{a}/suricata/out/{a}",
            mem=2, est=170)
         pk(f"edge-{a}", f"Edge for {a}, with a profile, signed" + (", and the guard" if a == "aarch64" else ""), pgo + cross +
-           f"export CARGO_TARGET_DIR=/work/t/edge-{a} PICKET_PACKAGES_OUT=/work/edges/{a} SURICATA_CACHE=/work/suricata\n" + check + "assemble-edge",
-           ["partners", "package-ui", f"suricata-{a}"], mem=6.5, est=int(420 * slower), clean=[f"t/edge-{a}"])
+           f"export CARGO_TARGET_DIR=/work/t/edge-{a} PICKET_PACKAGES_OUT=/work/edges/{a} SURICATA_CACHE=/work/suricata PICKET_PACKAGES_SURICATA_LOCK=/work/t/suricata-{a}.lock\n" +
+           check + "assemble-edge", ["package-ui"], beside=["partners", f"suricata-{a}"], mem=6.5, est=int(420 * slower), clean=[f"t/edge-{a}"])
         pk(f"core-{a}", f"Core for {a}, with a profile", pgo + cross + f"export CARGO_TARGET_DIR=/work/t/core-{a}\n" + check + "build-core",
-           ["partners", "package-ui"], mem=11.5, est=int(560 * slower))
+           ["package-ui"], beside=["partners"], mem=11.5, est=int(560 * slower))
         out = f"export PICKET_PACKAGES_OUT=/work/out/{a} CARGO_TARGET_DIR=/work/t/core-{a}\n"
         pk(f"assemble-{a}", f"Core's packages for {a}, with both edges", pgo + cross + out + "export PICKET_PACKAGES_BUILT=1 PICKET_PACKAGES_EDGES=/work/edges\n" +
            check + "assemble", [f"core-{a}", f"edge-{host}", f"edge-{other}"], mem=2, est=70)

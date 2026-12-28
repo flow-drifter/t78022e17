@@ -33,7 +33,7 @@ system)
 	printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
 	chmod +x /usr/sbin/policy-rc.d
 	bench=(systemd systemd-sysv dbus sudo curl ca-certificates fio docker.io docker-buildx docker-compose-v2 iptables iproute2 kmod procps python3 xz-utils)
-	full=(git jq zip unzip zstd bzip2 patch make pkg-config flex bison gcc g++ libc6-dev binutils file openssl libssl-dev
+	full=(git jq zip unzip zstd bzip2 patch make pkg-config flex bison gcc g++ libc6-dev binutils file openssl libssl-dev openssh-client
 		cmake minisign b3sum ipset ebtables nftables uidmap psmisc rsync lsof dnsutils netcat-openbsd systemd-container mmdebstrap
 		debian-archive-keyring e2fsprogs adduser python3-venv qemu-user-static systemd-timesyncd
 		"gcc-${other/_/-}-linux-gnu" "g++-${other/_/-}-linux-gnu" "libc6-dev-$odeb-cross"

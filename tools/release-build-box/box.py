@@ -232,7 +232,7 @@ class Box:
             once("system packages for the bench", lambda: system(["bench"]))
         units = self.root / "etc/systemd/system"
         for s in steps(HOST, self.cpus):  # a slice for each step, to measure it and to share the CPU
-            weight = {"test": 1000, "light": 1000}.get(s.kind, 600 if s.group == "packages" else 100)
+            weight = {"test": 10000, "light": 10000}.get(s.kind, 600 if s.group == "packages" else 100)
             name = summary.slice_of(s.id)
             (units / name).write_text(f"[Slice]\nCPUWeight={weight}\nCPUAccounting=yes\nMemoryAccounting=yes\nIOAccounting=yes\nTasksMax=infinity\n")
             wants = units / "multi-user.target.wants" / name
@@ -304,7 +304,7 @@ class Box:
             while queue:
                 name = queue.pop()
                 wanted.add(name)
-                queue += [d for s in todo if s.id == name for d in s.deps]
+                queue += [d for s in todo if s.id == name for d in s.deps + s.beside]
             if unknown := wanted - {s.id for s in todo}:
                 raise SystemExit(f"no such step: {', '.join(unknown)}. There are: {' '.join(s.id for s in todo)}")
             todo = [s for s in todo if s.id in wanted]
@@ -314,7 +314,7 @@ class Box:
 
         def chain(s):
             if s.id not in ahead:
-                ahead[s.id] = s.est + max((chain(n) for n in todo if s.id in n.deps), default=0)
+                ahead[s.id] = s.est + max((chain(n) for n in todo if s.id in n.deps + n.beside), default=0)
             return ahead[s.id]
 
         for s in todo:
@@ -356,7 +356,7 @@ class Box:
                     over[s.id] = {"result": "not run", "why": f"{', '.join(bad)} failed"}
                     say(f"  not run: {s.id} ({bad[0]} failed)")
                     continue
-                if any(d not in over for d in s.deps):
+                if any(d not in over for d in s.deps) or any(d not in over and d not in running for d in s.beside):
                     continue
                 if running and (in_use + s.mem > budget or (waits and s.mem > max(1, budget - waits))):
                     # It waits for RAM. Smaller steps may go first only if they fit beside it later.
@@ -508,7 +508,7 @@ def run(box, a):
         sampler.stop()
         sh("gzip", results / "samples.jsonl")
         state["seconds"], state["sync_seconds"] = round(seconds, 1), round(time.time() - t - 2, 1)
-        state["steps"] = {s.id: {"group": s.group, "what": s.what, "kind": s.kind, "deps": s.deps, "machine": s.machine, "mem_planned": round(s.mem, 1),
+        state["steps"] = {s.id: {"group": s.group, "what": s.what, "kind": s.kind, "deps": s.deps + s.beside, "machine": s.machine, "mem_planned": round(s.mem, 1),
                                  **over[s.id]} for s in todo}
         for f in (box.work / "out").rglob("*"):
             if f.is_file() and (f.name == "BUILD-INFO.tsv" or f.parent.name == "results" or "evidence" in f.parts):
