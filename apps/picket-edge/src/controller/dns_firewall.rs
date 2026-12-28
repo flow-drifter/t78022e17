@@ -396,14 +396,23 @@ fn in_use(v: &Value) -> bool {
     }
 }
 
-/// The first field in use in `live` that may narrow the policy and that `want` doesn't have.
-fn added_policy_field(live: &FirewallPolicy, want: &FirewallPolicyRequest) -> Option<String> {
-    let unknown = [
+/// The fields in use in `live` that Picket doesn't know, by name.
+fn unknown_fields(live: &FirewallPolicy) -> impl Iterator<Item = (&String, &Value)> {
+    [
         &live.other,
         &live.source.other,
         &live.destination.other,
         &live.ip_protocol_scope.other,
-    ];
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|(_, v)| in_use(v))
+}
+
+/// The first field in use in `live` that narrows the policy and that `want` doesn't have. What
+/// [`unknown_fields`] finds doesn't count: a later version of UniFi may add a field and set it in every
+/// policy.
+fn added_policy_field(live: &FirewallPolicy, want: &FirewallPolicyRequest) -> Option<String> {
     let schedule = live.schedule.as_ref();
     let filters = [
         (
@@ -422,25 +431,20 @@ fn added_policy_field(live: &FirewallPolicy, want: &FirewallPolicyRequest) -> Op
             &want.ip_protocol_scope.protocol_filter,
         ),
         ("connectionStateFilter", &live.connection_state_filter, &None),
+        ("ipsecFilter", &live.ipsec_filter, &None),
         (
             "schedule",
             &schedule.filter(|s| !field_eq_ci(&s["mode"], "ALWAYS")).cloned(),
             &None,
         ),
     ];
-    unknown
-        .into_iter()
-        .flatten()
-        .find_map(|(k, v)| in_use(v).then(|| k.clone()))
-        .or_else(|| {
-            filters.into_iter().find_map(|(name, live, want)| {
-                let live = live.as_ref()?;
-                match want {
-                    Some(want) => added_field(live, want),
-                    None => in_use(live).then(|| name.to_owned()),
-                }
-            })
-        })
+    filters.into_iter().find_map(|(name, live, want)| {
+        let live = live.as_ref()?;
+        match want {
+            Some(want) => added_field(live, want),
+            None => in_use(live).then(|| name.to_owned()),
+        }
+    })
 }
 
 fn port_filter_matches(live: &FirewallPolicy, want_ports: &BTreeSet<u16>) -> bool {
@@ -940,9 +944,15 @@ fn encode_json<T: serde::Serialize>(what: &str, v: &T) -> Result<Value, Controll
     serde_json::to_value(v).map_err(|e| ControllerError::new(code::INVALID, format!("encode {what}: {e}")))
 }
 
-/// The policies that kept a field Picket doesn't set through its last write, by `id`: each as it was
-/// read back, and what was sent. While both stay the same, the write isn't repeated.
-pub type Stuck = BTreeMap<String, (FirewallPolicy, FirewallPolicyRequest)>;
+/// What Picket's writes didn't change, by the policy's `id`.
+#[derive(Clone, Debug, Default)]
+pub struct Stuck {
+    /// The policies that a field still narrows: each as it was read back, and what was sent. While both stay
+    /// the same, the write isn't repeated.
+    narrowed: BTreeMap<String, (FirewallPolicy, FirewallPolicyRequest)>,
+    /// The [`unknown_fields`] a write was tried for, with their values then.
+    unknown: BTreeMap<String, BTreeMap<String, Value>>,
+}
 
 /// Outcome of one managed DNS firewall policy reconciliation pass.
 #[derive(Clone, Debug, Default)]
@@ -981,6 +991,8 @@ pub struct Outcome {
     pub redirects_outdated: BTreeSet<String>,
     /// What the next pass gets as `stuck`.
     pub stuck: Stuck,
+    /// The fields in use in Picket's policies that it doesn't know. `None` when the pass couldn't tell.
+    pub unknown_fields: Option<BTreeSet<String>>,
     /// Whether the pass should be retried soon.
     pub retry: bool,
 }
@@ -1168,6 +1180,8 @@ impl ZoneRedirects {
 
 struct ReconcileCtx<'a> {
     stuck: &'a Stuck,
+    /// [`Stuck::unknown`] with what this pass tried.
+    tried: BTreeMap<String, BTreeMap<String, Value>>,
     /// The policies created or changed in this pass.
     written: BTreeSet<String>,
     redirected: &'a [ZoneRedirects],
@@ -1274,17 +1288,32 @@ impl<'a> ReconcileCtx<'a> {
 
     fn is_stuck(&self, live: &FirewallPolicy, want: &DesiredPolicy) -> bool {
         self.stuck
+            .narrowed
             .get(&live.id)
             .is_some_and(|(kept, sent)| kept == live && *sent == want.request)
     }
 
-    /// Reports the policies that still have a field Picket's write should have removed.
+    /// Whether a write may put `live` right: it isn't as Picket wants it, or has a field Picket doesn't
+    /// know and hasn't tried to clear.
+    fn needs_write(&self, live: &FirewallPolicy, want: &DesiredPolicy) -> bool {
+        let tried = self.tried.get(&live.id);
+        !policy_matches_desired(live, want)
+            || unknown_fields(live).any(|(k, v)| tried.and_then(|t| t.get(k)) != Some(v))
+    }
+
+    /// Notes that a write was tried for the unknown fields of `live`.
+    fn note_tried(&mut self, live: &FirewallPolicy) {
+        let fields = unknown_fields(live).map(|(k, v)| (k.clone(), v.clone()));
+        self.tried.entry(live.id.clone()).or_default().extend(fields);
+    }
+
+    /// Reports the policies that still have a field Picket's write should have removed and that narrows them.
     fn find_stuck(
         &mut self,
         desired: &[DesiredPolicy],
         live_by_id: &BTreeMap<&str, &FirewallPolicy>,
-    ) -> Stuck {
-        let mut out = Stuck::new();
+    ) -> BTreeMap<String, (FirewallPolicy, FirewallPolicyRequest)> {
+        let mut out = BTreeMap::new();
         for want in desired {
             let own = self
                 .tracked
@@ -1322,7 +1351,7 @@ impl<'a> ReconcileCtx<'a> {
         let drifted = self
             .live_by_id
             .get(&id)
-            .is_some_and(|live| !policy_matches_desired(live, want));
+            .is_some_and(|live| self.needs_write(live, want));
         if !drifted {
             return Some(id);
         }
@@ -1332,11 +1361,8 @@ impl<'a> ReconcileCtx<'a> {
         if self.tracked[idx].released || !self.live_by_id.contains_key(&id) {
             return None;
         }
-        let still_drifted = self
-            .live_by_id
-            .get(&id)
-            .is_some_and(|live| !policy_matches_desired(live, want));
-        if !still_drifted || self.is_stuck(&self.live_by_id[&id], want) {
+        let live = self.live_by_id[&id].clone();
+        if !self.needs_write(&live, want) || self.is_stuck(&live, want) {
             return Some(id);
         }
         let body = match encode_json("firewall policy", &want.request) {
@@ -1349,6 +1375,7 @@ impl<'a> ReconcileCtx<'a> {
         let path = firewall_policies_path(self.integration_site_id, Some(&id));
         match send_json(self.client, self.gate, Method::PUT, &path, Some(&body)).await {
             Ok(v) => {
+                self.note_tried(&live);
                 self.wrote_any = true;
                 self.written.insert(id.clone());
                 if want.kind == PolicyKind::GatewayDns {
@@ -1360,6 +1387,11 @@ impl<'a> ReconcileCtx<'a> {
                     self.tracked[idx].name = Some(updated.name.clone());
                     self.live_by_id.insert(id.clone(), updated);
                 }
+                Some(id)
+            }
+            // UniFi refused a write that only an unknown field asked for: the policy stays as good as it was.
+            Err(e) if !is_pass_abort_error(&e) && policy_matches_desired(&live, want) => {
+                self.note_tried(&live);
                 Some(id)
             }
             Err(e) => {
@@ -1709,6 +1741,17 @@ impl<'a> ReconcileCtx<'a> {
             .is_some_and(|(t, live)| entry_is_owned(t, live) && policy_matches_desired(live, want))
     }
 
+    /// The [`unknown_fields`] of all of Picket's policies.
+    fn all_unknown_fields(&self, live_by_id: &BTreeMap<&str, &FirewallPolicy>) -> BTreeSet<String> {
+        self.tracked
+            .iter()
+            .filter(|t| !t.released)
+            .filter_map(|t| live_by_id.get(t.unifi_id.as_str()))
+            .flat_map(|live| unknown_fields(live))
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     /// [`Self::blocked_redirects`] of every zone, with the networks in no zone (`unplaced`).
     fn all_blocked_redirects(
         &self,
@@ -1945,6 +1988,7 @@ pub async fn reconcile(
 
     let mut ctx = ReconcileCtx {
         stuck,
+        tried: stuck.unknown.clone(),
         written: BTreeSet::new(),
         redirected: &redirected,
         client,
@@ -1994,11 +2038,14 @@ pub async fn reconcile(
     let (live_policies, refreshed_ok) = ctx.final_policies().await;
     let live_by_id: BTreeMap<&str, &FirewallPolicy> =
         live_policies.iter().map(|p| (p.id.as_str(), p)).collect();
-    out.stuck = if refreshed_ok {
+    out.stuck.narrowed = if refreshed_ok {
+        ctx.tried.retain(|id, _| live_by_id.contains_key(id.as_str()));
         ctx.find_stuck(&desired, &live_by_id)
     } else {
-        stuck.clone()
+        stuck.narrowed.clone()
     };
+    out.stuck.unknown.clone_from(&ctx.tried);
+    out.unknown_fields = refreshed_ok.then(|| ctx.all_unknown_fields(&live_by_id));
     let policy_verified =
         |kind: PolicyKind, zone_id: &str| ctx.verified(&desired, &live_by_id, kind, zone_id);
 
@@ -2078,6 +2125,8 @@ mod tests {
                 other: BTreeMap::new(),
             },
             connection_state_filter: None,
+            ipsec_filter: None,
+            report_flow_enabled: None,
             schedule: None,
             logging_enabled: true,
             metadata: picket_unifi::api::IntegrationMetadata {

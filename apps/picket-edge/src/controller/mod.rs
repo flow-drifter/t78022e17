@@ -432,6 +432,8 @@ pub struct Worker {
     dns_fw_held: BTreeSet<String>,
     /// Last known DPI-disabled status (preserved if a transient `rest/setting` read fails).
     dns_fw_dpi_disabled: bool,
+    /// Fields of Picket's policies that it doesn't know, from the last pass that could tell.
+    dns_fw_unknown: BTreeSet<String>,
     /// Redirected networks whose DNS UniFi's firewall may drop, and the redirects this is about.
     dns_fw_blocked: Vec<dns_allow::Blocked>,
     dns_fw_checked: Option<Redirects>,
@@ -519,6 +521,7 @@ impl Worker {
             nat_held: BTreeSet::new(),
             nat_untracked: Vec::new(),
             dns_fw_due: None,
+            dns_fw_unknown: BTreeSet::new(),
             dns_fw_blocked: Vec::new(),
             dns_fw_checked: None,
             dns_fw_outdated: BTreeSet::new(),
@@ -535,7 +538,7 @@ impl Worker {
             nat_unread_since: BTreeMap::new(),
             nat_absent: BTreeMap::new(),
             nat_stuck: BTreeMap::new(),
-            dns_fw_stuck: BTreeMap::new(),
+            dns_fw_stuck: dns_firewall::Stuck::default(),
             unsaved: BTreeMap::new(),
             unstarted: BTreeSet::new(),
             interrupted_recovered: false,
@@ -817,6 +820,7 @@ impl Worker {
             self.nat_untracked.clear();
             self.set_nat_condition(&BTreeMap::new(), &BTreeMap::new());
             self.dns_fw_untracked.clear();
+            self.dns_fw_unknown.clear();
             self.dns_fw_blocked.clear();
             self.dns_fw_checked = None;
             self.dns_fw_dpi_disabled = false;
@@ -1072,6 +1076,7 @@ impl Worker {
         };
         if !granted(&cfg, req.authority.as_ref()) {
             self.dns_fw_untracked.clear();
+            self.dns_fw_unknown.clear();
             // What UniFi blocks stays so without this edge's writes: say so while it redirects.
             if redirects.networks.is_empty() {
                 self.dns_fw_blocked.clear();
@@ -1154,6 +1159,11 @@ impl Worker {
                 .await;
             }
             self.dns_fw_untracked = out.untracked;
+        }
+        if let Some(unknown) = out.unknown_fields {
+            self.dns_fw_unknown = unknown;
+        } else if out.unsupported.is_some() {
+            self.dns_fw_unknown.clear();
         }
         if let Some(disabled) = out.dpi_disabled {
             self.dns_fw_dpi_disabled = disabled;
@@ -1366,6 +1376,15 @@ impl Worker {
                 serde_json::json!({
                     "code": e.code,
                     "detail": crate::diag::truncate(&e.detail, 256),
+                }),
+            );
+        }
+        if !self.dns_fw_unknown.is_empty() {
+            let fields = self.dns_fw_unknown.iter().take(8);
+            next.insert(
+                "dns_firewall_unknown_field",
+                serde_json::json!({
+                    "fields": fields.map(|f| crate::diag::truncate(f, 64)).collect::<Vec<_>>(),
                 }),
             );
         }
