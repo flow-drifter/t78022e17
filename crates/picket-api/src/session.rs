@@ -892,7 +892,7 @@ pub struct SpoolInfo {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LogsInfo {
-    /// By reason: `buffer_full`, `evicted`, `too_old`, `rejected`.
+    /// By reason: `buffer_full`, `evicted`, `too_old`, `rejected`, `unreadable`.
     pub dropped: BTreeMap<String, u64>,
 }
 

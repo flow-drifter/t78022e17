@@ -181,6 +181,11 @@ power cut leaves of it hides no other record. A segment that a late delete takes
 dropped. Records wait in memory meanwhile, 10,000 at most. A Semgrep rule keeps the shipper's file work in such
 steps.
 
+*A log segment that can't be read* 5 times over at least 3 minutes is stepped over, so that the later ones go on.
+Its records count as dropped (`unreadable`), which is an estimate: one if their number isn't known, and they may
+still arrive. It stays until its time is over or its room is needed, is tried again after 10 minutes once nothing
+else waits, and is sent once it can be read. While the drive fails its checks, all of its segments wait.
+
 *When the edge stops*, the shipper uses the SSD for 3 s more. What isn't written by then goes to internal storage,
 or is lost if that has no room either. A process with a thread that the drive holds can't be killed, and systemd
 waits `TimeoutStopSec` in each of five steps before it starts the next one, without DNS meanwhile. So the unit sets

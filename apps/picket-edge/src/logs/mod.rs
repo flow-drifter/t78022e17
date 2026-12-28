@@ -354,6 +354,8 @@ pub enum DropReason {
     Evicted,
     TooOld,
     Rejected,
+    /// Its spool segment can't be read. Sent all the same if that works again.
+    Unreadable,
 }
 
 impl DropReason {
@@ -363,6 +365,7 @@ impl DropReason {
             Self::Evicted => "evicted",
             Self::TooOld => "too_old",
             Self::Rejected => "rejected",
+            Self::Unreadable => "unreadable",
         }
     }
 }
@@ -374,6 +377,7 @@ pub struct DropCounters {
     pub evicted: AtomicU64,
     pub too_old: AtomicU64,
     pub rejected: AtomicU64,
+    pub unreadable: AtomicU64,
 }
 
 impl DropCounters {
@@ -386,6 +390,7 @@ impl DropCounters {
             DropReason::Evicted => &self.evicted,
             DropReason::TooOld => &self.too_old,
             DropReason::Rejected => &self.rejected,
+            DropReason::Unreadable => &self.unreadable,
         };
         c.fetch_add(n, Relaxed);
     }
@@ -397,6 +402,7 @@ impl DropCounters {
             DropReason::Evicted,
             DropReason::TooOld,
             DropReason::Rejected,
+            DropReason::Unreadable,
         ]
         .into_iter()
         .map(|r| {
@@ -405,6 +411,7 @@ impl DropCounters {
                 DropReason::Evicted => &self.evicted,
                 DropReason::TooOld => &self.too_old,
                 DropReason::Rejected => &self.rejected,
+                DropReason::Unreadable => &self.unreadable,
             };
             (r.as_str().to_owned(), c.load(Relaxed))
         })
