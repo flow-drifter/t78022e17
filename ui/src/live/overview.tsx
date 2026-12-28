@@ -1,6 +1,6 @@
 import { useMemo, useState, type ComponentProps, type ReactNode } from "react";
 import { ArrowUpRight, Monitor, Shield } from "lucide-react";
-import { errorMessage } from "@/api/errors";
+import { errorMessage, retainedFromOf } from "@/api/errors";
 import { useAlertKinds, useAttention } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
@@ -21,7 +21,7 @@ import { displayText, flaggedDomainsOf } from "@/lib/defang";
 import { humanize } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
 import { ChartFilters, ChartTotal } from "../../console/chart-filters";
-import { ChangeChart, ChartBars, type ChartPart, type ChartPoint } from "../../console/charts";
+import { ChangeChart, ChartBars, expiredChartPoints, type ChartPart, type ChartPoint } from "../../console/charts";
 import { DeviceArt } from "../../console/art";
 import { combineClients } from "./client-model";
 import { ProfileLabel } from "./profile-label";
@@ -38,7 +38,7 @@ import {
 } from "../../console/primitives";
 import { CREATE_ID, fmt, windowTime, type Go, type LinkProps } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
-import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
+import { DEFAULT_PRESET_HOURS, presetRange, rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
 import { edgeName } from "./alerts";
 import { ChartLoading } from "./chart-loading";
 import { Loading } from "./loading";
@@ -100,6 +100,20 @@ function visibleDnsTotal(summary: OverviewDnsSummary, selected: readonly string[
   );
 }
 
+function DnsActivityPlot({ points, range }: Readonly<{ points: ChartPoint[]; range: TimeSpan }>) {
+  const start = points[0]?.time ?? range.from;
+  const end = points.at(-1)?.end ?? range.to;
+  return (
+    <div className="large">
+      <ChartBars unit="Queries" summary={`DNS activity (${rangeLabel(range)})`} points={points} />
+      <div className={range.hours ? "ticks" : "ticks zoomed"}>
+        <span>{timestamp(start, formatChartTick(start, range), { inline: true })}</span>
+        <span>{timestamp(end, formatChartTick(end, range), { inline: true })}</span>
+      </div>
+    </div>
+  );
+}
+
 function DnsActivityCard({
   range,
   onRangeChange,
@@ -115,7 +129,12 @@ function DnsActivityCard({
   const metricsQuery = useMetricsRange(OVERVIEW_DNS_SERIES, rangeParams, "all", {
     keepPrevious: Boolean(range.hours),
   });
-  const chart = metricsQuery.data;
+  // A previous clipped response belongs to the old window, including its cutoff.
+  const chart = metricsQuery.isPlaceholderData && metricsQuery.data.range.clipped ? undefined : metricsQuery.data;
+  const cutoff = metricsQuery.error
+    ? retainedFromOf(metricsQuery.error)
+    : chart?.range.clipped ? chart.range.retained_from : null;
+  const expired = useMemo(() => expiredChartPoints(range, cutoff, chart?.step_s), [range, cutoff, chart?.step_s]);
 
   const summary = useMemo(
     () => (chart ? buildOverviewDnsMetrics(chart, range, { completedOnly: true, now: range.to }) : null),
@@ -123,15 +142,24 @@ function DnsActivityCard({
   );
 
   const visible = summary ? visibleDnsTotal(summary, selected) : 0;
-  const points = useMemo(
-    () => (summary ? summary.points.map((p) => buildDnsChartPoint(p, selected)) : []),
-    [summary, selected],
-  );
-  const first = points[0];
-  const last = points.at(-1);
+  const points = useMemo(() => {
+    const retained = summary?.points.map((p) => buildDnsChartPoint(p, selected)) ?? [];
+    const last = retained.at(-1);
+    if (summary?.stale && last) last.note = "Stale data";
+    return [...expired, ...retained];
+  }, [expired, summary, selected]);
 
   let body: ReactNode;
-  if (metricsQuery.error) {
+  if (metricsQuery.error && expired.at(-1)?.end === range.to) {
+    body = (
+      <>
+        <DnsActivityPlot points={expired} range={range} />
+        <button type="button" className="text-link" onClick={() => onRangeChange(presetRange(DEFAULT_PRESET_HOURS))}>
+          Reset to last 24 hours
+        </button>
+      </>
+    );
+  } else if (metricsQuery.error) {
     body = (
       <RangeErrorNote
         error={metricsQuery.error}
@@ -142,59 +170,40 @@ function DnsActivityCard({
     );
   } else if (metricsQuery.isPending || !summary) {
     body = <ChartLoading layout="dashboard" message="Loading DNS activity…" />;
-  } else if (!first || !last) {
+  } else if (!summary.points.length) {
     body = (
       <>
         <ClippedRangeNote range={chart?.range} />
         <p>No complete intervals in this time range.</p>
       </>
     );
-  } else if (!summary.hasSamples) {
-    body = (
-      <>
-        <ClippedRangeNote range={chart?.range} />
-        <p>No DNS telemetry in this time range.</p>
-      </>
-    );
   } else {
-    const endInstant = last.end ?? range.to;
     body = (
       <>
-        <ClippedRangeNote range={chart?.range} />
-        <ChartFilters
-          className="decision-figures figures dashboard-figures"
-          label="Filter by decision"
-          items={DNS_DECISIONS.map(({ id, colour }) => ({ id, colour }))}
-          selected={selected}
-          onChange={setSelected}
-        >
-          {(name) => {
-            const def = DNS_DECISIONS.find((d) => d.id === name);
-            const count = def ? summary.totals[def.field] : 0;
-            return (
-              <>
-                <small>{name}</small>
-                <strong>{fmt(count)}</strong>
-              </>
-            );
-          }}
-        </ChartFilters>
-        {summary.hasGaps && (
-          <p className="amber">
-            {summary.stale ? "Stale data" : "Incomplete data"} · Stripes mark missing readings.
-          </p>
+        <ClippedRangeNote range={chart?.range} hideClipped={expired.length > 0} />
+        {summary.hasSamples ? (
+          <ChartFilters
+            className="decision-figures figures dashboard-figures"
+            label="Filter by decision"
+            items={DNS_DECISIONS.map(({ id, colour }) => ({ id, colour }))}
+            selected={selected}
+            onChange={setSelected}
+          >
+            {(name) => {
+              const def = DNS_DECISIONS.find((d) => d.id === name);
+              const count = def ? summary.totals[def.field] : 0;
+              return (
+                <>
+                  <small>{name}</small>
+                  <strong>{fmt(count)}</strong>
+                </>
+              );
+            }}
+          </ChartFilters>
+        ) : (
+          <p>No DNS telemetry in this time range.</p>
         )}
-        <div className="large">
-          <ChartBars
-            unit="Queries"
-            summary={`DNS activity (${rangeLabel(range)})`}
-            points={points}
-          />
-          <div className={range.hours ? "ticks" : "ticks zoomed"}>
-            <span>{timestamp(first.time, formatChartTick(first.time, range), { inline: true })}</span>
-            <span>{timestamp(endInstant, formatChartTick(endInstant, range), { inline: true })}</span>
-          </div>
-        </div>
+        {(summary.hasSamples || expired.length > 0) && <DnsActivityPlot points={points} range={range} />}
       </>
     );
   }

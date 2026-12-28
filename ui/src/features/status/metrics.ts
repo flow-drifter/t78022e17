@@ -253,7 +253,7 @@ function fallbackStepBounds(
 export function chartIntervals(
   chart: Pick<Chart, "step_s" | "series"> & { range?: Partial<Chart["range"]> },
   fallbackRange?: { from: number; to: number },
-  opts: { completedOnly?: boolean; now?: number } = {},
+  opts: { completedOnly?: boolean; now?: number; includeClippedStart?: boolean } = {},
 ): StepInterval[] {
   const stepMs = Math.max(1, chart.step_s) * 1000;
   const bounds =
@@ -278,7 +278,8 @@ export function chartIntervals(
   }
   return all.filter(
     (interval) =>
-      (lowerBound === undefined || interval.time >= lowerBound) && interval.end <= upperBound,
+      interval.end <= upperBound &&
+      (lowerBound === undefined || interval.time >= lowerBound || (opts.includeClippedStart && interval.end > lowerBound)),
   );
 }
 
@@ -739,7 +740,11 @@ export function buildOverviewDnsMetrics(
   fallbackRange?: { from: number; to: number },
   opts: { completedOnly?: boolean; now?: number } = {},
 ): OverviewDnsSummary {
+  // Retention can cut through a completed grid step. Look up its reading by the
+  // original step timestamp, but only draw the portion Core still retains.
+  const clippedFrom = chart.range?.clipped ? parseOptIso(chart.range.from) : undefined;
   const intervals = chartIntervals(chart, fallbackRange, {
+    includeClippedStart: clippedFrom !== undefined,
     completedOnly: opts.completedOnly ?? true,
     now: opts.now,
   });
@@ -752,8 +757,9 @@ export function buildOverviewDnsMetrics(
 
   const rawTotals = { total: 0, allowed: 0, blocked: 0, refused: 0, failed: 0, rewritten: 0 };
 
-  const points: OverviewDnsBucket[] = intervals.map(({ time, end }) => {
-    const ts = time / 1000;
+  const points: OverviewDnsBucket[] = intervals.map(({ time: step, end }) => {
+    const ts = step / 1000;
+    const time = Math.max(step, clippedFrom ?? step);
     const rawQ = queriesMap.get(ts) ?? null;
     const rawAllow = allowMap.get(ts) ?? null;
     const rawBlock = blockMap.get(ts) ?? null;

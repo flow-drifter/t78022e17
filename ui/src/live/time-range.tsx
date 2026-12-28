@@ -335,6 +335,7 @@ function formatIncompleteReason(reason?: string | null): string {
 
 export function ClippedRangeNote({
   range,
+  hideClipped = false,
   hideIncomplete = false,
 }: Readonly<{
   range?: {
@@ -343,10 +344,11 @@ export function ClippedRangeNote({
     complete?: boolean;
     incomplete_reason?: string | null;
   } | null;
+  hideClipped?: boolean;
   hideIncomplete?: boolean;
 }>) {
   if (!range) return null;
-  const showClipped = Boolean(range.clipped);
+  const showClipped = !hideClipped && Boolean(range.clipped);
   const showIncomplete = !hideIncomplete && range.complete === false;
   if (!showClipped && !showIncomplete) return null;
   return (

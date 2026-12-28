@@ -2283,16 +2283,24 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 .bars .missing {
   background: repeating-linear-gradient(120deg, transparent 0 3px, var(--edge) 3px 5px);
 }
-.bucket:has(.chart-expiry) {
+.chart-expired {
   container-type: inline-size;
+  flex-basis: 0;
   min-width: 6px;
-  align-items: center;
+  display: flex;
+  position: relative;
 }
-.bucket:has(.chart-expiry):has(+ .bucket) {
+.chart-expired:has(+ .bucket) {
   box-shadow: inset -1px 0 var(--gold);
 }
 .chart-expiry {
   display: none;
+  position: absolute;
+  place-self: center;
+  left: 50%;
+  transform: translateX(-50%);
+  width: max-content;
+  pointer-events: none;
   text-align: center;
   font-size: 11.5px;
   color: var(--sub);
