@@ -248,7 +248,7 @@ export const FIELDS = {
   "block_response.ipv6": { label: "IPv6 address", section: "blocked" },
   "block_response.ttl": { label: "Blocked reply lifetime", section: "blocked" },
   "temporary_allows.self_service": { label: "Temporary allows", section: "allows" },
-  "temporary_allows.ips": { label: "Allow addresses too", section: "allows" },
+  "temporary_allows.ips": { label: "Include IP addresses", section: "allows" },
   "temporary_allows.max_duration": { label: "Longest allow", section: "allows" },
   "traffic_alerts.feed_categories": { label: "Feed categories that alert", section: "alerts" },
   "traffic_alerts.lookup_providers": { label: "Lookup providers that alert", section: "alerts" },

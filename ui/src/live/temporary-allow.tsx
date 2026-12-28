@@ -31,7 +31,8 @@ import { mapWriteError } from "./write-feedback";
 export const MIN_ALLOW_S = 60;
 export const DEFAULT_ALLOW_MAX_S = 24 * 3600;
 export const MAX_ALLOW_S = 72 * 3600;
-export const SINGLE_SWITCH_ON_POLICY = {
+/** What a profile allows when its switch is turned on. */
+export const TEMPORARY_ALLOWS_ON = {
   self_service: true,
   ips: true,
   max_duration: "72h",
@@ -56,8 +57,6 @@ export interface TemporaryAllowPolicySummary {
   maxDurationS: number;
   rawMax: string;
   zeroDenied: boolean;
-  isStandardSingleSwitch: boolean;
-  isRestricted: boolean;
 }
 
 export function parseProfileTemporaryAllowPolicy(
@@ -84,8 +83,6 @@ export function parseProfileTemporaryAllowPolicy(
   }
   const enabled = selfService && maxDurationS >= MIN_ALLOW_S;
   const zeroDenied = selfService && maxDurationS === 0;
-  const isStandardSingleSwitch = enabled && ips && maxDurationS === MAX_ALLOW_S;
-  const isRestricted = enabled && !isStandardSingleSwitch;
   return {
     enabled,
     selfService,
@@ -93,8 +90,6 @@ export function parseProfileTemporaryAllowPolicy(
     maxDurationS,
     rawMax,
     zeroDenied,
-    isStandardSingleSwitch,
-    isRestricted,
   };
 }
 
@@ -125,6 +120,14 @@ export function durationOptionsForMax(maxSeconds: number): Array<{ value: string
   const secs: number[] = DURATION_PRESETS_S.filter((s) => s <= cap);
   if (!secs.includes(cap)) secs.push(cap);
   return secs.map((s) => ({ value: String(s), label: formatAllowDurationLabel(s) }));
+}
+
+/** The choices for a profile's longest allow: from 15 minutes, and what it has now. */
+export function longestAllowOptions(currentSeconds: number): Array<{ value: string; label: string }> {
+  return durationOptionsForMax(MAX_ALLOW_S).filter(({ value }) => Number(value) >= DEFAULT_GRANT_DURATION_S)
+    .concat(durationOptionsForMax(currentSeconds).slice(-1))
+    .filter((option, i, all) => all.findIndex(({ value }) => value === option.value) === i)
+    .sort((a, b) => Number(a.value) - Number(b.value));
 }
 
 function defaultDurationForMax(maxSeconds: number): string {
