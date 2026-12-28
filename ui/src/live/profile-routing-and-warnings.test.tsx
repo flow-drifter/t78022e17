@@ -205,14 +205,14 @@ describe("profile routing dependencies, nested upstream group create, and warnin
 
     // Open nested upstream group dialog and cancel: parent draft stays intact.
     await chooseOption("Upstream group", /\+ Create upstream group/i);
-    const firstDialog = await screen.findByRole("dialog", { name: /Create upstream group/i });
+    const firstDialog = await screen.findByRole("dialog", { name: /New upstream group/i });
     fireEvent.click(within(firstDialog).getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: /Create upstream group/i })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /New upstream group/i })).not.toBeInTheDocument());
     expect(screen.getByLabelText<HTMLInputElement>("Profile name").value).toBe("Guest");
 
     // Open again, fail once, then retry and succeed: newly created group is selected automatically.
     await chooseOption("Upstream group", /\+ Create upstream group/i);
-    const dialog = await screen.findByRole("dialog", { name: /Create upstream group/i });
+    const dialog = await screen.findByRole("dialog", { name: /New upstream group/i });
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Edge DNS" } });
     await chooseOption("Add upstream", /Cloudflare DoT/i, dialog);
     const submitGroupBtn = within(dialog).getByRole("button", { name: /Create (upstream )?group/i });
@@ -221,7 +221,7 @@ describe("profile routing dependencies, nested upstream group create, and warnin
     expect(screen.getByLabelText<HTMLInputElement>("Profile name").value).toBe("Guest");
 
     fireEvent.click(submitGroupBtn);
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: /Create upstream group/i })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /New upstream group/i })).not.toBeInTheDocument());
     expect(screen.getByRole("combobox", { name: "Upstream group" })).toHaveTextContent("Edge DNS");
 
     fireEvent.click(screen.getByRole("button", { name: "Create profile" }));

@@ -112,37 +112,37 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
 
     // 1. Nested Authorization secret creation + focus return.
     const authTrigger = await selectIn(parentDialog, "Credential secret", "+ Create secret");
-    const authSecretDialog = await screen.findByRole("dialog", { name: "Create secret" });
+    const authSecretDialog = await screen.findByRole("dialog", { name: "New secret" });
     fireEvent.change(within(authSecretDialog).getByLabelText("Display name"), { target: { value: "Feed Auth" } });
     fireEvent.change(within(authSecretDialog).getByLabelText("Secret value"), { target: { value: "tok-1" } });
     fireEvent.click(within(authSecretDialog).getByRole("button", { name: "Create secret" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create secret" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New secret" })).toBeNull());
     await waitFor(() => expect(authTrigger).toHaveFocus());
 
     // 2. Nested custom header secret creation.
     fireEvent.click(within(parentDialog).getByRole("button", { name: "Add header" }));
     fireEvent.change(within(parentDialog).getByLabelText("Header 2 name"), { target: { value: "X-Api-Key" } });
     await selectIn(parentDialog, "Header 2 secret", "+ Create secret");
-    const hdrSecretDialog = await screen.findByRole("dialog", { name: "Create secret" });
+    const hdrSecretDialog = await screen.findByRole("dialog", { name: "New secret" });
     fireEvent.change(within(hdrSecretDialog).getByLabelText("Display name"), { target: { value: "Header Key" } });
     fireEvent.change(within(hdrSecretDialog).getByLabelText("Secret value"), { target: { value: "hdr-1" } });
     fireEvent.click(within(hdrSecretDialog).getByRole("button", { name: "Create secret" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create secret" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New secret" })).toBeNull());
 
     // 3. Nested Trust store creation.
     await selectIn(parentDialog, "Trust store", "+ Create trust store");
-    const storeDialog = await screen.findByRole("dialog", { name: "Create trust store" });
+    const storeDialog = await screen.findByRole("dialog", { name: "New trust store" });
     fireEvent.change(within(storeDialog).getByLabelText("Name"), { target: { value: "Private CA" } });
     fireEvent.change(within(storeDialog).getByLabelText("Additional CA certificates (PEM)"), {
       target: { value: VALID_TEST_PEM },
     });
     fireEvent.click(within(storeDialog).getByRole("button", { name: "Create trust store" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create trust store" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New trust store" })).toBeNull());
 
     // 4. Switch schedule to SQS with an empty queue list -> create nested SQS queue with nested secret + Core proxy.
     await selectIn(parentDialog, "Check schedule", /When a queue says so/);
     const queueTrigger = await selectIn(parentDialog, "SQS queue", "+ Create SQS queue");
-    const queueDialog = await screen.findByRole("dialog", { name: "Create SQS queue" });
+    const queueDialog = await screen.findByRole("dialog", { name: "New SQS queue" });
     fireEvent.change(within(queueDialog).getByLabelText("Name"), { target: { value: "Partner Events" } });
     fireEvent.change(within(queueDialog).getByLabelText("Queue URL"), {
       target: { value: "https://sqs.eu-west-1.amazonaws.com/123456789012/partner-events" },
@@ -151,19 +151,19 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
 
     // Nested secret inside nested SQS queue dialog.
     await selectIn(queueDialog, "Secret access key", "+ Create secret");
-    const sqsSecretDialog = await screen.findByRole("dialog", { name: "Create secret" });
+    const sqsSecretDialog = await screen.findByRole("dialog", { name: "New secret" });
     fireEvent.change(within(sqsSecretDialog).getByLabelText("Display name"), { target: { value: "SQS Key" } });
     fireEvent.change(within(sqsSecretDialog).getByLabelText("Secret value"), { target: { value: "sqs-secret-val" } });
     fireEvent.click(within(sqsSecretDialog).getByRole("button", { name: "Create secret" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create secret" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New secret" })).toBeNull());
 
     // Nested Core-reachable proxy inside nested SQS queue dialog.
     await selectIn(queueDialog, "Proxy", "+ Create proxy");
-    const sqsProxyDialog = await screen.findByRole("dialog", { name: "Create proxy" });
+    const sqsProxyDialog = await screen.findByRole("dialog", { name: "New proxy" });
     fireEvent.change(within(sqsProxyDialog).getByLabelText("Name"), { target: { value: "Core Egress" } });
     fireEvent.change(within(sqsProxyDialog).getByLabelText("IP address and port"), { target: { value: "192.0.2.10:3128" } });
     fireEvent.click(within(sqsProxyDialog).getByRole("button", { name: "Create proxy" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create proxy" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New proxy" })).toBeNull());
 
     // Queue draft stayed intact through both nested creations; double-submit only sends one POST.
     expect(within(queueDialog).getByLabelText<HTMLInputElement>("Name").value).toBe("Partner Events");
@@ -173,7 +173,7 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
     await waitFor(() => expect(queuePostCount).toBe(1));
     releaseQueuePost(undefined);
 
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create SQS queue" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New SQS queue" })).toBeNull());
     expect(queuePostCount).toBe(1);
     await waitFor(() => expect(queueTrigger).toHaveFocus());
 
@@ -270,7 +270,7 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
 
     // 1. Open nested SQS queue -> dirty Escape prompts before discarding, Keep editing retains draft, Discard closes child cleanly.
     const queueTrigger = await selectIn(document.body, "SQS queue", "+ Create SQS queue");
-    let qDialog = await screen.findByRole("dialog", { name: "Create SQS queue" });
+    let qDialog = await screen.findByRole("dialog", { name: "New SQS queue" });
     fireEvent.change(within(qDialog).getByLabelText("Name"), { target: { value: "Unsaved Queue" } });
     fireEvent.keyDown(qDialog, { key: "Escape" });
     const discardPrompt = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
@@ -280,13 +280,13 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
     fireEvent.keyDown(qDialog, { key: "Escape" });
     const discardPrompt2 = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
     fireEvent.click(within(discardPrompt2).getByRole("button", { name: "Discard changes" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create SQS queue" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New SQS queue" })).toBeNull());
     await waitFor(() => expect(queueTrigger).toHaveFocus());
     expect(urlInput.value).toBe("https://lists.example/v2.txt");
 
     // 2. Open nested SQS queue -> failed save keeps dialog open and preserves draft, then retry + cancel before slow save resolves.
     await selectIn(document.body, "SQS queue", "+ Create SQS queue");
-    qDialog = await screen.findByRole("dialog", { name: "Create SQS queue" });
+    qDialog = await screen.findByRole("dialog", { name: "New SQS queue" });
     fireEvent.change(within(qDialog).getByLabelText("Name"), { target: { value: "Late Queue" } });
     fireEvent.change(within(qDialog).getByLabelText("Queue URL"), {
       target: { value: "https://sqs.eu-west-1.amazonaws.com/123456789012/late-q" },
@@ -299,8 +299,8 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
     // 2. Retry with slow response, cancel BEFORE it resolves -> late save MUST NOT select the queue on parent.
     queueMode = "slow";
     fireEvent.click(within(qDialog).getByRole("button", { name: "Create SQS queue" }));
-    fireEvent.click(within(qDialog).getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create SQS queue" })).toBeNull());
+    fireEvent.click(within(qDialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New SQS queue" })).toBeNull());
     resolveSlowQueue(undefined);
     await waitFor(() => expect(queues).toHaveLength(1));
     expect(queueTrigger).not.toHaveTextContent("Late Queue");
@@ -309,7 +309,7 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
     // 3. Open nested SQS queue again -> create real queue -> selected in parent without saving parent yet.
     queueMode = "ok";
     await selectIn(document.body, "SQS queue", "+ Create SQS queue");
-    qDialog = await screen.findByRole("dialog", { name: "Create SQS queue" });
+    qDialog = await screen.findByRole("dialog", { name: "New SQS queue" });
     fireEvent.change(within(qDialog).getByLabelText("Name"), { target: { value: "Active Queue" } });
     fireEvent.change(within(qDialog).getByLabelText("Queue URL"), {
       target: { value: "https://sqs.eu-west-1.amazonaws.com/123456789012/active-q" },
@@ -318,7 +318,7 @@ describe("nested SQS queue, secret, header secret, proxy, and trust store creati
     await selectIn(qDialog, "Secret access key", "SQS Key");
     fireEvent.click(within(qDialog).getByRole("button", { name: "Create SQS queue" }));
 
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create SQS queue" })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New SQS queue" })).toBeNull());
     await waitFor(() => expect(queueTrigger).toHaveFocus());
     expect(queueTrigger).toHaveTextContent("Active Queue");
     expect(api.calls.filter((c) => c.method === "PUT")).toHaveLength(0);

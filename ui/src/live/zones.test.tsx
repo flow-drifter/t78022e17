@@ -850,7 +850,7 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
     fireEvent.click(screen.getByRole("link", { name: /New forward zone/i }));
     await waitFor(() => expect(window.location.pathname).toBe("/new/zones"));
     await pickChoice("Upstream group", /\+ Create upstream group/i);
-    const dialog = await screen.findByRole("dialog", { name: "Create upstream group" });
+    const dialog = await screen.findByRole("dialog", { name: "New upstream group" });
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Late Group" } });
     const addCombo = await within(dialog).findByRole("combobox", { name: "Add upstream" });
     fireEvent.click(addCombo);
@@ -862,8 +862,8 @@ describe("live Forward zones #1333 parity (group preservation, reachability, war
     await waitFor(() => expect(api.calls.some((c) => c.method === "POST" && c.path === "/upstream-groups")).toBe(true));
 
     // Close dialog & switch to unused-zone while POST /upstream-groups is still in flight.
-    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create upstream group" })).not.toBeInTheDocument());
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New upstream group" })).not.toBeInTheDocument());
     fireEvent.click(screen.getByRole("link", { name: /lab\.internal/i }));
     await waitFor(() => expect(window.location.pathname).toBe("/zones/unused-zone"));
     fireEvent.click(screen.getByRole("tab", { name: "Settings" }));

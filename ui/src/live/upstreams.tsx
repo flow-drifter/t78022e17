@@ -1,7 +1,6 @@
-import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
+import { useId, useMemo, useRef, useState, type ReactNode } from "react";
 import { Autocomplete } from "@base-ui/react/autocomplete";
-import { Dialog } from "@base-ui/react/dialog";
-import { ChevronDown, Globe, Plus, Server, X } from "lucide-react";
+import { ChevronDown, Globe, Plus, Server } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { client, unwrap } from "@/api/http";
 import { useReferences, useSettings } from "@/api/queries/core";
@@ -52,10 +51,8 @@ import {
   editMark,
   type Dependency,
   type FactRow,
-  SavingFields,
 } from "../../console/primitives";
-import { useScopedDiscardDialog } from "../../console/drafts";
-import { UnreachableShown, useShellOverlay } from "../../console/overlay-context";
+import { useShellOverlay } from "../../console/overlay-context";
 import { countLabel, fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
 import {
@@ -69,6 +66,7 @@ import {
   type ProposedGroupRequirements,
   type ProxyReachRequirement,
 } from "./dns-groups";
+import { CreatePanel } from "./create-panel";
 import { Field } from "./field";
 import { FieldError } from "./field-error";
 import { ListPage, ListRow } from "./list-page";
@@ -1294,8 +1292,7 @@ function NewUpstreamDialog({
     }
   }
 
-  async function handleSubmit(e: SyntheticEvent) {
-    e.preventDefault();
+  async function create() {
     setError("");
     setFieldErrors({});
     if (!name.trim()) {
@@ -1336,102 +1333,87 @@ function NewUpstreamDialog({
     }
   }
 
-  const active = useShellOverlay();
   return (
-    <Dialog.Root
-      open={open && active}
+    <CreatePanel
+      open={open}
+      title="New upstream"
       onOpenChange={(next) => {
-        if (!active) return;
         if (!next) resetForm();
         onOpenChange(next);
       }}
     >
-      <Dialog.Portal keepMounted={open}>
-        <UnreachableShown.Provider value={false}>
-          <Dialog.Backdrop className="scrim" />
-          <Dialog.Popup className="popup editor" inert={!active || undefined} finalFocus={active ? undefined : false}>
-            <div className="editor-head">
-              <Dialog.Title>New upstream</Dialog.Title>
-              <Dialog.Close className="icon" aria-label="Close dialog">
-                <X />
-              </Dialog.Close>
-            </div>
-            <form noValidate onSubmit={(e) => void handleSubmit(e)}>
-              <SavingFields saving={saveUpstream.isPending}>
-                <Field label="Name" error={fieldErrors.name}>
-                  <input
-                    aria-label="Name"
-                    required
-                    placeholder="e.g. Quad9 primary"
-                    value={name}
-                    onChange={(e) => {
-                      setName(e.target.value);
-                      setError("");
-                      setFieldErrors((prev) => clearErrorKeys(prev, ["name", "id"]));
-                    }}
-                  />
-                </Field>
-                <Field label="ID" error={fieldErrors.id}>
-                  <input
-                    aria-label="ID"
-                    placeholder={computedId}
-                    value={idOverride}
-                    onChange={(e) => {
-                      setIdOverride(e.target.value);
-                      setError("");
-                      setFieldErrors((prev) => clearErrorKeys(prev, ["id"]));
-                    }}
-                  />
-                </Field>
-                <PresetParamControls
-                  preset={preset}
-                  presets={presets}
-                  presetProblem={presetProblem}
-                  presetError={fieldErrors.preset}
-                  previewError={previewError}
-                  onRetryPreview={preset ? () => refreshPreview(preset, overrides) : undefined}
-                  onChange={handlePresetChange}
-                />
-                <UpstreamFields
-                  draft={{ name, preset, overrides }}
-                  effective={preview}
-                  fieldErrors={fieldErrors}
-                  operators={operators}
-                  trustStores={trustStores}
-                  onPatchOverrides={(patch) => {
-                    const nextOverrides = applyOverridesPatch(overrides, patch);
-                    setOverrides(nextOverrides);
-                    setError("");
-                    setFieldErrors((prev) => clearErrorKeys(prev, Object.keys(patch)));
-                    refreshPreview(preset, nextOverrides);
-                  }}
-                  onResetField={(k) => {
-                    const copy = omitKey(overrides, k);
-                    setOverrides(copy);
-                    setError("");
-                    setFieldErrors((prev) => clearErrorKeys(prev, [k]));
-                    refreshPreview(preset, copy);
-                  }}
-                />
-              </SavingFields>
-              {error && (
-                <div role="alert">
-                  <Note severity="warning" title="Could not create upstream">
-                    <p>{error}</p>
-                  </Note>
-                </div>
-              )}
-              <div className="editor-footer">
-                <Dialog.Close className="secondary action">Cancel</Dialog.Close>
-                <button type="submit" className="primary action" disabled={saveUpstream.isPending}>
-                  Create upstream
-                </button>
-              </div>
-            </form>
-          </Dialog.Popup>
-        </UnreachableShown.Provider>
-      </Dialog.Portal>
-    </Dialog.Root>
+      {(close) => (
+        <InlineEdit
+          noValidate
+          dirty
+          unsaved={Boolean(name || idOverride || preset || Object.keys(overrides).length > 0)}
+          errorTitle="Could not create upstream"
+          submit="Create upstream"
+          saving={saveUpstream.isPending}
+          error={error}
+          cancel={close}
+          apply={create}
+        >
+          <Section title="Upstream settings">
+            <Field label="Name" error={fieldErrors.name}>
+              <input
+                aria-label="Name"
+                required
+                placeholder="e.g. Quad9 primary"
+                value={name}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  setError("");
+                  setFieldErrors((prev) => clearErrorKeys(prev, ["name", "id"]));
+                }}
+              />
+            </Field>
+            <Field label="ID" error={fieldErrors.id}>
+              <input
+                aria-label="ID"
+                placeholder={computedId}
+                value={idOverride}
+                onChange={(e) => {
+                  setIdOverride(e.target.value);
+                  setError("");
+                  setFieldErrors((prev) => clearErrorKeys(prev, ["id"]));
+                }}
+              />
+            </Field>
+            <PresetParamControls
+              preset={preset}
+              presets={presets}
+              presetProblem={presetProblem}
+              presetError={fieldErrors.preset}
+              previewError={previewError}
+              onRetryPreview={preset ? () => refreshPreview(preset, overrides) : undefined}
+              onChange={handlePresetChange}
+            />
+            <UpstreamFields
+              draft={{ name, preset, overrides }}
+              effective={preview}
+              fieldErrors={fieldErrors}
+              operators={operators}
+              trustStores={trustStores}
+              onPatchOverrides={(patch) => {
+                const nextOverrides = applyOverridesPatch(overrides, patch);
+                setOverrides(nextOverrides);
+                setError("");
+                setFieldErrors((prev) => clearErrorKeys(prev, Object.keys(patch)));
+                refreshPreview(preset, nextOverrides);
+              }}
+              onResetField={(k) => {
+                const copy = omitKey(overrides, k);
+                setOverrides(copy);
+                setError("");
+                setFieldErrors((prev) => clearErrorKeys(prev, [k]));
+                refreshPreview(preset, copy);
+              }}
+            />
+          </Section>
+        </InlineEdit>
+      )}
+    </CreatePanel>
   );
 }
 
@@ -2640,17 +2622,11 @@ function validateGroupFormIdentity(name: string, computedId: string): { nameErro
 
 export function UpstreamGroupCreateForm({
   requirements,
-  submitLabel = "Create upstream group",
-  formClassName,
-  footerClassName = "live-conflict-actions",
   isActive,
   onCreated,
   onCancel,
 }: Readonly<{
   requirements?: ProposedGroupRequirements;
-  submitLabel?: string;
-  formClassName?: string;
-  footerClassName?: string;
   isActive?: () => boolean;
   onCreated: (id: string) => void;
   onCancel: () => void;
@@ -2788,9 +2764,7 @@ export function UpstreamGroupCreateForm({
     return { effective: nextEffective, problem: nextProblem, exclude: nextExclude };
   }
 
-  async function handleSubmit(e: SyntheticEvent<HTMLFormElement>) {
-    e.preventDefault();
-    e.stopPropagation();
+  async function create() {
     if (submittingRef.current || saveGroup.isPending || !dataReady) return;
     setError("");
     setFieldErrors({});
@@ -2858,8 +2832,34 @@ export function UpstreamGroupCreateForm({
     draft.proxy !== undefined;
 
   return (
-    <form className={formClassName} data-unsaved={dirty || undefined} noValidate onSubmit={(e) => void handleSubmit(e)}>
-      <SavingFields saving={submitting}>
+    <InlineEdit
+      noValidate
+      dirty
+      unsaved={dirty}
+      errorTitle="Could not create upstream group"
+      submit="Create upstream group"
+      submitDisabled={!dataReady}
+      saving={submitting || saveGroup.isPending}
+      error={error}
+      cancel={onCancel}
+      apply={create}
+    >
+      {dataFailed && (
+        <div role="alert">
+          <Note
+            severity="warning"
+            title="Could not load group requirements"
+            action={
+              <button type="button" className="text-link" onClick={retryDependencies}>
+                Retry
+              </button>
+            }
+          >
+            <p>Part of the DNS configuration could not be loaded.</p>
+          </Note>
+        </div>
+      )}
+      <Section title="Upstream group settings">
         <Field label="Name" error={fieldErrors.name}>
           <input
             aria-label="Name"
@@ -2924,38 +2924,8 @@ export function UpstreamGroupCreateForm({
             refreshPreview(next);
           }}
         />
-      </SavingFields>
-      {dataFailed && (
-        <div role="alert">
-          <Note
-            severity="warning"
-            title="Could not load group requirements"
-            action={
-              <button type="button" className="text-link" onClick={retryDependencies}>
-                Retry
-              </button>
-            }
-          >
-            <p>Part of the DNS configuration could not be loaded.</p>
-          </Note>
-        </div>
-      )}
-      {error && (
-        <div role="alert">
-          <Note severity="warning" title="Could not create upstream group">
-            <p>{error}</p>
-          </Note>
-        </div>
-      )}
-      <div className={footerClassName}>
-        <button type="button" className="action secondary" onClick={onCancel}>
-          Cancel
-        </button>
-        <button type="submit" className="action primary" disabled={saveGroup.isPending || !dataReady}>
-          {saveGroup.isPending ? "Creating…" : submitLabel}
-        </button>
-      </div>
-    </form>
+      </Section>
+    </InlineEdit>
   );
 }
 
@@ -2968,75 +2938,18 @@ export function NewUpstreamGroupDialog({
   onOpenChange: (open: boolean) => void;
   onCreated: (id: string) => void;
 }>) {
-  const active = useShellOverlay();
-  const {
-    popupRef,
-    bodyRef,
-    guard,
-    reset: resetDiscard,
-    beginClose,
-    dialog: discardDialog,
-    onFocusCapture,
-  } = useScopedDiscardDialog();
-
-  useEffect(() => {
-    if (!open) resetDiscard();
-  }, [open, resetDiscard]);
-
-  function closeNow() {
-    beginClose();
-    onOpenChange(false);
-  }
-
   return (
-    <Dialog.Root
-      open={open && active}
-      onOpenChange={(next, details) => {
-        if (!active) return;
-        if (next) {
-          resetDiscard();
-          onOpenChange(true);
-          return;
-        }
-        if (!guard(closeNow)) {
-          details.cancel();
-        }
-      }}
-    >
-      <Dialog.Portal keepMounted={open}>
-        <UnreachableShown.Provider value={false}>
-          <Dialog.Backdrop forceRender className="scrim" />
-          <Dialog.Popup
-            ref={popupRef}
-            className="popup editor"
-            inert={!active || undefined}
-            finalFocus={active ? undefined : false}
-            onFocusCapture={onFocusCapture}
-          >
-            <div className="editor-head">
-              <Dialog.Title>New upstream group</Dialog.Title>
-              <Dialog.Close className="icon" aria-label="Close dialog">
-                <X />
-              </Dialog.Close>
-            </div>
-            <div ref={bodyRef}>
-              {open && (
-                <UpstreamGroupCreateForm
-                  submitLabel="Create group"
-                  footerClassName="editor-footer"
-                  onCreated={(id) => {
-                    closeNow();
-                    onCreated(id);
-                  }}
-                  onCancel={closeNow}
-                />
-              )}
-            </div>
-          </Dialog.Popup>
-        </UnreachableShown.Provider>
-      </Dialog.Portal>
-      {discardDialog}
-    </Dialog.Root>
+    <CreatePanel open={open} title="New upstream group" onOpenChange={onOpenChange}>
+      {(close) => (
+        <UpstreamGroupCreateForm
+          onCreated={(id) => {
+            close();
+            onCreated(id);
+          }}
+          onCancel={close}
+        />
+      )}
+    </CreatePanel>
   );
 }
 

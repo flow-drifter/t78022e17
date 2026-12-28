@@ -1669,7 +1669,7 @@ test("New provider restores only the parent after same-account session expiry wi
 
   const opener = page.getByRole("button", { name: "New provider" });
   const parent = page.getByRole("dialog", { name: "New feed provider" });
-  const child = page.getByRole("dialog", { name: "Create secret" });
+  const child = page.getByRole("dialog", { name: "New secret" });
   const name = parent.getByLabel("Name", { exact: true });
   const url = parent.getByLabel("Download URL");
   const download = "https://lists.example.invalid/provider.txt";

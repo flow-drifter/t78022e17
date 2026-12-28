@@ -1,4 +1,4 @@
-import { type ReactNode, type SyntheticEvent, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { Inbox, Plus } from "lucide-react";
 import { StaleEntity } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
@@ -23,7 +23,6 @@ import {
   editMark,
   type Dependency,
   type FactRow,
-  SavingFields,
 } from "../../console/primitives";
 import { CREATE_ID, fmt, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { relativeTime } from "../../console/time";
@@ -434,13 +433,11 @@ const EMPTY_QUEUE_EDIT: QueueEditState = { edits: null, editBase: undefined };
 
 export function QueueForm({
   existing,
-  formClassName,
   isActive,
   onSaved,
   onCancel,
 }: Readonly<{
   existing?: SqsQueueDef;
-  formClassName?: string;
   isActive?: () => boolean;
   onSaved: (id: string) => void;
   onCancel: () => void;
@@ -560,12 +557,6 @@ export function QueueForm({
     }
   }
 
-  function handleNestedSubmit(e: SyntheticEvent<HTMLFormElement>) {
-    e.preventDefault();
-    e.stopPropagation();
-    void applySave(false);
-  }
-
   const resetForm = () => {
     setEditState(EMPTY_QUEUE_EDIT);
     setFieldErrors({});
@@ -662,40 +653,15 @@ export function QueueForm({
     </>
   );
 
-  if (formClassName) {
-    return (
-      <>
-        <form className={formClassName} data-unsaved={dirty || undefined} noValidate onSubmit={handleNestedSubmit}>
-          {saveError && (
-            <div role="alert">
-              <Note severity="critical" title="Could not create SQS queue">
-                <p>{saveError}</p>
-              </Note>
-            </div>
-          )}
-          <SavingFields saving={saveQueue.isPending}>
-            {fields}
-          </SavingFields>
-          <div className="live-conflict-actions">
-            <button type="button" className="action secondary" onClick={onCancel}>
-              Cancel
-            </button>
-            <button type="submit" className="action primary" disabled={saveQueue.isPending}>
-              {saveQueue.isPending ? "Creating…" : "Create SQS queue"}
-            </button>
-          </div>
-        </form>
-        <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
-      </>
-    );
-  }
-
   return (
     <>
       <InlineEdit
-        dirty={dirty}
+        dirty={isNew || dirty}
+        unsaved={dirty}
         saving={saveQueue.isPending}
         error={saveError}
+        noValidate
+        errorTitle={isNew ? "Could not create SQS queue" : undefined}
         submit={isNew ? "Create SQS queue" : "Apply Changes"}
         cancel={isNew ? onCancel : resetForm}
         apply={() => applySave(false)}

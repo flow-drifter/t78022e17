@@ -1292,6 +1292,8 @@ export function InlineEdit({
       data-unsaved={(unsaved ?? dirty) || undefined}
       onReset={(e) => {
         e.preventDefault();
+        // React hands the event on to a form that this one's panel was opened from.
+        e.stopPropagation();
         if (!locked) finishInlineEdit(e.currentTarget, cancel, setBusy, setError);
       }}
       onInvalidCapture={(e) => {

@@ -1,282 +1,24 @@
-import { useEffect, useLayoutEffect, useRef, useState, type SyntheticEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { useQueryClient } from "@tanstack/react-query";
-import { X } from "lucide-react";
-import { useSaveSecret, useSecrets } from "@/api/queries/core";
-import { useSaveEntity } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
-import type { TrustStoreDef } from "@/api/types";
-import { isSlug, slugFromName } from "@/lib/ids";
-import { pemProblem } from "@/lib/pem";
-import { SECRET_NAME } from "@/lib/secret-refs";
-import { Note, SavingFields, Toggle, type Dependency } from "../../console/primitives";
+import type { Dependency } from "../../console/primitives";
 import { useScopedDiscardDialog } from "../../console/drafts";
-import { UnreachableShown, useShellOverlay } from "../../console/overlay-context";
-import { Field } from "./field";
+import { useShellOverlay } from "../../console/overlay-context";
+import { CreatePanelPopup, panelContainer } from "./create-panel";
 import { useLiveSession } from "./provider";
 import { ProxyForm } from "./proxies";
 import { QueueForm } from "./queues";
-import { PemFileImportButton, appendPemText } from "./trust-stores";
+import { SecretCreateForm } from "./secrets";
+import { TrustStoreForm } from "./trust-stores";
 import { UpstreamGroupCreateForm } from "./upstreams";
-import { mapWriteError } from "./write-feedback";
-
-function NestedSecretForm({
-  isActive,
-  onCreated,
-  onCancel,
-}: Readonly<{
-  isActive: () => boolean;
-  onCreated: (name: string) => void;
-  onCancel: () => void;
-}>) {
-  const { notify } = useLiveSession();
-  const secretsQuery = useSecrets();
-  const saveSecret = useSaveSecret();
-  const submittingRef = useRef(false);
-  const [displayName, setDisplayName] = useState("");
-  const [name, setName] = useState("");
-  const [nameEdited, setNameEdited] = useState(false);
-  const [value, setValue] = useState("");
-  const [error, setError] = useState("");
-  const dirty = displayName !== "" || name !== "" || value !== "";
-
-  async function onSubmit(e: SyntheticEvent<HTMLFormElement>) {
-    e.preventDefault();
-    e.stopPropagation();
-    if (submittingRef.current || saveSecret.isPending) return;
-    setError("");
-    const key = name.trim();
-    if (!SECRET_NAME.test(key)) {
-      setError("Secret key must be 1–64 lowercase letters, digits, hyphens, or underscores.");
-      return;
-    }
-    const duplicate = (secretsQuery.data ?? []).some((s) => s.name === key && Boolean(s.source));
-    if (duplicate) {
-      setError(`A secret with key "${key}" already exists. Choose a different key or edit it from Secrets.`);
-      return;
-    }
-    if (!value) {
-      setError("Enter a secret value.");
-      return;
-    }
-    submittingRef.current = true;
-    try {
-      await saveSecret.mutateAsync({
-        name: key,
-        value,
-        display_name: displayName.trim() || null,
-        createOnly: true,
-      });
-      if (!isActive()) return;
-      notify("Secret created");
-      onCreated(key);
-    } catch (err) {
-      if (!isActive()) return;
-      setError(mapWriteError(err).message);
-    } finally {
-      submittingRef.current = false;
-    }
-  }
-
-  return (
-    <form className="nested-create-form" data-unsaved={dirty || undefined} noValidate onSubmit={(e) => void onSubmit(e)}>
-      {error && (
-        <div role="alert">
-          <Note severity="critical" title="Could not create secret">
-            <p>{error}</p>
-          </Note>
-        </div>
-      )}
-      <SavingFields saving={saveSecret.isPending}>
-        <Field label="Display name" help="Optional label shown in the console. References use the secret key below.">
-          <input
-            aria-label="Display name"
-            value={displayName}
-            placeholder="e.g. Partner API token"
-            onChange={(e) => {
-              const next = e.target.value;
-              setDisplayName(next);
-              if (!nameEdited) setName(slugFromName(next));
-            }}
-          />
-        </Field>
-        <Field
-          label="Secret key"
-          help="Used inside ${secret:name} references (lowercase letters, digits, hyphens, underscores)."
-        >
-          <input
-            aria-label="Secret key"
-            required
-            spellCheck={false}
-            value={name}
-            placeholder="partner-api-token"
-            onChange={(e) => {
-              setNameEdited(true);
-              setName(e.target.value);
-            }}
-          />
-        </Field>
-        <Field label="Secret value" help="Stored encrypted on Core and never displayed again.">
-          <input
-            aria-label="Secret value"
-            type="password"
-            autoComplete="new-password"
-            required
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-          />
-        </Field>
-      </SavingFields>
-      <div className="live-conflict-actions">
-        <button type="button" className="action secondary" onClick={onCancel}>
-          Cancel
-        </button>
-        <button type="submit" className="action primary" disabled={saveSecret.isPending}>
-          {saveSecret.isPending ? "Creating…" : "Create secret"}
-        </button>
-      </div>
-    </form>
-  );
-}
-
-function NestedTrustStoreForm({
-  isActive,
-  onCreated,
-  onCancel,
-}: Readonly<{
-  isActive: () => boolean;
-  onCreated: (id: string) => void;
-  onCancel: () => void;
-}>) {
-  const { notify } = useLiveSession();
-  const saveStore = useSaveEntity("trust-stores");
-  const submittingRef = useRef(false);
-  const [name, setName] = useState("");
-  const [id, setId] = useState("");
-  const [idEdited, setIdEdited] = useState(false);
-  const [mozillaRoots, setMozillaRoots] = useState(true);
-  const [pem, setPem] = useState("");
-  const [error, setError] = useState("");
-  const dirty = name !== "" || id !== "" || !mozillaRoots || pem !== "";
-
-  async function onSubmit(e: SyntheticEvent<HTMLFormElement>) {
-    e.preventDefault();
-    e.stopPropagation();
-    if (submittingRef.current || saveStore.isPending) return;
-    setError("");
-    const trimmedName = name.trim();
-    const trimmedId = id.trim();
-    if (!trimmedName) {
-      setError("Enter a name for the trust store.");
-      return;
-    }
-    if (!isSlug(trimmedId)) {
-      setError("Trust store ID must start with a lowercase letter or digit and use only a–z, 0–9, - or _.");
-      return;
-    }
-    const problem = pemProblem(pem, mozillaRoots);
-    if (problem) {
-      setError(problem);
-      return;
-    }
-    submittingRef.current = true;
-    try {
-      const body: TrustStoreDef = {
-        id: trimmedId,
-        name: trimmedName,
-        mozilla_roots: mozillaRoots,
-        pem,
-      };
-      await saveStore.mutateAsync({ body });
-      if (!isActive()) return;
-      notify("Trust store created");
-      onCreated(trimmedId);
-    } catch (err) {
-      if (!isActive()) return;
-      setError(mapWriteError(err).message);
-    } finally {
-      submittingRef.current = false;
-    }
-  }
-
-  return (
-    <form className="nested-create-form" data-unsaved={dirty || undefined} noValidate onSubmit={(e) => void onSubmit(e)}>
-      {error && (
-        <div role="alert">
-          <Note severity="critical" title="Could not create trust store">
-            <p>{error}</p>
-          </Note>
-        </div>
-      )}
-      <SavingFields saving={saveStore.isPending}>
-        <Field label="Name">
-          <input
-            required
-            value={name}
-            placeholder="e.g. Internal CA"
-            onChange={(e) => {
-              const next = e.target.value;
-              setName(next);
-              if (!idEdited) setId(slugFromName(next));
-            }}
-          />
-        </Field>
-        <Field label="ID">
-          <input
-            required
-            spellCheck={false}
-            value={id}
-            placeholder="internal-ca"
-            onChange={(e) => {
-              setIdEdited(true);
-              setId(e.target.value);
-            }}
-          />
-        </Field>
-        <Toggle label="Include Mozilla roots" value={mozillaRoots} onChange={setMozillaRoots} />
-        <Field
-          label="Additional CA certificates (PEM)"
-          help="Paste one or more -----BEGIN CERTIFICATE----- blocks."
-          action={
-            <PemFileImportButton
-              onStart={() => setError("")}
-              onImport={(text) => {
-                if (isActive()) setPem((prev) => appendPemText(prev, text));
-              }}
-              onError={(err) => {
-                if (isActive()) setError(mapWriteError(err).message);
-              }}
-            />
-          }
-        >
-          <textarea
-            aria-label="Additional CA certificates (PEM)"
-            rows={6}
-            spellCheck={false}
-            placeholder="-----BEGIN CERTIFICATE-----"
-            value={pem}
-            onChange={(e) => setPem(e.target.value)}
-          />
-        </Field>
-      </SavingFields>
-      <div className="live-conflict-actions">
-        <button type="button" className="action secondary" onClick={onCancel}>
-          Cancel
-        </button>
-        <button type="submit" className="action primary" disabled={saveStore.isPending}>
-          {saveStore.isPending ? "Creating…" : "Create trust store"}
-        </button>
-      </div>
-    </form>
-  );
-}
 
 const DIALOG_TITLES: Record<Dependency["page"], string> = {
-  secrets: "Create secret",
-  stores: "Create trust store",
-  proxies: "Create proxy",
-  queues: "Create SQS queue",
-  groups: "Create upstream group",
+  secrets: "New secret",
+  stores: "New trust store",
+  proxies: "New proxy",
+  queues: "New SQS queue",
+  groups: "New upstream group",
 };
 
 function NestedCreateDialogContent({
@@ -292,6 +34,7 @@ function NestedCreateDialogContent({
   const onCloseRef = useRef(onClose);
   const active = useShellOverlay();
   const isSecret = request.page === "secrets";
+  const [container] = useState(() => panelContainer(request.trigger.current));
   const identityUpdateCount = qc.getQueryState(qk.identity)?.dataUpdateCount ?? 0;
   const identityRead = identityQuery.dataUpdatedAt;
   const [expiredIdentity, setExpiredIdentity] = useState<{ count: number; at: number } | null>(null);
@@ -370,6 +113,7 @@ function NestedCreateDialogContent({
   return (
     <Dialog.Root
       open={dialogOpen}
+      disablePointerDismissal
       onOpenChange={(open, details) => {
         if (!dialogOpen) return;
         if (!open && !guard(() => finish())) {
@@ -377,70 +121,56 @@ function NestedCreateDialogContent({
         }
       }}
     >
-      <Dialog.Portal keepMounted={!isSecret}>
-        <UnreachableShown.Provider value={false}>
-          <Dialog.Backdrop forceRender className="scrim nested-create-scrim" />
-          <Dialog.Popup
-            ref={popupRef}
-            className="popup nested-create-dialog"
-            aria-label={DIALOG_TITLES[request.page]}
-            inert={!dialogOpen || undefined}
-            finalFocus={dialogOpen ? request.trigger : false}
-            onFocusCapture={onFocusCapture}
-          >
-            <div className="panel-head">
-              <Dialog.Title>{DIALOG_TITLES[request.page]}</Dialog.Title>
-              <Dialog.Close className="icon" aria-label="Close">
-                <X />
-              </Dialog.Close>
-            </div>
-            <div ref={bodyRef} className="nested-create-body" onChange={(e) => e.stopPropagation()}>
-              {request.page === "secrets" && (
-                <NestedSecretForm isActive={isActive} onCreated={(id) => finish(id)} onCancel={() => finish()} />
-              )}
-              {request.page === "stores" && (
-                <NestedTrustStoreForm
-                  isActive={isActive}
-                  onCreated={(id) => finish(id)}
-                  onCancel={() => finish()}
-                />
-              )}
-              {request.page === "proxies" && (
-                <ProxyForm
-                  coreRequired={request.coreRequired}
-                  edgesRequired={request.edgesRequired}
-                  formClassName="nested-create-form"
-                  isActive={isActive}
-                  onSaved={(id) => finish(id)}
-                  onCancel={() => finish()}
-                />
-              )}
-              {request.page === "groups" && (
-                <UpstreamGroupCreateForm
-                  requirements={{
-                    encrypted: request.encrypted,
-                    independent: request.independent,
-                    lookup: request.lookup,
-                    requireCore: request.coreRequired,
-                    requireEdges: request.edgesRequired,
-                  }}
-                  formClassName="nested-create-form"
-                  isActive={isActive}
-                  onCreated={(id) => finish(id)}
-                  onCancel={() => finish()}
-                />
-              )}
-              {request.page === "queues" && (
-                <QueueForm
-                  formClassName="nested-create-form"
-                  isActive={isActive}
-                  onSaved={(id) => finish(id)}
-                  onCancel={() => finish()}
-                />
-              )}
-            </div>
-          </Dialog.Popup>
-        </UnreachableShown.Provider>
+      <Dialog.Portal keepMounted={!isSecret} container={container}>
+        <CreatePanelPopup
+          title={DIALOG_TITLES[request.page]}
+          popupRef={popupRef}
+          bodyRef={bodyRef}
+          inert={!dialogOpen}
+          finalFocus={dialogOpen ? request.trigger : false}
+          onFocusCapture={onFocusCapture}
+        >
+          {request.page === "secrets" && (
+            <SecretCreateForm isActive={isActive} onCreated={(id) => finish(id)} onCancel={() => finish()} />
+          )}
+          {request.page === "stores" && (
+            <TrustStoreForm
+              isActive={isActive}
+              onSaved={(id) => finish(id)}
+              onCancel={() => finish()}
+            />
+          )}
+          {request.page === "proxies" && (
+            <ProxyForm
+              coreRequired={request.coreRequired}
+              edgesRequired={request.edgesRequired}
+              isActive={isActive}
+              onSaved={(id) => finish(id)}
+              onCancel={() => finish()}
+            />
+          )}
+          {request.page === "groups" && (
+            <UpstreamGroupCreateForm
+              requirements={{
+                encrypted: request.encrypted,
+                independent: request.independent,
+                lookup: request.lookup,
+                requireCore: request.coreRequired,
+                requireEdges: request.edgesRequired,
+              }}
+              isActive={isActive}
+              onCreated={(id) => finish(id)}
+              onCancel={() => finish()}
+            />
+          )}
+          {request.page === "queues" && (
+            <QueueForm
+              isActive={isActive}
+              onSaved={(id) => finish(id)}
+              onCancel={() => finish()}
+            />
+          )}
+        </CreatePanelPopup>
       </Dialog.Portal>
       {discardDialog}
     </Dialog.Root>

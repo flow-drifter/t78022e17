@@ -661,7 +661,7 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
 
     // 1. DNSSEC inline creation rejects UDP-only group without POST /upstream-groups.
     await chooseOption("DNSSEC upstream group", "+ Create upstream group");
-    const dialog = await screen.findByRole("dialog", { name: "Create upstream group" });
+    const dialog = await screen.findByRole("dialog", { name: "New upstream group" });
     fireEvent.change(within(dialog).getByLabelText("Name"), { target: { value: "Invalid audit group" } });
     await chooseOption("Add upstream", /Office resolver/, dialog);
     fireEvent.click(within(dialog).getByRole("button", { name: "Create upstream group" }));
@@ -679,7 +679,7 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
     await closeChoice("Outbound proxy", dialog);
 
     await chooseOption("Outbound proxy", "+ Create proxy", dialog);
-    const proxyDialog = await screen.findByRole("dialog", { name: "Create proxy" });
+    const proxyDialog = await screen.findByRole("dialog", { name: "New proxy" });
     expect(within(proxyDialog).queryByRole("switch", { name: "Reachable from Core" })).not.toBeInTheDocument();
     fireEvent.change(within(proxyDialog).getByLabelText("Name"), { target: { value: "Core egress" } });
     fireEvent.change(within(proxyDialog).getByLabelText("IP address and port"), { target: { value: "192.0.2.20:3128" } });
@@ -708,14 +708,14 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
 
     // Cancel keeps parent selection and draft intact.
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create upstream group" })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New upstream group" })).not.toBeInTheDocument());
     expect(screen.getByRole("combobox", { name: "DNSSEC upstream group" })).toHaveTextContent("Cloudflare");
     expect(screen.getByLabelText<HTMLInputElement>("Short-term storage").value).toBe("5d");
 
     // 4. Cross-check inline creation rejects conflicting Cloudflare preset and accepts independent Quad9 preset.
     fireEvent.click(screen.getByRole("switch", { name: "Cross-check unsigned answers" }));
     await chooseOption("Independent upstream group", "+ Create upstream group");
-    const ccDialog = await screen.findByRole("dialog", { name: "Create upstream group" });
+    const ccDialog = await screen.findByRole("dialog", { name: "New upstream group" });
     fireEvent.change(within(ccDialog).getByLabelText("Name"), { target: { value: "Conflicting CF" } });
     await chooseOption("Preset", "Cloudflare", ccDialog);
     fireEvent.click(within(ccDialog).getByRole("button", { name: "Create upstream group" }));
@@ -725,7 +725,7 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
     fireEvent.change(within(ccDialog).getByLabelText("Name"), { target: { value: "Independent Quad9" } });
     await chooseOption("Preset", "Quad9", ccDialog);
     fireEvent.click(within(ccDialog).getByRole("button", { name: "Create upstream group" }));
-    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Create upstream group" })).not.toBeInTheDocument());
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "New upstream group" })).not.toBeInTheDocument());
     expect(api.calls.filter((c) => c.method === "POST" && c.path === "/upstream-groups")).toHaveLength(1);
     expect(screen.getByRole("combobox", { name: "Independent upstream group" })).toHaveTextContent("Independent Quad9");
     expect(screen.getByLabelText<HTMLInputElement>("Short-term storage").value).toBe("5d");
@@ -759,7 +759,7 @@ describe("live #1067 shared DNS group eligibility and inline creation", () => {
     renderLive("/settings");
     fireEvent.click(await screen.findByRole("switch", { name: "Cross-check unsigned answers" }));
     await chooseOption("Independent upstream group", "+ Create upstream group");
-    const dialog = await screen.findByRole("dialog", { name: "Create upstream group" });
+    const dialog = await screen.findByRole("dialog", { name: "New upstream group" });
     const submitBtn = within(dialog).getByRole("button", { name: "Create upstream group" });
     expect(submitBtn).toBeDisabled();
 
@@ -1817,7 +1817,7 @@ describe("live #1333 upstreams and upstream groups parity", () => {
     );
 
     // Blank Name in UpstreamGroupCreateForm renders inline beside Name and clears on edit.
-    fireEvent.click(within(groupDialog).getByRole("button", { name: "Create group" }));
+    fireEvent.click(within(groupDialog).getByRole("button", { name: "Create upstream group" }));
     expect(
       await within(groupDialog).findByText("Enter a name for the upstream group.", { selector: ".field-error" }),
     ).toBeInTheDocument();

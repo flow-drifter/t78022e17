@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type SyntheticEvent } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { FlaskConical, Network, Plus } from "lucide-react";
 import { StaleEntity, errorMessage } from "@/api/errors";
 import { useOpenAlerts } from "@/api/queries/alerts";
@@ -29,7 +29,6 @@ import {
   Toggle,
   editMark,
   type Dependency,
-  SavingFields,
 } from "../../console/primitives";
 import { CREATE_ID, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
@@ -687,7 +686,6 @@ export function ProxyForm({
   existing,
   coreRequired = false,
   edgesRequired = false,
-  formClassName,
   isActive,
   onSaved,
   onCancel,
@@ -695,7 +693,6 @@ export function ProxyForm({
   existing?: ProxyDef;
   coreRequired?: boolean;
   edgesRequired?: boolean;
-  formClassName?: string;
   isActive?: () => boolean;
   onSaved?: (id: string) => void;
   onCancel: () => void;
@@ -825,12 +822,6 @@ export function ProxyForm({
     } finally {
       submittingRef.current = false;
     }
-  }
-
-  function handleNestedSubmit(e: SyntheticEvent<HTMLFormElement>) {
-    e.preventDefault();
-    e.stopPropagation();
-    void applySave(false);
   }
 
   const resetForm = () => {
@@ -969,34 +960,6 @@ export function ProxyForm({
     </>
   );
 
-  if (formClassName) {
-    return (
-      <>
-        <form className={formClassName} data-unsaved={dirty || undefined} noValidate onSubmit={handleNestedSubmit}>
-          {saveError && (
-            <div role="alert">
-              <Note severity="critical" title="Could not create proxy">
-                <p>{saveError}</p>
-              </Note>
-            </div>
-          )}
-          <SavingFields saving={saveProxy.isPending}>
-            {fields}
-          </SavingFields>
-          <div className="live-conflict-actions">
-            <button type="button" className="action secondary" onClick={onCancel}>
-              Cancel
-            </button>
-            <button type="submit" className="action primary" disabled={saveProxy.isPending}>
-              {saveProxy.isPending ? "Creating…" : "Create proxy"}
-            </button>
-          </div>
-        </form>
-        <NestedCreateDialog request={nestedReq} onClose={() => setNestedReq(null)} />
-      </>
-    );
-  }
-
   return (
     <>
       <InlineEdit
@@ -1004,6 +967,7 @@ export function ProxyForm({
         dirty={isNew || dirty}
         unsaved={dirty}
         error={saveError}
+        errorTitle={isNew ? "Could not create proxy" : undefined}
         submit={isNew ? "Create proxy" : "Apply Changes"}
         cancel={isNew ? onCancel : resetForm}
         saving={saveProxy.isPending}

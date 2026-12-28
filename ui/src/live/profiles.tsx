@@ -2620,7 +2620,7 @@ export function LiveProfileInspector({
   if (profilesQuery.isPending) {
     return (
       <InspectorShell title={escapeControl(profileId)} dismiss={dismiss}>
-        <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Settings", "Assignments"], tab, "Loading profile…")} />
+        <Panels tab={tab} setTab={setTab} items={loadingPanels(["Overview", "Assignments", "Settings"], tab, "Loading profile…")} />
       </InspectorShell>
     );
   }
@@ -2720,7 +2720,6 @@ export function LiveProfileInspector({
         setTab={setTab}
         items={[
           { label: "Overview", content: overview },
-          { label: "Settings", content: settingsContent },
           {
             label: "Assignments",
             content: (
@@ -2736,6 +2735,7 @@ export function LiveProfileInspector({
               />
             ),
           },
+          { label: "Settings", content: settingsContent },
         ]}
       />
     </InspectorShell>
