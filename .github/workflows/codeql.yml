@@ -1,11 +1,8 @@
 name: codeql
-# CodeQL scans main on pushes, weekly, and on demand, independently of `ci`.
+# CodeQL scans main every night and on demand, independently of `ci`.
 on:
-  push:
-    branches:
-      - main
   schedule:
-    - cron: 23 4 * * 1
+    - cron: 23 4 * * *
   # By hand (Actions → codeql → Run workflow): every scan, or one group of them.
   workflow_dispatch:
     inputs:
@@ -20,8 +17,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  # On main, finish the running scan and keep only the newest pending push.
-  group: codeql-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref || github.sha }}-${{ inputs.jobs || github.event.schedule }}
+  group: codeql-${{ github.event_name }}-${{ github.sha }}-${{ inputs.jobs || github.event.schedule }}
   cancel-in-progress: false
 jobs:
   # `codeql` scans the application code outside `fuzz/`; `codeql-fuzz` scans the fuzz harnesses.
