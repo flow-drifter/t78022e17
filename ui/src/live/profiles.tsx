@@ -322,7 +322,9 @@ function formatProfileRowAssignments(
   if (hasError && !hasData) return "Unknown";
   const netCount = usage?.bindings.length ?? 0;
   const memCount = usage?.members.length ?? 0;
-  const label = netCount > 0 || memCount > 0 ? `${fmt(netCount)} net · ${fmt(memCount)} dev` : "Unused";
+  const networks = netCount === 1 ? "1 network" : `${fmt(netCount)} networks`;
+  const devices = memCount === 1 ? "1 device" : `${fmt(memCount)} devices`;
+  const label = netCount > 0 || memCount > 0 ? `${networks}, ${devices}` : "Unused";
   return hasError ? `${label} (stale)` : label;
 }
 
@@ -374,7 +376,7 @@ function ProfilesTableRow({
       <td className="col-secondary">
         <State tone={allowPolicy.enabled ? "green" : "gray"}>{allowLabel}</State>
       </td>
-      <td className="col-secondary">{assignmentLabel}</td>
+      <td className="col-secondary profile-assignments">{assignmentLabel}</td>
     </tr>
   );
 }
