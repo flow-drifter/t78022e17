@@ -636,4 +636,54 @@ mod tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].networks, ["Guests"]);
     }
+
+    /// An administrator's block by addresses counts for a network only if it covers all of its addresses. One of
+    /// all addresses but some isn't evaluated.
+    #[test]
+    fn a_block_by_addresses_counts_for_networks_it_covers() {
+        let own = |r: &str| BTreeSet::from([range(r).unwrap()]);
+        let z = ZoneRedirects {
+            zone: FirewallZone::default(),
+            ids: BTreeMap::new(),
+            networks: BTreeMap::from([("n1".into(), "Phones".into()), ("n2".into(), "Branch".into())]),
+            ranges: BTreeMap::from([
+                ("n1".into(), own("192.168.1.1/24")),
+                ("n2".into(), own("10.0.0.0/16")),
+            ]),
+            vpn: true,
+            ports: BTreeSet::from([5335]),
+        };
+        for (items, opposite, networks) in [
+            (vec!["192.168.1.0/24"], false, vec!["Phones"]),
+            (
+                vec!["192.168.0.0/16", "10.0.0.0/8"],
+                false,
+                vec!["Branch", "Phones"],
+            ),
+            // Only a part of a network, at its start and elsewhere, and of none.
+            (vec!["10.0.0.0/24"], false, vec![]),
+            (vec!["192.168.1.128/25"], false, vec![]),
+            (vec!["192.168.2.0/24"], false, vec![]),
+            // All but these: not evaluated.
+            (vec!["192.168.1.0/24"], true, vec![]),
+        ] {
+            let list: Vec<Value> = items
+                .iter()
+                .map(|v| json!({"type": "SUBNET", "value": v}))
+                .collect();
+            let filter =
+                json!({"type": "IP_ADDRESS", "ipAddressFilter": {"items": list, "matchOpposite": opposite}});
+            assert_eq!(Source::of(&filter).is_none(), opposite, "{filter}");
+            let p: FirewallPolicy = serde_json::from_value(json!({
+                "id": "admin", "name": "Ours", "enabled": true, "action": {"type": "BLOCK"},
+                "ipProtocolScope": {"ipVersion": "IPV4_AND_IPV6"}, "source": {"trafficFilter": &filter},
+            }))
+            .unwrap();
+            let order = ["admin".to_owned(), "picket".to_owned()];
+            let out = blocked_above(&z, &order, &BTreeMap::from([("admin", &p)]), Some("picket"));
+            let mut blocked: Vec<_> = out.iter().flat_map(|b| &b.networks).collect();
+            blocked.sort();
+            assert_eq!(blocked, networks, "{filter}");
+        }
+    }
 }

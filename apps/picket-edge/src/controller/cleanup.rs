@@ -1235,13 +1235,14 @@ mod tests {
     }
 
     /// UniFi gave everything new ids while the edge didn't run: the cleanup still finds the edge's redirect and
-    /// deletes it, and keeps its hands off the same rule on another console.
+    /// deletes it, also if the console has another address by now, and keeps its hands off the same rule on another
+    /// console.
     #[tokio::test]
     async fn cleanup_unifi_finds_its_redirect_under_a_new_id() {
         const SITE: &str = "000000000000000000000051";
         const LAN: &str = "0000000000000000000000a1";
         const RULE: &str = "0000000000000000000000b2";
-        for same_console in [true, false] {
+        for (same_console, same_address) in [(true, true), (true, false), (false, true)] {
             let tmp = tempfile::tempdir().unwrap();
             let state_path = tmp.path().join("unifi-state.json");
             let mut site = Site {
@@ -1269,7 +1270,11 @@ mod tests {
             let client = ControllerClient::with_trust(&server.url(), KEY, Trust::Loopback).unwrap();
 
             let mut ledger = StateLedger::new(ManagedOwner::Edge);
-            ledger.controller_url = Some(server.url());
+            ledger.controller_url = Some(if same_address {
+                server.url()
+            } else {
+                "https://192.0.2.9".into()
+            });
             ledger.site = Some("default".into());
             ledger.console = Some(LedgerConsole {
                 site_id: SITE.into(),
@@ -1304,7 +1309,11 @@ mod tests {
             let left = server.with(|s| s.sites[0].nat.as_ref().unwrap().len());
             let (deleted, gone) = (done.deleted_tracked_nat, done.tracked_nat_already_gone.len());
             let want = if same_console { (0, 1, 0) } else { (1, 0, 1) };
-            assert_eq!((left, deleted, gone), want, "same console: {same_console}");
+            assert_eq!(
+                (left, deleted, gone),
+                want,
+                "same console: {same_console}, address: {same_address}"
+            );
             assert!(!state_path.exists(), "nothing is tracked any more");
         }
     }

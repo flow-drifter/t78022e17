@@ -517,23 +517,46 @@ fn classify_heard(out: pipeline::Outbound, proto: Proto, name: &str) -> Heard {
     }
 }
 
+/// What [`spawn_lan_asker`] runs.
+struct LanAsker {
+    task: tokio::task::JoinHandle<HashMap<Heard, u32>>,
+    answers: Arc<std::sync::atomic::AtomicU32>,
+}
+
+impl LanAsker {
+    /// Waits until a query asked from now on is answered.
+    async fn answered(&self) {
+        let answers = || self.answers.load(std::sync::atomic::Ordering::Relaxed);
+        // The next answer may be to a query from before, the one after it isn't.
+        let before = answers();
+        assert!(wait_until(T, || answers() > before + 1).await, "no answer");
+    }
+}
+
 /// Repeatedly queries `name` from the LAN client until `stop` is set, counting each outcome.
 fn spawn_lan_asker(
     env: &Arc<Env>,
     stop: &Arc<std::sync::atomic::AtomicBool>,
     name: &'static str,
-) -> tokio::task::JoinHandle<HashMap<Heard, u32>> {
+) -> LanAsker {
     let (env, stop) = (Arc::clone(env), Arc::clone(stop));
-    tokio::spawn(async move {
+    let answers = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let so_far = Arc::clone(&answers);
+    let task = tokio::spawn(async move {
         let mut heard: HashMap<Heard, u32> = HashMap::new();
         while !stop.load(std::sync::atomic::Ordering::Relaxed) {
             let h = ask_lan(&env, name).await;
             *heard.entry(h).or_default() += 1;
+            so_far.fetch_add(
+                u32::from(h == Heard::Answered),
+                std::sync::atomic::Ordering::Relaxed,
+            );
             // Up to about 500 a second, which `config` permits a client.
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
         heard
-    })
+    });
+    LanAsker { task, answers }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -2009,6 +2032,7 @@ async fn a_replaced_assignment_grants_without_a_gap() {
 
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let asker = spawn_lan_asker(&env, &stop, "ok.example");
+    asker.answered().await;
     let watcher = {
         let (edge, stop) = (Arc::clone(&edge), Arc::clone(&stop));
         tokio::spawn(async move {
@@ -2033,13 +2057,12 @@ async fn a_replaced_assignment_grants_without_a_gap() {
         wait_until(T, || edge.assignment.held().is_some_and(|h| h.lease.id == id)).await,
         "the edge holds the new assignment"
     );
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    asker.answered().await;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let heard = asker.await.unwrap();
+    let heard = asker.task.await.unwrap();
     assert!(!watcher.await.unwrap(), "never missing");
     assert_ne!(first, id);
     assert_eq!(heard.get(&Refused), None, "{heard:?}");
-    assert!(heard.get(&Answered).copied().unwrap_or(0) > 50, "{heard:?}");
     assert!(
         edge.allows.list().iter().any(|a| a.allow_id == "own"),
         "an allow the new assignment authorises stays"
@@ -2316,6 +2339,7 @@ async fn combined_config_and_assignment_update_grants_without_a_gap() {
 
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let asker = spawn_lan_asker(&env, &stop, "ok.example");
+    asker.answered().await;
     let watcher = {
         let (edge, stop, h) = (Arc::clone(&edge), Arc::clone(&stop), Arc::clone(&h));
         tokio::spawn(async move {
@@ -2358,12 +2382,11 @@ async fn combined_config_and_assignment_update_grants_without_a_gap() {
         .await,
         "combined config and assignment published together"
     );
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    asker.answered().await;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let heard = asker.await.unwrap();
+    let heard = asker.task.await.unwrap();
     let (saw_none, saw_cond, saw_grant_missing) = watcher.await.unwrap();
     assert_eq!(heard.get(&Refused), None, "{heard:?}");
-    assert!(heard.get(&Answered).copied().unwrap_or(0) > 20, "{heard:?}");
     assert!(!saw_none, "held assignment was never absent across the swap");
     assert!(!saw_cond, "unifi_assignment condition was never raised");
     assert!(
@@ -2959,6 +2982,7 @@ async fn an_assignment_grants_only_under_the_config_it_was_paired_with() {
     // The same assignment with a new config: asked without pause, never refused.
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let asker = spawn_lan_asker(&env, &stop, "ok.example");
+    asker.answered().await;
     let mut cfg = config(&env.up, None);
     cfg["logging"]["spool_after_s"] = 2.into();
     let (same, _, m) = env.publish(&assignment(), 3600, cfg, None);
@@ -2974,11 +2998,10 @@ async fn an_assignment_grants_only_under_the_config_it_was_paired_with() {
         .await,
         "the new config runs with the same assignment, paired with it"
     );
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    asker.answered().await;
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-    let heard = asker.await.unwrap();
+    let heard = asker.task.await.unwrap();
     assert_eq!(heard.get(&Refused), None, "{heard:?}");
-    assert!(heard.get(&Answered).copied().unwrap_or(0) > 10, "{heard:?}");
 
     // Another assignment with a config the edge can't fetch.
     let mut cfg = config(&env.up, None);

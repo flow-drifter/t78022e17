@@ -2893,6 +2893,9 @@ mod tests {
             // The same network with a better metric elsewhere.
             route("10.60.0.0/16", 64, vec![RouteAttribute::Priority(30)]),
             route("10.60.0.0/16", 2, via()),
+            // And with the better one into the tunnel.
+            route("10.70.0.0/16", 5, vec![RouteAttribute::Priority(30)]),
+            route("10.70.0.0/16", 64, vec![RouteAttribute::Priority(20)]),
         ]
         .map(|r| {
             let mut m = NetlinkMessage::from(RouteNetlinkMessage::NewRoute(r));
@@ -2916,6 +2919,7 @@ mod tests {
             ("10.50.5.1", None),
             ("10.50.6.1", None),
             ("10.60.0.1", None),
+            ("10.70.0.1", Some(64)),
             ("8.8.8.8", None),
             ("fd00::1", None),
         ] {

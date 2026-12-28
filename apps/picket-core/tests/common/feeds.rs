@@ -241,15 +241,21 @@ pub async fn check_provider(c: &Core, provider: &str) -> Value {
     r.json().await.unwrap()
 }
 
+/// Waits until the feeds' runtime has acted on the newest configuration: it does so after an edit is answered.
+pub async fn config_seen(c: &Core) {
+    let edited = c.state.config.subscribe();
+    wait_until("the feeds' runtime to see the edit", || async {
+        c.state.feeds.config_seen().get() >= *edited.borrow()
+    })
+    .await;
+}
+
 /// Checks a feed now through its provider and waits until the check is recorded and the feed is
 /// free again (its run, if any, stored).
 pub async fn check_now(c: &Core, feed: &str) {
     // A feed just added has its provider once the scheduler has seen the edit.
     let edited = c.state.config.subscribe();
-    wait_until("the feed's definition", || async {
-        c.state.feeds.config_seen().get() >= *edited.borrow()
-    })
-    .await;
+    config_seen(c).await;
     let provider = c
         .state
         .feeds
