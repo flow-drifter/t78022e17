@@ -1287,8 +1287,9 @@ function InlineEditFooter({
   submitDisabled: boolean;
   submit: string;
 }>) {
+  const Bar = title ? "fieldset" : "div";
   return (
-    <div className="inline-footer" role={title ? "group" : undefined} aria-label={title}>
+    <Bar className="inline-footer" aria-label={title}>
       {footerNote}
       {shownError && (
         <div role="alert">
@@ -1304,7 +1305,7 @@ function InlineEditFooter({
       <button className="primary action" type="submit" form={form} disabled={submitDisabled || busy}>
         {submit}
       </button>
-    </div>
+    </Bar>
   );
 }
 
@@ -1467,15 +1468,15 @@ export function PanelAction({
   errorTitle,
 }: ActionProps & { errorTitle?: string; route?: PanelRoute; launcher?: PanelLauncher; compact?: boolean; primary?: boolean; onOpen?: () => void; unsaved?: boolean; suspended?: boolean }) {
   const active = useShellOverlay();
-  const [opened, setOpen] = useState(false);
-  const open = route ? route.open && (active || suspended) : opened;
+  const [selfOpen, setSelfOpen] = useState(false);
+  const open = route ? route.open && (active || suspended) : selfOpen;
   const [busy, setBusy] = useState(false);
   const sessionEpoch = useRef(0);
   const wasOpenRef = useRef(false);
   const discard = useScopedDiscardDialog();
 
   if (!active && (open || busy)) {
-    if (open && !suspended) setOpen(false);
+    if (open && !suspended) setSelfOpen(false);
     if (busy) setBusy(false);
   }
 
@@ -1512,7 +1513,7 @@ export function PanelAction({
     } else {
       discard.beginClose();
     }
-    setOpen(next);
+    setSelfOpen(next);
     onOpenChange?.(next);
   }
 

@@ -718,17 +718,89 @@ function isNewProviderDirty(name: string, module: string, source: SourceDraft, t
   return isSourceDraftDirty(source) || isTriggerDraftDirty(undefined, trigger);
 }
 
+/** `proxies`: undefined until they are read, when nothing can be said of the chosen one. */
+function newProviderErrors(
+  name: string,
+  module: string,
+  source: SourceDraft,
+  trigger: TriggerDraft,
+  proxies: ReturnType<typeof useEntities<"proxies">>["data"],
+): Record<string, string> {
+  return {
+    ...validateProviderSourceDraft(module, { module }, source, {
+      requireFields: true,
+      proxies,
+      proxiesConfirmed: proxies !== undefined,
+    }),
+    ...validateTriggerDraft(undefined, trigger, { requireQueue: true }),
+    ...(name ? {} : { name: "Enter a provider name." }),
+  };
+}
+
+/** Whether the account that starts a save is still the one signed in when it ends. */
+function workspaceCheck(): () => boolean {
+  const mark = session.mark();
+  const account = session.view();
+  return () => {
+    if (!session.stillSignedIn(mark)) return false;
+    if (session.isCurrent(mark)) return true;
+    const current = session.view();
+    return Boolean(account) && current?.user === account?.user && current?.provider === account?.provider;
+  };
+}
+
 const newProviderLabels = (suspended: boolean, restores: boolean) => ({
   label: suspended ? "Checking provider draft…" : "New provider",
   submit: restores ? "Restore preset" : "Create provider",
 });
 
+/** Keeps the draft of a new provider while the session is over, and says what was going on when it ended. */
+function useInterruptedDraft({
+  dirty,
+  saving,
+  nested,
+  closeNested,
+}: Readonly<{ dirty: boolean; saving: boolean; nested: boolean; closeNested: () => void }>) {
+  const { sessionState, identityQuery } = useLiveSession();
+  const active = useShellOverlay();
+  const [expiredIdentityRead, setExpiredIdentityRead] = useState<number | null>(null);
+  const [interruptedChild, setInterruptedChild] = useState(false);
+  const [interruptedSave, setInterruptedSave] = useState(false);
+
+  // The shell remounts on account change and explicit logout. On expiry keep only the
+  // parent fields. The cached identity can still describe the previous dataset until
+  // the signed-in refresh finishes. A replacement unmounts this panel.
+  if (sessionState === "expired" && (dirty || nested || interruptedChild)) {
+    if (saving && !interruptedSave) setInterruptedSave(true);
+    if (expiredIdentityRead !== identityQuery.dataUpdatedAt) setExpiredIdentityRead(identityQuery.dataUpdatedAt);
+    if (nested) {
+      setInterruptedChild(true);
+      closeNested();
+    }
+  }
+  const verified = active && identityQuery.isSuccess && !identityQuery.isFetching && expiredIdentityRead !== identityQuery.dataUpdatedAt;
+  const suspended = expiredIdentityRead !== null && !verified;
+  if (!suspended && expiredIdentityRead !== null) setExpiredIdentityRead(null);
+
+  const unverified = suspended && active && identityQuery.isError;
+  return {
+    suspended,
+    unverified,
+    save: interruptedSave,
+    child: interruptedChild,
+    forgetSave: () => setInterruptedSave(false),
+    forget: () => {
+      setInterruptedChild(false);
+      setInterruptedSave(false);
+    },
+  };
+}
+
 function CreateProviderPanel({
   go,
   onInstalled,
 }: Readonly<{ go: Go; onInstalled: (outcome: PresetInstallOutcome) => void }>) {
-  const { notify, sessionState, identityQuery } = useLiveSession();
-  const active = useShellOverlay();
+  const { notify, identityQuery } = useLiveSession();
   const modulesQuery = useDownloadModules();
   const queuesQuery = useEntities("sqs-queues");
   const proxiesQuery = useEntities("proxies");
@@ -747,29 +819,16 @@ function CreateProviderPanel({
     if (outcome.installed.provider) go("providers", outcome.installed.provider);
   });
 
-  const [expiredIdentityRead, setExpiredIdentityRead] = useState<number | null>(null);
-  const [interruptedChild, setInterruptedChild] = useState(false);
-  const [interruptedSave, setInterruptedSave] = useState(false);
   const dirty = preset.chosen !== undefined || isNewProviderDirty(name, moduleId, source, triggerDraft);
+  const interrupted = useInterruptedDraft({
+    dirty,
+    saving: saveProvider.isPending,
+    nested: nestedReq !== null,
+    closeNested: () => setNestedReq(null),
+  });
+  const { suspended, unverified } = interrupted;
 
-  // The shell remounts on account change and explicit logout. On expiry keep only the
-  // parent fields. The cached identity can still describe the previous dataset until
-  // the signed-in refresh finishes. A replacement unmounts this panel.
-  if (sessionState === "expired" && (dirty || nestedReq || interruptedChild)) {
-    if (saveProvider.isPending && !interruptedSave) setInterruptedSave(true);
-    if (expiredIdentityRead !== identityQuery.dataUpdatedAt) setExpiredIdentityRead(identityQuery.dataUpdatedAt);
-    if (nestedReq) {
-      setInterruptedChild(true);
-      setNestedReq(null);
-    }
-  }
-  const verified = active && identityQuery.isSuccess && !identityQuery.isFetching && expiredIdentityRead !== identityQuery.dataUpdatedAt;
-  const suspended = expiredIdentityRead !== null && !verified;
-  if (!suspended && expiredIdentityRead !== null) setExpiredIdentityRead(null);
-
-  const unverified = suspended && active && identityQuery.isError;
   const queues = queuesQuery.data ?? [];
-  const proxiesConfirmed = proxiesQuery.isSuccess;
 
   function clearFieldErrors(predicate: (key: string) => boolean) {
     setFieldErrors((prev) => {
@@ -781,30 +840,14 @@ function CreateProviderPanel({
   async function handleCreate() {
     if (preset.chosen) return preset.install(preset.chosen);
     const trimmedName = name.trim();
-    const errs: Record<string, string> = {
-      ...validateProviderSourceDraft(moduleId, { module: moduleId }, source, {
-        requireFields: true,
-        proxies: proxiesQuery.data,
-        proxiesConfirmed,
-      }),
-      ...validateTriggerDraft(undefined, triggerDraft, { requireQueue: true }),
-    };
-    if (!trimmedName) {
-      errs.name = "Enter a provider name.";
-    }
+    const errs = newProviderErrors(trimmedName, moduleId, source, triggerDraft, proxiesQuery.isSuccess ? proxiesQuery.data : undefined);
     if (Object.keys(errs).length > 0) {
       setFieldErrors(errs);
       throw new Error(Object.values(errs)[0] ?? "Fix the highlighted settings.");
     }
     const trigger = buildProviderTrigger(undefined, triggerDraft);
-    const mark = session.mark();
-    const account = session.view();
-    function sameWorkspace() {
-      if (!session.stillSignedIn(mark)) return false;
-      const current = session.view();
-      return session.isCurrent(mark) || (account && current?.user === account.user && current.provider === account.provider);
-    }
-    setInterruptedSave(false);
+    const sameWorkspace = workspaceCheck();
+    interrupted.forgetSave();
 
     try {
       await saveProvider.mutateAsync({
@@ -829,7 +872,7 @@ function CreateProviderPanel({
       {...newProviderLabels(suspended, preset.restores)}
       icon={<Plus size={15} />}
       title="New feed provider"
-      submitDisabled={(!preset.chosen && !name.trim()) || (interruptedSave && !saveProvider.isError)}
+      submitDisabled={(!preset.chosen && !name.trim()) || (interrupted.save && !saveProvider.isError)}
       unsaved={dirty}
       suspended={suspended}
       onOpenChange={(open) => {
@@ -842,12 +885,11 @@ function CreateProviderPanel({
         setTriggerDraft({});
         setFieldErrors({});
         setNestedReq(null);
-        setInterruptedChild(false);
-        setInterruptedSave(false);
+        interrupted.forget();
       }}
       apply={handleCreate}
     >
-      <InterruptedDraftNotes save={interruptedSave ? saveProvider.status : undefined} child={interruptedChild} />
+      <InterruptedDraftNotes save={interrupted.save ? saveProvider.status : undefined} child={interrupted.child} />
       {preset.field}
       {!preset.chosen && (
         <>
@@ -1624,14 +1666,12 @@ function RemoveFeedsNote({
   const feedNoun = removable.length === 1 ? "feed" : "feeds";
   const filePronoun = removable.length === 1 ? "its file" : "their files";
   return (
-    <>
-      <Note severity="warning" title="This removes active feeds">
-        <p>
-          Remove {fmt(removable.length)} {feedNoun} ({names}) and exclude {filePronoun} from future discovery.
-          {bundleSuffix}
-        </p>
-      </Note>
-    </>
+    <Note severity="warning" title="This removes active feeds">
+      <p>
+        Remove {fmt(removable.length)} {feedNoun} ({names}) and exclude {filePronoun} from future discovery.
+        {bundleSuffix}
+      </p>
+    </Note>
   );
 }
 
@@ -1969,7 +2009,7 @@ function ProviderFileActions({
   }
 
   return (
-    <div className="file-actions" role="group" aria-label="Selected files">
+    <fieldset className="file-actions" aria-label="Selected files">
       {missing}
       {error && <Note severity="warning">{error}</Note>}
       <div className="file-actions-bar">
@@ -1981,7 +2021,7 @@ function ProviderFileActions({
         </span>
         {batchActions(chosen).map(renderAction)}
       </div>
-    </div>
+    </fieldset>
   );
 }
 
@@ -2791,12 +2831,11 @@ const patternText = (provider: FeedProviderDef) => filePatterns(provider).map((f
  */
 function withFilePatterns(provider: FeedProviderDef, patterns: readonly string[]): NonNullable<FeedProviderDef["files"]> {
   const saved = filePatterns(provider);
-  const left = saved.filter((f) => !patterns.includes(f.match));
   const next = patterns.map((match, i) => {
     const same = saved.find((f) => f.match === match);
     if (same) return same;
     const edited = patterns.length === saved.length ? saved[i] : undefined;
-    return edited && left.includes(edited) ? { ...edited, match } : { match };
+    return edited && !patterns.includes(edited.match) ? { ...edited, match } : { match };
   });
   return [...(provider.files ?? []).filter((f) => !saved.includes(f)), ...next];
 }

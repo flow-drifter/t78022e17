@@ -4948,6 +4948,7 @@ test("closing a feed editor returns focus to the button that opened it", async (
     await page.getByLabel(field).waitFor();
     await page.keyboard.press("Escape");
     await page.waitForFunction((el) => document.activeElement === el, await opener().elementHandle());
+    assert.equal(await page.getByLabel(field).count(), 0);
   }
 });
 

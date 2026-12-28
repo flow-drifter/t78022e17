@@ -1335,9 +1335,6 @@ small .profile {
   gap: 7px;
   padding: 2px 10px;
 }
-.title-edit {
-  padding: 2px 22px;
-}
 .title-edit svg {
   position: absolute;
   left: 5px;
@@ -1372,6 +1369,7 @@ small .profile {
 }
 .title-edit {
   width: 100%;
+  padding: 2px 22px;
   background: var(--canvas);
   border-color: var(--blue);
 }

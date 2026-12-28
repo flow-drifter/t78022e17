@@ -678,13 +678,17 @@ function ProviderVerdicts({ record, providerId }: Readonly<{ record: LogRecord; 
   ];
   if (verdicts.length === 0) return "No verdict available";
   return verdicts.map(({ label: word, tone, meta }, i) => (
-    <Fragment key={i}>
+    <Fragment key={[word, ...meta].join(" ")}>
       {i > 0 && " · "}
       <State tone={tone}>{word}</State>
       {meta.length > 0 && ` · ${meta.join(" · ")}`}
     </Fragment>
   ));
 }
+
+const verdictsOf = (providerId: string) => (record: LogRecord) => (
+  <ProviderVerdicts record={record} providerId={providerId} />
+);
 
 function RecentLookupsSection({ providerId, go }: Readonly<{ providerId: string; go: Go }>) {
   const logsQuery = useLookupProviderLogs(providerId, 5);
@@ -710,7 +714,7 @@ function RecentLookupsSection({ providerId, go }: Readonly<{ providerId: string;
         />
       )}
       {logsQuery.isSuccess && logs.length === 0 && <p>No logged query used this provider yet.</p>}
-      <QueryRows records={logs} go={go} detail={(rec) => <ProviderVerdicts record={rec} providerId={providerId} />} />
+      <QueryRows records={logs} go={go} detail={verdictsOf(providerId)} />
     </Section>
   );
 }

@@ -224,11 +224,6 @@ const CROSSCHECK_SUB_FIELDS = [
   "crosscheck.max_per_minute",
 ] as const;
 
-/** A saved group that isn't among the options. Before the groups are read, that says nothing. */
-function missingLabel(id: string, groupsRead: boolean): string {
-  return groupsRead ? `${escapeControl(id)} (missing)` : escapeControl(id);
-}
-
 function settingDescription(path: string): string | undefined {
   return LIVE_SETTINGS_FIELDS.find((field) => field.path === path)?.description;
 }
@@ -252,10 +247,12 @@ function settingControl(path: string): LoadingField["control"] {
   return path === "resolver" || path.endsWith(".group") ? "choice" : undefined;
 }
 
+const SUB_FIELDS: ReadonlySet<string> = new Set(CROSSCHECK_SUB_FIELDS);
+
 /** What the page shows for sure: the options of a check that may be off come with the settings. */
 const LOADING_CARDS: readonly LoadingPageCard[] = Object.entries(SECTION_ICONS).map(([section, icon]) => {
   const fields = LIVE_SETTINGS_FIELDS.filter(
-    (field) => field.section === section && !CROSSCHECK_SUB_FIELDS.some((path) => path === field.path),
+    (field) => field.section === section && !SUB_FIELDS.has(field.path),
   );
   return {
     icon,
@@ -774,13 +771,14 @@ function FirewallSettingsSection({ ctx }: Readonly<{ ctx: SettingsFormCtx }>) {
 function DnssecSettingsSection({
   ctx,
   groupOptions,
-  groupsRead,
+  missing,
   unavailable,
   onCreateGroup,
   go,
 }: Readonly<{
   ctx: SettingsFormCtx;
-  groupsRead: boolean;
+  /** What follows the ID of a saved group that isn't among the options, once those are read. */
+  missing: string;
   groupOptions: { value: string; label: string }[];
   unavailable: (id: string) => string | undefined;
   onCreateGroup: (req: Dependency) => void;
@@ -790,7 +788,7 @@ function DnssecSettingsSection({
   const options =
     groupOptions.some((o) => o.value === dnssecGroup)
       ? groupOptions
-      : [...groupOptions, { value: dnssecGroup, label: missingLabel(dnssecGroup, groupsRead) }];
+      : [...groupOptions, { value: dnssecGroup, label: escapeControl(dnssecGroup) + missing }];
   return (
     <section id="settings-dnssec">
       <div className="section-title">
@@ -1152,7 +1150,7 @@ function AlertDelaysSection({
       <p>{ALERT_DELAY_TEXT}</p>
       {loading && <Loading rows={8}>Loading alert delays…</Loading>}
       {Boolean(error) && <ReadErrorNote title="Could not load alert delays" error={error} inCard={delays.length === 0} onRetry={onRetry} />}
-      <div role="group" aria-label="Alert delays">
+      <fieldset className="saving-fields" aria-label="Alert delays">
         {items.map((row) => (
           <TypedSettingField
             key={row.kind}
@@ -1164,7 +1162,7 @@ function AlertDelaysSection({
             example={formatDelay(row.defaultS ?? 0)}
           />
         ))}
-      </div>
+      </fieldset>
       {pager}
     </section>
   );
@@ -1388,7 +1386,7 @@ function SettingsEditor({
     }
   }
 
-  const groupsRead = groupsQuery.data !== undefined;
+  const missing = groupsQuery.data === undefined ? "" : " (missing)";
   const allGroupOptions = (groupsQuery.data ?? [])
     .filter((g) => Boolean(g.id))
     .map((g) => ({
@@ -1400,14 +1398,14 @@ function SettingsEditor({
     { value: SYSTEM_RESOLVER_SENTINEL, label: "System DNS" },
     ...allGroupOptions,
     ...(resolverValue !== SYSTEM_RESOLVER_SENTINEL && !allGroupOptions.some((o) => o.value === resolverValue)
-      ? [{ value: resolverValue, label: missingLabel(resolverValue, groupsRead) }]
+      ? [{ value: resolverValue, label: escapeControl(resolverValue) + missing }]
       : []),
   ];
   const crosscheckGroup = String(effectiveValue("crosscheck.group"));
   const crosscheckOptions = [
     ...allGroupOptions,
     ...(crosscheckGroup && !allGroupOptions.some((o) => o.value === crosscheckGroup)
-      ? [{ value: crosscheckGroup, label: missingLabel(crosscheckGroup, groupsRead) }]
+      ? [{ value: crosscheckGroup, label: escapeControl(crosscheckGroup) + missing }]
       : []),
   ];
   const allowPausedGroup = savedCrosscheckEnabled && view.crosscheck_paused ? savedCrosscheckGroup : undefined;
@@ -1447,7 +1445,7 @@ function SettingsEditor({
         <DnssecSettingsSection
           ctx={ctx}
           groupOptions={allGroupOptions}
-          groupsRead={groupsRead}
+          missing={missing}
           unavailable={(id) => (groupsReady ? dnsGroups.unavailable(id) : undefined)}
           onCreateGroup={setNestedReq}
           go={go}

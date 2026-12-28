@@ -1694,9 +1694,11 @@ function ObservedDeviceRow({
 }>) {
   const resolution = resolveUniqueKnownDeviceByMac(row.device, devicesByMac, edges);
   const target = resolution.status === "matched" ? resolution.target : undefined;
+  const unknown = resolution.status === "ambiguous" ? "" : "Unknown device · ";
+  const name = target ? escapeControl(target.label) : unknown + escapeControl(row.device);
   const label = (
     <span className="related-name">
-      {target ? escapeControl(target.label) : (resolution.status === "ambiguous" ? "" : "Unknown device · ") + escapeControl(row.device)}
+      {name}
       <small>
         {assignmentReason(row.selected ?? "not_recorded")} · {relativeTime(row.last_seen)}
         {resolution.status === "ambiguous" && formatAmbiguousDeviceNote(resolution)}

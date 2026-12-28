@@ -3856,16 +3856,14 @@ function EdgeInspectorOverviewTab({
         />
       )}
       {statusQuery.isPending && !status && (
-        <>
-          <Section title="Status">
-            <FactList rows={[{ label: "Gateway ID", value: <CopyValue label="Copy gateway ID" value={edgeId} /> }]} />
-            {["Software", "Configuration", "Picket Guard", "DNS endpoints", "UniFi controller"].map((title) => (
-              <StateRow key={title} title={title} state={<Loading layout="text">Loading {title}…</Loading>} open={false}>
-                {null}
-              </StateRow>
-            ))}
-          </Section>
-        </>
+        <Section title="Status">
+          <FactList rows={[{ label: "Gateway ID", value: <CopyValue label="Copy gateway ID" value={edgeId} /> }]} />
+          {["Software", "Configuration", "Picket Guard", "DNS endpoints", "UniFi controller"].map((title) => (
+            <StateRow key={title} title={title} state={<Loading layout="text">Loading {title}…</Loading>} open={false}>
+              {null}
+            </StateRow>
+          ))}
+        </Section>
       )}
       {status && (
         <EdgeOverviewBody
