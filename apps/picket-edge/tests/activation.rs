@@ -7076,6 +7076,62 @@ async fn a_short_failure_writes_nothing_and_leaves_only_the_filters_names_unchec
     r.shutdown().await;
 }
 
+/// A settings change goes live while the SSD is down for a moment, and the gateway restarts with
+/// the drive back and Core away. The edge answers DNS with the config before: the new one is stored only
+/// together with the record of its lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_config_that_went_live_while_the_ssd_was_down_runs_after_a_restart_without_core() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let core = MockCore::start().await;
+    let d = dirs();
+    let b1 = hot_and_cold_bundle("hot", "cold");
+    let (r, s) = ssd_edge(&d, &core, &up, &b1, |t| {
+        t.storage.place.down_after = Duration::from_secs(600);
+    })
+    .await;
+    r.edge.bundles.follow_locations(&r.edge).await;
+    assert!(
+        s.root.join("bundles/active.json").is_file(),
+        "the first config's record"
+    );
+    let before = r.edge.state.get().configs[0].hash.clone();
+    turn_ssd(&r, &s, false).await;
+
+    // The same bundle, another setting.
+    let id1 = publish(&core, &b1.head, &b1.blobs);
+    let mut c2 = config(&up, json!({"b": id1}));
+    c2["profiles"]["default"]["block_response"]["ttl"] = 20.into();
+    let cfg2 = core.set_config(&c2);
+    core.changed(&cfg2);
+    wait_live(&r, &cfg2).await;
+    activation_ended(&r).await;
+    assert_ne!(
+        r.edge.state.get().configs[0].hash,
+        core.config_id(),
+        "it waits for the record of its lists"
+    );
+    assert!(!d.data.join("bundles").exists(), "nothing was moved off the SSD");
+    r.shutdown().await;
+
+    drop(core);
+    s.unhide();
+    s.set(true);
+    let r = start(&d, ssd_tuning(&d, &s, |_| {})).await;
+    assert!(
+        wait_until(T, || r.edge.active().config.is_some()
+            && !r.edge.dns.listeners.local_addrs("lan-dns").is_empty())
+        .await,
+        "no DNS after the restart"
+    );
+    assert_eq!(
+        r.edge.active().config_hash.as_ref(),
+        Some(&before),
+        "the config before"
+    );
+    assert!(blocked(&r, "hot.example").await);
+    r.shutdown().await;
+}
+
 /// #2337, from a client's side: the SSD is down for long. A listed name on it is refused until the copy
 /// is there, and every other name is answered as ever. The copy serves after a restart with core
 /// away, a drive that comes and goes costs no other, and it goes once the drive is back for good.
