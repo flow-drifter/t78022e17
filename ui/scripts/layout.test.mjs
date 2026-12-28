@@ -4247,6 +4247,53 @@ async function assertRecordTableHeaderAndScroll(page, { tableName, expectTools, 
   await assertRecordTableStickyOnScroll(table, { expectTools, label });
 }
 
+test("live feed history keeps status and toggle fixed on expansion", async (t) => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  await installLiveCoreStub(page, { startSignedIn: true });
+  const run = {
+    id: 52,
+    kind: "import",
+    status: "accepted",
+    updated_at: "2026-09-09T12:34:56Z",
+    added: { dns: 1 },
+    removed: {},
+    total: { dns: 1 },
+    policy_dropped: {},
+  };
+  await page.route("**/api/ui/v1/feeds/hagezi-pro/runs?*", (route) =>
+    route.fulfill({ json: { items: [run], next_cursor: null } }),
+  );
+  await page.route("**/api/ui/v1/feeds/hagezi-pro/runs/52", (route) =>
+    route.fulfill({ json: { run, policy_drops: [] } }),
+  );
+  await page.goto(liveURL + "/feeds/hagezi-pro/history");
+  const toggle = page.getByRole("button", { name: "Details for run #52" });
+  await toggle.waitFor();
+  await page.evaluate(() => document.fonts.ready);
+  const measure = () => toggle.evaluate((button) => {
+    const row = button.closest(".row");
+    const rect = (el) => {
+      const { x, y, width, height } = el.getBoundingClientRect();
+      return { x, y, width, height };
+    };
+    return { button: rect(button), status: rect(row.querySelector(".state")), time: rect(row.querySelector("time")) };
+  });
+  for (const width of [320, 399, 480, 1280]) {
+    await page.setViewportSize({ width, height: 840 });
+    const before = await measure();
+    await toggle.click();
+    await page.getByRole("region", { name: "Run #52 details" }).waitFor();
+    const after = await measure();
+    assert.deepEqual(after, before, `${width}: opening details moves the run summary`);
+    const { time, status } = after;
+    assert.ok(status.x >= time.x + time.width + 11 || status.y >= time.y + time.height + 6, `${width}: status too close to timestamp`);
+    await toggle.press("Enter");
+    await page.getByRole("region", { name: "Run #52 details" }).waitFor({ state: "detached" });
+    assert.deepEqual(await measure(), before, `${width}: closing details moves the run summary`);
+  }
+});
+
 async function installRecordTableFixtures(page) {
   const base = buildDefaultLiveFixtures(true);
   const now = relativeIso(-5);
