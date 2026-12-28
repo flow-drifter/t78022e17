@@ -3458,6 +3458,10 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   gap: 8px;
   overflow-wrap: anywhere;
 }
+.multi-options .option > .profile {
+  flex-shrink: 1;
+  min-width: 0;
+}
 .multi-options .option small {
   flex: none;
   max-width: 40%;
@@ -3484,14 +3488,14 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 .bundle-member .icon {
   margin-left: auto;
 }
-.feed-options .option small,
+.multi-options .feed-option small,
 .bundle-member small {
   display: block;
   text-align: left;
   max-width: none;
   color: var(--muted);
 }
-.feed-options .list-foot {
+.multi-options .list-foot {
   padding: 8px;
   border-top: 1px solid var(--line);
 }

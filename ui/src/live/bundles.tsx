@@ -1,7 +1,6 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { Combobox } from "@base-ui/react/combobox";
-import { ArrowUpRight, Check, ChevronDown, Gauge, Layers, Plus, RefreshCw, Search, X } from "lucide-react";
+import { ArrowUpRight, Check, Gauge, Layers, Plus, RefreshCw, Search, X } from "lucide-react";
 import { getEntity } from "@/api/entities";
 import { errorMessage, StaleEntity } from "@/api/errors";
 import { JOB_KIND, useConnection, useJobReports, type JobReport } from "@/api/events";
@@ -35,7 +34,6 @@ import { formatBytes, formatSeconds } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
 import { BUILD_STATE, BUNDLE_PURPOSE, failedBuildEffect, label, matchRoleLabel, options, TIER } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { useShellOverlay } from "../../console/overlay-context";
 import {
   ActionHint,
   Choice,
@@ -44,7 +42,7 @@ import {
   InlineEdit,
   LinkRow,
   ListSearch,
-  MultiCheck,
+  SearchableMultiChoice,
   Note,
   PanelAction,
   Panels,
@@ -795,61 +793,30 @@ function MemberFeedPicker({
   formats?: readonly FormatInfo[];
   onToggle: (id: string) => void;
 }>) {
-  const active = useShellOverlay();
-  const actions = useRef<Combobox.Root.Actions>(null);
-  if (!active) return null;
   const members = new Set(selected.map((feed) => feed.id));
   return (
-    <Combobox.Root
-      multiple
-      modal={false}
-      autoHighlight
-      actionsRef={actions}
-      items={feeds}
-      value={selected}
-      itemToStringLabel={(feed) => feed.name || feed.id}
-      itemToStringValue={(feed) => feed.id}
-      filter={(feed, query) =>
-        [feed.name, feed.id, feed.provider || "Manual", feedFormatLabel(feed.format)]
-          .join(" ").toLowerCase().includes(query.trim().toLowerCase())
-      }
-      onValueChange={(next) => {
-        const picked = new Set(next.map((feed) => feed.id));
+    <SearchableMultiChoice
+      label="Compatible feeds"
+      noun="feeds"
+      prompt="Find or add feeds…"
+      value={[...members]}
+      options={feeds.map((feed) => ({
+        value: feed.id,
+        search: [feed.name, feed.id, feed.provider || "Manual", feedFormatLabel(feed.format)].join(" "),
+        label: (
+          <span className="feed-option">
+            {escapeControl(feed.name || feed.id)}
+            <small>{escapeControl(feed.provider || "Manual")} · {memberRuleTypesSummary(feed, undefined, purpose, formats)}</small>
+          </span>
+        ),
+      }))}
+      onChange={(ids) => {
+        const picked = new Set(ids);
         for (const { id } of feeds) {
           if (members.has(id) !== picked.has(id)) onToggle(id);
         }
       }}
-    >
-      <Combobox.Trigger className="choice feed-picker">
-        <Search size={15} />Find or add feeds…<ChevronDown size={14} />
-      </Combobox.Trigger>
-      <Combobox.Portal>
-        <Combobox.Positioner className="floating" sideOffset={6} align="start" collisionPadding={8}>
-          <Combobox.Popup className="popup choices multi-options feed-options">
-            <label className="source-search">
-              <Search />
-              <Combobox.Input type="search" aria-label="Search feeds" placeholder="Search feeds…" />
-            </label>
-            <Combobox.Empty>No matching feeds</Combobox.Empty>
-            <Combobox.List aria-label="Compatible feeds">
-              {(feed: CompatibleFeed) => (
-                <Combobox.Item className="option" key={feed.id} value={feed}>
-                  <MultiCheck />
-                  <span>
-                    {escapeControl(feed.name || feed.id)}
-                    <small>{escapeControl(feed.provider || "Manual")} · {memberRuleTypesSummary(feed, undefined, purpose, formats)}</small>
-                  </span>
-                </Combobox.Item>
-              )}
-            </Combobox.List>
-            <div className="list-foot">
-              <small>{fmt(selected.length)} selected</small>
-              <button type="button" className="text-link" onClick={() => actions.current?.close()}>Done</button>
-            </div>
-          </Combobox.Popup>
-        </Combobox.Positioner>
-      </Combobox.Portal>
-    </Combobox.Root>
+    />
   );
 }
 

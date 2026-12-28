@@ -13,6 +13,7 @@ import {
   type CompositionEvent,
   type ReactNode,
 } from "react";
+import { Combobox } from "@base-ui/react/combobox";
 import { Select } from "@base-ui/react/select";
 import { Popover } from "@base-ui/react/popover";
 import { Tabs } from "@base-ui/react/tabs";
@@ -46,7 +47,7 @@ import {
 import { ActionHint } from "./hint";
 import { hasDraft, useScopedDiscardDialog } from "./drafts";
 import { useShellOverlay } from "./overlay-context";
-import { alertTone, navigationIndex, newKind, type Go, type LinkProps, type LiveFilters, type Page, type SelectTab } from "./routes";
+import { alertTone, fmt, navigationIndex, newKind, type Go, type LinkProps, type LiveFilters, type Page, type SelectTab } from "./routes";
 
 export { ActionHint, alertTone };
 
@@ -213,6 +214,71 @@ function selectionLabel(options: readonly ChoiceOption[], value: readonly string
       })}
       {value.length > visible.length && <small>+{value.length - visible.length}</small>}
     </>
+  );
+}
+
+/** Keep the selected labels in the trigger while filtering the open list. */
+export function SearchableMultiChoice({
+  label, noun, options, value, onChange, disabled, prompt,
+}: Readonly<{
+  label: string;
+  noun: string;
+  options: readonly (ChoiceOption & { search?: string; detail?: ReactNode })[];
+  value: readonly string[];
+  onChange: (ids: string[]) => void;
+  disabled?: boolean;
+  prompt?: string;
+}>) {
+  const active = useShellOverlay();
+  const saving = useContext(SavingContext);
+  const clearError = useContext(ClearErrorContext);
+  const actions = useRef<Combobox.Root.Actions>(null);
+  if (!active) return null;
+  const byId = new Map(options.map((option) => [option.value, option]));
+  return (
+    <Combobox.Root<string, true>
+      multiple
+      modal={false}
+      autoHighlight
+      actionsRef={actions}
+      disabled={disabled || saving}
+      items={[...byId.keys()]}
+      value={value}
+      filter={(id, query) => (byId.get(id)?.search ?? id).toLowerCase().includes(query.trim().toLowerCase())}
+      onValueChange={(ids) => {
+        clearError?.();
+        onChange(ids);
+      }}
+    >
+      <Combobox.Trigger className={prompt ? "choice feed-picker" : "choice"} aria-label={prompt ?? label}>
+        {prompt ? <><Search size={15} />{prompt}</> : <span className="choice-value">{selectionLabel(options, value)}</span>}
+        <ChevronDown size={14} />
+      </Combobox.Trigger>
+      <Combobox.Portal>
+        <Combobox.Positioner className="floating" sideOffset={6} align="start" collisionPadding={8}>
+          <Combobox.Popup className="popup choices multi-options">
+            <label className="source-search">
+              <Search />
+              <Combobox.Input type="search" aria-label={`Search ${noun}`} placeholder={`Search ${noun}…`} />
+            </label>
+            <Combobox.Empty>No matching {noun}</Combobox.Empty>
+            <Combobox.List aria-label={label}>
+              {(id: string) => (
+                <Combobox.Item className="option" key={id} value={id}>
+                  <MultiCheck />
+                  {byId.get(id)?.label}
+                  {byId.get(id)?.detail}
+                </Combobox.Item>
+              )}
+            </Combobox.List>
+            <div className="list-foot">
+              <small>{fmt(value.length)} selected</small>
+              <button type="button" className="text-link" onClick={() => actions.current?.close()}>Done</button>
+            </div>
+          </Combobox.Popup>
+        </Combobox.Positioner>
+      </Combobox.Portal>
+    </Combobox.Root>
   );
 }
 
