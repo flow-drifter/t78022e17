@@ -1,6 +1,7 @@
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { ArrowUpRight, Gauge, Layers, Plus, RefreshCw, Search, X } from "lucide-react";
+import { Combobox } from "@base-ui/react/combobox";
+import { ArrowUpRight, Check, ChevronDown, Gauge, Layers, Plus, RefreshCw, Search, X } from "lucide-react";
 import { getEntity } from "@/api/entities";
 import { errorMessage, StaleEntity } from "@/api/errors";
 import { JOB_KIND, useConnection, useJobReports, type JobReport } from "@/api/events";
@@ -34,6 +35,7 @@ import { formatBytes, formatSeconds } from "@/lib/format";
 import { generateEntityId } from "@/lib/ids";
 import { BUILD_STATE, BUNDLE_PURPOSE, failedBuildEffect, label, matchRoleLabel, options, TIER } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
+import { useShellOverlay } from "../../console/overlay-context";
 import {
   ActionHint,
   Choice,
@@ -42,6 +44,7 @@ import {
   InlineEdit,
   LinkRow,
   ListSearch,
+  MultiCheck,
   Note,
   PanelAction,
   Panels,
@@ -776,6 +779,79 @@ interface BundleConflictState {
   count: number;
 }
 
+type CompatibleFeed = FeedDef & { id: string };
+
+function MemberFeedPicker({
+  feeds,
+  selected,
+  purpose,
+  formats,
+  onToggle,
+}: Readonly<{
+  feeds: CompatibleFeed[];
+  selected: CompatibleFeed[];
+  purpose?: BundlePurpose;
+  formats?: readonly FormatInfo[];
+  onToggle: (id: string) => void;
+}>) {
+  const active = useShellOverlay();
+  const actions = useRef<Combobox.Root.Actions>(null);
+  if (!active) return null;
+  const members = new Set(selected.map((feed) => feed.id));
+  return (
+    <Combobox.Root
+      multiple
+      modal={false}
+      autoHighlight
+      actionsRef={actions}
+      items={feeds}
+      value={selected}
+      itemToStringLabel={(feed) => feed.name || feed.id}
+      itemToStringValue={(feed) => feed.id}
+      filter={(feed, query) =>
+        [feed.name, feed.id, feed.provider || "Manual", feedFormatLabel(feed.format)]
+          .join(" ").toLowerCase().includes(query.trim().toLowerCase())
+      }
+      onValueChange={(next) => {
+        const picked = new Set(next.map((feed) => feed.id));
+        for (const { id } of feeds) {
+          if (members.has(id) !== picked.has(id)) onToggle(id);
+        }
+      }}
+    >
+      <Combobox.Trigger className="choice feed-picker">
+        <Search size={15} />Find or add feeds…<ChevronDown size={14} />
+      </Combobox.Trigger>
+      <Combobox.Portal>
+        <Combobox.Positioner className="floating" sideOffset={6} align="start" collisionPadding={8}>
+          <Combobox.Popup className="popup choices multi-options feed-options">
+            <label className="source-search">
+              <Search />
+              <Combobox.Input type="search" aria-label="Search feeds" placeholder="Search feeds…" />
+            </label>
+            <Combobox.Empty>No matching feeds</Combobox.Empty>
+            <Combobox.List aria-label="Compatible feeds">
+              {(feed: CompatibleFeed) => (
+                <Combobox.Item className="option" key={feed.id} value={feed}>
+                  <MultiCheck />
+                  <span>
+                    {escapeControl(feed.name || feed.id)}
+                    <small>{escapeControl(feed.provider || "Manual")} · {memberRuleTypesSummary(feed, undefined, purpose, formats)}</small>
+                  </span>
+                </Combobox.Item>
+              )}
+            </Combobox.List>
+            <div className="list-foot">
+              <small>{fmt(selected.length)} selected</small>
+              <button type="button" className="text-link" onClick={() => actions.current?.close()}>Done</button>
+            </div>
+          </Combobox.Popup>
+        </Combobox.Positioner>
+      </Combobox.Portal>
+    </Combobox.Root>
+  );
+}
+
 function BundleMemberRow({
   feed,
   member,
@@ -786,8 +862,8 @@ function BundleMemberRow({
   onToggleRuleType,
   onTierChange,
 }: Readonly<{
-  feed: FeedDef & { id: string };
-  member: BundleFeed | undefined;
+  feed: CompatibleFeed;
+  member: BundleFeed;
   purpose: BundlePurpose | undefined;
   formats?: readonly FormatInfo[];
   supportsMemoryCap: boolean;
@@ -795,39 +871,48 @@ function BundleMemberRow({
   onToggleRuleType: (rt: MemberRuleType) => void;
   onTierChange: (tier: BundleTier) => void;
 }>) {
-  const fid = feed.id;
+  const name = escapeControl(feed.name || feed.id);
   const availableTypes = availableFeedRuleTypes(feed, purpose, formats);
-  const selectedTypes = member?.rule_types ?? availableTypes;
-  const effectiveTypes = member ? effectiveMemberRuleTypes(feed, member, purpose, formats) : [];
-  const isDisabled = feed.enabled === false;
-  const emptyEffective = Boolean(member && purpose !== "ids" && effectiveTypes.length === 0);
+  const effectiveTypes = effectiveMemberRuleTypes(feed, member, purpose, formats);
+  const emptyEffective = purpose !== "ids" && effectiveTypes.length === 0;
+  const meta = purpose === "ids" ? memberRuleTypesSummary(feed, member, purpose, formats) : feedFormatLabel(feed.format);
 
   return (
-    <div className="inherited-field">
-      <label className="row">
-        <input type="checkbox" checked={Boolean(member)} onChange={onToggleMember} />
-        <span>
-          {escapeControl(feed.name || fid)}{" "}
-          {isDisabled && <State tone="gray">Disabled</State>}{" "}
-          <small className="muted">({memberRuleTypesSummary(feed, member, purpose, formats)})</small>
-        </span>
-      </label>
-      {member && isDisabled && (
+    <div className="bundle-member">
+      <div className="row">
+        <div>
+          <strong>{name}</strong>
+          {feed.enabled === false && purpose !== "ids" && <> <State tone="gray">Disabled</State></>}
+          <small>{escapeControl(feed.provider || "Manual")} · {meta}</small>
+        </div>
+        <button type="button" className="icon" aria-label={`Remove ${name} from bundle`} onClick={onToggleMember}>
+          <X size={15} />
+        </button>
+      </div>
+      {feed.enabled === false && (
         <small className="muted">The feed is off, but the entries it has stay in effect.</small>
       )}
-      {member && purpose !== "ids" && availableTypes.length > 0 && (
-        <div className="chips">
-          {availableTypes.map((rt) => (
-            <label key={rt} className="row">
-              <input
-                type="checkbox"
-                checked={selectedTypes.includes(rt)}
-                onChange={() => onToggleRuleType(rt)}
-                aria-label={`${feed.name || fid}: ${rt}`}
-              />
-              <span>{RULE_TYPE_LABELS[rt]}</span>
-            </label>
-          ))}
+      {availableTypes.length > 0 && (
+        <div className="row member-rules">
+          <small>Rule types</small>
+          {availableTypes.map((rt) => {
+            const checked = effectiveTypes.includes(rt);
+            const last = checked && effectiveTypes.length === 1;
+            return (
+              <button
+                key={rt}
+                type="button"
+                aria-label={`${name}: ${rt}`}
+                aria-pressed={checked}
+                aria-disabled={last}
+                title={last ? "At least one rule type is required" : undefined}
+                onClick={() => { if (!last) onToggleRuleType(rt); }}
+              >
+                {checked && <Check size={13} />}
+                {RULE_TYPE_LABELS[rt]}
+              </button>
+            );
+          })}
         </div>
       )}
       {emptyEffective && (
@@ -835,11 +920,11 @@ function BundleMemberRow({
           No effective rules from this feed will enter this bundle (check feed storage modes or selected rule types).
         </small>
       )}
-      {member && supportsMemoryCap && (
+      {supportsMemoryCap && (
         <div className="field">
           <Choice
             small
-            label={`${feed.name || fid}: storage tier`}
+            label={`${name}: storage tier`}
             value={memberTier(member)}
             options={options(TIER)}
             onChange={(val) => onTierChange(val as BundleTier)}
@@ -894,8 +979,13 @@ function BundleSettingsPanel({
       !sameBundleFeeds(currentFeeds, savedFeeds));
 
   const compatibleFeeds = feeds.filter(
-    (f): f is FeedDef & { id: string } => Boolean(f.id && bundleAcceptsFormat(bundle.purpose, f.format ?? "adblock")),
+    (f): f is CompatibleFeed => Boolean(f.id && bundleAcceptsFormat(bundle.purpose, f.format ?? "adblock")),
   );
+  const members = new Map(currentFeeds.map((member) => [member.feed, member]));
+  const selected = compatibleFeeds.flatMap((feed) => {
+    const member = members.get(feed.id);
+    return member ? [{ feed, member }] : [];
+  });
   const supportsMemoryCap = (bundle.purpose ?? "block") === "block";
 
   function resetDraft() {
@@ -1077,22 +1167,30 @@ function BundleSettingsPanel({
   } else if (compatibleFeeds.length === 0) {
     memberFeedsContent = <p className="muted">No compatible feeds available.</p>;
   } else {
-    memberFeedsContent = compatibleFeeds.map((f) => {
-      const member = currentFeeds.find((m) => m.feed === f.id);
-      return (
-        <BundleMemberRow
-          key={f.id}
-          feed={f}
-          member={member}
+    memberFeedsContent = (
+      <>
+        <MemberFeedPicker
+          feeds={compatibleFeeds}
+          selected={selected.map(({ feed }) => feed)}
           purpose={bundle.purpose}
           formats={formats}
-          supportsMemoryCap={supportsMemoryCap}
-          onToggleMember={() => toggleMember(f.id)}
-          onToggleRuleType={(rt) => toggleMemberRuleType(f, rt)}
-          onTierChange={(tier) => setMemberTier(f.id, tier)}
+          onToggle={toggleMember}
         />
-      );
-    });
+        {selected.map(({ feed, member }) => (
+          <BundleMemberRow
+            key={feed.id}
+            feed={feed}
+            member={member}
+            purpose={bundle.purpose}
+            formats={formats}
+            supportsMemoryCap={supportsMemoryCap}
+            onToggleMember={() => toggleMember(feed.id)}
+            onToggleRuleType={(rt) => toggleMemberRuleType(feed, rt)}
+            onTierChange={(tier) => setMemberTier(feed.id, tier)}
+          />
+        ))}
+      </>
+    );
   }
 
   return (
@@ -1174,7 +1272,14 @@ function BundleSettingsPanel({
             </SettingsGroup>
           )}
         </Section>
-        <Section title="Member feeds">{memberFeedsContent}</Section>
+        <Section
+          title="Member feeds"
+          action={feedsError == null && compatibleFeeds.length > 0 && (
+            <small aria-live="polite">{fmt(selected.length)} of {fmt(compatibleFeeds.length)} selected</small>
+          )}
+        >
+          {memberFeedsContent}
+        </Section>
       </InlineEdit>
 
       <LiveDeleteSection

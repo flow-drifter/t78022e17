@@ -120,8 +120,11 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     const puts = () => api.calls.filter((c) => c.method === "PUT");
 
     renderLive("/bundles/blk-1/settings");
-    const member = await screen.findByRole("checkbox", { name: /Ad list/ });
-    fireEvent.click(member);
+    expect(await screen.findByText("0 of 1 selected")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Find or add feeds…"));
+    fireEvent.click(await screen.findByRole("option", { name: /Ad list/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(screen.getByText("1 of 1 selected")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
 
     expect(await screen.findByText("This change makes 3 broad blocks effective")).toBeInTheDocument();
@@ -214,21 +217,32 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     expect(screen.getByText(/12 of 100 recent blocked queries/i)).toBeInTheDocument();
     ov.unmount();
 
-    // 2. Settings: no Description field, Name maxLength=128, tier-only edit dirty, uncheck+reselect preserves tier & rule_types.
+    // 2. Settings: no Description field, Name maxLength=128, tier-only edit dirty, remove and reselect preserves tier & rule_types.
     renderLive("/bundles/blk-1/settings");
     const nameInput = await screen.findByLabelText<HTMLInputElement>("Name");
     expect(nameInput.maxLength).toBe(128);
     expect(screen.queryByLabelText("Description")).not.toBeInTheDocument();
     expect(screen.getByText(/Governs/i)).toBeInTheDocument();
-    // Inherited Core default for modes.browser is drop, so Browser checkbox is hidden until enabled.
+    // Inherited Core default for modes.browser is drop, so the Browser toggle is hidden until enabled.
     expect(screen.queryByLabelText("Ads Feed: browser")).not.toBeInTheDocument();
 
-    // Uncheck f-ads, then recheck it: cold tier and dns-only rule_types must be restored.
-    const adsCheck = screen.getAllByRole<HTMLInputElement>("checkbox", { name: /Ads Feed/i })[0]!;
-    fireEvent.click(adsCheck);
-    expect(adsCheck.checked).toBe(false);
-    fireEvent.click(adsCheck);
-    expect(adsCheck.checked).toBe(true);
+    // Only selected feeds render rows. Searching and re-adding preserves tier and rule types.
+    expect(screen.queryByText("Sec Feed")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Remove Ads Feed from bundle" }));
+    expect(screen.queryByLabelText("Ads Feed: dns")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText("Find or add feeds…"));
+    const search = await screen.findByLabelText("Search feeds");
+    expect(await screen.findByRole("option", { name: /Sec Feed/ })).toBeInTheDocument();
+    fireEvent.change(search, { target: { value: "ads" } });
+    await waitFor(() => expect(screen.queryByRole("option", { name: /Sec Feed/ })).not.toBeInTheDocument());
+    fireEvent.click(screen.getByRole("option", { name: /Ads Feed/ }));
+    fireEvent.keyDown(search, { key: "Escape" });
+    expect(screen.getByRole("button", { name: "Ads Feed: dns", pressed: true })).toHaveAttribute("aria-disabled", "true");
+    const ip = screen.getByRole("button", { name: "Ads Feed: ip", pressed: false });
+    fireEvent.click(ip);
+    expect(ip).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(ip);
+    expect(ip).toHaveAttribute("aria-pressed", "false");
     expect(screen.getByRole("combobox", { name: "Ads Feed: storage tier" })).toHaveTextContent("On disk");
 
     // Switch tier from cold -> auto (tier-only edit enables Apply Changes).
@@ -324,7 +338,14 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     expect(await screen.findByLabelText("Adblock Dropped Browser: dns")).toBeInTheDocument();
     expect(screen.queryByLabelText("Adblock Dropped Browser: ip")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Adblock Dropped Browser: browser")).not.toBeInTheDocument();
+    expect(screen.getByText("Disabled")).toBeInTheDocument();
     expect(screen.getByText("The feed is off, but the entries it has stay in effect.")).toBeInTheDocument();
+    fireEvent.click(screen.getByText("Find or add feeds…"));
+    const paused = await screen.findByRole("option", { name: /Paused Feed.*Disabled/, selected: true });
+    fireEvent.click(paused);
+    expect(await screen.findByRole("option", { name: /Paused Feed.*Disabled/, selected: false })).toBeInTheDocument();
+    fireEvent.click(paused);
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
     expect(screen.getByText(/No effective rules from this feed will enter this bundle/i)).toBeInTheDocument();
 
     // Cancel reverts a draft Name edit cleanly without sending PUT.
