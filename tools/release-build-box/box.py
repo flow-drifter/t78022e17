@@ -38,10 +38,10 @@ MODULES = ("overlay br_netfilter loop tun veth dummy binfmt_misc ip_tables ip6_t
            "xt_NFLOG xt_multiport xt_connbytes xt_addrtype xt_MASQUERADE xt_mark xt_connmark xt_REDIRECT xt_nat nfnetlink_log ipt_REJECT "
            "ip6t_REJECT nft_reject nft_reject_inet ebt_mark ip_set ip_set_hash_ip ip_set_hash_net ip_set_hash_netnet").split()
 SYSCTLS = {"fs.inotify.max_user_instances": 1024, "fs.inotify.max_user_watches": 524288}
-# Folders for --ramdisk, the most written ones for their size first, with their size in GB at the most.
-RAM_DIRS = [("tmp", 6), ("t/core-x86_64", 3), ("t/core-aarch64", 3), ("t/edge-x86_64", 4), ("t/edge-aarch64", 4), ("t/partners", 2),
-            ("t/core", 8), ("t/edge", 6), ("t/ui", 3), ("t/lint", 3), ("t/zig", 3), ("t/workload", 2), ("t/provider", 3), ("t/fuzz-edge", 9),
-            ("t/fuzz-other", 9), ("t/fuzz-core", 20)]
+# Folders for --ramdisk with their size in GB at the most: first those the tests write to, which wait for the disk.
+RAM_DIRS = [("tmp", 6), ("t/core", 7), ("t/edge", 7), ("t/ui", 2), ("t/partners", 4), ("t/workload", 1), ("t/provider", 2),
+            ("t/lint", 3), ("t/zig", 3), ("t/edge-aarch64", 5), ("t/edge-x86_64", 5), ("t/core-aarch64", 6), ("t/core-x86_64", 6),
+            ("t/fuzz-edge", 9), ("t/fuzz-other", 9), ("t/fuzz-core", 16)]
 
 
 def say(text):
