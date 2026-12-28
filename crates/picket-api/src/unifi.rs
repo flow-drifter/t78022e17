@@ -274,6 +274,9 @@ pub struct InventoryAck {
     /// The read replaced the edge's snapshot: not for an incomplete read, a read core already
     /// had, or when the snapshot is as new already.
     pub stored: bool,
+    /// Why core can't tell whose console a complete read is of: it counts as incomplete then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unclear: Option<ControllerError>,
     /// The pictures core would like from the console, at most [`MAX_WANTED_PICTURES`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pictures: Vec<WantedPicture>,

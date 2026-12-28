@@ -5417,6 +5417,68 @@ async fn a_held_config_follows_the_consoles_address() {
     }
 }
 
+/// The first answers after an update may name no old id and no connected gateway: they tell nothing of the console,
+/// and the edge is told why. Without a recorded gateway, nothing else could tell it later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_site_without_a_connected_gateway_tells_nothing() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_800_000_000).unwrap());
+    let (c, e1, e2) = setup_at(json!({}), &time).await;
+    connect(&c, &e2, json!({})).await;
+    let read_of = |id: &str, ago: i64, site: &str, gateway: Option<&str>| {
+        let at = time.now() - jiff::SignedDuration::from_secs(ago);
+        let mut r = read(id, at, true, "Emma");
+        r["site"]["id"] = json!(site);
+        r["site"]["current_id"] = json!(site);
+        r["site"]["networks"][0]["id"] = json!(format!("lan-{site}"));
+        let device = &mut r["site"]["devices"][0];
+        device["connected"] = json!(gateway.is_some());
+        device["mac"] = json!(gateway.unwrap_or("dd:00:00:00:00:01"));
+        r
+    };
+    let own = Some("dd:00:00:00:00:01");
+    post_read(&c, &e1, &read_of("r1", 50, "s1", own)).await;
+    bind(&c, &e1, json!({"object": "lan-s1", "profile": "home"})).await;
+    let g = generation(&c, &e1).await;
+    let state = async || get(&c, "/unifi/bindings").await.1[0]["state"].clone();
+    for (id, ago) in [("r2", 40), ("r3", 30)] {
+        let (st, v) = post_read(&c, &e1, &read_of(id, ago, "s2", None)).await;
+        assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(false)), "{v}");
+        assert_eq!(v["unclear"]["code"], "console_unproven", "{v}");
+        let last = edge_status(&c, &e1).await["last_read"].clone();
+        assert_eq!(last["error"]["code"], "console_unproven", "{last}");
+        assert_eq!(
+            (generation(&c, &e1).await, state().await),
+            (g.clone(), json!("active"))
+        );
+    }
+    let (_, v) = post_read(&c, &e1, &read_of("r4", 20, "s1", own)).await;
+    assert_eq!((&v["stored"], &v["unclear"]), (&json!(true), &Value::Null), "{v}");
+    // Another gateway is connected: a really different console.
+    let other = read_of("r5", 10, "s2", Some("dd:00:00:00:00:09"));
+    assert_error(
+        post_read(&c, &e1, &other).await,
+        StatusCode::CONFLICT,
+        "stale_generation",
+    );
+    assert_ne!(generation(&c, &e1).await, g);
+    assert_eq!(state().await, "controller_changed");
+
+    // An edge whose reads never showed a gateway.
+    let g = generation(&c, &e2).await;
+    let with = |mut r: Value| {
+        r["generation"] = json!(g);
+        r
+    };
+    let (st, v) = post_read(&c, &e2, &with(read_of("f1", 40, "s1", None))).await;
+    assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+    assert_error(
+        post_read(&c, &e2, &with(read_of("f2", 30, "s2", None))).await,
+        StatusCode::CONFLICT,
+        "stale_generation",
+    );
+    assert_ne!(generation(&c, &e2).await, g);
+}
+
 /// Anything but the address of the same console is another controller: its networks wait to be confirmed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn another_console_or_other_trust_needs_the_networks_confirmed() {

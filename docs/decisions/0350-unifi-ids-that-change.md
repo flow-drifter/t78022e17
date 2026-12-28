@@ -61,8 +61,8 @@ of gateway addresses no longer followed a change of address.
   network made since. It is refused DNS until a read has the field. For 24 hours after UniFi called the site by another
   id, Core deletes no network's settings, so its profile and destination access apply again with that read. Later they
   are gone. Its redirect may be left as a conflict until a person deletes the rule in UniFi.
-- A first read after the update without any `legacy_id`, not even the site's, looks like a console set up anew: every
-  network has to be confirmed by a person.
+- A first read after the update without any `legacy_id`, not even the site's, looks like a console set up anew once
+  a gateway is connected: every network has to be confirmed by a person.
 - The guard doesn't follow the way back to Network 10. A person removes its objects with `cleanup-orphans` and
   provisions them again. The WAN then has UniFi's default SLA, not the one the administrator had before the guard.
 - Client groups and tags are matched by name, so their new ids only show in the history.

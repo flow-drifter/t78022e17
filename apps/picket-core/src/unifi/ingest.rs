@@ -343,6 +343,7 @@ async fn store(
             let mut ack = InventoryAck {
                 read_id: inv.read_id.clone(),
                 stored: false,
+                unclear: None,
                 pictures: Vec::new(),
             };
             // The controller as this transaction sees it: one replaced since the read was made
@@ -364,7 +365,10 @@ async fn store(
             // Another console is another controller: its generation starts anew, so nothing proven of
             // the old one (snapshot, writes, topology, NAT rules) carries over, and the edge reads
             // again under the new one.
-            if !judge_console(&tx, &mut controller, &mut inv)? {
+            let whole = inv.complete;
+            let same = judge_console(&tx, &mut controller, &mut inv)?;
+            ack.unclear = inv.error.clone().filter(|_| whole);
+            if !same {
                 let ch = start_anew(&tx, &alerts, now, &edge, &edge_name)?;
                 let grant_edges = crate::edges::grants::recheck_pending_for_stored_model_in(&tx, now)?;
                 tx.commit()?;

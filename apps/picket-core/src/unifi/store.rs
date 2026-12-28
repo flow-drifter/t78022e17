@@ -124,32 +124,33 @@ pub enum Console {
     /// The recorded one, or the first one read.
     Same,
     Other,
-    /// At a new address, or with a new site id: the same site, but no gateway is connected to tell its
-    /// console by.
+    /// At a new address, or with a new site id: no gateway is connected to tell the console by.
     Unclear,
 }
 
 /// Judges the read `s` of the controller `c`. Its site must always be the recorded one. At a new address,
 /// and when UniFi calls the site by another id than before, the recorded gateway must be connected too: a
-/// copy of the site, restored on another console, has the same id, and names the same old one.
+/// copy of the site, restored on another console, has the same id, and names the same old one. Another site
+/// counts as another console only once a gateway is connected, if one is recorded: UniFi may not have seen
+/// its gateway yet, nor name the old ids, in its first answers after an update.
 pub fn console(tx: &Transaction<'_>, c: &Controller, s: &SiteInventory) -> rusqlite::Result<Console> {
     let Some(recorded) = recorded_console(tx, &c.edge)? else {
         return Ok(Console::Same);
     };
-    if recorded.site != s.id {
-        return Ok(Console::Other);
-    }
-    if c.proven() && recorded.current_site == s.current_id {
+    let same_site = recorded.site == s.id;
+    if same_site && c.proven() && recorded.current_site == s.current_id {
         return Ok(Console::Same);
     }
     let mut connected = connected_gateways(s).peekable();
-    Ok(if connected.peek().is_none() {
-        Console::Unclear
-    } else if connected.any(|m| Some(m) == recorded.gateway.as_deref()) {
-        Console::Same
-    } else {
-        Console::Other
-    })
+    Ok(
+        if connected.peek().is_none() && (same_site || recorded.gateway.is_some()) {
+            Console::Unclear
+        } else if same_site && connected.any(|m| Some(m) == recorded.gateway.as_deref()) {
+            Console::Same
+        } else {
+            Console::Other
+        },
+    )
 }
 
 fn connected_gateways(s: &SiteInventory) -> impl Iterator<Item = &str> {

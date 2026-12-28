@@ -194,6 +194,8 @@ pub struct MockState {
     pub pictures: Vec<picket_api::unifi::Pictures>,
     /// Answer the next complete reads as not stored (core kept the snapshot it had).
     pub keep_snapshot: u32,
+    /// Can't tell whose console complete reads are of.
+    pub unclear: Option<picket_api::unifi::ControllerError>,
     /// Refuse the next reads as a core whose clock isn't synchronised does.
     pub clock_refusals: u32,
     /// Topology batches it sent (`POST /v1/unifi/topology`, #729), acknowledged.
@@ -828,9 +830,10 @@ async fn handle(
                 let e = serde_json::json!({"error": {"code": picket_api::unifi::CLOCK_UNSYNCED}});
                 return Ok(resp(503, e.to_string()));
             }
-            let kept = inv.complete && s.keep_snapshot > 0;
-            s.keep_snapshot -= u32::from(kept);
-            let mut ack = serde_json::json!({"read_id": inv.read_id, "stored": inv.complete && !kept});
+            let unclear = s.unclear.clone().filter(|_| inv.complete);
+            let kept = inv.complete && (s.keep_snapshot > 0 || unclear.is_some());
+            s.keep_snapshot -= u32::from(kept && unclear.is_none());
+            let mut ack = serde_json::json!({"read_id": inv.read_id, "stored": inv.complete && !kept, "unclear": unclear});
             if inv.complete {
                 ack["pictures"] = serde_json::json!(std::mem::take(&mut s.wanted_pictures));
             }
