@@ -80,6 +80,7 @@ import {
 } from "../../console/primitives";
 import { useShellOverlay } from "../../console/overlay-context";
 import { fmt, queryTime, type Go, type LinkProps, type LiveFilters, type SelectTab } from "../../console/routes";
+import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { bundleAcceptsFormat, feedFormatLabel } from "./download-url";
 import { allRulesText, bareNamesText, IncludedFilesNote, NothingForDnsNote } from "./feed-history";
@@ -1302,6 +1303,7 @@ function ProviderOverviewTab({
   const readState = statusReadState(statusQuery.isPending, statusQuery.isError);
   const badge = providerStatusBadge(provider, status, readState, check.progress);
   const ownedFeeds = (feedsQuery.data ?? []).filter((f) => f.provider === provider.id);
+  const feedPage = useListPage(ownedFeeds, "feeds");
   const checks = checksQuery.data?.items ?? [];
   const skipped = status?.skipped;
   const skippedCount = skippedTotal(skipped);
@@ -1465,7 +1467,7 @@ function ProviderOverviewTab({
         {ownedFeeds.length === 0 ? (
           <p className="muted">No feeds created yet. Open the Files tab to browse and add files.</p>
         ) : (
-          ownedFeeds.map((f) => (
+          feedPage.items.map((f) => (
             <LinkRow
               key={f.id}
               go={go}
@@ -1476,6 +1478,7 @@ function ProviderOverviewTab({
             />
           ))
         )}
+        {feedPage.pager}
       </Section>
 
       <ProviderCheckHistorySection providerId={provider.id} />

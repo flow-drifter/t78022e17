@@ -65,6 +65,7 @@ import {
   type LiveFilters,
   type SelectTab,
 } from "../../console/routes";
+import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
 import { liveListCount, shouldSelectLiveRow } from "./helpers";
 import { isIntentChangedError } from "./intent-conflict";
@@ -2287,6 +2288,7 @@ function NetworkRelatedSection({
   go: Go;
 }>) {
   const [showAllClients, setShowAllClients] = useState(false);
+  const alertPage = useListPage(alerts, "alerts");
   const profileIds = useMemo(
     () => new Set(profiles.map((p) => p.id).filter((id): id is string => Boolean(id))),
     [profiles],
@@ -2336,7 +2338,7 @@ function NetworkRelatedSection({
         );
       })}
 
-      {alerts.map((a) => (
+      {alertPage.items.map((a) => (
         <LinkRow
           key={a.id}
           go={go}
@@ -2348,6 +2350,7 @@ function NetworkRelatedSection({
         />
       ))}
 
+      {alertPage.pager}
       {visibleClients.map((c) => (
         <LinkRow
           key={unifiClientRowId(c)}

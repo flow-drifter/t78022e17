@@ -3273,8 +3273,10 @@ function buildAlertFilter(
   typeFilter: AlertTypeFilter,
   severityFilter: "all" | AlertSeverity,
   areaFilter: AlertAreaFilter,
+  edge: string | undefined,
 ): AlertFilter {
   const out: AlertFilter = {};
+  if (edge) out.edge = edge;
   if (stateFilter !== "all") out.state = stateFilter;
   if (typeFilter !== "all") out.type = typeFilter;
   if (severityFilter !== "all") out.severity = severityFilter;
@@ -3284,7 +3286,7 @@ function buildAlertFilter(
 
 function nextAlertFilters(
   filters: LiveFilters | undefined,
-  key: "state" | "type" | "severity" | "area",
+  key: "state" | "type" | "severity" | "area" | "edge",
   value: string,
 ): LiveFilters | undefined {
   const next: LiveFilters = { ...filters };
@@ -3368,14 +3370,15 @@ export function LiveAlertsPage({
   const typeFilter = asAlertTypeFilter(filters?.type);
   const severityFilter = asAlertSeverityFilter(filters?.severity);
   const areaFilter = asAlertAreaFilter(filters?.area);
+  const edge = filters?.edge;
 
-  function setFilterKey(key: "state" | "type" | "severity" | "area", value: string) {
+  function setFilterKey(key: "state" | "type" | "severity" | "area" | "edge", value: string) {
     onRouteChange({ filters: nextAlertFilters(filters, key, value) });
   }
 
   const filter = useMemo<AlertFilter>(
-    () => buildAlertFilter(stateFilter, typeFilter, severityFilter, areaFilter),
-    [stateFilter, typeFilter, severityFilter, areaFilter],
+    () => buildAlertFilter(stateFilter, typeFilter, severityFilter, areaFilter, edge),
+    [stateFilter, typeFilter, severityFilter, areaFilter, edge],
   );
 
   const alertsQuery = useAlerts(filter);
@@ -3422,6 +3425,18 @@ export function LiveAlertsPage({
         onSearchChange={(next) => onRouteChange({ search: next })}
       />
 
+      {edge && (
+        <div className="filter-chips">
+          <button
+            type="button"
+            className="clear-filter"
+            aria-label={`Clear gateway filter for ${edgeName(edgesQuery.data, edge)}`}
+            onClick={() => setFilterKey("edge", "all")}
+          >
+            Gateway: {edgeName(edgesQuery.data, edge)} <X size={13} />
+          </button>
+        </div>
+      )}
       <AlertCountsBar
         counts={countsQuery.data}
         isError={countsQuery.isError}

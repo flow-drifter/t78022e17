@@ -219,7 +219,7 @@ export function Pagination({ count, total, start, setPage, noun, action, pageSiz
 
 // Short inspector lists stay inline. Keep the current page valid when a live
 // update removes the last item on it.
-export function useListPage<T>(rows: T[], noun: string, pageSize: number) {
+export function useListPage<T>(rows: readonly T[], noun: string, pageSize = 8) {
   const [offset, setOffset] = useState(0);
   const count = rows.length;
   const start = Math.min(offset, Math.floor(Math.max(0, count - 1) / pageSize) * pageSize);
@@ -230,7 +230,7 @@ export function useListPage<T>(rows: T[], noun: string, pageSize: number) {
 }
 
 export function RelatedList({ children, noun }: Readonly<{ children: ReactNode; noun: string }>) {
-  const { items, pager } = useListPage(Children.toArray(children), noun, 8);
+  const { items, pager } = useListPage(Children.toArray(children), noun);
   return <>{items}{pager}</>;
 }
 

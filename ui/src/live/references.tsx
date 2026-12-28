@@ -8,6 +8,7 @@ import { icons } from "../../console/icons";
 import { AlertIcon, LinkRow, Note, Section, State, UnavailableAction } from "../../console/primitives";
 import { useShellOverlay } from "../../console/overlay-context";
 import type { Go, Page } from "../../console/routes";
+import { useListPage } from "../../console/table";
 import { ReadErrorNote } from "./read-note";
 import { mapWriteError } from "./write-feedback";
 
@@ -87,13 +88,14 @@ function RefList({
   go: Go;
   notice?: ReactNode;
 }>) {
+  const references = useListPage(items, "references");
   return (
     <Section title={title}>
       {notice}
       {items.length === 0 ? (
         <p>{emptyText}</p>
       ) : (
-        items.map((item) => {
+        references.items.map((item) => {
           const page = KIND_PAGE[item.kind];
           const Icon = icons[page];
           const label = escapeControl(item.name || item.id);
@@ -125,6 +127,7 @@ function RefList({
           );
         })
       )}
+      {references.pager}
     </Section>
   );
 }
@@ -215,10 +218,11 @@ export function ResourceAlertsSection({
   go: Go;
   title?: string;
 }>) {
+  const related = useListPage(alerts, "alerts");
   if (alerts.length === 0) return null;
   return (
     <Section title={title}>
-      {alerts.map((alert) => {
+      {related.items.map((alert) => {
         const severity = alert.severity === "critical" || alert.severity === "warning" ? alert.severity : "info";
         return (
           <LinkRow
@@ -232,6 +236,7 @@ export function ResourceAlertsSection({
           />
         );
       })}
+      {related.pager}
     </Section>
   );
 }
