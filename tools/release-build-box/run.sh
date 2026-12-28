@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC1091 # files that are only there at run time
 set -euo pipefail
 
 usage() {

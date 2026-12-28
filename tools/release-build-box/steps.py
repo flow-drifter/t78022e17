@@ -1,3 +1,4 @@
+# ruff: noqa: ISC004
 """What the box builds and tests, and in which order.
 
 Two groups: `ci`, the checks of .github/workflows/ci.yml as they run on main, and `packages`, the release

@@ -1,3 +1,4 @@
+# ruff: noqa: ISC004, RUF007
 """Turns a run's samples and step times into figures and a short summary. Also: summary.py RESULTS-FOLDER."""
 import gzip
 import json
@@ -45,11 +46,11 @@ def figures(results, state):
     a, b = s[0], s[-1]
     span, n = b["t"] - a["t"], state["machine"]["cpus_used"]
     pairs = [(p, q, max(q["t"] - p["t"], 0.01)) for p, q in zip(s, s[1:])]
-    rate = lambda f: sorted(f(p, q) / d for p, q, d in pairs)  # noqa: E731
-    at = lambda values, q: values[int(q * (len(values) - 1))]  # noqa: E731
+    rate = lambda f: sorted(f(p, q) / d for p, q, d in pairs)
+    at = lambda values, q: values[int(q * (len(values) - 1))]
     busy = rate(lambda p, q: q["cpu"][0][0] - p["cpu"][0][0])
     disk = {k: rate(lambda p, q, i=i: q["disk"][i] - p["disk"][i]) for i, k in enumerate(("read", "written", "reads", "writes", "busy_ms"))}
-    total = lambda i: b["disk"][i] - a["disk"][i]  # noqa: E731
+    total = lambda i: b["disk"][i] - a["disk"][i]
     out = {
         "cpu_hours": round((b["cpu"][0][0] - a["cpu"][0][0]) / 3600, 2), "cpus_busy_mean": round((b["cpu"][0][0] - a["cpu"][0][0]) / span, 2),
         "time_all_cpus_busy": round(sum(d for (p, q, d) in pairs if (q["cpu"][0][0] - p["cpu"][0][0]) / d > 0.9 * n) / span, 3),

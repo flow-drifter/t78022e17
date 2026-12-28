@@ -4,6 +4,7 @@
 #   prepare.sh bench     as root, booted: the bench's images
 #   prepare.sh tools     as the user build: Rust, Node, zig and the pinned CI tools
 #   prepare.sh sources COMMIT   the sources, all dependencies and images
+# shellcheck disable=SC1091 # files that are only there at run time
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 W=/work

@@ -1,3 +1,4 @@
+# ruff: noqa: SIM115
 """Samples the machine and each step's cgroup once a second. Reads only /proc, /sys/fs/cgroup and statvfs."""
 import json
 import os

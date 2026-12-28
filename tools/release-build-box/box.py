@@ -1,3 +1,4 @@
+# ruff: noqa: FURB122, FURB167, PLW1508, PLW1510, SIM905, UP017 (it also runs on Python 3.10)
 """Prepares the box, runs the bench and the build with its tests, and measures. Started by run.sh, as root.
 
 The machine itself only gets a few packages. A container (systemd-nspawn, booted, with the kernel's full rights
