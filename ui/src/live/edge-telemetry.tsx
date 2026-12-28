@@ -25,7 +25,7 @@ import { rangeLabel, tickTime, type TimeSpan } from "../../console/time-span";
 import { Loading } from "./loading";
 import { ChartLoading, RecentQueriesLoading } from "./chart-loading";
 import { buildQueryWindowFilters } from "./queries";
-import { ClippedRangeNote, RangeErrorNote } from "./time-range";
+import { PartialResultsNote, RangeErrorNote } from "./time-range";
 
 const DECISION_ORDER = [
   { key: "allow", label: label(DECISION, "allow"), colour: "blue", bar: "blue-fill" },
@@ -687,7 +687,7 @@ export function LiveEdgePerformance({
   }
   return (
     <>
-      <ClippedRangeNote range={chart.range} />
+      <PartialResultsNote range={chart.range} />
       <EdgePerformanceView
         perf={perf}
         stepS={chart.step_s}

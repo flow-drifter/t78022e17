@@ -42,7 +42,7 @@ import { DEFAULT_PRESET_HOURS, presetRange, rangeLabel, tickTime, type TimeSpan 
 import { edgeName } from "./alerts";
 import { ChartLoading } from "./chart-loading";
 import { Loading } from "./loading";
-import { ClippedRangeNote, RangeErrorNote } from "./time-range";
+import { PartialResultsNote, RangeErrorNote } from "./time-range";
 
 const MAX_ATTENTION_GROUPS = 6;
 const MAX_WATCHED_CONDITIONS = 4;
@@ -173,14 +173,14 @@ function DnsActivityCard({
   } else if (!summary.points.length) {
     body = (
       <>
-        <ClippedRangeNote range={chart?.range} />
+        <PartialResultsNote range={chart?.range} />
         <p>No complete intervals in this time range.</p>
       </>
     );
   } else {
     body = (
       <>
-        <ClippedRangeNote range={chart?.range} hideClipped={expired.length > 0} />
+        <PartialResultsNote range={chart?.range} />
         {summary.hasSamples ? (
           <ChartFilters
             className="decision-figures figures dashboard-figures"
@@ -494,21 +494,21 @@ function RecordChangesCard({
   } else if (!first || !last) {
     body = (
       <>
-        <ClippedRangeNote range={chart?.range} />
+        <PartialResultsNote range={chart?.range} />
         <p>No complete intervals in this time range.</p>
       </>
     );
   } else if (!summary.hasSamples) {
     body = (
       <>
-        <ClippedRangeNote range={chart?.range} />
+        <PartialResultsNote range={chart?.range} />
         <p>No feed update telemetry in this time range.</p>
       </>
     );
   } else {
     body = (
       <div className="large">
-        <ClippedRangeNote range={chart?.range} />
+        <PartialResultsNote range={chart?.range} />
         {summary.hasGaps && (
           <p className="amber">
             {summary.stale ? "Stale data" : "Incomplete data"} · Stripes mark missing readings.
@@ -674,7 +674,7 @@ function ActivityCards({
           onResetRange={onRangeChange}
         />
       )}
-      <ClippedRangeNote range={seenRange} hideClipped />
+      <PartialResultsNote range={seenRange} />
       {logsExpired && (
         <Note severity="warning" title="Query logs outside retention">
           <p>Query log activity for this range is no longer retained.</p>

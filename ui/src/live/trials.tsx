@@ -21,7 +21,7 @@ import { Loading } from "./loading";
 import { bundleAcceptsFormat } from "./download-url";
 import { profileChoice } from "./profile-label";
 import { useLiveSession } from "./provider";
-import { ClippedRangeNote, RangeErrorNote } from "./time-range";
+import { PartialResultsNote, RangeErrorNote } from "./time-range";
 import { isResourceConflict, mapWriteError } from "./write-feedback";
 
 export const TRIAL_BUNDLE_LIMIT = 64;
@@ -481,7 +481,7 @@ function TrialResultsBody({
 
   return (
     <>
-      <ClippedRangeNote range={res.range} />
+      <PartialResultsNote range={res.range} />
       {covBadge && <State tone={covBadge.tone}>{covBadge.label}</State>}
       <TrialObservationNote res={res} eff={eff} />
       <div className="trial-stats">

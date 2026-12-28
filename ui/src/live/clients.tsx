@@ -117,7 +117,7 @@ import { ClientsLeftOutNote } from "./clients-left-out";
 import { ReadErrorNote } from "./read-note";
 import { sortAriaValue, SortIcon } from "./sorting";
 import { describeGrantState, refusalReasonText, useGrantExpiryNow } from "./temporary-allow";
-import { ClippedRangeNote, RangeErrorNote } from "./time-range";
+import { PartialResultsNote, RangeErrorNote } from "./time-range";
 import { decodeClientKey } from "./unifi-identity";
 import {
   UnifiProfileAssignmentSection,
@@ -1422,7 +1422,7 @@ function ObservedProtectionHistorySection({
     const knownProfileIds = new Set(profiles.map((p) => p.id).filter((id): id is string => Boolean(id)));
     body = (
       <>
-        <ClippedRangeNote range={protection.range} />
+        <PartialResultsNote range={protection.range} />
         {!protection.complete && (
           <Note title="Observed protection history truncated">
             <p>Core reached its 1,000-row limit for observed protection history; older combinations are omitted.</p>
@@ -2018,7 +2018,6 @@ function useResolvedClient(
   return {
     row,
     unifiDeviceMatch,
-    firstPage: seenQuery.data?.pages[0],
     clientsQuery,
     unifiDevicesQuery,
     loading: reading || (!row && unifiDevicesQuery.isPending),
@@ -2214,7 +2213,6 @@ function ClientInspectorOverview({
   profiles,
   profilesLoaded,
   knownProfileIds,
-  firstPageRange,
   clientsError,
   clientsHasData,
   clientsFetching,
@@ -2252,7 +2250,6 @@ function ClientInspectorOverview({
   profiles: readonly ProfileDef[];
   profilesLoaded: boolean;
   knownProfileIds: ReadonlySet<string>;
-  firstPageRange: { clipped?: boolean; retained_from?: string | null } | null | undefined;
   clientsError: unknown;
   clientsHasData: boolean;
   clientsFetching: boolean;
@@ -2298,8 +2295,6 @@ function ClientInspectorOverview({
         <ClientStateBadge client={client} />
         {aliasedSubtitle && <> · {aliasedSubtitle}</>}
       </Identity>
-
-      <ClippedRangeNote range={firstPageRange} hideIncomplete />
 
       {Boolean(clientsError) && (
         <ReadErrorNote
@@ -2427,7 +2422,6 @@ export function LiveClientInspector({
   const {
     row,
     unifiDeviceMatch,
-    firstPage,
     clientsQuery,
     unifiDevicesQuery,
     loading,
@@ -2554,7 +2548,6 @@ export function LiveClientInspector({
                   profiles={profiles}
                   profilesLoaded={profilesQuery.data !== undefined}
                   knownProfileIds={knownProfileIds}
-                  firstPageRange={firstPage?.range}
                   clientsError={clientsQuery.error}
                   clientsHasData={clientsQuery.data !== undefined}
                   clientsFetching={clientsQuery.isFetching}

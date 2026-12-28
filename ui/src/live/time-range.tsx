@@ -3,6 +3,7 @@ import { Popover } from "@base-ui/react/popover";
 import { Check, ChevronDown, Clock3 } from "lucide-react";
 import { errorMessage, isRangeNotRetained, retainedFromOf } from "@/api/errors";
 import { useCoverage } from "@/api/queries/metrics";
+import type { RangeUsed } from "@/api/schema";
 import { formatSeconds } from "@/lib/format";
 import { escapeControl } from "@/lib/text";
 import { useShellOverlay } from "../../console/overlay-context";
@@ -333,42 +334,11 @@ function formatIncompleteReason(reason?: string | null): string {
   return escapeControl(trimmed);
 }
 
-export function ClippedRangeNote({
-  range,
-  hideClipped = false,
-  hideIncomplete = false,
-}: Readonly<{
-  range?: {
-    clipped?: boolean;
-    retained_from?: string | null;
-    complete?: boolean;
-    incomplete_reason?: string | null;
-  } | null;
-  hideClipped?: boolean;
-  hideIncomplete?: boolean;
-}>) {
-  if (!range) return null;
-  const showClipped = !hideClipped && Boolean(range.clipped);
-  const showIncomplete = !hideIncomplete && range.complete === false;
-  if (!showClipped && !showIncomplete) return null;
+export function PartialResultsNote({ range }: Readonly<{ range?: RangeUsed | null }>) {
+  if (range?.complete !== false) return null;
   return (
-    <>
-      {showClipped && (
-        <Note title="Showing retained range">
-          <p>
-            {range.retained_from ? (
-              <>Older data is no longer retained. Showing from {timestamp(range.retained_from)}.</>
-            ) : (
-              "Older data in the selected range is no longer retained."
-            )}
-          </p>
-        </Note>
-      )}
-      {showIncomplete && (
-        <Note severity="warning" title="Partial results">
-          <p>{formatIncompleteReason(range.incomplete_reason)}</p>
-        </Note>
-      )}
-    </>
+    <Note severity="warning" title="Partial results">
+      <p>{formatIncompleteReason(range.incomplete_reason)}</p>
+    </Note>
   );
 }

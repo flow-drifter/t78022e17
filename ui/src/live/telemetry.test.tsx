@@ -1459,9 +1459,9 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     ]);
 
     const overview = renderLive("/");
-    // Simultaneous retention clipping and incomplete label-set truncation are both surfaced.
-    expect(await screen.findAllByText("Showing retained range")).not.toHaveLength(0);
+    // Only actual truncation needs a warning when the range also extends beyond retention.
     expect(await screen.findAllByText("Partial results")).not.toHaveLength(0);
+    expect(screen.queryByText("Showing retained range")).not.toBeInTheDocument();
     expect(
       (await screen.findAllByText(/series queries has more than 10000 label sets/i)).length,
     ).toBeGreaterThanOrEqual(1);
@@ -1473,6 +1473,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     // System status shares one concise partial-results banner and avoids claiming "No losses" from truncated metrics.
     const statusView = renderLive("/health");
     expect(await screen.findAllByText("Partial results")).toHaveLength(1);
+    expect(screen.queryByText("Showing retained range")).not.toBeInTheDocument();
     expect(screen.queryByText(/No losses in/i)).not.toBeInTheDocument();
     statusView.unmount();
 
