@@ -23,7 +23,7 @@ import { allRulesOf, type AllOptions } from "@/lib/feed-formats";
 import { formatSeconds } from "@/lib/format";
 import { RULE_TYPE, UPDATE_GATE, UPDATE_KIND, UPDATE_STATUS } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Action, Choice, FactList, Note, Section, State, type FactRow } from "../../console/primitives";
+import { Action, Choice, FactList, HeaderLink, Note, Section, State, type FactRow } from "../../console/primitives";
 import { fmt, type Go } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
@@ -365,11 +365,7 @@ export function FeedParserNote({
         <Note
           severity="warning"
           title={parser.state === "held" ? heldTitle : "Could not read the feed again"}
-          action={
-            <button type="button" className="text-link" onClick={() => onInspectRun(run.id)}>
-              View run #{run.id} details
-            </button>
-          }
+          action={<HeaderLink label={`View run #${run.id} details`} onClick={() => onInspectRun(run.id)} />}
         >
           <p>{escapeControl(run.error || UPDATE_GATE[run.gate ?? ""]?.help || "")}</p>
           <p className="under">
@@ -556,14 +552,10 @@ export function FeedPendingUpdateBanner({
       action={
         <span className="note-actions">
           {onInspectRun && (
-            <button type="button" className="text-link" onClick={() => onInspectRun(pending.run)}>
-              View run #{pending.run} details
-            </button>
+            <HeaderLink label={`View run #${pending.run} details`} onClick={() => onInspectRun(pending.run)} />
           )}
           {relatedAlertId !== undefined && (
-            <a className="text-link" {...go.link("alerts", String(relatedAlertId))}>
-              View alert
-            </a>
+            <HeaderLink link={go.link("alerts", String(relatedAlertId))} label="View alert" />
           )}
         </span>
       }

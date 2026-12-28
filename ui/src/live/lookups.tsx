@@ -49,6 +49,7 @@ import { useShellOverlay } from "../../console/overlay-context";
 import {
   Action,
   FactList,
+  HeaderLink,
   Identity,
   InlineEdit,
   LinkRow,
@@ -813,30 +814,24 @@ function RecentVerdictsSection({
       title="Recent provider activity"
       action={
         <span className="row">
-          <a
-            className="text-link"
-            {...go.link("queries", undefined, undefined, undefined, undefined, {
+          <HeaderLink
+            label="Inline"
+            link={go.link("queries", undefined, undefined, undefined, undefined, {
               lookup_provider: providerId,
               lookup_timing: "inline",
             })}
-          >
-            Inline
-          </a>
-          <a
-            className="text-link"
-            {...go.link("queries", undefined, undefined, undefined, undefined, {
+          />
+          <HeaderLink
+            label="Background"
+            link={go.link("queries", undefined, undefined, undefined, undefined, {
               lookup_provider: providerId,
               lookup_timing: "background",
             })}
-          >
-            Background
-          </a>
-          <a
-            className="text-link"
-            {...go.link("queries", undefined, undefined, undefined, undefined, { lookup_provider: providerId })}
-          >
-            View queries <ArrowUpRight size={14} />
-          </a>
+          />
+          <HeaderLink
+            label="View queries"
+            link={go.link("queries", undefined, undefined, undefined, undefined, { lookup_provider: providerId })}
+          />
         </span>
       }
     >

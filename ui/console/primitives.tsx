@@ -20,6 +20,7 @@ import { Switch } from "@base-ui/react/switch";
 import { Dialog } from "@base-ui/react/dialog";
 import {
   type LucideIcon,
+  ArrowUpRight,
   Check,
   CircleQuestionMark,
   RotateCcw,
@@ -676,6 +677,24 @@ export function SettingsGroup({
       </summary>
       {children}
     </details>
+  );
+}
+
+type HeaderLinkProps = { label: string; icon?: LucideIcon } & ({ link: LinkProps } | { onClick: () => void });
+
+export function HeaderLink(props: Readonly<HeaderLinkProps>) {
+  const Icon = props.icon;
+  const content = (
+    <>
+      {Icon && <Icon size={14} aria-hidden />}
+      {props.label}
+      <ArrowUpRight size={14} aria-hidden />
+    </>
+  );
+  return "link" in props ? (
+    <a className="text-link" {...props.link}>{content}</a>
+  ) : (
+    <button type="button" className="text-link" onClick={props.onClick}>{content}</button>
   );
 }
 

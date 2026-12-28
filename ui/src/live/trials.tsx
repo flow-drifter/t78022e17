@@ -13,7 +13,7 @@ import {
 import type { BundleDef, FeedDef, ProfileDef, TrialOutcome, TrialResults } from "@/api/types";
 import { QUERY_LOG } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
-import { Action, Choice, FactList, Note, PanelAction, Section, State } from "../../console/primitives";
+import { Action, Choice, FactList, HeaderLink, Note, PanelAction, Section, State } from "../../console/primitives";
 import { fmt, type Go, type LiveFilters } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
@@ -612,9 +612,7 @@ export function LiveBundleTrialCard({
     <span className="row">
       <small>{rangeLabel(range)}</small>
       {subject === "bundle" && (
-        <a className="text-link" {...go.link("bundles", bundle.id)}>
-          View bundle
-        </a>
+        <HeaderLink link={go.link("bundles", bundle.id)} label="View bundle" />
       )}
     </span>
   ) : (

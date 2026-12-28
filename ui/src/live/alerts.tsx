@@ -58,6 +58,7 @@ import {
   AlertIcon,
   Choice,
   FactList,
+  HeaderLink,
   Identity,
   LinkRow,
   ListSearch,
@@ -2201,9 +2202,7 @@ function SecurityAlertSection({
         title="Security finding"
         action={
           keepsEvidence ? (
-            <a className="text-link" {...selectCopy.link(recordId ?? null)}>
-              <FileText size={14} /> Recorded evidence
-            </a>
+            <HeaderLink link={selectCopy.link(recordId ?? null)} label="Recorded evidence" icon={FileText} />
           ) : undefined
         }
       >

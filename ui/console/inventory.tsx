@@ -1,3 +1,4 @@
+import { HeaderLink } from "./primitives";
 import { RelatedList } from "./table";
 import { timestamp, relativeTime } from "./time";
 import { groupBy } from "./group";
@@ -1192,11 +1193,7 @@ export function NetworkDetails({ n, ctx }: Readonly<{ n: Net; ctx: DetailProps }
               <Note
                 severity="warning"
                 title="Controller changed"
-                action={
-                  <a className="text-link" {...setTab.link("Settings")}>
-                    Review settings
-                  </a>
-                }
+                action={<HeaderLink link={setTab.link("Settings")} label="Review settings" />}
               >
                 Network assignments or policies are paused.
               </Note>

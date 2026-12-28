@@ -63,6 +63,7 @@ import {
   ActionHint,
   Choice,
   FactList,
+  HeaderLink,
   Identity,
   InlineEdit,
   LinkRow,
@@ -1389,11 +1390,7 @@ function ProviderOverviewTab({
       {pendingReview.length > 0 && (
         <Note
           title={`${fmt(pendingReview.length)} discovered ${pendingReview.length === 1 ? "feed awaits" : "feeds await"} review`}
-          action={
-            <button type="button" className="text-link" onClick={onOpenReview}>
-              Review in Files
-            </button>
-          }
+          action={<HeaderLink label="Review in Files" onClick={onOpenReview} />}
         >
           <p>
             Enabled feeds outside any bundle wait for review
@@ -1407,11 +1404,7 @@ function ProviderOverviewTab({
         <Note
           severity={hitLimitCount > 0 ? "warning" : undefined}
           title={skippedBannerTitle(skippedCount, hitLimitCount)}
-          action={
-            <button type="button" className="text-link" onClick={onOpenFiles}>
-              View skipped files
-            </button>
-          }
+          action={<HeaderLink label="View skipped files" onClick={onOpenFiles} />}
         >
           <p>{skippedSummaryParts(skipped).join("; ")}.</p>
           {hitLimitCount > 0 && (
@@ -2674,11 +2667,7 @@ function ProviderFilesTab({
         <Note
           severity="warning"
           title="Unsaved provider settings"
-          action={
-            <button type="button" className="text-link" onClick={onOpenSettings}>
-              Go to Settings
-            </button>
-          }
+          action={<HeaderLink label="Go to Settings" onClick={onOpenSettings} />}
         >
           <p>
             Save or cancel your pending changes in Settings before applying file changes or reviewing discoveries, so

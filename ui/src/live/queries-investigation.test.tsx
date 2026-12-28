@@ -2289,6 +2289,10 @@ describe("inline and background lookup history and query investigation (#1190)",
     expect(within(bgCard).getByText(/shared · 1 prior failure · 15 ms/i)).toBeInTheDocument();
     expect(within(bgCard).getByText("Query outcome")).toBeInTheDocument();
     expect(within(bgCard).getByText("Allowed")).toBeInTheDocument();
+    for (const name of ["Inline", "Background", "View queries"]) {
+      const link = within(lookupInspector).getByRole("link", { name });
+      expect(link.querySelectorAll(".lucide-arrow-up-right")).toHaveLength(1);
+    }
     expect(within(lookupInspector).getByRole("link", { name: "Background" })).toHaveAttribute(
       "href",
       "/queries?lookup_provider=prov-bg&lookup_timing=background",

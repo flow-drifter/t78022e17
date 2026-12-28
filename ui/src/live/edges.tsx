@@ -103,6 +103,7 @@ import {
   Action,
   Choice,
   FactList,
+  HeaderLink,
   Identity,
   InheritedField,
   InlineEdit,
@@ -265,11 +266,7 @@ function PendingKeysBanner({
       <Note
         severity="warning"
         title={`${fmt(pending.length)} pending gateway ${pending.length === 1 ? "key" : "keys"} awaiting approval`}
-        action={
-          <button type="button" className="text-link" onClick={onOpenNew}>
-            Review keys
-          </button>
-        }
+        action={<HeaderLink label="Review keys" onClick={onOpenNew} />}
       >
         <p>Unregistered keys expire automatically 72 hours after their last sighting.</p>
       </Note>
