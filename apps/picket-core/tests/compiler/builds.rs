@@ -1725,6 +1725,9 @@ async fn a_fold_between_the_steps_of_a_build_changes_nothing() {
     for fold in [false, true] {
         let c = core().await;
         manual_feed(&c, "ff", json!({})).await;
+        // Before the bundle, whose creation asks for a build: one that ran with the empty feed would make
+        // the next build the second version, with another head.
+        save(&c, "ff", &list("a", 3000)).await;
         put_entity(
             &c,
             "bundles",
@@ -1732,7 +1735,6 @@ async fn a_fold_between_the_steps_of_a_build_changes_nothing() {
             json!({"id": "fb", "name": "fb", "feeds": [{"feed": "ff"}]}),
         )
         .await;
-        save(&c, "ff", &list("a", 3000)).await;
         let first = build(&c, "fb").await.unwrap();
         // A thousand names leave and 1500 come: a delta past a quarter of the base, so a fold
         // is due.
