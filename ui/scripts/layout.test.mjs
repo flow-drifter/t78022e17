@@ -3053,7 +3053,7 @@ test("live ui/dist empty states fit 320px and 390px phone viewports separately f
     ["/feeds", "Feeds", "No feeds found.", true],
     ["/feed-providers", "Feed providers", "No feed providers configured.", true],
     ["/alerts", "Alerts", "No alerts.", true],
-    ["/clients", "Client Devices", "No client devices seen yet.", true],
+    ["/clients", "Client Devices", "UniFi lists no client devices yet.", true],
     ["/networks", "Networks", "No UniFi networks reported yet. Connect a UniFi controller on a gateway.", true],
     ["/browser", "Browser integration", "Build unavailable", false],
     ["/ids", "IDS integration", "Suricata", false],
@@ -4279,49 +4279,6 @@ test("live keyboard entry and close follow visible profile rows in both themes",
     await page.waitForURL(liveURL + "/profiles?q=kids");
     await rows.and(page.locator(":focus-visible")).waitFor();
   }
-});
-
-test("Finder opens the matching gateway for duplicate clients beyond the first page", async (t) => {
-  const page = await browser.newPage();
-  t.after(() => page.close());
-  page.setDefaultTimeout(5_000);
-  const data = buildDefaultLiveFixtures(true);
-  const edges = [...data.edges, { ...data.edges[0], id: "gw-2", name: "Branch Gateway" }];
-  const devices = Array.from({ length: 1002 }, (_, i) => ({
-    id: "client-" + i, key: "client-" + i, edge: i === 1001 ? "gw-2" : "gw-1",
-    dhcp_name: i >= 1000 ? "Shared printer" : "Desk " + i,
-    addresses: [], macs: [], profiles: ["default"], queries: 1, blocked: 0, last_seen: relativeIso(-2),
-  }));
-  await installLiveCoreStub(page, {
-    startSignedIn: true, fixtures: { edges, unifiClients: [], knownDevices: [], seenDevices: [] },
-  });
-  const scoped = [];
-  await page.route("**/api/ui/v1/devices?*", (route) => {
-    const params = new URL(route.request().url()).searchParams;
-    const q = params.get("q")?.toLowerCase() ?? "";
-    const edge = params.get("edge");
-    if (edge) scoped.push([edge, q]);
-    const matches = devices.filter((d) => (!edge || d.edge === edge) && (d.key + " " + d.dhcp_name).toLowerCase().includes(q));
-    const limit = Number(params.get("limit"));
-    return route.fulfill({ json: {
-      items: matches.slice(0, limit), total: matches.length, complete: true,
-      next_cursor: matches.length > limit ? "more" : null,
-    } });
-  });
-  await page.goto(liveURL + "/clients");
-  await page.getByRole("button", { name: "Load more devices" }).waitFor();
-  assert.equal(await page.locator('tbody a[href*="client-1001"]').count(), 0);
-  await page.keyboard.press("Control+k");
-  await page.getByLabel("Search everywhere").fill("Shared printer");
-  const matches = page.locator('.finder a[href^="/clients/"]', { hasText: "Shared printer" });
-  await matches.filter({ hasText: "Workshop Gateway" }).first().waitFor();
-  const branch = matches.filter({ hasText: "Branch Gateway" }).first();
-  await branch.click();
-  await page.waitForURL(liveURL + "/clients/gw-2%7Cclient-1001");
-  await page.locator("aside.inspector").getByText("Shared printer", { exact: true }).first().waitFor();
-  assert.deepEqual(scoped, [["gw-2", "client-1001"]]);
-  await page.goBack();
-  await page.waitForURL(liveURL + "/clients");
 });
 
 test("provider Files keeps selections across pages and tabs after a failed save", async (t) => {

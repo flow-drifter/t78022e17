@@ -17,16 +17,13 @@ import {
 } from "./clients-test-fixtures";
 
 describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, and navigation (#1255-#1261)", () => {
-  it("lists Core's client devices without UniFi infrastructure, preserving reused-IP and cross-gateway clients (#1255, #1256, #1367)", async () => {
+  it("lists the clients of UniFi alone, with the queries of each on its own gateway", async () => {
     const gw = makeDevice({ id: "gw-1", mac: "02:00:00:00:00:01", name: "Core UDM", is_gateway: true, type: "udm" });
     const ap = makeDevice({ id: "ap-1", mac: "02:00:00:00:00:02", name: "Hallway AP", ips: ["192.0.2.2"] });
     const sw = makeDevice({ id: "sw-1", mac: "02:00:00:00:00:03", name: "Core Switch", type: "usw" });
 
-    // Core leaves e1's equipment out of `clients_only` results; the UI no longer filters it.
     const seenRows: SeenDevice[] = [
-      // Same controller ID on ANOTHER gateway (e2) is a genuine client, NOT e1's AP.
       makeSeen({ edge: "e2", key: "02:00:00:00:99:02", mac: "02:00:00:00:99:02", id: "ap-1", dhcp_name: "Cabin Laptop", queries: 4 }),
-      // Reused IP address-only observed client (shares 192.0.2.2 with e1 AP): must NOT be excluded by IP!
       makeSeen({ edge: "e1", key: "192.0.2.2", mac: null, id: null, addresses: ["192.0.2.2", "192.0.2.99"], queries: 3 }),
       // Roaming client seen on both e1 and e2 with separate per-gateway counts.
       makeSeen({ edge: "e1", key: "02:00:00:00:05:55", mac: "02:00:00:00:05:55", id: "c-roam-e1", addresses: ["192.0.2.50", "192.0.2.51"], queries: 2, blocked: 1 }),
@@ -70,11 +67,12 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
 
     const view = renderLive("/clients");
     expect(await screen.findByRole("link", { name: "Roaming Tablet" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Cabin Laptop" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "192.0.2.2" })).toBeInTheDocument();
+    // The query log has these, but UniFi lists neither as a client.
+    expect(screen.queryByText("Cabin Laptop")).not.toBeInTheDocument();
+    expect(screen.queryByText("192.0.2.2")).not.toBeInTheDocument();
 
     expect(screen.queryByText(gw.mac!)).not.toBeInTheDocument();
-    expect(screen.getByText(/Showing 4 clients \(4 active since /)).toBeInTheDocument();
+    expect(await screen.findByText(/Showing 2 clients \(2 active since /)).toBeInTheDocument();
     expect(screen.queryByText("Showing retained range")).not.toBeInTheDocument();
 
     // Requested per_edge=true and clients_only=true on /devices for gateway-faithful client counts.
@@ -104,7 +102,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     equipView.unmount();
   });
 
-  it("handles read ordering, partial failures, expired observed deep links, and separated offline/stale/pending notices (#1258)", async () => {
+  it("handles read ordering, partial failures, unlisted devices, and separated offline/stale/pending notices (#1258)", async () => {
     const clientsGate = deferred();
     const seenGate = deferred();
     let clientsFail = false;
@@ -128,72 +126,23 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     const orderView = renderLive("/clients");
     seenGate.resolve();
     await waitFor(() => expect(screen.getByText("Loading client devices…")).toBeInTheDocument());
-    expect(screen.queryByText("No client devices seen yet.")).not.toBeInTheDocument();
+    expect(screen.queryByText("UniFi lists no client devices yet.")).not.toBeInTheDocument();
 
     clientsFail = true;
     clientsGate.resolve();
     expect(await screen.findByText("Could not load UniFi client inventory")).toBeInTheDocument();
-    expect(screen.queryByText("No client devices seen yet.")).not.toBeInTheDocument();
+    expect(screen.queryByText("UniFi lists no client devices yet.")).not.toBeInTheDocument();
     clientsFail = false;
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(await screen.findByRole("link", { name: "Studio Mac" })).toBeInTheDocument();
     orderView.unmount();
 
-    // 1b. When Core has not read a gateway's UniFi inventory, its equipment may be listed and the
-    // active count is approximate; once read, Core leaves the equipment out (#1255, #1367).
-    let inventoryRead = false;
-    const unreadAp = makeSeen({
-      edge: "e1",
-      key: "02:00:00:00:00:99",
-      mac: "02:00:00:00:00:99",
-      addresses: ["192.0.2.99"],
-      queries: 5,
-    });
-    const equipApi = mockApi(
-      makeClientRoutes({
-        seen: () =>
-          inventoryRead
-            ? { items: [], next_cursor: null, total: 0, complete: true, inventory_complete: true }
-            : { items: [unreadAp], next_cursor: null, total: 1, complete: true, inventory_complete: false },
-      }),
-    );
-    const equipView = renderLive("/clients");
-    expect(await screen.findByText("UniFi inventory not read for every gateway")).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "02:00:00:00:00:99" })).toBeInTheDocument();
-    expect(screen.getByText(/\(about 1 active/)).toBeInTheDocument();
-    // The equipment list feeds uplink names only; the rows come from Core's client list.
-    expect(equipApi.calls.some((c) => c.path === "/unifi/devices")).toBe(true);
-    inventoryRead = true;
-    await equipView.qc.invalidateQueries({ queryKey: ["devices"] });
-    await waitFor(() => expect(screen.queryByRole("link", { name: "02:00:00:00:00:99" })).not.toBeInTheDocument());
-    expect(screen.queryByText("UniFi inventory not read for every gateway")).not.toBeInTheDocument();
-    equipView.unmount();
-
-    // 2. Expired observed-client deep link (422 range_not_retained) falls back to retained lookup and resolves!
-    const retainedClient = makeSeen({
-      edge: "e1",
-      key: "192.0.2.88",
-      addresses: ["192.0.2.88"],
-      dhcp_name: "Legacy Printer",
-      queries: 4,
-    });
-    mockApi(
-      makeClientRoutes({
-        seen: (c: Call) => {
-          if (c.query.get("from")) {
-            return reply(422, {
-              error: { code: "range_not_retained", message: "Range before retained history.", retained_from: T0 },
-            });
-          }
-          return { items: [retainedClient], next_cursor: null, total: 1, complete: true };
-        },
-        refuses: { seen: true },
-      }),
-    );
-    const expiredView = renderLive("/clients/e1%7C192.0.2.88?from=2025-01-01T00:00:00Z&to=2025-01-02T00:00:00Z");
-    const expiredOv = await findPanel("Overview");
-    expect(await within(expiredOv).findByRole("heading", { name: "Legacy Printer" })).toBeInTheDocument();
-    expiredView.unmount();
+    // 2. A device that UniFi doesn't list has no page of its own. Its queries are found by its address.
+    mockApi(makeClientRoutes({ clients: () => [makeClient({ id: "c1", name: "Studio Mac" })] }));
+    const unlistedView = renderLive("/clients/e1%7C192.0.2.88");
+    expect(await screen.findByText("UniFi doesn't list this client")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "View in Queries" })).toHaveAttribute("href", "/queries?edge=e1&source_addr=192.0.2.88");
+    unlistedView.unmount();
 
     // 3. Offline gateway + stale controller snapshot + pending assignment, plus active status with stale data.
     mockApi(
@@ -269,8 +218,9 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     const range = { from: "2026-07-01T00:00:00.000Z", to: "2026-07-01T06:00:00.000Z" };
     mockApi(
       makeClientRoutes({
-        seen: () => ({ items: [makeSeen({ edge: "e1", key: "192.0.2.90", mac: null, id: null, addresses: ["192.0.2.90"] })] }),
+        clients: () => [makeClient({ id: "c1" })],
         extra: [
+          { method: "GET", path: "/devices/c1/protection", body: { device: "02:00:00:00:01:01", complete: true, range: { from: T0, to: T1, clipped: false }, observed: [] } },
           {
             method: "GET",
             path: "/logs/totals",
@@ -289,7 +239,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
         ],
       }),
     );
-    renderLive(`/clients/e1%7C192.0.2.90/activity?${new URLSearchParams(range).toString()}`);
+    renderLive(`/clients/c1/activity?${new URLSearchParams(range).toString()}`);
     const activity = within(await findPanel("Activity"));
     const empty = await activity.findByText("No profile answered the 3 queries in this time range.");
     expect(within(empty.closest("section")!).getByText(/^Since /)).toBeInTheDocument();
@@ -299,8 +249,9 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     const totals = deferred();
     mockApi(
       makeClientRoutes({
-        seen: () => ({ items: [makeSeen({ edge: "e1", key: "192.0.2.90", mac: null, id: null, addresses: ["192.0.2.90"] })] }),
+        clients: () => [makeClient({ id: "c1" })],
         extra: [
+          { method: "GET", path: "/devices/c1/protection", body: { device: "02:00:00:00:01:01", complete: true, range: { from: T0, to: T1, clipped: false }, observed: [] } },
           { method: "GET", path: "/logs/totals", body: async () => {
             await totals.promise;
             return reply(500, { error: { code: "internal", message: "totals broke" } });
@@ -309,7 +260,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
         ],
       }),
     );
-    renderLive("/clients/e1%7C192.0.2.90/activity");
+    renderLive("/clients/c1/activity");
     const activity = within(await findPanel("Activity"));
     expect(await activity.findByText("Loading profiles used…")).toBeInTheDocument();
     expect(activity.queryByText("No queries in this time range.")).toBeNull();
@@ -318,24 +269,10 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(activity.queryByText("No queries in this time range.")).toBeNull();
   });
 
-  it("renders directly addressable Activity tab with Profiles used, Observed protection history, and address-scoped fallback (#1256, #1259)", async () => {
-    const api = mockApi(
+  it("renders directly addressable Activity tab with the profiles used (#1259)", async () => {
+    mockApi(
       makeClientRoutes({
         clients: () => [makeClient({ id: "c1", name: "Studio Mac" })],
-        seen: () => ({
-          items: [
-            makeSeen({
-              edge: "e1",
-              key: "192.0.2.90",
-              addresses: ["192.0.2.90", "192.0.2.91"],
-              dhcp_name: "Multi-IP Box",
-              queries: 6,
-            }),
-          ],
-          next_cursor: null,
-          total: 1,
-          complete: true,
-        }),
         extra: [
           {
             method: "GET",
@@ -393,24 +330,6 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(within(actPanel).getByText(/No default profile/)).toBeInTheDocument();
     actView.unmount();
 
-    // Log-only multi-IP device explains address-scoped fallback, lets user switch observed addresses,
-    // and never calls /devices/{id}/protection without a controller ID.
-    const protCallsBefore = api.calls.filter((c) => c.path.endsWith("/protection")).length;
-    const logOnlyView = renderLive("/clients/e1%7C192.0.2.90/activity");
-    const logAct = await findPanel("Activity");
-    expect(await within(logAct).findByText("Address-scoped activity")).toBeInTheDocument();
-    expect(within(logAct).getByText("Profiles used")).toBeInTheDocument();
-    const addrChoice = within(logAct).getByRole("combobox", { name: "Observed address" });
-    fireEvent.click(addrChoice);
-    const opt2 = await screen.findByRole("option", { name: "192.0.2.91" });
-    fireEvent.pointerDown(opt2);
-    fireEvent.mouseUp(opt2);
-    fireEvent.click(opt2);
-    await waitFor(() =>
-      expect(api.calls.some((c) => c.path === "/logs/totals" && c.query.get("source_addr") === "192.0.2.91")).toBe(true),
-    );
-    expect(api.calls.filter((c) => c.path.endsWith("/protection"))).toHaveLength(protCallsBefore);
-    logOnlyView.unmount();
   });
 
   it("confirms temporary allow revocation, shows pending/refused at 0 active allows, surfaces truncation, and opens DNS target in Queries (#1260)", async () => {
@@ -489,20 +408,6 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
       state: "active",
       revoke_pending: false,
     };
-    const historicalIpOnlyAllow: TempAllowView = {
-      edge: "e1",
-      allow_id: "a-ip-shared",
-      device: null,
-      device_id: null,
-      source_addr: "192.0.2.55",
-      kind: "dns",
-      target: "other-host.example",
-      profile: "home",
-      created_at: T0,
-      expires_at: T_FUT,
-      state: "active",
-      revoke_pending: false,
-    };
 
     let activeList: TempAllowView[] = [];
     let grantsList: AllowGrant[] = [pendingGrant];
@@ -510,20 +415,6 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     mockApi(
       makeClientRoutes({
         clients: () => [makeClient({ id: "c1", name: "Workstation" })],
-        seen: () => ({
-          items: [
-            makeSeen({
-              edge: "e1",
-              key: "02:00:00:00:09:55",
-              mac: "02:00:00:00:09:55",
-              addresses: ["192.0.2.55"],
-              queries: 3,
-            }),
-          ],
-          next_cursor: null,
-          total: 1,
-          complete: true,
-        }),
         allows: (c: Call) => {
           if (truncateAllows) {
             const raw = c.query.get("cursor");
@@ -556,7 +447,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
 
     // 2. Active DNS allows whose scope Core reports (one whose grant is off the loaded page, one the
     // extension made with no grant), one whose scope was never reported, an IP allow, and truncation:
-    activeList = [dnsAllow, extAllow, unstatedAllow, ipAllow, historicalIpOnlyAllow];
+    activeList = [dnsAllow, extAllow, unstatedAllow, ipAllow];
     grantsList = [pendingGrant];
     truncateAllows = true;
     const view = renderLive("/clients/e1%7Cc1");
@@ -609,14 +500,6 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     expect(await screen.findByText("Temporary allow revoke requested")).toBeInTheDocument();
     expect(revoked).toEqual(["a-dns-1"]);
     view.unmount();
-
-    // 3. MAC-keyed observed-only client must NEVER claim or offer Revoke on an address-only allow sharing a historical IP (#1256).
-    truncateAllows = false;
-    const macObservedView = renderLive("/clients/e1%7C02%3A00%3A00%3A00%3A09%3A55");
-    const macOv = await findPanel("Overview");
-    expect(await within(macOv).findByText("No active temporary allows or recent grants.")).toBeInTheDocument();
-    expect(within(macOv).queryByText("other-host.example")).not.toBeInTheDocument();
-    macObservedView.unmount();
   });
 
   it("shows connection/hostname/uplinks, Connected clients on equipment, refused-allow device link, and safe /devices/<id> resolver (#1261)", async () => {

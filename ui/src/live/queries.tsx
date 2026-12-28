@@ -7,6 +7,7 @@ import { useOpenAlerts } from "@/api/queries/alerts";
 import { useEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
 import { qk } from "@/api/queries/keys";
+import { useKnownDevices, useUnifiNetworks } from "@/api/queries/unifi";
 import { session, type SessionMark } from "@/api/session";
 import type {
   EdgeView,
@@ -41,6 +42,7 @@ import { ChartLoading } from "./chart-loading";
 import { toQueryInstant } from "./helpers";
 import { QueryResult } from "./query-result";
 import { ListRow } from "./list-page";
+import { encodeNetworkKey, networkNames } from "./network-model";
 import { useLiveSession } from "./provider";
 import { PageReadGap, ReadErrorNote, useAlreadyShown } from "./read-note";
 import { ProfileLabel, ProfileName } from "./profile-label";
@@ -1523,11 +1525,38 @@ function formatRowLookupTag(r: LogRecord): string | null {
   return null;
 }
 
+/** Who asked. A device that UniFi doesn't list has no name, so its address and network say which one it was. */
+function QueryDevice({
+  record,
+  devices,
+  networks,
+}: Readonly<{
+  record: LogRecord;
+  /** Left out until UniFi's list is read. */
+  devices: ReadonlyMap<string, string> | undefined;
+  networks: ReadonlyMap<string, string>;
+}>) {
+  if (!devices) return escapeControl(record.device || record.source_addr);
+  const known = record.device ? devices.get(`${record.edge}\0${record.device}`) : undefined;
+  if (known) return known;
+  const network = record.network ? networks.get(encodeNetworkKey(record.edge, record.network)) : undefined;
+  return (
+    <>
+      Unknown device{" "}
+      <small>
+        {escapeControl(record.source_addr)}
+        {network && ` · ${escapeControl(network)}`}
+      </small>
+    </>
+  );
+}
+
 function QueriesResultsTable({
   rows,
   selectedId,
   flagged,
   deviceByMacEdge,
+  networks,
   edgeMap,
   rowLink,
   selectRow,
@@ -1538,7 +1567,8 @@ function QueriesResultsTable({
   rows: readonly LogRecord[];
   selectedId?: string;
   flagged: ReadonlySet<string>;
-  deviceByMacEdge: ReadonlyMap<string, string>;
+  deviceByMacEdge: ReadonlyMap<string, string> | undefined;
+  networks: ReadonlyMap<string, string>;
   edgeMap: ReadonlyMap<string, string>;
   rowLink: (id: string) => LinkProps;
   selectRow: (id: string) => void;
@@ -1560,9 +1590,6 @@ function QueriesResultsTable({
         </thead>
         <tbody>
           {rows.map((r) => {
-            const clientLabel =
-              (r.device ? deviceByMacEdge.get(`${r.edge}\0${r.device}`) : undefined) ??
-              escapeControl(r.device || r.source_addr);
             const lookupTag = formatRowLookupTag(r);
             return (
               <ListRow
@@ -1583,7 +1610,9 @@ function QueriesResultsTable({
                 <td>
                   <QueryResult record={r} />
                 </td>
-                <td className="col-secondary">{clientLabel}</td>
+                <td className="col-secondary">
+                  <QueryDevice record={r} devices={deviceByMacEdge} networks={networks} />
+                </td>
                 <td className="col-secondary">{edgeMap.get(r.edge) ?? escapeControl(r.edge)}</td>
                 <td>{relativeTime(r.ts, undefined, { inline: true })}</td>
               </ListRow>
@@ -1620,12 +1649,8 @@ function resolveActiveDeviceKey(
   return onlyEdge ? encodeDeviceOptionId(onlyEdge, device) : device;
 }
 
-function buildDeviceByMacEdge(devices: readonly KnownDevice[] | undefined): Map<string, string> {
-  const map = new Map<string, string>();
-  for (const d of devices ?? []) {
-    if (d.name) map.set(`${d.edge}\0${d.mac}`, escapeControl(d.name));
-  }
-  return map;
+function buildDeviceByMacEdge(devices: readonly KnownDevice[] | undefined): Map<string, string> | undefined {
+  return devices && new Map(devices.map((d) => [`${d.edge}\0${d.mac}`, escapeControl(d.name || d.mac)]));
 }
 
 function buildPopoverSelected(
@@ -2207,10 +2232,7 @@ export function LiveQueriesPage({
   const bundlesQuery = useEntities("bundles");
   const profilesQuery = useEntities("profiles");
   const lookupsQuery = useEntities("lookup-providers");
-  const devicesQuery = useQuery({
-    queryKey: qk.knownDevices,
-    queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/unifi/known-devices", { signal })),
-  });
+  const devicesQuery = useKnownDevices();
   const openAlertsQuery = useOpenAlerts();
 
   const listScopeKey = useMemo(() => nonTimeFilterSignature(listFilter), [listFilter]);
@@ -2340,6 +2362,8 @@ export function LiveQueriesPage({
   const lookupLabelById = useMemo(() => namedLabelMap(lookupsQuery.data), [lookupsQuery.data]);
   const bundleLabelById = useMemo(() => namedLabelMap(bundlesQuery.data), [bundlesQuery.data]);
   const deviceByMacEdge = useMemo(() => buildDeviceByMacEdge(devicesQuery.data), [devicesQuery.data]);
+  const networksQuery = useUnifiNetworks();
+  const networks = useMemo(() => networkNames(networksQuery.data), [networksQuery.data]);
 
   const filterGroups = useMemo(
     () =>
@@ -2539,6 +2563,7 @@ export function LiveQueriesPage({
           selectedId={selectedId}
           flagged={flagged}
           deviceByMacEdge={deviceByMacEdge}
+          networks={networks}
           edgeMap={edgeMap}
           rowLink={rowLink}
           selectRow={selectRow}

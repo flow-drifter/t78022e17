@@ -20,7 +20,6 @@ import { useAlertCounts, useAllAlerts, useAttention } from "@/api/queries/alerts
 import { useSecrets, useSettings } from "@/api/queries/core";
 import { useEdges, usePendingEdges } from "@/api/queries/edges";
 import { useEntities } from "@/api/queries/entities";
-import { useSeenDevices } from "@/api/queries/telemetry";
 import {
   useKnownDevices,
   useUnifiBindings,
@@ -160,7 +159,7 @@ function LiveFinderRow({
   const linkProps = go.link(result.page, result.id, result.search, result.tab, result.field, result.filters);
   return (
     <a
-      className={result.page === "queries" && result.filters?.qname ? "query-action" : undefined}
+      className={result.page === "queries" && (result.filters?.qname || result.filters?.source_addr) ? "query-action" : undefined}
       href={linkProps.href}
       onClick={(e) => {
         if (!e.defaultPrevented && e.button === 0 && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) {
@@ -188,26 +187,14 @@ function LiveFinder({
   const input = useRef<HTMLInputElement>(null);
   const navigating = useRef(false);
   const [term, setTerm] = useState("");
-  const [debouncedTerm, setDebouncedTerm] = useState("");
   const [chosen, setChosen] = useState<LiveSettingHit>();
   const [objectTerm, setObjectTerm] = useState("");
   const trimmed = term.trim();
-  const debouncedTrimmed = trimmed ? debouncedTerm.trim() : "";
-
-  useEffect(() => {
-    if (!trimmed) return;
-    const timer = window.setTimeout(() => setDebouncedTerm(trimmed), 150);
-    return () => window.clearTimeout(timer);
-  }, [trimmed]);
 
   const alertsQuery = useAllAlerts();
   const edgesQuery = useEdges();
   const unifiDevicesQuery = useUnifiDevices();
   const unifiClientsQuery = useUnifiClients();
-  const seenQuery = useSeenDevices(
-    { q: debouncedTrimmed, per_edge: true, limit: 100 },
-    { enabled: !chosen && debouncedTrimmed.length > 0, keepPrevious: true },
-  );
   const settingsQuery = useSettings();
   const profilesQuery = useEntities("profiles");
   const networksQuery = useUnifiNetworks();
@@ -233,8 +220,6 @@ function LiveFinder({
             edges: edgesQuery.data,
             unifiDevices: unifiDevicesQuery.data,
             unifiClients: unifiClientsQuery.data,
-            seenDevices: seenQuery.data?.items,
-            seenMore: Boolean(seenQuery.data?.next_cursor),
             settings: settingsQuery.data,
             profiles: profilesQuery.data,
             networks: networksQuery.data,
@@ -260,7 +245,6 @@ function LiveFinder({
       edgesQuery.data,
       unifiDevicesQuery.data,
       unifiClientsQuery.data,
-      seenQuery.data,
       settingsQuery.data,
       profilesQuery.data,
       networksQuery.data,
@@ -292,10 +276,7 @@ function LiveFinder({
   const searching =
     !chosen &&
     trimmed.length > 0 &&
-    (unifiClientsQuery.isPending ||
-      unifiDevicesQuery.isPending ||
-      debouncedTrimmed !== trimmed ||
-      seenQuery.isPending);
+    (unifiClientsQuery.isPending || unifiDevicesQuery.isPending);
 
   let emptyMessage = "No matching pages or live items.";
   if (searching) emptyMessage = "Searching…";

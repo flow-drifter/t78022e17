@@ -728,12 +728,11 @@ function resolveQueryClientTarget(inputs: ClientLookupInputs): ResolvedClientTar
       ? { kind: "unavailable", label: fallbackLabel, meta: `Client status unknown on ${edgeName} (could not load client list)` }
       : { kind: "none" };
   }
-  if (deviceId) {
-    return { kind: "unavailable", label: fallbackLabel, meta: `Client unavailable on ${edgeName} (Picket doesn't list it now)` };
-  }
-  return fallbackLabel
-    ? { kind: "unavailable", label: fallbackLabel, meta: `Observed client on ${edgeName} (no verified client record)` }
-    : { kind: "none" };
+  return {
+    kind: "unavailable",
+    label: escapeControl(contextName || "Unknown device"),
+    meta: `${escapeControl(detail.mac || detail.source_addr)}, not listed by UniFi on ${edgeName}`,
+  };
 }
 
 function decidingFeedIdsOf(detail: LogDetail): string[] {

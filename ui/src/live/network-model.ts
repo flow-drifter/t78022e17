@@ -93,6 +93,11 @@ export function encodeNetworkKey(edge: string, networkId: string): string {
   return `${edge}:${networkId}`;
 }
 
+/** The name of each network by its key. */
+export function networkNames(networks: readonly NetworkView[] | undefined): Map<string, string> {
+  return new Map((networks ?? []).map((n) => [encodeNetworkKey(n.edge, n.id ?? ""), n.name || n.id || ""]));
+}
+
 export function decodeNetworkKey(raw: string): { edge: string; networkId: string } | null {
   const sep = raw.indexOf(":");
   if (sep <= 0 || sep === raw.length - 1) return null;

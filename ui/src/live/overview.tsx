@@ -571,7 +571,7 @@ function rankedClients(devices: readonly TopItem[], inventory: readonly UnifiCli
     if (!mac) return [];
     const matches = clients.filter((row) => row.mac === mac);
     const row = matches[0];
-    if (!row || matches.length !== 1 || (item.id && item.id !== row.client?.id)) return [];
+    if (!row || matches.length !== 1 || (item.id && item.id !== row.client.id)) return [];
     return [{ row, count: item.count }];
   }).slice(0, 4);
 }

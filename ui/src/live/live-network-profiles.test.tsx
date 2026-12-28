@@ -380,8 +380,9 @@ describe("live console #997 and #998 flows", () => {
 
     renderLive("/clients");
     expect(await screen.findByText("Family tablet")).toBeInTheDocument();
-    // Unassigned address-keyed device still gets one row (#778).
-    expect(screen.getByText("192.168.10.99")).toBeInTheDocument();
+    // The query log has this address, but no client of UniFi has it.
+    expect(await screen.findByText(/^Showing 1 client /)).toBeInTheDocument();
+    expect(screen.queryByText("192.168.10.99")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("link", { name: /Family tablet/i }));
     expect(await screen.findByText("allowed.example")).toBeInTheDocument();

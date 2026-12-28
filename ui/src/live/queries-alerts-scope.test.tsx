@@ -888,3 +888,46 @@ describe("alert replay links across retained, partially retained, and expired co
     );
   });
 });
+
+describe("who asked, on Queries", () => {
+  it("names a device UniFi lists, and gives any other its address and network", async () => {
+    let failing = true;
+    mockApi(
+      baseQueryRoutes([
+        {
+          method: "GET",
+          path: "/logs",
+          body: {
+            items: [
+              makeLog({ id: "r1", qname: "tablet.example", decision: "allow" }),
+              makeLog({ id: "r2", qname: "doorbell.example", decision: "allow", device: null, source_addr: "192.0.2.77" }),
+              makeLog({ id: "r3", qname: "vpn.example", decision: "allow", device: null, network: null, source_addr: "192.0.2.78" }),
+            ],
+            next_cursor: null,
+          },
+        },
+        { method: "GET", path: "/logs/totals", body: (c: Call) => makeTotals(c.query.get("from")!, c.query.get("to")!) },
+        { method: "GET", path: "/unifi/networks", body: [{ edge: "e-home", id: "net-lan", name: "Family LAN", generation: "g1", bindings: [], subnets: [] }] },
+        {
+          method: "GET",
+          path: "/unifi/known-devices",
+          refuses: true,
+          body: () =>
+            failing
+              ? reply(503, { error: { code: "unavailable", message: "Devices unavailable" } })
+              : [{ id: "dev-tablet", edge: "e-home", mac: "aa:bb:cc:dd:ee:01", name: "Family tablet", unifi_device: false }],
+        },
+      ], { prependExtra: true }),
+    );
+    const { qc } = renderLive("/queries");
+    const client = (name: string) => screen.getByRole("link", { name: new RegExp(name) }).closest("tr")!.cells[2]!;
+    // Without UniFi's list, no device is said to be unknown.
+    await screen.findByText("doorbell.example");
+    expect(client("doorbell.example")).toHaveTextContent(/^192\.0\.2\.77$/);
+    failing = false;
+    await qc.invalidateQueries({ queryKey: ["unifi"] });
+    await waitFor(() => expect(client("tablet.example")).toHaveTextContent(/^Family tablet$/));
+    expect(client("doorbell.example")).toHaveTextContent("Unknown device 192.0.2.77 · Family LAN");
+    expect(client("vpn.example")).toHaveTextContent(/^Unknown device 192\.0\.2\.78$/);
+  });
+});
