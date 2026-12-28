@@ -157,7 +157,7 @@ export function PresetInstallOutcomeBanner({
 export function useFeedPreset(creates: "provider" | "feed", onInstalled: (outcome: PresetInstallOutcome) => void) {
   const presetsQuery = useFeedPresets();
   const installPreset = useInstallFeedPreset();
-  const [chosenId, choose] = useState("");
+  const [chosenId, setChosenId] = useState("");
   const presets = (presetsQuery.data ?? []).filter((p) => Boolean(p.provider) === (creates === "provider"));
   const chosen = presets.find((p) => p.id === chosenId);
 
@@ -185,7 +185,7 @@ export function useFeedPreset(creates: "provider" | "feed", onInstalled: (outcom
               label: escapeControl(p.title) + (p.installed ? " (installed)" : ""),
             })),
           ]}
-          onChange={choose}
+          onChange={setChosenId}
         />
       </Field>
       {presetsQuery.error && (
@@ -203,7 +203,7 @@ export function useFeedPreset(creates: "provider" | "feed", onInstalled: (outcom
       )}
     </>
   );
-  return { field, chosen, restores: Boolean(chosen?.installed), install, clear: () => choose("") };
+  return { field, chosen, restores: Boolean(chosen?.installed), install, clear: () => setChosenId("") };
 }
 
 interface DetachDependencyContext {

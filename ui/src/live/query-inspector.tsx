@@ -50,7 +50,6 @@ import {
 import { fmt, type Go, type LiveFilters, type SelectTab } from "../../console/routes";
 import { relativeTime, timestamp } from "../../console/time";
 import { InspectorShell } from "./inspector-shell";
-import { loadingPanels } from "./loading";
 import { DecodedMessageSection } from "./dns-message";
 import { deviceContextLine, protocolLabel } from "./helpers";
 import { QueryResult, queryResult } from "./query-result";
@@ -64,7 +63,7 @@ import {
   useQueryDnssecEvidence,
   verifyAssociatedAlerts,
 } from "./query-inspector-evidence";
-import { Loading } from "./loading";
+import { Loading, loadingPanels } from "./loading";
 import { ReadErrorNote } from "./read-note";
 import { LiveTemporaryAllow, QueryGrantsSection, type ExistingGrantFeedback } from "./temporary-allow";
 import { ProfileName } from "./profile-label";
@@ -804,64 +803,62 @@ function QueryContextSection({
   const attr = detail.attribution ?? null;
 
   return (
-    <>
-      <Section title="Context and assignment at query time">
-        <FactList rows={rows} />
-        {context.since.profile_changed && (
-          <Note severity="warning" title="Profile changed since this query">
-            <p>The profile configuration changed after this query was recorded.</p>
-          </Note>
-        )}
-        {context.since.bundle_changed.length > 0 && (
-          <Note severity="warning" title="Bundles changed since this query">
-            <p>
-              Changed bundles: {context.since.bundle_changed.map((b) => escapeControl(b)).join(", ")}.
-            </p>
-          </Note>
-        )}
-        {!context.since.complete && (
-          <p>Configuration change history no longer reaches back to this query's timestamp.</p>
-        )}
-        {policyBundles.length > 0 && (
-          <details>
-            <summary>Recorded bundle versions ({fmt(policyBundles.length)})</summary>
-            <FactList
-              rows={policyBundles.map(([bid, info]) => {
-                const name = bundles?.find((b) => b.id === bid)?.name;
-                let versionLabel: string;
-                if (info.head) {
-                  const activating = info.partial ? " (activating)" : "";
-                  versionLabel = `${escapeControl(info.head.slice(0, 16))}${activating}`;
-                } else {
-                  versionLabel = `${escapeControl(info.recorded)} (not retained)`;
-                }
-                return {
-                  label:
-                    name && name !== bid
-                      ? `${escapeControl(name)} (${escapeControl(bid)})`
-                      : escapeControl(bid),
-                  value: versionLabel,
-                };
-              })}
-            />
-          </details>
-        )}
-        {attr && <QueryAttributionBlock attr={attr} />}
-        {decidingBundleId && (
-          <BundleHeadExplain
-            bundleId={decidingBundleId}
-            name={explainName}
-            valueType={responseHop === null ? "name" : stageValueType(reason.stage)}
-            recordedHead={decidingBundle?.head ?? decidingBundle?.recorded}
-            qtype={explainQtype}
-            clientMac={detail.device}
-            sourceAddr={detail.source_addr}
-            tags={detail.ctag}
+    <Section title="Context and assignment at query time">
+      <FactList rows={rows} />
+      {context.since.profile_changed && (
+        <Note severity="warning" title="Profile changed since this query">
+          <p>The profile configuration changed after this query was recorded.</p>
+        </Note>
+      )}
+      {context.since.bundle_changed.length > 0 && (
+        <Note severity="warning" title="Bundles changed since this query">
+          <p>
+            Changed bundles: {context.since.bundle_changed.map((b) => escapeControl(b)).join(", ")}.
+          </p>
+        </Note>
+      )}
+      {!context.since.complete && (
+        <p>Configuration change history no longer reaches back to this query's timestamp.</p>
+      )}
+      {policyBundles.length > 0 && (
+        <details>
+          <summary>Recorded bundle versions ({fmt(policyBundles.length)})</summary>
+          <FactList
+            rows={policyBundles.map(([bid, info]) => {
+              const name = bundles?.find((b) => b.id === bid)?.name;
+              let versionLabel: string;
+              if (info.head) {
+                const activating = info.partial ? " (activating)" : "";
+                versionLabel = `${escapeControl(info.head.slice(0, 16))}${activating}`;
+              } else {
+                versionLabel = `${escapeControl(info.recorded)} (not retained)`;
+              }
+              return {
+                label:
+                  name && name !== bid
+                    ? `${escapeControl(name)} (${escapeControl(bid)})`
+                    : escapeControl(bid),
+                value: versionLabel,
+              };
+            })}
           />
-        )}
-      </Section>
+        </details>
+      )}
+      {attr && <QueryAttributionBlock attr={attr} />}
+      {decidingBundleId && (
+        <BundleHeadExplain
+          bundleId={decidingBundleId}
+          name={explainName}
+          valueType={responseHop === null ? "name" : stageValueType(reason.stage)}
+          recordedHead={decidingBundle?.head ?? decidingBundle?.recorded}
+          qtype={explainQtype}
+          clientMac={detail.device}
+          sourceAddr={detail.source_addr}
+          tags={detail.ctag}
+        />
+      )}
+    </Section>
 
-    </>
   );
 }
 

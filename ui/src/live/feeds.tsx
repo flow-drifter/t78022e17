@@ -1486,7 +1486,12 @@ function blockingReachForRuleType(
 }
 
 /** What a manual feed offers beside one of its rules. */
-type EditRule = { open: (raw: string, button: HTMLButtonElement) => void; more: (raw: string) => ReactNode };
+type EditRule = {
+  open: (raw: string, button: HTMLButtonElement) => void;
+  feed: FeedDef & { id: string };
+  status: FeedStatus | undefined;
+  onSaved: (saved: TrackedManualSave) => void;
+};
 
 function feedEffectTone(entry: EntryView) {
   if (entry.disabled) return "muted";
@@ -1521,7 +1526,8 @@ function FeedEntryDetails({ entry, reach, edit }: Readonly<{ entry: EntryView; r
             <button type="button" className="action secondary" onClick={(event) => edit.open(entry.raw, event.currentTarget)}>
               Edit
             </button>
-            {edit.more(entry.raw)}
+            <RuleAction change="disable" feed={edit.feed} status={edit.status} raw={entry.raw} onSaved={edit.onSaved} />
+            <RuleAction change="remove" feed={edit.feed} status={edit.status} raw={entry.raw} onSaved={edit.onSaved} />
           </>
         )}
         {allowName && <LivePermanentRule action="allow" name={allowName} blockingReach={reach} />}
@@ -2029,12 +2035,9 @@ function FeedRecordsTab({
                 canEditRule
                   ? {
                       open: (raw, trigger) => openEditor({ kind: "rule", raw, format: feed.format ?? "adblock" }, trigger),
-                      more: (raw) => (
-                        <>
-                          <RuleAction change="disable" feed={feed} status={status} raw={raw} onSaved={onSaved} />
-                          <RuleAction change="remove" feed={feed} status={status} raw={raw} onSaved={onSaved} />
-                        </>
-                      ),
+                      feed,
+                      status,
+                      onSaved,
                     }
                   : undefined
               }
