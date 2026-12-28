@@ -4572,6 +4572,39 @@ input[type="number"]::-webkit-outer-spin-button {
   padding: 8px 0;
   overflow-wrap: anywhere;
 }
+.feed-entry {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 41px;
+  padding: 10px 0;
+  text-align: left;
+}
+.feed-entry code {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.feed-entry small {
+  max-width: 30%;
+  text-transform: capitalize;
+}
+.feed-entry:is(:hover, [aria-expanded="true"]) {
+  color: var(--blue);
+}
+.feed-entry[aria-expanded="true"] svg {
+  transform: rotate(180deg);
+}
+.feed-entry-details {
+  padding-bottom: 12px;
+}
+.feed-entry-details .facts {
+  margin: 0 0 8px;
+}
+.feed-entry-details .facts > div + div {
+  margin-top: 4px;
+}
 .record-editor {
   display: grid;
   gap: 5px;

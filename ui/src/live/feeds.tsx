@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
   ArrowRight,
+  ChevronDown,
   Check,
   Download,
   List,
@@ -41,7 +42,7 @@ import type {
   PendingUpdate,
   ProfileDef,
 } from "@/api/types";
-import { ruleReach } from "@/features/bundles/rule";
+import { ruleReach, type RuleReach } from "@/features/bundles/rule";
 import { feedState, FEED_STATE, hasHeldOrRejected, importMismatch, sum } from "@/features/feeds/state";
 import { FEED_FORMATS, formatOptionKeys } from "@/lib/feed-formats";
 import { formatBytes } from "@/lib/format";
@@ -1477,58 +1478,63 @@ function blockingReachForRuleType(
   return ruleReach("block", feed.id, effectiveBundles, [...profiles]);
 }
 
-function FeedEntryRetention({ entry }: Readonly<{ entry: EntryView }>) {
-  if (entry.dropped_at) {
-    return (
-      <div className="under">
-        Left source {timestamp(entry.dropped_at)} ·{" "}
-        {entry.expires_at ? <>expires {timestamp(entry.expires_at)}</> : "kept indefinitely"}
-      </div>
-    );
+function FeedEntryDetails({ entry, reach }: Readonly<{ entry: EntryView; reach: RuleReach }>) {
+  const allowName = entry.permanent_allow_eligible ? entry.permanent_allow_name : undefined;
+  const effect = entry.disabled ? "disabled by its publisher" : escapeControl(entry.effect);
+  const rows: FactRow[] = [
+    { label: "Type · Effect", value: `${escapeControl(entry.rule_type)} · ${effect}` },
+    { label: "Kind", value: escapeControl(entry.kind) },
+    { label: "Source", value: escapeControl(entry.source) },
+    { label: "First seen", value: relativeTime(entry.first_seen_at) },
+  ];
+  if (entry.last_seen_at && entry.last_seen_at !== entry.first_seen_at) {
+    rows.push({ label: "Last seen", value: relativeTime(entry.last_seen_at) });
   }
-  if (entry.expires_at) {
-    return <div className="under">Expires {timestamp(entry.expires_at)}</div>;
-  }
-  return null;
+  if (entry.dropped_at) rows.push({ label: "Left source", value: timestamp(entry.dropped_at) });
+  if (entry.expires_at) rows.push({ label: "Expires", value: timestamp(entry.expires_at) });
+  else if (entry.dropped_at) rows.push({ label: "Retention", value: "Kept indefinitely" });
+
+  return (
+    <div className="feed-entry-details">
+      <FactList rows={rows} />
+      {allowName && <LivePermanentRule action="allow" name={allowName} blockingReach={reach} />}
+    </div>
+  );
 }
 
-function FeedEntryRow({
-  entry,
+function FeedEntryTable({
+  items,
   dnsReach,
   ipReach,
-}: Readonly<{
-  entry: EntryView;
-  dnsReach: ReturnType<typeof ruleReach>;
-  ipReach: ReturnType<typeof ruleReach>;
-}>) {
-  const allowName = entry.permanent_allow_eligible ? entry.permanent_allow_name : undefined;
-  const reach = entry.rule_type === "ip" ? ipReach : dnsReach;
-  const showLastSeen = Boolean(entry.last_seen_at && entry.last_seen_at !== entry.first_seen_at);
+}: Readonly<{ items: readonly EntryView[]; dnsReach: RuleReach; ipReach: RuleReach }>) {
+  const [expanded, setExpanded] = useState<string | null>(null);
   return (
-    <tr>
-      <td>
-        <code>{escapeControl(entry.raw)}</code>
-        {allowName && (
-          <div>
-            <LivePermanentRule action="allow" name={allowName} blockingReach={reach} />
-          </div>
-        )}
-      </td>
-      <td>
-        <span>
-          {escapeControl(entry.rule_type)} · {entry.disabled ? "disabled by its publisher" : escapeControl(entry.effect)}
-        </span>
-        <div className="under">{escapeControl(entry.kind)}</div>
-      </td>
-      <td>
-        <span>{escapeControl(entry.source)}</span>
-        <div className="under">
-          First seen {relativeTime(entry.first_seen_at)}
-          {showLastSeen && <> · last seen {relativeTime(entry.last_seen_at)}</>}
-        </div>
-        <FeedEntryRetention entry={entry} />
-      </td>
-    </tr>
+    <table aria-label="Feed records" className="grid records">
+      <thead>
+        <tr>
+          <th>Rule · Effect</th>
+        </tr>
+      </thead>
+      <tbody>
+        {items.map((entry) => {
+          const key = `${entry.rule_type}:${entry.id}:${entry.key}`;
+          const open = expanded === key;
+          const effect = entry.disabled ? "disabled" : escapeControl(entry.effect);
+          return (
+            <tr key={key}>
+              <td>
+                <button type="button" className="feed-entry" aria-expanded={open} onClick={() => setExpanded(open ? null : key)}>
+                  <code>{escapeControl(entry.raw)}</code>
+                  <small className={effect === "allow" ? "green" : "muted"}>{effect}</small>
+                  <ChevronDown size={15} aria-hidden />
+                </button>
+                {open && <FeedEntryDetails entry={entry} reach={entry.rule_type === "ip" ? ipReach : dnsReach} />}
+              </td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </table>
   );
 }
 
@@ -1911,25 +1917,7 @@ function FeedRecordsTab({
           )}
 
           <div className="grid-scroll">
-            <table aria-label="Feed records" className="grid records">
-              <thead>
-                <tr>
-                  <th>Rule</th>
-                  <th>Type · Effect</th>
-                  <th>Source · Retention</th>
-                </tr>
-              </thead>
-              <tbody>
-                {items.map((entry) => (
-                  <FeedEntryRow
-                    key={`${entry.rule_type}:${entry.id}:${entry.key}`}
-                    entry={entry}
-                    dnsReach={dnsReach}
-                    ipReach={ipReach}
-                  />
-                ))}
-              </tbody>
-            </table>
+            <FeedEntryTable items={items} dnsReach={dnsReach} ipReach={ipReach} />
             {entriesQuery.isPending && <p className="log-empty">Loading records…</p>}
             {!entriesQuery.isPending && !entriesQuery.error && items.length === 0 && (
               <p className="log-empty">No matching records.</p>

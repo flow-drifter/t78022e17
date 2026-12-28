@@ -1962,7 +1962,9 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
     // 1. Payload-only Suricata feed defaults straight to original signatures.
     const onlyView = renderLive("/feeds/sig-only/records");
     expect(await screen.findByText(/sid:2000001/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /sid:2000001/ }));
     expect(screen.getByText("suricata · alert")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Allow permanently/ })).not.toBeInTheDocument();
     expect(screen.queryByText("No matching records.")).not.toBeInTheDocument();
     onlyView.unmount();
 
@@ -1976,6 +1978,7 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
 
     fireEvent.click(screen.getByRole("button", { name: "View original signatures" }));
     expect(await screen.findByText(/sid:2000002/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /sid:2000002.*disabled/ }));
     expect(screen.getByText("suricata · disabled by its publisher")).toBeInTheDocument();
     const suriCall = api.calls.find(
       (c) => c.method === "GET" && c.path === "/feeds/sig-mixed/entries" && c.query.get("rule_type") === "suricata",
@@ -2105,8 +2108,15 @@ describe("live feed settings, run details/samples, manual reload alignment, and 
       renderLive("/feeds/agg-feed/records");
 
       // 1. Both expiring and indefinite retained entries show when they left the source.
-      expect(await screen.findByText("||expiring.example^")).toBeInTheDocument();
-      expect(screen.getAllByText(/Left source/i)).toHaveLength(2);
+      const expiring = await screen.findByRole("button", { name: /expiring.example/, expanded: false });
+      fireEvent.click(expiring);
+      expect(screen.getByText("Left source")).toBeInTheDocument();
+      expect(screen.getByText("Expires")).toBeInTheDocument();
+      expect(screen.getByText("Last seen")).toBeInTheDocument();
+      fireEvent.click(screen.getByRole("button", { name: /forever.example/ }));
+      expect(expiring).toHaveAttribute("aria-expanded", "false");
+      expect(screen.getByText("Left source")).toBeInTheDocument();
+      expect(screen.queryByText("Expires")).not.toBeInTheDocument();
       expect(screen.getByText(/kept indefinitely/i)).toBeInTheDocument();
       expect(await screen.findByText(/Export exceeds reimport limits/i)).toBeInTheDocument();
 
