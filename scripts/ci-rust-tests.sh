@@ -26,7 +26,11 @@ if [ "$side" = edge ]; then
     for package in $edge_packages; do
         set -- --package "$package" "$@"
     done
-    exec cargo nextest "$command" --profile ci --cargo-profile ci --locked "$@"
+    # Many edge tests build large rule bundles: these two crates at opt-level 3 cut the tests' time by a
+    # third. The rest of the workspace gains less than its build loses (docs/benchmarks/ci-minutes.md).
+    exec cargo nextest "$command" --profile ci --cargo-profile ci --locked \
+        --config 'profile.ci.package.picket-rules.opt-level=3' \
+        --config 'profile.ci.package.picket-bundle.opt-level=3' "$@"
 fi
 for package in $edge_packages; do
     set -- --exclude "$package" "$@"
