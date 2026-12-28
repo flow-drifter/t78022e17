@@ -47,6 +47,10 @@ Environment=MALLOC_ARENA_MAX=4
 # large update on it can pass MemoryHigh and stall (docs/benchmarks/edge-allocator.md).
 Environment=MALLOC_MMAP_THRESHOLD_=262144
 WatchdogSec=30
+# A process with a thread that a hanging drive holds can't be killed. systemd waits this long in each of five
+# steps before it starts the next one beside it, without DNS meanwhile. An orderly stop has
+# limits of 2 s for the sensor, 20 s for the logs, 2 s for the diagnostic log and 2 s for the rest.
+TimeoutStopSec=30
 Restart=always
 RestartSec=1
 OOMScoreAdjust=-900

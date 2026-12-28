@@ -1942,6 +1942,39 @@ mod tests {
         }
     }
 
+    /// An edge that stops while its SSD hangs, before any check says so: the records go to internal storage in
+    /// time.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stopping_shipper_waits_only_briefly_for_the_ssd() {
+        let d = tempfile::tempdir().unwrap();
+        let storage = crate::ssd_jobs::tests::storage(d.path());
+        let (_release, hung) = std::sync::mpsc::channel::<()>();
+        let (began, mut begins) = tokio::sync::mpsc::unbounded_channel();
+        let env = Arc::new(HangingDrive {
+            storage: Arc::clone(&storage),
+            // After the two that list its segments.
+            at: 3.into(),
+            hung: Mutex::new(Some(hung)),
+            began,
+        });
+        let sink = Arc::new(ScriptSink::default());
+        *sink.default.lock().unwrap() = Some(PostOutcome::Unreachable("down".into()));
+        let (p, rx) = LogProducer::new("b00t".into(), Arc::default());
+        let s = Shipper::new(rx, env, sink, Arc::default(), Arc::default(), Timings::default());
+        let last = p.emit_with_receipt(event_record("last", fields(&[])));
+        let (tx, shutdown) = watch::channel(false);
+        let run = tokio::spawn(s.run(shutdown));
+        begins.recv().await.unwrap();
+        storage.stopping();
+        tx.send(true).unwrap();
+        // Two minutes without the limit.
+        let ended = tokio::time::timeout(Duration::from_secs(20), run).await;
+        ended.expect("in time").unwrap();
+        assert_eq!(last.await.unwrap(), Delivery::Spooled);
+        let spooled = std::fs::read_dir(storage.data.spool_dir().join("security")).unwrap();
+        assert_eq!(spooled.count(), 1);
+    }
+
     /// The SSD hangs at one step of the shipper after the other. Records go on to core meanwhile, and once the
     /// drive answers, all of them have arrived, also those of a step that ended late.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

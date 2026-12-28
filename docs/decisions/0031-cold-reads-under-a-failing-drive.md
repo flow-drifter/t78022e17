@@ -181,6 +181,11 @@ power cut leaves of it hides no other record. A segment that a late delete takes
 dropped. Records wait in memory meanwhile, 10,000 at most. A Semgrep rule keeps the shipper's file work in such
 steps.
 
+*When the edge stops*, the shipper uses the SSD for 3 s more. What isn't written by then goes to internal storage,
+or is lost if that has no room either. A process with a thread that the drive holds can't be killed, and systemd
+waits `TimeoutStopSec` in each of five steps before it starts the next one, without DNS meanwhile. So the unit sets
+30 s instead of the usual 90.
+
 *Moving back to the SSD:* first the record is saved there, then the copy's goes, then the copy. At each point a
 start finds one complete record, and it prefers the copy's.
 
