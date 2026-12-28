@@ -471,7 +471,11 @@ describe("live #1001, #1002, and #1003 console flows", () => {
 
     // Switch to Records tab: Allow permanently must use canonical permanent_allow_name (never reversed key).
     fireEvent.click(screen.getByRole("tab", { name: "Records" }));
-    expect(await screen.findByText("||bad.example.org^")).toBeInTheDocument();
+    const rule = await screen.findByRole("button", { name: /bad.example.org/, expanded: false });
+    expect(screen.queryByRole("button", { name: /Allow permanently/ })).not.toBeInTheDocument();
+    fireEvent.click(rule);
+    expect(rule).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("subdomains")).toBeInTheDocument();
     fireEvent.click(await screen.findByRole("button", { name: "Allow permanently…" }));
     expect(await screen.findByText("@@||bad.example.org^")).toBeInTheDocument();
     expect(screen.queryByText("@@||org.example.bad^")).not.toBeInTheDocument();
