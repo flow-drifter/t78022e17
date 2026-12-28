@@ -1,4 +1,4 @@
-import { useEffect, type ComponentProps, type FocusEventHandler, type ReactNode, type Ref } from "react";
+import { useEffect, useEffectEvent, type ComponentProps, type FocusEventHandler, type ReactNode, type Ref } from "react";
 import { Dialog } from "@base-ui/react/dialog";
 import { X } from "lucide-react";
 import { useScopedDiscardDialog } from "../../console/drafts";
@@ -64,19 +64,24 @@ export function panelContainer(from?: Element | null): HTMLElement | undefined {
 export function CreatePanel({
   open,
   title,
+  onOpen,
   onClose,
   children,
 }: Readonly<{
   open: boolean;
   title: string;
+  /** Starts a new form, however the panel came to be opened. */
+  onOpen?: () => void;
   onClose: () => void;
   children: (close: () => void) => ReactNode;
 }>) {
   const active = useShellOverlay();
   const { popupRef, bodyRef, guard, reset, beginClose, dialog, onFocusCapture } = useScopedDiscardDialog();
 
+  const started = useEffectEvent(() => onOpen?.());
   useEffect(() => {
-    if (!open) reset();
+    if (open) started();
+    else reset();
   }, [open, reset]);
 
   function closeNow() {

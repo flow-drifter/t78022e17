@@ -1111,8 +1111,12 @@ function pinnedWindow({ page, filters }: LiveRoute): QueryWindow | undefined {
 
 /** The route of the address, with what its history entry keeps beside it. */
 function currentRoute(): LiveRoute {
-  const route = readLiveRoute();
-  const pinned = (history.state as { picketWindow?: QueryWindow } | null)?.picketWindow;
+  const kept = history.state as { picketWindow?: QueryWindow; picketId?: string } | null;
+  const read = readLiveRoute();
+  // The address leaves out the gateway of a client, device or network.
+  const named = kept?.picketId ? { ...read, id: kept.picketId } : read;
+  const route = livePathOf(named) === livePathOf(read) ? named : read;
+  const pinned = kept?.picketWindow;
   if (route.page !== "queries" || !pinned || route.filters?.from || route.filters?.to) return route;
   if ((route.filters?.window ?? `${DEFAULT_PRESET_HOURS}h`) !== pinned.window) return route;
   return { ...route, filters: { ...route.filters, ...pinned } };
@@ -1123,20 +1127,20 @@ function syncHistoryUrl(current: LiveRoute, next: LiveRoute, replace: boolean) {
   const curPath = window.location.pathname + window.location.search;
   const picketWindow = pinnedWindow(next);
   if (nextPath === curPath) {
-    if (picketWindow) history.replaceState({ ...(history.state as object | null), picketWindow }, "");
+    history.replaceState({ ...(history.state as object | null), picketId: next.id, ...(picketWindow && { picketWindow }) }, "");
     return;
   }
   // Keep the opening list across tabs and row switches. Back can still revisit
   // clicked rows, while Close returns directly to the list that opened them.
   let list: ListEntry | undefined;
-  if (current.page === next.page && next.id && next.id !== CREATE_ID) {
+  if (current.page === next.page && next.id) {
     if (current.id) list = inspectorListEntry();
     else if (!replace && !current.deviceResolveId && !current.notFound) {
       list = { index: liveHistoryIndex, path: livePathOf(current) };
     }
   }
   if (!replace) liveHistoryIndex++;
-  const state = { picketIndex: liveHistoryIndex, ...(list && { picketList: list }), ...(picketWindow && { picketWindow }) };
+  const state = { picketIndex: liveHistoryIndex, ...(next.id && { picketId: next.id }), ...(list && { picketList: list }), ...(picketWindow && { picketWindow }) };
   history[replace ? "replaceState" : "pushState"](state, "", nextPath);
 }
 
@@ -1428,7 +1432,9 @@ function useLiveRouter(
   const go: Go = Object.assign(
     (...args: Parameters<Go>) => {
       const next = destination(args, freshCarriedRange(carriedRange));
-      navigate(next, false, Boolean(next.field));
+      // A new record takes the place of its form, which Back would only open empty.
+      const created = id === CREATE_ID && next.page === page && Boolean(next.id);
+      navigate(next, created, Boolean(next.field));
       onCloseMenus();
     },
     {
@@ -1496,24 +1502,28 @@ function useLiveRouter(
     },
     // The panel asked about its draft already. What it created may be open by now.
     close: () => {
-      if (readLiveRoute().id === CREATE_ID) commitRoute({ page, search, filters, range: route.range }, true);
+      if (readLiveRoute().id === CREATE_ID) returnToList(false);
     },
   };
 
-  function closeInspector(deleted: boolean) {
+  function returnToList(deleted: boolean) {
     const list = { page, search, filters, range: route.range };
+    const entry = inspectorListEntry();
+    if (!deleted && entry && entry.index < liveHistoryIndex && entry.path === livePathOf(list)) {
+      // The discard dialog already guarded this particular traversal.
+      if (approvedClose.current) return;
+      approvedClose.current = entry;
+      history.go(entry.index - liveHistoryIndex);
+    } else {
+      // Direct links, deleted records and changed filters have no equivalent list to return to.
+      commitRoute(list, true);
+    }
+  }
+
+  function closeInspector(deleted: boolean) {
     guard(() => {
       focusRow.current = selectedRowLink() ?? document.querySelector<HTMLElement>('.workspace input[type="search"]');
-      const entry = inspectorListEntry();
-      if (!deleted && entry && entry.index < liveHistoryIndex && entry.path === livePathOf(list)) {
-        // The discard dialog already guarded this particular traversal.
-        if (approvedClose.current) return;
-        approvedClose.current = entry;
-        history.go(entry.index - liveHistoryIndex);
-      } else {
-        // Direct links, deleted records and changed filters have no equivalent list to return to.
-        commitRoute(list, true);
-      }
+      returnToList(deleted);
     }, page);
   }
 
@@ -1921,6 +1931,14 @@ function LiveAuthenticatedShell({
         <Panels tab={tab} setTab={setTab} items={loadingPanels(shortId.tabs, tab, "Loading details…")} />
       </InspectorShell>
     );
+  } else if (shortId.failed) {
+    inspectorContent = (
+      <InspectorShell title="Details" dismiss={dismissInspector}>
+        <div className="tab-body">
+          <ReadErrorNote title="Could not load this page" error={shortId.failed.error} inCard onRetry={shortId.failed.retry} />
+        </div>
+      </InspectorShell>
+    );
   } else if (inspecting && id) {
     inspectorContent = (
       <LiveInspectorContent
@@ -2025,7 +2043,8 @@ function LiveAuthenticatedShell({
           {!notFound && TIME_SCOPED_PAGES.has(page) && <LiveTimePicker range={range} onChange={setRange} />}
         </div>
         <SaveDock value={dock}>
-          <CreateRouteContext value={createRoutes}>
+          {/* A panel opens into the console, which is there after the first render. */}
+          <CreateRouteContext value={dock ? createRoutes : { ...createRoutes, kind: undefined }}>
             <LivePageContent
               route={route}
               range={range}

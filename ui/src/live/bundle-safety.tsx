@@ -193,7 +193,7 @@ function SafetyFindings({ bundleId, names, go }: Readonly<{ bundleId: string; na
   );
 }
 
-export function BundleSafetyTab({ bundleId, detail, go }: Readonly<{ bundleId: string; detail: BundleDetail | undefined; go: Go }>) {
+export function BundleSafetyTab({ bundleId, detail, error, onRetry, go }: Readonly<{ bundleId: string; detail: BundleDetail | undefined; error: unknown; onRetry: () => void; go: Go }>) {
   const bundlesQuery = useEntities("bundles");
   const feedsQuery = useEntities("feeds");
   const alerts = useBundleSafetyFindings(bundleId, { limit: FINDINGS_PAGE }).data?.alerts ?? [];
@@ -213,10 +213,11 @@ export function BundleSafetyTab({ bundleId, detail, go }: Readonly<{ bundleId: s
       <Section title="Checks" action={<HeaderLink link={go.link("settings", "safety")} label="Safety settings" />}>
         {checks.some((c) => c.state === "skipped") && (
           <Note severity="warning" title="Safety check incomplete">
-            <p>A reference or allow bundle was too large to compare, so findings may be missing.</p>
+            <p>At least one bundle could not be compared, so findings may be missing. Each check below says why.</p>
           </Note>
         )}
-        {!detail && <Loading>Loading safety checks…</Loading>}
+        {Boolean(error) && <ReadErrorNote title="Could not load safety checks" error={error} inCard={!detail} onRetry={onRetry} />}
+        {!detail && !error && <Loading>Loading safety checks…</Loading>}
         {detail && checks.length === 0 && <p className="muted">No safety checks apply to this bundle.</p>}
         {checkPage.items.map((check) => (
           <CheckRow

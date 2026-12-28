@@ -1164,19 +1164,7 @@ describe("live profile creation routes and legal ID 'new' (#1064)", () => {
     expect(putCalls[0]?.baseRevision).toBe("rev-new-1");
     expect(putCalls[0]?.body.name).toBe("New Renamed");
 
-    // 3. Navigate Back right after creation/edit: /profiles/new/settings -> /new/profiles (create form) -> /profiles (closed),
-    // without triggering a false discard prompt on an untouched creation form.
-    window.history.back();
-    await waitFor(() => expect(window.location.pathname).toBe("/new/profiles"));
-    inspector = await screen.findByRole("complementary", { name: "Details" });
-    expect(await within(inspector).findByText("New profile", { selector: "strong" })).toBeInTheDocument();
-    expect(within(inspector).getByLabelText<HTMLInputElement>("Profile ID").value).toBe("");
-    // While /new/profiles is open, the existing profile row with ID "new" must not be marked selected.
-    expect(within(table).getByRole("link", { name: "New Renamed" }).closest("tr")).not.toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
-
+    // 3. Back right after creation goes to the list: the new profile took the place of its form.
     window.history.back();
     await waitFor(() => expect(window.location.pathname).toBe("/profiles"));
     await waitFor(() => expect(screen.queryByRole("complementary", { name: "Details" })).not.toBeInTheDocument());

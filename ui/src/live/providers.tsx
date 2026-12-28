@@ -627,14 +627,14 @@ function providerStatusBadge(
   status: ProviderStatus | undefined,
   readState: StatusReadState,
   progress?: ProviderCheckProgress | null,
-): { label: string; tone: string } {
+): { label: ReactNode; tone: string } {
   if (provider.enabled === false) return { label: "Disabled", tone: "gray" };
   if (status?.checking || progress?.state === "checking") return { label: "Checking", tone: "blue" };
   if (status?.failing_since) return { label: "Failing", tone: "red" };
   if (status?.paused_until) return { label: "Paused", tone: "amber" };
   if (!status) {
     return readState === "loading"
-      ? { label: "Loading…", tone: "gray" }
+      ? { label: <Loading layout="text">Loading provider status…</Loading>, tone: "gray" }
       : { label: "Status unavailable", tone: "amber" };
   }
   return { label: "Enabled", tone: "green" };
@@ -2783,7 +2783,7 @@ const patternText = (provider: FeedProviderDef) => filePatterns(provider).map((f
 
 /**
  * The provider's `files` with these patterns. A pattern keeps what it sets for new feeds, also when it was edited:
- * then it stands on the same line as before.
+ * then it stands on the same line as before, with no line added or removed.
  */
 function withFilePatterns(provider: FeedProviderDef, patterns: readonly string[]): NonNullable<FeedProviderDef["files"]> {
   const saved = filePatterns(provider);
@@ -2791,7 +2791,7 @@ function withFilePatterns(provider: FeedProviderDef, patterns: readonly string[]
   const next = patterns.map((match, i) => {
     const same = saved.find((f) => f.match === match);
     if (same) return same;
-    const edited = saved[i];
+    const edited = patterns.length === saved.length ? saved[i] : undefined;
     return edited && left.includes(edited) ? { ...edited, match } : { match };
   });
   return [...(provider.files ?? []).filter((f) => !saved.includes(f)), ...next];

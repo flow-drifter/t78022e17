@@ -11,8 +11,6 @@ import {
   useSettings,
 } from "@/api/queries/core";
 import { useEntities } from "@/api/queries/entities";
-import {
-} from "@/api/queries/network";
 import type {
   CrosscheckConflict,
   Issue,
@@ -1154,17 +1152,19 @@ function AlertDelaysSection({
       <p>{ALERT_DELAY_TEXT}</p>
       {loading && <Loading rows={8}>Loading alert delays…</Loading>}
       {Boolean(error) && <ReadErrorNote title="Could not load alert delays" error={error} inCard={delays.length === 0} onRetry={onRetry} />}
-      {items.map((row) => (
-        <TypedSettingField
-          key={row.kind}
-          ctx={ctx}
-          path={ALERT_DELAY + row.kind}
-          label={escapeControl(row.title)}
-          help={escapeControl(row.description)}
-          baseline={formatDelay(row.defaultS ?? 0)}
-          example={formatDelay(row.defaultS ?? 0)}
-        />
-      ))}
+      <div role="group" aria-label="Alert delays">
+        {items.map((row) => (
+          <TypedSettingField
+            key={row.kind}
+            ctx={ctx}
+            path={ALERT_DELAY + row.kind}
+            label={escapeControl(row.title)}
+            help={escapeControl(row.description)}
+            baseline={formatDelay(row.defaultS ?? 0)}
+            example={formatDelay(row.defaultS ?? 0)}
+          />
+        ))}
+      </div>
       {pager}
     </section>
   );

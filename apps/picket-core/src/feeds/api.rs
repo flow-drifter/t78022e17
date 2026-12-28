@@ -1152,14 +1152,27 @@ async fn get_file(State(s): State<SharedState>, ApiPath(id): ApiPath<String>) ->
     Ok(([(axum::http::header::CONTENT_TYPE, "application/json")], body).into_response())
 }
 
+/// Whether a comment's text looks like a rule at all: the parser also takes many a note for one, such as
+/// `Homepage: https://example.com/list` or a single word.
+fn reads_as_rule(format: picket_rules::formats::Format, text: &str) -> bool {
+    use picket_rules::formats::Format;
+    let mut words = text.split_whitespace();
+    let first = words.next().unwrap_or_default();
+    if format == Format::Adblock && words.next().is_some() {
+        return text.starts_with(['|', '@', '/', '*'])
+            || ["##", "#@#", "#?#", "#$#", "#%#"].iter().any(|m| text.contains(m))
+            || first.parse::<std::net::IpAddr>().is_ok();
+    }
+    text.contains(['.', ':', '/', '|', '^', '#', '$', '*'])
+}
+
 /// True for a comment that holds a rule, such as one an admin took out of use.
 fn is_disabled_rule(format: picket_rules::formats::Format, line: &str) -> bool {
     use picket_rules::classify::{Item, Line};
     use picket_rules::formats::{DomainsAs, comment_body, is_comment, parse_line};
     let line = line.trim_start_matches('\u{feff}').trim();
     comment_body(format, line).map(str::trim).is_some_and(|rule| {
-        // A single word is far more often a note than a name to block.
-        rule.contains(['.', ':', '/'])
+        reads_as_rule(format, rule)
             && !is_comment(format, rule)
             && matches!(parse_line(format, DomainsAs::Exact, rule, false),
                 Line::Items(items) if items.iter().any(|i| matches!(i, Item::Rule(_) | Item::BrowserOnly(_))))

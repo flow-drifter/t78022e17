@@ -109,9 +109,8 @@ def connect_edge(api: Api, key: str, controller: dict[str, str]) -> str:
         e["edge"] == edge and (e.get("site") or {}).get("read_id") for e in api.call("GET", "/unifi/status")["edges"]))
     change = {"upsert": [
         {"edge": edge, "generation": generation, "object": controller["network"], "profile": "profile0"},
-    ]}
-    token = urllib.parse.quote(api.call("POST", "/unifi/preview", change)["edges"][0]["token"])
-    api.call("POST", f"/unifi/bindings?token={token}", change)
+    ], "base": {}}
+    api.call("POST", "/unifi/bindings", change)
     return edge
 
 

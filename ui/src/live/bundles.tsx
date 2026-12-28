@@ -314,6 +314,7 @@ function CreateBundlePanel({ go }: Readonly<{ go: Go }>) {
       icon={<Plus size={15} />}
       title="New bundle"
       submit="Create bundle"
+      unsaved={name !== ""}
       submitDisabled={!name.trim()}
       onOpen={() => {
         setGeneratedId(generateEntityId());
@@ -1673,7 +1674,7 @@ export function LiveBundleInspector({
       },
       ...(bundle.purpose === "ids"
         ? []
-        : [{ label: "Safety" as const, content: <BundleSafetyTab bundleId={bundle.id} detail={detail} go={go} /> }]),
+        : [{ label: "Safety" as const, content: <BundleSafetyTab bundleId={bundle.id} detail={detail} error={detailQuery.error} onRetry={() => void detailQuery.refetch()} go={go} /> }]),
       {
         label: "History",
         content: <BundleVersionsPanel bundleId={bundle.id} purpose={bundle.purpose} status={detail ?? status} />,

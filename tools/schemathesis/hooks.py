@@ -152,9 +152,13 @@ def generation() -> str:
 
 
 def binding(_: dict) -> dict:
-    current = next((b for b in api.get(BINDINGS) or [] if b["edge"] == EDGE), {})
-    change = {"edge": EDGE, "generation": generation(), "object": CONTROLLER["network"], "profile": sample("profiles")}
-    return {"upsert": [change | ({"id": current["id"]} if current else {})]}
+    network = CONTROLLER["network"]
+    here = [b for b in api.get(BINDINGS) or [] if b["edge"] == EDGE and b["object"] == network]
+    current = here[0] if here else {}
+    change = {"edge": EDGE, "generation": generation(), "object": network, "profile": sample("profiles")}
+    # What the change started from, else it is refused.
+    return {"upsert": [change | ({"id": current["id"]} if current else {})],
+            "base": {b["id"]: b["profile"] for b in here}}
 
 
 def network_policy(_: dict) -> dict:
@@ -208,7 +212,6 @@ BODIES = {
     "/unifi/controllers/{edge}": lambda _: {
         "url": CONTROLLER["url"], "pin_sha256": CONTROLLER["pin_sha256"], "api_key_secret": "unifi"},
     "/unifi/network-policies": network_policy,
-    "/unifi/preview": binding,
     "/unifi/writes": unifi_write,
 }
 
@@ -303,11 +306,6 @@ def before_call(_context, case, **_kwargs) -> None:
             set_upload(case, path)
         else:
             set_body(case, path)
-    if path == BINDINGS and case.method == "POST" and isinstance(case.body, dict) and chance(0.8):
-        # A save sends back the token of the preview of the same change.
-        answer = api.send("POST", "/unifi/preview", case.body)
-        if answer.ok:
-            case.query["token"] = answer.json()["edges"][0]["token"]
 
 
 @schemathesis.hook

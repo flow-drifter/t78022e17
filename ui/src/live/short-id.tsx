@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { MonitorSmartphone, Network, Router } from "lucide-react";
 import { useEdges } from "@/api/queries/edges";
-import { useKnownDevices, useUnifiBindings, useUnifiNetworkPolicies, useUnifiNetworks } from "@/api/queries/unifi";
+import { useKnownDevices, useUnifiBindings, useUnifiDevices, useUnifiNetworkPolicies, useUnifiNetworks } from "@/api/queries/unifi";
 import type { EdgeView } from "@/api/types";
 import { escapeControl } from "@/lib/text";
 import { LinkRow, Note, Section } from "../../console/primitives";
@@ -9,6 +9,7 @@ import { CREATE_ID, type Go, type Page } from "../../console/routes";
 import { resolveCrossInventoryDevice } from "./client-model";
 import { InspectorShell } from "./inspector-shell";
 import { encodeNetworkKey } from "./network-model";
+import { unifiDeviceRowId } from "./unifi-identity";
 
 type ShortIdPage = "clients" | "unifi" | "networks";
 type Match = { page: ShortIdPage; id: string; label: string; gateway: string };
@@ -59,6 +60,8 @@ export function useShortId(page: Page, id: string | undefined): {
   pending: boolean;
   /** The tabs to show until it is found. */
   tabs: typeof GATEWAY_TABS | typeof DEVICE_TABS;
+  /** The read that failed, when nothing was found without it. */
+  failed: { error: unknown; retry: () => void } | undefined;
 } {
   const short = isShort(page, id);
   const gateways = useEdges();
@@ -67,6 +70,8 @@ export function useShortId(page: Page, id: string | undefined): {
   const device = lookup && page !== "networks";
   const network = lookup && page === "networks";
   const known = useKnownDevices({ enabled: device });
+  // Only UniFi's own list has a device that has no ID there.
+  const devices = useUnifiDevices(undefined, { enabled: device && page === "unifi" });
   const networks = useUnifiNetworks(undefined, { enabled: network });
   const bindings = useUnifiBindings(undefined, { enabled: network });
   const policies = useUnifiNetworkPolicies(undefined, { enabled: network });
@@ -76,17 +81,22 @@ export function useShortId(page: Page, id: string | undefined): {
     const gateway = gatewayNames(edges);
     if (device && known.data) {
       const found = resolveCrossInventoryDevice(id, undefined, known.data, edges);
-      if (found.kind === "not_found") return [];
+      if (found.kind === "not_found") {
+        return (devices.data ?? [])
+          .filter((d) => unifiDeviceRowId(d).endsWith(`:${id}`))
+          .map((d) => ({ page: "unifi", id: unifiDeviceRowId(d), label: escapeControl(d.name || id), gateway: gateway(d.edge) }));
+      }
       const all = found.kind === "unique" ? [found.target] : found.candidates;
       return all.map((c) => ({ page: c.destination.page, id: c.destination.id, label: c.destination.label, gateway: c.edgeLabel }));
     }
     if (!network) return [];
     return networkMatches(id, gateway, networks.data, bindings.data, policies.data);
-  }, [id, device, network, edges, known.data, networks.data, bindings.data, policies.data]);
+  }, [id, device, network, edges, known.data, devices.data, networks.data, bindings.data, policies.data]);
 
   // A read that failed is over, too.
-  const reads = [...(short && page === "unifi" ? [gateways] : []), ...(device ? [known] : []), ...(network ? [networks, bindings, policies] : [])];
+  const reads = [...(short && page === "unifi" ? [gateways] : []), ...(device ? [known] : []), ...(device && page === "unifi" ? [devices] : []), ...(network ? [networks, bindings, policies] : [])];
   const pending = reads.some((read) => !read.isFetched);
+  const failed = short ? reads.find((read) => read.error && !read.data) : undefined;
   // Once a page is open, a later read must not take it away.
   const [settled, setSettled] = useState<string>();
   if (!pending && id !== settled) setSettled(id);
@@ -96,6 +106,10 @@ export function useShortId(page: Page, id: string | undefined): {
     pending: page !== "clients" && pending && id !== settled,
     // Most addresses on UniFi Devices are gateways. Once those are read and it is none, it is other equipment.
     tabs: page === "unifi" && !gateways.isFetched ? GATEWAY_TABS : DEVICE_TABS,
+    // A client's page says itself what it could not read.
+    failed: failed && page !== "clients" && !pending && matches.length === 0
+      ? { error: failed.error, retry: () => reads.forEach((read) => void (read.error && read.refetch())) }
+      : undefined,
   };
 }
 

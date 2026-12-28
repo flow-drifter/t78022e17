@@ -2020,6 +2020,16 @@ async fn a_manual_file_says_which_lines_are_comments() {
         assert_eq!(file["comment_lines"], comments, "{format}");
         assert_eq!(file["disabled_lines"], disabled, "{format}");
     }
+    // Rules without a dot, and notes that the parser would take for rules.
+    let def = json!({"id": "off", "name": "off", "provider": "manual", "format": "adblock"});
+    create_feed(&c, def).await;
+    let text = "! Homepage: https://example.com/list\n! see example.com for more\n! ||zip^\n! ###banner\n\
+        ! example.com##div > p\n! @@||example.org^\n! ads\n! 0.0.0.0 ads.example.com\n||example.net^\n";
+    let r = put_file(&c, "off", text, None).await;
+    assert_eq!(r.status(), StatusCode::OK, "{}", r.text().await.unwrap());
+    let file = get_json(&c, "/feeds/off/file").await;
+    assert_eq!(file["comment_lines"], json!([1, 2, 3, 4, 5, 6, 7, 8]));
+    assert_eq!(file["disabled_lines"], json!([3, 4, 5, 6, 8]));
     // More of them than one part of the answer holds.
     let def = json!({"id": "many", "name": "many", "provider": "manual", "format": "hosts"});
     create_feed(&c, def).await;

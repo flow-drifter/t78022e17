@@ -1145,6 +1145,8 @@ function UpstreamSettingsForm({
   );
 }
 
+const NEW_UPSTREAM = { protocol: "dot", port: 853 };
+
 function NewUpstreamDialog({
   open,
   onClose,
@@ -1166,8 +1168,8 @@ function NewUpstreamDialog({
   const [name, setName] = useState("");
   const [idOverride, setIdOverride] = useState("");
   const [preset, setPreset] = useState<PresetRef | null>(null);
-  const [overrides, setOverrides] = useState<Record<string, unknown>>({ protocol: "dot", port: 853 });
-  const [preview, setPreview] = useState<Record<string, unknown>>({ protocol: "dot", port: 853 });
+  const [overrides, setOverrides] = useState<Record<string, unknown>>(NEW_UPSTREAM);
+  const [preview, setPreview] = useState<Record<string, unknown>>(NEW_UPSTREAM);
   const [presetProblem, setPresetProblem] = useState<string | null>(null);
   const [previewError, setPreviewError] = useState("");
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
@@ -1180,8 +1182,8 @@ function NewUpstreamDialog({
     setName("");
     setIdOverride("");
     setPreset(null);
-    setOverrides({ protocol: "dot", port: 853 });
-    setPreview({ protocol: "dot", port: 853 });
+    setOverrides(NEW_UPSTREAM);
+    setPreview(NEW_UPSTREAM);
     setPresetProblem(null);
     setPreviewError("");
     setFieldErrors({});
@@ -1278,7 +1280,6 @@ function NewUpstreamDialog({
     try {
       await saveUpstream.mutateAsync({ body });
       notify("Upstream created");
-      resetForm();
       onCreated(computedId);
       onClose();
     } catch (err) {
@@ -1292,16 +1293,14 @@ function NewUpstreamDialog({
     <CreatePanel
       open={open}
       title="New upstream"
-      onClose={() => {
-        resetForm();
-        onClose();
-      }}
+      onOpen={resetForm}
+      onClose={onClose}
     >
       {(close) => (
         <InlineEdit
           noValidate
           dirty
-          unsaved={Boolean(name || idOverride || preset || Object.keys(overrides).length > 0)}
+          unsaved={Boolean(name || idOverride || preset) || !sameJson(overrides, NEW_UPSTREAM)}
           errorTitle="Could not create upstream"
           submit="Create upstream"
           saving={saveUpstream.isPending}

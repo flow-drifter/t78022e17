@@ -187,6 +187,7 @@ function CreateManualFeedPanel({
       title="New manual feed"
       submit={preset.restores ? "Restore preset" : "Create feed"}
       submitDisabled={!preset.chosen && !name.trim()}
+      unsaved={name !== "" || Boolean(preset.chosen)}
       onOpen={() => {
         preset.clear();
         setGeneratedId(generateEntityId());
@@ -665,6 +666,7 @@ function ImportFeedPanel({
       title={feed ? `Import into ${escapeControl(feed.name || feed.id)}` : "Import new feed"}
       submit="Import"
       submitDisabled={!ready}
+      unsaved={name !== "" || hasSource(source)}
       onOpenChange={(nextOpen) => {
         setOpened(nextOpen);
         invalidateSource();

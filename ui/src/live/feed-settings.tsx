@@ -1804,7 +1804,6 @@ export function FeedSettingsTab({
   feed: FeedDef & { id: string };
   status: FeedStatus | undefined;
   active: boolean;
-  /** The feed's line view holds unsaved edits. */
   go: Go;
 }>) {
   const resolvedQuery = useFeedResolved(feed.id, active);

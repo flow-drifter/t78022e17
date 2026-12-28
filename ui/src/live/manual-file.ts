@@ -4,7 +4,7 @@ import { ApiError } from "@/api/errors";
 import { feedRunsOf, isReplaced, useConnection, useUiEvent } from "@/api/events";
 import { qk } from "@/api/queries/keys";
 import { useFeedFile, useFeedRun, useFeedRuns, useFeedStatus } from "@/api/queries/lists";
-import type { FeedRunItem, FeedStatus, RunDetail, RunRow, SaveResult } from "@/api/types";
+import type { FeedRunItem, FeedStatus, RunDetail, RunRow } from "@/api/types";
 import { timeOrder } from "@/lib/format";
 
 export interface ManualFileSnapshot {
@@ -234,30 +234,6 @@ export function useManualFileSession(
     [fileQuery, status?.saved_at, status?.version],
   );
 
-  const applySavedSnapshot = useCallback(
-    (content: string, result: SaveResult) => {
-      // Keep the manual-file query cache in sync with our own save so cachedChanged does not
-      // briefly flag our own save as an external change before the invalidation refetch lands.
-      qc.setQueryData(qk.manualFile(feedId), (prev: Record<string, unknown> | undefined) => ({
-        ...prev,
-        content,
-        comment_lines: undefined,
-        version: result.version,
-        saved_at: result.saved_at,
-      }));
-      setSnapshot({
-        content,
-        version: result.version,
-        savedAt: result.saved_at ?? null,
-        statusVersion: status?.version,
-        statusSavedAt: status?.saved_at,
-      });
-      setRemoteChanged(false);
-      setDatasetReplaced(false);
-    },
-    [feedId, qc, status?.saved_at, status?.version],
-  );
-
   const markConflict = useCallback(() => {
     setRemoteChanged(true);
   }, []);
@@ -276,7 +252,6 @@ export function useManualFileSession(
     closeSession,
     retryLoad,
     loadLatest,
-    applySavedSnapshot,
     markConflict,
   };
 }
