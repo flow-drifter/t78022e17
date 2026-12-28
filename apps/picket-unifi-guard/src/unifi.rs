@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use ipnet::IpNet;
 use picket_unifi::api::{
     ADDRESS_GROUP, FirewallGroup, Legacy, NtpSetting, PORT_GROUP, SlaAlert, SlaMonitor, WNetwork, WanSla,
-    firewall_groups_path, nat_path, networks_path, settings_path, wan_slas_path,
+    firewall_groups_path, is_new_id, is_old_id, nat_path, networks_path, settings_path, wan_slas_path,
 };
 use picket_unifi::client::{Client, Origin, Trust, is_html_document};
 use picket_unifi::ledger::{
@@ -2351,6 +2351,20 @@ pub fn provision_unifi(
     let mut ledger = load_unifi_ledger(state_path)?;
     ensure_ledger_controller_matches(&ledger, cfg)?;
     crate::new_ids::take_over(site, client, &mut ledger, state_path.filter(|_| !opts.dry_run))?;
+    // What it doesn't recognise as its own it would make a second time.
+    if !opts.dry_run
+        && ledger.resources.iter().any(|r| is_old_id(&r.unifi_id))
+        && scan_untracked_unifi_resources(cfg, client, &ledger)?
+            .iter()
+            .any(|u| is_new_id(&u.unifi_id))
+    {
+        bail!(
+            "UniFi gave its objects new ids, and some that the guard made can't be told from others for certain. \
+             Nothing in UniFi was changed. UniFi's next answer may name the old ids: run this again. If it still fails, \
+             run 'picket-unifi-guard cleanup-orphans --unifi' to list what the guard doesn't know, and with \
+             --yes to delete that, then 'picket-unifi-guard provision-unifi'"
+        );
+    }
     ledger.controller_url = Some(cfg.backstop.controller_url.clone());
     ledger.site = Some(site.clone());
 
@@ -2833,12 +2847,7 @@ mod tests {
         assert_eq!(held(&fake), before);
         let now = load_unifi_ledger(Some(&state_path)).unwrap();
         assert_eq!(now.resources.len(), old.resources.len());
-        assert!(
-            now.resources
-                .iter()
-                .all(|r| picket_unifi::api::is_new_id(&r.unifi_id)),
-            "{now:?}"
-        );
+        assert!(now.resources.iter().all(|r| is_new_id(&r.unifi_id)), "{now:?}");
         assert_eq!(
             now.contents.len(),
             now.resources.len() + 1,
@@ -2880,11 +2889,57 @@ mod tests {
         let old: Vec<ResourceKind> = ledger
             .resources
             .iter()
-            .filter(|r| picket_unifi::api::is_old_id(&r.unifi_id))
+            .filter(|r| is_old_id(&r.unifi_id))
             .map(|r| r.kind)
             .collect();
         assert_eq!(old.len(), 2, "{ledger:?}");
         assert!(old.contains(&ResourceKind::WanSla) && old.contains(&ResourceKind::NatRule));
+    }
+
+    /// An answer lacks the WAN's old id, or every network's: the guard's rules can't be told for certain, so provisioning
+    /// makes no second set. It goes on with a whole answer, or once a person has removed the first set.
+    #[test]
+    fn provisioning_waits_while_its_own_objects_are_unclear() {
+        for (every_network, removed) in [(false, false), (true, false), (false, true)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state_path = tmp.path().join("unifi-state.json");
+            let cfg = parse_config_str("{}").unwrap();
+            let (mut fake, local_ips) = updated_to_network_11(&cfg, &state_path);
+            let whole = fake.networks.clone();
+            let unnamed = if every_network { whole.len() } else { 1 };
+            for n in &mut fake.networks[..unnamed] {
+                n.as_object_mut().unwrap().remove("legacy_id");
+            }
+            let before = held(&fake);
+            let provision =
+                |fake: &mut FakeUnifi, opts| provision_unifi(&cfg, fake, opts, &local_ips, Some(&state_path));
+            let refused = provision(&mut fake, ready_opts()).unwrap_err().to_string();
+            assert!(refused.contains("cleanup-orphans --unifi"), "{refused}");
+            assert_eq!(held(&fake), before);
+            // A dry run still shows what it would write.
+            let dry_run = ProvisionOptions {
+                dry_run: true,
+                ..ready_opts()
+            };
+            provision(&mut fake, dry_run).unwrap();
+            assert_eq!(held(&fake), before);
+
+            let rules = fake.nat_rules().len();
+            if removed {
+                let ledger = load_unifi_ledger(Some(&state_path)).unwrap();
+                cleanup_untracked_unifi_resources(&cfg, &mut fake, &ledger, false).unwrap();
+                assert!(fake.nat_rules().is_empty());
+            } else {
+                fake.networks = whole;
+            }
+            provision(&mut fake, ready_opts()).unwrap();
+            assert_eq!(fake.nat_rules().len(), rules);
+            let ledger = load_unifi_ledger(Some(&state_path)).unwrap();
+            assert_eq!(
+                scan_untracked_unifi_resources(&cfg, &mut fake, &ledger).unwrap(),
+                []
+            );
+        }
     }
 
     /// The first look at the group of gateway addresses after the update brings it up to date as well.

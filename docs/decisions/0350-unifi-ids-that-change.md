@@ -42,6 +42,7 @@ of gateway addresses no longer followed a change of address.
   that and isn't recorded already. A name alone proves nothing.
 - Every command that goes by the records does this first, so `cleanup-orphans` doesn't delete rules in use. Taking
   over an id changes nothing in UniFi.
+- Provisioning changes nothing while the guard can't tell its own objects for certain: it would make them a second time.
 - If UniFi has no group of gateway addresses that the guard knows as its own, the regular check fails, whatever the
   cause.
 
