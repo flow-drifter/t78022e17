@@ -222,7 +222,7 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
     const nameInput = await screen.findByLabelText<HTMLInputElement>("Name");
     expect(nameInput.maxLength).toBe(128);
     expect(screen.queryByLabelText("Description")).not.toBeInTheDocument();
-    expect(screen.getByText(/Governs/i)).toBeInTheDocument();
+    expect(screen.getByText(/For feeds whose storage is/i)).toBeInTheDocument();
     // Inherited Core default for modes.browser is drop, so the Browser toggle is hidden until enabled.
     expect(screen.queryByLabelText("Ads Feed: browser")).not.toBeInTheDocument();
 
@@ -247,7 +247,7 @@ describe("bundles parity (#1322, #1323, #1324, #1336 checklists #1/#5)", () => {
 
     // Switch tier from cold -> auto (tier-only edit enables Apply Changes).
     fireEvent.click(screen.getByRole("combobox", { name: "Ads Feed: storage tier" }));
-    const autoOpt = await screen.findByRole("option", { name: "Automatic by use" });
+    const autoOpt = await screen.findByRole("option", { name: "Automatic" });
     fireEvent.pointerDown(autoOpt);
     fireEvent.mouseUp(autoOpt);
     fireEvent.click(autoOpt);

@@ -606,7 +606,7 @@ function PendingKeyRow({
     <div className="live-card">
       <FactList
         rows={[
-          { label: "Fingerprint", value: <code>{escapeControl(item.key)}</code> },
+          { label: "Fingerprint", value: <CopyValue label="Copy fingerprint" value={item.key} /> },
           { label: "Address", value: escapeControl(item.addr ?? "—") },
           { label: "First seen", value: timestamp(item.first_seen) },
           { label: "Last seen", value: relativeTime(item.last_seen) },
@@ -3365,9 +3365,6 @@ function DeviceProtectionSection({
     profiles,
   });
   const assignmentPending = Boolean(statusLoading) && !edgeUnifi;
-  const ordinaryValue = summary.ordinarySource
-    ? `${escapeControl(summary.ordinaryLabel)} (${escapeControl(summary.ordinarySource)})`
-    : escapeControl(summary.ordinaryLabel);
   const rows: FactRow[] = [
     {
       label: "Adoption",
@@ -3375,8 +3372,9 @@ function DeviceProtectionSection({
     },
     {
       label: summary.isActiveOnGateway || assignmentPending ? "Default profile" : "Issued default profile",
-      value: ordinaryValue,
+      value: escapeControl(summary.ordinaryLabel),
     },
+    ...(summary.ordinarySource ? [{ label: "Profile selection", value: escapeControl(summary.ordinarySource) }] : []),
     {
       label:
         summary.isActiveOnGateway || assignmentPending ? "Named DoH / DoT profiles" : "Issued named DoH / DoT profiles",
@@ -3818,7 +3816,7 @@ function EdgeInspectorOverviewTab({
         <>
           <Section title="Status">
             <FactList
-              rows={[{ label: "Gateway ID", value: <code>{escapeControl(edgeId)}</code> }, ...loadingFacts(STATUS_FACTS)]}
+              rows={[{ label: "Gateway ID", value: <CopyValue label="Copy gateway ID" value={edgeId} /> }, ...loadingFacts(STATUS_FACTS)]}
             />
           </Section>
           <Section title="Configuration & rollout">
@@ -4383,7 +4381,7 @@ function LiveUnifiDeviceInspector({
       <Section title="UniFi device details">
         <FactList
           rows={[
-            { label: "MAC", value: <code>{escapeControl(device.mac ?? "—")}</code> },
+            { label: "MAC", value: device.mac ? <CopyValue label="Copy MAC" value={device.mac} /> : "—" },
             { label: "Addresses", value: (device.ips ?? []).length > 0 ? (device.ips ?? []).join(", ") : "—" },
             { label: "Connection", value: device.connected ? "Online" : "Offline" },
             { label: "Adoption", value: <State tone={adoptionTone}>{adoptionLabel}</State> },

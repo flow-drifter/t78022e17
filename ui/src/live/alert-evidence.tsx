@@ -76,17 +76,6 @@ import { ReadErrorNote } from "./read-note";
 import { resolveVerifiedDeviceTarget } from "./unifi-identity";
 import { ProfileLabel, ProfileName } from "./profile-label";
 
-const SELECTION_LABELS: Record<string, string> = {
-  network_profile: "Network profile",
-  group_profile: "Client group profile",
-  groups_include_network: "Group and network profile",
-  device_tag: "Device tag profile",
-  routed_network: "Routed network profile",
-  named_network: "Named network profile",
-  named_group: "Named group profile",
-  named_tag: "Named tag profile",
-};
-
 interface AnswerTarget {
   stage: ResponseStage;
   value: string;
@@ -180,7 +169,7 @@ function strField(obj: Record<string, unknown>, key: string): string | undefined
 
 function formatRetainedAssignment(selected?: string | null, refusal?: string | null): string {
   if (refusal) return `Refused · ${escapeControl(assignmentReason(refusal))}`;
-  if (selected) return escapeControl(SELECTION_LABELS[selected] ?? assignmentReason(selected));
+  if (selected) return escapeControl(assignmentReason(selected));
   return "Not recorded";
 }
 

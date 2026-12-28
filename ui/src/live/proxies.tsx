@@ -23,7 +23,7 @@ import {
   Note,
   Panels,
   QuickActions,
-  SearchableMultiChoice,
+  MultiChoice,
   Section,
   State,
   Toggle,
@@ -551,7 +551,7 @@ function ProxyGatewayAccessFields({
           )}
           {edgesQuery.isPending && edges.length === 0 && <Loading>Loading gateways…</Loading>}
           {edgeOptions.length > 0 && (
-            <SearchableMultiChoice
+            <MultiChoice
               label="Gateways"
               noun="gateways"
               options={edgeOptions}

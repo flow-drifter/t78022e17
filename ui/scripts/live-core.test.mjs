@@ -368,7 +368,7 @@ async function verifyLiveBundleVersionUpdate(
   await page.getByRole("heading", { name: "Bundles" }).waitFor({ timeout });
   await page.waitForFunction(() => !document.querySelector(".live-status"), undefined, { timeout });
   await page.locator(".inspector").getByText("Bundle details").waitFor({ timeout });
-  assert.equal(await page.locator(".inspector .identity h2").innerText(), "Block bundle");
+  assert.match(await page.locator(".inspector .identity").innerText(), /Block bundle/);
 
   // Wait for the known initial published head to render (never accept placeholder "—").
   await waitForBundleVersionText(page, initialShort, timeout);
@@ -440,7 +440,7 @@ async function verifyLiveBundleVersionUpdate(
     const currentUrl = new URL(page.url());
     assert.equal(currentUrl.pathname + currentUrl.search, expectedPath);
     assert.equal(await page.getByLabel("Search bundles", { exact: true }).inputValue(), searchQuery);
-    assert.equal(await page.locator(".inspector .identity h2").innerText(), "Block bundle");
+    assert.match(await page.locator(".inspector .identity").innerText(), /Block bundle/);
     assert.equal(
       await page.locator('.grid tbody tr[aria-selected="true"]', { hasText: bundleName }).count(),
       1,
@@ -644,7 +644,7 @@ test("embedded live UI completes first login, short password setup, theme save, 
   ]);
   await bundleTab.locator(".inspector .identity h2").waitFor();
   assert.equal(new URL(bundleTab.url()).pathname + new URL(bundleTab.url()).search, "/bundles/e2e-block?q=e2e");
-  assert.equal(await bundleTab.locator(".inspector .identity h2").innerText(), "Block bundle");
+  assert.match(await bundleTab.locator(".inspector .identity").innerText(), /Block bundle/);
   await bundleTab.getByLabel("Close details").click();
   assert.equal(new URL(bundleTab.url()).pathname + new URL(bundleTab.url()).search, "/bundles?q=e2e");
   assert.equal(await bundleTab.getByLabel("Search bundles", { exact: true }).inputValue(), "e2e");
@@ -969,10 +969,10 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   await pickChoice(page, "Forward zones", /lab\.example.*Lab Resolver/i);
   await page.keyboard.press("Escape");
 
-  // Attach, reorder, and set phases for lookup providers + budget.
-  await pickChoice(page, "Add lookup provider", "Alpha Lookup");
-  await pickChoice(page, "Add lookup provider", "Beta Lookup");
-  await page.getByRole("button", { name: "Move Beta Lookup up" }).click();
+  // Attach lookup providers, and set their phases and the budget.
+  await pickChoice(page, "Lookup providers", "Beta Lookup");
+  await page.getByRole("option", { name: "Alpha Lookup" }).click();
+  await page.keyboard.press("Escape");
   await pickChoice(page, "Phase for Alpha Lookup", "After answering");
   await page.getByLabel("Lookup time budget (ms)", { exact: true }).fill("250");
 
@@ -1007,7 +1007,8 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   await pickChoice(page, "Answer checks", "Check every answer");
   await pickChoice(page, "Private reverse lookups", "Send to the upstream group");
 
-  await page.getByRole("checkbox", { name: "Alert on Privacy feeds" }).check();
+  await pickChoice(page, "Feed categories that alert", "Privacy");
+  await page.keyboard.press("Escape");
   await pickChoice(page, "Lookup alert scope", "Selected lookup providers");
   await page.getByRole("combobox", { name: "Alert for lookup providers" }).click();
   await page.getByRole("option", { name: /Alpha Lookup/, selected: true }).click();
@@ -1028,10 +1029,10 @@ test("edits a non-default profile policy, assigns a real forward zone, checks sa
   await page.reload();
   const inspector = page.locator(".inspector");
   const openPanel = inspector.locator('[role="tabpanel"]:not([hidden])');
-  await openPanel.getByRole("link", { name: /Beta Lookup.*1 · Before answering/i }).waitFor();
-  await openPanel.getByRole("link", { name: /Alpha Lookup.*2 · After answering/i }).waitFor();
+  await openPanel.getByRole("link", { name: /Beta Lookup.*Lookup provider/ }).waitFor();
+  await openPanel.getByRole("link", { name: /Alpha Lookup.*Lookup provider/ }).waitFor();
 
-  const zoneLink = openPanel.getByRole("link", { name: /lab\.example.*Lab Resolver/i });
+  const zoneLink = openPanel.getByRole("link", { name: /lab\.example.*Forward zone/ });
   await zoneLink.waitFor();
 
   // The saved values themselves are in Settings.
@@ -5777,8 +5778,8 @@ test("inactive assignments block profile deletion until removed after controller
   assert.ok(await dialog.getByRole("button", { name: "Delete profile" }).isDisabled());
   await dialog.getByRole("button", { name: "Cancel" }).click();
   await page.goto(core.adminUrl + "/networks/" + encodeURIComponent(edge.id + ":net-lan") + "/settings");
-  await page.getByRole("button", { name: "Preview removal" }).click();
   await page.getByRole("button", { name: "Remove assignments" }).click();
+  await dialog.getByRole("button", { name: "Remove assignments" }).click();
   await page.getByText("Inactive network assignments removed").waitFor();
   assert.deepEqual(await api("GET", "/unifi/bindings"), []);
   await page.goto(profileUrl);

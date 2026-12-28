@@ -80,7 +80,7 @@ export const RULE_TYPE: Terms = {
 /** Where a block bundle's entries live on an edge. */
 export const TIER: Terms = {
   hot: { label: "In memory" },
-  auto: { label: "Automatic by use" },
+  auto: { label: "Automatic" },
   cold: { label: "On disk" },
 };
 
@@ -216,7 +216,7 @@ export const BARE_IPS: Terms = {
 
 /** When a feed provider is checked (`Trigger.kind`). */
 export const CHECK_TRIGGER: Terms = {
-  dynamic: { label: "Learned", help: "Picket learns when the provider's files usually change and checks then, never more often than the shortest interval." },
+  dynamic: { label: "Automatic", help: "Picket learns when the provider's files usually change and checks then, never more often than the shortest interval." },
   cron: { label: "On a schedule", help: "Checked at the times of a schedule." },
   sqs: { label: "When a queue says so", help: "Checked when a message on an SQS queue announces a change." },
 };

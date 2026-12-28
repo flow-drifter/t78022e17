@@ -623,12 +623,12 @@ export function LiveForwardZoneInspector({
           )}
         </Identity>
 
-        <Note>
+        <Section title="Filtering">
           <p>
             Names in a forward zone are not filtered: they bypass block and allow bundles, lookup providers, and
             response checks for profiles that list this zone.
           </p>
-        </Note>
+        </Section>
 
         <LiveReferences
           kind="forward_zone"

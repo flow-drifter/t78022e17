@@ -15,7 +15,7 @@ import {
 } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import {
-  Choice,
+  MultiChoice,
   HeaderLink,
   InheritedField,
   InlineEdit,
@@ -162,8 +162,8 @@ function CategoryReferenceSelector({
         {options.length === 0 ? (
           emptyBody
         ) : (
-          <Choice
-            multiple
+          <MultiChoice
+            noun="reference bundles"
             label={label + " reference bundles"}
             options={options}
             value={selected}

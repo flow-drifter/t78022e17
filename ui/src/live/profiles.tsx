@@ -47,12 +47,8 @@ import { assignmentReason } from "@/features/unifi/reasons";
 import { parseCoreDuration } from "@/lib/duration";
 import { isProfileId, profileIdFromName } from "@/lib/ids";
 import { deepEqual, isPlainObject } from "@/lib/merge";
-import {
-  LOOKUP_TIMING,
-  PROFILE_COLOUR,
-  ZONE_FALLBACK,
-  label as termLabel,
-} from "@/lib/terms";
+import { PROFILE_COLOUR } from "@/lib/terms";
+import { isIpAddress } from "@/lib/ip";
 import { escapeControl } from "@/lib/text";
 import {
   Action,
@@ -65,7 +61,7 @@ import {
   ListSearch,
   Note,
   Panels,
-  SearchableMultiChoice,
+  MultiChoice,
   Section,
   SettingInput,
   State,
@@ -73,7 +69,7 @@ import {
 } from "../../console/primitives";
 import { CREATE_ID, fmt, lowerLabel, pages, type Go, type LinkProps, type SelectTab } from "../../console/routes";
 import { useListPage } from "../../console/table";
-import { timestamp } from "../../console/time";
+import { relativeTime, timestamp } from "../../console/time";
 import { rangeLabel, type TimeSpan } from "../../console/time-span";
 import { Field } from "./field";
 import { InspectorShell, useRenameEntity } from "./inspector-shell";
@@ -90,8 +86,6 @@ import {
   type ProfileEncryptedDnsContext,
 } from "./profile-encrypted-dns";
 import {
-  EffectiveLookupScopeSummary,
-  LookupScopeLoading,
   OrderedBundleField,
   ProfileDnsPolicySections,
   ProfileLookupProvidersField,
@@ -291,11 +285,6 @@ function formatProfileRowQueries(
   if (hasError && !hasData) return "—";
   if (count !== undefined) return fmt(count);
   return truncatedTopProfiles ? "—" : "0";
-}
-
-function formatOptionalMetric(value: number | undefined, isPending: boolean): ReactNode {
-  if (value !== undefined) return fmt(value);
-  return isPending ? <Loading layout="text">Loading query total…</Loading> : "—";
 }
 
 function formatProfileRowAssignments(
@@ -866,7 +855,7 @@ function ProfileForwardZonesField({
         </p>
       )}
       {options.length > 0 && (
-        <SearchableMultiChoice
+        <MultiChoice
           label="Forward zones"
           noun="forward zones"
           options={options}
@@ -1646,15 +1635,6 @@ function ProfileEditorForm({
 
       <NestedCreateDialog request={groupCreateReq} onClose={() => setGroupCreateReq(null)} />
 
-      {!isNew && profile && encryptedDnsCtx && (
-        <ProfileEncryptedDnsSection
-          profileId={profile.id ?? initialValues.id}
-          savedDnsName={savedDnsName}
-          context={encryptedDnsCtx}
-          go={go}
-        />
-      )}
-
       {!isNew && onDuplicate && (
         <div className="delete-row">
           <button
@@ -1690,43 +1670,6 @@ function ProfileEditorForm({
   );
 }
 
-function formatReachTotal(
-  reach: { devices_total: number; complete: boolean } | undefined,
-  isPending: boolean,
-): ReactNode {
-  if (reach) return `${fmt(reach.devices_total)}${reach.complete ? "" : "+"}`;
-  return isPending ? <Loading layout="text">Loading active device count…</Loading> : "—";
-}
-
-const REASON_DISAMBIGUATION: Record<string, string> = {
-  group_profile: "client group",
-  device_tag: "device tag",
-  group_conflict: "client groups",
-  tag_conflict: "device tags",
-};
-
-function observedReasonRows(
-  byReason: Readonly<Record<string, number>>,
-  suffix: string,
-): { key: string; label: string; value: string }[] {
-  const entries = Object.entries(byReason).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  const labelCounts = new Map<string, number>();
-  for (const [reason] of entries) {
-    const base = assignmentReason(reason);
-    labelCounts.set(base, (labelCounts.get(base) ?? 0) + 1);
-  }
-  return entries.map(([reason, count]) => {
-    const base = assignmentReason(reason);
-    const duplicate = (labelCounts.get(base) ?? 0) > 1;
-    const qualifier = REASON_DISAMBIGUATION[reason] ?? reason;
-    return {
-      key: reason,
-      label: duplicate ? `${base} (${qualifier})` : base,
-      value: `${fmt(count)}${suffix} ${count === 1 ? "device" : "devices"}`,
-    };
-  });
-}
-
 function formatAmbiguousDeviceNote(
   resolution: Extract<UniqueDeviceResolution, { status: "ambiguous" }>,
 ): string {
@@ -1749,50 +1692,40 @@ function ObservedDeviceRow({
   edges: ReturnType<typeof useEdges>["data"];
   go: Go;
 }>) {
-  const reasonLabel = assignmentReason(row.selected ?? "not_recorded");
-  const countText = `${fmt(row.queries)} ${row.queries === 1 ? "query" : "queries"}`;
-  const seenText = timestamp(row.last_seen);
   const resolution = resolveUniqueKnownDeviceByMac(row.device, devicesByMac, edges);
-  if (resolution.status === "matched") {
-    const showKey = resolution.target.label.toLowerCase() !== row.device.toLowerCase();
-    const prefixText = [
-      ...(showKey ? [escapeControl(row.device)] : []),
-      reasonLabel,
-      countText,
-    ].join(" · ");
+  const target = resolution.status === "matched" ? resolution.target : undefined;
+  const label = (
+    <span className="related-name">
+      {target ? escapeControl(target.label) : (resolution.status === "ambiguous" ? "" : "Unknown device · ") + escapeControl(row.device)}
+      <small>
+        {assignmentReason(row.selected ?? "not_recorded")} · {relativeTime(row.last_seen)}
+        {resolution.status === "ambiguous" && formatAmbiguousDeviceNote(resolution)}
+      </small>
+    </span>
+  );
+  const count = `${fmt(row.queries)} ${row.queries === 1 ? "query" : "queries"}`;
+  if (target) {
     return (
-      <LinkRow
-        go={go}
-        page={resolution.target.page}
-        id={resolution.target.id}
-        label={escapeControl(resolution.target.label)}
-        meta={
-          <>
-            {prefixText} · {seenText}
-          </>
-        }
-        icon={<MonitorSmartphone size={16} />}
-      />
+      <LinkRow go={go} page={target.page} id={target.id} label={label} meta={count} icon={<MonitorSmartphone size={16} />} />
     );
   }
-  const extraNote = resolution.status === "ambiguous" ? formatAmbiguousDeviceNote(resolution) : "";
+  if (isIpAddress(row.device)) {
+    return (
+      <LinkRow go={go} page="queries" filters={{ source_addr: row.device }} label={label} meta={count} icon={<MonitorSmartphone size={16} />} />
+    );
+  }
   return (
-    <div className="row">
+    <div className="linkrow static">
       <MonitorSmartphone size={16} />
-      <span>
-        <strong>{escapeControl(row.device)}</strong>
-        <small>
-          {" "}
-          · {reasonLabel} · {countText} · {seenText}
-          {extraNote}
-        </small>
-      </span>
+      {label}
+      <small>{count}</small>
     </div>
   );
 }
 
 function ProfileObservedDevicesSection({
   reach,
+  error,
   range,
   knownDevices,
   namesPending,
@@ -1802,30 +1735,35 @@ function ProfileObservedDevicesSection({
   namesPending: boolean;
   /** Left out while it loads. */
   reach: ReturnType<typeof useProfileReach>["data"];
+  /** Says why the devices, or newer ones, are missing. */
+  error: ReactNode;
   range: TimeSpan;
   knownDevices: ReturnType<typeof useKnownDevices>["data"];
   edges: ReturnType<typeof useEdges>["data"];
   go: Go;
 }>) {
-  const suffix = reach?.complete === false ? "+" : "";
-  const reasonRows = useMemo(() => observedReasonRows(reach?.by_reason ?? {}, suffix), [reach?.by_reason, suffix]);
+  const list = useListPage(reach?.devices ?? [], "devices");
   const devicesByMac = useMemo(() => indexKnownDevicesByMac(knownDevices), [knownDevices]);
 
   return (
-    <Section title="Observed devices" action={<small>{rangeLabel(range)}</small>}>
-      <p>
-        Devices whose DNS queries used this profile in {rangeLabel(range).toLowerCase()}, shown separately from current
-        UniFi assignments (including devices later reassigned).
-      </p>
-      {reasonRows.length > 0 && <FactList rows={reasonRows} />}
-      {(!reach || (namesPending && reach.devices.length > 0)) && <Loading rows={6}>Loading observed devices…</Loading>}
+    <Section
+      title="Observed devices"
+      action={
+        <small>
+          {reach && `${fmt(reach.devices_total)}${reach.complete ? "" : "+"} · `}
+          {rangeLabel(range)}
+        </small>
+      }
+    >
+      {error}
+      {(reach ? namesPending && reach.devices.length > 0 : !error) && <Loading rows={6}>Loading observed devices…</Loading>}
       {reach &&
         !(namesPending && reach.devices.length > 0) &&
         (reach.devices.length === 0 ? (
           <p>No devices were observed using this profile in this range.</p>
         ) : (
-          <div className="field">
-            {reach.devices.map((r) => (
+          <>
+            {list.items.map((r) => (
               <ObservedDeviceRow
                 key={`${r.device}:${r.selected ?? "not_recorded"}`}
                 row={r}
@@ -1834,7 +1772,8 @@ function ProfileObservedDevicesSection({
                 go={go}
               />
             ))}
-          </div>
+            {list.pager}
+          </>
         ))}
     </Section>
   );
@@ -1902,44 +1841,6 @@ function ProfileActivitySection({
 
   return (
     <>
-      <Section title="Profile overview" action={<small>{rangeLabel(range)}</small>}>
-        {Boolean(reachError) && (
-          <RangeErrorNote
-            error={reachError}
-            title={reach ? "Could not refresh profile reach" : "Could not load profile reach"}
-            onRetry={() => void reachQuery.refetch()}
-            onResetRange={onRangeChange}
-          />
-        )}
-        <FactList
-          rows={[
-            { label: "Active devices reached", value: formatReachTotal(reach, reachQuery.isPending) },
-            { label: "Queries in range", value: formatOptionalMetric(totals?.total, totalsQuery.isPending) },
-            {
-              label: "Blocked in range",
-              value: formatOptionalMetric(
-                totals ? (totals.by_decision.block ?? 0) : undefined,
-                totalsQuery.isPending,
-              ),
-            },
-          ]}
-        />
-        {reach && !reach.complete && (
-          <Note title="Reach list truncated">
-            <p>More than 1,000 device-selection rows matched this profile in the selected range.</p>
-          </Note>
-        )}
-      </Section>
-      {(reach || !reachError) && (
-        <ProfileObservedDevicesSection
-          reach={reach}
-          range={range}
-          knownDevices={knownDevicesQuery.data}
-          namesPending={knownDevicesQuery.isPending || edgesQuery.isPending}
-          edges={edgesQuery.data}
-          go={go}
-        />
-      )}
       <Section
         title="DNS activity"
         action={
@@ -1951,6 +1852,25 @@ function ProfileActivitySection({
       >
         {activityContent}
       </Section>
+      <ProfileObservedDevicesSection
+        reach={reach}
+        error={
+          Boolean(reachError) && (
+            <RangeErrorNote
+              error={reachError}
+              title={reach ? "Could not refresh observed devices" : "Could not load observed devices"}
+              inCard={!reach}
+              onRetry={() => void reachQuery.refetch()}
+              onResetRange={onRangeChange}
+            />
+          )
+        }
+        range={range}
+        knownDevices={knownDevicesQuery.data}
+        namesPending={knownDevicesQuery.isPending || edgesQuery.isPending}
+        edges={edgesQuery.data}
+        go={go}
+      />
       {(totals || !totalsError) && <LiveTopDomainsSection totals={totals} />}
     </>
   );
@@ -2004,7 +1924,6 @@ function ProfileSettingsTabContent({
           ["Blocked replies & temporary allows", 4],
           ["DNS answers & cache", 3],
           ["Traffic alerts", 2],
-          ["Encrypted DNS", 3],
         ]}
       >
         Loading profile settings…
@@ -2058,214 +1977,85 @@ function ProfileSettingsTabContent({
   );
 }
 
-function ProfileRoutingSection({
-  groupId,
-  zoneIds,
-  zones,
+/** What the profile is made of, each with a way to its own page. How they are used is on Settings. */
+function ProfileUsesSection({
+  values,
+  profile,
   groups,
   groupsStatus,
-  zonesPending,
-  go,
-}: Readonly<{
-  groupId: string;
-  zoneIds: readonly string[];
-  zones: readonly ForwardZoneDef[];
-  groups: readonly UpstreamGroupDef[];
-  groupsStatus: ResourceReadState;
-  zonesPending: boolean;
-  go: Go;
-}>) {
-  const zoneById = new Map(zones.map((z) => [z.id ?? "", z]));
-  const groupNames = new Map(groups.map((g) => [g.id ?? "", g.name || g.id || ""]));
-  return (
-    <Section title="DNS routing">
-      <ResourceReadNote label="upstream groups" status={groupsStatus} />
-      {groupId && (
-        <LinkRow
-          go={go}
-          page="groups"
-          id={groupId}
-          label={escapeControl(groupNames.get(groupId) ?? groupId)}
-          meta={
-            isResourceConfirmed(groupsStatus) && !groupNames.has(groupId) ? (
-              <State tone="red">Missing upstream group</State>
-            ) : (
-              "Upstream group"
-            )
-          }
-          icon={<Globe size={16} />}
-        />
-      )}
-      {zoneIds.map((zoneId) => {
-        const zone = zoneById.get(zoneId);
-        let label = escapeControl(zoneId);
-        let meta: ReactNode = zonesPending ? <Loading layout="text">Loading forward zone…</Loading> : "Forward zone";
-        if (zone) {
-          label = escapeControl(zone.zone || zoneId);
-          const groupLabel = zone.group ? (groupNames.get(zone.group) ?? zone.group) : "—";
-          meta = `${escapeControl(groupLabel)} · ${termLabel(ZONE_FALLBACK, zone.fallback ?? "none")}`;
-        }
-        return (
-          <LinkRow
-            key={zoneId}
-            go={go}
-            page="zones"
-            id={zoneId}
-            label={label}
-            meta={meta}
-            icon={<Route size={16} />}
-          />
-        );
-      })}
-    </Section>
-  );
-}
-
-function ProfileLookupProvidersSection({
-  attachments,
-  providers,
-  bundles,
-  profiles,
-  lookupScopesCtx,
-  go,
-}: Readonly<{
-  attachments: readonly NonNullable<ProfileDef["lookup_providers"]>[number][];
-  providers: readonly LookupProviderDef[];
-  bundles: readonly BundleDef[];
-  profiles: readonly ProfileDef[];
-  lookupScopesCtx: ProfileLookupScopesContext;
-  go: Go;
-}>) {
-  if (attachments.length === 0) return null;
-  const byId = new Map(providers.map((p) => [p.id ?? "", p]));
-  const scopeByProvider = new Map(
-    (lookupScopesCtx.data?.items ?? []).map((item) => [item.provider, item]),
-  );
-  return (
-    <Section title="Lookup providers">
-      {Boolean(lookupScopesCtx.error) && (
-        <ReadErrorNote
-          title="Could not load effective lookup scopes"
-          error={lookupScopesCtx.error}
-          onRetry={lookupScopesCtx.onRetry}
-        />
-      )}
-      {attachments.map((a, idx) => {
-        const pid = a.provider ?? "";
-        if (!pid) return null;
-        const provider = byId.get(pid);
-        const scopeItem = scopeByProvider.get(pid);
-        const phase = termLabel(LOOKUP_TIMING, a.timing ?? "before_answer");
-        const missing = scopeItem?.exists === false;
-        return (
-          <div key={`${pid}:${idx}`} className="live-subcard">
-            {missing ? (
-              <div className="provider-order">
-                <span>
-                  <Radar size={16} /> <strong>{escapeControl(provider?.name || pid)}</strong>
-                  <small> · {idx + 1} · {phase} · Missing</small>
-                </span>
-              </div>
-            ) : (
-              <LinkRow
-                go={go}
-                page="lookups"
-                id={pid}
-                label={escapeControl(provider?.name || pid)}
-                meta={`${idx + 1} · ${phase}`}
-                icon={<Radar size={16} />}
-              />
-            )}
-            {!scopeItem && lookupScopesCtx.isPending && <LookupScopeLoading />}
-            {scopeItem && (
-              <EffectiveLookupScopeSummary
-                item={scopeItem}
-                bundles={bundles}
-                profiles={profiles}
-                go={go}
-              />
-            )}
-          </div>
-        );
-      })}
-    </Section>
-  );
-}
-
-function ProfileFilteringBundlesSection({
-  profileId,
-  allowIds,
-  blockIds,
-  trialIds,
+  zones,
+  zonesStatus,
   bundles,
   bundlesStatus,
+  providers,
+  providersStatus,
   go,
 }: Readonly<{
-  profileId: string;
-  allowIds: readonly string[];
-  blockIds: readonly string[];
-  trialIds: readonly string[];
+  values: ProfileValues;
+  profile: ProfileDef;
+  groups: readonly UpstreamGroupDef[];
+  groupsStatus: ResourceReadState;
+  zones: readonly ForwardZoneDef[];
+  zonesStatus: ResourceReadState;
   bundles: readonly BundleDef[];
   bundlesStatus: ResourceReadState;
+  providers: readonly LookupProviderDef[];
+  providersStatus: ResourceReadState;
   go: Go;
 }>) {
-  const byId = useMemo(() => new Map(bundles.map((b) => [b.id ?? "", b])), [bundles]);
-  const confirmed = isResourceConfirmed(bundlesStatus);
-  const totalCount = allowIds.length + blockIds.length + trialIds.length;
-
-  const renderBundleEntry = (bid: string, role: "allow" | "block" | "trial", idx: number) => {
-    const bundle = byId.get(bid);
-    let roleMeta: string;
-    if (role === "allow") {
-      roleMeta = `${idx + 1} · Allow`;
-    } else if (role === "block") {
-      roleMeta = `${idx + 1} · Block`;
-    } else {
-      roleMeta =
-        bundle?.trial_profile === profileId ? "Trial · Generated single-feed trial" : "Trial";
-    }
-    const icon = role === "trial" ? <FlaskConical size={16} /> : <Layers size={16} />;
-    if (bundle || (bundlesStatus.pending && !bundlesStatus.hasData)) {
+  const uses = (
+    page: "groups" | "zones" | "bundles" | "lookups",
+    kind: string,
+    ids: readonly string[],
+    names: ReadonlyMap<string, string>,
+    status: ResourceReadState,
+    icon: ReactNode,
+  ) =>
+    ids.filter(Boolean).map((id) => {
+      const key = `${kind}:${id}`;
+      const name = escapeControl(names.get(id) ?? id);
+      if (names.has(id) || !isResourceConfirmed(status)) {
+        return <LinkRow key={key} go={go} page={page} id={id} label={name} meta={kind} icon={icon} />;
+      }
       return (
-        <LinkRow
-          key={`${role}:${bid}:${idx}`}
-          go={go}
-          page="bundles"
-          id={bid}
-          label={escapeControl(bundle?.name || bid)}
-          meta={roleMeta}
-          icon={icon}
-        />
-      );
-    }
-    let stateSuffix = "";
-    if (confirmed) stateSuffix = " · Unavailable";
-    return (
-      <div key={`${role}:${bid}:${idx}`} className="row">
-        {icon}
-        <span>
-          <strong>{escapeControl(bid)}</strong>
+        <div key={key} className="linkrow static">
+          {icon}
+          <span>{name}</span>
           <small>
-            {" "}
-            · {roleMeta}
-            {stateSuffix}
+            {kind} · <State tone="red">Missing</State>
           </small>
-        </span>
-      </div>
-    );
-  };
-
+        </div>
+      );
+    });
+  const namesOf = (items: readonly { id?: string; name?: string }[]) =>
+    new Map(items.map((item) => [item.id ?? "", item.name || item.id || ""]));
+  const bundleNames = namesOf(bundles);
+  const layers = <Layers size={16} />;
   return (
-    <Section title="Filtering bundles">
+    <Section title="Uses">
+      <ResourceReadNote label="upstream groups" status={groupsStatus} />
+      <ResourceReadNote label="forward zones" status={zonesStatus} />
       <ResourceReadNote label="bundles" status={bundlesStatus} />
-      {totalCount === 0 ? (
-        <p>No allow, block, or trial bundles assigned.</p>
-      ) : (
-        <>
-          {allowIds.map((bid, idx) => renderBundleEntry(bid, "allow", idx))}
-          {blockIds.map((bid, idx) => renderBundleEntry(bid, "block", idx))}
-          {trialIds.map((bid, idx) => renderBundleEntry(bid, "trial", idx))}
-        </>
+      <ResourceReadNote label="lookup providers" status={providersStatus} />
+      {uses("groups", "Upstream group", [values.upstream_group], namesOf(groups), groupsStatus, <Globe size={16} />)}
+      {uses(
+        "zones",
+        "Forward zone",
+        profile.forward_zones ?? [],
+        new Map(zones.map((z) => [z.id ?? "", z.zone || z.id || ""])),
+        zonesStatus,
+        <Route size={16} />,
+      )}
+      {uses("bundles", "Allow bundle", values.allow, bundleNames, bundlesStatus, layers)}
+      {uses("bundles", "Block bundle", values.block, bundleNames, bundlesStatus, layers)}
+      {uses("bundles", "Trial bundle", values.trial_bundles, bundleNames, bundlesStatus, <FlaskConical size={16} />)}
+      {uses(
+        "lookups",
+        "Lookup provider",
+        (profile.lookup_providers ?? []).map((a) => a.provider ?? ""),
+        namesOf(providers),
+        providersStatus,
+        <Radar size={16} />,
       )}
     </Section>
   );
@@ -2333,17 +2123,14 @@ function ProfileOverviewPanel({
   title,
   profiles,
   zones,
-  zonesPending,
-  zonesError,
+  zonesStatus,
   groups,
   groupsStatus,
   bundles,
   bundlesStatus,
   feeds,
   providers,
-  providersPending,
-  providersError,
-  lookupScopesCtx,
+  providersStatus,
   encryptedDnsCtx,
   range,
   onRangeChange,
@@ -2354,17 +2141,14 @@ function ProfileOverviewPanel({
   title: string;
   profiles: readonly ProfileDef[];
   zones: readonly ForwardZoneDef[];
-  zonesPending: boolean;
-  zonesError: unknown;
+  zonesStatus: ResourceReadState;
   groups: readonly UpstreamGroupDef[];
   groupsStatus: ResourceReadState;
   bundles: readonly BundleDef[];
   bundlesStatus: ResourceReadState;
   feeds: readonly FeedDef[];
   providers: readonly LookupProviderDef[];
-  providersPending: boolean;
-  providersError: unknown;
-  lookupScopesCtx: ProfileLookupScopesContext;
+  providersStatus: ResourceReadState;
   encryptedDnsCtx: ProfileEncryptedDnsContext;
   range: TimeSpan;
   onRangeChange: (next: TimeSpan) => void;
@@ -2384,24 +2168,17 @@ function ProfileOverviewPanel({
         · <code>{escapeControl(profileId)}</code>
         {profile.system && <> · System profile</>}
       </Identity>
-      <ProfileRoutingSection
-        groupId={effectiveVals.upstream_group}
-        zoneIds={profile.forward_zones ?? []}
-        zones={zones}
-        groups={groups}
-        groupsStatus={groupsStatus}
-        zonesPending={zonesPending}
-        go={go}
-      />
-      <ProfileFilteringBundlesSection
-        profileId={profileId}
-        allowIds={effectiveVals.allow}
-        blockIds={effectiveVals.block}
-        trialIds={effectiveVals.trial_bundles}
+      <ProfileActiveTrials
+        key={`trials:${profileId}`}
+        profile={profile}
         bundles={bundles}
         bundlesStatus={bundlesStatus}
+        profiles={profiles}
+        range={range}
+        onRangeChange={onRangeChange}
         go={go}
       />
+      <ProfileActivitySection key={`activity:${profileId}`} profileId={profileId} range={range} onRangeChange={onRangeChange} go={go} />
       <ProfileEncryptedDnsSection
         profileId={profileId}
         savedDnsName={savedDnsName}
@@ -2412,32 +2189,26 @@ function ProfileOverviewPanel({
         key={profileId}
         profile={profile}
         zones={zones}
-        zonesPending={zonesPending}
-        zonesError={zonesError}
+        zonesPending={zonesStatus.pending}
+        zonesError={zonesStatus.error}
         groups={groups}
         bundles={bundles}
         feeds={feeds}
         providers={providers}
-        providersPending={providersPending}
-        providersError={providersError}
+        providersPending={providersStatus.pending}
+        providersError={providersStatus.error}
       />
-      <ProfileLookupProvidersSection
-        attachments={profile.lookup_providers ?? []}
-        providers={providers}
-        bundles={bundles}
-        profiles={profiles}
-        lookupScopesCtx={lookupScopesCtx}
-        go={go}
-      />
-      <ProfileActivitySection key={`activity:${profileId}`} profileId={profileId} range={range} onRangeChange={onRangeChange} go={go} />
-      <ProfileActiveTrials
-        key={`trials:${profileId}`}
+      <ProfileUsesSection
+        values={effectiveVals}
         profile={profile}
+        groups={groups}
+        groupsStatus={groupsStatus}
+        zones={zones}
+        zonesStatus={zonesStatus}
         bundles={bundles}
         bundlesStatus={bundlesStatus}
-        profiles={profiles}
-        range={range}
-        onRangeChange={onRangeChange}
+        providers={providers}
+        providersStatus={providersStatus}
         go={go}
       />
     </>
@@ -2661,17 +2432,14 @@ export function LiveProfileInspector({
       title={title}
       profiles={profiles}
       zones={zones}
-      zonesPending={zonesQuery.isPending}
-      zonesError={zonesQuery.error}
+      zonesStatus={zonesStatus}
       groups={groups}
       groupsStatus={groupsStatus}
       bundles={bundles}
       bundlesStatus={bundlesStatus}
       feeds={feeds}
       providers={providers}
-      providersPending={providersQuery.isPending}
-      providersError={providersQuery.error}
-      lookupScopesCtx={lookupScopesCtx}
+      providersStatus={providersStatus}
       encryptedDnsCtx={encryptedDnsCtx}
       range={range}
       onRangeChange={onRangeChange}

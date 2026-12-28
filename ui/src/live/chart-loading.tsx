@@ -106,7 +106,7 @@ export function ResourceChartsLoading({ host }: Readonly<{ host: "Host" | "Route
 export function RecentQueriesLoading() {
   return (
     <div className="status-queues" aria-hidden="true">
-      {[0, 1, 2].map((row) => (
+      {[0, 1, 2, 3, 4].map((row) => (
         <div className="status-queue-row" key={row}>
           <div>
             <strong className="placeholder">&nbsp;</strong>

@@ -13,6 +13,7 @@ import {
   startCoreCommand,
 } from "@/lib/recovery";
 import { escapeControl } from "@/lib/text";
+import { CopyValue } from "../../console/copy";
 import { FactList, HeaderLink, Note, State, type FactRow } from "../../console/primitives";
 import type { Go, Page } from "../../console/routes";
 import { timestamp } from "../../console/time";
@@ -206,7 +207,7 @@ function buildCurrentOperationRows(op: RecoveryOperation): FactRow[] {
       rows.push({
         key: "fingerprint",
         label: "Backup identity",
-        value: <code>{escapeControl(op.backup.fingerprint)}</code>,
+        value: <CopyValue label="Copy fingerprint" value={op.backup.fingerprint} />,
       });
     }
   } else if (op.archive_bytes > 0) {

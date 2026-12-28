@@ -231,21 +231,26 @@ describe("HTTP auth schemes, MISP filters, gateway-only proxies, and required fi
 
     const { unmount } = renderLive("/feed-providers/misp-1/settings");
 
-    // Defaults: all 8 types checked, IDS-only ON, Published-only OFF.
-    const typesGroup = await screen.findByRole("group", { name: "MISP attribute types" });
-    const checkboxes = within(typesGroup).getAllByRole<HTMLInputElement>("checkbox");
-    expect(checkboxes).toHaveLength(8);
-    expect(checkboxes.every((cb) => cb.checked)).toBe(true);
+    // Defaults: all 8 types chosen, IDS-only ON, Published-only OFF.
+    const types = await screen.findByRole("combobox", { name: "Attribute types" });
+    const toggle = async (...names: string[]) => {
+      fireEvent.click(screen.getByRole("combobox", { name: "Attribute types" }));
+      for (const name of names) fireEvent.click(await screen.findByRole("option", { name }));
+      fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    };
+    fireEvent.click(types);
+    const names = (await screen.findAllByRole("option", { selected: true })).map((option) => option.textContent);
+    expect(names).toHaveLength(8);
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
     expect(screen.getByRole("switch", { name: "IDS-flagged attributes only" })).toHaveAttribute("aria-checked", "true");
     expect(screen.getByRole("switch", { name: "Published events only" })).toHaveAttribute("aria-checked", "false");
 
     // Unchecking all types warns inline and blocks save.
-    for (const cb of checkboxes) fireEvent.click(cb);
+    await toggle(...names);
     expect(screen.getByText("Select at least one MISP attribute type.")).toBeInTheDocument();
 
     // Select domain + ip-dst, toggle both switches, and save.
-    fireEvent.click(within(typesGroup).getByLabelText("domain"));
-    fireEvent.click(within(typesGroup).getByLabelText("ip-dst"));
+    await toggle("ip-dst", "domain");
     fireEvent.click(screen.getByRole("switch", { name: "IDS-flagged attributes only" }));
     fireEvent.click(screen.getByRole("switch", { name: "Published events only" }));
     fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
@@ -261,10 +266,7 @@ describe("HTTP auth schemes, MISP filters, gateway-only proxies, and required fi
     // Reload verifies persisted MISP filters.
     unmount();
     renderLive("/feed-providers/misp-1/settings");
-    const reloadedGroup = await screen.findByRole("group", { name: "MISP attribute types" });
-    expect(within(reloadedGroup).getByLabelText<HTMLInputElement>("domain").checked).toBe(true);
-    expect(within(reloadedGroup).getByLabelText<HTMLInputElement>("ip-dst").checked).toBe(true);
-    expect(within(reloadedGroup).getByLabelText<HTMLInputElement>("hostname").checked).toBe(false);
+    expect(await screen.findByRole("combobox", { name: "Attribute types" })).toHaveTextContent(/^domainip-dst$/);
     expect(screen.getByRole("switch", { name: "IDS-flagged attributes only" })).toHaveAttribute("aria-checked", "false");
     expect(screen.getByRole("switch", { name: "Published events only" })).toHaveAttribute("aria-checked", "true");
 
@@ -370,7 +372,7 @@ describe("HTTP auth schemes, MISP filters, gateway-only proxies, and required fi
     fireEvent.mouseUp(httpOpt);
     fireEvent.click(httpOpt);
     fireEvent.click(within(dialog).getByRole("combobox", { name: "Check schedule" }));
-    const dynOpt = await screen.findByRole("option", { name: /Learned/ });
+    const dynOpt = await screen.findByRole("option", { name: /Automatic/ });
     fireEvent.pointerDown(dynOpt);
     fireEvent.mouseUp(dynOpt);
     fireEvent.click(dynOpt);

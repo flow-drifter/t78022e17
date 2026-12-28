@@ -49,6 +49,7 @@ import { ALLOW_STATE, label } from "@/lib/terms";
 import { isIpAddress } from "@/lib/ip";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt } from "../../console/art";
+import { CopyValue } from "../../console/copy";
 import {
   Action,
   Choice,
@@ -1054,7 +1055,7 @@ function buildClientFacts(
   if (client.hostname) {
     facts.push({ label: "Hostname", value: escapeControl(client.hostname) });
   }
-  if (row.mac) facts.push({ label: "MAC", value: <code>{escapeControl(row.mac)}</code> });
+  if (row.mac) facts.push({ label: "MAC", value: <CopyValue label="Copy MAC" value={row.mac} /> });
   appendControllerClientFacts(facts, row.currentIps, connection);
   if (row.observedIps.some((ip) => !row.currentIps.includes(ip))) {
     facts.push({ label: "Addresses in the query log", value: row.observedIps.join(", ") });
@@ -1105,12 +1106,7 @@ function EffectiveProtectionSection({
       </a>
     );
   }
-  const defaultValue = (
-    <>
-      {summary.defaultProfileId ? profileValue(summary.defaultProfileId) : summary.defaultLabel}
-      {summary.defaultSource && <small> {summary.defaultSource}</small>}
-    </>
-  );
+  const defaultValue = summary.defaultProfileId ? profileValue(summary.defaultProfileId) : summary.defaultLabel;
   let namedValue: ReactNode;
   if (!summary.hasEffective) {
     namedValue = summary.defaultLabel;
@@ -1158,6 +1154,7 @@ function EffectiveProtectionSection({
       <FactList
         rows={[
           { label: "Default profile", value: defaultValue },
+          ...(summary.defaultSource ? [{ label: "Profile selection", value: summary.defaultSource }] : []),
           { label: "Named DoH / DoT profiles", value: namedValue },
         ]}
       />

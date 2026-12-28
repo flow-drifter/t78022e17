@@ -1,8 +1,8 @@
 /** Labels for the decision supplied by Core. A profile name or membership cannot establish access here. */
 const REASONS: Record<string, string> = {
-  network_profile: "Network profile", group_profile: "Its own profile",
-  groups_include_network: "Group policy (network included)",
-  device_tag: "Its own profile", routed_network: "Trusted routed network", network_unassigned: "No network profile",
+  network_profile: "Set on the network", group_profile: "Set on the device",
+  groups_include_network: "Set on the device and its network",
+  device_tag: "Set on the device", routed_network: "Set on the routed network", network_unassigned: "No network profile",
   default_none: "No default profile",
   group_conflict: "Several profiles of its own", tag_conflict: "Several profiles of its own", device_untagged: "No profile",
   pending_adoption: "Pending adoption", adoption_unknown: "Adoption unverified", unknown_network: "Unknown network",

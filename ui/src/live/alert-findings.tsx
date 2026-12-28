@@ -31,6 +31,7 @@ import {
   Section,
   State,
 } from "../../console/primitives";
+import { CopyValue } from "../../console/copy";
 import { fmt, type Go, type Page } from "../../console/routes";
 import { timestamp } from "../../console/time";
 import { Loading } from "./loading";
@@ -720,7 +721,7 @@ export function EdgeKeyMismatchSection({
 
   const facts: FactRow[] = [];
   if (claimedName) facts.push({ label: "Claimed gateway name", value: escapeControl(claimedName) });
-  if (keyFp) facts.push({ label: "Presented key", value: <code>{escapeControl(keyFp)}</code> });
+  if (keyFp) facts.push({ label: "Presented key", value: <CopyValue label="Copy key fingerprint" value={keyFp} /> });
   if (addr) facts.push({ label: "Source address", value: <code>{escapeControl(addr)}</code> });
   if (edgeId) facts.push({ label: "Registered gateway", value: formatAlertEdgeName(edges, edgeId) });
 

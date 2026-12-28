@@ -641,10 +641,10 @@ function providerStatusBadge(
 
 function triggerSummary(provider: FeedProviderDef): string {
   const trigger = provider.trigger;
-  if (!trigger) return CHECK_TRIGGER.dynamic?.label ?? "Learned";
+  if (!trigger) return CHECK_TRIGGER.dynamic?.label ?? "Automatic";
   if (trigger.kind === "cron") return `Cron · ${escapeControl(trigger.cron)}`;
   if (trigger.kind === "sqs") return `SQS · ${escapeControl(trigger.queue)}`;
-  return CHECK_TRIGGER.dynamic?.label ?? "Learned";
+  return CHECK_TRIGGER.dynamic?.label ?? "Automatic";
 }
 
 function hasUnescapedStar(match: string): boolean {

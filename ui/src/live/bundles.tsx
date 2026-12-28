@@ -49,7 +49,7 @@ import {
   type PanelItem,
   Panels,
   QuickActions,
-  SearchableMultiChoice,
+  MultiChoice,
   Section,
   SettingInput,
   SettingLabel,
@@ -536,7 +536,7 @@ function BundleCheckName({
   const extraMatches = result ? result.matches.filter((m) => m !== decisive) : [];
 
   return (
-    <SettingsGroup title="Check a name" icon={Search}>
+    <Section title="Check a name" icon={Search}>
       <form className="profile-check" onSubmit={(e) => void runCheck(e)}>
         <input
           aria-label="Domain name"
@@ -585,7 +585,7 @@ function BundleCheckName({
           </>
         )}
       </output>
-    </SettingsGroup>
+    </Section>
   );
 }
 
@@ -767,7 +767,7 @@ function MemberFeedPicker({
 }>) {
   const members = new Set(selected.map((feed) => feed.id));
   return (
-    <SearchableMultiChoice
+    <MultiChoice
       label="Compatible feeds"
       noun="feeds"
       prompt="Find or add feeds…"
@@ -1190,7 +1190,7 @@ function BundleSettingsPanel({
                 onChange={(e) => patchDraft((d) => ({ ...d, hotMaxMib: e.target.value }))}
               />
               <small>
-                Governs feeds set to <strong>{label(TIER, "auto")}</strong>. When their names don’t all fit, they fill 95%
+                For feeds whose storage is <strong>{label(TIER, "auto")}</strong>: the names used most stay in memory. When they don’t all fit, they fill 95%
                 of the cap, which leaves room for new names.
               </small>
             </label>
@@ -1417,13 +1417,13 @@ function BundleOverviewTab({
 
   return (
     <>
-      <Identity icon={<Layers size={22} />} title={`${bundlePurpose(bundle.purpose)} bundle`}>
+      <Identity icon={<Layers size={22} />} title={escapeControl(bundle.name || bundle.id)}>
         {statusPending && !build.progress ? (
           <Loading layout="text">Loading bundle status…</Loading>
         ) : (
           <State tone={badge.tone}>{badge.label}</State>
         )}
-        <span> · {escapeControl(bundle.name || bundle.id)}</span>
+        <span> · {bundlePurpose(bundle.purpose)} bundle</span>
         {effectiveStatus?.built_at && <span> · {relativeTime(effectiveStatus.built_at)}</span>}
       </Identity>
 

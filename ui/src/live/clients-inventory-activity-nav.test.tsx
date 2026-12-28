@@ -325,7 +325,7 @@ describe("Client inventory hygiene, scoping, recovery, Activity, temp allows, an
     // Core no longer keeps the whole range: the section says from when it counts.
     const used = within(actPanel).getByRole("heading", { name: "Profiles used" }).closest("section")!;
     expect(within(used).getByText(/^Since /)).toBeInTheDocument();
-    expect(within(actPanel).getByText(/Its own profile/)).toBeInTheDocument();
+    expect(within(actPanel).getByText(/Set on the device/)).toBeInTheDocument();
     expect(within(actPanel).getByText(/No profile \(refused\)/)).toBeInTheDocument();
     expect(within(actPanel).getByText(/No default profile/)).toBeInTheDocument();
     actView.unmount();

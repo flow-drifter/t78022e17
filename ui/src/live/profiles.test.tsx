@@ -30,6 +30,13 @@ async function pickChoice(label: string | RegExp, optionName: string | RegExp) {
   fireEvent.click(option);
 }
 
+/** Turns options of a list that takes several on or off. */
+async function toggleChoices(label: string | RegExp, ...options: (string | RegExp)[]) {
+  fireEvent.click(await screen.findByRole("combobox", { name: label }));
+  for (const name of options) fireEvent.click(await screen.findByRole("option", { name }));
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+}
+
 const DEFAULT_INHERITED = {
   query_log: "all",
   before_answer_budget_ms: 150,
@@ -152,26 +159,21 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     fireEvent.click(await screen.findByRole("option", { name: /lab\.internal.*Local Router/i }));
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
 
-    // Attach two lookup providers, reorder so Cloudflare Security is first, set Quad9 Threat to After answering,
-    // configure per-profile scope, and set before_answer_budget_ms.
-    await pickChoice("Add lookup provider", "Quad9 Threat");
-    await pickChoice("Add lookup provider", "Cloudflare Security");
-    expect(screen.getByRole("button", { name: "Remove Cloudflare Security" })).toHaveFocus();
-    fireEvent.click(screen.getByRole("button", { name: "Move Cloudflare Security up" }));
-    expect(screen.getByRole("button", { name: "Move Cloudflare Security down" })).toHaveFocus();
+    // Attach two lookup providers, set Quad9 Threat to After answering, configure per-profile scope, and set
+    // before_answer_budget_ms.
+    await toggleChoices("Lookup providers", "Cloudflare Security", "Quad9 Threat");
     await pickChoice("Phase for Quad9 Threat", "After answering");
-    await pickChoice("Cloudflare Security include only bundles", "Watch scope");
-    fireEvent.keyDown(screen.getByRole("option", { name: "Watch scope" }), { key: "Escape" });
+    await toggleChoices("Cloudflare Security include only bundles", "Watch scope");
     fireEvent.change(screen.getByLabelText("Lookup time budget (ms)"), { target: { value: "250" } });
 
     // Query logging -> Blocked and problem queries.
     expect(screen.queryByText(/DNSSEC audit and the comparison/)).not.toBeInTheDocument();
     await pickChoice("Query log", "Blocked and problem queries");
     expect(screen.getByText(/a feed lists later raises almost no alert.*DNSSEC audit/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("checkbox", { name: "Alert on Security feeds" }));
+    await toggleChoices("Feed categories that alert", "Security");
     expect(screen.queryByText(/a feed lists later raises almost no alert/)).not.toBeInTheDocument();
     expect(screen.getByText(/DNSSEC audit and the comparison/)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("checkbox", { name: "Alert on Security feeds" }));
+    await toggleChoices("Feed categories that alert", "Security");
 
     // Block response -> Custom address: validate missing IP and bad IPv4 before entering valid IPs.
     await pickChoice("Block response", "Custom address");
@@ -204,7 +206,7 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     await pickChoice("Private reverse lookups", "Send to the upstream group");
 
     // Traffic alerts: toggle feed categories & select specific lookup providers.
-    fireEvent.click(screen.getByRole("checkbox", { name: "Alert on Privacy feeds" }));
+    await toggleChoices("Feed categories that alert", "Privacy");
     await pickChoice("Lookup alert scope", "Selected lookup providers");
     fireEvent.click(screen.getByRole("combobox", { name: "Alert for lookup providers" }));
     expect(await screen.findByRole("option", { name: /Quad9 Threat/ })).toHaveAttribute("aria-selected", "true");
@@ -243,7 +245,7 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     // Preserves unrelated stored fields (trial_bundles, allow) and leaves untouched inherited temporary_allows out of stored intent.
     expect(sent?.temporary_allows).toBeUndefined();
 
-    // Reload on Overview & verify ordered lookup links.
+    // Reload on Overview & verify the links to its lookup providers.
     first.unmount();
     mockApi(routes);
     const reloaded = renderLive("/profiles/kids");
@@ -252,11 +254,11 @@ describe("live profile DNS controls, duplication, and saved-profile name checks 
     // Overview links what the profile uses. Its settings are on Settings only.
     expect(await within(overviewPanel).findByRole("link", { name: /Upstream group/ })).toBeInTheDocument();
     expect(within(overviewPanel).queryByText("Blocked and problem queries")).toBeNull();
-    expect(within(overviewPanel).getByRole("link", { name: /Cloudflare Security.*1 · Before answering/i })).toHaveAttribute(
+    expect(within(overviewPanel).getByRole("link", { name: /Cloudflare Security.*Lookup provider/ })).toHaveAttribute(
       "href",
       "/lookup-providers/cf-sec",
     );
-    expect(within(overviewPanel).getByRole("link", { name: /Quad9 Threat.*2 · After answering/i })).toHaveAttribute(
+    expect(within(overviewPanel).getByRole("link", { name: /Quad9 Threat.*Lookup provider/ })).toHaveAttribute(
       "href",
       "/lookup-providers/q9",
     );
@@ -891,43 +893,31 @@ describe("live profile named encrypted DNS endpoints (#1068)", () => {
     fireEvent.click(within(overviewPanel).getByRole("button", { name: "Copy DoT server" }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith("default.dns.home.arpa"));
 
-    // Open Settings, copy current DoH URL, and edit DNS name to an unsaved draft.
+    // Settings has the DNS name alone. Edit it to an unsaved draft.
     fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
     const settingsPanel = within(inspector).getByRole("tabpanel", { name: "Settings" });
     const dnsInput = await within(settingsPanel).findByLabelText("DNS name");
-    expect(within(settingsPanel).getByText("https://dns.home.arpa:9853/dns-query/default")).toBeInTheDocument();
-
-    fireEvent.click(within(settingsPanel).getByRole("button", { name: "Copy DoH URL" }));
-    expect(await within(settingsPanel).findByText("Copied")).toBeInTheDocument();
-
     fireEvent.change(dnsInput, { target: { value: "home" } });
-    // Rename warning previews saved -> draft endpoints as separate code targets while saved Encrypted DNS stays on the saved name.
+    // Rename warning previews saved -> draft endpoints as separate code targets.
     const renameNote = within(settingsPanel).getByText("Update clients that use this DNS name").closest(".note")!;
     expect(renameNote).toHaveTextContent(
       /https:\/\/dns\.home\.arpa:9853\/dns-query\/default to https:\/\/dns\.home\.arpa:9853\/dns-query\/home/,
     );
     expect(renameNote).toHaveTextContent(/default\.dns\.home\.arpa to home\.dns\.home\.arpa/);
-    const encryptedSection = within(settingsPanel).getByRole("heading", { name: "Encrypted DNS" }).closest("section")!;
-    expect(within(encryptedSection).getByText("https://dns.home.arpa:9853/dns-query/default")).toBeInTheDocument();
-    expect(within(encryptedSection).queryByText("https://dns.home.arpa:9853/dns-query/home")).not.toBeInTheDocument();
+    expect(within(settingsPanel).queryByRole("heading", { name: "Encrypted DNS" })).not.toBeInTheDocument();
 
-    // Save the renamed DNS name: saved endpoints update immediately and stale Copied feedback clears.
     fireEvent.click(within(settingsPanel).getByRole("button", { name: "Apply Changes" }));
     expect(await screen.findByText("Profile saved")).toBeInTheDocument();
-    expect(await within(encryptedSection).findByText("https://dns.home.arpa:9853/dns-query/home")).toBeInTheDocument();
-    expect(within(encryptedSection).getByText("home.dns.home.arpa")).toBeInTheDocument();
-    expect(within(encryptedSection).queryByText("Copied")).not.toBeInTheDocument();
 
-    fireEvent.click(within(encryptedSection).getByRole("button", { name: "Copy DoH URL" }));
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith("https://dns.home.arpa:9853/dns-query/home"));
-    fireEvent.click(within(encryptedSection).getByRole("button", { name: "Copy DoT server" }));
-    await waitFor(() => expect(writeText).toHaveBeenCalledWith("home.dns.home.arpa"));
-
-    // Overview reflects the newly saved DNS name and endpoints as well.
+    // Overview has the newly saved endpoints.
     fireEvent.click(within(inspector).getByRole("tab", { name: "Overview" }));
-    const updatedOverview = await within(inspector).findByRole("tabpanel", { name: "Overview" });
-    expect(within(updatedOverview).getByText("https://dns.home.arpa:9853/dns-query/home")).toBeInTheDocument();
-    expect(within(updatedOverview).getByText("home.dns.home.arpa")).toBeInTheDocument();
+    const updatedOverview = within(await within(inspector).findByRole("tabpanel", { name: "Overview" }));
+    expect(await updatedOverview.findByText("https://dns.home.arpa:9853/dns-query/home")).toBeInTheDocument();
+    expect(updatedOverview.queryByText("https://dns.home.arpa:9853/dns-query/default")).not.toBeInTheDocument();
+    fireEvent.click(updatedOverview.getByRole("button", { name: "Copy DoH URL" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("https://dns.home.arpa:9853/dns-query/home"));
+    fireEvent.click(updatedOverview.getByRole("button", { name: "Copy DoT server" }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("home.dns.home.arpa"));
 
     // Duplicate draft does not show a saved Encrypted DNS section before creation.
     fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
@@ -1449,60 +1439,52 @@ describe("effective profile lookup scopes (#1188)", () => {
     const inspector = await screen.findByRole("complementary", { name: "Details" });
     const overviewPanel = await within(inspector).findByRole("tabpanel", { name: "Overview" });
 
-    // 1. Failed /lookup-scopes read shows warning with Retry in Overview. Core judges the scope of a check itself.
-    expect(await within(overviewPanel).findByText("Could not load effective lookup scopes")).toBeInTheDocument();
+    // 1. Overview links to the providers, and Core judges the scope of a check itself.
+    expect(await within(overviewPanel).findByRole("link", { name: /Shared Intel.*Lookup provider/ })).toBeInTheDocument();
+    await waitFor(() => expect(within(overviewPanel).queryByRole("link", { name: /prov-missing/i })).not.toBeInTheDocument());
+    expect(within(overviewPanel).getByText("prov-missing").closest(".linkrow")).toHaveTextContent("Missing");
     const domainInput = within(overviewPanel).getByLabelText("Domain name");
     fireEvent.change(domainInput, { target: { value: "test.example" } });
-    fireEvent.click(within(overviewPanel).getByRole("button", { name: "Check" }));
-    expect(await within(overviewPanel).findByText(/Before-answer lookup provider Shared Intel will also be asked/i)).toBeInTheDocument();
-
-    // 2. Retry succeeds: Overview displays Core's combined include/exclude, source attribution, shared-profile link, and missing provider warning.
-    scopesFail = false;
-    fireEvent.click(within(overviewPanel).getAllByRole("button", { name: "Retry" })[0]!);
-    expect(await within(overviewPanel).findByText(/Must match both — Provider scope: Provider Include and This profile: Work Include/i)).toBeInTheDocument();
-    expect(within(overviewPanel).getByText(/Provider Skip \(provider\), Work Skip \(profile\)/i)).toBeInTheDocument();
-    expect(within(overviewPanel).getByRole("link", { name: "Guest" })).toHaveAttribute("href", "/profiles/guest");
-    expect(within(overviewPanel).getByText(/Changing provider-wide scope affects those shared profiles too/i)).toBeInTheDocument();
-    expect(within(overviewPanel).getByText("Lookup provider missing")).toBeInTheDocument();
-    expect(within(overviewPanel).queryByRole("link", { name: /prov-missing/i })).not.toBeInTheDocument();
-
-    // 3. Check a name uses Core's effective scope locally without contacting external lookup endpoints.
     fireEvent.click(within(overviewPanel).getByRole("button", { name: "Check" }));
     expect(await within(overviewPanel).findByText(/Before-answer lookup provider Shared Intel will also be asked/i)).toBeInTheDocument();
     expect(within(overviewPanel).getByText(/prov-missing could not be found in Core and will not be asked/i)).toBeInTheDocument();
     expect(api.calls.some((c) => c.path.includes("/test"))).toBe(false);
 
-    // 4. Updating the shared provider's scope on Core invalidates the stale check result and excludes test.example.
+    // 2. Changing the shared provider's scope on Core clears the stale check result, and test.example is out of scope.
     providerExtraExclude = true;
     await act(async () => {
       await qc.invalidateQueries({ queryKey: qk.config("lookup-providers") });
-      await qc.invalidateQueries({ queryKey: ["profiles", "work", "lookup-scopes"] });
     });
-    expect(await within(overviewPanel).findByText(/Extra Provider Skip \(provider\)/i)).toBeInTheDocument();
-    // Stale check result cleared automatically when Core effective scope changed!
-    expect(within(overviewPanel).queryByText(/Before-answer lookup provider Shared Intel will also be asked/i)).not.toBeInTheDocument();
-    fireEvent.click(within(overviewPanel).getByRole("button", { name: "Check" }));
     await waitFor(() =>
-      expect(within(overviewPanel).getByText(/No blocking rule matched in this profile's saved lists/i)).toBeInTheDocument(),
+      expect(within(overviewPanel).queryByText(/Shared Intel will also be asked/i)).not.toBeInTheDocument(),
     );
+    fireEvent.click(within(overviewPanel).getByRole("button", { name: "Check" }));
+    expect(await within(overviewPanel).findByText(/No blocking rule matched in this profile's saved lists/i)).toBeInTheDocument();
     expect(within(overviewPanel).queryByText(/Shared Intel will also be asked/i)).not.toBeInTheDocument();
 
-    // 5. Settings tab shows persisted Core effective scope, warns when draft edits diverge, and preserves attachment scopes across unrelated edits.
+    // 3. Settings has the scopes. A failed /lookup-scopes read shows a warning with Retry.
     fireEvent.click(within(inspector).getByRole("tab", { name: "Settings" }));
     const settingsPanel = await within(inspector).findByRole("tabpanel", { name: "Settings" });
     const nameInput = await within(settingsPanel).findByLabelText("Profile name");
-    expect(within(settingsPanel).getByText(/Must match both — Provider scope: Provider Include and This profile: Work Include/i)).toBeInTheDocument();
+    expect(within(settingsPanel).getByText("Could not load effective lookup scopes")).toBeInTheDocument();
+    scopesFail = false;
+    fireEvent.click(within(settingsPanel).getByRole("button", { name: "Retry" }));
+
+    // 4. Core's combined include and exclude, where each comes from, the profiles that share it, and what is missing.
+    expect(await within(settingsPanel).findByText(/Must match both — Provider scope: Provider Include and This profile: Work Include/i)).toBeInTheDocument();
+    expect(within(settingsPanel).getByText(/Provider Skip \(provider\).*Work Skip \(profile\)/i)).toBeInTheDocument();
+    expect(within(settingsPanel).getByText(/Extra Provider Skip \(provider\)/i)).toBeInTheDocument();
+    expect(within(settingsPanel).getByRole("link", { name: "Guest" })).toHaveAttribute("href", "/profiles/guest");
+    expect(within(settingsPanel).getByText(/Changing provider-wide scope affects those shared profiles too/i)).toBeInTheDocument();
+    expect(within(settingsPanel).getByText("Lookup provider missing")).toBeInTheDocument();
     expect(within(settingsPanel).queryByText("Unsaved scope changes")).not.toBeInTheDocument();
 
     // Edit attachment scope -> shows Unsaved scope changes warning distinguishing saved Core scope from draft.
-    await pickChoice("Shared Intel include only bundles", "Work Include");
-    const includeToggle = screen.getByRole("option", { name: "Work Include", selected: false });
+    await toggleChoices("Shared Intel include only bundles", "Work Include");
     expect(await within(settingsPanel).findByText("Unsaved scope changes")).toBeInTheDocument();
 
     // Revert attachment edit and make an unrelated rename -> saved include/exclude bundles are preserved on PUT.
-    fireEvent.pointerDown(includeToggle);
-    fireEvent.click(includeToggle);
-    fireEvent.keyDown(includeToggle, { key: "Escape" });
+    await toggleChoices("Shared Intel include only bundles", "Work Include");
     expect(within(settingsPanel).queryByText("Unsaved scope changes")).not.toBeInTheDocument();
     fireEvent.change(nameInput, { target: { value: "Work Renamed" } });
     fireEvent.click(within(settingsPanel).getByRole("button", { name: "Apply Changes" }));
@@ -1523,11 +1505,11 @@ describe("effective profile lookup scopes (#1188)", () => {
       ],
     });
 
-    // 6. Navigate to Guest profile via shared-profile link: shows inherited provider-only scope and links back to Work.
+    // 5. The link to Guest opens that profile, whose scope is the provider's alone.
     fireEvent.click(within(settingsPanel).getByRole("link", { name: "Guest" }));
-    const guestOverview = await within(inspector).findByRole("tabpanel", { name: "Overview" });
-    expect(await within(guestOverview).findByText("Provider scope: Provider Include")).toBeInTheDocument();
-    expect(within(guestOverview).getByText("Provider Skip (provider)")).toBeInTheDocument();
-    expect(within(guestOverview).getByRole("link", { name: "Work" })).toHaveAttribute("href", "/profiles/work");
+    fireEvent.click(await within(inspector).findByRole("tab", { name: "Settings" }));
+    const guestSettings = await within(inspector).findByRole("tabpanel", { name: "Settings" });
+    expect(await within(guestSettings).findByText("Provider scope: Provider Include")).toBeInTheDocument();
+    expect(within(guestSettings).getByRole("link", { name: "Work" })).toHaveAttribute("href", "/profiles/work");
   });
 });
