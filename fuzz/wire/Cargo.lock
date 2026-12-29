@@ -615,7 +615,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "picket-api"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "base64",
  "blake3",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "picket-helper-api"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "schemars",
  "serde",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "picket-provider-sdk"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "jiff",
  "schemars",
@@ -649,7 +649,7 @@ dependencies = [
 
 [[package]]
 name = "picket-wire"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "base64",
  "hickory-proto",
