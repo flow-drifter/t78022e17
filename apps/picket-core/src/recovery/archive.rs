@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 /// What `manifest.json`'s `format` says.
 pub const FORMAT: &str = "picket-core-backup";
 /// This release's archive format version. A release reads the versions it lists in
-/// [`READS`]; there is no conversion from others (README §2 Compatibility: core never migrates).
+/// [`READS`]; a new version needs a reader for those of supported releases.
 pub const FORMAT_VERSION: u32 = 1;
 /// The archive format versions this release reads.
 pub const READS: &[u32] = &[1];
@@ -91,7 +91,7 @@ pub struct Manifest {
     pub created_at: String,
     /// The release that wrote it.
     pub core_version: String,
-    /// `core.db`'s schema version (`PRAGMA user_version`). A release restores only its own.
+    /// `core.db`'s schema version (`PRAGMA user_version`). A release restores its own and those it upgrades from.
     pub core_schema: u32,
     /// The instance: its marker's id and core's identity fingerprint (`SHA256:…`, which edges pin).
     pub instance_id: String,
@@ -1336,14 +1336,16 @@ fn check_manifest(body: &[u8], limits: &Limits) -> Result<Manifest, Refusal> {
             READS.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
         )));
     }
-    if m.core_schema != crate::db::schema::CORE.version {
+    let core = &crate::db::schema::CORE;
+    if m.core_schema != core.version && core.earlier(m.core_schema).is_none() {
         return Err(invalid(format!(
             "the backup was made by picket-core {} with core.db schema version {}; this picket-core ({}) \
-             restores schema version {} only and never migrates a database. Restore it with the release that made it",
+             can't upgrade that to its version {}. Restore it with the release that made it, and install the \
+             releases after it step by step",
             diagnostic_id(&m.core_version),
             m.core_schema,
             picket_api::release_version(),
-            crate::db::schema::CORE.version
+            core.version
         )));
     }
     if !valid_core_version(&m.core_version) {

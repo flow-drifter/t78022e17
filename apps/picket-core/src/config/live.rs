@@ -377,7 +377,7 @@ pub fn resolve_definition(
         Some(s) => s.clone(),
         None => adopted(modules, p),
     };
-    resolve(modules, &managed_of(p), &stored).map(|(def, _, _)| def)
+    super::unreadable::intent(resolve(modules, &managed_of(p), &stored)).map(|(def, _, _)| def)
 }
 
 /// [`resolve_definition`] for a load: kept as it is when it can't be resolved.

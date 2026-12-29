@@ -816,12 +816,15 @@ pub fn load(conn: &Connection) -> Result<Snapshot> {
     let mut stored = BTreeSet::new();
     for (key, value) in rows {
         if !KEYS.contains(&key.as_str()) {
-            continue; // a newer release's key: kept in the table, ignored here
+            // Another release's: kept in the table, ignored here.
+            crate::config::unreadable::note(&key);
+            continue;
         }
         let v: Value = match serde_json::from_str(&value) {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!(key, error = %e, "unreadable setting; using its default");
+                crate::config::unreadable::note(&key);
                 continue;
             }
         };
@@ -851,6 +854,8 @@ pub fn load(conn: &Connection) -> Result<Snapshot> {
                 if serde_json::from_value::<Settings>(trial.clone()).is_ok() {
                     tree = trial;
                     stored.insert(key);
+                } else {
+                    crate::config::unreadable::note(&key);
                 }
             }
             Ok(Snapshot {

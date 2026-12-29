@@ -964,7 +964,7 @@ export type AttributionView = {
 };
 
 /**
- * An instance backup: a tar archive compressed as one zstd frame (decision record 0240). Its first entry is manifest.json; core restores a backup made by a release with the same core.db schema version.
+ * An instance backup: a tar archive compressed as one zstd frame (decision record 0240). Its first entry is manifest.json; core restores a backup of its own release, and of the earlier ones it upgrades from.
  */
 export type BackupFile = Blob | File;
 

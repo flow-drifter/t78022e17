@@ -100,7 +100,7 @@ pub fn resolve_definition(e: &EdgeDef) -> Result<EdgeDef, String> {
     if e.stored.as_ref().is_some_and(|s| !s.is_object()) {
         return Err("its stored intent can't be read".into());
     }
-    resolve(&managed_of(e), &stored_of(e)).map(|(d, _)| d)
+    super::unreadable::intent(resolve(&managed_of(e), &stored_of(e))).map(|(d, _)| d)
 }
 
 /// Why an edge runs its last settings `e` rather than what its intent resolves to now: an intent
