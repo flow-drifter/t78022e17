@@ -206,6 +206,49 @@ async fn range_rung_and_full_backstop() {
     assert!(srv206.seen().iter().all(|s| s.header("range").is_none()));
 }
 
+/// The start of a file, its size and its date line say together whether it is the same: another start or another
+/// size alone means a download.
+#[tokio::test]
+async fn a_range_check_finds_a_change_of_the_start_or_the_size() {
+    let head = "! Last modified: 2026-11-20T10:00:00Z\n||a.example^\n";
+    let list = format!("{head}{}", "||filler.example^\n".repeat(400));
+    let texts = [
+        (list.clone(), "range"),
+        (list.replace("||a.", "||b."), "full"),
+        (list.clone() + "||last.example^\n", "full"),
+    ];
+    let served = Arc::new(Mutex::new(list.clone()));
+    let b = served.clone();
+    let srv = TestServer::start(&[HOST], move |s: &Seen| {
+        let text = b.lock().unwrap().clone();
+        if s.header("range").is_none() {
+            return Reply::ok(text);
+        }
+        let end = usize::try_from(HEAD_BYTES).unwrap();
+        let range = format!("bytes 0-{}/{}", end - 1, text.len());
+        let mut r = Reply::ok(text[..end].to_owned()).header("content-range", &range);
+        r.status = 206;
+        r
+    })
+    .await;
+    let d = Staging::new();
+    let cfg = json!({"url": format!("https://{HOST}/list.txt")});
+    let check = async |last: Option<&LastRun>| {
+        check1(&Module, &ctx(srv.client(), d.path(), None), &cfg, last)
+            .await
+            .unwrap()
+    };
+    let last = last_of(&check(None).await);
+    assert_eq!(method_of(&last), "range");
+    for (text, method) in texts {
+        *served.lock().unwrap() = text;
+        match check(Some(&last)).await {
+            CheckOutcome::Unchanged { method: m, .. } => assert_eq!((m, method), ("range", "range")),
+            CheckOutcome::Changed { method: m, .. } => assert_eq!((m, method), ("full", "full")),
+        }
+    }
+}
+
 #[tokio::test]
 async fn full_rung_compares_bodies() {
     let srv = TestServer::start(&[HOST], |_| Reply::ok("1.2.3.4\n")).await;
