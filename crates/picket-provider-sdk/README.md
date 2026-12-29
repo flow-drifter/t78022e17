@@ -51,6 +51,36 @@ A module whose listing comes with the contents, such as an archive, also returns
 `ctx.new_files()` asks for (`archive::extract_staged` and `archive::build_outcomes` do), so that a
 feed the host adds for one doesn't download it again.
 
+Some sources offer only the files that changed lately, and drop each after a while. For those,
+`ProviderCheck::of_changed` makes the check, and every file that isn't offered is unchanged:
+
+```rust
+let offered = self.list(ctx).await?; // an error fails the check: nothing counts as unchanged
+let (mut check, changed) = ProviderCheck::of_changed(feeds, offered);
+for f in changed {
+    check.files.push((f.file.clone(), self.download(ctx, f).await)); // an error fails this file alone
+}
+Ok(check)
+```
+
+- The feed's own `modes` setting says what a file does to the entries there: `replace` them, or, with
+  `aggregate`, add to them. Files that hold only the new records need `aggregate`, and a high
+  `update_gates.min_change_allowance`: the change gate would hold a large batch for confirmation, and the
+  next file would take its place. The module can suggest both in its `default_files`:
+  `{"modes": {"dns": {"mode": "aggregate"}}, "update_gates": {"min_change_allowance": 1000000}}`.
+  An edit of such a feed's format settings leaves only the entries of its last file
+  (`docs/hostname-policy.md`).
+- A file whose download failed is asked for again while the source offers it. A change that didn't get
+  into the feed in that time is missed, and nothing can tell: the checks were too far apart, the feed was
+  disabled, a cron trigger waited for the list's `! Expires:`, or core stopped before it had stored it.
+- When the source offers one archive of the changed files, extract it first: the members' names are what it
+  offers, and their staged files the results (`archive::extract_staged` reads tar and gzip, not ZIP). A
+  member's content is taken only once it has a feed, so for a new one the host checks again at once.
+  Make that request conditional only when each file's `last` has the version that the state noted for that
+  archive: a file that a feed missed isn't sent again otherwise.
+- A new file gets a feed when the provider's `files` selects it. A removed one just stays as it was. A
+  feed whose file wasn't offered yet fails until it is.
+
 Each check runs as its own task. A panic unwinds that task, releasing its slots and temporary
 files, and other providers and DNS carry on. This relies on cooperative code: yield during I/O,
 honour `ctx.cancel`, put deadlines on waits, bound work, and run CPU-bound or blocking work on

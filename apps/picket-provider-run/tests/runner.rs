@@ -1354,6 +1354,7 @@ impl picket_download::DownloadModule for Folder {
             listing: (state != Some(&json!(index))).then(|| Listing {
                 files: index.lines().map(str::to_owned).collect(),
                 whole: true,
+                adds: false,
             }),
         })
     }
@@ -1610,4 +1611,95 @@ async fn collect_says_that_the_listing_failed() {
         .await
         .unwrap();
     assert!(out.contains("failed: the server answered HTTP 500"), "{out}");
+}
+
+/// A module that calls a file unchanged keeps the lines of one collected before, and fails one that never
+/// was, or whose copy is gone from the files directory.
+#[tokio::test]
+async fn collect_fails_an_unchanged_file_that_it_does_not_have() {
+    let offered = Arc::new(Mutex::new("a.txt\n"));
+    let lists = offered.clone();
+    let srv = TestServer::start(&["folder.example"], move |seen| {
+        Reply::ok(if seen.path == "/index" {
+            *lists.lock().unwrap()
+        } else {
+            "one.example\n"
+        })
+    })
+    .await;
+    let mut modules = modules();
+    Arc::make_mut(&mut modules.downloads)
+        .register(Arc::new(Recent))
+        .unwrap();
+    let r = Runner::new(modules).with_http_options(picket_download::testkit::http_options(&srv));
+    let dir = tempfile::tempdir().unwrap();
+    let (db, kept) = (dir.path().join("x.sqlite"), dir.path().join("lists"));
+    let files = json!([{"file": "a.txt", "format": "plain"}, {"file": "b.txt", "format": "plain"}]);
+    let cfg = write_json(dir.path(), "cfg.json", &json!({"config": {}, "files": files}));
+    let args = [
+        "collect",
+        "--module",
+        "recent",
+        "--config",
+        s(&cfg),
+        "--db",
+        s(&db),
+    ];
+    let args = [&args[..], &["--files-dir", s(&kept)]].concat();
+    let out = run(&r, &args).await.unwrap();
+    assert!(out.contains("a.txt: changed"), "{out}");
+    assert!(out.contains("b.txt: failed: nothing downloaded yet"), "{out}");
+    *offered.lock().unwrap() = "";
+    let out = run(&r, &args).await.unwrap();
+    assert!(out.contains("a.txt: unchanged"), "{out}");
+    std::fs::remove_file(kept.join("a.txt")).unwrap();
+    let out = run(&r, &args).await.unwrap();
+    assert!(out.contains("a.txt: failed: nothing downloaded yet"), "{out}");
+    // `check` has no earlier download at all.
+    let args = ["check", "--module", "recent", "--config", s(&cfg)];
+    let e = run(&r, &args).await.unwrap_err();
+    assert!(e.contains("2 of 2 files failed"), "{e}");
+}
+
+/// Offers only the files that `/index` names now.
+struct Recent;
+
+#[async_trait::async_trait]
+impl picket_download::DownloadModule for Recent {
+    fn id(&self) -> &'static str {
+        "recent"
+    }
+    fn config_schema(&self) -> schemars::Schema {
+        schemars::schema_for!(Value)
+    }
+    fn location(&self, _: &Value) -> String {
+        "https://folder.example/".to_owned()
+    }
+    fn lists_files(&self) -> bool {
+        true
+    }
+    fn normalize_config(&self, cfg: &Value) -> Result<picket_download::Normalized, String> {
+        Folder.normalize_config(cfg)
+    }
+    async fn check(
+        &self,
+        ctx: &picket_download::Ctx,
+        _: &Value,
+        _: Option<&Value>,
+        feeds: &[picket_download::FileCheck],
+        _: &[String],
+    ) -> Result<picket_download::ProviderCheck, picket_download::CheckError> {
+        use picket_download::{CheckOutcome, ProviderCheck, Req};
+        let get = |path: &str| Req::get(format!("https://folder.example/{path}").parse().unwrap());
+        let index = ctx.send(get("index")).await?.bytes_limited(1024).await?;
+        let index = String::from_utf8(index.to_vec()).unwrap();
+        let offered = index.lines().map(str::to_owned).collect();
+        let (mut check, changed) = ProviderCheck::of_changed(feeds, offered);
+        for f in changed {
+            let file = ctx.stage(ctx.send(get(&f.file)).await?).await?;
+            let outcome = CheckOutcome::downloaded(file, None, ctx.now, Value::Null);
+            check.files.push((f.file.clone(), Ok(outcome)));
+        }
+        Ok(check)
+    }
 }

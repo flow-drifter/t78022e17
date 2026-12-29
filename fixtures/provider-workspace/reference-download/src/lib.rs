@@ -77,6 +77,7 @@ impl DownloadModule for Example {
             listing: Some(Listing {
                 files: vec!["domains.txt".into()],
                 whole: true,
+                adds: false,
             }),
             files,
         })

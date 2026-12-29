@@ -552,6 +552,7 @@ impl DownloadModule for Module {
             listing: Some(Listing {
                 files: extracted.names,
                 whole: true,
+                adds: false,
             }),
         })
     }

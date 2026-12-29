@@ -213,6 +213,14 @@ pub(crate) struct FeedBefore {
     pub source: Option<store::StoredSource>,
 }
 
+impl FeedBefore {
+    /// Whether the feed holds a download of its source. An edit of the provider that leaves it at the
+    /// same source clears `last` alone.
+    fn has_download(&self) -> bool {
+        self.st.last.is_some() || (self.newest_download.is_some() && self.st.seen_blake3.is_some())
+    }
+}
+
 pub(crate) fn load_feed_before(c: &rusqlite::Connection, f: &str, now: Timestamp) -> Result<FeedBefore> {
     let st = store::load_state(c, f)?.at(now);
     let newest_download = store::newest_download(c, f)?;
@@ -1126,14 +1134,18 @@ async fn finish(
             }
             let results = feeds
                 .iter()
-                .map(|f| {
-                    by_file
-                        .remove(f.file.as_deref().unwrap_or_default())
-                        .unwrap_or_else(|| {
-                            Err(CheckError::Failed(anyhow!(
-                                "the module gave no result for this file"
-                            )))
-                        })
+                .map(|f| match by_file.remove(f.file.as_deref().unwrap_or_default()) {
+                    None => Err(CheckError::Failed(anyhow!(
+                        "the module gave no result for this file"
+                    ))),
+                    // Nothing to keep: its feed would stay empty, or keep another source's list, without
+                    // a word.
+                    Some(Ok(CheckOutcome::Unchanged { .. }))
+                        if befores.get(&f.id).is_some_and(|b| !b.has_download()) =>
+                    {
+                        Err(CheckError::nothing_downloaded())
+                    }
+                    Some(r) => r,
                 })
                 .collect();
             fetched.extend(by_file.into_iter().filter_map(|(file, r)| {
@@ -1651,10 +1663,15 @@ async fn finish_feeds(
                     }),
                     _ => None,
                 };
-                // The module says the source still serves `last`'s version.
+                // The module says the source still serves `last`'s version, or the newest download's
+                // when an edit of the provider cleared `last`.
+                let version = match &before.st.last {
+                    Some(l) => Some(l.version.clone()),
+                    None => before.newest_download.as_ref().and_then(|r| r.version.clone()),
+                };
                 let seen = Seen {
                     blob: None,
-                    version: before.st.last.as_ref().map(|l| l.version.clone()),
+                    version,
                     full: crate::modules::download::is_full_download(method),
                 };
                 on_unchanged(&fc, bytes, method, times, new_last, seen).await?

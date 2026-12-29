@@ -5,6 +5,7 @@
 //! provider's `files` ([`glob`]). A provider's own secrets and maintenance tasks are in [`store`].
 
 pub mod archive;
+mod changed;
 pub mod ctx;
 pub mod dates;
 pub mod glob;
@@ -93,6 +94,24 @@ pub struct FileCheck {
 pub struct Listing {
     pub files: Vec<String>,
     pub whole: bool,
+    /// Only some of the files: the host adds them to the listing it has.
+    #[serde(skip)]
+    pub adds: bool,
+}
+
+impl Listing {
+    /// This listing after `stored`, the one the host has.
+    pub fn after(mut self, stored: Option<Self>) -> Self {
+        if !self.adds {
+            return self;
+        }
+        let mut all = stored.unwrap_or_default();
+        let known: std::collections::HashSet<&String> = all.files.iter().collect();
+        self.files.retain(|f| !known.contains(f));
+        all.files.append(&mut self.files);
+        all.whole = false;
+        all
+    }
 }
 
 /// What one check of a provider found (providers.md §2).
@@ -216,6 +235,15 @@ pub enum CheckError {
     OverDownloadLimit(OverDownloadLimit),
     #[error("{0:#}")]
     Failed(anyhow::Error),
+}
+
+impl CheckError {
+    /// For a host: [`CheckOutcome::Unchanged`] of a file that it has no download of.
+    pub fn nothing_downloaded() -> Self {
+        Self::Failed(anyhow::anyhow!(
+            "nothing downloaded yet: the provider has no change of this file now"
+        ))
+    }
 }
 
 impl From<anyhow::Error> for CheckError {

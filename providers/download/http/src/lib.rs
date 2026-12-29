@@ -671,6 +671,7 @@ impl DownloadModule for Module {
                 result.listing = Some(Listing {
                     files: vec![FILE.into()],
                     whole: true,
+                    adds: false,
                 });
             }
             return Ok(result);

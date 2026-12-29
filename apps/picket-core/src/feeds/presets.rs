@@ -1248,7 +1248,11 @@ mod tests {
             .iter()
             .map(|v| v["match"].as_str().unwrap().to_string())
             .collect();
-        let listing = crate::modules::download::Listing { files, whole: true };
+        let listing = crate::modules::download::Listing {
+            files,
+            whole: true,
+            adds: false,
+        };
         let modules = state.config.modules.clone();
         let now = state.clock.now();
         state

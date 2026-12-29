@@ -430,6 +430,7 @@ impl DownloadModule for Module {
         let listing = Listing {
             files: named.keys().cloned().collect(),
             whole: true,
+            adds: false,
         };
         let mut files = Vec::with_capacity(feeds.len());
         for f in feeds {
