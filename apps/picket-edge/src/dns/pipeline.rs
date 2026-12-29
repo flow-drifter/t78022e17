@@ -2100,19 +2100,17 @@ impl<'a> Ctx<'a> {
             let settings = client.settings();
             let types = &settings.scope.qtypes;
             let in_scope = types.iter().any(|t| t.eq_ignore_ascii_case(&qtype_text));
-            let never = !call || q.qtype == rtype::ANY;
-            // The provider can't be asked about such a name (the root, an odd label), nor does its
-            // verdict set hold one. So only for its own types is there a failure to judge.
-            if (never || !in_scope) && picket_lookup::check_name(&name).is_none() {
-                continue;
-            }
-            let calls = if never {
-                Call::Never
-            } else if in_scope || self.active.without_verdict_set(&att.provider) {
+            // Never about another type, also when the verdict set can't be read: a name in it is answered then.
+            let calls = if call && in_scope && q.qtype != rtype::ANY {
                 Call::OnMiss
             } else {
-                Call::IfUnread
+                Call::Never
             };
+            // The provider can't be asked about such a name (the root, an odd label), nor does its
+            // verdict set hold one. So only for its own types is there a failure to judge.
+            if calls == Call::Never && picket_lookup::check_name(&name).is_none() {
+                continue;
+            }
             // The provider doesn't pay for the time the query waited on cold reads.
             let deadline = client.sync_deadline(
                 self.tstart + self.cold.spent(),

@@ -12,7 +12,7 @@ such small files with their metadata, a drive that hangs can still pass.
 | What | On the SSD while it passes | Otherwise |
 |---|---|---|
 | Bundle files | `<ssd_dir>/bundles` | memory only for 5 minutes, then `<data_dir>/bundles` until the SSD has passed for 10 minutes ([rules and limits](decisions/0031-cold-reads-under-a-failing-drive.md)) |
-| Verdict sets | `<ssd_dir>/verdicts` | none: lookups ask the provider |
+| Verdict sets | `<ssd_dir>/verdicts` | none: lookups ask the provider, for the query types in its scope |
 | Log spool | `<ssd_dir>/spool` | `<data_dir>/spool` |
 | Diagnostics | `<ssd_dir>/logs/edge.log` | stderr: the system journal (the eMMC) |
 

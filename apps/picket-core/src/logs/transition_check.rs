@@ -3834,18 +3834,14 @@ fn replay_endpoint(
                 step4_indet.get_or_insert("asked_about_domain");
                 continue;
             }
-            // An answer that isn't from a cache is a call's, also for a type outside the scope: the
-            // edge asks then when it can't read the verdict set. Without a loaded set it repeats what
-            // it was told from its cache too.
             let set_not_loaded = not_loaded_sets.iter().any(|p| p == &att.provider);
             let calls_live = qtype != rtype::ANY
-                && (logged.is_some_and(|l| !l.cached || set_not_loaded)
-                    || pcfg
-                        .settings
-                        .scope
-                        .qtypes
-                        .iter()
-                        .any(|t| t.eq_ignore_ascii_case(&r.qtype)));
+                && pcfg
+                    .settings
+                    .scope
+                    .qtypes
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(&r.qtype));
 
             // Look up this endpoint's verdict-set head, if the manifest names one and the edge
             // did not report the set as not loaded (SSD-less edge, `unload_sets`, pending SSD
