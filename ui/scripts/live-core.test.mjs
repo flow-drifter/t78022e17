@@ -4,6 +4,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
+import { once } from "node:events";
 import { access, mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import https from "node:https";
 import net from "node:net";
@@ -49,34 +50,34 @@ async function reserveFreePorts(count) {
   return [...ports];
 }
 
-async function initCore(dataDir, extraArgs = []) {
+// A synchronous Core command blocks Playwright in the other tests while their pages keep running.
+// A message can disappear or a wait can time out before the next check. Report only the status.
+// The output can contain a password, and the original error can name local paths.
+async function runOfflineCore(command, args, input) {
+  let status;
   try {
-    // Discard init output so the generated initial admin password and runtime paths stay out of buffers and logs.
-    execFileSync(CORE_BIN, ["init", "--data-dir", dataDir, "--web-addresses", "127.0.0.1", ...extraArgs], {
-      stdio: "ignore",
+    const child = spawn(CORE_BIN, [command, ...args], {
+      stdio: [input === undefined ? "ignore" : "pipe", "ignore", "ignore"],
     });
+    child.stdin?.on("error", (err) => {
+      status = err.code ?? "stdin error";
+    });
+    child.stdin?.end(input);
+    const [code, signal] = await once(child, "close");
+    if (code === 0 && !status) return;
+    status = signal ?? (code || status);
   } catch (err) {
-    const status = err && typeof err === "object" && "status" in err ? err.status : "unknown";
-    // eslint-disable-next-line preserve-caught-error -- the cause names local paths; keep them out of CI logs.
-    throw new Error(`picket-core init failed (status ${status})`);
+    status = err.code ?? "unknown";
   }
+  throw new Error(`picket-core ${command} failed (status ${status})`);
+}
+
+async function initCore(dataDir, extraArgs = []) {
+  await runOfflineCore("init", ["--data-dir", dataDir, "--web-addresses", "127.0.0.1", ...extraArgs]);
   const initPasswordPath = path.join(dataDir, "initial-password");
   const initialPassword = (await readFile(initPasswordPath, "utf8")).trim();
   assert.ok(initialPassword.length > 0, "initial-password should be non-empty");
   return { initialPassword, initPasswordPath };
-}
-
-function runOfflineRecover(dataDir, archivePath) {
-  try {
-    // Discard output so archive metadata, local paths, and keys never enter buffers or CI logs.
-    execFileSync(CORE_BIN, ["recover", "--data-dir", dataDir, "--archive", archivePath], {
-      stdio: "ignore",
-    });
-  } catch (err) {
-    const status = err && typeof err === "object" && "status" in err ? err.status : "unknown";
-    // eslint-disable-next-line preserve-caught-error -- the cause names local paths; keep them out of CI logs.
-    throw new Error(`picket-core recover failed (status ${status})`);
-  }
 }
 
 const ANSI_ESCAPE_RE = new RegExp(`${String.fromCodePoint(27)}\\[[0-9;]*m`, "g");
@@ -1992,16 +1993,7 @@ test("light first paint avoids dark flash when startup JS is delayed, saved dark
   // (d) Stop Core, run offline `picket-core passwd`, verify initial-password removed, restart Core on same dataDir.
   await core.stop();
   const offlinePassword = "offline-reset-pass!";
-  try {
-    execFileSync(CORE_BIN, ["passwd", "--data-dir", core.dataDir], {
-      input: `${offlinePassword}\n`,
-      stdio: ["pipe", "ignore", "ignore"],
-    });
-  } catch (err) {
-    const status = err && typeof err === "object" && "status" in err ? err.status : "unknown";
-    // eslint-disable-next-line preserve-caught-error -- the cause names local paths; keep them out of CI logs.
-    throw new Error(`picket-core passwd failed (status ${status})`);
-  }
+  await runOfflineCore("passwd", ["--data-dir", core.dataDir], `${offlinePassword}\n`);
   await assert.rejects(() => access(core.initPasswordPath), "picket-core passwd must remove initial-password");
 
   await core.restart();
@@ -3037,7 +3029,7 @@ test("downloads a live backup archive, recovers offline with preserved admin pas
   // 4. Stop Core, recover offline from the exact browser-downloaded archive, and restart Core on the same ports.
   await core.stop();
   core = null;
-  runOfflineRecover(dataDir, archivePath);
+  await runOfflineCore("recover", ["--data-dir", dataDir, "--archive", archivePath]);
   const restarted = await launchCore(dataDir, { anyPort: false });
   core = restarted;
   assert.equal(restarted.adminUrl, adminUrl, "restarted Core must rebind the same admin origin");
