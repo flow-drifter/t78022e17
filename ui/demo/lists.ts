@@ -287,6 +287,9 @@ function dropFeeds(s: DemoState, ids: Set<string | undefined>, now: number): boo
   return using.length > 0;
 }
 
+/** The provider's source generation: the demo's never change. */
+const SOURCE_VERSION = "1";
+
 function providerStatus(s: DemoState, l: Lists, p: FeedProviderDef, now: number) {
   const template = (s.fixtures["/feed-providers/hagezi/status"] ?? {}) as Record<string, unknown>;
   const checking = now - (l.checkAt[p.id ?? ""] ?? 0) < 6_000;
@@ -300,6 +303,7 @@ function providerStatus(s: DemoState, l: Lists, p: FeedProviderDef, now: number)
   return {
     ...template,
     provider: p.id,
+    source_version: SOURCE_VERSION,
     name: p.name,
     module: p.module,
     enabled: p.enabled !== false,
@@ -356,11 +360,14 @@ function listing(s: DemoState, l: Lists, p: FeedProviderDef, q: URLSearchParams)
   const feedOf = (file: string) => s.feeds.find((f) => f.provider === p.id && f.file === file)?.id ?? null;
   const row = (file: string) => {
     const excludedBy = (p.exclude ?? []).filter((pat) => globMatches(pat, file));
-    return { file, selected: selects(p, file), excluded: excludedBy.length > 0, excluded_by: excludedBy, feed: feedOf(file) };
+    return { file, selected: selects(p, file), excluded: excludedBy.length > 0, excluded_by: excludedBy, feed: feedOf(file), detect_candidates: [], previews: [] };
   };
   const summary = files.length ? { files: files.length, whole: true } : null;
   const needle = q.get("q")?.toLowerCase();
-  if (needle) return { prefixes: [], items: files.filter((f) => f.toLowerCase().includes(needle)).map(row), next_cursor: null, listing: summary };
+  if (needle) {
+    const found = files.filter((f) => f.toLowerCase().includes(needle));
+    return { prefixes: [], items: found.map(row), next_cursor: null, listing: summary, source_version: SOURCE_VERSION, total: found.length };
+  }
   const prefix = q.get("prefix") ?? "";
   const prefixes = new Map<string, { prefix: string; files: number; feeds: number }>();
   const items = [];
@@ -377,7 +384,7 @@ function listing(s: DemoState, l: Lists, p: FeedProviderDef, q: URLSearchParams)
     at.feeds += feedOf(f) ? 1 : 0;
     prefixes.set(key, at);
   }
-  return { prefixes: [...prefixes.values()], items, next_cursor: null, listing: summary };
+  return { prefixes: [...prefixes.values()], items, next_cursor: null, listing: summary, source_version: SOURCE_VERSION, total: prefixes.size + items.length };
 }
 
 /** A seeded feed's status and updates: HaGeZi Pro has an update held by the change limit, until an admin accepts or discards it. */
@@ -421,7 +428,7 @@ export function feedStatus(s: DemoState, f: FeedDef, now: number) {
       : null;
   const lastChange = current.at === undefined ? iso(now - 26 * HOUR) : iso(current.at);
   return {
-    status: { ...template, feed: f.id, name: f.name, provider: f.provider, file: f.file, manual: !f.provider, enabled: f.enabled !== false, version: null, original_signatures: 0, pending_update: pending, latest_run: runs[0], totals: currentTotals, last_change: lastChange, last_download: iso(now - (held ? 2 : 26) * HOUR), last_check: iso(now - 22 * MIN), last_ok: iso(now - 22 * MIN), next_check: iso(now + 13 * MIN), checks_24h: day.length, failures_24h: day.filter((c) => !c.ok).length, changes_7d: 5, hits_24h: hits(s, f.id ?? "", now), k: 2, pattern: "daily, most often around 04:00 UTC; about 5 changes a week", next_ask: iso(now + 13 * MIN), delay: { median_s: 540, p90_s: 1_320, sample: { exact: 5, interval_only: 0 }, window_s: 604_800 } },
+    status: { ...template, feed: f.id, name: f.name, provider: f.provider, file: f.file, manual: !f.provider, enabled: f.enabled !== false, version: null, original_signatures: 0, applicable: applicableTo(f), active_by_kind: matchKinds(f, initInvestigate(s).rules.filter((r) => r.feed === f.id), currentTotals), nothing_for_dns: false, includes: { files: 0, names: [] }, pending_update: pending, latest_run: runs[0], totals: currentTotals, last_change: lastChange, last_download: iso(now - (held ? 2 : 26) * HOUR), last_check: iso(now - 22 * MIN), last_ok: iso(now - 22 * MIN), next_check: iso(now + 13 * MIN), checks_24h: day.length, failures_24h: day.filter((c) => !c.ok).length, changes_7d: 5, hits_24h: hits(s, f.id ?? "", now), k: 2, pattern: "daily, most often around 04:00 UTC; about 5 changes a week", next_ask: iso(now + 13 * MIN), delay: { median_s: 540, p90_s: 1_320, sample: { exact: 5, interval_only: 0 }, window_s: 604_800 } },
     runs,
   };
 }
@@ -487,7 +494,7 @@ function findings(s: DemoState, now: number) {
 }
 
 /** The settings Core exposes for the saved format and modes (config/applies.rs). */
-function manualApplicable(f: FeedDef): FeedStatus["applicable"] {
+function applicableTo(f: FeedDef): FeedStatus["applicable"] {
   const format = f.format ?? "adblock";
   const adblock = format === "adblock";
   const yes = { applies: true, reason: null };
@@ -519,7 +526,7 @@ function dnsKind(f: FeedDef, rule: Rule): keyof MatchKindCounts {
   return rule.text.startsWith("||") || rule.mispType === "hostname" || f.format === "suricata" ? "dns_subdomains" : "dns_exact";
 }
 
-function manualKinds(f: FeedDef, rules: Rule[], totals: TypeCounts): MatchKindCounts {
+function matchKinds(f: FeedDef, rules: Rule[], totals: TypeCounts): MatchKindCounts {
   // The offline importer accepts IP indicators and cosmetic browser rules.
   const counts = {
     dns_exact: 0, dns_subdomains: 0, dns_pattern: 0, dns_regex: 0, dns_rewrite: 0, dns_exception: 0,
@@ -553,7 +560,7 @@ function manualFeed(s: DemoState, f: FeedDef, now: number) {
     // Manual saves finish synchronously and never contribute provider checks or delays.
     busy: false, failures: 0, checks_24h: 0, failures_24h: 0, changes_7d: 0,
     delay: { median_s: null, p90_s: null, sample: { exact: 0, interval_only: 0 }, window_s: 604_800 },
-    applicable: manualApplicable(f), active_by_kind: manualKinds(f, rules, totals),
+    applicable: applicableTo(f), active_by_kind: matchKinds(f, rules, totals),
     original_signatures: f.format === "suricata" ? rules.length : saved?.original_signatures ?? 0,
     nothing_for_dns: false,
     includes: { files: 0, names: [] },
@@ -620,8 +627,9 @@ function listsGetProvider(s: DemoState, l: Lists, req: DemoRequest): Answer | nu
   if (path === "/feed-providers") return ok(page(l.providers));
   if (path === "/feed-provider-status") return ok(page(l.providers.map((p) => providerStatus(s, l, p, now))));
   if (path === "/feed-providers-review") {
-    const since = (id?: string) => s.alerts.find((a) => a.kind === "feed_added" && a.feed === id)?.first_seen ?? iso(now - 9 * HOUR);
-    return ok(pending(s).map((f, i) => ({ feed: f.id, name: f.name, alert: 100 + i, provider: f.provider, file: f.file, since: since(f.id) })));
+    const added = s.alerts.filter((a) => a.kind === "feed_added" && a.state === "open");
+    return ok(added.sort((a, b) => a.first_seen.localeCompare(b.first_seen) || a.id - b.id).flatMap((a) =>
+      s.feeds.filter((f) => f.id === a.feed).map((f) => ({ feed: f.id, name: f.name, alert: a.id, provider: f.provider ?? null, file: f.file ?? null, since: a.first_seen }))));
   }
   if (seg[0] === "feed-providers" && seg.length >= 2) return listsGetSingleProvider(s, l, req);
   return null;
@@ -636,8 +644,12 @@ function listsGetFeedResolved(s: DemoState, l: Lists, id: string | undefined): A
 
 function listsGetFeedChecks(s: DemoState, l: Lists, req: DemoRequest): Answer | null {
   const { seg, q, now } = req;
-  const checked = s.feeds.find((f) => f.id === seg[1] && f.provider);
-  if (!checked) return null;
+  const checked = s.feeds.find((f) => f.id === seg[1]);
+  if (!checked) return notFound("feed");
+  if (!checked.provider) {
+    if (seg[2] === "checks") return ok(page([]));
+    return ok({ kind: "manual", pattern: null, period_s: null, k: null, k_chosen_at: null, next_check: null, changes_7d: 0, checks_24h: 0 });
+  }
   if (seg[2] === "checks") return ok(pageByKey(feedChecks(checked.provider, now), q, (c) => String(c.id).padStart(6, "0")));
   return ok({ kind: l.providers.find((p) => p.id === checked.provider)?.trigger?.kind ?? "dynamic", pattern: "daily, most often around 04:00 UTC; about 5 changes a week", period_s: 86_400, k: 2, k_chosen_at: iso(now - 40 * HOUR), next_check: iso(now + 13 * MIN), changes_7d: 5, checks_24h: feedStatus(s, checked, now).status.checks_24h });
 }

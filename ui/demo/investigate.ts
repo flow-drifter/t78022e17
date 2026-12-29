@@ -10,6 +10,7 @@ import { required } from "./required";
 // gained from "Allow permanently" or "Block this name", which Explain then reads and the bundles
 // holding the list are built again for. Explain is seeded with a block, an allow, an exception, a
 // replaced answer and a name in a lookup's scope, so Check a name has each case to show.
+import type { components } from "../src/api/schema";
 import type { Alert, LogRecord } from "../src/api/types";
 import { attention } from "./attention";
 import { captureQueries, deviceIdOf, deviceMacOf, mac } from "./unifi";
@@ -115,8 +116,9 @@ const under = (name: string, zone: string) => {
   return z.length > 0 && (n === z || n.endsWith(`.${z}`));
 };
 
-function recordId(ts: number, edge: string, seq: number) {
-  return Buffer.from(`${iso(ts)}\t${edge}\tb-demo\t${seq}`).toString("base64url");
+/** Core's record id: the hour of the record's partition, its edge, boot and sequence number. */
+export function recordId(ts: number, edge: string, seq: number) {
+  return Buffer.from(`${iso(ts).slice(0, 13)}\t${edge}\tb-demo\t${seq}`).toString("base64url");
 }
 
 function fallbackLogTemplate(s: DemoState, deviceKey: string, now: number): LogRecord {
@@ -760,6 +762,10 @@ function buildEvidenceCounts(store: AlertEvidenceStore): { counts: Record<string
 }
 
 /** `GET alerts/{id}/evidence`: copies newest stored first, the counts on the first page, the examples of a wire mismatch. */
+/** The record's lookups as an evidence copy keeps them. */
+const evidenceLookups = (r: LogRecord): components["schemas"]["EvidenceLookup"][] =>
+  lookupsOf(r).map(({ source, ms, verdict, ...l }) => ({ ...l, verdict: verdict ?? "unknown", cached: source !== "provider", ms: ms ?? 0, gen: hex(`generation:${l.provider}`, 16) }));
+
 function evidence(inv: Investigate, s: DemoState, a: Alert, q: URLSearchParams) {
   const d = (a.details ?? {}) as Rec;
   if (a.kind === "wire_mismatch") {
@@ -777,7 +783,7 @@ function evidence(inv: Investigate, s: DemoState, a: Alert, q: URLSearchParams) 
       ? [{ answer_id: hex(`answer:${a.id}`, 16), source: "validator", wire: Buffer.from(`demo answer ${a.id}`).toString("base64"), records: ["dnssec-failed.example. 3600 IN DNSKEY 257 3 13 (demo key)", "www.dnssec-failed.example. 300 IN RRSIG A 13 3 300 (expired)"] }]
       : [];
   return {
-    items: page.items.map(({ record: r }) => ({ ...r, device_id: deviceIdOf(s, r.device), age_s: null, answer_id: null, received_at: null, lookups: lookupsOf(r), versions: { bundles: {}, config: hex("config:1").slice(0, 16) } })),
+    items: page.items.map(({ record: r }) => ({ ...r, device_id: deviceIdOf(s, r.device), age_s: null, answer_id: null, received_at: null, lookups: evidenceLookups(r), versions: { bundles: {}, config: hex("config:1").slice(0, 16) } })),
     next_cursor: page.next_cursor,
     total: rows.length,
     examples: [],
@@ -823,7 +829,7 @@ function evidenceExport(inv: Investigate, s: DemoState, a: Alert, now: number) {
         age_s: null,
         answer_id: null,
         received_at: null,
-        lookups: lookupsOf(r),
+        lookups: evidenceLookups(r),
         versions: { bundles: {}, config: hex("config:1").slice(0, 16) },
       })),
       total: rows.length,
@@ -870,6 +876,10 @@ function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchPara
   else if (same) built = "same";
   let step: "rewrite" | "network" | null = null;
   if (winner) step = winner.does === "rewrite" ? "rewrite" : "network";
+  const role = (r: Rule) => {
+    if (r === winner) return "decisive";
+    return r.does === winner?.does ? "also_matched" : "overridden";
+  };
   return {
     bundle: b.def.id,
     name,
@@ -877,7 +887,13 @@ function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchPara
     step,
     feed_runs: runs,
     built,
-    matches: hits.map((r) => ({ feed: r.feed, rule: r.text, line: r.line, role: r === winner ? "decisive" : "overridden", format: "adblock", rule_type: "dns", value: name })),
+    matches: hits.map((r) => ({ feed: r.feed, rule: r.text, line: r.line, role: role(r) })),
+    partial: false,
+    block_cancelled_in: action === "block" ? [...new Set(hits.filter((r) => r.does === "allow").map((r) => r.feed))] : [],
+    allow_cancelled_by: [],
+    allow_leaves_answer: false,
+    rewrite_order_unknown: false,
+    represents: { kind: "current_feeds", head: null, built_at: null },
   };
 }
 
@@ -1000,7 +1016,7 @@ export function withInvestigate(inner: Inner): Inner {
       return ok({});
     }
 
-    if (method === "GET" && path === "/dnssec/queue") return ok({ items: inv.queue, depth: 6, crosscheck_depth: 0, crosscheck_items: [] });
+    if (method === "GET" && path === "/dnssec/queue") return ok({ items: inv.queue, depth: inv.queue.length, crosscheck_depth: 0, crosscheck_items: [], crosscheck_paused: false, crosscheck_conflicts: [] });
     if (method === "GET" && path === "/dnssec/results") {
       const outcome = q.get("outcome");
       return ok(pageByKey(inv.results.filter((r) => !outcome || r.outcome === outcome), q, (r) => padId(r.id)));
