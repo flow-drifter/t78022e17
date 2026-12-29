@@ -1866,7 +1866,8 @@ fn apply_attribution_in(
                 key,
                 format!(
                     "Edge {}: logs name config version {}, which core doesn't have. The queries can be from \
-                     before this gateway was added to this core",
+                     before this gateway was added to this core, or from before core got a new or restored \
+                     data directory",
                     crate::util::sanitize_for_message(edge_name, 64),
                     crate::util::sanitize_for_message(cfg, 64)
                 ),

@@ -156,10 +156,10 @@ async fn attribution_roles_self_check_and_block_alerts() {
     let key = format!("attribution_unavailable:{}:config:feedfacefeedface", s.edge.id);
     let title = s.alert(&key).await.expect("unavailable alert")["title"].clone();
     assert!(
-        title
-            .as_str()
-            .unwrap()
-            .contains("can be from before this gateway was added to this core"),
+        title.as_str().unwrap().ends_with(
+            "can be from before this gateway was added to this core, or from before core got a new or \
+             restored data directory"
+        ),
         "{title}"
     );
     // Not rule-decided: no attribution row.
