@@ -45,6 +45,9 @@ Return `Listing { whole: true, .. }` only after verifying a complete listing. Us
 `CheckOutcome::Unchanged` to avoid ingestion and `CheckError::Missing` for a removed file.
 Write changed contents to a staged file and hand the finished `StagedFile` back in the result;
 dropping one removes it, and the host adopts a file only when it accepts the outcome.
+A module whose listing comes with the contents, such as an archive, also returns the files
+`ctx.new_files()` asks for (`archive::extract_staged` and `archive::build_outcomes` do), so that a
+feed the host adds for one doesn't download it again.
 
 Each check runs as its own task. A panic unwinds that task, releasing its slots and temporary
 files, and other providers and DNS carry on. This relies on cooperative code: yield during I/O,

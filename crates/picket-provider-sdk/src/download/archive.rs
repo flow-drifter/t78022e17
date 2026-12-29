@@ -10,8 +10,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::ctx::{Ctx, StagedFile, stage_sync_in};
-use super::{ChangeTime, CheckError, CheckOutcome, FileCheck, LastRun};
+use super::ctx::{Ctx, NewFiles, StagedFile, stage_sync_in};
+use super::{ChangeTime, CheckError, CheckOutcome, FileCheck, LastRun, OverDownloadLimit};
 
 /// The catalogue file name used when a standalone gzip stream decompresses to a single file.
 pub const SINGLE_FILE: &str = "response";
@@ -457,17 +457,17 @@ fn deliver(
     name: &str,
     kind: Format,
     mut content: impl Read,
-    member: &mut impl FnMut(&str, &mut dyn Read) -> Result<()>,
+    member: &mut impl FnMut(&str, Format, &mut dyn Read) -> Result<()>,
 ) -> Result<()> {
     if kind == Format::None {
-        member(name, &mut content)?;
+        member(name, kind, &mut content)?;
     } else {
         let mut refused = NestedMember {
             name,
             kind,
             read: false,
         };
-        member(name, &mut refused)?;
+        member(name, kind, &mut refused)?;
         ensure!(!refused.read, nested(name, kind));
     }
     io::copy(&mut content, &mut io::sink())?;
@@ -483,6 +483,20 @@ pub fn read<R: Read>(
     limits: &Limits,
     checkpoint: impl Fn() -> io::Result<()>,
     mut member: impl FnMut(&str, &mut dyn Read) -> Result<()>,
+) -> Result<bool> {
+    read_kinds(input, format, limits, checkpoint, |name, _, content| {
+        member(name, content)
+    })
+}
+
+/// [`read`], with what each file is for the callback: one that is an archive itself
+/// (not [`Format::None`]) can only be skipped.
+fn read_kinds<R: Read>(
+    input: R,
+    format: Format,
+    limits: &Limits,
+    checkpoint: impl Fn() -> io::Result<()>,
+    mut member: impl FnMut(&str, Format, &mut dyn Read) -> Result<()>,
 ) -> Result<bool> {
     limits.validate()?;
     let over_compressed = || compressed_too_large(limits.compressed_bytes);
@@ -773,7 +787,7 @@ fn tar_members(
     input: &mut dyn Read,
     limits: &Limits,
     current: &RefCell<Option<String>>,
-    member: &mut impl FnMut(&str, &mut dyn Read) -> Result<()>,
+    member: &mut impl FnMut(&str, Format, &mut dyn Read) -> Result<()>,
 ) -> Result<()> {
     let mut names = BTreeMap::new();
     let mut next = Next::default();
@@ -905,7 +919,8 @@ fn tar_members(
 /// Extracted archive listing and staged contents of selected members.
 #[derive(Debug)]
 pub struct ExtractedArchive {
-    /// Staged files for each requested member found in the archive.
+    /// Staged files for each requested member found in the archive, and for the new ones the host
+    /// takes ([`Ctx::with_new_files`]).
     pub staged: BTreeMap<String, StagedFile>,
     /// Every regular file member path discovered in archive order.
     pub names: Vec<String>,
@@ -945,11 +960,32 @@ fn checkpoint(
     Ok(())
 }
 
+/// The members an extraction stages.
+struct Wanted {
+    /// The files a check asks about.
+    needed: BTreeSet<String>,
+    /// Files without a feed that the host takes too.
+    new: Option<NewFiles>,
+}
+
+/// Stages one member.
+fn stage_member(staging: &std::path::Path, id: &str, cap: u64, reader: &mut dyn Read) -> Result<StagedFile> {
+    let mut out = stage_sync_in(staging, id, cap)?;
+    let mut buf = [0; 32768];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(out.finish()?);
+        }
+        out.write(&buf[..n])?;
+    }
+}
+
 fn extract_sync(
     source: StagedFile,
     format: Format,
     limits: &Limits,
-    needed: &BTreeSet<String>,
+    wanted: &Wanted,
     id: &str,
     cap: u64,
     check: impl Fn() -> io::Result<()>,
@@ -961,19 +997,24 @@ fn extract_sync(
     let mut staged = BTreeMap::new();
     let mut names = Vec::new();
     let file = BufReader::new(std::fs::File::open(source.path())?);
-    let multi = read(file, format, limits, &check, |name, reader| {
+    let mut room = wanted.new.as_ref().map_or(0, |new| new.most);
+    let multi = read_kinds(file, format, limits, &check, |name, kind, reader| {
         names.push(name.to_owned());
-        if needed.contains(name) {
-            let mut out = stage_sync_in(staging, id, cap)?;
-            let mut buf = [0; 32768];
-            loop {
-                let n = reader.read(&mut buf)?;
-                if n == 0 {
-                    break;
+        if wanted.needed.contains(name) {
+            staged.insert(name.to_owned(), stage_member(staging, id, cap, reader)?);
+        } else if room > 0
+            && kind == Format::None
+            && wanted.new.as_ref().is_some_and(|new| (new.wanted)(name))
+        {
+            match stage_member(staging, id, cap, reader) {
+                Ok(file) => {
+                    staged.insert(name.to_owned(), file);
+                    room -= 1;
                 }
-                out.write(&buf[..n])?;
+                // Nothing asked for this file: it can't fail the others' check.
+                Err(e) if OverDownloadLimit::in_chain(&e).is_some() => {}
+                Err(e) => return Err(e),
             }
-            staged.insert(name.to_owned(), out.finish()?);
         }
         Ok(())
     })?;
@@ -982,7 +1023,8 @@ fn extract_sync(
 }
 
 /// Extracts `source` on a blocking thread with deadline and cancellation enforcement, staging
-/// every member named in `needed`. Failure or cancellation drops all provisional staged files.
+/// every member named in `needed`, and the new files the host takes ([`Ctx::with_new_files`]) but for
+/// those that are archives themselves or over the download limit. Failure or cancellation drops all provisional staged files.
 pub async fn extract_staged(
     ctx: &Ctx,
     source: StagedFile,
@@ -991,6 +1033,10 @@ pub async fn extract_staged(
     needed: BTreeSet<String>,
 ) -> Result<ExtractedArchive, CheckError> {
     let limits = limits.clone();
+    let wanted = Wanted {
+        needed,
+        new: ctx.new_files().cloned(),
+    };
     let id = ctx.provider_id.clone();
     let cap = ctx.max_download;
     let cancel = ctx.cancel.child_token();
@@ -999,7 +1045,7 @@ pub async fn extract_staged(
     let seconds = limits.seconds;
     let extracted = tokio::task::spawn_blocking(move || -> anyhow::Result<ExtractedArchive> {
         let check = || checkpoint(&cancel, deadline, seconds);
-        extract_sync(source, format, &limits, &needed, &id, cap, check)
+        extract_sync(source, format, &limits, &wanted, &id, cap, check)
     })
     .await
     .map_err(anyhow::Error::from)??;
@@ -1008,6 +1054,7 @@ pub async fn extract_staged(
 
 /// Converts extracted archive members into per-file check outcomes, splitting `transfer_bytes`
 /// evenly across the staged members and comparing each member's SHA-256 against `feeds[i].last`.
+/// Staged members that `feeds` doesn't name follow as changed files.
 pub fn build_outcomes(
     ctx: &Ctx,
     transfer_bytes: u64,
@@ -1017,21 +1064,26 @@ pub fn build_outcomes(
 ) -> Result<MemberOutcomes, CheckError> {
     let mut versions = BTreeMap::new();
     let mut missing = BTreeSet::new();
-    let mut files = Vec::with_capacity(feeds.len());
+    let mut files = Vec::with_capacity(feeds.len().max(staged.len()));
     let count = u64::try_from(staged.len()).map_err(anyhow::Error::from)?.max(1);
     let share = transfer_bytes / count;
     let mut remainder = transfer_bytes % count;
-    for f in feeds {
-        let Some(file) = staged.remove(&f.file) else {
-            missing.insert(f.file.clone());
-            files.push((f.file.clone(), Err(CheckError::Missing)));
+    let mut members: Vec<_> = feeds
+        .iter()
+        .map(|f| (f.file.clone(), f.last.as_ref(), staged.remove(&f.file)))
+        .collect();
+    members.extend(staged.into_iter().map(|(name, file)| (name, None, Some(file))));
+    for (name, last, file) in members {
+        let Some(file) = file else {
+            missing.insert(name.clone());
+            files.push((name, Err(CheckError::Missing)));
             continue;
         };
         let version = file.sha256().to_owned();
-        versions.insert(f.file.clone(), version.clone());
+        versions.insert(name.clone(), version.clone());
         let bytes = share + u64::from(remainder > 0);
         remainder = remainder.saturating_sub(1);
-        let out = if f.last.as_ref().and_then(content_hash) == Some(&version) {
+        let out = if last.and_then(content_hash) == Some(&version) {
             Ok(CheckOutcome::Unchanged {
                 state: None,
                 observed: vec![],
@@ -1054,7 +1106,7 @@ pub fn build_outcomes(
                 change_times,
             })
         };
-        files.push((f.file.clone(), out));
+        files.push((name, out));
     }
     Ok(MemberOutcomes {
         files,
@@ -1116,12 +1168,15 @@ mod tests {
             .unwrap();
         let cancel = tokio_util::sync::CancellationToken::new();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
-        let needed = BTreeSet::from(["first".to_owned(), "next".to_owned()]);
+        let wanted = Wanted {
+            needed: BTreeSet::from(["first".to_owned(), "next".to_owned()]),
+            new: None,
+        };
         let result = extract_sync(
             source.finish().unwrap(),
             Format::Tar,
             &Limits::default(),
-            &needed,
+            &wanted,
             "member",
             cap,
             || {
@@ -1134,15 +1189,51 @@ mod tests {
         assert!(format!("{:#}", result.unwrap_err()).contains("archive check cancelled"));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
     }
+    /// The new files a host takes come along up to its limit. One that can't be taken, an archive
+    /// or a file over the download limit, is only listed: no feed asked for it.
+    #[test]
+    fn new_files_come_along_without_failing_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut source = stage_sync_in(dir.path(), "source", 1 << 20).unwrap();
+        source
+            .write(&tar(&[
+                (b"asked", 0, b"asked"),
+                (b"new/nested.gz", 0, &gzip(b"x")),
+                (b"new/big", 0, &[b'x'; 4096]),
+                (b"other", 0, b"other"),
+                (b"new/one", 0, b"one"),
+                (b"new/two", 0, b"two"),
+                (b"new/three", 0, b"three"),
+            ]))
+            .unwrap();
+        let wanted = Wanted {
+            needed: BTreeSet::from(["asked".to_owned()]),
+            new: Some(NewFiles {
+                wanted: std::sync::Arc::new(|name| name.starts_with("new/")),
+                most: 2,
+            }),
+        };
+        let limits = Limits::default();
+        let source = source.finish().unwrap();
+        let out = extract_sync(source, Format::Tar, &limits, &wanted, "member", 4095, || Ok(())).unwrap();
+        assert_eq!(out.names.len(), 7);
+        let staged: Vec<_> = out.staged.keys().map(String::as_str).collect();
+        assert_eq!(staged, ["asked", "new/one", "new/two"]);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
     #[test]
     fn only_the_hosts_download_limit_is_reported_as_one() {
         let dir = tempfile::tempdir().unwrap();
         let run = |limits: &Limits, cap: u64| {
             let mut source = stage_sync_in(dir.path(), "source", 1 << 20).unwrap();
             source.write(&tar(&[(b"list", 0, &[b'x'; 4096])])).unwrap();
-            let needed = BTreeSet::from(["list".to_owned()]);
+            let wanted = Wanted {
+                needed: BTreeSet::from(["list".to_owned()]),
+                new: None,
+            };
             let source = source.finish().unwrap();
-            let e = extract_sync(source, Format::Tar, limits, &needed, "member", cap, || Ok(())).unwrap_err();
+            let e = extract_sync(source, Format::Tar, limits, &wanted, "member", cap, || Ok(())).unwrap_err();
             CheckError::from(e.context("cannot read the archive"))
         };
         let e = run(&Limits::default(), 4095);

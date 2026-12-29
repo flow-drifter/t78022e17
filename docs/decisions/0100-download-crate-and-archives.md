@@ -51,7 +51,10 @@ yield a complete listing of their regular files. A new auto provider starts with
 historic `response` selection. Once core discovers an archive the Files tab can select
 members and globs. Choosing `tar` enables this at creation.
 
-The first archive GET supplies both the listing and the selected contents. Subsequent
+The first archive GET supplies both the listing and the selected contents. A check that lists
+new files matching `files` takes their contents too, up to the provider's feed limit, and gives
+them to the feeds it adds. One that is itself an archive or is over the download limit is left
+out, so that it can't fail the other files. Subsequent
 checks use one GET and skip range probes. Core reuses the ETag or Last-Modified validator
 when the selected feeds still have the versions confirmed for that representation. A 304
 from a different redirect target requires a new unconditional request. New

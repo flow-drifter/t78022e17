@@ -3204,10 +3204,10 @@ async fn a_url_of_a_damaged_archive_is_downloaded_once() {
 }
 
 /// A provider whose archive lists several files gets its state reset by an edit while it has no
-/// feed. The next check reads `response` itself and adds the other file's feed too, which still gets
-/// its own first check.
+/// feed. The next check reads `response` itself and adds the other file's feed too: both take the one
+/// download.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_feed_added_beside_the_file_a_check_read_gets_its_first_check() {
+async fn a_feed_added_beside_the_file_a_check_read_takes_the_same_download() {
     use picket_provider_sdk::testkit::tar;
     let both = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let grown = both.clone();
@@ -3234,6 +3234,7 @@ async fn a_feed_added_beside_the_file_a_check_read_gets_its_first_check() {
     assert!(c.state.feeds.provider_feeds("a").is_empty());
 
     both.store(true, std::sync::atomic::Ordering::SeqCst);
+    srv.clear();
     let mut p = get_json(&c, "/feed-providers/a").await;
     p["config"]["headers"] = json!({"Accept": "text/plain"});
     p["files"] = json!([{"match": "*"}]);
@@ -3248,6 +3249,165 @@ async fn a_feed_added_beside_the_file_a_check_read_gets_its_first_check() {
         feeds.len() == 2 && read == 2
     })
     .await;
+    settle(&c, "a").await;
+    assert_eq!(srv.seen().len(), 1);
+}
+
+/// The check that lists an archive gives the feeds it adds their files, whether their format is
+/// given or detected: the archive is downloaded once when its provider is added, and once when it
+/// changes and holds a new file.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archive_is_downloaded_once_for_the_feeds_its_listing_adds() {
+    use picket_provider_sdk::testkit::tar;
+    use std::sync::{Arc, Mutex};
+    const A: (&[u8], u8, &[u8]) = (b"a.txt", 0, b"0.0.0.0 a.example\n");
+    const B: (&[u8], u8, &[u8]) = (b"b.txt", 0, b"0.0.0.0 b.example\n");
+    const C: (&[u8], u8, &[u8]) = (b"c.txt", 0, b"0.0.0.0 c.example\n");
+    const EXCLUDED: (&[u8], u8, &[u8]) = (b"skip.txt", 0, b"0.0.0.0 skip.example\n");
+    let archive = Arc::new(Mutex::new(("\"1\"", tar(&[A, B, EXCLUDED]))));
+    let served = archive.clone();
+    let srv = TestServer::start(&["lists.example"], move |s: &Seen| {
+        let (etag, body) = served.lock().unwrap().clone();
+        if s.header("if-none-match") == Some(etag) {
+            Reply::status(304)
+        } else {
+            Reply::ok(body).header("etag", etag)
+        }
+    })
+    .await;
+    let c = core_with(Some(&srv), None).await;
+    let providers = [("given", json!({"format": "hosts"})), ("detected", json!({}))];
+    let downloads = |id: &str, etag: &str| {
+        let path = format!("/{id}.tar");
+        let seen = srv.seen();
+        let full = |s: &&Seen| s.path == path && s.header("if-none-match") != Some(etag);
+        seen.iter().filter(full).count()
+    };
+    for (id, feed) in &providers {
+        let provider = json!({"id": id, "name": id, "module": "http",
+            "config": {"url": format!("https://lists.example/{id}.tar"), "archive": "tar"},
+            "files": [{"match": "*.txt", "feed": feed}], "exclude": ["skip.txt"]});
+        let (st, v) = post(&c, "/feed-providers", provider).await;
+        assert_eq!(st, StatusCode::CREATED, "{v}");
+        wait_until("both feeds' runs", || async {
+            runs(&c, &format!("{id}-a")).await == 1 && runs(&c, &format!("{id}-b")).await == 1
+        })
+        .await;
+        settle(&c, id).await;
+        assert_eq!(downloads(id, "\"1\""), 1, "{id}");
+        // The validator covers the new feeds' files.
+        check_provider(&c, id).await;
+        settle(&c, id).await;
+        assert_eq!((srv.seen().len(), downloads(id, "\"1\"")), (2, 1), "{id}");
+        srv.clear();
+    }
+    *archive.lock().unwrap() = ("\"2\"", tar(&[A, B, C, EXCLUDED]));
+    for (id, _) in &providers {
+        check_provider(&c, id).await;
+        wait_until("the new file's run", || async {
+            runs(&c, &format!("{id}-c")).await == 1
+        })
+        .await;
+        settle(&c, id).await;
+        assert_eq!(downloads(id, "\"2\""), 1, "{id}");
+        assert_eq!(runs(&c, &format!("{id}-a")).await, 1, "{id}: a.txt didn't change");
+    }
+    for (id, _) in &providers {
+        let feeds = c.state.feeds.provider_feeds(id);
+        let ids: Vec<&str> = feeds.iter().map(|f| f.id.as_str()).collect();
+        let own = ["a", "b", "c"].map(|file| format!("{id}-{file}"));
+        assert_eq!(ids, own, "the excluded file has no feed");
+        // Each feed got its own file, not another's.
+        for (feed, key) in own.iter().zip(["example.a", "example.b", "example.c"]) {
+            let records = picket_core::feeds::testkit::records(&c.state, feed);
+            let keys: Vec<&str> = records.iter().map(|r| r.key.as_str()).collect();
+            assert_eq!(keys, [key], "{feed}");
+        }
+    }
+    let staged = std::fs::read_dir(c.state.data_dir.join("staging")).map_or(0, Iterator::count);
+    assert_eq!(staged, 0);
+}
+
+/// A file that showed no format and is due for another look doesn't take the place of a file nobody
+/// has looked at yet, however few a check may look at.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_archives_empty_file_does_not_keep_a_new_one_from_its_feed() {
+    use picket_provider_sdk::testkit::tar;
+    let archive = tar(&[
+        (b"empty.txt", 0, b"# nothing yet\n"),
+        (b"good.txt", 0, b"0.0.0.0 a.example\n"),
+    ]);
+    let srv = TestServer::start(&["lists.example"], move |_: &Seen| Reply::ok(archive.clone())).await;
+    let c = core_with(Some(&srv), Some(json!({"feeds": {"max_per_provider": 1}}))).await;
+    let provider = json!({"id": "t", "name": "t", "module": "http",
+        "config": {"url": "https://lists.example/lists.tar", "archive": "tar"}, "files": [{"match": "*.txt"}]});
+    let (st, v) = post(&c, "/feed-providers", provider).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    let probed = "SELECT count(*) FROM feed_provider_file_formats WHERE provider_id = ?1";
+    wait_until("the first file's probe", || async {
+        q_i64(&c, probed, "t").await == 1
+    })
+    .await;
+    settle(&c, "t").await;
+    assert!(c.state.feeds.provider_feeds("t").is_empty());
+    c.state
+        .db
+        .write(|c| {
+            c.execute(
+                "UPDATE feed_provider_file_formats SET probed_at = '2000-01-01T00:00:00.000000Z'",
+                [],
+            )?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .unwrap();
+    check_provider(&c, "t").await;
+    wait_until("the good file's run", || async { runs(&c, "t-good").await == 1 }).await;
+    settle(&c, "t").await;
+    assert_eq!(srv.seen().len(), 2, "one download for each check");
+}
+
+/// A repository's files whose format is detected are downloaded once: the feeds take what the
+/// detection read, with their warm starts.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repositorys_files_are_downloaded_once_when_their_format_is_detected() {
+    let (srv, repo) = github::fake().await;
+    {
+        let mut r = repo.lock().unwrap();
+        r.set(
+            1,
+            &[
+                ("l/a.txt", "0.0.0.0 a.example\n"),
+                ("l/b.txt", "0.0.0.0 b.example\n"),
+            ],
+        );
+        let day_ago = Timestamp::now() - jiff::SignedDuration::from_hours(24); // flaky-ok: a date in the past, no wait on it
+        r.commits = vec![commit(&picket_api::time::format_secs(&day_ago), false)];
+    }
+    let c = core_with(Some(&srv), None).await;
+    let provider = json!({"id": "g", "name": "g", "module": "github", "config": {"owner": "o", "repo": "r"},
+                          "files": [{"match": "l/*.txt"}]});
+    let (st, v) = post(&c, "/feed-providers", provider).await;
+    assert_eq!(st, StatusCode::CREATED, "{v}");
+    wait_until("both feeds' runs", || async {
+        runs(&c, "g-l-a").await == 1 && runs(&c, "g-l-b").await == 1
+    })
+    .await;
+    settle(&c, "g").await;
+    let mut raw: Vec<String> = srv
+        .seen()
+        .iter()
+        .filter(|s| s.host == "raw.githubusercontent.com")
+        .map(|s| s.path.clone())
+        .collect();
+    raw.sort();
+    let path = |f: &str| format!("/o/r/{}/{f}", github::head(1));
+    assert_eq!(raw, [path("l/a.txt"), path("l/b.txt")]);
+    for id in ["g-l-a", "g-l-b"] {
+        let warm = "SELECT count(*) FROM feed_changes WHERE feed_id = ?1 AND origin = 'history'";
+        assert_eq!(q_i64(&c, warm, id).await, 1, "{id}");
+        assert_eq!(common::feeds::checks(&c, id).await, 1, "{id}");
+    }
 }
 
 /// A-8, A-41: a provider's discoveries are its feeds that are on, in no bundle and not kept,

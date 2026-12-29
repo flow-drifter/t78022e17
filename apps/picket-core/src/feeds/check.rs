@@ -22,8 +22,9 @@
 //!    `feed_provider_listing_incomplete` for a provider whose `files` holds globs, until a
 //!    listing succeeds. Selected files that can't be read to detect their format, and so have no
 //!    feed, raise one `feed_files_failing` for the provider. A listing adds feeds for newly selected files ([`super::select`]). The
-//!    first check of a provider of one file whose format is to be detected asks for that file:
-//!    the feed it adds takes the same download (step 4).
+//!    first check of a provider of one file whose format is to be detected asks for that file.
+//!    A feed takes the file the check that adds it has already downloaded (step 4): that one, a new
+//!    file of an archive ([`Ctx::new_files`]), and one read to detect its format.
 //! 4. **Each feed:** `Unchanged` → recorded, `confirmed_at` set on the run that read what the
 //!    check observed (a held run only when it is that run, it has waited `confirm_after`, and
 //!    this wasn't the `http` Range rung); `Changed` → the staged file becomes a blob (identical
@@ -75,7 +76,8 @@ use super::{Cause, metrics, stale};
 use crate::alerts::{Changes as AlertChanges, RaiseSpec, Severity};
 use crate::config::model::{FeedDef, FeedProviderDef, Trigger};
 use crate::modules::download::{
-    ChangeTime, CheckError, CheckOutcome, Ctx, FileCheck, LastRun, Listing, ProviderCheck, StagedFile,
+    ChangeTime, CheckError, CheckOutcome, Ctx, DownloadModule, FileCheck, LastRun, Listing, NewFiles,
+    ProviderCheck, StagedFile,
 };
 use crate::state::SharedState;
 
@@ -325,7 +327,62 @@ enum LaneOut {
         incomplete: Option<String>,
         /// A server cooldown the module noted through `Ctx::note_cooldown`.
         cooldown: Option<Timestamp>,
+        /// [`new_history`] of the files no feed reads yet.
+        new_history: HashMap<String, Vec<ChangeTime>>,
     },
+}
+
+/// Reads the change times of `files` in turn, up to a rate limit or a missing route.
+async fn read_history(
+    m: &dyn DownloadModule,
+    ctx: &Ctx,
+    cfg: &Value,
+    files: &[String],
+) -> Vec<Result<Vec<ChangeTime>, CheckError>> {
+    let mut history = Vec::new();
+    for file in files {
+        let r = match tokio::time::timeout(HISTORY_DEADLINE, m.history(ctx, cfg, file)).await {
+            Ok(Ok(t)) => Ok(t),
+            Ok(Err(e)) => match e.downcast::<CheckError>() {
+                Ok(ce) => Err(ce),
+                Err(e) => Err(CheckError::Failed(e)),
+            },
+            Err(_) => Err(CheckError::Failed(anyhow!("reading the history timed out"))),
+        };
+        let stop = matches!(
+            r,
+            Err(CheckError::RateLimited { .. } | CheckError::RouteUnavailable(_))
+        );
+        history.push(r);
+        if stop {
+            break;
+        }
+    }
+    history
+}
+
+/// The warm starts (feed-scheduling.md §6) of the downloads among `outcomes` that no feed asked for,
+/// up to [`WARM_PER_CHECK`]: a feed added for one isn't checked again at once, so its history is
+/// read with the file. One that can't be read is left to the feed's next check.
+async fn new_history(
+    m: &dyn DownloadModule,
+    ctx: &Ctx,
+    cfg: &Value,
+    outcomes: &[(String, Result<CheckOutcome, CheckError>)],
+    asked: &BTreeSet<String>,
+) -> HashMap<String, Vec<ChangeTime>> {
+    let files: Vec<String> = outcomes
+        .iter()
+        .filter(|(f, r)| matches!(r, Ok(CheckOutcome::Changed { .. })) && !asked.contains(f))
+        .map(|(f, _)| f.clone())
+        .take(WARM_PER_CHECK)
+        .collect();
+    let history = read_history(m, ctx, cfg, &files).await;
+    files
+        .into_iter()
+        .zip(history)
+        .filter_map(|(f, r)| Some((f, r.ok()?)))
+        .collect()
 }
 
 /// One feed's part of a check: what every per-feed step needs.
@@ -448,12 +505,12 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         )),
         _ => None,
     };
+    let mut candidates = state.feeds.provider_feeds(provider);
+    candidates.retain(|f| f.enabled);
+    let enabled: BTreeSet<String> = candidates.iter().map(|f| f.id.clone()).collect();
     // The feeds this check covers (step 1).
-    let mut candidates: Vec<FeedDef> = state
-        .feeds
-        .provider_feeds(provider)
+    let mut candidates: Vec<FeedDef> = candidates
         .into_iter()
-        .filter(|f| f.enabled)
         // "Check now" bypasses the trigger, a cron feed's `! Expires:` floor included.
         .filter(|f| {
             cause == Cause::CheckNow
@@ -503,7 +560,8 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     // What the stored history says, with the source generations and pending SQS payload snapshot
     // this check observes for.
     let receives_sqs_messages = module.receives_sqs_messages();
-    let (pstate, stored, befores, sqs_delivery) = {
+    let can_list = module.can_list(&pdef.config);
+    let (pstate, stored, befores, sqs_delivery, formats) = {
         let (p, fids) = (
             provider.to_string(),
             feeds.iter().map(|f| f.id.clone()).collect::<Vec<_>>(),
@@ -536,13 +594,18 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                     } else {
                         None
                     };
+                let formats = if can_list {
+                    store::load_provider_file_formats(&tx, &p)?
+                } else {
+                    HashMap::new()
+                };
                 store::ensure_provider_state(&tx, &p)?;
                 tx.execute(
                     "UPDATE feed_provider_state SET check_started_at = ?2 WHERE provider_id = ?1",
                     rusqlite::params![p, crate::util::ts(&now)],
                 )?;
                 tx.commit()?;
-                Ok::<_, anyhow::Error>((pstate, stored, befores, sqs_delivery))
+                Ok::<_, anyhow::Error>((pstate, stored, befores, sqs_delivery, formats))
             })
             .await?
     };
@@ -588,6 +651,11 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                 Some(delivery) => ctx.with_sqs(delivery),
                 None => ctx,
             };
+            let ctx = if can_list {
+                ctx.with_new_files(new_files(state, &pdef, module.clone(), formats))
+            } else {
+                ctx
+            };
             (ctx, cfg, redactor)
         }
         Err(e) => {
@@ -604,6 +672,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                 Finish {
                     cause,
                     now,
+                    enabled,
                     provider_gen,
                     list_gen,
                     left_out,
@@ -614,6 +683,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                     unread: None,
                     incomplete: None,
                     cooldown: None,
+                    new_history: HashMap::new(),
                 },
             )
             .await;
@@ -657,25 +727,9 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             return LaneOut::Paused(u);
         }
         let ctx = ctx.with_slot(slot);
-        let mut history = Vec::new();
-        for (feed, file) in &warm {
-            let r = match tokio::time::timeout(HISTORY_DEADLINE, m.history(&ctx, &cfg, file)).await {
-                Ok(Ok(t)) => Ok(t),
-                Ok(Err(e)) => match e.downcast::<CheckError>() {
-                    Ok(ce) => Err(ce),
-                    Err(e) => Err(CheckError::Failed(e)),
-                },
-                Err(_) => Err(CheckError::Failed(anyhow!("reading the history timed out"))),
-            };
-            let stop = matches!(
-                r,
-                Err(CheckError::RateLimited { .. } | CheckError::RouteUnavailable(_))
-            );
-            history.push((feed.clone(), r));
-            if stop {
-                break;
-            }
-        }
+        let (warm, files): (Vec<String>, Vec<String>) = warm.into_iter().unzip();
+        let read = read_history(m.as_ref(), &ctx, &cfg, &files).await;
+        let history: Vec<_> = warm.into_iter().zip(read).collect();
         if let Some((_, Err(CheckError::RateLimited { until }))) = history.last() {
             // The history hit the rate limit: the check would too. The module is paused like
             // after a rate-limited check.
@@ -685,6 +739,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                 outcome: Box::new(Err(CheckError::RateLimited { until })),
                 incomplete: None,
                 cooldown: None,
+                new_history: HashMap::new(),
             };
         }
         if let Some((_, Err(CheckError::RouteUnavailable(why)))) = history.last() {
@@ -694,10 +749,18 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                 outcome: Box::new(Err(CheckError::RouteUnavailable(why))),
                 incomplete: None,
                 cooldown: None,
+                new_history: HashMap::new(),
             };
         }
         let r =
             tokio::time::timeout(deadline, m.check(&ctx, &cfg, state_in.as_ref(), &checks, &select)).await;
+        let new_history = match &r {
+            Ok(Ok(pc)) => {
+                let asked = checks.into_iter().map(|c| c.file).collect();
+                new_history(m.as_ref(), &ctx, &cfg, &pc.files, &asked).await
+            }
+            _ => HashMap::new(),
+        };
         let incomplete = ctx.take_listing_incomplete();
         let cooldown = ctx.take_cooldown();
         drop(ctx);
@@ -709,6 +772,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             }),
             incomplete,
             cooldown,
+            new_history,
         }
     };
     let keys = [key.as_str(), crate::modules::download::FEED_SHARE_KEY];
@@ -758,7 +822,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         CheckError::Failed(err) => CheckError::Failed(anyhow!(redact_text(&format!("{err:#}")))),
         other => other,
     };
-    let (history, outcome, incomplete, cooldown) = match h.await {
+    let (history, outcome, incomplete, cooldown, new_history) = match h.await {
         Ok(LaneOut::Paused(u)) => {
             state.feeds.defer(provider, cause, u);
             return Ok(());
@@ -768,6 +832,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             outcome,
             incomplete,
             cooldown,
+            new_history,
         }) => {
             let outcome = (*outcome).map_err(redact).map(|mut pc| {
                 pc.files = std::mem::take(&mut pc.files)
@@ -777,13 +842,20 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
                 pc
             });
             let history = history.into_iter().map(|(f, r)| (f, r.map_err(redact))).collect();
-            (history, outcome, incomplete.map(|i| redact_text(&i)), cooldown)
+            (
+                history,
+                outcome,
+                incomplete.map(|i| redact_text(&i)),
+                cooldown,
+                new_history,
+            )
         }
         Err(e) => (
             vec![],
             Err(redact(CheckError::Failed(anyhow!("the check panicked: {e}")))),
             None,
             None,
+            HashMap::new(),
         ),
     };
     // Warm starts first, so the first check's outcome trains a warm model.
@@ -811,6 +883,7 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
         Finish {
             cause,
             now,
+            enabled,
             provider_gen,
             list_gen,
             left_out,
@@ -821,9 +894,41 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
             unread,
             incomplete,
             cooldown,
+            new_history,
         },
     )
     .await
+}
+
+/// The files without a feed that a check of `pdef` takes along ([`Ctx::new_files`]): the selected
+/// ones whose format is given, known or never looked for, as many as there is room for feeds. One
+/// that showed no format waits for its retry, so that it can't take a new file's place.
+fn new_files(
+    state: &SharedState,
+    pdef: &FeedProviderDef,
+    module: std::sync::Arc<dyn DownloadModule>,
+    formats: HashMap<String, store::ProviderFileFormat>,
+) -> NewFiles {
+    let have: BTreeSet<String> = state
+        .feeds
+        .provider_feeds(&pdef.id)
+        .into_iter()
+        .filter_map(|f| f.file)
+        .collect();
+    let most = (state.settings().feeds.max_per_provider as usize).saturating_sub(have.len());
+    let pdef = pdef.clone();
+    let wanted = move |file: &str| {
+        !have.contains(file)
+            && super::select::selects(&pdef, module.as_ref(), file).is_some_and(|template| {
+                super::select::has_format(template.as_ref())
+                    || !formats.contains_key(file)
+                    || super::select::resolved_file_format(&formats, file).is_some()
+            })
+    };
+    NewFiles {
+        wanted: std::sync::Arc::new(wanted),
+        most,
+    }
 }
 
 /// Takes the outcome of `file`, which no feed reads yet, out of a check that asked for no other.
@@ -832,7 +937,14 @@ fn take_unread(mut pc: ProviderCheck, file: &str) -> Result<(ProviderCheck, Opti
     let found = pc.files.iter().position(|(f, _)| f == file);
     match found.map(|i| pc.files.swap_remove(i)) {
         Some((_, Err(e))) if pc.listing.is_none() => Err(e),
-        Some((file, Ok(outcome))) => Ok((pc, Some(Fetched { file, outcome }))),
+        Some((file, Ok(outcome))) => {
+            let fetched = Fetched {
+                file,
+                outcome,
+                history: None,
+            };
+            Ok((pc, Some(fetched)))
+        }
         _ => Ok((pc, None)),
     }
 }
@@ -841,12 +953,16 @@ fn take_unread(mut pc: ProviderCheck, file: &str) -> Result<(ProviderCheck, Opti
 struct Fetched {
     file: String,
     outcome: CheckOutcome,
+    /// Its warm start, if it was read ([`new_history`]).
+    history: Option<Vec<ChangeTime>>,
 }
 
 /// What [`finish`] stores.
 struct Finish {
     cause: Cause,
     now: Timestamp,
+    /// The feeds that were on when the check began.
+    enabled: BTreeSet<String>,
     provider_gen: Option<i64>,
     /// The selection generation the check listed for.
     list_gen: Option<i64>,
@@ -863,6 +979,7 @@ struct Finish {
     incomplete: Option<String>,
     /// A server cooldown the module noted ([`Ctx::note_cooldown`]).
     cooldown: Option<Timestamp>,
+    new_history: HashMap<String, Vec<ChangeTime>>,
 }
 
 /// Stores a check's outcome: the provider's record, state, listing and alerts, then each feed's.
@@ -877,6 +994,7 @@ async fn finish(
     let Finish {
         cause,
         now,
+        enabled,
         provider_gen,
         list_gen,
         left_out,
@@ -887,6 +1005,7 @@ async fn finish(
         unread,
         incomplete,
         cooldown,
+        mut new_history,
     } = fin;
     let (outcome, fetched) = match unread {
         Some(file) => match outcome.and_then(|pc| take_unread(pc, &file)) {
@@ -906,7 +1025,9 @@ async fn finish(
         },
         None => (outcome, None),
     };
+    let mut fetched: Vec<Fetched> = fetched.into_iter().collect();
     let gens = Gens {
+        enabled,
         provider_gen,
         list_gen,
         left_out,
@@ -965,7 +1086,7 @@ async fn finish(
                 None,
                 None,
                 results,
-                None,
+                Vec::new(),
                 Some(whole),
                 incomplete,
             )
@@ -1000,7 +1121,7 @@ async fn finish(
             }
             let mut by_file: HashMap<String, Result<CheckOutcome, CheckError>> = HashMap::new();
             for (f, r) in pc.files {
-                // A result for a file not asked about is ignored; a second for one, too.
+                // A second result for a file is ignored.
                 by_file.entry(f).or_insert(r);
             }
             let results = feeds
@@ -1015,6 +1136,15 @@ async fn finish(
                         })
                 })
                 .collect();
+            fetched.extend(by_file.into_iter().filter_map(|(file, r)| {
+                let outcome = r.ok().filter(|o| matches!(o, CheckOutcome::Changed { .. }))?;
+                let history = new_history.remove(&file);
+                Some(Fetched {
+                    file,
+                    outcome,
+                    history,
+                })
+            }));
             // No file name is blank: a listing's blank path is no file (it is neither stored
             // nor selected).
             let listing = pc.listing.map(|mut l| {
@@ -1046,6 +1176,7 @@ async fn finish(
 
 /// What a check read of its provider, for the transactions that store it.
 struct Gens {
+    enabled: BTreeSet<String>,
     provider_gen: Option<i64>,
     list_gen: Option<i64>,
     left_out: Vec<String>,
@@ -1081,13 +1212,14 @@ async fn finish_feeds(
     pstate_new: Option<Value>,
     listing: Option<Listing>,
     results: Vec<Result<CheckOutcome, CheckError>>,
-    fetched: Option<Fetched>,
+    mut fetched: Vec<Fetched>,
     whole: Option<WholeFailure>,
     incomplete: Option<String>,
 ) -> Result<()> {
     let provider = pdef.id.clone();
     let now_done = state.clock.now();
     let Gens {
+        mut enabled,
         provider_gen,
         list_gen,
         left_out,
@@ -1178,9 +1310,20 @@ async fn finish_feeds(
     // `format`, using either the fresh listing or the cached stored listing so
     // unchanged repositories and >50-file batches never stall discovery.
     let mut probed_detected = false;
-    if let (Some(m), Some(f)) = (&module, &fetched) {
-        let probe = classify_outcome(pdef, &f.file, &f.outcome, m, now_done).await?;
-        store_probes(state, pdef, vec![probe], provider_gen).await?;
+    let mut cap = (state.settings().feeds.max_per_provider as usize).min(50);
+    if let Some(m) = module.as_ref().filter(|_| !fetched.is_empty()) {
+        let undetected = |f: &&Fetched| {
+            let template = super::select::selects(pdef, m.as_ref(), &f.file);
+            template.is_some_and(|t| !super::select::has_format(t.as_ref()))
+        };
+        let mut probes = Vec::new();
+        for f in fetched.iter().filter(undetected).take(cap) {
+            probes.push(classify_outcome(pdef, &f.file, &f.outcome, m, now_done).await?);
+        }
+        cap -= probes.len();
+        if !probes.is_empty() {
+            store_probes(state, pdef, probes, provider_gen).await?;
+        }
     }
     let whole_failed = whole.is_some();
     if let Some(m) = &module
@@ -1215,7 +1358,6 @@ async fn finish_feeds(
                 .read(move |c| Ok::<_, anyhow::Error>(store::load_provider_file_formats(c, &pid_probe)?))
                 .await
                 .unwrap_or_default();
-            let cap = (state.settings().feeds.max_per_provider as usize).min(50);
             // After this check's own probe is stored, which is dated later than `now_done`.
             let probe_now = state.clock.now();
             let retry_before = picket_api::time::saturating_sub(probe_now, PROBE_RETRY_COOLDOWN);
@@ -1260,9 +1402,10 @@ async fn finish_feeds(
             let retry_probe = retry_probe.into_iter().map(|(_, file)| file);
             let to_probe: Vec<String> = fresh_probe.into_iter().chain(retry_probe).take(cap).collect();
             if !to_probe.is_empty() {
-                match probe_files(state, pdef, &to_probe, provider_gen).await {
+                match probe(state, pdef, &to_probe, provider_gen, true).await {
                     Ok(probes) => {
-                        probed_detected |= probes.iter().any(|p| p.outcome == "detected");
+                        probed_detected |= probes.iter().any(|(p, _)| p.outcome == "detected");
+                        fetched.extend(probes.into_iter().filter_map(|(_, f)| f));
                     }
                     Err(e) => {
                         tracing::warn!(provider = %provider, error = %format!("{e:#}"), "auto-probing discovered files failed");
@@ -1442,31 +1585,31 @@ async fn finish_feeds(
         return Ok(());
     };
     state.alerts.announce(ch);
-    let mut added = None;
-    // Any other feed the check added still needs the check queued for it.
-    let mut only_added = false;
+    let mut added = Vec::new();
     if let Some(applied) = applied.filter(|a| !a.created.is_empty()) {
         tracing::info!(provider = %provider, feeds = ?applied.created, bundled = ?applied.bundled, "the provider's listing added feeds");
         // Queue the first download while this check owns the provider, before any per-file write can fail.
         state.feeds.reload(state).await;
         state.feeds.want_now(&provider, Cause::First);
-        only_added = applied.created.len() == 1;
-        if let Some(f) = fetched {
-            added = added_feed(state, &provider, provider_gen, &applied.created, &f.file, held)
-                .await?
-                .map(|a| (a, f.outcome));
+        added = added_feeds(state, &provider, provider_gen, &applied.created, fetched, held).await?;
+    }
+    // 2. Each feed, then those added for the files this check downloaded.
+    let added_ids: BTreeSet<String> = added.iter().map(|(a, _)| a.def.id.clone()).collect();
+    let mut served = BTreeSet::new();
+    for (a, f) in &added {
+        if let Some(times) = &f.history {
+            let source_gen = a.before.source.as_ref().and_then(|s| s.source_gen);
+            warm_start(state, pdef, &a.def, source_gen, a.at, times).await;
         }
     }
-    // 2. Each feed, then the one added for the file this check downloaded.
-    let added_id = added.as_ref().map(|(a, _)| a.def.id.clone());
     let checked = feeds
         .iter()
         .zip(results)
         .filter_map(|(def, r)| Some((def, befores.get(&def.id)?, now_done, r)));
-    let (added, outcome) = added.unzip();
+    let (added, outcomes): (Vec<_>, Vec<_>) = added.into_iter().map(|(a, f)| (a, f.outcome)).unzip();
     let added = added
-        .as_ref()
-        .zip(outcome)
+        .iter()
+        .zip(outcomes)
         .map(|(a, outcome)| (&a.def, &a.before, a.at, Ok(outcome)));
     for (def, before, at, r) in checked.chain(added) {
         let source_gen = before.source.as_ref().and_then(|s| s.source_gen);
@@ -1539,10 +1682,14 @@ async fn finish_feeds(
         };
         if submitted {
             held.keep(&def.id);
-            if only_added && added_id.as_ref() == Some(&def.id) {
-                state.feeds.first_check_done(&provider);
+            if added_ids.contains(&def.id) {
+                served.insert(def.id.clone());
             }
         }
+    }
+    if !served.is_empty() {
+        enabled.extend(served);
+        state.feeds.first_check_done(&provider, &enabled);
     }
     // 3. Acknowledge SQS nudges/payloads only after per-file writes have committed.
     // Modules opting into `receives_sqs_messages()` consume their snapshotted payloads only on
@@ -1845,47 +1992,60 @@ struct AddedFeed {
     at: Timestamp,
 }
 
-/// The feed among `created` that reads `file`, taken for this check. `None` leaves it to its first
-/// check: its id waits for a purge, or it or its provider changed since.
-async fn added_feed(
+/// The feeds among `created` that read a file of `fetched`, taken for this check, each with its file.
+/// Any other is left to its first check: its id waits for a purge, or it or its provider changed since.
+async fn added_feeds(
     state: &SharedState,
     provider: &str,
     provider_gen: Option<i64>,
     created: &[String],
-    file: &str,
+    fetched: Vec<Fetched>,
     held: &mut Held,
-) -> Result<Option<AddedFeed>> {
-    let reads =
-        |d: &FeedDef| d.enabled && d.provider.as_deref() == Some(provider) && d.file.as_deref() == Some(file);
-    let Some(def) = created
-        .iter()
-        .filter_map(|id| state.feeds.def(id))
-        .find(|d| reads(d))
-    else {
-        return Ok(None);
-    };
-    if state.feeds.acquire_many(std::slice::from_ref(&def.id)).is_empty() {
-        return Ok(None);
+) -> Result<Vec<(AddedFeed, Fetched)>> {
+    let mut defs: HashMap<String, FeedDef> = state
+        .feeds
+        .provider_feeds(provider)
+        .into_iter()
+        .filter(|d| d.enabled && created.contains(&d.id))
+        .filter_map(|d| Some((d.file.clone()?, d)))
+        .collect();
+    let mut found: Vec<(FeedDef, Fetched)> = fetched
+        .into_iter()
+        .filter_map(|f| Some((defs.remove(&f.file)?, f)))
+        .collect();
+    let ids: Vec<String> = found.iter().map(|(d, _)| d.id.clone()).collect();
+    let ids = state.feeds.acquire_many(&ids);
+    held.feeds.extend(ids.iter().cloned());
+    found.retain(|(d, _)| ids.contains(&d.id));
+    if found.is_empty() {
+        return Ok(Vec::new());
     }
-    held.feeds.insert(def.id.clone());
     let at = state.clock.now();
-    let (p, id) = (provider.to_owned(), def.id.clone());
-    let before = state
+    let p = provider.to_owned();
+    let mut befores = state
         .db
         .read(move |c| {
+            let mut befores = HashMap::new();
+            for id in ids {
+                let before = load_feed_before(c, &id, at)?;
+                befores.insert(id, before);
+            }
             // The generation last: a feed read before an edit has the edited source's no longer.
-            let before = load_feed_before(c, &id, at)?;
-            let current = store::provider_source_current(c, &p, provider_gen)?;
-            Ok::<_, anyhow::Error>(current.then_some(before))
+            if !store::provider_source_current(c, &p, provider_gen)? {
+                befores.clear();
+            }
+            Ok::<_, anyhow::Error>(befores)
         })
         .await?;
-    Ok(before
-        .filter(|b| {
-            b.source
-                .as_ref()
-                .is_some_and(|s| s.provider.as_deref() == Some(provider) && s.file.as_deref() == Some(file))
+    Ok(found
+        .into_iter()
+        .filter_map(|(def, f)| {
+            let before = befores.remove(&def.id)?;
+            let source = before.source.as_ref()?;
+            (source.provider.as_deref() == Some(provider) && source.file.as_deref() == Some(&f.file))
+                .then_some((AddedFeed { def, before, at }, f))
         })
-        .map(|before| AddedFeed { def, before, at }))
+        .collect())
 }
 
 /// Result of probing one file of a feed provider to detect its format from content.
@@ -1959,6 +2119,19 @@ pub async fn probe_files(
     files: &[String],
     expected_source_gen: Option<i64>,
 ) -> Result<Vec<FileFormatProbe>> {
+    let probes = probe(state, pdef, files, expected_source_gen, false).await?;
+    Ok(probes.into_iter().map(|(p, _)| p).collect())
+}
+
+/// [`probe_files`], giving back the files whose format it detected when `keep`, for the feeds the
+/// caller adds.
+async fn probe(
+    state: &SharedState,
+    pdef: &FeedProviderDef,
+    files: &[String],
+    expected_source_gen: Option<i64>,
+    keep: bool,
+) -> Result<Vec<(FileFormatProbe, Option<Fetched>)>> {
     if files.is_empty() {
         return Ok(Vec::new());
     }
@@ -2021,7 +2194,7 @@ pub async fn probe_files(
     let (out_tx, out_rx) = tokio::sync::oneshot::channel();
     let job = move |slot: crate::scheduler::LightSlot| async move {
         let out = if let Some(until) = s2.feeds.paused_until(&scope2) {
-            (Err(CheckError::RateLimited { until }), None)
+            (Err(CheckError::RateLimited { until }), HashMap::new(), None)
         } else {
             let ctx = ctx.with_slot(slot);
             let r = tokio::time::timeout(
@@ -2029,13 +2202,19 @@ pub async fn probe_files(
                 module.check(&ctx, &cfg, state_in.as_ref(), &checks, &[]),
             )
             .await;
+            let history = match &r {
+                Ok(Ok(pc)) if keep => {
+                    new_history(module.as_ref(), &ctx, &cfg, &pc.files, &BTreeSet::new()).await
+                }
+                _ => HashMap::new(),
+            };
             let cooldown = ctx.take_cooldown();
             drop(ctx);
             let outcome = match r {
                 Ok(r) => r,
                 Err(_) => Err(CheckError::Failed(anyhow!("probing provider files timed out"))),
             };
-            (outcome, cooldown)
+            (outcome, history, cooldown)
         };
         #[expect(
             clippy::let_underscore_must_use,
@@ -2056,7 +2235,7 @@ pub async fn probe_files(
     handle
         .await
         .map_err(|e| anyhow!("probing provider files failed: {e}"))?;
-    let (outcome, cooldown) = out_rx
+    let (outcome, mut history, cooldown) = out_rx
         .await
         .map_err(|_| anyhow!("probing provider files ended without an outcome"))?;
 
@@ -2102,12 +2281,22 @@ pub async fn probe_files(
     let mut results = Vec::with_capacity(files.len());
     let mut to_save = Vec::with_capacity(files.len());
     for file in files {
+        let outcome = outcomes.remove(file);
         let (probe, persist) =
-            classify_probed_file(pdef, file, outcomes.remove(file), &probed_by, now, redact_text).await?;
+            classify_probed_file(pdef, file, outcome.as_ref(), &probed_by, now, redact_text).await?;
         if persist {
             to_save.push(probe.clone());
         }
-        results.push(probe);
+        let detected = keep && probe.outcome == "detected";
+        let fetched = outcome
+            .and_then(Result::ok)
+            .filter(|_| detected)
+            .map(|outcome| Fetched {
+                file: file.clone(),
+                outcome,
+                history: history.remove(file),
+            });
+        results.push((probe, fetched));
     }
     persist_probe_results(
         state,
@@ -2192,13 +2381,13 @@ async fn persist_probe_results(state: &SharedState, batch: ProbePersist) -> Resu
 async fn classify_probed_file(
     pdef: &FeedProviderDef,
     file: &str,
-    outcome: Option<Result<CheckOutcome, CheckError>>,
+    outcome: Option<&Result<CheckOutcome, CheckError>>,
     module: &std::sync::Arc<dyn crate::modules::download::DownloadModule>,
     now: Timestamp,
     redact_text: impl Fn(&str) -> String,
 ) -> Result<(FileFormatProbe, bool)> {
     match outcome {
-        Some(Ok(outcome)) => Ok((classify_outcome(pdef, file, &outcome, module, now).await?, true)),
+        Some(Ok(outcome)) => Ok((classify_outcome(pdef, file, outcome, module, now).await?, true)),
         // Neither says anything of the file, which may not even have been asked for.
         Some(Err(e @ (CheckError::RouteUnavailable(_) | CheckError::RateLimited { .. }))) => Ok((
             FileFormatProbe::failed(file, &redact_text(&e.to_string()), false),

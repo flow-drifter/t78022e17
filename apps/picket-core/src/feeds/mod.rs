@@ -99,7 +99,7 @@ pub mod types;
 pub mod upkeep;
 pub mod uses;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::Instrument;
@@ -1238,10 +1238,15 @@ impl Feeds {
         self.recompute_due(provider);
     }
 
-    /// The running check of `provider` gave a feed it added its first file: the check queued for
-    /// that feed isn't needed. One that an edit, "Check now" or a nudge queued stays.
-    pub(crate) fn first_check_done(&self, provider: &str) {
+    /// The running check of `provider` gave feeds it added their first files: the check queued for
+    /// them isn't needed, unless another feed that isn't in `known` was added or turned on
+    /// meanwhile. One that an edit, "Check now" or a nudge queued stays.
+    pub(crate) fn first_check_done(&self, provider: &str, known: &BTreeSet<String>) {
         self.with(|i| {
+            let mut defs = i.feeds.values().filter_map(|f| f.def.as_ref());
+            if defs.any(|d| d.enabled && d.provider.as_deref() == Some(provider) && !known.contains(&d.id)) {
+                return;
+            }
             if let Some(p) = i.providers.get_mut(provider)
                 && p.checking
                 && !p.edited_during
@@ -4747,6 +4752,30 @@ mod lifecycle_tests {
         assert!(tick(&f, now).is_empty());
         assert!(tick(&f, now + secs(299)).is_empty());
         assert_eq!(tick(&f, now + secs(300)), vec![Cause::Sqs]);
+    }
+
+    /// A check that gave its new feed a file drops the check queued for that feed, but not one
+    /// queued for a feed that was turned on or added by hand meanwhile.
+    #[test]
+    fn a_first_file_drops_only_the_check_queued_for_its_own_feed() {
+        let now = Timestamp::now();
+        for (other, queued) in [(false, None), (true, Some(Cause::First))] {
+            let f = feeds_with(0);
+            claimed(&f, now);
+            f.with(|i| {
+                for id in ["new"].into_iter().chain(other.then_some("other")) {
+                    i.feeds.entry(id.into()).or_default().def = Some(FeedDef {
+                        id: id.into(),
+                        provider: Some(P.into()),
+                        enabled: true,
+                        ..Default::default()
+                    });
+                }
+            });
+            f.want_now(P, Cause::First);
+            f.first_check_done(P, &BTreeSet::from(["new".to_owned()]));
+            assert_eq!(rt(&f, |p| p.queued), queued, "{other}");
+        }
     }
 
     #[test]

@@ -18,7 +18,7 @@ use serde_json::Value;
 
 pub use crate::secrets::is_secret_ref;
 pub use crate::{parse_config, sanitize_for_message, schema_of};
-pub use ctx::{BlobFile, CooldownGate, Ctx, StageWriter, StagedFile, SyncStageWriter, WaitSlot};
+pub use ctx::{BlobFile, CooldownGate, Ctx, NewFiles, StageWriter, StagedFile, SyncStageWriter, WaitSlot};
 pub use http::{Header, HttpClient, HttpError, Req, Resp};
 pub use sqs::{SqsAttribute, SqsAttributeValue, SqsBodyError, SqsDelivery, SqsMessage};
 
@@ -100,7 +100,8 @@ pub struct Listing {
 pub struct ProviderCheck {
     /// The provider's own state, e.g. `github`'s listed head.
     pub state: Value,
-    /// One result per file asked about.
+    /// One result per file asked about, then those of new files the host takes
+    /// ([`Ctx::new_files`]).
     pub files: Vec<(String, Result<CheckOutcome, CheckError>)>,
     /// The files the provider offers, when this check listed them.
     pub listing: Option<Listing>,
