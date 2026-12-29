@@ -61,7 +61,8 @@ describe("lists and builds", () => {
 describe("alerts and queries", () => {
   it("records resolving and reopening a Full alert", () => {
     const demo = start(true);
-    const find = () => demo.read().alerts.find((a) => a.title.includes("tracker-001.example.net"))!;
+    const key = "blocked_name_reached:e-home:02:00:00:01:00:01:tracker-001.example.net";
+    const find = () => demo.read().alerts.find((a) => a.dedupe_key === key)!;
     const { id } = find();
     demo.updateAlert(id, "resolve");
     demo.updateAlert(id, "reopen");
