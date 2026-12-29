@@ -70,6 +70,9 @@ impl LookupModule for ScriptedModule {
     fn config_schema(&self) -> schemars::Schema {
         schemars::json_schema!({"type": "object"})
     }
+    fn validate(&self, _cfg: &serde_json::Value) -> Result<(), String> {
+        Ok(())
+    }
 
     async fn lookup(&self, _ctx: &crate::LookupCtx, cfg: &Value, name: &str) -> Result<Answer, LookupError> {
         let n = self.calls.fetch_add(1, Ordering::SeqCst);
@@ -133,6 +136,9 @@ impl LookupModule for CountedModule {
 
     fn config_schema(&self) -> schemars::Schema {
         schemars::json_schema!({"type": "object"})
+    }
+    fn validate(&self, _cfg: &serde_json::Value) -> Result<(), String> {
+        Ok(())
     }
 
     async fn lookup(

@@ -8,10 +8,8 @@ use picket_lookup::Registry;
 pub fn builtin_lookups() -> Registry {
     let mut r = Registry::empty();
     for registered in [
-        r.register_typed::<picket_lookup_dns::Module, picket_lookup_dns::Config>(picket_lookup_dns::ID),
-        r.register_typed::<picket_lookup_http_json::Module, picket_lookup_http_json::Config>(
-            picket_lookup_http_json::ID,
-        ),
+        r.register_module::<picket_lookup_dns::Module>(),
+        r.register_module::<picket_lookup_http_json::Module>(),
     ] {
         if let Err(e) = registered {
             panic!("a built-in lookup module: {e}")

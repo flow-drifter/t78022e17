@@ -1743,6 +1743,9 @@ impl LookupModule for Bulk {
     fn config_schema(&self) -> schemars::Schema {
         schemars::json_schema!({"type":"object"})
     }
+    fn validate(&self, _cfg: &serde_json::Value) -> Result<(), String> {
+        Ok(())
+    }
     fn batch_settings(&self, _: &Value) -> Option<BatchSettings> {
         Some(BatchSettings {
             max_size: 20,

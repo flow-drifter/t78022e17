@@ -1,10 +1,86 @@
 #!/bin/sh
-# Install checksum-pinned upstream binaries without compiling CI tooling from source.
+# Install checksum-pinned upstream binaries without compiling CI tooling from source (but cargo-deb,
+# which has none).
 # `tag` is the release's tag. Renovate updates it with the checksum (.github/renovate.json5).
 set -eu
 
-tool=${1:?usage: install-ci-tool.sh cargo-machete|cargo-hawk|cargo-deny|cargo-zigbuild|cargo-nextest|cargo-llvm-cov|cargo-auditable|typos|zizmor|shellcheck|actionlint|hadolint|osv-scanner|ruff|uv}
+tool=${1:?usage: install-ci-tool.sh cargo-machete|cargo-hawk|cargo-deny|cargo-zigbuild|cargo-nextest|cargo-llvm-cov|cargo-auditable|typos|zizmor|shellcheck|actionlint|hadolint|osv-scanner|ruff|uv|zig|cargo-deb|node}
 platform="$(uname -s)-$(uname -m)"
+tools="${CI_TOOLS_ROOT:-$HOME/.local}"
+on_path() {
+    if [ -n "${GITHUB_PATH:-}" ]; then
+        echo "$1" >> "$GITHUB_PATH"
+    fi
+}
+# An archive for `root` from the first URL that gives the pinned file, without its top folder.
+unpack() { # checksum, root, URLs
+    sum=$1
+    dir=$2
+    shift 2
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+    for url in "$@"; do
+        if curl --proto '=https' --proto-redir '=https' -sSfL --connect-timeout 20 --max-time 180 --speed-limit 50000 \
+            --speed-time 30 --retry 2 --retry-max-time 20 -o "$tmp/archive" "$url" &&
+            echo "$sum  $tmp/archive" | sha256sum --check --quiet --strict -; then
+            mkdir "$tmp/root"
+            tar -xJf "$tmp/archive" -C "$tmp/root" --strip-components=1
+            mkdir -p "$(dirname "$dir")"
+            rm -rf "$dir"
+            mv "$tmp/root" "$dir"
+            return
+        fi
+    done
+    echo "no source gave $tool for $platform with the pinned checksum" >&2
+    return 1
+}
+# The tools whose versions are in scripts/ci-versions.env.
+versions="$(dirname "$0")/ci-versions.env"
+case "$tool:$platform" in
+    zig:Linux-x86_64 | zig:Linux-aarch64)
+        # shellcheck disable=SC1090 # beside this script
+        . "$versions"
+        root="$tools/zig-$ZIG_VERSION"
+        arch=${platform#Linux-}
+        sum=$ZIG_SHA256
+        [ "$arch" = x86_64 ] || sum=$ZIG_AARCH64_SHA256
+        file="zig-$arch-linux-$ZIG_VERSION.tar.xz"
+        # Zig's community mirrors first: ziglang.org itself is slow from GitHub's runners.
+        [ -x "$root/zig" ] || unpack "$sum" "$root" "https://pkg.alexrp.com/zig/$file" \
+            "https://pkg.hexops.org/zig/$file" "https://zig.linus.dev/zig/$file" \
+            "https://ziglang.org/download/$ZIG_VERSION/$file"
+        "$root/zig" version
+        on_path "$root"
+        exit
+        ;;
+    node:Linux-x86_64 | node:Linux-aarch64) # for builds outside GitHub Actions, which has actions/setup-node
+        # shellcheck disable=SC1090 # beside this script
+        . "$versions"
+        root="$tools/node-$NODE_VERSION"
+        arch=x64 sum=$NODE_SHA256
+        [ "$platform" = Linux-x86_64 ] || arch=arm64 sum=$NODE_AARCH64_SHA256
+        [ -x "$root/bin/node" ] || unpack "$sum" "$root" \
+            "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-$arch.tar.xz"
+        "$root/bin/node" --version
+        on_path "$root/bin"
+        exit
+        ;;
+    cargo-deb:*)
+        # shellcheck disable=SC1090 # beside this script
+        . "$versions"
+        root="$tools/cargo-deb-$CARGO_DEB_VERSION"
+        [ -x "$root/bin/cargo-deb" ] ||
+            cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked --root "$root"
+        "$root/bin/cargo-deb" --version
+        on_path "$root/bin"
+        exit
+        ;;
+    zig:* | node:*)
+        echo "no pinned $tool binary for $platform" >&2
+        exit 1
+        ;;
+    *) ;; # one of those below
+esac
 case "$tool:$platform" in
     cargo-machete:Linux-x86_64)
         tag=v0.10.1
@@ -109,7 +185,7 @@ case "$tool:$platform" in
     *) echo "unsupported CI tool: $tool" >&2; exit 1 ;;
 esac
 version=${tag##*[!0-9.]}
-root="${CI_TOOLS_ROOT:-$HOME/.local}/$tool-$version"
+root="$tools/$tool-$version"
 if [ ! -x "$root/bin/$tool" ]; then
     tmp=$(mktemp -d)
     trap 'rm -rf "$tmp"' EXIT HUP INT TERM
@@ -152,6 +228,4 @@ case "$tool" in
         ;;
     *) "$root/bin/$tool" --version ;;
 esac
-if [ -n "${GITHUB_PATH:-}" ]; then
-    echo "$root/bin" >> "$GITHUB_PATH"
-fi
+on_path "$root/bin"

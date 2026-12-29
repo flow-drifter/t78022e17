@@ -25,12 +25,8 @@ use tokio::time::Instant;
 /// The built-in modules, as core and the edge register them.
 fn builtin() -> Arc<Registry> {
     let mut r = Registry::empty();
-    r.register_typed::<picket_lookup_dns::Module, picket_lookup_dns::Config>(picket_lookup_dns::ID)
-        .unwrap();
-    r.register_typed::<picket_lookup_http_json::Module, picket_lookup_http_json::Config>(
-        picket_lookup_http_json::ID,
-    )
-    .unwrap();
+    r.register_module::<picket_lookup_dns::Module>().unwrap();
+    r.register_module::<picket_lookup_http_json::Module>().unwrap();
     Arc::new(r)
 }
 

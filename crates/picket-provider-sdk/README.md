@@ -111,7 +111,12 @@ Implement `lookup::LookupModule`. A lookup gets a `lookup::LookupCtx`: an HTTP c
 redirects followed, bounded bodies), a DNS server client (`ctx.dns()`: one query to a server
 the provider names, by IP), per-provider state (`ctx.state`, `ctx.parsed`), the wall clock, the
 call's deadline and cancellation. The host caches, limits, single-flights and times out calls;
-the module answers one name.
+the module answers one name. `validate` checks a stored config, with placeholders in place of its
+secrets. For a module that implements `Default`, one call registers it, under its own `id()`:
+
+```rust
+lookups.register_module::<MyLookup>()?;
+```
 
 ## Testing with the testkit
 

@@ -39,7 +39,7 @@ pub use picket_provider_sdk::lookup::{
     NoDnsClient, NoHttpClient, Preset, PresetBuild, SelfTest, Verdict, check_name, detail_fits, judged_name,
 };
 pub use picket_provider_sdk::{Clock, SystemClock, cron, header_names, secrets, url_for_logs, user_agent};
-pub use registry::{ConfigError, ConfigValidator, ModuleFactory, Registry};
+pub use registry::{ConfigError, ModuleFactory, Registry};
 pub use selftest::{SelfTestAction, SelfTestResult, SelfTestRun, SelfTestState};
 
 /// Builds a lookup provider's own connections, given its definition (its id, and the trust store

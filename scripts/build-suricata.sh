@@ -27,10 +27,15 @@ while read -r sum url; do
 	[[ -n $sum && $sum != '#'* ]] || continue
 	file="$cache/${url##*/}"
 	if ! echo "$sum  $file" | sha256sum --check --status 2>/dev/null; then
+		# A name of its own: a build for the other architecture may download the same file now.
+		part=$(mktemp "$file.XXXXXX")
+		trap 'rm -f "$part"' EXIT
 		curl --proto '=https' --proto-redir '=https' -fsSL --retry 4 --connect-timeout 20 --max-time 300 \
-			-o "$file.part" "$url"
-		echo "$sum  $file.part" | sha256sum --check --quiet -
-		mv "$file.part" "$file"
+			-o "$part" "$url"
+		echo "$sum  $part" | sha256sum --check --quiet -
+		chmod 0644 "$part"
+		mv "$part" "$file"
+		trap - EXIT
 	fi
 	sources+=("$file")
 done <"$packaging/sources.txt"
