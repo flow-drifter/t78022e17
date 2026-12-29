@@ -67,6 +67,9 @@ pub enum Command {
         config: PathBuf,
         #[arg(long)]
         db: PathBuf,
+        /// Also keep each file's current content in this directory, under its own name.
+        #[arg(long)]
+        files_dir: Option<PathBuf>,
         /// Check again this long after each check started (`30m`, `1h`, `1d`). Cannot be combined
         /// with an `sqs` trigger in the config. Without `--every` or `sqs`, runs one check.
         #[arg(long, value_parser = parse_interval)]
@@ -223,8 +226,9 @@ impl Runner {
                 module,
                 config,
                 db,
+                files_dir,
                 every,
-            } => download::collect(self, &module, &config, &db, every, out).await,
+            } => download::collect(self, &module, &config, &db, files_dir, every, out).await,
             Command::Import {
                 db,
                 file,

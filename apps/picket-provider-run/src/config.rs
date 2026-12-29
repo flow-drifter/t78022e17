@@ -107,12 +107,17 @@ pub struct SqsConfig {
     pub proxy: Option<ProxyDef>,
 }
 
-/// One file a download check asks about.
+/// Files a download check asks about: one by `file`, or those the provider lists that `match` a
+/// pattern.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileSpec {
-    pub file: String,
-    /// The feed format the file is read as. Default: the module's default feed's format.
+    #[serde(default)]
+    pub file: Option<String>,
+    /// A pattern, as a provider's `files` entry in core.
+    #[serde(rename = "match", default)]
+    pub pattern: Option<String>,
+    /// The feed format they are read as. Default: the module's default feed's format.
     #[serde(default)]
     pub format: Option<picket_download::FeedFormat>,
 }

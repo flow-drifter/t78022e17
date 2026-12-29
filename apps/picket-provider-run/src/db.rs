@@ -30,7 +30,7 @@ const RUNNER_PROVIDER: &str = "provider";
 
 /// `PRAGMA user_version` of the schema below (and core's provider store tables). Picket is
 /// pre-release: a file of another version is refused, not upgraded.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA: &str = "
 CREATE TABLE provider (
@@ -38,6 +38,7 @@ CREATE TABLE provider (
     module TEXT NOT NULL,
     location TEXT NOT NULL,
     state TEXT,
+    patterns TEXT,
     last_ok_at TEXT,
     last_check_at TEXT,
     cooldown_until TEXT,
@@ -172,6 +173,8 @@ pub fn bind_provider(tx: &Transaction<'_>, module: &str, location: &str) -> Resu
 /// Snapshot of the `provider` row read before starting a check.
 pub struct ProviderState {
     pub state: Option<Value>,
+    /// The patterns of the check that left `state`.
+    pub patterns: Option<String>,
     pub last_ok_at: Option<Timestamp>,
     pub nudge_seq: i64,
     pub sqs_overflow_seq: i64,
@@ -179,14 +182,15 @@ pub struct ProviderState {
 
 /// The provider's state, its last successful check, and the current SQS nudge sequence.
 pub fn provider_state(c: &Connection) -> Result<ProviderState> {
-    let (state, last_ok, nudge_seq, sqs_overflow_seq): (Option<String>, Option<String>, i64, i64) = c
-        .query_row(
-            "SELECT state, last_ok_at, nudge_seq, sqs_overflow_seq FROM provider WHERE id = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
+    type Row = (Option<String>, Option<String>, Option<String>, i64, i64);
+    let (state, patterns, last_ok, nudge_seq, sqs_overflow_seq): Row = c.query_row(
+        "SELECT state, patterns, last_ok_at, nudge_seq, sqs_overflow_seq FROM provider WHERE id = 1",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
     Ok(ProviderState {
         state: state.map(|s| serde_json::from_str(&s)).transpose()?,
+        patterns,
         last_ok_at: read_ts(last_ok)?,
         nudge_seq,
         sqs_overflow_seq,
@@ -218,10 +222,10 @@ pub fn schedule_state(c: &Connection) -> Result<ScheduleState> {
     })
 }
 
-pub fn set_provider(tx: &Transaction<'_>, state: &Value, ok_at: Timestamp) -> Result<()> {
+pub fn set_provider(tx: &Transaction<'_>, state: &Value, patterns: &str, ok_at: Timestamp) -> Result<()> {
     tx.execute(
-        "UPDATE provider SET state = ?1, last_ok_at = ?2 WHERE id = 1",
-        params![serde_json::to_string(state)?, ts(ok_at)],
+        "UPDATE provider SET state = ?1, patterns = ?2, last_ok_at = ?3 WHERE id = 1",
+        params![serde_json::to_string(state)?, patterns, ts(ok_at)],
     )?;
     Ok(())
 }
@@ -407,6 +411,13 @@ pub fn ensure_file(tx: &Transaction<'_>, name: &str, format: FeedFormat) -> Resu
         Some(_) => {}
     }
     Ok(())
+}
+
+/// The files the database has, by name.
+pub fn file_names(c: &Connection) -> Result<Vec<String>> {
+    let mut st = c.prepare("SELECT name FROM files ORDER BY name")?;
+    let names = st.query_map([], |r| r.get(0))?;
+    Ok(names.collect::<rusqlite::Result<_>>()?)
 }
 
 /// File `name`'s format, if the database has it.

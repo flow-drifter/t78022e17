@@ -1457,6 +1457,111 @@ fn pending_msg_attr_count(db: &Path) -> i64 {
         .unwrap()
 }
 
+/// Lists `a.txt`, and `b.txt` too from its third check on, in which `a.txt` fails. `seen`: whether each check
+/// was given SQS messages.
+struct FindsMore {
+    seen: Arc<Mutex<Vec<bool>>>,
+}
+
+#[async_trait::async_trait]
+impl picket_download::DownloadModule for FindsMore {
+    fn id(&self) -> &'static str {
+        "finds_more"
+    }
+    fn config_schema(&self) -> schemars::Schema {
+        schemars::schema_for!(Value)
+    }
+    fn location(&self, _: &Value) -> String {
+        format!("https://{LISTS_HOST}/")
+    }
+    fn lists_files(&self) -> bool {
+        true
+    }
+    fn receives_sqs_messages(&self) -> bool {
+        true
+    }
+    fn normalize_config(&self, cfg: &Value) -> Result<picket_download::Normalized, String> {
+        Ok(picket_download::Normalized {
+            config: cfg.clone(),
+            notice: None,
+        })
+    }
+    async fn check(
+        &self,
+        ctx: &picket_download::Ctx,
+        _: &Value,
+        _: Option<&Value>,
+        feeds: &[picket_download::FileCheck],
+        _: &[String],
+    ) -> Result<picket_download::ProviderCheck, picket_download::CheckError> {
+        use picket_download::{CheckError, CheckOutcome, Listing, ProviderCheck, Req};
+        let n = {
+            let mut seen = self.seen.lock().unwrap();
+            seen.push(ctx.sqs().is_some());
+            seen.len()
+        };
+        let mut files = Vec::new();
+        for f in feeds {
+            let url = format!("https://{LISTS_HOST}/{}", f.file).parse().unwrap();
+            let file = ctx.stage(ctx.send(Req::get(url)).await?).await?;
+            let result = if n == 3 {
+                Err(CheckError::Failed(anyhow::anyhow!("not now")))
+            } else {
+                Ok(CheckOutcome::downloaded(file, None, ctx.now, Value::Null))
+            };
+            files.push((f.file.clone(), result));
+        }
+        let listed = if n < 3 {
+            &["a.txt"][..]
+        } else {
+            &["a.txt", "b.txt"]
+        };
+        Ok(ProviderCheck {
+            state: Value::Null,
+            files,
+            listing: Some(Listing {
+                files: listed.iter().map(|f| (*f).to_owned()).collect(),
+                whole: true,
+            }),
+        })
+    }
+}
+
+/// A check that fails a file keeps its SQS messages, and one that also finds a file is followed by another
+/// check at once: that one is given them.
+#[tokio::test(flavor = "multi_thread")]
+async fn sqs_messages_kept_by_a_failure_reach_the_check_of_found_files() {
+    let body: Body = Arc::new(Mutex::new(("one.example\n".into(), "\"1\"".into())));
+    let (srv, q) = start_servers(body, None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("x.sqlite");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let mut m = modules();
+    Arc::make_mut(&mut m.downloads)
+        .register(Arc::new(FindsMore { seen: seen.clone() }))
+        .unwrap();
+    let mut cfg = base_sqs_cfg(json!([]), "0s", "1h");
+    cfg["config"] = json!({});
+    cfg["files"] = json!([{"match": "*.txt", "format": "plain"}]);
+    let cfg = write_json(dir.path(), "cfg.json", &cfg);
+    let args = [
+        "collect",
+        "--module",
+        "finds_more",
+        "--config",
+        s(&cfg),
+        "--db",
+        s(&db),
+    ];
+    let proc = spawn_collect(runner_with_time(&srv, m, &sqs_env(), ManualTime::new()), &args);
+    wait_until("the first check", || run_count(&db) == 1).await;
+    q.lock().unwrap().push("m1", "{}");
+    wait_until("the check of both files", || run_count(&db) == 4).await;
+    let out = proc.stop().await;
+    assert_eq!(*seen.lock().unwrap(), [false, false, true, true], "{out}");
+    assert_eq!(pending_msg_count(&db), 0);
+}
+
 /// End-to-end SQS payload delivery in `picket-provider-run`:
 /// 1. Initial check receives `ctx.sqs() == None` (full check).
 /// 2. Multi-message batch carries SQS transport `MessageAttributes` (String + Binary), FIFO
