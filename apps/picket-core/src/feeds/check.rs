@@ -2592,33 +2592,23 @@ struct ChangedFile {
     method: &'static str,
 }
 
-/// The change times a check records for a feed. A first check (no `last`: a new or retargeted
-/// feed) records a change only if the file's BLAKE3 differs from the feed's `seen_blake3`, and
-/// none without one (feed-scheduling.md §3), so a changed ETag on the same bytes or a new feed
-/// fakes no change.
-fn change_times_of(b: &FeedBefore, c: &ChangedFile, now: Timestamp) -> Vec<ChangeTime> {
-    if b.st.run_owed > 0 && b.st.seen_blake3.as_deref() == Some(c.file.blake3()) {
+/// The change times a check records for a feed. The bytes seen last, under a new ETag or without a time
+/// from the module, are no change. A first check (no `last`: a new or retargeted feed) records one only
+/// if the file's BLAKE3 differs from the feed's `seen_blake3`, and none without one.
+fn change_times_of(st: &FeedState, blake3: &str, times: &[ChangeTime], now: Timestamp) -> Vec<ChangeTime> {
+    let seen = st.seen_blake3.as_deref().map(|seen| seen == blake3);
+    if seen == Some(true) && st.run_owed > 0 {
         // The file of a run that wasn't stored, fetched again: its change is recorded already.
         return vec![];
     }
-    if b.st.last.is_some() {
-        let t = checked_times(&c.change_times, b.st.last_ok_at, now);
-        return if t.is_empty() {
-            vec![interval_since(b.st.last_ok_at, now)]
-        } else {
-            t
-        };
+    if st.last.is_none() && seen != Some(false) {
+        return vec![];
     }
-    match &b.st.seen_blake3 {
-        Some(seen) if seen != c.file.blake3() => {
-            let t = checked_times(&c.change_times, b.st.last_ok_at, now);
-            if t.is_empty() {
-                vec![interval_since(b.st.last_ok_at, now)]
-            } else {
-                t
-            }
-        }
-        _ => vec![],
+    let t = checked_times(times, st.last_ok_at, now);
+    if t.is_empty() && seen != Some(true) {
+        vec![interval_since(st.last_ok_at, now)]
+    } else {
+        t
     }
 }
 
@@ -2627,7 +2617,7 @@ async fn on_changed(fc: &FeedCtx<'_>, c: ChangedFile) -> Result<bool> {
     let feed = fc.feed().to_string();
     let now = fc.now;
     let identical = fc.before.newest_blob.as_deref() == Some(c.file.blake3());
-    let times = change_times_of(fc.before, &c, now);
+    let times = change_times_of(&fc.before.st, c.file.blake3(), &c.change_times, now);
     let new_last = LastRun {
         updated_at: c.updated_at,
         version: c.version.clone(),
@@ -3608,5 +3598,33 @@ mod tests {
         let probe = FileFormatProbe::failed("list.txt", &"x".repeat(1 << 20), false);
         let error = probe.error.unwrap();
         assert!(error.len() <= MAX_ERROR + '…'.len_utf8(), "{}", error.len());
+    }
+
+    /// A module may give each download as changed and leave the comparison to core: the bytes it
+    /// had aren't a change, or every check would teach the feed's schedule one.
+    #[test]
+    fn a_download_of_the_same_bytes_is_no_change() {
+        let at = |s: &str| s.parse::<Timestamp>().unwrap();
+        let (before, now) = (at("2026-12-01T00:00:00Z"), at("2026-12-02T00:00:00Z"));
+        let st = FeedState {
+            last: Some(LastRun {
+                updated_at: before,
+                version: "1".into(),
+                state: Value::Null,
+            }),
+            last_ok_at: Some(before),
+            seen_blake3: Some("a".into()),
+            ..Default::default()
+        };
+        assert_eq!(change_times_of(&st, "a", &[], now), []);
+        let interval = ChangeTime::Interval { lo: before, hi: now };
+        assert_eq!(change_times_of(&st, "b", &[], now), [interval]);
+        // A time that the module gives counts.
+        let exact = ChangeTime::Exact(at("2026-12-01T12:00:00Z"));
+        assert_eq!(change_times_of(&st, "a", &[exact], now), [exact]);
+        // A retargeted feed's first check: only other bytes are a change.
+        let first = FeedState { last: None, ..st };
+        assert_eq!(change_times_of(&first, "a", &[exact], now), []);
+        assert_eq!(change_times_of(&first, "b", &[], now), [interval]);
     }
 }
