@@ -778,7 +778,7 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
     def test_packages_workflow_installs_zig_and_zigbuild_for_guard_builds(self) -> None:
         steps = extract_workflow_run_steps(PACKAGES_WORKFLOW.read_text(encoding="utf-8"))
         zigbuild_jobs = [job for job, body in steps if "install-ci-tool.sh cargo-zigbuild" in body]
-        zig_jobs = [job for job, body in steps if "ZIG_VERSION" in body]
+        zig_jobs = [job for job, body in steps if "install-ci-tool.sh zig" in body]
         self.assertEqual((zigbuild_jobs, zig_jobs), (["edge-release"], ["edge-release"]))
 
     def _make_extension_archive(

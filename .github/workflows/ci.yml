@@ -481,6 +481,9 @@ jobs:
       - name: Downloads in the workflows have a time limit
         run: python3 -m unittest scripts/test_ci_downloads.py
 
+      - name: Pinned tools and the release's version
+        run: python3 -m unittest scripts/test_install_ci_tool.py scripts/test_set_release_version.py
+
       # Runs the selection script and its workflow callers against a cargo that records its
       # arguments: both architectures together cover the workspace once.
       - name: Rust test package selection
@@ -1036,34 +1039,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install zig (pinned, SHA-256 checked)
-        run: |
-          . scripts/ci-versions.env
-          dir="$HOME/.local/zig-$ZIG_VERSION"
-          if [ ! -x "$dir/zig" ]; then
-            tarball="zig-x86_64-linux-$ZIG_VERSION.tar.xz"
-            tmp="$(mktemp -d)"
-            # Zig's community mirrors first (ziglang.org itself is slow from here); the pinned
-            # SHA-256 checks whichever source answers.
-            for url in \
-              "https://pkg.alexrp.com/zig/$tarball" \
-              "https://pkg.hexops.org/zig/$tarball" \
-              "https://zig.linus.dev/zig/$tarball" \
-              "https://ziglang.org/download/$ZIG_VERSION/$tarball"; do
-              if curl --proto '=https' --proto-redir '=https' -sSfL --connect-timeout 20 --max-time 180 --speed-limit 50000 --speed-time 30 --retry 2 --retry-max-time 20 -o "$tmp/$tarball" "$url" \
-                && echo "$ZIG_SHA256  $tmp/$tarball" | sha256sum -c --quiet -; then
-                break
-              fi
-              rm -f "$tmp/$tarball"
-            done
-            if [ ! -f "$tmp/$tarball" ]; then
-              echo "no source gave a zig $ZIG_VERSION tarball matching ZIG_SHA256" >&2
-              exit 1
-            fi
-            mkdir -p "$dir"
-            tar -xJf "$tmp/$tarball" -C "$dir" --strip-components=1
-            rm -rf "$tmp"
-          fi
-          echo "$dir" >> "$GITHUB_PATH"
+        run: scripts/install-ci-tool.sh zig
 
       - name: Install cargo-zigbuild (pinned prebuilt)
         run: scripts/install-ci-tool.sh cargo-zigbuild
