@@ -1413,7 +1413,8 @@ wait_active() { # seconds, units...
 
 # A pre-release, whose name differs most between the programs, the files and Debian.
 next_version() { # X.Y.Z -> X.Y.(Z+1)-next.1
-	echo "$1" | awk -F. '{ printf "%d.%d.%d-next.1", $1, $2, $3 + 1 }'
+	current=$1
+	echo "$current" | awk -F. '{ printf "%d.%d.%d-next.1", $1, $2, $3 + 1 }'
 }
 
 # Sign the original binaries under a different version to exercise readiness rollback.

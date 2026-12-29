@@ -8,7 +8,8 @@
 
 # A build's version as Debian writes it, without the package's revision: `~` sorts below the release.
 debian_version() { # version
-	printf '%s' "$1" | sed 's/-/~/'
+	semver=$1
+	printf '%s' "$semver" | sed 's/-/~/'
 }
 
 # Core's package from the programs built before. cargo-deb on its own writes the `~` only where a pre-release
