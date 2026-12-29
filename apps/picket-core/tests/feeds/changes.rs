@@ -11,11 +11,13 @@ use common::feeds::{check_provider, config_seen, open_entry_keys, ui, wait_until
 use picket_download::{
     CheckError, CheckOutcome, Ctx, DownloadModule, FileCheck, Normalized, ProviderCheck, Req,
 };
-use picket_provider_sdk::testkit::{Reply, TestServer};
+use picket_provider_sdk::download::archive::{Format, Limits, extract_staged};
+use picket_provider_sdk::testkit::{Reply, TestServer, tar};
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
-/// `/list` names the files the source offers; `/files/<name>` is one of them.
+/// `/list` names the files the source offers; `/files/<name>` is one of them. With `archive` in its config,
+/// `/all.tar` holds them all.
 struct Folder;
 
 #[async_trait::async_trait]
@@ -32,6 +34,10 @@ impl DownloadModule for Folder {
     fn lists_files(&self) -> bool {
         true
     }
+    fn default_files(&self) -> Vec<(String, Value)> {
+        let feed = json!({"format": "plain", "format_options": {"domains_as": "exact"}});
+        vec![("*.txt".to_owned(), feed)]
+    }
     fn normalize_config(&self, cfg: &Value) -> Result<Normalized, String> {
         Ok(Normalized {
             config: cfg.clone(),
@@ -41,12 +47,24 @@ impl DownloadModule for Folder {
     async fn check(
         &self,
         ctx: &Ctx,
-        _: &Value,
+        cfg: &Value,
         _: Option<&Value>,
         feeds: &[FileCheck],
         _: &[String],
     ) -> Result<ProviderCheck, CheckError> {
         let get = |path: String| Req::get(format!("https://folder.example/{path}").parse().unwrap());
+        if cfg["archive"] == true {
+            let archive = ctx.stage(ctx.send(get("all.tar".into())).await?).await?;
+            let limits = Limits::default();
+            let asked = feeds.iter().map(|f| f.file.clone()).collect();
+            let members = extract_staged(ctx, archive, Format::Tar, &limits, asked).await?;
+            let (mut check, _) = ProviderCheck::of_changed(feeds, members.names);
+            check.files.extend(members.staged.into_iter().map(|(name, file)| {
+                let result = CheckOutcome::downloaded(file, None, ctx.now, Value::Null);
+                (name, Ok(result))
+            }));
+            return Ok(check);
+        }
         let list = ctx.send(get("list".into())).await?;
         if list.status != StatusCode::OK {
             return Err(picket_download::http::bad_status(&list));
@@ -93,6 +111,18 @@ impl Source {
         }
         if path == "/list" {
             return Reply::ok(self.files.keys().map(|f| format!("{f}\n")).collect::<String>());
+        }
+        if path == "/all.tar" {
+            let files: Vec<_> = self
+                .files
+                .iter()
+                .map(|(f, name)| (*f, format!("{name}\n")))
+                .collect();
+            let members: Vec<_> = files
+                .iter()
+                .map(|(f, text)| (f.as_bytes(), 0, text.as_bytes()))
+                .collect();
+            return Reply::ok(tar(&members));
         }
         let name = path.strip_prefix("/files/").and_then(|f| self.files.get(f));
         name.map_or_else(|| Reply::status(404), |name| Reply::ok(format!("{name}\n")))
@@ -166,6 +196,11 @@ async fn last_check(c: &Core, file: &str) -> (bool, Option<String>) {
 
 /// A core with a provider of `source`'s `*.txt` files, whose feeds have the settings `feed`.
 async fn start(source: &Arc<Mutex<Source>>, feed: Value) -> (TestServer, Core) {
+    start_with(source, json!({}), json!([{"match": "*.txt", "feed": feed}])).await
+}
+
+/// A core with a provider of `source` that has this `config` and these `files`.
+async fn start_with(source: &Arc<Mutex<Source>>, config: Value, files: Value) -> (TestServer, Core) {
     let s = source.clone();
     let srv = TestServer::start(&["folder.example"], move |seen| {
         s.lock().unwrap().answer(&seen.path)
@@ -181,8 +216,7 @@ async fn start(source: &Arc<Mutex<Source>>, feed: Value) -> (TestServer, Core) {
     let c = common::start_core_with(Some(json!({"web": {"tls": "off"}})), opts).await;
     let r = ui(&c, Method::POST, "/feed-providers")
         .json(&json!({
-            "id": "src", "name": "src", "module": "folder", "config": {},
-            "files": [{"match": "*.txt", "feed": feed}],
+            "id": "src", "name": "src", "module": "folder", "config": config, "files": files,
             "trigger": {"kind": "cron", "cron": "0 0 1 1 *"}
         }))
         .send()
@@ -300,4 +334,31 @@ async fn a_source_that_offers_only_new_records() {
     source.lock().unwrap().offer(&[], None);
     check(c).await;
     assert_eq!(entries(), 203);
+}
+
+/// A source that offers its changed files in one archive: new files start with the download that names them,
+/// also when the module's default patterns select them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_that_offers_an_archive_of_the_changed_files() {
+    let source = Arc::new(Mutex::new(Source::default()));
+    let offer = |files: &[(&'static str, &str)]| source.lock().unwrap().offer(files, None);
+    offer(&[("a.txt", "a1.example"), ("b.txt", "b1.example"), ("readme", "x")]);
+    let (srv, c) = start_with(&source, json!({"archive": true}), json!([])).await;
+    let c = &c;
+    let none_queued = || async {
+        let feeds = &c.state.feeds;
+        !feeds.is_checking("src") && picket_core::feeds::testkit::queued_check(feeds, "src").is_none()
+    };
+    gives(c, "a.txt", "a1.example").await;
+    gives(c, "b.txt", "b1.example").await;
+    wait_until("the end of the first check", none_queued).await;
+    assert_eq!((srv.seen().len(), feed(c, "readme")), (1, None));
+
+    offer(&[("b.txt", "b2.example"), ("c.txt", "c1.example")]);
+    check(c).await;
+    gives(c, "a.txt", "a1.example").await;
+    gives(c, "b.txt", "b2.example").await;
+    gives(c, "c.txt", "c1.example").await;
+    wait_until("the end of the second check", none_queued).await;
+    assert_eq!(srv.seen().len(), 2);
 }

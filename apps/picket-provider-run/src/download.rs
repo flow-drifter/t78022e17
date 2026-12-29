@@ -17,7 +17,7 @@ use picket_download::client::Http;
 use picket_download::{
     CheckError, CheckOutcome, Ctx, DownloadModule, FeedFormat, FileCheck, LastRun, ProviderCheck, dates,
 };
-use picket_provider_sdk::download::glob;
+use picket_provider_sdk::download::{NewFiles, glob};
 use picket_provider_sdk::secrets::redact_resolved;
 use serde_json::Value;
 use tokio::sync::{Notify, mpsc};
@@ -154,6 +154,12 @@ impl Provider {
             .chain(&self.patterns)
             .map(|(f, _)| f.clone())
             .collect();
+        // As core does: what an archive holds of the new files comes with their names.
+        let (module, stored, patterns) = (self.module.clone(), self.stored.clone(), self.patterns.clone());
+        let ctx = ctx.with_new_files(NewFiles {
+            wanted: Arc::new(move |file| selected(module.as_ref(), &stored, &patterns, file).is_some()),
+            most: usize::MAX,
+        });
         let mut result = self
             .module
             .check(&ctx, &self.prepared.config, state, &feeds, &select)
@@ -171,14 +177,21 @@ impl Provider {
         }
     }
 
-    /// The files of `check`'s listing that a pattern selects and `files` doesn't have yet: the
-    /// caller then checks all files again, as core checks the feeds a listing adds.
-    fn added(&self, check: &ProviderCheck, files: &[(String, FeedFormat)]) -> Files {
+    /// Adds to `files` those of `check`'s listing that a pattern selects now and that the check gave too. The
+    /// others are returned: for these the caller checks all files again, as core checks the feeds a listing
+    /// adds.
+    fn add(&self, check: &ProviderCheck, files: &mut Files) -> Files {
         let listed = check.listing.iter().flat_map(|l| &l.files);
-        listed
+        let given = |f: &str| {
+            let mut results = check.files.iter();
+            results.any(|(file, r)| file == f && matches!(r, Ok(CheckOutcome::Changed { .. })))
+        };
+        let (given, others): (Files, Files) = listed
             .filter(|f| !files.iter().any(|(known, _)| known == *f))
             .filter_map(|f| Some((f.clone(), self.selects(f)?)))
-            .collect()
+            .partition(|(f, _)| given(f));
+        files.extend(given);
+        others
     }
 
     /// The patterns, as the database keeps them to see an edit.
@@ -189,11 +202,7 @@ impl Provider {
 
     /// The format of `file` when a pattern selects it.
     fn selects(&self, file: &str) -> Option<FeedFormat> {
-        let first = self.patterns.iter().find(|(p, _)| glob::matches(p, file))?;
-        self.module
-            .check_file(&self.stored, file, false)
-            .is_ok()
-            .then_some(first.1)
+        selected(self.module.as_ref(), &self.stored, &self.patterns, file)
     }
 
     /// The result for `file` in `check`.
@@ -205,6 +214,17 @@ impl Provider {
             ))),
         }
     }
+}
+
+/// The format of `file` when one of `patterns` selects it.
+fn selected(
+    m: &dyn DownloadModule,
+    stored: &Value,
+    patterns: &[(String, FeedFormat)],
+    file: &str,
+) -> Option<FeedFormat> {
+    let first = patterns.iter().find(|(p, _)| glob::matches(p, file))?;
+    m.check_file(stored, file, false).is_ok().then_some(first.1)
 }
 
 fn ids(runner: &Runner) -> String {
@@ -351,7 +371,7 @@ pub async fn check(
                 return Err(anyhow!("{}", error_text(&e)));
             }
         };
-        let added = p.added(&check, &files);
+        let added = p.add(&check, &mut files);
         if added.is_empty() || checked.cooldown.is_some() {
             for (file, _) in &added {
                 say(out, format_args!("file {file}: found, not checked"))?;
@@ -905,7 +925,7 @@ async fn run_once(
         cooldown,
         listing_incomplete,
     } = p.check(ctx, &files, state, last).await;
-    let added = result.as_ref().map_or_else(|_| vec![], |c| p.added(c, &files));
+    let added = result.as_ref().map_or_else(|_| vec![], |c| p.add(c, &mut files));
     let again = !added.is_empty();
     let cancelled = cancel.is_cancelled();
     // If shutdown aborted the check before any file succeeded, skip recording a spurious

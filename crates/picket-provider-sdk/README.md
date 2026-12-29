@@ -74,8 +74,8 @@ Ok(check)
   into the feed in that time is missed, and nothing can tell: the checks were too far apart, the feed was
   disabled, a cron trigger waited for the list's `! Expires:`, or core stopped before it had stored it.
 - When the source offers one archive of the changed files, extract it first: the members' names are what it
-  offers, and their staged files the results (`archive::extract_staged` reads tar and gzip, not ZIP). A
-  member's content is taken only once it has a feed, so for a new one the host checks again at once.
+  offers, and their staged files the results (`archive::extract_staged` reads tar and gzip, not ZIP). Add one for each
+  staged file: those that `feeds` doesn't name are the new files the host takes.
   Make that request conditional only when each file's `last` has the version that the state noted for that
   archive: a file that a feed missed isn't sent again otherwise.
 - A new file gets a feed when the provider's `files` selects it. A removed one just stays as it was. A
