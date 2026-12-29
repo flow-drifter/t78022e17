@@ -269,7 +269,7 @@ fn run_without_marker_exits_78_naming_the_directory() {
 
 #[test]
 fn another_schema_version_exits_78() {
-    // storage.md §5: core never migrates. A core.db of another schema version, older or newer,
+    // A core.db that no upgrade starts from, too old or newer,
     // exits 78 naming both versions, and the file is left as it was.
     for v in [7, 999] {
         let (d, _, _, _) = init_dir();
@@ -283,12 +283,17 @@ fn another_schema_version_exits_78() {
         assert!(err.contains(&format!("schema version {v};")), "{err}");
         assert!(
             err.contains(&format!(
-                "reads version {} only",
+                "reads version {}.",
                 picket_core::db::schema::CORE.version
             )),
             "{err}"
         );
-        assert!(err.contains("never migrates"), "{err}");
+        let what = if v == 7 {
+            "older than this release can upgrade"
+        } else {
+            "newer release"
+        };
+        assert!(err.contains(what), "{err}");
         let c = rusqlite::Connection::open(d.path().join("core.db")).unwrap();
         let after: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(after, v);

@@ -265,7 +265,7 @@ export function Backup({ data }: Readonly<{ data: Data }>) {
           ))}
         </fieldset>
         <p>
-          Use a release with the same database version. On a fresh host,{" "}
+          Use the release that made the backup, or a later one that upgrades from it. On a fresh host,{" "}
           {container ? (
             <>
               build the image first, as <code>packaging/docker/Dockerfile</code> in Picket&apos;s source code describes. Then

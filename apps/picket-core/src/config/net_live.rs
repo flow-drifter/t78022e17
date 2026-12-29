@@ -336,13 +336,14 @@ pub fn stored_of_group(g: &UpstreamGroupDef) -> Value {
 /// its preset doesn't build.
 pub fn resolve_upstream_definition(u: &UpstreamDef) -> Result<UpstreamDef, String> {
     preset_layer(Kind::Upstream, u.preset.as_ref())?;
-    resolve_upstream(&managed_of_upstream(u), &stored_of_upstream(u)).map(|(d, _, _)| d)
+    super::unreadable::intent(resolve_upstream(&managed_of_upstream(u), &stored_of_upstream(u)))
+        .map(|(d, _, _)| d)
 }
 
 /// The group resolved from its intent; an error when its preset doesn't build.
 pub fn resolve_group_definition(g: &UpstreamGroupDef) -> Result<UpstreamGroupDef, String> {
     preset_layer(Kind::Group, g.preset.as_ref())?;
-    resolve_group(&managed_of_group(g), &stored_of_group(g)).map(|(d, _, _)| d)
+    super::unreadable::intent(resolve_group(&managed_of_group(g), &stored_of_group(g))).map(|(d, _, _)| d)
 }
 
 /// [`resolve_upstream_definition`] for a load: kept as it is when it can't be resolved.

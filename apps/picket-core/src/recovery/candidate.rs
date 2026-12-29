@@ -98,7 +98,7 @@ fn validate_in(
             })?;
         Ok(())
     };
-    let manifest = archive::unpack(archive_path, out, limits, room, &mut add)?;
+    let manifest = archive::unpack(archive_path, out, limits, &mut *room, &mut add)?;
     index
         .execute_batch("COMMIT; CREATE INDEX files_by_name ON files(kind, name, dir);")
         .context("index the candidate")?;
@@ -128,7 +128,7 @@ fn validate_in(
 
     // 3. core.db.
     let db = data.join("core.db");
-    let c = Connection::open_with_flags(
+    let mut c = Connection::open_with_flags(
         &db,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
@@ -139,7 +139,7 @@ fn validate_in(
         .context("open the backup's core.db defensively")?;
     // The schema first: the integrity check evaluates its CHECK and index expressions, which must
     // be this release's and not the uploader's.
-    same_schema(&c).map_err(|e| match e {
+    let earlier = same_schema(&c).map_err(|e| match e {
         Refusal::Other(e) => invalid(format!(
             "the backup's core.db is damaged: {}",
             super::summarize_error(&e)
@@ -160,18 +160,52 @@ fn validate_in(
             check.join("; ")
         )));
     }
+    if earlier {
+        // As `upgrade::begin` counts.
+        room(
+            std::fs::metadata(&db)
+                .context("read the backup's core.db")?
+                .len()
+                .saturating_mul(3),
+        )?;
+        crate::db::upgrade::apply(&mut c, &crate::db::schema::CORE).map_err(|e| {
+            use rusqlite::ErrorCode::{CannotOpen, DiskFull, SystemIoFailure};
+            // A full or failing disk says nothing about the backup.
+            let disk = e
+                .chain()
+                .filter_map(|c| c.downcast_ref::<rusqlite::Error>())
+                .filter_map(rusqlite::Error::sqlite_error_code)
+                .any(|c| matches!(c, DiskFull | SystemIoFailure | CannotOpen));
+            if disk {
+                return Refusal::Other(e.context("cannot upgrade the backup's core.db"));
+            }
+            invalid(format!(
+                "the backup's core.db can't be upgraded: {}",
+                super::summarize_error(&e)
+            ))
+        })?;
+    }
     index_rows(&c, index_path, limits.entries)?;
 
     // 4. The instance and its keys.
     check_instance_and_keys(&data, &c, &manifest)?;
 
     // 5. The configuration.
-    let model = crate::config::store::load_selected(&c, None, modules).map_err(|e| {
+    let (model, unreadable) =
+        crate::config::unreadable::collect(|| crate::config::store::load_selected(&c, None, modules));
+    let model = model.map_err(|e| {
         invalid(format!(
             "the backup's configuration doesn't load: {}",
             super::summarize_error(&e)
         ))
     })?;
+    let other = manifest.core_version != picket_api::release_version();
+    if (earlier || other) && !unreadable.is_empty() {
+        return Err(invalid(format!(
+            "this release can't read settings of the backup's: {}",
+            unreadable.join(", ")
+        )));
+    }
     let problems: Vec<String> = crate::config::validate::model_issues(&model, crate::clock::host_now())
         .into_iter()
         .filter(|i| {
@@ -211,36 +245,23 @@ fn validate_in(
     Ok(manifest)
 }
 
-/// The database's tables, indexes, triggers and views are exactly this release's.
-fn same_schema(c: &Connection) -> Result<(), Refusal> {
-    let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    if v != i64::from(crate::db::schema::CORE.version) {
+/// The database's tables, indexes, triggers and views are exactly those of the release that wrote it: this
+/// one, or an earlier one that upgrades start from (`true`). A crafted file can hold objects with
+/// expressions of its own, also under a name of SQLite's.
+fn same_schema(c: &Connection) -> Result<bool, Refusal> {
+    let core = &crate::db::schema::CORE;
+    let v = crate::db::schema::user_version(c)?;
+    let earlier = core.earlier(v);
+    if earlier.is_none() && v != core.version {
         return Err(invalid(format!(
-            "the backup's core.db has schema version {v}; this picket-core restores version {} only",
-            crate::db::schema::CORE.version
+            "the backup's core.db has schema version {v}, which this picket-core can't upgrade to its {}",
+            core.version
         )));
     }
-    let mut want = Connection::open_in_memory().context("an in-memory database")?;
-    crate::db::schema::create(&mut want, &crate::db::schema::CORE)?;
-    // Every row, SQLite's own included: a crafted file can hold an object named `sqlite_…` with
-    // expressions of its own. Core's own are those creating this release's tables makes
-    // (autoindexes, `sqlite_sequence`), plus the statistics tables once retention has run
-    // ANALYZE, exactly as this SQLite creates them.
-    type Object = (String, String, String, Option<String>);
-    let objects = |c: &Connection| -> rusqlite::Result<Vec<Object>> {
-        let mut st = c.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")?;
-        st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect()
-    };
-    let got = objects(c)?;
-    if got == objects(&want)? {
-        return Ok(());
+    if !crate::db::upgrade::matches(c, earlier.as_ref().unwrap_or(core))? {
+        return Err(invalid("the backup's core.db doesn't have its release's schema"));
     }
-    want.execute_batch("ANALYZE")?;
-    if got != objects(&want)? {
-        return Err(invalid("the backup's core.db doesn't have this release's schema"));
-    }
-    Ok(())
+    Ok(earlier.is_some())
 }
 
 /// Every file `core.db` names was unpacked with the size and hash its row records, and nothing

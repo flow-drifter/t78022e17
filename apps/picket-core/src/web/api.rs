@@ -1397,7 +1397,7 @@ fn backup_file_schema(c: &mut super::openapi::Components) -> serde_json::Value {
         serde_json::json!({
             "type": "string",
             "format": "binary",
-            "description": "An instance backup: a tar archive compressed as one zstd frame (decision record 0240). Its first entry is manifest.json; core restores a backup made by a release with the same core.db schema version."
+            "description": "An instance backup: a tar archive compressed as one zstd frame (decision record 0240). Its first entry is manifest.json; core restores a backup of its own release, and of the earlier ones it upgrades from."
         })
     })
 }
