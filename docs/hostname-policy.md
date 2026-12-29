@@ -264,8 +264,7 @@ case variation in both spellings of a name, including `Bücher.com` and `XN--BCH
 The strict option also checks ASCII labels. For example, `ab--cd.example.com` has a reserved
 double hyphen in positions three and four. Feeds containing those names can use the default
 mode. DNS owner fields accept leading-underscore service labels such as `_sip._tcp`. Queries use
-wire labels. Re-import development feeds created with an earlier pre-release to apply
-the new parser.
+wire labels.
 
 The edge answers IN queries for `.invalid` and `.onion` with NXDOMAIN. For `.localhost` it
 returns 127.0.0.1 for A, ::1 for AAAA, and NODATA for other types. These defaults cover the

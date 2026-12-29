@@ -1,5 +1,8 @@
 # 0002 — Product terminology
 
+> Written before the first release. Where this says that there are no installs, that nothing is migrated or
+> that an upgrade starts with a fresh data directory, that no longer holds: see [0250](0250-production-upgrades.md).
+
 Status: applied. The UI rework (#123) and the configuration, API and edge protocol
 renames in §6 are applied (#246). UI labels and explanations live in
 `ui/src/lib/terms.ts`.

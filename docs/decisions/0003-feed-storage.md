@@ -1,5 +1,8 @@
 # 0003: Feed entries and compiled key sets live in segment files; SQLite is the control store
 
+> Written before the first release. Where this says that there are no installs, that nothing is migrated or
+> that an upgrade starts with a fresh data directory, that no longer holds: see [0250](0250-production-upgrades.md).
+
 Status: accepted, and built. Proposed by the comparison of #149; an independent review of the
 method and the results agreed with the choice and asked for the changes this text carries: the
 limits of the evidence stated, the target design completed, and the build split into steps.

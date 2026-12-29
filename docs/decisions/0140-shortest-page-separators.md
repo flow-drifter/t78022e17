@@ -1,5 +1,8 @@
 # 0140: Shortest separators in cold and verdict page directories
 
+> Written before the first release. Where this says that there are no installs, that nothing is migrated or
+> that an upgrade starts with a fresh data directory, that no longer holds: see [0250](0250-production-upgrades.md).
+
 Issue: #241; #153 §5.1 and §6.5, after the format-2 verdict-name rework (#234).
 
 ## Decision

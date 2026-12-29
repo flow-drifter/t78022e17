@@ -3,14 +3,43 @@
 Rules for anyone (human or AI agent) changing this repository. They exist because several
 pull requests grew from a few small fixes into 10–28k-line rewrites that introduced new bugs.
 
-## Picket is pre-release
+## Releases must keep working
 
-There are no users and no deployed databases.
+Picket has releases, from 1.0.2 on. They run on real gateways in semi-production; there are no public
+users. Every release from `upgrade_floor` on (`packaging/upgrade.json`) must update directly to
+`main` and keep its data, its settings and its filtering. An empty data directory is never the answer
+to a change. `docs/decisions/0250-production-upgrades.md` has the whole way.
 
-- Do not write upgrade, migration-repair, legacy-row or "older edge/helper/server"
-  compatibility code. Change the schema, bump its version, and expect a fresh database.
-- Do not keep fallbacks for old API shapes or old test mocks. Core, edge, helper and UI ship
-  together; change both sides in the same pull request.
+- **A changed schema** of `core.db` or `metrics.db` gets a new version and an upgrade step from the
+  last released one (`apps/picket-core/src/db/upgrade.rs`). So does a stored value that changes its
+  form: a renamed enum value, or a field of a JSON column. A form that no release tag has needs
+  none: change it in place.
+- **Other files, and messages between Core and an edge:** add fields with a default. For a renamed
+  or removed field or enum value, keep a reader for the old form. **What Core sends must also be
+  readable by every supported edge**, and an old edge can't gain a reader. One value it doesn't
+  know, and it refuses the whole config. Send a new enum value, a renamed field or a new bundle
+  format only to an edge whose release reads it, or once `upgrade_floor` is such a release. Until
+  then, keep sending the old form.
+- **Core and its edges don't update at the same moment.** Core goes first and brings the edge's
+  release with it, so it must work with an edge of every supported release. A newer edge meets an
+  older Core after Core went back or the edge was installed by hand. It must still connect and keep
+  filtering, and it goes back only when an operator asks
+  (`docs/decisions/0030-release-mismatch-and-staging-failures.md`). New features needn't work there.
+  The edge and its helper are one release, and so are Core and the UI: change both sides in the same
+  pull request, without fallbacks for old API shapes or old test mocks.
+- **Three programs can be older than what they work with.** The updater that is already on the
+  gateway installs the new release: what they exchange (the signed manifest, the set of files, the
+  `units` output, the handoff over its socket, `.update-ready.json`) changes only as
+  `docs/edge-release.md` says under "Changing the format". The browser extension, which people
+  update by hand, calls the edge's temporary-allow API. The guard on an access point reports to an
+  edge that brings it up to date only afterwards. Treat what they exchange like the messages of an
+  edge.
+- **The tests start from what each supported release left behind** (`fixtures/releases/README.md`):
+  `earlier_releases.rs` for Core, `tests/update/offline.rs` for the edge. When one fails, fix the
+  change, not the data. `packages.yml` updates the real packages every night (stage E3).
+- **Only what a supported release needs.** Mark code that serves only old releases with
+  `// until-floor: X.Y.Z`, the first floor that no longer needs it, and remove it once the floor is
+  there. Write nothing for releases below the floor or for development builds.
 
 ## Sources of truth
 
@@ -72,7 +101,7 @@ finding yourself; don't wait for a human. Verify it against the code first, then
   - outside the issue's scope, or already present on `main`: file a new issue if it is a real
     bug, and link it in the reply;
   - theoretical, with no concrete way to reach it;
-  - about upgrades, legacy data or older versions (see "Picket is pre-release");
+  - about releases below the floor or data of development builds (see "Releases must keep working");
   - style or wording only, or a complexity warning in tests.
 - **Converge.** From the third review round on, fix only findings that would make the change
   wrong: incorrect results, data loss, or a security hole in the code being changed. Decline

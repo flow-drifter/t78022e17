@@ -350,15 +350,16 @@ Connect the edge to that controller and assign its network a profile, as on a ga
 ([Connecting UniFi Network](docs/unifi-controller.md)). Set `PICKET_CLOCK_SYNCED=1` where the host
 can't say that its clock is synchronised. `tools/workload` and `scripts/check-packages.sh` use it.
 
-## Existing installs
+## Releases and upgrades
 
-There are no existing installs yet, so renaming a config or schema field (in `edge.json`, other
-stored config or state, or the `picket-api` types) doesn't need a migration or compatibility
-handling for previously stored data. `core.db` and `metrics.db` each have one baseline schema
-(`apps/picket-core/src/db/schema.rs`): a schema change edits it and bumps its version, and core
-refuses a file of another version (exit 78). The [production upgrade decision](docs/decisions/0250-production-upgrades.md)
-covers the configured floor, same-schema release changes, recovery and the v1 cutover.
-The development release entry is disposable.
+Supported releases are those in [`packaging/upgrade.json`](packaging/upgrade.json) from `upgrade_floor` on. Each
+updates directly to the next ones and keeps its data. The first is 1.0.2: data of releases below it is refused, and data
+of development builds isn't supported. Core upgrades `core.db` and `metrics.db` at the first start of a new release,
+after a snapshot that it goes back to if the start fails. It refuses a file of any other schema version (exit 78). A change to a schema, a stored value, a file
+or a message needs an upgrade step or a reader for the old form ([`AGENTS.md`](AGENTS.md)).
+
+[Decision 0250](docs/decisions/0250-production-upgrades.md) covers the floor, upgrades and recovery, and how a
+release is made.
 
 ## CI
 

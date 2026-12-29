@@ -185,15 +185,14 @@ edge, which ends the trial. A running trial can still serve its verified offline
 but cannot change that policy until confirmed. Success retains the previous
 version in place for a later verified downgrade, and deletes every other folder in
 `bin` that is named as a version, a copy such as `1.0.2-old` too. Both releases must support
-offline trials. Downgrading to a development build from before this protocol
-is unsupported.
+offline trials.
 
 See [decision 0030](decisions/0030-release-mismatch-and-staging-failures.md)
 for failure handling and request retirement.
 
-## After v1
+## Changing the format
 
 The installed updater must understand the target's manifest. To change the format or
 add a required file, first ship a reader that understands the change while still publishing
 the existing format. Switch the writer once every updater at or above the configured
-floor can install the new set. Test direct upgrades from those published releases (#681).
+floor can install the new set. `packages.yml` tests direct upgrades from those releases (stage E3).

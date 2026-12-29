@@ -1289,8 +1289,8 @@ impl AppliedListing {
     }
 
     /// True when this run left entries from another format or other effective format options.
-    /// Pre-release: rows without `params_json` predate only `strict_hostnames`, so `None` is
-    /// treated as matching the current format.
+    /// Rows without `params_json` predate only `strict_hostnames`, so `None` is treated as matching the
+    /// current format.
     pub(super) fn retains_other_format_settings(&self, want: &IngestParams) -> bool {
         self.total.total() > 0
             && self

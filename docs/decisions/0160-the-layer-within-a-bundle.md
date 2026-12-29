@@ -1,5 +1,8 @@
 # 0160: The layer within a bundle (#153 step 5)
 
+> Written before the first release. Where this says that there are no installs, that nothing is migrated or
+> that an upgrade starts with a fresh data directory, that no longer holds: see [0250](0250-production-upgrades.md).
+
 Issue: #153 (plan revision 7.5, §3.1, §3.2, §3.8, §3.10, §3.11, §5.2, §5.4, §6.6–§6.8, §8.2
 step 5). Follows 0150.
 

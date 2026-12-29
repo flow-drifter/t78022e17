@@ -1,5 +1,8 @@
 # 0220. Shared DNS configuration and live defaults
 
+> Written before the first release. Where this says that there are no installs, that nothing is migrated or
+> that an upgrade starts with a fresh data directory, that no longer holds: see [0250](0250-production-upgrades.md).
+
 > [Decision 0260](0260-network-assignments.md) supersedes the related parts of this record.
 > Network Lists, the profiles' `admitted_sources`, the client list and the edges' `platform` have been
 > retired: every edge runs on a UniFi gateway and takes its profiles from its controller's assignments.

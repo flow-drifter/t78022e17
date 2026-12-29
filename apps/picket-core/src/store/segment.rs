@@ -2871,8 +2871,8 @@ pub(crate) mod tests {
 
     /// A segment file as this format version writes it. A build that no longer reads these
     /// bytes to these records reads no existing store: that is a new format, which takes a new
-    /// schema version (there are no migrations), never a change to this constant. What the file
-    /// holds depends on `picket-rules` for the reversed spelling of a name in the templates, the
+    /// schema version and a way from the stores of supported releases, never a change to this constant.
+    /// What the file holds depends on `picket-rules` for the reversed spelling of a name in the templates, the
     /// section of a rule, and the address a key parses to.
     const GOLDEN: &str = "\
         504b5345473030317d0000000181013dcc310ac2301487f1ffcb53104cacd073a4a7d0c1c1dd4988e903a5a64a2c92a1 \

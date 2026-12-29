@@ -1,5 +1,8 @@
 # 0008: One baseline schema per database, refused instead of migrated
 
+> Written before the first release. Where this says that there are no installs, that nothing is migrated or
+> that an upgrade starts with a fresh data directory, that no longer holds: see [0250](0250-production-upgrades.md).
+
 Issue: none (rework scope: "collapse the DB migrations into one baseline schema").
 
 ## Context

@@ -1,4 +1,4 @@
-# 0250 Production upgrades and the first release baseline
+# 0250 Releases, and upgrades between them
 
 Issue #686. [Instance recovery](0240-instance-backup-and-restart-recovery.md) provides the
 journal and rollback steps. [Edge updates](../edge-release.md) remain local to core and its edges.
@@ -28,7 +28,7 @@ release tags hold plain versions only.
   tried, as below.
 - Debian has `~` for the first `-` (`1.0.2~build.3-1`), so that apt puts such a build before the release too.
 
-From the first production release, each published release from the floor through the
+The first release is 1.0.2. From it on, each published release from the floor through the
 candidate must have a direct upgrade path. Intervening releases can be skipped. Core
 checks the last confirmed release in `.picket-core-instance` before cleaning the data
 directory or opening its databases. The SQLite schema numbers still govern which data
@@ -158,15 +158,11 @@ the version into the store by a rename and never replaces one.
 the new floor or a later release. It opens a pull request too, which removes their recorded data and lists
 the code marked `until-floor:` that nothing needs any more. The next release has the new floor.
 
-## Cutting v1
+## The first release
 
-Development builds are disposable. At the cutover set both the first list entry and the
-floor to the actual v1 release and remove the development entry. Update the pre-release
-sections of AGENTS.md, the README and decision 0008 at that point. Do not import any
-pre-release data. For the first production schema change, preserve the exact schema of a
-fresh database, opaque IDs and sequences, then verify backup and restore after upgrading
-(`fixtures/releases/README.md`).
+1.0.2 is the first entry of `releases` and the first floor. 1.0.0 and 1.0.1 were a trial of the release
+workflow, with their tags removed again. Data of the trial is refused, and data of development builds isn't
+supported: such an instance starts with an empty data directory. Nothing after 1.0.2 may ask for that.
 
-Use a fresh production store at v1. Package CI uses disposable signing keys and synthetic
-versions. Its artifacts expire and cannot serve as this baseline. Starting with the next
-release, #681 covers exercising the published artifacts across the supported sequence.
+The packages that `packages.yml` builds are signed with a key that is thrown away, and expire. They are no
+releases.

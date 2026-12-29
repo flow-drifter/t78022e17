@@ -1,5 +1,8 @@
 # 0150: The activation budget planner (#153 step 4a)
 
+> Written before the first release. Where this says that there are no installs, that nothing is migrated or
+> that an upgrade starts with a fresh data directory, that no longer holds: see [0250](0250-production-upgrades.md).
+
 Issue: #153 (plan revision 7, §5.1–§5.5, §6.1, §8.2 step 4a). Follows 0033 and 0140.
 
 ## Context

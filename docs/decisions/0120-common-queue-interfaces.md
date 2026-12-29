@@ -1,5 +1,8 @@
 # 0120. Common queue interfaces in core
 
+> Written before the first release. Where this says that there are no installs, that nothing is migrated or
+> that an upgrade starts with a fresh data directory, that no longer holds: see [0250](0250-production-upgrades.md).
+
 Accepted for issue #121. Plan and owner review.
 
 ## Upgrading and rolling back

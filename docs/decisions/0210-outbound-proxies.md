@@ -1,5 +1,8 @@
 # Reusable outbound proxies
 
+> Written before the first release. Where this says that there are no installs, that nothing is migrated or
+> that an upgrade starts with a fresh data directory, that no longer holds: see [0250](0250-production-upgrades.md).
+
 A feed provider selects a named proxy or connects directly using core’s configured resolver. A proxy stores its protocol, a numeric IP address and TCP port, and optional credentials. Existing proxy definitions default to SOCKS5. The username may be plain text or a global secret reference. Plain text is visible in configuration and exports. The password always references a global secret.
 
 | Proxy protocol | Connection to proxy | Destination |
