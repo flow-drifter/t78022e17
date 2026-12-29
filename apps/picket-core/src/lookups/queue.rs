@@ -16,7 +16,7 @@
 //!   one row short of a cap adds one row, not a batch's worth. New re-checks are taken only while
 //!   less than half of both caps is used, so that they leave room for first lookups. The room comes
 //!   from approximate depths: counted from the table at start, every 30 s and after every reload of the
-//!   configuration (a provider's deletion empties rows without moving them), and
+//!   configuration (a provider's deletion or the removal of a query type empties rows without moving them), and
 //!   moved by each commit that adds or removes a row, right after it commits. A count that such a
 //!   commit overtook is not applied (`QueueState::depths`), so the depths never miss a row a
 //!   commit added; it is read again at once, a few times, so a busy queue still gets counted.
@@ -49,6 +49,12 @@
 //!   row stays due and goes out again once the clock is synchronised; the client's own pause and
 //!   breaker, on the monotonic clock, still hold the provider back. A result that comes back on
 //!   an unsynchronised clock is discarded like one of another generation.
+//! - **Query types:** only a query of a type in the provider's `scope.qtypes` queues a lookup, by the
+//!   configuration in the writer's transaction. A row doesn't say which types asked, so a save that takes a
+//!   type out of the scope drops all of the provider's rows ([`drop_provider_in`]), also those of names that
+//!   were asked for with a type that stays: such a name is queued again with its next query. A claimed row
+//!   that is gone right before its call makes none; a call that runs then ends as ever, and doesn't bring its
+//!   row back. Any other save leaves the queue alone.
 //! - **Failures:** an error retries with exponential backoff (30 s → 1 h, ±20 % jitter) up to
 //!   `after_answer_max_attempts`, then the due work is dropped and counted. Only a call that is made and
 //!   fails uses an attempt: while the breaker is open or the provider is paused after a rejection,
@@ -422,6 +428,12 @@ fn write_row_route(
             waiting_route
         ],
     )?;
+    Ok(())
+}
+
+/// Drops all of `provider`'s queued work. The depths follow with the configuration's reload (module docs).
+pub(crate) fn drop_provider_in(tx: &Transaction<'_>, provider: &str) -> rusqlite::Result<()> {
+    tx.execute("DELETE FROM lookup_queue WHERE provider_id = ?1", [provider])?;
     Ok(())
 }
 
@@ -1546,13 +1558,10 @@ async fn process_group(
     }
     // A client still on an older generation than the provider's row (a flush or save whose
     // reload is pending) would make a call whose result is never used: wait for the reload.
-    let row_gen = retry_commit(state, slot, || {
-        let pid = provider.to_string();
-        state
-            .db
-            .read(move |c| Ok::<_, anyhow::Error>(store::current_generation(c, &pid)?))
-    })
-    .await;
+    let row_gen = leave_out_dropped(&group, &mut ready, &mut error).await;
+    if ready.is_empty() {
+        return error.map_or(Ok(()), Err);
+    }
     let moved = row_gen.as_ref().is_ok_and(|generation| {
         generation.as_deref() != Some(p.cache_generation.as_str())
             || group.client.generation().as_ref() != p.cache_generation.as_str()
@@ -1603,6 +1612,50 @@ async fn process_group(
         }
     }
     error.map_or(Ok(()), Err)
+}
+
+/// Takes the rows out of `ready` that were dropped since their claim ([`drop_provider_in`]), which aren't called
+/// for, and gives back what they reserved. Returns the generation of the provider's row, read with them.
+async fn leave_out_dropped(
+    group: &Group<'_>,
+    ready: &mut Vec<Prepared>,
+    error: &mut Option<anyhow::Error>,
+) -> anyhow::Result<Option<String>> {
+    let (state, provider, slot) = (group.state, group.provider, group.slot);
+    let names: Vec<String> = ready.iter().map(|r| r.name.clone()).collect();
+    let row_gen = retry_commit(state, slot, || {
+        let (pid, names) = (provider.to_string(), names.clone());
+        state.db.read(move |c| {
+            let mut queued =
+                c.prepare_cached("SELECT 1 FROM lookup_queue WHERE provider_id = ?1 AND name = ?2")?;
+            let mut left = std::collections::HashSet::new();
+            for name in names {
+                if queued.exists([&pid, &name])? {
+                    left.insert(name);
+                }
+            }
+            Ok::<_, anyhow::Error>((store::current_generation(c, &pid)?, left))
+        })
+    })
+    .await;
+    let mut dropped = Vec::new();
+    if let Ok((_, left)) = &row_gen {
+        dropped = ready.extract_if(.., |row| !left.contains(&row.name)).collect();
+    }
+    for row in dropped {
+        let refund = Outcome {
+            release_recheck: row.reserved,
+            ..Outcome::default()
+        };
+        if let Err(e) = retry_commit(state, slot, || {
+            finish(state, provider, &row.name, &row.snapshot, refund.clone())
+        })
+        .await
+        {
+            error.get_or_insert(e);
+        }
+    }
+    row_gen.map(|(generation, _)| generation)
 }
 
 async fn prepare(

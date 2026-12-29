@@ -208,6 +208,8 @@ struct Admission {
     trace_query: Option<usize>,
     provider: String,
     name: String,
+    /// The type of the query it is for.
+    qtype: String,
     kind: AdmitKind,
     profile: Option<String>,
     asker: Option<String>,
@@ -382,6 +384,7 @@ fn prepare(
             if l.retry
                 && let Some(p) = model.lookup_providers.get(&l.provider)
                 && p.settings.retries
+                && super::scope::calls_for(p, &q.qtype)
             {
                 let wait = std::time::Duration::from_millis(u64::from(p.settings.after_answer_timeout_ms))
                     + super::queue::RETRY_GRACE;
@@ -389,6 +392,7 @@ fn prepare(
                     trace_query: None,
                     provider: l.provider.clone(),
                     name: super::asked_name(&q.qname, l).into_owned(),
+                    qtype: q.qtype.clone(),
                     kind: AdmitKind::Need {
                         kind: NeedKind::Retry,
                         due_at: base
@@ -426,6 +430,7 @@ fn prepare(
                         .then_some(idx),
                     provider: att.provider.clone(),
                     name: q.qname.clone(),
+                    qtype: q.qtype.clone(),
                     kind: AdmitKind::Need {
                         kind: NeedKind::AfterAnswer,
                         due_at: base,
@@ -442,6 +447,7 @@ fn prepare(
                     trace_query: None,
                     provider: att.provider.clone(),
                     name: q.qname.clone(),
+                    qtype: q.qtype.clone(),
                     kind: AdmitKind::Recheck {
                         answered_at: q.ts,
                         deadlines,
@@ -723,8 +729,9 @@ async fn apply_batch(
                         g
                     }
                 };
-                // A detach or deletion can commit after the batch reads the model.
-                let attached = store::attached(&tx, a.profile.as_deref(), &a.provider)?;
+                // A detach, a deletion or the removal of the type can commit after the batch reads the model.
+                let attached = store::attached(&tx, a.profile.as_deref(), &a.provider)?
+                    && store::calls_for(&tx, &a.provider, &a.qtype)?;
                 let Some(generation) = generation.filter(|_| attached) else {
                     #[cfg(feature = "testkit")]
                     if receipts.is_some() {

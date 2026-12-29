@@ -829,6 +829,132 @@ async fn scope_follows_a_bundle_edit_that_leaves_the_runs_alone() {
     );
 }
 
+/// A failed lookup of the edge is tried again only for a query type that the provider is asked about by now, also
+/// when that changed after the lookups' runtime last read the configuration.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lookup_is_queued_only_for_the_types_in_scope() {
+    let (module, log) = recording();
+    let s = Setup::new(
+        http_json(json!({"scope": {"qtypes": ["A"]}})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        module,
+    )
+    .await;
+    let g = s.generation("q9");
+    let ask = |name: &str, qtype: &str, retry: bool| {
+        let mut r = s.query(name);
+        r["qtype"] = json!(qtype);
+        if retry {
+            r["lookups"] = json!([{"provider": "q9", "verdict": "timeout", "cached": false, "gen": g, "ms": 150,
+                "timed_out": true, "retry": true}]);
+        }
+        r
+    };
+    let called = || {
+        let calls = log.lock().unwrap();
+        calls.iter().map(|(_, n)| n.clone()).collect::<Vec<_>>()
+    };
+    s.post(vec![
+        ask("retry.text.example", "TXT", true),
+        ask("text.example", "TXT", false),
+        ask("address.example", "A", false),
+    ])
+    .await;
+    wait_for("the lookup", 20, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+    })
+    .await;
+    assert_eq!(called(), ["address.example"]);
+    // The type goes behind the runtime's back, as just before it reads a saved change.
+    s.c.state
+        .db
+        .write(|db| {
+            let sql = "UPDATE lookup_providers SET scope_json = json_set(scope_json, '$.qtypes', json('[]'))";
+            Ok::<_, anyhow::Error>(db.execute(sql, [])?)
+        })
+        .await
+        .unwrap();
+    s.post(vec![
+        ask("two.example", "A", false),
+        ask("retry.two.example", "A", true),
+    ])
+    .await;
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
+    assert_eq!(called(), ["address.example"]);
+}
+
+/// A lookup that is claimed but waits for its turn while it is dropped makes no call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dropped_lookup_that_waits_for_its_turn_makes_no_call() {
+    let s = Setup::new(
+        http_json(json!({"scope": {"qtypes": ["A", "TXT"]}, "limits": {"max_inflight": 1}})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        by_name(),
+    )
+    .await;
+    // Another job has the provider's turn.
+    let light = &s.c.state.scheduler.light;
+    let (done, wait) = tokio::sync::oneshot::channel::<()>();
+    let lane = picket_core::lookups::lane_key("q9");
+    let other = light.spawn(Some(&lane), wait).unwrap();
+    s.post(vec![s.query("one.example"), s.query("two.example")]).await;
+    wait_for("both lookups to wait for their turn", 20, || async {
+        light.depth() == 3
+    })
+    .await;
+    s.update_q9(|p| p.settings.scope.qtypes.retain(|t| t != "TXT"))
+        .await;
+    done.send(()).unwrap();
+    other.await.unwrap().unwrap();
+    for name in ["one.example", "two.example"] {
+        s.c.state.lookups.wait_released("q9", name).await;
+    }
+    assert_eq!(s.module.calls(), 0);
+}
+
+/// A call that runs while its queued lookup is dropped ends as ever, and doesn't bring it back: neither its
+/// answer nor its failure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_running_call_doesnt_bring_back_a_dropped_lookup() {
+    let release = Arc::new(tokio::sync::Semaphore::new(0));
+    let gate = release.clone();
+    let module = ScriptedModule::new("http_json", move |_cfg, name, _n| {
+        let (gate, fails) = (gate.clone(), name.starts_with("fails"));
+        Box::pin(async move {
+            gate.acquire().await.unwrap().forget();
+            if fails {
+                return Err(LookupError::Failed(anyhow::anyhow!("down")));
+            }
+            Ok(Answer {
+                verdict: Verdict::Clean,
+                detail: None,
+            })
+        })
+    });
+    let s = Setup::new(
+        http_json(json!({"scope": {"qtypes": ["A", "TXT"]}})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "after_answer"}]}),
+        module.clone(),
+    )
+    .await;
+    s.post(vec![s.query("fails.example"), s.query("answers.example")])
+        .await;
+    wait_for("both calls to run", 20, || async { module.calls() == 2 }).await;
+    s.update_q9(|p| p.settings.scope.qtypes.retain(|t| t != "TXT"))
+        .await;
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
+    release.add_permits(2);
+    for name in ["fails.example", "answers.example"] {
+        s.c.state.lookups.wait_released("q9", name).await;
+    }
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 0);
+    assert_eq!(
+        q::<String>(&s.c, "SELECT group_concat(name) FROM lookup_verdicts").await,
+        "answers.example"
+    );
+    assert_eq!(module.calls(), 2);
+}
+
 /// Core doesn't know which client or query type a name's lookup is for. Where a rule or an exception of a scope
 /// bundle depends on that for the name, it makes no call. Other names are looked up as ever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -847,7 +973,8 @@ async fn a_name_that_a_scope_holds_for_some_queries_only_isnt_looked_up() {
         "cf",
         "||plain.example^\n||typed.example^$dnstype=AAAA\n||kid.example^$client=192.0.2.7\n\
          ||lifted.example^\n@@||lifted.example^$client=192.0.2.7\n\
-         ||sure.example^\n||sure.example^$dnstype=AAAA\n||pat*.example^$dnstype=AAAA\n",
+         ||sure.example^\n||sure.example^$dnstype=AAAA\n||pat*.example^$dnstype=AAAA\n\
+         ||itself.example^$dnstype=AAAA,dnsrewrite=ex.itself.example\n||itself.example^$dnstype=A,dnsrewrite=192.0.2.1\n",
     )
     .await;
     let bundle = json!({"id": "cb", "name": "cb", "purpose": "lookup_scope", "feeds": [{"feed": "cf"}]});
@@ -866,7 +993,9 @@ async fn a_name_that_a_scope_holds_for_some_queries_only_isnt_looked_up() {
             lists == if list == "exclude_bundles" { (1, 0) } else { (0, 1) }
         })
         .await;
-        let names = ["plain", "typed", "kid", "lifted", "sure", "pat1", "other"];
+        let names = [
+            "plain", "typed", "kid", "lifted", "sure", "pat1", "itself", "other",
+        ];
         // Each list with names of its own, so that no verdict of the first round counts.
         let prefix = &list[..2];
         let queries = names.map(|n| s.query(&format!("{prefix}.{n}.example")));

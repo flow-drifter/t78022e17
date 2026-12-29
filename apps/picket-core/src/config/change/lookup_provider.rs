@@ -8,7 +8,7 @@
 //!   the edges report ([`Handler::EDGE_MODULES`]). The cache generation and the last self-test
 //!   are core's.
 //! - **Storage.** The `lookup_providers` row. A delete takes its queue items, verdicts and
-//!   blocks (providers.md §4).
+//!   blocks. A save that takes a query type out of its scope takes the queue items.
 //! - **Sets off.** A save with **Clear cached verdicts** (`clear_cached_verdicts=true`) moves
 //!   the cache generation on and deletes the provider's verdicts and blocks ([`SetOff::VerdictsCleared`]).
 //!   The publisher rebuilds the set if a profile attaches this provider `before_answer`.
@@ -91,6 +91,12 @@ impl Handler for LookupProvider {
     ) -> Result<()> {
         let p = &after.lookup_providers[id];
         write_provider(tx, p)?;
+        if let Some(old) = before.lookup_providers.get(id) {
+            let kept = &p.settings.scope.qtypes;
+            if old.settings.scope.qtypes.iter().any(|t| !kept.contains(t)) {
+                crate::lookups::queue::drop_provider_in(tx, id)?;
+            }
+        }
         if let Some(old) = before.lookup_providers.get(id)
             && old.cache_generation != p.cache_generation
         {
@@ -120,7 +126,7 @@ impl Handler for LookupProvider {
     fn delete_rows(tx: &Transaction<'_>, _now: jiff::Timestamp, id: &str) -> Result<()> {
         // Deleting a provider deletes its queue items, verdicts, blocks and flush history.
         tx.execute("DELETE FROM lookup_providers WHERE id = ?1", [id])?;
-        tx.execute("DELETE FROM lookup_queue WHERE provider_id = ?1", [id])?;
+        crate::lookups::queue::drop_provider_in(tx, id)?;
         tx.execute("DELETE FROM lookup_verdicts WHERE provider_id = ?1", [id])?;
         tx.execute("DELETE FROM lookup_blocks WHERE provider_id = ?1", [id])?;
         tx.execute("DELETE FROM lookup_flushes WHERE provider_id = ?1", [id])?;
