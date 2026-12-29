@@ -1,6 +1,5 @@
 // An example of each alert kind the Basic demo shows none open of, as Core writes it.
 import { QUAD9_ID, SQS_QUEUES } from "./connections";
-import { recordId } from "./investigate";
 import { required } from "./required";
 import { hex, iso, RELEASE } from "./seed";
 import { ids, mac } from "./unifi";
@@ -12,6 +11,8 @@ export interface AlertExample {
   severity: Severity;
   title: string;
   details: Record<string, unknown>;
+  /** How often it was raised, where its title or details say so. */
+  count?: number;
   edge?: string;
   feed?: string;
   feed_provider?: string;
@@ -38,7 +39,7 @@ const proxy = { id: "aac7e317-24d2-4bbb-9c80-f6a0a660c08f", name: "Outbound prox
 const queue = { id: required(SQS_QUEUES[0], "queue").id, name: "Partner events" };
 const quad9 = { id: QUAD9_ID, name: "Quad9" };
 
-/** The examples by kind, for alerts last raised at `now`. */
+/** The examples by kind, for alerts last raised at `now`. `citeQueries` adds the queries two of them name. */
 export function alertExamples(now: number): Record<string, AlertExample> {
   const ago = (ms: number) => iso(now - ms);
   /** A certificate's date, without fractions of a second. */
@@ -69,11 +70,11 @@ export function alertExamples(now: number): Record<string, AlertExample> {
   };
   const transition = (what: "block" | "allow", more: Record<string, unknown>): AlertExample => {
     const attempt = hex("full:attempt:" + what, 16);
-    return on(home, "warning", `Edge ${home.name}: 3 false ${what}(s) during activation transition (1840 checked)`, {
+    return { count: 3, ...on(home, "warning", `Edge ${home.name}: 3 false ${what}(s) during activation transition (1840 checked)`, {
       attempt_id: attempt, boot: "b-demo", window_kind: "attempt", close_reason: "completed", seq_start: 4100, seq_end: 5940,
       started_at: ago(2 * HOUR), closed_at: ago(2 * HOUR - 4000), previous_object: hex("full:previous"), target_object: hex("full:target"),
       checked: 1840, determined: 1836, indeterminate: 4, ["false_" + what + "s"]: 3, not_kept: 0, ...more,
-    }, attempt);
+    }, attempt) };
   };
   const head = hex("full:head");
   const manifest = hex("full:manifest");
@@ -101,12 +102,12 @@ export function alertExamples(now: number): Record<string, AlertExample> {
     allow_override: { ...ofBundle(`Allow bundle Common allows overrides blocks of bundle ${bundle.name}`, {}), key: `allow-common:${bundle.id}`, severity: "info",
       details: { by_bundle: "allow-common", pair: bundle.id, new: 2, sample: ["login.example.org", "static.example.org"], open_findings: 2 } },
     possible_overblock: {
-      key: `answer_policy:${profile.id}:${bundle.id}:${feed.id}:${hex("full:exception", 16)}`, severity: "info", edge: home.id, bundle: bundle.id, feed: feed.id,
+      key: `answer_policy:${profile.id}:${bundle.id}:${feed.id}:${hex("full:exception", 16)}`, severity: "info", count: 1, edge: home.id, bundle: bundle.id, feed: feed.id,
       title: `Feed ${feed.name} in bundle ${bundle.name} blocked the answer of a name it exempts`,
       details: {
         cause: "answer_policy", profile: profile.id, bundle: bundle.id, feed: feed.id, exception: { text: "@@||shop.example.org^", line: 88, id: hex("full:exception", 16) },
-        block: { text: "||cdn.example.net^", line: 41 }, unsupported: null, hop: { stage: "cname", value: "cdn.example.net" }, answers: 1, queries: 0, last_hit_at: ago(HOUR),
-        examples: [{ record: recordId(now - HOUR, home.id, 76), at: ago(HOUR), name: "shop.example.org", qtype: "A", stage: "cname", value: "cdn.example.net", result: "pass" }],
+        block: { text: "||cdn.example.net^", line: 41 }, unsupported: null, hop: { stage: "cname", value: "cdn.example.net" }, answers: 1, queries: 0, last_hit_at: ago(0),
+        examples: [{ record: "", at: ago(0), name: "shop.example.org", qtype: "A", stage: "cname", value: "cdn.example.net", result: "pass" }],
       },
     },
 
@@ -264,7 +265,7 @@ export function alertExamples(now: number): Record<string, AlertExample> {
       bundle: bundle.id, head, reason: `feed ${feed.id} can no longer be read at run 3`,
     }, `${bundle.id}:${head}`), bundle: bundle.id },
     attribution_mismatch: { ...on(home, "warning", `Edge ${home.name}: replay of a query decided by ${common.name} doesn't find the logged decision`, {
-      boot: "b-demo", seq: 77, qname: "ads.example.net", qtype: "A", logged: { step: 3, bundle: common.id, key: "ads.example.net" }, replayed: null, reason: "ladder", record: recordId(now - 2 * HOUR, home.id, 77),
+      boot: "b-demo", seq: 0, qname: "ads.example.net", qtype: "A", logged: { step: 3, bundle: common.id, key: "ads.example.net" }, replayed: null, reason: "ladder", record: "",
     }, common.id), bundle: common.id },
     transition_false_block: transition("block", { leftover_objects: [], mixed_state: false, leftover_revisions: [] }),
     transition_false_allow: transition("allow", {}),
