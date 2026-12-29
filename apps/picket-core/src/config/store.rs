@@ -18,6 +18,7 @@ use super::journal;
 use super::model::*;
 use super::secrets::{self, SecretsKey};
 use super::system;
+use super::unreadable;
 use super::validate::{self, Issue};
 use crate::error::{CoreError, CoreResult};
 use crate::settings;
@@ -30,6 +31,7 @@ fn json<T: DeserializeOwned + Default>(what: &str, s: Option<String>) -> T {
         None => T::default(),
         Some(s) => serde_json::from_str(&s).unwrap_or_else(|e| {
             tracing::warn!(what, error = %e, "unreadable stored JSON; using the default");
+            unreadable::note(what);
             T::default()
         }),
     }
@@ -43,13 +45,29 @@ fn enum_str<T: Serialize>(v: &T) -> String {
 }
 
 fn parse_enum<T: DeserializeOwned + Default>(s: &str) -> T {
-    serde_json::from_value(Value::String(s.to_string())).unwrap_or_default()
+    serde_json::from_value(Value::String(s.to_string())).unwrap_or_else(|_| {
+        let name = std::any::type_name::<T>();
+        unreadable::note(name.rsplit("::").next().unwrap_or(name));
+        T::default()
+    })
 }
 
-/// A nullable JSON column: `None` for NULL, JSON null or text that doesn't parse.
-fn opt_json(s: Option<String>) -> Option<Value> {
-    s.and_then(|s| serde_json::from_str::<Value>(&s).ok())
-        .filter(|v| !v.is_null())
+/// A stored number, or `default` for one that `T` can't hold.
+fn number<T: TryFrom<i64>>(what: &str, n: i64, default: T) -> T {
+    T::try_from(n).unwrap_or_else(|_| {
+        unreadable::note(what);
+        default
+    })
+}
+
+/// A nullable JSON column: `None` for NULL, JSON null or text that isn't a `T`.
+fn opt_json<T: DeserializeOwned>(what: &str, s: Option<String>) -> Option<T> {
+    let s = s?;
+    let r = serde_json::from_str::<Option<T>>(&s);
+    if r.is_err() {
+        unreadable::note(what);
+    }
+    r.ok().flatten()
 }
 
 /// A stored intent: `None` for SQL NULL; text that doesn't parse is kept as a JSON string, so it
@@ -161,7 +179,11 @@ pub fn load_selected(
     let providers = std::mem::take(&mut m.lookup_providers);
     m.lookup_providers = providers
         .into_iter()
-        .map(|(id, p)| (id, super::live::refreshed(modules, p)))
+        .map(|(id, p)| {
+            let p = super::live::refreshed(modules, p);
+            unreadable::of("lookup provider", &id);
+            (id, p)
+        })
         .collect();
     // Feed providers and feeds (#70, `feed_live`), the same way.
     refresh_feeds(&mut m, modules);
@@ -173,12 +195,20 @@ fn refresh_feeds(m: &mut Model, modules: &crate::modules::Catalogues) {
     let providers = std::mem::take(&mut m.feed_providers);
     m.feed_providers = providers
         .into_iter()
-        .map(|(id, p)| (id, super::feed_live::refreshed_provider(modules, p)))
+        .map(|(id, p)| {
+            let p = super::feed_live::refreshed_provider(modules, p);
+            unreadable::of("feed provider", &id);
+            (id, p)
+        })
         .collect();
     let feeds = std::mem::take(&mut m.feeds);
     m.feeds = feeds
         .into_iter()
-        .map(|(id, f)| (id, super::feed_live::refreshed_feed(f)))
+        .map(|(id, f)| {
+            let f = super::feed_live::refreshed_feed(f);
+            unreadable::of("feed", &id);
+            (id, f)
+        })
         .collect();
 }
 
@@ -349,6 +379,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             // Live defaults (#71): resolved again from its intent with this release's defaults.
             // The log retention is core's, as every edge's config has it.
             let mut e = super::edge_live::refreshed(e?);
+            unreadable::of("edge", &e.id);
             e.settings.logging.retention_h = crate::edges::render::log_retention_h(&m.settings);
             m.edges.insert(e.id.clone(), e);
         }
@@ -377,6 +408,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             p.stored = object_intent(intent);
             // Live defaults (#71): resolved again from its intent with this release's defaults.
             let p = super::profile_live::refreshed(p);
+            unreadable::of("profile", &p.id);
             m.profiles.insert(p.id.clone(), p);
         }
     }
@@ -391,26 +423,25 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 protocol: parse_enum(&r.get::<_, String>(2)?),
-                ip: r
-                    .get::<_, String>(3)?
-                    .parse()
-                    .unwrap_or(std::net::IpAddr::from([0, 0, 0, 0])),
-                port: u16::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
+                ip: r.get::<_, String>(3)?.parse().unwrap_or_else(|_| {
+                    unreadable::note("upstream address");
+                    std::net::IpAddr::from([0, 0, 0, 0])
+                }),
+                port: number("upstream port", r.get(4)?, 0),
                 tls_host: r.get(5)?,
                 path: r.get(6)?,
                 trust_store: r.get(7)?,
                 operator: r.get(8)?,
-                preset: opt_json(r.get(9)?),
+                preset: opt_json("upstream preset", r.get(9)?),
                 owner: None,
                 stored: intent_json(r.get(10)?),
-                block_page_ips: opt_json(r.get(11)?)
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default(),
+                block_page_ips: opt_json("upstream block page addresses", r.get(11)?).unwrap_or_default(),
             })
         })?;
         for u in rows {
             // Live defaults (#12): resolved again from its intent with this release's presets.
             let u = super::net_live::refreshed_upstream(u?);
+            unreadable::of("upstream", &u.id);
             m.upstreams.insert(u.id.clone(), u);
         }
     }
@@ -470,20 +501,17 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 strategy: parse_enum(&r.get::<_, String>(2)?),
                 optimistic: r.get::<_, i64>(3)? != 0,
                 upstreams: json("group members", r.get(4)?),
-                preset: opt_json(r.get(5)?),
-                exclude: opt_json(r.get(6)?)
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default(),
+                preset: opt_json("group preset", r.get(5)?),
+                exclude: opt_json("group exclude", r.get(6)?).unwrap_or_default(),
                 members: vec![],
                 system,
                 stored: intent_json(r.get(7)?),
-                owned_last: opt_json(r.get(8)?)
-                    .and_then(|v| serde_json::from_value(v).ok())
-                    .unwrap_or_default(),
+                owned_last: opt_json("group owned members", r.get(8)?).unwrap_or_default(),
             })
         })?;
         for g in rows {
             let g = super::net_live::refreshed_group(g?);
+            unreadable::of("upstream group", &g.id);
             m.upstream_groups.insert(g.id.clone(), g);
         }
         if want(EntityKind::Upstream) {
@@ -503,6 +531,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         })?;
         for z in rows {
             let z = z?;
+            unreadable::of("forward zone", &z.id);
             m.forward_zones.insert(z.id.clone(), z);
         }
     }
@@ -532,7 +561,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 exclude: json("feed provider exclude", r.get(8)?),
                 proxy: r.get(9)?,
                 trust_store: r.get(10)?,
-                preset: opt_json(r.get(11)?),
+                preset: opt_json("feed provider preset", r.get(11)?),
                 // SQL NULL: a row written without an intent (adopted); text that doesn't read is
                 // kept as it is, so the provider keeps its definition (`intent_json`).
                 stored: intent_json(r.get(12)?),
@@ -540,6 +569,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         })?;
         for p in rows {
             let p = p?;
+            unreadable::of("feed provider", &p.id);
             m.feed_providers.insert(p.id.clone(), p);
         }
     }
@@ -549,6 +579,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         let rows = st.query_map([], feed_row)?;
         for f in rows {
             let f = f?;
+            unreadable::of("feed", &f.id);
             m.feeds.insert(f.id.clone(), f);
         }
     }
@@ -567,14 +598,19 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             ))
         })? {
             let (b, f, rt, tier) = row?;
+            let rule_types = opt_json("rule types", rt);
             let tier = match tier.as_str() {
                 "cold" => Some(Tier::Cold),
                 "auto" => Some(Tier::Auto),
-                _ => None, // `hot` is the default
+                "hot" => None, // the default
+                _ => {
+                    unreadable::note("tier");
+                    None
+                }
             };
             feeds.entry(b).or_default().push(BundleFeed {
                 feed: f,
-                rule_types: rt.and_then(|s| serde_json::from_str(&s).ok()),
+                rule_types,
                 tier,
             });
         }
@@ -587,8 +623,14 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 name: r.get(1)?,
                 system: r.get::<_, i64>(2)? != 0,
                 purpose: parse_enum(&r.get::<_, String>(3)?),
-                max_shard_keys: u64::try_from(r.get::<_, i64>(4)?).unwrap_or(0),
-                hot_max_mib: r.get::<_, Option<i64>>(5)?.and_then(|v| u32::try_from(v).ok()),
+                max_shard_keys: number("bundle shard size", r.get(4)?, 0),
+                hot_max_mib: r.get::<_, Option<i64>>(5)?.and_then(|v| {
+                    let limit = u32::try_from(v).ok();
+                    if limit.is_none() {
+                        unreadable::note("bundle memory limit");
+                    }
+                    limit
+                }),
                 description: r.get(6)?,
                 trial_profile: r.get(7)?,
                 trial_start_revision: r.get(8)?,
@@ -599,6 +641,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         })?;
         for b in rows {
             let mut b = b?;
+            unreadable::of("bundle", &b.id);
             b.feeds = feeds.remove(&b.id).unwrap_or_default();
             m.bundles.insert(b.id.clone(), b);
         }
@@ -614,8 +657,8 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         )?;
         let rows = st.query_map([], |r| {
             let mut settings = picket_api::edge_config::LookupSettings {
-                before_answer_timeout_ms: u32::try_from(r.get::<_, i64>(4)?).unwrap_or(150),
-                after_answer_timeout_ms: u32::try_from(r.get::<_, i64>(5)?).unwrap_or(10_000),
+                before_answer_timeout_ms: number("provider timeout", r.get(4)?, 150),
+                after_answer_timeout_ms: number("provider timeout", r.get(5)?, 10_000),
                 fail_mode: parse_enum(&r.get::<_, String>(6)?),
                 retries: r.get::<_, i64>(7)? != 0,
                 ..Default::default()
@@ -625,7 +668,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
             settings.cache = json("provider cache", r.get(10)?);
             settings.limits = json("provider limits", r.get(11)?);
             settings.breaker = json("provider breaker", r.get(12)?);
-            settings.after_answer_max_attempts = u32::try_from(r.get::<_, i64>(13)?).unwrap_or(5);
+            settings.after_answer_max_attempts = number("provider attempts", r.get(13)?, 5);
             Ok(LookupProviderDef {
                 proxy: r.get(20)?,
                 dns_group: r.get(21)?,
@@ -637,9 +680,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                 settings,
                 category: parse_enum(&r.get::<_, String>(14)?),
                 cache_generation: r.get(15)?,
-                preset: r
-                    .get::<_, Option<String>>(16)?
-                    .and_then(|s| serde_json::from_str(&s).ok()),
+                preset: opt_json("provider preset", r.get(16)?),
                 last_self_test: r
                     .get::<_, Option<String>>(17)?
                     .and_then(|s| serde_json::from_str(&s).ok()),
@@ -656,6 +697,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         })?;
         for p in rows {
             let p = p?;
+            unreadable::of("lookup provider", &p.id);
             m.lookup_providers.insert(p.id.clone(), p);
         }
     }

@@ -21,6 +21,7 @@ pub mod sources;
 pub mod store;
 pub mod system;
 pub mod trust;
+pub mod unreadable;
 pub mod validate;
 
 use std::collections::HashMap;

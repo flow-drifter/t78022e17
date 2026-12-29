@@ -51,17 +51,19 @@ CHECKS = "not_a_server_error,status_code_conformance,content_type_conformance,re
 MIN_SUCCEEDED = 200
 
 
-def isolate() -> None:
+def isolate(program: str, *args: str) -> None:
     """Runs this program again with loopback as its only network.
 
     An empty /run hides the host's Unix sockets, such as a DNS resolver's, which a network
     namespace doesn't. The instance is kept there too: Core's many writes needn't wait for a disk.
-    The edge gives the files it makes as root to picket. Only id 0 exists here, so picket has it."""
+    It has a host name of its own, which an edge tells Core. The edge gives the files it makes as root
+    to picket. Only id 0 exists here, so picket has it."""
     if os.environ.get(ISOLATED):
         if [name for _, name in socket.if_nameindex()] != ["lo"]:
             sys.exit("run.py: this network namespace has more than loopback")
         return
     setup = """set -e
+hostname picket.home.arpa
 ip link set lo up
 mount -t tmpfs tmpfs /run
 printf '127.0.0.1 localhost picket.home.arpa\\n' > /run/hosts
@@ -73,8 +75,8 @@ done
 exec "$@"
 """
     os.environ[ISOLATED] = "1"
-    os.execvp("unshare", ["unshare", "--map-root-user", "--net", "--mount", "sh", "-c", setup, "sh",
-                          sys.executable, __file__])
+    os.execvp("unshare", ["unshare", "--map-root-user", "--net", "--uts", "--mount", "sh", "-c", setup, "sh",
+                          sys.executable, program, *args])
 
 
 class Dns(socketserver.BaseRequestHandler):
@@ -134,6 +136,11 @@ def start(log: Path, *command: object, **env: str) -> subprocess.Popen[bytes]:
 def start_core(processes: list, binary: Path, data: Path, log: Path) -> Api:
     """Creates an instance, starts it and signs in."""
     password = output(binary, "init", "--data-dir", data).split()[-1]
+    return run_core(processes, binary, data, log, password)
+
+
+def run_core(processes: list, binary: Path, data: Path, log: Path, password: str) -> Api:
+    """Starts an instance and signs in."""
     core = start(log, binary, "run", "--data-dir", data)
     processes.append(core)
     api = Api(str(data / "lanca/ca.crt"))
@@ -246,7 +253,7 @@ def write_report(path: Path, problem: str) -> None:
 
 
 def main() -> int:
-    isolate()
+    isolate(__file__)
     out = Path(os.environ.get("SCHEMATHESIS_OUT", ROOT / "target/schemathesis")).resolve()
     out.mkdir(parents=True, exist_ok=True)
     problem = ""

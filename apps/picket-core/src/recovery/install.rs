@@ -226,6 +226,26 @@ fn rows(c: &rusqlite::Connection, sql: &str) -> rusqlite::Result<Rows> {
         .collect()
 }
 
+/// Refuses to begin a restore that an earlier release accepted: core.db has that release's schema, in the
+/// backup or in the instance it replaces, and the password and the edges' state couldn't be carried over.
+/// Whatever else is wrong with either is the install's to judge.
+pub(super) fn same_schemas(
+    data_dir: &Path,
+    candidate: &Path,
+    core: &crate::db::schema::Schema,
+) -> Result<(), crate::error::ExitError> {
+    for dir in [data_dir, candidate] {
+        if crate::db::schema::is_earlier(dir, core)? {
+            return Err(crate::error::ExitError::config(format!(
+                "{} has the schema of an earlier release. Finish the accepted restore with the release that \
+                 accepted it, then install this one",
+                dir.join("core.db").display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Into memory: the edges' own state is a few rows per edge. `None` for another schema version.
 fn read_local(current: &Path) -> rusqlite::Result<Option<Local>> {
     use rusqlite::OpenFlags;

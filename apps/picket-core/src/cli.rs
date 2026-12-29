@@ -761,6 +761,10 @@ fn recover(data_dir: &Path, archive: &Path, modules: &crate::modules::Catalogues
         )));
     }
     st.require_unblocked_release()?;
+    // What stays local is carried between databases of one schema only.
+    if crate::db::schema::is_earlier(data_dir, &crate::db::schema::CORE)? {
+        crate::db::schema::check_core_using(data_dir, &[data_dir.to_path_buf()])?;
+    }
     let size = std::fs::metadata(archive)
         .map_err(|e| ExitError::failed(format!("cannot read {}: {e}", archive.display())))?
         .len();

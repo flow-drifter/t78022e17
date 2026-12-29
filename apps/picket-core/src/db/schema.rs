@@ -1,12 +1,11 @@
 //! The schemas of `core.db` and `metrics.db` (storage.md §3, §5): one baseline each, which `init`
 //! creates whole, and the version check `run` and the offline commands make before opening them.
 //!
-//! **No migrations.** Each file records its schema version in `PRAGMA user_version`. A file whose
-//! version isn't the one this binary was built with is refused before core opens it: exit 78,
-//! naming the file and both versions. Core never changes a file's schema in place. A release that
-//! changes a schema bumps its version, so a data directory from before it is refused; it is
-//! replaced by a new one (`picket-core init`). An instance backup restores only into a release of
-//! its own schema version (decision record 0240); nothing carries a configuration across versions.
+//! Each file records its schema version in `PRAGMA user_version`. A file of a supported release's schema is
+//! upgraded once, when a new release starts for the first time ([`super::upgrade`]). Everything else reads
+//! only the version this binary was built with, and refuses another before core opens the file: exit 78,
+//! naming the file, both versions and what to do. An instance backup of a supported release is upgraded as
+//! it is restored (`recovery::candidate`).
 //! A missing `metrics.db` is created empty: it only holds chart data, which a recovery leaves out
 //! too. It is built whole under another name and renamed into place ([`publish_metrics`]), so a
 //! start that stops part way never leaves a `metrics.db` without its schema. One that is
@@ -15,9 +14,9 @@
 //! refused; one whose WAL or journal may hold committed rows, or any other file that isn't this
 //! release's database, is refused and left as it is.
 //!
-//! **Changing a schema:** edit [`CORE`]'s or [`METRICS`]'s SQL and bump its version. Tables are
-//! `STRICT` (a test checks it), and `tests` lists every table, so a table added or dropped shows
-//! in the change.
+//! **Changing a schema:** edit [`CORE`]'s or [`METRICS`]'s SQL, bump its version, and extend or add the
+//! upgrade step from the last released schema ([`super::upgrade`] says how). Tables are `STRICT` (a test
+//! checks it), and `tests` lists every table, so a table added or dropped shows in the change.
 //!
 //! Timestamps are TEXT in RFC 3339 with microseconds and `Z` (`util::ts`), which sorts in time
 //! order. `metrics.db` keeps `ts` as INTEGER Unix milliseconds for cheap binning.
@@ -28,6 +27,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use rusqlite::Connection;
 
 use super::evidence::{self, HEADER_LEN, SQLITE_HEADER, side_files};
+use super::upgrade::Step;
 use super::{DbOptions, open_connection};
 use crate::error::ExitError;
 
@@ -40,6 +40,8 @@ pub struct Schema {
     pub version: u32,
     /// Every table and index.
     pub sql: &'static str,
+    /// The way here from the schemas of supported releases, oldest first.
+    pub steps: &'static [Step],
 }
 
 /// `core.db`. Version 8 was the first baseline: versions 1 to 7 were the migration steps of
@@ -279,6 +281,7 @@ pub const CORE: Schema = Schema {
     name: "core.db",
     version: 119,
     sql: CORE_SQL,
+    steps: &[],
 };
 
 /// `metrics.db`. Version 3 is the first baseline (1 and 2 were migration steps before it).
@@ -286,6 +289,7 @@ pub const METRICS: Schema = Schema {
     name: "metrics.db",
     version: 3,
     sql: METRICS_SQL,
+    steps: &[],
 };
 
 /// The schema version a file records.
@@ -337,35 +341,56 @@ pub fn check(opts: &DbOptions, s: &Schema) -> Result<(), ExitError> {
 
 /// [`check`], with `extra` workspaces for recovery stand-ins ([`evidence::committed_using`]).
 fn check_using(opts: &DbOptions, s: &Schema, extra: &[std::path::PathBuf]) -> Result<(), ExitError> {
+    accept(opts, s, committed_version(opts, extra)?)
+}
+
+fn accept(opts: &DbOptions, s: &Schema, found: u32) -> Result<(), ExitError> {
+    if found == s.version {
+        return Ok(());
+    }
+    let what = if s.earlier(found).is_some() {
+        "is from an earlier release. Start this one once, which upgrades it, and stop it again before \
+         you repeat the command"
+    } else if found > s.version {
+        "is from a newer release or another build. Install the release that wrote it"
+    } else {
+        "is older than this release can upgrade. Install a release in between first"
+    };
+    Err(ExitError::config(format!(
+        "{} has schema version {found}; this picket-core ({}) reads version {}. The file {what}",
+        opts.path.display(),
+        picket_api::release_version(),
+        s.version,
+    )))
+}
+
+/// Whether the file of a supported release has to be upgraded. Any other version than those is refused as
+/// by [`check`].
+pub(crate) fn needs_upgrade(opts: &DbOptions, s: &Schema) -> Result<bool, ExitError> {
+    let found = committed_version(opts, &[])?;
+    if s.earlier(found).is_some() {
+        return Ok(true);
+    }
+    accept(opts, s, found).map(|()| false)
+}
+
+/// The version the file's last commit left.
+fn committed_version(opts: &DbOptions, extra: &[std::path::PathBuf]) -> Result<u32, ExitError> {
     let path = opts.path.display();
     // An I/O failure is retryable (exit 1); what the files say is a refusal (exit 78).
-    let found = match evidence::committed_using(&opts.path, extra)
+    match evidence::committed_using(&opts.path, extra)
         .map_err(|e| ExitError::failed(format!("cannot read {path}: {e:#}")))?
     {
-        evidence::Committed::Version(v) => v,
-        evidence::Committed::Ambiguous(why) => {
-            return Err(ExitError::config(format!(
-                "{path} {why}; it may hold committed data that opening the file would discard, so \
-                 core leaves every file as it is. Restore it from a backup, or move it and the \
-                 files beside it away"
-            )));
-        }
+        evidence::Committed::Version(v) => Ok(v),
+        evidence::Committed::Ambiguous(why) => Err(ExitError::config(format!(
+            "{path} {why}; it may hold committed data that opening the file would discard, so \
+             core leaves every file as it is. Restore it from a backup, or move it and the \
+             files beside it away"
+        ))),
         evidence::Committed::NotDatabase(why) => {
-            return Err(ExitError::config(format!("cannot read {path}: it {why}")));
+            Err(ExitError::config(format!("cannot read {path}: it {why}")))
         }
-    };
-    if found != s.version {
-        return Err(ExitError::config(format!(
-            "{} has schema version {found}; this picket-core ({}) reads version {} only and never \
-             migrates a database. Run the release that wrote it, or make a new data directory with \
-             `picket-core init`, run {}",
-            opts.path.display(),
-            picket_api::release_version(),
-            s.version,
-            crate::instance::AS_CORES_USER
-        )));
     }
-    Ok(())
 }
 
 /// Checks `core.db` and `metrics.db` in `data_dir` before core opens them ([`check`]): a missing
@@ -648,6 +673,30 @@ mod sync_hook {
     }
 }
 
+/// Which of the two databases have to be upgraded for `core` and `metrics`, today's schemas. Refuses what
+/// [`check_databases`] would refuse after it, before anything is copied or changed. A `metrics.db` that is
+/// missing or ambiguous is left to that check.
+pub(crate) fn to_upgrade(data_dir: &Path, core: &Schema, metrics: &Schema) -> Result<[bool; 2], ExitError> {
+    let core_db = core_db(data_dir)?;
+    let metrics_db = DbOptions::metrics(data_dir);
+    let kind = classify_metrics(&metrics_db.path)
+        .map_err(|e| ExitError::failed(format!("cannot read {}: {e:#}", metrics_db.path.display())))?;
+    Ok([
+        needs_upgrade(&core_db, core)?,
+        kind == MetricsFile::Database && needs_upgrade(&metrics_db, metrics)?,
+    ])
+}
+
+/// Whether the `core.db` in `data_dir` is from a release that upgrades start from. Not one that is missing or
+/// damaged, which a restore replaces; a failed read says neither.
+pub(crate) fn is_earlier(data_dir: &Path, core: &Schema) -> Result<bool, ExitError> {
+    match committed_version(&DbOptions::core(data_dir), &[]) {
+        Ok(v) => Ok(core.earlier(v).is_some()),
+        Err(e) if e.code == ExitError::config("").code => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// `core.db` alone, as [`check_databases`] checks it: what an instance backup holds.
 pub fn check_core(data_dir: &Path) -> Result<(), ExitError> {
     check_core_using(data_dir, &[])
@@ -657,6 +706,11 @@ pub fn check_core(data_dir: &Path) -> Result<(), ExitError> {
 /// directory's `tmp/` and the system's temporary directory: an offline backup offers the
 /// directory it writes to, so a check it can't do there doesn't stop a backup it could take.
 pub fn check_core_using(data_dir: &Path, extra: &[std::path::PathBuf]) -> Result<(), ExitError> {
+    check_using(&core_db(data_dir)?, &CORE, extra)
+}
+
+/// Where `core.db` is, which has to exist.
+fn core_db(data_dir: &Path) -> Result<DbOptions, ExitError> {
     let core = DbOptions::core(data_dir);
     if !core
         .path
@@ -669,7 +723,7 @@ pub fn check_core_using(data_dir: &Path, extra: &[std::path::PathBuf]) -> Result
             data_dir.display()
         )));
     }
-    check_using(&core, &CORE, extra)
+    Ok(core)
 }
 
 /// `core.db`'s tables and indexes.
@@ -3244,8 +3298,8 @@ mod tests {
         assert!(c.prepare("SELECT * FROM series").is_err(), "nothing was created");
     }
 
-    /// storage.md §5: a file of another version, older or newer, is refused (exit 78, naming the
-    /// file and both versions) and left as it is; nothing is migrated.
+    /// A file of a version no upgrade starts from, older or newer, is refused (exit 78, naming the
+    /// file and both versions) and left as it is.
     #[test]
     fn another_version_is_refused_and_left_alone() {
         for v in [0, CORE.version - 1, CORE.version + 1] {
@@ -3264,8 +3318,7 @@ mod tests {
                 e.message
             );
             assert!(
-                e.message
-                    .contains(&format!("reads version {} only", CORE.version)),
+                e.message.contains(&format!("reads version {}.", CORE.version)),
                 "{}",
                 e.message
             );

@@ -250,7 +250,11 @@ pub fn resolve_provider_definition(
     // unresolvable: a load keeps the one it had, rather than running without the preset's
     // source.
     preset_layer(&p.module, p.preset.as_ref())?;
-    let (mut def, _, _) = resolve_provider(modules, &managed_of_provider(p), &stored_of_provider(p))?;
+    let (mut def, _, _) = super::unreadable::intent(resolve_provider(
+        modules,
+        &managed_of_provider(p),
+        &stored_of_provider(p),
+    ))?;
     def.system = p.system;
     Ok(def)
 }
@@ -616,7 +620,7 @@ pub fn feed_body(f: &FeedDef) -> Value {
 /// The definition resolved from its intent (or, without one, from every setting it holds) with
 /// this release's defaults.
 pub fn resolve_feed_definition(f: &FeedDef) -> Result<FeedDef, String> {
-    let (mut def, _) = resolve_feed(&managed_of_feed(f), &stored_of_feed(f))?;
+    let (mut def, _) = super::unreadable::intent(resolve_feed(&managed_of_feed(f), &stored_of_feed(f)))?;
     def.system = f.system;
     Ok(def)
 }

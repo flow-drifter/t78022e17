@@ -244,6 +244,10 @@ pub struct Operation {
     /// Why it was rejected or failed.
     #[serde(default)]
     pub error: Option<String>,
+    /// Its first start stopped before it could give an error.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[schemars(skip)]
+    pub interrupted: bool,
     #[serde(default)]
     pub accepted_at: Option<String>,
     #[serde(default)]
@@ -279,6 +283,7 @@ impl Operation {
             updated_at: now.clone(),
             backup: None,
             error: None,
+            interrupted: false,
             accepted_at: None,
             installed_at: None,
             finished_at: phase.is_final().then_some(now),
@@ -305,6 +310,10 @@ pub struct State {
     /// Each rollback requires its own explicit retry, even after its history expires.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub blocked_upgrades: BTreeSet<String>,
+    /// Releases whose first start stopped once without an error of its own, such as in a power cut or
+    /// because core was stopped while it upgraded a database. They get one more try.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub interrupted_upgrades: BTreeSet<String>,
     #[serde(default)]
     pub current: Option<Operation>,
     #[serde(default)]
@@ -329,10 +338,16 @@ impl State {
     /// older ones that failed or whose files may still be kept until [`retire`] drops them.
     pub fn settle(&mut self) {
         if let Some(op) = self.current.take_if(|o| o.phase.is_final()) {
-            if op.phase == Phase::Failed
-                && let Some(target) = &op.upgrade_to
-            {
-                self.blocked_upgrades.insert(target.clone());
+            if let Some(target) = &op.upgrade_to {
+                let failed = op.phase == Phase::Failed;
+                if failed && op.interrupted && self.interrupted_upgrades.insert(target.clone()) {
+                    tracing::warn!(release = %target, "the upgrade was interrupted; it gets one more try");
+                } else {
+                    self.interrupted_upgrades.remove(target);
+                    if failed {
+                        self.blocked_upgrades.insert(target.clone());
+                    }
+                }
             }
             self.recent.insert(0, op);
         }
@@ -447,6 +462,8 @@ pub fn new_id() -> String {
 pub struct AtStart {
     /// An install waits for this start to confirm it.
     pub unconfirmed: Option<String>,
+    /// That trial is of another release than the one that ran before, newer or older.
+    pub other_release: bool,
     /// Why the last recovery, a restore, was given up before anything moved, while core hasn't run
     /// properly since: it may be what the administrator needs when this start fails too.
     pub given_up: Option<String>,
@@ -489,6 +506,9 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
                 // Acceptance may have used a different floor. Preserve a pending
                 // restore for that binary, but unwind a switch already in progress.
                 let candidate = candidate_dir(data_dir, &op.id).join(archive::DATA);
+                if op.phase == Phase::Accepted {
+                    install::same_schemas(data_dir, &candidate, &crate::db::schema::CORE)?;
+                }
                 let unsupported = crate::instance::require_instance(&candidate)
                     .map(|marker| crate::instance::unsupported_release(&marker.confirmed_release));
                 let installed = match unsupported {
@@ -543,6 +563,7 @@ pub fn at_start(data_dir: &Path) -> Result<AtStart, ExitError> {
             }
             Phase::Starting | Phase::RollingBack => {
                 if op.phase == Phase::Starting {
+                    op.interrupted = op.error.is_none();
                     let why = op.error.clone().unwrap_or_else(|| {
                         "core stopped before the recovered instance had started".to_string()
                     });

@@ -3,8 +3,8 @@
 use std::fmt;
 
 /// `EX_CONFIG`: what core's files say makes a start impossible, and a restart can't change it: no
-/// marker, a missing `core.db`, a database of another schema version than the binary's (never
-/// migrated), a provider with an unknown module. The units list it in `RestartPreventExitStatus=` so
+/// marker, a missing `core.db`, a database of a schema version that no upgrade
+/// starts from, a provider with an unknown module. The units list it in `RestartPreventExitStatus=` so
 /// systemd leaves core stopped. A read or write that failed says nothing of the kind: it is a 1
 /// ([`ExitError::failed`]).
 pub const EXIT_CONFIG: u8 = 78;

@@ -15,8 +15,11 @@ From the first production release, each published release from the floor through
 candidate must have a direct upgrade path. Intervening releases can be skipped. Core
 checks the last confirmed release in `.picket-core-instance` before cleaning the data
 directory or opening its databases. The SQLite schema numbers still govern which data
-the binary can read. Until a production schema change needs a transformation, only the
-current schemas are supported. The same checks protect an intentional package switch
+the binary can read. An older release's schema is upgraded by the steps in
+`apps/picket-core/src/db/upgrade.rs`, after the snapshot and within the trial start: a failure
+restores the snapshot. Values in it that the other release can't read fail the trial too, rather
+than turn into defaults. `recover` upgrades a backup of an older release the same way. A restore
+that the older release accepted has to be finished with that release. The same checks protect an intentional package switch
 back to a build that reads the same schemas.
 
 Core rechecks an accepted backup against the running binary's floor before carrying
@@ -75,6 +78,8 @@ device. A supported hello resumes normal publication.
    accepting or installing a backup. If another release already accepted a backup,
    finish the restore with that release first. A failed retry blocks the release again.
    Keep this command out of the service's automatic restart sequence.
+   A trial that stops without an error, as in a power cut or when core is stopped while it
+   upgrades a database, is rolled back and tried once more. The second time blocks the release.
 
 The deployment system owns all binary and image changes. After a successful upgrade,
 retention removes the previous snapshot after 72 hours, counted while core's clock is
@@ -105,7 +110,8 @@ Development builds are disposable. At the cutover set both the first list entry 
 floor to the actual v1 release and remove the development entry. Update the pre-release
 sections of AGENTS.md, the README and decision 0008 at that point. Do not import any
 pre-release data. For the first production schema change, preserve the exact schema of a
-fresh database, opaque IDs and sequences, then verify backup and restore after upgrading.
+fresh database, opaque IDs and sequences, then verify backup and restore after upgrading
+(`fixtures/releases/README.md`).
 
 Run the following from the release commit after signing, before publishing. Use a
 persistent release store with protected, backed-up version directories. Supply the

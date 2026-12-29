@@ -3,7 +3,7 @@
 //! 1. Refuse without the marker (exit 78, naming the directory): `run` never creates an instance.
 //! 2. Clean temporary files.
 //! 3. Check `core.db`'s and `metrics.db`'s schema versions before opening them: a file of
-//!    another version exits 78; nothing is migrated (`db::schema`, storage.md §5).
+//!    one of a supported release is upgraded, any other exits 78 (`db::schema`, storage.md §5).
 //! 4. Load the identity, the LAN CA and `secrets.key`; create missing system objects.
 //! 5. Start the job lanes, retention, the edge runtime, the feeds runtime (which first forgets
 //!    any feed run a stop interrupted), the bundle compiler (which builds what is behind its feeds),
@@ -179,13 +179,14 @@ pub async fn open_headless(
 /// runtime, sharing the data directory's lock with the blocking task. A caller that is cancelled
 /// while it waits (its future dropped) detaches the task but cannot release the lock under it:
 /// the lock goes only when the check, its side files and its rename included, has finished.
-async fn check_databases_holding<F>(
+async fn check_databases_holding<T, F>(
     data_dir: &Path,
     dir_lock: &Arc<instance::DataDirLock>,
     check: F,
-) -> Result<(), ExitError>
+) -> Result<T, ExitError>
 where
-    F: FnOnce(&Path) -> Result<(), ExitError> + Send + 'static,
+    T: Send + 'static,
+    F: FnOnce(&Path) -> Result<T, ExitError> + Send + 'static,
 {
     let dir = data_dir.to_path_buf();
     let held = Arc::clone(dir_lock);
@@ -209,7 +210,13 @@ async fn open_after_recovery(
     crate::blobs::forget_durable(data_dir);
     instance::clean_at_start(data_dir)
         .map_err(|e| failed(format!("cannot clean {}: {e:#}", data_dir.display())))?;
-    check_databases_holding(data_dir, dir_lock, schema::check_databases).await?;
+    let trial = at.clone();
+    let upgrade_and_check = move |dir: &Path| {
+        let upgraded = crate::recovery::upgrade::databases(dir, &trial)?;
+        schema::check_databases(dir)?;
+        Ok(upgraded)
+    };
+    let upgraded = check_databases_holding(data_dir, dir_lock, upgrade_and_check).await?;
 
     let db = Db::open_locked(DbOptions::core(data_dir), Arc::clone(dir_lock))
         .map_err(|e| failed(format!("cannot open core.db: {e:#}")))?;
@@ -233,10 +240,20 @@ async fn open_after_recovery(
 
     let modules = opts.modules.clone();
     let now = clock.now();
+    // Also where the start finishes a restore that an earlier release began.
+    let changed_release = upgraded || at.other_release;
     // SQLite reports a failed read as damage too ("malformed"), so any error of the read is retried.
     let refused = db
         .read(move |c| {
-            let model = crate::config::store::load_selected(c, None, &modules)?;
+            let (model, unreadable) =
+                crate::config::unreadable::collect(|| crate::config::store::load_selected(c, None, &modules));
+            let model = model?;
+            if changed_release && !unreadable.is_empty() {
+                return Ok(Some(format!(
+                    "this release can't read what the release before it stored, and would use defaults for: {}",
+                    unreadable.join(", ")
+                )));
+            }
             for issue in crate::config::validate::model_issues(&model, now) {
                 if issue.severity == crate::config::validate::Severity::Error
                     && matches!(issue.entity.as_str(), "feed_provider" | "lookup_provider")
@@ -256,7 +273,7 @@ async fn open_after_recovery(
             ))
         })?;
     if let Some(why) = refused {
-        return Err(ExitError::config(format!("provider configuration: {why}")));
+        return Err(ExitError::config(format!("stored configuration: {why}")));
     }
     // System objects at every start (core.md §2).
     let dd = data_dir.to_path_buf();
@@ -1052,7 +1069,7 @@ mod tests {
 
         // A check that panics is a retryable failure, and the caller still holds the lock.
         let held = Arc::new(instance::lock_data_dir(d.path()).unwrap());
-        let e = check_databases_holding(d.path(), &held, |_| panic!("injected"))
+        let e = check_databases_holding::<(), _>(d.path(), &held, |_| panic!("injected"))
             .await
             .unwrap_err();
         assert_eq!(e.code, 1);

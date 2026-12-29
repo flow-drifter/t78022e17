@@ -1117,7 +1117,7 @@ async fn invalid_backups_are_refused_and_change_nothing() {
     cases.push((
         "extra check",
         repack(&d, &m, |_| {}),
-        "doesn't have this release's schema",
+        "doesn't have its release's schema",
     ));
     // The same under a name SQLite reserves for its own objects, which a crafted file can hold.
     let (d, m) = fresh("internal-name-check");
@@ -1134,7 +1134,7 @@ async fn invalid_backups_are_refused_and_change_nothing() {
     cases.push((
         "internal-name check",
         repack(&d, &m, |_| {}),
-        "doesn't have this release's schema",
+        "doesn't have its release's schema",
     ));
     // A damaged store's rows may name files the backup lacks, but not paths: a rebuild or repair
     // unlinks each name under the store's directory.
