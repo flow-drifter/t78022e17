@@ -1,5 +1,5 @@
 // Edges and pending edges. (Network area.)
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { client, request, unwrap } from "../http";
 import { fetchAllPages } from "../entities";
 import { noteOutcome } from "../save-warnings";
@@ -57,13 +57,24 @@ export function usePendingEdges(refetchInterval?: number, enabled = true) {
   });
 }
 
+/** Adds a new gateway to the list with core's answer: its page opens at once and has to find it there. */
+function addEdge(qc: QueryClient, id: string | null | undefined, body: EdgeDef) {
+  if (!id) return;
+  // First: cancelling a read puts back the list from before it.
+  void qc.cancelQueries({ queryKey: qk.edges, exact: true });
+  qc.setQueryData<EdgeView[]>(qk.edges, (list) =>
+    list?.some((e) => e.id === id) ? list : list?.concat({ ...body, id, status: null, gateway_id: null }),
+  );
+}
+
 export function useRegisterEdge() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: EdgeDef) => noteOutcome("edges", () => unwrap(client.POST("/api/ui/v1/edges", { body }))),
-    onSettled: async () => {
+    onSuccess: ({ id }, body) => addEdge(qc, id, body),
+    onSettled: () => {
       void qc.cancelQueries({ queryKey: ["unifi"] }, { silent: true });
-      await qc.invalidateQueries({ queryKey: qk.edges });
+      void qc.invalidateQueries({ queryKey: qk.edges });
       void qc.invalidateQueries({ queryKey: qk.pending });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
       void qc.invalidateQueries({ queryKey: qk.attention });
@@ -71,16 +82,35 @@ export function useRegisterEdge() {
   });
 }
 
+/**
+ * Takes the answered key `fp` off the list with core's answer. Its card would otherwise go with the next read,
+ * and the cards below would move while someone presses a button there, which loses the click.
+ */
+function dropPendingEdge(qc: QueryClient, fp: string) {
+  // First: cancelling a read puts back the list from before it.
+  void qc.cancelQueries({ queryKey: qk.pending, exact: true });
+  qc.setQueryData<PendingEdge[]>(qk.pending, (list) => list?.filter((p) => p.key_path !== fp));
+}
+
 export function useApprovePendingEdge() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ fp, name }: { fp: string; name: string }) =>
+    mutationFn: (approval: { fp: string; key: string; name: string }) =>
       noteOutcome("edges", () =>
-        unwrap(client.POST("/api/ui/v1/edges/pending/{fp}/approve", { params: { path: { fp } }, body: { name } })),
+        unwrap(
+          client.POST("/api/ui/v1/edges/pending/{fp}/approve", {
+            params: { path: { fp: approval.fp } },
+            body: { name: approval.name },
+          }),
+        ),
       ),
-    onSettled: async () => {
+    onSuccess: ({ id }, { fp, key, name }) => {
+      dropPendingEdge(qc, fp);
+      addEdge(qc, id, { name, key });
+    },
+    onSettled: () => {
       void qc.cancelQueries({ queryKey: ["unifi"] }, { silent: true });
-      await qc.invalidateQueries({ queryKey: qk.edges });
+      void qc.invalidateQueries({ queryKey: qk.edges });
       void qc.invalidateQueries({ queryKey: qk.pending });
       void qc.invalidateQueries({ queryKey: ["unifi"] });
       void qc.invalidateQueries({ queryKey: qk.attention });
@@ -93,6 +123,7 @@ export function useDismissPendingEdge() {
   return useMutation({
     mutationFn: (fp: string) =>
       unwrap(client.DELETE("/api/ui/v1/edges/pending/{fp}", { params: { path: { fp } } })),
+    onSuccess: (_answer, fp) => dropPendingEdge(qc, fp),
     onSettled: () => {
       void qc.invalidateQueries({ queryKey: qk.pending });
       void qc.invalidateQueries({ queryKey: qk.attention });

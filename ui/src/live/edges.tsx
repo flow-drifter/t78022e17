@@ -582,7 +582,7 @@ function PendingKeyRow({
     }
     busyRef.current = true;
     try {
-      const outcome = await approve.mutateAsync({ fp: item.key_path, name: trimmed });
+      const outcome = await approve.mutateAsync({ fp: item.key_path, key: item.key, name: trimmed });
       onApproved(outcome.id);
     } catch (e) {
       const message = mapWriteError(e).message;
@@ -3750,6 +3750,8 @@ function useSyncMissingEdge(
       missingSyncRef.current = null;
       return;
     }
+    // A read of the list under way can have the gateway: another one would cancel it, and so on without end.
+    if (edgesQuery.isFetching) return;
     if (!statusQuery.isSuccess && !resolvedQuery.isSuccess) return;
     const syncKey = `${edgeId}:${edgesQuery.dataUpdatedAt}:${statusQuery.dataUpdatedAt}:${resolvedQuery.dataUpdatedAt}`;
     if (missingSyncRef.current === syncKey) return;

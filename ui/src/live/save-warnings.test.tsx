@@ -191,7 +191,7 @@ it("keeps the warnings of gateway writes and of applied provider files too", asy
   );
   await act(async () => {
     await result.current.register.mutateAsync({ id: "registered", name: "registered" });
-    await result.current.approve.mutateAsync({ fp: "fp1", name: "approved" });
+    await result.current.approve.mutateAsync({ fp: "fp1", key: "SHA256:fp1", name: "approved" });
     await result.current.apply.mutateAsync({ id: "p", body: {} });
     await saveEdgeComposed("changed", () => Promise.resolve({ body: { id: "changed", name: "changed" } as never }));
   });
