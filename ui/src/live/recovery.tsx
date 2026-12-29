@@ -33,7 +33,7 @@ import { timestamp } from "../../console/time";
 import { SettingsConflictBanner, computeNextConsoleOrigin, normalizeBrowserHost } from "./administration";
 import { corePortDefaults } from "./defaults";
 import { Field } from "./field";
-import { sameStringList } from "./helpers";
+import { protocolLabel, sameStringList } from "./helpers";
 import { LoadingPageCards } from "./loading";
 import { useLiveSession } from "./provider";
 import { NoteRetry, ReadErrorNote, useAlreadyShown } from "./read-note";
@@ -773,7 +773,7 @@ function LanCaGatewaySection({
             {group.items.map((item) => {
               return (
                 <State key={item.listener} tone={LISTENER_CERT_TONE[item.state]}>
-                  {item.listener.toUpperCase()}: {label(LISTENER_CERT_STATE, item.state)}
+                  {protocolLabel(item.listener)}: {label(LISTENER_CERT_STATE, item.state)}
                 </State>
               );
             })}

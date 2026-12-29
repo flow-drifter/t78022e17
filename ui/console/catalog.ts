@@ -72,7 +72,7 @@ export type Field = {
 };
 type Spec = { columns: [string, string, string]; defaults: Values; fields: Field[]; description: string };
 const enabled: Field = { key: "enabled", label: "Enabled", type: "toggle" };
-const proxy: Field = { key: "proxy", label: "Proxy", ref: "proxies", optional: true };
+const proxy: Field = { key: "proxy", label: "Proxy", ref: "proxies", optional: true, empty: "Direct" };
 const trust: Field = { key: "trust", label: "Trust store", help: "Select the certificate authorities Picket trusts for this connection. Mozilla roots uses the standard public authorities.", ref: "stores", optional: true };
 const group: Field = { key: "group", label: "Upstream group", ref: "groups" };
 const encrypted = (v: Values) => ["DoH", "DoT"].includes(String(v.transport));
@@ -106,7 +106,7 @@ function authFields(applies: (v: Values) => boolean, credentials: (v: Values) =>
       section: "Authentication and routing",
     },
     { ...trust, when: applies, section: "Authentication and routing" },
-    { ...proxy, empty: "Direct", when: applies, section: "Authentication and routing" },
+    { ...proxy, when: applies, section: "Authentication and routing" },
   ];
 }
 export function providerModuleFor(source: Values["source"] | undefined): string {
@@ -425,6 +425,7 @@ export function trustStore(item: Entry): Entry {
 }
 export const yes = (on?: boolean) => (on ? "Yes" : "No");
 export const protocols = { dot: "DoT", doh: "DoH", tcp: "TCP", udp: "UDP" };
+export const protocolName = (id: string) => (Object.hasOwn(protocols, id) ? protocols[id as keyof typeof protocols] : id.toUpperCase());
 function providerSourceFields(p: FeedProviderDef, c: Record<string, string | number | boolean | undefined>): Values {
   if (p.preset) return { preset: (p.preset as { id: string }).id };
   if (p.module === "github") return { repo: `${c.owner}/${c.repo}`, branch: String(c.branch || "main") };
@@ -535,7 +536,7 @@ export function fieldValue(page: Area, row: Entry, key: string, all: Catalog) {
   if (key === "enabled") return value === "Yes" ? "Enabled" : "Disabled";
   if (Array.isArray(value))
     return String(value.length + (key === "members" ? all.upstreams.filter((u) => u.owner === row.id).length : 0));
-  const ref = specs[page].fields.find((f) => f.key === key)?.ref;
-  if (ref) return all[ref].find((r) => r.id === value)?.name ?? "—";
+  const field = specs[page].fields.find((f) => f.key === key);
+  if (field?.ref) return (value ? all[field.ref].find((r) => r.id === value)?.name : field.empty) ?? "—";
   return value || "—";
 }

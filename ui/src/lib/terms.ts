@@ -114,7 +114,7 @@ export const QUERY_LOG: Terms = {
   },
   blocked_and_problems: {
     label: "Blocked and problem queries",
-    help: "Ordinary allowed queries are not kept. Lookups and rule updates still check them on core.",
+    help: "Ordinary allowed queries are not kept. Lookups and rule updates still check them on Core.",
   },
 };
 

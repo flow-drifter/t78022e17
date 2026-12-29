@@ -33,7 +33,7 @@ export function normalizeOperator(raw: string): string {
 }
 
 export function formatEndpoint(protocol: string | undefined, ip: string | undefined, port: number | undefined): string {
-  const proto = (protocol ?? "dot").toUpperCase();
+  const proto = protocolLabel(protocol ?? "dot");
   const host = ip ?? "";
   const formattedHost = host.includes(":") ? `[${host}]` : host;
   return `${proto} · ${formattedHost}:${port ?? 853}`;
@@ -41,6 +41,8 @@ export function formatEndpoint(protocol: string | undefined, ip: string | undefi
 
 export function protocolLabel(protocol: string | undefined): string {
   switch (protocol) {
+    case "dns":
+      return "DNS";
     case "dot":
       return "DoT";
     case "doh":

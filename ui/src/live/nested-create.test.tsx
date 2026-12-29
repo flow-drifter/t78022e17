@@ -315,7 +315,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
 
     const parentDialog = await screen.findByRole("dialog", { name: "New upstream group" });
     fireEvent.change(within(parentDialog).getByLabelText("Name"), { target: { value: "Encrypted Group" } });
-    await chooseOption("Add upstream", "Corp DoT (DOT · 198.51.100.10:853)", parentDialog);
+    await chooseOption("Add upstream", "Corp DoT (DoT · 198.51.100.10:853)", parentDialog);
     await chooseOption("Selection strategy", "Failover (in order)", parentDialog);
 
     // Open nested proxy creation and test client validation, server failure, and retry.
@@ -708,7 +708,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     await chooseOption("DNS group", "+ Create upstream group", lookupDialog);
     const groupDialog = await screen.findByRole("dialog", { name: "New upstream group" });
     fireEvent.change(within(groupDialog).getByLabelText("Name"), { target: { value: "Outer Group" } });
-    await chooseOption("Add upstream", "Corp DoT (DOT · 198.51.100.10:853)", groupDialog);
+    await chooseOption("Add upstream", "Corp DoT (DoT · 198.51.100.10:853)", groupDialog);
 
     // Open a second-level nested proxy dialog inside the nested upstream group dialog.
     const innerProxyTrigger = within(groupDialog).getByRole("combobox", { name: "Outbound proxy" });
@@ -847,7 +847,7 @@ describe("nested dependency creation isolates child forms from parent forms", ()
     await chooseOption("DNS group", "+ Create upstream group", parentDialog);
     const dirtyGroup = await screen.findByRole("dialog", { name: "New upstream group" });
     fireEvent.change(within(dirtyGroup).getByLabelText("Name"), { target: { value: "Lookup DoT" } });
-    await chooseOption("Add upstream", "Corp DoT (DOT · 198.51.100.10:853)", dirtyGroup);
+    await chooseOption("Add upstream", "Corp DoT (DoT · 198.51.100.10:853)", dirtyGroup);
     fireEvent.keyDown(dirtyGroup, { key: "Escape" });
     const groupPrompt = await screen.findByRole("alertdialog", { name: "Discard unsaved changes?" });
     fireEvent.click(within(groupPrompt).getByRole("button", { name: "Keep editing" }));

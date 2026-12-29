@@ -776,7 +776,7 @@ export function DeviceDetails({ d, ctx }: Readonly<{ d: Station; ctx: DetailProp
             <InventoryNotice ctx={ctx} edge={d.edge} />
             {!gatewayEdge && !data.active(d.edge) && (
               <OfflineNotice edge={d.edge} ctx={ctx}>
-                {p ? "The gateway hasn't confirmed this assignment." : "The gateway hasn’t reported its current status."} UniFi inventory may be out of date.
+                {p ? "The gateway hasn’t confirmed this assignment." : "The gateway hasn’t reported its current status."} UniFi inventory may be out of date.
               </OfflineNotice>
             )}
             {gatewayEdge && <EdgeDetails edge={gatewayEdge} ctx={ctx} />}

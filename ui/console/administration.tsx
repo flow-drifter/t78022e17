@@ -2,7 +2,7 @@ import { nextTimeRowIndex, timestamp } from "./time";
 import { escapeControl, escapeControlKeepLines } from "../src/lib/text";
 import { hasControlCharacter, PASSWORD_CONTROL_HINT, validateNewPassword } from "../src/lib/password";
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Server, Clock, Download, Funnel, FingerprintPattern, KeyRound } from "lucide-react";
+import { Server, Clock, Clock3, Download, Funnel, FingerprintPattern, KeyRound } from "lucide-react";
 import { coreHosts, corePortDefaults, isDnsLabel } from "./model";
 import { CopyValue } from "./copy";
 import {
@@ -171,7 +171,7 @@ export function Administration({ ctx }: Readonly<{ ctx: Context }>) {
     if (!fields.current) throw new Error("Enter the current password.");
     const problem = validateNewPassword(fields.password);
     if (problem) throw new Error(problem);
-    if (fields.password !== fields.repeat) throw new Error("The new passwords don't match.");
+    if (fields.password !== fields.repeat) throw new Error("The new passwords don’t match.");
     setFields(blank);
     setPasteError("");
     demo.access.changedAt = Date.now();
@@ -388,6 +388,34 @@ export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Co
   const emptyText = missing.length ? "No matches in the available entries." : "No matching log entries.";
   return (
     <>
+      <div className="page-heading">
+        <h1>Diagnostics</h1>
+        {!offline && (
+          <Toggle
+            label="Follow"
+            value={follow}
+            onChange={(next) => {
+              setFollow(next);
+              if (next) {
+                setNow(Date.now());
+                setOffset(0);
+              }
+            }}
+          />
+        )}
+        <Choice
+          small
+          icon={Clock3}
+          label="Log range"
+          value={range}
+          options={WINDOWS.map((w) => ({ value: w, label: diagWindowLabel(w) }))}
+          onChange={(r) => {
+            setRange(r as DiagWindow);
+            setNow(Date.now());
+            setOffset(0);
+          }}
+        />
+      </div>
       <div className="log-tools">
         <Choice
           label="Log source"
@@ -398,29 +426,8 @@ export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Co
           ]}
           onChange={(id) => go("diagnostics", id)}
         />
-        <Choice
-          label="Log range"
-          value={range}
-          options={WINDOWS.map((w) => ({ value: w, label: diagWindowLabel(w) }))}
-          onChange={(r) => {
-            setRange(r as DiagWindow);
-            setNow(Date.now());
-            setOffset(0);
-          }}
-        />
         {!offline && (
           <>
-            <Toggle
-              label="Follow"
-              value={follow}
-              onChange={(next) => {
-                setFollow(next);
-                if (next) {
-                  setNow(Date.now());
-                  setOffset(0);
-                }
-              }}
-            />
             <ListSearch
               label="Search logs"
               value={term}

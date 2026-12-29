@@ -149,6 +149,7 @@ import {
 import { LiveEdgeActivity, LiveEdgePerformance } from "./edge-telemetry";
 import { EquipmentTemporaryAccessSection } from "./equipment-temp-access";
 import { NestedCreateDialog } from "./nested-create";
+import { protocolLabel } from "./helpers";
 import { cleanupOwnershipKind, encodeNetworkKey } from "./network-model";
 import { useLiveSession } from "./provider";
 import { ClientsLeftOutNote } from "./clients-left-out";
@@ -1034,7 +1035,7 @@ function DnsEndpointsSection({ endpoints }: Readonly<{ endpoints: DnsEndpoint[] 
     >
       <FactList
         rows={endpoints.map((ep) => ({
-          label: `${ep.proto.toUpperCase()} · ${escapeControl(ep.id)}`,
+          label: `${protocolLabel(ep.proto)} · ${escapeControl(ep.id)}`,
           value: (
             <span>
               <State tone={ep.bound ? "green" : "amber"}>{ep.bound ? "Bound" : "Unbound"}</State>{" "}

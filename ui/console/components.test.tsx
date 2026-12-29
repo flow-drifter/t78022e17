@@ -1609,7 +1609,7 @@ describe("Administration demo password form", () => {
     // 5. Mismatched confirmation fails and preserves typed inputs.
     fillPasswords(form, "current-pass", "valid-new", "mismatch");
     fireEvent.click(form.submit());
-    expect(screen.getByRole("alert")).toHaveTextContent("The new passwords don't match.");
+    expect(screen.getByRole("alert")).toHaveTextContent("The new passwords don’t match.");
     expect(form.current().value).toBe("current-pass");
     expect(form.next().value).toBe("valid-new");
     expect(form.repeat().value).toBe("mismatch");

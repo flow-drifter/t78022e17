@@ -11,7 +11,7 @@ export function IdsIntegration({ data, id, go }: Pick<DetailProps, "data" | "go"
     <div className="browser-integration">
       <section>
         <h2>
-          <icons.ids /> Suricata rules
+          <icons.ids size={16} /> Suricata rules
         </h2>
         {bundles.length ? (
           <>

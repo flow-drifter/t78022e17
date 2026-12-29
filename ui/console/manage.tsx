@@ -1,4 +1,4 @@
-import { RelatedList } from "./table";
+import { capitalise, RelatedList } from "./table";
 import { dnsGroups, groupSettings, validateDnsGroups } from "./dns-groups";
 import { timestamp, relativeTime } from "./time";
 import { EndpointHealth, Failover, ServerList } from "./upstreams";
@@ -1291,7 +1291,7 @@ export function CatalogEditor({
         apply={save}
         submit={item ? "Apply Changes" : "Create " + (kind ?? "record")}
       >
-        {showOverrides && <OverrideFilter title={catalogPages[page]} count={overrideCount} pending={!!filteredFields.length || showServers || showRules} ctx={ctx} />}
+        {showOverrides && <OverrideFilter title={capitalise(kind ?? "") + " settings"} count={overrideCount} pending={!!filteredFields.length || showServers || showRules} ctx={ctx} />}
         <CatalogNameSection page={page} kind={kind} filtered={filtered} item={item} name={name} setName={setName} fields={fields} renderControl={(f) => control(f)} />
         <CatalogConfigurationSection
           page={page}

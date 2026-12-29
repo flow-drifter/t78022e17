@@ -7,7 +7,7 @@ import { FeedRecords } from "./records";
 import { checksFor } from "./safety";
 import { icons } from "./icons";
 import { decisionColours } from "./decisions";
-import { isArea } from "./catalog";
+import { isArea, protocolName } from "./catalog";
 import { CatalogDetails } from "./manage";
 import { enforceTrial, stopTrial } from "../src/features/profiles/model";
 import { hasDraft } from "./drafts";
@@ -547,7 +547,7 @@ export function formatBundleCheckResult(
   const outcome = outcomeName(result.outcome);
   if (outcome === "none") return noMatchResult(result.matches.length);
   if (outcome === "exception") {
-    return ["Exception", source ? `Exception in ${source} cancels that feed's block.` : "An exception cancels its own feed's block of this name."];
+    return ["Exception", source ? `Exception in ${source} cancels that feed’s block.` : "An exception cancels its own feed’s block of this name."];
   }
   if (outcome === "rewrite" || outcome === "host_mapping") return formatRewriteBundleCheck(result, source);
   if (outcome === "block") {
@@ -787,7 +787,7 @@ function Record({ l, ctx }: Readonly<{ l: Log; ctx: DetailProps }>) {
           rows={[
             ...(temporary ? [{ label: "Reason", value: "Temporary allow" }] : []),
             ...(l.refusal && isPolicyRefusal(l.refusal) ? [{ label: "Reason", value: reason(l.refusal) }] : []),
-            { label: "Protocol", value: l.proto.toUpperCase() },
+            { label: "Protocol", value: protocolName(l.proto) },
             { label: "Source IP", value: l.source_addr },
             { label: "Device", value: device ? <DeviceLabel device={device} go={go} /> : <UnknownDevice /> },
             { label: "Gateway", value: <GatewayLabel data={data} edge={l.edge} go={go} /> },

@@ -226,8 +226,8 @@ try {
   await field("Name").fill("Rejected gateway");
   await choose("Default profile", "Kids");
   await at(".edge-group summary").filter({ hasText: "General" }).click();
-  await field("Edge name").fill("Office");
-  await blockedDelete("Delete edge");
+  await field("Gateway name").fill("Office");
+  await blockedDelete("Delete gateway");
   await click("Apply Changes");
   assert.match(await at(".inline-footer [role=alert]").innerText(), /already exists/);
   await click("Cancel");

@@ -554,7 +554,7 @@ try {
   assert.equal((await colours(viewAlert))[0], (await colours(banner))[0]);
   assert.equal(await at('.identity .feed-emblem[aria-label="Provider feed · Privacy"]').count(), 1);
   assert.equal(await at(".identity .under a").innerText(), "HaGeZi");
-  assert.match(await at(".identity .under").innerText(), /adblock · Privacy/);
+  assert.match(await at(".identity .under").innerText(), /Adblock · Privacy/);
   assert.match(await panel(), /184,000 active records/);
   assert.doesNotMatch(await panel(), /Proposed changes|Total changes/);
   assert.equal(await at('tr[aria-selected=true] .feed-emblem[aria-label="Provider feed · Privacy"]').count(), 1);
@@ -999,11 +999,11 @@ try {
   await row("Office");
   assert.match(await panel(), /No UniFi controller/);
   await tab("Settings");
-  assert.equal(await byLabel("Edge name").inputValue(), "Office");
+  assert.equal(await byLabel("Gateway name").inputValue(), "Office");
   await group("Memory");
   await row("Home gateway");
   assert.equal(await byLabel("Bundles (MiB)").isVisible(), true);
-  assert.equal(await byLabel("Edge name").inputValue(), "Home gateway");
+  assert.equal(await byLabel("Gateway name").inputValue(), "Home gateway");
   await group("Memory");
   assert.equal(await at("[role=dialog]").count(), 0);
   assert.equal(await at(".grid").isVisible(), true);
@@ -1011,12 +1011,12 @@ try {
   assert.deepEqual(await at(".inspector .tab-label").allTextContents(), ["Overview", "Activity", "Performance", "Settings"]);
   const alias = byLabel("Name");
   await alias.fill("Draft gateway");
-  await byLabel("Edge name").fill("Draft edge");
+  await byLabel("Gateway name").fill("Draft edge");
   await choose("Default profile", "Kids");
   assert.equal(await at(".inspector .inline-footer").count(), 1);
   await button("Cancel");
   assert.equal(await alias.inputValue(), "Home gateway");
-  assert.equal(await byLabel("Edge name").inputValue(), "Home gateway");
+  assert.equal(await byLabel("Gateway name").inputValue(), "Home gateway");
   assert.match(await dns.innerText(), /Default/);
   const autoUpdate = page.getByRole("switch", { name: "Install Picket edge updates automatically" });
   assert.equal(await autoUpdate.isChecked(), true);
@@ -1042,7 +1042,7 @@ try {
   assert.equal(await fieldsShown(), 1);
   assert.equal(await cacheSize.inputValue(), "9");
   assert.equal(await byLabel("Keep expired answers (seconds)").isVisible(), false);
-  assert.doesNotMatch(await panel(), /Delete edge|Replace the key/);
+  assert.doesNotMatch(await panel(), /Delete gateway|Replace the key/);
   await filterOverrides.click();
   assert.deepEqual(await positionOf(cacheSize), cachePosition);
   await button("Cancel");
@@ -1051,7 +1051,7 @@ try {
   await group("Answer cache");
   assert.equal(await autoUpdate.isChecked(), true);
   await choose("Default profile", "Kids");
-  await byLabel("Edge name").fill("Main edge");
+  await byLabel("Gateway name").fill("Main edge");
   await group("Limits per device");
   await byLabel("Queries per second").fill("125");
   await group("Memory");
@@ -1386,7 +1386,7 @@ try {
     await at(".segments button").filter({ hasText: "Gateways" }).click();
     await row(edge);
     await tab("Settings");
-    await confirm("Delete edge", "Delete edge");
+    await confirm("Delete gateway", "Delete gateway");
     assert.equal(await at(".grid tbody tr").filter({ hasText: edge }).count(), 0);
   }
   assert.equal(await at(".grid tbody tr").count(), 0);

@@ -413,7 +413,7 @@ export function RuleReachDetails({
       {reach.elsewhere.map(({ bundle, what, profiles }) =>
         (bundle.purpose ?? "block") === "block" || bundle.purpose === "allow" ? (
           <FactList key={bundle.id} rows={[
-            { label: block ? "Allows the name instead in" : "Lifts this feed's own blocks in", value: bundle.name },
+            { label: block ? "Allows the name instead in" : "Lifts this feed’s own blocks in", value: bundle.name },
             { label: "Used by", value: <ProfileList data={data} ids={profiles.flatMap((profile) => profile.id ?? [])} label={"Profiles using " + (bundle.name ?? "this bundle")} empty="No profiles" /> },
           ]} />
         ) : <p key={bundle.id}>{bundle.name} · {what}</p>

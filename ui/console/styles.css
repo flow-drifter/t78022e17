@@ -620,7 +620,8 @@ kbd svg {
   gap: 10px;
 }
 .page-heading .setting { gap: 7px; margin-left: auto; min-height: var(--control-height); }
-.page-heading .setting + .period { margin-left: 4px; }
+.page-heading > .choice.small { margin-left: auto; }
+.page-heading .setting + :is(.period, .choice.small) { margin-left: 4px; }
 .page-heading h1 {
   display: flex;
   align-items: center;
@@ -928,6 +929,10 @@ input::placeholder {
   margin-inline: 17px 3px;
   color: var(--sub);
 }
+/* A status dot and its gap, so the name lines up with those of known devices. */
+.grid .device-label.unidentified > svg {
+  margin-inline: 15px 0;
+}
 .query-name small {
   display: none;
 }
@@ -957,7 +962,7 @@ input::placeholder {
   padding-block: 3px;
 }
 .inline-dates .query-name small {
-  padding-bottom: 6px;
+  padding: 0 0 6px calc(var(--row-icon-size) + 8px);
 }
 .inline-dates .query-name .name > span:last-child {
   padding-bottom: 2px;
@@ -1053,6 +1058,15 @@ input::placeholder {
   margin-block: 3px;
   line-height: 16px;
 }
+/* A shortened name can hide the part that tells two records apart. Queries show the whole domain. */
+.grid:not(.queries) .name > span:last-child {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .grid.alerts .name > span:last-child,
 .grid.queries .name > span:last-child {
   white-space: normal;
@@ -1106,12 +1120,8 @@ input::placeholder {
   font-size: 11.5px;
   color: var(--muted);
   white-space: normal;
-  margin: 0 0 3px 52px;
-}
-@container workspace (max-width: 505px) {
-  .folded-device {
-    margin-left: 0;
-  }
+  /* Under the name: past the status dot, the picture and their gaps. */
+  margin: 0 0 3px calc(var(--row-icon-size) + 23px);
 }
 .feed-warning {
   display: block;
@@ -1134,8 +1144,10 @@ input::placeholder {
 .feed-warning .state,
 .folded-device .state {
   font-size: inherit;
-  gap: 4px;
   vertical-align: bottom;
+}
+.folded-device .state {
+  gap: 4px;
 }
 .folded-device .state svg {
   flex: none;
@@ -1144,6 +1156,10 @@ input::placeholder {
 }
 .grid .right {
   text-align: right;
+}
+/* Right-aligned values would otherwise run into the left-aligned column after them. */
+.grid .right + :not(.right) {
+  padding-left: 28px;
 }
 .grid .right button {
   justify-content: flex-end;
@@ -1256,6 +1272,11 @@ small .profile {
   font-size: 12px;
   gap: 7px;
 }
+/* With an icon inside, a baseline-aligned label sits above the middle of its row. */
+.state,
+.connection {
+  vertical-align: middle;
+}
 .empty {
   text-align: center;
   padding: 60px 18px;
@@ -1332,16 +1353,13 @@ small .profile {
   border-radius: 7px;
 }
 .title-rename {
-  gap: 7px;
-  padding: 2px 10px;
+  padding: 2px 24px;
 }
+/* Out of the flow, so that the name stays centred. */
+.title-rename svg,
 .title-edit svg {
   position: absolute;
   left: 5px;
-}
-.title-rename svg,
-.title-edit svg {
-  flex: none;
   color: var(--blue);
 }
 .title-rename svg {
@@ -1536,7 +1554,8 @@ small .profile {
   box-shadow: var(--shadow);
   font-size: 12px;
 }
-.tabs [role="tab"]:is(:focus-visible, :hover) .tab-label {
+/* The open tab needs no hint, which would cover the heading below it. */
+.tabs [role="tab"]:not([aria-selected="true"]):is(:focus-visible, :hover) .tab-label {
   visibility: visible;
   transition: visibility 0s 0.45s;
 }
@@ -1658,6 +1677,9 @@ strong + .facts {
 .facts .copy-text + button svg {
   width: 15px;
   height: 15px;
+}
+.facts > div:has(> dd > .device-label) {
+  align-items: center;
 }
 .facts dt {
   color: var(--muted);
@@ -2332,6 +2354,9 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   .zoom-actions {
     margin-right: auto;
   }
+  .zoom-actions small {
+    display: none;
+  }
 }
 @container workspace (max-width: 655px) {
   .decisions {
@@ -2350,7 +2375,6 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
     margin: 0;
     justify-content: center;
   }
-  .zoom-actions small,
   .zoom-actions:not(:has(button)) {
     display: none;
   }
@@ -2809,6 +2833,14 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   border-radius: 9px;
   z-index: 8;
   white-space: nowrap;
+  /* It covers controls for a moment, and must not take their clicks. */
+  pointer-events: none;
+}
+@media (max-width: 599px) {
+  /* Above the save bar at the foot of a panel. */
+  .toast {
+    bottom: 84px;
+  }
 }
 .toast svg {
   color: var(--mint);
@@ -3174,6 +3206,17 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   .device-label .dot {
     width: 6px;
     height: 6px;
+  }
+}
+@container workspace (max-width:430px) {
+  .toolbar > .segments {
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .toolbar > .segments:has(:nth-child(5)) button {
+    padding: 0 3px;
+    font-size: 11px;
   }
 }
 @container workspace (max-width:379px) {
@@ -3743,6 +3786,9 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   text-wrap: balance;
   font-weight: 400;
 }
+.secret-link {
+  justify-self: start;
+}
 .meta-row {
   display: flex;
   align-items: center;
@@ -3756,7 +3802,7 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   grid-template-columns: minmax(0, 1fr);
   align-items: center;
   gap: 6px;
-  margin-top: 10px;
+  margin-top: 12px;
   font-size: 12px;
 }
 .field-source {
@@ -3863,6 +3909,11 @@ input[type="number"]::-webkit-outer-spin-button {
   min-width: 0;
   text-align: right;
 }
+/* As a heading over its fields, not a row of its own. */
+.edge-fields .field > .meta-row {
+  margin: 0;
+  padding: 0;
+}
 .meta-row > span {
   color: var(--muted);
 }
@@ -3923,7 +3974,7 @@ input[type="number"]::-webkit-outer-spin-button {
   padding: 10px 6px 18px;
 }
 /* A field looks the same in every panel, whether or not it sits in a form with Apply. */
-:is(.inline-edit, .tab-body) .field {
+:is(.inline-edit, .tab-body) :is(.field, .setting) {
   font-size: 12px;
   font-weight: 480;
   color: var(--text);
@@ -4420,7 +4471,8 @@ input[type="number"]::-webkit-outer-spin-button {
 .browser-integration h2 svg {
   color: var(--blue);
 }
-.system-settings .edge-field {
+.system-settings .edge-field,
+.admin-page .edge-field {
   min-height: 58px;
   margin: 0;
   padding: 7px 0;
@@ -4432,7 +4484,7 @@ input[type="number"]::-webkit-outer-spin-button {
   white-space: normal;
   font-size: 12px;
 }
-.system-settings .field-source {
+:is(.system-settings, .admin-page) .edge-field .field-source {
   font-size: 13px;
 }
 .system-settings .edge-field input:is([type="number"], [type="text"]),
@@ -4491,6 +4543,16 @@ input[type="number"]::-webkit-outer-spin-button {
   overflow-wrap: anywhere;
   margin-top: 6px;
 }
+/* Inside a sentence, the names stay in its line. */
+.access-source p .chips {
+  display: inline;
+}
+.access-source p .profile:first-child {
+  margin-left: 0;
+}
+.endpoint-line {
+  display: block;
+}
 .access-source p {
   margin: 9px 0 0;
   line-height: 1.6;
@@ -4501,10 +4563,17 @@ input[type="number"]::-webkit-outer-spin-button {
 
 .preset-fields {
   display: grid;
-  grid-template-columns: minmax(100px, 35%) minmax(0, 1fr);
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   align-items: end;
   gap: 12px 10px;
   margin-bottom: 12px;
+}
+.preset-fields:last-child {
+  margin-bottom: 0;
+}
+/* A switch row brings its own space above. */
+.preset-fields:has(+ .setting) {
+  margin-bottom: 2px;
 }
 .inline-edit .preset-fields > .field {
   min-width: 0;
@@ -4537,6 +4606,7 @@ input[type="number"]::-webkit-outer-spin-button {
 .system-status summary::-webkit-details-marker { display: none; }
 .system-status summary:hover { background: var(--hover); }
 .system-status summary strong { color: var(--ink); }
+.system-status summary .state { font-size: inherit; }
 .system-status summary b {
   color: var(--gold);
   display: flex;
@@ -4716,9 +4786,14 @@ input[type="number"]::-webkit-outer-spin-button {
 .inline-edit .settings-group > summary + * {
   margin-top: 14px;
 }
-.settings-group .inherited-field + .inherited-field,
 .settings-group .subscription + .subscription {
   margin-top: 16px;
+}
+.settings-group .inherited-field + .inherited-field {
+  margin-top: 12px;
+}
+.edge-fields .rule + .field {
+  margin-top: 12px;
 }
 .settings-group .subscription > span {
   margin-top: 6px;
@@ -5170,7 +5245,7 @@ input[type="number"]::-webkit-outer-spin-button {
   justify-content: space-between;
   flex-wrap: wrap;
 }
-.check-history .list-foot, .section > .linkrow + .list-foot, .status-queues + .list-foot {
+.check-history .list-foot, .section > .linkrow + .list-foot, .status-queues + .list-foot, .status-queues > .list-foot {
   padding: 6px 0 0;
   gap: 4px;
 }
@@ -5188,7 +5263,7 @@ input[type="number"]::-webkit-outer-spin-button {
 .log-tools .choice {width:auto;min-width:100px;max-width:min(100%,230px)}
 .log-tools .segments {flex:0 0 auto;flex-wrap:wrap;max-width:100%}
 .log-tools .setting {gap:8px;margin:0 6px}
-.log-tools .source-search {flex:1 1 170px;min-width:0}
+.log-tools .source-search {flex:1 1 130px;min-width:0}
 .log-tools .source-search input {width:100%;height:var(--control-height)}
 .log-lines tr {cursor:auto}
 .log-lines th:first-child {width:177px}

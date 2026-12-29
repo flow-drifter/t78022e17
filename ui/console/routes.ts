@@ -19,7 +19,7 @@ export type Area = keyof typeof catalogPages;
 export const isArea = (page: string): page is Area => Object.hasOwn(catalogPages, page);
 
 export const creation = {
-  unifi: "edge",
+  unifi: "gateway",
   profiles: "profile",
   feeds: "feed",
   bundles: "bundle",

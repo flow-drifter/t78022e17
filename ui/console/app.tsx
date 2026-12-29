@@ -706,7 +706,8 @@ function PageHeading({
   setWindow: (next: { period: TimeSpan; zoom?: TimeSpan }) => void;
   setFollow: (next: boolean) => void;
 }>) {
-  if (page === "settings") return null;
+  // These pages have their own controls in the heading.
+  if (page === "settings" || page === "diagnostics") return null;
   return (
     <div className="page-heading">
       <h1>{pages[page]}</h1>
@@ -1244,7 +1245,7 @@ function DependencyPanel({ request, context, close }: Readonly<{
   return (
     <Dialog.Root open disablePointerDismissal onOpenChange={(open) => { if (!open) dismiss(); }}>
       <Dialog.Portal container={document.querySelector<HTMLElement>(".console")}>
-        <Dialog.Popup className="inspector dependency" ref={panel} aria-label={title} finalFocus={request.trigger}>
+        <Dialog.Popup className="inspector dependency" ref={panel} aria-label={title} initialFocus={() => panel.current?.querySelector("input")} finalFocus={request.trigger}>
           <InspectorContent
             page={request.page}
             createTitle={title}

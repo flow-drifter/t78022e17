@@ -2038,20 +2038,23 @@ function LiveAuthenticatedShell({
       }
     >
       <UnreachableShown.Provider value={unreachable}>
-        <div className="page-heading">
-          <h1>{notFound ? "Page not found" : pages[page]}</h1>
-          {!notFound && page === "queries" && (
-            <>
-              <Toggle label="Follow" value={queriesFollowing} onChange={setQueriesFollowEnabled} />
-              <LiveTimePicker
-                source="query_logs"
-                range={queryWindow?.activeSpan ?? queriesFallbackSpan}
-                onChange={setQueriesRange}
-              />
-            </>
-          )}
-          {!notFound && TIME_SCOPED_PAGES.has(page) && <LiveTimePicker range={range} onChange={setRange} />}
-        </div>
+        {/* Diagnostics has its own controls in the heading. */}
+        {(notFound || page !== "diagnostics") && (
+          <div className="page-heading">
+            <h1>{notFound ? "Page not found" : pages[page]}</h1>
+            {!notFound && page === "queries" && (
+              <>
+                <Toggle label="Follow" value={queriesFollowing} onChange={setQueriesFollowEnabled} />
+                <LiveTimePicker
+                  source="query_logs"
+                  range={queryWindow?.activeSpan ?? queriesFallbackSpan}
+                  onChange={setQueriesRange}
+                />
+              </>
+            )}
+            {!notFound && TIME_SCOPED_PAGES.has(page) && <LiveTimePicker range={range} onChange={setRange} />}
+          </div>
+        )}
         <SaveDock value={dock}>
           {/* A panel opens into the console, which is there after the first render. */}
           <CreateRouteContext value={dock ? createRoutes : { ...createRoutes, kind: undefined }}>
