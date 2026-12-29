@@ -920,7 +920,7 @@ describe("who asked, on Queries", () => {
       ], { prependExtra: true }),
     );
     const { qc } = renderLive("/queries");
-    const client = (name: string) => screen.getByRole("link", { name: new RegExp(name) }).closest("tr")!.cells[2]!;
+    const client = (name: string) => screen.getByRole("link", { name: (text) => text.includes(name) }).closest("tr")!.cells[2]!;
     // Without UniFi's list, no device is said to be unknown.
     await screen.findByText("doorbell.example");
     expect(client("doorbell.example")).toHaveTextContent(/^192\.0\.2\.77$/);
