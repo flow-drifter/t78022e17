@@ -1,6 +1,8 @@
 // Which sample records the demo shows, and the account menu's choice between them.
 import { Menu } from "@base-ui/react/menu";
 import { Check, Database, RotateCcw } from "lucide-react";
+import type { Data } from "./model";
+import type { List } from "./routes";
 
 const dataSets = { basic: "Basic demo data", full: "Full demo data" };
 export type DataSet = keyof typeof dataSets;
@@ -20,6 +22,14 @@ export function saveDataSet(dataSet: DataSet) {
   } catch {
     // Without storage the choice lasts until the page is reloaded.
   }
+}
+
+/** Whether `id` still names the open record in the next data. Alerts are numbered anew in each data set. */
+export function keepsRecord(page: List, id: string, current: Data, next: Data) {
+  if (page !== "alerts") return next[page].some((item) => item.id === id);
+  const before = current.alerts.find((a) => a.id === id);
+  const after = next.alerts.find((a) => a.id === id);
+  return !!after && (!before || before.dedupe_key === after.dedupe_key);
 }
 
 export function DemoDataMenu({ value, load }: Readonly<{ value: DataSet; load: (dataSet: DataSet, message: string) => void }>) {
