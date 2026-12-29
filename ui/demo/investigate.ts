@@ -848,6 +848,18 @@ function blockOutcome(r: Rule): unknown {
   return r.does === "rewrite" ? { rewrite: { cname: r.cname } } : "block";
 }
 
+/** The kind of rule that decides. */
+function decidingStep(winner: Rule | undefined) {
+  if (!winner) return null;
+  return winner.does === "rewrite" ? "rewrite" : "network";
+}
+
+/** What a matching rule did beside the one that decides. */
+function matchRole(r: Rule, winner: Rule | undefined) {
+  if (r === winner) return "decisive";
+  return r.does === winner?.does ? "also_matched" : "overridden";
+}
+
 /** `GET bundles/{id}/explain`: the bundle's rules as its lists stand now, each list by the bundle's kind. */
 function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchParams) {
   const name = (q.get("name") ?? "").toLowerCase().replace(/\.$/, "");
@@ -874,20 +886,14 @@ function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchPara
   let built: "not_built" | "same" | "differs" = "differs";
   if (!b.head) built = "not_built";
   else if (same) built = "same";
-  let step: "rewrite" | "network" | null = null;
-  if (winner) step = winner.does === "rewrite" ? "rewrite" : "network";
-  const role = (r: Rule) => {
-    if (r === winner) return "decisive";
-    return r.does === winner?.does ? "also_matched" : "overridden";
-  };
   return {
     bundle: b.def.id,
     name,
     outcome,
-    step,
+    step: decidingStep(winner),
     feed_runs: runs,
     built,
-    matches: hits.map((r) => ({ feed: r.feed, rule: r.text, line: r.line, role: role(r) })),
+    matches: hits.map((r) => ({ feed: r.feed, rule: r.text, line: r.line, role: matchRole(r, winner) })),
     partial: false,
     block_cancelled_in: action === "block" ? [...new Set(hits.filter((r) => r.does === "allow").map((r) => r.feed))] : [],
     allow_cancelled_by: [],

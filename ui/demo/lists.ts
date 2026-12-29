@@ -628,7 +628,7 @@ function listsGetProvider(s: DemoState, l: Lists, req: DemoRequest): Answer | nu
   if (path === "/feed-provider-status") return ok(page(l.providers.map((p) => providerStatus(s, l, p, now))));
   if (path === "/feed-providers-review") {
     const added = s.alerts.filter((a) => a.kind === "feed_added" && a.state === "open");
-    return ok(added.sort((a, b) => a.first_seen.localeCompare(b.first_seen) || a.id - b.id).flatMap((a) =>
+    return ok(added.toSorted((a, b) => a.first_seen.localeCompare(b.first_seen) || a.id - b.id).flatMap((a) =>
       s.feeds.filter((f) => f.id === a.feed).map((f) => ({ feed: f.id, name: f.name, alert: a.id, provider: f.provider ?? null, file: f.file ?? null, since: a.first_seen }))));
   }
   if (seg[0] === "feed-providers" && seg.length >= 2) return listsGetSingleProvider(s, l, req);
