@@ -64,36 +64,39 @@ def lockfile(text: str, crates: set[str], old: str, new: str) -> str:
     return re.sub(block, package, text, flags=re.MULTILINE)
 
 
+def releases_with(new: str, old: str, releases: list[str], floor: str, replace: bool) -> list[str]:
+    """`releases` once the workspace goes from `old` to `new`, if it can."""
+    release = old.partition("-")[0]
+    if releases[-1:] != [release]:
+        raise ValueError(f"upgrade.json doesn't end with the X.Y.Z of the workspace's version {old}")
+    if new == old:
+        raise ValueError(f"the version is {old} already")
+    if "-" in new or new == release:
+        if replace or parts(new) != parts(release):
+            raise ValueError(f"{new} isn't a build of the last release listed, {release}")
+        return releases
+    if replace:
+        if floor == release:
+            raise ValueError(f"the floor is {release}: raise or lower it before replacing that version")
+        releases = releases[:-1]
+    if parts(new) <= max((parts(r) for r in releases), default=(-1,)):
+        raise ValueError(f"{new} isn't above the last release {releases[-1]}")
+    return [*releases, new]
+
+
 def changes(root: Path, new: str, replace: bool) -> dict[Path, str]:
     """The new content of every file that changes."""
     policy_file = root / "packaging/upgrade.json"
     policy = json.loads(policy_file.read_text(encoding="utf-8"))
-    releases = list(policy["releases"])
     manifest = root / "Cargo.toml"
     old = tomllib.loads(manifest.read_text(encoding="utf-8"))["workspace"]["package"]["version"]
-    release = old.partition("-")[0]
-    if releases[-1:] != [release]:
-        raise ValueError(f"{policy_file.name} doesn't end with the X.Y.Z of the workspace's version {old}")
-    if new == old:
-        raise ValueError(f"the version is {old} already")
+    releases = releases_with(new, old, policy["releases"], policy["upgrade_floor"], replace)
     out = {}
-    if "-" in new or new == release:
-        if replace or parts(new) != parts(release):
-            raise ValueError(f"{new} isn't a build of the last release listed, {release}")
-    else:
-        if replace:
-            releases.pop()
-            if policy["upgrade_floor"] == release:
-                raise ValueError(f"the floor is {release}: raise or lower it before replacing that version")
-        if parts(new) <= max((parts(r) for r in releases), default=(-1,)):
-            raise ValueError(f"{new} isn't above the last release {releases[-1]}")
+    if releases != policy["releases"]:
         out[policy_file] = '{{\n  "upgrade_floor": {},\n  "releases": {}\n}}\n'.format(
-            json.dumps(policy["upgrade_floor"]), json.dumps([*releases, new]))
-
-    out |= {
-        manifest: once(r'(^\[workspace\.package\]\n(?:(?!\[).*?\n)??version = ")[^"]*(")', new,
-                       manifest.read_text(encoding="utf-8"), "Cargo.toml"),
-    }
+            json.dumps(policy["upgrade_floor"]), json.dumps(releases))
+    out[manifest] = once(r'(^\[workspace\.package\]\n(?:(?!\[).*?\n)??version = ")[^"]*(")', new,
+                         manifest.read_text(encoding="utf-8"), "Cargo.toml")
     # A member that others name with a version as well.
     out[manifest] = re.sub(r'^(picket-[\w-]+ = \{ path = "[^"]+", version = ")' + re.escape(old) + '"',
                            lambda m: f'{m[1]}{new}"', out[manifest], flags=re.MULTILINE)
