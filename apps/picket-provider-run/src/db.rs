@@ -53,7 +53,8 @@ CREATE TABLE files (
     seen_at TEXT,
     updated_at TEXT,
     version TEXT,
-    state TEXT
+    state TEXT,
+    current INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE runs (
     id INTEGER PRIMARY KEY,
@@ -157,7 +158,7 @@ pub fn bind_provider(tx: &Transaction<'_>, module: &str, location: &str) -> Resu
             )?;
             sqs_rows::delete_pending_rows(tx, RUNNER_PROVIDER)?;
             tx.execute(
-                "UPDATE files SET updated_at = NULL, version = NULL, state = NULL",
+                "UPDATE files SET updated_at = NULL, version = NULL, state = NULL, current = 0",
                 [],
             )?;
             // The provider's maintenance tasks were for the old location, as core cancels them
@@ -413,9 +414,15 @@ pub fn ensure_file(tx: &Transaction<'_>, name: &str, format: FeedFormat) -> Resu
     Ok(())
 }
 
-/// The files the database has, by name.
+/// Notes that file `name` is of the provider's present location: a check asked for it or found it.
+pub fn set_current(tx: &Transaction<'_>, name: &str) -> Result<()> {
+    tx.execute("UPDATE files SET current = 1 WHERE name = ?1", [name])?;
+    Ok(())
+}
+
+/// The files known of the provider's present location, by name.
 pub fn file_names(c: &Connection) -> Result<Vec<String>> {
-    let mut st = c.prepare("SELECT name FROM files ORDER BY name")?;
+    let mut st = c.prepare("SELECT name FROM files WHERE current ORDER BY name")?;
     let names = st.query_map([], |r| r.get(0))?;
     Ok(names.collect::<rusqlite::Result<_>>()?)
 }

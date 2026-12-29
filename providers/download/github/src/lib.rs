@@ -1283,6 +1283,7 @@ impl DownloadModule for Module {
                         results[*i] = Some(Err(match &e {
                             CheckError::RateLimited { until } => CheckError::RateLimited { until: *until },
                             CheckError::Missing => CheckError::Missing,
+                            CheckError::NothingDownloaded => CheckError::NothingDownloaded,
                             CheckError::RouteUnavailable(why) => CheckError::RouteUnavailable(why.clone()),
                             CheckError::OverDownloadLimit(over) => CheckError::OverDownloadLimit(*over),
                             CheckError::Failed(_) => failed(&msg),
@@ -1353,6 +1354,7 @@ impl DownloadModule for Module {
                 Err(CheckError::Failed(e)) => return Err(e),
                 Err(
                     e @ (CheckError::Missing
+                    | CheckError::NothingDownloaded
                     | CheckError::RouteUnavailable(_)
                     | CheckError::OverDownloadLimit(_)),
                 ) => {

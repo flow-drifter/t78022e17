@@ -2,6 +2,7 @@
 //! normalized and its secrets resolved, the HTTP client on the provider's route, the staging
 //! directory and size cap), once, or on a schedule with every line recorded in SQLite.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,6 +11,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use jiff::Timestamp;
+use picket_api::files::MissingFile as _;
 use picket_core::clock::Clock;
 use picket_core::config::model::Trigger;
 use picket_core::feeds::schedule;
@@ -164,10 +166,11 @@ impl Provider {
             .module
             .check(&ctx, &self.prepared.config, state, &feeds, &select)
             .await;
+        let had = feeds.iter().filter(|f| f.last.is_some());
+        let had: HashSet<&str> = had.map(|f| f.file.as_str()).collect();
         for (file, r) in result.iter_mut().flat_map(|c| &mut c.files) {
-            let had = || feeds.iter().any(|f| f.file == *file && f.last.is_some());
-            if matches!(r, Ok(CheckOutcome::Unchanged { .. })) && !had() {
-                *r = Err(CheckError::nothing_downloaded());
+            if matches!(r, Ok(CheckOutcome::Unchanged { .. })) && !had.contains(file.as_str()) {
+                *r = Err(CheckError::NothingDownloaded);
             }
         }
         Checked {
@@ -179,19 +182,37 @@ impl Provider {
 
     /// Adds to `files` those of `check`'s listing that a pattern selects now and that the check gave too. The
     /// others are returned: for these the caller checks all files again, as core checks the feeds a listing
-    /// adds.
-    fn add(&self, check: &ProviderCheck, files: &mut Files) -> Files {
-        let listed = check.listing.iter().flat_map(|l| &l.files);
-        let given = |f: &str| {
-            let mut results = check.files.iter();
-            results.any(|(file, r)| file == f && matches!(r, Ok(CheckOutcome::Changed { .. })))
-        };
+    /// adds. `fresh`: the module had no state, so it gave its listing if it has one.
+    fn add(&self, check: &ProviderCheck, fresh: bool, files: &mut Files) -> Files {
+        // A source of one file lists none, so a pattern selects it by its fixed name.
+        let fixed = self.module.fixed_file_for(&self.stored);
+        let fixed = fixed.filter(|_| fresh && check.listing.is_none());
+        let listed = check.listing.iter().flat_map(|l| &l.files).map(String::as_str);
+        let changed = check.files.iter();
+        let changed = changed.filter(|(_, r)| matches!(r, Ok(CheckOutcome::Changed { .. })));
+        let changed: HashSet<&str> = changed.map(|(f, _)| f.as_str()).collect();
+        let mut known: HashSet<&str> = files.iter().map(|(f, _)| f.as_str()).collect();
         let (given, others): (Files, Files) = listed
-            .filter(|f| !files.iter().any(|(known, _)| known == *f))
-            .filter_map(|f| Some((f.clone(), self.selects(f)?)))
-            .partition(|(f, _)| given(f));
+            .chain(fixed)
+            .filter(|f| known.insert(f))
+            .filter_map(|f| Some((f.to_owned(), self.selects(f)?)))
+            .partition(|(f, _)| changed.contains(f.as_str()));
         files.extend(given);
         others
+    }
+
+    /// The files named, and those a pattern selected in an earlier check.
+    fn known_files(&self, conn: &rusqlite::Connection) -> Result<Files> {
+        let mut files = self.files.clone();
+        // The database gives each name once.
+        for file in db::file_names(conn)? {
+            if !self.files.iter().any(|(f, _)| *f == file)
+                && let Some(format) = self.selects(&file)
+            {
+                files.push((file, format));
+            }
+        }
+        Ok(files)
     }
 
     /// The patterns, as the database keeps them to see an edit.
@@ -358,6 +379,7 @@ pub async fn check(
         )
     };
     let mut files = p.files.clone();
+    let mut follow_up = false;
     let mut check = loop {
         let none = vec![None; files.len()];
         let checked = p.check(ctx(), &files, None, none).await;
@@ -371,14 +393,16 @@ pub async fn check(
                 return Err(anyhow!("{}", error_text(&e)));
             }
         };
-        let added = p.add(&check, &mut files);
-        if added.is_empty() || checked.cooldown.is_some() {
+        let added = p.add(&check, true, &mut files);
+        // Once: a source may list another new file each time.
+        if added.is_empty() || follow_up || checked.cooldown.is_some() {
             for (file, _) in &added {
                 say(out, format_args!("file {file}: found, not checked"))?;
             }
             break check;
         }
         files.extend(added);
+        follow_up = true;
     };
     if files.is_empty() {
         let Some(listing) = &check.listing else {
@@ -439,7 +463,9 @@ fn outcome_of_error(e: &CheckError) -> String {
         CheckError::Missing => "missing (the provider no longer has this file)".to_owned(),
         CheckError::RateLimited { .. } => format!("rate-limited: {}", error_text(e)),
         CheckError::RouteUnavailable(_) => format!("route-unavailable: {}", error_text(e)),
-        CheckError::OverDownloadLimit(_) | CheckError::Failed(_) => format!("failed: {}", error_text(e)),
+        CheckError::NothingDownloaded | CheckError::OverDownloadLimit(_) | CheckError::Failed(_) => {
+            format!("failed: {}", error_text(e))
+        }
     }
 }
 
@@ -471,6 +497,13 @@ pub async fn collect(
     }
     let sqs_cfg = p.sqs.take();
     let mut conn = db::open(db_path)?;
+    // The provider chooses the names of the files kept there.
+    if let Some(dir) = &p.files_dir
+        && let Some(dir) = tokio::fs::canonicalize(dir).await.missing_as_none()?
+        && tokio::fs::canonicalize(db_path).await?.starts_with(dir)
+    {
+        bail!("--files-dir holds the database: name a directory for the files alone");
+    }
     let location = p.module.epoch_key(&p.stored);
     // One transaction: a file refused here leaves the database bound as it was.
     let moved = {
@@ -537,6 +570,7 @@ pub async fn collect(
             &store,
             &clock,
             shutdown.child_token(),
+            false,
             false,
             out,
         )
@@ -745,6 +779,7 @@ async fn collect_sqs(
                     clock,
                     shutdown.child_token(),
                     is_sqs,
+                    false,
                     out,
                 )
                 .await?;
@@ -869,7 +904,7 @@ enum RunOutcome {
 /// whether it completed (with any cooldown or rate limit) or was cancelled on shutdown.
 #[expect(
     clippy::too_many_arguments,
-    reason = "runs one check with its provider, SQLite connection, store, clock, shutdown token, and SQS trigger flag"
+    reason = "runs one check with its provider, SQLite connection, store, clock, shutdown token, and what set it off"
 )]
 async fn run_once(
     p: &Provider,
@@ -879,25 +914,13 @@ async fn run_once(
     clock: &Arc<Clock>,
     cancel: CancellationToken,
     sqs_triggered: bool,
+    follow_up: bool,
     out: &mut (dyn Write + Send),
 ) -> Result<(rusqlite::Connection, RunOutcome)> {
     let started = clock.now();
     let receives_sqs_messages = p.module.receives_sqs_messages();
     let pstate = db::provider_state(&conn)?;
-    let sqs_delivery = if sqs_triggered && receives_sqs_messages && pstate.last_ok_at.is_some() {
-        db::load_pending_sqs_delivery(&conn, pstate.nudge_seq, pstate.sqs_overflow_seq)?
-    } else {
-        None
-    };
-    // The files named, and those a pattern selected in an earlier check.
-    let mut files = p.files.clone();
-    for file in db::file_names(&conn)? {
-        if !files.iter().any(|(f, _)| *f == file)
-            && let Some(format) = p.selects(&file)
-        {
-            files.push((file, format));
-        }
-    }
+    let mut files = p.known_files(&conn)?;
     let mut last = Vec::new();
     for (file, _) in &files {
         // One without a copy in `files_dir` is downloaded again. So is one whose copy can't be looked at:
@@ -916,6 +939,13 @@ async fn run_once(
         .as_deref()
         .is_some_and(|before| before != patterns);
     let state = pstate.state.as_ref().filter(|_| !edited);
+    // The messages say what changed. A file with no download needs a full check, which has none.
+    let full = pstate.last_ok_at.is_none() || edited || last.iter().any(Option::is_none);
+    let sqs_delivery = if sqs_triggered && receives_sqs_messages && !full {
+        db::load_pending_sqs_delivery(&conn, pstate.nudge_seq, pstate.sqs_overflow_seq)?
+    } else {
+        None
+    };
     let mut ctx = p.ctx(staging, clock, cancel.clone(), pstate.last_ok_at, Some(store));
     if let Some(delivery) = sqs_delivery {
         ctx = ctx.with_sqs(delivery);
@@ -925,8 +955,9 @@ async fn run_once(
         cooldown,
         listing_incomplete,
     } = p.check(ctx, &files, state, last).await;
-    let added = result.as_ref().map_or_else(|_| vec![], |c| p.add(c, &mut files));
-    let again = !added.is_empty();
+    let added = result
+        .as_ref()
+        .map_or_else(|_| vec![], |c| p.add(c, state.is_none(), &mut files));
     let cancelled = cancel.is_cancelled();
     // If shutdown aborted the check before any file succeeded, skip recording a spurious
     // cancellation failure and keep `last_check_at` and any pending SQS nudge as they were.
@@ -952,10 +983,14 @@ async fn run_once(
             .collect(),
     };
     let wait = cooldown.into_iter().chain(limits).max();
+    // The files found are checked at once, but not twice: a source may list another new file each time.
+    // Those left then make the check incomplete, so the next one comes after a backoff.
+    let again = !added.is_empty() && !follow_up && wait.is_none();
+    let incomplete = listing_incomplete || (!added.is_empty() && !again);
     let route = p.prepared.route.clone();
     let files_dir = p.files_dir.clone();
     // No line of a file says what happened.
-    let no_files = (files.is_empty() && !again).then(|| match &result {
+    let no_files = (files.is_empty() && added.is_empty()).then(|| match &result {
         Ok(_) if listing_incomplete => "the provider's listing is incomplete".to_owned(),
         Ok(_) => "no listed file matches".to_owned(),
         Err(e) => outcome_of_error(e),
@@ -973,7 +1008,7 @@ async fn run_once(
             finished,
             seen_nudge_seq,
             receives_sqs_messages,
-            listing_incomplete,
+            incomplete,
             cancelled,
             wait,
             &route,
@@ -989,10 +1024,10 @@ async fn run_once(
     for l in lines_out {
         say(out, format_args!("  {l}"))?;
     }
-    if again && wait.is_none() && !cancel.is_cancelled() {
+    if again && !cancel.is_cancelled() {
         // The files found are in the database now. All are checked again, so that the module's state
-        // covers all of them, with the SQS messages that are still pending.
-        return Box::pin(run_once(p, conn, staging, store, clock, cancel, true, out)).await;
+        // covers all of them.
+        return Box::pin(run_once(p, conn, staging, store, clock, cancel, true, true, out)).await;
     }
     Ok((conn, RunOutcome::Done { wait }))
 }
@@ -1013,7 +1048,7 @@ fn record(
     finished: Timestamp,
     seen_nudge_seq: i64,
     receives_sqs_messages: bool,
-    listing_incomplete: bool,
+    incomplete: bool,
     cancelled: bool,
     cooldown_until: Option<Timestamp>,
     route: &str,
@@ -1025,6 +1060,7 @@ fn record(
     let run = |file, outcome| base_run(file, route, started, finished, outcome);
     for (file, format) in files.iter().chain(added) {
         db::ensure_file(&tx, file, *format)?;
+        db::set_current(&tx, file)?;
     }
     lines.extend(added.iter().map(|(file, _)| format!("{file}: found")));
     match result {
@@ -1045,12 +1081,7 @@ fn record(
         Ok(check) => {
             db::set_provider(&tx, &check.state, patterns, started)?;
             for (file, format) in files {
-                let outcome = Provider::outcome(check, file).and_then(|outcome| {
-                    if let (Some(dir), CheckOutcome::Changed { file: staged, .. }) = (files_dir, &outcome) {
-                        save(dir, file, staged.path()).context("cannot write it to the files directory")?;
-                    }
-                    Ok(outcome)
-                });
+                let outcome = Provider::outcome(check, file).and_then(|o| keep(files_dir, file, o));
                 match outcome {
                     Ok(CheckOutcome::Changed {
                         updated_at,
@@ -1073,7 +1104,7 @@ fn record(
                         )?;
                         let version = redact_resolved(&version);
                         // The version already held, downloaded again.
-                        let outcome = if same { "unchanged" } else { "changed" };
+                        let outcome = if same && new == 0 { "unchanged" } else { "changed" };
                         db::add_run(
                             &tx,
                             &db::Run {
@@ -1090,12 +1121,7 @@ fn record(
                     }
                     Ok(CheckOutcome::Unchanged { state, bytes, .. }) => {
                         db::record_unchanged(&tx, file, started)?;
-                        if let Some(state) = state
-                            && let Some(mut last) = db::last_run(&tx, file)?
-                        {
-                            last.state = state;
-                            db::set_last_run(&tx, file, &last)?;
-                        }
+                        set_state(&tx, file, state)?;
                         db::add_run(
                             &tx,
                             &db::Run {
@@ -1106,7 +1132,7 @@ fn record(
                         lines.push(format!("{file}: unchanged"));
                     }
                     Err(e) => {
-                        if !matches!(e, CheckError::Missing) {
+                        if !matches!(e, CheckError::Missing | CheckError::NothingDownloaded) {
                             failed = true;
                         }
                         let (outcome, text) = error_outcome(&e);
@@ -1123,14 +1149,17 @@ fn record(
             }
         }
     }
-    if listing_incomplete {
+    if incomplete {
         failed = true;
     }
     // Modules opting into `receives_sqs_messages()` consume their snapshotted SQS payloads only on
     // clean completion so transient failures, 429 cooldowns, partial file failures, and incomplete
     // listings retry with the same payloads. Other modules keep the pending nudge only if shutdown
-    // interrupted a file mid-check.
-    let consume_sqs = if receives_sqs_messages {
+    // interrupted a file mid-check. The messages may be about the files found, which only the next check
+    // downloads.
+    let consume_sqs = if !added.is_empty() {
+        false
+    } else if receives_sqs_messages {
         !cancelled && !failed
     } else {
         !cancelled || !failed
@@ -1138,6 +1167,25 @@ fn record(
     db::finish_check(&tx, started, seen_nudge_seq, consume_sqs, failed, cooldown_until)?;
     tx.commit()?;
     Ok(lines)
+}
+
+/// Saves a changed file to the files directory, when there is one.
+fn keep(dir: Option<&Path>, file: &str, outcome: CheckOutcome) -> Result<CheckOutcome, CheckError> {
+    if let (Some(dir), CheckOutcome::Changed { file: staged, .. }) = (dir, &outcome) {
+        save(dir, file, staged.path()).context("cannot write it to the files directory")?;
+    }
+    Ok(outcome)
+}
+
+/// Replaces the module's state for an unchanged `file`, when the check gave one.
+fn set_state(tx: &rusqlite::Transaction<'_>, file: &str, state: Option<Value>) -> Result<()> {
+    if let Some(state) = state
+        && let Some(mut last) = db::last_run(tx, file)?
+    {
+        last.state = state;
+        db::set_last_run(tx, file, &last)?;
+    }
+    Ok(())
 }
 
 fn base_run<'a>(
@@ -1169,6 +1217,8 @@ fn error_outcome(e: &CheckError) -> (&'static str, Option<String>) {
         CheckError::Missing => ("missing", None),
         CheckError::RateLimited { .. } => ("rate-limited", Some(error_text(e))),
         CheckError::RouteUnavailable(_) => ("route-unavailable", Some(error_text(e))),
-        CheckError::OverDownloadLimit(_) | CheckError::Failed(_) => ("failed", Some(error_text(e))),
+        CheckError::NothingDownloaded | CheckError::OverDownloadLimit(_) | CheckError::Failed(_) => {
+            ("failed", Some(error_text(e)))
+        }
     }
 }

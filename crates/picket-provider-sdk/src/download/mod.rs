@@ -226,6 +226,10 @@ pub enum CheckError {
     /// The provider no longer has this file.
     #[error("the provider no longer has this file")]
     Missing,
+    /// For a host: [`CheckOutcome::Unchanged`] of a file that it has no download of. As with `Missing`,
+    /// the check itself went well.
+    #[error("nothing downloaded yet: the provider has no change of this file now")]
+    NothingDownloaded,
     /// Sender has no kernel route or allowed proxy path to reach this destination.
     #[error("{0}")]
     RouteUnavailable(String),
@@ -235,15 +239,6 @@ pub enum CheckError {
     OverDownloadLimit(OverDownloadLimit),
     #[error("{0:#}")]
     Failed(anyhow::Error),
-}
-
-impl CheckError {
-    /// For a host: [`CheckOutcome::Unchanged`] of a file that it has no download of.
-    pub fn nothing_downloaded() -> Self {
-        Self::Failed(anyhow::anyhow!(
-            "nothing downloaded yet: the provider has no change of this file now"
-        ))
-    }
 }
 
 impl From<anyhow::Error> for CheckError {

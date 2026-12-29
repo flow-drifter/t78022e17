@@ -1457,10 +1457,11 @@ fn pending_msg_attr_count(db: &Path) -> i64 {
         .unwrap()
 }
 
-/// Lists `a.txt`, and `b.txt` too from its third check on, in which `a.txt` fails. `seen`: whether each check
-/// was given SQS messages.
+/// Lists `a.txt`, and `b.txt` too from its third check on. The check after that one fails to download `b.txt`
+/// (`fails`), or finds `c.txt`. `seen`: whether each check was given SQS messages.
 struct FindsMore {
     seen: Arc<Mutex<Vec<bool>>>,
+    fails: bool,
 }
 
 #[async_trait::async_trait]
@@ -1504,17 +1505,17 @@ impl picket_download::DownloadModule for FindsMore {
         for f in feeds {
             let url = format!("https://{LISTS_HOST}/{}", f.file).parse().unwrap();
             let file = ctx.stage(ctx.send(Req::get(url)).await?).await?;
-            let result = if n == 3 {
+            let result = if f.file == "b.txt" && self.fails {
                 Err(CheckError::Failed(anyhow::anyhow!("not now")))
             } else {
                 Ok(CheckOutcome::downloaded(file, None, ctx.now, Value::Null))
             };
             files.push((f.file.clone(), result));
         }
-        let listed = if n < 3 {
-            &["a.txt"][..]
-        } else {
-            &["a.txt", "b.txt"]
+        let listed = match n {
+            ..=2 => &["a.txt"][..],
+            4.. if !self.fails => &["a.txt", "b.txt", "c.txt"],
+            _ => &["a.txt", "b.txt"],
         };
         Ok(ProviderCheck {
             state: Value::Null,
@@ -1528,10 +1529,16 @@ impl picket_download::DownloadModule for FindsMore {
     }
 }
 
-/// A check that fails a file keeps its SQS messages, and one that also finds a file is followed by another
-/// check at once: that one is given them.
+/// A check that finds a file is followed by another at once, which downloads it. That one is a full check,
+/// without the SQS messages, and they stay when it fails, or finds a file again.
 #[tokio::test(flavor = "multi_thread")]
-async fn sqs_messages_kept_by_a_failure_reach_the_check_of_found_files() {
+async fn sqs_messages_stay_until_the_files_found_are_downloaded() {
+    for fails in [true, false] {
+        messages_stay(fails).await;
+    }
+}
+
+async fn messages_stay(fails: bool) {
     let body: Body = Arc::new(Mutex::new(("one.example\n".into(), "\"1\"".into())));
     let (srv, q) = start_servers(body, None).await;
     let dir = tempfile::tempdir().unwrap();
@@ -1539,7 +1546,10 @@ async fn sqs_messages_kept_by_a_failure_reach_the_check_of_found_files() {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let mut m = modules();
     Arc::make_mut(&mut m.downloads)
-        .register(Arc::new(FindsMore { seen: seen.clone() }))
+        .register(Arc::new(FindsMore {
+            seen: seen.clone(),
+            fails,
+        }))
         .unwrap();
     let mut cfg = base_sqs_cfg(json!([]), "0s", "1h");
     cfg["config"] = json!({});
@@ -1559,8 +1569,8 @@ async fn sqs_messages_kept_by_a_failure_reach_the_check_of_found_files() {
     q.lock().unwrap().push("m1", "{}");
     wait_until("the check of both files", || run_count(&db) == 4).await;
     let out = proc.stop().await;
-    assert_eq!(*seen.lock().unwrap(), [false, false, true, true], "{out}");
-    assert_eq!(pending_msg_count(&db), 0);
+    assert_eq!(*seen.lock().unwrap(), [false, false, true, false], "{out}");
+    assert_eq!(pending_msg_count(&db), 1);
 }
 
 /// End-to-end SQS payload delivery in `picket-provider-run`:

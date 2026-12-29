@@ -1528,8 +1528,9 @@ async fn collect_follows_an_edit_of_the_patterns() {
     assert_eq!(srv.seen().len(), asked);
 }
 
-/// A file listed while the first files download is collected in the same run: the module's state then
-/// says that it is listed, so a later check wouldn't name it again.
+/// A file listed while the first files download is kept for the next run: the module's state then says
+/// that it is listed, so a later check wouldn't name it again. The run doesn't go on for as long as the
+/// source lists another file.
 #[tokio::test]
 async fn collect_takes_files_listed_during_a_run() {
     let lists = std::sync::atomic::AtomicUsize::new(0);
@@ -1542,12 +1543,81 @@ async fn collect_takes_files_listed_during_a_run() {
     })
     .await;
     let dir = tempfile::tempdir().unwrap();
-    let out = collect_folder(&r, dir.path(), json!([{"match": "*", "format": "plain"}]))
-        .await
-        .unwrap();
-    for file in ["a.txt", "b.txt", "c.txt"] {
+    let collect = || collect_folder(&r, dir.path(), json!([{"match": "*", "format": "plain"}]));
+    let out = collect().await.unwrap();
+    assert!(
+        out.contains("a.txt: changed") && out.contains("b.txt: found"),
+        "{out}"
+    );
+    assert!(!out.contains("b.txt: changed"), "{out}");
+    let out = collect().await.unwrap();
+    assert!(
+        !out.contains("b.txt: found"),
+        "it is known since the first run: {out}"
+    );
+    for file in ["b.txt", "c.txt"] {
         assert!(out.contains(&format!("{file}: changed")), "{out}");
     }
+}
+
+/// A pattern also selects the one file of a source that lists none.
+#[tokio::test]
+async fn collect_takes_a_single_file_by_a_pattern() {
+    let srv = TestServer::start(&["lists.example"], |seen| {
+        if seen.path != "/all.tar" {
+            return Reply::ok("one.example\n");
+        }
+        if seen.header("if-none-match") == Some("\"v1\"") {
+            return Reply::status(304);
+        }
+        let member: (&[u8], u8, &[u8]) = (b"b.txt", 0, b"two.example\n");
+        Reply::ok(picket_provider_sdk::testkit::tar(&[member])).header("etag", "\"v1\"")
+    })
+    .await;
+    let r = Runner::new(modules()).with_http_options(picket_download::testkit::http_options(&srv));
+    let dir = tempfile::tempdir().unwrap();
+    let config = |url: &str| {
+        let config = json!({"config": {"url": url, "archive": "auto"},
+                            "files": [{"match": "*", "format": "plain"}]});
+        write_json(dir.path(), "cfg.json", &config)
+    };
+    let db = dir.path().join("x.sqlite");
+    // An archive that hasn't changed gives no listing either, and isn't a source of one file.
+    let cfg = config("https://lists.example/all.tar");
+    let args = ["collect", "--module", "http", "--config", s(&cfg), "--db", s(&db)];
+    for outcome in ["b.txt: changed, 1 lines", "b.txt: unchanged"] {
+        let out = run(&r, &args).await.unwrap();
+        assert!(out.contains(outcome) && !out.contains("response"), "{out}");
+    }
+    // Another source: the files of the one before aren't its own, also when their history is imported.
+    config("https://lists.example/a.txt");
+    let old = dir.path().join("old.txt");
+    std::fs::write(&old, "two.example\n").unwrap();
+    let import = [
+        "import",
+        "--db",
+        s(&db),
+        "--file",
+        "b.txt",
+        "--format",
+        "plain",
+        "--first-seen",
+        "2026-01-01",
+        s(&old),
+    ];
+    for outcome in ["response: changed, 1 lines", "response: unchanged"] {
+        let out = run(&r, &args).await.unwrap();
+        assert!(out.contains(outcome) && !out.contains("b.txt"), "{out}");
+        run(&r, &import).await.unwrap();
+    }
+
+    // The provider's names can't reach the database.
+    let asked = srv.seen().len();
+    let e = run(&r, &[&args[..], &["--files-dir", s(dir.path())]].concat())
+        .await
+        .unwrap_err();
+    assert!(e.contains("--files-dir holds the database"), "{e}");
+    assert_eq!(srv.seen().len(), asked);
 }
 
 /// The members of an archive that a pattern selects are extracted to the files directory, with the one
@@ -1648,6 +1718,13 @@ async fn collect_fails_an_unchanged_file_that_it_does_not_have() {
     let out = run(&r, &args).await.unwrap();
     assert!(out.contains("a.txt: changed"), "{out}");
     assert!(out.contains("b.txt: failed: nothing downloaded yet"), "{out}");
+    // It isn't a failed check, which would put off the next one and keep its SQS messages.
+    let failures = "SELECT failures FROM provider";
+    let failures: i64 = rusqlite::Connection::open(&db)
+        .unwrap()
+        .query_row(failures, [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(failures, 0);
     *offered.lock().unwrap() = "";
     let out = run(&r, &args).await.unwrap();
     assert!(out.contains("a.txt: unchanged"), "{out}");

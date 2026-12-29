@@ -251,6 +251,7 @@ fn kind(o: &Result<CheckOutcome, CheckError>) -> &'static str {
         Ok(CheckOutcome::Changed { .. }) => "changed",
         Ok(CheckOutcome::Unchanged { method, .. }) => method,
         Err(CheckError::Missing) => "missing",
+        Err(CheckError::NothingDownloaded) => "nothing_downloaded",
         Err(CheckError::RateLimited { .. }) => "rate_limited",
         Err(CheckError::RouteUnavailable(_)) => "route_unavailable",
         Err(CheckError::OverDownloadLimit(_)) => "over_download_limit",
