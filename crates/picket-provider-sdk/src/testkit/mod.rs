@@ -3,7 +3,9 @@
 //! - [`TestServer`]: an in-process HTTPS server with scripted replies and request capture, and
 //!   [`TestServer::client`], a download HTTP client that reaches it under the real host names
 //!   and follows redirects as the host's client does.
-//! - [`Staging`]: a staging directory for [`crate::download::Ctx`], removed when dropped.
+//! - [`Staging`]: a staging directory for [`crate::download::Ctx`], removed when dropped, and
+//!   [`Staging::ctx`], a check's context on it.
+//! - [`checked`]: what the host keeps of a changed file, for the next check of it.
 //! - [`ManualClock`]: a wall clock a test sets by hand.
 //! - [`MockHttp`] and [`MockDns`]: lookup HTTP and DNS server clients answering from a closure
 //!   and recording what they were sent.
@@ -25,6 +27,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::Clock;
+use crate::download::{CheckError, CheckOutcome, Ctx, LastRun};
 use crate::time::Timestamp;
 
 pub use client::TestClient;
@@ -63,6 +66,11 @@ impl Staging {
         &self.0
     }
 
+    /// A check's context, with `srv` as the internet and a download limit of 1 MiB.
+    pub fn ctx(&self, srv: &TestServer) -> Ctx {
+        Ctx::new(srv.client(), "test", self.path(), 1 << 20, Default::default())
+    }
+
     /// The files in it now (a test checks that nothing was left behind).
     pub fn files(&self) -> usize {
         std::fs::read_dir(&self.0).map_or(0, Iterator::count)
@@ -82,6 +90,30 @@ impl Drop for Staging {
             reason = "best-effort cleanup of a test directory"
         )]
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// What the host keeps of a changed file (its next [`FileCheck::last`]) and the file's content.
+///
+/// [`FileCheck::last`]: crate::download::FileCheck::last
+#[track_caller]
+pub fn checked(outcome: Result<CheckOutcome, CheckError>) -> (LastRun, String) {
+    match outcome {
+        Ok(CheckOutcome::Changed {
+            updated_at,
+            version,
+            state,
+            file,
+            ..
+        }) => (
+            LastRun {
+                updated_at,
+                version,
+                state,
+            },
+            std::fs::read_to_string(file.path()).expect("read the staged file"),
+        ),
+        other => panic!("not a changed file: {other:?}"),
     }
 }
 

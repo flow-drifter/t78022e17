@@ -44,7 +44,9 @@ language of a provider's `files` patterns.
 Return `Listing { whole: true, .. }` only after verifying a complete listing. Use
 `CheckOutcome::Unchanged` to avoid ingestion and `CheckError::Missing` for a removed file.
 Write changed contents to a staged file and hand the finished `StagedFile` back in the result;
-dropping one removes it, and the host adopts a file only when it accepts the outcome.
+dropping one removes it, and the host adopts a file only when it accepts the outcome. For a file
+downloaded whole, return `CheckOutcome::downloaded`: the host compares it with the one it has, so a
+module needs no comparison of its own.
 A module whose listing comes with the contents, such as an archive, also returns the files
 `ctx.new_files()` asks for (`archive::extract_staged` and `archive::build_outcomes` do), so that a
 feed the host adds for one doesn't download it again.
@@ -126,26 +128,27 @@ lookups.register_module::<MyLookup>()?;
 The `testkit` feature has a scripted HTTPS server with request capture
 (`testkit::TestServer`) and a download client that reaches it under real host names and follows
 redirects as the host's client does (`TestServer::client`), a temporary staging directory
-(`testkit::Staging`), a manual clock (`testkit::ManualClock`), and lookup HTTP and DNS server
+(`testkit::Staging`, with a check's context on it: `Staging::ctx`), what the host keeps of a changed
+file (`testkit::checked`), a manual clock (`testkit::ManualClock`), and lookup HTTP and DNS server
 clients answering from a closure (`testkit::MockHttp`, `testkit::MockDns`), and the providers'
 own secrets and tasks as the host keeps them (`testkit::MemoryStore`: give a context
 `store.provider(id)`, and run due tasks with `store.run_due(&module, &ctx, &cfg, now)`; it outlives
 the module and its contexts, so a test of a restart builds new ones on the same store).
 
 ```rust
-use picket_provider_sdk::download::{CheckOutcome, Ctx, DownloadModule, FileCheck};
-use picket_provider_sdk::testkit::{Reply, Staging, TestServer};
+use picket_provider_sdk::download::{DownloadModule, FileCheck};
+use picket_provider_sdk::testkit::{Reply, Staging, TestServer, checked};
 
 #[tokio::test]
 async fn stages_the_list() {
     let srv = TestServer::start(&["lists.example"], |_| Reply::ok("example.test\n")).await;
     let staging = Staging::new();
-    let ctx = Ctx::new(srv.client(), "my-provider", staging.path(), 1 << 20, Default::default());
+    let ctx = staging.ctx(&srv);
     let cfg = serde_json::json!({"url": "https://lists.example/domains.txt"});
     let feeds = [FileCheck { file: "domains.txt".into(), last: None }];
-    let check = MyModule.check(&ctx, &cfg, None, &feeds, &[]).await.unwrap();
-    let Ok(CheckOutcome::Changed { file, .. }) = &check.files[0].1 else { panic!() };
-    assert_eq!(std::fs::read(file.path()).unwrap(), b"example.test\n");
+    let mut check = MyModule.check(&ctx, &cfg, None, &feeds, &[]).await.unwrap();
+    let (_last, text) = checked(check.files.remove(0).1);
+    assert_eq!(text, "example.test\n");
     assert_eq!(srv.seen()[0].path, "/domains.txt");
 }
 ```
