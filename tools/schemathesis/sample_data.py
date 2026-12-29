@@ -85,7 +85,7 @@ def add_objects(api: Api, ca: str, dns_port: int, https_port: int) -> dict[str, 
             feeds=[{"feed": "feed0"}, {"feed": f"feed{i + 1}"}, {"feed": "feedplain"}])
     add("bundles", "bundleallow", purpose="allow", feeds=[{"feed": "feed5"}])
     # Every stored choice once that isn't a default: the upgrade tests can only miss a renamed one that no data has.
-    add("upstreams", "uptcp", protocol="tcp", ip="192.0.2.54", port=53, operator="y")
+    add("upstreams", "uptcp", protocol="tcp", ip="127.0.0.99", port=53, operator="y")
     add("upstreams", "updot", protocol="dot", ip="192.0.2.55", port=853, tls_host="dot.example", operator="z")
     for strategy, member in (("fastest", "uptcp"), ("failover", "updot")):
         add("upstream-groups", strategy, upstreams=[member], strategy=strategy)
