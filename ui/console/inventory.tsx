@@ -1085,7 +1085,7 @@ export function NetworkDetails({ n, ctx }: Readonly<{ n: Net; ctx: DetailProps }
         {
           label: "Overview",
           content: <>
-            <Identity icon={<div className="emblem"><Network /></div>} title={`VLAN ${n.vlan}`}>
+            <Identity icon={<div className="emblem"><Network /></div>} title={n.name}>
               {data.edge(n.edge)}
             </Identity>
             <InventoryNotice ctx={ctx} edge={n.edge} />
@@ -1128,6 +1128,7 @@ export function NetworkDetails({ n, ctx }: Readonly<{ n: Net; ctx: DetailProps }
                       />
                     ),
                   },
+                  { label: "VLAN", value: n.vlan ?? "—" },
                   { label: "Subnet", value: n.subnets?.join(", ") },
                 ]}
               />

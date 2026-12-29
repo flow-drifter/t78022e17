@@ -108,6 +108,12 @@ export function isRoutedNetworkPurpose(purpose: string | undefined): boolean {
   return Boolean(purpose && ROUTED_PURPOSES.has(purpose));
 }
 
+/** A LAN without a number is the untagged one. A VPN or WAN network has no VLAN. */
+export function networkVlanLabel(network: NetworkView): string {
+  if (network.vlan != null) return String(network.vlan);
+  return network.purpose === "wan" || isRoutedNetworkPurpose(network.purpose) ? "—" : "Default";
+}
+
 export function isDefaultNetworkPolicy(policy: NetworkPolicy | undefined): boolean {
   if (!policy) return true;
   return (
