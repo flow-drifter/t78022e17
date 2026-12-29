@@ -308,7 +308,7 @@ async fn set_stored_trigger(c: &Core, url: String) {
 /// Verify continued receives after the edited generation has actually been applied.
 async fn other_queue_keeps_its_poller(c: &Core, q: &Arc<Mutex<Queue>>) {
     reloaded(c).await;
-    let mut receives = q.lock().unwrap().other_receives.subscribe();
+    let mut receives = q.lock().unwrap().other.receives.subscribe();
     let target = *receives.borrow() + 3;
     wait_signal(
         format!("{target} receives on the edited queue"),

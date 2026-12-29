@@ -260,7 +260,7 @@ async fn an_old_sqs_delete_cannot_adopt_a_replacement_queues_route() {
                 headers: vec![("content-type".into(), "application/x-amz-json-1.0".into())],
                 body: ReplyBody::Gated {
                     chunk: bytes::Bytes::from(
-                        json!({"Messages": [{"MessageId": "old-message", "ReceiptHandle": "rh-old-message-1", "Body": BODY}]})
+                        json!({"Messages": [{"MessageId": "old-message", "ReceiptHandle": "rh-old-message-1", "Body": SQS_BODY}]})
                             .to_string(),
                     ),
                     release: release.clone(),

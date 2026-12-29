@@ -104,7 +104,7 @@ rationale (`Cargo.lock` net change: `438 -> 401` packages).
 | `anyhow`, `thiserror` | Workspace, `tools/workload`, `fuzz/*` (shipped & dev) | **Keep** | Application error context (`anyhow`) and typed library errors (`thiserror`). |
 | `object` | `picket-api`, `picket-edge-update` (`package-ci` feature only) | **Consolidate (done)** | ELF section inspection used only when stamping/verifying release builds under `--features package-ci`; promoted to `[workspace.dependencies]` (`=0.41.1`, `read` + `std`) and guarded in `check-updater-deps.sh`. |
 | `aws-sdk-sqs`, `aws-credential-types`, `aws-smithy-runtime-api`, `aws-smithy-types` | `picket-core` (shipped) | **Keep / monitor** | Retained deliberately (`docs/decisions/0080-sqs-on-the-aws-sdk.md`) for SigV4 canonicalisation, clock skew, and query-error wire semantics. Revisit only if AWS SDK maintenance stalls or creates blocking conflicts. |
-| `aws-sigv4` | `picket-core` (dev-only) | **Keep** | Verifies SQS SigV4 signatures in the integration test fake queue. |
+| `aws-sigv4` | `picket-download` (`testkit` only) | **Keep** | Verifies SQS SigV4 signatures in the integration tests' fake queue. |
 | `tempfile` | Workspace (dev-only) | **Keep** | Isolated temporary directories/files across unit and integration tests. |
 | `stats_alloc`, `allocation-counter` | `core`, `edge`, `edge-helper`, `bundle`, `wire` (dev-only) | **Keep** | Memory-budget and peak-allocation regression tests (`[quiet]` accepted). Fixed `bytes_reallocated` double-count in `apps/picket-edge/tests/peak.rs`. |
 | `libfuzzer-sys` | `fuzz/*` (10 fuzz workspaces, fuzz-only) | **Keep** | LibFuzzer harness entry point; `NCSA` license isolated to `fuzz/deny.toml`. |

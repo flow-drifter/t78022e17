@@ -142,7 +142,12 @@ override `DownloadModule::receives_sqs_messages(&self) -> bool` to return `true`
   SQS and consume them only when the check completes cleanly. Messages arriving during a check are
   kept for the next check. Producers must not place secrets in SQS payloads, and modules must not
   echo raw SQS payloads into errors, versions, or provider state.
-- **Testing.** Pass `Ctx::with_sqs(SqsDelivery::new(vec![SqsMessage::new(...)]))` in unit tests.
+- **Testing.** A module's own tests pass the messages in:
+  `Ctx::with_sqs(SqsDelivery::new(vec![SqsMessage::new(...)]))`. To run the module through
+  `picket-provider-run` against a fake SQS queue, use `testkit::SqsTestQueue` of
+  [`picket-download`](../picket-download/README.md#a-fake-sqs-queue). That test goes into a crate of its
+  own, beside your runner build: a module crate depends on no Picket crate but this one, its tests
+  included.
 
 ## Lookup modules
 

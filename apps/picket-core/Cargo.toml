@@ -135,7 +135,6 @@ allocation-counter.workspace = true
 miniz_oxide.workspace = true
 # Let integration tests force hash collisions across worker threads.
 picket-bundle = { workspace = true, features = ["testkit"] }
-aws-sigv4.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util", "process"] }
 # `connect_async` for the UI WebSocket tests (the workspace has only `handshake`)

@@ -252,7 +252,7 @@ async fn the_poll_runs_only_while_an_enabled_subscriber_remains() {
     save_config(&c, Method::POST, "/sqs-queues", &queue("idle", OTHER)).await;
     reloaded(&c).await;
     assert!(polls_on(&q, 1, Duration::from_secs(60)).await);
-    assert_eq!(*q.lock().unwrap().other_receives.borrow(), 0);
+    assert_eq!(*q.lock().unwrap().other.receives.borrow(), 0);
 
     let r = ui(&c, Method::DELETE, "/sqs-queues/q").send().await.unwrap();
     assert_eq!(r.status(), StatusCode::CONFLICT, "a subscribed queue is deleted");
@@ -372,13 +372,13 @@ async fn all_queue_status_paginates_and_matches_single_queue_status() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_nudge_during_a_check_that_adds_a_feed_still_reaches_the_other_feeds() {
     use common::github;
-    let q = Arc::new(Mutex::new(Queue::default()));
+    let q = Arc::new(Mutex::new(Queue::new(QUEUE)));
     let repo = Arc::new(Mutex::new(github::Repo::default()));
     repo.lock().unwrap().set(1, &[("lists/a.txt", "a.example\n")]);
     let (q2, r2) = (q.clone(), repo.clone());
     let hosts: Vec<&str> = [SQS, LISTS].iter().chain(github::HOSTS).copied().collect();
     let srv = TestServer::start(&hosts, move |s: &Seen| match s.host.as_str() {
-        SQS => handle(&mut q2.lock().unwrap(), s, QUEUE),
+        SQS => q2.lock().unwrap().handle(s),
         LISTS => Reply::ok("other.example\n"),
         _ => github::handle(&r2.lock().unwrap(), s),
     })

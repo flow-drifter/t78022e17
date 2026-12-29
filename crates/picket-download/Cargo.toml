@@ -32,12 +32,31 @@ url.workspace = true
 hyper = { workspace = true, features = ["http2"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2"] }
 tokio-rustls.workspace = true
+# `testkit::SqsTestQueue` works out the signatures of the requests it gets.
+aws-credential-types = { workspace = true, optional = true }
+aws-sigv4 = { workspace = true, optional = true }
+jiff = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }
 
 [features]
-# `testkit::http_options`: the host client against the SDK's test server; `TestRelay`.
-testkit = ["picket-provider-sdk/testkit", "picket-proxy/testkit", "tokio/sync", "tokio/macros"]
+# `testkit::http_options`: the host client against the SDK's test server; `TestRelay`; `SqsTestQueue`.
+testkit = [
+    "picket-provider-sdk/testkit",
+    "picket-proxy/testkit",
+    "dep:aws-credential-types",
+    "dep:aws-sigv4",
+    "dep:jiff",
+    "dep:tokio-util",
+    "tokio/sync",
+    "tokio/macros",
+]
 
 [dev-dependencies]
+# The crate's own tests build `testkit` without the feature.
+aws-credential-types.workspace = true
+aws-sigv4.workspace = true
+jiff.workspace = true
+tokio-util.workspace = true
 picket-provider-sdk = { workspace = true, features = ["testkit"] }
 picket-proxy = { workspace = true, features = ["http-client", "testkit"] }
 picket-api = { workspace = true, features = ["testkit"] }

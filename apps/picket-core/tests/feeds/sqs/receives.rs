@@ -167,12 +167,10 @@ async fn messages_nudge_once_are_deleted_after_the_nudge_and_redeliveries_are_ig
     // A delete reply with a failed entry (HTTP 200): retried.
     {
         let mut g = q.lock().unwrap();
-        g.push("m4");
-        let rh = g.waiting.back().unwrap().1.clone();
+        let rh = g.push("m4");
         g.fail_delete.insert(rh);
         g.push("m5");
-        g.push("m6");
-        let rh = g.waiting.back().unwrap().1.clone();
+        let rh = g.push("m6");
         g.omit_delete.insert(rh);
     }
     wait_until("the retried delete", || async {
@@ -187,7 +185,7 @@ async fn messages_nudge_once_are_deleted_after_the_nudge_and_redeliveries_are_ig
     // The body is never stored; the queue's state keeps counts and times. A body that isn't
     // JSON nudges a subscriber without `match`, and is counted unreadable.
     let st = trigger_state(&c).await;
-    assert!(!st.to_string().contains("SECRET-MESSAGE-BODY"), "{st}");
+    assert!(!st.to_string().contains(SQS_BODY), "{st}");
     assert_eq!(st["received"], 6, "{st}");
     assert_eq!(
         (&st["matched"], &st["unmatched"], &st["unreadable"]),
@@ -226,8 +224,10 @@ async fn messages_nudge_once_are_deleted_after_the_nudge_and_redeliveries_are_ig
         .into_iter()
         .find(|s| s.header("x-amz-target") == Some("AmazonSQS.DeleteMessageBatch"))
         .unwrap();
+    let q = q.lock().unwrap();
+    q.verify(&captured_delete).unwrap();
     captured_delete.body = bytes::Bytes::from_static(b"{}");
-    assert!(verify_signature(&captured_delete, "AKIDTEST").is_err());
+    assert!(q.verify(&captured_delete).is_err());
 }
 
 /// A whole batch fails. Its durable nudge survives shutdown during the retry, and the next
@@ -258,7 +258,7 @@ async fn restart_during_a_failed_delete_recovers_the_nudge_and_deduplicates_rede
     let (at, retry) = tokio::sync::oneshot::channel();
     {
         let mut g = q.lock().unwrap();
-        g.expected_key_id = Some("ROTATED".into());
+        g.key_id = "ROTATED".into();
         g.hold_delete = Some((at, release.clone()));
     }
     rejected.cancel();
@@ -266,7 +266,7 @@ async fn restart_during_a_failed_delete_recovers_the_nudge_and_deduplicates_rede
     assert_eq!(alert_state(&c, "sqs_queue_down:q").await.as_deref(), Some("open"));
     let state = trigger_state(&c).await;
     assert!(state["last_error"].as_str().unwrap().contains("503"), "{state}");
-    assert!(!state.to_string().contains("private queue detail"));
+    assert!(!state.to_string().contains(SQS_ERROR_TEXT));
     assert!(
         q.lock().unwrap().bad_auth.is_empty(),
         "the delete retry used the rotated credential"
@@ -634,10 +634,12 @@ async fn failing_receives_raise_queue_down_and_a_second_object_for_the_url_is_re
     assert_eq!(a.details["failing"], json!(["receive"]), "{}", a.details);
     assert_eq!(a.title, "SQS queue Q: it can't be read");
     assert!(a.details["last_error"].as_str().unwrap().contains("AccessDenied"));
-    assert!(
-        !a.details.to_string().contains("123456789012"),
-        "nothing the reply said beyond its type"
-    );
+    for text in [SQS_ERROR_TEXT, "123456789012"] {
+        assert!(
+            !a.details.to_string().contains(text),
+            "nothing the reply said beyond its type"
+        );
+    }
     assert_eq!(a.feed_provider, None, "one alert for the queue, not per provider");
     let ps = client()
         .get(common::feeds::url(&c, "/feed-providers/q/status"))
@@ -724,8 +726,7 @@ async fn failing_deletes_never_stop_receives() {
     let key = "sqs_queue_down:q";
     {
         let mut g = q.lock().unwrap();
-        g.push("m1");
-        let rh = g.waiting.back().unwrap().1.clone();
+        let rh = g.push("m1");
         g.stale_once.insert(rh);
     }
     wait_until("m1's failed delete", || async {
