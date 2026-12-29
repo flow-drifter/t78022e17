@@ -277,7 +277,7 @@ dependencies = [
 
 [[package]]
 name = "picket-edge-update"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "picket-release",
  "rustix",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "picket-release"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "blake3",
  "minisign-verify",
