@@ -21,6 +21,7 @@ SPEC.loader.exec_module(MOD)
 NPM = [f"{folder}/{name}" for folder in MOD.NPM for name in ("package.json", "package-lock.json")]
 OTHERS = ["Cargo.toml", "packaging/upgrade.json", "ui/src/api/openapi.json", MOD.WORKLOAD, *NPM]
 OLD = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+RELEASE = OLD.partition("-")[0]
 NEW = "987.6.5"
 
 
@@ -85,21 +86,49 @@ class SetReleaseVersionTests(unittest.TestCase):
                 and ours.search((ROOT / name).read_text(encoding="utf-8"))]
         self.assertEqual(kept, [])
 
+    def test_the_programs_read_versions_the_same_way(self) -> None:
+        table = json.loads((ROOT / "crates/picket-version/versions.json").read_text(encoding="utf-8"))
+        for version in table["ascending"]:
+            self.assertEqual(MOD.parts(version), tuple(map(int, version.partition("-")[0].split("."))))
+        for version in table["malformed"]:
+            with self.assertRaises(ValueError, msg=version):
+                MOD.parts(version)
+
+    def test_a_pre_release_leaves_the_list_of_releases(self) -> None:
+        before = self.files()
+        versions = [f"{RELEASE}-test.3", f"{RELEASE}-test.4", f"{RELEASE}-test.2", RELEASE]
+        if OLD != RELEASE:
+            versions.append(OLD)
+        for old, new in zip([OLD, *versions], versions, strict=False):
+            was = self.files()
+            self.assertEqual(self.run_it(new), (0, ""))
+            changed = {name for name, text in self.files().items() if text != was[name]}
+            self.assertLessEqual(set(OTHERS) - {"packaging/upgrade.json"}, changed)
+            self.assertNotIn("packaging/upgrade.json", changed)
+            sdk = f'picket-provider-sdk = {{ path = "crates/picket-provider-sdk", version = "{new}" }}'
+            self.assertIn(sdk, self.files()["Cargo.toml"], old)
+        self.assertEqual(self.files(), before)
+        self.assertEqual(self.run_it(f"{RELEASE}-test.3")[0], 0)
+        self.assertEqual(self.run_it(NEW)[0], 0)
+        policy = json.loads(self.files()["packaging/upgrade.json"])
+        self.assertEqual(policy["releases"], [*json.loads(before["packaging/upgrade.json"])["releases"], NEW])
+
     def test_a_refusal_writes_nothing(self) -> None:
         before = self.files()
-        for bad in ("1.2", "1.2.3.4", "v1.2.3", "01.2.3", "1.2.3-rc1", "", "0.0.0", OLD):
+        self.assertEqual(self.run_it("--replace", f"{RELEASE}-rc.1")[0], 1)
+        for bad in ("1.2", "1.2.3.4", "v1.2.3", "01.2.3", f"{NEW}-rc.1", f"{RELEASE}-01", f"{RELEASE}+build.3", "", "0.0.0", OLD):
             code, err = self.run_it(bad)
             self.assertEqual((code, self.files()), (1, before), bad)
             self.assertIn("set-release-version: ", err)
 
     def test_replace_takes_the_place_of_an_unreleased_version(self) -> None:
-        self.policy("0.0.1", ["0.0.1", OLD])
+        self.policy("0.0.1", ["0.0.1", RELEASE])
         self.assertEqual(self.run_it("--replace", NEW)[0], 0)
         policy = json.loads(self.files()["packaging/upgrade.json"])
         self.assertEqual(policy, {"upgrade_floor": "0.0.1", "releases": ["0.0.1", NEW]})
 
     def test_the_floor_cannot_be_replaced(self) -> None:
-        self.policy(OLD, [OLD])
+        self.policy(RELEASE, [RELEASE])
         code, err = self.run_it("--replace", NEW)
         self.assertEqual(code, 1)
         self.assertIn("floor", err)

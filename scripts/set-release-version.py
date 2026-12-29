@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Gives the workspace a new version: the one the next release will have.
+"""Gives the workspace a new version: the one the next release will have, or that of a build of it.
 
   scripts/set-release-version.py [--replace] X.Y.Z
+  scripts/set-release-version.py X.Y.Z-NAME.N
 
 It changes the version of Picket's own crates and npm packages in their manifests and lockfiles, and
 in ui/src/api/openapi.json, and appends it to `releases` in packaging/upgrade.json. `upgrade_floor`
 stays as it is. --replace puts it in the place of the last entry, for a version that was never
 released.
 
-It refuses anything but a three-part version above the listed ones, and writes nothing then.
+A pre-release such as 1.0.3-rc.1 is a build of the last entry, which has to be its X.Y.Z. It leaves
+packaging/upgrade.json as it is, and the plain version can come back after it.
+
+It refuses any other version that isn't above the listed ones, and writes nothing then.
 """
 
 from __future__ import annotations
@@ -21,13 +25,19 @@ import sys
 import tomllib
 from pathlib import Path
 
-VERSION = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", re.ASCII)
+# As crates/picket-version, which the programs use. The tests compare both.
+NUMBER = r"(?:0|[1-9]\d*)"
+IDENTIFIER = rf"(?:{NUMBER}|\d*[A-Za-z-][0-9A-Za-z-]*)"
+VERSION = re.compile(rf"({NUMBER}\.{NUMBER}\.{NUMBER})(-{IDENTIFIER}(?:\.{IDENTIFIER})*)?", re.ASCII)
 
 
 def parts(version: str) -> tuple[int, ...]:
-    if not VERSION.fullmatch(version):
-        raise ValueError(f"not a version of three numbers: {version!r}")
-    return tuple(map(int, version.split(".")))
+    """The three numbers of X.Y.Z, also of a pre-release of it."""
+    m = VERSION.fullmatch(version)
+    numbers = tuple(map(int, m[1].split("."))) if m else ()
+    if not m or len(version) > 64 or max(numbers) >= 2**64:
+        raise ValueError(f"not a version such as 1.0.3 or 1.0.3-rc.1: {version!r}")
+    return numbers
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -61,19 +71,26 @@ def changes(root: Path, new: str, replace: bool) -> dict[Path, str]:
     releases = list(policy["releases"])
     manifest = root / "Cargo.toml"
     old = tomllib.loads(manifest.read_text(encoding="utf-8"))["workspace"]["package"]["version"]
-    if releases[-1:] != [old]:
-        raise ValueError(f"{policy_file.name} doesn't end with the workspace's version {old}")
-    if replace:
-        releases.pop()
-        if policy["upgrade_floor"] == old:
-            raise ValueError(f"the floor is {old}: raise or lower it before replacing that version")
-    if parts(new) <= max((parts(r) for r in releases), default=(-1,)):
-        raise ValueError(f"{new} isn't above the last release {releases[-1]}")
-    policy["releases"] = [*releases, new]
+    release = old.partition("-")[0]
+    if releases[-1:] != [release]:
+        raise ValueError(f"{policy_file.name} doesn't end with the X.Y.Z of the workspace's version {old}")
+    if new == old:
+        raise ValueError(f"the version is {old} already")
+    out = {}
+    if "-" in new or new == release:
+        if replace or parts(new) != parts(release):
+            raise ValueError(f"{new} isn't a build of the last release listed, {release}")
+    else:
+        if replace:
+            releases.pop()
+            if policy["upgrade_floor"] == release:
+                raise ValueError(f"the floor is {release}: raise or lower it before replacing that version")
+        if parts(new) <= max((parts(r) for r in releases), default=(-1,)):
+            raise ValueError(f"{new} isn't above the last release {releases[-1]}")
+        out[policy_file] = '{{\n  "upgrade_floor": {},\n  "releases": {}\n}}\n'.format(
+            json.dumps(policy["upgrade_floor"]), json.dumps([*releases, new]))
 
-    out = {
-        policy_file: '{{\n  "upgrade_floor": {},\n  "releases": {}\n}}\n'.format(
-            json.dumps(policy["upgrade_floor"]), json.dumps(policy["releases"])),
+    out |= {
         manifest: once(r'(^\[workspace\.package\]\n(?:(?!\[).*?\n)??version = ")[^"]*(")', new,
                        manifest.read_text(encoding="utf-8"), "Cargo.toml"),
     }
