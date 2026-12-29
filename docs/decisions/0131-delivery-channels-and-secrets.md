@@ -1,5 +1,8 @@
 # 0131: Separate delivery channels, and secrets as sealed per-edge envelopes
 
+> Written before the first release. Where this says that there are no installs, that nothing is migrated or
+> that an upgrade starts with a fresh data directory, that no longer holds: see [0250](0250-production-upgrades.md).
+
 Issues: #154 (decouple policy, artifacts, requests and secrets), #122 (secrets first-class),
 #169 (a rotation shows as applied only once the edge uses it).
 

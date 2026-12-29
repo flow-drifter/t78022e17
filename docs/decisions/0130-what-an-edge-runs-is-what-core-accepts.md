@@ -1,5 +1,8 @@
 # 0130. What an edge runs is what core accepts
 
+> Written before the first release. Where this says that there are no installs, that nothing is migrated or
+> that an upgrade starts with a fresh data directory, that no longer holds: see [0250](0250-production-upgrades.md).
+
 Accepted for issues #172 and #177.
 
 ## Problem

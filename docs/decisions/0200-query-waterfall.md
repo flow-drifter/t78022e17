@@ -1,5 +1,8 @@
 # Retained query waterfalls
 
+> Written before the first release. Where this says that there are no installs, that nothing is migrated or
+> that an upgrade starts with a fresh data directory, that no longer holds: see [0250](0250-production-upgrades.md).
+
 An operator can enable **Record request waterfalls** in an edge’s query log delivery settings
 (`logging.query_waterfall`). Its profile’s query log setting decides which queries to
 retain. Opening a query shows its recorded operations, including parallel waits, and the

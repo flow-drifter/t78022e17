@@ -1,5 +1,8 @@
 # 0060: The entry source, and the segment format as built
 
+> Written before the first release. Where this says that there are no installs, that nothing is migrated or
+> that an upgrade starts with a fresh data directory, that no longer holds: see [0250](0250-production-upgrades.md).
+
 Issues: #161, #149.
 
 ## Context
@@ -157,8 +160,8 @@ What the format review changed against 0003:
 **The format depends on `picket-rules`** for the reversed spelling of a name in the raw
 templates, for the section a rule belongs to, and for the address a key parses to. A golden
 segment file in the tests pins all three. A change that makes the golden file read differently
-is a new format: it takes a new schema version (there are no migrations), never a change to the
-golden bytes.
+is a new format: it takes a new schema version and a way from the stores of supported releases, never a
+change to the golden bytes.
 
 **The order of a section** is (key, rule type, kind, flags, value, id), and the address section
 orders by first and last address before that. Rule type and kind compare by their store codes,

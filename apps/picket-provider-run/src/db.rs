@@ -28,8 +28,9 @@ use serde_json::Value;
 /// holds one provider per SQLite file).
 const RUNNER_PROVIDER: &str = "provider";
 
-/// `PRAGMA user_version` of the schema below (and core's provider store tables). Picket is
-/// pre-release: a file of another version is refused, not upgraded.
+/// `PRAGMA user_version` of the schema below (and core's provider store tables). A file of
+/// another version is refused, so a change needs an upgrade: the file holds what a provider listed before,
+/// which can't be fetched again.
 const SCHEMA_VERSION: i64 = 7;
 
 const SCHEMA: &str = "

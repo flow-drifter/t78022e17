@@ -1,5 +1,8 @@
 # 0070: What the redesigned UI needs from core
 
+> Written before the first release. Where this says that there are no installs, that nothing is migrated or
+> that an upgrade starts with a fresh data directory, that no longer holds: see [0250](0250-production-upgrades.md).
+
 Issues: #123 (and #126, #127, #128, #129, #130, #132, #136, #138, #184, as each need cites them).
 Needs: ui/API-NEEDS.md A-1 to A-4, A-6 to A-8, A-10 to A-15, A-17, A-19, A-20, A-26 to A-32, A-40
 to A-42, A-51, A-61, and the 409 code `would_downgrade`.

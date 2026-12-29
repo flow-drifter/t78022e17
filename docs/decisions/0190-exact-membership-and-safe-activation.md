@@ -1,5 +1,8 @@
 # 0190: Exact membership and safe activation
 
+> Written before the first release. Where this says that there are no installs, that nothing is migrated or
+> that an upgrade starts with a fresh data directory, that no longer holds: see [0250](0250-production-upgrades.md).
+
 Issue: #153, step 7
 (#271). Implementation baseline: `8f60b8a9`.
 

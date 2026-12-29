@@ -182,9 +182,8 @@ remove it. These times start, and end, only while core's clock is synchronised
 (`recovery::retire`, run by retention): a wrong clock would delete an instance too early. Later refused recoveries don't shorten that (the history keeps its operation while it
 lasts). Compression doesn't reduce any of this.
 
-**Compatibility.** A release restores only backups of its own `core.db` schema version, as `run`
-opens only that version. There is no conversion: core never migrates a database, and nothing
-moves a configuration between schema versions.
+**Compatibility.** A release restores backups of every supported release: it upgrades an older
+`core.db` as it restores it ([0250](0250-production-upgrades.md)). It refuses any other schema version.
 
 ### What stays local
 
@@ -266,7 +265,7 @@ everything.
 - the `restore` UI event.
 
 This removes configuration import, and nothing replaces it (#82 was closed as not planned).
-Picket is pre-release, so that gap is accepted.
+That gap was accepted before the first release.
 
 ## Options considered
 
