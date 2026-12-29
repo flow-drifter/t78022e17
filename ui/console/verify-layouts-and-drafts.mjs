@@ -195,6 +195,18 @@ try {
   assert.equal(await t.at(".inspector").count(), 0);
   assert.doesNotMatch(await t.at(".list-foot").innerText(), /Selection outside/);
   await t.close();
+  // An alert's number can be another alert's there.
+  t = await open("alerts?q=Office+blocklist+002", { full: true });
+  await t.row();
+  await t.at(".inspector").getByText("A broad block in bundle Office blocklist 002").first().waitFor();
+  for (const name of ["Basic", "Full"]) {
+    await t.page.getByLabel("Account menu").click();
+    await t.page.getByRole("menuitemradio", { name: `${name} demo data` }).click();
+    await t.page.getByText(`${name} demo data loaded`).waitFor();
+    assert.equal(await t.at(".inspector").count(), 0);
+    assert.match(t.page.url(), /#alerts\?/);
+  }
+  await t.close();
   t = await open("queries", { width: 390, height: 844 });
   await t.at(".nav-more").click();
   await t.at('.mobile-nav a[href="#profiles"]').click();

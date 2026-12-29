@@ -619,7 +619,7 @@ export function buildState({ build, behind }: Bundle) {
 }
 
 /** The entries of a kind that a bundle's sources give it. */
-function given(b: Bundle, feeds: readonly Feed[], type: "ip" | "browser") {
+function given(b: Bundle, feeds: readonly Feed[], type: "dns" | "ip" | "browser") {
   return (b.feeds ?? []).reduce((sum, m) => {
     if (m.rule_types && !m.rule_types.includes(type)) return sum;
     return sum + (feeds.find((f) => f.id === m.feed)?.status.totals[type] ?? 0);
@@ -629,9 +629,11 @@ function given(b: Bundle, feeds: readonly Feed[], type: "ip" | "browser") {
 function BundleBuildSummary({ b, feeds }: Readonly<{ b: Bundle; feeds: readonly Feed[] }>) {
   if (edgeBuild(b)) {
     const ip = given(b, feeds, "ip");
+    // The feeds' own totals: the compiled records are those of the last build, none during the first.
+    const rules = given(b, feeds, "dns") + ip + given(b, feeds, "browser");
     return (
       <>
-        {!!b.feeds?.length && b.keys + ip + given(b, feeds, "browser") === 0 && (
+        {!!b.feeds?.length && rules === 0 && (
           <Note severity="warning">No source feed gives this bundle any rules. Check their rule types under Settings → Advanced.</Note>
         )}
         <div className="figures">

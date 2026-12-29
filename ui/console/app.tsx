@@ -19,7 +19,7 @@ import {
 import { createRoot } from "react-dom/client";
 import { Dialog } from "@base-ui/react/dialog";
 import { ArrowLeft, Plus, X, Search } from "lucide-react";
-import { DemoDataMenu, saveDataSet, savedDataSet } from "./data-set";
+import { DemoDataMenu, keepsRecord, saveDataSet, savedDataSet } from "./data-set";
 import { catalogPages, type Area, isArea, newKind } from "./catalog";
 import { CatalogEditor } from "./manage";
 import { LanCA, Backup } from "./recovery";
@@ -1185,7 +1185,7 @@ function App() {
               setData(nextData);
               setReset((v) => v + 1);
               const overview = tabRoute("Overview");
-              const kept = !id || !hasTable(page) || nextData[page].some((item) => item.id === id);
+              const kept = !id || !hasTable(page) || keepsRecord(page, id, data, nextData);
               navigate(kept ? overview : { ...overview, id: undefined, listPage: undefined }, true);
               notify(message);
             })

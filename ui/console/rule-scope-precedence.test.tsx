@@ -3,11 +3,13 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { BUILD_MS } from "../demo/seed";
 import type { BundleDef, FeedDef, ProfileDef } from "../src/api/schema";
 import { AlertInspector, checkManualBlockSuggestion } from "./alerts";
 import { BundleDetails, ProfileDetails, formatBundleCheckResult, validateDomainInput } from "./details";
+import { parseList } from "./feed-files";
 import type { DetailProps } from "./inventory";
-import { preset, session, type Data, type Go, type SelectTab, type Session } from "./model";
+import { preset, sampleTime, session, type Data, type Go, type SelectTab, type Session } from "./model";
 import { QueryActions, resolvePermanentRuleDestinations } from "./query";
 import { checksFor, defaultSafety, sampleOverlaps } from "./safety";
 
@@ -39,6 +41,7 @@ function makeCtx(demo: Session, data: Data = demo.read(), changed = vi.fn()): De
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 });
 
@@ -547,5 +550,63 @@ describe("alert manual block suggestion destination and reach rechecks", () => {
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("button", { name: "Add rule" })).toBeNull();
     expect(screen.getByRole("button", { name: "Add to manual block feed" })).toHaveAttribute("aria-disabled", "true");
+  });
+});
+
+describe.each(["basic", "full"] as const)("a bundle without rules in the %s data", (dataSet) => {
+  const warning = /No source feed gives this bundle any rules/;
+  function start() {
+    vi.useFakeTimers();
+    vi.setSystemTime(sampleTime);
+    return session(dataSet);
+  }
+  function show(demo: Session, id: string) {
+    cleanup();
+    const data = demo.read();
+    const b = data.bundles.find((x) => x.id === id)!;
+    render(<BundleDetails b={b} ctx={makeCtx(demo, data)} />);
+    return b;
+  }
+
+  it("isn't warned about while its first build still reads its feed's rules", () => {
+    const demo = start();
+    const manual = demo.read().feeds.find((f) => f.name === "Manual block")!;
+    demo.createFeed({ id: "one-rule", name: "One rule", format: "adblock", enabled: true });
+    demo.importRules("one-rule", parseList("||one-rule.example^", "adblock"), true);
+    demo.createBundle({ id: "from-manual", name: "From manual", purpose: "block", feeds: [{ feed: manual.id }] });
+    demo.createBundle({ id: "from-one", name: "From one", purpose: "block", feeds: [{ feed: "one-rule" }] });
+    for (const id of ["from-manual", "from-one"]) {
+      expect(show(demo, id)).toMatchObject({ keys: 0, build: { building: true } });
+      expect(screen.queryByText(warning)).not.toBeInTheDocument();
+    }
+    vi.setSystemTime(sampleTime + BUILD_MS);
+    for (const [id, keys] of [["from-manual", 2], ["from-one", 1]] as const) {
+      expect(show(demo, id)).toMatchObject({ keys, build: { building: false } });
+      expect(screen.queryByText(warning)).not.toBeInTheDocument();
+    }
+  });
+
+  it("is warned about once built when no feed gives it a rule of its types", () => {
+    const demo = start();
+    demo.createFeed({ id: "empty", name: "Empty", format: "adblock", enabled: true });
+    demo.createBundle({ id: "from-empty", name: "From empty", purpose: "block", feeds: [{ feed: "empty" }] });
+    demo.createBundle({ id: "no-ip", name: "No IP rules", purpose: "block", feeds: [{ feed: "kids-video", rule_types: ["ip"] }] });
+    vi.setSystemTime(sampleTime + BUILD_MS);
+    for (const id of ["from-empty", "no-ip"]) {
+      expect(show(demo, id)).toMatchObject({ keys: 0, build: { building: false } });
+      expect(screen.getByText(warning)).toBeInTheDocument();
+    }
+  });
+
+  it("counts the DNS rules of a finished build the same from its feeds", () => {
+    const demo = start();
+    for (const b of demo.read().bundles) demo.rebuild(b.id);
+    vi.setSystemTime(sampleTime + BUILD_MS);
+    const { bundles, feeds } = demo.read();
+    for (const b of bundles) {
+      const dns = (b.feeds ?? []).filter((m) => !m.rule_types || m.rule_types.includes("dns"))
+        .reduce((sum, m) => sum + (feeds.find((f) => f.id === m.feed)?.status.totals.dns ?? 0), 0);
+      expect(dns, b.id).toBe(b.keys);
+    }
   });
 });
