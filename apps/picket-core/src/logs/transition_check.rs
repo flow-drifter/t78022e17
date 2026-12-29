@@ -85,8 +85,9 @@ const TURN_WINDOWS: usize = 32;
 pub const PAGE_LIMIT: usize = 2_000;
 /// Most leftover object ids kept on one window (README §2 Bounded).
 const MAX_LEFTOVERS: usize = 32;
-/// Most verdict sets cached across transition replay turns.
-const MAX_SET_CACHE: usize = 64;
+/// The bytes the verdict sets loaded for earlier windows may take together with those of the window
+/// about to be replayed. The latter stay whatever their size: each of its records reads them.
+const SET_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// Most hourly log partition SQLite connections held open concurrently in [`PartitionCache`].
 const MAX_PARTITION_CACHE: usize = 32;
 /// Most hourly log partitions scanned in one paginated window step so sparse multi-day windows
@@ -1785,6 +1786,17 @@ pub async fn run_pending(state: &AppState) -> Result<usize> {
         })
         .await?;
     if windows.is_empty() {
+        // An open window needs its sets again for the next batch of its records.
+        let open = state
+            .db
+            .read(|c| {
+                let sql = "SELECT EXISTS (SELECT 1 FROM activation_windows WHERE status = 'open')";
+                Ok::<_, anyhow::Error>(c.query_row(sql, [], |r| r.get::<_, bool>(0))?)
+            })
+            .await?;
+        if !open {
+            state.analysis.verdict_sets.clear();
+        }
         return Ok(0);
     }
     let store = state.logs.writer().store().clone();
@@ -2995,6 +3007,7 @@ fn evaluate_leftover_reclassify(
         }
     };
 
+    set_cache.trim(SET_CACHE_BYTES, [prev_rev.as_ref(), target_rev.as_ref()]);
     let env = Env { c, caches, model };
     let cold_access = cold::Access {
         data_dir,
@@ -3254,15 +3267,46 @@ enum QueryVerdict {
     Unavailable(String),
 }
 
-/// Bounded cache of loaded verdict sets shared across pages and turns of transition replay.
-/// Validates the head blob's existence on disk before returning a cached set so retention
-/// deletions are observed immediately.
+/// Loaded verdict sets, kept across the pages and turns of transition replay while a window is left
+/// and trimmed to [`SET_CACHE_BYTES`] before each page. Validates the head blob's existence on disk
+/// before returning a cached set so retention deletions are observed immediately.
 #[derive(Default)]
 pub struct SetCache {
-    sets: Mutex<HashMap<(String, String), Arc<VerdictSet>>>,
+    /// By provider and head, the least recently used first.
+    sets: Mutex<VecDeque<(SetKey, Arc<VerdictSet>)>>,
+}
+
+type SetKey = (String, String);
+
+fn take_set(sets: &mut VecDeque<(SetKey, Arc<VerdictSet>)>, key: &SetKey) -> Option<Arc<VerdictSet>> {
+    let i = sets.iter().position(|(k, _)| k == key)?;
+    sets.remove(i).map(|(_, set)| set)
 }
 
 impl SetCache {
+    /// Drops the least recently used sets until the rest fit in `max` bytes, but none of these
+    /// revisions, which are replayed next.
+    fn trim(&self, max: usize, next: [Option<&PublishedRevision>; 2]) {
+        let Ok(mut g) = self.sets.lock() else { return };
+        let needed = |(provider, head): &SetKey| {
+            let named = |r: &&PublishedRevision| r.config.verdict_sets.get(provider) == Some(head);
+            next.iter().flatten().any(named)
+        };
+        let weight = |s: &VerdictSet| s.index_bytes().saturating_add(s.overlay_bytes());
+        while g.iter().map(|(_, s)| weight(s)).sum::<usize>() > max {
+            let Some(i) = g.iter().position(|(k, _)| !needed(k)) else {
+                return;
+            };
+            g.remove(i);
+        }
+    }
+
+    fn clear(&self) {
+        if let Ok(mut g) = self.sets.lock() {
+            g.clear();
+        }
+    }
+
     fn get(
         &self,
         data_dir: &Path,
@@ -3276,7 +3320,7 @@ impl SetCache {
             Ok(true) => {}
             Ok(false) => {
                 if let Ok(mut g) = self.sets.lock() {
-                    g.remove(&key);
+                    take_set(&mut g, &key);
                 }
                 return None;
             }
@@ -3287,22 +3331,20 @@ impl SetCache {
                     "cannot inspect verdict-set head; treating verdict set as unavailable"
                 );
                 if let Ok(mut g) = self.sets.lock() {
-                    g.remove(&key);
+                    take_set(&mut g, &key);
                 }
                 return None;
             }
         }
-        if let Ok(g) = self.sets.lock()
-            && let Some(cached) = g.get(&key)
+        if let Ok(mut g) = self.sets.lock()
+            && let Some(cached) = take_set(&mut g, &key)
         {
-            return Some(Arc::clone(cached));
+            g.push_back((key, Arc::clone(&cached)));
+            return Some(cached);
         }
         let loaded = Arc::new(load_verdict_set_from_blobs(data_dir, pages, head_id)?);
         if let Ok(mut g) = self.sets.lock() {
-            if g.len() >= MAX_SET_CACHE {
-                g.clear();
-            }
-            g.insert(key, Arc::clone(&loaded));
+            g.push_back((key, Arc::clone(&loaded)));
         }
         Some(loaded)
     }
@@ -3387,6 +3429,7 @@ fn evaluate_window(
         return Ok(out);
     }
 
+    set_cache.trim(SET_CACHE_BYTES, [prev_rev.as_ref(), target_rev.as_ref()]);
     let env = Env { c, caches, model };
     let cold_access = cold::Access {
         data_dir,
@@ -4716,6 +4759,152 @@ mod tests {
             let (_, answer, _) = wire_answer_rrs(&msg.to_vec().unwrap()).unwrap();
             assert_eq!(expected_rewrite_rrs(&[(qtype, value)], qtype), Some(answer));
         }
+    }
+
+    /// Writes a verdict set of `names` names into `data_dir`'s blob store, held in memory as a delta,
+    /// and returns its head id.
+    fn write_set(data_dir: &Path, names: usize) -> String {
+        use picket_bundle::verdict::{VerdictChange, VerdictRecord, write_base, write_delta};
+        let generation = "0123456789abcdef";
+        let store =
+            |blob: &picket_bundle::writer::Blob| crate::blobs::write_file(data_dir, &blob.bytes).unwrap();
+        let base = write_base("p", generation, &[]).unwrap();
+        store(&base.index);
+        let changes: Vec<VerdictChange> = (0..names)
+            .map(|i| VerdictChange {
+                name: format!("n{i}.example"),
+                old: None,
+                new: Some(VerdictRecord {
+                    verdict: VerdictKind::Block,
+                    obtained_at: Timestamp::UNIX_EPOCH,
+                    score: None,
+                    reason: Some("x".repeat(400)),
+                }),
+            })
+            .collect();
+        let (delta, header) = write_delta(
+            "p",
+            generation,
+            &store(&base.blob),
+            1,
+            base.checksum,
+            &changes,
+            "2026-12-01T00:00:00Z",
+        )
+        .unwrap();
+        let head = VerdictHead {
+            provider: "p".into(),
+            format: picket_bundle::FORMAT,
+            generation: generation.into(),
+            hash_seed: picket_bundle::hash::verdict_hash_seed("p", generation),
+            base: base.blob.id.clone(),
+            manifest: base.manifest(),
+            deltas: vec![picket_bundle::head::DeltaRef {
+                seq: 1,
+                blake3: store(&delta),
+                size: delta.bytes.len() as u64,
+                ops: header.ops,
+                raw: header.raw,
+            }],
+            seq: 1,
+            checksum: header.new_checksum,
+            issued_at: String::new(),
+        };
+        store(&head.to_blob())
+    }
+
+    /// Before each page the sets are trimmed to the limit, least recently used first, but the two
+    /// revisions of the window stay, or each of its records would load them again.
+    #[test]
+    fn loaded_verdict_sets_stay_within_their_limit_but_for_the_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let head = write_set(dir.path(), 20_000);
+        let pages = BlobPages {
+            data_dir: dir.path().to_path_buf(),
+        };
+        let cache = SetCache::default();
+        let get = |provider: &str| cache.get(dir.path(), &pages, provider, &head).unwrap();
+        let held = || -> Vec<String> {
+            let g = cache.sets.lock().unwrap();
+            g.iter().map(|((p, _), _)| p.clone()).collect()
+        };
+        let revision = |provider: &str| {
+            let mut config = super::super::replay::PublishedConfig::default();
+            config.verdict_sets.insert(provider.into(), head.clone());
+            PublishedRevision {
+                object_id: String::new(),
+                config,
+            }
+        };
+        let first = get("p0");
+        let one = first.index_bytes() + first.overlay_bytes();
+        let fit = SET_CACHE_BYTES / one;
+        assert!((2..15).contains(&fit), "{one} bytes each");
+        for i in 1..20 {
+            let (o, t) = (revision("p0"), revision(&format!("p{i}")));
+            cache.trim(SET_CACHE_BYTES, [Some(&o), Some(&t)]);
+            assert!(held().len() <= fit, "{:?}", held());
+            assert!(Arc::ptr_eq(&first, &get("p0")), "loaded again for window {i}");
+            get(&format!("p{i}"));
+        }
+
+        // The window's own sets stay when nothing fits.
+        cache.trim(0, [Some(&revision("p0")), Some(&revision("p19"))]);
+        assert_eq!(held(), ["p0", "p19"]);
+        cache.trim(0, [None, Some(&revision("p19"))]);
+        assert_eq!(held(), ["p19"]);
+    }
+
+    /// Loaded verdict sets go once no window is left to check or open, not before.
+    #[tokio::test]
+    async fn loaded_verdict_sets_go_with_the_last_window() {
+        let dir = tempfile::tempdir().unwrap();
+        crate::instance::init(&crate::instance::InitOptions {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        })
+        .unwrap();
+        let core = crate::run::open_headless(
+            dir.path(),
+            tokio_util::sync::CancellationToken::new(),
+            crate::run::StartOptions::default(),
+        )
+        .await
+        .unwrap();
+        let head = write_set(dir.path(), 1);
+        let pages = BlobPages {
+            data_dir: dir.path().to_path_buf(),
+        };
+        let sets = &core.analysis.verdict_sets;
+        let loaded = Arc::downgrade(&sets.get(dir.path(), &pages, "p", &head).unwrap());
+        core.db
+            .write(|c| {
+                c.execute(
+                    "INSERT INTO activation_windows(edge_id, attempt_id, boot, kind, start_seq, started_at, status)
+                     VALUES ('e1', 'a1', 'b1', 'attempt', 1, '2026-12-01T12:15:00Z', 'pending')",
+                    [],
+                )?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(run_pending(&core).await.unwrap(), 1);
+        assert!(loaded.upgrade().is_some(), "a window was left");
+        let set_status = async |status: &'static str| {
+            core.db
+                .write(move |c| {
+                    c.execute("UPDATE activation_windows SET status = ?1, dirty = 0", [status])?;
+                    Ok::<_, anyhow::Error>(())
+                })
+                .await
+                .unwrap();
+        };
+        set_status("open").await;
+        assert_eq!(run_pending(&core).await.unwrap(), 0);
+        assert!(loaded.upgrade().is_some(), "the open window may get more records");
+        set_status("checked").await;
+        assert_eq!(run_pending(&core).await.unwrap(), 0);
+        assert!(loaded.upgrade().is_none(), "no window is left");
     }
 
     #[test]
