@@ -103,7 +103,10 @@ export function useFeedPolicy(feed: FeedDef | undefined, format: FeedFormat, dow
               : "Replace uses only the latest list. Aggregate keeps missing rules until they expire. Ignore skips this rule type."} />
           <Choice label={types[key] + " rules"} value={mode}
             options={[{ value: "replace", label: "Replace" }, { value: "aggregate", label: "Aggregate" }, { value: "drop", label: "Ignore" }]}
-            onChange={(value) => setDraft({ ...draft, modes: { ...draft.modes, [key]: { mode: value } } })} />
+            onChange={(value) => {
+              // The same choice again keeps its expiry.
+              if (value !== mode) setDraft({ ...draft, modes: { ...draft.modes, [key]: { mode: value } } });
+            }} />
           {mode === "aggregate" && <div className="field">
             <SettingLabel label={"Expire missing " + types[key] + " rules after"} htmlFor={id + key}
               help="The countdown starts with the first accepted update that omits a rule. Leave blank to keep missing rules indefinitely." />

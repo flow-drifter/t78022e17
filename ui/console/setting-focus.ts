@@ -1,3 +1,12 @@
+/** A draft that can't be saved, and the field to correct, by the label that setting search knows. */
+export class FieldError extends Error {
+  readonly field: string;
+  constructor(field: string, message: string) {
+    super(message);
+    this.field = field;
+  }
+}
+
 export const fieldPath = (name: string): string =>
   name
     .toLowerCase()

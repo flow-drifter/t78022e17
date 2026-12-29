@@ -78,6 +78,8 @@ const group: Field = { key: "group", label: "Upstream group", ref: "groups" };
 const encrypted = (v: Values) => ["DoH", "DoT"].includes(String(v.transport));
 const category: Field = { key: "category", label: "Category", options: ["Security", "Privacy", "Mixed"] };
 const genericCredential = "Generic credential";
+/** What a verdict lifetime takes, said beside the field and when it refuses one. */
+export const LIFETIME_HINT = "Use s, m, h or d, e.g. 90m or 6h, up to 30d. Enter 0s to disable caching.";
 const dns = (v: Values) => v.module === "dns";
 const http = (v: Values) => v.module === "http_json";
 function authFields(applies: (v: Values) => boolean, credentials: (v: Values) => boolean = applies): Field[] {
@@ -274,7 +276,8 @@ export const specs: Record<Area, Spec> = {
         key: verdict.toLowerCase() + "TTL",
         section: "Verdict cache",
         label: verdict + " lifetime",
-        help: "How long Picket reuses a " + verdict.toLowerCase() + " verdict for the same name. Longer lifetimes save requests but delay changes. Use 0s to disable caching.",
+        help: "How long Picket reuses a " + verdict.toLowerCase() + " verdict for the same name. Longer lifetimes save requests but delay changes. Enter 0s to disable caching.",
+        hint: LIFETIME_HINT,
       })),
       {
         key: "failure", section: "Advanced", label: "Failure mode", options: ["Open", "Closed"],

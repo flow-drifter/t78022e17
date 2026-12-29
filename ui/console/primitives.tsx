@@ -52,6 +52,7 @@ import {
   Network,
 } from "lucide-react";
 import { ActionHint } from "./hint";
+import { FieldError, revealSetting } from "./setting-focus";
 import { hasDraft, useScopedDiscardDialog } from "./drafts";
 import { SaveDock, UnreachableShown, useShellOverlay } from "./overlay-context";
 import { alertTone, fmt, navigationIndex, newKind, type Go, type LinkProps, type LiveFilters, type Page, type SelectTab } from "./routes";
@@ -235,6 +236,48 @@ function selectionLabel(options: readonly ChoiceOption[], value: readonly string
   );
 }
 
+/** The part of a trigger to open a list at. One that holds many tags is taller than its pane, so take a line in sight. */
+function anchorRect(trigger: Element, y?: number): DOMRect {
+  const box = trigger.getBoundingClientRect();
+  if (box.height <= 120) return box;
+  const pane = trigger.closest(".tab-body")?.getBoundingClientRect();
+  const top = Math.max(box.top, pane?.top ?? 0);
+  const bottom = Math.min(box.bottom, pane?.bottom ?? window.innerHeight);
+  const line = y !== undefined && y >= top && y <= bottom ? y - 16 : top;
+  return new DOMRect(box.left, Math.max(top, Math.min(line, bottom - 33)), box.width, 33);
+}
+
+/**
+ * Keeps an open list of several choices where it opened and as high as it was. Each choice changes the
+ * field and what is above it, and each letter typed the length of the list, under the next tap.
+ */
+export function useSteadyList() {
+  const trigger = useRef<HTMLButtonElement>(null);
+  const held = useRef<{ rect: DOMRect; width: number; height: number } | null>(null);
+  const [anchor] = useState(() => ({
+    getBoundingClientRect() {
+      const last = held.current;
+      if (last?.width === window.innerWidth && last.height === window.innerHeight) return last.rect;
+      const rect = trigger.current ? anchorRect(trigger.current) : new DOMRect();
+      held.current = { rect, width: window.innerWidth, height: window.innerHeight };
+      return rect;
+    },
+  }));
+  const popup = useCallback((el: HTMLDivElement | null) => {
+    if (!el) return;
+    const frame = requestAnimationFrame(() => {
+      el.style.minHeight = `min(${el.offsetHeight}px, var(--available-height))`;
+    });
+    return () => cancelAnimationFrame(frame);
+  }, []);
+  function onOpenChange(open: boolean, event?: Event) {
+    if (!open || !trigger.current) return;
+    const y = event instanceof MouseEvent && event.detail > 0 ? event.clientY : undefined;
+    held.current = { rect: anchorRect(trigger.current, y), width: window.innerWidth, height: window.innerHeight };
+  }
+  return { trigger, anchor, popup, onOpenChange };
+}
+
 type ListOption = ChoiceOption & { search?: string; detail?: ReactNode };
 
 interface SearchListProps {
@@ -278,12 +321,14 @@ function useSearchList({ options, disabled, other }: SearchListProps, chosen: re
 }
 
 function SearchListPopup({
-  label, noun = "options", unavailable, other, list: { byId, add }, several = false, children,
-}: Readonly<SearchListProps & { list: ReturnType<typeof useSearchList>; several?: boolean; children?: ReactNode }>) {
+  label, noun = "options", unavailable, other, list: { byId, add }, several = false, steady, children,
+}: Readonly<SearchListProps & {
+  list: ReturnType<typeof useSearchList>; several?: boolean; steady: ReturnType<typeof useSteadyList>; children?: ReactNode;
+}>) {
   return (
     <Combobox.Portal>
-      <Combobox.Positioner className="floating" sideOffset={6} align="start" collisionPadding={8}>
-        <Combobox.Popup className="popup choices multi-options">
+      <Combobox.Positioner className="floating" anchor={steady.anchor} sideOffset={6} align="start" collisionPadding={8}>
+        <Combobox.Popup ref={steady.popup} className="popup choices multi-options">
           <label className="source-search">
             <Search />
             <Combobox.Input
@@ -321,23 +366,25 @@ export function MultiChoice({
   const clearError = useContext(ClearErrorContext);
   const actions = useRef<Combobox.Root.Actions>(null);
   const list = useSearchList(props, value);
+  const steady = useSteadyList();
   if (!active) return null;
   return (
     <Combobox.Root<string, true>
       {...list.root}
       multiple
       actionsRef={actions}
+      onOpenChange={(open, details) => steady.onOpenChange(open, details.event)}
       value={value}
       onValueChange={(ids) => {
         clearError?.();
         onChange(ids);
       }}
     >
-      <Combobox.Trigger {...editMark(props.edited)} className={prompt ? "choice feed-picker" : "choice"} aria-label={prompt ?? props.label}>
+      <Combobox.Trigger ref={steady.trigger} {...editMark(props.edited)} className={prompt ? "choice feed-picker" : "choice"} aria-label={prompt ?? props.label}>
         {prompt ? <><Search size={15} />{prompt}</> : <span className="choice-value">{selectionLabel([...list.byId.values()], value)}</span>}
         <ChevronDown size={14} />
       </Combobox.Trigger>
-      <SearchListPopup {...props} list={list} several>
+      <SearchListPopup {...props} list={list} steady={steady} several>
         <div className="list-foot">
           <small>{fmt(value.length)} selected</small>
           <button type="button" className="text-link" onClick={() => actions.current?.close()}>Done</button>
@@ -354,10 +401,12 @@ export function SearchChoice({
   const active = useShellOverlay();
   const clearError = useContext(ClearErrorContext);
   const list = useSearchList(props, [value]);
+  const steady = useSteadyList();
   if (!active) return null;
   return (
     <Combobox.Root<string>
       {...list.root}
+      onOpenChange={(open, details) => steady.onOpenChange(open, details.event)}
       value={value || null}
       onValueChange={(id) => {
         if (id === null) return;
@@ -365,11 +414,11 @@ export function SearchChoice({
         onChange(id);
       }}
     >
-      <Combobox.Trigger {...editMark(props.edited)} className="choice" aria-label={props.label}>
+      <Combobox.Trigger ref={steady.trigger} {...editMark(props.edited)} className="choice" aria-label={props.label}>
         <span className="choice-value">{value ? (list.byId.get(value)?.label ?? value) : inherited}</span>
         <ChevronDown size={14} />
       </Combobox.Trigger>
-      <SearchListPopup {...props} list={list} />
+      <SearchListPopup {...props} list={list} steady={steady} />
     </Combobox.Root>
   );
 }
@@ -406,16 +455,33 @@ export function Choice({
   useEffect(() => {
     if (!shellActive) setOpen(false);
   }, [shellActive]);
+  const [showUnavailable, setShowUnavailable] = useState(false);
+  const expanding = useRef(false);
   const selected = options.find((opt) => opt.value === value)?.label;
-  const items: ChoiceOption[] = create
-    ? [...options, { value: "$create", label: <span className="blue">+ Create {newKind(create.page)}</span> }]
-    : [...options];
+  // What can't be chosen comes last. More than a handful stay folded, unless one of them is the current value.
+  const blocked = options.filter((opt) => unavailable?.(opt.value));
+  const folded = blocked.length > 5 && !showUnavailable && !blocked.some((opt) => opt.value === value);
+  const items: ChoiceOption[] = [
+    ...options.filter((opt) => !blocked.includes(opt)),
+    ...(create ? [{ value: "$create", label: <span className="blue">+ Create {newKind(create.page)}</span> }] : []),
+    ...(folded
+      ? [{ value: "$unavailable", label: <span className="muted">Show {fmt(blocked.length)} unavailable</span> }]
+      : blocked),
+  ];
   const root = {
     items,
     modal: false,
     disabled,
     open: shellActive && open,
-    onOpenChange: (next: boolean) => setOpen(shellActive && next),
+    onOpenChange: (next: boolean) => {
+      // Showing the rest of the list is no choice, so the list stays open.
+      if (!next && expanding.current) {
+        expanding.current = false;
+        return;
+      }
+      if (next) setShowUnavailable(false);
+      setOpen(shellActive && next);
+    },
   };
   const inheritedLabel = value === "" ? inherited : undefined;
   const controls = (
@@ -434,7 +500,7 @@ export function Choice({
           <Select.Popup className="popup choices">
             <Select.List>
               {items.map((opt) => {
-                const reason = opt.value === "$create" ? undefined : unavailable?.(opt.value);
+                const reason = opt.value.startsWith("$") ? undefined : unavailable?.(opt.value);
                 return (
                   <Select.Item className="option" key={opt.value} value={opt.value} disabled={!!reason}>
                     <Select.ItemText>{opt.label}</Select.ItemText>
@@ -454,6 +520,11 @@ export function Choice({
       {...root}
       value={inherited !== undefined && selected === undefined ? null : value}
       onValueChange={(v) => {
+        if (v === "$unavailable") {
+          expanding.current = true;
+          setShowUnavailable(true);
+          return;
+        }
         clearError?.();
         if (create && v === "$create") {
           const { open, ...request } = create;
@@ -1231,6 +1302,11 @@ function finishInlineEdit(
 ) {
   form.dataset.finishing = "";
   let asyncPending = false;
+  function fail(e: unknown) {
+    setError(errorText(e));
+    // The message is drawn first, as it takes some of the height.
+    if (e instanceof FieldError) requestAnimationFrame(() => revealSetting(form, e.field));
+  }
   try {
     const res = action();
     if (isPromiseLike(res)) {
@@ -1246,14 +1322,14 @@ function finishInlineEdit(
         (e: unknown) => {
           delete form.dataset.finishing;
           setBusy(false);
-          setError(errorText(e));
+          fail(e);
         },
       );
     } else {
       setError("");
     }
   } catch (e) {
-    setError(errorText(e));
+    fail(e);
   } finally {
     if (!asyncPending) delete form.dataset.finishing;
   }

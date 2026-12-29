@@ -1,6 +1,6 @@
 import { Fragment, useState, type ReactNode } from "react";
 import { timestamp } from "./time";
-import { nextRuns } from "../src/lib/cron";
+import { nextRuns, parseCron } from "../src/lib/cron";
 import { Choice, editMark, type ChoiceOption } from "./primitives";
 
 const intervals: ChoiceOption[] = [
@@ -11,13 +11,9 @@ const intervals: ChoiceOption[] = [
   { value: "0 */12 * * *", label: "Every 12 hours" },
 ];
 const weekdays = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
-const date = new Intl.DateTimeFormat("en-GB", {
-  timeZone: "UTC",
-  day: "2-digit",
-  month: "short",
-  hour: "2-digit",
-  minute: "2-digit",
-});
+const dateParts = { timeZone: "UTC", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" } as const;
+const date = new Intl.DateTimeFormat("en-GB", dateParts);
+const dateWithYear = new Intl.DateTimeFormat("en-GB", { ...dateParts, year: "numeric" });
 const pad = (part: string) => part.padStart(2, "0");
 
 export function Schedule({
@@ -123,12 +119,20 @@ export function Schedule({
 
 export const CRON_NEVER_RUNS = "This schedule never runs: no date matches it.";
 
+/** Why a schedule can't be saved, by the same reading as the preview. */
+export function scheduleProblem(cron: string): string | undefined {
+  if (!parseCron(cron)) return "Enter a valid five-field UTC schedule.";
+  return nextRuns(cron, 1)?.length ? undefined : CRON_NEVER_RUNS;
+}
+
 function nextRunText(cron: string): { invalid?: boolean; text: ReactNode } {
   if (!cron) return { invalid: true, text: "Enter five fields in UTC, for example 0 4 * * *" };
   const runs = nextRuns(cron, 2);
   // Core reads more forms than the preview does.
   if (!runs) return { text: "No preview for this schedule. Core checks it when you save." };
   if (!runs.length) return { invalid: true, text: CRON_NEVER_RUNS };
+  // Two runs of a yearly schedule differ in nothing else.
+  const label = runs.some((d) => d.getUTCFullYear() !== runs[0]?.getUTCFullYear()) ? dateWithYear : date;
   return {
     text: (
       <>
@@ -136,7 +140,7 @@ function nextRunText(cron: string): { invalid?: boolean; text: ReactNode } {
         {runs.map((d, i) => (
           <Fragment key={+d}>
             {i > 0 && " · "}
-            {timestamp(+d, date.format(d).replace(",", ""))}
+            {timestamp(+d, label.format(d).replace(",", ""))}
           </Fragment>
         ))}{" "}
         UTC

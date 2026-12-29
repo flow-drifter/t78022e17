@@ -1347,9 +1347,7 @@ small .profile {
 .panel-head strong {
   font-size: 13px;
   font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 .title-rename,
 .title-edit {
@@ -1390,12 +1388,6 @@ small .profile {
   background: var(--wash);
   border-color: color-mix(in srgb, var(--blue) 50%, transparent);
 }
-.title-rename .profile {
-  display: block;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
 .title-edit {
   width: 100%;
   padding: 2px 22px;
@@ -1418,20 +1410,18 @@ small .profile {
   position: relative;
   min-width: 0;
 }
+/* On a line of its own, which moves the tabs down instead of covering them. */
 :is(.title-slot, .title-edit) [role="alert"] {
-  position: absolute;
-  top: 100%;
-  padding: 6px 9px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: max-content;
-  max-width: 280px;
+  display: block;
+  width: 100%;
+  padding: 2px 4px 4px;
+  text-align: center;
+  overflow-wrap: anywhere;
   color: var(--coral);
-  background: var(--surface2);
-  border: 1px solid var(--edge);
-  border-radius: 5px;
-  z-index: 3;
   font-size: 12px;
+}
+.title-edit {
+  flex-wrap: wrap;
 }
 .panel-head .query-title {
   white-space: normal;
@@ -3562,6 +3552,8 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 }
 .multi-choice {
   position: relative;
+  /* Its links stay above its own trigger, not above a sticky heading. */
+  isolation: isolate;
   padding-right: 32px;
   min-height: 33px;
   height: auto;
@@ -3615,12 +3607,12 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 .collapsed .choice-tag {
   min-width: 0;
 }
-.collapsed .tag-text,
-.collapsed .tag-text .profile {
-  display: block;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
+.choice-tag > svg,
+.choice-tag > a {
+  flex: none;
+}
+.tag-text {
+  min-width: 0;
 }
 .choice-tag {
   display: inline-flex;
@@ -3826,7 +3818,8 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 .settings-group summary small {
   max-width: 55%;
   text-align: right;
-  overflow-wrap: anywhere;
+  /* A word that fits stays whole: the heading beside it wraps first. */
+  overflow-wrap: break-word;
   text-wrap: balance;
   font-weight: 400;
 }
@@ -4124,15 +4117,62 @@ input[type="number"]::-webkit-outer-spin-button {
 .inline-footer .note {
   margin: 0;
 }
+.footer-note {
+  flex-basis: 100%;
+}
+.tab-body:has(.footer-note) {
+  padding-bottom: 116px;
+}
 .tab-body:has(.inline-footer [role="alert"]) {
   padding-bottom: calc(84px + min(30dvh, 150px));
 }
 .inline-footer .primary {
   padding: 0 18px;
 }
+/* On a phone held sideways the message shares the row with the buttons, so the form keeps its height. */
+@media (max-height: 480px) {
+  .inline-footer {
+    flex-wrap: nowrap;
+    padding-block: 8px;
+  }
+  .inline-footer :is([role="alert"], .footer-note) {
+    flex: 1 1 0;
+    min-width: 0;
+    max-height: 40px;
+    overflow: auto;
+  }
+  .inline-footer .action {
+    flex: none;
+  }
+  .inline-footer .note {
+    padding: 2px 8px;
+    line-height: 1.4;
+  }
+  .inline-footer .note-heading {
+    display: none;
+  }
+  .inheritance {
+    position: static;
+  }
+  .tab-body:has(.inheritance) {
+    scroll-padding-top: 4px;
+  }
+  .panel-head {
+    min-height: 34px;
+  }
+  .tabs {
+    margin-bottom: 5px;
+  }
+  .tab-body:has(.inline-footer),
+  .tab-body:has(.inline-footer [role="alert"]) {
+    padding-bottom: 66px;
+  }
+}
 @media (max-width: 599px) {
-  .tabs [role="tab"] {
-    height: 38px;
+  @media (min-height: 481px) {
+    .tabs [role="tab"] {
+      height: 38px;
+    }
   }
   :root {
     --footer-control-height: 40px;
@@ -4616,6 +4656,11 @@ input[type="number"]::-webkit-outer-spin-button {
 }
 .preset-fields:last-child {
   margin-bottom: 0;
+}
+@media (max-width: 374px) {
+  .preset-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 /* A switch row brings its own space above. */
 .preset-fields:has(+ .setting) {
@@ -5377,7 +5422,6 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
 .filter-panel > .table-search {padding-bottom:10px; border-bottom:1px solid var(--line)}
 .filter-group-label {font-size:11.5px; font-weight:560; color:var(--muted); margin-bottom:6px}
 .grid.profiles .profile {display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-clamp:2; overflow:hidden}
-.chips.collapsed .choice-tag:only-child .tag-text {white-space:normal}
 
 .rule-positioner {z-index:7}
 .record-info {width:min(268px, 100vw - 20px);padding:9px 12px;font-size:12px}

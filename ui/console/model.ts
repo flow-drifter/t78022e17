@@ -10,6 +10,7 @@ import { isProfileId } from "../src/lib/ids";
 import { fillCatalog, fillState, truncateTimings } from "../demo/full";
 import { lookupsOf as sampleLookups } from "../demo/trace";
 import type { DataSet } from "./data-set";
+import { FieldError } from "./setting-focus";
 import schema from "../src/api/openapi.json";
 import fixtures from "virtual:review-data";
 import { uniFi, mac, gatewayOf, ids as networkIds } from "../demo/unifi";
@@ -944,9 +945,9 @@ export function session(dataSet: DataSet = "basic") {
   ];
 
   function checkDnsName(name: string, current?: string) {
-    if (!isDnsLabel(name)) throw new Error("Use 1–63 lowercase letters, digits or internal hyphens for the DNS name.");
+    if (!isDnsLabel(name)) throw new FieldError("DNS name", "Use 1–63 lowercase letters, digits or internal hyphens for the DNS name.");
     if (state.profiles.some((p: ProfileSettings) => p.id !== current && (p.dns_name ?? p.id) === name))
-      throw new Error("A profile with this DNS name already exists.");
+      throw new FieldError("DNS name", "A profile with this DNS name already exists.");
   }
   const investigation = initInvestigate(state);
   const { replies, threats } = seedSecurityEvidenceAndThreats(state, investigation);
@@ -1319,9 +1320,9 @@ export function session(dataSet: DataSet = "basic") {
   // Pickers show only names. Check both the editor and inline renames against the same list.
   function checkName(page: keyof typeof creation, name: string, current?: string) {
     const label = name.trim().toLowerCase();
-    if (!label) throw new Error("Enter a name.");
+    if (!label) throw new FieldError("Name", "Enter a name.");
     if (namedRecords(page).some((r) => r.id !== current && r.name?.trim().toLowerCase() === label))
-      throw new Error("That name already exists. Choose another name.");
+      throw new FieldError("Name", "That name already exists. Choose another name.");
   }
   function canGrant(client: Station, profile: string | null | undefined) {
     const enabled = (id?: string | null) => state.profiles.some((p) => p.id === id && p.temporary_allows?.self_service);

@@ -1,5 +1,5 @@
 import { required } from "../src/lib/required";
-import { Action, ActionHint, InlineEdit, UnavailableAction, type ActionProps } from "./primitives";
+import { Action, ActionHint, InlineEdit, UnavailableAction, useSteadyList, type ActionProps } from "./primitives";
 export { Action, ActionHint, InlineEdit, QuickActions, UnavailableAction } from "./primitives";
 import { useFeedPolicy } from "./feed-policy";
 import { hasDraft } from "./drafts";
@@ -65,6 +65,7 @@ import {
   Note,
 } from "./shared";
 import type { DetailProps } from "./inventory";
+import { FieldError } from "./setting-focus";
 
 // Use the same inspector and footer as nested resource creation. The parent
 // stays mounted so cancelling returns to the original row, tab and draft.
@@ -799,6 +800,21 @@ export function OrderButtons<T>({
   });
 }
 
+/** Runs a save. The overrides filter can leave out the very field that it is refused for, so that clears it. */
+export function showRefused(ctx: Pick<DetailProps, "overridesOnly" | "toggleOverrides">, save: () => void) {
+  try {
+    save();
+  } catch (error) {
+    if (error instanceof FieldError && ctx.overridesOnly) ctx.toggleOverrides();
+    throw error;
+  }
+}
+
+/** The records that keep one from being deleted: each by name, or their number and where they are listed. */
+export function listedAt(names: readonly string[], where: string) {
+  return names.length > 3 ? `${fmt(names.length)} records. ${where} lists them.` : names.join(", ") + ".";
+}
+
 function membershipDisplayLimit(
   showAll: boolean | undefined,
   chosen: { id: string; name: string; icon?: ReactNode }[],
@@ -896,6 +912,7 @@ export function MembershipChoices({
   select: (ids: string[]) => void;
 }>) {
   const [expanded, setExpanded] = useState(false);
+  const steady = useSteadyList();
   const byId = new Map(options.map((o) => [o.id, o]));
   const lowerTitle = lowerLabel(title);
   const searchLabel = "Search " + lowerTitle;
@@ -921,7 +938,8 @@ export function MembershipChoices({
         items={items}
         value={selected}
         onValueChange={select}
-        onOpenChange={(open) => {
+        onOpenChange={(open, details) => {
+          steady.onOpenChange(open, details.event);
           setSnapshot(open ? new Set(selected) : undefined);
           if (!open) setSearch("");
         }}
@@ -933,7 +951,7 @@ export function MembershipChoices({
         filter={matches}
       >
         <div className="choice multi-choice" data-label={title}>
-          <span className={showAll || expanded ? "chips" : "chips collapsed"}>
+          <span className={showAll || expanded || chosen.length <= limit ? "chips" : "chips collapsed"}>
             <MembershipSelectionChips
               ordered={ordered}
               summary={summary}
@@ -945,15 +963,15 @@ export function MembershipChoices({
               onToggleExpand={() => setExpanded(!expanded)}
             />{" "}
           </span>
-          <Combobox.Trigger {...editMark(edited)} className="multi-trigger" aria-label={title}>
+          <Combobox.Trigger ref={steady.trigger} {...editMark(edited)} className="multi-trigger" aria-label={title}>
             <Combobox.Icon>
               <ChevronDown size={14} />
             </Combobox.Icon>
           </Combobox.Trigger>
         </div>
         <Combobox.Portal>
-          <Combobox.Positioner className="floating" sideOffset={6} align="start" collisionPadding={8}>
-            <Combobox.Popup className="popup choices multi-options">
+          <Combobox.Positioner className="floating" anchor={steady.anchor} sideOffset={6} align="start" collisionPadding={8}>
+            <Combobox.Popup ref={steady.popup} className="popup choices multi-options">
               <label className="source-search">
                 <Search />
                 <Combobox.Input
@@ -1471,7 +1489,8 @@ function computeMembershipState(params: {
   } = params;
   const dnsName = typedDns ?? (cancelNew ? slugFromName(name, 63) : savedDns);
   const renaming = !!profile && !cancelNew && dnsName !== savedDns;
-  const identityChanged = renaming || colour !== originalColour || name !== original;
+  const typedNew = !!cancelNew && !!profile && typedDns !== undefined && typedDns !== slugFromName(name, 63);
+  const identityChanged = renaming || typedNew || colour !== originalColour || name !== original;
   const bundlesChanged =
     changedList(initial, selected) ||
     changedList(profile?.allow ?? [], allowed) ||
@@ -1483,7 +1502,7 @@ function computeMembershipState(params: {
     changedList(after, savedAfter);
   const dirty =
     purpose !== (bundle?.purpose ?? "block") ||
-    Boolean(cancelNew && profile && typedDns !== undefined && typedDns !== slugFromName(name, 63)) ||
+    typedNew ||
     !!Object.keys(options).length ||
     rulesDirty ||
     routingChanged ||
@@ -1592,6 +1611,7 @@ function MembershipIdentityCard({
             label="Purpose"
             value={purpose}
             onChange={(v) => {
+              if (v === purpose) return;
               setPurpose(v as BundlePurpose);
               select([]);
               setCap("");
@@ -1733,7 +1753,7 @@ function Membership({
       dirty={!!cancelNew || dirty}
       unsaved={dirty}
       submit={cancelNew ? "Create " + title.toLowerCase() : "Apply Changes"}
-      apply={save}
+      apply={() => showRefused(ctx, save)}
       cancel={
         cancelNew ??
         (() => {
@@ -1874,11 +1894,12 @@ function deleteBlockedReason(record: RecordProps, ctx: DetailProps): ReactNode {
   }
   const providers = page === "bundles" ? demo.lookupUsers(item.id) : [];
   if (providers.length) {
-    return "Remove this bundle from the lookup scope of " + providers.map((p) => p.name).join(", ") + " first.";
+    return "Remove this bundle from its lookup scopes first. It is used by " + listedAt(providers.map((p) => p.name), "Overview");
   }
   const dependencies = recordDependencies(record, data);
   if (!dependencies.length) return "";
   if (page === "bundles") {
+    if (dependencies.length > 3) return `Remove this bundle from its ${fmt(dependencies.length)} profiles before deleting it. Overview lists them.`;
     return (
       <>
         Remove this bundle from {dependencies.length === 1 ? "profile" : "profiles"}{" "}
@@ -1890,6 +1911,9 @@ function deleteBlockedReason(record: RecordProps, ctx: DetailProps): ReactNode {
     );
   }
   const kind = page === "profiles" ? "network" : "bundle";
+  if (dependencies.length > 3) {
+    return `Remove this ${creation[page]} from its ${fmt(dependencies.length)} ${kind}s before deleting it. ${page === "profiles" ? "Assignments" : "Overview"} lists them.`;
+  }
   return `Remove this ${creation[page]} from the ${kind}${dependencies.length === 1 ? "" : "s"} ${dependencies.map((v) => v.name).join(", ")} before deleting it.`;
 }
 
