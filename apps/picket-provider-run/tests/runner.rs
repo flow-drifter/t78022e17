@@ -1550,9 +1550,8 @@ async fn collect_takes_files_listed_during_a_run() {
     }
 }
 
-/// The members of an archive that a pattern selects are extracted to the files directory. Their names are
-/// known only from the archive, so it is downloaded again for the new ones, and then not until it changes
-/// or a pattern is edited.
+/// The members of an archive that a pattern selects are extracted to the files directory, with the one
+/// download that names them. It is downloaded again only once it changes or a pattern is edited.
 #[tokio::test]
 async fn collect_takes_members_of_an_archive() {
     let srv = TestServer::start(&["lists.example"], |seen| {
@@ -1586,7 +1585,7 @@ async fn collect_takes_members_of_an_archive() {
     };
     let (out, downloads, _) = collect(&["*.txt"]).await;
     assert!(out.contains("a.txt: changed") && !out.contains("b.list"), "{out}");
-    assert_eq!(downloads, 2, "one for the names, one for the member");
+    assert_eq!(downloads, 1);
     let (out, downloads, not_modified) = collect(&["*.txt"]).await;
     assert!(out.contains("a.txt: unchanged"), "{out}");
     assert_eq!((downloads, not_modified), (0, 1));
@@ -1594,7 +1593,7 @@ async fn collect_takes_members_of_an_archive() {
     // The archive is the one of before, but another of its members is wanted.
     let (out, downloads, _) = collect(&["*.txt", "*.list"]).await;
     assert!(out.contains("b.list: changed"), "{out}");
-    assert_eq!(downloads, 2);
+    assert_eq!(downloads, 1);
     assert_eq!(
         std::fs::read_to_string(kept.join("b.list")).unwrap(),
         "two.example\n"
