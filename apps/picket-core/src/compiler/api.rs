@@ -750,6 +750,14 @@ fn psl_rule(src: &impl EntrySource, identity_json: &str) -> crate::entries::Resu
     Ok(listed_now(src, identity_json)?.map(|(rule, line)| PublicSuffixRule { rule, line }))
 }
 
+/// One suffix's rules, in rule-hash order. SQLite takes the index only when told to, unless `ANALYZE`
+/// has statistics that favour it: else it reads every rule of the feed by the primary key. The index has
+/// `icann` before the suffix, so both values are named.
+const PSL_RULES: &str =
+    "SELECT rule_hash, identity_json FROM bundle_psl_hits INDEXED BY bundle_psl_hits_suffix
+    WHERE bundle_id = ?1 AND feed_id = ?2 AND icann IN (0, 1) AND suffix = ?3 AND rule_hash > ?4
+    ORDER BY rule_hash LIMIT ?5";
+
 /// Up to `limit` of the rules of `bundle`'s (`feed`, `suffix`) after `after` (a rule hash,
 /// empty for the first), in rule-hash order, and the cursor past them when more follow.
 fn psl_rules(
@@ -761,14 +769,7 @@ fn psl_rules(
     after: &str,
     limit: usize,
 ) -> anyhow::Result<(Vec<PublicSuffixRule>, Option<String>)> {
-    // `unlikely` keeps SQLite on `bundle_psl_hits_suffix` (one suffix's rows, in rule-hash
-    // order) before `ANALYZE` has stats for the table: without it the planner picks the primary
-    // key's (bundle, feed, rule_hash > ?) range and scans every rule of the feed.
-    let mut st = c.prepare_cached(
-        "SELECT rule_hash, identity_json FROM bundle_psl_hits
-          WHERE bundle_id = ?1 AND feed_id = ?2 AND unlikely(suffix = ?3) AND rule_hash > ?4
-          ORDER BY rule_hash LIMIT ?5",
-    )?;
+    let mut st = c.prepare_cached(PSL_RULES)?;
     let mut rows: Vec<(String, String)> = st
         .query_map(rusqlite::params![bundle, feed, suffix, after, limit + 1], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -1660,4 +1661,37 @@ pub fn routes() -> Routes {
             .err("410", "The version head= names is no longer kept (version_not_retained)"),
             explain,
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PSL_RULES;
+
+    /// The rules of one suffix are read by its index, whether or not `ANALYZE` has run and whatever the
+    /// table held then.
+    #[test]
+    fn the_rules_of_a_public_suffix_are_read_by_its_index() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::db::schema::CORE.sql).unwrap();
+        let by_index = || {
+            let sql = format!("EXPLAIN QUERY PLAN {PSL_RULES}");
+            let args = rusqlite::params!["b", "f", "n1.ck", "", 11];
+            let plan: String = c.query_row(&sql, args, |r| r.get(3)).unwrap();
+            let index = "INDEX bundle_psl_hits_suffix (bundle_id=? AND feed_id=? AND icann=? AND suffix=?";
+            assert!(plan.contains(index), "{plan}");
+        };
+        by_index();
+        // Statistics of three rules, then of many.
+        for n in [3, 2_000] {
+            c.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+                 INSERT OR IGNORE INTO bundle_psl_hits(bundle_id, feed_id, rule_hash, suffix, identity_json)
+                 SELECT 'b', 'f', printf('%08x', i), 'n' || i || '.ck', '{}' FROM n",
+                [n],
+            )
+            .unwrap();
+            c.execute_batch("ANALYZE").unwrap();
+            by_index();
+        }
+    }
 }
