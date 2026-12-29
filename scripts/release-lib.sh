@@ -6,6 +6,20 @@
 # tdir (where the edge's programs are), epoch (for reproducible archives), and defines say and check.
 # strip_tool and objcopy_tool replace the host's.
 
+# A build's version as Debian writes it, without the package's revision: `~` sorts below the release.
+debian_version() { # version
+	printf '%s' "$1" | sed 's/-/~/'
+}
+
+# Core's package from the programs built before. cargo-deb on its own writes the `~` only where a pre-release
+# has a number.
+core_deb() { # version, output folder, further cargo-deb arguments
+	deb_version=$(debian_version "$1")-1
+	deb_out=$2
+	shift 2
+	cargo deb -p picket-core --no-build --locked --deb-version "$deb_version" -o "$deb_out" "$@"
+}
+
 # Embed `.dep-v0` dependency SBOM metadata in shipped release binaries when cargo-auditable is
 # installed (CI installs the pinned binary via scripts/install-ci-tool.sh cargo-auditable).
 cargo_release_build() {

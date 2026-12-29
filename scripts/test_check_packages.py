@@ -527,6 +527,38 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("--version printed 'picket-unifi-guard 1.2.4'", res.stderr)
 
+    def test_a_package_belongs_to_the_edges_of_its_version(self) -> None:
+        tool = self.bin_dir / "dpkg-deb"
+        tool.write_text(
+            '#!/bin/sh\ncase "$1 $3" in\n"-f Package") echo picket-core ;;\n"-f Version") echo "$FAKE_VERSION" ;;\n'
+            "*) exit 7 ;;\nesac\n",
+            encoding="utf-8",
+        )
+        tool.chmod(0o755)
+        deb = self.root / "core.deb"
+        deb.touch()
+        for version, package, same in (
+            ("1.0.2", "1.0.2-1", True),
+            ("1.0.2-build.3", "1.0.2~build.3-1", True),
+            ("1.0.2-my-build.3", "1.0.2~my-build.3-1", True),
+            ("1.0.2", "1.0.2~build.3-1", False),
+            ("1.0.2-build.3", "1.0.2-1", False),
+            ("1.0.2-build.3", "1.0.2-build.3-1", False),
+            ("1.0.2-my", "1.0.2~my-build.3-1", False),
+            ("1.0.2-a/b", "1.0.2-1", False),
+            ("", "", False),
+        ):
+            res = subprocess.run(
+                [REPO_ROOT / "scripts/bundle-edge-releases.sh", version, deb, self.root],
+                env=self._base_env({"FAKE_VERSION": package}),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            # With the right version it goes on to unpack the package, which the stand-in refuses.
+            self.assertEqual(res.returncode, 7 if same else 1, (version, package, res.stderr))
+            self.assertEqual("versions differ" in res.stderr, not same)
+
     def test_profiled_edge_build_takes_a_relative_target_directory_and_cleans_up(self) -> None:
         # Stand-ins for the toolchain: the "built" load generator writes one raw profile.
         arch = os.uname().machine

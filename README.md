@@ -446,11 +446,11 @@ packages contain, such as the UI or the edge, are tested in them at night on `ma
 The package workflow runs the following stages.
 
 - **A (edge)** (one job for each architecture): `assemble-edge` builds the edge release on a runner of
-  its own architecture, with a copy as the next patch version, and signs both. The arm64 job also makes the
+  its own architecture, with a copy as a pre-release of the next patch version, and signs both. The arm64 job also makes the
   guard's releases.
 - **A, B** (one job for each architecture): the UI, the extension packages and core's `.deb` are built
   from the same commit, with a manifest of SHA-256s. The `.deb` gets both edges, which `assemble` takes
-  from `PICKET_PACKAGES_EDGES`. A also packages core as the next patch version (`next/`): the adjacent
+  from `PICKET_PACKAGES_EDGES`. A also packages core as that version (`next/`): the adjacent
   release pair E2 needs. Then the `.deb`'s control data, files, modes, units and maintainer scripts are checked. The
   packaged binary must be stripped, carry the build's code, and have its debug symbols in the
   `-dbgsym` `.ddeb` (kept 30 days as an artifact). It must serve `ui/dist`'s `index.html` and a
@@ -484,7 +484,7 @@ The package workflow runs the following stages.
 - **E2** (a third runner): core and an edge of the same version, the edge enrolled and approved,
   with a policy whose answers are known: a local resolver answers an allowed name, and a blocked
   name is in the manual block list. Both answers are checked at the edge before and after each
-  step. `core-offline`: the edge loses core, core is stopped and updated to the next version,
+  step. `core-offline`: the edge loses core, core is stopped and updated to the next version (a pre-release),
   and shows the edge's last reported version with an update offered. The edge reconnects, takes
   core's new configuration and keeps its own release until the operator's update. At the moment
   the updater reports that update's success, the edge must already filter. `core-rollback`:

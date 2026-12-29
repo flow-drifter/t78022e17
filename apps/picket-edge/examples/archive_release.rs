@@ -205,7 +205,8 @@ fn archive(args: &Archive, config: &[u8]) -> Result<()> {
         .strip_prefix("picket-core ")
         .context("expected a picket-core package")?;
     ensure!(
-        metadata.status.success() && version.split('-').next() == Some(VERSION),
+        metadata.status.success()
+            && version.rsplit_once('-').map_or(version, |(v, _)| v) == VERSION.replacen('-', "~", 1),
         "wrong core package version"
     );
     let tree = tempfile::tempdir()?;
@@ -320,7 +321,8 @@ mod tests {
         fs::write(
             tree.join("DEBIAN/control"),
             format!(
-                "Package: picket-core\nVersion: {VERSION}-1\nArchitecture: all\nMaintainer: Picket\nDescription: archive test\n"
+                "Package: picket-core\nVersion: {}-1\nArchitecture: all\nMaintainer: Picket\nDescription: archive test\n",
+                VERSION.replacen('-', "~", 1)
             ),
         )?;
         fs::create_dir_all(tree.join("usr/bin"))?;

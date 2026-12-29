@@ -5,7 +5,7 @@
 #
 #   scripts/check-packages.sh assemble        A: build every artifact from HEAD, with a manifest
 #   scripts/check-packages.sh assemble-edge   A (edge): build, check and sign this machine's edge release
-#                                             and its copy as the next patch version; on arm64 the
+#                                             and its copy as a pre-release of the next; on arm64 the
 #                                             guard's releases too
 #   scripts/check-packages.sh contents        B: the .deb's contents; the built core serves the real UI
 #   scripts/check-packages.sh core-lifecycle  C: install, init, restart, reinstall, remove, purge (root)
@@ -269,7 +269,7 @@ assemble() {
 			[ "${PICKET_PACKAGES_PGO:-}" != 1 ] || check "core built again with a profile" build_core_pgo
 		fi
 	fi
-	check "core .deb built" cargo deb -p picket-core --no-build --locked -o "$out/deb/"
+	check "core .deb built" core_deb "$v" "$out/deb/"
 	if [ -n "$edges" ]; then
 		check "test copy of core stamped and packaged as $vn" stamp_next_core "$vn"
 		check "bundle both signed releases in core $v" bundle_releases "$v" "$(deb_file)" "$out/edge"
@@ -491,8 +491,8 @@ stamp_next_core() ( # version
 	trap 'rm -rf "$staging"' EXIT
 	next=$1
 	stamp "$next" "$staging/release" picket-core || return 1
-	CARGO_TARGET_DIR="$staging" cargo deb -p picket-core --no-build --locked \
-		--deb-version "$next-1" --strip --no-dbgsym --no-separate-debug-symbols --no-compress-debug-symbols -o "$out/next/deb/"
+	CARGO_TARGET_DIR="$staging" core_deb "$next" "$out/next/deb/" \
+		--strip --no-dbgsym --no-separate-debug-symbols --no-compress-debug-symbols
 )
 
 stamp_next_edge() ( # version
@@ -537,6 +537,7 @@ verify_deb_browser_extensions() { # deb, version, ext_dir
 	python3 -I - "$vdb_deb" "$vdb_version" "$vdb_ext_dir" <<'EOF'
 import hashlib
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -549,7 +550,7 @@ ext_dir = pathlib.Path(ext_dir_str)
 m_ver = re.match(r"^(\d{1,9}(?:\.\d{1,9}){0,3})", version)
 if not m_ver:
     raise SystemExit(f"invalid release version for browser extension manifest: {version}")
-manifest_ver = m_ver.group(1)
+manifest_ver = os.environ.get("PICKET_MANIFEST_VERSION") or m_ver.group(1)
 
 expected_files = (
     f"picket-browser-extension-{version}-brave.zip",
@@ -820,7 +821,7 @@ contents() {
 	deb_arch=$(dpkg --print-architecture)
 	check "control: picket-core $v, $deb_arch, depends on adduser" sh -c "
 		grep -q '^ Package: picket-core\$' '$work/info' &&
-		grep -q '^ Version: $v' '$work/info' &&
+		grep -qxF ' Version: $(debian_version "$v")-1' '$work/info' &&
 		grep -q '^ Architecture: $deb_arch\$' '$work/info' &&
 		grep -q '^ Depends:.*adduser' '$work/info'"
 	# The glibc floor of the supported Debian (13, glibc 2.41): a .deb built on a newer distro
@@ -1410,8 +1411,9 @@ wait_active() { # seconds, units...
 
 # --- E1: edge update -----------------------------------------------------------------------------
 
-next_version() { # X.Y.Z -> X.Y.(Z+1)
-	echo "$1" | awk -F. '{ printf "%d.%d.%d", $1, $2, $3 + 1 }'
+# A pre-release, whose name differs most between the programs, the files and Debian.
+next_version() { # X.Y.Z -> X.Y.(Z+1)-next.1
+	echo "$1" | awk -F. '{ printf "%d.%d.%d-next.1", $1, $2, $3 + 1 }'
 }
 
 # Sign the original binaries under a different version to exercise readiness rollback.
@@ -1959,7 +1961,7 @@ core_rollback() {
 	evidence_paths="/var/lib/picket-core /usr/share/picket-core /data/picket"
 	trap 'collect_evidence; rm -rf "$work"' EXIT
 	check "after core-offline: core $vn installed, edge on $vn" sh -c "
-		[ \"\$(dpkg-query -W -f '\${source:Upstream-Version}' picket-core 2>/dev/null)\" = '$vn' ] && [ \"\$(readlink /data/picket/bin/current)\" = '$vn' ]"
+		[ \"\$(dpkg-query -W -f '\${source:Upstream-Version}' picket-core 2>/dev/null)\" = '$(debian_version "$vn")' ] && [ \"\$(readlink /data/picket/bin/current)\" = '$vn' ]"
 	check "the local resolver is running" e2_upstream
 	check "core $vn answers" wait_core 90
 	check "core $vn registered both packaged architectures" registered_releases "$vn"
@@ -2212,7 +2214,7 @@ EOF
 
 # --- A (edge): assemble-edge ----------------------------------------------------------------------
 #
-# This machine's edge release and its stamped copy as the next patch version, both signed with a key made
+# This machine's edge release and its stamped copy as a pre-release of the next one, both signed with a key made
 # here. On aarch64 also the guard's releases, for APs. Each architecture's runner does this once, and
 # assemble puts the results of both into the core package it builds (PICKET_PACKAGES_EDGES).
 assemble_edge() {
