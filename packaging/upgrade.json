@@ -1,4 +1,4 @@
 {
-  "upgrade_floor": "1.0.0",
+  "upgrade_floor": "1.0.1",
   "releases": ["1.0.0", "1.0.1"]
 }
