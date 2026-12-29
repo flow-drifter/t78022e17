@@ -6,8 +6,8 @@
 //!
 //! **HTTPS only**, and redirects are followed here, not by `reqwest`: at most
 //! [`HttpOptions::max_redirects`] (5), each to an `https://` URL. Headers marked as credentials
-//! go only with the first request, to the host they are configured for, never across a redirect
-//! (README §2 Secrets).
+//! go only with the first request, to the host they are configured for, never across a redirect.
+//! A redirect that would send a request's body to another origin fails the request.
 //!
 //! **Deadlines** on every exchange (README §2 Bounded): connecting, waiting for the response
 //! head, the gap between two body chunks, and the whole body. Bodies are bounded by the caller:
@@ -547,7 +547,8 @@ impl Http {
     }
 
     /// Sends `req`, following at most `max_redirects` HTTPS redirects; credential headers go
-    /// only with the first request. Returns once the response head of the last hop arrived.
+    /// only with the first request, and a body never to another origin. Returns once the response
+    /// head of the last hop arrived.
     pub async fn send(&self, req: Req) -> Result<Resp, HttpError> {
         self.send_with_redirect_limit(req, self.opts.max_redirects).await
     }
@@ -638,7 +639,15 @@ impl Http {
                 .headers()
                 .get(http::header::LOCATION)
                 .and_then(|v| v.to_str().ok());
-            if let Some(next) = redirect(&url, &method, status, location, redirects, max_redirects)? {
+            if let Some(next) = redirect(
+                &url,
+                &method,
+                body.as_ref(),
+                status,
+                location,
+                redirects,
+                max_redirects,
+            )? {
                 redirects += 1;
                 url = next.url;
                 method = next.method;
@@ -1670,6 +1679,71 @@ mod tests {
         for url in ["https://u:pw@lists.example/x", "https://u@lists.example/x"] {
             let e = http.send(Req::get(url.parse().unwrap())).await.unwrap_err();
             assert!(e.to_string().contains("user name or password"), "{url}: {e}");
+        }
+    }
+
+    /// A request's body never goes to another origin, a chain that starts on its own included: the
+    /// request fails before the target hears of it. The testkit's client follows redirects by the
+    /// same rules, so both are tested here.
+    #[tokio::test]
+    async fn a_redirect_never_takes_a_body_to_another_origin() {
+        use picket_provider_sdk::testkit::{Reply, Seen, TestServer};
+        // `/<status>?<location>` redirects there.
+        let srv = TestServer::start(&["lists.example", "mirror.example"], |s: &Seen| {
+            match s.path[1..].parse() {
+                Ok(status) => Reply::status(status).header("location", s.query.as_deref().unwrap()),
+                Err(_) => Reply::ok("listed"),
+            }
+        })
+        .await;
+        let host = Http::new(crate::testkit::http_options(&srv)).unwrap();
+        let clients: [(&str, Arc<dyn HttpClient>); 2] = [("host", Arc::new(host)), ("testkit", srv.client())];
+        let url = |status: u16, to: &str| -> Url {
+            format!("https://lists.example/{status}?{to}").parse().unwrap()
+        };
+        let post = |url: Url| Req::post(url, bytes::Bytes::from_static(b"user=u&password=p"));
+        let elsewhere = "https://mirror.example/end";
+        // The server's own port, so a request sent there would arrive.
+        let other_port = format!("https://lists.example:{}/end", srv.addr.port());
+        for (client, http) in &clients {
+            for status in [307, 308] {
+                for to in [elsewhere, &other_port, &format!("/307?{elsewhere}")] {
+                    srv.clear();
+                    let e = http.send(post(url(status, to))).await.unwrap_err();
+                    assert_eq!(
+                        e.to_string(),
+                        "a redirect that would send the request's body to another origin",
+                        "{client} {status} {to}"
+                    );
+                    let seen = srv.seen();
+                    assert!(
+                        seen.iter().all(|s| s.path != "/end"),
+                        "{client} {status}: {seen:?}"
+                    );
+                }
+
+                srv.clear();
+                http.send(post(url(status, "/end"))).await.unwrap();
+                let end = srv.seen().pop().unwrap();
+                assert_eq!(
+                    (end.method.as_str(), end.path.as_str(), &end.body[..]),
+                    ("POST", "/end", &b"user=u&password=p"[..]),
+                    "{client} {status}"
+                );
+
+                let resp = http.send(Req::get(url(status, elsewhere))).await.unwrap();
+                assert_eq!(resp.url.as_str(), elsewhere, "{client} {status}");
+            }
+            for status in [301, 302, 303] {
+                srv.clear();
+                http.send(post(url(status, elsewhere))).await.unwrap();
+                let end = srv.seen().pop().unwrap();
+                assert_eq!(
+                    (end.method.as_str(), end.host.as_str(), end.body.len()),
+                    ("GET", "mirror.example", 0),
+                    "{client} {status}"
+                );
+            }
         }
     }
 

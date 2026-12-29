@@ -169,7 +169,8 @@ or without a proxy, so the testkit has none; proxy behaviour is tested in the ho
   only a reference. Keep references as they are when normalizing a config.
 - When it runs, the module gets the config with the values filled in. Send a credential header
   with `Req::credential` (never sent across a redirect; the host also scopes credentials to
-  their origin), not in a URL's user info, which the client refuses.
+  their origin), not in a URL's user info, which the client refuses. A secret in a body stays on
+  its origin: a redirect that would send the body to another one fails the request.
 - The host redacts every resolved value from errors and logs, and `Req`'s `Debug` leaves header
   values and the query out. Still: never put a secret value in a provider's or a file's state,
   an error message or a log line, and never quote the field that held one.

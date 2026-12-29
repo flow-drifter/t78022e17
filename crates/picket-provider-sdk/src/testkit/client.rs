@@ -99,7 +99,15 @@ impl HttpClient for TestClient {
                 .headers()
                 .get(http::header::LOCATION)
                 .and_then(|v| v.to_str().ok());
-            if let Some(next) = redirect(&url, &method, status, location, redirects, self.max_redirects)? {
+            if let Some(next) = redirect(
+                &url,
+                &method,
+                body.as_ref(),
+                status,
+                location,
+                redirects,
+                self.max_redirects,
+            )? {
                 redirects += 1;
                 url = next.url;
                 method = next.method;
