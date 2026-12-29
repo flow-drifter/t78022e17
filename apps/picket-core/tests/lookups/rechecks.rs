@@ -255,6 +255,75 @@ async fn turning_rechecks_off_skips_the_queued_ones() {
     );
 }
 
+/// A name that an allow bundle lets through for some clients only isn't re-checked, as Core doesn't know which
+/// client's answer it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_allowed_for_some_clients_isnt_rechecked() {
+    let (module, log) = recording();
+    let s = Setup::new(
+        http_json(json!({"recheck": {"enabled": true, "after": ["1h"], "jitter": "0s"}})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        module,
+    )
+    .await;
+    common::bundles::manual_feed(&s.c, "af", json!({})).await;
+    common::bundles::save(&s.c, "af", "||some.example^$client=192.0.2.7\n").await;
+    let allow = json!({"id": "ab", "name": "ab", "purpose": "allow", "feeds": [{"feed": "af"}]});
+    common::bundles::put_entity(&s.c, "bundles", "ab", allow).await;
+    let kids = json!({"id": "kids", "name": "Kids", "allow": ["ab"],
+        "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]});
+    common::bundles::put_entity(&s.c, "profiles", "kids", kids).await;
+    wait_for("the runtime to see the allow bundle", 10, || async {
+        s.c.state.lookups.model().profiles["kids"].edge.allow == ["ab"]
+    })
+    .await;
+    s.post(vec![s.query("some.example"), s.query("other.example")])
+        .await;
+    s.c.state
+        .lookups
+        .simulate_clock_offset(jiff::SignedDuration::from_hours(1));
+    wait_for("the re-checks", 20, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+    })
+    .await;
+    let called: Vec<String> = log.lock().unwrap().iter().map(|(_, n)| n.clone()).collect();
+    assert_eq!(called, ["other.example"]);
+}
+
+/// Taking a query type out of the provider's scope drops its queued lookups, as a row doesn't say which types
+/// asked. Another edit leaves them, and a type that stays queues new ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_a_query_type_drops_the_queued_lookups() {
+    let (module, log) = recording();
+    let s = Setup::new(
+        http_json(json!({"recheck": {"enabled": true, "after": ["1h"], "jitter": "0s"},
+            "scope": {"qtypes": ["A", "TXT"]}})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        module,
+    )
+    .await;
+    let queued = || q::<Option<String>>(&s.c, "SELECT group_concat(name) FROM lookup_queue");
+    let mut text = s.query("text.example");
+    text["qtype"] = json!("TXT");
+    s.post(vec![text]).await;
+    s.update_q9(|p| p.settings.retries = false).await;
+    s.update_q9(|p| p.settings.scope.qtypes.push("MX".into())).await;
+    assert_eq!(queued().await.as_deref(), Some("text.example"));
+    s.update_q9(|p| p.settings.scope.qtypes.retain(|t| t != "TXT"))
+        .await;
+    assert_eq!(queued().await, None);
+    let mut text = s.query("later.example");
+    text["qtype"] = json!("TXT");
+    s.post(vec![text, s.query("address.example")]).await;
+    assert_eq!(queued().await.as_deref(), Some("address.example"));
+    s.c.state
+        .lookups
+        .simulate_clock_offset(jiff::SignedDuration::from_hours(1));
+    wait_for("the re-check", 20, || async { queued().await.is_none() }).await;
+    let called: Vec<String> = log.lock().unwrap().iter().map(|(_, n)| n.clone()).collect();
+    assert_eq!(called, ["address.example"]);
+}
+
 /// L6 — core.md §7 Re-checks ("re-checks over max_per_day are dropped and counted"): the day's
 /// allowance is reserved before the call, so concurrent re-checks can't pass it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

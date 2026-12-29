@@ -209,6 +209,15 @@ pub fn current_generation(c: &rusqlite::Connection, provider: &str) -> rusqlite:
     .optional()
 }
 
+/// [`super::scope::calls_for`] by the provider's row.
+pub(super) fn calls_for(c: &rusqlite::Connection, provider: &str, qtype: &str) -> rusqlite::Result<bool> {
+    c.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM lookup_providers p, json_each(p.scope_json, '$.qtypes') t
+             WHERE p.id = ?1 AND t.value = ?2 COLLATE NOCASE)",
+    )?
+    .query_row([provider, qtype], |r| r.get(0))
+}
+
 /// Whether `profile` still attaches `provider` in core.db: a detach or deletion can commit after
 /// the model was read. Without a profile there is nothing to check.
 pub(super) fn attached(
