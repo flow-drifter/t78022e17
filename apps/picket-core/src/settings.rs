@@ -1741,10 +1741,11 @@ mod tests {
 
         #[test]
         fn upgrade_floor_is_in_the_ordered_releases_ending_at_this_build() {
-            let policy = |floor: &str, versions: &[&str]| {
+            let policy_for = |target: &str, floor: &str, versions: &[&str]| {
                 let json = serde_json::json!({"upgrade_floor":floor, "releases":versions});
-                upgrade_floor(&json.to_string(), "2.0.0")
+                upgrade_floor(&json.to_string(), target)
             };
+            let policy = |floor: &str, versions: &[&str]| policy_for("2.0.0", floor, versions);
             let releases = ["1.0.2", "1.0.10", "2.0.0"];
             assert_eq!(policy("1.0.10", &releases).unwrap(), "1.0.10");
             assert!(policy("1.0.9", &releases).is_err());
@@ -1753,6 +1754,13 @@ mod tests {
             assert!(policy("2.0.0", &["3.0.0", "2.0.0"]).is_err());
             assert!(policy("2.0.0", &["01.0.0", "2.0.0"]).is_err());
             assert!(policy("2.0.0", &["broken", "2.0.0"]).is_err());
+            // A build of 2.0.0 leaves the list as it is, and is never in it.
+            assert_eq!(policy_for("2.0.0-rc.1", "2.0.0", &releases).unwrap(), "2.0.0");
+            assert!(policy_for("2.0.1-rc.1", "2.0.0", &releases).is_err());
+            assert!(policy_for("2.0.0-rc.1", "1.0.2", &releases[..2]).is_err());
+            assert!(policy_for("2.0.0-rc.1", "1.0.2", &["1.0.2", "2.0.0-rc.1"]).is_err());
+            assert!(policy("2.0.0-rc.1", &["2.0.0-rc.1", "2.0.0"]).is_err());
+            assert!(policy("2.0.0", &[]).is_err());
         }
 
         #[test]

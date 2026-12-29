@@ -49,7 +49,7 @@ fn earlier() -> Vec<Release> {
     let policy = json(&root().join("packaging/upgrade.json"));
     let mut listed: Vec<String> = serde_json::from_value(policy["releases"].clone()).unwrap();
     let floor = listed.iter().position(|v| *v == policy["upgrade_floor"]).unwrap();
-    assert_eq!(listed.pop().as_deref(), Some(picket_api::VERSION));
+    listed.pop(); // the one this build belongs to, as its build script checks
     listed
         .into_iter()
         .skip(floor)

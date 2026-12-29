@@ -183,7 +183,8 @@ If recovery keeps failing, an operator must repair the
 local installation. `install` deletes the snapshot and restarts the helper and the
 edge, which ends the trial. A running trial can still serve its verified offline policy
 but cannot change that policy until confirmed. Success retains the previous
-version in place for a later verified downgrade. Both releases must support
+version in place for a later verified downgrade, and deletes every other folder in
+`bin` that is named as a version, a copy such as `1.0.2-old` too. Both releases must support
 offline trials. Downgrading to a development build from before this protocol
 is unsupported.
 

@@ -75,10 +75,10 @@ async fn a_signed_release_is_offered_per_edge_and_served() {
     assert_eq!(offer.manifests.get("x86_64"), Some(&b3));
     assert!(!offer.manifests.contains_key("aarch64"));
 
-    // An edge at the floor is offered core's version.
+    // An edge with the oldest build that the floor lets through is offered core's version.
     let old = FakeEdge::registered(&c, "old").await;
     let mut h = hello("b1");
-    h["edge_version"] = json!(picket_core::instance::UPGRADE_FLOOR);
+    h["edge_version"] = json!(format!("{}-0", picket_core::instance::UPGRADE_FLOOR));
     let (_ws1, _) = old.session(h).await;
     assert!(eventually(|| async { old.config(None).await.2["release"]["version"] == VERSION }).await);
     let cfg = old.config(None).await.2;
@@ -728,6 +728,44 @@ async fn a_held_config_gets_the_new_release_and_the_one_it_was_offered_stays() {
     assert_eq!(c.state.scheduler.heavy.stats().failed, 0);
     assert_eq!(e.get(&release_path(OLD)).await.status(), 404);
     assert_eq!(e.get(&release_path(VERSION)).await.status(), 200);
+}
+
+/// A build of a later `X.Y.Z` than this core's is offered to the builds before it, and is served under its
+/// name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn builds_of_one_release_are_offered_in_their_order() {
+    use picket_core::edges::{requests, status};
+    const NEW: &str = "999.0.2-build.4";
+    let (c, _rel, manifests) = core_with_releases(&[NEW]).await;
+    let releases = &c.state.edges.releases;
+    assert!(releases.register_version(&c.state, NEW).await.unwrap().is_some());
+    let floor_build = format!("{}-build.1", picket_core::instance::UPGRADE_FLOOR);
+    for (name, running, relation, next) in [
+        ("e1", "999.0.2-build.3", "edge_older", "automatic"),
+        ("e2", floor_build.as_str(), "edge_older", "automatic"),
+        ("e3", NEW, "same", "none"),
+        ("e4", "999.0.2-build.10", "edge_newer", "downgrade"),
+        ("e5", "999.0.2", "edge_newer", "downgrade"),
+    ] {
+        let e = FakeEdge::registered(&c, name).await;
+        let mut h = hello("b1");
+        h["edge_version"] = json!(running);
+        h["updates_enabled"] = json!(true);
+        let (_ws, _) = e.session(h).await;
+        assert!(eventually(|| async { e.config(None).await.2["release"]["version"] == NEW }).await);
+        let view = status::view(&c.state, &e.id).await.unwrap();
+        let state = serde_json::to_value(&view.release_state).unwrap();
+        assert_eq!(state["relation"], relation, "{running}");
+        assert_eq!(state["next"], next, "{running}");
+        let asked = requests::install_now(&c.state, &e.id, false).await;
+        assert_eq!(asked.is_err(), relation == "edge_newer", "{running}");
+        let r = e.get(&release_path(NEW)).await;
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.bytes().await.unwrap().as_ref(), manifests[0].as_slice());
+        for bad in ["999.0.2-", "999.0.2-build.04", "999.0.2-build.4%2Fb"] {
+            assert_eq!(e.get(&release_path(bad)).await.status(), 404, "{bad}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
