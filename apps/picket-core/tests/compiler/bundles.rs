@@ -1354,6 +1354,51 @@ async fn build_now_writes_a_lost_bundle_file_again() {
     }
 }
 
+/// After an upgrade a bundle's last version can be in a format this release doesn't read. The next build
+/// starts afresh rather than fail for ever, which would leave the edges on the old lists.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_version_of_another_format_is_built_afresh() {
+    let c = core().await;
+    manual_feed(&c, "of", json!({})).await;
+    save(&c, "of", "||one.example^\n").await;
+    let bundle = json!({"id": "older", "name": "older", "feeds": [{"feed": "of"}]});
+    put_entity(&c, "bundles", "older", bundle).await;
+    let head = build(&c, "older").await.unwrap();
+    let (dir, now) = (c.dir.path().to_path_buf(), c.state.clock.now());
+    let of_older_release = c
+        .state
+        .db
+        .write(move |db| {
+            let tx = db.transaction()?;
+            let mut doc: Value =
+                serde_json::from_slice(&picket_core::blobs::read(&tx, &dir, &head)?.unwrap())?;
+            doc["format"] = json!(picket_bundle::FORMAT - 1);
+            let text = serde_json::to_string(&doc)?;
+            let kind: String =
+                tx.query_row("SELECT kind FROM blobs WHERE blake3 = ?1", [&head], |r| r.get(0))?;
+            let old = picket_core::blobs::put(&tx, now, &dir, &kind, text.as_bytes())?;
+            tx.execute(
+                "UPDATE bundle_versions SET head_id = ?1, heads_json = ?2 WHERE head_id = ?3",
+                [&old, &text, &head],
+            )?;
+            tx.execute(
+                "UPDATE bundle_builds SET head_id = ?1 WHERE head_id = ?2",
+                [&old, &head],
+            )?;
+            tx.commit()?;
+            Ok::<_, anyhow::Error>(old)
+        })
+        .await
+        .unwrap();
+    save(&c, "of", "||one.example^\n||two.example^\n").await;
+    let new = settle(&c, "older").await.unwrap();
+    assert_ne!(new, of_older_release);
+    let (b, pages, _) = load(&c, &new);
+    for name in ["one.example", "two.example"] {
+        assert_eq!(decide(&b, &pages, &Q::name(name)), "block", "{name}");
+    }
+}
+
 async fn alert(c: &Core, key: &str) -> Option<(String, Value)> {
     c.state.alerts.get_by_key(key).await.unwrap().map(|a| {
         (

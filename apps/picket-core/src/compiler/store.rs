@@ -5,8 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use anyhow::Context as _;
 use picket_bundle::Head;
-use picket_bundle::head::PartKind;
+use picket_bundle::head::{HeadError, PartKind};
 use picket_bundle::ips::IpShardId;
 use picket_rules::compile::Part;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -541,7 +542,8 @@ pub fn missing_file(
 }
 
 /// The head `head_id` a build of `bundle` starts from. With a file of the version lost, which may
-/// be the head's, it is the copy the version's row keeps.
+/// be the head's, it is the copy the version's row keeps. `None` for one this release can't read, which an
+/// earlier release's is when the format has changed: the build then starts afresh.
 pub fn previous_head(
     c: &Connection,
     data_dir: &std::path::Path,
@@ -549,8 +551,15 @@ pub fn previous_head(
     head_id: &str,
     lost_file: bool,
 ) -> anyhow::Result<Option<Head>> {
+    let afresh = |e: HeadError| {
+        tracing::info!(bundle, head = head_id, error = %e, "can't build on the last version; starting afresh");
+        None
+    };
     if !lost_file {
-        return Ok(read_head(c, data_dir, head_id)?.map(|(head, _)| head));
+        return match read_head(c, data_dir, head_id) {
+            Ok(read) => Ok(read.map(|(head, _)| head)),
+            Err(e) => e.downcast::<HeadError>().map(afresh),
+        };
     }
     let bytes: Option<String> = c
         .query_row(
@@ -559,9 +568,7 @@ pub fn previous_head(
             |r| r.get(0),
         )
         .optional()?;
-    bytes
-        .map(|b| Head::from_bytes(b.as_bytes()).map_err(|e| anyhow::anyhow!("head {head_id}: {e}")))
-        .transpose()
+    Ok(bytes.and_then(|b| Head::from_bytes(b.as_bytes()).map_or_else(afresh, Some)))
 }
 
 /// The head a bundle's build row names, read from the blob store and checked.
@@ -573,7 +580,7 @@ pub fn read_head(
     let Some(bytes) = crate::blobs::read(c, data_dir, head_id)? else {
         return Ok(None);
     };
-    let head = Head::from_bytes(&bytes).map_err(|e| anyhow::anyhow!("head {head_id}: {e}"))?;
+    let head = Head::from_bytes(&bytes).with_context(|| format!("head {head_id}"))?;
     Ok(Some((head, bytes)))
 }
 
