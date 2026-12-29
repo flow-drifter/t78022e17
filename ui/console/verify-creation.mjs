@@ -143,7 +143,7 @@ try {
   const icons = page.locator(".workspace tbody .name svg");
   assert.ok(await icons.count() > 1);
   assert.equal(await page.locator(".workspace tbody .name svg.gray").count(), await icons.count());
-  const resolved = page.locator(".workspace tbody tr").filter({ hasText: "apply saved settings" });
+  const resolved = page.locator(".workspace tbody tr").filter({ hasText: "new configuration into service" });
   // Table cells must not add per-cell tab stops for timestamps.
   assert.equal(await page.locator(".workspace tbody .time-trigger").count(), 0);
   const lastSeen = resolved.locator("time");
@@ -175,7 +175,7 @@ try {
   await page.locator(".time-hint").filter({ hasText: exact.toISOString().slice(11, 19) + " UTC" }).waitFor();
   assert.equal(await tooltip.innerText(), title);
   await open("alerts/102");
-  assert.match(await panel.innerText(), /blocked .* by a security feed/);
+  assert.match(await panel.innerText(), /blocked .* by a feed its profile alerts on/);
   assert.equal(await panel.locator(".identity svg.gray").count(), 0);
   await page.getByRole("tab", { name: "Recorded evidence" }).click();
   const relative = panel.locator(".facts time").first();
@@ -441,7 +441,7 @@ try {
   const packet = Buffer.from(exported.evidence.items[0].response, "base64");
   assert.equal(packet.length, 56);
   assert.equal(packet.readUInt16BE(6), 1);
-  assert.equal(packet.subarray(12, 36).toString("ascii"), "\x0amalware-c2\x07example\x03org\x00");
+  assert.equal(packet.subarray(12, 36).toString("ascii"), "\x02c2\x0bmalware-hub\x07example\x00");
   assert.equal(packet.readUInt32BE(52), 0);
   assert.equal(exported.evidence.items[0].response, packet.toString("base64"));
   await button("Next page").click();
@@ -462,7 +462,7 @@ try {
     await open("stores/home-ca", file);
     assert.equal(await panel.locator(".certificate-row bdi").first().innerText(), String.raw`Home\u{202e}\u{200b} CA`);
     await open("alerts/102/evidence", file);
-    await panel.getByText("malware-c2[.]example[.]org", { exact: true }).first().waitFor();
+    await panel.getByText("c2[.]malware-hub[.]example", { exact: true }).first().waitFor();
     const download = page.waitForEvent("download");
     await button("Export evidence").click();
     const raw = JSON.parse(await readFile(await (await download).path(), "utf8"));

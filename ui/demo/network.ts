@@ -10,7 +10,7 @@ import { diagLog } from "./diagnostics";
 import { certificateSummary } from "./certificate-summary";
 import { createHash } from "node:crypto";
 import type { Settings } from "../src/api/types";
-import { hex, iso, type DemoState } from "./seed";
+import { hex, iso, RELEASE, RUNNING, type DemoState } from "./seed";
 import { NetStore, SECURITY_GROUP, SYSTEM_GROUP, viewOf } from "../src/test/net-model";
 
 interface Answer {
@@ -58,7 +58,7 @@ function demoNet(): NetStore {
   return new NetStore(
     [
       { id: "quad9-ecs", name: "Quad9 with ECS", preset: { id: "quad9", params: {} }, ip: "9.9.9.11", tls_host: "dns11.quad9.net" },
-      { id: "router", name: "Home router", protocol: "udp", ip: "192.168.1.1", port: 53, operator: "lan" },
+      { id: "router", name: "Home router", protocol: "udp", ip: "192.0.2.1", port: 53, operator: "lan" },
     ],
     [SYSTEM_GROUP, SECURITY_GROUP, { id: "quad9", name: "Quad9", preset: { id: "quad9", params: {} }, exclude: ["v6a", "v6b"], upstreams: ["quad9-ecs"] }, { id: "lan", name: "Home router", upstreams: ["router"], strategy: "failover" }],
   );
@@ -86,7 +86,7 @@ function network(s: DemoState): Network {
         key: "SHA256:Zk3vQ0p7m1Xc9sLwT2bYh8RjN4uEa6dGf5oKiPqUxWy",
         key_path: "Zk3vQ0p7m1Xc9sLwT2bYh8RjN4uEa6dGf5oKiPqUxWy",
         claimed_name: "garage-gateway",
-        addr: "192.168.1.47:51820",
+        addr: "192.0.2.47:51820",
         first_seen: iso(now - 26 * MIN),
         last_seen: iso(now - 40_000),
       },
@@ -169,28 +169,24 @@ function certificatesOf(pem: string): { certificates: Rec[] } {
 
 const underZones = (name: string, zones: string[]) => zones.some((z) => name === z || name.endsWith(`.${z}`));
 
-const ADDR: Record<string, string> = { "e-home": "192.168.1.1", "e-office": "10.20.0.2", "e-cabin": "192.168.88.1" };
-
-/** The release the demo's core offers, and what each edge runs: Office was updated by hand, ahead of core. */
-const OFFERED = "0.1.1";
-const RUNNING: Record<string, string> = { "e-home": "0.1.1", "e-office": "0.1.2", "e-cabin": "0.1.0" };
+const ADDR: Record<string, string> = { "e-home": "192.0.2.1", "e-office": "10.20.0.2", "e-cabin": "192.168.7.1" };
 
 /** `EdgeStatusView.release_state` (#184), as core derives it from the two releases and the edge's settings. */
 function releaseState(id: string, autoUpdate: boolean): Rec {
-  const running = RUNNING[id] ?? OFFERED;
+  const running = RUNNING[id] ?? RELEASE;
   let relation: "same" | "edge_newer" | "edge_older";
   let next: "none" | "downgrade" | "automatic" | "update";
-  if (running === OFFERED) {
+  if (running === RELEASE) {
     relation = "same";
     next = "none";
-  } else if (running > OFFERED) {
+  } else if (running > RELEASE) {
     relation = "edge_newer";
     next = "downgrade";
   } else {
     relation = "edge_older";
     next = autoUpdate ? "automatic" : "update";
   }
-  return { core_version: OFFERED, offered: OFFERED, running, relation, next };
+  return { core_version: RELEASE, offered: RELEASE, running, relation, next };
 }
 
 /**
@@ -199,14 +195,14 @@ function releaseState(id: string, autoUpdate: boolean): Rec {
  */
 const INTERFACES: Record<string, { name: string; kind: string; mac: string | null; up?: boolean; carrier?: boolean; addresses: string[] }[]> = {
   "e-home": [
-    { name: "eth8", kind: "ethernet", mac: "74:ac:b9:00:10:08", addresses: ["203.0.113.24/24"] },
-    { name: "br0", kind: "bridge", mac: "74:ac:b9:00:10:01", addresses: ["192.168.1.1/24", "fd3a:1c2b::1/64"] },
-    { name: "br20", kind: "bridge", mac: "74:ac:b9:00:10:02", addresses: ["192.168.20.1/24"] },
-    { name: "eth9", kind: "ethernet", mac: "74:ac:b9:00:10:09", up: false, carrier: false, addresses: [] },
-    { name: "wg0", kind: "wireguard", mac: null, carrier: false, addresses: ["198.51.100.1/24"] },
+    { name: "eth8", kind: "ethernet", mac: "02:00:00:01:10:08", addresses: ["203.0.113.24/24"] },
+    { name: "br0", kind: "bridge", mac: "02:00:00:00:00:01", addresses: ["192.0.2.1/24", "fd3a:1c2b::1/64"] },
+    { name: "br20", kind: "bridge", mac: "02:00:00:01:10:02", addresses: ["198.51.100.1/24"] },
+    { name: "eth9", kind: "ethernet", mac: "02:00:00:01:10:09", up: false, carrier: false, addresses: [] },
+    { name: "wg0", kind: "wireguard", mac: null, carrier: false, addresses: ["10.88.0.1/24"] },
   ],
   "e-office": [{ name: "eth0", kind: "ethernet", mac: "52:54:00:20:00:02", addresses: ["10.20.0.2/24"] }],
-  "e-cabin": [{ name: "br0", kind: "bridge", mac: "74:ac:b9:00:88:01", addresses: ["192.168.88.1/24"] }],
+  "e-cabin": [{ name: "br0", kind: "bridge", mac: "02:00:00:00:00:32", addresses: ["192.168.7.1/24"] }],
 };
 
 /**
@@ -262,7 +258,7 @@ function guardReportFor(id: string, online: boolean, now: number): Rec | null {
       state: "ok",
       installed: true,
       mode: "enforce",
-      version: "0.1.0",
+      version: RELEASE,
       checked_at: iso(now - 60_000),
       repair_count: 0,
       repaired_issues: [],
@@ -291,7 +287,7 @@ function withReports(s: DemoState, id: string, status: Rec, now: number): Rec {
     arch: "aarch64",
     at: iso(since),
     boot: hex(`boot:${id}`, 12),
-    edge_version: RUNNING[id] ?? OFFERED,
+    edge_version: RUNNING[id] ?? RELEASE,
     firmware: "4.1.13",
     firmware_changed_at: null,
     kernel: "5.15.72",
@@ -326,7 +322,7 @@ function withReports(s: DemoState, id: string, status: Rec, now: number): Rec {
     events,
     requests: n.requests[id] ?? [],
     update: updated ? { at: updated.at, outcome: "ok", result_id: hex(`update:${id}`, 16), stage: null, version: hello.edge_version } : null,
-    release: { version: OFFERED },
+    release: { version: RELEASE },
     release_state: releaseState(id, autoUpdate),
   };
 }
@@ -508,9 +504,9 @@ export function withNetwork(inner: Inner, publish: (s: DemoState, now: number) =
       if (!s.edges.some((x) => x.def.id === seg[1])) return refuse(404, "not_found", `no edge "${seg[1]}"`);
       const kind = seg[2] === "update" ? "install_now" : "flush_dns";
       if (kind === "install_now") {
-        const running = RUNNING[seg[1] ?? ""] ?? OFFERED;
-        if (running > OFFERED && (body as { downgrade?: boolean } | null)?.downgrade !== true) {
-          return refuse(409, "conflict", `the edge runs ${running}, newer than the release core offers (${OFFERED}); installing the older release is a downgrade and must be asked for as one (downgrade: true)`);
+        const running = RUNNING[seg[1] ?? ""] ?? RELEASE;
+        if (running > RELEASE && (body as { downgrade?: boolean } | null)?.downgrade !== true) {
+          return refuse(409, "conflict", `the edge runs ${running}, newer than the release core offers (${RELEASE}); installing the older release is a downgrade and must be asked for as one (downgrade: true)`);
         }
       }
       const request_id = hex(`${kind}:${seg[1]}:${now}`, 16);

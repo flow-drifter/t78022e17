@@ -47,7 +47,7 @@ try {
   assert.doesNotMatch(await panel.innerText(), /When the set is full/);
   await save();
   await p.locator('a.navlink[href="#alerts"]').click();
-  const repaired = p.locator(".workspace tbody tr").filter({ hasText: "IPv4 DNS redirect restored" });
+  const repaired = p.locator(".workspace tbody tr").filter({ hasText: "IPV4 DNS redirect restored" });
   assert.equal(await repaired.count(), 0);
   const gap = p.locator(".workspace tbody tr").filter({ hasText: "DNS protection interrupted" });
   assert.match(await gap.innerText(), /Security/);
@@ -195,14 +195,15 @@ try {
   await p.setViewportSize({ width: 1280, height: 850 });
   assert.doesNotMatch(await panel.innerText(), /Failure details|Line 43/);
   await followLink("Open alert");
-  assert.match(await panel.innerText(), /HaGeZi Fake · Update rejected/);
+  assert.match(await panel.innerText(), /HaGeZi Fake: a run was rejected by an update gate/);
   assert.match(await panel.innerText(), /Line 43/);
   await expand("Previous checks");
   assert.ok(await panel.locator(".check-history li").count() > 0);
   assert.doesNotMatch(await panel.innerText(), /Accept update/);
   await button("Resolve");
   await show("feeds/hagezi-fake");
-  assert.doesNotMatch(await panel.innerText(), /Open alert/);
+  assert.match(await panel.innerText(), /Update rejected/);
+  assert.doesNotMatch(await panel.innerText(), /Open alert|Update held|Accept update/);
   await show("feeds/hagezi-pro/settings");
   assert.equal(await field("Change limit (%)").inputValue(), "12.5");
   assert.equal(await field("Expire missing Browser rules after").inputValue(), "2d");
@@ -259,7 +260,7 @@ try {
   await openFailure("Partner threat list");
   assert.match(await panel.innerText(), /Download timed out/);
   await followLink("Open alert");
-  assert.match(await panel.innerText(), /Partner threat list · Provider checks failing/);
+  assert.match(await panel.innerText(), /Partner threat list: every check is failing/);
   const providerAlert = p.url();
   await panel.locator('a[href="#providers/partner-threats"]').click();
   await followLink("Open alert");

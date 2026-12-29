@@ -36,6 +36,25 @@ export function dnsGroups(data: Routes) {
     return exclusions.get(id) ?? (crosscheck && encrypted.some((g) => g.id === id) && !independent.some((g) => g.id === id)
       ? "Shares a provider with device DNS" : undefined);
   }
+  /** What a group for the independent check has in common with the upstreams that forward device DNS, as Core lists it. */
+  function overlaps(id: string) {
+    const members = groups.find((g) => g.id === id)?.upstreams ?? [];
+    const forwards = servers.filter((s) => forwarding.has(s.id)).sort((a, b) => a.id.localeCompare(b.id));
+    return servers.filter((s) => members.includes(s.id)).flatMap((c) => forwards.flatMap((f) => {
+      const forwardingGroups = forwarding.get(f.id) ?? [];
+      const via = `(group ${forwardingGroups.join(", ")})`;
+      const conflict = (code: string, detail: string, message: string) =>
+        ({ code, upstream: c.id, forwarding_upstream: f.id, forwarding_groups: forwardingGroups, detail, message });
+      if (f.id === c.id)
+        return [conflict("crosscheck_forwards", c.id, `upstream "${c.id}" answers the cross-check and also forwards queries ${via}; the cross-check needs upstreams that don't`)];
+      const operator = c.operator.trim().toLowerCase();
+      return [
+        ...(operator && f.operator.trim().toLowerCase() === operator
+          ? [conflict("crosscheck_operator", operator, `cross-check upstream "${c.id}" is run by "${operator}", who also runs forwarding upstream "${f.id}" ${via}; pick one run by another operator`)] : []),
+        ...(f.ip === c.ip ? [conflict("crosscheck_ip", c.ip, `cross-check upstream "${c.id}" has the IP ${c.ip} of forwarding upstream "${f.id}" ${via}`)] : []),
+      ];
+    }));
+  }
   function lookupProblem(v: Values) {
     if (v.module === "http_json") {
       if (v.proxy) return data.proxies.some((p) => p.id === v.proxy && p.values.core === "Yes")
@@ -46,7 +65,7 @@ export function dnsGroups(data: Routes) {
     if (!v.group) return "Choose an upstream group for this DNS lookup provider.";
     return lookup.some((g) => g.id === v.group) ? null : "Choose a group reachable from Core with up to eight upstreams.";
   }
-  return { groups, servers, encrypted, independent, unavailable, lookup, lookupProblem };
+  return { groups, servers, encrypted, independent, overlaps, unavailable, lookup, lookupProblem };
 }
 
 export function groupSettings(settings: Settings, id: string) {

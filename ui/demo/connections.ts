@@ -10,7 +10,7 @@ const MIN = 60_000;
 
 const FORWARD_ZONES: Schemas["ForwardZoneDef"][] = [
   { id: "home-lan", zone: "localdomain", group: "lan", fallback: "none" },
-  { id: "home-reverse", zone: "1.168.192.in-addr.arpa", group: "lan", fallback: "default" },
+  { id: "home-reverse", zone: "2.0.192.in-addr.arpa", group: "lan", fallback: "default" },
 ];
 
 export const PROXIES: Schemas["ProxyDef"][] = [
@@ -23,7 +23,7 @@ export const PROXIES: Schemas["ProxyDef"][] = [
     authentication: { username_secret: "${secret:office-proxy-user}", password_secret: "${secret:office-proxy-password}" },
     reachable_from: { core: true, edges: ["e-office"] },
   },
-  { id: "home-socks", name: "Home SOCKS", protocol: "socks5", address: "192.168.1.9:1080", authentication: null, reachable_from: { core: true, edges: [] } },
+  { id: "home-socks", name: "Home SOCKS", protocol: "socks5", address: "192.0.2.9:1080", authentication: null, reachable_from: { core: true, edges: [] } },
 ];
 
 export const SQS_QUEUES: Schemas["SqsQueueDef"][] = [

@@ -62,7 +62,7 @@ export function seedUniFi(devices: SeenDevice[], now: number) {
   const networks: NetworkView[] = [
     { ...base, id: ids.main, name: "Home", vlan: 1, subnets: ["192.0.2.1/24"], ipv6_pd: true, enabled: true, bindings: [] },
     { ...base, id: ids.guests, name: "Guest Wi-Fi", vlan: 20, subnets: ["198.51.100.1/24"], enabled: true, bindings: [] },
-    { ...base, id: ids.lab, name: "Lab", vlan: 40, subnets: ["203.0.113.1/24"], enabled: true, bindings: [] },
+    { ...base, id: ids.lab, name: "Lab", vlan: 40, subnets: ["10.0.40.1/24"], enabled: true, bindings: [] },
   ];
   networks.push({ ...atCabin, id: ids.cabinLan, name: "Cabin LAN", vlan: 1, enabled: true, bindings: [] });
   const bindings: BindingView[] = [];
@@ -79,7 +79,7 @@ export function seedUniFi(devices: SeenDevice[], now: number) {
   bind(ids.guests, "guests");
   bind(ids.cabinLan, "default");
   const stations: Station[] = [];
-  const prefixes = { main: "192.0.2.", lab: "203.0.113.", guests: "198.51.100." };
+  const prefixes = { main: "192.0.2.", lab: "10.0.40.", guests: "198.51.100." };
   function client(n: number, name: string, network: keyof typeof prefixes, uplink: ClientView["uplink"], own: { profiles?: string[]; allowed?: string[] } = {}, device?: SeenDevice) {
     stations.push({
       ...base, id: stationId(n), name, mac: device?.mac ?? mac(n), hostname: device?.dhcp_name ?? device?.key ?? name.toLowerCase().replaceAll(" ", "-"),
@@ -92,7 +92,7 @@ export function seedUniFi(devices: SeenDevice[], now: number) {
   client(21, "Build VM", "main", desk);
   client(22, "Test VM", "main", desk);
   client(23, "Kids console", "main", port(5, "Living room"), { profiles: ["kids"] }, devices.find(d => d.dhcp_name === "kids-console"));
-  client(24, "Family tablet", "main", { ap_mac: mac(3), essid: "Home" }, { profiles: ["kids"] }, devices.find(d => d.dhcp_name === "emma-tablet"));
+  client(24, "Family tablet", "main", { ap_mac: mac(3), essid: "Home" }, { profiles: ["kids"] }, devices.find(d => d.dhcp_name === "family-tablet"));
   client(25, "Guest laptop", "guests", { ap_mac: mac(3), essid: "Guest" });
   client(26, "Lab sensor", "lab", port(8, "Workbench"));
   client(27, "Living room TV", "main", port(4, "TV cabinet"), { allowed: ["kids"] }, devices.find(d => d.dhcp_name === "living-room-tv"));

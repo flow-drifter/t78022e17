@@ -94,11 +94,10 @@ type AlertHistoryEntry = Data["alerts"][number]["history"][number];
 type AlertDetailsPayload = {
   edge?: string;
   name?: string;
+  names?: { name: string }[];
   qname?: string;
   profile?: string;
   device?: string;
-  lookup?: string;
-  retryAt?: number;
   record?: string;
   network?: string;
   family?: string;
@@ -114,11 +113,14 @@ type AlertDetailsPayload = {
   add_to_manual_block?: { feed: string; line: string };
   status?: string;
   run?: number;
-  changes?: NonNullable<Data["feeds"][number]["status"]["pending_update"]>["changes"];
+  pending_update?: { changes: NonNullable<Data["feeds"][number]["status"]["pending_update"]>["changes"] };
   skipped?: string[];
   unrecorded_answers?: number;
   observed?: number;
   window_s?: number;
+  over?: string;
+  count?: number;
+  limit?: number;
   provider?: string;
   paused_until?: string | null;
   paused_on_core?: boolean;
@@ -332,7 +334,7 @@ function alertGuidanceText(a: Data["alerts"][number], d: AlertDetailsPayload): s
     case "wire_mismatch":
       return "Compare the edge release and the logged answer. Check for further mismatches before resolving.";
     case "feed_added":
-      return a.severity === "info"
+      return !d.skipped
         ? "Review the new files together. Add the ones you want to a bundle or ignore them."
         : "The feed limit prevented this check from creating some feeds. You can still select these files. Review capacity under Settings → Feed limits.";
     default:
@@ -371,24 +373,18 @@ function senderNames(data: Data, onCore?: boolean, edgeIds?: string[]) {
   return names.join(", ");
 }
 
-function LookupAlertSection({ kind, d, data }: Readonly<{ kind: string; d: AlertDetailsPayload; data: Data }>) {
+function LookupAlertSection({ d, data }: Readonly<{ d: AlertDetailsPayload; data: Data }>) {
   const pausedSenders = senderNames(data, d.paused_on_core, d.paused_on_edges);
   const breakerSenders = senderNames(data, d.breaker_open_on_core, d.breaker_open_on_edges);
   const rows: FactRow[] = [
     ...(pausedSenders ? [{ label: "Paused senders", value: pausedSenders }] : []),
     ...(breakerSenders ? [{ label: "Breaker open", value: breakerSenders }] : []),
   ];
-  const retryAt = d.paused_until ?? d.retryAt;
-  const isDown = kind === "lookup_provider_down";
   return (
-    <Section title={isDown ? "Lookup provider unavailable" : "Lookups paused"}>
-      <p>
-        {isDown
-          ? "Lookups are paused or their circuit breaker is open. Cached verdicts remain available."
-          : "Core paused background checks after repeated refusals. Cached verdicts remained available."}
-      </p>
+    <Section title="Lookup provider unavailable">
+      <p>Lookups are paused or their circuit breaker is open. Cached verdicts remain available.</p>
       {rows.length > 0 && <FactList rows={rows} />}
-      {retryAt && <p>Scheduled retry · {timestamp(retryAt)}</p>}
+      {d.paused_until && <p>Scheduled retry · {timestamp(d.paused_until)}</p>}
     </Section>
   );
 }
@@ -584,18 +580,17 @@ function AlertSpecificSections({
         <Section title="Provider conflict" action={
           <a className="text-link" {...go.link("settings", "crosscheck")}>Settings <ArrowUpRight /></a>
         }>
-          <p>{escapeControl(d.reason ?? "")} Device DNS continued to work.</p>
+          <p>{escapeControl(d.reason ?? "")}. Device DNS continued to work.</p>
           <p>{crosscheckMessage(open, d.status)}</p>
         </Section>
       );
-    case "lookup_paused":
     case "lookup_provider_down":
-      return <LookupAlertSection kind={a.kind} d={d} data={data} />;
+      return <LookupAlertSection d={d} data={data} />;
     case "safety_check_incomplete":
       return (
         <Section title="Check skipped">
-          <p>{escapeControl(d.reason ?? "")} No results were recorded for this comparison. DNS filtering continues.</p>
-          {open && <p>Review the feed and reduce the size of the reference bundle before the next check.</p>}
+          <p>The reference bundle holds {fmt(d.count ?? 0)} {d.over === "ip_rules" ? "IP rules" : "patterns"}. The limit is {fmt(d.limit ?? 0)}. No results were recorded for this comparison. DNS filtering continues.</p>
+          {open && <p>Reduce the size of the reference bundle before the next check.</p>}
         </Section>
       );
     case "network_cleanup_failed":
@@ -657,7 +652,7 @@ function HeldUpdateSection({
   d: AlertDetailsPayload;
   held?: NonNullable<Data["feeds"][number]["status"]["pending_update"]>;
 }>) {
-  const changes = d.changes ?? (held ? held.changes : []);
+  const changes = d.pending_update?.changes ?? held?.changes ?? [];
   return (
     <Section title={held ? "Review held update" : "Update at time of alert"} action={d.run && <small>Feed update #{d.run}</small>}>
       {changes.map((c) => (
@@ -895,7 +890,7 @@ function resolveAlertContext(a: Data["alerts"][number], d: AlertDetailsPayload, 
   const repaired = isRedirectRepairKind(a.kind);
   const feed = data.feeds.find((f) => f.id === a.feed);
   const suggestion = d.add_to_manual_block;
-  const domain = d.name || d.qname;
+  const domain = d.name || d.names?.[0]?.name || d.qname;
   const query = domain && !d.unrecorded_answers ? domain : undefined;
   const alertEdge = d.edge ?? a.edge;
   return {
@@ -910,14 +905,14 @@ function resolveAlertContext(a: Data["alerts"][number], d: AlertDetailsPayload, 
     profile: data.profiles.find((p) => p.id === d.profile),
     suggestion,
     saved: !!suggestion && data.rules.some((r) => r.feed === suggestion.feed && r.text === suggestion.line),
-    held: feed && matchesUpdate(a, feed, feed.status.pending_update?.run) ? (feed.status.pending_update ?? undefined) : undefined,
+    held: feed?.status.pending_update?.status === "held" && matchesUpdate(a, feed, feed.status.pending_update.run) ? feed.status.pending_update : undefined,
     rejected: feed && d.status === "rejected" && matchesUpdate(a, feed, feed.status.latest_run?.id) ? (feed.status.latest_run ?? undefined) : undefined,
     relatedFeeds: data.feeds.filter((f) => f.id !== feed?.id && (d.feeds?.some((m) => m.feed === f.id) || f.id === suggestion?.feed)),
     query,
     recorded: query && d.record ? data.queries.find((q) => q.id === d.record) : undefined,
     provider: open && a.kind === "feed_added" ? data.providers.find((p) => p.id === a.feed_provider) : undefined,
     failedProvider: a.kind === "feed_provider_down" ? data.providers.find((p) => p.id === a.feed_provider) : undefined,
-    lookup: data.lookups.find((p) => p.id === (d.provider ?? d.lookup)),
+    lookup: data.lookups.find((p) => p.id === d.provider),
   };
 }
 

@@ -5,7 +5,7 @@ import type { components } from "../src/api/schema";
 import core from "../src/test/fixtures/core.json";
 import wave5 from "../src/test/fixtures/w5.json";
 import { handle } from "./api";
-import { EMMA, seed } from "./seed";
+import { TABLET, seed } from "./seed";
 import { lookupsOf, traceOf } from "./trace";
 
 type Schemas = components["schemas"];
@@ -34,9 +34,9 @@ describe("the demo's example data", () => {
         expect(!!r.refusal, name).toBe(r.decision === "refused");
       }
     }
-    // Emma's tablet gets the Kids profile from its group.
-    const emma = state.logs.filter((r) => r.device === EMMA);
-    expect([...new Set(emma.map((r) => `${r.profile} by ${r.selected}`))]).toEqual(["kids by group_profile"]);
+    // The family tablet gets the Kids profile from its group.
+    const tablet = state.logs.filter((r) => r.device === TABLET);
+    expect([...new Set(tablet.map((r) => `${r.profile} by ${r.selected}`))]).toEqual(["kids by group_profile"]);
     const refused = (name: string) => state.logs.find((r) => r.device === state.unifi.stations.find((d) => d.name === name)!.mac)?.refusal;
     expect(["Lab sensor", "Family laptop", "New access point"].map(refused)).toEqual(["network_unassigned", "group_conflict", "pending_adoption"]);
   });
@@ -61,7 +61,7 @@ describe("the demo's example data", () => {
     const status = (edge: string) => get<Schemas["EdgeStatusView"]>(`/edges/${edge}/status`);
     const states = (edge: string) => status(edge).requests.map((r) => r.state);
     expect([states("e-home"), states("e-office"), states("e-cabin")]).toEqual([["applied", "applied"], ["retired"], ["pending"]]);
-    expect([status("e-home").update?.version, status("e-office").update?.version]).toEqual(["0.1.1", "0.1.2"]);
+    expect([status("e-home").update?.version, status("e-office").update?.version]).toEqual(["0.1.0", "0.1.1"]);
   });
 
   it("labels the lines of charts that are split by a label", () => {

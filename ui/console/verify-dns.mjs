@@ -66,7 +66,7 @@ try {
   const alertURL = (await link.getAttribute("href")).slice(1);
   await link.click();
   await panel.getByText("Independent DNS checks paused").waitFor();
-  assert.match(await panel.innerText(), /Quad9 was also in use for device DNS/);
+  assert.match(await panel.innerText(), /upstream "quad9-dot" answers the cross-check and also forwards queries \(group quad9\); the cross-check needs upstreams that don't\. Device DNS continued to work\./);
   await panel.getByRole("link", { name: "Settings", exact: true }).click();
   await field("Checks per minute").fill("36");
   await apply();

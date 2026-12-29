@@ -38,7 +38,7 @@ interface Protect {
 
 const states = new WeakMap<DemoState, Protect>();
 
-const change = (id: number, at: number, profile: string, diff: Record<string, unknown>): ConfigChange => ({ id, at: iso(at), entity: "profile", entity_id: profile, source_ip: "192.168.1.20", diff: { source: "ui", ...diff } });
+const change = (id: number, at: number, profile: string, diff: Record<string, unknown>): ConfigChange => ({ id, at: iso(at), entity: "profile", entity_id: profile, source_ip: "192.0.2.20", diff: { source: "ui", ...diff } });
 
 /** The Protect part of the demo's state: made on first use, so the seed stays as it is. */
 function protectOf(s: DemoState): Protect {

@@ -21,7 +21,7 @@ try {
     ["networks", "Guest", "Assigned", "profile=guests"],
     ["clients", "Family", "Online", "profile=kids"],
     ["unifi", "Home", "Gateways", "type=Gateway"],
-    ["alerts", "living-room-tv", "Open", "type=security"],
+    ["alerts", "Living", "Open", "type=security"],
     ["feeds", "HaGeZi", "Provider", "category=privacy"],
     ["bundles", "Common", "Block", "feed=hagezi-pro"],
   ]) {

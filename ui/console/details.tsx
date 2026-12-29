@@ -423,7 +423,7 @@ function idsModeDescription(mode: Feed["idsMode"]) {
 export function FeedDetails({ f, ctx }: Readonly<{ f: Feed; ctx: DetailProps }>) {
   const { go, data } = ctx;
   const s = f.status,
-    pending = s.pending_update;
+    pending = s.pending_update?.status === "held" ? s.pending_update : undefined;
   const rejected = s.latest_run?.status === "rejected" ? s.latest_run : undefined;
   const heldAlert = data.alerts.find((a) => matchesUpdate(a, f, pending?.run));
   const failure = findFeedFailureAlert(f, rejected, data.alerts);
@@ -762,13 +762,11 @@ function Record({ l, ctx }: Readonly<{ l: Log; ctx: DetailProps }>) {
   const dnssecAlert =
     check?.outcome === "bogus" &&
     data.alerts.find((a) => {
-      const details = a.details as { zone?: string; name?: string; names?: string[] } | null;
+      const details = a.details as { zone?: string; names?: { name: string }[] } | null;
       return (
         a.kind === "dnssec_bogus" &&
         a.state === "open" &&
-        (details?.name === l.qname ||
-          details?.names?.includes(l.qname) ||
-          (check.zone && details?.zone === check.zone.replace(/\.$/, "")))
+        (details?.names?.some((n) => n.name === l.qname) || (check.zone && details?.zone === check.zone))
       );
     });
   const rule = data.listed[l.qname];

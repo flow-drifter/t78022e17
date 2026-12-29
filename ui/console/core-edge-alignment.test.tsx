@@ -180,7 +180,7 @@ describe("query logging admission alignment with Edge query_admitted", () => {
     const fullDemo = session();
     for (let i = 0; i < 600; i++) fullDemo.followQuery();
     const liveAll = fullDemo.read().queries.filter((q) => q.id.startsWith("live-"));
-    expect(liveAll.some((q) => q.qname === "malware-c2.example.org")).toBe(true);
+    expect(liveAll.some((q) => q.qname === "c2.malware-hub.example")).toBe(true);
     expect(liveAll.some((q) => q.qname === "www.dnssec-failed.example")).toBe(true);
   });
 });

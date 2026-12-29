@@ -258,7 +258,7 @@ try {
   await page.keyboard.press("Escape");
   await nav("alerts");
   await button("Filter");
-  await byLabel("Search alerts").fill("apply saved settings");
+  await byLabel("Search alerts").fill("new configuration into service");
   assert.equal(await at(".grid tbody tr").count(), 1);
   assert.match(await at(".toolbar .segments [aria-pressed=true]").innerText(), /All/);
   await button("Clear all");
@@ -292,10 +292,10 @@ try {
   assert.deepEqual(await headerPositions(), compactPositions);
   assert.ok(await at('a[href="#alerts"] b').isVisible());
   assert.equal(await at(".attention-list .attention").count(), 4);
-  await followLink("View all 21 alerts");
+  await followLink("View all 23 alerts");
   assert.match(await at(".segments [aria-pressed=true]").innerText(), /Open/);
-  assert.equal(await at(".grid tbody tr").count(), 21);
-  assert.match(await at(".list-foot").innerText(), /Showing all 21 matching alerts/);
+  assert.equal(await at(".grid tbody tr").count(), 23);
+  assert.match(await at(".list-foot").innerText(), /Showing all 23 matching alerts/);
   assert.equal(await byLabel("Next page").count(), 0);
   const severities = await at(".grid tbody td:nth-child(5)").allTextContents();
   const priority = ["Critical", "Warning", "Info"];
@@ -310,7 +310,7 @@ try {
   const security = await types();
   assert.ok(security.length && security.every((type) => type === "Security"));
   await option("Operational").click();
-  assert.equal((await types()).length, 21);
+  assert.equal((await types()).length, 23);
   await option("Security").click();
   await at(".filter-panel .segments button").filter({ hasText: "Severity" }).click();
   await option("Warning").click();
@@ -323,10 +323,10 @@ try {
   await page.keyboard.press("Escape");
   await at(".segments button").filter({ hasText: "All" }).click();
   const allAlerts = await at(".grid tbody tr").count();
-  assert.equal(allAlerts, 26);
-  await row("Safety check incomplete");
+  assert.equal(allAlerts, 28);
+  await row("Safety check against");
   assert.match(await panel(), /No results were recorded/);
-  assert.ok((await at(".inspector .linkrow").count()) >= 2);
+  assert.ok((await at(".inspector .linkrow").count()) >= 1);
   await byLabel("Close details").click();
   assert.equal(await at("h1").innerText(), "Alerts");
   await byLabel("Toggle navigation").click();
@@ -344,7 +344,7 @@ try {
     );
   await page.waitForFunction(() => document.querySelector(".grid-scroll").scrollTop > 0);
   const start = await layout();
-  await row("living-room-tv");
+  await row("Living room TV was blocked");
   await at(".inspector").waitFor();
   assert.deepEqual(await layout(), start);
   await byLabel("Close details").click();
@@ -576,7 +576,7 @@ try {
   assert.match(await panel(), /No UniFi controller/);
   await page.keyboard.press("Control+k");
   await at(".find-input input:focus").waitFor();
-  await byLabel("Search everywhere").fill("192.168.1.140");
+  await byLabel("Search everywhere").fill("192.0.2.24");
   await at(".matches .device-label > .dot:first-child + .device-art").first().waitFor();
   await byLabel("Search everywhere").press("Enter");
   assert.match(await panel(), /Family tablet/);
@@ -668,7 +668,7 @@ try {
   const findDevice = byLabel("Filter devices");
   await findDevice.fill("missing-device");
   await at(".filter-results").getByRole("status").waitFor();
-  for (const term of ["family tablet", "emma-tablet", "192.168.1.140"]) {
+  for (const term of ["family tablet", "family-tablet", "192.0.2.24"]) {
     await findDevice.fill(term);
     assert.equal(await at(".filter-results button").count(), 1);
     assert.match(await at(".filter-results button").innerText(), /Family tablet/);
@@ -701,7 +701,7 @@ try {
   };
   await querySearch("test.com");
   await at(".empty").waitFor();
-  await querySearch("10.0.20.5");
+  await querySearch("10.20.0.5");
   assert.ok((await chartTotal()) > 0);
   assert.equal(await at(".unidentified").count(), await at(".queries tbody tr").count());
   assert.match(await at(".unidentified").first().innerText(), /Unknown device/);
@@ -709,9 +709,9 @@ try {
   await at(".grid tbody a").first().click();
   assert.equal(await at(".inspector .facts .unidentified").innerText(), "Unknown device");
   assert.equal(await at(".inspector .facts a .unidentified").count(), 0);
-  assert.match(await panel(), /10\.0\.20\.5/);
+  assert.match(await panel(), /10\.20\.0\.5/);
   await byLabel("Close details").click();
-  await querySearch("192.168.1.140");
+  await querySearch("192.0.2.24");
   await at(".grid tbody a").first().click();
   const deviceLinks = at(".inspector .facts a:has(.device-label)");
   assert.deepEqual(await deviceLinks.allInnerTexts(), ["Family tablet", "Home gateway"]);
@@ -725,7 +725,7 @@ try {
   await page.goBack();
   await byLabel("Close details").click();
   const clientCount = await chartTotal();
-  await querySearch("emma-tablet");
+  await querySearch("family-tablet");
   assert.equal(await chartTotal(), clientCount);
   await querySearch("mail.example.org");
   assert.ok((await chartTotal()) > 0);
@@ -897,10 +897,10 @@ try {
   assert.match(await panel(), /Picket edge/);
   await viewAlert.click();
   assert.match(await panel(), /Edge Cabin is offline/);
-  await row("living-room-tv was blocked");
+  await row("Living room TV was blocked");
   const relatedAlert = page.url();
   assert.deepEqual(await at(".inspector .linkrow > small").allTextContents(), ["Gateway", "Client", "Profile", "Feed", "Query"]);
-  await at(".inspector .linkrow").filter({ hasText: "malware-c2[.]example[.]org" }).click();
+  await at(".inspector .linkrow").filter({ hasText: "c2[.]malware-hub[.]example" }).click();
   assert.match(await panel(), /Recorded decision/);
   await viewAlert.click();
   assert.equal(page.url(), relatedAlert);
@@ -924,10 +924,10 @@ try {
   assert.match(await panel(), /73,990/);
   assert.equal(await viewAlert.count(), 0);
   await nav("alerts");
-  await row("reached its feed limit");
+  await row("files not added past its feed cap");
   assert.match(await panel(), /adblock\/native.apple.txt/);
   assert.deepEqual(await at(".quick-actions .action").allInnerTexts(), ["Review files", "Resolve"]);
-  await row("3 new feeds to review");
+  await row("New feed HaGeZi Ultimate");
   assert.deepEqual(await at(".quick-actions .action").allInnerTexts(), ["Review files", "Resolve"]);
   await hoverHint("Review files", /HaGeZi files/);
   await followLink("Review files");
@@ -941,7 +941,7 @@ try {
   await choose("File action", "Ignore");
   await button("Ignore files");
   await nav("alerts");
-  assert.equal(await openCount(), initial - 3);
+  assert.equal(await openCount(), initial - 5);
   await row("update[.]files-cdn");
   await confirm("Add to manual block feed", "Add rule");
   assert.match(await panel(), /Rule added/);
@@ -949,8 +949,8 @@ try {
   await button("Cancel");
   assert.match(await panel(), /Rule added/);
   await confirm("Delete", "Delete alert");
-  assert.equal(await openCount(), initial - 4);
-  assert.equal(await at(".grid tbody tr").count(), initial - 4);
+  assert.equal(await openCount(), initial - 6);
+  assert.equal(await at(".grid tbody tr").count(), initial - 6);
   await at(".segments button").filter({ hasText: "All" }).click();
   assert.equal(await at(".grid tbody tr").count(), allAlerts - 1);
   await nav("overview");

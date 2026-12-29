@@ -24,8 +24,8 @@ try {
   await p.getByText("No matching log entries.").waitFor();
   assert.equal(await p.locator(".log-gap").count(), 0);
   await open("alerts");
-  await p.getByRole("link", { name: /Guest lab DNS redirect/ }).first().click();
-  assert.match(await panel.innerText(), /removed its settings and assignments/);
+  await p.getByRole("link", { name: /obsolete IPV4 DNS redirect/ }).first().click();
+  assert.match(await panel.innerText(), /denied permission to remove the IPv4 redirect.*network Guest lab/s);
   await panel.locator('a[href*="unifi/"]').first().waitFor();
   for (const [suffix, message] of [["15", /Assignment pending.*Kids.*Effective protection.*Default/s],
     ["16", /Temporary allow refused/], ["19", /Temporary allow pending/]]) {
@@ -36,7 +36,7 @@ try {
     const link = panel.getByRole("link", { name: "Open alert" });
     if (suffix === "16") {
       await link.click();
-      await panel.getByText("Temporary allow refused for Test VM").waitFor();
+      await panel.getByText("Temporary allow refused for 02:00:00:00:00:16 on Home gateway").waitFor();
       await panel.locator('a[href*="clients/5d1c7a40-3b8e-4f26-9a71-6e0b52c4d916"]').first().waitFor();
     } else assert.equal(await link.count(), 0);
   }
@@ -44,7 +44,7 @@ try {
   await panel.getByText("Lookups paused").waitFor();
   assert.match(await panel.innerText(), /Cache hit rate\s+[\d.]+%.*Errors and timeouts\s+2/s);
   await panel.getByRole("link", { name: "Open alert" }).click();
-  await panel.getByText("Quad9 background lookups paused on Core").waitFor();
+  await panel.getByText("Lookup provider Quad9 is down").waitFor();
   await panel.locator('a[href*="lookups/3dd91e3a-52e5-4275-a015-4f73b0e7813d"]').waitFor();
   console.log("Log gaps, network cleanup, assignment states and provider health passed");
 
@@ -116,7 +116,7 @@ try {
   await panel.getByText("@@||telemetry.vendor.example^", { exact: true }).waitFor();
   // The same blocked name has no destination for a guest, whose profile has no allow bundle.
   await p.setViewportSize({ width: 1280, height: 850 });
-  await open("queries?q=malware-c2.example.org");
+  await open("queries?q=c2.malware-hub.example");
   const queryFor = (client) => p.locator(".grid tbody tr").filter({ hasText: client }).first().locator("a").first();
   await queryFor("Living room TV").click();
   await click("Allow permanently");

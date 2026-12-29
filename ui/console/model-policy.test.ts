@@ -232,6 +232,27 @@ describe("safety checks, DNS group validation, connections, and presets", () => 
     expect(overlaps.get("safety_finding:warn-common:sec-unassigned")?.length).toBe(1);
   });
 
+  it("names a lookup provider that exists in every alert about one", () => {
+    const data = session().read();
+    const named = data.alerts.map((a) => (a.details as { provider?: string } | null)?.provider).filter((id) => id !== undefined);
+    const known = [...data.lookups, ...data.providers].map((p) => p.id);
+    expect(named.length).toBeGreaterThan(2);
+    expect(named.filter((id) => !known.includes(id))).toEqual([]);
+  });
+
+  it("names what an alert is about as Core does", () => {
+    const { alerts, queries, edges } = session().read();
+    const alert = (kind: string) => alerts.find((a) => a.kind === kind)!;
+    const details = (kind: string) => alert(kind).details as Record<string, unknown>;
+    expect(alert("edge_activation_failed").dedupe_key).toBe(`edge_activation_failed:e-home:config:${(details("edge_activation_failed").target as { config: string }).config}`);
+    expect(details("network_cleanup_failed").marker).toMatch(/^[0-9a-f]{16}$/);
+    const refused = details("temporary_allow_refused");
+    expect(queries.find((q) => q.id === refused.record)).toMatchObject({ qname: refused.name, device: refused.device, profile: refused.profile });
+    expect(details("wire_mismatch").release).toBe(edges.find((e) => e.id === "e-office")?.edgeVersion);
+    // One alert for each new feed.
+    expect(alerts.filter((a) => a.kind === "feed_added" && a.feed && a.state === "open")).toHaveLength(4);
+  });
+
   it("validates DNS group eligibility, cross-check independence, proxy reachability, and SQS/proxy fields", () => {
     const data = session().read();
     const groups = dnsGroups(data);
