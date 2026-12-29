@@ -2092,7 +2092,10 @@ upgrade_from() {
 	check "settings, feeds, edges and identity are as before" e2 unchanged "$work/facts.json"
 	check "the edge is back, still on $old" e2 wait-running "$edge" "$old" 180
 	check "core $v offers the edge its update" e2 versions "$edge" "$v" "$old" edge_older update
-	check "core $v builds a changed list" e2 block "later.e2.picket.example.org"
+	later=later.e2.picket.example.org
+	check "core $v gets a changed list" e2 block "$later"
+	check "the edge, still on $old, has the list that core $v built" e2 wait-applied "$edge" 300 "$later"
+	check "the edge on $old blocks by it" as_root python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" "$later" blocked
 	e2_answers "core $v, edge $old"
 
 	# 4. The edge's update, by its own old updater, with core gone before it restarts.
@@ -2105,8 +2108,8 @@ upgrade_from() {
 	restore_core "$edge_port"
 	check "bin/current -> $v, services active" current_and_active "$v" picket-edge-helper.service picket-edge.service
 	check "the edge reports $v" e2 wait-running "$edge" "$v" 180
-	check "the edge runs core $v's config" e2 wait-applied "$edge" 300
-	check "the edge has the changed list" as_root python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" later.e2.picket.example.org blocked
+	check "the edge runs core $v's config" e2 wait-applied "$edge" 300 "$later"
+	check "the edge on $v blocks by the changed list" as_root python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" "$later" blocked
 	e2_answers "core $v, edge $v"
 
 	# 5. Backups: one that core makes after the upgrade, and the old release's.
