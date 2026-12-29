@@ -1143,7 +1143,7 @@ async fn finish(
                     Some(Ok(CheckOutcome::Unchanged { .. }))
                         if befores.get(&f.id).is_some_and(|b| !b.has_download()) =>
                     {
-                        Err(CheckError::nothing_downloaded())
+                        Err(CheckError::NothingDownloaded)
                     }
                     Some(r) => r,
                 })
@@ -1245,14 +1245,14 @@ async fn finish_feeds(
         .any(|r| matches!(r, Err(CheckError::RouteUnavailable(_))));
     let any_file_failed = results
         .iter()
-        .any(|r| matches!(r, Err(e) if !matches!(e, CheckError::Missing)));
+        .any(|r| matches!(r, Err(e) if !matches!(e, CheckError::Missing | CheckError::NothingDownloaded)));
     let check_had_failure = whole.is_some() || any_file_failed || incomplete.is_some();
     let clean_completion = !check_had_failure && !keep_nudges;
     let all_failed = whole.is_some()
         || (!results.is_empty()
             && results
                 .iter()
-                .all(|r| r.is_err() && !matches!(r, Err(CheckError::RouteUnavailable(_)))));
+                .all(|r| matches!(r, Err(e) if !matches!(e, CheckError::RouteUnavailable(_) | CheckError::NothingDownloaded))));
     // A rate limit or server cooldown anywhere pauses the provider's scope (providers.md §2):
     // the latest deadline, kept whole however long past an hour, held to `MAX_COOLDOWN` from now
     // (not from the check's start, which would cut a long cooldown received later short).
@@ -3103,7 +3103,7 @@ async fn on_failure(fc: &FeedCtx<'_>, e: CheckError, suppress_down: bool) -> Res
             let until = (*until).min(max).max(now);
             format!("rate limited until {}", crate::util::ts(&until))
         }
-        CheckError::Missing => "the provider no longer has this file".to_string(),
+        CheckError::Missing | CheckError::NothingDownloaded => e.to_string(),
         CheckError::RouteUnavailable(why) => crate::util::sanitize_for_message(why, MAX_ERROR),
         CheckError::OverDownloadLimit(over) => over.to_string(),
         CheckError::Failed(err) => crate::util::sanitize_for_message(&format!("{err:#}"), MAX_ERROR),

@@ -181,6 +181,15 @@ async fn change_count(c: &Core) -> i64 {
     c.state.db.read(move |db| count(db)).await.unwrap()
 }
 
+/// Whether the provider's last check succeeded.
+async fn provider_ok(c: &Core) -> bool {
+    let ok = |db: &rusqlite::Connection| {
+        let sql = "SELECT ok FROM feed_provider_checks WHERE provider_id = 'src' ORDER BY id DESC LIMIT 1";
+        Ok::<_, anyhow::Error>(db.query_row(sql, [], |r| r.get(0))?)
+    };
+    c.state.db.read(move |db| ok(db)).await.unwrap()
+}
+
 /// The last check of `file`'s feed: whether it succeeded, and its error.
 async fn last_check(c: &Core, file: &str) -> (bool, Option<String>) {
     let id = feed(c, file).unwrap();
@@ -361,4 +370,26 @@ async fn a_source_that_offers_an_archive_of_the_changed_files() {
     gives(c, "c.txt", "c1.example").await;
     wait_until("the end of the second check", none_queued).await;
     assert_eq!(srv.seen().len(), 2);
+}
+
+/// A source that offers nothing isn't down, also when none of its files was ever downloaded: its checks go on
+/// as often as before.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_source_that_offers_nothing_yet_is_not_down() {
+    let source = Arc::new(Mutex::new(Source::default()));
+    source
+        .lock()
+        .unwrap()
+        .offer(&[("a.txt", "")], Some("/files/a.txt"));
+    let (_srv, c) = start(&source, json!({"format": "plain"})).await;
+    let c = &c;
+    wait_until("the feed", || async { feed(c, "a.txt").is_some() }).await;
+    check(c).await;
+    assert!(!provider_ok(c).await);
+
+    source.lock().unwrap().offer(&[], None);
+    check(c).await;
+    let (ok, error) = last_check(c, "a.txt").await;
+    assert!(!ok && error.unwrap().starts_with("nothing downloaded yet"));
+    assert!(provider_ok(c).await);
 }
