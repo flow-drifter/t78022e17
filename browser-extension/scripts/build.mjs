@@ -3,7 +3,8 @@
 // The code is the same for both; only the manifest differs. Output is unminified, with fixed
 // file names, so builds are reproducible and reviewable.
 //
-// Version: PICKET_VERSION (the release's version) or package.json's.
+// Version: PICKET_VERSION (the release's version) or package.json's. PICKET_MANIFEST_VERSION sets the
+// manifest's `version` on its own.
 
 import { cp, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -121,7 +122,7 @@ export async function buildAll() {
     const out = path.join(dist, target);
     await mkdir(out, { recursive: true });
     await cp(stage, out, { recursive: true });
-    await writeFile(path.join(out, 'manifest.json'), `${JSON.stringify(manifest(target, ver), null, 2)}\n`);
+    await writeFile(path.join(out, 'manifest.json'), `${JSON.stringify(manifest(target, ver, process.env['PICKET_MANIFEST_VERSION']), null, 2)}\n`);
   }
   await rm(stage, { recursive: true, force: true });
   return ver;
