@@ -10,7 +10,7 @@ use picket_provider_sdk::download::archive::ArchiveRefusal;
 use picket_provider_sdk::download::{
     ChangeTime, CheckError, CheckOutcome, Ctx, DownloadModule, FeedFormat, FileCheck, HttpClient, LastRun,
 };
-use picket_provider_sdk::testkit::{Reply, Staging, TestServer, gzip, tar};
+use picket_provider_sdk::testkit::{Reply, ReplyBody, Staging, TestServer, cancel_while_reading, gzip, tar};
 
 use super::*;
 
@@ -637,4 +637,25 @@ async fn provider_state_hashes_mirror_url_instead_of_storing_plaintext() {
     let serialized = res.state.to_string();
     assert!(!serialized.contains("secret-mirror-token"), "{serialized}");
     assert!(!serialized.contains("mirror.example"), "{serialized}");
+}
+
+/// A server that never finishes `version.txt` doesn't hold up a cancelled check.
+#[tokio::test]
+async fn a_stalled_version_ends_when_the_check_is_cancelled() {
+    let srv = TestServer::start(&["rules.emergingthreats.net"], |_| Reply {
+        body: ReplyBody::Gated {
+            chunk: Default::default(),
+            release: Default::default(),
+        },
+        ..Reply::ok("")
+    })
+    .await;
+    let staging = Staging::new();
+    let mut ctx = staging.ctx(&srv);
+    cancel_while_reading(&mut ctx, |_| true);
+    let out = Module.check(&ctx, &json!({}), None, &[], &[]).await;
+    assert!(
+        matches!(&out, Err(CheckError::Failed(e)) if matches!(e.downcast_ref(), Some(HttpError::Cancelled))),
+        "{out:?}"
+    );
 }

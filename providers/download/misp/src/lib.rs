@@ -193,10 +193,9 @@ fn refusal_reason(body: &[u8], headers: &BTreeMap<String, String>) -> Option<Str
 async fn status_error(ctx: &Ctx, resp: Resp, headers: &BTreeMap<String, String>) -> CheckError {
     match resp.status.as_u16() {
         status @ (401 | 403) => {
-            let body = tokio::select! {
-                biased;
-                () = ctx.cancel.cancelled() => return HttpError::Cancelled.into(),
-                res = resp.bytes_limited(MAX_ERROR_BODY) => res.ok(),
+            let body = match ctx.bytes_limited(resp, MAX_ERROR_BODY).await {
+                Err(cancelled @ HttpError::Cancelled) => return cancelled.into(),
+                res => res.ok(),
             };
             match body.and_then(|b| refusal_reason(&b, headers)) {
                 Some(msg) => failed(format_args!(

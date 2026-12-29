@@ -4,7 +4,9 @@ use jiff::Timestamp;
 use serde_json::json;
 
 use super::*;
-use picket_provider_sdk::testkit::{Reply, Seen, Staging, TestServer, checked};
+use picket_provider_sdk::testkit::{
+    Reply, ReplyBody, Seen, Staging, TestServer, cancel_while_reading, checked,
+};
 
 mod whole;
 
@@ -909,4 +911,26 @@ fn events_read_as_from_the_whole_document() {
         kept += counts.kept;
     }
     assert!(kept > 1000, "{kept}");
+}
+
+/// A server that never finishes the text of a refusal doesn't hold up a cancelled check, which says
+/// that it was cancelled and gives no hint about the key.
+#[tokio::test]
+async fn a_stalled_refusal_ends_when_the_check_is_cancelled() {
+    let srv = TestServer::start(&[HOST], |_| Reply {
+        body: ReplyBody::Gated {
+            chunk: Default::default(),
+            release: Default::default(),
+        },
+        ..Reply::status(403)
+    })
+    .await;
+    let d = Staging::new();
+    let mut ctx = ctx(&srv, &d);
+    cancel_while_reading(&mut ctx, |_| true);
+    let out = Module.check(&ctx, &cfg(), None, &[], &[]).await;
+    assert!(
+        matches!(&out, Err(CheckError::Failed(e)) if matches!(e.downcast_ref(), Some(HttpError::Cancelled))),
+        "{out:?}"
+    );
 }

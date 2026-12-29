@@ -462,8 +462,8 @@ impl Module {
                                 )));
                             }
                             let total = resp.header("content-range").and_then(content_range_total);
-                            let head = resp
-                                .bytes_limited(usize::try_from(HEAD_BYTES).unwrap_or(usize::MAX))
+                            let head = ctx
+                                .bytes_limited(resp, usize::try_from(HEAD_BYTES).unwrap_or(usize::MAX))
                                 .await?;
                             let same = total.is_some()
                                 && total == st.size

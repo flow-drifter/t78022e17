@@ -237,14 +237,6 @@ impl Module {
         })
         .await
     }
-
-    async fn read_limited(ctx: &Ctx, resp: Resp, limit: usize) -> Result<Vec<u8>, CheckError> {
-        tokio::select! {
-            biased;
-            _ = ctx.cancel.cancelled() => Err(HttpError::Cancelled.into()),
-            bytes = resp.bytes_limited(limit) => Ok(bytes?.to_vec()),
-        }
-    }
 }
 
 enum VersionProbe {
@@ -297,7 +289,7 @@ impl Module {
                 }
                 let etag = etag_of(&resp);
                 let lm = last_modified_of(&resp).map(|(s, _)| s);
-                let bytes = Self::read_limited(ctx, resp, MAX_VERSION_BYTES).await?;
+                let bytes = ctx.bytes_limited(resp, MAX_VERSION_BYTES).await?;
                 let text = std::str::from_utf8(&bytes)
                     .map_err(|_| CheckError::Failed(anyhow::anyhow!("version.txt is not valid UTF-8")))?;
                 let version = parse_version(text).map_err(|e| CheckError::Failed(anyhow::anyhow!(e)))?;
@@ -338,7 +330,7 @@ impl Module {
                 "the server answered .md5 with text/html (a captive portal or an error page)".into(),
             )));
         }
-        let bytes = Self::read_limited(ctx, resp, MAX_MD5_BYTES).await?;
+        let bytes = ctx.bytes_limited(resp, MAX_MD5_BYTES).await?;
         let text = std::str::from_utf8(&bytes).map_err(|_| {
             CheckError::Failed(anyhow::anyhow!("emerging.rules.tar.gz.md5 is not valid UTF-8"))
         })?;

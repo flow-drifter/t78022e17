@@ -10,7 +10,9 @@ use serde_json::json;
 use super::*;
 use picket_provider_sdk::download::CooldownGate;
 use picket_provider_sdk::download::http::HttpClient;
-use picket_provider_sdk::testkit::{Reply, ReplyBody, Seen, Staging, TestClient, TestServer};
+use picket_provider_sdk::testkit::{
+    Reply, ReplyBody, Seen, Staging, TestClient, TestServer, cancel_while_reading,
+};
 
 const HOST: &str = "lists.example";
 
@@ -1112,4 +1114,35 @@ async fn an_unchanged_body_at_a_new_target_keeps_the_target() {
         "{again:?}"
     );
     assert_eq!(srv.seen().len(), 2);
+}
+
+/// A server that never finishes the start of the file, which a range check reads, doesn't hold up a
+/// cancelled check.
+#[tokio::test]
+async fn a_stalled_range_ends_when_the_check_is_cancelled() {
+    let srv = TestServer::start(&[HOST], |s| {
+        let mut reply = Reply::ok("a.example\n");
+        if s.header("range").is_some() {
+            reply.status = 206;
+            reply = reply.header("content-range", "bytes 0-9/10");
+            reply.body = ReplyBody::Gated {
+                chunk: Default::default(),
+                release: Default::default(),
+            };
+        }
+        reply
+    })
+    .await;
+    let d = Staging::new();
+    let cfg = json!({"url": format!("https://{HOST}/list.txt")});
+    let mut ctx = ctx(srv.client(), d.path(), None);
+    // The probe leaves that body unread.
+    let first = last_of(&check1(&Module, &ctx, &cfg, None).await.unwrap());
+    assert_eq!(method_of(&first), "range");
+    cancel_while_reading(&mut ctx, |resp| resp.status == 206);
+    let out = check1(&Module, &ctx, &cfg, Some(&first)).await;
+    assert!(
+        matches!(&out, Err(CheckError::Failed(e)) if matches!(e.downcast_ref(), Some(HttpError::Cancelled))),
+        "{out:?}"
+    );
 }

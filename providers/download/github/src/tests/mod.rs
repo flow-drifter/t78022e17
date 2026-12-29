@@ -12,8 +12,10 @@ use serde_json::json;
 
 use super::*;
 use picket_provider_sdk::download::CooldownGate;
-use picket_provider_sdk::download::LastRun;
-use picket_provider_sdk::testkit::{Reply, Seen, Staging, TestClient, TestServer};
+use picket_provider_sdk::download::{HttpError, LastRun};
+use picket_provider_sdk::testkit::{
+    Reply, ReplyBody, Seen, Staging, TestClient, TestServer, cancel_while_reading,
+};
 
 /// A recorded `ls-refs` answer (protocol v2) from github.com for `ref-prefix HEAD` with
 /// `symrefs`, as captured; the object id is substituted.
@@ -1110,5 +1112,37 @@ fn owners_and_repositories_are_single_url_parts() {
     }
     for bad in ["", ".", "..", "a/b", "a b", "a?b", "ä", &"r".repeat(101)] {
         assert!(check_name("repo", bad).is_err(), "{bad:?}");
+    }
+}
+
+/// A server that never finishes an answer, git's or the API's, doesn't hold up a cancelled check.
+#[tokio::test]
+async fn a_stalled_answer_ends_when_the_check_is_cancelled() {
+    for stalled in [
+        "/git-upload-pack",
+        "/git/trees/1111111111111111111111111111111111111111",
+    ] {
+        let repo = Arc::new(Mutex::new(Repo::default()));
+        set(&repo, H1, &[("a.txt", "a.example\n")]);
+        let answer = handler(repo);
+        let srv = TestServer::start(&["github.com", "api.github.com"], move |s| {
+            let mut reply = answer(s);
+            if s.path.ends_with(stalled) {
+                reply.body = ReplyBody::Gated {
+                    chunk: Default::default(),
+                    release: Default::default(),
+                };
+            }
+            reply
+        })
+        .await;
+        let d = Staging::new();
+        let mut ctx = ctx(&srv.client(), d.path(), None);
+        cancel_while_reading(&mut ctx, move |resp| resp.url.path().ends_with(stalled));
+        let out = Module.check(&ctx, &cfg(), None, &[fc("a.txt", None)], &[]).await;
+        assert!(
+            matches!(&out, Err(CheckError::Failed(e)) if matches!(e.downcast_ref(), Some(HttpError::Cancelled))),
+            "{stalled}: {out:?}"
+        );
     }
 }
