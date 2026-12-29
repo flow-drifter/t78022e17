@@ -4154,19 +4154,45 @@ async fn listeners_rebind_and_keep_unchanged_sockets() {
     env.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn bind_failures_hold_listener_failed() {
-    let up = FakeUpstream::plain(ok_upstream()).await;
-    // A DNS listener binds UDP and TCP on its port, so the busy port is held in both: holding
-    // only UDP let the retry fail on TCP whenever another test's socket used that TCP port
-    // (seen under parallel load), and the condition never cleared within T.
-    let (busy, busy_port) = loop {
+/// A port in use. A DNS listener binds UDP and TCP on its port, so it is held in both: holding only UDP let the
+/// retry fail on TCP whenever another test's socket used that TCP port (seen under parallel load), and the
+/// condition never cleared within T.
+fn busy_port() -> ((std::net::UdpSocket, std::net::TcpListener), u16) {
+    loop {
         let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = tcp.local_addr().unwrap().port();
         if let Ok(udp) = std::net::UdpSocket::bind(("127.0.0.1", port)) {
-            break ((udp, tcp), port);
+            return ((udp, tcp), port);
         }
+    }
+}
+
+/// A listener that can't bind is reported until it is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_removed_listener_is_no_longer_reported_as_failed() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let (_busy, busy_port) = busy_port();
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["listeners"] = json!([
+        {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
+        {"id": "busy", "proto": "dns", "bind": format!("127.0.0.1:{busy_port}")},
+    ]);
+    let env = start(cfg.clone(), |_| {}).await;
+    let failed = || {
+        let kind = picket_api::session::condition_kind::LISTENER_FAILED;
+        env.edge().conditions.is_set(kind, Some("busy"))
     };
+    assert!(wait_until(T, failed).await);
+    cfg["listeners"].as_array_mut().unwrap().pop();
+    env.set_config(&cfg).await;
+    assert!(wait_until(T, || !failed()).await);
+    env.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bind_failures_hold_listener_failed() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let (busy, busy_port) = busy_port();
     let mut cfg = one_upstream(&up, "udp");
     cfg["listeners"] = json!([
         {"id": "lan-dns", "proto": "dns", "bind": "127.0.0.1:0"},
@@ -6602,6 +6628,24 @@ async fn an_upstream_outage_serves_an_expired_nxdomain_stale_with_ede_19() {
         core_rebuild(&env, &rec, Some((30, cause.as_str()))),
         without_id(&reply)
     );
+    env.shutdown().await;
+}
+
+/// The cache takes the settings of a new config while it runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn new_cache_settings_take_effect() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let mut cfg = one_upstream(&up, "udp");
+    cfg["cache"] = json!({"stale_max_s": 60, "size_mib": 8});
+    let env = start(cfg.clone(), |_| {}).await;
+    let used = || {
+        let s = env.edge().dns.resolver.cache.settings();
+        (s.stale_max_s, s.size_mib)
+    };
+    assert_eq!(used(), (60, 8));
+    cfg["cache"] = json!({"stale_max_s": 5, "size_mib": 9});
+    env.set_config(&cfg).await;
+    assert_eq!(used(), (5, 9));
     env.shutdown().await;
 }
 

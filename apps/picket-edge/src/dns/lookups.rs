@@ -737,6 +737,36 @@ mod tests {
         assert_eq!(m.cache_generation.as_deref(), Some("fedcba9876543210"));
     }
 
+    /// The running client asks with the key that core sent last, and doesn't ask without one.
+    #[tokio::test(start_paused = true)]
+    async fn a_changed_secret_reaches_the_running_client() {
+        use picket_lookup::testkit::ScriptedModule;
+        use picket_lookup::{Answer, Verdict};
+        let used = Arc::new(Mutex::new(vec![]));
+        let u = Arc::clone(&used);
+        let module = ScriptedModule::new("http_json", move |config, _, _| {
+            u.lock().unwrap().push(config["key"].clone());
+            Box::pin(async {
+                Ok(Answer {
+                    verdict: Verdict::Clean,
+                    detail: None,
+                })
+            })
+        });
+        let mut registry = picket_lookup::Registry::empty();
+        registry.insert(module);
+        let (logs, _rx) = LogProducer::new("b".into(), Arc::default());
+        let lk = Lookups::with_registry(Weak::new(), logs, Arc::new(registry), None);
+        let q9 = provider("http_json", serde_json::json!({"key": "${secret:tok}"}));
+        lk.configure(&cfg(serde_json::json!({"q9": q9}), &["q9"]));
+        look_up(&lk, "q9", "a.example").await;
+        for (value, name) in [("first", "b.example"), ("second", "c.example")] {
+            lk.set_secrets(Arc::new(BTreeMap::from([("tok".into(), value.into())])));
+            look_up(&lk, "q9", name).await;
+        }
+        assert_eq!(*used.lock().unwrap(), ["first", "second"]);
+    }
+
     /// Core keeps the first [`MAX_LOOKUP_PROVIDERS`] ids of a heartbeat, so the totals of dropped
     /// providers must not take an active one's place, whatever its id.
     #[tokio::test]

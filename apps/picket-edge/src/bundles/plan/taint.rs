@@ -752,6 +752,76 @@ mod tests {
         assert!(!t.bundles.contains_key("games"));
     }
 
+    /// A change of an upstream, its group or a forward zone taints the profiles that reach it, in the config
+    /// before or in the new one, and no other.
+    #[test]
+    fn a_changed_upstream_taints_the_profiles_that_reach_it() {
+        use picket_api::edge_config::{ForwardZone, Upstream, UpstreamGroup};
+        let uses = |group: &str, zones: &[&str]| Profile {
+            upstream_group: group.into(),
+            forward_zones: zones.iter().map(|z| (*z).to_owned()).collect(),
+            ..Profile::default()
+        };
+        let mut a = cfg(&[("home", uses("g1", &["lan"])), ("kids", uses("g2", &[]))]);
+        for (group, upstream) in [("g1", "u1"), ("g2", "u2"), ("inside", "u3")] {
+            let g = UpstreamGroup {
+                upstreams: vec![upstream.into()],
+                ..UpstreamGroup::default()
+            };
+            a.upstream_groups.insert(group.into(), g);
+            a.upstreams.insert(upstream.into(), Upstream::default());
+        }
+        let lan = ForwardZone {
+            zone: "lan".into(),
+            group: "inside".into(),
+            ..ForwardZone::default()
+        };
+        a.forward_zones.insert("lan".into(), lan);
+        type Edit = fn(&mut EdgeConfig);
+        let edits: [(Edit, &str, &str); 5] = [
+            (
+                |c| c.upstreams.get_mut("u1").unwrap().port += 1,
+                "home",
+                "upstream_groups.g1",
+            ),
+            (
+                |c| c.upstreams.get_mut("u2").unwrap().port += 1,
+                "kids",
+                "upstream_groups.g2",
+            ),
+            (
+                |c| c.upstreams.get_mut("u3").unwrap().port += 1,
+                "home",
+                "upstream_groups.inside",
+            ),
+            (
+                |c| {
+                    c.upstream_groups
+                        .get_mut("g2")
+                        .unwrap()
+                        .upstreams
+                        .push("u1".into())
+                },
+                "kids",
+                "upstream_groups.g2",
+            ),
+            (
+                |c| c.forward_zones.get_mut("lan").unwrap().zone = "home.arpa".into(),
+                "home",
+                "forward_zones.lan",
+            ),
+        ];
+        for (edit, profile, what) in edits {
+            let mut b = a.clone();
+            edit(&mut b);
+            for (old, new) in [(&a, &b), (&b, &a)] {
+                let t = closure(Some(old), new, &BTreeMap::new(), &BTreeSet::new());
+                let tainted = BTreeMap::from([(profile.to_owned(), vec![Taint::Upstream(what.into())])]);
+                assert_eq!(t.profiles, tainted);
+            }
+        }
+    }
+
     /// A tainted profile stages the units of the providers it attaches before_answer, whose
     /// changing scope bundles stage with them; a staged scope bundle stages its unit, which
     /// taints no profile.

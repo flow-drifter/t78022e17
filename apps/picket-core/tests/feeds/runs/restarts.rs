@@ -820,3 +820,29 @@ async fn an_accept_whose_feed_changes_during_its_run_is_tried_again() {
     let pending = c.state.feeds.accept_pending("f");
     assert!(pending.is_some_and(|a| a.run == run && !a.running));
 }
+
+/// A server that asked for a pause isn't asked again before it is over, also when Core starts meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_servers_pause_outlasts_a_restart() {
+    let limited = Arc::new(Mutex::new(false));
+    let l = limited.clone();
+    let srv = TestServer::start(&[HOST], move |_: &Seen| match *l.lock().unwrap() {
+        true => Reply::status(429).header("retry-after", "7200"),
+        false => Reply::ok(names("a", 50)),
+    })
+    .await;
+    let time = at("2026-11-21T10:00:00Z");
+    let c = core_with_time(Some(&srv), None, Some(time.clone())).await;
+    create_feed(&c, daily("f")).await;
+    first_run(&c, "f").await;
+    *limited.lock().unwrap() = true;
+    check_now(&c, "f").await;
+    let pause = |c: &Core| {
+        let def = c.state.feeds.provider_def("f").unwrap();
+        c.state.feeds.provider_paused_until(&def)
+    };
+    let until = pause(&c);
+    assert_eq!(until, Some("2026-11-21T12:00:00Z".parse().unwrap()));
+    let c = restarted(c, &srv, &time).await;
+    assert_eq!(pause(&c), until);
+}
