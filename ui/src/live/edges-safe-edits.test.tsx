@@ -1608,3 +1608,138 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     freshView.unmount();
   });
 });
+
+describe("a pending key that is answered while lists are read slowly (#2900)", () => {
+  /** Two pending keys; `read` holds back later reads of the gateway list, reads of the keys after an answer, and those of UniFi's devices. */
+  function pendingRoutes(read: {
+    edges?: () => Promise<unknown>;
+    pending?: () => Promise<unknown>;
+    devices?: () => Promise<unknown>;
+  }) {
+    const item = (key: string, key_path: string): PendingEdge => ({
+      key,
+      key_path,
+      addr: "198.51.100.21:41234",
+      claimed_name: "Lab gateway",
+      first_seen: T0,
+      last_seen: T1,
+    });
+    let pending = [item(FP_PEND_1_DISPLAY, FP_PEND_1_PATH), item(FP_PEND_2_DISPLAY, FP_PEND_2_PATH)];
+    let edges: Record<string, unknown>[] = [];
+    let answered = false;
+    let listReads = 0;
+    let statusReads = 0;
+    const answer = (path: string) => {
+      answered = true;
+      pending = pending.filter((p) => p.key_path !== path);
+    };
+    const lab = { id: "e-lab", name: "Lab gateway", key: FP_PEND_1_DISPLAY };
+    const addLab = () => {
+      edges = [{ ...lab, status: { edge: "e-lab", online: false, last_seen: null, conditions: [] } }];
+    };
+    const api = mockApi([
+      { method: "GET", path: "/identity", pure: true, body: () => baseIdentity() },
+      { method: "GET", path: "/settings", pure: true, body: () => baseSettings() },
+      ...(read.devices ? [{ method: "GET", path: "/unifi/known-devices", body: read.devices }] : []),
+      {
+        method: "GET",
+        path: "/edges",
+        body: async () => {
+          if (++listReads > 1) await read.edges?.();
+          return { items: edges, next_cursor: null };
+        },
+      },
+      {
+        method: "GET",
+        path: "/edges/pending",
+        body: async () => {
+          if (answered) await read.pending?.();
+          return { items: pending, next_cursor: null };
+        },
+      },
+      {
+        method: "POST",
+        path: `/edges/pending/${FP_PEND_1_PATH}/approve`,
+        body: () => {
+          answer(FP_PEND_1_PATH);
+          addLab();
+          return reply(201, { id: "e-lab", warnings: [] });
+        },
+      },
+      {
+        method: "DELETE",
+        path: `/edges/pending/${FP_PEND_2_PATH}`,
+        body: () => {
+          answer(FP_PEND_2_PATH);
+          return reply(204, null);
+        },
+      },
+      {
+        method: "GET",
+        path: "/edges/e-lab/status",
+        body: () => {
+          // Ends a loop of reads, so that a test sees it instead of hanging.
+          if (++statusReads > 5) return new Promise(() => {});
+          return { edge: "e-lab", name: "Lab gateway", online: false, last_seen: null, hello: null, conditions: [], requests: [], events: [] };
+        },
+      },
+      {
+        method: "GET",
+        path: "/edges/e-lab/resolved",
+        pure: true,
+        body: { stored: lab, effective: lab, inherited: {}, revision: "rev-1" },
+      },
+    ]);
+    return { ...api, lab: addLab };
+  }
+
+  async function press(fingerprint: string, button: string) {
+    const card = (await screen.findByText(fingerprint)).closest(".live-card") as HTMLElement;
+    fireEvent.click(within(card).getByRole("button", { name: button }));
+  }
+
+  it("says that a gateway is approved, and opens it, before the gateway list is read again", async () => {
+    const never = () => new Promise(() => {});
+    // The new gateway isn't taken for another device, which would be looked up there.
+    pendingRoutes({ edges: never, devices: never });
+    renderLive("/new/gateway");
+    await press(FP_PEND_1_DISPLAY, "Approve gateway");
+    expect(await screen.findByText("Gateway approved")).toBeInTheDocument();
+    await waitFor(() => expect(window.location.pathname).toBe("/unifi/e-lab"));
+    const details = await screen.findByRole("complementary", { name: "Details" });
+    expect(await within(details).findByText("Never connected")).toBeInTheDocument();
+    expect(screen.queryByText("Gateway not found")).not.toBeInTheDocument();
+  });
+
+  it("removes the card of a dismissed key with the message, before the keys are read again", async () => {
+    const api = pendingRoutes({ pending: () => new Promise(() => {}) });
+    renderLive("/new/gateway");
+    await press(FP_PEND_2_DISPLAY, "Dismiss");
+    expect(await screen.findByText("Pending key dismissed")).toBeInTheDocument();
+    expect(screen.queryByText(FP_PEND_2_DISPLAY)).not.toBeInTheDocument();
+    expect(screen.getByText(FP_PEND_1_DISPLAY)).toBeInTheDocument();
+    const reads = api.calls.filter((c) => c.method === "GET" && c.path === "/edges/pending");
+    expect(reads.length).toBeGreaterThan(1);
+  });
+
+  it("lets a slow read of the gateway list finish when the open gateway isn't in the old list", async () => {
+    let finish!: () => void;
+    const slow = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const api = pendingRoutes({ edges: () => slow });
+    // As one that was added in another session a moment ago.
+    renderLive("/unifi/e-lab");
+    expect(await screen.findByText("Never connected")).toBeInTheDocument();
+    const reads = (path: string) => api.calls.filter((c) => c.method === "GET" && c.path === path).length;
+    // The status and settings are here. Give a loop of reads the time to show.
+    // flaky-ok: proves that no further read comes; too short can only pass
+    await act(() => new Promise((resolve) => setTimeout(resolve, 100)));
+    // The first, and one more because the gateway wasn't there.
+    expect({ list: reads("/edges"), status: reads("/edges/e-lab/status") }).toEqual({ list: 2, status: 2 });
+    api.lab();
+    finish();
+    // The name can be edited once the list has the gateway.
+    expect(await screen.findByRole("button", { name: /rename/i })).toBeInTheDocument();
+  });
+});

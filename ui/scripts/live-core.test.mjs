@@ -2437,8 +2437,23 @@ async function exercisePendingGatewayKeys(page, adminUrl, edgePort, dismissId, a
 
   const approveCard = page.locator(".live-card", { hasText: approveId.fingerprint });
   await approveCard.getByLabel(`Name for ${approveId.fingerprint}`).fill("Live Approved Gateway");
-  await approveCard.getByRole("button", { name: "Approve gateway" }).click();
-  await page.getByText("Gateway approved").waitFor();
+  let approval = "no approve request was sent (a lost click?)";
+  page.on("request", (r) => {
+    if (r.method() === "POST" && pathnameOf(r.url()).endsWith("/approve")) approval = "Core has not answered the approve request";
+  });
+  const answered = page.waitForResponse(
+    (r) => r.request().method() === "POST" && pathnameOf(r.url()).endsWith("/approve"),
+  );
+  answered.catch(() => {}); // read below, unless the click fails first
+  try {
+    await approveCard.getByRole("button", { name: "Approve gateway" }).click();
+    const answer = await answered;
+    approval = `Core answered the approve request with ${answer.status()}`;
+    await page.getByText("Gateway approved").waitFor();
+  } catch (cause) {
+    const card = await approveCard.innerText({ timeout: 1000 }).catch(() => "gone");
+    throw new Error(`The approval was not shown: ${approval}; page ${page.url()}; card: ${card}`, { cause });
+  }
   await page.getByText("Connect to Core").waitFor();
   const approvedEdgeId = new URL(page.url()).pathname.split("/")[2];
   assert.ok(approvedEdgeId && approvedEdgeId !== "__new__", "Approve should navigate to created gateway ID");
