@@ -11,6 +11,23 @@ Each release follows the previous release in one ordered sequence. `releases` in
 An operator can hold that value while investigating an incident or an offline site. The
 72-hour rollout target has no effect on admission. Changing the floor requires a new build.
 
+A build can also have a [SemVer 2.0.0](https://semver.org/) pre-release version of the `X.Y.Z` that the list
+ends with: `1.0.3-rc.1` for a candidate, or `1.0.2-build.3` for a release built again with a patch or other
+packaging. `scripts/set-release-version.py 1.0.2-build.3` sets it and leaves the list as it is. The list and the
+release tags hold plain versions only.
+
+- `crates/picket-version` decides for every program what a version is. The part after `-` has identifiers of
+  `[0-9A-Za-z-]` with dots between them. Numbers have no leading zeros, the whole has at most 64 bytes, and there
+  is no `+…`: SemVer ignores that when it compares, so an edge would never see the newer build.
+- Builds are ordered as SemVer says: `1.0.2` < `1.0.3-build.4` < `1.0.3-build.10` < `1.0.3`. An edge takes a
+  later one as an update and goes back only on request. Give the number an identifier of its own: SemVer puts
+  `rc10` before `rc9`, and apt after it.
+- The floor is about `X.Y.Z` alone. With a floor of `1.0.2`, `1.0.2-build.3` is supported and `1.0.1-build.9` is
+  not.
+- Two builds of the same `X.Y.Z` are two releases to Core: going from one to the other takes a snapshot and is
+  tried, as below.
+- Debian has `~` for the first `-` (`1.0.2~build.3-1`), so that apt puts such a build before the release too.
+
 From the first production release, each published release from the floor through the
 candidate must have a direct upgrade path. Intervening releases can be skipped. Core
 checks the last confirmed release in `.picket-core-instance` before cleaning the data

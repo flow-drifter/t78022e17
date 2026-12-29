@@ -67,14 +67,19 @@ const INIT_CREATES: &[&str] = &[
 /// The oldest release this build accepts as an upgrade source.
 pub const UPGRADE_FLOOR: &str = env!("PICKET_UPGRADE_FLOOR");
 
+/// Why this build doesn't work with `version`, a release of Core or of an edge.
 pub(crate) fn unsupported_release(version: &str) -> Option<String> {
-    match picket_api::update::compare_versions(version, UPGRADE_FLOOR) {
-        Some(std::cmp::Ordering::Less) => Some(format!(
-            "release {version} is below the upgrade floor {UPGRADE_FLOOR}"
-        )),
-        None => Some(format!("unrecognized release {version:?}")),
-        _ => None,
-    }
+    below_floor(version, UPGRADE_FLOOR)
+}
+
+/// The floor is about `X.Y.Z` alone: `1.0.2-build.3` has what 1.0.2 has, though SemVer puts it below.
+fn below_floor(version: &str, floor: &str) -> Option<String> {
+    use picket_version::release_numbers;
+    let Some(release) = release_numbers(version) else {
+        return Some(format!("unrecognized release {version:?}"));
+    };
+    (Some(release) < release_numbers(floor))
+        .then(|| format!("release {version} is below the upgrade floor {floor}"))
 }
 
 /// The marker's content.
@@ -635,6 +640,30 @@ mod tests {
         InitOptions {
             data_dir: d.to_path_buf(),
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_floor_compares_only_the_release_a_build_belongs_to() {
+        for v in [
+            "1.0.2-build.3",
+            "1.0.2-0",
+            "1.0.2",
+            "1.0.3-rc.1",
+            "1.0.3",
+            "2.0.0-a",
+        ] {
+            assert_eq!(below_floor(v, "1.0.2"), None, "{v}");
+        }
+        for v in ["1.0.1-build.9", "1.0.1", "0.9.9"] {
+            let why = below_floor(v, "1.0.2").unwrap();
+            assert_eq!(why, format!("release {v} is below the upgrade floor 1.0.2"));
+        }
+        for v in ["", "1.0.2-", "1.0.2+build.3", "1.0"] {
+            assert!(
+                below_floor(v, "1.0.2").unwrap().starts_with("unrecognized"),
+                "{v}"
+            );
         }
     }
 

@@ -1278,7 +1278,7 @@ fn init_accepts_and_persists_reachable_addresses() {
 }
 
 fn set_confirmed_release(dir: &Path, version: &str) {
-    let mut marker = instance::require_marker(dir).unwrap();
+    let mut marker = instance::read_marker(dir).unwrap().unwrap();
     marker.confirmed_release = version.into();
     fs::write(dir.join(MARKER), serde_json::to_vec(&marker).unwrap()).unwrap();
 }
@@ -1371,9 +1371,9 @@ fn upgrade_floor_refuses_before_cleanup_or_writes() {
     let dir = d.path();
     let db = fs::read(dir.join("core.db")).unwrap();
     fs::write(dir.join("staging/pending"), b"untouched").unwrap();
-    set_confirmed_release(dir, "0.0.0");
-    let marker = fs::read(dir.join(MARKER)).unwrap();
-    for cmd in ["run", "passwd"] {
+    for (cmd, below) in [("run", "0.0.0"), ("passwd", "0.0.0"), ("run", "0.0.0-build.9")] {
+        set_confirmed_release(dir, below);
+        let marker = fs::read(dir.join(MARKER)).unwrap();
         let out = run_bin(&[cmd, "--data-dir", dir.to_str().unwrap()]);
         assert_eq!(out.status.code(), Some(78), "{}", stderr(&out));
         assert!(stderr(&out).contains("upgrade floor"));
@@ -1407,6 +1407,28 @@ async fn upgrade_confirms_the_release_only_after_startup() {
         instance::require_marker(&prev).unwrap().confirmed_release,
         "999.0.0"
     );
+    stop.cancel();
+}
+
+/// Another build of the same `X.Y.Z` is another release: it takes a snapshot and is tried. The floor, which
+/// SemVer puts above its own pre-releases, doesn't refuse their data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pre_release_of_the_floor_upgrades_as_any_release_does() {
+    use picket_core::recovery;
+
+    let (d, _, _, _) = init_dir();
+    let dir = d.path();
+    let old = format!("{}-0", instance::UPGRADE_FLOOR);
+    set_confirmed_release(dir, &old);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let state = start_on(dir, &stop).await.unwrap();
+    assert!(state.recovery.confirmed());
+    let op = recovery::read_state(dir).unwrap().latest().unwrap().clone();
+    assert_eq!(op.phase, recovery::Phase::Completed);
+    assert_eq!(op.upgrade_to.as_deref(), Some(picket_api::VERSION));
+    let confirmed = |dir: &Path| instance::require_marker(dir).unwrap().confirmed_release;
+    assert_eq!(confirmed(dir), picket_api::VERSION);
+    assert_eq!(confirmed(&recovery::previous_dir(dir, &op.id)), old);
     stop.cancel();
 }
 
