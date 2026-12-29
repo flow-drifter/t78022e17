@@ -412,8 +412,7 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
             "excluded_by": excluded,
             // Include bundles that can't tell: the provider isn't asked.
             "unchecked": cant_tell.iter().map(|b| &**b).collect::<Vec<_>>(),
-            "calls_for_type": s.scope.qtypes.iter().any(|t| t.eq_ignore_ascii_case(&qt))
-                || active.without_verdict_set(&att.provider),
+            "calls_for_type": s.scope.qtypes.iter().any(|t| t.eq_ignore_ascii_case(&qt)),
             "fail_mode": s.fail_mode,
         }));
     }

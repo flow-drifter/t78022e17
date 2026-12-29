@@ -1620,8 +1620,13 @@ fn evaluate(
             });
             if applies {
                 provider_unknown = true;
+                let could = if calls_for_type && qt != 255 {
+                    "could block or fail closed"
+                } else {
+                    "isn't asked for this type, but a Block that the edge has could count"
+                };
                 ev.unknown(format!(
-                    "Provider {} verdict and edge cache state are unknown; it could block or fail closed",
+                    "Provider {} verdict and edge cache state are unknown; it {could}",
                     att.provider
                 ));
             }

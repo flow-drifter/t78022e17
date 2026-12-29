@@ -1307,8 +1307,14 @@ async fn a_shared_verdict_directory_is_repaired_on_disk_before_offline_restart()
     r.shutdown().await;
 }
 
+/// The providers whose verdict set the edge says isn't loaded.
+fn sets_not_loaded(r: &Running) -> Vec<String> {
+    let active = r.edge.active();
+    active.versions.as_ref().unwrap().not_loaded.verdict_sets.clone()
+}
+
 /// A start from disk goes on without a verdict set whose files are gone: the provider is asked
-/// about every name instead, and the set is loaded once core can give the files.
+/// instead, about its own query types, and the set is loaded once core can give the files.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_start_without_core_answers_dns_though_a_verdict_sets_files_are_gone() {
     let up = FakeUpstream::plain(ok_upstream()).await;
@@ -1366,20 +1372,12 @@ async fn a_start_without_core_answers_dns_though_a_verdict_sets_files_are_gone()
         assert!(blocked(&r, "onlist.example").await, "{what}");
         let root = udp_q(addr, &Q::new(".", 2)).await;
         assert_eq!((root.rcode, root.ede()), (0, vec![]), "{what}: the root's NS");
-        // Not a type the provider is asked about while its set is loaded.
         let before = module.calls();
         udp_q(addr, &Q::new("text.example", 16)).await;
+        assert_eq!(module.calls(), before, "{what}: not a type of the provider's");
+        udp_q(addr, &Q::new("another.example", 1)).await;
         assert_eq!(module.calls(), before + 1, "{what}");
-        let missing = || {
-            r.edge
-                .active()
-                .versions
-                .as_ref()
-                .unwrap()
-                .not_loaded
-                .verdict_sets
-                .clone()
-        };
+        let missing = || sets_not_loaded(&r);
         assert_eq!(missing(), ["vp"], "{what}");
         let have = picket_edge::report::have(&r.edge).activation.unwrap();
         let part = have.not_loaded.first().unwrap();
@@ -1401,9 +1399,8 @@ async fn a_start_without_core_answers_dns_though_a_verdict_sets_files_are_gone()
     }
 }
 
-/// While a provider's verdict set isn't loaded, the provider is asked about every type. It can't be
-/// asked about the root or an odd name, nor would its set hold one: `fail_mode: closed` blocks these
-/// only for the provider's own types.
+/// A provider can't be asked about the root or an odd name, nor would its verdict set hold one:
+/// `fail_mode: closed` blocks these only for the provider's own types, also while the set isn't loaded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_closed_provider_without_its_set_blocks_the_root_for_its_own_types_only() {
     let up = FakeUpstream::plain(ok_upstream()).await;
@@ -1426,7 +1423,7 @@ async fn a_closed_provider_without_its_set_blocks_the_root_for_its_own_types_onl
     s.tune(&mut t);
     let r = start(&d, t).await;
     wait_live(&r, &cfg).await;
-    assert!(r.edge.active().without_verdict_set("vp"));
+    assert_eq!(sets_not_loaded(&r), ["vp"]);
     let addr = dns_addr(&r).await;
     for name in [".", "x!y.example"] {
         for (qtype, answered) in [(2, true), (48, true), (1, false)] {
@@ -1441,6 +1438,166 @@ async fn a_closed_provider_without_its_set_blocks_the_root_for_its_own_types_onl
     }
     assert_eq!(module.calls(), 0);
     r.shutdown().await;
+}
+
+/// [`scripted`] with a Block for the names below `bad.example`.
+fn scripted_blocks() -> (
+    Arc<picket_lookup::testkit::ScriptedModule>,
+    Arc<picket_lookup::Registry>,
+) {
+    use picket_lookup::{Answer, Verdict};
+    let module = picket_lookup::testkit::ScriptedModule::new("scripted", |_cfg, name, _n| {
+        let verdict = if name.ends_with(".bad.example") {
+            Verdict::Block {
+                score: None,
+                reason: "bad".into(),
+            }
+        } else {
+            Verdict::Clean
+        };
+        Box::pin(async move {
+            Ok(Answer {
+                verdict,
+                detail: None,
+            })
+        })
+    });
+    let mut reg = picket_lookup::Registry::empty();
+    reg.insert(module.clone());
+    (module, Arc::new(reg))
+}
+
+/// A provider is asked about its own query types only, and about nothing if none is chosen: also without its
+/// verdict set, as on a gateway that has no SSD or whose SSD fails. Other types are answered, whatever the fail
+/// mode, unless a Block for the name is known already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_provider_without_its_verdict_set_is_asked_about_its_own_types_only() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let (head, blobs) = verdict_set(
+        "vp",
+        "0123456789abcdef",
+        &[("listed.example", VerdictKind::Block)],
+    );
+    let own = || json!(["A", "AAAA"]);
+    for (has_ssd, types, fail_mode) in [
+        (false, own(), "open"),
+        (false, own(), "closed"),
+        (false, json!([]), "closed"),
+        (true, own(), "open"),
+        (true, own(), "closed"),
+        (true, json!([]), "open"),
+    ] {
+        let what = format!("SSD: {has_ssd}, types: {types}, {fail_mode}");
+        let chosen = types != json!([]);
+        let core = MockCore::start().await;
+        let d = dirs();
+        let s = ssd(&d);
+        s.set(false);
+        write_edge_json(
+            &d.config,
+            Some(&core),
+            if has_ssd {
+                json!({"ssd_dir": s.root})
+            } else {
+                json!({})
+            },
+        );
+        let mut c = lookup_config(&up, json!({"vp": publish_set(&core, &head, &blobs)}));
+        c["lookup_providers"]["vp"]["scope"]["qtypes"] = types;
+        c["lookup_providers"]["vp"]["fail_mode"] = fail_mode.into();
+        let cfg = core.set_config(&c);
+        let (module, reg) = scripted_blocks();
+        let mut t = tuning(&d, true);
+        t.lookup_registry = Some(reg);
+        t.storage.verdicts_in_data_dir = false;
+        s.tune(&mut t);
+        let r = start(&d, t).await;
+        wait_live(&r, &cfg).await;
+        assert_eq!(sets_not_loaded(&r), ["vp"], "{what}");
+        let addr = dns_addr(&r).await;
+        for (name, qtype, asked, blocked) in [
+            ("a.example", 1, chosen, false),
+            ("text.example", 16, false, false),
+            ("https.example", 65, false, false),
+            // First of another type, then of one that is looked up, then from the cache.
+            ("x.bad.example", 16, false, false),
+            ("x.bad.example", 1, chosen, chosen),
+            ("x.bad.example", 16, false, chosen),
+        ] {
+            let before = module.calls();
+            let m = udp_q(addr, &Q::new(name, qtype)).await;
+            let by_lookup = m
+                .ede()
+                .iter()
+                .any(|(_, why)| why.starts_with("lookup=vp verdict=block"));
+            assert_eq!(by_lookup, blocked, "{what}: {name} {qtype}: {:?}", m.ede());
+            assert_eq!(m.rcode == 0, !blocked, "{what}: {name} {qtype}");
+            assert_eq!(
+                module.calls() - before,
+                u64::from(asked),
+                "{what}: {name} {qtype}"
+            );
+        }
+        r.shutdown().await;
+    }
+}
+
+/// So is one whose verdict set is loaded, but has a page that can't be read. While it can be, a Block in it
+/// counts for every type.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_verdict_set_with_an_unreadable_page_sends_no_other_types_to_the_provider() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    for fail_mode in ["open", "closed"] {
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let (head, blobs) = verdict_set(
+            "vp",
+            "0123456789abcdef",
+            &[
+                ("one.listed.example", VerdictKind::Block),
+                ("two.listed.example", VerdictKind::Block),
+            ],
+        );
+        let mut c = lookup_config(&up, json!({"vp": publish_set(&core, &head, &blobs)}));
+        c["lookup_providers"]["vp"]["fail_mode"] = fail_mode.into();
+        let cfg = core.set_config(&c);
+        let (module, reg) = scripted();
+        let mut t = tuning(&d, true);
+        t.lookup_registry = Some(reg);
+        let r = start(&d, t).await;
+        wait_live(&r, &cfg).await;
+        assert!(wait_until(T, || sets_not_loaded(&r).is_empty()).await, "loaded");
+        let pages = &r.edge.bundles.pages;
+        let unreadable = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let reads = Arc::clone(&unreadable);
+        pages.set_read_hook(Some(Arc::new(move |_, _| {
+            reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Err(rustix::io::Errno::IO.into())
+        })));
+        let addr = dns_addr(&r).await;
+        let m = udp_q(addr, &Q::new("one.listed.example", 16)).await;
+        assert_eq!((m.rcode, m.ede()), (0, vec![]), "{fail_mode}");
+        assert_eq!(
+            unreadable.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "{fail_mode}: the set was asked"
+        );
+        assert_eq!(module.calls(), 0, "{fail_mode}");
+        udp_q(addr, &Q::new("one.listed.example", 1)).await;
+        assert_eq!(module.calls(), 1, "{fail_mode}: its own type");
+        pages.set_read_hook(None);
+        let m = udp_q(addr, &Q::new("two.listed.example", 16)).await;
+        assert!(
+            m.ede()
+                .iter()
+                .any(|(_, why)| why.starts_with("lookup=vp verdict=block")),
+            "{fail_mode}: {:?}",
+            m.ede()
+        );
+        assert_eq!(module.calls(), 1, "{fail_mode}");
+        r.shutdown().await;
+    }
 }
 
 /// The bytes a head's parts hold on the edge, from its hints (#153 §5.1): what the edge counts.
@@ -4705,10 +4862,12 @@ async fn a_follower_round_with_nothing_to_move_writes_nothing() {
             .is_empty(),
         "the set still waits"
     );
-    // Its names are unknown for every type, so the provider is asked for one outside its scope too.
+    // Meanwhile the provider is asked, about its own query types.
     let addr = r.edge.dns.listeners.local_addrs("lan-dns")[0];
     let calls = module.calls();
     udp_q(addr, &Q::new("https.example", 65)).await;
+    assert_eq!(module.calls(), calls);
+    udp_q(addr, &Q::new("address.example", 1)).await;
     assert_eq!(module.calls(), calls + 1);
     assert_eq!(
         std::fs::metadata(&rec).unwrap().ino(),

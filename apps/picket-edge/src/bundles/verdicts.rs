@@ -19,8 +19,8 @@
 //!   ([`PublishedSets`]).
 //! - **Clock** (README §2 Clocks): the client judges a record's expiry by the wall clock, which
 //!   can't be trusted before it is synchronised; until then the verdict set can't tell
-//!   (an error, as for a page that can't be read), so no record is used past its real expiry and the
-//!   provider is asked.
+//!   (an error, as for a page that can't be read), so no record is used past its real expiry. The
+//!   provider is asked, for the query types in its scope.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};

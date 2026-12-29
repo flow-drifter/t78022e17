@@ -568,25 +568,38 @@ async fn cache_only_lookups_never_call() {
     }
 }
 
-/// A cache-only lookup relies on the verdict set. When that can't be read, the provider is asked.
+/// A cache-only lookup makes no call when the verdict set can't be read either, and no fail mode applies. A Block
+/// that is known without a call still decides.
 #[tokio::test]
-async fn a_cache_only_lookup_calls_when_its_set_cant_be_read() {
+async fn a_cache_only_lookup_makes_no_call_when_its_set_cant_be_read() {
     let f = fixture(json!({"verdict": "block"}));
     let set = TestSet::new();
+    let block = StoredVerdict::Block {
+        score: None,
+        reason: "set".into(),
+    };
+    set.put("listed.example", block, t0(), GEN);
     f.client.set_verdict_set(Some(set.clone()));
-    let r = SyncRequest {
-        call: Call::IfUnread,
-        ..req("bad.example", Duration::from_secs(1))
+    let look = async |name: &str| {
+        let r = SyncRequest {
+            call: Call::Never,
+            ..req(name, Duration::from_secs(1))
+        };
+        f.client.lookup_sync(r).await
     };
-    assert_eq!(f.client.lookup_sync(r.clone()).await.result, SyncResult::Miss);
+    assert_eq!(source(&look("listed.example").await), Some(Source::Set));
     set.fail.store(true, AtomicOrdering::SeqCst);
-    let any = SyncRequest {
-        call: Call::Never,
-        ..r.clone()
-    };
-    assert_eq!(f.client.lookup_sync(any).await.result, SyncResult::Miss);
+    for name in ["listed.example", "bad.example"] {
+        let o = look(name).await;
+        assert_eq!(o.result, SyncResult::Miss, "{name}");
+        assert!(!o.blocks(FailMode::Closed), "{name}");
+    }
     assert_eq!(f.module.calls(), 0);
-    assert!(f.client.lookup_sync(r).await.blocks(FailMode::Open));
+    // A lookup that may call does, and its Block then counts for the others.
+    assert!(sync(&f.client, "bad.example").await.blocks(FailMode::Open));
+    let o = look("bad.example").await;
+    assert_eq!(source(&o), Some(Source::Ram));
+    assert!(o.blocks(FailMode::Open));
     assert_eq!(f.module.calls(), 1);
 }
 

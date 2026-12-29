@@ -155,8 +155,8 @@ pub struct SetRecord {
 }
 
 /// The tier between the RAM tier and a call (edge.md §10): on the edge, the provider's verdict
-/// set from core (its RAM overlay, then one page read in a blocking thread). An error means that the
-/// set may hold the name ([`Call::IfUnread`]). The client checks the record's generation and expiry.
+/// set from core (its RAM overlay, then one page read in a blocking thread). After an error the lookup goes
+/// on as if the set didn't hold the name. The client checks the record's generation and expiry.
 #[async_trait::async_trait]
 pub trait VerdictSet: Send + Sync {
     async fn get(&self, name: &str) -> anyhow::Result<Option<SetRecord>>;
@@ -199,10 +199,8 @@ pub struct SyncRequest<'a> {
 pub enum Call {
     /// When neither tier has an answer.
     OnMiss,
-    /// Only when the verdict set can't be read (a query type outside `scope.qtypes`): nothing else
-    /// knows whether the name is in it.
-    IfUnread,
-    /// `ANY`, whose answer carries no records.
+    /// A query type outside `scope.qtypes`, also while the verdict set can't be read. And `ANY`, whose
+    /// answer carries no records.
     Never,
 }
 
@@ -327,9 +325,8 @@ struct SetHook(Arc<dyn VerdictSet>);
 enum SetRead {
     /// A live record of the current generation, from the active set.
     Hit(StoredVerdict, Timestamp),
+    /// None, or the set couldn't be read, or not in time.
     Miss,
-    /// The set couldn't be read, or not in time: only the provider knows whether the name is in it.
-    Unread,
     /// The generation moved on, or another set became active, while the read ran: start again.
     Stale,
 }
@@ -778,9 +775,8 @@ impl LookupClient {
     ) -> Option<(SyncResult, Arc<str>)> {
         let tiers = pin.map_or_else(|| self.inner.spec.load_full(), |p| Arc::clone(&p.spec));
         let m = &self.inner.metrics;
-        let on_miss = req.call == Call::OnMiss;
-        let mut call = on_miss;
-        let decided = |result: SyncResult| Some((cache_only(on_miss, result), tiers.generation.clone()));
+        let call = req.call == Call::OnMiss;
+        let decided = |result: SyncResult| Some((cache_only(call, result), tiers.generation.clone()));
 
         let mut cached_error = None;
         // The RAM tier holds the current generation's entries: a snapshot of an older one reads
@@ -818,7 +814,6 @@ impl LookupClient {
             }
             SetRead::Stale => return None,
             SetRead::Miss => {}
-            SetRead::Unread => call = req.call != Call::Never,
         }
         if let Some(kind) = cached_error {
             // Cached errors stop repeated live calls during error_ttl_s without counting as a
@@ -828,7 +823,7 @@ impl LookupClient {
                 message: "an error cached in the RAM tier".into(),
                 cached: true,
             };
-            return Some((cache_only(call, result), tiers.generation.clone()));
+            return decided(result);
         }
         Metrics::inc(&m.cache_misses);
         if !call {
@@ -1050,7 +1045,7 @@ impl LookupClient {
             return SetRead::Stale;
         }
         let Ok(Ok(rec)) = read else {
-            return SetRead::Unread;
+            return SetRead::Miss;
         };
         let Some(rec) = rec else {
             return SetRead::Miss;
@@ -1232,7 +1227,7 @@ impl LookupClient {
                     return Some((result, tiers.generation.clone()));
                 }
                 SetRead::Stale => return None,
-                SetRead::Miss | SetRead::Unread => {}
+                SetRead::Miss => {}
             }
             Metrics::inc(&m.cache_misses);
         }

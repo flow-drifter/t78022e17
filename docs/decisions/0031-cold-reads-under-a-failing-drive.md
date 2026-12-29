@@ -45,9 +45,15 @@ also where `destination` isn't `enforce`.
   lasts longer without room for the copy, or without core. An allow for the site helps then, because
   allows decide first. Picking out popular sites when a filter is built was left out: more code for a
   few minutes after a hardware failure.
-- *A lookup provider without its verdict set* is asked about every type of query, not only those in its
-  scope: nothing else on the edge knows the names in the set. The root and names with other characters
-  than a provider takes are in no set, so `fail_mode: closed` blocks them only for types in its scope.
+- *A lookup provider without its verdict set* is asked about the query types in its scope and no others,
+  with no types chosen about none. The same goes for a page of the set that can't be read. First it was
+  asked about every type then, because nothing else on the edge knows the names in the set. #2891 changed
+  that: the scope is the administrator's choice of what goes to an outside service, and an edge without an
+  SSD never has the set. So a name that the set would block is answered for the other types, with
+  `fail_mode: closed` too, or such an edge would refuse all of them. A Block that the edge knows without a
+  call, from its cache or a set it can read, counts for every type. The root and names with other
+  characters than a provider takes are in no set, so `fail_mode: closed` blocks them only for types in its
+  scope.
 - *A bundle in a lookup's scope* that can't tell whether it holds a name keeps the name from the
   provider, which could else see one that the scope keeps back. That is every name while the bundle can't
   be loaded or core hasn't built it yet, and those that need a page that can't be read. For `exclude_bundles` the lookup counts as out
@@ -64,7 +70,7 @@ also where `destination` isn't `enforce`.
     Later changes go out too, its other bundles' first builds among them. That includes one by which
     another profile's `fail_mode: closed` lookup includes the bundle: that profile is refused then.
 - *A verdict set before the clock is synchronised* can't tell either, as no record's expiry can be judged:
-  the provider is asked, also for a type outside its scope.
+  the provider is asked, about the query types in its scope only.
 - *In the logs*, a listed name that was refused is `refused_listed` in core's own check, not a missed
   block.
 
@@ -107,7 +113,7 @@ at most 16 threads and, after the first second, no latency. A read that panics g
 back like one that returns. Verdict-set reads have 8 slots of their own and a 250 ms limit, so
 lookups and
 bundles can't starve each other; a verdict-set read that fails or is late is a set miss, and the
-lookup goes on to the provider.
+lookup goes on to the provider if the query type is in its scope.
 
 **The filter is asked before a slot is (#2337).** A cold part keeps its filter in memory. A name it
 clears is decided there, without a thread or a read slot, so a drive that holds every slot leaves
