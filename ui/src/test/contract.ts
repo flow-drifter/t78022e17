@@ -3,6 +3,7 @@
 // it that matter to the UI (ids it refuses, enums its query types take). A mock that answers 2xx
 // to a request core would refuse makes the test fail, so hand-written routes can't hide a body or
 // query core would answer with 422.
+import { isIP } from "node:net";
 import doc from "@/api/openapi.json";
 import { parseCoreDuration } from "@/lib/duration";
 import alertKinds from "./fixtures/alert-kinds.json";
@@ -88,6 +89,14 @@ export function checkSchema(s0: Schema | boolean | undefined, v: unknown, path =
       errs.push(`${path}: is ${vt}, not ${types.join("|")}`);
       return errs;
     }
+  }
+  const bounds = s as { minimum?: number; maximum?: number; minItems?: number; maxItems?: number; pattern?: string; format?: string };
+  if (typeof v === "number" && (v < (bounds.minimum ?? -Infinity) || v > (bounds.maximum ?? Infinity))) errs.push(`${path}: ${v} is out of range`);
+  if (Array.isArray(v) && (v.length < (bounds.minItems ?? 0) || v.length > (bounds.maxItems ?? Infinity))) errs.push(`${path}: holds ${v.length} items`);
+  if (typeof v === "string") {
+    if (bounds.pattern && !new RegExp(bounds.pattern).test(v)) errs.push(`${path}: ${JSON.stringify(v)} doesn't match ${bounds.pattern}`);
+    const versions = { ip: [4, 6], ipv4: [4], ipv6: [6] }[bounds.format ?? ""];
+    if (versions && !versions.includes(isIP(v))) errs.push(`${path}: ${JSON.stringify(v)} isn't an ${bounds.format} address`);
   }
   if (typeOf(v) === "object") {
     const o = v as Record<string, unknown>;
