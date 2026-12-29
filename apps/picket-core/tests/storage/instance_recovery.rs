@@ -2865,6 +2865,48 @@ fn offline_backup(dir: &Path) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("{e:#}"))
 }
 
+/// A backup of another release with a setting that this one can't read is refused: the setting would quietly
+/// become a default. In a backup of this release, it is the instance's own and stays as it is.
+#[test]
+fn a_setting_this_release_cant_read_refuses_another_releases_backup() {
+    let recovered = |unknown: bool, version: &str| {
+        let (d, _, _, _) = common::init_dir();
+        if unknown {
+            rusqlite::Connection::open(d.path().join("core.db"))
+                .unwrap()
+                .execute(
+                    "INSERT INTO settings(key, value_json) VALUES ('of.another_release', '1')",
+                    [],
+                )
+                .unwrap();
+        }
+        let out = tempfile::tempdir().unwrap();
+        let file = out.path().join("b.tar.zst");
+        std::fs::write(&file, offline_backup(d.path()).unwrap()).unwrap();
+        let (m, _) = unpacked(&file, &out.path().join("unpacked"));
+        let backup = repack(&out.path().join("unpacked"), &m, |m| {
+            m.core_version = version.into();
+        });
+        let (target, _, _, _) = common::init_dir();
+        let r = recover_dir(target.path(), &backup);
+        let why = String::from_utf8_lossy(&r.stderr).into_owned();
+        assert!(
+            r.status.success() || why.contains("can't read settings of the backup's: of.another_release"),
+            "{why}"
+        );
+        r.status.success()
+    };
+    let this = picket_api::VERSION;
+    assert_eq!(
+        [
+            recovered(false, "999.0.0"),
+            recovered(true, this),
+            recovered(true, "999.0.0")
+        ],
+        [true, true, false]
+    );
+}
+
 /// #2022: a backup checks each file as a recovery does. One with a damaged or missing file, or with
 /// another valid file in its place, fails and names it. A damaged store is marked, so the next
 /// backup recovers; a damaged blob blocks backups until an intact copy is back.

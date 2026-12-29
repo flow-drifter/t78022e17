@@ -1251,6 +1251,78 @@ async fn bundle_retention_follows_core_clock() {
     }
 }
 
+/// A version of a list that an edge says it runs, or ran before, stays however old it is: the edge still
+/// answers from it and its records name it. One that no edge names goes, and the others once they are out of use.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_an_edge_reports_is_kept() {
+    use common::bundles::{build, manual_feed, put_entity, save};
+    use common::edge::{FakeEdge, eventually, heartbeat, hello, send};
+    use picket_core::compiler::retention::BundleRetention;
+    use picket_core::retention::{RetentionCx, RetentionHook};
+    use picket_core::scheduler::Step;
+
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(Some(serde_json::json!({"web": {"tls": "off"}})), &time).await;
+    c.state.clock.pin(true);
+    common::settled(&c).await;
+    manual_feed(&c, "f", serde_json::json!({})).await;
+    let bundle = serde_json::json!({"id": "b", "name": "b", "feeds": [{"feed": "f"}]});
+    put_entity(&c, "bundles", "b", bundle).await;
+    let mut heads = vec![];
+    for n in 0..4 {
+        save(&c, "f", &format!("||n{n}.example^\n")).await;
+        heads.push(build(&c, "b").await.expect("a head"));
+    }
+    common::settled(&c).await;
+
+    c.state
+        .edges
+        .hub
+        .set_heartbeat_interval(std::time::Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let mut up_ms = 0;
+    let mut report = async |head: &str| {
+        up_ms += 1000;
+        let mut hb = heartbeat("b1", c.state.clock.now(), up_ms, 0);
+        hb["versions"] =
+            serde_json::json!({"config": "c", "bundles": {"b": picket_api::ids::short_id(head)}});
+        send(&mut ws, serde_json::json!({"type": "heartbeat", "data": hb})).await;
+        let stored = || async {
+            let up = c.state.db.read(|conn| {
+                let sql = "SELECT json_extract(heartbeat_json, '$.up_ms') FROM edge_status";
+                Ok::<_, anyhow::Error>(conn.query_row(sql, [], |r| r.get::<_, Option<u64>>(0))?)
+            });
+            up.await.unwrap() == Some(up_ms)
+        };
+        assert!(eventually(stored).await);
+    };
+    // Which of the four versions are left once the window has passed again.
+    let kept = async || {
+        time.advance(c.state.settings().retention.short_term.as_duration() + Duration::from_secs(3600));
+        let hook = BundleRetention::of(&c.state);
+        while hook.step(&RetentionCx::of(&c.state)).await.unwrap() == Step::More {}
+        let sql = "SELECT head_id FROM bundle_versions WHERE bundle_id = 'b'";
+        let left = c.state.db.read(move |conn| {
+            let mut st = conn.prepare(sql)?;
+            let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+            Ok::<_, anyhow::Error>(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        });
+        let left = left.await.unwrap();
+        heads.iter().map(|h| left.contains(h)).collect::<Vec<_>>()
+    };
+
+    report(&heads[0]).await;
+    report(&heads[1]).await;
+    assert_eq!(
+        kept().await,
+        [true, true, false, true],
+        "ran before, runs, unused, live"
+    );
+    report(&heads[3]).await;
+    assert_eq!(kept().await, [false, true, false, true]);
+}
+
 /// #279: log retention follows core's clock. A partition stays until core's clock passes the end
 /// of its hour plus `query_logs`, then goes with its progress, as does the progress of an hour
 /// with no partition; the next hour stays. Ingest's window is on the same clock: a record of the
