@@ -1,12 +1,12 @@
 //! What a download module sends through its check's HTTP client ([`Ctx::http`]) and gets back,
 //! and the helpers modules share for conditional requests.
 //!
-//! The client is the host's (providers.md §2 `Ctx`): HTTPS only, redirects followed by the client
-//! (at most five, each to an `https://` URL), credential headers ([`Req::credential`]) sent only
-//! with the first request, never across a redirect (README §2 Secrets), deadlines on every
-//! exchange, and the provider's proxy applied without the module seeing it. Bodies are decoded
-//! as they stream and bounded by the reader: [`Resp::bytes_limited`] for small API answers,
-//! [`Ctx::stage`] for downloads.
+//! The client is the host's: HTTPS only, redirects followed by the client (at most five, each to
+//! an `https://` URL), credential headers ([`Req::credential`]) sent only with the first request,
+//! never across a redirect, a request's body never sent to another origin (a redirect that would
+//! do so fails the request), deadlines on every exchange, and the provider's proxy applied
+//! without the module seeing it. Bodies are decoded as they stream and bounded by the reader:
+//! [`Resp::bytes_limited`] for small API answers, [`Ctx::stage`] for downloads.
 //!
 //! [`Ctx::http`]: super::Ctx::http
 //! [`Ctx::stage`]: super::Ctx::stage
@@ -365,10 +365,12 @@ pub struct Redirect {
 /// The client's redirect policy (the module docs): `None` when `status` isn't a redirect (`304`
 /// isn't); else the next hop from `location`, joined to `url`, without user info and only to
 /// `https://`. `redirects` counts those followed so far; past `max_redirects` (or any, with
-/// zero) the request fails.
+/// zero) the request fails. So does one that would send `body` (the current request's) to another
+/// origin than `url`'s: another scheme, host or effective port. An empty body doesn't count as one.
 pub fn redirect(
     url: &Url,
     method: &Method,
+    body: Option<&Bytes>,
     status: StatusCode,
     location: Option<&str>,
     redirects: usize,
@@ -408,6 +410,11 @@ pub fn redirect(
     let to_get = status == StatusCode::SEE_OTHER
         || ((status == StatusCode::MOVED_PERMANENTLY || status == StatusCode::FOUND)
             && method == Method::POST);
+    if !to_get && body.is_some_and(|b| !b.is_empty()) && next.origin() != url.origin() {
+        return Err(HttpError::Refused(
+            "a redirect that would send the request's body to another origin".into(),
+        ));
+    }
     Ok(Some(Redirect {
         url: next,
         method: if to_get { Method::GET } else { method.clone() },
@@ -465,6 +472,7 @@ mod tests {
             redirect(
                 &from,
                 &method,
+                None,
                 StatusCode::from_u16(status).unwrap(),
                 Some(to),
                 done,
@@ -491,6 +499,38 @@ mod tests {
             let r = go(method.clone(), status, "/b", 0).unwrap().unwrap();
             let want = if to_get { Method::GET } else { method.clone() };
             assert_eq!((r.method, r.keep_body), (want, !to_get), "{method} {status}");
+        }
+    }
+
+    #[test]
+    fn a_redirect_keeps_a_body_only_on_its_origin() {
+        let from: Url = "https://lists.example/a".parse().unwrap();
+        let go = |method: Method, body: &'static str, status: u16, to: &str| {
+            let status = StatusCode::from_u16(status).unwrap();
+            redirect(&from, &method, Some(&Bytes::from(body)), status, Some(to), 0, 5)
+        };
+        for to in ["/b", "https://LISTS.example:443/b"] {
+            assert!(go(Method::POST, "login", 307, to).is_ok(), "{to}");
+        }
+        for to in [
+            "https://cdn.example/b?key=k-1",
+            "https://lists.example:8443/b?key=k-1",
+        ] {
+            for (method, status) in [
+                (Method::POST, 307),
+                (Method::POST, 308),
+                (Method::PUT, 301),
+                (Method::PUT, 302),
+            ] {
+                let e = go(method.clone(), "login", status, to).unwrap_err();
+                assert_eq!(
+                    e.to_string(),
+                    "a redirect that would send the request's body to another origin",
+                    "{method} {status} {to}"
+                );
+                assert!(go(method, "", status, to).is_ok(), "an empty body holds nothing");
+            }
+            assert!(go(Method::POST, "login", 303, to).is_ok(), "the body is dropped");
         }
     }
 
