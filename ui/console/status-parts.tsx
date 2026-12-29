@@ -1,4 +1,4 @@
-import { useMemo, useState, type ReactNode } from "react";
+import { createContext, useContext, useMemo, useState, type ReactNode } from "react";
 import { ChevronDown, type LucideIcon } from "lucide-react";
 import type { Chart, ChartLine } from "../src/api/types";
 import { formatBytes, formatSeconds } from "../src/lib/format";
@@ -24,11 +24,33 @@ export const QUEUE_LANE_KEYS = [
   { id: "Heavy lane", colour: "violet", bar: "violet" },
 ] as const;
 
+const OpenedRows = createContext<Set<string> | null>(null);
+
+/** Keeps the rows a person opened open when data replaces a row's placeholder, which is another element. */
+export function StateRows({ children }: Readonly<{ children: ReactNode }>) {
+  const [opened] = useState(() => new Set<string>());
+  return <OpenedRows value={opened}>{children}</OpenedRows>;
+}
+
 /** One part of an object's status in its panel: its state in a line, its facts on request. Open where something is wrong. */
 export function StateRow({ title, state, open, children }: Readonly<{ title: string; state: ReactNode; open: boolean; children: ReactNode }>) {
+  const opened = useContext(OpenedRows);
   return (
-    <details className="state-row" open={open}>
-      <summary>
+    <details
+      className="state-row"
+      open={open}
+      ref={(row) => {
+        // Not through `open`, which must still change when something goes wrong later.
+        if (row && opened?.has(title)) row.open = true;
+      }}
+    >
+      <summary
+        onClick={(e) => {
+          // The click comes before the row opens or closes.
+          if (e.currentTarget.closest("details")?.open) opened?.delete(title);
+          else opened?.add(title);
+        }}
+      >
         <span>{title}</span>
         {state}
       </summary>
