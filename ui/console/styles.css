@@ -5761,10 +5761,12 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
 }
 /* On a phone the columns that tell similar names apart are hidden, and nothing shows a title. */
 @media (max-width: 599px) {
-  .grid a.row-link {
+  .grid a.row-link,
+  .grid td.related-name {
     padding-block: 6px;
   }
-  .grid a.row-link > span {
+  .grid a.row-link > span,
+  .grid td.related-name {
     white-space: normal;
     overflow-wrap: anywhere;
   }
