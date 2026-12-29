@@ -11,8 +11,7 @@
 //!   ignored) and each build's SHA-256 is computed then; callers meanwhile wait without holding a
 //!   runtime worker. A build that can't be read is logged as a warning and left out, and the
 //!   others are still served; only an unreadable directory lists none. Released files never
-//!   change while core runs. Newest version first per browser, versions compared part by part,
-//!   numbers as numbers (`0.10` after `0.9`).
+//!   change while core runs. Newest version first per browser.
 //! - `GET /browser-extension/<file>` on the downloads port streams a listed build (never read
 //!   whole into memory), without a session (devices and browsers fetch it without credentials);
 //!   any other name is `404`, so no path outside the listing is ever read.
@@ -110,45 +109,6 @@ impl Builds {
     }
 }
 
-/// Compares two versions as SemVer orders them: the dotted parts, numbers as numbers (`0.10`
-/// after `0.9`); then a pre-release (`-rc1`) before the release; build metadata (`+…`) ignored
-/// except as a last tie-break.
-pub fn version_cmp(a: &str, b: &str) -> Ordering {
-    fn split(v: &str) -> (&str, Option<&str>) {
-        let v = v.split('+').next().unwrap_or(v);
-        match v.split_once('-') {
-            Some((m, p)) => (m, Some(p)),
-            None => (v, None),
-        }
-    }
-    fn parts(a: &str, b: &str) -> Ordering {
-        let pa: Vec<&str> = a.split(['.', '_']).collect();
-        let pb: Vec<&str> = b.split(['.', '_']).collect();
-        for (x, y) in pa.iter().zip(&pb) {
-            let o = match (x.parse::<u64>(), y.parse::<u64>()) {
-                (Ok(m), Ok(n)) => m.cmp(&n),
-                // SemVer §11: numeric identifiers sort before alphanumeric ones.
-                (Ok(_), Err(_)) => Ordering::Less,
-                (Err(_), Ok(_)) => Ordering::Greater,
-                (Err(_), Err(_)) => x.cmp(y),
-            };
-            if o != Ordering::Equal {
-                return o;
-            }
-        }
-        pa.len().cmp(&pb.len())
-    }
-    let ((ma, pa), (mb, pb)) = (split(a), split(b));
-    parts(ma, mb)
-        .then_with(|| match (pa, pb) {
-            (None, None) => Ordering::Equal,
-            (None, Some(_)) => Ordering::Greater,
-            (Some(_), None) => Ordering::Less,
-            (Some(x), Some(y)) => parts(x, y),
-        })
-        .then_with(|| a.cmp(b))
-}
-
 /// `(browser, version)` of a build file name.
 pub fn parse_name(name: &str) -> Option<(&'static str, String)> {
     let rest = name.strip_prefix(PREFIX)?;
@@ -156,12 +116,7 @@ pub fn parse_name(name: &str) -> Option<(&'static str, String)> {
         Some(v) => (v, "brave"),
         None => (rest.strip_suffix("-firefox.xpi")?, "firefox"),
     };
-    let ok = !version.is_empty()
-        && version.len() <= 64
-        && version
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'));
-    ok.then(|| (browser, version.to_string()))
+    picket_version::is_release_version(version).then(|| (browser, version.to_string()))
 }
 
 /// Reads the builds in `dir`, newest version first per browser. Only a failure to open `dir`
@@ -221,7 +176,7 @@ fn builds(paths: impl IntoIterator<Item = PathBuf>) -> Vec<BrowserExtensionBuild
     out.sort_by(|a, b| {
         a.browser
             .cmp(&b.browser)
-            .then(version_cmp(&b.version, &a.version))
+            .then(picket_version::compare_versions(&b.version, &a.version).unwrap_or(Ordering::Equal))
     });
     out
 }
@@ -323,9 +278,9 @@ mod tests {
     }
 
     #[test]
-    fn versions_sort_as_numbers() {
+    fn the_newest_version_comes_first() {
         let d = tempfile::tempdir().unwrap();
-        for v in ["0.9.0", "0.10.0", "0.2.1"] {
+        for v in ["0.9.0", "0.10.0-rc.2", "0.10.0", "0.10.0-rc.10", "0.2.1"] {
             std::fs::write(
                 d.path().join(format!("picket-browser-extension-{v}-brave.zip")),
                 v.as_bytes(),
@@ -334,10 +289,7 @@ mod tests {
         }
         let l = scan(d.path()).unwrap();
         let v: Vec<&str> = l.iter().map(|b| b.version.as_str()).collect();
-        assert_eq!(v, ["0.10.0", "0.9.0", "0.2.1"], "newest first, 0.10 after 0.9");
-        assert_eq!(version_cmp("1.0.0", "1.0.0-rc.2"), Ordering::Greater);
-        assert_eq!(version_cmp("1.0.0-rc.10", "1.0.0-rc.2"), Ordering::Greater);
-        assert_eq!(version_cmp("1.0.0", "1.0"), Ordering::Greater);
+        assert_eq!(v, ["0.10.0", "0.10.0-rc.10", "0.10.0-rc.2", "0.9.0", "0.2.1"]);
     }
 
     #[test]
