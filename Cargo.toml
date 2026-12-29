@@ -185,8 +185,8 @@ object = { version = "=0.41.1", default-features = false, features = ["read", "s
 # also puts the unused optional Chrono dependency in Cargo.lock.
 croner = { version = "5.0", default-features = false, features = ["jiff"] }
 # SQS uses Picket's HTTP transport and secret provider.
-# Used directly only by the fake queue to verify signatures on received HTTP requests.
-aws-sigv4 = { version = "1.6", default-features = false, features = ["sign-http"] }
+# Used directly only by picket-download's fake queue, to verify signatures on received HTTP requests.
+aws-sigv4 = { version = "1.6", default-features = false, features = ["sign-http", "http1"] }
 aws-sdk-sqs = { version = "1.123", default-features = false, features = ["rt-tokio"] }
 aws-smithy-runtime-api = { version = "1", features = ["client", "http-1x"] }
 aws-smithy-types = "1"

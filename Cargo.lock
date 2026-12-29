@@ -2084,7 +2084,6 @@ dependencies = [
  "aws-credential-types",
  "aws-lc-rs",
  "aws-sdk-sqs",
- "aws-sigv4",
  "aws-smithy-runtime-api",
  "aws-smithy-types",
  "axum",
@@ -2162,6 +2161,8 @@ version = "1.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
+ "aws-credential-types",
+ "aws-sigv4",
  "base64 0.23.1",
  "bytes",
  "futures-util",
@@ -2169,6 +2170,7 @@ dependencies = [
  "http",
  "hyper",
  "hyper-util",
+ "jiff",
  "picket-api",
  "picket-provider-sdk",
  "picket-proxy",
@@ -2181,6 +2183,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "url",
 ]
@@ -2454,8 +2457,6 @@ version = "1.0.2"
 dependencies = [
  "anyhow",
  "async-trait",
- "aws-credential-types",
- "aws-sigv4",
  "bytes",
  "clap",
  "futures-util",

@@ -2,7 +2,7 @@
 //! queue (`sqs.us-east-1.amazonaws.com`) with SigV4 signature verification, plus interval-based
 //! `collect --every` regression coverage.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -13,265 +13,81 @@ use std::time::Duration;
 use clap::Parser;
 use jiff::Timestamp;
 use picket_core::clock::ManualTime;
-use picket_download::testkit::{SqsPayloadTestModule, SqsPayloadTestState};
+use picket_download::testkit::{
+    SQS_ERROR_TEXT, SQS_HOST, SqsPayloadTestModule, SqsPayloadTestState, SqsTestQueue,
+};
 use picket_provider_run::{Cli, Runner};
 use picket_provider_sdk::download::SqsAttribute;
 use picket_provider_sdk::testkit::{Reply, ReplyBody, Seen, TestServer};
 use serde_json::{Value, json};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use super::{Body, exported, modules, proxy, run, s, write_json};
 
-const SQS_HOST: &str = "sqs.us-east-1.amazonaws.com";
 const LISTS_HOST: &str = "lists.example";
 const AUTH_HOST: &str = "auth.example";
 const TEST_QUEUE_URL: &str = "https://sqs.us-east-1.amazonaws.com/123456789012/provider-run-test";
 const TEST_KEY_ID: &str = "AKIAIOSFODNN7EXAMPLE";
 const TEST_SECRET_KEY: &str = "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY";
 
-/// A dedicated local test queue implementing the AWS SQS JSON protocol (`ReceiveMessage` and
-/// `DeleteMessageBatch`) with SigV4 verification.
+/// The queue ([`SqsTestQueue`]), with what SQLite held when a delete arrived.
 struct TestQueue {
-    waiting: VecDeque<(String, String, String)>,
-    sys_attrs: HashMap<String, Value>,
-    msg_attrs: HashMap<String, Value>,
-    deleted: Vec<String>,
-    fail_delete_once: HashSet<String>,
-    stale_delete_once: HashSet<String>,
-    reject_deletes: bool,
-    redeliver: bool,
-    inflight: Vec<(String, String, String)>,
-    receive_fails: bool,
-    receives: watch::Sender<usize>,
+    sqs: SqsTestQueue,
     /// Whether SQLite had a nudge for the messages when each delete arrived.
     nudged_at_delete: Vec<bool>,
     /// The last nudge's number at the last delete.
     nudge_seq: i64,
-    bad_auth: Vec<String>,
     db: Option<PathBuf>,
-    next_seq: u32,
-    hold_delete: Option<(oneshot::Sender<()>, CancellationToken)>,
 }
 
-impl Default for TestQueue {
-    fn default() -> Self {
-        Self {
-            waiting: VecDeque::new(),
-            sys_attrs: HashMap::new(),
-            msg_attrs: HashMap::new(),
-            deleted: Vec::new(),
-            fail_delete_once: HashSet::new(),
-            stale_delete_once: HashSet::new(),
-            reject_deletes: false,
-            redeliver: false,
-            inflight: Vec::new(),
-            receive_fails: false,
-            receives: watch::channel(0).0,
-            nudged_at_delete: Vec::new(),
-            nudge_seq: 0,
-            bad_auth: Vec::new(),
-            db: None,
-            next_seq: 0,
-            hold_delete: None,
-        }
+impl std::ops::Deref for TestQueue {
+    type Target = SqsTestQueue;
+
+    fn deref(&self) -> &SqsTestQueue {
+        &self.sqs
+    }
+}
+
+impl std::ops::DerefMut for TestQueue {
+    fn deref_mut(&mut self) -> &mut SqsTestQueue {
+        &mut self.sqs
     }
 }
 
 impl TestQueue {
-    fn push(&mut self, id: &str, body: &str) -> String {
-        self.next_seq += 1;
-        let receipt = format!("rh-{id}-{}", self.next_seq);
-        self.waiting
-            .push_back((id.to_owned(), receipt.clone(), body.to_owned()));
-        receipt
-    }
-}
-
-fn verify_signature(seen: &Seen) -> anyhow::Result<()> {
-    use anyhow::{Context, ensure};
-    use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
-    use aws_sigv4::sign::v4;
-
-    let auth = seen.header("authorization").context("missing Authorization")?;
-    let signed = auth
-        .split(", ")
-        .find_map(|field| field.strip_prefix("SignedHeaders="))
-        .context("missing SignedHeaders")?;
-    let names: HashSet<_> = signed.split(';').collect();
-    ensure!(
-        ["host", "x-amz-date", "x-amz-target", "content-type"]
-            .iter()
-            .all(|h| names.contains(h)),
-        "missing signed SQS header"
-    );
-    let date = jiff::civil::DateTime::strptime(
-        "%Y%m%dT%H%M%SZ",
-        seen.header("x-amz-date").context("missing x-amz-date")?,
-    )?;
-    let identity =
-        aws_credential_types::Credentials::new(TEST_KEY_ID, TEST_SECRET_KEY, None, None, "test").into();
-    let params = v4::SigningParams::builder()
-        .identity(&identity)
-        .region("us-east-1")
-        .name("sqs")
-        .time(jiff::tz::Offset::UTC.to_timestamp(date)?.try_into()?)
-        .settings(SigningSettings::default())
-        .build()?
-        .into();
-    let mut uri = format!(
-        "https://{}{}",
-        seen.header("host").unwrap_or(&seen.host),
-        seen.path
-    );
-    if let Some(query) = &seen.query {
-        uri.push('?');
-        uri.push_str(query);
-    }
-    let headers = seen
-        .headers
-        .iter()
-        .filter(|(k, _)| names.contains(k.as_str()))
-        .map(|(k, v)| (k.as_str(), v.as_str()));
-    let request = SignableRequest::new(
-        &seen.method,
-        uri.as_str(),
-        headers,
-        SignableBody::Bytes(&seen.body),
-    )?;
-    let (instructions, _) = sign(request, &params)?.into_parts();
-    ensure!(
-        instructions
-            .headers()
-            .any(|(name, value)| name == "authorization" && value == auth),
-        "SigV4 signature mismatch"
-    );
-    Ok(())
-}
-
-fn handle_sqs_receive(q: &mut TestQueue) -> Reply {
-    q.receives.send_modify(|n| *n += 1);
-    if q.receive_fails {
-        let mut r = Reply::ok(
-            r#"{"__type": "com.amazonaws.sqs#AccessDenied", "message": "PRIVATE-SQS-DETAIL-123456789012"}"#,
-        )
-        .header("content-type", "application/x-amz-json-1.0");
-        r.status = 400;
-        return r;
-    }
-    if q.redeliver {
-        let back = std::mem::take(&mut q.inflight);
-        for (id, _, msg_body) in back.into_iter().rev() {
-            q.next_seq += 1;
-            let rh = format!("rh-{id}-{}", q.next_seq);
-            q.waiting.push_front((id, rh, msg_body));
+    fn new() -> Self {
+        let mut sqs = SqsTestQueue::new(TEST_QUEUE_URL, TEST_KEY_ID, TEST_SECRET_KEY);
+        sqs.empty_wait = Duration::from_millis(40);
+        Self {
+            sqs,
+            nudged_at_delete: Vec::new(),
+            nudge_seq: 0,
+            db: None,
         }
     }
-    let n = q.waiting.len().min(10);
-    let batch: Vec<_> = q.waiting.drain(..n).collect();
-    if q.redeliver {
-        q.inflight.extend(batch.iter().cloned());
-    }
-    let msgs: Vec<Value> = batch
-        .into_iter()
-        .map(|(id, rh, msg_body)| {
-            let mut m = json!({"MessageId": id, "ReceiptHandle": rh, "MD5OfBody": "x", "Body": msg_body});
-            if let Some(a) = q.sys_attrs.get(&id) {
-                m["Attributes"] = a.clone();
-            }
-            if let Some(a) = q.msg_attrs.get(&id) {
-                m["MessageAttributes"] = a.clone();
-            }
-            m
-        })
-        .collect();
-    let text = json!({"Messages": msgs}).to_string();
-    if msgs.is_empty() {
-        return Reply {
-            status: 200,
-            headers: vec![("content-type".into(), "application/x-amz-json-1.0".into())],
-            body: ReplyBody::Slow {
-                chunk: bytes::Bytes::from(text),
-                count: 1,
-                delay: Duration::from_millis(40),
-            },
-        };
-    }
-    Reply::ok(text).header("content-type", "application/x-amz-json-1.0")
-}
 
-fn handle_sqs_delete(q: &mut TestQueue, body: &Value) -> Reply {
-    // A check can have used the nudge up by now: its number tells that there was one.
-    let (pending, seq) = q.db.as_ref().map_or((false, 0), |db| {
-        let c = rusqlite::Connection::open(db).unwrap();
-        c.query_row(
-            "SELECT nudged_at IS NOT NULL, nudge_seq FROM provider WHERE id = 1",
-            [],
-            |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?)),
-        )
-        .unwrap_or_default()
-    });
-    q.nudged_at_delete.push(pending || seq > q.nudge_seq);
-    q.nudge_seq = seq;
-    let mut reply = if q.reject_deletes {
-        let mut r = Reply::ok(r#"{"__type":"ServiceUnavailable","message":"PRIVATE-DELETE-DETAIL"}"#)
-            .header("content-type", "application/x-amz-json-1.0");
-        r.status = 503;
-        r
-    } else {
-        delete_batch_reply(q, body)
-    };
-    if let Some((reached, release)) = q.hold_delete.take()
-        && let ReplyBody::Bytes(chunk) = reply.body
-    {
-        let _ = reached.send(());
-        reply.body = ReplyBody::Gated { chunk, release };
-    }
-    reply
-}
-
-fn delete_batch_reply(q: &mut TestQueue, body: &Value) -> Reply {
-    let mut ok = Vec::new();
-    let mut failed = Vec::new();
-    let entries = body["Entries"].as_array().cloned().unwrap_or_default();
-    assert!(entries.len() <= 10);
-    for entry in entries {
-        let rh = entry["ReceiptHandle"].as_str().unwrap().to_owned();
-        let id = entry["Id"].as_str().unwrap().to_owned();
-        if q.stale_delete_once.remove(&rh) {
-            failed.push(json!({
-                "Id": id,
-                "SenderFault": true,
-                "Code": "ReceiptHandleIsInvalid",
-                "Message": "stale"
-            }));
-        } else if q.fail_delete_once.remove(&rh) {
-            failed.push(json!({
-                "Id": id,
-                "SenderFault": false,
-                "Code": "InternalError",
-                "Message": "transient"
-            }));
-        } else {
-            q.inflight.retain(|(_, r, _)| *r != rh);
-            q.deleted.push(rh);
-            ok.push(json!({"Id": id}));
+    fn handle(&mut self, seen: &Seen) -> Reply {
+        if seen.header("x-amz-target") == Some("AmazonSQS.DeleteMessageBatch") {
+            self.note_nudge();
         }
+        self.sqs.handle(seen)
     }
-    Reply::ok(json!({"Successful": ok, "Failed": failed}).to_string())
-        .header("content-type", "application/x-amz-json-1.0")
-}
 
-fn handle_sqs(q: &mut TestQueue, seen: &Seen) -> Reply {
-    if let Err(e) = verify_signature(seen) {
-        q.bad_auth.push(e.to_string());
-    }
-    let body: Value = serde_json::from_slice(&seen.body).unwrap_or(Value::Null);
-    assert_eq!(body["QueueUrl"], TEST_QUEUE_URL);
-    match seen.header("x-amz-target") {
-        Some("AmazonSQS.ReceiveMessage") => handle_sqs_receive(q),
-        Some("AmazonSQS.DeleteMessageBatch") => handle_sqs_delete(q, &body),
-        other => panic!("unexpected SQS target {other:?}"),
+    /// A delete arrived, and is not applied yet.
+    fn note_nudge(&mut self) {
+        // A check can have used the nudge up by now: its number tells that there was one.
+        let (pending, seq) = self.db.as_ref().map_or((false, 0), |db| {
+            let c = rusqlite::Connection::open(db).unwrap();
+            c.query_row(
+                "SELECT nudged_at IS NOT NULL, nudge_seq FROM provider WHERE id = 1",
+                [],
+                |r| Ok((r.get::<_, bool>(0)?, r.get::<_, i64>(1)?)),
+            )
+            .unwrap_or_default()
+        });
+        self.nudged_at_delete.push(pending || seq > self.nudge_seq);
+        self.nudge_seq = seq;
     }
 }
 
@@ -279,12 +95,11 @@ async fn start_servers(
     body: Body,
     auth_hits: Option<Arc<Mutex<u32>>>,
 ) -> (TestServer, Arc<Mutex<TestQueue>>) {
-    let q = Arc::new(Mutex::new(TestQueue::default()));
+    let q = Arc::new(Mutex::new(TestQueue::new()));
     let q2 = Arc::clone(&q);
     let srv = TestServer::start(&[SQS_HOST, LISTS_HOST, AUTH_HOST], move |seen: &Seen| {
         if seen.host == SQS_HOST {
-            let mut guard = q2.lock().unwrap();
-            return handle_sqs(&mut guard, seen);
+            return q2.lock().unwrap().handle(seen);
         }
         if seen.host == AUTH_HOST {
             if let Some(hits) = &auth_hits {
@@ -485,8 +300,8 @@ async fn sqs_matching_unmatched_min_interval_sns_and_dedup() {
     *body.lock().unwrap() = ("a.example\nb.example\n".into(), "\"2\"".into());
     {
         let mut g = q.lock().unwrap();
-        g.push("m-other", r#"{"list": "other", "note": "SECRET-UNMATCHED-BODY"}"#);
-        g.push("m-bad", "not-json SECRET-UNREADABLE-BODY");
+        g.push_body("m-other", r#"{"list": "other", "note": "SECRET-UNMATCHED-BODY"}"#);
+        g.push_body("m-bad", "not-json SECRET-UNREADABLE-BODY");
     }
     wait_until("unmatched messages deleted", || {
         q.lock().unwrap().deleted.len() == 2
@@ -502,7 +317,7 @@ async fn sqs_matching_unmatched_min_interval_sns_and_dedup() {
     // holds the download back until 2 minutes have elapsed.
     q.lock()
         .unwrap()
-        .push("m-match", r#"{"list": "domains", "token": "SECRET-MATCH-BODY"}"#);
+        .push_body("m-match", r#"{"list": "domains", "token": "SECRET-MATCH-BODY"}"#);
     wait_until("matching message deleted", || {
         q.lock().unwrap().deleted.len() == 3
     })
@@ -528,7 +343,7 @@ async fn sqs_matching_unmatched_min_interval_sns_and_dedup() {
 
     // Redelivered message ID: deleted without triggering another check.
     let receives = *q.lock().unwrap().receives.borrow();
-    q.lock().unwrap().push("m-match", r#"{"list": "domains"}"#);
+    q.lock().unwrap().push_body("m-match", r#"{"list": "domains"}"#);
     wait_until("redelivery deleted", || q.lock().unwrap().deleted.len() == 4).await;
     wait_receives(&q, receives + 2).await;
     time.advance(Duration::from_secs(5 * 60));
@@ -537,7 +352,7 @@ async fn sqs_matching_unmatched_min_interval_sns_and_dedup() {
 
     // SNS notification wrapper: since > min_interval already passed, triggers immediately.
     *body.lock().unwrap() = ("a.example\nb.example\nc.example\n".into(), "\"3\"".into());
-    q.lock().unwrap().push(
+    q.lock().unwrap().push_body(
         "m-sns",
         &json!({"Type": "Notification", "Message": r#"{"list":"domains"}"#}).to_string(),
     );
@@ -611,7 +426,7 @@ async fn sqs_restart_preserves_pending_trigger_and_deduplicates_redelivery() {
     wait_until("initial check", || run_count(&db) == 1).await;
 
     *body.lock().unwrap() = ("v1.example\nv2.example\n".into(), "\"2\"".into());
-    q.lock().unwrap().push("m-after-del", r#"{"ok": true}"#);
+    q.lock().unwrap().push_body("m-after-del", r#"{"ok": true}"#);
     wait_until("m-after-del deleted", || q.lock().unwrap().deleted.len() == 1).await;
     assert_eq!(q.lock().unwrap().nudged_at_delete, [true]);
     assert!(has_nudge(&db));
@@ -644,7 +459,7 @@ async fn sqs_restart_preserves_pending_trigger_and_deduplicates_redelivery() {
         g.reject_deletes = true;
         g.redeliver = true;
         g.hold_delete = Some((reached_tx, release_delete.clone()));
-        g.push("m-before-del", r#"{"ok": true}"#);
+        g.push_body("m-before-del", r#"{"ok": true}"#);
     }
     tokio::time::timeout(Duration::from_secs(15), reached_rx)
         .await
@@ -868,7 +683,7 @@ async fn sqs_idle_queue_runs_backstop_and_maintenance_and_recovers_from_receive_
     {
         let mut g = q.lock().unwrap();
         g.receive_fails = false;
-        g.push("m-rec", r#"{"recovered": true}"#);
+        g.push_body("m-rec", r#"{"recovered": true}"#);
     }
     advance_until(&time, Duration::from_secs(5 * 60), "recovered SQS check", || {
         // On a slow machine the backstop's check can come before the recovery.
@@ -879,7 +694,7 @@ async fn sqs_idle_queue_runs_backstop_and_maintenance_and_recovers_from_receive_
     let out = proc.stop().await;
     assert!(out.contains("maintenance upkeep: ok"), "{out}");
     assert!(
-        !out.contains("PRIVATE-SQS-DETAIL-123456789012"),
+        !out.contains(SQS_ERROR_TEXT),
         "SQS error message leaked free-text response body: {out}"
     );
 }
@@ -911,7 +726,7 @@ async fn sqs_storage_failure_skips_delete_and_delete_failures_retry() {
              BEGIN SELECT RAISE(FAIL, 'simulated sqlite write failure'); END;",
         )
         .unwrap();
-    q.lock().unwrap().push("m-db-fail", r#"{"ok": true}"#);
+    q.lock().unwrap().push_body("m-db-fail", r#"{"ok": true}"#);
     advance_until(&time, Duration::from_secs(5), "SQLite failure diagnostic", || {
         proc.out.text().contains("sqs: cannot record pending trigger")
     })
@@ -947,10 +762,10 @@ async fn sqs_storage_failure_skips_delete_and_delete_failures_retry() {
     // both recover via Core's `Pending` retry logic.
     {
         let mut g = q.lock().unwrap();
-        let rh1 = g.push("m-retry", r#"{"ok": true}"#);
-        g.fail_delete_once.insert(rh1);
-        let rh2 = g.push("m-stale", r#"{"ok": true}"#);
-        g.stale_delete_once.insert(rh2);
+        let rh1 = g.push_body("m-retry", r#"{"ok": true}"#);
+        g.fail_delete.insert(rh1);
+        let rh2 = g.push_body("m-stale", r#"{"ok": true}"#);
+        g.stale_once.insert(rh2);
     }
     advance_until(
         &time,
@@ -1130,7 +945,7 @@ async fn sqs_validation_proxy_and_interval_collect() {
     );
     wait_until("initial check with sqs proxy", || run_count(&proxy_db) == 1).await;
     *body.lock().unwrap() = ("p1.example\np2.example\n".into(), "\"2\"".into());
-    q.lock().unwrap().push("m-proxy", r#"{"ok": true}"#);
+    q.lock().unwrap().push_body("m-proxy", r#"{"ok": true}"#);
     wait_until("proxy message deleted", || {
         q.lock()
             .unwrap()
@@ -1197,7 +1012,7 @@ async fn sqs_validation_proxy_and_interval_collect() {
 async fn sqs_mid_check_nudge_cooldown_mid_check_shutdown_and_location_move() {
     type Gate = (oneshot::Sender<()>, CancellationToken);
     type ReceiveGate = (oneshot::Sender<()>, CancellationToken, String);
-    let q = Arc::new(Mutex::new(TestQueue::default()));
+    let q = Arc::new(Mutex::new(TestQueue::new()));
     let body: Body = Arc::new(Mutex::new(("m1.example\n".into(), "\"1\"".into())));
     let list_gate: Arc<Mutex<Option<Gate>>> = Arc::new(Mutex::new(None));
     let receive_gate: Arc<Mutex<Option<ReceiveGate>>> = Arc::new(Mutex::new(None));
@@ -1231,8 +1046,7 @@ async fn sqs_mid_check_nudge_cooldown_mid_check_shutdown_and_location_move() {
                     body: ReplyBody::Gated { chunk, release },
                 };
             }
-            let mut guard = q2.lock().unwrap();
-            return handle_sqs(&mut guard, seen);
+            return q2.lock().unwrap().handle(seen);
         }
         if let Some(secs) = rl2.lock().unwrap().take() {
             return Reply::status(429).header("retry-after", &secs.to_string());
@@ -1320,7 +1134,7 @@ async fn sqs_mid_check_nudge_cooldown_mid_check_shutdown_and_location_move() {
 
     // 2. HTTP 429 Retry-After (5m > 2m min_interval) holds back a pending SQS nudge.
     *rate_limit_secs.lock().unwrap() = Some(300);
-    q.lock().unwrap().push("m-rl", r#"{"rl": true}"#);
+    q.lock().unwrap().push_body("m-rl", r#"{"rl": true}"#);
     wait_until("m-rl deleted", || {
         q.lock()
             .unwrap()
@@ -1336,7 +1150,7 @@ async fn sqs_mid_check_nudge_cooldown_mid_check_shutdown_and_location_move() {
         "m1.example\nm2.example\nm3.example\nm4.example\n".into(),
         "\"4\"".into(),
     );
-    q.lock().unwrap().push("m-after-rl", r#"{"after_rl": true}"#);
+    q.lock().unwrap().push_body("m-after-rl", r#"{"after_rl": true}"#);
     wait_until("m-after-rl deleted", || {
         q.lock()
             .unwrap()
@@ -1372,7 +1186,7 @@ async fn sqs_mid_check_nudge_cooldown_mid_check_shutdown_and_location_move() {
 
     // 3. Shutdown interrupting a check mid-flight preserves the pending nudge without recording a
     // bogus failure.
-    q.lock().unwrap().push("m-shutdown", r#"{"shutdown": true}"#);
+    q.lock().unwrap().push_body("m-shutdown", r#"{"shutdown": true}"#);
     wait_until("m-shutdown deleted", || {
         q.lock()
             .unwrap()
@@ -1566,7 +1380,7 @@ async fn messages_stay(fails: bool) {
     ];
     let proc = spawn_collect(runner_with_time(&srv, m, &sqs_env(), ManualTime::new()), &args);
     wait_until("the first check", || run_count(&db) == 1).await;
-    q.lock().unwrap().push("m1", "{}");
+    q.lock().unwrap().push_body("m1", "{}");
     wait_until("the check of both files", || run_count(&db) == 4).await;
     let out = proc.stop().await;
     assert_eq!(*seen.lock().unwrap(), [false, false, true, false], "{out}");
@@ -1672,8 +1486,8 @@ async fn sqs_payload_delivery_attributes_restart_failure_backoff_and_zero_min_in
                 "sig": {"DataType": "Binary", "BinaryValue": "AQID"}
             }),
         );
-        g.push("m1", r#"{"group":"group-a"}"#);
-        g.push("m2", &sns_body);
+        g.push_body("m1", r#"{"group":"group-a"}"#);
+        g.push_body("m2", &sns_body);
     }
     wait_until("batch check #2", || run_count(&db) == 4).await;
     {
@@ -1726,7 +1540,7 @@ async fn sqs_payload_delivery_attributes_restart_failure_backoff_and_zero_min_in
     assert!(q.lock().unwrap().nudged_at_delete.iter().all(|n| *n));
 
     // 3. Selective update: only group-a changes; group-b returns `unchanged`.
-    q.lock().unwrap().push("m3", r#"{"group":"group-a"}"#);
+    q.lock().unwrap().push_body("m3", r#"{"group":"group-a"}"#);
     wait_until("selective check #3", || run_count(&db) == 6).await;
     let last_outcomes: Vec<(String, String)> = {
         let c = rusqlite::Connection::open(&db).unwrap();
@@ -1747,12 +1561,12 @@ async fn sqs_payload_delivery_attributes_restart_failure_backoff_and_zero_min_in
     let (entered_tx, entered_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
     *shared.hold_next.lock().unwrap() = Some((entered_tx, release_rx));
-    q.lock().unwrap().push("m4", r#"{"group":"group-a"}"#);
+    q.lock().unwrap().push_body("m4", r#"{"group":"group-a"}"#);
     tokio::time::timeout(Duration::from_secs(10), entered_rx)
         .await
         .expect("check #4 did not enter")
         .unwrap();
-    q.lock().unwrap().push("m5", r#"{"group":"group-b"}"#);
+    q.lock().unwrap().push_body("m5", r#"{"group":"group-b"}"#);
     release_tx.send(()).ok();
     wait_until("follow-up check #5 delivered m5", || run_count(&db) == 10).await;
     {
@@ -1792,7 +1606,7 @@ async fn sqs_payload_delivery_attributes_restart_failure_backoff_and_zero_min_in
                 "source_revision_token": {"DataType": "String", "StringValue": "retry-runner-tok"}
             }),
         );
-        g.push("m6", r#"{"group":"group-a"}"#);
+        g.push_body("m6", r#"{"group":"group-a"}"#);
     }
     wait_until("failing check #6", || run_count(&db) == 12).await;
     assert!(has_nudge(&db), "failed check must retain pending SQS nudge");

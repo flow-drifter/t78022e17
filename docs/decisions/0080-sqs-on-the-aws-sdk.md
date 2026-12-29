@@ -11,7 +11,7 @@ features disabled. The new runtime packages are `aws-sdk-sqs`, `aws-runtime`, `a
 `regex-lite` and `fastrand`. Smithy runtime-api and types move one patch version each.
 The SDK depends on the signer already in core. Picket uses the SDK credentials type and
 keeps a direct dependency on `aws-credential-types` for its async provider adapter. The fake
-queue uses `aws-sigv4` as a dev-dependency to verify the signatures on received HTTP requests.
+queue (`picket_download::testkit`) uses `aws-sigv4` to verify the signatures on received HTTP requests.
 
 The custom HTTP connector uses the configured feed client's connection pool, resolver, roots
 and timeouts. The Linux graph retains one rustls (0.23.46) with AWS-LC and adds no OpenSSL,

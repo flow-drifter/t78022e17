@@ -482,8 +482,7 @@ async fn changing_one_proxys_protocol_or_tls_identity_preserves_the_other_queue_
         c.state.feeds.clear_last_check("q");
         let receipt = {
             let mut queue = red_queue.lock().unwrap();
-            queue.push(protocol);
-            format!("rh-{protocol}-{}", queue.next)
+            queue.push(protocol)
         };
         wait_until("red queue deletes over its new proxy", || async {
             red_queue.lock().unwrap().deleted.contains(&receipt)

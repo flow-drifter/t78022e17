@@ -1,6 +1,8 @@
 //! The host client against the SDK's test server (feature `testkit`): options that trust its CA
 //! and send its host names to it, so a test drives the real transport with real URLs; the loopback
-//! mTLS relay (#327); and shared test download modules.
+//! mTLS relay (#327); shared test download modules; and [`SqsTestQueue`], a fake SQS queue.
+
+mod sqs;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,6 +19,7 @@ use tokio::sync::oneshot;
 use crate::client::HttpOptions;
 
 pub use picket_proxy::testkit::TestRelay;
+pub use sqs::{SQS_BODY, SQS_ERROR_TEXT, SQS_HOST, SqsTestQueue};
 
 /// Client options that trust `srv`'s test CA and send its host names to it.
 pub fn http_options(srv: &TestServer) -> HttpOptions {
