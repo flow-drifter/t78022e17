@@ -12,6 +12,7 @@ import { Action, InlineEdit, MembershipChoices, NameCard } from "./actions";
 import { TouchHint } from "./hint";
 import { useState, type ReactNode } from "react";
 import type { NetworkPolicy } from "../src/api/schema";
+import { encryptedDns } from "../src/features/network/edge-dns";
 import { Settings, Info, ListPlus, BrickWallShield, Network, Wifi, Cable, ArrowUpRight } from "lucide-react";
 import { DeviceArt, deviceKind } from "./art";
 import {
@@ -562,8 +563,10 @@ function DeviceAssignmentNotice({ d, p, ctx }: Readonly<{ d: Station; p: ReturnT
     <Note severity="warning" title={reason(refusal)}>
       {refusal === "group_conflict" ? (
         <>
-          <ProfileList data={data} ids={d.profiles} label={"Profiles for " + d.name} go={go} />{" "}
-          are assigned by UniFi client groups. DNS requests without a profile name are refused until you{" "}
+          <p className="inline-profiles">
+            Assigned by UniFi client groups: <ProfileList data={data} ids={d.profiles} label={"Profiles for " + d.name} go={go} />
+          </p>
+          DNS requests without a profile name are refused until you{" "}
           <a className="text-link" {...setTab.link("Settings")}>
             choose a default
           </a>{" "}
@@ -641,6 +644,7 @@ function DeviceProtectionSection({
 }>) {
   const { data, go } = ctx;
   const refusal = p.refusal;
+  const encrypted = !!encryptedDns(data.settings.settings);
   const assignmentRow = refusal === "network_unassigned"
     ? { label: "Reason", value: reason(refusal) }
     : { label: "Assigned by", value: assignedByLabel(refusal, p.selected) };
@@ -650,10 +654,21 @@ function DeviceProtectionSection({
         rows={[
           { label: "Default profile", value: <DeviceProfile d={d} data={data} go={go} /> },
           assignmentRow,
-          { label: "Named DoH / DoT", value: <NamedProfiles d={d} data={data} go={go} /> },
+          {
+            label: "Named DoH / DoT",
+            value: encrypted ? <NamedProfiles d={d} data={data} go={go} /> : <State tone="amber">Off</State>,
+          },
           ...(gatewayEdge ? [{ label: "Scope", value: "Edge-verified gateway-originated queries only" }] : []),
         ]}
       />
+      {!encrypted && (
+        <p>
+          No profile can be requested by name while encrypted DNS is off. To use the assignments below,{" "}
+          <a className="text-link" {...go.link("admin", undefined, "", undefined, "encrypted-dns-hostname")}>
+            set an encrypted DNS hostname
+          </a>.
+        </p>
+      )}
       {gatewayEdge && (
         <p>The gateway’s tag profile applies only to DNS queries the edge verifies as originating from the gateway itself.</p>
       )}
@@ -684,10 +699,10 @@ function DeviceProtectionSection({
           )}
           {refusal === "default_none" ? (
             <p>{noDefault}</p>
-          ) : d.profiles.length > 0 && (
+          ) : encrypted && d.profiles.length > 0 && (
             <p>Each default profile can be requested by name. DNS requests without a profile name require a single default.</p>
           )}
-          {d.allowed.length > 0 && <p>Allow permits requests for a profile by name over DoH or DoT. It leaves the default profile unchanged.</p>}
+          {encrypted && d.allowed.length > 0 && <p>Allow permits requests for a profile by name over DoH or DoT. It leaves the default profile unchanged.</p>}
         </details>
       )}
     </Section>
@@ -738,6 +753,13 @@ function DeviceConnectionSection({
   );
 }
 
+/** Core's reason ends by asking to wait for the device. That is no help while it is online. */
+function refusalText(refusal: string, connected: unknown) {
+  return connected
+    ? refusal.replace(" Ask again once the device is back.", " Check the network the device is on, then ask again.")
+    : refusal;
+}
+
 export function DeviceDetails({ d, ctx }: Readonly<{ d: Station; ctx: DetailProps }>) {
   const { go, tab, setTab, range, data } = ctx;
   const net = data.networkOf(d),
@@ -746,6 +768,7 @@ export function DeviceDetails({ d, ctx }: Readonly<{ d: Station; ctx: DetailProp
   const allows = data.allowsFor(d);
   const pending = data.pendingProfile(d);
   const request = data.grantRequest(d);
+  const requestAlert = data.alerts.find((a) => request && a.id === request.alertId);
   const gatewayEdge = "is_gateway" in d && d.is_gateway ? data.edges.find((e) => e.id === d.edge) : undefined;
   const [clients, setClients] = useState(false);
   const served = gatewayEdge && clients;
@@ -787,9 +810,9 @@ export function DeviceDetails({ d, ctx }: Readonly<{ d: Station; ctx: DetailProp
               </Note>
             )}
             {request && (
-              <Note title={request.refusal ? "Temporary allow refused" : "Temporary allow pending"} severity={request.refusal ? "warning" : undefined}
-                action={<AlertLink alert={data.alerts.find((a) => a.id === request.alertId)} go={go} />}>
-                {data.display(request.name)} · {request.refusal ?? "Waiting for the gateway. If the device is away, the gateway will check the request again when it returns, unless it expires first."}
+              <Note title={request.refusal ? <>Temporary allow refused · {relativeTime(requestAlert?.last_seen)}</> : "Temporary allow pending"} severity={request.refusal ? "warning" : undefined}
+                action={<AlertLink alert={requestAlert} go={go} />}>
+                {data.display(request.name)} · {(request.refusal && refusalText(request.refusal, online(d))) ?? "Waiting for the gateway. If the device is away, the gateway will check the request again when it returns, unless it expires first."}
               </Note>
             )}
             <DeviceAllowsSection d={d} allows={allows} ctx={ctx} />
@@ -870,6 +893,11 @@ function networkProfileHelp(value: string) {
   return "Clients that inherit this profile use it for DNS, DoH and DoT. They can also request it by name.";
 }
 
+function destinationLabel(destination: DemoPolicy["destination"]) {
+  const value = destination ?? "off";
+  return value.charAt(0).toUpperCase() + value.slice(1);
+}
+
 function destinationHelp(destination?: DemoPolicy["destination"]) {
   if (destination === "enforce") return "Block connections to destinations outside the allowed set.";
   if (destination === "monitor") return "Record what would be blocked without stopping connections.";
@@ -891,7 +919,7 @@ function NetworkPolicySection({
           {(["off", "monitor", "enforce"] as const).map((destination) => (
             <button type="button" key={destination} aria-pressed={(draft.destination ?? "off") === destination}
               onClick={() => setDraft({ ...draft, destination })}>
-              {destination.charAt(0).toUpperCase() + destination.slice(1)}
+              {destinationLabel(destination)}
             </button>
           ))}
         </fieldset>
@@ -978,9 +1006,20 @@ function NetworkAccess({ n, ctx, rule }: Readonly<{ n: Net; ctx: DetailProps; ru
   }
   if (!data.active(n.edge)) {
     return (
-      <OfflineNotice edge={n.edge} ctx={ctx}>
-        The last reported configuration is shown.
-      </OfflineNotice>
+      <>
+        <OfflineNotice edge={n.edge} ctx={ctx}>
+          The last reported settings are shown. They can be changed once the gateway reconnects.
+        </OfflineNotice>
+        <Section title="Last reported settings" icon={Network}>
+          <FactList
+            rows={[
+              { label: "Default profile", value: networkDefaultProfileValue(current || undefined, paused, data, ctx.go) },
+              { label: "Additional profiles", value: <ProfileList data={data} go={ctx.go} ids={saved} label="Additional profiles" /> },
+              ...(rule ? [{ label: "Destination firewall", value: destinationLabel(rule.policy.destination) }] : []),
+            ]}
+          />
+        </Section>
+      </>
     );
   }
   return (
@@ -1086,7 +1125,7 @@ export function NetworkDetails({ n, ctx }: Readonly<{ n: Net; ctx: DetailProps }
           label: "Overview",
           content: <>
             <Identity icon={<div className="emblem"><Network /></div>} title={n.name}>
-              {data.edge(n.edge)}
+              <GatewayLabel data={data} edge={n.edge} />
             </Identity>
             <InventoryNotice ctx={ctx} edge={n.edge} />
             {!gateway?.online && (
@@ -1129,7 +1168,7 @@ export function NetworkDetails({ n, ctx }: Readonly<{ n: Net; ctx: DetailProps }
                     ),
                   },
                   { label: "VLAN", value: n.vlan ?? "—" },
-                  { label: "Subnet", value: n.subnets?.join(", ") },
+                  { label: "Subnet", value: n.subnets?.join(", ") || "—" },
                 ]}
               />
             </Section>

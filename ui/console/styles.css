@@ -724,6 +724,12 @@ kbd svg {
 .range-form .row {
   gap: 8px;
   justify-content: flex-end;
+  /* Within reach on a screen too short for the whole form. */
+  position: sticky;
+  bottom: -4px;
+  margin-bottom: -12px;
+  padding-block: 8px 12px;
+  background: var(--surface2);
 }
 .choice.small {
   background: transparent;
@@ -952,6 +958,22 @@ input::placeholder {
   align-items: flex-start;
   justify-content: flex-start;
   gap: 5px;
+}
+.record-name {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.nowrap {
+  white-space: nowrap;
+}
+.folded-column {
+  display: block;
+  margin-top: -7px;
 }
 .device-label small .state svg {
   flex: none;
@@ -1332,6 +1354,7 @@ small .profile {
 }
 .inspector-notice {
   display: block;
+  text-align: center;
   flex: none;
   padding: 0 12px 10px;
 }
@@ -2654,6 +2677,16 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   text-align: left;
   overflow-wrap: anywhere;
 }
+/* A feed's icon and name. The end of the name can be all that tells two feeds apart. */
+.choice:has(> .choice-value > .row) {
+  height: auto;
+  min-height: var(--control-height);
+  padding-block: 5px;
+}
+.choice-value > .row {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 .choice > span:last-child {
   flex: none;
   color: var(--muted);
@@ -2840,7 +2873,13 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   color: var(--muted);
   font-size: 12px;
 }
+.matches > :is(a, button) > .profile,
+.filter-results .profile {
+  flex: 0 1 auto;
+  min-width: 0;
+}
 .matches small {
+  flex: none;
   margin-left: auto;
   white-space: nowrap;
 }
@@ -3247,6 +3286,13 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
     min-width: 0;
     overflow-x: auto;
     scrollbar-width: none;
+    /* A shade at the side that has more: the covers scroll along with the buttons, the shades stay. */
+    background:
+      linear-gradient(to right, var(--surface) 40%, transparent) 0 / 32px 100% no-repeat local,
+      linear-gradient(to left, var(--surface) 40%, transparent) 100% / 32px 100% no-repeat local,
+      linear-gradient(to right, var(--sub), transparent) 0 / 12px 100% no-repeat scroll,
+      linear-gradient(to left, var(--sub), transparent) 100% / 12px 100% no-repeat scroll,
+      var(--surface);
   }
   .toolbar > .segments:has(:nth-child(5)) button {
     padding: 0 3px;
@@ -4151,12 +4197,6 @@ input[type="number"]::-webkit-outer-spin-button {
   .inline-footer .note-heading {
     display: none;
   }
-  .inheritance {
-    position: static;
-  }
-  .tab-body:has(.inheritance) {
-    scroll-padding-top: 4px;
-  }
   .panel-head {
     min-height: 34px;
   }
@@ -4630,7 +4670,7 @@ input[type="number"]::-webkit-outer-spin-button {
   margin-top: 6px;
 }
 /* Inside a sentence, the names stay in its line. */
-.access-source p .chips {
+:is(.access-source p, .inline-profiles) .chips {
   display: inline;
 }
 .access-source p .profile:first-child {
@@ -4643,7 +4683,8 @@ input[type="number"]::-webkit-outer-spin-button {
   margin: 9px 0 0;
   line-height: 1.6;
 }
-.access-source .profile {
+.access-source .profile,
+:is(.access-source p, .inline-profiles) .chips .profile + .profile {
   margin-left: 4px;
 }
 
@@ -4988,6 +5029,12 @@ input[type="number"]::-webkit-outer-spin-button {
   background: var(--surface2);
 }
 .traffic-scope button { flex: 1; }
+/* It says whose queries the whole tab shows, so it stays in sight. */
+.tab-body > .traffic-scope {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
 .trial-name { display: flex; gap: 6px; align-items: center; }
 .trial-name .name { min-width: 0; }
 .trial-name small {
@@ -5351,7 +5398,7 @@ input[type="number"]::-webkit-outer-spin-button {
 .section:has(.domain-scope) .facts dt {flex:1;max-width:none;overflow-wrap:anywhere}
 .administration summary, .panel-body summary {cursor:pointer}
 .log-tools {display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:0 var(--pad) 14px}
-.log-tools .choice {width:auto;min-width:100px;max-width:min(100%,230px)}
+.log-tools .choice {width:auto;height:auto;min-height:var(--control-height);padding-block:3px;min-width:100px;max-width:min(100%,230px)}
 .log-tools .segments {flex:0 0 auto;flex-wrap:wrap;max-width:100%}
 .log-tools .setting {gap:8px;margin:0 6px}
 .log-tools .source-search {flex:1 1 130px;min-width:0}
@@ -5421,7 +5468,8 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
 .filter-panel > .source-search input, .pop > .source-search input {width:100%}
 .filter-panel > .table-search {padding-bottom:10px; border-bottom:1px solid var(--line)}
 .filter-group-label {font-size:11.5px; font-weight:560; color:var(--muted); margin-bottom:6px}
-.grid.profiles .profile {display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-clamp:2; overflow:hidden}
+.compact .grid td:has(.profile) {padding-block:3px}
+.grid:is(.profiles, .networks) .profile {display:-webkit-box; -webkit-box-orient:vertical; -webkit-line-clamp:2; line-clamp:2; overflow:hidden}
 
 .rule-positioner {z-index:7}
 .record-info {width:min(268px, 100vw - 20px);padding:9px 12px;font-size:12px}
@@ -5917,6 +5965,29 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   padding-block: 4px;
   text-align: left;
   white-space: normal;
+}
+/* On a phone held sideways a list scrolls with its heading and filters, which leave it no height of its own.
+   The records of a feed do the same with their tools. */
+@media (max-height: 480px) {
+  .workspace:has(> .page-table) {
+    display: block;
+    overflow-y: auto;
+  }
+  .page-table {
+    overflow: visible;
+  }
+  .workspace:has(> .page-table) > .filter-chips {
+    max-height: none;
+  }
+  .inheritance,
+  .record-tools,
+  .feed-records .list-foot,
+  .tab-body .feed-records .grid.records th {
+    position: static;
+  }
+  .tab-body:is(:has(.inheritance), :has(.grid.records), :has(.feed-records .grid.records)) {
+    scroll-padding-block: 4px;
+  }
 }
 /* Fold marked secondary columns in live tables on phone-width workspaces so row links,
    status badges, and timestamps stay legible without clipping or horizontal scroll. */

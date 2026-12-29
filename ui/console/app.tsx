@@ -7,6 +7,7 @@ import type { DetailProps } from "./inventory";
 import { NewEdge } from "./edges";
 import { NewProfile, FeedSettings, NewBundle } from "./actions";
 import {
+  useCallback,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
@@ -864,7 +865,9 @@ function App() {
   const [reset, setReset] = useState(0);
   const [toast, setToast] = useState("");
   const [toastWarning, setToastWarning] = useState(false);
-  const [ids, setIds] = useState<string[]>([]);
+  const [listed, setListed] = useState<{ page: Page; ids: string[] }>();
+  const setIds = useCallback((next: string[]) => setListed({ page: routeRef.current.page, ids: next }), []);
+  const ids = listed?.page === page ? listed.ids : [];
   const panel = useRef<HTMLElement>(null);
   const active = data.alerts.filter((a) => a.state === "open").length;
   const index = ids.indexOf(id || "");
@@ -921,8 +924,9 @@ function App() {
   function routeLink(next: Route, replace = false) {
     return link(pathOf(next, period, zoom), () => navigate(next, replace));
   }
-  function destination([destPage, destId, destSearch = "", destTab, destField]: Parameters<Go>): Route {
-    return { page: destPage, id: destId, tab: destTab, field: destField, ...(destPage === "queries" ? queryScope(destSearch) : { search: destSearch }) };
+  function destination([destPage, destId, destSearch = "", destTab, destField, destFilters]: Parameters<Go>): Route {
+    const filters = destFilters?.profile ? { profile: [destFilters.profile] } : undefined;
+    return { page: destPage, id: destId, tab: destTab, field: destField, ...(destPage === "queries" ? queryScope(destSearch, filters) : { search: destSearch, filters }) };
   }
   function openDestination(next: Route) {
     const byName = next.page === "queries" && !next.id && !!next.filters?.exact?.length;
@@ -1187,6 +1191,7 @@ function App() {
               heading={heading}
               context={ctx}
               dismiss={dismiss}
+              filteredOut={!!found && listed?.page === page && index < 0}
             />
           </aside>
         )
@@ -1349,7 +1354,10 @@ function InspectorContent({
   createTitle,
   context,
   dismiss,
+  filteredOut = false,
 }: Readonly<{
+  /** The record is not in the list beside it. */
+  filteredOut?: boolean;
   cancelNew?: () => void;
   dependency?: Dependency;
   page: List;
@@ -1375,6 +1383,7 @@ function InspectorContent({
           <X />
         </button>
       </div>
+      {filteredOut && <output className="inspector-notice"><small className="amber">Outside the current filters</small></output>}
       <div className={isTabBody ? "tab-body" : "panel-body"}>
         <InspectorBody page={page} id={id} create={create} ctx={ctx} dependency={dependency} cancelNew={cancelNew} dismiss={dismiss} />
       </div>

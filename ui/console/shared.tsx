@@ -259,10 +259,16 @@ export function ProfileList({
 export function profileOptions(data: Data): ChoiceOption[] {
   return data.profiles.map((p) => ({ value: p.id, label: <ProfileLabel data={data} id={p.id} /> }));
 }
+/** Keeps a short name's number beside what it numbers, as in “office-001”, where a line would break at the hyphen. */
+function keepNumbers(name: string) {
+  const parts = name.split(/(?<=^|\s)(\S{1,14}-\d+)(?=\s|$)/);
+  if (parts.length === 1) return name;
+  return <span>{parts.map((part, i) => (i % 2 ? <span className="nowrap" key={part}>{part}</span> : part))}</span>;
+}
 export function ProfileLabel({ data, id, go }: Readonly<{ data: Data; id?: string | null; go?: Go }>) {
   const p = data.profiles.find((x) => x.id === id);
   if (!p) return <span className="muted">—</span>;
-  const chip = <span className={"profile " + (p.colour ?? "")} title={p.name}>{p.name}</span>;
+  const chip = <span className={"profile " + (p.colour ?? "")} title={p.name}>{keepNumbers(p.name)}</span>;
   return go ? (
     <a {...go.link("profiles", p.id)}>
       {chip}
