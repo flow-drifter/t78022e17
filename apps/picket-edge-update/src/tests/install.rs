@@ -463,11 +463,11 @@ fn accounts_with_other_ids_are_refused() {
 fn model_and_firmware_warnings_carry_on() {
     let w = World::new();
     w.sys.st.borrow_mut().model = Some("UniFi Dream Machine Pro".into());
-    std::fs::write(w.real("/usr/lib/version"), "UCGF.ipq9574.v6.0.18.abc.1\n").unwrap();
+    std::fs::write(w.real("/usr/lib/version"), "UCGF.ipq9574.v6.1.12.abc.1\n").unwrap();
     let rep = w.install("1.4.0", false).unwrap();
     assert_eq!(rep.warnings.len(), 2, "{:?}", rep.warnings);
     assert!(rep.warnings[0].contains("UniFi Dream Machine Pro"));
-    assert!(rep.warnings[1].contains("below the minimum 6.0.19"));
+    assert!(rep.warnings[1].contains("below the minimum 6.1.13"));
     assert_eq!(w.current().as_deref(), Some("1.4.0"));
 }
 

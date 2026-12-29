@@ -547,7 +547,7 @@ garbage line
             vec![
                 FirmwareMin {
                     target: "UCGF".into(),
-                    min: "6.0.19".into()
+                    min: "6.1.13".into()
                 },
                 // Core compares it with what the controller says.
                 FirmwareMin {
@@ -556,10 +556,10 @@ garbage line
                 }
             ]
         );
-        assert_eq!(firmware_warning(Some("UCGF.ipq9574.v6.0.19.x"), &mins), None);
-        assert_eq!(firmware_warning(Some("UCGF.ipq9574.v6.1.2.x"), &mins), None);
+        assert_eq!(firmware_warning(Some("UCGF.ipq9574.v6.1.13.x"), &mins), None);
+        assert_eq!(firmware_warning(Some("UCGF.ipq9574.v6.2.0.x"), &mins), None);
         assert!(
-            firmware_warning(Some("UCGF.ipq9574.v6.0.18.x"), &mins)
+            firmware_warning(Some("UCGF.ipq9574.v6.1.12.x"), &mins)
                 .unwrap()
                 .contains("below the minimum")
         );
