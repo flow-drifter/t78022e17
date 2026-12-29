@@ -264,14 +264,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
+        # Not into target/: its cache brings back the folders of an earlier run, empty.
         run: |
           for arch in x86_64 aarch64; do
-            scripts/download-packages.sh "packages-edge-$arch" "target/edges/$arch"
+            scripts/download-packages.sh "packages-edge-$arch" "$RUNNER_TEMP/edges/$arch"
           done
 
       - name: A. Assemble from one commit, with the next patch version
         env:
-          PICKET_PACKAGES_EDGES: target/edges
+          PICKET_PACKAGES_EDGES: ${{ runner.temp }}/edges
         run: scripts/check-packages.sh assemble
 
       - name: B. Contents and the served UI
@@ -504,14 +505,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
+        # Not into target/: its cache brings back the folders of an earlier run, empty.
         run: |
           for arch in x86_64 aarch64; do
-            scripts/download-packages.sh "packages-edge-$arch" "target/edges/$arch"
+            scripts/download-packages.sh "packages-edge-$arch" "$RUNNER_TEMP/edges/$arch"
           done
 
       - name: A (arm64). Assemble the core package
         env:
-          PICKET_PACKAGES_EDGES: target/edges
+          PICKET_PACKAGES_EDGES: ${{ runner.temp }}/edges
         run: scripts/check-packages.sh assemble
 
       - name: B (arm64). Contents and the served UI

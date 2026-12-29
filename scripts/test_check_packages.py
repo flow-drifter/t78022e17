@@ -682,7 +682,9 @@ sign_in "https://127.0.0.1:8443" "{pw_file}"
         self.assertEqual([job for job, body in steps if "check-packages.sh assemble-edge" in body], ["edge-release"])
         # Without them, assemble builds an edge itself.
         assembles = workflow.count("run: scripts/check-packages.sh assemble\n")
-        self.assertEqual((assembles, workflow.count("PICKET_PACKAGES_EDGES: target/edges\n")), (2, 2))
+        edges = workflow.count("PICKET_PACKAGES_EDGES: ${{ runner.temp }}/edges\n")
+        downloads = workflow.count('"packages-edge-$arch" "$RUNNER_TEMP/edges/$arch"\n')
+        self.assertEqual((assembles, edges, downloads), (2, 2, 2))
 
     def test_a_release_without_a_profile_is_refused(self) -> None:
         res = self._run_helper(
