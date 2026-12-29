@@ -4,6 +4,7 @@ import type { ControllerView, PendingEdge, PolicyRow, UnifiEdgeStatus } from "@/
 import { makeQueryClient } from "@/lib/query-client";
 import { expirableSession } from "@/test/helpers";
 import { mockApi, reply, type Call, type Route } from "@/test/mock-api";
+import { hasDraft } from "../../console/drafts";
 import { LiveApp } from "./app";
 
 const T0 = "2026-12-19T10:00:00Z";
@@ -431,25 +432,46 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
       revision: "rev-1",
       puts: [] as Record<string, unknown>[],
       held: undefined as Promise<void> | undefined,
+      refuse: false,
+      /** Holds back the reads that follow core's answer to a save: of the gateway list, and of these settings. */
+      listAfter: undefined as Promise<void> | undefined,
+      settingsAfter: undefined as Promise<void> | undefined,
     };
+    let answered = false;
+    const [list, ...reads] = gatewayReadRoutes(() => state.stored);
+    if (!list || list.path !== "/edges") throw new Error("the gateway list isn't the first route");
+    const readList = list.body as (c: Call) => unknown;
     mockApi([
-      ...gatewayReadRoutes(() => state.stored),
+      {
+        ...list,
+        pure: false,
+        body: async (c: Call) => {
+          if (answered) await state.listAfter;
+          return readList(c);
+        },
+      },
+      ...reads,
       {
         method: "GET",
         path: "/edges/e1/resolved",
-        pure: true,
-        body: () => ({
-          stored: state.stored,
-          effective: { ...state.stored, auto_update: true, firewall: { ack_wait_ms: 20 } },
-          inherited: { auto_update: true, firewall: { ack_wait_ms: 20 } },
-          revision: state.revision,
-        }),
+        body: async () => {
+          if (answered) await state.settingsAfter;
+          return {
+            stored: state.stored,
+            effective: { ...state.stored, auto_update: true, firewall: { ack_wait_ms: 20 } },
+            inherited: { auto_update: true, firewall: { ack_wait_ms: 20 } },
+            revision: state.revision,
+          };
+        },
       },
       {
         method: "PUT",
         path: "/edges/e1",
+        refuses: true,
         body: async (c: Call) => {
           await state.held;
+          answered = true;
+          if (state.refuse) return reply(409, { error: { code: "intent_changed", message: "Gateway changed elsewhere." } });
           state.stored = c.body as Record<string, unknown>;
           state.puts.push(state.stored);
           state.revision = `rev-saved-${state.puts.length}`;
@@ -485,6 +507,55 @@ describe("PR 1 · pending gateway keys, enrollment guidance, missing/unavailable
     fireEvent.click(screen.getByRole("button", { name: "Save mine over it" }));
     expect(await screen.findByText("Gateway settings saved")).toBeInTheDocument();
     expect(core.puts).toEqual([{ id: "e1", name: "Renamed elsewhere", key: FP_B, bundle_budget_mib: 128 }]);
+  });
+
+  it("says that a new key is saved, and closes its dialog, before the gateway list is read again (#2913)", async () => {
+    const core = gatewaySettings({ id: "e1", name: "Office gateway", key: FP_A });
+    core.listAfter = new Promise(() => {});
+    let read = () => {};
+    core.settingsAfter = new Promise((done) => (read = done));
+    renderLive("/unifi/e1/settings");
+    fireEvent.change(await screen.findByLabelText("Key fingerprint"), { target: { value: FP_B } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Replace key" }));
+    expect(await screen.findByText("Gateway settings saved")).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(hasDraft(), "leaving now must not ask to discard what is saved").toBe(false);
+    read();
+    // The form goes on from what is saved now.
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Apply Changes" })).not.toBeInTheDocument());
+    expect(screen.getByLabelText("Key fingerprint")).toHaveValue(FP_B);
+    expect(screen.getByLabelText("Key fingerprint")).toBeEnabled();
+  });
+
+  it("says that settings are saved before they are read again, and takes no edit until then (#2913)", async () => {
+    const core = gatewaySettings({ id: "e1", name: "Office gateway", key: FP_A });
+    let read = () => {};
+    core.settingsAfter = new Promise((done) => (read = done));
+    renderLive("/unifi/e1/settings");
+    const name = await screen.findByLabelText("Gateway name");
+    fireEvent.change(name, { target: { value: "Attic gateway" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Gateway settings saved")).toBeInTheDocument();
+    expect(name).toHaveValue("Attic gateway");
+    expect(name).toBeDisabled();
+    read();
+    await waitFor(() => expect(name).toBeEnabled());
+    expect(name).toHaveValue("Attic gateway");
+    expect(screen.queryByRole("button", { name: "Apply Changes" })).not.toBeInTheDocument();
+  });
+
+  it("says that a save is refused before the gateway list is read again (#2913)", async () => {
+    const core = gatewaySettings({ id: "e1", name: "Office gateway", key: FP_A });
+    core.refuse = true;
+    core.listAfter = new Promise(() => {});
+    renderLive("/unifi/e1/settings");
+    const name = await screen.findByLabelText("Gateway name");
+    fireEvent.change(name, { target: { value: "Attic gateway" } });
+    fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
+    expect(await screen.findByText("Gateway changed elsewhere")).toBeInTheDocument();
+    expect(name).toHaveValue("Attic gateway");
+    expect(screen.queryByText("Gateway settings saved")).not.toBeInTheDocument();
   });
 
   it("takes no edit while a save from the conflict notice runs (#2055)", async () => {

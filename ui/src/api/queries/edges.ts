@@ -26,9 +26,11 @@ export function useEdgeStatus(id: string | undefined, refetchInterval?: number) 
   });
 }
 
+const resolvedKey = (id: string) => ["edges", id, "resolved"] as const;
+
 export function useEdgeResolved(id: string | undefined) {
   return useQuery({
-    queryKey: ["edges", id ?? "", "resolved"] as const,
+    queryKey: resolvedKey(id ?? ""),
     queryFn: ({ signal }) => unwrap(client.GET("/api/ui/v1/edges/{id}/resolved", { params: { path: { id: id ?? "" } }, signal })),
     enabled: !!id,
   });
@@ -170,19 +172,19 @@ export function useFlushEdgeCache() {
 }
 
 /**
- * Any mutation that changes edges; invalidates the edge views, also when it failed: a save
+ * A save of edge `id`'s settings; invalidates the edge views, also when it failed: a save
  * refused because the edge changed elsewhere (`saveEdgeComposed`) is followed by what it is now, and a
- * request whose answer was lost may have been carried out. `removes` is for the one that deletes
- * an edge.
+ * request whose answer was lost may have been carried out. `onSaved` runs with core's answer. The
+ * mutation ends once the edge's settings are read again: a form that takes its saved values as its new
+ * start then finds them there. It waits for no other read, and a refused save for none.
  */
-export function useEdgeMutation<V>(fn: (v: V) => Promise<unknown>, opts: { removes?: boolean } = {}) {
+export function useEdgeMutation<V>(id: string, fn: (v: V) => Promise<unknown>, onSaved: () => void) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: fn,
-    // A change other than a delete ends once the edges are read again (#146): a form that takes
-    // its saved values as its new start then finds them in what it reads.
-    onSettled: async () => {
-      const edges = qc.invalidateQueries({ queryKey: qk.edges });
+    onSuccess: onSaved,
+    onSettled: async (_answer, refused) => {
+      void qc.invalidateQueries({ queryKey: qk.edges });
       // Cancel any in-flight UniFi read (including an initial read with no cached data) before
       // invalidating so pre-save UniFi status never masks the saved edge until the next 30 s poll.
       void qc.cancelQueries({ queryKey: ["unifi"] }, { silent: true });
@@ -190,7 +192,8 @@ export function useEdgeMutation<V>(fn: (v: V) => Promise<unknown>, opts: { remov
       void qc.invalidateQueries({ queryKey: ["unifi"] });
       void qc.invalidateQueries({ queryKey: qk.issues });
       void qc.invalidateQueries({ queryKey: qk.attention });
-      if (!opts.removes) await edges;
+      // The read just begun, not another one.
+      if (!refused) await qc.refetchQueries({ queryKey: resolvedKey(id), exact: true }, { cancelRefetch: false });
     },
   });
 }
