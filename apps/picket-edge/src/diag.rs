@@ -12,6 +12,7 @@
 use std::fmt::Display;
 
 use picket_api::log_format::Capped;
+use picket_api::reason::Reason;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::fmt::format::{Format, Full, format};
@@ -85,6 +86,11 @@ pub fn truncate(s: &str, max: usize) -> String {
 /// characters replaced so it stays one line.
 pub fn cap(e: impl Display) -> String {
     cap_to(e, MAX_REASON)
+}
+
+/// As [`cap`], for a reason with resources in it.
+pub fn cap_reason(r: &Reason) -> Reason {
+    r.capped(MAX_REASON, |t, max| cap_to(t, max))
 }
 
 /// As [`cap`] with an explicit limit.

@@ -424,11 +424,15 @@ impl Activator for Held {
             return EdgeActivator.activate(edge, t).await;
         }
         match self.state.load(SeqCst) {
-            0 => Activation::Retry { at, stage, reason },
+            0 => Activation::Retry {
+                at,
+                stage,
+                reason: reason.into(),
+            },
             1 => Activation::Failed {
                 at,
                 stage,
-                reason,
+                reason: reason.into(),
                 lost: None,
             },
             _ => EdgeActivator.activate(edge, t).await,

@@ -9,6 +9,7 @@
 use std::collections::BTreeMap;
 
 use picket_api::ids::short_id;
+use picket_api::reason::Reason;
 use serde_json::{Map, Value};
 
 use super::plan::batch::{Batch, RevertHeadroom};
@@ -77,7 +78,7 @@ pub struct Fallback {
     /// What serves instead: the record's head, or nothing (the bundle is left out).
     pub serves: Option<String>,
     /// Why the head (and the record's, when it failed too) can't load.
-    pub reason: String,
+    pub reason: Reason,
 }
 
 impl Fallback {

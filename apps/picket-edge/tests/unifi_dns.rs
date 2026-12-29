@@ -3625,7 +3625,7 @@ async fn a_config_that_loops_back_to_the_edge_never_activates() {
             let st = edge.convergence.load();
             let f = st.activation.as_ref().and_then(|a| a.failure.as_ref());
             if let Some(f) = f.filter(|f| f.stage == "resolver loop") {
-                reason = f.reason.clone();
+                reason = f.reason.to_string();
                 true
             } else {
                 false

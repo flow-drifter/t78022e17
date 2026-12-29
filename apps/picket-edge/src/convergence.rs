@@ -41,6 +41,7 @@ use picket_api::edge_config::{
     ReleaseOffer, RevokedAllows, SecretsRef,
 };
 use picket_api::logs::event_kind;
+use picket_api::reason::Reason;
 use picket_api::session::{ActivationFailure, ActivationState, ActivationStatus, Applied};
 use picket_api::time::Timestamp;
 
@@ -843,7 +844,7 @@ async fn run_stored(edge: &Edge) -> Option<String> {
         if active.config.is_some() {
             return active.config_hash.clone();
         }
-        starts::cannot_run(edge, "the network interfaces can't be read", false).await;
+        starts::cannot_run(edge, &"the network interfaces can't be read".into(), false).await;
         return None;
     }
     secrets_from_disk(edge).await;
@@ -858,7 +859,12 @@ async fn run_stored(edge: &Edge) -> Option<String> {
             use std::io::ErrorKind::{InvalidData, NotFound};
             // Another error may pass.
             let for_good = matches!(e.kind(), NotFound | InvalidData);
-            starts::cannot_run(edge, &format!("reading it: {}", crate::diag::cap(e)), for_good).await;
+            starts::cannot_run(
+                edge,
+                &format!("reading it: {}", crate::diag::cap(e)).into(),
+                for_good,
+            )
+            .await;
             return None;
         }
     };
@@ -969,7 +975,7 @@ pub struct Convergence {
     /// The file core answered 404 for that `failed` needs: (the object, the file's key). Core is
     /// asked for it at `retry_at`, and the object attempted again once it is there.
     lost: Option<(String, String)>,
-    last_failure: Option<(Option<String>, String, String, String)>,
+    last_failure: Option<(Option<String>, String, String, Reason)>,
     retry_at: Option<Instant>,
     backoff: Duration,
     fetch_backoff: Duration,
@@ -1065,7 +1071,7 @@ impl Convergence {
         target: Option<&str>,
         at: Component,
         stage: &str,
-        reason: &str,
+        reason: &Reason,
         retry_in: Option<Duration>,
     ) {
         let (now, from) = (Timestamp::now(), Instant::now());
@@ -1094,7 +1100,7 @@ impl Convergence {
             head: at.head,
             part: at.part,
             stage: stage.to_owned(),
-            reason: crate::diag::cap(reason),
+            reason: crate::diag::cap_reason(reason),
             attempts,
             since,
             at: now,
@@ -1244,7 +1250,13 @@ impl Convergence {
         {
             let at = Component::assignment(named.unwrap_or_default());
             let wait = self.next_fetch.saturating_duration_since(Instant::now());
-            self.note_failure(Some(&f.id), at, "fetch", &crate::diag::cap_chain(&e), Some(wait));
+            self.note_failure(
+                Some(&f.id),
+                at,
+                "fetch",
+                &crate::diag::cap_chain(&e).into(),
+                Some(wait),
+            );
         }
     }
 
@@ -1313,7 +1325,7 @@ impl Convergence {
             && let Err(e) = self.fetch_config().await
         {
             let reason = crate::diag::cap_chain(&e);
-            self.fail(f, None, Component::config(), "fetch", &reason, false);
+            self.fail(f, None, Component::config(), "fetch", &reason.into(), false);
             return (false, None);
         }
         let Some(f) = self.latest.clone() else {
@@ -1556,7 +1568,7 @@ impl Convergence {
             // the edge would report the old object as applied for good.
             Err(ClientError::Invalid(m)) => {
                 self.rejected = true;
-                self.note_failure(None, Component::config(), "fetch", &m, None);
+                self.note_failure(None, Component::config(), "fetch", &m.as_str().into(), None);
                 return Err(ClientError::Invalid(m));
             }
             Err(e) => return Err(e),
@@ -1620,7 +1632,13 @@ impl Convergence {
                     self.edge.convergence.store(Arc::new(st));
                     let reason = crate::diag::cap_chain(&e);
                     self.rejected = true;
-                    self.note_failure(etag.as_deref(), Component::config(), "fetch", &reason, None);
+                    self.note_failure(
+                        etag.as_deref(),
+                        Component::config(),
+                        "fetch",
+                        &reason.as_str().into(),
+                        None,
+                    );
                     return Err(ClientError::Invalid(reason));
                 }
             },
@@ -1906,7 +1924,14 @@ impl Convergence {
         let config = match &f.config {
             Some(Ok(c)) => Arc::clone(c),
             Some(Err(reason)) => {
-                self.fail(f, None, Component::config(), "parse", reason, true);
+                self.fail(
+                    f,
+                    None,
+                    Component::config(),
+                    "parse",
+                    &reason.as_str().into(),
+                    true,
+                );
                 return (false, None);
             }
             // Not at hand yet: the round fetches it first.
@@ -2049,7 +2074,7 @@ impl Convergence {
                         edge.bundles.resume_revert(edge).await;
                     }
                     let at = Component::assignment(&lease.id);
-                    self.fail(f, None, at, "fetch", &crate::diag::cap_chain(&e), false);
+                    self.fail(f, None, at, "fetch", &crate::diag::cap_chain(&e).into(), false);
                     return None;
                 }
                 // Without a running config, the stored one may still come up, and serves with it then.
@@ -2186,6 +2211,7 @@ impl Convergence {
                 k.kills
             ),
         };
+        let reason = Reason::from(reason);
         let at = self.killed_part(f);
         // Reported once per targets and count: another object with the same targets (a flush
         // request, a grant, a release offer) changes the status's object, not the event.
@@ -2249,7 +2275,7 @@ impl Convergence {
         attempt_id: Option<&str>,
         at: Component,
         stage: &str,
-        reason: &str,
+        reason: &Reason,
         permanent: bool,
     ) {
         // While a revert is pending the edge serves a leftover, and only an attempt tries the
@@ -2266,7 +2292,7 @@ impl Convergence {
         attempt_id: Option<&str>,
         mut at: Component,
         stage: &str,
-        reason: &str,
+        reason: &Reason,
         retry: Option<Duration>,
     ) {
         // A failure of the config itself is one of this config, whatever object carries it.
@@ -2285,7 +2311,7 @@ impl Convergence {
             window.as_ref().map(|w| w.id.clone()),
             f.id.clone(),
             stage.to_owned(),
-            reason.to_owned(),
+            reason.clone(),
         );
         if self.last_failure.as_ref() != Some(&key) {
             tracing::warn!(
@@ -2303,7 +2329,7 @@ impl Convergence {
                         let mut map = fields(&[
                             ("config", picket_api::ids::short_id(&f.hash).into()),
                             ("stage", stage.into()),
-                            ("reason", crate::diag::cap(reason).into()),
+                            ("reason", crate::diag::cap_reason(reason).into()),
                         ]);
                         // A hold after a kill names the part whose head changes (#56), as the
                         // activator's own events name the part they failed on.

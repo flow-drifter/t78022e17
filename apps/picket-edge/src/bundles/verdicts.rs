@@ -28,6 +28,7 @@ use std::sync::{Arc, Weak};
 use async_trait::async_trait;
 
 use picket_api::edge_api::keys;
+use picket_api::reason::Reason;
 use picket_bundle::delta::DeltaInput;
 use picket_bundle::page::{PAGE_SIZE, PageError, PageReader};
 use picket_bundle::verdict::{VerdictHead, VerdictKind, VerdictLoadError, VerdictRecord, VerdictSet};
@@ -511,7 +512,12 @@ pub(super) async fn load(
     });
     match res {
         Ok(s) => Ok((s, SetChange::Base)),
-        Err(e) => Err(StepError::retry("load", format!("verdict set {provider}: {e}"))),
+        Err(e) => Err(StepError::retry(
+            "load",
+            Reason::from("the verdicts of lookup provider ")
+                .lookup_provider(provider)
+                .text(format!(": {e}")),
+        )),
     }
 }
 

@@ -54,6 +54,7 @@ use std::time::Duration;
 use jiff::Timestamp;
 use picket_api::edge_config::{DNS_LISTENER, DOH_LISTENER, DOT_LISTENER};
 use picket_api::logs::{BundleVersion, Versions, event_kind};
+use picket_api::reason::{Reason, reason_of};
 use picket_api::session::{
     ApGuardResult, Condition, ExternalHealthEntry, Have, Heartbeat, Hello, MAX_CONDITIONS, UpdateOutcome,
     condition_kind,
@@ -1718,6 +1719,53 @@ struct Effects {
     windows_closed: bool,
 }
 
+/// The reasons in `have`.
+fn activation_reasons(have: &mut Have) -> impl Iterator<Item = &mut Reason> {
+    have.activation.iter_mut().flat_map(|a| {
+        let failed = a.failure.iter_mut().map(|f| &mut f.reason);
+        failed.chain(a.not_loaded.iter_mut().map(|p| &mut p.reason))
+    })
+}
+
+/// Writes the names of the resources into the reasons an edge reports: from here on they are text. Returns
+/// the reason of its failed activation as the edge gave it.
+async fn name_reasons(
+    state: &SharedState,
+    conditions: &mut Vec<Condition>,
+    have: &mut Have,
+) -> Option<Reason> {
+    let write = |c: Option<&rusqlite::Connection>, conditions: &mut [Condition], have: &mut Have| {
+        activation_reasons(have).for_each(|r| *r = names::reason(c, r).into());
+        for d in conditions.iter_mut().filter_map(|c| c.detail.as_mut()) {
+            // The alert's details have the condition's. Its reason is text when they are built again.
+            let said = reason_of(d);
+            names::reasons_in(c, d);
+            names::note_resources(d, said.as_ref());
+        }
+    };
+    let failure = have.activation.as_ref().and_then(|a| a.failure.as_ref());
+    let failure = failure.map(|f| f.reason.clone());
+    let in_conditions = conditions
+        .iter()
+        .any(|c| c.detail.as_ref().and_then(reason_of).is_some());
+    if in_conditions || activation_reasons(have).any(|r| r.resources().next().is_some()) {
+        let (mut cs, mut h) = (conditions.clone(), have.clone());
+        let named = state.db.read(move |c| {
+            write(Some(c), &mut cs, &mut h);
+            Ok::<_, CoreError>((cs, h))
+        });
+        match named.await {
+            Ok(named) => {
+                (*conditions, *have) = named;
+                return failure;
+            }
+            Err(e) => tracing::warn!("reading the names for an edge's reasons: {e}"),
+        }
+    }
+    write(None, conditions, have);
+    failure
+}
+
 /// Processes a `hello` from session `sid`. Returns false when the session is no longer the
 /// edge's (replaced, or its key no longer registered).
 pub async fn on_hello(
@@ -1752,6 +1800,7 @@ pub async fn on_hello(
                 || p.arch != info.arch
                 || p.lookup_modules != info.lookup_modules
         });
+    name_reasons(state, &mut hello.conditions, &mut hello.have).await;
     let specs = condition_alerts(state, &edge.id, &hello.conditions, &hello.have);
     let hub = state.edges.hub.clone();
     let alerts = state.alerts.clone();
@@ -2096,6 +2145,7 @@ pub async fn on_heartbeat(
     // The interface report, when this heartbeat carries one, is merged into its own field: the
     // heartbeat replaces the last one whole, and most say nothing about interfaces.
     let interfaces = take_interfaces(&mut hb.interfaces, now);
+    let said = name_reasons(state, &mut hb.conditions, &mut hb.have).await;
     let hb = Arc::new(hb);
     let prev_hb = prev.heartbeat.as_deref();
     let early = super::hub::HeartbeatEarly {
@@ -2334,7 +2384,7 @@ pub async fn on_heartbeat(
                 Some(&json!({"by": "heartbeat"})),
                 &mut ch,
             )?;
-            let failing = activation_alert(&alert_ctx, &tx, &hb2)?;
+            let failing = activation_alert(&alert_ctx, &tx, &hb2, said.as_ref())?;
             if let Some(v) = &hb2.versions {
                 resolve_activations_in(&alerts, &tx, &edge_id, &hb2, v, failing.as_ref(), &mut ch)?;
             }
@@ -2629,6 +2679,7 @@ fn activation_alert(
     ctx: &AlertApply<'_>,
     tx: &Transaction<'_>,
     hb: &Heartbeat,
+    said: Option<&Reason>,
 ) -> rusqlite::Result<Option<RaiseSpec>> {
     use picket_api::session::ActivationState as S;
     let failing = |a: &&picket_api::session::ActivationStatus| {
@@ -2691,7 +2742,7 @@ fn activation_alert(
             ));
         }
     }
-    let spec = RaiseSpec::new(
+    let mut spec = RaiseSpec::new(
         "edge_activation_failed",
         Severity::Warning,
         format!("edge_activation_failed:{}:{target}", ctx.edge_id),
@@ -2700,6 +2751,7 @@ fn activation_alert(
                "dns_ends": ends.map(|t| crate::util::ts(&t))}),
     )
     .edge(ctx.edge_id);
+    names::note_resources(&mut spec.details, said);
     Ok(Some(spec))
 }
 
@@ -4532,7 +4584,7 @@ mod tests {
                 edge_name: "home",
                 now: hb.ts - jiff::SignedDuration::from_hours(1),
             };
-            let failing = activation_alert(&ctx, &tx, hb).unwrap();
+            let failing = activation_alert(&ctx, &tx, hb, None).unwrap();
             let v = hb.versions.as_ref().unwrap();
             resolve_activations_in(&alerts, &tx, "e1", hb, v, failing.as_ref(), &mut ch).unwrap();
             let raised = "SELECT count FROM alerts WHERE dedupe_key = ?1";

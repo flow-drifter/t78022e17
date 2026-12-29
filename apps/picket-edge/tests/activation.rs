@@ -198,13 +198,26 @@ async fn wait_serving(r: &Running, b: &str, id: &str) {
 }
 
 fn events(core: &MockCore, kind: &str) -> Vec<Value> {
-    core.with(|s| {
+    let mut found: Vec<Value> = core.with(|s| {
         s.logs
             .iter()
             .filter(|l| l["t"] == "event" && l["kind"] == kind)
             .cloned()
             .collect()
-    })
+    });
+    // As text: a reason with a resource in it is sent as its parts.
+    for e in &mut found {
+        if let Ok(r) = serde_json::from_value::<picket_api::reason::Reason>(e["reason"].clone()) {
+            e["reason"] = r.to_string().into();
+        }
+    }
+    found
+}
+
+/// How a reason names the file `blobs/<id>`.
+fn file_of(key: &str) -> String {
+    let id = key.strip_prefix("blobs/").unwrap_or(key);
+    format!("file {}", picket_api::ids::short_id(id))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1389,7 +1402,7 @@ async fn a_start_without_core_answers_dns_though_a_verdict_sets_files_are_gone()
         let part = have.not_loaded.first().unwrap();
         assert_eq!((&*part.component, &*part.id), ("verdict_set", "vp"));
         assert!(
-            !["pending", "storage_unavailable"].contains(&&*part.reason),
+            !["pending", "storage_unavailable"].contains(&part.reason.to_string().as_str()),
             "{}",
             part.reason
         );
@@ -2009,9 +2022,16 @@ async fn only_a_copy_with_wrong_bytes_is_removed() {
     assert!(!e.permanent, "{e}");
     for c in &copies {
         assert!(c.exists());
-        assert!(e.reason.contains(&c.display().to_string()), "{e}");
     }
-    assert!(e.reason.contains("Permission denied"), "{e}");
+    assert_eq!(
+        e.reason.to_string().matches("Permission denied").count(),
+        1,
+        "{e}"
+    );
+    assert!(
+        !e.reason.contains(copies[0].to_str().unwrap()),
+        "no path, which has the ID: {e}"
+    );
 
     std::fs::set_permissions(&copies[0], std::fs::Permissions::from_mode(0o640)).unwrap();
     std::fs::write(&copies[0], b"a dolta").unwrap();
@@ -2047,7 +2067,13 @@ async fn a_head_with_wrong_bytes_is_neither_used_nor_written() {
         place().await.unwrap_err(),
     ] {
         assert_eq!((e.stage, e.permanent), ("verify", false), "{e}");
-        assert_eq!(e.reason, format!("{key}: blake3 mismatch"));
+        assert_eq!(
+            e.reason.to_string(),
+            format!(
+                "version {} of bundle b: blake3 mismatch",
+                picket_api::ids::short_id(&id)
+            )
+        );
     }
     assert!(kept.iter().all(|p| !p.exists()));
 
@@ -2126,7 +2152,7 @@ async fn unreadable_delta(lost: bool) {
 
     let cfg2 = core.set_config(&config(&up, json!({"b": id2})));
     core.changed(&cfg2);
-    let why = |reason: &str| reason.contains(path.to_str().unwrap()) && reason.contains("Permission denied");
+    let why = |reason: &str| reason.contains("can't read the local copy: Permission denied");
     assert!(
         wait_until(T, || events(&core, "activation_failed")
             .iter()
@@ -2140,7 +2166,7 @@ async fn unreadable_delta(lost: bool) {
             |a| a.target.as_deref() == Some(&cfg2)
                 && a.failure
                     .as_ref()
-                    .is_some_and(|f| why(&f.reason) && f.retry_at.is_some())
+                    .is_some_and(|f| why(&f.reason.to_string()) && f.retry_at.is_some())
         ))
         .await,
         "{:?}",
@@ -2986,8 +3012,17 @@ async fn a_replacement_that_fits_only_alone_waits_for_a_budget_that_fits_both() 
         .map(|e| e["reason"].as_str().unwrap_or_default().to_owned())
         .unwrap_or_default();
     assert!(
-        reason.contains("keeps using x") && reason.contains("bundle_budget_mib"),
+        reason.contains("keeps using x (") && reason.contains("bundle_budget_mib"),
         "an actionable reason: {reason}"
+    );
+    let sent = core.with(|s| {
+        let mut events = s.logs.iter().filter(|l| l["kind"] == "activation_failed");
+        events.find(|e| e["bundle"] == "y").unwrap()["reason"].clone()
+    });
+    let x = json!({"kind": "bundle", "id": "x"});
+    assert!(
+        sent.as_array().unwrap().contains(&x),
+        "core can write its name: {sent}"
     );
     let name = |l: &str| l.trim_start_matches("||").trim_end_matches('^').to_owned();
     assert_eq!(r.edge.active().object_id.as_deref(), Some(cfg1.as_str()));
@@ -3638,7 +3673,7 @@ async fn a_start_loads_shards_at_once_and_names_the_first_that_fails() {
     let failed = events_soon(&core, "activation_failed").await;
     assert_eq!(failed[0]["stage"], "verify", "{failed:#?}");
     let reason = failed[0]["reason"].as_str().unwrap();
-    assert!(reason.contains(&key(0)), "{failed:#?}");
+    assert!(reason.contains(&file_of(&key(0))), "{failed:#?}");
     // Both files whole again: a retry loads everything.
     core.with(|s| {
         s.objects.insert(key(0), good);
@@ -8513,7 +8548,7 @@ async fn an_applied_object_lists_the_parts_it_runs_without() {
     assert_eq!(a.not_loaded.len(), 1, "{:?}", a.not_loaded);
     let p = &a.not_loaded[0];
     assert_eq!(
-        (p.component.as_str(), p.id.as_str(), p.reason.as_str()),
+        (p.component.as_str(), p.id.as_str(), p.reason.to_string().as_str()),
         ("bundle", "b", "storage_unavailable")
     );
     assert_eq!(h.versions.unwrap().not_loaded.cold, ["b"]);
@@ -9518,7 +9553,7 @@ async fn a_layer_file_unavailable_for_now_fails_phase_1_for_a_retry_with_it() {
         events(&core, "activation_failed")
     );
     assert!(
-        failed()[0]["reason"].as_str().unwrap().contains(&key),
+        failed()[0]["reason"].as_str().unwrap().contains(&file_of(&key)),
         "{:#?}",
         failed()
     );
@@ -15879,7 +15914,7 @@ async fn a_failure_after_phase_1_takes_its_layer_back_to_o_exactly() {
     assert!(
         failed_at("overrides")[0]["reason"]
             .as_str()
-            .is_some_and(|r| r.contains(&overrides)),
+            .is_some_and(|r| r.contains(&file_of(&overrides))),
         "{:#?}",
         failed_at("overrides")
     );
@@ -15983,7 +16018,7 @@ async fn a_layer_file_core_no_longer_has_leaves_the_bundle_unlayered_and_says_wh
     let why = |start: &str| {
         x.divergences
             .iter()
-            .any(|d| d.starts_with(start) && d.contains(&lost))
+            .any(|d| d.starts_with(start) && d.contains(&file_of(&lost)))
     };
     assert!(
         why("bundle b: phase 1 attached no layer: "),
@@ -16012,7 +16047,7 @@ async fn a_layer_file_core_no_longer_has_leaves_the_bundle_unlayered_and_says_wh
         head_event
             .as_ref()
             .and_then(|e| e["no_layer"].as_str())
-            .is_some_and(|w| w.contains(&lost)),
+            .is_some_and(|w| w.contains(&file_of(&lost))),
         "{head_event:#?}"
     );
     case.r.shutdown().await;

@@ -34,6 +34,7 @@ pub mod ids;
 pub mod log_format;
 pub mod logs;
 pub mod names;
+pub mod reason;
 #[cfg(feature = "roots")]
 pub mod roots;
 pub mod sensor;

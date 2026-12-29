@@ -62,7 +62,7 @@ impl Activator for DnsActivator {
                 return Activation::Failed {
                     at: Box::new(Component::config()),
                     stage: "build".into(),
-                    reason,
+                    reason: reason.into(),
                     lost: None,
                 };
             }
@@ -70,7 +70,7 @@ impl Activator for DnsActivator {
                 return Activation::Failed {
                     at: Box::new(Component::config()),
                     stage: "build".into(),
-                    reason: crate::diag::cap(e),
+                    reason: crate::diag::cap(e).into(),
                     lost: None,
                 };
             }

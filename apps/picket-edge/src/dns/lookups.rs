@@ -30,6 +30,7 @@ use async_trait::async_trait;
 use picket_api::edge_config::EdgeConfig;
 use picket_api::histogram::Histogram;
 use picket_api::logs::LogRecord;
+use picket_api::reason::Reason;
 use picket_api::session::{LookupMetrics, MAX_LOOKUP_PROVIDERS};
 use picket_lookup::{
     ClientOptions, ConnectionFactory, Connections, DnsClientError, DnsServer, DnsServerClient, LateAnswer,
@@ -352,17 +353,16 @@ impl Lookups {
         self.registry.ids().map(str::to_owned).collect()
     }
 
-    pub fn check_availability(&self, config: &EdgeConfig) -> Result<(), String> {
+    pub fn check_availability(&self, config: &EdgeConfig) -> Result<(), Reason> {
         for id in super::runtime::required_providers(config) {
-            let provider = config
-                .lookup_providers
-                .get(id)
-                .ok_or_else(|| format!("missing synchronous lookup provider {id:?}"))?;
+            let provider = config.lookup_providers.get(id).ok_or_else(|| {
+                let missing = Reason::from("missing synchronous lookup provider \"");
+                missing.lookup_provider(id).text('"')
+            })?;
             if !self.registry.contains(&provider.module) {
-                return Err(format!(
-                    "synchronous lookup provider {id:?} needs unavailable module {:?}",
-                    provider.module
-                ));
+                return Err(Reason::from("synchronous lookup provider \"")
+                    .lookup_provider(id)
+                    .text(format!("\" needs unavailable module {:?}", provider.module)));
             }
         }
         Ok(())

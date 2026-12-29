@@ -438,17 +438,38 @@ pub fn annotate(e: io::Error, path: &Path) -> io::Error {
         .iter()
         .any(|c| e.raw_os_error() == Some(c.raw_os_error()));
     if loop_or_notdir && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return io::Error::new(
-            e.kind(),
-            format!("{} is a symlink; refusing to follow it", path.display()),
-        );
+        let cause = "it is a symlink; refusing to follow it".to_owned();
+        let said = format!("{} is a symlink; refusing to follow it", path.display());
+        return io::Error::new(e.kind(), PathError { said, cause });
     }
     path_error(&e, path)
 }
 
 /// `e` with the path. Asks the file system nothing.
 pub fn path_error(e: &io::Error, path: &Path) -> io::Error {
-    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+    let said = format!("{}: {e}", path.display());
+    io::Error::new(
+        e.kind(),
+        PathError {
+            said,
+            cause: cause(e),
+        },
+    )
+}
+
+/// An error with its path, and what it is without.
+#[derive(Debug, thiserror::Error)]
+#[error("{said}")]
+struct PathError {
+    said: String,
+    cause: String,
+}
+
+/// `e` without the path that [`path_error`] or [`annotate`] added: for what core shows, where a path with a
+/// list's ID in it says nothing.
+pub fn cause(e: &io::Error) -> String {
+    let with_path = e.get_ref().and_then(|e| e.downcast_ref::<PathError>());
+    with_path.map_or_else(|| e.to_string(), |e| e.cause.clone())
 }
 
 #[cfg(test)]

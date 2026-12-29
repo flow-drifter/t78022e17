@@ -22,6 +22,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use picket_api::edge_config::{EdgeConfig, ListenerProto, ProxyProtocol, UpstreamGroup, UpstreamProtocol};
+use picket_api::reason::{Reason, ResourceKind};
 
 /// Most bytes read from `/etc/resolv.conf` or one resolver config file, and files per
 /// directory.
@@ -211,7 +212,7 @@ fn group_uses_mtls_tunnel(cfg: &EdgeConfig, g: &UpstreamGroup) -> bool {
 }
 
 /// Every loop `cfg` would run into here, one line each; empty when there is none.
-pub fn find(cfg: &EdgeConfig, ctx: &Context) -> Vec<String> {
+pub fn find(cfg: &EdgeConfig, ctx: &Context) -> Vec<Reason> {
     let own: Vec<(ListenerProto, SocketAddr)> = cfg
         .listeners
         .iter()
@@ -260,7 +261,11 @@ pub fn find(cfg: &EdgeConfig, ctx: &Context) -> Vec<String> {
         if let Some(w) = why_direct(ctx, &own, proto, to)
             .or_else(|| (!zone_only).then(|| why_local(ctx, proto, to, any_fwd)).flatten())
         {
-            out.push(format!("upstream {id:?} ({to}) is {w}"));
+            out.push(
+                Reason::from("upstream \"")
+                    .resource(ResourceKind::Upstream, id)
+                    .text(format!("\" ({to}) is {w}")),
+            );
         }
     }
     for (id, z) in &cfg.forward_zones {
@@ -276,7 +281,11 @@ pub fn find(cfg: &EdgeConfig, ctx: &Context) -> Vec<String> {
             let to = SocketAddr::new(u.ip, u.port);
             if let Some(w) = why_direct(ctx, &own, proto, to).or_else(|| why_local(ctx, proto, to, zone_fwd))
             {
-                out.push(format!("forward zone {id:?} ({}) goes through {to}, {w}", z.zone));
+                out.push(
+                    Reason::from("forward zone \"")
+                        .resource(ResourceKind::ForwardZone, id)
+                        .text(format!("\" goes through {to}, {w}")),
+                );
             }
         }
     }
@@ -292,9 +301,10 @@ pub fn find(cfg: &EdgeConfig, ctx: &Context) -> Vec<String> {
             if let Some(w) = why_direct(ctx, &own, ListenerProto::Dns, to)
                 .or_else(|| why_local(ctx, ListenerProto::Dns, to, host_fwd))
             {
-                out.push(format!(
-                    "the controller's host name resolves through nameserver {ns}, which is {w}"
-                ));
+                out.push(
+                    format!("the controller's host name resolves through nameserver {ns}, which is {w}")
+                        .into(),
+                );
             }
         }
     }
@@ -447,7 +457,7 @@ fn nameservers(path: &Path) -> Vec<IpAddr> {
         .unwrap_or_default()
 }
 
-fn check_with_local(cfg: &EdgeConfig, local: HashSet<IpAddr>) -> Result<(), String> {
+fn check_with_local(cfg: &EdgeConfig, local: HashSet<IpAddr>) -> Result<(), Reason> {
     let ctx = Context {
         local,
         nameservers: nameservers(Path::new(RESOLV_CONF)),
@@ -457,23 +467,23 @@ fn check_with_local(cfg: &EdgeConfig, local: HashSet<IpAddr>) -> Result<(), Stri
     if found.is_empty() {
         Ok(())
     } else {
-        Err(format!("resolver loop: {}", found.join("; ")))
+        Err(Reason::from("resolver loop: ").then(&Reason::join(found, "; ")))
     }
 }
 
 /// Refuses `cfg` when it would loop here (the activation's reason). Blocking I/O: call from a
 /// blocking thread (see [`check_async`] for async callers).
-pub fn check(edge: &crate::edge::Edge, cfg: &EdgeConfig) -> Result<(), String> {
+pub fn check(edge: &crate::edge::Edge, cfg: &EdgeConfig) -> Result<(), Reason> {
     check_with_interfaces(&edge.dns.interfaces, cfg)
 }
 
 fn check_with_interfaces(
     interfaces: &crate::dns::interfaces::Interfaces,
     cfg: &EdgeConfig,
-) -> Result<(), String> {
+) -> Result<(), Reason> {
     let explicit = find(cfg, &Context::default());
     if !explicit.is_empty() {
-        return Err(format!("resolver loop: {}", explicit.join("; ")));
+        return Err(Reason::from("resolver loop: ").then(&Reason::join(explicit, "; ")));
     }
     let snap = interfaces.snapshot();
     let local = snap.last_table().addrs.keys().copied().collect();
@@ -486,7 +496,7 @@ fn check_with_interfaces(
 
 /// Async counterpart to [`check`]: reads host resolver files on a blocking worker thread so
 /// Tokio worker threads never block on filesystem I/O.
-pub async fn check_async(edge: &crate::edge::Edge, cfg: &Arc<EdgeConfig>) -> Result<(), String> {
+pub async fn check_async(edge: &crate::edge::Edge, cfg: &Arc<EdgeConfig>) -> Result<(), Reason> {
     let interfaces = Arc::clone(&edge.dns.interfaces);
     let cfg = Arc::clone(cfg);
     tokio::task::spawn_blocking(move || check_with_interfaces(&interfaces, &cfg))
@@ -496,7 +506,7 @@ pub async fn check_async(edge: &crate::edge::Edge, cfg: &Arc<EdgeConfig>) -> Res
 
 /// An explicit self-reference needs a config edit. A loop that depends on the
 /// current addresses or resolver files can disappear on the next read.
-pub fn activation_failure(cfg: &EdgeConfig, reason: String) -> crate::hooks::Activation {
+pub fn activation_failure(cfg: &EdgeConfig, reason: Reason) -> crate::hooks::Activation {
     use crate::hooks::{Activation, Component};
     let at = Box::new(Component::config());
     let stage = "resolver loop".into();
