@@ -59,6 +59,8 @@ use super::replay::{self, BundleAt, CandKey, Candidates, ClientCtx, Lru, Value};
 
 /// Cold shards kept loaded (each holds its filter, separator directory and overlay).
 const SHARD_CACHE: usize = 16;
+/// The bytes they may take together. A larger one is kept alone.
+const SHARD_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Reads page-file pages from core's blob store.
 struct BlobPages {
@@ -116,7 +118,7 @@ impl ColdCache {
             Err(ShardFailure::Retry(error)) => return Err(error),
         };
         if let Ok(mut slot) = self.shards.lock() {
-            let cache = slot.get_or_insert_with(|| Lru::new(SHARD_CACHE, usize::MAX));
+            let cache = slot.get_or_insert_with(|| Lru::new(SHARD_CACHE, SHARD_CACHE_BYTES));
             // A concurrent reader may have finished loading this immutable shard successfully.
             if let Some(CachedShard::Loaded(loaded)) = cache.get(&key) {
                 return Ok(Some(loaded));
@@ -125,7 +127,7 @@ impl ColdCache {
                 Some(shard) => CachedShard::Loaded(Arc::clone(shard)),
                 None => CachedShard::Failed(Instant::now()),
             };
-            cache.insert(key, value, 1);
+            cache.insert_any(key, value, shard.as_ref().map_or(0, |s| s.memory_usage()));
         }
         Ok(shard)
     }

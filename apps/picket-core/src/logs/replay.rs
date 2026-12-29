@@ -163,7 +163,7 @@ impl<K: std::hash::Hash + Eq, V: Clone> Lru<K, V> {
 
     /// [`Self::insert`], but an entry heavier than `max_weight` on its own is kept too, alone: for
     /// values that would otherwise be built again for every use, and are bounded elsewhere.
-    fn insert_any(&mut self, k: K, v: V, weight: usize) {
+    pub fn insert_any(&mut self, k: K, v: V, weight: usize) {
         self.insert(k, v, weight.min(self.max_weight));
     }
 
