@@ -171,7 +171,7 @@ export function LiveForwardZonesPage({
             icon={Route}
             name={escapeControl(z.zone || id)}
           >
-            <td>{groupLabel}</td>
+            <td className="related-name" title={groupLabel}>{groupLabel}</td>
             <td className="col-secondary">{termLabel(ZONE_FALLBACK, fallback)}</td>
             <td className="col-secondary">
               {formatZoneProfileCount(id, profilesQuery.data, profilesQuery.isPending, profilesQuery.isError)}

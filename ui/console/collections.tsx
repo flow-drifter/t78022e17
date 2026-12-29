@@ -76,6 +76,7 @@ interface Cell {
   key: string | number;
   text: ReactNode;
   time?: boolean;
+  className?: string;
 }
 const cell = (key: string | number, text: ReactNode = key): Cell => ({ key, text });
 const timeCell = (key: string | number, text: ReactNode): Cell => ({ key, text, time: typeof text !== "string" });
@@ -150,7 +151,7 @@ function catalogTable(data: Data, page: keyof typeof catalogPages): Table {
       const preset = withPreset ? presetLabel(page, item.values) : "";
       const cells = spec.columns.map((k) => {
         const field = value(item, k);
-        return k === "updated" && item.values.updated ? timeCell(field, relativeTime(field, undefined, { inline: true })) : cell(field);
+        return k === "updated" && item.values.updated ? timeCell(field, relativeTime(field, undefined, { inline: true })) : { ...cell(field), className: k === "group" ? "related-name" : undefined };
       });
       return {
         id: item.id,
@@ -1450,7 +1451,7 @@ export function Collection({
                   return (
                     <td
                       key={i}
-                      className={right ? "right" : ""}
+                      className={right ? "right" : value.className}
                       title={cellTitle(value)}
                     >
                       <CollectionCellContent
