@@ -3,7 +3,7 @@
 import { alertExamples, bundle, feed, workstation, type AlertExample } from "./full-alerts";
 import { addRecords } from "./investigate";
 import { required } from "./required";
-import { areaOfKind, feedEntries, feedRuns, iso, recordManualRun, TABLET, type DemoState } from "./seed";
+import { areaOfKind, bundleEntries, feedRuns, iso, recordManualRun, TABLET, type DemoState } from "./seed";
 import { mac } from "./unifi";
 
 type AlertRow = DemoState["alerts"][number];
@@ -61,7 +61,7 @@ function fillLists(s: DemoState, now: number) {
   const common = required(s.bundles.find((b) => b.def.id === "block-common"), "Common blocks");
   common.def.feeds = [...(common.def.feeds ?? []), ...many(120, list)];
   for (const b of [...bundles, common]) {
-    b.built = Object.fromEntries((b.def.feeds ?? []).map(({ feed }) => [feed, b.built[feed] ?? feedEntries(s, required(s.feeds.find((f) => f.id === feed), "feed"))]));
+    b.built = { ...bundleEntries(s, b), ...b.built };
     b.runs = feedRuns(s, b);
   }
   const profile = sample(s.profiles, (p) => p.id === "default");

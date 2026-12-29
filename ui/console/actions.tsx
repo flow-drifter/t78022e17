@@ -1,5 +1,5 @@
 import { required } from "../src/lib/required";
-import { Action, ActionHint, InlineEdit, UnavailableAction, type ActionProps } from "./primitives";
+import { Action, ActionHint, InlineEdit, UnavailableAction, useSteadyList, type ActionProps } from "./primitives";
 export { Action, ActionHint, InlineEdit, QuickActions, UnavailableAction } from "./primitives";
 import { useFeedPolicy } from "./feed-policy";
 import { hasDraft } from "./drafts";
@@ -47,6 +47,8 @@ import {
   type Bundle,
 } from "./model";
 import {
+  FactList,
+  type FactRow,
   FeedIcon,
   FeedCategory,
   feedSource,
@@ -65,12 +67,13 @@ import {
   Note,
 } from "./shared";
 import type { DetailProps } from "./inventory";
+import { FieldError } from "./setting-focus";
 
 // Use the same inspector and footer as nested resource creation. The parent
 // stays mounted so cancelling returns to the original row, tab and draft.
 export function PanelAction({
-  label, hint, title, submit, children, apply, compact, submitDisabled, icon, onOpen, onOpenChange,
-}: ActionProps & { compact?: boolean; submitDisabled?: boolean; onOpen?: () => void }) {
+  label, hint, title, submit, children, apply, compact, submitDisabled, icon, onOpen, onOpenChange, footerNote,
+}: ActionProps & { compact?: boolean; submitDisabled?: boolean; onOpen?: () => void; footerNote?: ReactNode }) {
   const [open, setOpen] = useState(false);
   function setDialogOpen(next: boolean) {
     if (next) onOpen?.();
@@ -91,7 +94,7 @@ export function PanelAction({
             <Dialog.Close className="icon" aria-label="Close details"><X /></Dialog.Close>
           </div>
           <div className="tab-body">
-            <InlineEdit dirty unsaved={false} submit={submit} submitDisabled={submitDisabled}
+            <InlineEdit dirty unsaved={false} footerNote={footerNote} submit={submit} submitDisabled={submitDisabled}
               cancel={() => setDialogOpen(false)} apply={() => { void apply(); setDialogOpen(false); }}>
               <div className="section">{children}</div>
             </InlineEdit>
@@ -427,7 +430,9 @@ function ExportRules({ feed, ctx }: Readonly<{ feed: Feed; ctx: DetailProps }>) 
   const available = ctx.data.rules.filter((r) => r.feed === feed.id).map((r) => r.text);
   const total = feed.idsRules ?? feedCount(feed);
   const partial = !!feed.provider && available.length < total;
-  if (!available.length && !feed.source?.trim()) return <p>No source rules are available for this feed in the demo.</p>;
+  if (!available.length && !feed.source?.trim()) {
+    return <p>{total ? "The demo only counts this feed’s records. There are no rules to export." : "This feed has no rules to export."}</p>;
+  }
   return (
     <>
       <p>
@@ -678,6 +683,7 @@ export function FeedSettings({ feed, ctx, cancelNew }: Readonly<{ feed?: Feed; c
   const hasNewUnsaved = !!(handling.dirty || name || provider || file || pendingImport || !enabled || category !== "mixed" || format !== "adblock");
   return (
     <InlineEdit
+      place={ctx.tab}
       unsaved={feed ? undefined : hasNewUnsaved}
       dirty={settingsDirty || pendingImport}
       apply={save}
@@ -799,6 +805,21 @@ export function OrderButtons<T>({
   });
 }
 
+/** Runs a save. The overrides filter can leave out the very field that it is refused for, so that clears it. */
+export function showRefused(ctx: Pick<DetailProps, "overridesOnly" | "toggleOverrides">, save: () => void) {
+  try {
+    save();
+  } catch (error) {
+    if (error instanceof FieldError && ctx.overridesOnly) ctx.toggleOverrides();
+    throw error;
+  }
+}
+
+/** The records that keep one from being deleted: each by name, or their number and where they are listed. */
+export function listedAt(names: readonly string[], where: string) {
+  return names.length > 3 ? `${fmt(names.length)} records. ${where} lists them.` : names.join(", ") + ".";
+}
+
 function membershipDisplayLimit(
   showAll: boolean | undefined,
   chosen: { id: string; name: string; icon?: ReactNode }[],
@@ -896,6 +917,7 @@ export function MembershipChoices({
   select: (ids: string[]) => void;
 }>) {
   const [expanded, setExpanded] = useState(false);
+  const steady = useSteadyList();
   const byId = new Map(options.map((o) => [o.id, o]));
   const lowerTitle = lowerLabel(title);
   const searchLabel = "Search " + lowerTitle;
@@ -921,7 +943,8 @@ export function MembershipChoices({
         items={items}
         value={selected}
         onValueChange={select}
-        onOpenChange={(open) => {
+        onOpenChange={(open, details) => {
+          steady.onOpenChange(open, details.event);
           setSnapshot(open ? new Set(selected) : undefined);
           if (!open) setSearch("");
         }}
@@ -933,7 +956,7 @@ export function MembershipChoices({
         filter={matches}
       >
         <div className="choice multi-choice" data-label={title}>
-          <span className={showAll || expanded ? "chips" : "chips collapsed"}>
+          <span className={showAll || expanded || chosen.length <= limit ? "chips" : "chips collapsed"}>
             <MembershipSelectionChips
               ordered={ordered}
               summary={summary}
@@ -945,15 +968,15 @@ export function MembershipChoices({
               onToggleExpand={() => setExpanded(!expanded)}
             />{" "}
           </span>
-          <Combobox.Trigger {...editMark(edited)} className="multi-trigger" aria-label={title}>
+          <Combobox.Trigger ref={steady.trigger} {...editMark(edited)} className="multi-trigger" aria-label={title}>
             <Combobox.Icon>
               <ChevronDown size={14} />
             </Combobox.Icon>
           </Combobox.Trigger>
         </div>
         <Combobox.Portal>
-          <Combobox.Positioner className="floating" sideOffset={6} align="start" collisionPadding={8}>
-            <Combobox.Popup className="popup choices multi-options">
+          <Combobox.Positioner className="floating" anchor={steady.anchor} sideOffset={6} align="start" collisionPadding={8}>
+            <Combobox.Popup ref={steady.popup} className="popup choices multi-options">
               <label className="source-search">
                 <Search />
                 <Combobox.Input
@@ -1471,7 +1494,8 @@ function computeMembershipState(params: {
   } = params;
   const dnsName = typedDns ?? (cancelNew ? slugFromName(name, 63) : savedDns);
   const renaming = !!profile && !cancelNew && dnsName !== savedDns;
-  const identityChanged = renaming || colour !== originalColour || name !== original;
+  const typedNew = !!cancelNew && !!profile && typedDns !== undefined && typedDns !== slugFromName(name, 63);
+  const identityChanged = renaming || typedNew || colour !== originalColour || name !== original;
   const bundlesChanged =
     changedList(initial, selected) ||
     changedList(profile?.allow ?? [], allowed) ||
@@ -1483,7 +1507,7 @@ function computeMembershipState(params: {
     changedList(after, savedAfter);
   const dirty =
     purpose !== (bundle?.purpose ?? "block") ||
-    Boolean(cancelNew && profile && typedDns !== undefined && typedDns !== slugFromName(name, 63)) ||
+    typedNew ||
     !!Object.keys(options).length ||
     rulesDirty ||
     routingChanged ||
@@ -1592,6 +1616,7 @@ function MembershipIdentityCard({
             label="Purpose"
             value={purpose}
             onChange={(v) => {
+              if (v === purpose) return;
               setPurpose(v as BundlePurpose);
               select([]);
               setCap("");
@@ -1733,7 +1758,7 @@ function Membership({
       dirty={!!cancelNew || dirty}
       unsaved={dirty}
       submit={cancelNew ? "Create " + title.toLowerCase() : "Apply Changes"}
-      apply={save}
+      apply={() => showRefused(ctx, save)}
       cancel={
         cancelNew ??
         (() => {
@@ -1874,11 +1899,12 @@ function deleteBlockedReason(record: RecordProps, ctx: DetailProps): ReactNode {
   }
   const providers = page === "bundles" ? demo.lookupUsers(item.id) : [];
   if (providers.length) {
-    return "Remove this bundle from the lookup scope of " + providers.map((p) => p.name).join(", ") + " first.";
+    return "Remove this bundle from its lookup scopes first. It is used by " + listedAt(providers.map((p) => p.name), "Overview");
   }
   const dependencies = recordDependencies(record, data);
   if (!dependencies.length) return "";
   if (page === "bundles") {
+    if (dependencies.length > 3) return `Remove this bundle from its ${fmt(dependencies.length)} profiles before deleting it. Overview lists them.`;
     return (
       <>
         Remove this bundle from {dependencies.length === 1 ? "profile" : "profiles"}{" "}
@@ -1889,7 +1915,10 @@ function deleteBlockedReason(record: RecordProps, ctx: DetailProps): ReactNode {
       </>
     );
   }
-  const kind = page === "profiles" ? "network" : "bundle";
+  const [kind, tab] = page === "profiles" ? ["network", "Assignments"] : ["bundle", "Overview"];
+  if (dependencies.length > 3) {
+    return `Remove this ${creation[page]} from its ${fmt(dependencies.length)} ${kind}s before deleting it. ${tab} lists them.`;
+  }
   return `Remove this ${creation[page]} from the ${kind}${dependencies.length === 1 ? "" : "s"} ${dependencies.map((v) => v.name).join(", ")} before deleting it.`;
 }
 
@@ -1914,6 +1943,19 @@ export function Manage({ record, ctx }: Readonly<{ record: RecordProps; ctx: Det
   );
 }
 
+/** What a held update would change, in the figures of its alert. */
+export function heldFacts(feed: Feed): FactRow[] {
+  return (feed.status.pending_update?.changes ?? []).flatMap(({ rule_type, previous, added, removed }) => {
+    const rules = rule_type.toUpperCase() + " rules";
+    return [
+      { key: rule_type, label: rules + " now", value: fmt(previous) },
+      { key: rule_type + "+", label: "Added", value: <span className="green">+{fmt(added)}</span> },
+      { key: rule_type + "-", label: "Removed", value: <span className="red">−{fmt(removed)}</span> },
+      { key: rule_type + "=", label: rules + " after", value: fmt(previous + added - removed) },
+    ];
+  });
+}
+
 export function HeldActions({ feed, ctx }: Readonly<{ feed: Feed; ctx: DetailProps }>) {
   const { demo, changed } = ctx;
   return (
@@ -1929,6 +1971,7 @@ export function HeldActions({ feed, ctx }: Readonly<{ feed: Feed; ctx: DetailPro
           changed("Update accepted · Alert resolved");
         }}
       >
+        <FactList rows={heldFacts(feed)} />
         <p>The proposed records replace the active list. Picket rebuilds affected bundles and resolves the hold.</p>
       </Action>
       <Action

@@ -2,7 +2,7 @@ import { nextTimeRowIndex, timestamp } from "./time";
 import { escapeControl, escapeControlKeepLines } from "../src/lib/text";
 import { hasControlCharacter, PASSWORD_CONTROL_HINT, validateNewPassword } from "../src/lib/password";
 import { Fragment, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Server, Clock, Clock3, Download, Funnel, FingerprintPattern, KeyRound } from "lucide-react";
+import { Server, Clock, Clock3, Download, Funnel, FingerprintPattern, KeyRound, X } from "lucide-react";
 import { coreHosts, corePortDefaults, isDnsLabel } from "./model";
 import { CopyValue } from "./copy";
 import {
@@ -18,7 +18,7 @@ import { InlineEdit } from "./actions";
 import type { DetailProps } from "./inventory";
 import { saveFile } from "./recovery";
 import { alertTone, Choice, GatewayLabel, ListSearch, Note, SettingLabel, SettingInput, InheritedField, Pop, Toggle, editMark } from "./shared";
-import { capitalise, DataTable, FilterPanel, limit, toggle, type FilterGroup, type Selections } from "./table";
+import { capitalise, DataTable, FilterPanel, limit, tablePane, toggle, type FilterGroup, type Selections } from "./table";
 
 type Context = Pick<DetailProps, "demo" | "data" | "changed" | "go">;
 const blank = { current: "", password: "", repeat: "" };
@@ -42,6 +42,7 @@ function Access({ ctx }: Readonly<{ ctx: Context }>) {
   const values = { ...saved, ...draft };
   const files = values.tls === "file";
   const zones = ctx.demo.ca.zones;
+  const defaultHost = coreHosts([], zones)[0];
   function host(raw: string) {
     const name = raw.trim().toLowerCase().replace(/\.$/, "");
     if (name.length > 253 || !name.split(".").every(isDnsLabel) || !zones.some((z) => name.endsWith("." + z)))
@@ -93,9 +94,10 @@ function Access({ ctx }: Readonly<{ ctx: Context }>) {
         {input("key", "Private key file", "Enter only the path. Never paste the private key.", "/etc/picket/key.pem")}
         <p>The demo cannot check files on Core. Check both paths before restarting.</p>
       </>}
-      {input("names", accessFields[1], "Separate names with commas. Use names under a permitted LAN CA zone. The first is used for the console and gateways.", new URL(ctx.data.adminUrl).hostname)}
+      {input("names", accessFields[1], "Separate names with commas. Use names under a permitted LAN CA zone. The first is used for the console and gateways.", defaultHost)}
       {values.names !== saved.names && <Note severity="warning" title="Check access before saving">
-        Core will only accept requests for the configured names. Make sure the new address resolves and is covered by the certificate.
+        {values.names.trim() ? "Core will only accept requests for the configured names." : <>The console goes back to <strong>{defaultHost}</strong>.</>}{" "}
+        Make sure the new address resolves and is covered by the certificate.
       </Note>}
       {input("dns", accessFields[2], "All gateways share this name under a permitted LAN CA zone. Leave blank to turn off DoH and DoT.", "Off")}
       {saved.dns && !values.dns.trim() && <Note severity="warning" title="Encrypted DNS will turn off">
@@ -291,6 +293,7 @@ export function Administration({ ctx }: Readonly<{ ctx: Context }>) {
         ))}
         <details className="settings-group">
           <summary>Release verification keys</summary>
+          {!data.settings.release_keys.length && <p>The demo has no release keys. Core lists the public keys it checks updates against here.</p>}
           {data.settings.release_keys.map((key) => (
             <div className="subscription" key={key}>
               <CopyValue label="Copy public key" value={key} />
@@ -317,12 +320,12 @@ const gapReasons = {
   unreadable: "The gateway could not read a diagnostic file.",
 };
 
-export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Context; source?: string; search: string }>) {
+export function Diagnostics({ ctx, source = "core", search, since }: Readonly<{ ctx: Context; source?: string; search: string; since?: string }>) {
   const { demo, data, go } = ctx;
   const sourceRef = useMemo(() => parseDiagSourceId(source), [source]);
   const sourceValue = diagSourceRouteId(sourceRef);
   const edge = sourceRef.kind === "edge" ? data.edges.find((e) => e.id === sourceRef.id) : undefined;
-  const [range, setRange] = useState<DiagWindow>("24h");
+  const [range, setRange] = useState<DiagWindow>(WINDOWS.find((w) => w === since) ?? "24h");
   const [term, setTerm] = useState(search);
   const [selected, setSelected] = useState<Selections>({});
   const { severity: levels = [], component: components = [] } = selected;
@@ -370,11 +373,20 @@ export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Co
   );
   const start = offset >= rows.length ? 0 : offset;
   const visibleRows = rows.slice(start, start + limit);
-  const [activeTimeRow, setActiveTimeRow] = useState(0);
-  const focusedTimeRow = Math.min(activeTimeRow, Math.max(0, visibleRows.length - 1));
+  // Another search or page starts again at its first row.
+  const view = JSON.stringify([start, range, selected, needle]);
+  const [activeTime, setActiveTime] = useState({ view, row: 0 });
+  const focusedTimeRow = activeTime.view === view ? Math.min(activeTime.row, Math.max(0, visibleRows.length - 1)) : 0;
+  const setActiveTimeRow = (row: number) => setActiveTime({ view, row });
+  const chosen = [...levels.map(capitalise), ...components.map(escapeControl)];
+  function clearFilters() {
+    setSelected({});
+    setOffset(0);
+  }
   const scroll = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
-    if (scroll.current) scroll.current.scrollTop = 0;
+    const pane = tablePane(scroll.current);
+    if (pane) pane.scrollTop = 0;
   }, [start, range, selected, term, now]);
   function download() {
     // Export only the demo API’s redacted log lines, never the search or configuration.
@@ -436,7 +448,7 @@ export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Co
                 setOffset(0);
               }}
             />
-            <Pop label="Filter" active={!!levels.length || !!components.length} buttonClass="tool" trigger={<Funnel size={16} />}>
+            <Pop label="Filter" triggerLabel={chosen.length ? "Filter, " + chosen.join(", ") : undefined} active={chosen.length > 0} buttonClass="tool" trigger={<Funnel size={16} />}>
               <FilterPanel
                 groups={groups}
                 selected={selected}
@@ -444,10 +456,7 @@ export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Co
                   setSelected({ ...selected, [kind]: toggle(selected[kind] ?? [], id) });
                   setOffset(0);
                 }}
-                clear={() => {
-                  setSelected({});
-                  setOffset(0);
-                }}
+                clear={clearFilters}
               />
             </Pop>
             <button
@@ -462,6 +471,27 @@ export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Co
           </>
         )}
       </div>
+      {!offline && chosen.length > 0 && (
+        <div className="filter-chips">
+          {(["severity", "component"] as const).flatMap((kind) => (selected[kind] ?? []).map((id) => {
+            const label = kind === "severity" ? capitalise(id) : escapeControl(id);
+            return (
+              <button
+                key={kind + id}
+                className="clear-filter"
+                aria-label={"Clear filter " + label}
+                onClick={() => {
+                  setSelected({ ...selected, [kind]: toggle(selected[kind] ?? [], id) });
+                  setOffset(0);
+                }}
+              >
+                {label}
+                <X size={13} />
+              </button>
+            );
+          }))}
+        </div>
+      )}
       {!!missing.length && (
         <output className="log-gap">
           <Note title={missing.every((g) => g.reason === "removed") ? "Log retention" : "Log availability"}>
@@ -474,7 +504,7 @@ export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Co
           Gateway logs are unavailable while disconnected.{" "}
           {edge && (
             <>
-              <a className="text-link" {...go.link("unifi", edge.id)}>
+              <a className="text-link" {...go.link("unifi", edge.gatewayId)}>
                 Open gateway
               </a>{" "}
               ·{" "}
@@ -485,7 +515,7 @@ export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Co
           </a>
         </div>
       ) : (
-        <div className="grid-scroll" ref={scroll}>
+        <div className="grid-scroll page-table" ref={scroll}>
           <DataTable
             label="Diagnostic logs"
             className="log-lines"
@@ -497,7 +527,12 @@ export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Co
               setOffset(n);
             }}
             noun={entryNoun}
-            empty={<p className="log-empty">{emptyText}</p>}
+            empty={
+              <p className="log-empty">
+                {emptyText}{" "}
+                {chosen.length > 0 && <button type="button" className="text-link" onClick={clearFilters}>Clear filters</button>}
+              </p>
+            }
           >
             <thead>
               <tr>

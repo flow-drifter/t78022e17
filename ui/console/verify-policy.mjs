@@ -250,7 +250,7 @@ try {
   assert.equal(await field("Clean lifetime").inputValue(), "6h");
   await field("Clean lifetime").fill("31d");
   await button("Apply Changes");
-  assert.match(await panel.innerText(), /0s to 30d/);
+  assert.match(await panel.innerText(), /up to 30d/);
   await field("Clean lifetime").fill("4h");
   await field("Block lifetime").fill("2d");
   await expand("Advanced");

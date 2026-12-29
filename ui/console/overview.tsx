@@ -79,6 +79,7 @@ export function Overview({ data, go, range }: Readonly<{ data: Data; go: Go; ran
             logs={visible}
             range={range}
             size="large"
+            decisions={selected}
             figures={
               <DecisionFilters layout="dashboard" decisions={logs.map((log) => names[log.decision] ?? log.decision)} selected={selected} onChange={setSelected} />
             }

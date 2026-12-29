@@ -56,11 +56,12 @@ export function interval({ time, end }: Pick<ChartPoint, "time" | "end">) {
 function BarStack({ peak, values }: Readonly<{ peak: number; values: readonly ChartPart[] }>) {
   const total = values.reduce((sum, [, count]) => sum + count, 0);
   if (!total) return null;
+  // Shares rather than the counts: flex leaves the bar short when these add up to less than one.
   return (
     <div className="bar-stack" style={{ height: `${(total / peak) * 100}%` }}>
       {values.map(
         ([colour, count], i) =>
-          count > 0 && <span key={colour} style={{ background: `var(--${colour})`, flex: count, order: i === 0 ? 1 : 0 }} />,
+          count > 0 && <span key={colour} style={{ background: `var(--${colour})`, flex: (count / total) * 100, order: i === 0 ? 1 : 0 }} />,
       )}
     </div>
   );
@@ -467,6 +468,8 @@ export function ChartBars({
   );
 }
 
+const signed = (sign: string, count: number) => (count ? sign + fmt(count) : "0");
+
 export interface ChangeSeriesPoint {
   time: number;
   end?: number;
@@ -528,7 +531,7 @@ export function ChangeChart({
         {(name) => (
           <>
             <small>{name}</small>
-            <strong>{name === "Added" ? "+" + fmt(added) : "−" + fmt(removed)}</strong>
+            <strong>{name === "Added" ? signed("+", added) : signed("−", removed)}</strong>
           </>
         )}
       </ChartFilters>

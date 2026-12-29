@@ -257,6 +257,13 @@ export function Backup({ data }: Readonly<{ data: Data }>) {
           <Terminal size={16} />
           Offline recovery
         </h2>
+        <fieldset className="segments" aria-label="Installation">
+          {["Systemd", "Docker"].map((name, i) => (
+            <button key={name} aria-pressed={container === !!i} onClick={() => setContainer(!!i)}>
+              {name}
+            </button>
+          ))}
+        </fieldset>
         <p>
           Use a release with the same database version. On a fresh host,{" "}
           {container ? (
@@ -269,13 +276,6 @@ export function Backup({ data }: Readonly<{ data: Data }>) {
             "install the Debian package first."
           )}
         </p>
-        <fieldset className="segments" aria-label="Installation">
-          {["Systemd", "Docker"].map((name, i) => (
-            <button key={name} aria-pressed={container === !!i} onClick={() => setContainer(!!i)}>
-              {name}
-            </button>
-          ))}
-        </fieldset>
         <p>
           Replace the example paths{container ? " with full paths, and the image version" : ""}. The service user must be able to read the archive.
         </p>

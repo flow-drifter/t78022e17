@@ -4,9 +4,10 @@ import { required } from "../demo/required";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, Funnel, Info, Pencil, Plus, Trash, X } from "lucide-react";
 import { InlineEdit } from "./actions";
+import { isComposingKey } from "./keyboard";
 import { exampleRule, parseList, ruleValue, sourceRows, writeSource, type SourceRow } from "./feed-files";
 import type { DetailProps } from "./inventory";
-import { isDnsLabel, type Feed } from "./model";
+import { countLabel, feedCount, fmt, isDnsLabel, type Feed } from "./model";
 import { PermanentRule } from "./query";
 import { isIpAddress } from "../src/lib/ip";
 import { ruleFor, ruleReach, type RuleReach } from "../src/features/bundles/rule";
@@ -193,6 +194,7 @@ function RecordCellEditor({
   onChangeText,
   onInsertAbove,
   onToggleComment,
+  onFinish,
 }: Readonly<{
   text: string;
   comment?: boolean;
@@ -202,10 +204,12 @@ function RecordCellEditor({
   onChangeText: (next: string) => void;
   onInsertAbove: () => void;
   onToggleComment: (next: boolean) => void;
+  onFinish: () => void;
 }>) {
   const inputRef = useRef<HTMLInputElement>(null);
   useEffect(() => {
-    inputRef.current?.focus();
+    inputRef.current?.focus({ preventScroll: true });
+    inputRef.current?.closest("tr")?.scrollIntoView({ block: "nearest" });
   }, []);
   return (
     <div className="record-editor">
@@ -216,6 +220,12 @@ function RecordCellEditor({
         value={text}
         placeholder={recordEditorPlaceholder(comment, misp, feed)}
         onChange={(e) => onChangeText(e.target.value)}
+        onKeyDown={(e) => {
+          // Enter ends this row like its check mark. The whole draft is applied with its own button.
+          if (e.key !== "Enter" || isComposingKey(e.nativeEvent)) return;
+          e.preventDefault();
+          onFinish();
+        }}
       />
       {hasFile && (
         <div className="line-tools">
@@ -279,6 +289,7 @@ function RecordRow({
   const effect = recordEffect(feed, type, text, rule?.does, blocking);
   const commentPrefix = line?.marker ?? (feed.format === "adblock" ? "! " : "# ");
   const retained = feed.retainedRule === text ? feed.modes?.dns?.expire_after || "never" : undefined;
+  const editButton = useRef<HTMLButtonElement>(null);
   let cell: ReactNode;
   if (active) {
     cell = (
@@ -291,6 +302,10 @@ function RecordRow({
         onChangeText={(next) => onUpdate({ text: next })}
         onInsertAbove={onInsertAbove}
         onToggleComment={(comment) => onUpdate({ comment })}
+        onFinish={() => {
+          onEdit(undefined);
+          requestAnimationFrame(() => editButton.current?.focus({ preventScroll: true }));
+        }}
       />
     );
   } else if (line?.comment) {
@@ -333,6 +348,7 @@ function RecordRow({
         <td>
           <button
             type="button"
+            ref={editButton}
             className="icon"
             aria-label={editLabel}
             onClick={() => onEdit(active ? undefined : i)}
@@ -418,7 +434,7 @@ export function FeedRecords({ feed, ctx, children }: Readonly<{ feed: Feed; ctx:
   const saved = useMemo<SourceRow[]>(() => file?.rows ??
     ctx.data.rules.filter((r) => r.feed === feed.id).map((r) => ({ text: r.text })), [file, ctx.data.rules, feed.id]);
   const rules = useMemo(() => new Map(ctx.data.rules.filter((r) => r.feed === feed.id).map((r) => [r.text, r])), [ctx.data.rules, feed.id]);
-  const [draft, setDraft] = useState<{ base: SourceRow[]; lines: SourceRow[] }>();
+  const [draft, setDraft] = useState<{ base: SourceRow[]; lines: SourceRow[]; inserted: number }>();
   const [editing, setEditing] = useState<number>();
   const [selected, setSelected] = useState<number[]>([]);
   const [query, setQuery] = useState("");
@@ -440,9 +456,12 @@ export function FeedRecords({ feed, ctx, children }: Readonly<{ feed: Feed; ctx:
     setTypes(next);
     changePage(0);
   }
+  /** The rows added in this draft, which leave nothing behind when they are removed again. */
+  const added = useRef(new WeakSet<SourceRow>());
   function change(next: SourceRow[]) {
-    setDraft({ base: draft?.base ?? saved, lines: next });
+    setDraft({ base: draft?.base ?? saved, lines: next, inserted: next.filter((line) => added.current.has(line)).length });
   }
+  const removals = draft ? draft.base.length + draft.inserted - draft.lines.length : 0;
   function insert(i: number) {
     setQuery("");
     setTypes([]);
@@ -452,7 +471,9 @@ export function FeedRecords({ feed, ctx, children }: Readonly<{ feed: Feed; ctx:
     const existing = next[i];
     const prefix = existing?.prefix;
     if (existing && prefix) next[i] = { ...existing, prefix: "" };
-    next.splice(i, 0, { text: "", prefix });
+    const row: SourceRow = { text: "", prefix };
+    added.current.add(row);
+    next.splice(i, 0, row);
     change(next);
     setEditing(i);
   }
@@ -485,12 +506,13 @@ export function FeedRecords({ feed, ctx, children }: Readonly<{ feed: Feed; ctx:
     });
     if (parsed.length !== new Set(values).size || duplicate)
       throw new Error("Use one unique rule per row. Remove empty or duplicate rows.");
-    ctx.demo.importRules(feed.id, parsed, true, file ? input : undefined);
+    ctx.demo.importRules(feed.id, parsed, true, file ? input : undefined, true);
     cancel();
     ctx.changed("Records updated");
   }
   if (ctx.tab !== "Records") return draft ? <span hidden data-unsaved data-dirty /> : null;
   const showTypeColumn = options.length > 1;
+  const uncounted = feedCount(feed) - rules.size;
   return (
     <div className="feed-records" ref={top}>
       <RecordToolbar
@@ -531,7 +553,17 @@ export function FeedRecords({ feed, ctx, children }: Readonly<{ feed: Feed; ctx:
             : "Import a MISP warning list in Settings to set the list type."}
         </p>
       )}
-      <InlineEdit dirty={!!draft} cancel={cancel} apply={apply}>
+      {editable && !misp && uncounted > 0 && (
+        <p className="muted">
+          The demo only counts {fmt(uncounted)} of this feed’s records. It has no rules to show or export for them.
+        </p>
+      )}
+      <InlineEdit
+        dirty={!!draft}
+        cancel={cancel}
+        apply={apply}
+        footerNote={removals > 0 && <output className="footer-note"><small>{countLabel(removals, "removal")} pending</small></output>}
+      >
         <DataTable
           label="Feed records"
           className="records"
@@ -582,7 +614,12 @@ export function FeedRecords({ feed, ctx, children }: Readonly<{ feed: Feed; ctx:
                   selected={selected.includes(i)}
                   onToggleSelect={() => setSelected(selected.includes(i) ? selected.filter((n) => n !== i) : [...selected, i])}
                   onEdit={setEditing}
-                  onUpdate={(patch) => change(lines.with(i, { ...required(line, "record"), ...patch }))}
+                  onUpdate={(patch) => {
+                    const row = required(line, "record");
+                    const next = { ...row, ...patch };
+                    if (added.current.has(row)) added.current.add(next);
+                    change(lines.with(i, next));
+                  }}
                   onInsertAbove={() => insert(i)}
                 />
               );

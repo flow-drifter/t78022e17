@@ -189,10 +189,11 @@ function StorageStatusRow({
   go?: Go;
 }>) {
   const evidenceAlert = data.alerts.find((a) => a.kind === "alert_evidence_full" && a.state === "open");
+  const storageAlert = data.alerts.find((a) => a.id === diskAlert.openAlert?.id);
   const freeText = formatBytes(coreResources.diskFreeBytes);
   const summary: ReactNode = diskAlert.openAlert ? (
     <State attention tone={diskAlert.openAlert.severity === "critical" ? "red" : "amber"}>
-      {freeText} free · Low disk
+      {freeText} free · Low-disk alert open
     </State>
   ) : (
     freeText + " free"
@@ -208,11 +209,14 @@ function StorageStatusRow({
             title={diskAlert.openAlert.title ?? diskAlert.openAlert.name ?? "Core disk space low"}
             action={
               go ? (
-                <AlertLink alert={data.alerts.find((a) => a.id === diskAlert.openAlert?.id)} go={go} />
+                <AlertLink alert={storageAlert} go={go} />
               ) : undefined
             }
           >
-            <p>Free space on Core’s data filesystem crossed the low-disk alert threshold.</p>
+            <p>
+              Free space on Core’s data filesystem crossed the low-disk alert threshold {relativeTime(storageAlert?.last_seen)}. The
+              reading below is current.
+            </p>
           </Note>
         </div>
       )}

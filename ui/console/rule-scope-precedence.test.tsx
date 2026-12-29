@@ -249,19 +249,25 @@ describe("shared domain validation and decisive Explain handling in details.tsx"
     const common = data.bundles.find((b) => b.id === "block-common")!;
     const kids = data.bundles.find((b) => b.id === "block-kids")!;
 
-    // Seeded cdn.tracker.example.com has an overridden HaGeZi Light block BEFORE the decisive Manual block exception.
+    // The exception in Manual block lifts nothing of HaGeZi Light (docs/decisions/0310-feed-local-exceptions.md).
     const rawExplain = demo.explain("block-common", { qname: "cdn.tracker.example.com", qtype: "A" });
-    expect(rawExplain.matches[0]?.role).toBe("overridden");
-    expect(rawExplain.matches[1]?.role).toBe("decisive");
+    expect(rawExplain.matches[0]?.role).toBe("decisive");
+    expect(rawExplain.matches[1]?.role).toBe("overridden");
 
     const { unmount } = render(<BundleDetails b={common} ctx={makeCtx(demo, data)} />);
     const input = screen.getByLabelText("Domain name");
     fireEvent.change(input, { target: { value: "cdn.tracker.example.com" } });
     fireEvent.click(screen.getByRole("button", { name: "Check" }));
     const output = document.querySelector(".check-result")!;
-    expect(output).toHaveTextContent("Exception");
-    expect(output).toHaveTextContent("Manual block");
-    expect(output).not.toHaveTextContent("HaGeZi Light");
+    expect(output).toHaveTextContent("Blocked");
+    expect(output).toHaveTextContent("Matched HaGeZi Light.");
+    expect(output).not.toHaveTextContent("Manual block");
+
+    // In its own feed it does.
+    demo.addRule("manual-block", "@@||telemetry.vendor.example^");
+    fireEvent.change(input, { target: { value: "telemetry.vendor.example" } });
+    fireEvent.click(screen.getByRole("button", { name: "Check" }));
+    expect(output).toHaveTextContent("Exception in Manual block");
 
     fireEvent.change(input, { target: { value: "ads.example.net" } });
     fireEvent.click(screen.getByRole("button", { name: "Check" }));

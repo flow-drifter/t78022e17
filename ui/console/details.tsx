@@ -12,7 +12,8 @@ import { CatalogDetails } from "./manage";
 import { enforceTrial, stopTrial } from "../src/features/profiles/model";
 import { hasDraft } from "./drafts";
 import { acceptsFeed } from "./feed-files";
-import { Action, PanelAction, ActionHint, Manage, HeldActions, QuickActions } from "./actions";
+import { encryptedDns } from "../src/features/network/edge-dns";
+import { Action, PanelAction, ActionHint, Manage, HeldActions, heldFacts, QuickActions } from "./actions";
 import { AlertInspector } from "./alerts";
 import { StandaloneGateway } from "./edges";
 import { useRef, useState, useLayoutEffect } from "react";
@@ -21,6 +22,7 @@ import { checkName as askCheck, type DemoCheck } from "./check-name";
 import { ArrowUpRight, FlaskConical, ListFilter, Earth, RefreshCw, Search } from "lucide-react";
 import { QueryActions, QueryTimeline } from "./query";
 import {
+  countLabel,
   fmt,
   feedCount,
   history,
@@ -282,10 +284,21 @@ function TrialSummary({ p, ctx, logs }: Readonly<{ p: Profile; ctx: DetailProps;
   );
 }
 
+/** Who may ask for a profile by name besides those that have it by default. */
+function namedAccessText(clients: number, encrypted: boolean) {
+  if (!clients) return "No client has permission to request this profile by name only.";
+  const count = countLabel(clients, "client");
+  if (encrypted) return count + " can also request this profile by name over DoH or DoT.";
+  return `${count} ${clients === 1 ? "has" : "have"} permission to request this profile by name.`;
+}
+
 export function ProfileDetails({ p, ctx }: Readonly<{ p: Profile; ctx: DetailProps }>) {
   const { data, go, range, tab, setTab } = ctx;
   const clients = data.clients.filter((d) => policy(d)?.profile === p.id);
   const networks = data.networks.filter((n) => mainBinding(n)?.profile === p.id);
+  const additional = data.networks.filter((n) => !networks.includes(n) && n.bindings.some((b) => b.profile === p.id));
+  const named = data.clients.filter((d) => policy(d)?.profile !== p.id && d.effective[0]?.named.profiles.includes(p.id));
+  const encrypted = !!encryptedDns(data.settings.settings);
   const logs = recent(
     data.queries.filter((l) => l.profile === p.id),
     range,
@@ -320,11 +333,33 @@ export function ProfileDetails({ p, ctx }: Readonly<{ p: Profile; ctx: DetailPro
               </RelatedList>
               {!networks.length && <p>No network uses this default.</p>}
             </Section>
-            <Section title="Client Devices">
+            <Section title="Client Devices using it by default">
               <StationList list={clients} go={go} />
             </Section>
-            <Section title="UniFi Devices">
+            <Section title="UniFi Devices using it by default">
               <StationList list={data.managed.filter((d) => policy(d)?.profile === p.id)} go={go} />
+            </Section>
+            <Section title="Named access">
+              {!encrypted && (
+                <Note severity="warning" title="Encrypted DNS is off">
+                  No client can request a profile by name until{" "}
+                  <a className="text-link" {...go.link("admin", undefined, "", undefined, "encrypted-dns-hostname")}>
+                    an encrypted DNS hostname is set
+                  </a>. The permissions below stay configured.
+                </Note>
+              )}
+              <p>{namedAccessText(named.length, encrypted)}</p>
+              {named.length > 0 && (
+                <a className="text-link" {...go.link("clients", undefined, "", undefined, undefined, { profile: p.id })}>
+                  Clients with this profile <ArrowUpRight size={14} />
+                </a>
+              )}
+              {additional.length > 0 && <p>Networks with it as an additional profile:</p>}
+              <RelatedList noun="networks">
+                {additional.map((n) => (
+                  <LinkRow key={n.id} id={n.id} page="networks" go={go} icon={<icons.networks />} label={n.name} />
+                ))}
+              </RelatedList>
             </Section>
           </>,
         },
@@ -460,6 +495,7 @@ export function FeedDetails({ f, ctx }: Readonly<{ f: Feed; ctx: DetailProps }>)
                       ? "This update exceeds the change limit. The previous version is still in use."
                       : escapeControl(pending.reason ?? "")}
                   </p>
+                  <FactList rows={heldFacts(f)} />
                 </Note>
               )}
               {(canTrial || pending) && <QuickActions>
@@ -582,10 +618,22 @@ export function buildState({ build, behind }: Bundle) {
   return { label: "Built", tone: "green" };
 }
 
-function BundleBuildSummary({ b }: Readonly<{ b: Bundle }>) {
+/** The entries of a kind that a bundle's sources give it. */
+function given(b: Bundle, feeds: readonly Feed[], type: "ip" | "browser") {
+  return (b.feeds ?? []).reduce((sum, m) => {
+    if (m.rule_types && !m.rule_types.includes(type)) return sum;
+    return sum + (feeds.find((f) => f.id === m.feed)?.status.totals[type] ?? 0);
+  }, 0);
+}
+
+function BundleBuildSummary({ b, feeds }: Readonly<{ b: Bundle; feeds: readonly Feed[] }>) {
   if (edgeBuild(b)) {
+    const ip = given(b, feeds, "ip");
     return (
       <>
+        {!!b.feeds?.length && b.keys + ip + given(b, feeds, "browser") === 0 && (
+          <Note severity="warning">No source feed gives this bundle any rules. Check their rule types under Settings → Advanced.</Note>
+        )}
         <div className="figures">
           <div>
             <small>Compiled records</small>
@@ -598,6 +646,7 @@ function BundleBuildSummary({ b }: Readonly<{ b: Bundle }>) {
         </div>
         <FactList
           rows={[
+            ...(ip ? [{ label: "IPs and ranges", value: fmt(ip) }] : []),
             { label: "Disk-backed pages", value: memory(b.disk) },
             { label: "Memory cap", value: b.hot_max_mib ? `${b.hot_max_mib} MiB` : "None" },
           ]}
@@ -688,7 +737,7 @@ export function BundleDetails({ b, ctx }: Readonly<{ b: Bundle; ctx: DetailProps
               </Identity>
               {b.build.error && <Note severity="warning">{escapeControl(b.build.error)}</Note>}
               <Section title="Latest build" action={b.trial_profile ? <small>{purpose(b.purpose)}</small> : undefined}>
-                <BundleBuildSummary b={b} />
+                <BundleBuildSummary b={b} feeds={data.feeds} />
                 {b.rulesUrl && (
                   <a className="text-link" {...go.link("ids", b.id)}>
                     Suricata downloads <ArrowUpRight size={14} />
@@ -756,7 +805,8 @@ function dnssecOutcomeTone(outcome: string) {
 function Record({ l, ctx }: Readonly<{ l: Log; ctx: DetailProps }>) {
   const { data, go } = ctx;
   const device = data.stationFor(l);
-  const alert = data.alerts.find((a) => a.state === "open" && (a.details as { record?: string } | null)?.record === l.id);
+  const alert = data.alerts.find((a) => a.state === "open" &&
+    [a.details, ...a.history.map((entry) => entry.detail)].some((detail) => (detail as { record?: string } | null)?.record === l.id));
   const check = data.latestCheck(l);
   const proof = check?.proof || check?.ede_text;
   const dnssecAlert =
@@ -846,7 +896,15 @@ function Record({ l, ctx }: Readonly<{ l: Log; ctx: DetailProps }>) {
       setTab={ctx.setTab}
       items={[
         { label: "Overview", content: overview },
-        { label: "Timeline", content: <QueryTimeline log={l} lookups={data.lookups} /> },
+        { label: "Timeline", content: (
+          <>
+            <div className="timeline-head">
+              {device ? <DeviceLabel device={device} /> : <UnknownDevice address={l.source_addr} />}
+              <small>{timestamp(l.ts)} · {l.qtype}</small>
+            </div>
+            <QueryTimeline log={l} lookups={data.lookups} />
+          </>
+        ) },
       ]}
     />
   );

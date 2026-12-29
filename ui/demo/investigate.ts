@@ -217,7 +217,8 @@ function alertHistory(s: DemoState) {
     const rows: HistoryRow[] = raises.map((at, i) => ({
       at: iso(at),
       change: "raised",
-      detail: copied.length > 0 && a.kind !== "category_answered" && records[i]
+      // Each occurrence names its own query, also where a feed's change raised them all at once.
+      detail: records[i]
         ? { ...(a.details as Rec), record: records[i].id }
         : a.details,
     }));
@@ -499,6 +500,17 @@ function stillHolds(s: DemoState, a: Alert): boolean {
   return false;
 }
 
+/** An alert's history. One added after the start, as in the Full data, begins with what its own fields say. */
+function historyOf(inv: Investigate, a: Alert): HistoryRow[] {
+  const known = inv.history.get(a.id);
+  if (known) return known;
+  const rows: HistoryRow[] = [{ at: a.first_seen, change: "raised", detail: a.details }];
+  if (a.count > 1) rows.push({ at: a.last_seen, change: "raised", detail: a.details });
+  if (a.state === "resolved") rows.push({ at: a.last_seen, change: "resolved", detail: null });
+  inv.history.set(a.id, rows);
+  return rows;
+}
+
 const padId = (id: unknown) => String(Number(id) || 0).padStart(16, "0");
 
 function alertRule(a: Alert): { domain: string; device: string | null } | null {
@@ -533,6 +545,8 @@ function matchesAlertBackfill(a: Alert, r: LogRecord, slackMs = 0): boolean {
   // A later feed verdict can refer to answers that predate the alert.
   const answeredAt = (a.details as Rec | null)?.answered_at;
   const since = Date.parse(a.kind === "category_answered" && typeof answeredAt === "string" ? answeredAt : a.first_seen) - slackMs;
+  // What came after a resolved alert is no evidence of it.
+  if (a.state === "resolved" && Date.parse(r.ts) > Date.parse(a.last_seen) + slackMs) return false;
   return Number.isNaN(since) || Date.parse(r.ts) >= since;
 }
 
@@ -768,6 +782,13 @@ function evidence(inv: Investigate, s: DemoState, a: Alert, q: URLSearchParams) 
   };
 }
 
+/** Whether a rule covers a name: an Adblock `||name^` and a signature also cover the names below it, a bare name only if its feed says so. */
+function covers(s: DemoState, rule: Rule, name: string) {
+  const f = s.feeds.find((x) => x.id === rule.feed);
+  const exact = /^[^|@]/.test(rule.text) && (f?.format === "adblock" || f?.format === "plain" || f?.format === "hosts");
+  return exact && f.format_options?.domains_as !== "subdomains" ? stripDotLower(name) === stripDotLower(rule.name) : under(name, rule.name);
+}
+
 /** What a block bundle answers when the rule decides. */
 function blockOutcome(r: Rule): unknown {
   if (r.does === "allow") return "exception";
@@ -790,7 +811,7 @@ function matchRole(r: Rule, winner: Rule | undefined) {
 function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchParams) {
   const name = (q.get("name") ?? "").toLowerCase().replace(/\.$/, "");
   const feeds = new Set((b.def.feeds ?? []).filter(includesDns).map((f) => f.feed ?? ""));
-  const hits = inv.rules.filter((r) => feeds.has(r.feed) && under(name, r.name));
+  const hits = inv.rules.filter((r) => feeds.has(r.feed) && covers(s, r, name));
   const action = b.def.purpose ?? "block";
   let outcome: unknown = "none";
   let winner: Rule | undefined;
@@ -801,8 +822,10 @@ function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchPara
     winner = hits.find((r) => r.does !== "allow");
     if (winner) outcome = "in_scope";
   } else {
-    // In a block bundle an exception wins over a block or a replaced answer of the same bundle.
-    winner = hits.find((r) => r.does === "allow") ?? hits.find((r) => r.does === "rewrite") ?? hits.find((r) => r.does === "block");
+    // An exception lifts the blocks and replaced answers of its own feed alone (docs/decisions/0310-feed-local-exceptions.md).
+    const lifted = new Set(hits.filter((r) => r.does === "allow").map((r) => r.feed));
+    const standing = hits.filter((r) => !lifted.has(r.feed));
+    winner = standing.find((r) => r.does === "rewrite") ?? standing.find((r) => r.does === "block") ?? hits.find((r) => r.does === "allow");
     if (winner) outcome = blockOutcome(winner);
   }
   const runs = feedRuns(s, b);
@@ -879,13 +902,14 @@ export function withInvestigate(inner: Inner): Inner {
     if (seg[0] === "alerts" && seg.length > 1) {
       const a = s.alerts.find((x) => String(x.id) === seg[1]);
       if (!a) return refuse(404, "not_found", "no such alert");
-      if (method === "GET" && seg.length === 2) return ok({ alert: a, device_id: deviceIdOf(s, (a.details as Rec | null)?.device), device_context: s.unifi.alerts.get(a.id), history: inv.history.get(a.id) ?? [], history_dropped: 0 });
+      if (method === "GET" && seg.length === 2) return ok({ alert: a, device_id: deviceIdOf(s, (a.details as Rec | null)?.device), device_context: s.unifi.alerts.get(a.id), history: historyOf(inv, a), history_dropped: 0 });
       if (method === "GET" && seg[2] === "evidence" && seg.length === 3) return ok(evidence(inv, s, a, q));
       if (method === "POST" && seg[2] === "resolve") {
         if (a.state === "open") {
+          const history = historyOf(inv, a);
           a.state = "resolved";
           a.resolved_by_hand = true;
-          inv.history.get(a.id)?.push({ at: iso(now), change: "resolved", detail: { by: "hand" } });
+          history.push({ at: iso(now), change: "resolved", detail: { by: "hand" } });
           if (stillHolds(s, a)) inv.reraise.set(a.id, now + RERAISE_MS);
         }
         return ok(a);
@@ -893,10 +917,11 @@ export function withInvestigate(inner: Inner): Inner {
       if (method === "POST" && seg[2] === "reopen") {
         if (a.state === "resolved") {
           if (!a.resolved_by_hand) return refuse(409, "conflict", `alert ${a.id} can't be reopened: its cause cleared. It is raised again if the cause returns`);
+          const history = historyOf(inv, a);
           a.state = "open";
           a.resolved_by_hand = false;
           inv.reraise.delete(a.id);
-          inv.history.get(a.id)?.push({ at: iso(now), change: "reopened_by_hand", detail: null });
+          history.push({ at: iso(now), change: "reopened_by_hand", detail: null });
         }
         return ok(a);
       }

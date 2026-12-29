@@ -7,6 +7,7 @@ import type { DetailProps } from "./inventory";
 import { NewEdge } from "./edges";
 import { NewProfile, FeedSettings, NewBundle } from "./actions";
 import {
+  useCallback,
   useEffect,
   useEffectEvent,
   useLayoutEffect,
@@ -27,7 +28,7 @@ import { IdsIntegration } from "./ids";
 import { SystemStatus } from "./status";
 import { fieldPath, settingIndex, revealSetting, type SettingHit } from "./setting-search";
 import { SystemSettings, settingsSections } from "./settings";
-import { handleFinderInputKey, pageMatchesFinder } from "./finder-input";
+import { handleFinderInputKey, pageMatchesFinder, showFirstResult } from "./finder-input";
 import { isComposingKey } from "./keyboard";
 import { icons } from "./icons";
 import { Details } from "./details";
@@ -64,6 +65,10 @@ type Route = {
   listPage?: number;
   from?: string;
   field?: string;
+  /** The copy of an alert's recorded evidence. */
+  copy?: string;
+  /** How far back the logs go. */
+  logs?: string;
   tab?: string;
   overrides?: boolean;
   create?: boolean;
@@ -93,6 +98,11 @@ function readRouteFilters(params: URLSearchParams) {
   return filters;
 }
 
+function readListPage(params: URLSearchParams) {
+  const page = Number(params.get("page"));
+  return Number.isInteger(page) && page > 1 ? page : undefined;
+}
+
 function readRoute(): Route {
   const [path = "", query] = window.location.hash.slice(1).split("?");
   const [first = "", second, third, fourth] = path.split("/");
@@ -108,15 +118,15 @@ function readRoute(): Route {
   const params = new URLSearchParams(query);
   const search = params.get("q") || "";
   const filters = readRouteFilters(params);
-  const pageParam = Number(params.get("page"));
-  const listPage = Number.isInteger(pageParam) && pageParam > 1 ? pageParam : undefined;
   return {
     page: Object.hasOwn(pages, page) ? (page as Page) : "clients",
     id: routeId,
     tab: diagEdgeId ? undefined : modes.get(third ?? ""),
     field,
+    copy: page === "alerts" && third === "evidence" && fourth ? decodeSegment(fourth) : undefined,
+    logs: page === "diagnostics" ? params.get("range") ?? undefined : undefined,
     overrides: params.has("overrides"),
-    listPage,
+    listPage: readListPage(params),
     search,
     filters,
     from: create && third === "duplicate" ? second : undefined,
@@ -128,13 +138,15 @@ function routePathSegments(route: Route, mode?: string) {
   if (route.page === "diagnostics" && route.id?.startsWith(DIAG_EDGE_PREFIX)) {
     return [route.page, "edges", encodeURIComponent(route.id.slice(DIAG_EDGE_PREFIX.length))];
   }
-  return [route.page, route.id, mode, route.field];
+  const copy = route.tab === "Recorded evidence" && route.copy ? encodeURIComponent(route.copy) : undefined;
+  return [route.page, route.id, mode, route.field ?? copy];
 }
 function pathOf(route: Route, period: TimeSpan, zoom?: TimeSpan) {
   const { filters, page, search, listPage, tab, overrides, create } = route;
   const params = new URLSearchParams();
   if (overrides) params.set("overrides", "1");
   if (search) params.set("q", search);
+  if (route.logs) params.set("range", route.logs);
   for (const [kind, selected] of Object.entries(filters ?? {})) {
     for (const value of selected) params.append(kind, value);
   }
@@ -374,6 +386,11 @@ function FinderResultRow({
     </a>
   );
 }
+/** Where the focus goes from an opened result: to the panel of a record, unless leaving a draft is being asked about. */
+function finderDestination() {
+  if (document.querySelector("[role=alertdialog]")) return false;
+  return document.querySelector<HTMLElement>('.inspector [aria-label="Close details"]') ?? true;
+}
 function Finder({
   data,
   range,
@@ -388,6 +405,7 @@ function Finder({
   close: () => void;
 }>) {
   const input = useRef<HTMLInputElement>(null);
+  const dismissed = useRef(false);
   const [term, setTerm] = useState("");
   const settings = useMemo(() => settingIndex(data), [data]);
   const [chosen, setChosen] = useState<SettingHit>();
@@ -397,7 +415,7 @@ function Finder({
     setChosen(hit);
     setObject("");
     input.current?.focus();
-    input.current?.parentElement?.nextElementSibling?.scrollTo(0, 0);
+    if (input.current) showFirstResult(input.current);
   }
   function onMatchKeyDown(e: ReactKeyboardEvent<HTMLElement>) {
     if (isComposingKey(e.nativeEvent)) return;
@@ -413,12 +431,14 @@ function Finder({
     <Dialog.Root
       open
       onOpenChange={(value) => {
-        if (!value) close();
+        if (value) return;
+        dismissed.current = true;
+        close();
       }}
     >
       <Dialog.Portal>
         <Dialog.Backdrop className="scrim" />
-        <Dialog.Popup className="finder popup" initialFocus={input}>
+        <Dialog.Popup className="finder popup" initialFocus={input} finalFocus={() => dismissed.current || finderDestination()}>
           <Dialog.Title className="sr">Search Picket</Dialog.Title>
           <div className="find-input">
             {chosen ? <button type="button" className="icon" aria-label="Back to search" onClick={() => selectSetting()}>
@@ -429,7 +449,10 @@ function Finder({
               aria-label="Search everywhere"
               placeholder={chosen ? "Search " + lowerLabel(pages[chosen.page]) : "Search pages, settings, devices and queries"}
               value={chosen ? object : term}
-              onChange={(e) => (chosen ? setObject : setTerm)(e.target.value)}
+              onChange={(e) => {
+                (chosen ? setObject : setTerm)(e.target.value);
+                showFirstResult(e.currentTarget);
+              }}
               onKeyDown={handleFinderInputKey}
             />
             <Dialog.Close className="icon" aria-label="Close search">
@@ -631,7 +654,7 @@ function WorkspacePageContent({
     case "admin":
       return <Administration key={reset} ctx={ctx} />;
     case "diagnostics":
-      return <Diagnostics key={[reset, id, search].join("-")} ctx={ctx} source={id} search={search} />;
+      return <Diagnostics key={[reset, id, search, route.logs].join("-")} ctx={ctx} source={id} search={search} since={route.logs} />;
     case "ids":
       return <IdsIntegration id={id} {...ctx} />;
     case "health":
@@ -852,7 +875,10 @@ function App() {
   });
   const [reset, setReset] = useState(0);
   const [toast, setToast] = useState("");
-  const [ids, setIds] = useState<string[]>([]);
+  const [toastWarning, setToastWarning] = useState(false);
+  const [listed, setListed] = useState<{ page: Page; ids: string[] }>();
+  const setIds = useCallback((next: string[]) => setListed({ page: routeRef.current.page, ids: next }), []);
+  const ids = listed?.page === page ? listed.ids : [];
   const panel = useRef<HTMLElement>(null);
   const active = data.alerts.filter((a) => a.state === "open").length;
   const index = ids.indexOf(id || "");
@@ -882,12 +908,14 @@ function App() {
   }
   function commitRoute(next: Route, replace: boolean, freshSearch: boolean) {
     if (pendingRoot && next.page !== "ca" && !confirmLeavingRoot()) return;
+    // A record being created for a field of this editor goes with the editor.
+    if (leavesEditor(next)) setDependency(undefined);
     if (freshSearch) setSearchRun((n) => n + 1);
     if (shouldResetManageMode(page, next.page)) setManageMode(undefined);
     let target = queryWindow(next);
     if (target.period !== period) {
       setWindow(target);
-      setToast("Showing the last 72 hours to include this query.");
+      notify("Showing the last 72 hours to include this query.");
     } else if (next.page === "health" && page !== "health" && period.hours !== undefined && !zoom) {
       target = { period: preset(period.hours, Date.now()) };
       setWindow(target);
@@ -907,8 +935,10 @@ function App() {
   function routeLink(next: Route, replace = false) {
     return link(pathOf(next, period, zoom), () => navigate(next, replace));
   }
-  function destination([destPage, destId, destSearch = "", destTab, destField]: Parameters<Go>): Route {
-    return { page: destPage, id: destId, tab: destTab, field: destField, ...(destPage === "queries" ? queryScope(destSearch) : { search: destSearch }) };
+  function destination([destPage, destId, destSearch = "", destTab, destField, destFilters]: Parameters<Go>): Route {
+    const { profile, device, window: logs } = destFilters ?? {};
+    const filters = profile || device ? { ...(profile && { profile: [profile] }), ...(device && { device: [device] }) } : undefined;
+    return { page: destPage, id: destId, tab: destTab, field: destField, logs, ...(destPage === "queries" ? queryScope(destSearch, filters) : { search: destSearch, filters }) };
   }
   function openDestination(next: Route) {
     const byName = next.page === "queries" && !next.id && !!next.filters?.exact?.length;
@@ -926,9 +956,13 @@ function App() {
       },
     },
   );
-  function changed(label: string) {
+  function notify(message: string, warning = false) {
+    setToast(message);
+    setToastWarning(warning);
+  }
+  function changed(label: string, failed = false) {
     setData(demo.read());
-    setToast(label);
+    notify(label, failed);
   }
   function panelOpener() {
     return document.querySelector<HTMLElement>(create ? ".page-heading .action" : ".workspace tr[aria-selected=true] a");
@@ -951,6 +985,7 @@ function App() {
     return {
       ...route,
       field: undefined,
+      copy: undefined,
       create: false,
       from: undefined,
       id: nextId,
@@ -1012,6 +1047,9 @@ function App() {
         setWindow(readQueryWindow());
       }
       setDependency(undefined);
+      // They cover the page, so its change would go unseen.
+      setMobileNav(false);
+      setFinder(false);
       if (shouldResetManageMode(routeRef.current.page, next.page)) setManageMode(undefined);
       routeRef.current = next;
       setRoute(next);
@@ -1050,7 +1088,7 @@ function App() {
     );
     const root = activeBody() ?? document.querySelector(".system-settings,.admin-page");
     if (!root || !hit || !revealSetting(root, hit.field, hit.focus)) {
-      setToast("This setting is unavailable for the current configuration.");
+      notify("This setting is unavailable for the current configuration.", true);
     }
   });
   useEffect(() => {
@@ -1089,6 +1127,8 @@ function App() {
     },
     healthSource: [healthSource, setHealthSource],
     createDependency: setDependency,
+    copy: route.copy,
+    selectCopy: (record) => navigate({ ...route, copy: record }, true),
     data,
     go,
     range,
@@ -1125,6 +1165,7 @@ function App() {
       onSubmitCapture={() => setToast("")}
       inspectorRef={panel}
       toast={toast}
+      toastWarning={toastWarning}
       topExtras={
         <>
           <span className="demo" title="Offline sample data. Reload to reset edits.">
@@ -1142,11 +1183,14 @@ function App() {
               saveDataSet(chosen);
               setDataSet(chosen);
               const next = session(chosen);
+              const nextData = next.read();
               setDemo(next);
-              setData(next.read());
+              setData(nextData);
               setReset((v) => v + 1);
-              setTab("Overview");
-              setToast(message);
+              const overview = tabRoute("Overview");
+              const kept = !id || !hasTable(page) || nextData[page].some((item) => item.id === id);
+              navigate(kept ? overview : { ...overview, id: undefined, listPage: undefined }, true);
+              notify(message);
             })
           }
         />
@@ -1162,6 +1206,7 @@ function App() {
               heading={heading}
               context={ctx}
               dismiss={dismiss}
+              filteredOut={!!found && listed?.page === page && index < 0}
             />
           </aside>
         )
@@ -1175,11 +1220,11 @@ function App() {
               data={data}
               range={range}
               go={go}
-              searchLink={(destPage, destSearch) =>
-                link(pathOf({ page: destPage, search: destSearch }, period, zoom), () =>
-                  openDestination({ page: destPage, search: destSearch }),
-                )
-              }
+              searchLink={(destPage, destSearch) => {
+                // The search covers alerts of every status, and so does its list.
+                const next: Route = { page: destPage, search: destSearch, filters: destPage === "alerts" ? { quick: ["All"] } : undefined };
+                return link(pathOf(next, period, zoom), () => openDestination(next));
+              }}
               close={() => setFinder(false)}
             />
           )}
@@ -1324,7 +1369,10 @@ function InspectorContent({
   createTitle,
   context,
   dismiss,
+  filteredOut = false,
 }: Readonly<{
+  /** The record is not in the list beside it. */
+  filteredOut?: boolean;
   cancelNew?: () => void;
   dependency?: Dependency;
   page: List;
@@ -1350,6 +1398,7 @@ function InspectorContent({
           <X />
         </button>
       </div>
+      {filteredOut && <output className="inspector-notice"><small className="amber">Outside the current filters</small></output>}
       <div className={isTabBody ? "tab-body" : "panel-body"}>
         <InspectorBody page={page} id={id} create={create} ctx={ctx} dependency={dependency} cancelNew={cancelNew} dismiss={dismiss} />
       </div>

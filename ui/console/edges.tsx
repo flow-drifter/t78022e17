@@ -25,7 +25,7 @@ import { at } from "../src/test/layers";
 import { type GuardReport, type Data } from "./model";
 import { diagEdgeRouteId } from "./routes";
 import { DeviceArt } from "./art";
-import { Action, QuickActions, NameField, InlineEdit } from "./actions";
+import { Action, QuickActions, NameField, InlineEdit, showRefused } from "./actions";
 import {
   AlertLink,
   Choice,
@@ -45,6 +45,7 @@ import {
   withUniqueKeys,
 } from "./shared";
 import type { DetailProps } from "./inventory";
+import { FieldError } from "./setting-focus";
 
 type Edge = Data["edges"][number];
 type Props = { edge: Edge; ctx: DetailProps };
@@ -131,7 +132,7 @@ function applyNumericEdgeSetting(
   const n = Number(raw);
   const unlimited = key === "logging.ssd_spool_max_mib" && (raw === "" || raw === null);
   if (!unlimited && (raw === "" || !Number.isInteger(n) || n < min || n > max)) {
-    throw new Error(`${label} must be a whole number from ${min} to ${max}.`);
+    throw new FieldError(label, `${label} must be a whole number from ${min} to ${max}.`);
   }
   const [parent, leaf] = key.split(".") as [string, string?];
   const group = leaf ? (root[parent] as Record<string, unknown>) : root;
@@ -215,9 +216,9 @@ function parseControllerPayload(draft: ControllerDraft, hasExisting: boolean): C
   if (!hasExisting && !draft.secret && !draft.url.trim()) return undefined;
   const parsedUrl = URL.parse(draft.url.trim());
   if (parsedUrl?.protocol !== "https:" || parsedUrl.href !== parsedUrl.origin + "/") {
-    throw new Error("Console URL must be https://host[:port] with no path, query, or credentials.");
+    throw new FieldError("Console URL", "Console URL must be https://host[:port] with no path, query, or credentials.");
   }
-  if (!draft.secret) throw new Error("Select an API key secret for the UniFi controller.");
+  if (!draft.secret) throw new FieldError("API key secret", "Select an API key secret for the UniFi controller.");
   let normalizedPin: string | null = null;
   let normalizedStore: string | null = null;
   if (draft.trustMode === "store") {
@@ -228,11 +229,11 @@ function parseControllerPayload(draft: ControllerDraft, hasExisting: boolean): C
   }
   const rSec = Number(draft.refreshS.trim() || "300");
   if (!Number.isInteger(rSec) || rSec < 60 || rSec > 3600) {
-    throw new Error("Refresh interval must be a whole number from 60 to 3600 seconds.");
+    throw new FieldError("Refresh interval (seconds)", "Refresh interval must be a whole number from 60 to 3600 seconds.");
   }
   const mSec = Number(draft.maxAgeS.trim() || "86400");
   if (!Number.isInteger(mSec) || mSec < 900 || mSec > 604800 || mSec < 2 * rSec) {
-    throw new Error(`Assignment max age must be from ${Math.max(900, 2 * rSec)} to 604800 seconds.`);
+    throw new FieldError("Assignment max age (seconds)", `Assignment max age must be from ${Math.max(900, 2 * rSec)} to 604800 seconds.`);
   }
   return {
     url: parsedUrl.origin,
@@ -313,7 +314,7 @@ function ControllerConnectionFields({
           value={ctl.secret}
           edited={ctl.secret !== (existingCtl?.api_key_secret ?? "")}
           onChange={(secret) =>
-            setCtl((cur) => ({ ...cur, secret, ...(secret ? {} : { url: "" }) }))
+            setCtl((cur) => (secret === cur.secret ? cur : { ...cur, secret, ...(secret ? {} : { url: "" }) }))
           }
           options={[
             ...(existingCtl ? [] : [{ value: "", label: "Not connected" }]),
@@ -431,9 +432,9 @@ export function NewEdge({ ctx, cancel }: Readonly<{ ctx: DetailProps; cancel: ()
   const fingerprint = key.trim().replace(/=$/, "");
   const request = pending.find((p) => p.key === fingerprint);
   function add() {
-    if (!name.trim()) throw new Error("Enter the gateway name.");
+    if (!name.trim()) throw new FieldError("Name", "Enter the gateway name.");
     if (!KEY_RE.test(key.trim()))
-      throw new Error("Enter SHA256: followed by the 43-character fingerprint printed by picket-edge key.");
+      throw new FieldError("Key fingerprint", "Enter SHA256: followed by the 43-character fingerprint printed by picket-edge key.");
     const id = demo.addEdge(name.trim(), fingerprint);
     changed("Gateway registered");
     go("unifi", id);
@@ -446,6 +447,7 @@ export function NewEdge({ ctx, cancel }: Readonly<{ ctx: DetailProps; cancel: ()
         submit={request ? "Approve gateway" : "Register gateway"}
         cancel={cancel}
         apply={add}
+        footerNote={request && <small className="footer-note">Core replaces this gateway’s settings. It refuses DNS queries until you finish setup here.</small>}
       >
         <Section title="Picket edge" icon={ServerCog}>
           {!!pending.length && (
@@ -459,6 +461,7 @@ export function NewEdge({ ctx, cancel }: Readonly<{ ctx: DetailProps; cancel: ()
                   ...pending.map((p) => ({ value: p.key, label: p.claimed_name || p.addr || p.key })),
                 ]}
                 onChange={(value) => {
+                  if (value === (request?.key ?? "")) return;
                   const selected = pending.find((p) => p.key === value);
                   setName(selected?.claimed_name ?? "");
                   setKey(selected?.key ?? "");
@@ -486,10 +489,10 @@ export function NewEdge({ ctx, cancel }: Readonly<{ ctx: DetailProps; cancel: ()
           </p>
         </Section>
       </InlineEdit>
-      <ConnectToCore data={ctx.data} />
       <Note title="Before you add a gateway">
         <p>{NEW_GATEWAY_NOTE}</p>
       </Note>
+      <ConnectToCore data={ctx.data} />
       {request && (
         <div className="delete-row">
           <Action
@@ -585,7 +588,7 @@ export function EdgeSettings({
   function save() {
     const next = structuredClone(draft);
     next.name = name.trim();
-    if (!next.name) throw new Error("Enter the gateway name.");
+    if (!next.name) throw new FieldError("Gateway name", "Enter the gateway name.");
     applyNumericEdgeSettings(draft, next);
     const controllerPayload = connectionChanged ? parseControllerPayload(ctl, Boolean(existingCtl)) : undefined;
     if (clear) next.unifi = { ...next.unifi, networks: [] };
@@ -678,7 +681,7 @@ export function EdgeSettings({
           setClear(false);
           setNewKey("");
         }}
-        apply={save}
+        apply={() => showRefused(ctx, save)}
       >
         {(!overridesOnly || device?.dirty) && children}
         <OverrideFilter title="Gateway settings" count={count} pending={overrides.length > 0 || nameChanged || connectionChanged} ctx={ctx} />

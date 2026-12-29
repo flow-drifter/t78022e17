@@ -246,7 +246,8 @@ function TemporaryAllow({ log, ctx }: Readonly<{ log: Log; ctx: DetailProps }>) 
       icon={<Timer />}
       title="Temporary allow"
       hint="Lift this block for one client until the chosen duration expires."
-      submit="Allow temporarily"
+      submit={"Allow for " + allowDurationLabel(Number(minutes))}
+      footerNote={<small className="footer-note">{client.name} · {data.display(name)}</small>}
       apply={() => {
         demo.grant(log, Number(minutes));
         changed("Temporary allow added to " + client.name);

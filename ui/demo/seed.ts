@@ -404,9 +404,10 @@ export const BUILD_MS = 3_000;
 export const PUBLISH_MS = 5_000;
 export const APPLY_MS = 9_000;
 
-/** What a build of the bundle reads now. */
-function bundleEntries(s: DemoState, b: DemoBundle): Record<string, number> {
-  return Object.fromEntries((b.def.feeds ?? []).map((m) => [m.feed ?? "", feedEntries(s, s.feeds.find((f) => f.id === m.feed) ?? {})]));
+/** What a build of the bundle reads now, of the sources whose DNS rules it takes. */
+export function bundleEntries(s: DemoState, b: DemoBundle): Record<string, number> {
+  return Object.fromEntries((b.def.feeds ?? []).map((m) =>
+    [m.feed ?? "", includesDns(m) ? feedEntries(s, s.feeds.find((f) => f.id === m.feed) ?? {}) : 0]));
 }
 
 /** A configuration change: core names a new configuration for every edge. */
@@ -480,6 +481,9 @@ function sampleQuery(rand: Rand, kids: boolean): Sample {
   return { qname, decision, reason, answers: answers[decision] };
 }
 
+/** The sample answers are IPv4. A question for AAAA gets their IPv6 counterparts. */
+const AAAA_ANSWERS: Record<string, string> = { "203.0.113.10": "2001:db8::10", "0.0.0.0": "::" };
+
 /** One logged query. `plain` asks over plain DNS; every query of Office does. */
 function logQuery(rand: Rand, dev: SeenDevice, i: number, ts: number, prof: string | null, { qname, decision, reason, answers }: Sample, plain: boolean): LogRecord {
   const edgeId = dev.edge ?? "e-home";
@@ -509,7 +513,7 @@ function logQuery(rand: Rand, dev: SeenDevice, i: number, ts: number, prof: stri
     rcode: { allow: "NOERROR", block: "NOERROR", servfail: "SERVFAIL", refused: "REFUSED" }[decision],
     decision,
     reason,
-    answers,
+    answers: qtype === "AAAA" ? answers.map((a) => AAAA_ANSWERS[a] ?? a) : answers,
     targets: [],
     cname: [],
     truncated: false,

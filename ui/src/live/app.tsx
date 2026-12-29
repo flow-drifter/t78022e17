@@ -31,7 +31,7 @@ import {
 } from "@/api/queries/unifi";
 import { escapeControl } from "@/lib/text";
 import { hasDraft, useDiscardPrompt } from "../../console/drafts";
-import { handleFinderInputKey } from "../../console/finder-input";
+import { handleFinderInputKey, showFirstResult } from "../../console/finder-input";
 import { isComposingKey } from "../../console/keyboard";
 import { icons } from "../../console/icons";
 import { SaveDock, ShellOverlayContext, UnreachableShown, useShellOverlay } from "../../console/overlay-context";
@@ -317,7 +317,10 @@ function LiveFinder({
                   : "Search pages, settings, clients, UniFi devices, alerts, feeds and resources"
               }
               value={chosen ? objectTerm : term}
-              onChange={(e) => (chosen ? setObjectTerm : setTerm)(e.target.value)}
+              onChange={(e) => {
+                (chosen ? setObjectTerm : setTerm)(e.target.value);
+                showFirstResult(e.currentTarget);
+              }}
               onKeyDown={handleFinderInputKey}
             />
             <Dialog.Close className="icon" aria-label="Close search">
@@ -1565,6 +1568,7 @@ function useLiveRouter(
       approvedClose.current = undefined;
       handleLivePopState(event, route, hasPendingRoot, approved, (next) => {
         onClearDiscard();
+        onCloseMenus();
         setQueriesFollow(false);
         if (shouldResetManageMode(page, next.page)) onClearManageMode();
         let nextFallback = queriesFallbackSpan;
@@ -1599,6 +1603,7 @@ function useLiveRouter(
     hasPendingRoot,
     onClearDiscard,
     onClearManageMode,
+    onCloseMenus,
     syncRangeForRoute,
   ]);
 

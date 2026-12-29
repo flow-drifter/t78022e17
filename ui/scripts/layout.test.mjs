@@ -2414,7 +2414,7 @@ test("long names are whole in link rows and on phones, and desktop rows keep one
   for (const [list, name] of [
     ["networks", "td:first-child .name > span:last-child"],
     ["profiles", "td:first-child .profile"],
-    ["zones", "td:nth-child(2)"],
+    ["zones", "td:nth-child(2) > .record-name"],
   ]) {
     await demo.goto(demoURL + "#" + list);
     const listed = demo.locator("main.workspace tbody " + name);

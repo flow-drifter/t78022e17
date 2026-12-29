@@ -1,3 +1,12 @@
+/** A draft that can't be saved, and the field to correct, by the label that setting search knows. */
+export class FieldError extends Error {
+  readonly field: string;
+  constructor(field: string, message: string) {
+    super(message);
+    this.field = field;
+  }
+}
+
 export const fieldPath = (name: string): string =>
   name
     .toLowerCase()
@@ -22,7 +31,9 @@ export function revealSetting(root: Element, field: string, fallback?: string): 
     if (el instanceof HTMLDetailsElement) el.open = true;
   }
   control.focus({ preventScroll: true });
-  if (typeof control.scrollIntoView === "function") control.scrollIntoView({ block: "center" });
+  // The label names the field. Where there is little height, start there instead of centring the control.
+  const row = control.closest("fieldset:not(.saving-fields), .field, label") ?? control;
+  if (typeof row.scrollIntoView === "function") row.scrollIntoView({ block: window.innerHeight < 480 ? "start" : "center" });
   if (typeof control.animate === "function") {
     control.animate(
       [{ outline: "2px solid var(--blue)", outlineOffset: "3px" }, { outlineColor: "transparent" }],

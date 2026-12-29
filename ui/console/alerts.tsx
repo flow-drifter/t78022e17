@@ -28,7 +28,8 @@ import {
   withUniqueKeys,
   type FactRow,
 } from "./shared";
-import { diagEdgeRouteId } from "./routes";
+import { diagEdgeRouteId, queryTime } from "./routes";
+import { WINDOWS, WINDOW_SECONDS } from "../src/features/diagnostics/search";
 import type { DetailProps } from "./inventory";
 
 function overlapExplanation(warning: boolean, hasBundle: boolean, open: boolean) {
@@ -153,6 +154,12 @@ export function AlertInspector(props: Readonly<AlertProps>) {
   );
 }
 
+/** The shortest range of the logs that goes back to a time. */
+function logWindow(at: string) {
+  const age = (Date.now() - Date.parse(at)) / 1000;
+  return { window: WINDOWS.find((w) => w === "all" || WINDOW_SECONDS[w] > age) ?? "all" };
+}
+
 function alertLogSearch(edge: Data["edges"][number] | undefined, alert: Data["alerts"][number]) {
   if (edge) return edge.online ? "" : edge.id;
   return alert.feed_provider || alert.feed || "";
@@ -197,7 +204,7 @@ function AlertHistory({ alert, ctx, evidence }: Readonly<AlertProps & { evidence
     if (restored) events.splice(-1, 0, { at: restored, change: "repair_verified" });
   }
   const { items, start, pager } = useListPage(events, "events", 6);
-  const logs = ctx.go.link("diagnostics", edge?.online ? diagEdgeRouteId(edge.id) : "core", alertLogSearch(edge, alert));
+  const logs = ctx.go.link("diagnostics", edge?.online ? diagEdgeRouteId(edge.id) : "core", alertLogSearch(edge, alert), undefined, undefined, logWindow(alert.first_seen));
   return (
     <Section title="History" action={<a className="text-link" {...logs}>View logs <ArrowUpRight size={14} /></a>}>
       <FactList rows={[
@@ -214,7 +221,9 @@ function AlertHistory({ alert, ctx, evidence }: Readonly<AlertProps & { evidence
             const recordId = (entry.detail as { record?: string } | null)?.record;
             const inEvidence = recordId ? evidence.items.find((q) => q.id === recordId) : undefined;
             const query = inEvidence ? ctx.data.queries.find((q) => q.id === inEvidence.id) : undefined;
-            const label = historyEventLabel(alert, entry, start + i === events.length - 1);
+            const event = historyEventLabel(alert, entry, start + i === events.length - 1);
+            // One change of a feed finds several earlier queries at once. Only their times tell them apart.
+            const label = query && alert.kind === "category_answered" ? event + " · " + queryTime(query.ts) : event;
             return (
               <li key={start + i} className="row">
                 {query ? <a className="text-link" {...ctx.go.link("queries", query.id)}>
@@ -232,9 +241,10 @@ function AlertHistory({ alert, ctx, evidence }: Readonly<AlertProps & { evidence
 }
 
 function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evidence }) {
-  const [index, setIndex] = useState(0);
   const [checking, setChecking] = useState(false);
   const { items, answers, examples } = evidence;
+  // The copy is in the address, so Back from its query returns to it.
+  const index = Math.max(0, items.findIndex((q) => q.id === ctx.copy));
   const record = items[index];
   const profile = ctx.data.profiles.find((p) => p.id === record?.profile);
   const live = record && ctx.data.queries.some((q) => q.id === record.id);
@@ -256,7 +266,11 @@ function RecordedEvidence({ alert, ctx, evidence }: AlertProps & { evidence: Evi
           <>
             {items.length > 1 && (
               <Pagination count={items.length} total={items.length} start={index} pageSize={1}
-                setPage={(i) => { setIndex(i); setChecking(false); }} noun="copies" />
+                setPage={(i) => {
+                  const next = items[i];
+                  if (next) ctx.selectCopy?.(next.id);
+                  setChecking(false);
+                }} noun="copies" />
             )}
             <div className="evidence-record">
               <div>
@@ -441,12 +455,12 @@ function activationFactRows(details: unknown): { reason?: string; rows: FactRow[
   return { reason: activation.reason, rows };
 }
 
-function edgeLogAction(edge: Data["edges"][number] | undefined, go: DetailProps["go"]) {
+function edgeLogAction(edge: Data["edges"][number] | undefined, since: string, go: DetailProps["go"]) {
   if (!edge) return undefined;
   const source = edge.online ? diagEdgeRouteId(edge.id) : "core";
   const search = edge.online ? "" : edge.id;
   return (
-    <a className="text-link" {...go.link("diagnostics", source, search)}>
+    <a className="text-link" {...go.link("diagnostics", source, search, undefined, undefined, logWindow(since))}>
       View logs <ArrowUpRight size={14} />
     </a>
   );
@@ -456,9 +470,11 @@ function EdgeActivationFailedSection({
   details,
   open,
   edge,
+  since,
   go,
 }: Readonly<{
   details: unknown;
+  since: string;
   open: boolean;
   edge?: Data["edges"][number];
   go: DetailProps["go"];
@@ -468,7 +484,7 @@ function EdgeActivationFailedSection({
     ? "Check the gateway logs for the failed change."
     : "The gateway later confirmed the settings were active.";
   return (
-    <Section title="Application failure" action={edgeLogAction(edge, go)}>
+    <Section title="Application failure" action={edgeLogAction(edge, since, go)}>
       {reason && <p>{escapeControl(reason)}</p>}
       {rows.length > 0 && <FactList rows={rows} />}
       <p>{summary}</p>
@@ -569,7 +585,7 @@ function AlertSpecificSections({
     case "edge_fw_ack_late":
       return (
         <Section title="Firewall delay" action={edge && (
-          <a className="text-link" {...go.link("diagnostics", diagEdgeRouteId(edge.id), "firewall")}>View logs <ArrowUpRight size={14} /></a>
+          <a className="text-link" {...go.link("diagnostics", diagEdgeRouteId(edge.id), "firewall", undefined, undefined, logWindow(a.first_seen))}>View logs <ArrowUpRight size={14} /></a>
         )}>
           <p>{d.observed} late confirmations in {(d.window_s ?? 300) / 60} minutes. DNS replied before the firewall confirmed access. Some devices may have had to retry.</p>
           <p>{firewallDelayMessage(open, a.resolved_by_hand)}</p>
@@ -601,7 +617,7 @@ function AlertSpecificSections({
         </Section>
       );
     case "edge_activation_failed":
-      return <EdgeActivationFailedSection details={a.details} open={open} edge={edge} go={go} />;
+      return <EdgeActivationFailedSection details={a.details} since={a.first_seen} open={open} edge={edge} go={go} />;
     case "dns_redirect_repaired":
     case "dns_redirect_exposure":
       return <DnsRedirectActionSection a={a} d={d} open={open} />;
@@ -955,8 +971,8 @@ function AlertOverview({ alert: a, ctx }: Readonly<AlertProps>) {
             </ActionHint>
           )}
           {query && !recorded && (
-            <ActionHint hint={"Find queries for " + data.display(query) + " in the query log."}>
-              <a className="action secondary" {...go.link("queries", undefined, query)}>
+            <ActionHint hint={"Find queries for " + data.display(query) + (device ? " from " + device.name : "") + " in the query log."}>
+              <a className="action secondary" {...go.link("queries", undefined, query, undefined, undefined, device && { device: device.id })}>
                 <Search /> Search queries
               </a>
             </ActionHint>

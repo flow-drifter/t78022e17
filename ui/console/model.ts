@@ -10,6 +10,7 @@ import { isProfileId } from "../src/lib/ids";
 import { fillCatalog, fillState, truncateTimings } from "../demo/full";
 import { lookupsOf as sampleLookups } from "../demo/trace";
 import type { DataSet } from "./data-set";
+import { FieldError } from "./setting-focus";
 import schema from "../src/api/openapi.json";
 import fixtures from "virtual:review-data";
 import { uniFi, mac, gatewayOf, ids as networkIds } from "../demo/unifi";
@@ -30,7 +31,7 @@ export {
   type Page,
   type SelectTab,
 } from "./routes";
-import { areaOfKind, feedRuns, includesDns, queryLogged, recordManualRun, recordProviderImport, seed, HELD_CHANGE, LISTED, RELEASE, RUNNING, SEEDED_ENTRIES, hex, startBuild, type DemoBundle } from "../demo/seed";
+import { areaOfKind, bundleEntries, feedRuns, feedTotals, includesDns, queryLogged, recordManualRun, recordProviderImport, seed, HELD_CHANGE, LISTED, RELEASE, RUNNING, SEEDED_ENTRIES, hex, startBuild, type DemoBundle } from "../demo/seed";
 import { demoRetentionH } from "../demo/system";
 import { trialStarted, wouldBlocks } from "../demo/protect";
 import { initInvestigate, recordId, trimStoreToCap } from "../demo/investigate";
@@ -327,16 +328,10 @@ function prepareSeedState(
   const communityTotals = sourceTotals(community.rules);
   state.providerTotals.set(community.id, communityTotals);
   state.providerTotals.set("partner-threats", { dns: SEEDED_ENTRIES, ip: 0, browser: 120 });
-  const idsBundle = state.bundles.find((b) => b.def.id === "ids-common");
-  if (idsBundle) {
-    idsBundle.built[ids.id] = sourceTotals(ids.rules).dns;
-    idsBundle.built[community.id] = communityTotals.dns;
-  }
-  // The Block bundle also uses the extracted records. The simulator tracks built DNS counts.
+  // The Block bundle also uses the extracted records.
   const common = required(state.bundles.find((b) => b.def.id === "block-common"), "block bundle");
   common.def.feeds ??= [];
   common.def.feeds.push({ feed: ids.id, rule_types: ["dns", "ip"] });
-  common.built[ids.id] = sourceTotals(ids.rules).dns;
   // The proposed policy covers both names and addresses with the same switch.
   for (const p of state.profiles) {
     if (p.temporary_allows?.self_service) p.temporary_allows.ips = true;
@@ -833,9 +828,10 @@ function recordImportTotals(params: {
   previous: ImportedRule[];
   entries: ImportedRule[];
   replace: boolean;
+  whole: boolean;
   at: number;
 }) {
-  const { state, feed, provider, previous, entries, replace, at } = params;
+  const { state, feed, provider, previous, entries, replace, whole, at } = params;
   if (provider) {
     recordProviderImport(state, feed, at, sourceTotals(entries));
     return;
@@ -844,8 +840,14 @@ function recordImportTotals(params: {
   const prevKeys = new Set(previous.map(key));
   const nextKeys = new Set(entries.map(key));
   const added = replace ? entries.filter((r) => !prevKeys.has(key(r))) : entries;
-  const removed = replace ? previous.filter((r) => !nextKeys.has(key(r))) : [];
-  recordManualRun(state, feed, at, sourceTotals(added), sourceTotals(removed));
+  const removed = sourceTotals(replace ? previous.filter((r) => !nextKeys.has(key(r))) : []);
+  if (whole) {
+    // Nothing of the old content stays, so the simulated records that have no rule to show go as well.
+    const before = feedTotals(state, required(state.feeds.find((f) => f.id === feed), "feed"));
+    const shown = sourceTotals(previous);
+    for (const type of ["dns", "ip", "browser"] as const) removed[type] += Math.max(0, (before[type] ?? 0) - shown[type]);
+  }
+  recordManualRun(state, feed, at, sourceTotals(added), removed);
 }
 
 function updateManualFeedSource(params: {
@@ -944,9 +946,9 @@ export function session(dataSet: DataSet = "basic") {
   ];
 
   function checkDnsName(name: string, current?: string) {
-    if (!isDnsLabel(name)) throw new Error("Use 1–63 lowercase letters, digits or internal hyphens for the DNS name.");
+    if (!isDnsLabel(name)) throw new FieldError("DNS name", "Use 1–63 lowercase letters, digits or internal hyphens for the DNS name.");
     if (state.profiles.some((p: ProfileSettings) => p.id !== current && (p.dns_name ?? p.id) === name))
-      throw new Error("A profile with this DNS name already exists.");
+      throw new FieldError("DNS name", "A profile with this DNS name already exists.");
   }
   const investigation = initInvestigate(state);
   const { replies, threats } = seedSecurityEvidenceAndThreats(state, investigation);
@@ -1085,6 +1087,11 @@ export function session(dataSet: DataSet = "basic") {
   recordManualRun(state, "kids-social", now - 20 * 3600000, { dns: 1 });
   for (const row of captured) {
     row.totals.dns = Math.max(row.totals.dns, investigation.rules.filter((r) => r.feed === row.feed).length);
+  }
+  // The last builds read those same feeds, except the ones that changed since.
+  for (const b of state.bundles) {
+    const runs = feedRuns(state, b);
+    if (Object.keys(runs).every((feed) => runs[feed] === b.runs[feed])) b.built = bundleEntries(state, b);
   }
   // Give each preset rule the same identity in every session.
   function layer(page: Area, values: Entry["values"], id: string) {
@@ -1295,7 +1302,8 @@ export function session(dataSet: DataSet = "basic") {
     for (const server of servers) {
       if ((counts.get(server.name) ?? 0) > 1) {
         const group = catalog.groups.find((g) => g.id === server.owner);
-        if (group) server.name = group.name + " · " + server.name;
+        // The server comes first: a long group name would push it out of a table.
+        if (group) server.name += " · " + group.name;
       }
     }
     return servers;
@@ -1319,9 +1327,9 @@ export function session(dataSet: DataSet = "basic") {
   // Pickers show only names. Check both the editor and inline renames against the same list.
   function checkName(page: keyof typeof creation, name: string, current?: string) {
     const label = name.trim().toLowerCase();
-    if (!label) throw new Error("Enter a name.");
+    if (!label) throw new FieldError("Name", "Enter a name.");
     if (namedRecords(page).some((r) => r.id !== current && r.name?.trim().toLowerCase() === label))
-      throw new Error("That name already exists. Choose another name.");
+      throw new FieldError("Name", "That name already exists. Choose another name.");
   }
   function canGrant(client: Station, profile: string | null | undefined) {
     const enabled = (id?: string | null) => state.profiles.some((p) => p.id === id && p.temporary_allows?.self_service);
@@ -2085,7 +2093,8 @@ export function session(dataSet: DataSet = "basic") {
       if (l.source_addr) params.set("source_addr", l.source_addr);
       return api("/bundles/" + bundle + "/explain", "GET", undefined, params) as Explanation;
     },
-    importRules(feed: string, rules: ImportedRule[], replace: boolean, source?: string) {
+    /** `edited`: the rows of Records with their changes, which leave records without a row alone. */
+    importRules(feed: string, rules: ImportedRule[], replace: boolean, source?: string, edited = false) {
       const { provider, format } = required(state.feeds.find((f) => f.id === feed), "feed");
       if (provider && replace) throw new Error("Provider feeds only support merging.");
       const previous = investigation.rules.filter((r) => r.feed === feed);
@@ -2100,7 +2109,7 @@ export function session(dataSet: DataSet = "basic") {
       if (replace) investigation.rules = investigation.rules.filter((r) => r.feed !== feed);
       appendImportedRules(investigation, seen, feed, previous, entries, replace);
       const at = Date.now();
-      recordImportTotals({ state, feed, provider, previous, entries, replace, at });
+      recordImportTotals({ state, feed, provider, previous, entries, replace, whole: replace && !edited, at });
       refreshChecks();
       for (const b of state.bundles) {
         if (b.def.feeds?.some((m) => m.feed === feed)) startBuild(state, b, at);

@@ -3,13 +3,13 @@ import { timestamp, relativeTime } from "./time";
 import { bundlesOf, feedState, FEED_STATE } from "../src/features/feeds/state";
 import { NO_DEFAULT } from "../demo/unifi";
 import { DecisionFilters } from "./chart-filters";
-import { capitalise, FilterPanel, DataTable, limit, toggle, type FilterKind, type FilterGroup, type Selections } from "./table";
+import { capitalise, FilterPanel, DataTable, limit, tablePane, toggle, type FilterKind, type FilterGroup, type Selections } from "./table";
 import { supportsPresets, presetLabel } from "./layers";
 import { decisionColours } from "./decisions";
 import { newKind, catalogPages, isArea, specs, fieldName, fieldValue, protocolName } from "./catalog";
 import { icons } from "./icons";
 import { saveFile } from "./recovery";
-import { useMemo, useState, useRef, useEffect, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
+import { Fragment, useMemo, useState, useRef, useEffect, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -125,6 +125,7 @@ const nameCell = (title: string, icon: ReactNode, label: ReactNode = title) =>
 function columnWidth(column: string, index: number) {
   if (column === "ip") return 160;
   if (column === "port") return 90;
+  if (column === "group") return 178;
   return index === 2 ? 156 : 132;
 }
 
@@ -151,7 +152,9 @@ function catalogTable(data: Data, page: keyof typeof catalogPages): Table {
       const preset = withPreset ? presetLabel(page, item.values) : "";
       const cells = spec.columns.map((k) => {
         const field = value(item, k);
-        return k === "updated" && item.values.updated ? timeCell(field, relativeTime(field, undefined, { inline: true })) : { ...cell(field), className: k === "group" ? "related-name" : undefined };
+        if (k === "updated" && item.values.updated) return timeCell(field, relativeTime(field, undefined, { inline: true }));
+        if (Array.isArray(item.values[k]) || !spec.fields.some((f) => f.key === k && f.ref)) return cell(field);
+        return { ...cell(field, <span className="record-name">{field}</span>), className: k === "group" ? "related-name" : undefined };
       });
       return {
         id: item.id,
@@ -172,21 +175,25 @@ function guardCell(e?: Data["edges"][number]) {
   return e ? cell(e.guard.status, <GuardStatus report={e.guard} />) : cell("—");
 }
 
+function guardIssue(e?: Data["edges"][number]) {
+  if (e?.guard.status === "Not installed") return "Guard not installed";
+  return e?.guard.status === "Failed" ? "Guard failed" : undefined;
+}
+
 function standaloneIssue(e: Data["edges"][number]) {
   if (e.delay) return "Firewall delay";
   if (!e.online && e.lastSeen) return "Gateway offline";
-  return undefined;
+  return guardIssue(e);
 }
 
 function standaloneDeviceRow(d: Extract<Data["unifi"][number], { standalone: Data["edges"][number] }>, kind: string): Row {
   const e = d.standalone;
   const issue = standaloneIssue(e);
-  const guardNeedsAttention = e.guard.status === "Not installed" || e.guard.status === "Failed";
   return {
     id: d.id,
     search: [e.name, d.id, e.id, "gateway no controller", !e.online && !e.lastSeen ? "never connected" : "", e.guard.status, issue].join(" "),
     values: { type: [kind], guard: [e.guard.status] },
-    tags: [e.online ? "Online" : "Offline", "Gateways", ...(issue || guardNeedsAttention ? ["Needs attention"] : [])],
+    tags: [e.online ? "Online" : "Offline", "Gateways", ...(issue ? ["Needs attention"] : [])],
     cells: [
       deviceCell(d, issue),
       cell(kind),
@@ -208,12 +215,14 @@ function stationIssue(
   request: ReturnType<Data["grantRequest"]>,
   edge: Data["edges"][number] | undefined,
   site: NonNullable<Data["edges"][number]["connection"]>["site"] | undefined,
+  assignment: ReturnType<typeof policy>,
 ) {
   if (!active) return "Gateway offline";
   if (request && request.refusal) return "Temporary allow refused";
   if (edge?.delay) return "Firewall delay";
   if (site && site.freshness !== "fresh") return "Inventory out of date";
-  return undefined;
+  if (!assignment || (assignment.refusal && !isPolicyRefusal(assignment.refusal))) return accessLabel(assignment?.refusal, !assignment);
+  return guardIssue(edge);
 }
 
 function stationNetworkCell(isGateway: boolean, clients: boolean, network: string | undefined, data: Data, edgeId: string) {
@@ -237,12 +246,10 @@ function stationDeviceRow(
   const isGateway = Boolean("is_gateway" in d && d.is_gateway);
   const gateway = data.edges.find((e) => e.id === d.edge);
   const edge = isGateway ? gateway : undefined;
-  const issue = stationIssue(data.active(d.edge), data.grantRequest(d), edge, gateway?.connection?.site);
-  const guardNeedsAttention = edge?.guard.status === "Not installed" || edge?.guard.status === "Failed";
-  const needsAttention = Boolean(issue || guardNeedsAttention || !p || (p.refusal && !isPolicyRefusal(p.refusal)));
+  const issue = stationIssue(data.active(d.edge), data.grantRequest(d), edge, gateway?.connection?.site, p);
   const tags = [
     onlineNow ? "Online" : "Offline",
-    ...(needsAttention ? ["Needs attention"] : []),
+    ...(issue ? ["Needs attention"] : []),
     ...(isGateway ? ["Gateways"] : []),
   ];
   const ip = d.ips?.[0] ?? "—";
@@ -342,6 +349,10 @@ function networkDnsCell(id: string | undefined, live: boolean, paused: boolean) 
   return cell(label, <State tone={id ? "green" : "gray"}>{label}</State>);
 }
 
+/** The name the Gateway column shows, which can differ from the one of the Picket edge on it. */
+const gatewayName = (data: Data, edge: string) =>
+  data.unifi.find((d) => d.id === data.edges.find((e) => e.id === edge)?.gatewayId)?.name;
+
 function networksTable(data: Data, byProfile: FilterGroup): Table {
   return {
     headers: [
@@ -366,7 +377,7 @@ function networksTable(data: Data, byProfile: FilterGroup): Table {
         id: n.id,
         values: { profile: n.bindings.filter((b) => b.state === "active").map((b) => b.profile) },
         tags: [id ? "Assigned" : "Unassigned"],
-        search: [n.name, n.id, id === NO_DEFAULT ? "None" : id, n.vlan, data.edge(n.edge), n.subnets?.join()].join(" "),
+        search: [n.name, n.id, id === NO_DEFAULT ? "None" : id, n.vlan, data.edge(n.edge), gatewayName(data, n.edge), n.subnets?.join()].join(" "),
         cells: [
           nameCell(n.name, <icons.networks />),
           cell(n.vlan ?? "—"),
@@ -384,9 +395,9 @@ function networksTable(data: Data, byProfile: FilterGroup): Table {
 function profilesTable(data: Data, logs: Log[], range: TimeSpan): Table {
   return {
     headers: [
-      ["Profile", 134],
-      ["Clients", 78, 2, true],
-      ["Networks", 90, 3, true],
+      ["Profile", 176],
+      ["Default clients", 82, 2, true],
+      ["Default networks", 90, 3, true],
       ["Bundles", 84, 4, true],
       ["Upstream", 106, 5],
       ["Activity", 100, 3],
@@ -664,10 +675,10 @@ function alertsTable(data: Data): Table {
   return {
     headers: [
       ["Alert", 254],
-      ["Status", 86, 1],
+      ["Status", 88, 1],
       ["Type", 106, 2],
       ["Area", 78, 4],
-      ["Severity", 94, 1],
+      ["Severity", 108, 1],
       ["Last seen", 88, 4, true],
     ],
     filters: ["Open", "Resolved"],
@@ -767,6 +778,12 @@ function rowMatchesScope(
   return true;
 }
 
+function rowMatchesGroups(r: Row, groups: readonly FilterGroup[], selected: ListFilters) {
+  return groups.every(({ kind }) => r.values?.[kind]?.some((v) => selected[kind]?.includes(v)));
+}
+
+const rowMatchesSegments = (r: Row, segments: readonly string[]) => !segments.length || r.tags.some((tag) => segments.includes(tag));
+
 function computePageStart(current: number, listPage: number | undefined, manualPage: number | undefined, total: number) {
   const lastStart = Math.floor(Math.max(0, total - 1) / limit) * limit;
   if (manualPage !== undefined) return Math.min((manualPage - 1) * limit, lastStart);
@@ -802,10 +819,10 @@ function resolveQueryScope(page: List, selected: ListFilters, data: Data) {
   return { exactName, providerId, servedId, gateway, scopeEntries };
 }
 
-function nextSegments(page: List, selected: ListFilters, filters: string[], initialAlertView: string, term: string) {
+function nextSegments(page: List, selected: ListFilters, filters: string[], initialAlertView: string) {
   if (page === "queries") return (selected.decision ?? []).filter((d) => Object.hasOwn(decisionColours, d));
   if (selected.quick) return selected.quick.filter((value) => filters.includes(value));
-  if (page !== "alerts" || term) return [];
+  if (page !== "alerts") return [];
   return [initialAlertView];
 }
 
@@ -883,6 +900,7 @@ function CollectionToolbar({
   clearPopover,
   headers,
   hide,
+  folded,
   setHide,
   filteredCount,
   exportQueries,
@@ -907,6 +925,7 @@ function CollectionToolbar({
   clearPopover: () => void;
   headers: Column[];
   hide: number[];
+  folded: (index: number) => boolean;
   setHide: (next: number[]) => void;
   filteredCount: number;
   exportQueries: () => void;
@@ -983,15 +1002,17 @@ function CollectionToolbar({
           {headers.map(
             ([title], i) =>
               i > 0 && (
-                <Toggle
-                  key={title}
-                  label={title}
-                  value={!hide.includes(i)}
-                  onChange={(v) => setHide(v ? hide.filter((x) => x !== i) : [...hide, i])}
-                />
+                <Fragment key={title}>
+                  <Toggle
+                    label={title}
+                    value={!hide.includes(i)}
+                    onChange={(v) => setHide(v ? hide.filter((x) => x !== i) : [...hide, i])}
+                  />
+                  {folded(i) && <small className="folded-column">Doesn’t fit at this width</small>}
+                </Fragment>
               ),
           )}
-          <p>Lower-priority columns hide first on smaller screens.</p>
+          <p>A column that doesn’t fit stays out of the table until there is room.</p>
           <button className="text-link" onClick={() => setHide([])}>
             Reset columns
           </button>
@@ -1094,19 +1115,21 @@ function exportQuerySnapshot(params: {
 }
 
 function computeVisibleColumns(headers: Column[], hide: number[], width: number) {
-  const visible = headers
+  const chosen = headers
     .map(([title, colWidth, priority = 0, right], i) => ({ title, width: colWidth, priority, right, i }))
     .filter((c) => !hide.includes(c.i));
-  const optional = visible.filter((c) => c.priority > 1).sort((a, b) => b.priority - a.priority);
-  const minimum = () => visible.reduce((sum, c) => sum + c.width, 0);
-  for (const column of optional) {
-    if (minimum() <= width - 18) break;
-    visible.splice(visible.indexOf(column), 1);
+  // The most important first. One that is too wide leaves its room to a narrower one after it.
+  const kept = new Set(chosen.filter((c) => c.priority <= 1));
+  let min = [...kept].reduce((sum, c) => sum + c.width, 0);
+  for (const column of chosen.filter((c) => c.priority > 1).sort((a, b) => a.priority - b.priority || b.i - a.i)) {
+    if (min + column.width > width - 18) continue;
+    kept.add(column);
+    min += column.width;
   }
-  return { visible, min: minimum() };
+  return { visible: chosen.filter((c) => kept.has(c)), min };
 }
 
-function scrollSelectedRowIntoView(box: HTMLDivElement | null, id?: string) {
+function scrollSelectedRowIntoView(box: HTMLElement | null, id?: string) {
   const row = id && box?.querySelector<HTMLElement>("tr[aria-selected=true]");
   if (!row || !box) return;
   // Preserve the scroll position when clicking a partially visible row.
@@ -1123,11 +1146,18 @@ function CollectionEmptyState({
   hasRows,
   zoomed,
   onClear,
+  elsewhere,
+  elsewhereLabel,
+  onShowAll,
 }: Readonly<{
   page: List;
   hasRows: boolean;
   zoomed: boolean;
   onClear: () => void;
+  /** What the search finds outside the chosen quick filter or device. */
+  elsewhere: number;
+  elsewhereLabel: string;
+  onShowAll: () => void;
 }>) {
   return (
     <div className="empty">
@@ -1139,6 +1169,13 @@ function CollectionEmptyState({
         <p>{zoomed ? "Reset zoom or choose a wider time range." : "Choose a wider time range."}</p>
       )}
       {!hasRows && newKind(page) && <p>Add your first {newKind(page)}.</p>}
+      {elsewhere > 0 && (
+        <p>
+          <button className="text-link" onClick={onShowAll}>
+            Show {fmt(elsewhere)} {elsewhere === 1 ? "match" : "matches"} {elsewhereLabel}
+          </button>
+        </p>
+      )}
       {hasRows && (
         <button className="text-link" onClick={onClear}>
           Clear filters
@@ -1228,8 +1265,8 @@ export function Collection({
   );
   const term = search.trim().toLowerCase().replaceAll("[.]", ".");
   const segments = useMemo(
-    () => nextSegments(page, selected, filters, initialAlertView, term),
-    [page, selected, filters, initialAlertView, term],
+    () => nextSegments(page, selected, filters, initialAlertView),
+    [page, selected, filters, initialAlertView],
   );
   const activeGroups = useMemo(() => groups.filter(({ kind }) => selected[kind]?.length), [groups, selected]);
   const [hide, setHide] = useState<number[]>([]);
@@ -1245,30 +1282,54 @@ export function Collection({
   if (manualAnchor !== anchor) setManualAnchor(anchor);
   if (effectiveManualPage !== manualPage) setManualPage(effectiveManualPage);
   const frame = useRef<HTMLDivElement>(null);
+  function scrollToStart() {
+    const pane = tablePane(frame.current);
+    if (pane) pane.scrollTop = 0;
+  }
+  useEffect(() => {
+    const pane = tablePane(frame.current);
+    if (!following || !pane) return;
+    const onScroll = () => {
+      if (pane.scrollTop > 0) pause();
+    };
+    pane.addEventListener("scroll", onScroll);
+    return () => pane.removeEventListener("scroll", onScroll);
+  }, [following, pause]);
   const prevRange = useRef(`${range.from}:${range.to}`);
   useEffect(() => {
     const span = `${range.from}:${range.to}`;
     if (prevRange.current === span) return;
     prevRange.current = span;
-    if (frame.current) frame.current.scrollTop = 0;
+    scrollToStart();
   }, [range.from, range.to]);
   const matches = useMemo(
     () =>
       rows.filter(
         (r) =>
           rowMatchesScope(r, term, servedId, gateway, providerId, exactName) &&
-          activeGroups.every(({ kind }) => r.values?.[kind]?.some((v) => selected[kind]?.includes(v))),
+          rowMatchesGroups(r, activeGroups, selected),
       ),
     [rows, term, servedId, gateway, providerId, exactName, activeGroups, selected],
   );
   const filtered = useMemo(
     () =>
       sortCollectionRows(
-        matches.filter((r) => !segments.length || r.tags.some((tag) => segments.includes(tag))),
+        matches.filter((r) => rowMatchesSegments(r, segments)),
         sort,
       ),
     [matches, segments, sort],
   );
+  // Another device can have asked for the name. Every other filter stays, as it does when the device is cleared.
+  const otherDevices = useMemo(() => {
+    if (page !== "queries" || filtered.length || !selected.device?.length) return 0;
+    const others = activeGroups.filter(({ kind }) => kind !== "device");
+    return rows.filter(
+      (r) =>
+        rowMatchesScope(r, term, servedId, gateway, providerId, exactName) &&
+        rowMatchesGroups(r, others, selected) &&
+        rowMatchesSegments(r, segments),
+    ).length;
+  }, [page, filtered, selected, activeGroups, segments, rows, term, servedId, gateway, providerId, exactName]);
   const ids = useMemo(() => filtered.map((r) => r.id), [filtered]);
   const current = ids.indexOf(id || "");
   const [width, setWidth] = useState(940);
@@ -1277,7 +1338,7 @@ export function Collection({
     order(ids);
   }, [ids, order]);
   useEffect(() => {
-    scrollSelectedRowIntoView(frame.current, id);
+    scrollSelectedRowIntoView(tablePane(frame.current), id);
   }, [id, start, width]);
   useEffect(() => {
     if (effectiveManualPage !== undefined || current < 0) return;
@@ -1288,7 +1349,7 @@ export function Collection({
   function reset(clearPage = false) {
     setManualPage(undefined);
     if (clearPage) setListPage(undefined);
-    if (frame.current) frame.current.scrollTop = 0;
+    scrollToStart();
   }
   const { visible, min } = computeVisibleColumns(headers, hide, width);
   useEffect(() => {
@@ -1344,7 +1405,7 @@ export function Collection({
     const nextPage = Math.floor(at / limit) + 1;
     setManualPage(nextPage);
     setListPage(nextPage);
-    if (frame.current) frame.current.scrollTop = 0;
+    scrollToStart();
   };
   return (
     <>
@@ -1369,6 +1430,7 @@ export function Collection({
         clearPopover={clearPopover}
         headers={headers}
         hide={hide}
+        folded={folded}
         setHide={setHide}
         filteredCount={filtered.length}
         exportQueries={exportQueries}
@@ -1381,9 +1443,9 @@ export function Collection({
         scopeChips={scopeChips}
         searchChip={searchChip}
       />
-      <div className="grid-scroll" ref={frame} onScroll={(e) => { if (following && e.currentTarget.scrollTop > 0) pause(); }}>
+      <div className="grid-scroll page-table" ref={frame}>
         {page === "queries" && (filtered.length > 0 || zoomed) && (
-          <Activity logs={filtered.flatMap((r) => r.log ?? [])} range={range} size="timeline" onZoom={onZoom} />
+          <Activity logs={filtered.flatMap((r) => r.log ?? [])} range={range} size="timeline" onZoom={onZoom} decisions={segments} filtered={rows.length > 0} />
         )}
         <DataTable
           className={page + (page === "queries" && !visible.some((c) => c.i === 6) && !hide.includes(6) ? " inline-dates" : "")}
@@ -1398,13 +1460,22 @@ export function Collection({
               page={page}
               hasRows={rows.length > 0}
               zoomed={zoomed}
+              elsewhere={page === "queries" ? otherDevices : matches.length}
+              elsewhereLabel={page === "queries" ? "from all devices" : "under All"}
+              onShowAll={() => {
+                const next = { ...selected };
+                if (page === "queries") delete next.device;
+                else next.quick = ["All"];
+                updateScope(search, next);
+                reset();
+              }}
               onClear={() => {
                 clearFilters();
                 if (page === "queries" && zoomed) onZoom();
               }}
             />
           }
-          action={id && current < 0 && (
+          action={id && current < 0 && data[page].some((item) => item.id === id) && (
             <button className="text-link" onClick={() => select()}>
               Selection outside filters · Close
             </button>

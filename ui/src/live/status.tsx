@@ -325,7 +325,7 @@ function LiveStorageRow({
   } else if (diskAlert.openAlert) {
     summary = (
       <State attention tone={diskAlert.openAlert.severity === "critical" ? "red" : "amber"}>
-        {coreResources && `${freeText} free · `}Low disk
+        {coreResources && `${freeText} free · `}Low-disk alert open
       </State>
     );
   } else if (!coreResources) {

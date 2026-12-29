@@ -90,12 +90,12 @@ function visibleDnsTotal(summary: OverviewDnsSummary, selected: readonly string[
   );
 }
 
-function DnsActivityPlot({ points, range }: Readonly<{ points: ChartPoint[]; range: TimeSpan }>) {
+function DnsActivityPlot({ points, range, filtered = false }: Readonly<{ points: ChartPoint[]; range: TimeSpan; filtered?: boolean }>) {
   const start = points[0]?.time ?? range.from;
   const end = points.at(-1)?.end ?? range.to;
   return (
     <div className="large">
-      <ChartBars unit="Queries" summary={`DNS activity (${rangeLabel(range)})`} points={points} />
+      <ChartBars unit="Queries" summary={`DNS activity (${rangeLabel(range)})`} points={points} empty={filtered ? "No matching queries" : undefined} />
       <div className={range.hours ? "ticks" : "ticks zoomed"}>
         <span>{timestamp(start, formatChartTick(start, range), { inline: true })}</span>
         <span>{timestamp(end, formatChartTick(end, range), { inline: true })}</span>
@@ -194,7 +194,7 @@ function DnsActivityCard({
         ) : (
           <p>No DNS telemetry in this time range.</p>
         )}
-        {(summary.hasSamples || expired.length > 0) && <DnsActivityPlot points={points} range={range} />}
+        {(summary.hasSamples || expired.length > 0) && <DnsActivityPlot points={points} range={range} filtered={selected.length > 0} />}
       </>
     );
   }

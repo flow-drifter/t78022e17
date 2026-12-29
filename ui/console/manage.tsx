@@ -5,8 +5,7 @@ import { EndpointHealth, Failover, ServerList } from "./upstreams";
 import { validateConnection, ProxyHealth, QueueHealth } from "./connections";
 import { ProviderFiles, ProviderOverview } from "./providers";
 import { parseCoreDuration } from "../src/lib/duration";
-import { parseCron } from "../src/lib/cron";
-import { Schedule } from "./schedule";
+import { Schedule, scheduleProblem } from "./schedule";
 import { hasTransport, groupServers, presetsFor, presetLabel, supportsPresets } from "./layers";
 import { createElement, useContext, useEffect, useId, useRef, useState, type ReactNode } from "react";
 import { LookupOverview, VerdictRules, validateHeader, validateLookup } from "./lookup";
@@ -17,7 +16,7 @@ import { MAX_TTL_S, scopeRefusal } from "../src/features/lookup-providers/policy
 import { escapeControl } from "../src/lib/text";
 import { required } from "../demo/required";
 import { isIpAddress } from "../src/lib/ip";
-import { useDraftId, Duplicate, DeleteResource, InlineEdit, MembershipChoices, NameCard } from "./actions";
+import { useDraftId, Duplicate, DeleteResource, InlineEdit, MembershipChoices, NameCard, listedAt, showRefused } from "./actions";
 import {
   Choice,
   ClearErrorContext,
@@ -40,7 +39,8 @@ import {
   withUniqueKeys,
 } from "./shared";
 import { SearchChoice } from "./primitives";
-import { catalogPages, fieldName, newKind, ruleId, specs, yes, type Area, type Field, type Entry, type Values } from "./catalog";
+import { FieldError } from "./setting-focus";
+import { catalogPages, fieldName, LIFETIME_HINT, newKind, ruleId, specs, yes, type Area, type Field, type Entry, type Values } from "./catalog";
 import type { DetailProps } from "./inventory";
 
 const providerName = /^[a-z0-9._-]{1,64}$/;
@@ -224,6 +224,11 @@ function defaultPortForTransport(transport: string) {
   return "53";
 }
 
+/** The group that a DNS lookup preset is meant for. A group chosen by hand is any other one. */
+function suggestedGroup(preset?: string | string[]) {
+  return preset === "quad9" || preset === "cloudflare-security" ? preset : specs.lookups.defaults.group;
+}
+
 function applyPresetUpdate(page: Area, own: Values, next: Values, value?: string | string[]) {
   if (page === "upstreams" && value) {
     delete next.operator;
@@ -233,10 +238,7 @@ function applyPresetUpdate(page: Area, own: Values, next: Values, value?: string
       }
     }
   }
-  if (page === "lookups" && value === "cloudflare-security") next.group = "cloudflare-security";
-  if (page === "lookups" && value === "quad9" && own.preset === "cloudflare-security" && own.group === "cloudflare-security") {
-    next.group = "quad9";
-  }
+  if (page === "lookups" && own.group === suggestedGroup(own.preset)) next.group = suggestedGroup(value) ?? "";
   delete next.configuration;
   delete next.serviceProtocol;
   delete next.addressSlot;
@@ -249,10 +251,14 @@ function applySourceUpdate(next: Values, value?: string | string[]) {
 }
 
 function applyTransportUpdate(next: Values, own: Values, baseline: Values, value?: string | string[]) {
-  if (typeof value !== "string" || !value || own.preset) return;
-  next.port = defaultPortForTransport(value);
+  if (own.preset) return;
+  // A reset goes back to the default protocol, and the port goes with it unless it was typed in.
+  const before = String(own.transport ?? baseline.transport);
+  const after = String(value ?? baseline.transport);
+  if (after === before) return;
+  if (String(own.port ?? baseline.port) === defaultPortForTransport(before)) next.port = defaultPortForTransport(after);
   if (next.port === baseline.port) delete next.port;
-  if (value === "DoH" && !next.path) next.path = "/dns-query";
+  if (after === "DoH" && !next.path) next.path = "/dns-query";
 }
 
 function applyCatalogFieldUpdate(
@@ -262,6 +268,8 @@ function applyCatalogFieldUpdate(
   key: string,
   value?: string | string[],
 ) {
+  // The current choice picked again changes nothing, least of all the fields that depend on it.
+  if (JSON.stringify(own[key]) === JSON.stringify(value)) return own;
   const next = { ...own };
   if (value === undefined) Reflect.deleteProperty(next, key);
   else next[key] = value;
@@ -293,34 +301,33 @@ function validateHttpJsonLookup(draft: Values) {
     url.password ||
     !/^https:\/\/[^/?#{}]+[/?][^#]*\{domain\}/.test(template)
   ) {
-    throw new Error("Enter an HTTPS URL with {domain} in the path or query.");
+    throw new FieldError("HTTPS URL", "Enter an HTTPS URL with {domain} in the path or query.");
   }
   const verdictPath = String(draft.path ?? "").trim();
-  if (!verdictPath.startsWith("$")) throw new Error("Start the verdict path with $.");
-  if (![draft.block, draft.clean].some((v) => String(v ?? "").trim())) throw new Error("Enter a Block if or Clean if condition.");
+  if (!verdictPath.startsWith("$")) throw new FieldError("Verdict path", "Start the verdict path with $.");
+  if (![draft.block, draft.clean].some((v) => String(v ?? "").trim())) throw new FieldError("Block if", "Enter a Block if or Clean if condition.");
 }
 
 function validateFieldFormat(field: Field, value: unknown, data: DetailProps["data"]) {
   if (field.key === "operator" && !providerName.test(String(value).trim().toLowerCase())) {
-    throw new Error("Use 1 to 64 letters, digits, dots, underscores or hyphens for DNS provider.");
+    throw new FieldError(field.label, "Use 1 to 64 letters, digits, dots, underscores or hyphens for DNS provider.");
   }
   if (field.key === "blockTTL" || field.key === "cleanTTL") {
     const seconds = parseCoreDuration(String(value));
     if (seconds === null || seconds > MAX_TTL_S) {
-      throw new Error(field.label + " must be a whole number of seconds from 0s to 30d, e.g. 6h.");
+      throw new FieldError(field.label, "Check " + field.label + ". " + LIFETIME_HINT);
     }
   }
-  if ((field.key === "schedule" || field.key === "cron") && !parseCron(String(value))) {
-    throw new Error("Enter a valid five-field UTC schedule.");
-  }
+  const schedule = field.key === "schedule" || field.key === "cron" ? scheduleProblem(String(value)) : undefined;
+  if (schedule) throw new FieldError("Cron expression", schedule);
   if (field.ref && value && ![value].flat().every((k) => data[required(field.ref, "reference")].some((r) => r.id === k))) {
-    throw new Error("Select an existing " + field.label + ".");
+    throw new FieldError(field.label, "Select an existing " + field.label + ".");
   }
 }
 
 function validatePatternField(field: Field, value: Values[string] | undefined, values: Values) {
   const rows = Array.isArray(value) ? value.map((v) => v.trim()).filter(Boolean) : [];
-  if (!field.optional && !rows.length) throw new Error("Add at least one file pattern.");
+  if (!field.optional && !rows.length) throw new FieldError(field.label, "Add at least one file pattern.");
   values[field.key] = [...new Set(rows)];
 }
 
@@ -349,7 +356,7 @@ function validateCatalogFieldValue(params: {
     return;
   }
   if (field.key === "members" && includedCount && !value?.length) return;
-  if (isMissingRequiredValue(field, value)) throw new Error("Enter a value for " + field.label + ".");
+  if (isMissingRequiredValue(field, value)) throw new FieldError(field.label, "Enter a value for " + field.label + ".");
   validateFieldFormat(field, value, data);
   if (typeof value === "string" && Object.hasOwn(own, field.key)) {
     if (field.key === "branch" && !value.trim()) delete values.branch;
@@ -357,7 +364,7 @@ function validateCatalogFieldValue(params: {
   }
 }
 
-function validateHttpsUrl(raw: string, message: string, forbidQueryOrHash = false) {
+function validateHttpsUrl(label: string, raw: string, message: string, forbidQueryOrHash = false) {
   const url = URL.parse(raw);
   if (
     url?.protocol !== "https:" ||
@@ -365,36 +372,36 @@ function validateHttpsUrl(raw: string, message: string, forbidQueryOrHash = fals
     url.password ||
     (forbidQueryOrHash && (url.search || url.hash))
   ) {
-    throw new Error(message);
+    throw new FieldError(label, message);
   }
 }
 
 function validateEmergingThreats(draft: Values) {
   const version = String(draft.suricataVersion ?? "").trim();
   if (!/^\d+(?:\.\d+){1,3}$/.test(version)) {
-    throw new Error("Enter a dotted numeric Suricata version (for example, 8.0.7).");
+    throw new FieldError("Suricata version", "Enter a dotted numeric Suricata version (for example, 8.0.7).");
   }
   const base = String(draft.baseUrl ?? "").trim();
   if (base) {
-    validateHttpsUrl(base, "Enter an HTTPS mirror base URL without credentials, query or fragment.", true);
+    validateHttpsUrl("Mirror base URL", base, "Enter an HTTPS mirror base URL without credentials, query or fragment.", true);
   }
 }
 
 function validateAlphaMountain(draft: Values) {
   const score = Number(draft.minRiskScore);
   if (!Number.isFinite(score) || score < 0 || score > 10) {
-    throw new Error("Enter a minimum risk score between 0 and 10.");
+    throw new FieldError("Minimum risk score", "Enter a minimum risk score between 0 and 10.");
   }
   const feedUrl = String(draft.feedUrl ?? "").trim();
   if (feedUrl) {
-    validateHttpsUrl(feedUrl, "Enter an HTTPS CSV URL without credentials.");
+    validateHttpsUrl("CSV URL", feedUrl, "Enter an HTTPS CSV URL without credentials.");
   }
 }
 
 function validateProviderSave(values: Values, draft: Values) {
   validateHeader(values);
   if (draft.source === "HTTP") {
-    validateHttpsUrl(String(draft.url), "Enter an HTTPS download URL without credentials.");
+    validateHttpsUrl("Download URL", String(draft.url), "Enter an HTTPS download URL without credentials.");
     return;
   }
   if (draft.source === "Emerging Threats Open") {
@@ -407,6 +414,7 @@ function validateProviderSave(values: Values, draft: Values) {
   }
   if (draft.source === "MISP") {
     validateHttpsUrl(
+      "MISP server URL",
       String(draft.mispUrl),
       "Enter an HTTPS MISP server URL without credentials, query or fragment.",
       true,
@@ -414,7 +422,7 @@ function validateProviderSave(values: Values, draft: Values) {
     return;
   }
   if (!/^[^/\s]+\/[^/\s]+$/.test(String(draft.repo))) {
-    throw new Error("Enter a GitHub repository as owner/repository.");
+    throw new FieldError("Repository", "Enter a GitHub repository as owner/repository.");
   }
 }
 
@@ -637,6 +645,7 @@ function TextFieldControl({
   showLabel,
   value,
   edited,
+  problem = "",
   change,
 }: Readonly<{
   f: Field;
@@ -644,6 +653,7 @@ function TextFieldControl({
   showLabel: boolean;
   value: string;
   edited: boolean;
+  problem?: string;
   change: (v: string) => void;
 }>) {
   const inputType = f.type === "secret" ? "password" : (f.type ?? "text");
@@ -672,6 +682,7 @@ function TextFieldControl({
           autoComplete={autoComplete}
           min={f.min}
           max={f.max}
+          ref={(input) => input?.setCustomValidity(problem)}
           required={!f.optional}
           value={value}
           onChange={(e) => change(e.target.value)}
@@ -759,6 +770,13 @@ function sectionSummary(page: Area, title: keyof typeof fieldSections, draft: Va
   return undefined;
 }
 
+const NEXTDNS_CONFIGURATION: Field = { key: "configuration", label: "NextDNS configuration ID" };
+
+/** The other fields of the preset follow from the ID, so it is the one to correct. */
+function configurationProblem(value: string) {
+  return value === "" || /^[a-z0-9]{1,32}$/i.test(value) ? "" : "Use letters and digits only.";
+}
+
 function PresetOptionsSection({
   page,
   own,
@@ -788,7 +806,7 @@ function PresetOptionsSection({
     >
       {(page === "upstreams" || page === "groups") && (
         <>
-          {own.preset === "nextdns" && renderControl({ key: "configuration", label: "NextDNS configuration ID" })}
+          {own.preset === "nextdns" && renderControl(NEXTDNS_CONFIGURATION)}
           {hasTransport(page, own.preset) && (
             <div className={page === "groups" ? "field preset-wide" : "field"}>
               <SettingLabel label="Preset transport" help="Choose how to connect to this preset’s DNS servers. DoT uses DNS over TLS and DoH uses DNS over HTTPS." />
@@ -851,7 +869,6 @@ function FieldSectionGroup({
       open={filtered}
       summary={sectionSummary(page, title, draft)}
     >
-      {title === "Verdict cache" && <p>Use hours or days, e.g. 6h or 1d. Maximum 30d.</p>}
       {group.map(renderField)}
       {title === "File selection" && <p>Patterns select future files. Use Files to remove existing feeds.</p>}
       {title === "Lookup scope" && (
@@ -892,9 +909,9 @@ function validateCatalogPageSave(params: {
 }) {
   const { page, id, name, problem, draft, own, baseline, definitions, includedCount, customRules, presetRules, data, dependency } = params;
   if (problem) throw new Error(problem);
-  if (page === "upstreams" && !isIpAddress(String(draft.ip))) throw new Error("Enter an IPv4 or IPv6 address.");
+  if (page === "upstreams" && !isIpAddress(String(draft.ip))) throw new FieldError("IP address", "Enter an IPv4 or IPv6 address.");
   if (page === "zones" && data.zones.some((z) => z.id !== id && z.values.zone === draft.zone)) {
-    throw new Error("That domain already has a forward zone.");
+    throw new FieldError("Domain", "That domain already has a forward zone.");
   }
   if (page === "lookups" && draft.module === "http_json") validateHttpJsonLookup(draft);
   const values = { ...own };
@@ -1080,7 +1097,8 @@ function computeCatalogViewState(params: {
   const shown = fields.filter(
     (f) => !((item || dependency) && page === "secrets" && f.key === "kind") && f.key !== "source" && f.key !== "module" && f.key !== "cron",
   );
-  const filteredFields = shown.filter((f) => overrides.includes(f) || (sources[f.key] && different(f.key)) || (f.key === "queue" && own.trigger));
+  const filteredFields = shown.filter((f) =>
+    overrides.includes(f) || (sources[f.key] && (different(f.key) || isMissingRequiredValue(f, draft[f.key]))) || (f.key === "queue" && own.trigger));
   const showServers = excludedServers || (!!members.length && different("exclude"));
   const showRules = isDns && !!(customRules || initialRules);
   const layeredPage = supportsPresets(page);
@@ -1199,18 +1217,19 @@ export function CatalogEditor({
     if (field.key === "pattern" || field.key === "omit") {
       return <PatternRows key={field.key} field={field} rows={draft[field.key] ?? []} saved={item && (initial[field.key] ?? [])} change={change} />;
     }
-    if (field.key === "schedule" || field.key === "trigger") {
-      const feed = field.key === "trigger";
+    if (field.key === "schedule") {
+      return <Schedule key={field.key} label={field.label} value={value} edited={edited} onChange={change} />;
+    }
+    if (field.key === "trigger") {
       return (
         <Schedule
           key={field.key}
           label={field.label}
-          value={feed ? String(draft.cron ?? "") : value}
-          trigger={feed ? value : undefined}
-          edited={edited || (feed && !!item && different("cron"))}
+          value={String(draft.cron ?? "")}
+          trigger={value}
+          edited={edited || (!!item && different("cron"))}
           onChange={(cron, trigger) => {
-            if (!feed) change(cron);
-            else if (trigger === "Cron") setOwn({ ...own, trigger, cron });
+            if (trigger === "Cron") setOwn({ ...own, trigger, cron });
             else change(trigger);
           }}
         />
@@ -1249,7 +1268,8 @@ export function CatalogEditor({
         />
       );
     }
-    return <TextFieldControl key={field.key} f={field} fieldId={fieldId} showLabel={showLabel} value={value} edited={edited} change={change} />;
+    return <TextFieldControl key={field.key} f={field} fieldId={fieldId} showLabel={showLabel} value={value} edited={edited} change={change}
+      problem={f === NEXTDNS_CONFIGURATION ? configurationProblem(value) : undefined} />;
   }
   function renderField(f: Field) {
     if (f.key === "access" || f.key === "accessSecret") {
@@ -1288,7 +1308,7 @@ export function CatalogEditor({
             setName(item?.name ?? "");
           })
         }
-        apply={save}
+        apply={() => showRefused(ctx, save)}
         submit={item ? "Apply Changes" : "Create " + (kind ?? "record")}
       >
         {showOverrides && <OverrideFilter title={capitalise(kind ?? "") + " settings"} count={overrideCount} pending={!!filteredFields.length || showServers || showRules} ctx={ctx} />}
@@ -1345,7 +1365,7 @@ export function CatalogEditor({
           page={page}
           item={item}
           ctx={ctx}
-          reason={dependencies.length ? "In use by " + dependencies.join(", ") + ". Remove those references first." : undefined}
+          reason={dependencies.length ? "In use by " + listedAt(dependencies, "Overview → Usage") + " Remove those references first." : undefined}
         />
       )}
     </>

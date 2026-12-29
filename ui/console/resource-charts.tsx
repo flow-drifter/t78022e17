@@ -27,6 +27,11 @@ const RESOURCE_META = {
   disk: { label: "Disk used", unit: " GiB" },
 } as const;
 
+/** Readings on one line, which breaks between them and not inside one. */
+function readings(parts: readonly (string | false | undefined)[]) {
+  return parts.filter((part) => typeof part === "string").map((part) => part.replaceAll(" ", "\u00a0")).join(" · ");
+}
+
 function diskThresholdNote(diskAlert: DiskAlertSummary | undefined): string | undefined {
   if (!diskAlert) return undefined;
   if (diskAlert.freeThresholdBytes !== null) {
@@ -179,24 +184,20 @@ export function CorePerformance({
   const notes: Partial<Record<ResourceMetric, string>> = {
     ...(summary.hostMemTotalBytes !== null || summary.containerMemLimitBytes !== null
       ? {
-          memory: [
+          memory: readings([
             summary.hostMemTotalBytes !== null && `Host total ${formatBytes(summary.hostMemTotalBytes)}`,
             summary.hostMemAvailableBytes !== null && `Available ${formatBytes(summary.hostMemAvailableBytes)}`,
             summary.containerMemLimitBytes !== null && `Container limit ${formatBytes(summary.containerMemLimitBytes)}`,
-          ]
-            .filter(Boolean)
-            .join(" · "),
+          ]),
         }
       : {}),
     ...(summary.diskSizeBytes !== null || diskAlert
       ? {
-          disk: [
+          disk: readings([
             summary.diskSizeBytes !== null && `Capacity ${formatBytes(summary.diskSizeBytes)}`,
             summary.diskFreeBytes !== null && `Free ${formatBytes(summary.diskFreeBytes)}`,
             diskThresholdNote(diskAlert),
-          ]
-            .filter(Boolean)
-            .join(" · "),
+          ]),
         }
       : {}),
   };
@@ -294,13 +295,11 @@ export function EdgePerformanceView({
   const memoryNotes: Partial<Record<ResourceMetric, string>> | undefined =
     perf.hostMemTotalBytes !== null || perf.containerMemLimitBytes !== null
       ? {
-          memory: [
+          memory: readings([
             perf.hostMemTotalBytes !== null && `Router total ${formatBytes(perf.hostMemTotalBytes)}`,
             perf.hostMemAvailableBytes !== null && `Available ${formatBytes(perf.hostMemAvailableBytes)}`,
             perf.containerMemLimitBytes !== null && `Container limit ${formatBytes(perf.containerMemLimitBytes)}`,
-          ]
-            .filter(Boolean)
-            .join(" · "),
+          ]),
         }
       : undefined;
 

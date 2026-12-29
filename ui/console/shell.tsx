@@ -15,6 +15,7 @@ import {
   Search,
   Settings2,
   Sun,
+  TriangleExclamationPoint,
   X,
 } from "lucide-react";
 import { Brand } from "./art";
@@ -90,6 +91,8 @@ export interface ConsoleShellProps {
   inspector?: ReactNode;
   inspectorRef?: RefObject<HTMLElement | null>;
   toast?: string;
+  /** The toast says that something didn't work. */
+  toastWarning?: boolean;
   onSubmitCapture?: () => void;
   workspaceKey?: string;
   children: ReactNode;
@@ -117,23 +120,30 @@ export function overlayBlocksShortcut(target: Element): boolean {
   );
 }
 
+/** Whether so much of a control is behind the panel that its focus ring says nothing. */
+function isCovered(control: Element, edge: number) {
+  const { left, width } = control.getBoundingClientRect();
+  return edge - left < Math.min(width / 2, 48);
+}
+
 function redirectInspectorFocus(
   event: FocusEvent<HTMLElement>,
   aside: HTMLElement | null | undefined,
 ) {
   if (!aside || !event.target.matches(":focus-visible")) return;
   const edge = aside.getBoundingClientRect().left;
-  if (event.target.getBoundingClientRect().left < edge) return;
+  if (!isCovered(event.target, edge)) return;
   const backwards =
     event.relatedTarget instanceof Node &&
     (event.target.compareDocumentPosition(event.relatedTarget) & Node.DOCUMENT_POSITION_FOLLOWING);
   if (backwards) {
-    const controls = event.currentTarget.querySelectorAll<HTMLElement>("button:enabled, a[href], [tabindex='0']");
+    // With nothing left of the page in sight, the navigation before it comes next.
+    const controls = event.currentTarget.parentElement?.querySelectorAll<HTMLElement>("button:enabled, a[href], [tabindex='0']") ?? [];
     const previous = Array.from(controls).findLast(
       (el) =>
         (el.compareDocumentPosition(event.target) & Node.DOCUMENT_POSITION_FOLLOWING) &&
         el.offsetWidth &&
-        el.getBoundingClientRect().left < edge,
+        !isCovered(el, edge),
     );
     if (previous) {
       previous.focus();
@@ -192,6 +202,15 @@ function ThemeMenu({
   );
 }
 
+/** A page opened from the menu gets the focus. Otherwise it goes back to the menu's button. */
+function afterAccountMenu() {
+  const chosen = document.activeElement;
+  if (!(chosen instanceof HTMLAnchorElement)) return true;
+  // Leaving a draft asks first, in a dialog of its own.
+  if (!document.querySelector("[role=alertdialog]")) document.querySelector<HTMLElement>(".workspace")?.focus();
+  return false;
+}
+
 function AccountMenu({
   userLabel,
   version,
@@ -224,7 +243,7 @@ function AccountMenu({
       </Menu.Trigger>
       <Menu.Portal>
         <Menu.Positioner className="floating" align="end" sideOffset={8} collisionPadding={8}>
-          <Menu.Popup className="popup account-menu">
+          <Menu.Popup className="popup account-menu" finalFocus={afterAccountMenu}>
             <Menu.Group>
               <Menu.GroupLabel className="account-label">
                 <strong>{userLabel}</strong>
@@ -237,7 +256,7 @@ function AccountMenu({
                   <span />
                 </span>
               </Menu.CheckboxItem>
-              <Menu.LinkItem className="option" {...go.link("admin")}>
+              <Menu.LinkItem className="option" closeOnClick {...go.link("admin")}>
                 <icons.admin size={16} /> Administration
               </Menu.LinkItem>
               {accountMenuExtras}
@@ -472,6 +491,7 @@ export function ConsoleShell({
   inspector,
   inspectorRef,
   toast,
+  toastWarning = false,
   onSubmitCapture,
   workspaceKey,
   children,
@@ -586,8 +606,8 @@ export function ConsoleShell({
       {overlays}
       {toast && (
         <output className="toast">
-          <Check size={16} />
-          {toast}
+          {toastWarning ? <TriangleExclamationPoint size={16} className="amber" /> : <Check size={16} />}
+          <span>{toast}</span>
         </output>
       )}
     </div>
