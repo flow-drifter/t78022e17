@@ -1106,8 +1106,8 @@ try {
       .first()
       .click();
   await alerts();
-  assert.doesNotMatch(await at(".grid").innerText(), /HaGeZi Light overlaps/);
-  await row("HaGeZi Fake overlaps");
+  assert.doesNotMatch(await at(".grid").innerText(), /HaGeZi Light lists names/);
+  await row("HaGeZi Fake lists names");
   assert.match(await panel.innerText(), /no current impact on DNS traffic/);
   await panel.getByText("Common warninglist", { exact: true }).click();
   assert.match(await panel.innerText(), /Feeds checked against this bundle/);
@@ -1116,7 +1116,7 @@ try {
   await multi("Privacy reference bundles", "Common warninglist");
   await save();
   await alerts();
-  await row("HaGeZi Light overlaps");
+  await row("HaGeZi Light lists names");
   assert.match(await panel.innerText(), /Block rule/);
   assert.match(await panel.innerText(), /Also listed in/);
   assert.match(await panel.innerText(), /time\.apple\.com/);
@@ -1125,9 +1125,9 @@ try {
   await btn("Reset Privacy to default");
   await save();
   await alerts();
-  assert.doesNotMatch(await at(".grid").innerText(), /HaGeZi Light overlaps/);
-  assert.doesNotMatch(await at(".grid").innerText(), /Common allows overrides Common blocks/);
-  assert.match(await at(".grid").innerText(), /HaGeZi Threat Intelligence overlaps/);
+  assert.doesNotMatch(await at(".grid").innerText(), /HaGeZi Light lists names/);
+  assert.doesNotMatch(await at(".grid").innerText(), /Common allows overrides blocks of bundle Common blocks/);
+  assert.match(await at(".grid").innerText(), /HaGeZi Threat Intelligence lists names/);
   // An allow-only feed is exempt. Adding a blocking use restores checks.
   for (const [bundle, outcome] of [
     ["Common allows", "excluded"],
@@ -1141,19 +1141,19 @@ try {
     await multi("Source feeds", "HaGeZi Fake");
     await save();
     await alerts();
-    if (outcome === "excluded") assert.doesNotMatch(await at(".grid").innerText(), /HaGeZi Fake overlaps/);
+    if (outcome === "excluded") assert.doesNotMatch(await at(".grid").innerText(), /HaGeZi Fake lists names/);
     else {
-      await row("HaGeZi Fake overlaps");
+      await row("HaGeZi Fake lists names");
       await panel.getByText(outcome, { exact: true }).waitFor();
     }
   }
-  await row("www.dnssec-failed.example");
+  await row("DNSSEC validation failed for dnssec-failed.example");
   await panel.locator(".quick-actions").getByRole("link", { name: "Search queries" }).click();
   await row("www.dnssec-failed.example");
   assert.match(await panel.innerText(), /Latest DNSSEC check/);
-  assert.match(await panel.innerText(), /signature over the A records has expired/);
+  assert.match(await panel.innerText(), /the A records' signature expired/);
   await followLink("Open alert");
-  assert.match(await panel.innerText(), /fails DNSSEC validation/);
+  assert.match(await panel.innerText(), /DNSSEC validation failed for dnssec-failed\.example/);
   console.log("Provider, trust, connection, retention, revocation, safety and DNSSEC checks passed");
   await nav("Feed providers");
   await row("OISD big");

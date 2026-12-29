@@ -6,7 +6,7 @@ import wave5 from "../src/test/fixtures/w5.json";
 import type { Alert, LogRecord } from "../src/api/types";
 import { handle } from "./api";
 import { deleteAlertEvidence, demoEvidenceBookkeeping, ingestDemoLogs } from "./investigate";
-import { EMMA, KIDS, compareKeyDesc, iso, logCursorKey, pageByKey, seed, type DemoState } from "./seed";
+import { TABLET, KIDS, compareKeyDesc, iso, logCursorKey, pageByKey, seed, type DemoState } from "./seed";
 
 function makeDemo(now = Date.now()) {
   const state = seed({ ...wave5, ...core }, now);
@@ -131,8 +131,8 @@ describe("demo keyset pagination stability", () => {
   it("paginates GET /alerts/{id}/evidence by monotonic storage id across late older copies, deletions, retention, and separate alerts", () => {
     const { state, get } = makeDemo();
     const alerts = (get("/alerts", { limit: "50" }).body as { items: Alert[] }).items;
-    const blocked = alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-c2.example.org")!;
-    const answered = alerts.find((a) => a.kind === "category_answered" && (a.details as { domain?: unknown } | undefined)?.domain === "telemetry.badcdn.example")!;
+    const blocked = alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-hub.example")!;
+    const answered = alerts.find((a) => a.kind === "category_answered" && (a.details as { domain?: unknown } | undefined)?.domain === "badcdn.example")!;
     expect(blocked).toBeDefined();
     expect(answered).toBeDefined();
 
@@ -221,8 +221,8 @@ describe("demo keyset pagination stability", () => {
     const runOrderScenario = (interleaveGet: boolean) => {
       const { state, get } = makeDemo(fixedNow);
       const alerts = (get("/alerts", { limit: "50" }).body as { items: Alert[] }).items;
-      const blocked = alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-c2.example.org")!;
-      const answered = alerts.find((a) => a.kind === "category_answered" && (a.details as { domain?: unknown } | undefined)?.domain === "telemetry.badcdn.example")!;
+      const blocked = alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-hub.example")!;
+      const answered = alerts.find((a) => a.kind === "category_answered" && (a.details as { domain?: unknown } | undefined)?.domain === "badcdn.example")!;
       type EvPage = { items: LogRecord[]; next_cursor: string | null; total: number };
       const ev = (alertId: number, params: Record<string, string> = {}) =>
         get(`/alerts/${alertId}/evidence`, params).body as EvPage;
@@ -273,12 +273,12 @@ describe("demo keyset pagination stability", () => {
     // Records pushed BEFORE the very first handle() call still preserve insertion order over event timestamps.
     const early = makeDemo(fixedNow);
     const seedTpl = early.state.logs[0]!;
-    const preFirst: LogRecord = { ...seedTpl, id: "pre-first-newer-ts", device: "a4:83:e7:01:02:03", qname: "malware-c2.example.org", ts: iso(fixedNow - 60_000), seq: 99_001 };
-    const preSecond: LogRecord = { ...seedTpl, id: "pre-second-older-ts", device: "a4:83:e7:01:02:03", qname: "malware-c2.example.org", ts: iso(fixedNow - 120_000), seq: 99_002 };
+    const preFirst: LogRecord = { ...seedTpl, id: "pre-first-newer-ts", device: "02:00:00:00:00:1b", qname: "c2.malware-hub.example", ts: iso(fixedNow - 60_000), seq: 99_001 };
+    const preSecond: LogRecord = { ...seedTpl, id: "pre-second-older-ts", device: "02:00:00:00:00:1b", qname: "c2.malware-hub.example", ts: iso(fixedNow - 120_000), seq: 99_002 };
     early.state.logs.push(preFirst);
     early.state.logs.push(preSecond);
     const earlyAlerts = (early.get("/alerts", { limit: "50" }).body as { items: Alert[] }).items;
-    const earlyBlocked = earlyAlerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-c2.example.org")!;
+    const earlyBlocked = earlyAlerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-hub.example")!;
     const earlyEv = early.get(`/alerts/${earlyBlocked.id}/evidence`, { limit: "3" }).body as { items: LogRecord[] };
     expect(earlyEv.items.slice(0, 2).map((r) => r.id)).toEqual(["pre-second-older-ts", "pre-first-newer-ts"]);
   });
@@ -288,14 +288,14 @@ describe("demo keyset pagination stability", () => {
 
     // 1. Insert AND expire BEFORE the very first GET on ordinary seed() startup: copy survives and empty source never throws.
     const { state: s1, get: get1 } = makeDemo(fixedNow);
-    const blocked1 = s1.alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-c2.example.org")!;
+    const blocked1 = s1.alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-hub.example")!;
     expect(blocked1).toBeDefined();
     const tpl1 = s1.logs[0]!;
     const preGetCopy: LogRecord = {
       ...tpl1,
       id: "pre-get-inserted-then-expired",
-      device: "a4:83:e7:01:02:03",
-      qname: "malware-c2.example.org",
+      device: "02:00:00:00:00:1b",
+      qname: "c2.malware-hub.example",
       ts: iso(Date.parse(blocked1.first_seen) - 1_000), // 1s BEFORE first_seen: live capture MUST keep it per Core!
       seq: 91_001,
     };
@@ -334,20 +334,20 @@ describe("demo keyset pagination stability", () => {
     // 4. Assigning a replacement array with two genuinely appended records preserves capture order ([611, 610]),
     //    even when 610 has a newer event timestamp than 611; cover unshift, splice, and ingestDemoLogs too.
     const { state: s2, get: get2 } = makeDemo(fixedNow);
-    const blocked2 = s2.alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-c2.example.org")!;
+    const blocked2 = s2.alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-hub.example")!;
     const tpl2 = s2.logs[0]!;
     const baseMs = Date.parse(blocked2.first_seen) + 10_000;
-    const rec610: LogRecord = { ...tpl2, id: "rec-610", device: "a4:83:e7:01:02:03", qname: "malware-c2.example.org", ts: iso(baseMs + 5_000), seq: 610 };
-    const rec611: LogRecord = { ...tpl2, id: "rec-611", device: "a4:83:e7:01:02:03", qname: "malware-c2.example.org", ts: iso(baseMs + 1_000), seq: 611 };
+    const rec610: LogRecord = { ...tpl2, id: "rec-610", device: "02:00:00:00:00:1b", qname: "c2.malware-hub.example", ts: iso(baseMs + 5_000), seq: 610 };
+    const rec611: LogRecord = { ...tpl2, id: "rec-611", device: "02:00:00:00:00:1b", qname: "c2.malware-hub.example", ts: iso(baseMs + 1_000), seq: 611 };
     s2.logs = [...s2.logs, rec610, rec611];
     const afterAssign = get2(`/alerts/${blocked2.id}/evidence`, { limit: "5" }).body as { items: LogRecord[] };
     expect(afterAssign.items.slice(0, 2).map((r) => r.id)).toEqual(["rec-611", "rec-610"]);
 
-    const recUnshift: LogRecord = { ...tpl2, id: "rec-unshift", device: "a4:83:e7:01:02:03", qname: "malware-c2.example.org", ts: iso(baseMs - 20_000), seq: 612 };
+    const recUnshift: LogRecord = { ...tpl2, id: "rec-unshift", device: "02:00:00:00:00:1b", qname: "c2.malware-hub.example", ts: iso(baseMs - 20_000), seq: 612 };
     s2.logs.unshift(recUnshift);
-    const recSplice: LogRecord = { ...tpl2, id: "rec-splice", device: "a4:83:e7:01:02:03", qname: "malware-c2.example.org", ts: iso(baseMs - 30_000), seq: 613 };
+    const recSplice: LogRecord = { ...tpl2, id: "rec-splice", device: "02:00:00:00:00:1b", qname: "c2.malware-hub.example", ts: iso(baseMs - 30_000), seq: 613 };
     s2.logs.splice(0, 0, recSplice);
-    const recIngest: LogRecord = { ...tpl2, id: "rec-ingest", device: "a4:83:e7:01:02:03", qname: "malware-c2.example.org", ts: iso(baseMs - 40_000), seq: 614 };
+    const recIngest: LogRecord = { ...tpl2, id: "rec-ingest", device: "02:00:00:00:00:1b", qname: "c2.malware-hub.example", ts: iso(baseMs - 40_000), seq: 614 };
     ingestDemoLogs(s2, recIngest);
     const afterAllMutators = get2(`/alerts/${blocked2.id}/evidence`, { limit: "5" }).body as { items: LogRecord[] };
     expect(afterAllMutators.items.map((r) => r.id)).toEqual(["rec-ingest", "rec-splice", "rec-unshift", "rec-611", "rec-610"]);
@@ -355,8 +355,8 @@ describe("demo keyset pagination stability", () => {
     // 5. Distinguish backfill rules (excludes records before alert.first_seen) vs live capture (captures 1s before first_seen).
     const newAlertId = 8888;
     const alertStartMs = fixedNow - 60_000;
-    const oldBeforeBackfill: LogRecord = { ...tpl2, id: "old-before-backfill", device: "a4:83:e7:01:02:03", qname: "backfill-scope.example", ts: iso(alertStartMs - 60_000), seq: 92_001 };
-    const inBackfill: LogRecord = { ...tpl2, id: "in-backfill-window", device: "a4:83:e7:01:02:03", qname: "backfill-scope.example", ts: iso(alertStartMs + 10_000), seq: 92_002 };
+    const oldBeforeBackfill: LogRecord = { ...tpl2, id: "old-before-backfill", device: "02:00:00:00:00:1b", qname: "backfill-scope.example", ts: iso(alertStartMs - 60_000), seq: 92_001 };
+    const inBackfill: LogRecord = { ...tpl2, id: "in-backfill-window", device: "02:00:00:00:00:1b", qname: "backfill-scope.example", ts: iso(alertStartMs + 10_000), seq: 92_002 };
     s2.logs.push(oldBeforeBackfill, inBackfill);
     s2.alerts.push({
       ...blocked2,
@@ -364,13 +364,13 @@ describe("demo keyset pagination stability", () => {
       dedupe_key: "category_blocked:backfill-scope",
       first_seen: iso(alertStartMs),
       last_seen: iso(alertStartMs + 10_000),
-      details: { device: "a4:83:e7:01:02:03", domain: "backfill-scope.example" },
+      details: { device: "02:00:00:00:00:1b", domain: "backfill-scope.example" },
     });
     const backfilled = get2(`/alerts/${newAlertId}/evidence`, { limit: "10" }).body as { items: LogRecord[] };
     expect(backfilled.items.map((r) => r.id)).toEqual(["in-backfill-window"]);
 
     // Live record arriving AFTER the alert exists with ts 1s before first_seen IS captured per Core.
-    const lateLive: LogRecord = { ...tpl2, id: "late-live-1s-before", device: "a4:83:e7:01:02:03", qname: "backfill-scope.example", ts: iso(alertStartMs - 1_000), seq: 92_003 };
+    const lateLive: LogRecord = { ...tpl2, id: "late-live-1s-before", device: "02:00:00:00:00:1b", qname: "backfill-scope.example", ts: iso(alertStartMs - 1_000), seq: 92_003 };
     s2.logs.push(lateLive);
     const afterLateLive = get2(`/alerts/${newAlertId}/evidence`, { limit: "10" }).body as { items: LogRecord[] };
     expect(afterLateLive.items.map((r) => r.id)).toEqual(["late-live-1s-before", "in-backfill-window"]);
@@ -378,18 +378,18 @@ describe("demo keyset pagination stability", () => {
     // 6. Equivalent domain spelling keeps stored evidence after source expiry; detached arrays & splice(start, undefined) match native semantics.
     const detachedLogs = s2.logs;
     s2.logs = [];
-    detachedLogs.push({ ...tpl2, id: "detached-ignored", device: "a4:83:e7:01:02:03", qname: "backfill-scope.example", ts: iso(alertStartMs + 20_000), seq: 92_004 });
+    detachedLogs.push({ ...tpl2, id: "detached-ignored", device: "02:00:00:00:00:1b", qname: "backfill-scope.example", ts: iso(alertStartMs + 20_000), seq: 92_004 });
     const afterDetached = get2(`/alerts/${newAlertId}/evidence`, { limit: "10" }).body as { items: LogRecord[] };
     expect(afterDetached.items.map((r) => r.id)).toEqual(["late-live-1s-before", "in-backfill-window"]);
 
     const customAlert = s2.alerts.find((a) => a.id === newAlertId)!;
-    customAlert.details = { device: "a4:83:e7:01:02:03", domain: "BACKFILL-SCOPE.EXAMPLE." };
+    customAlert.details = { device: "02:00:00:00:00:1b", domain: "BACKFILL-SCOPE.EXAMPLE." };
     const afterEquivalentSpelling = get2(`/alerts/${newAlertId}/evidence`, { limit: "10" }).body as { items: LogRecord[]; total: number };
     expect(afterEquivalentSpelling.total).toBe(2);
     expect(afterEquivalentSpelling.items.map((r) => r.id)).toEqual(["late-live-1s-before", "in-backfill-window"]);
 
     // Changing to a distinct domain rebuilds the store.
-    customAlert.details = { device: "a4:83:e7:01:02:03", domain: "other-domain.example" };
+    customAlert.details = { device: "02:00:00:00:00:1b", domain: "other-domain.example" };
     const afterDifferentDomain = get2(`/alerts/${newAlertId}/evidence`, { limit: "10" }).body as { items: LogRecord[]; total: number };
     expect(afterDifferentDomain.total).toBe(0);
 
@@ -408,8 +408,8 @@ describe("demo keyset pagination stability", () => {
   it("caps retained copies at alerts.evidence_per_alert (1,000) with half-first/half-latest eviction, preserves cumulative counts on eviction and deletion, isolates alerts, and bounds bookkeeping across 4,000 expired source logs", () => {
     const fixedNow = Date.parse("2026-11-10T10:30:00Z");
     const { state, get } = makeDemo(fixedNow);
-    const blocked = state.alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-c2.example.org")!;
-    const answered = state.alerts.find((a) => a.kind === "category_answered" && (a.details as { domain?: unknown } | undefined)?.domain === "telemetry.badcdn.example")!;
+    const blocked = state.alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-hub.example")!;
+    const answered = state.alerts.find((a) => a.kind === "category_answered" && (a.details as { domain?: unknown } | undefined)?.domain === "badcdn.example")!;
     const tpl = state.logs[0]!;
 
     // Create an isolated alert with zero seeded records so exact 1,013 math matches Core 1:1.
@@ -421,7 +421,7 @@ describe("demo keyset pagination stability", () => {
       dedupe_key: "category_blocked:cap-test",
       first_seen: iso(baseMs),
       last_seen: iso(baseMs),
-      details: { device: "a4:83:e7:01:02:03", domain: "cap-test.example" },
+      details: { device: "02:00:00:00:00:1b", domain: "cap-test.example" },
     });
 
     const otherBefore = get(`/alerts/${answered.id}/evidence`, { limit: "20" }).body as { total: number; items: LogRecord[] };
@@ -430,7 +430,7 @@ describe("demo keyset pagination stability", () => {
     const batch: LogRecord[] = Array.from({ length: 1_013 }, (_, i) => ({
       ...tpl,
       id: `cap-${i + 1}`,
-      device: "a4:83:e7:01:02:03",
+      device: "02:00:00:00:00:1b",
       qname: `n${i + 1}.cap-test.example`,
       ts: iso(baseMs + (i + 1) * 1_000),
       seq: 200_000 + i,
@@ -484,7 +484,7 @@ describe("demo keyset pagination stability", () => {
     const unrelated: LogRecord[] = Array.from({ length: 4_000 }, (_, i) => ({
       ...tpl,
       id: `unrelated-${i}`,
-      device: EMMA,
+      device: TABLET,
       qname: `benign-${i}.example.net`,
       ts: iso(fixedNow + i * 100),
       seq: 300_000 + i,
@@ -522,12 +522,12 @@ describe("demo keyset pagination stability", () => {
       dedupe_key: "category_blocked:custom-cap",
       first_seen: iso(baseMs),
       last_seen: iso(baseMs),
-      details: { device: "a4:83:e7:01:02:03", domain: "custom-cap.example" },
+      details: { device: "02:00:00:00:00:1b", domain: "custom-cap.example" },
     });
     const smallBatch: LogRecord[] = Array.from({ length: 30 }, (_, i) => ({
       ...tpl,
       id: `small-cap-${i + 1}`,
-      device: "a4:83:e7:01:02:03",
+      device: "02:00:00:00:00:1b",
       qname: "custom-cap.example",
       ts: iso(baseMs + (i + 1) * 1_000),
       seq: 400_000 + i,

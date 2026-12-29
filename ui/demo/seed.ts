@@ -10,6 +10,7 @@ import { placeholderBuilds, type DemoBuild } from "./extension";
 import { lookupsOf, STEPS_US } from "./trace";
 import { homePolicies, mac, ordinaryAccess, seedUniFi } from "./unifi";
 import { initInvestigate } from "./investigate";
+import { feedStatus } from "./lists";
 
 /** Deterministic descending comparison for keyset pagination in the demo adapter. */
 export function compareKeyDesc(a: string, b: string): number {
@@ -56,9 +57,13 @@ export interface DemoEdge {
   lastSeen: number;
 }
 
+/** The release the demo's core offers, and what each edge runs: Office was updated by hand, ahead of core. */
+export const RELEASE = "0.1.0";
+export const RUNNING: Record<string, string> = { "e-home": RELEASE, "e-office": "0.1.1", "e-cabin": "0.0.9" };
+
 /** The keys of the two named devices: their MACs. */
-export const EMMA = "3c:22:fb:10:20:30";
-export const KIDS = "7c:bb:8a:44:55:66";
+export const TABLET = "02:00:00:00:00:18";
+export const KIDS = "02:00:00:00:00:17";
 
 /** An unspecified rule selection includes all types for this feed in this bundle. */
 export function includesDns(source: BundleFeed) {
@@ -240,7 +245,7 @@ export const LISTED: Record<string, { bundle: string; feed: string; rule: string
   "ads.example.net": { bundle: "block-common", feed: "hagezi-light", rule: "||ads.example.net^", line: 1042 },
   "tracker.example.com": { bundle: "block-common", feed: "hagezi-light", rule: "||tracker.example.com^", line: 2210 },
   "telemetry.vendor.example": { bundle: "block-common", feed: "manual-block", rule: "||telemetry.vendor.example^", line: 3 },
-  "malware-c2.example.org": { bundle: "block-common", feed: "hagezi-tif", rule: "||malware-c2.example.org^", line: 88213 },
+  "c2.malware-hub.example": { bundle: "block-common", feed: "hagezi-tif", rule: "||c2.malware-hub.example^", line: 88213 },
   "videos.example.tv": { bundle: "block-kids", feed: "kids-video", rule: "||videos.example.tv^", line: 14 },
   "chat.example.social": { bundle: "block-kids", feed: "kids-social", rule: "||chat.example.social^", line: 7 },
 };
@@ -289,6 +294,7 @@ export const HELD_CHANGE = {
   limit: Math.floor(SEEDED_ENTRIES * providerGates.max_change_ratio!),
 };
 export const HELD_ENTRIES = SEEDED_ENTRIES + HELD_CHANGE.added - HELD_CHANGE.removed;
+export const HELD_REASON = `${HELD_CHANGE.added + HELD_CHANGE.removed} dns changes (+${HELD_CHANGE.added} −${HELD_CHANGE.removed}) against ${HELD_CHANGE.previous} entries, over the limit of ${HELD_CHANGE.limit}`;
 
 export function capturedStatus(s: DemoState, id: string) {
   return (s.fixtures["/feed-status"] as FeedStatusPage).items.find((row) => row.feed === id);
@@ -677,19 +683,19 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   ];
 
   const devices: SeenDevice[] = [
-    { key: EMMA, mac: "3c:22:fb:10:20:30", macs: ["3c:22:fb:10:20:30"], addresses: ["192.168.1.140"], dhcp_name: "emma-tablet", edge: "e-home", last_seen: iso(now - 4 * MIN), queries: 0, blocked: 0 },
-    { key: KIDS, mac: "7c:bb:8a:44:55:66", macs: ["7c:bb:8a:44:55:66"], addresses: ["192.168.1.150"], dhcp_name: "kids-console", edge: "e-home", last_seen: iso(now - 50 * MIN), queries: 0, blocked: 0 },
-    { key: "a4:83:e7:01:02:03", mac: "a4:83:e7:01:02:03", macs: ["a4:83:e7:01:02:03"], addresses: ["192.168.1.21"], dhcp_name: "living-room-tv", edge: "e-home", last_seen: iso(now - 2 * MIN), queries: 0, blocked: 0 },
-    { key: "d2:5f:11:aa:bb:cc", mac: "d2:5f:11:aa:bb:cc", macs: ["d2:5f:11:aa:bb:cc"], addresses: ["192.168.1.77", "192.168.1.78"], edge: "e-home", last_seen: iso(now - 11 * MIN), queries: 0, blocked: 0 },
-    { key: "10.0.20.5", mac: null, macs: [], addresses: ["10.0.20.5"], edge: "e-office", last_seen: iso(now - 26 * MIN), queries: 0, blocked: 0 },
-    { key: "10.0.10.31", mac: null, macs: ["00:15:5d:0a:0b:0c"], addresses: ["10.0.10.31"], edge: "e-office", last_seen: iso(now - 90_000), queries: 0, blocked: 0 },
-    { key: "192.168.50.23", mac: null, macs: [], addresses: ["192.168.50.23"], edge: "e-home", last_seen: iso(now - 6 * HOUR), queries: 0, blocked: 0 },
+    { key: TABLET, mac: "02:00:00:00:00:18", macs: ["02:00:00:00:00:18"], addresses: ["192.0.2.24"], dhcp_name: "family-tablet", edge: "e-home", last_seen: iso(now - 4 * MIN), queries: 0, blocked: 0 },
+    { key: KIDS, mac: "02:00:00:00:00:17", macs: ["02:00:00:00:00:17"], addresses: ["192.0.2.23"], dhcp_name: "kids-console", edge: "e-home", last_seen: iso(now - 50 * MIN), queries: 0, blocked: 0 },
+    { key: "02:00:00:00:00:1b", mac: "02:00:00:00:00:1b", macs: ["02:00:00:00:00:1b"], addresses: ["192.0.2.27"], dhcp_name: "living-room-tv", edge: "e-home", last_seen: iso(now - 2 * MIN), queries: 0, blocked: 0 },
+    { key: "02:00:00:00:00:4d", mac: "02:00:00:00:00:4d", macs: ["02:00:00:00:00:4d"], addresses: ["192.0.2.77", "192.0.2.78"], edge: "e-home", last_seen: iso(now - 11 * MIN), queries: 0, blocked: 0 },
+    { key: "10.20.0.5", mac: null, macs: [], addresses: ["10.20.0.5"], edge: "e-office", last_seen: iso(now - 26 * MIN), queries: 0, blocked: 0 },
+    { key: "10.20.0.31", mac: null, macs: ["02:00:00:00:00:3c"], addresses: ["10.20.0.31"], edge: "e-office", last_seen: iso(now - 90_000), queries: 0, blocked: 0 },
+    { key: "198.51.100.23", mac: null, macs: [], addresses: ["198.51.100.23"], edge: "e-home", last_seen: iso(now - 6 * HOUR), queries: 0, blocked: 0 },
     { key: mac(51), mac: mac(51), macs: [mac(51)], addresses: ["192.168.7.12"], edge: "e-cabin", last_seen: iso(now - 3 * HOUR - 20 * MIN), queries: 0, blocked: 0 },
   ];
   const profileOf: Record<string, string> = {
-    [EMMA]: "kids",
+    [TABLET]: "kids",
     [KIDS]: "kids",
-    "192.168.50.23": "guests",
+    "198.51.100.23": "guests",
   };
 
   // A day of queries: mostly allowed, with the blocks the lists above explain.
@@ -742,19 +748,19 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
       ...a,
     }) as Alert;
   const alerts = [
-    alert({ kind: "edge_offline", severity: "critical", title: "Edge Cabin is offline", edge: "e-cabin" }, 3 * HOUR + 10 * MIN),
-    alert({ kind: "feed_held", severity: "warning", title: "An update of HaGeZi Pro is held: it would remove 60% of its entries", feed: "hagezi-pro", feed_provider: "hagezi", details: { run: 12, status: "held", gate: "change_ratio", changes: [{ rule_type: "dns", ...HELD_CHANGE }] } }, 2 * HOUR),
-    alert({ kind: "category_blocked", severity: "warning", title: "living-room-tv was blocked from malware-c2.example.org by a feed its profile alerts on", edge: "e-home", count: 4 }, 40 * MIN),
-    alert({ kind: "feed_added", severity: "info", title: "New feed from HaGeZi: adblock/ultimate.txt", feed_provider: "hagezi", feed: "hagezi-ultimate" }, 9 * HOUR),
-    alert({ kind: "feed_added", severity: "info", title: "New feed from HaGeZi: adblock/fake.txt", feed_provider: "hagezi", feed: "hagezi-fake" }, 9 * HOUR),
-    alert({ kind: "feed_added", severity: "info", title: "New feed from HaGeZi: adblock/popupads.txt", feed_provider: "hagezi", feed: "hagezi-popupads" }, 9 * HOUR),
-    alert({ kind: "feed_added", severity: "info", title: "New feed from OISD big: response", feed_provider: "oisd-big", feed: "oisd-big" }, 30 * HOUR),
+    alert({ kind: "edge_offline", severity: "warning", title: "Edge Cabin is offline", edge: "e-cabin", details: { edge: "e-cabin", last_seen: iso(now - 3 * HOUR - 12 * MIN) } }, 3 * HOUR + 7 * MIN),
+    alert({ kind: "feed_held", severity: "warning", title: "Feed HaGeZi Pro: a run was held by an update gate", feed: "hagezi-pro", details: { run: 12, status: "held", gate: "change_ratio", reason: HELD_REASON } }, 2 * HOUR),
+    alert({ kind: "category_blocked", severity: "warning", title: "Living room TV was blocked from malware-hub.example by a feed its profile alerts on", edge: "e-home", count: 4 }, 40 * MIN),
+    alert({ kind: "feed_added", severity: "info", title: "New feed HaGeZi Ultimate: review it for bundles", feed_provider: "hagezi", feed: "hagezi-ultimate", details: { provider: "hagezi", file: "adblock/ultimate.txt" } }, 9 * HOUR),
+    alert({ kind: "feed_added", severity: "info", title: "New feed HaGeZi Fake: review it for bundles", feed_provider: "hagezi", feed: "hagezi-fake", details: { provider: "hagezi", file: "adblock/fake.txt" } }, 9 * HOUR),
+    alert({ kind: "feed_added", severity: "info", title: "New feed HaGeZi Pop-up Ads: review it for bundles", feed_provider: "hagezi", feed: "hagezi-popupads", details: { provider: "hagezi", file: "adblock/popupads.txt" } }, 9 * HOUR),
+    alert({ kind: "feed_added", severity: "info", title: "New feed OISD big: review it for bundles", feed_provider: "oisd-big", feed: "oisd-big", details: { provider: "oisd-big", file: "response" } }, 30 * HOUR),
     // Files past the provider's feed cap got no feed: core keeps the first names with one alert.
     alert(
       {
         kind: "feed_added",
-        severity: "warning",
-        title: "HaGeZi: 2 selected files were not added past the provider's feed cap",
+        severity: "info",
+        title: "Feed provider HaGeZi: files not added past its feed cap",
         feed_provider: "hagezi",
         dedupe_key: "feed_added:provider:hagezi",
         details: { skipped: ["adblock/native.apple.txt", "adblock/native.winoffice.txt"], count: 2 },
@@ -772,6 +778,8 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, ended: {}, manualRuns: new Map(), providerRuns: new Map(), providerTotals: new Map(), devices, logs, traffic, alerts, config, configSeq: 1, extension: placeholderBuilds };
   attachLogWatcher(state);
   const { rules } = initInvestigate(state, now);
+  const held = required(alerts.find((a) => a.kind === "feed_held"), "held update's alert");
+  (held.details as { pending_update?: unknown }).pending_update = feedStatus(state, required(feeds.find((f) => f.id === held.feed), "held feed"), now).status.pending_update;
   // The first manual runs must predate both the kids’ bundle and the trial build.
   for (const id of ["kids-video", "kids-social"]) {
     recordManualRun(state, id, now - 36 * HOUR, { dns: rules.filter((r) => r.feed === id).length });

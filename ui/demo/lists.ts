@@ -9,7 +9,7 @@ import type { Alert, FeedDef, FeedProviderDef } from "../src/api/types";
 import { allQueueStatuses, connections, queueStatus } from "./connections";
 import { initInvestigate, type Rule } from "./investigate";
 import type { FeedStatus, MatchKindCounts, RunRow, TypeCounts } from "../src/api/schema";
-import { baseProviderTotals, capturedStatus, feedTotals, HELD_CHANGE, HELD_ENTRIES, LISTED, latestProviderAccepted, nextProviderRunId, hex, iso, pageByKey, startBuild, type DemoRequest, type DemoState } from "./seed";
+import { baseProviderTotals, capturedStatus, feedTotals, HELD_CHANGE, HELD_ENTRIES, HELD_REASON, LISTED, latestProviderAccepted, nextProviderRunId, hex, iso, pageByKey, startBuild, type DemoRequest, type DemoState } from "./seed";
 
 interface Answer {
   status: number;
@@ -267,7 +267,7 @@ const inBundle = (s: DemoState, feed: string) => s.bundles.some((b) => (b.def.fe
 const pending = (s: DemoState) => s.feeds.filter((f) => f.provider && f.enabled !== false && !inBundle(s, f.id ?? ""));
 
 /** Core resolves a new feed's alert once the feed is in a bundle, off or gone (feeds/select.rs `resolve_reviewed`). */
-function reconcile(s: DemoState) {
+export function resolveReviewed(s: DemoState) {
   const waiting = new Set(pending(s).map((f) => f.id));
   s.alerts = s.alerts.map((a) => (a.kind === "feed_added" && a.feed && a.state === "open" && !waiting.has(a.feed) ? ({ ...a, state: "resolved" } as Alert) : a));
 }
@@ -381,7 +381,7 @@ function listing(s: DemoState, l: Lists, p: FeedProviderDef, q: URLSearchParams)
 }
 
 /** A seeded feed's status and updates: HaGeZi Pro has an update held by the change limit, until an admin accepts or discards it. */
-function feedStatus(s: DemoState, f: FeedDef, now: number) {
+export function feedStatus(s: DemoState, f: FeedDef, now: number) {
   const template = (s.fixtures["/feeds/manual-block/status"] ?? {}) as Record<string, unknown> & { latest_run?: Record<string, unknown> };
   const held = f.id === "hagezi-pro";
   const baseTotal = baseProviderTotals(s, f);
@@ -389,8 +389,8 @@ function feedStatus(s: DemoState, f: FeedDef, now: number) {
   const day = checksOf(f.provider, now).filter((c) => Date.parse(c.t) >= now - 24 * HOUR);
   const parse = (kept: number) => ({ ...((template.latest_run?.parse ?? {}) as object), lines: kept + 212, rule_lines: kept, kept, errors: 0, entries: { browser: 0, dns: kept, ip: 0 } });
   const applied = { ...template.latest_run, parse: parse(total.dns), id: 11, feed_id: f.id, status: "accepted", gate: null, error: null, source_run: null, total, added: { browser: 0, dns: 310, ip: 0 }, removed: { browser: 0, dns: 120, ip: 0 }, downloaded_at: iso(now - 26 * HOUR), confirmed_at: iso(now - 3 * HOUR), updated_at: iso(now - 26 * HOUR) };
-  const { added, removed, previous, limit } = HELD_CHANGE;
-  const heldRun = { ...applied, parse: parse(HELD_ENTRIES), id: 12, status: "held", gate: "change_ratio", error: `${added + removed} dns changes (+${added} −${removed}) against ${previous} entries, over the limit of ${limit}`, added: { browser: 0, dns: added, ip: 0 }, removed: { browser: 0, dns: removed, ip: 0 }, total: { browser: 0, dns: HELD_ENTRIES, ip: 0 }, downloaded_at: iso(now - 2 * HOUR), confirmed_at: null, updated_at: iso(now - 2 * HOUR) };
+  const { added, removed } = HELD_CHANGE;
+  const heldRun = { ...applied, parse: parse(HELD_ENTRIES), id: 12, status: "held", gate: "change_ratio", error: HELD_REASON, added: { browser: 0, dns: added, ip: 0 }, removed: { browser: 0, dns: removed, ip: 0 }, total: { browser: 0, dns: HELD_ENTRIES, ip: 0 }, downloaded_at: iso(now - 2 * HOUR), confirmed_at: null, updated_at: iso(now - 2 * HOUR) };
   const ended = s.ended[f.id ?? ""];
   const resolution = ended ? { how: ended.how, by: "admin", run: ended.run, at: iso(ended.at) } : null;
   const accepted = ended?.how === "accepted" ? [{ ...heldRun, id: ended.run, status: "accepted", gate: null, error: null, source_run: 12, resolution, confirmed_at: iso(ended.at), updated_at: iso(ended.at) }] : [];
@@ -411,11 +411,12 @@ function feedStatus(s: DemoState, f: FeedDef, now: number) {
           blob: hex("hagezi-pro-12"),
           changes: [{ rule_type: "dns", ...HELD_CHANGE }],
           in_use: { run: current.run, at: (inUseRow as { confirmed_at?: string | null }).confirmed_at ?? applied.confirmed_at, total: currentTotals },
-          next: { kind: "judged_again", ways: ["same_content", "close_download"], earliest: iso(now - HOUR), explanation: "" },
+          next: { kind: "judged_again", ways: ["same_content", "close_download"], earliest: iso(now - HOUR), explanation: "Judged again once a check finds the same content at the source after the earliest time, or a newer download differs from it by no more than the change limit; only the change limit is skipped, so the other gates can still reject it" },
           actions: ["accept", "discard", "check_now"],
           accept: null,
           regate_queued: false,
           last_judged: null,
+          parse: heldRun.parse,
         }
       : null;
   const lastChange = current.at === undefined ? iso(now - 26 * HOUR) : iso(current.at);
@@ -438,6 +439,10 @@ export function safetyChecks(s: DemoState, id: string) {
     const f = s.feeds.find((x) => x.id === feed);
     return f?.category === "security" ? ["warn-common"] : [];
   };
+  // A reference its open alert says is too large was not compared.
+  const alert = s.alerts.find((a) => a.kind === "safety_check_incomplete" && a.state === "open" && a.bundle === "warn-common");
+  const { reason, over, limit } = (alert?.details ?? {}) as Record<string, unknown>;
+  const skipped = alert ? { state: "skipped", reason, over, limit, names: null } : {};
   const pairs = s.bundles
     .filter((b) => (b.def.purpose ?? "block") === "block")
     .flatMap((b) => {
@@ -447,7 +452,7 @@ export function safetyChecks(s: DemoState, id: string) {
       const warn = feeds.filter((f) => warnOn(f).includes("warn-common"));
       const allow = [...new Set(s.profiles.filter((p) => (p.block ?? []).includes(block)).flatMap((p) => p.allow ?? []))].sort(compareCodeUnits);
       return [
-        ...(warn.length ? [{ ...checked, bundle: block, reference: "warn-common", kind: "warn", feeds: warn, names: 31 }] : []),
+        ...(warn.length ? [{ ...checked, bundle: block, reference: "warn-common", kind: "warn", feeds: warn, names: 31, ...skipped }] : []),
         ...allow.map((a) => ({ ...checked, bundle: block, reference: a, kind: "allow", feeds, names: 12 })),
       ];
     });
@@ -684,7 +689,7 @@ function listsPutFeed(s: DemoState, l: Lists, i: number, f: FeedDef, req: DemoRe
   const intent = { ...(req.body as Record<string, unknown>), id: f.id, provider: f.provider ?? null, file: f.file ?? null, system: f.system ?? false };
   l.intents[`feeds/${f.id}`] = intent;
   s.feeds[i] = feedIntentView(intent).effective as FeedDef;
-  reconcile(s);
+  resolveReviewed(s);
   req.publish();
   return ok({ id: f.id, entity: s.feeds[i], warnings: [] });
 }
@@ -701,7 +706,7 @@ function listsDeleteFeed(s: DemoState, l: Lists, i: number, f: FeedDef, req: Dem
   const p = l.providers.find((x) => x.id === f.provider);
   if (p && f.file) p.exclude = excludeFile(p.exclude, f.file);
   if (p) keepSelection(l, p);
-  reconcile(s);
+  resolveReviewed(s);
   if (!built) req.publish();
   return ok({ id: f.id, entity: null, warnings: [] });
 }
@@ -744,7 +749,7 @@ function listsPutProvider(s: DemoState, l: Lists, provider: FeedProviderDef, req
   const next = providerIntentView(intent).effective as FeedProviderDef;
   l.providers = l.providers.map((p) => (p.id === provider.id ? next : p));
   l.intents[`feed-providers/${provider.id ?? ""}`] = intent;
-  reconcile(s);
+  resolveReviewed(s);
   req.publish();
   return ok({ id: provider.id, entity: next, warnings: [] });
 }
@@ -794,7 +799,7 @@ export function lists(s: DemoState, req: DemoRequest): Answer | null {
   const { method, path, seg, body } = req;
   const l = listsOf(s);
   // A bundle save may have taken a new feed in: its alert is resolved by then.
-  reconcile(s);
+  resolveReviewed(s);
   // A draft's view (#70): what a new provider of the module, or a feed of the format, inherits.
   if (method === "POST" && path === "/feed-drafts/resolve") return ok(feedIntentView((body ?? {}) as Record<string, unknown>));
   if (method === "POST" && seg[0] === "download-modules" && seg[2] === "resolve") return ok(providerIntentView({ ...((body ?? {}) as Record<string, unknown>), module: seg[1] }));

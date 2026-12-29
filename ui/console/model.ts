@@ -28,12 +28,12 @@ export {
   type Page,
   type SelectTab,
 } from "./routes";
-import { feedRuns, includesDns, queryLogged, recordManualRun, recordProviderImport, seed, LISTED, SEEDED_ENTRIES, hex, startBuild, type DemoBundle } from "../demo/seed";
+import { areaOfKind, feedRuns, includesDns, queryLogged, recordManualRun, recordProviderImport, seed, HELD_CHANGE, LISTED, RELEASE, RUNNING, SEEDED_ENTRIES, hex, startBuild, type DemoBundle } from "../demo/seed";
 import { demoRetentionH } from "../demo/system";
 import { trialStarted, wouldBlocks } from "../demo/protect";
-import { initInvestigate, trimStoreToCap } from "../demo/investigate";
+import { initInvestigate, recordId, trimStoreToCap } from "../demo/investigate";
 import { intents } from "../demo/intents";
-import { excludeFile, globMatches } from "../demo/lists";
+import { excludeFile, globMatches, resolveReviewed } from "../demo/lists";
 import { handle } from "../demo/api";
 import {
   CORE_STATUS_SERIES,
@@ -190,7 +190,7 @@ export type GuardReport =
     }
   | { status: "Not installed" | "Unknown" };
 const guardReports: Record<string, GuardReport> = {
-  "e-home": { status: "Enforcing", mode: "Enforcing", version: "0.1.0", checkedAt: now - 60_000, repairs: 0 },
+  "e-home": { status: "Enforcing", mode: "Enforcing", version: RELEASE, checkedAt: now - 60_000, repairs: 0 },
   "e-office": { status: "Not installed" },
 };
 function guardReport(edge: string, online: boolean): GuardReport {
@@ -232,8 +232,7 @@ function hageziFormatForPath(path: string): FeedFormat {
 }
 
 function sampleEdgeVersion(id: string, lastSeen: number) {
-  if (!lastSeen) return undefined;
-  return id === "e-cabin" ? "0.0.9" : "0.1.0";
+  return lastSeen ? (RUNNING[id] ?? RELEASE) : undefined;
 }
 
 type SeedState = ReturnType<typeof seed>;
@@ -245,8 +244,16 @@ const DEMO_REJECTION = {
   run: 12,
   status: "rejected",
   gate: "parse_errors",
-  reason: "3% of rule lines could not be read. The limit was 1%.",
+  reason: "300 of 10000 rule lines can't be read (3.00 % > 1.00 %)",
 } as const;
+const DEMO_REJECTED_PARSE = {
+  rule_lines: 10000,
+  errors: 300,
+  error_samples: [
+    { line_no: 43, reason: "Missing domain", text: "||^" },
+    { line_no: 78, reason: "Invalid address", text: "192.0.2.999/32" },
+  ],
+};
 
 const SEED_EXTRA_RULES: Record<string, string[]> = {
   canaries: ["canary.example.net", "check.example.org", "test.example.com"],
@@ -337,19 +344,18 @@ function prepareSeedState(
 
 function seedSecurityEvidenceAndThreats(state: SeedState, investigation: Investigation) {
   const security = state.alerts.find((a) => a.kind === "category_blocked" && a.state === "open" &&
-    (a.details as { name?: string } | null)?.name === "malware-c2.example.org");
+    (a.details as { name?: string } | null)?.name === "c2.malware-hub.example");
   const replies = new Map<string, string[]>();
   if (security) {
-    security.title = "living-room-tv was blocked from malware-c2.example.org by a security feed";
     // Show a capped alert while keeping all six occurrences in History.
     const store = investigation.evidence.get(security.id);
     if (store) trimStoreToCap(store, 4);
     const copy = store?.rows.find(({ record }) =>
       record.id === (security.details as { record?: string }).record);
     if (copy) {
-      replies.set(copy.record.id, ["malware-c2.example.org. 60 IN A 0.0.0.0"]);
+      replies.set(copy.record.id, ["c2.malware-hub.example. 60 IN A 0.0.0.0"]);
       Object.assign(copy.record, {
-        response: "EjSBgAABAAEAAAAACm1hbHdhcmUtYzIHZXhhbXBsZQNvcmcAAAEAAcAMAAEAAQAAADwABAAAAAA=",
+        response: "EjSBgAABAAEAAAAAAmMyC21hbHdhcmUtaHViB2V4YW1wbGUAAAEAAcAMAAEAAQAAADwABAAAAAA=",
       });
     }
   }
@@ -359,8 +365,9 @@ function seedSecurityEvidenceAndThreats(state: SeedState, investigation: Investi
   for (const alert of state.alerts) {
     if (alert.type !== "security" || !["category_blocked", "category_answered"].includes(alert.kind)) continue;
     const details = alert.details as { name?: string; qname?: string; domain?: string } | null;
-    const domain = details?.name ?? details?.qname ?? details?.domain;
-    if (domain?.includes(".")) threats.add(domain.toLowerCase());
+    for (const name of [details?.name ?? details?.qname, details?.domain]) {
+      if (name?.includes(".")) threats.add(name.toLowerCase());
+    }
   }
   return { replies, threats };
 }
@@ -422,7 +429,7 @@ function seedGuardAlerts(state: SeedState, investigation: Investigation) {
       count: 1,
       state: "open",
       resolved_by_hand: false,
-      details: {},
+      details: { edge: def.id, state: "not_installed" },
     });
     investigation.history.set(id, [{ at, change: "raised", detail: null }]);
   }
@@ -440,18 +447,22 @@ function makeRedirectAlert(
   const restored = new Date(start + (gap ? 75000 : 12000)).toISOString();
   const rule = `PicketEdge:DNS:${name}:IPv4`;
   const kind = gap ? "dns_redirect_exposure" : "dns_redirect_repaired";
-  const firstStep = gap
-    ? `Detected missing ${rule} redirect while gateway DNS firewall coverage was not armed`
-    : `Detected missing ${rule} redirect with gateway DNS firewall blocking direct DNS`;
+  const steps = [
+    gap
+      ? `Detected missing ${rule} redirect without verified uninterrupted gateway DNS firewall coverage on Home gateway.`
+      : `Detected missing ${rule} redirect while gateway DNS firewall blocked direct DNS.`,
+    "Recreated IPV4 DNAT redirect rule and verified controller read-back and helper TCP/UDP coverage.",
+  ];
+  if (gap) steps.push(`Review UniFi traffic logs between ${detected} and ${restored} before resolving this alert.`);
   return {
     detected,
     restored,
     alert: {
       id,
       kind,
-      dedupe_key: `${kind}:e-home:${network}:ipv4`,
+      dedupe_key: `${kind}:e-home:${network}:ipv4:${detected}`,
       edge: "e-home",
-      title: name + (gap ? " · DNS protection interrupted" : " · IPv4 DNS redirect restored"),
+      title: gap ? "Home gateway · DNS protection interrupted (IPV4)" : "Home gateway · IPV4 DNS redirect restored",
       type: gap ? "security" : "operational",
       area: "health",
       severity: gap ? "warning" : "info",
@@ -461,16 +472,14 @@ function makeRedirectAlert(
       state: gap ? "open" : "resolved",
       resolved_by_hand: false,
       details: {
+        edge: "e-home",
         network,
         family: "ipv4",
         rule,
         detected_at: detected,
         verified_at: restored,
         uninterrupted_protection: !gap,
-        steps: [
-          firstStep,
-          "Recreated IPv4 DNAT redirect rule and verified controller read-back and helper TCP/UDP coverage",
-        ],
+        steps,
         ...(gap ? { unprotected_from: detected, protected_at: restored } : {}),
       },
     },
@@ -508,7 +517,7 @@ function buildSeededQueries(state: SeedState, replies: Map<string, string[]>) {
   // Give the existing Kids CNAME rewrite its own recorded decisions.
   const source = required(state.logs.find((l) => l.profile === "kids" && !l.refusal && l.device), "Kids query");
   const rewrites: Log[] = [19, 72, 245, 605, 990].map((minutes, i) => ({
-    ...source, id: `rewrite-${i}`, seq: 30000 + i, ts: new Date(now - minutes * 60000).toISOString(),
+    ...source, id: recordId(now - minutes * 60000, source.edge, 30000 + i), seq: 30000 + i, ts: new Date(now - minutes * 60000).toISOString(),
     qname: "search.example.com", qtype: "A", decision: "rewrite", rcode: "NOERROR",
     reason: { kind: "rewrite", bundle: "block-kids", key: "search.example.com" },
     answers: ["safe.search.example.com"], cname: ["safe.search.example.com"], targets: [],
@@ -565,12 +574,16 @@ function buildSeededQueries(state: SeedState, replies: Map<string, string[]>) {
 }
 
 function normalizeSeededCatalog(state: SeedState, catalog: DemoCatalog) {
-  for (const alert of state.alerts) {
-    if (alert.kind !== "feed_added" || alert.severity !== "warning") continue;
-    const provider = catalog.providers.find((p) => p.id === alert.feed_provider);
-    if (provider) alert.title = provider.name + " reached its feed limit during a check";
+  for (const provider of catalog.lookups) {
+    const id = lookupId(provider.id);
+    for (const alert of state.alerts) {
+      const details = alert.details as { provider?: string } | null;
+      if (details?.provider !== provider.id) continue;
+      details.provider = id;
+      alert.dedupe_key = alert.dedupe_key.replace(`:${provider.id}`, `:${id}`);
+    }
+    provider.id = id;
   }
-  for (const provider of catalog.lookups) provider.id = lookupId(provider.id);
   for (const profile of state.profiles) {
     for (const l of profile.lookup_providers ?? []) {
       if (l.provider) l.provider = lookupId(l.provider);
@@ -597,11 +610,11 @@ function seedOperationalAlerts(state: SeedState, investigation: Investigation) {
   const failedAt = new Date(now - 3 * 3600000).toISOString();
   const activeAt = new Date(now - 3 * 3600000 + 120000).toISOString();
   state.alerts.push({
-    id: activationId, kind: "edge_activation_failed", dedupe_key: "edge_activation_failed:e-home:settings",
-    title: "Home gateway couldn’t apply saved settings", edge: "e-home",
+    id: activationId, kind: "edge_activation_failed", dedupe_key: `edge_activation_failed:e-home:config:${hex("config:0")}`,
+    title: "Edge Home gateway can't put its new configuration into service; the settings before it stay in use", edge: "e-home",
     type: "operational", area: "health", severity: "warning", state: "resolved", resolved_by_hand: false,
     first_seen: failedAt, last_seen: failedAt, count: 1,
-    details: { reason: "The DNS listener couldn’t start because its port was in use." },
+    details: { edge: "e-home", target: { config: hex("config:0") }, part: "listeners", stage: "load", reason: "The DNS listener couldn’t start because its port was in use.", dns_ends: null },
   });
   investigation.history.set(activationId, [
     { at: failedAt, change: "raised", detail: null },
@@ -612,10 +625,10 @@ function seedOperationalAlerts(state: SeedState, investigation: Investigation) {
   const skippedAt = new Date(now - 75 * 60000).toISOString();
   state.alerts.push({
     id: skippedId, kind: "safety_check_incomplete", type: "operational", area: "lists", severity: "warning",
-    dedupe_key: "safety_check_incomplete:partner-threats:warn-common", feed: "partner-threats", bundle: "warn-common",
-    title: "Safety check incomplete for Partner threat list", state: "open", count: 1,
+    dedupe_key: "safety_check_incomplete:warn-common", bundle: "warn-common",
+    title: "Safety check against Common warninglist could not run", state: "open", count: 1,
     first_seen: skippedAt, last_seen: skippedAt, resolved_by_hand: false,
-    details: { reason: "The comparison with Common warninglist exceeded the safety check size limit." },
+    details: { reference: "warn-common", reason: "reference_too_large", over: "patterns", count: 200_001, limit: 200_000 },
   });
   investigation.history.set(skippedId, [{ at: skippedAt, change: "raised", detail: null }]);
   // UniFi confirmed deletion of this network. Only an owned redirect still needs cleanup.
@@ -623,10 +636,17 @@ function seedOperationalAlerts(state: SeedState, investigation: Investigation) {
   const cleanupAt = new Date(now - 26 * 60000).toISOString();
   state.alerts.push({
     id: cleanupId, kind: "network_cleanup_failed", type: "operational", area: "health", severity: "warning",
-    edge: "e-home", dedupe_key: "network_cleanup_failed:e-home:old-lab",
-    title: "Home gateway couldn’t remove the Guest lab DNS redirect", state: "open", count: 1,
+    edge: "e-home", dedupe_key: "network_cleanup_failed:e-home:Guest lab:ipv4",
+    title: "Home gateway couldn't remove an obsolete IPV4 DNS redirect", state: "open", count: 1,
     first_seen: cleanupAt, last_seen: cleanupAt, resolved_by_hand: false,
-    details: { reason: "UniFi deleted Guest lab. Picket removed its settings and assignments, but UniFi denied permission to remove the IPv4 redirect." },
+    details: {
+      edge: "e-home", network: "Guest lab", family: "ipv4", marker: hex("marker:0", 16), rule_id: "00000000-0000-4000-8000-000000000001",
+      code: "forbidden", reason: "UniFi denied permission to remove the IPv4 redirect.",
+      steps: [
+        "Verify UniFi controller write permissions for Home gateway.",
+        "Check IPV4 redirect cleanup on network Guest lab in UniFi Policy Table.",
+      ],
+    },
   });
   investigation.history.set(cleanupId, [{ at: cleanupAt, change: "raised", detail: null }]);
 }
@@ -697,7 +717,9 @@ function raiseOverlapAlert(
     area: "lists",
     type: "operational",
     severity: "info",
-    title: warning ? `${source} overlaps ${target?.name}` : `${target?.name} overrides ${source}`,
+    title: warning
+      ? `Feed ${source} lists names warn bundle ${target?.name} warns about`
+      : `Allow bundle ${target?.name} overrides blocks of bundle ${source}`,
     feed: warning ? r.feed : null,
     bundle: warning ? null : r.bundle,
     first_seen: at,
@@ -705,7 +727,7 @@ function raiseOverlapAlert(
     count: 1,
     state: "open",
     resolved_by_hand: false,
-    details: { by_bundle: r.by_bundle, open_findings: examples.length },
+    details: { by_bundle: r.by_bundle, pair: warning ? r.feed : r.bundle, new: examples.length, sample: examples.slice(0, 5).map((e) => e.value), open_findings: examples.length },
   });
   investigation.history.set(id, [{ at, change: "raised", detail: null }]);
 }
@@ -869,6 +891,7 @@ function applyFeedStatusOverrides(
   if (f.id === "hagezi-fake" && status.latest_run) {
     status.failures = 1;
     status.last_ok = rejectedChecks.find((row) => row.ok)?.t;
+    status.pending_update = rejectedUpdate(status.latest_run, required(rejectedChecks[0], "rejected feed check").t);
     status.latest_run = {
       ...status.latest_run,
       id: DEMO_REJECTION.run,
@@ -878,19 +901,25 @@ function applyFeedStatusOverrides(
       updated_at: status.last_check,
       downloaded_at: status.last_check,
       error: DEMO_REJECTION.reason,
-      parse: {
-        rule_lines: 10000,
-        errors: 300,
-        error_samples: [
-          { line_no: 43, reason: "Missing domain", text: "||^" },
-          { line_no: 78, reason: "Invalid address", text: "192.0.2.999/32" },
-        ],
-      },
+      parse: DEMO_REJECTED_PARSE,
     };
   }
   if (f.format === "suricata") {
     status.original_signatures = source.length;
   }
+}
+
+function rejectedUpdate(inUse: NonNullable<FeedStatus["latest_run"]>, downloadedAt: string): NonNullable<FeedStatus["pending_update"]> {
+  return {
+    ...DEMO_REJECTION, since: null, downloaded_at: downloadedAt, blob: hex("hagezi-fake-12"), parse: DEMO_REJECTED_PARSE,
+    changes: [{ rule_type: "dns", added: 640, removed: 210, previous: inUse.total.dns ?? 0, limit: HELD_CHANGE.limit }],
+    in_use: { run: inUse.id, at: inUse.confirmed_at, total: inUse.total },
+    next: {
+      kind: "none", ways: [], earliest: null,
+      explanation: "Not tried again by itself: a change of the feed's settings judges it again, and the feed's next download replaces it",
+    },
+    actions: ["discard", "check_now"], accept: null, regate_queued: false, last_judged: null,
+  };
 }
 
 // This read/write boundary is entirely in memory. The simulated controller already knows how
@@ -906,7 +935,7 @@ export function session() {
     {
       key: "SHA256:Zk3vQ0p7m1Xc9sLwT2bYh8RjN4uEa6dGf5oKiPqUxWy",
       claimed_name: "garage-gateway",
-      addr: "192.168.1.47:51820",
+      addr: "192.0.2.47:51820",
       last_seen: new Date(now - 40000).toISOString(),
     },
   ];
@@ -916,15 +945,6 @@ export function session() {
     if (state.profiles.some((p: ProfileSettings) => p.id !== current && (p.dns_name ?? p.id) === name))
       throw new Error("A profile with this DNS name already exists.");
   }
-  // Give each provider a single review entry while preserving separate operational alerts.
-  const reviews = new Map<string, number>();
-  state.alerts = state.alerts.filter((a) => {
-    if (a.kind !== "feed_added" || !a.feed || !a.feed_provider) return true;
-    if (reviews.has(a.feed_provider)) return false;
-    reviews.set(a.feed_provider, a.id);
-    a.feed = null;
-    return true;
-  });
   const investigation = initInvestigate(state);
   const { replies, threats } = seedSecurityEvidenceAndThreats(state, investigation);
   function display(text: string) {
@@ -1085,7 +1105,7 @@ export function session() {
   function seedWarning(at: string, fields: Warning) {
     const id = Math.max(...state.alerts.map((a) => a.id)) + 1;
     state.alerts.push({
-      ...fields, id, type: "operational", area: "health", severity: "warning", state: "open",
+      ...fields, id, type: "operational", area: areaOfKind(sample, fields.kind), severity: "warning", state: "open",
       first_seen: at, last_seen: at, count: 1, resolved_by_hand: false,
     });
     investigation.history.set(id, [{ at, change: "raised", detail: fields.details }]);
@@ -1097,9 +1117,13 @@ export function session() {
   }
   const rejectedChecks = (api("/feeds/hagezi-fake/checks") as { items: CheckView[] }).items;
   rejectedChecks[0] = { ...required(rejectedChecks[0], "rejected feed check"), ok: false, error: DEMO_REJECTION.reason };
+  const inUse = required((api("/feeds/hagezi-fake/status") as FeedStatus).latest_run, "update in use");
   failureAlert(rejectedChecks, {
     kind: "feed_held", dedupe_key: "feed_held:hagezi-fake", feed: "hagezi-fake",
-    title: "HaGeZi Fake · Update rejected", details: DEMO_REJECTION,
+    title: "Feed HaGeZi Fake: a run was rejected by an update gate", details: {
+      ...DEMO_REJECTION,
+      pending_update: rejectedUpdate(inUse, rejectedChecks[0].t),
+    },
   });
   for (const provider of catalog.providers) {
     const rows = (api("/feed-providers/" + provider.id + "/checks") as { items: ProviderCheckView[] }).items;
@@ -1110,7 +1134,7 @@ export function session() {
       rows.length = Math.min(rows.length, 6);
       failureAlert(rows, {
         kind: "feed_provider_down", dedupe_key: "feed_provider_down:" + provider.id, feed_provider: provider.id,
-        title: provider.name + " · Provider checks failing", details: { since: rows[2].t, last_error: error },
+        title: `Feed provider ${provider.name}: every check is failing`, details: { since: rows[2].t, last_error: error },
       });
     }
     checkHistory.set(provider.id, rows);
@@ -1147,15 +1171,18 @@ export function session() {
           `${remaining} of ${limit} slots remain. Review Settings → Feed limits.`,
       );
   }
-  const unassigned = (id: string) =>
-    feedFiles(id).filter((f) => f.enabled !== false && !state.bundles.some((b) => b.def.feeds?.some((m) => m.feed === f.id)));
   // Requested changes are separate from confirmed UniFi assignments and active grants.
   const pendingProfiles = new Map([[mac(21), "kids"]]);
-  const refused = { name: "media.example.org", refusal: "The gateway refused the request because the device changed networks." };
+  const asked = required(state.logs.find((r) => r.device === mac(22) && r.qname === "telemetry.vendor.example"), "refused query");
+  const refused = {
+    name: asked.qname,
+    refusal:
+      "The profile doesn't apply to the device now, or no longer permits temporary allows. The device may be on another network, or the gateway's UniFi data out of date. Ask again once the device is back.",
+  };
   const refusalId = seedWarning(new Date(now - 12 * 60000).toISOString(), {
-    kind: "temporary_allow_refused", edge: "e-home", title: "Temporary allow refused for Test VM",
-    dedupe_key: "temporary_allow_refused:e-home:" + mac(22) + ":" + refused.name,
-    details: { device: mac(22), name: refused.name, reason: refused.refusal },
+    kind: "temporary_allow_refused", edge: "e-home", title: `Temporary allow refused for ${mac(22)} on Home gateway`,
+    dedupe_key: "temporary_allow_refused:e-home:g-31",
+    details: { edge: "e-home", grant: "g-31", record: asked.id, device: mac(22), source_addr: asked.source_addr, name: refused.name, profile: asked.profile, code: "bypass_off", reason: refused.refusal },
   });
   const grantRequests = new Map([
     [mac(22), { ...refused, alertId: String(refusalId) }],
@@ -1172,8 +1199,15 @@ export function session() {
     }
   >();
   const pausedId = seedWarning(new Date(now - 2 * 60000).toISOString(), {
-    kind: "lookup_paused", title: "Quad9 background lookups paused on Core",
-    dedupe_key: "lookup_paused:core:" + lookupId("q9"), details: { lookup: lookupId("q9"), retryAt },
+    kind: "lookup_provider_down", title: "Lookup provider Quad9 is down",
+    dedupe_key: "lookup_provider_down:" + lookupId("q9"),
+    details: {
+      provider: lookupId("q9"),
+      breaker_open: false, breaker_open_on_core: false, breaker_open_on_edges: [],
+      paused: true, paused_on_core: true, paused_on_edges: [],
+      refused_on_core: true, refused_on_edges: [],
+      paused_until: new Date(retryAt).toISOString(), retry_at: new Date(retryAt).toISOString(),
+    },
   });
   lookupStatus.set(lookupId("q9"), { retryAt, alertId: String(pausedId) });
   // Replay one incident. Another delayed report arrives after 30 seconds, then
@@ -1184,11 +1218,16 @@ export function session() {
     { at: started + 30000, observed: 8, reports: 4 },
     { at: started + 360000, observed: 0, reports: 0 },
   ] as const;
-  const delayDetails = ({ observed, reports }: typeof firewallReports[number]) =>
-    ({ edge: "e-home", observed, reports, window_s: 300 });
+  const delayAlert = ({ observed, reports }: typeof firewallReports[number]) => ({
+    title: `Edge Home gateway: ${observed} late firewall confirmations in the last 5 min`,
+    details: {
+      edge: "e-home", observed, reports, window_s: 300,
+      steps: "Check gateway CPU load and picket-edge-helper logs on Home gateway. If sustained delays continue under normal traffic, review the gateway's firewall acknowledgement wait (ack_wait_ms) or per-network confirm_before_answer setting.",
+    },
+  });
   const lateId = seedWarning(new Date(firewallReports[0].at).toISOString(), {
     kind: "edge_fw_ack_late", edge: "e-home", dedupe_key: "edge_fw_ack_late:e-home",
-    title: "Home gateway · Late firewall confirmations", details: delayDetails(firewallReports[0]),
+    ...delayAlert(firewallReports[0]),
   });
   const pendingReports = firewallReports.slice(1);
   function updateFirewallAlert() {
@@ -1201,7 +1240,7 @@ export function session() {
       if (report.observed) {
         alert.count++;
         alert.last_seen = at;
-        alert.details = delayDetails(report);
+        Object.assign(alert, delayAlert(report));
       } else {
         alert.state = "resolved";
       }
@@ -1339,14 +1378,7 @@ export function session() {
     }
   }
   function reconcileFeedAlerts(at: number) {
-    for (const [provider, id] of reviews) {
-      const alert = state.alerts.find((a) => a.id === id);
-      if (alert?.state !== "open") continue;
-      const count = unassigned(provider).length;
-      if (count) {
-        alert.title = `${catalog.providers.find((p) => p.id === provider)?.name} · ${count} new feed${count === 1 ? "" : "s"} to review`;
-      } else alert.state = "resolved";
-    }
+    resolveReviewed(state);
     for (const alert of state.alerts) {
       if (alert.kind !== "feed_provider_down" || alert.state !== "open" || !alert.feed_provider) continue;
       const last = providerChecks(alert.feed_provider, at).last;
@@ -1363,12 +1395,17 @@ export function session() {
     profiles: Profile[],
   ) {
     const second = crosscheck?.enabled ? groups.find((g) => g.id === crosscheck.group) : undefined;
-    const conflict = !!second && !dnsGroups({ ...catalog, groups, upstreams, profiles }).independent.some((g) => g.id === second.id);
+    const [conflict, ...others] = second ? dnsGroups({ ...catalog, groups, upstreams, profiles }).overlaps(second.id) : [];
     const paused = state.alerts.find((a) => a.kind === "crosscheck_paused" && a.state === "open");
-    if (conflict && !paused) {
+    if (second && conflict && !paused) {
       seedWarning(new Date().toISOString(), {
         kind: "crosscheck_paused", dedupe_key: "crosscheck_paused", title: "Independent DNS checks paused",
-        details: { reason: second.name + " was also in use for device DNS." },
+        details: {
+          group: second.id,
+          reason: conflict.message,
+          conflicts: [conflict, ...others],
+          status: "paused",
+        },
       });
     } else if (!conflict && paused) {
       paused.state = "resolved";
@@ -1434,7 +1471,7 @@ export function session() {
         for (const f of selected) f.enabled = false;
       }
       provider.values = { ...provider.values, pattern: [...patterns], omit: [...omit] };
-      const cap = state.alerts.find((a) => a.kind === "feed_added" && a.feed_provider === id && a.severity === "warning");
+      const cap = state.alerts.find((a) => a.kind === "feed_added" && a.dedupe_key === "feed_added:provider:" + id);
       const skipped = (cap?.details as { skipped?: string[] } | undefined)?.skipped;
       if (cap && skipped?.every((path) => omit.has(path) || feedFiles(id).some((f) => f.file === path))) cap.state = "resolved";
       refreshChecks();

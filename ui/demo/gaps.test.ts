@@ -70,7 +70,7 @@ describe("what needs attention", () => {
     const first = read();
     expect(first.counts.total).toBe(open().length);
     expect(Object.values(first.counts.by_area).reduce((a, b) => a + b)).toBe(open().length);
-    expect(first.alerts.find((g) => g.key === "feed_added:provider:hagezi")).toMatchObject({ severity: "warning", count: 4 });
+    expect(first.alerts.find((g) => g.key === "feed_added:provider:hagezi")).toMatchObject({ severity: "info", count: 4 });
     expect(first.waiting).toMatchObject({ edges_pending: 1, secrets_empty: 1, config_errors: 0 });
     request("POST", `/alerts/${open()[0].id}/resolve`);
     expect(read().counts.total).toBe(first.counts.total - 1);

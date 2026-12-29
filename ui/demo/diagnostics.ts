@@ -3,7 +3,7 @@
 // that failed, the port that can't open); others repeat, so a narrow window has lines too. An
 // offline edge's lines can't be read, as with core.
 import type { components } from "../src/api/schema";
-import { HELD_CHANGE, iso, lastSeenOf, pageByKey, type DemoState } from "./seed";
+import { HELD_CHANGE, iso, lastSeenOf, pageByKey, RELEASE, RUNNING, type DemoState } from "./seed";
 
 type Schemas = components["schemas"];
 type Severity = Schemas["DiagSeverity"];
@@ -33,13 +33,13 @@ const CORE: Written[] = [
   { ago: 302, severity: "warn", target: "picket_core::feeds::check", text: "feed provider check failed provider=hagezi error=github: 503 Service Unavailable" },
   { ago: 420, severity: "error", target: "picket_core::metrics::outbox", text: "cannot store core metrics error=database is locked; they are kept and written again" },
   { ago: 1_560, severity: "info", target: "picket_core::feeds::ingest", text: "feed run stored feed=hagezi-light run=11 added=310 removed=120" },
-  { ago: 2_880, severity: "info", target: "picket_core::run", text: "edge release registered version=0.1.1 arches=[\"aarch64\", \"x86_64\"]" },
+  { ago: 2_880, severity: "info", target: "picket_core::run", text: `edge release registered version=${RELEASE} arches=["aarch64", "x86_64"]` },
 ];
 
 type Process = "edge" | "helper" | "updater";
 
-/** What every connected edge writes. */
-const EDGE: Record<Process, Written[]> = {
+/** What every connected edge writes, `version` being the one it runs. */
+const edgeLines = (version = RELEASE): Record<Process, Written[]> => ({
   edge: [
     { every: 20, severity: "debug", text: "helper: the firewall sets hold what they should" },
     { every: 60, severity: "info", text: "log shipper: 412 records acknowledged by core" },
@@ -53,10 +53,10 @@ const EDGE: Record<Process, Written[]> = {
     { ago: 1_557, severity: "info", text: "started; picket-edge connected" },
   ],
   updater: [
-    { ago: 1_558, severity: "info", text: "0.1.1 installed and confirmed" },
-    { ago: 1_560, severity: "info", text: "installing 0.1.1: signature and checksums verified" },
+    { ago: 1_558, severity: "info", text: `${version} installed and confirmed` },
+    { ago: 1_560, severity: "info", text: `installing ${version}: signature and checksums verified` },
   ],
-};
+});
 
 /** What one edge writes beside that. */
 const OWN: Record<string, Written[]> = {
@@ -119,7 +119,7 @@ export function diagnostics(s: DemoState, seg: string[], q: URLSearchParams, now
     if (!e) return { status: 404, body: { error: { code: "not_found", message: "no such edge" } } };
     if (!e.online) return { status: 503, body: { error: { code: "offline", message: "the edge isn't connected" } } };
     const process = (q.get("process") ?? "edge") as Process;
-    return linesPage([...EDGE[process], ...(process === "edge" ? (OWN[seg[2] ?? ""] ?? []) : [])], s, q, now, true);
+    return linesPage([...edgeLines(RUNNING[seg[2] ?? ""])[process], ...(process === "edge" ? (OWN[seg[2] ?? ""] ?? []) : [])], s, q, now, true);
   }
   return null;
 }
