@@ -24,7 +24,7 @@ import { ProviderOverview } from "./providers";
 import { Backup, LanCA } from "./recovery";
 import { CorePerformance, EdgePerformanceView } from "./resource-charts";
 import { revealSetting } from "./setting-search";
-import { TestResult } from "./shared";
+import { ProfileLabel, TestResult } from "./shared";
 import { SystemStatus } from "./status";
 import { QueueDepthHistory } from "./status-parts";
 
@@ -280,6 +280,15 @@ describe("BrowserIntegration, Backup, LanCA, and SystemStatus components", () =>
     expect(screen.getByRole("button", { name: "Picket Core" })).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByText("Background jobs")).toBeInTheDocument();
     expect(screen.getByText("Storage")).toBeInTheDocument();
+  });
+});
+
+describe("names in the demo", () => {
+  it("gives a profile's full name as its title", () => {
+    const data = session().read();
+    const profile = data.profiles[0]!;
+    render(<ProfileLabel data={data} id={profile.id} />);
+    expect(screen.getByText(profile.name)).toHaveAttribute("title", profile.name);
   });
 });
 

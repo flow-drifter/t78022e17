@@ -262,7 +262,7 @@ export function profileOptions(data: Data): ChoiceOption[] {
 export function ProfileLabel({ data, id, go }: Readonly<{ data: Data; id?: string | null; go?: Go }>) {
   const p = data.profiles.find((x) => x.id === id);
   if (!p) return <span className="muted">—</span>;
-  const chip = <span className={"profile " + (p.colour ?? "")}>{p.name}</span>;
+  const chip = <span className={"profile " + (p.colour ?? "")} title={p.name}>{p.name}</span>;
   return go ? (
     <a {...go.link("profiles", p.id)}>
       {chip}
