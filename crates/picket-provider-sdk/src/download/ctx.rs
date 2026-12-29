@@ -68,6 +68,17 @@ pub struct Ctx {
     /// Matched SQS messages accumulated for this check, for modules that opt in via
     /// [`super::DownloadModule::receives_sqs_messages`].
     sqs: Option<SqsDelivery>,
+    /// The files without a feed the host takes from this check ([`Ctx::with_new_files`]).
+    new_files: Option<NewFiles>,
+}
+
+/// The files no feed reads yet that the host takes from a check that has their contents anyway.
+#[derive(Clone)]
+pub struct NewFiles {
+    /// Whether the host takes this file.
+    pub wanted: Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    /// The most files it takes.
+    pub most: usize,
 }
 
 /// Core's side of a check's server cooldowns (providers.md §2): the provider's pause scope as
@@ -113,7 +124,22 @@ impl Ctx {
             cooldown: std::sync::Mutex::new(None),
             store: Arc::new(NoStore),
             sqs: None,
+            new_files: None,
         }
+    }
+
+    /// The host adds feeds for files the check lists, and takes these files' contents from it.
+    pub fn with_new_files(mut self, new: NewFiles) -> Self {
+        self.new_files = Some(new);
+        self
+    }
+
+    /// The files without a feed whose contents the host takes, for a module that gets them along
+    /// with its listing (an archive): it adds their outcomes to the ones it was asked for, so that
+    /// their new feeds don't download them again. A module that would have to request them leaves
+    /// them out.
+    pub fn new_files(&self) -> Option<&NewFiles> {
+        self.new_files.as_ref()
     }
 
     /// Attaches the SQS messages that triggered this check (for modules whose

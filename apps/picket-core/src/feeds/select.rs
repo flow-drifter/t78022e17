@@ -96,6 +96,13 @@ pub fn lists_files(p: &FeedProviderDef, m: &dyn DownloadModule, has_listing: boo
     m.can_list(&p.config) && (m.fixed_file_for(&p.config).is_none() || has_listing)
 }
 
+/// Whether a `files` entry's template sets the feed's format.
+pub(super) fn has_format(template: Option<&Value>) -> bool {
+    template
+        .and_then(|t| t.get("format"))
+        .is_some_and(Value::is_string)
+}
+
 /// The first matching entry's template, respecting exclusions.
 pub fn selects(p: &FeedProviderDef, m: &dyn DownloadModule, file: &str) -> Option<Option<Value>> {
     if p.exclude.iter().any(|x| glob::matches(x, file)) {
@@ -114,12 +121,7 @@ fn template(p: &FeedProviderDef, m: &dyn DownloadModule, file: &str) -> Option<O
 pub(super) fn undetected_fixed_file(p: &FeedProviderDef, m: &dyn DownloadModule) -> Option<String> {
     let file = m.fixed_file_for(&p.config)?;
     let template = selects(p, m, file)?;
-    template
-        .as_ref()
-        .and_then(|t| t.get("format"))
-        .and_then(Value::as_str)
-        .is_none()
-        .then(|| file.to_owned())
+    (!has_format(template.as_ref())).then(|| file.to_owned())
 }
 
 /// When the first explicit selection replaces the defaults, preserve the defaults that

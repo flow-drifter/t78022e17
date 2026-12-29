@@ -640,8 +640,8 @@ async fn an_undetected_file_over_the_limit_alerts_at_once() {
     assert_eq!(a.state, AlertState::Resolved);
 }
 
-/// One member over the limit fails the reading of its whole archive: one alert names every file
-/// that got no feed for it.
+/// One member over the limit costs only itself its feed: the archive's other file gets its own, and
+/// one alert names the file that can't be read until it can.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_undetected_archive_over_the_limit_alerts_once() {
     let archive = |big: &[u8]| {
@@ -666,10 +666,13 @@ async fn an_undetected_archive_over_the_limit_alerts_once() {
     let c = core_set(&srv, &time, json!({"feeds": {"max_download_mib": 1}})).await;
     let config = json!({"url": format!("https://{HOST}/l.tar.gz"), "archive": "tar"});
     undetected(&c, "http", config, "lists/*").await;
-    assert!(files_of(&c).is_empty());
+    assert_eq!(files_of(&c), ["lists/ok"]);
     let a = alert(&c, "feed_files_failing:p").await.expect("raised at once");
-    assert_eq!(a.title, "Feed provider P: 2 selected files can't be read");
-    assert_eq!(a.details["files"], json!(["lists/big", "lists/ok"]));
+    assert_eq!(
+        a.title,
+        "Feed provider P: the selected file lists/big can't be read"
+    );
+    assert_eq!(a.details["files"], json!(["lists/big"]));
     assert_eq!(a.details["last_error"], OVER);
 
     // The try after the raise fails for another reason: still unreadable, so still open.
