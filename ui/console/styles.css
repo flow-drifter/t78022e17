@@ -401,6 +401,10 @@ img.device-art {
   isolation: isolate;
   position: relative;
 }
+/* What opens over the page takes no cell of the grid. */
+.console > [data-base-ui-portal] {
+  display: contents;
+}
 .skip-navigation {
   position: absolute;
   top: 8px;
@@ -621,7 +625,8 @@ kbd svg {
 }
 .page-heading .setting { gap: 7px; margin-left: auto; min-height: var(--control-height); }
 .page-heading > .choice.small { margin-left: auto; }
-.page-heading .setting + :is(.period, .choice.small) { margin-left: 4px; }
+/* An open menu puts focus guards beside its trigger, so these don't count on being next to each other. */
+.page-heading .setting ~ :is(.period, .choice.small) { margin-left: 4px; }
 .page-heading h1 {
   display: flex;
   align-items: center;
@@ -2791,8 +2796,12 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   width: 100%;
   overflow-wrap: anywhere;
 }
-.matches > :is(a, button):hover,
-.matches > :is(a, button):focus-visible {
+.matches > :is(a, button):hover {
+  background: var(--hover);
+}
+/* What Enter opens: the focused result, or the first one while typing. */
+.matches > :is(a, button):focus-visible,
+.find-input:has(input:focus) + .matches > :nth-child(1 of a, button) {
   background: var(--wash);
   outline: 0;
 }
@@ -2831,7 +2840,9 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   border: 1px solid var(--edge);
   border-radius: 9px;
   z-index: 8;
-  white-space: nowrap;
+  width: max-content;
+  max-width: calc(100% - 32px);
+  overflow-wrap: anywhere;
   /* It covers controls for a moment, and must not take their clicks. */
   pointer-events: none;
 }
@@ -2841,7 +2852,7 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
     bottom: 84px;
   }
 }
-.toast svg {
+.toast svg:not(.amber) {
   color: var(--mint);
 }
 /* Overview */
@@ -3484,7 +3495,7 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   .page-heading:has(.action) .period .range-label,
   .page-heading:has(.action) .period > .lucide-clock-3 { display: none; }
   .page-heading:has(.action) .period .short-range { display: inline; }
-  .page-heading .action + .period {
+  .page-heading .action ~ .period {
     margin-left: 0;
   }
   .ticks {
@@ -4239,9 +4250,11 @@ input[type="number"]::-webkit-outer-spin-button {
     height: 16px;
   }
 }
-@media (min-width: 600px) and (max-width: 899px) {
-  .console:has(.manage-nav) .inspector {
-    max-width: calc(100% - var(--side) - var(--manage-width));
+@media (min-width: 600px) {
+  /* Beside a panel the list needs room for its names. With less than 130px for them, the panel takes it all. */
+  .inspector {
+    --page-width: calc(100% - var(--side) - var(--manage-width, 0px));
+    width: min(var(--page-width), max(var(--aside), (var(--aside) + 130px - var(--page-width)) * 999));
   }
 }
 @media (min-width: 600px) and (max-width: 689px) {

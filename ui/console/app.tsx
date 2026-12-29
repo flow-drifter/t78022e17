@@ -27,7 +27,7 @@ import { IdsIntegration } from "./ids";
 import { SystemStatus } from "./status";
 import { fieldPath, settingIndex, revealSetting, type SettingHit } from "./setting-search";
 import { SystemSettings, settingsSections } from "./settings";
-import { handleFinderInputKey, pageMatchesFinder } from "./finder-input";
+import { handleFinderInputKey, pageMatchesFinder, showFirstResult } from "./finder-input";
 import { isComposingKey } from "./keyboard";
 import { icons } from "./icons";
 import { Details } from "./details";
@@ -374,6 +374,11 @@ function FinderResultRow({
     </a>
   );
 }
+/** Where the focus goes from an opened result: to the panel of a record, unless leaving a draft is being asked about. */
+function finderDestination() {
+  if (document.querySelector("[role=alertdialog]")) return false;
+  return document.querySelector<HTMLElement>('.inspector [aria-label="Close details"]') ?? true;
+}
 function Finder({
   data,
   range,
@@ -388,6 +393,7 @@ function Finder({
   close: () => void;
 }>) {
   const input = useRef<HTMLInputElement>(null);
+  const dismissed = useRef(false);
   const [term, setTerm] = useState("");
   const settings = useMemo(() => settingIndex(data), [data]);
   const [chosen, setChosen] = useState<SettingHit>();
@@ -397,7 +403,7 @@ function Finder({
     setChosen(hit);
     setObject("");
     input.current?.focus();
-    input.current?.parentElement?.nextElementSibling?.scrollTo(0, 0);
+    if (input.current) showFirstResult(input.current);
   }
   function onMatchKeyDown(e: ReactKeyboardEvent<HTMLElement>) {
     if (isComposingKey(e.nativeEvent)) return;
@@ -413,12 +419,14 @@ function Finder({
     <Dialog.Root
       open
       onOpenChange={(value) => {
-        if (!value) close();
+        if (value) return;
+        dismissed.current = true;
+        close();
       }}
     >
       <Dialog.Portal>
         <Dialog.Backdrop className="scrim" />
-        <Dialog.Popup className="finder popup" initialFocus={input}>
+        <Dialog.Popup className="finder popup" initialFocus={input} finalFocus={() => dismissed.current || finderDestination()}>
           <Dialog.Title className="sr">Search Picket</Dialog.Title>
           <div className="find-input">
             {chosen ? <button type="button" className="icon" aria-label="Back to search" onClick={() => selectSetting()}>
@@ -429,7 +437,10 @@ function Finder({
               aria-label="Search everywhere"
               placeholder={chosen ? "Search " + lowerLabel(pages[chosen.page]) : "Search pages, settings, devices and queries"}
               value={chosen ? object : term}
-              onChange={(e) => (chosen ? setObject : setTerm)(e.target.value)}
+              onChange={(e) => {
+                (chosen ? setObject : setTerm)(e.target.value);
+                showFirstResult(e.currentTarget);
+              }}
               onKeyDown={handleFinderInputKey}
             />
             <Dialog.Close className="icon" aria-label="Close search">
@@ -852,6 +863,7 @@ function App() {
   });
   const [reset, setReset] = useState(0);
   const [toast, setToast] = useState("");
+  const [toastWarning, setToastWarning] = useState(false);
   const [ids, setIds] = useState<string[]>([]);
   const panel = useRef<HTMLElement>(null);
   const active = data.alerts.filter((a) => a.state === "open").length;
@@ -882,12 +894,14 @@ function App() {
   }
   function commitRoute(next: Route, replace: boolean, freshSearch: boolean) {
     if (pendingRoot && next.page !== "ca" && !confirmLeavingRoot()) return;
+    // A record being created for a field of this editor goes with the editor.
+    if (leavesEditor(next)) setDependency(undefined);
     if (freshSearch) setSearchRun((n) => n + 1);
     if (shouldResetManageMode(page, next.page)) setManageMode(undefined);
     let target = queryWindow(next);
     if (target.period !== period) {
       setWindow(target);
-      setToast("Showing the last 72 hours to include this query.");
+      notify("Showing the last 72 hours to include this query.");
     } else if (next.page === "health" && page !== "health" && period.hours !== undefined && !zoom) {
       target = { period: preset(period.hours, Date.now()) };
       setWindow(target);
@@ -926,9 +940,13 @@ function App() {
       },
     },
   );
-  function changed(label: string) {
+  function notify(message: string, warning = false) {
+    setToast(message);
+    setToastWarning(warning);
+  }
+  function changed(label: string, failed = false) {
     setData(demo.read());
-    setToast(label);
+    notify(label, failed);
   }
   function panelOpener() {
     return document.querySelector<HTMLElement>(create ? ".page-heading .action" : ".workspace tr[aria-selected=true] a");
@@ -1012,6 +1030,9 @@ function App() {
         setWindow(readQueryWindow());
       }
       setDependency(undefined);
+      // They cover the page, so its change would go unseen.
+      setMobileNav(false);
+      setFinder(false);
       if (shouldResetManageMode(routeRef.current.page, next.page)) setManageMode(undefined);
       routeRef.current = next;
       setRoute(next);
@@ -1050,7 +1071,7 @@ function App() {
     );
     const root = activeBody() ?? document.querySelector(".system-settings,.admin-page");
     if (!root || !hit || !revealSetting(root, hit.field, hit.focus)) {
-      setToast("This setting is unavailable for the current configuration.");
+      notify("This setting is unavailable for the current configuration.", true);
     }
   });
   useEffect(() => {
@@ -1125,6 +1146,7 @@ function App() {
       onSubmitCapture={() => setToast("")}
       inspectorRef={panel}
       toast={toast}
+      toastWarning={toastWarning}
       topExtras={
         <>
           <span className="demo" title="Offline sample data. Reload to reset edits.">
@@ -1142,11 +1164,14 @@ function App() {
               saveDataSet(chosen);
               setDataSet(chosen);
               const next = session(chosen);
+              const nextData = next.read();
               setDemo(next);
-              setData(next.read());
+              setData(nextData);
               setReset((v) => v + 1);
-              setTab("Overview");
-              setToast(message);
+              const overview = tabRoute("Overview");
+              const kept = !id || !hasTable(page) || nextData[page].some((item) => item.id === id);
+              navigate(kept ? overview : { ...overview, id: undefined, listPage: undefined }, true);
+              notify(message);
             })
           }
         />

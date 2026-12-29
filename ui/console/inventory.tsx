@@ -78,7 +78,7 @@ export interface DetailProps {
   overridesOnly: boolean;
   toggleOverrides: () => void;
   demo: Session;
-  changed: (label: string) => void;
+  changed: (label: string, failed?: boolean) => void;
 }
 export function Connection({ d }: Readonly<{ d: Station }>) {
   if (d.uplink?.essid) {

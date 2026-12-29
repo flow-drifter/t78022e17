@@ -474,7 +474,7 @@ export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Co
           Gateway logs are unavailable while disconnected.{" "}
           {edge && (
             <>
-              <a className="text-link" {...go.link("unifi", edge.id)}>
+              <a className="text-link" {...go.link("unifi", edge.gatewayId)}>
                 Open gateway
               </a>{" "}
               ·{" "}

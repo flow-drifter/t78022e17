@@ -13,6 +13,12 @@ export function pageMatchesFinder(page: string, name: string, needle: string) {
   return false;
 }
 
+/** The first result is what Enter opens, so a new search shows the list from its start. */
+export function showFirstResult(input: HTMLInputElement) {
+  const list = input.parentElement?.nextElementSibling;
+  if (list) list.scrollTop = 0;
+}
+
 export function handleFinderInputKey(e: KeyboardEvent<HTMLInputElement>) {
   if (isComposingKey(e.nativeEvent)) return;
   const list = e.currentTarget.parentElement?.nextElementSibling;

@@ -110,7 +110,9 @@ function indexInventorySettings(data: Data, add: AddSetting) {
   for (const e of data.edges) {
     const gateway = { id: e.gatewayId, name: e.name };
     add("unifi", gateway, "Gateway name", "Edge name");
-    for (const label of ["UniFi controller", ...edgeLabels]) add("unifi", gateway, label);
+    // The controller is a group of fields. Its first one takes the focus.
+    add("unifi", gateway, "UniFi controller", "", undefined, undefined, "Console URL");
+    for (const label of edgeLabels) add("unifi", gateway, label);
   }
   for (const n of data.networks) indexNetworkSettings(data, n, add);
 }
