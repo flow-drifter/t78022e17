@@ -37,9 +37,11 @@ describe("the demo's Full data", () => {
   it("names only records it has in its alerts", () => {
     const has = (rows: readonly { id?: string }[], id: unknown) => !id || rows.some((r) => r.id === id);
     expect(data.alerts.filter((a) => {
-      const d = a.details as { proxy?: string; provider?: string; profile?: string };
+      const d = a.details as { proxy?: string; provider?: string; profile?: string; record?: string; examples?: { record?: unknown }[] };
+      const cited = [d.record, ...(d.examples ?? []).map((e) => e.record)].filter((id) => typeof id === "string");
       return !(has(data.edges, a.edge) && has(data.feeds, a.feed) && has(data.bundles, a.bundle) && has(data.providers, a.feed_provider) &&
-        has(data.proxies, d.proxy) && has([...data.lookups, ...data.providers], d.provider) && has(data.profiles, d.profile));
+        has(data.proxies, d.proxy) && has([...data.lookups, ...data.providers], d.provider) && has(data.profiles, d.profile) &&
+        cited.every((id) => data.queries.some((q) => q.id === id)));
     }).map((a) => a.dedupe_key)).toEqual([]);
   });
 

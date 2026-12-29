@@ -1,8 +1,9 @@
 // The demo's Full records: more of each type than a page holds, long names, several addresses each, every
 // alert kind and the rare states the console can show. Made by rule, so every load is the same.
 import { alertExamples, bundle, feed, workstation, type AlertExample } from "./full-alerts";
+import { addRecords } from "./investigate";
 import { required } from "./required";
-import { areaOfKind, feedEntries, feedRuns, iso, recordManualRun, type DemoState } from "./seed";
+import { areaOfKind, feedEntries, feedRuns, iso, recordManualRun, TABLET, type DemoState } from "./seed";
 import { mac } from "./unifi";
 
 type AlertRow = DemoState["alerts"][number];
@@ -138,7 +139,8 @@ function fillAlerts(s: DemoState, now: number) {
       count: 1, state: "open", resolved_by_hand: false, ...fields, ...more,
     });
   };
-  Object.keys(alertExamples(now)).forEach((kind, i) => add(kind, now - (i + 1) * 8 * MIN, { count: 1 + ((i * i) % 40) }));
+  Object.entries(alertExamples(now)).forEach(([kind, { count }], i) => add(kind, now - (i + 1) * 8 * MIN, { count: count ?? 1 + ((i * i) % 40) }));
+  citeQueries(s, now);
   // One alert for each of many clients, feeds and bundles.
   const active = many(150, (n) => n).filter((n) => n % 8 && ((n % NETWORKS) + 1) % 5).slice(0, 100);
   for (const n of active) {
@@ -159,6 +161,23 @@ function fillAlerts(s: DemoState, now: number) {
     ["bundle_build_failed", "bundle_cold_share"].forEach((kind, k) =>
       add(kind, now - (48 + 2 * i + k) * HOUR, { state: "resolved", resolved_by_hand: i % 4 === 0 }, swaps));
   }
+}
+
+/** Logs the queries that two alerts name, at the time each was last raised. */
+function citeQueries(s: DemoState, now: number) {
+  const log = (kind: string, qname: string, bundle: string) => {
+    const alert = required(s.alerts.findLast((a) => a.kind === kind), kind);
+    const [query] = addRecords(s, now, { device: TABLET, qname, decision: "block", bundle, minutesAgo: [(now - Date.parse(alert.last_seen)) / MIN] });
+    return { details: alert.details as Record<string, unknown>, query: required(query, "query") };
+  };
+  const mismatch = log("attribution_mismatch", "ads.example.net", "block-common");
+  Object.assign(mismatch.details, { seq: mismatch.query.seq, record: mismatch.query.id });
+  const { details, query } = log("possible_overblock", "shop.example.org", bundle.id);
+  Object.assign(query, {
+    profile: details.profile, ctag: "picket_office_001", cname: ["cdn.example.net"],
+    reason: { step: 3, bundle: bundle.id, key: "cdn.example.net", kind: "subs", stage: "cname" },
+  });
+  details.examples = (details.examples as object[]).map((example) => ({ ...example, record: query.id }));
 }
 
 interface TimedQuery {

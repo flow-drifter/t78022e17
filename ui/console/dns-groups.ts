@@ -1,4 +1,5 @@
 import { MAX_ASKED_MEMBERS, crosscheckConflicts, encryptedGroupProblem, forwardingGroupProblem, lookupGroupProblem, groupTransport, forwardingUpstreams, resolverGroupOf } from "../src/features/network/references";
+import { canonicalIp } from "../src/features/network/addresses";
 import type { ProfileDef, Settings, UpstreamProtocol } from "../src/api/schema";
 import type { Entry, Values } from "./catalog";
 
@@ -48,10 +49,11 @@ export function dnsGroups(data: Routes) {
       if (f.id === c.id)
         return [conflict("crosscheck_forwards", c.id, `upstream "${c.id}" answers the cross-check and also forwards queries ${via}; the cross-check needs upstreams that don't`)];
       const operator = c.operator.trim().toLowerCase();
+      const ip = canonicalIp(c.ip);
       return [
         ...(operator && f.operator.trim().toLowerCase() === operator
           ? [conflict("crosscheck_operator", operator, `cross-check upstream "${c.id}" is run by "${operator}", who also runs forwarding upstream "${f.id}" ${via}; pick one run by another operator`)] : []),
-        ...(f.ip === c.ip ? [conflict("crosscheck_ip", c.ip, `cross-check upstream "${c.id}" has the IP ${c.ip} of forwarding upstream "${f.id}" ${via}`)] : []),
+        ...(ip !== null && canonicalIp(f.ip) === ip ? [conflict("crosscheck_ip", c.ip, `cross-check upstream "${c.id}" has the IP ${c.ip} of forwarding upstream "${f.id}" ${via}`)] : []),
       ];
     }));
   }
