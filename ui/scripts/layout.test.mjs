@@ -2360,6 +2360,58 @@ test("live long profiles and populated network and secret names fit in both them
   assert.deepEqual(failures, []);
 });
 
+test("long names are whole in link rows and on phones, and desktop rows keep one line with a title", async (t) => {
+  const names = [
+    "ET Open web client attacks (alerts)",
+    "ET Open web server attacks (alerts)",
+    "ET Open botnet command and control (alerts)",
+    "ET Open botnet command and control by port (alerts)",
+    "x".repeat(128),
+  ];
+  const base = buildDefaultLiveFixtures(true);
+  const feeds = names.map((name, i) => ({ ...base.feeds[0], id: `feed-${i}`, name }));
+  const bundles = [{ ...base.bundles[0], feeds: feeds.map((f) => ({ feed: f.id })) }];
+  const cut = (texts) => texts.evaluateAll((els) => els
+    .filter((el) => el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1)
+    .map((el) => el.textContent));
+  for (const width of [320, 1280]) {
+    const phone = width < 600;
+    const page = await browser.newPage({ isMobile: phone, hasTouch: phone, viewport: { width, height: 844 } });
+    t.after(() => page.close());
+    page.setDefaultTimeout(10_000);
+    await installLiveCoreStub(page, { startSignedIn: true, fixtures: { feeds, bundles } });
+
+    await page.goto(liveURL + "/feeds");
+    const listed = page.locator("main.workspace a.row-link > span");
+    await listed.nth(names.length - 1).waitFor();
+    assert.deepEqual(await listed.evaluateAll((els) => els.map((el) => el.title).sort()), [...names].sort());
+    if (phone) {
+      assert.deepEqual(await cut(listed), []);
+    } else {
+      const heights = await page.locator("main.workspace tbody tr").evaluateAll((rows) => rows.map((row) => row.offsetHeight));
+      assert.deepEqual(new Set(heights).size, 1, `rows of different heights: ${heights}`);
+    }
+    assert.deepEqual(await layoutBoundsViolations(page, { checkTableHorizontalFit: true }), []);
+
+    await page.goto(liveURL + "/bundles/core-block");
+    const members = page.locator("aside.inspector .linkrow").filter({ hasText: /ET Open|xxx/ });
+    await members.nth(names.length - 1).waitFor();
+    assert.deepEqual(await cut(members.locator("> span")), []);
+    assert.deepEqual(await layoutBoundsViolations(page), []);
+  }
+
+  const demo = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 320, height: 844 } });
+  t.after(() => demo.close());
+  await demo.addInitScript(() => localStorage.setItem("picket.demo.data-set", "full"));
+  for (const [list, name] of [["networks", ".name > span:last-child"], ["profiles", ".profile"]]) {
+    await demo.goto(demoURL + "#" + list);
+    const listed = demo.locator("main.workspace tbody td:first-child " + name);
+    await listed.filter({ hasText: "long descriptive name" }).first().waitFor();
+    assert.deepEqual(await cut(listed), [], list);
+    assert.deepEqual(await layoutBoundsViolations(demo), [], list);
+  }
+});
+
 test("Import PEM is in the keyboard path for standalone and nested trust stores", async (t) => {
   const page = await browser.newPage();
   t.after(() => page.close());

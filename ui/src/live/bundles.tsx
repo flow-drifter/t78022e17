@@ -455,7 +455,7 @@ export function LiveBundlesPage({
             icon={Layers}
             name={
               <>
-                <span>{escapeControl(b.name || id)}</span>
+                <span title={escapeControl(b.name || id)}>{escapeControl(b.name || id)}</span>
                 {b.trial_profile && <State tone="blue">Trial</State>}
               </>
             }

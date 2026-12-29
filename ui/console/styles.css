@@ -5759,6 +5759,21 @@ body:has(.action-panel) .rule-positioner {visibility:hidden}
   display: block;
   flex: 0 1 auto;
 }
+/* On a phone the columns that tell similar names apart are hidden, and nothing shows a title. */
+@media (max-width: 599px) {
+  .grid a.row-link {
+    padding-block: 6px;
+  }
+  .grid a.row-link > span {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .grid:not(.queries) .name > span:last-child,
+  .grid.profiles .profile {
+    -webkit-line-clamp: none;
+    line-clamp: none;
+  }
+}
 .grid td:is(.wrap, :has(> .profile-names)) {
   white-space: normal;
   text-wrap: balance;
