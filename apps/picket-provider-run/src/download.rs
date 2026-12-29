@@ -17,6 +17,7 @@ use picket_download::client::Http;
 use picket_download::{
     CheckError, CheckOutcome, Ctx, DownloadModule, FeedFormat, FileCheck, LastRun, ProviderCheck, dates,
 };
+use picket_provider_sdk::download::glob;
 use picket_provider_sdk::secrets::redact_resolved;
 use serde_json::Value;
 use tokio::sync::{Notify, mpsc};
@@ -28,17 +29,32 @@ use crate::sqs;
 use crate::store::RunStore;
 use crate::{Runner, say};
 
+/// Files, or patterns of files, and the format each is read as.
+type Files = Vec<(String, FeedFormat)>;
+
 /// A download provider ready to check: the module, its stored config (references in place), the
-/// files and their formats, and what the run gives it.
+/// files and patterns it selects, and what the run gives it.
 struct Provider {
     module: Arc<dyn DownloadModule>,
     id: String,
     stored: Value,
-    files: Vec<(String, FeedFormat)>,
+    files: Files,
+    /// Selects files of the module's listing.
+    patterns: Files,
     prepared: Prepared,
     http: Arc<Http>,
+    /// Where `collect` keeps each file's current content.
+    files_dir: Option<PathBuf>,
     max_download: u64,
     sqs: Option<PreparedSqs>,
+}
+
+/// What a check gave.
+struct Checked {
+    result: Result<ProviderCheck, CheckError>,
+    /// A server cooldown it met.
+    cooldown: Option<Timestamp>,
+    listing_incomplete: bool,
 }
 
 impl Provider {
@@ -65,7 +81,7 @@ impl Provider {
             .normalize_config(&cfg.config)
             .map_err(|e| anyhow!("config: {e}"))?
             .config;
-        let files = files_of(m.as_ref(), &stored, &cfg.files)?;
+        let (files, patterns) = files_of(m.as_ref(), &stored, &cfg.files)?;
         let prepared = Prepared::new(&cfg, &stored, &runner.http, &runner.env)?;
         let sqs = if with_sqs {
             cfg.sqs
@@ -90,8 +106,10 @@ impl Provider {
             module: m,
             stored,
             files,
+            patterns,
             prepared,
             http,
+            files_dir: None,
             max_download: u64::from(cfg.max_download_mib) * 1024 * 1024,
             sqs,
         })
@@ -115,15 +133,15 @@ impl Provider {
         }
     }
 
-    /// One check: the module's result, and a cooldown it met.
+    /// One check of `files`.
     async fn check(
         &self,
         ctx: Ctx,
+        files: &[(String, FeedFormat)],
         state: Option<&Value>,
         last: Vec<Option<LastRun>>,
-    ) -> (Result<ProviderCheck, CheckError>, Option<Timestamp>, bool) {
-        let feeds: Vec<FileCheck> = self
-            .files
+    ) -> Checked {
+        let feeds: Vec<FileCheck> = files
             .iter()
             .zip(last)
             .map(|((file, _), last)| FileCheck {
@@ -131,16 +149,45 @@ impl Provider {
                 last,
             })
             .collect();
-        let select: Vec<String> = self.files.iter().map(|(f, _)| f.clone()).collect();
+        let select: Vec<String> = files
+            .iter()
+            .chain(&self.patterns)
+            .map(|(f, _)| f.clone())
+            .collect();
         let result = self
             .module
             .check(&ctx, &self.prepared.config, state, &feeds, &select)
             .await;
-        (
+        Checked {
             result,
-            ctx.take_cooldown(),
-            ctx.take_listing_incomplete().is_some(),
-        )
+            cooldown: ctx.take_cooldown(),
+            listing_incomplete: ctx.take_listing_incomplete().is_some(),
+        }
+    }
+
+    /// The files of `check`'s listing that a pattern selects and `files` doesn't have yet: the
+    /// caller then checks all files again, as core checks the feeds a listing adds.
+    fn added(&self, check: &ProviderCheck, files: &[(String, FeedFormat)]) -> Files {
+        let listed = check.listing.iter().flat_map(|l| &l.files);
+        listed
+            .filter(|f| !files.iter().any(|(known, _)| known == *f))
+            .filter_map(|f| Some((f.clone(), self.selects(f)?)))
+            .collect()
+    }
+
+    /// The patterns, as the database keeps them to see an edit.
+    fn patterns_text(&self) -> String {
+        let patterns: Vec<&str> = self.patterns.iter().map(|(p, _)| p.as_str()).collect();
+        patterns.join("\n")
+    }
+
+    /// The format of `file` when a pattern selects it.
+    fn selects(&self, file: &str) -> Option<FeedFormat> {
+        let first = self.patterns.iter().find(|(p, _)| glob::matches(p, file))?;
+        self.module
+            .check_file(&self.stored, file, false)
+            .is_ok()
+            .then_some(first.1)
     }
 
     /// The result for `file` in `check`.
@@ -158,38 +205,45 @@ fn ids(runner: &Runner) -> String {
     runner.modules.downloads.ids().collect::<Vec<_>>().join(", ")
 }
 
-/// The files to check and their formats: `files` as given, else the module's own file or its
-/// default files (those that name one file, not a pattern).
-fn files_of(m: &dyn DownloadModule, stored: &Value, files: &[FileSpec]) -> Result<Vec<(String, FeedFormat)>> {
+/// The files to check and the patterns that select more from the module's listing: `files` as
+/// given, else the module's own file or its default files.
+fn files_of(m: &dyn DownloadModule, stored: &Value, files: &[FileSpec]) -> Result<(Files, Files)> {
     // Without one, core detects it; any line format shows whether the file downloads.
     let default_format = |template: &Value| -> Result<FeedFormat> {
         template.get("format").map_or(Ok(FeedFormat::Adblock), |f| {
             serde_json::from_value(f.clone()).context("the module's default feed has an unknown format")
         })
     };
-    let chosen: Vec<(String, Option<FeedFormat>)> = if !files.is_empty() {
-        files.iter().map(|f| (f.file.clone(), f.format)).collect()
+    // Each name, whether it is a pattern, and its format.
+    let chosen: Vec<(String, bool, Option<FeedFormat>)> = if !files.is_empty() {
+        files
+            .iter()
+            .map(|f| match (&f.file, &f.pattern) {
+                (Some(file), None) => Ok((file.clone(), false, f.format)),
+                (None, Some(_)) if !m.can_list(stored) => {
+                    bail!("module {} doesn't list its files: name each as `file`", m.id())
+                }
+                (None, Some(pattern)) => Ok((pattern.clone(), true, f.format)),
+                _ => bail!("an entry of the config's `files` has either a `file` or a `match`"),
+            })
+            .collect::<Result<_>>()?
     } else if let Some(fixed) = m.fixed_file_for(stored) {
-        vec![(fixed.to_owned(), None)]
+        vec![(fixed.to_owned(), false, None)]
     } else {
-        let defaults: Vec<(String, Option<FeedFormat>)> = m
-            .default_files_for(stored)
+        m.default_files_for(stored)
             .into_iter()
-            .filter(|(pattern, _)| !pattern.contains(['*', '?', '[', '{']))
-            .map(|(file, template)| Ok((file, Some(default_format(&template)?))))
-            .collect::<Result<_>>()?;
-        if defaults.is_empty() {
-            if m.can_list(stored) {
-                // `check` lists the provider's files to choose from; `collect` refuses.
-                return Ok(Vec::new());
-            }
-            bail!("name the files to check in the config's `files`");
-        }
-        defaults
+            .map(|(file, template)| {
+                let pattern = m.can_list(stored) && glob::is_glob(&file);
+                Ok((file, pattern, Some(default_format(&template)?)))
+            })
+            .collect::<Result<_>>()?
     };
-    let mut out: Vec<(String, FeedFormat)> = Vec::new();
-    for (file, format) in chosen {
-        m.check_file(stored, &file, false)
+    if chosen.is_empty() && !m.can_list(stored) {
+        bail!("name the files to check in the config's `files`");
+    }
+    let (mut out, mut patterns) = (Files::new(), Files::new());
+    for (file, pattern, format) in chosen {
+        m.check_file(stored, &file, pattern)
             .map_err(|e| anyhow!("file {file:?}: {e}"))?;
         let format = match format {
             Some(f) => f,
@@ -202,12 +256,38 @@ fn files_of(m: &dyn DownloadModule, stored: &Value, files: &[FileSpec]) -> Resul
                 format.as_str()
             );
         }
-        if out.iter().any(|(f, _)| *f == file) {
+        let to = if pattern { &mut patterns } else { &mut out };
+        if to.iter().any(|(f, _)| *f == file) {
             bail!("file {file:?} is named twice");
         }
-        out.push((file, format));
+        to.push((file, format));
     }
-    Ok(out)
+    Ok((out, patterns))
+}
+
+/// Puts a changed `file` in `dir` under its own name, whole or not at all (blocking).
+fn save(dir: &Path, file: &str, staged: &Path) -> Result<()> {
+    use std::path::Component;
+    let name = Path::new(file);
+    // The provider chose the name.
+    if !name.components().all(|c| matches!(c, Component::Normal(_))) {
+        bail!("its name can't be a path under {}", dir.display());
+    }
+    let to = dir.join(name);
+    std::fs::create_dir_all(to.parent().unwrap_or(dir))?;
+    // A staged file's name is its own, so no two copies meet.
+    let mut part = std::ffi::OsString::from(".");
+    part.push(staged.file_name().unwrap_or_default());
+    let part = dir.join(part);
+    let saved = std::fs::copy(staged, &part)
+        .and_then(|_| std::fs::File::open(&part)?.sync_all())
+        .and_then(|()| std::fs::rename(&part, &to));
+    if let Err(e) = saved {
+        #[expect(clippy::let_underscore_must_use, reason = "best-effort filesystem cleanup")]
+        let _ = std::fs::remove_file(&part);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 /// The lines in the file at `path`.
@@ -242,25 +322,39 @@ pub async fn check(
     say(out, format_args!("route: {}", p.prepared.route))?;
     // No database, so no provider store: a module that needs one fails here (`collect` keeps
     // one).
-    let ctx = p.ctx(
-        &stage_dir,
-        &runner.clock,
-        runner.shutdown.child_token(),
-        None,
-        None,
-    );
-    let (result, cooldown, _) = p.check(ctx, None, vec![None; p.files.len()]).await;
-    if let Some(until) = cooldown {
-        say(out, format_args!("cooldown: until {until}"))?;
-    }
-    let mut check = match result {
-        Ok(c) => c,
-        Err(e) => {
-            say(out, format_args!("check: {}", outcome_of_error(&e)))?;
-            return Err(anyhow!("{}", error_text(&e)));
-        }
+    let ctx = || {
+        p.ctx(
+            &stage_dir,
+            &runner.clock,
+            runner.shutdown.child_token(),
+            None,
+            None,
+        )
     };
-    if p.files.is_empty() {
+    let mut files = p.files.clone();
+    let mut check = loop {
+        let none = vec![None; files.len()];
+        let checked = p.check(ctx(), &files, None, none).await;
+        if let Some(until) = checked.cooldown {
+            say(out, format_args!("cooldown: until {until}"))?;
+        }
+        let check = match checked.result {
+            Ok(c) => c,
+            Err(e) => {
+                say(out, format_args!("check: {}", outcome_of_error(&e)))?;
+                return Err(anyhow!("{}", error_text(&e)));
+            }
+        };
+        let added = p.added(&check, &files);
+        if added.is_empty() || checked.cooldown.is_some() {
+            for (file, _) in &added {
+                say(out, format_args!("file {file}: found, not checked"))?;
+            }
+            break check;
+        }
+        files.extend(added);
+    };
+    if files.is_empty() {
         let Some(listing) = &check.listing else {
             bail!("the module listed no files: name the files to check in the config's `files`");
         };
@@ -280,7 +374,7 @@ pub async fn check(
         return Ok(());
     }
     let mut failed = 0;
-    for (file, _) in &p.files {
+    for (file, _) in &files {
         match Provider::outcome(&mut check, file) {
             Ok(CheckOutcome::Changed {
                 version,
@@ -309,7 +403,7 @@ pub async fn check(
         }
     }
     if failed > 0 {
-        bail!("{failed} of {} files failed", p.files.len());
+        bail!("{failed} of {} files failed", files.len());
     }
     Ok(())
 }
@@ -324,24 +418,27 @@ fn outcome_of_error(e: &CheckError) -> String {
 }
 
 /// `collect`: a check now, then one each `every` (or driven by an SQS trigger when `sqs` is set
-/// in the config; without either, only the one), each file's lines recorded in `db`.
+/// in the config; without either, only the one), each file's lines recorded in `db`, and its
+/// current content kept in `files_dir`.
 pub async fn collect(
     runner: &Runner,
     module: &str,
     config: &Path,
     db_path: &Path,
+    files_dir: Option<PathBuf>,
     every: Option<Duration>,
     out: &mut (dyn Write + Send),
 ) -> Result<()> {
     let mut p = Provider::new(runner, module, config, true, every)?;
-    if p.files.is_empty() {
+    p.files_dir = files_dir;
+    if p.files.is_empty() && p.patterns.is_empty() {
         bail!(
             "name the files to collect in the config's `files` (`check` without them lists the provider's files)"
         );
     }
     // Refused before the database or the provider is touched: otherwise a file the runner can't
     // keep is bound to its format and downloaded first, and its binding blocks a corrected config.
-    for (file, format) in &p.files {
+    for (file, format) in p.files.iter().chain(&p.patterns) {
         if let Err(e) = db::rules_format(*format) {
             bail!("file {file:?}: {e}");
         }
@@ -355,6 +452,14 @@ pub async fn collect(
         let moved = db::bind_provider(&tx, p.module.id(), &location)?;
         for (file, format) in &p.files {
             db::ensure_file(&tx, file, *format)?;
+        }
+        // And each file a pattern selected before: one with another format is refused here too.
+        for file in db::file_names(&tx)? {
+            if !p.files.iter().any(|(f, _)| *f == file)
+                && let Some(format) = p.selects(&file)
+            {
+                db::ensure_file(&tx, &file, format)?;
+            }
         }
         tx.commit()?;
         moved
@@ -758,15 +863,44 @@ async fn run_once(
     } else {
         None
     };
-    let mut last = Vec::new();
-    for (file, _) in &p.files {
-        last.push(db::last_run(&conn, file)?);
+    // The files named, and those a pattern selected in an earlier check.
+    let mut files = p.files.clone();
+    for file in db::file_names(&conn)? {
+        if !files.iter().any(|(f, _)| *f == file)
+            && let Some(format) = p.selects(&file)
+        {
+            files.push((file, format));
+        }
     }
+    let mut last = Vec::new();
+    for (file, _) in &files {
+        // One without a copy in `files_dir` is downloaded again. So is one whose copy can't be looked at:
+        // making it anew then fails that file alone.
+        let kept = match &p.files_dir {
+            Some(dir) => tokio::fs::metadata(dir.join(file)).await.is_ok(),
+            None => true,
+        };
+        last.push(if kept { db::last_run(&conn, file)? } else { None });
+    }
+    // After an edit of the patterns the module lists again, as in core: with its state it may give no
+    // listing when the source hasn't changed.
+    let patterns = p.patterns_text();
+    let edited = pstate
+        .patterns
+        .as_deref()
+        .is_some_and(|before| before != patterns);
+    let state = pstate.state.as_ref().filter(|_| !edited);
     let mut ctx = p.ctx(staging, clock, cancel.clone(), pstate.last_ok_at, Some(store));
     if let Some(delivery) = sqs_delivery {
         ctx = ctx.with_sqs(delivery);
     }
-    let (mut result, cooldown, listing_incomplete) = p.check(ctx, pstate.state.as_ref(), last).await;
+    let Checked {
+        mut result,
+        cooldown,
+        listing_incomplete,
+    } = p.check(ctx, &files, state, last).await;
+    let added = result.as_ref().map_or_else(|_| vec![], |c| p.added(c, &files));
+    let again = !added.is_empty();
     let cancelled = cancel.is_cancelled();
     // If shutdown aborted the check before any file succeeded, skip recording a spurious
     // cancellation failure and keep `last_check_at` and any pending SQS nudge as they were.
@@ -793,13 +927,21 @@ async fn run_once(
     };
     let wait = cooldown.into_iter().chain(limits).max();
     let route = p.prepared.route.clone();
-    let files = p.files.clone();
+    let files_dir = p.files_dir.clone();
+    // No line of a file says what happened.
+    let no_files = (files.is_empty() && !again).then(|| match &result {
+        Ok(_) if listing_incomplete => "the provider's listing is incomplete".to_owned(),
+        Ok(_) => "no listed file matches".to_owned(),
+        Err(e) => outcome_of_error(e),
+    });
     let finished = clock.now();
     let seen_nudge_seq = pstate.nudge_seq;
     let (conn, lines_out) = tokio::task::spawn_blocking(move || -> Result<_> {
         let lines = record(
             &mut conn,
             &files,
+            &added,
+            files_dir.as_deref(),
             &mut result,
             started,
             finished,
@@ -809,13 +951,22 @@ async fn run_once(
             cancelled,
             wait,
             &route,
+            &patterns,
         )?;
         Ok((conn, lines))
     })
     .await??;
     say(out, format_args!("check at {started} via {}", p.prepared.route))?;
+    if let Some(why) = no_files {
+        say(out, format_args!("  {why}"))?;
+    }
     for l in lines_out {
         say(out, format_args!("  {l}"))?;
+    }
+    if again && wait.is_none() && !cancel.is_cancelled() {
+        // The files found are in the database now. All are checked again, so that the module's state
+        // covers all of them, with the SQS messages that are still pending.
+        return Box::pin(run_once(p, conn, staging, store, clock, cancel, true, out)).await;
     }
     Ok((conn, RunOutcome::Done { wait }))
 }
@@ -829,6 +980,8 @@ async fn run_once(
 fn record(
     conn: &mut rusqlite::Connection,
     files: &[(String, FeedFormat)],
+    added: &[(String, FeedFormat)],
+    files_dir: Option<&Path>,
     result: &mut Result<ProviderCheck, CheckError>,
     started: Timestamp,
     finished: Timestamp,
@@ -838,11 +991,16 @@ fn record(
     cancelled: bool,
     cooldown_until: Option<Timestamp>,
     route: &str,
+    patterns: &str,
 ) -> Result<Vec<String>> {
     let tx = db::write_tx(conn)?;
     let mut lines = Vec::new();
     let mut failed = false;
     let run = |file, outcome| base_run(file, route, started, finished, outcome);
+    for (file, format) in files.iter().chain(added) {
+        db::ensure_file(&tx, file, *format)?;
+    }
+    lines.extend(added.iter().map(|(file, _)| format!("{file}: found")));
     match result {
         Err(e) => {
             failed = true;
@@ -859,9 +1017,15 @@ fn record(
             }
         }
         Ok(check) => {
-            db::set_provider(&tx, &check.state, started)?;
+            db::set_provider(&tx, &check.state, patterns, started)?;
             for (file, format) in files {
-                match Provider::outcome(check, file) {
+                let outcome = Provider::outcome(check, file).and_then(|outcome| {
+                    if let (Some(dir), CheckOutcome::Changed { file: staged, .. }) = (files_dir, &outcome) {
+                        save(dir, file, staged.path()).context("cannot write it to the files directory")?;
+                    }
+                    Ok(outcome)
+                });
+                match outcome {
                     Ok(CheckOutcome::Changed {
                         updated_at,
                         version,
@@ -870,6 +1034,7 @@ fn record(
                         bytes,
                         ..
                     }) => {
+                        let same = db::last_run(&tx, file)?.is_some_and(|last| last.version == version);
                         let (n, new) = db::record_download(&tx, file, *format, staged.path(), started)?;
                         db::set_last_run(
                             &tx,
@@ -881,17 +1046,19 @@ fn record(
                             },
                         )?;
                         let version = redact_resolved(&version);
+                        // The version already held, downloaded again.
+                        let outcome = if same { "unchanged" } else { "changed" };
                         db::add_run(
                             &tx,
                             &db::Run {
                                 version: Some(&version),
                                 bytes,
                                 lines: Some(n),
-                                ..run(file, "changed")
+                                ..run(file, outcome)
                             },
                         )?;
                         lines.push(format!(
-                            "{file}: changed, {n} lines ({new} new), version {version}"
+                            "{file}: {outcome}, {n} lines ({new} new), version {version}"
                         ));
                         drop(staged);
                     }

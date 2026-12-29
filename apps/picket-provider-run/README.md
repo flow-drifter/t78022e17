@@ -61,8 +61,8 @@ CI (`packages.yml`) builds the default image and keeps it as a workflow artifact
 
 | Command | What it does |
 |---|---|
-| `check --module <id> --config cfg.json [--stage-dir <dir>]` | One download check. Prints the route, each file's outcome and version, and a changed file's staged path (left in `--stage-dir`, default the temporary directory), size and line count. Fails when a file's check failed. For a module that lists its files (`github`, `emerging_threats`, `misp`), a config without `files` prints the files the provider lists instead, to choose from. |
-| `collect --module <id> --config cfg.json --db x.sqlite [--every 1h]` | Runs download checks and the provider's maintenance tasks as they fall due, recording every line in SQLite and printing each run. With `--every` (`90s`, `30m`, `1h`, `1d`), runs now and then each `--every` (a server's cooldown or rate limit waits longer). With `sqs` in `cfg.json` (cannot be combined with `--every`), polls the queue with Core's SQS poller and runs checks on matching messages (subject to `min_interval`) and on `backstop` when idle. Without either, runs one check and any tasks due once it is done. A server's cooldown holds across restarts: with `--every` or `sqs` the first check waits for its end, without either the run sends no check. |
+| `check --module <id> --config cfg.json [--stage-dir <dir>]` | One download check. Prints the route, each file's outcome and version, and a changed file's staged path (left in `--stage-dir`, default the temporary directory), size and line count. Fails when a file's check failed. For a module that lists its files and has no default ones (`github`, `emerging_threats`, `misp`), a config without `files` prints the files the provider lists instead, to choose from. |
+| `collect --module <id> --config cfg.json --db x.sqlite [--files-dir <dir>] [--every 1h]` | Runs download checks and the provider's maintenance tasks as they fall due, recording every line in SQLite and printing each run. With `--every` (`90s`, `30m`, `1h`, `1d`), runs now and then each `--every` (a server's cooldown or rate limit waits longer). With `sqs` in `cfg.json` (cannot be combined with `--every`), polls the queue with Core's SQS poller and runs checks on matching messages (subject to `min_interval`) and on `backstop` when idle. Without either, runs one check and any tasks due once it is done. A server's cooldown holds across restarts: with `--every` or `sqs` the first check waits for its end, without either the run sends no check. With `--files-dir`, the current content of each file is kept there too, under its own name; a file missing from it is downloaded again. |
 | `import --db x.sqlite --file <name> --format <fmt> [--first-seen <date>] <path>` | Loads an existing list into the database. |
 | `export --db x.sqlite --file <name> [--since <date>] [--until <date>] [--seen-since <date>]` | Writes a file Picket's feed import takes, to standard output. |
 | `lookup --module <id> --config cfg.json [--timeout 10s] <name>...` | Looks each name up and prints its verdict, its detail and how long it took. Fails when a lookup failed. |
@@ -93,8 +93,10 @@ reads the outcome from its output or the `runs` table. `PICKET_PROVIDER_RUN_LOG`
 - `config`: the module's config, as a provider's `config` in core.
 - `provider`: the provider's id; it names staged files. Default: the module's id.
 - `files` (download modules): the files to check, each with the feed format it is read as
-  (`adblock`, `hosts`, `plain`, `suricata`; default the module's default). Default: the module's
-  one file (`http`'s `response`), or its default files.
+  (`adblock`, `hosts`, `plain`, `suricata`; default the module's default). For a module that lists
+  its files, `{"match": "*.txt"}` in place of `file` selects those that match, as a provider's
+  `files` in core; `collect` also takes one listed later. Default: the module's one file
+  (`http`'s `response`), or its default files.
 - `trust_store`: a trust store the provider's servers are checked against, by id, as a provider's
   `trust_store` in core. Default: Mozilla's roots.
 - `proxy`: a proxy as in core's configuration (`id`, `name`, `protocol`, a numeric `address`,

@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use clap::Parser;
 use picket_core::modules::Catalogues;
 use picket_provider_run::{Cli, Runner};
-use picket_provider_sdk::testkit::{Reply, TestServer};
+use picket_provider_sdk::testkit::{Reply, Seen, TestServer};
 use serde_json::{Value, json};
 
 /// The built-in modules and the reference modules, as `fixtures/provider-workspace/runner`
@@ -1293,4 +1293,321 @@ async fn a_misp_provider_lists_its_events_and_keeps_each_attributes_date() {
             pair("2026-12-19T09:30:00.000000Z", "203.0.113.253"),
         ]
     );
+}
+
+/// Lists the files `/index` names, one per line, when that changed, and downloads each one whole at
+/// every check. Its default files are a pattern.
+struct Folder;
+
+#[async_trait::async_trait]
+impl picket_download::DownloadModule for Folder {
+    fn id(&self) -> &'static str {
+        "folder"
+    }
+    fn config_schema(&self) -> schemars::Schema {
+        schemars::schema_for!(Value)
+    }
+    fn location(&self, _: &Value) -> String {
+        "https://folder.example/".to_owned()
+    }
+    fn lists_files(&self) -> bool {
+        true
+    }
+    fn default_files(&self) -> Vec<(String, Value)> {
+        vec![("**/*.txt".to_owned(), json!({"format": "plain"}))]
+    }
+    fn normalize_config(&self, cfg: &Value) -> Result<picket_download::Normalized, String> {
+        Ok(picket_download::Normalized {
+            config: cfg.clone(),
+            notice: None,
+        })
+    }
+    async fn check(
+        &self,
+        ctx: &picket_download::Ctx,
+        _: &Value,
+        state: Option<&Value>,
+        feeds: &[picket_download::FileCheck],
+        _: &[String],
+    ) -> Result<picket_download::ProviderCheck, picket_download::CheckError> {
+        use picket_download::{CheckError, CheckOutcome, Listing, ProviderCheck, Req};
+        let get = |path: &str| Req::get(format!("https://folder.example/{path}").parse().unwrap());
+        let index = ctx.send(get("index")).await?;
+        if !index.status.is_success() {
+            return Err(picket_download::http::bad_status(&index));
+        }
+        let index = index.bytes_limited(1024).await?;
+        let index = String::from_utf8(index.to_vec()).unwrap();
+        let mut files = Vec::new();
+        for f in feeds {
+            let result = if index.lines().any(|l| l == f.file) {
+                let file = ctx.stage(ctx.send(get(&f.file)).await?).await?;
+                Ok(CheckOutcome::downloaded(file, None, ctx.now, Value::Null))
+            } else {
+                Err(CheckError::Missing)
+            };
+            files.push((f.file.clone(), result));
+        }
+        Ok(ProviderCheck {
+            state: json!(index),
+            files,
+            listing: (state != Some(&json!(index))).then(|| Listing {
+                files: index.lines().map(str::to_owned).collect(),
+                whole: true,
+            }),
+        })
+    }
+}
+
+/// A server of the files in `files`, by path, and a runner with the [`Folder`] module on it.
+async fn folder(files: Arc<Mutex<BTreeMap<&'static str, &'static str>>>) -> (TestServer, Runner) {
+    folder_on(move |seen| {
+        let files = files.lock().unwrap();
+        match seen.path.trim_start_matches('/') {
+            "index" => Reply::ok(files.keys().map(|f| format!("{f}\n")).collect::<String>()),
+            path => files
+                .get(path)
+                .map_or_else(|| Reply::status(404), |body| Reply::ok(*body)),
+        }
+    })
+    .await
+}
+
+async fn folder_on(answer: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> (TestServer, Runner) {
+    let srv = TestServer::start(&["folder.example"], answer).await;
+    let mut modules = modules();
+    Arc::make_mut(&mut modules.downloads)
+        .register(Arc::new(Folder))
+        .unwrap();
+    let r = Runner::new(modules).with_http_options(picket_download::testkit::http_options(&srv));
+    (srv, r)
+}
+
+/// The files of a listing that a pattern selects are collected, one listed later too, and
+/// `--files-dir` holds what each has now.
+#[tokio::test]
+async fn collect_follows_patterns_and_keeps_the_files() {
+    let files = Arc::new(Mutex::new(BTreeMap::from([
+        ("a.txt", "one.example\n"),
+        ("ips/b.txt", "192.0.2.1\n"),
+        ("notes.md", "not a list\n"),
+    ])));
+    let (_srv, r) = folder(files.clone()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, kept) = (dir.path().join("x.sqlite"), dir.path().join("lists"));
+    // The module's default files, which are a pattern.
+    let cfg = write_json(dir.path(), "cfg.json", &json!({"config": {}}));
+    let args = [
+        "collect",
+        "--module",
+        "folder",
+        "--config",
+        s(&cfg),
+        "--db",
+        s(&db),
+        "--files-dir",
+        s(&kept),
+    ];
+    let read = |file: &str| std::fs::read_to_string(kept.join(file)).unwrap();
+
+    let out = run(&r, &args).await.unwrap();
+    assert!(out.contains("a.txt: changed, 1 lines (1 new)"), "{out}");
+    assert!(out.contains("ips/b.txt: changed, 1 lines (1 new)"), "{out}");
+    assert!(!out.contains("notes.md"), "{out}");
+    assert_eq!(read("a.txt"), "one.example\n");
+    assert_eq!(read("ips/b.txt"), "192.0.2.1\n");
+
+    // One changes, one doesn't, and one is new. A name that leads out of the directory fails alone.
+    {
+        let mut files = files.lock().unwrap();
+        files.insert("a.txt", "two.example\n");
+        files.insert("c.txt", "three.example\n");
+        files.insert("../d.txt", "four.example\n");
+    }
+    let out = run(&r, &args).await.unwrap();
+    assert!(out.contains("a.txt: changed, 1 lines (1 new)"), "{out}");
+    assert!(out.contains("ips/b.txt: unchanged, 1 lines (0 new)"), "{out}");
+    assert!(out.contains("c.txt: changed, 1 lines (1 new)"), "{out}");
+    assert!(
+        out.contains("../d.txt: failed: cannot write it to the files directory"),
+        "{out}"
+    );
+    assert_eq!(read("a.txt"), "two.example\n");
+    assert_eq!(read("c.txt"), "three.example\n");
+    assert!(!dir.path().join("d.txt").exists());
+    let mut names: Vec<_> = std::fs::read_dir(&kept)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["a.txt", "c.txt", "ips"], "no partial copy is left");
+
+    // One that was deleted there comes back, unchanged as it is.
+    std::fs::remove_file(kept.join("c.txt")).unwrap();
+    let out = run(&r, &args).await.unwrap();
+    assert!(out.contains("c.txt: unchanged"), "{out}");
+    assert_eq!(read("c.txt"), "three.example\n");
+
+    // The source makes a directory of a file's name: the copy can't be made, and only that file fails.
+    {
+        let mut files = files.lock().unwrap();
+        files.remove("c.txt");
+        files.insert("c.txt/d.txt", "four.example\n");
+    }
+    for _ in 0..2 {
+        let out = run(&r, &args).await.unwrap();
+        let failed = "c.txt/d.txt: failed: cannot write it to the files directory";
+        assert!(out.contains(failed) && out.contains("a.txt: unchanged"), "{out}");
+    }
+}
+
+/// `check` takes a pattern too, and refuses an entry that is neither a file nor a pattern, and a
+/// pattern for a module that can't list.
+#[tokio::test]
+async fn check_takes_a_pattern() {
+    let files = BTreeMap::from([("a.txt", "one.example\n"), ("b.list", "two.example\n")]);
+    let (_srv, r) = folder(Arc::new(Mutex::new(files))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let check = async |module: &str, files: Value| {
+        let cfg = json!({"config": {"url": "https://lists.example/domains.txt"}, "files": files});
+        let cfg = write_json(dir.path(), "cfg.json", &cfg);
+        let args = ["check", "--module", module, "--config", s(&cfg)];
+        run(&r, &[&args[..], &["--stage-dir", s(dir.path())]].concat()).await
+    };
+    let out = check("folder", json!([{"match": "*.list", "format": "plain"}])).await;
+    let out = out.unwrap();
+    assert!(out.contains("file b.list: changed"), "{out}");
+    assert!(!out.contains("a.txt"), "{out}");
+    let e = check("folder", json!([{"format": "plain"}])).await.unwrap_err();
+    assert!(e.contains("either a `file` or a `match`"), "{e}");
+    let e = check("alphamountain_threat_1000", json!([{"match": "*"}]))
+        .await
+        .unwrap_err();
+    assert!(e.contains("doesn't list its files"), "{e}");
+}
+
+/// Runs `collect` on the [`Folder`] module, with its database in `dir`.
+async fn collect_folder(r: &Runner, dir: &std::path::Path, files: Value) -> Result<String, String> {
+    let cfg = write_json(dir, "cfg.json", &json!({"config": {}, "files": files}));
+    let db = dir.join("x.sqlite");
+    let args = [
+        "collect",
+        "--module",
+        "folder",
+        "--config",
+        s(&cfg),
+        "--db",
+        s(&db),
+    ];
+    run(r, &args).await
+}
+
+/// An edit of the patterns applies though the source's listing hasn't changed since, and one that reads
+/// a file the database has in another format is refused before any request.
+#[tokio::test]
+async fn collect_follows_an_edit_of_the_patterns() {
+    let files = BTreeMap::from([("a.txt", "one.example\n"), ("b.list", "two.example\n")]);
+    let (srv, r) = folder(Arc::new(Mutex::new(files))).await;
+    let dir = tempfile::tempdir().unwrap();
+    let entry = |glob: &str, format: &str| json!([{"match": glob, "format": format}]);
+    let out = collect_folder(&r, dir.path(), entry("*.txt", "plain"))
+        .await
+        .unwrap();
+    assert!(out.contains("a.txt: changed") && !out.contains("b.list"), "{out}");
+    let out = collect_folder(&r, dir.path(), entry("*", "plain")).await.unwrap();
+    assert!(
+        out.contains("a.txt: unchanged") && out.contains("b.list: changed"),
+        "{out}"
+    );
+    let asked = srv.seen().len();
+    let e = collect_folder(&r, dir.path(), entry("*", "hosts"))
+        .await
+        .unwrap_err();
+    assert!(e.contains("is kept as plain in the database"), "{e}");
+    assert_eq!(srv.seen().len(), asked);
+}
+
+/// A file listed while the first files download is collected in the same run: the module's state then
+/// says that it is listed, so a later check wouldn't name it again.
+#[tokio::test]
+async fn collect_takes_files_listed_during_a_run() {
+    let lists = std::sync::atomic::AtomicUsize::new(0);
+    let (_srv, r) = folder_on(move |seen| {
+        if seen.path != "/index" {
+            return Reply::ok("one.example\n");
+        }
+        let n = lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Reply::ok(["a.txt\n", "a.txt\nb.txt\n", "a.txt\nb.txt\nc.txt\n"][n.min(2)])
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = collect_folder(&r, dir.path(), json!([{"match": "*", "format": "plain"}]))
+        .await
+        .unwrap();
+    for file in ["a.txt", "b.txt", "c.txt"] {
+        assert!(out.contains(&format!("{file}: changed")), "{out}");
+    }
+}
+
+/// The members of an archive that a pattern selects are extracted to the files directory. Their names are
+/// known only from the archive, so it is downloaded again for the new ones, and then not until it changes
+/// or a pattern is edited.
+#[tokio::test]
+async fn collect_takes_members_of_an_archive() {
+    let srv = TestServer::start(&["lists.example"], |seen| {
+        if seen.header("if-none-match") == Some("\"v1\"") {
+            return Reply::status(304);
+        }
+        let members: [(&[u8], u8, &[u8]); 2] =
+            [(b"a.txt", 0, b"one.example\n"), (b"b.list", 0, b"two.example\n")];
+        Reply::ok(picket_provider_sdk::testkit::tar(&members)).header("etag", "\"v1\"")
+    })
+    .await;
+    let r = Runner::new(modules()).with_http_options(picket_download::testkit::http_options(&srv));
+    let dir = tempfile::tempdir().unwrap();
+    let (db, kept) = (dir.path().join("x.sqlite"), dir.path().join("lists"));
+    let collect = async |globs: &[&str]| {
+        let files: Vec<_> = globs
+            .iter()
+            .map(|g| json!({"match": g, "format": "plain"}))
+            .collect();
+        let config = json!({"url": "https://lists.example/all.tar", "archive": "tar"});
+        let cfg = write_json(dir.path(), "cfg.json", &json!({"config": config, "files": files}));
+        let args = ["collect", "--module", "http", "--config", s(&cfg), "--db", s(&db)];
+        let asked = srv.seen().len();
+        let out = run(&r, &[&args[..], &["--files-dir", s(&kept)]].concat())
+            .await
+            .unwrap();
+        let conditional = |seen: &&Seen| seen.header("if-none-match").is_some();
+        let seen = &srv.seen()[asked..];
+        let not_modified = seen.iter().filter(conditional).count();
+        (out, seen.len() - not_modified, not_modified)
+    };
+    let (out, downloads, _) = collect(&["*.txt"]).await;
+    assert!(out.contains("a.txt: changed") && !out.contains("b.list"), "{out}");
+    assert_eq!(downloads, 2, "one for the names, one for the member");
+    let (out, downloads, not_modified) = collect(&["*.txt"]).await;
+    assert!(out.contains("a.txt: unchanged"), "{out}");
+    assert_eq!((downloads, not_modified), (0, 1));
+
+    // The archive is the one of before, but another of its members is wanted.
+    let (out, downloads, _) = collect(&["*.txt", "*.list"]).await;
+    assert!(out.contains("b.list: changed"), "{out}");
+    assert_eq!(downloads, 2);
+    assert_eq!(
+        std::fs::read_to_string(kept.join("b.list")).unwrap(),
+        "two.example\n"
+    );
+    assert_eq!(collect(&["*.txt", "*.list"]).await.1, 0);
+}
+
+/// A failed first listing is said, though there is no file yet to say it of.
+#[tokio::test]
+async fn collect_says_that_the_listing_failed() {
+    let (_srv, r) = folder_on(|_| Reply::status(500)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let out = collect_folder(&r, dir.path(), json!([{"match": "*", "format": "plain"}]))
+        .await
+        .unwrap();
+    assert!(out.contains("failed: the server answered HTTP 500"), "{out}");
 }
