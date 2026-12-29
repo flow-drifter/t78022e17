@@ -6136,6 +6136,12 @@ async fn backward_clock_step_recovers_latest_read_and_pruning_by_arrival_sequenc
         status["ready"], true,
         "controller must recover after backward clock step: {status}"
     );
+    let sql = "SELECT count(*) FROM unifi_reads WHERE read_id LIKE 'r-%'";
+    let kept = c
+        .state
+        .db
+        .read(move |db| Ok::<i64, anyhow::Error>(db.query_row(sql, [], |r| r.get(0))?));
+    assert_eq!(kept.await.unwrap(), 20, "the oldest three are gone");
     c.stop.cancel();
 }
 

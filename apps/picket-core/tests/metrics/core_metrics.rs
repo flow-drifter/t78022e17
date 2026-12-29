@@ -481,3 +481,61 @@ async fn lane_queue_depth_gauges_count_active_jobs_consistently_across_both_lane
     })
     .await;
 }
+
+/// An upstream's health counts what is stored of the last 24 hours and what isn't stored yet: Core's own
+/// queries, and a gateway's, whose heartbeats give totals since its start.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upstreams_health_adds_up_what_is_stored() {
+    use common::edge::{FakeEdge, eventually, heartbeat, hello, send};
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(Some(json!({"web": {"tls": "off"}})), &time).await;
+    c.state.clock.pin(true);
+    let up = json!({"id": "up", "name": "up", "protocol": "udp", "ip": "127.0.0.1", "port": 53, "operator": "local"});
+    common::bundles::put_entity(&c, "upstreams", "up", up).await;
+    let health = async |sender: &str| {
+        let (st, v) = get(&c, &format!("/upstreams/up/health?sender={sender}")).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        let p = &v["paths"][0];
+        (
+            p["state"].clone(),
+            p["queries_24h"].clone(),
+            p["errors_24h"].clone(),
+        )
+    };
+    let ms = std::time::Duration::from_millis;
+    let base = picket_core::metrics::resources::CpuBase::default();
+    for failed in [2, 1] {
+        for i in 0..5 {
+            c.state.metrics.upstreams.record("up", None, i >= failed, ms(20));
+        }
+        picket_core::metrics::resources::write(&c.state, &base).await;
+        time.advance(std::time::Duration::from_secs(60));
+    }
+    c.state.metrics.upstreams.record("up", None, true, ms(20));
+    assert_eq!(health("core").await, (json!("errors"), json!(11), json!(3)));
+
+    c.state
+        .edges
+        .hub
+        .set_heartbeat_interval(std::time::Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    // Its second start begins at zero again.
+    for (n, (boot, queries, errors)) in [("b1", 5, 1), ("b1", 8, 1), ("b2", 2, 1)].into_iter().enumerate() {
+        time.advance(std::time::Duration::from_secs(60));
+        let (mut ws, _) = a.session(hello(boot)).await;
+        let mut hb = heartbeat(boot, c.state.clock.now(), 1000 * (n as u64 + 1), queries);
+        hb["metrics"]["upstream"] = json!({"up": {"queries": queries, "errors": errors}});
+        send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+        let stored = || async {
+            let sql = "SELECT count(*) FROM samples WHERE edge_id <> ''";
+            let rows = c
+                .state
+                .metrics_db
+                .read(move |db| Ok::<_, anyhow::Error>(db.query_row(sql, [], |r| r.get::<_, i64>(0))?));
+            rows.await.unwrap() == n as i64 + 1
+        };
+        assert!(eventually(stored).await);
+    }
+    let (_, queries, errors) = health(&a.id).await;
+    assert_eq!((queries, errors), (json!(10), json!(2)));
+}

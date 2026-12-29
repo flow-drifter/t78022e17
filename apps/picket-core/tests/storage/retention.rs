@@ -1323,6 +1323,35 @@ async fn a_version_an_edge_reports_is_kept() {
     assert_eq!(kept().await, [false, true, false, true]);
 }
 
+/// The changes asked of a UniFi controller go with the short-term data.
+#[tokio::test(flavor = "multi_thread")]
+async fn asked_unifi_changes_go_after_the_window() {
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(Some(serde_json::json!({"web": {"tls": "off"}})), &time).await;
+    c.state.clock.pin(true);
+    let at = c.state.clock.now_ts();
+    let ask = move |db: &mut rusqlite::Connection| {
+        let sql = "INSERT INTO unifi_writes(write_id, generation, site_id, edge_id, op_kind, target, op_json,
+                       requested_at, state) VALUES ('w1', 'g', 'default', 'e', 'rename_client', 't', '{}', ?1, 'done')";
+        Ok::<_, anyhow::Error>(db.execute(sql, [at])?)
+    };
+    c.state.db.write(ask).await.unwrap();
+    let hour = Duration::from_secs(3600);
+    let mut left = vec![];
+    for step in [
+        c.state.settings().retention.short_term.as_duration() - hour,
+        hour * 2,
+    ] {
+        time.advance(step);
+        run_retention(&c).await;
+        let count = |db: &rusqlite::Connection| {
+            Ok::<i64, anyhow::Error>(db.query_row("SELECT count(*) FROM unifi_writes", [], |r| r.get(0))?)
+        };
+        left.push(c.state.db.read(count).await.unwrap());
+    }
+    assert_eq!(left, [1, 0]);
+}
+
 /// #279: log retention follows core's clock. A partition stays until core's clock passes the end
 /// of its hour plus `query_logs`, then goes with its progress, as does the progress of an hour
 /// with no partition; the next hour stays. Ingest's window is on the same clock: a record of the

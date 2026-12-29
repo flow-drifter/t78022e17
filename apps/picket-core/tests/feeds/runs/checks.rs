@@ -69,6 +69,36 @@ async fn cron_feeds_honour_expires_from_the_new_file() {
     assert!(c.state.feeds.next_due("cr").unwrap() > Timestamp::now() + jiff::SignedDuration::from_hours(23));
 }
 
+/// Each change of a feed freezes how many changes it had before and in what time, by which a later silence is
+/// judged: a feed that changed daily is missed sooner than one that did once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_freezes_how_often_the_feed_changed() {
+    let (srv, body) = list_server().await;
+    let time = picket_core::clock::ManualTime::starting_at("2026-11-21T10:00:00Z".parse().unwrap());
+    let signed_in = json!({"web": {"tls": "off", "session_idle": "12h", "session_lifetime": "7d"}});
+    let c = core_with_time(Some(&srv), Some(signed_in), Some(time.clone())).await;
+    *body.lock().unwrap() = names("a", 50);
+    create_feed(&c, feed_def("f", "exact")).await;
+    first_run(&c, "f").await;
+    let mut seen = vec![];
+    for n in 51..54 {
+        time.advance(std::time::Duration::from_secs(11 * 3600));
+        *body.lock().unwrap() = names("a", n);
+        check_now(&c, "f").await;
+        let frozen = async |what: &str| {
+            let sql = format!(
+                "SELECT CAST(100 * json_extract(stale_ref_json, '$.{what}') AS INTEGER) FROM feed_state WHERE feed_id = ?1"
+            );
+            q_i64(&c, &sql, "f").await
+        };
+        seen.push((frozen("count").await, frozen("n").await));
+    }
+    assert!(seen.windows(2).all(|w| w[1].0 == w[0].0 + 100), "{seen:?}");
+    // Per day of the more than one it was watched, not of the 60 days or of one.
+    let (count, per_day) = seen[2];
+    assert!(per_day < count && per_day > count / 2, "{seen:?}");
+}
+
 /// The `! Expires:` of a file that isn't applied holds no check back; once it is accepted, it does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_is_not_applied_sets_no_expires_floor() {

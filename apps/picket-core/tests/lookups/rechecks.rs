@@ -290,6 +290,44 @@ async fn a_name_allowed_for_some_clients_isnt_rechecked() {
     assert_eq!(called, ["other.example"]);
 }
 
+/// A name that came under one of the profile's forward zones since it was answered isn't re-checked: it is an
+/// internal name now, and no provider gets to see it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_in_a_forward_zone_since_isnt_rechecked() {
+    let (module, log) = recording();
+    let s = Setup::new(
+        http_json(json!({"recheck": {"enabled": true, "after": ["1h"], "jitter": "0s"}})),
+        json!({"id": "kids", "name": "Kids", "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]}),
+        module,
+    )
+    .await;
+    let names = ["home.example", "nas.home.example", "athome.example"];
+    s.post(names.iter().map(|n| s.query(n)).collect()).await;
+    assert_eq!(q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await, 3);
+    let up = json!({"id": "up", "name": "up", "protocol": "udp", "ip": "127.0.0.1", "port": 53, "operator": "local"});
+    common::bundles::put_entity(&s.c, "upstreams", "up", up).await;
+    let group = json!({"id": "inside", "name": "inside", "upstreams": ["up"]});
+    common::bundles::put_entity(&s.c, "upstream-groups", "inside", group).await;
+    let zone = json!({"id": "home", "zone": "home.example", "group": "inside"});
+    common::bundles::put_entity(&s.c, "forward-zones", "home", zone).await;
+    let kids = json!({"id": "kids", "name": "Kids", "forward_zones": ["home"],
+        "lookup_providers": [{"provider": "q9", "timing": "before_answer"}]});
+    common::bundles::put_entity(&s.c, "profiles", "kids", kids).await;
+    wait_for("the runtime to see the forward zone", 10, || async {
+        s.c.state.lookups.model().profiles["kids"].edge.forward_zones == ["home"]
+    })
+    .await;
+    s.c.state
+        .lookups
+        .simulate_clock_offset(jiff::SignedDuration::from_hours(1));
+    wait_for("the re-checks", 20, || async {
+        q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+    })
+    .await;
+    let called: Vec<String> = log.lock().unwrap().iter().map(|(_, n)| n.clone()).collect();
+    assert_eq!(called, ["athome.example"]);
+}
+
 /// Taking a query type out of the provider's scope drops its queued lookups, as a row doesn't say which types
 /// asked. Another edit leaves them, and a type that stays queues new ones.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

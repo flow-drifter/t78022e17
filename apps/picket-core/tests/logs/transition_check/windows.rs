@@ -460,6 +460,77 @@ async fn clean_window_including_verdict_set_heads_raises_nothing() {
     assert_eq!(fa[0].2["attempt_id"], "3333333333333332");
 }
 
+/// A name under one of the profile's forward zones goes to that zone's servers whatever the lists hold: its
+/// answer is no false allow.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_under_a_forward_zone_raises_nothing() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    s.c.state.clock.pin(true);
+    let up = json!({"id": "up", "name": "up", "protocol": "udp", "ip": "127.0.0.1", "port": 53, "operator": "local"});
+    put_entity(&s.c, "upstreams", "up", up).await;
+    let group = json!({"id": "inside", "name": "inside", "upstreams": ["up"]});
+    put_entity(&s.c, "upstream-groups", "inside", group).await;
+    let zone = json!({"id": "home", "zone": "home.example", "group": "inside"});
+    put_entity(&s.c, "forward-zones", "home", zone).await;
+    let profile = json!({"id": "p-z", "name": "p-z", "block": ["b1"], "forward_zones": ["home"]});
+    put_entity(&s.c, "profiles", "p-z", profile).await;
+    save(&s.c, "f-sec", "||home.example^\n||athome.example^\n").await;
+    build(&s.c, "b1").await.expect("b1 O");
+    let (obj_o, _) = publish_now(&s).await;
+    save(
+        &s.c,
+        "f-sec",
+        "||home.example^\n||athome.example^\n||extra.example^\n",
+    )
+    .await;
+    build(&s.c, "b1").await.expect("b1 T");
+    let (obj_t, _) = publish_next(&s, &obj_o).await;
+
+    let t0 = s.c.state.clock.now() - jiff::SignedDuration::from_secs(30);
+    let mut seen = vec![];
+    for (seq, aid, name) in [
+        (10, "4444444444444441", "home.example"),
+        (20, "4444444444444442", "nas.home.example"),
+        (30, "4444444444444443", "athome.example"),
+    ] {
+        let about = |end: Option<u64>| json!({"attempt_id": aid, "previous_object": obj_o, "target_object": obj_t, "seq_start": seq, "seq_end": end});
+        let answered = q_with(
+            &s,
+            "boot-1",
+            seq + 1,
+            t0,
+            "p-z",
+            name,
+            "allow",
+            Value::Null,
+            Some(aid),
+        );
+        s.post(vec![
+            ev("boot-1", seq, t0, "activation_started", about(None)),
+            answered,
+            ev(
+                "boot-1",
+                seq + 2,
+                t0,
+                "activation_completed",
+                about(Some(seq + 2)),
+            ),
+        ])
+        .await;
+        s.drain().await;
+        let w = window_row(&s, aid).await;
+        assert_eq!(
+            (&w["status"], &w["checked_count"]),
+            (&json!("checked"), &json!(1)),
+            "{w}"
+        );
+        seen.push((w["indeterminate_count"].clone(), w["false_allows"].clone()));
+    }
+    let forwarded = (json!(1), json!(0));
+    assert_eq!(seen, [forwarded.clone(), forwarded, (json!(0), json!(1))]);
+}
+
 /// 4. Window containing only indeterminate records (covering all 6 categories) raises no alerts
 /// and counts every record under `indeterminate_count`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
