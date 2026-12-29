@@ -124,7 +124,7 @@ export function ListRow({
       <td>
         <a className="row-link" {...link}>
           {Icon ? <Icon size={16} /> : (icon as ReactElement)}
-          {typeof name === "string" ? <span>{name}</span> : name}
+          {typeof name === "string" ? <span title={name}>{name}</span> : name}
         </a>
       </td>
       {children}

@@ -167,7 +167,7 @@ export function LiveSecretsPage({
             select={selectRow}
             icon={s.writable ? KeyRound : Lock}
             name={
-              <span>
+              <span title={escapeControl(s.display_name ? `${label} · ${s.name}` : label)}>
                 {escapeControl(label)}
                 {s.display_name && <small className="muted"> · {escapeControl(s.name)}</small>}
               </span>

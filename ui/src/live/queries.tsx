@@ -1647,7 +1647,7 @@ function QueriesResultsTable({
                 icon={Globe}
                 name={
                   <>
-                    <span>{displayText(r.qname, flagged)}</span>
+                    <span title={displayText(r.qname, flagged)}>{displayText(r.qname, flagged)}</span>
                     <small>{escapeControl(r.qtype)}</small>
                     {lookupTag && <small>· {lookupTag}</small>}
                   </>

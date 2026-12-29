@@ -176,6 +176,7 @@ function NetworksTableRow({
     ? null
     : assignmentStatusBadge(row.primary, row.additional, row.edgeUnifi);
   const firewallText = displayedFirewallText(row.policyRow, policyState);
+  const label = escapeControl(row.name) + (row.network?.vlan != null ? ` · VLAN ${row.network.vlan}` : "");
 
   return (
     <ListRow
@@ -185,9 +186,8 @@ function NetworksTableRow({
       select={selectRow}
       icon={Network}
       name={
-        <span>
-          {escapeControl(row.name)}
-          {row.network?.vlan != null ? ` · VLAN ${row.network.vlan}` : ""}
+        <span title={label}>
+          {label}
           {row.renamed && (
             <>
               {" "}
