@@ -270,8 +270,16 @@ pub async fn check_now(c: &Core, feed: &str) {
             && !c.state.feeds.is_busy(feed)
     })
     .await;
-    let before = checks(c, feed).await;
-    let body = check_provider(c, &provider).await;
+    let (mut before, mut body) = (0, Value::Null);
+    // A check that an edit asked for can start and end just before this one, which then has to wait for
+    // `min_interval`: ask again. Not without end: a paused provider stays "scheduled".
+    for _ in 0..5 {
+        before = checks(c, feed).await;
+        body = check_provider(c, &provider).await;
+        if body["result"] != "scheduled" {
+            break;
+        }
+    }
     assert!(
         ["started", "queued"].contains(&body["result"].as_str().unwrap()),
         "{body}"
