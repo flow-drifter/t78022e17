@@ -1015,47 +1015,36 @@ roll out over a few seconds, and a query log. It answers the reads the built jou
 the changes they save, and refuses everything else, so it never pretends. It is how the
 screenshots in `rework/ui-screens/` are taken. An area adds what its pages read and save as its
 own module beside `demo/api.ts`, called first from `handle` (`demo/protect.ts`: profile writes
-with core's refusals, the change journal, and trial results counted from the demo's own query
-log, so the log and a trial's page agree). The Protect area's screens are taken by
+with core's refusals, and the trials those saves start and end). The Protect area's screens are taken by
 `rework/ui-shots-protect.cjs` into `rework/ui-screens/protect/`; like the shared script it
 reports a page that scrolls sideways, a touch target that is too small, and any console error.
 The Lists area's module is `demo/lists.ts`: three feed providers (one that lists files, two with a
-single file, one of them checked on SQS messages) with status, checks and a file listing, new feeds that wait for a review, files
-that got no feed, a held update with its history, safety findings, and the writes a review makes
-answered as core answers them (a provider save that would delete feeds is refused until
-`delete_unselected=true`; a new feed's alert resolves once the feed is in a bundle, off or
-gone). Its screens are taken by `rework/ui-shots-lists.cjs` into `rework/ui-screens/lists/`.
+single file, one of them checked on SQS messages) with checks and a file listing, new feeds that wait for a review,
+a held update with its history, and the changes to a feed answered as core answers them (a new
+feed's alert resolves once the feed is in a bundle, off or gone). Its screens are taken by `rework/ui-shots-lists.cjs` into `rework/ui-screens/lists/`.
 
 The System area's module is `demo/system.ts`: settings kept per stored key as core keeps them
 (a save is applied, `null` resets, a port out of range is refused with the issue at its key),
-secrets that can be stored and deleted (52 of them, so the secret picker shows the many-secrets
-case, one without a value; a delete is refused while the GitHub provider names the secret), the export download and a restore that replaces the settings and the secrets' names and
-says in its warning that the demo restores no more than that, the password change (the current
-password "wrong" is refused), the job queues, and plausible series for core's own resources so
+storing a secret, which starts the controllers that use it over, the job queues, and plausible series for core's own resources so
 the evidence limit has a value beside it. Its screens are taken by `rework/ui-shots-system.cjs`
 into `rework/ui-screens/system/`. The browser extension builds come from `demo/extension.ts`:
 an empty placeholder archive per browser, replaced by the real archives once `npm run package`
-has run in `browser-extension/` (read on each request, so no restart), listed and downloaded as
-core lists and serves its builds.
+has run in `browser-extension/`. The build embeds them.
 
 The Investigate area's module is `demo/investigate.ts`, the first one called. It keeps alerts
-with their history and evidence copies (one history row per raise; resolve, reopen and delete, one or
-many; an alert whose condition still holds is raised again a few seconds after a resolve),
+with their history and evidence copies (one history row per raise; resolve, reopen and delete; an alert whose condition still holds is raised again a few seconds after a resolve),
 temporary allows with a revoke the edge confirms a few seconds later (the offline edge keeps it
-"Revoke requested"), the DNSSEC audit's results and queue, and Explain for the seeded lists, with
+"Revoke requested"), the DNSSEC audit's results, and Explain for the seeded lists, with
 one name for each case Check a name words: a block, an allow over a block, an exception, a replaced
 answer, a lookup scope, no rule. A rule added from a record goes into the manual list and builds
 the bundles that hold it. The demo sends no events, so a confirmed revoke or an alert raised again
 shows on the page's next read. Its screens are taken by `rework/ui-shots-investigate.cjs` into
 `rework/ui-screens/investigate/`; the steps walk journeys 1 and 7.
 
-Three smaller modules answer what no area owned. `demo/attention.ts` works out `GET /attention` from
-the demo's alerts, edges and secrets as core does, so its counts are the Alerts page's.
+Two smaller modules answer what no area owned.
 `demo/diagnostics.ts` gives core's and each connected edge's diagnostic lines, some repeating up to
 now so a narrow time window has lines; an export is refused. `demo/connections.ts` holds the
-forward zones, proxies and SQS queues, which are read only. A configuration save answers with its
-`effects`, and the edges' statuses with the revision they run, so the rollout panel follows it to
-the online edges.
+SQS queues, which are read only. A configuration save answers with its `effects`.
 `test:layout` opens every page against the demo and fails when a read is refused.
 
 **Dependencies.** None added. The demo server uses Node built-ins and Vite's plugin hooks;

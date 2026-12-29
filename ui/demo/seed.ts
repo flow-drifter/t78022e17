@@ -6,7 +6,6 @@ import { required } from "./required";
 // moment the demo starts, so ranges and "last seen" read naturally.
 import type { Alert, BundleDef, BundleFeed, EdgeView, FeedDef, LogRecord, ProfileDef, SeenDevice } from "../src/api/types";
 import { feedDefaults } from "../src/test/feed-core";
-import { placeholderBuilds, type DemoBuild } from "./extension";
 import { lookupsOf, STEPS_US } from "./trace";
 import { homePolicies, mac, ordinaryAccess, seedUniFi } from "./unifi";
 import { initInvestigate, recordId } from "./investigate";
@@ -83,9 +82,6 @@ export interface DemoBundle {
    * names every edge a new configuration once it is published (`startBuild`).
    */
   next?: { head: string; built: Record<string, number>; runs: Record<string, number>; builtAt: number; publishedAt: number; appliedAt: number; config: boolean };
-  /** The head each edge's configuration names, and the head each edge reported active. */
-  named: Record<string, string>;
-  active: Record<string, string>;
 }
 
 export interface DemoRequest {
@@ -120,11 +116,9 @@ export interface DemoState {
   alerts: Alert[];
   /** The heavy jobs that wait for the running one, in the order they would run. */
   waitingJobs: QueueJob[];
-  /** The configuration each edge is served: its id, when core named it and when the edge applied it. */
-  config: Record<string, { id: string; namedAt: number; activeAt: number | null }>;
+  /** The id of the configuration each edge is served. */
+  config: Record<string, string>;
   configSeq: number;
-  /** The browser extension builds core lists and serves: placeholders unless the dev server reads packaged ones (demo/extension.ts). */
-  extension: () => DemoBuild[];
 }
 
 type LogInsertListener = (added: readonly LogRecord[]) => void;
@@ -415,10 +409,10 @@ function bundleEntries(s: DemoState, b: DemoBundle): Record<string, number> {
   return Object.fromEntries((b.def.feeds ?? []).map((m) => [m.feed ?? "", feedEntries(s, s.feeds.find((f) => f.id === m.feed) ?? {})]));
 }
 
-/** A configuration change: core names a new configuration for every edge; online edges apply it shortly. */
-export function publishConfig(s: DemoState, now: number) {
+/** A configuration change: core names a new configuration for every edge. */
+export function publishConfig(s: DemoState) {
   s.configSeq += 1;
-  for (const e of s.edges) s.config[e.def.id ?? ""] = { id: hex(`config:${s.configSeq}`), namedAt: now, activeAt: null };
+  for (const e of s.edges) s.config[e.def.id ?? ""] = hex(`config:${s.configSeq}`);
 }
 
 /** Moves a bundle's build in flight forward to `now`. */
@@ -431,17 +425,11 @@ export function settleBuild(s: DemoState, b: DemoBundle, now: number) {
     b.runs = n.runs;
     b.builtAt = n.builtAt;
   }
-  if (now >= n.publishedAt) {
-    for (const e of s.edges) b.named[e.def.id ?? ""] = n.head;
-    if (n.config) {
-      n.config = false;
-      publishConfig(s, n.publishedAt);
-    }
+  if (now >= n.publishedAt && n.config) {
+    n.config = false;
+    publishConfig(s);
   }
-  if (now >= n.appliedAt) {
-    for (const e of s.edges) if (e.online) b.active[e.def.id ?? ""] = n.head;
-    b.next = undefined;
-  }
+  if (now >= n.appliedAt) b.next = undefined;
 }
 
 /**
@@ -669,10 +657,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   ];
 
   const bundleOf = (def: BundleDef, builtAgo: number): DemoBundle => {
-    const head = hex(`bundle:${def.id}:1`);
-    const named = Object.fromEntries(edges.map((e) => [e.def.id ?? "", head]));
-    const active = Object.fromEntries(edges.filter((e) => e.online).map((e) => [e.def.id ?? "", head]));
-    return { def, head, builtAt: now - builtAgo, built: {}, runs: {}, named, active };
+    return { def, head: hex(`bundle:${def.id}:1`), builtAt: now - builtAgo, built: {}, runs: {} };
   };
   const blockT = bundleDefs.find((b) => b.id === "block-common") ?? bundleDefs[0];
   const bundles = [
@@ -770,13 +755,9 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
     ),
   ];
 
-  const config = Object.fromEntries(
-    edges.map((e) => [e.def.id ?? "", { id: hex("config:1"), namedAt: now - 5 * HOUR, activeAt: e.online ? now - 5 * HOUR + 9_000 : null }]),
-  );
-  // The offline edge missed the last change: core names it, the edge has not applied it.
-  config["e-cabin"] = { id: hex("config:1"), namedAt: now - 2 * HOUR, activeAt: null };
+  const config = Object.fromEntries(edges.map((e) => [e.def.id ?? "", hex("config:1")]));
 
-  const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, ended: {}, manualRuns: new Map(), providerRuns: new Map(), providerTotals: new Map(), devices, logs, traffic, alerts, waitingJobs: [], config, configSeq: 1, extension: placeholderBuilds };
+  const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, ended: {}, manualRuns: new Map(), providerRuns: new Map(), providerTotals: new Map(), devices, logs, traffic, alerts, waitingJobs: [], config, configSeq: 1 };
   attachLogWatcher(state);
   const { rules } = initInvestigate(state, now);
   const held = required(alerts.find((a) => a.kind === "feed_held"), "held update's alert");

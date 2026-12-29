@@ -151,7 +151,7 @@ All 24 top-level `test()` entries from `471eb437` (the first test runs the inner
 | `D` | `ui/src/features/alerts/findings.test.tsx` | 16 | Partial (demo verify + deferred #1002/#1004) | `ui/console/model-policy.test.ts`, `ui/console/verify-review.mjs`, `ui/console/verify-creation.mjs`, #1004 | Safety overlap alerts, wire-mismatch evidence, and alert links are covered in console tests; live finding detail payloads and PSL/cold-share alert rendering wait on #1002/#1004. |
 | `D` | `ui/src/features/alerts/fix.test.tsx` | 8 | Partial (demo verify + deferred #1004) | `ui/console/verify.mjs`, `ui/console/verify-review.mjs`, `ui/console/verify-coverage.mjs`, #1004 | Corrective alert actions (accept/discard held update, linked gateway/device/query/feed navigation) are covered in demo suites; live Core action verification waits on #1004. |
 | `D` | `ui/src/features/alerts/kinds.test.ts` | 10 | Deferred (#1004 live) | `ui/src/test/fixtures/alert-kinds.json`, #1004 | Old static 83-kind label map was removed with legacy alerts/kinds.ts; verifying redesigned alert labels/areas against Core's /alert-kinds catalogue belongs to #1004. |
-| `D` | `ui/src/features/attention/attention.test.tsx` | 8 | Partial (demo verify + retired) | `ui/console/verify.mjs`, `ui/demo/gaps.test.ts`, #1005 | Legacy top-bar attention popover was simplified to the Overview 'Needs attention' preview (up to four open alerts with full open count) and sidebar alert badge (ui/console/DEMO-REVIEW.md §1); live attention counts wait on #1005. |
+| `D` | `ui/src/features/attention/attention.test.tsx` | 8 | Partial (demo verify + retired) | `ui/console/verify.mjs`, #1005 | Legacy top-bar attention popover was simplified to the Overview 'Needs attention' preview (up to four open alerts with full open count) and sidebar alert badge (ui/console/DEMO-REVIEW.md §1); live attention counts wait on #1005. |
 | `D` | `ui/src/features/bundles/build-now.test.tsx` | 9 | Partial (unit + demo verify + deferred #1002) | `ui/src/api/events-invalidation.test.tsx`, `ui/console/verify-trials.mjs`, `ui/console/verify-management.mjs`, #1002 | Job reports and missed-end detection are restored in events-invalidation.test.tsx; rebuild-pending and Build now flows are in verify-trials.mjs; live Core build tracking waits on #1002. |
 | `D` | `ui/src/features/bundles/bundles.test.tsx` | 9 | Partial (unit + demo verify + deferred #1002) | `ui/console/model-policy.test.ts`, `ui/console/verify-management.mjs`, #1002 | Bundle source-feed compatibility, creation, editing, and dependency checks are in model-policy.test.ts and verify-management.mjs; live Core saves/conflicts wait on #1002. |
 | `D` | `ui/src/features/bundles/pages.test.tsx` | 27 | Partial (demo verify + deferred #1002 + retired) | `ui/console/verify-management.mjs`, `ui/console/verify-coverage.mjs`, `ui/console/verify-trials.mjs`, #1002 | Bundle overview, IDS Suricata downloads/coverage, and rebuild flows are covered; bundle description field, per-gateway delivery table, and legacy tab redirects retired (ui/console/DEMO-GAPS.md §1); live API writes wait on #1002. |
@@ -731,16 +731,16 @@ Every removed or modified test and subtest definition extracted from `471eb437`,
 </details>
 
 <details>
-<summary><code>ui/src/features/attention/attention.test.tsx</code> (8 tests — Partial (demo verify + retired): `ui/console/verify.mjs`, `ui/demo/gaps.test.ts`, #1005)</summary>
+<summary><code>ui/src/features/attention/attention.test.tsx</code> (8 tests — Partial (demo verify + retired): `ui/console/verify.mjs`, #1005)</summary>
 
-- L19: is nothing when the configuration is clean, no edge waits, every secret has a value and the clock is synchronised — *Partial (demo verify + retired) → `ui/console/verify.mjs`, `ui/demo/gaps.test.ts`, #1005*
-- L25: is one item per cause, each with its effect and where to act — *Partial (demo verify + retired) → `ui/console/verify.mjs`, `ui/demo/gaps.test.ts`, #1005*
-- L81: counts as new feeds only the alerts that name a feed; a provider's files that got no feed are an item of their own — *Partial (demo verify + retired) → `ui/console/verify.mjs`, `ui/demo/gaps.test.ts`, #1005*
-- L97: opens the alert an item stands for, and a provider's review for several new feeds — *Partial (demo verify + retired) → `ui/console/verify.mjs`, `ui/demo/gaps.test.ts`, #1005*
-- L111: opens the alert itself, whatever it is about; several of one cause open the list of their kind — *Partial (demo verify + retired) → `ui/console/verify.mjs`, `ui/demo/gaps.test.ts`, #1005*
-- L131: reads edge keys waiting for approval and the configuration's problems again every minute, on any page — *Partial (demo verify + retired) → `ui/console/verify.mjs`, `ui/demo/gaps.test.ts`, #1005*
-- L144: says the conditions on their way to an alert could not be checked when core's attention cannot be read, not that nothing needs attention — *Partial (demo verify + retired) → `ui/console/verify.mjs`, `ui/demo/gaps.test.ts`, #1005*
-- L165: says core's exact count, and that the list past the first 20,000 may be incomplete, in the top bar and on Overview (A-20) — *Partial (demo verify + retired) → `ui/console/verify.mjs`, `ui/demo/gaps.test.ts`, #1005*
+- L19: is nothing when the configuration is clean, no edge waits, every secret has a value and the clock is synchronised — *Partial (demo verify + retired) → `ui/console/verify.mjs`, #1005*
+- L25: is one item per cause, each with its effect and where to act — *Partial (demo verify + retired) → `ui/console/verify.mjs`, #1005*
+- L81: counts as new feeds only the alerts that name a feed; a provider's files that got no feed are an item of their own — *Partial (demo verify + retired) → `ui/console/verify.mjs`, #1005*
+- L97: opens the alert an item stands for, and a provider's review for several new feeds — *Partial (demo verify + retired) → `ui/console/verify.mjs`, #1005*
+- L111: opens the alert itself, whatever it is about; several of one cause open the list of their kind — *Partial (demo verify + retired) → `ui/console/verify.mjs`, #1005*
+- L131: reads edge keys waiting for approval and the configuration's problems again every minute, on any page — *Partial (demo verify + retired) → `ui/console/verify.mjs`, #1005*
+- L144: says the conditions on their way to an alert could not be checked when core's attention cannot be read, not that nothing needs attention — *Partial (demo verify + retired) → `ui/console/verify.mjs`, #1005*
+- L165: says core's exact count, and that the list past the first 20,000 may be incomplete, in the top bar and on Overview (A-20) — *Partial (demo verify + retired) → `ui/console/verify.mjs`, #1005*
 
 </details>
 

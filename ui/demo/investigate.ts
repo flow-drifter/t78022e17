@@ -3,17 +3,16 @@ import { required } from "./required";
 // Temporary allows, the DNSSEC audit, a query record's context and Check a name read and change,
 // in core's shapes. It is called before the other areas' modules and passes on what is not its own.
 //
-// What it keeps: alerts with their history (resolve, delete, one or many; an alert whose condition
+// What it keeps: alerts with their history (resolve, delete; an alert whose condition
 // still holds is raised again a few seconds after it is resolved), evidence copied from the demo's
 // own query log, temporary allows that can be revoked (an online edge confirms after a few
-// seconds, an offline one does not), DNSSEC results and the queue, and the rules a manual list
+// seconds, an offline one does not), DNSSEC results, and the rules a manual list
 // gained from "Allow permanently" or "Block this name", which Explain then reads and the bundles
 // holding the list are built again for. Explain is seeded with a block, an allow, an exception, a
 // replaced answer and a name in a lookup's scope, so Check a name has each case to show.
 import type { components } from "../src/api/schema";
 import type { Alert, LogRecord } from "../src/api/types";
-import { attention } from "./attention";
-import { captureQueries, deviceIdOf, deviceMacOf, mac } from "./unifi";
+import { captureQueries, deviceIdOf, mac } from "./unifi";
 import { capturedStatus, recordManualRun, TABLET, KIDS, LISTED, areaOfKind, compareKeyDesc, feedRuns, hex, includesDns, iso, logCursorKey, observeDemoLogs, pageByKey, RUNNING, startBuild, type DemoBundle, type DemoState } from "./seed";
 import { getEvidencePerAlert, onEvidenceCapChange } from "./system";
 import { lookupsOf } from "./trace";
@@ -100,7 +99,6 @@ interface Investigate {
   /** Alerts resolved by hand whose condition still holds: raised again at this time. */
   reraise: Map<number, number>;
   results: Rec[];
-  queue: Rec[];
   rules: Rule[];
   /** Independently stored per-alert evidence copies captured at log insertion time. */
   evidence: Map<number, AlertEvidenceStore>;
@@ -430,21 +428,6 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
     result(6, "docs.example.dev", "AAAA", "secure", 8 * HOUR),
     result(5, "time.example.pool", "A", "secure", 11 * HOUR, { kind: "fallback", received_at: null }),
   ];
-  const queued = (qname: string, qtype: string, kind: string, inS: number, attempts: number, records: number): Rec => ({
-    qname,
-    qtype,
-    kind,
-    attempts,
-    next_at: iso(now + inS * SEC),
-    queued_at: iso(now - 4 * MIN),
-    received_at: kind === "answer" ? iso(now - 5 * MIN) : null,
-    edges: ["e-home"],
-    clients: [TABLET],
-    groups: ["cloudflare"],
-    records,
-  });
-  const queue = [queued("school.example.edu", "A", "answer", 20, 0, 3), queued("music.example.fm", "A", "answer", 50, 0, 1), queued("photos.example.cloud", "AAAA", "fallback", 80, 1, 2), queued("api.weather.example", "A", "answer", 140, 2, 6)];
-
   // What the demo's lists hold, beside the blocks demo/seed.ts lists: one of each kind of answer Explain gives.
   const rules: Rule[] = [
     ...Object.entries(LISTED).map(([name, l]): Rule => ({ feed: l.feed, text: l.rule, line: l.line, name, does: "block" })),
@@ -463,7 +446,7 @@ function seedInvestigate(s: DemoState, now: number): Investigate {
   const first = s.profiles.find((p) => p.id === "default");
   if (first && (first.lookup_providers ?? []).length === 0) first.lookup_providers = [{ provider: "q9", timing: "before_answer", include_bundles: [], exclude_bundles: [] }] as typeof first.lookup_providers;
 
-  const inv: Investigate = { allows, history, reraise: new Map(), results, queue, rules, evidence: new Map(), nextEvidenceId: 1 };
+  const inv: Investigate = { allows, history, reraise: new Map(), results, rules, evidence: new Map(), nextEvidenceId: 1 };
   for (const a of s.alerts) ensureAlertStore(inv, s, a, s.logs);
   observeDemoLogs(s, (added) => captureLogsForAlerts(inv, s, added));
   onEvidenceCapChange(s, (cap) => {
@@ -517,15 +500,6 @@ function stillHolds(s: DemoState, a: Alert): boolean {
 }
 
 const padId = (id: unknown) => String(Number(id) || 0).padStart(16, "0");
-
-/** `GET alerts`: core's filters, newest raised first. */
-function listAlerts(s: DemoState, q: URLSearchParams) {
-  const want = (k: string, v: string | null | undefined) => !q.get(k) || q.get(k) === v;
-  const items = s.alerts.filter(
-    (a) => want("area", a.area) && want("state", a.state) && want("kind", a.kind) && want("severity", a.severity) && want("type", a.type) && want("edge", a.edge) && want("bundle", a.bundle),
-  );
-  return pageByKey(items, q, (a) => `${a.last_seen}\u001f${padId(a.id)}`);
-}
 
 function alertRule(a: Alert): { domain: string; device: string | null } | null {
   if (a.kind === "wire_mismatch") return null;
@@ -794,54 +768,6 @@ function evidence(inv: Investigate, s: DemoState, a: Alert, q: URLSearchParams) 
   };
 }
 
-function evidenceExport(inv: Investigate, s: DemoState, a: Alert, now: number) {
-  const d = (a.details ?? {}) as Rec;
-  const alertDetail = {
-    alert: a,
-    history: inv.history.get(a.id) ?? [],
-    history_dropped: 0,
-    device_context: s.unifi.alerts.get(a.id) ?? null,
-    device_id: deviceIdOf(s, d.device),
-  };
-  if (a.kind === "wire_mismatch") {
-    const captured = s.fixtures["/alerts/{wire_mismatch}/evidence"] as { examples: { record: Rec }[] };
-    const examples = captured.examples.map((e) => ({ ...e, record: { ...e.record, edge: a.edge, ts: a.first_seen }, at: a.first_seen }));
-    return {
-      exported_at: iso(now),
-      alert: alertDetail,
-      evidence: { items: [], total: 0, examples, counts: {}, incomplete: false, answers: [], rule: null },
-    };
-  }
-  const store = ensureAlertStore(inv, s, a, s.logs);
-  const rows = [...store.rows].sort((x, y) => y.rowId - x.rowId);
-  const { counts, incomplete } = buildEvidenceCounts(store);
-  const answers =
-    a.kind === "dnssec_bogus"
-      ? [{ answer_id: hex(`answer:${a.id}`, 16), source: "validator", wire: Buffer.from(`demo answer ${a.id}`).toString("base64"), records: ["dnssec-failed.example. 3600 IN DNSKEY 257 3 13 (demo key)", "www.dnssec-failed.example. 300 IN RRSIG A 13 3 300 (expired)"], decoded: null }]
-      : [];
-  return {
-    exported_at: iso(now),
-    alert: alertDetail,
-    evidence: {
-      items: rows.map(({ record: r }) => ({
-        ...r,
-        device_id: deviceIdOf(s, r.device),
-        age_s: null,
-        answer_id: null,
-        received_at: null,
-        lookups: evidenceLookups(r),
-        versions: { bundles: {}, config: hex("config:1").slice(0, 16) },
-      })),
-      total: rows.length,
-      examples: [],
-      counts,
-      incomplete,
-      answers,
-      rule: typeof d.domain === "string" ? { domain: d.domain, ...(typeof d.device === "string" ? { device: d.device } : {}) } : null,
-    },
-  };
-}
-
 /** What a block bundle answers when the rule decides. */
 function blockOutcome(r: Rule): unknown {
   if (r.does === "allow") return "exception";
@@ -940,8 +866,7 @@ function appendLines(s: DemoState, inv: Investigate, feed: string, body: unknown
 }
 
 /**
- * Answers the Investigate pages' requests, and passes everything else to `inner`. It comes before
- * the other areas' modules (DESIGN §10), so it answers the DNSSEC queue with its own items.
+ * Answers the Investigate pages' requests, and passes everything else to `inner`.
  */
 export function withInvestigate(inner: Inner): Inner {
   return (s, method, rawPath, q, body, now) => {
@@ -951,22 +876,10 @@ export function withInvestigate(inner: Inner): Inner {
     const seg = path.split("/").filter(Boolean).map(decodeURIComponent);
     const pass = () => inner(s, method, rawPath, q, body, now);
 
-    if (seg[0] === "alerts") {
-      if (method === "GET" && seg.length === 1) return ok(listAlerts(s, q));
-      if (method === "DELETE" && seg.length === 1) {
-        const ids = new Set(((body as { ids?: unknown[] } | undefined)?.ids ?? []).map(Number));
-        const before = s.alerts.length;
-        s.alerts = s.alerts.filter((a) => !ids.has(a.id));
-        for (const id of ids) {
-          inv.reraise.delete(id);
-          inv.evidence.delete(id);
-        }
-        return ok({ deleted: before - s.alerts.length });
-      }
+    if (seg[0] === "alerts" && seg.length > 1) {
       const a = s.alerts.find((x) => String(x.id) === seg[1]);
       if (!a) return refuse(404, "not_found", "no such alert");
       if (method === "GET" && seg.length === 2) return ok({ alert: a, device_id: deviceIdOf(s, (a.details as Rec | null)?.device), device_context: s.unifi.alerts.get(a.id), history: inv.history.get(a.id) ?? [], history_dropped: 0 });
-      if (method === "GET" && seg[2] === "evidence" && seg[3] === "export" && seg.length === 4) return ok(evidenceExport(inv, s, a, now));
       if (method === "GET" && seg[2] === "evidence" && seg.length === 3) return ok(evidence(inv, s, a, q));
       if (method === "POST" && seg[2] === "resolve") {
         if (a.state === "open") {
@@ -996,21 +909,6 @@ export function withInvestigate(inner: Inner): Inner {
       return pass();
     }
 
-    if (method === "GET" && path === "/attention") {
-      const items = <T>(p: string) => (inner(s, "GET", p, new URLSearchParams(), undefined, now).body as { items: T[] }).items;
-      return ok(attention(s.alerts, items, now));
-    }
-
-    if (method === "GET" && path === "/temp-allows") {
-      const state = q.get("state") ?? "all";
-      const edge = q.get("edge");
-      const device = deviceMacOf(s, q.get("device"));
-      if (q.get("device") && !device) return refuse(400, "bad_request", "device: no edge's UniFi controller lists a device with this ID");
-      const items = inv.allows
-        .filter((a) => (!edge || a.edge === edge) && (!device || a.device === device) && (state === "all" || (state === "active" ? a.state === "active" : a.state !== "active")))
-        .map((a) => ({ ...a, device_id: deviceIdOf(s, a.device) }));
-      return ok(pageByKey(items, q, (a) => `${a.created_at ?? ""}\u001f${a.edge}\u001f${a.allow_id}`));
-    }
     if (method === "POST" && seg[0] === "edges" && seg[2] === "allows" && seg[4] === "revoke") {
       const a = inv.allows.find((x) => x.edge === seg[1] && x.allow_id === seg[3]);
       if (!a) return refuse(404, "not_found", "no such allow");
@@ -1022,7 +920,6 @@ export function withInvestigate(inner: Inner): Inner {
       return ok({});
     }
 
-    if (method === "GET" && path === "/dnssec/queue") return ok({ items: inv.queue, depth: inv.queue.length, crosscheck_depth: 0, crosscheck_items: [], crosscheck_paused: false, crosscheck_conflicts: [] });
     if (method === "GET" && path === "/dnssec/results") {
       const outcome = q.get("outcome");
       return ok(pageByKey(inv.results.filter((r) => !outcome || r.outcome === outcome), q, (r) => padId(r.id)));

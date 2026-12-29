@@ -4,14 +4,12 @@ import fixtures from "virtual:review-data";
 import { describe, expect, it, vi } from "vitest";
 import doc from "../src/api/openapi.json";
 import { checkSchema } from "../src/test/contract";
-import core from "../src/test/fixtures/core.json";
-import wave5 from "../src/test/fixtures/w5.json";
 import { handle } from "../demo/api";
+import { SQS_QUEUES } from "../demo/connections";
 import { seed, type DemoState } from "../demo/seed";
 import { session } from "./model";
 
 type Schema = Record<string, unknown>;
-type Rec = Record<string, unknown>;
 
 const PREFIX = "/api/ui/v1";
 const schemas = doc.components.schemas as unknown as Record<string, Schema>;
@@ -54,48 +52,27 @@ function unknownFields(schema: Schema, v: unknown, at = ""): string[] {
 /** The queries of the routes that need one. */
 const QUERIES: Record<string, string> = {
   "/bundles/{id}/explain": "name=ads.example.net",
-  "/bundles/{id}/public-suffixes/rules": "feed=manual-block&suffix=example",
   "/metrics": "series=queries&window=24h",
-  "/trial-results": "profile=default&bundle=block-social-trial&window=24h",
 };
 
-/** Where the ids in a path come from: the list that names the records, and the field it does so in. */
-const RECORDS: Record<string, [list: string, field: string]> = {
-  "/alerts/{id}": ["/alerts", "id"],
-  "/bundles/{id}": ["/bundles", "id"],
-  "/devices/{id}": ["/unifi/clients", "id"],
-  "/diagnostics/edges/{id}": ["/edges", "id"],
-  "/dnssec/results/{id}": ["/dnssec/results", "id"],
-  "/edges/{id}": ["/edges", "id"],
-  "/feed-providers/{id}": ["/feed-providers", "id"],
-  "/feeds/{id}": ["/feeds", "id"],
-  "/forward-zones/{id}": ["/forward-zones", "id"],
-  "/logs/{id}": ["/alerts/102/evidence", "id"],
-  "/lookup-providers/{id}": ["/lookup-providers", "id"],
-  "/profiles/{id}": ["/profiles", "id"],
-  "/proxies/{id}": ["/proxies", "id"],
-  "/queues/{id}": ["/queues", "id"],
-  "/sqs-queues/{id}": ["/sqs-queues", "id"],
-  "/trust-stores/{id}": ["/trust-stores", "id"],
-  "/unifi/controllers/{edge}": ["/unifi/controllers", "edge"],
-  "/upstream-groups/{id}": ["/upstream-groups", "id"],
-  "/upstreams/{id}": ["/upstreams", "id"],
+/** The ids a path can name, by what comes before them. */
+const IDS: Record<string, (s: DemoState) => (string | number | null | undefined)[]> = {
+  "/alerts/": (s) => s.alerts.map((a) => a.id),
+  "/bundles/": (s) => s.bundles.map((b) => b.def.id),
+  "/diagnostics/edges/": (s) => s.edges.map((e) => e.def.id),
+  "/edges/": (s) => s.edges.map((e) => e.def.id),
+  "/feed-providers/": (s) => (handle(s, "GET", "/feed-providers", new URLSearchParams(), undefined, now).body as { items: { id: string }[] }).items.map((p) => p.id),
+  "/feeds/": (s) => s.feeds.map((f) => f.id),
+  "/profiles/": (s) => s.profiles.map((p) => p.id),
+  "/sqs-queues/": () => SQS_QUEUES.map((q) => q.id),
 };
 
-/** The routes the simulator answers. */
+/** The routes the simulator answers: those the console reads. */
 const SIMULATED = [
-  "/account", "/alert-kinds", "/alerts", "/alerts/{id}", "/alerts/{id}/evidence", "/alerts/{id}/evidence/export", "/attention", "/browser-extension", "/bundle-status",
-  "/bundles", "/bundles/{id}", "/bundles/{id}/explain", "/bundles/{id}/safety-findings", "/bundles/{id}/status", "/config-changes", "/config/issues", "/diagnostics/core",
-  "/diagnostics/edges/{id}", "/diagnostics/sources", "/dnssec/queue", "/dnssec/results", "/edges", "/edges/pending", "/edges/{id}", "/edges/{id}/resolved",
-  "/edges/{id}/status", "/feed-presets", "/feed-provider-status", "/feed-providers", "/feed-providers-review", "/feed-providers/{id}", "/feed-providers/{id}/checks",
-  "/feed-providers/{id}/discoveries", "/feed-providers/{id}/listing", "/feed-providers/{id}/resolved", "/feed-providers/{id}/status", "/feed-status", "/feeds",
-  "/feeds/{id}", "/feeds/{id}/checks", "/feeds/{id}/resolved", "/feeds/{id}/runs", "/feeds/{id}/runs/{run}", "/feeds/{id}/schedule", "/feeds/{id}/status",
-  "/forward-zones", "/forward-zones/{id}", "/identity", "/instance/recovery", "/jobs", "/lookup-modules", "/lookup-providers", "/lookup-providers/{id}",
-  "/lookup-providers/{id}/status", "/metrics", "/profiles", "/profiles/{id}", "/profiles/{id}/resolved", "/proxies", "/proxies/{id}", "/queues", "/queues/{id}",
-  "/safety-findings", "/secrets", "/session", "/settings", "/sqs-queue-status", "/sqs-queues", "/sqs-queues/{id}", "/sqs-queues/{id}/status", "/temp-allows",
-  "/trial-results", "/trust-stores", "/trust-stores/{id}", "/unifi/bindings", "/unifi/clients", "/unifi/controllers", "/unifi/controllers/{edge}", "/unifi/devices",
-  "/unifi/known-devices", "/unifi/network-policies", "/unifi/networks", "/unifi/profile-usage", "/unifi/status", "/unifi/writes", "/upstream-group-presets",
-  "/upstream-groups", "/upstream-groups/{id}", "/upstream-groups/{id}/resolved", "/upstream-presets", "/upstreams", "/upstreams/{id}", "/upstreams/{id}/resolved",
+  "/alert-kinds", "/alerts/{id}", "/alerts/{id}/evidence", "/bundle-status", "/bundles/{id}/explain", "/diagnostics/core", "/diagnostics/edges/{id}", "/dnssec/results",
+  "/edges/{id}/resolved", "/feed-providers", "/feed-providers/{id}/checks", "/feed-providers/{id}/listing", "/feeds/{id}/checks", "/feeds/{id}/resolved", "/feeds/{id}/runs",
+  "/feeds/{id}/status", "/identity", "/metrics", "/profiles/{id}/resolved", "/queues", "/settings", "/sqs-queues/{id}/status", "/unifi/clients", "/unifi/devices",
+  "/unifi/network-policies", "/unifi/networks", "/unifi/status",
 ] as const;
 /** The answers that aren't a 200: an offline edge has no live diagnostics. */
 const REFUSED: Record<string, number> = { "/diagnostics/edges/e-cabin": 503 };
@@ -124,41 +101,16 @@ function stateOf(dataSet: "basic" | "full"): DemoState {
 }
 
 describe.each([["simulator", () => seed(structuredClone(fixtures), now)], ["console", () => stateOf("basic")], ["console with Full data", () => stateOf("full")]] as const)("the answers of the %s", (_, make) => {
-  // The console's fixtures, and those of the simulated routes that no console page reads.
-  const unread = Object.fromEntries(["/config-changes", "/safety-findings", "/lookup-providers/q9/status"].map((path) => [path, ({ ...wave5, ...core } as Rec)[path]]));
   const state = make();
-  Object.assign(state.fixtures, unread);
   const get = (path: string, query = "") => handle(state, "GET", path, new URLSearchParams(query), undefined, now);
   /** Whether the simulator has no such route, as opposed to no such record. */
   const absent = (template: string, { status, body }: Answer) =>
     status === 404 && (!template.includes("{") || (body as { error: { message: string } }).error.message === "no such UI API endpoint");
 
-  /** Every record of a list, over all its pages. */
-  function recordsOf(list: string): Rec[] {
-    const records: Rec[] = [];
-    let cursor: string | null | undefined;
-    do {
-      const { status, body } = get(list, cursor ? "cursor=" + encodeURIComponent(cursor) : "");
-      if (status !== 200) throw new Error(`${list} answers ${status}`);
-      if (Array.isArray(body)) return body as Rec[];
-      const page = body as { items: Rec[]; next_cursor?: string | null };
-      records.push(...page.items);
-      cursor = page.next_cursor;
-    } while (cursor);
-    return records;
-  }
-
-  /** The paths of a route: one for each record its ids can name. A second id is one its parent path lists. */
-  function targets(template: string, at = 0): string[] {
-    const start = template.indexOf("{", at);
-    if (start < 0) return [template];
-    const end = template.indexOf("}", start) + 1;
-    const [list, field] = RECORDS[template.slice(0, end)] ?? [template.slice(0, start - 1), "id"];
-    return recordsOf(list).flatMap((r) => {
-      if (r[field] === undefined) throw new Error(`A record of ${list} has no ${field}`);
-      const path = template.slice(0, start) + encodeURIComponent(r[field] as string | number);
-      return targets(path + template.slice(end), path.length);
-    });
+  /** The paths of a route: one for each record its id can name. */
+  function targets(template: string): string[] {
+    const [before = "", after] = template.split("{id}");
+    return after === undefined ? [template] : (IDS[before]?.(state) ?? ["x"]).map((id) => before + encodeURIComponent(String(id)) + after);
   }
 
   const routes = Object.entries(paths).flatMap(([full, { get: op }]) => {

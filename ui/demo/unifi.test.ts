@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import type { BindingView, ClientView, DeviceView, PolicyRow, StatusView } from "../src/api/schema";
+import type { ClientView, DeviceView, PolicyRow, StatusView } from "../src/api/schema";
 import core from "../src/test/fixtures/core.json";
 import wave5 from "../src/test/fixtures/w5.json";
 import { handle } from "./api";
 import { seed } from "./seed";
-import { ids } from "./unifi";
+import { gatewayOf, ids } from "./unifi";
 
 function demo() {
   const state = seed({ ...wave5, ...core });
@@ -34,27 +34,24 @@ describe("UniFi demo", () => {
     expect(byName("Living room TV")).toMatchObject({ ordinary: { profile: "default" }, named: { profiles: ["default", "guests", "kids"] } });
     const pending = get<DeviceView[]>("devices").find(d => d.adoption === "pending")!;
     expect(pending.effective[0].ordinary.refusal).toBe("pending_adoption");
-    expect(get("profile-usage")).toContainEqual(expect.objectContaining({ profile: "default", edges: ["e-home", "e-cabin"] }));
   });
 
-  it("knows a new edge's gateway once its controller is connected and retires obsolete controller deletion (#738 103/121)", () => {
-    const { request, get } = demo();
-    const { id } = request("POST", "/edges", { name: "Garage", key: "SHA256:" + "A".repeat(43) }).body as { id: string };
-    const gateway = (edge: string) => (request("GET", "/edges/" + edge).body as { gateway_id: string | null }).gateway_id;
-    expect(gateway(id)).toBeNull();
-    request("PUT", "/unifi/controllers/" + id, { url: "https://garage.example", api_key_secret: "unifi_key" });
-    const known = gateway(id);
-    expect(get("devices?edge=" + id)).toMatchObject([{ id: known, is_gateway: true }]);
-    // Core removed DELETE /unifi/controllers/{edge}; replacement via PUT is supported instead.
-    expect(request("DELETE", "/unifi/controllers/" + id).status).toBe(405);
-    expect(request("PUT", "/unifi/controllers/" + id, { url: "https://garage-v2.example", api_key_secret: "unifi_key" }).status).toBe(200);
-    expect(gateway(id)).toBe(known);
-    expect(gateway("e-office")).not.toBeNull();
+  it("knows an edge's gateway once its controller is connected, and keeps it when the controller is replaced", () => {
+    const { state, request, get } = demo();
+    const gateway = () => gatewayOf(state, "e-new");
+    state.edges.push({ ...state.edges[0]!, def: { ...state.edges[0]!.def, id: "e-new" } });
+    expect(gateway()).toBeNull();
+    expect(request("PUT", "/unifi/controllers/e-new", { url: "https://garage.example", api_key_secret: "unifi_key" }).status).toBe(200);
+    const known = gateway();
+    expect(get("devices?edge=e-new")).toMatchObject([{ id: known, is_gateway: true }]);
+    expect(request("PUT", "/unifi/controllers/e-new", { url: "https://garage-v2.example", api_key_secret: "unifi_key" }).status).toBe(200);
+    expect(gateway()).toBe(known);
+    expect(gatewayOf(state, "e-office")).not.toBeNull();
   });
 
   it("saves changes of one network, and only while what they started from is still saved", () => {
-    const { get, request, home, clients } = demo();
-    const bindings = () => get<BindingView[]>("bindings");
+    const { state, get, request, home, clients } = demo();
+    const bindings = () => state.unifi.bindings;
     const binding = bindings().find(b => b.object === ids.main && !b.additional)!;
     const baseOf = (object: string) => Object.fromEntries(bindings().filter(b => b.object === object).map(b => [b.id, b.profile]));
     const save = (base: Record<string, string>, change: object) => request("POST", "/unifi/bindings", { base, ...change }).status;
@@ -81,8 +78,8 @@ describe("UniFi demo", () => {
   });
 
   it("saves a network's additional profiles together", () => {
-    const { get, request, home } = demo();
-    const guests = () => get<BindingView[]>("bindings").filter(b => b.object === ids.guests);
+    const { state, request, home } = demo();
+    const guests = () => state.unifi.bindings.filter(b => b.object === ids.guests);
     const add = (profile: string) => ({ generation: home().controller.generation, edge: "e-home", object: ids.guests, profile, additional: true });
     const save = (change: object) =>
       request("POST", "/unifi/bindings", { base: Object.fromEntries(guests().map(b => [b.id, b.profile])), ...change }).status;
@@ -140,7 +137,7 @@ describe("UniFi demo", () => {
   });
 
   it("shows family coverage, real listener ports, unverified offline targets, and controller replacement semantics (#738)", () => {
-    const { request, get, home } = demo();
+    const { state, request, get, home } = demo();
     const read = (net = ids.main) => get<PolicyRow[]>("network-policies?edge=e-home").find(n => n.network === net)!;
     expect(read().status?.families?.map(f => f.dns)).toEqual(["redirect", "reject"]);
     // Uses the real edge_dns plain DNS listener port rather than a hardcoded port (#738 item 115).
@@ -167,7 +164,7 @@ describe("UniFi demo", () => {
     expect(read(ids.guests).suspended).toBeNull();
     expect(request("PUT", "/unifi/network-policies", change).status).toBe(409);
     // Verify assignment identities and nonzero counts after controller rotation (#738 item 123).
-    const bindings = get<BindingView[]>("bindings");
+    const { bindings } = state.unifi;
     const homeBindings = bindings.filter(b => b.edge === "e-home");
     const cabinBindings = bindings.filter(b => b.edge === "e-cabin");
     expect(homeBindings.length).toBeGreaterThan(0);
@@ -178,39 +175,14 @@ describe("UniFi demo", () => {
     expect(cabinBindings.every(b => b.state === "active")).toBe(true);
   });
 
-  it("recalculates write activation on undo, offline state, and past 200 writes (#738 110/112/125)", () => {
-    const { state, request, get, home, clients } = demo();
-    const d = clients().find(c => c.name === "Build VM")!;
-    const gen = home().controller.generation;
-    const first = request("POST", "/unifi/writes", {
-      generation: gen, edge: "e-home", op: { set_profiles: { mac: d.mac, profile: "kids", allowed: [] } },
+  it("reports a write as active on an edge that is online", () => {
+    const { state, request, home, clients } = demo();
+    const { mac } = clients().find(c => c.name === "Build VM")!;
+    const write = () => request("POST", "/unifi/writes", {
+      generation: home().controller.generation, edge: "e-home", op: { set_profiles: { mac, profile: "kids", allowed: [] } },
     });
-    expect(first.status).toBe(202);
-    const firstId = (first.body as { id: string }).id;
-    expect(get<{ id: string; activation: { active: boolean }[] }[]>("writes?edge=e-home")[0]).toMatchObject({
-      id: firstId, activation: [{ active: true }],
-    });
-    // Undoing the change flips the earlier write's activation to false (#738 item 125).
-    expect(request("POST", "/unifi/writes", {
-      generation: gen, edge: "e-home", op: { set_profiles: { mac: d.mac, profile: null, allowed: [] } },
-    }).status).toBe(202);
-    const writes = get<{ id: string; activation: { active: boolean }[] }[]>("writes?edge=e-home");
-    expect(writes.find(w => w.id === firstId)?.activation[0]?.active).toBe(false);
-    // When the edge stops applying (offline), activation flips to false (#738 item 112).
-    const newestId = writes[0]!.id;
-    expect(writes[0]!.activation[0]?.active).toBe(true);
+    expect(write()).toMatchObject({ status: 202, body: { activation: [{ edge: "e-home", active: true }] } });
     state.edges.find(e => e.def.id === "e-home")!.online = false;
-    expect(get<{ id: string; activation: { active: boolean }[] }[]>("writes?edge=e-home").find(w => w.id === newestId)?.activation[0]?.active).toBe(false);
-    state.edges.find(e => e.def.id === "e-home")!.online = true;
-    // Past 200 later writes, list stays bounded at 200 and newest still reports accurately (#738 item 110).
-    for (let i = 0; i < 205; i++) {
-      expect(request("POST", "/unifi/writes", {
-        generation: gen, edge: "e-home", op: { rename_client: { mac: d.mac, name: `Build VM ${i}` } },
-      }).status).toBe(202);
-    }
-    const afterMany = get<{ id: string; activation: { active: boolean }[] }[]>("writes?edge=e-home");
-    expect(afterMany).toHaveLength(200);
-    expect(afterMany[0]!.activation[0]?.active).toBe(true);
-    expect(afterMany[1]!.activation[0]?.active).toBe(false);
+    expect(write()).toMatchObject({ status: 202, body: { activation: [{ edge: "e-home", active: false }] } });
   });
 });

@@ -1,19 +1,13 @@
 import { required } from "./required";
-import { hasControlCharacter, MAX_PASSWORD_BYTES, passwordByteLength } from "../src/lib/password";
-// The demo's System area (DESIGN §10, area 5): what Overview, Status, Settings, Secrets, History
-// and the password form read and save, in core's shapes. Settings are kept per stored key the way
-// core keeps them; secrets can be stored and deleted, and a delete is refused while a provider
-// names the secret; the password can be changed. A backup is refused: the demo has no instance
-// to back up, and recovery history is empty.
+// The demo's System area (DESIGN §10, area 5): what Overview, Status and Settings read and save, in
+// core's shapes. Settings are kept per stored key the way core keeps them; storing a secret
+// starts the controllers that use it over.
 // Charts of core's own resources get plausible values, so limits and headroom have something to
 // show. Nothing here pretends a change it does not make: what it cannot do is refused.
 import { durationSecs, edgeRetentionH } from "../src/test/local-core";
 import type { components } from "../src/api/schema";
-import type { SecretView } from "../src/api/types";
-import { PROXIES, SQS_QUEUES } from "./connections";
 import { feedEntries, hex, iso, lastSeenOf, type DemoState } from "./seed";
-import { providerView } from "../src/test/feed-core";
-import { feedBlocks, savedIntent } from "./lists";
+import { feedBlocks } from "./lists";
 import { parseCoreDuration } from "../src/lib/duration";
 import { rangeOf } from "./window";
 import { rotateControllersForSecret } from "./unifi";
@@ -29,7 +23,6 @@ type Rec = Record<string, unknown>;
 const ok = (body: unknown): Answer => ({ status: 200, body });
 const done: Answer = { status: 204, body: undefined };
 const refuse = (status: number, code: string, message: string, issues?: unknown[]): Answer => ({ status, body: { error: { code, message, ...(issues ? { issues } : {}) } } });
-const page = <T>(items: T[]) => ({ items, next_cursor: null });
 
 type Queue = Omit<components["schemas"]["QueueRow"], "dropped">;
 
@@ -40,15 +33,11 @@ function lightQueue(id: string, name: string, ready: number): Queue {
   };
 }
 
-const RUNNING_JOB = {
-  kind: "feed_ingest", name: "Feed ingest", target: "hagezi-tif", priority: 1, base_priority: 1,
-  phase: "Read feed entries", completed_steps: 2, wait_ms: 5,
-};
 const HEAVY_LANE: Queue = {
   id: "heavy", name: "Heavy lane", lane: "heavy", ready: 0, delayed: 0, in_flight: 1,
   oldest_ready_s: null, status: { state: "running", waiting_reason: null },
 };
-// Heavy kinds have their own detail view, even when no work of that kind is queued.
+// Core lists each heavy kind, even when no work of that kind is queued.
 const IDLE_HEAVY_KINDS = [
   ["bundle_build", "Bundle builds and compaction"], ["feed_store_maintenance", "Feed store maintenance"],
   ["feed_rebuild", "Feed store rebuilds"], ["retention", "Retention"], ["feed_reingest", "Feed re-ingest"],
@@ -63,13 +52,13 @@ const QUEUE_ROWS: Queue[] = [
   lightQueue("crosscheck", "Cross-check", 0), lightQueue("dnssec", "DNSSEC validation", 6),
   lightQueue("lookup", "Async lookups", 0), lightQueue("attribution", "Log analysis", 14),
   lightQueue("feed_check", "Feed checks", 0), lightQueue("retro_match", "Retro-match", 0),
-  { ...HEAVY_LANE, id: RUNNING_JOB.kind, name: RUNNING_JOB.name },
+  { ...HEAVY_LANE, id: "feed_ingest", name: "Feed ingest" },
   ...IDLE_HEAVY_KINDS.map(([id, name]): Queue => ({
     ...HEAVY_LANE, id, name, in_flight: 0, status: { state: "idle", waiting_reason: null },
   })),
 ];
 
-function queues(s: DemoState, q: URLSearchParams, now: number, id?: string): Answer {
+function queues(s: DemoState, q: URLSearchParams, now: number): Answer {
   const waitingFor = (queue: Queue) => queue.lane === "heavy" ? s.waitingJobs.filter(job => queue.id === "heavy" || job.kind === queue.id) : [];
   const rows = QUEUE_ROWS.map((queue): Queue => {
     if (["attribution", "retro_match"].includes(queue.id)) return { ...queue, sampled_at: iso(now) };
@@ -78,19 +67,10 @@ function queues(s: DemoState, q: URLSearchParams, now: number, id?: string): Ans
     const oldest = Math.floor(Math.max(...waiting.map(job => job.wait_ms)) / 1000);
     return { ...queue, ready: waiting.length, oldest_ready_s: oldest, status: queue.in_flight ? queue.status : { state: "ready", waiting_reason: null } };
   });
-  const row = rows.find(queue => queue.id === id);
-  if (id !== undefined && !row) return refuse(404, "not_found", "unknown queue");
   const parsed = rangeOf(q, now);
   if (!parsed.ok) return parsed.answer;
   const dropped = { window_s: parsed.range.spanS, by_reason: {} };
-  if (!row) return ok(rows.map(queue => ({ ...queue, dropped })));
-  const running = row.in_flight > 0 ? RUNNING_JOB : null;
-  const detail: components["schemas"]["QueueDetail"] = {
-    ...row, dropped, retries: 0, next_retry: null,
-    wait_ms: running?.wait_ms ?? null, run_ms: null,
-    heavy: row.lane === "heavy" ? { running, waiting: waitingFor(row).slice(0, 100), waiting_total: row.ready } : null,
-  };
-  return ok(detail);
+  return ok(rows.map(queue => ({ ...queue, dropped })));
 }
 
 const MIB = 1024 * 1024;
@@ -109,13 +89,6 @@ interface SystemState {
   fresh: Rec;
   /** The keys stored (`SettingsView.stored`): a key not listed follows its default. */
   stored: Set<string>;
-  secrets: { name: string; has_value: boolean }[];
-  account: {
-    theme: "light" | "dark" | null;
-    compact_rows: boolean;
-    initial_password: boolean;
-    password_changed_at: string | null;
-  };
 }
 
 const states = new WeakMap<DemoState, SystemState>();
@@ -158,10 +131,8 @@ function system(s: DemoState): SystemState {
     st = {
       fresh,
       settings: structuredClone(fresh),
-      // The name this page answers to is the demo's own (network.ts `webNames`), set there.
+      // The name this page answers to is the demo's own.
       stored: new Set([...view.stored, "web.names"]),
-      secrets: DEMO_SECRETS.map((name) => ({ name, has_value: name !== "quad9_key" })),
-      account: { theme: null, compact_rows: false, initial_password: false, password_changed_at: iso(s.startedAt) },
     };
     states.set(s, st);
   }
@@ -173,28 +144,6 @@ export function demoRetentionH(s: DemoState): number {
   const retention = system(s).settings.retention as { short_term?: string } | undefined;
   return edgeRetentionH(retention?.short_term);
 }
-
-/**
- * The demo's stored secrets: enough (52) that the secret picker shows the many-secrets case, one
- * without a value (`quad9_key`). The GitHub provider uses `github_token`.
- */
-export const DEMO_SECRETS = [
-  "github_token",
-  "unifi_key",
-  "quad9_key",
-  "proxy-user",
-  "proxy-password",
-  "threat_api_token",
-  "feed_api_key",
-  "aws_access_key_id",
-  "aws_secret_key",
-  ...["abuseipdb", "alienvault", "censys", "crowdsec", "greynoise", "hybrid_analysis", "ipinfo", "maxmind", "misp", "opencti", "phishtank", "pulsedive", "safebrowsing", "securitytrails", "shodan", "spamhaus", "threatfox", "urlhaus", "urlscan", "virustotal", "whoisxml"].map((v) => `${v}_key`),
-  ...["cabin", "home", "office"].flatMap((site) => [`${site}-proxy-user`, `${site}-proxy-password`]),
-  ...["partner_a", "partner_b", "partner_c", "partner_d", "partner_e", "partner_f", "partner_g"].map((p) => `${p}_feed_token`),
-  ...["s3_lists", "sqs_lists", "sqs_staging"].flatMap((q) => [`${q}_access_key`, `${q}_secret_key`]),
-  "webhook_signing_key",
-  "nextdns_api_key",
-];
 
 /** The settings core stores as one value each although they are objects (settings.rs `KEYS`). The cross-check is stored per field (#71). */
 const WHOLE = new Set(["resolver"]);
@@ -331,25 +280,8 @@ function settingsIssues(patch: Rec, current: Rec) {
   return issues;
 }
 
-/** The secret names a value refers to as `${secret:name}`. */
-function refs(value: unknown, out = new Set<string>()): Set<string> {
-  if (typeof value === "string") for (const m of value.matchAll(/\$\{secret:([^}]*)\}/g)) out.add(m[1] ?? "");
-  else if (Array.isArray(value)) for (const v of value) refs(v, out);
-  else if (value !== null && typeof value === "object") for (const v of Object.values(value)) refs(v, out);
-  return out;
-}
-
-/**
- * The demo's GitHub provider signs in with a stored token, so one secret is in use. A provider
- * saved in the demo is what its save set (#70): a token taken out there stays out.
- */
-const tokenOf =
-  (s: DemoState) =>
-  (p: Rec): Rec => {
-    const id = typeof p.id === "string" ? p.id : "";
-    if (p.module !== "github" || savedIntent(s, "feed-providers", id)) return p;
-    return { ...p, config: { ...(p.config as Rec), token: "${secret:github_token}" } };
-  };
+/** The demo's GitHub provider signs in with a stored token. */
+const tokenOf = (p: Rec): Rec => (p.module === "github" ? { ...p, config: { ...(p.config as Rec), token: "${secret:github_token}" } } : p);
 
 function offlineCutoffOf(entry: DemoState["edges"][number] | undefined): number | null {
   if (!entry || entry.online) return null;
@@ -580,41 +512,14 @@ export function withSystem(inner: Inner): Inner {
     const st = system(s);
     const path = rawPath.replace(/\/$/, "") || "/";
     const seg = path.split("/").filter(Boolean).map(decodeURIComponent);
-    /** The settings view: the inner one with the stored settings. Sections another part of the demo keeps (the LAN CA's zones) stay its own. */
+    /** The settings view: the captured one with the stored settings. The LAN CA's zones stay as captured. */
     const settingsView = (): Answer => {
-      const a = inner(s, "GET", "/settings", new URLSearchParams(), undefined, now);
-      if (a.status !== 200) return a;
-      const v = a.body as { settings: Rec };
+      const v = s.fixtures["/settings"] as { settings: Rec };
       return ok({ ...v, settings: { ...st.settings, lanca: v.settings.lanca }, stored: [...st.stored].sort((a, b) => a.localeCompare(b)) });
     };
 
     if (method === "GET") {
-      if (path === "/account") {
-        return ok({ user: "admin", provider: "local", ...st.account });
-      }
-      if (seg[0] === "queues" && seg.length <= 2) return queues(s, q, now, seg[1]);
-      if (path === "/secrets") {
-        const items = st.secrets.map((secret): SecretView => ({
-          ...secret,
-          reference: `\${secret:${secret.name}}`,
-          source: "local",
-          source_unavailable: false,
-          writable: true,
-          edges: [],
-        }));
-        return ok(page(items));
-      }
-      if (path === "/config/issues") {
-        return ok(page([]));
-      }
-      if (path === "/jobs") return ok({ snapshot_epoch: "demo-jobs-epoch", snapshot_seq: 1, light_depth: 2, light_dropped: 0, heavy_depth: s.waitingJobs.length, heavy_dropped: 0, heavy_completed: 214, heavy_failed: 1, heavy_running: `${RUNNING_JOB.kind}:${RUNNING_JOB.target}` });
-      if (path === "/dnssec/queue") return ok({ items: [], depth: 6, crosscheck_depth: 0, crosscheck_items: [] });
-      // No recovery ever ran here (decision record 0240); a backup is refused.
-      if (path === "/instance/recovery") {
-        const dataset = (s.fixtures["/identity"] as { dataset?: string } | undefined)?.dataset ?? "d-0000000000000001";
-        return ok({ current: null, recent: [], dataset });
-      }
-      if (path === "/instance/backup") return refuse(403, "forbidden", "the demo has no instance to back up");
+      if (path === "/queues") return queues(s, q, now);
       if (path === "/settings") return settingsView();
       if (path === "/alert-kinds") {
         const raw = s.fixtures["/alert-kinds"] as components["schemas"]["AlertKindView"][] | undefined;
@@ -646,15 +551,7 @@ export function withSystem(inner: Inner): Inner {
       }
       const a = inner(s, method, rawPath, q, body, now);
       if (a.status !== 200) return a;
-      if (path === "/feed-providers") return ok({ ...(a.body as Rec), items: ((a.body as { items: Rec[] }).items ?? []).map(tokenOf(s)) });
-      if (seg[0] === "feed-providers" && seg.length === 2) return ok(tokenOf(s)(a.body as Rec));
-      // Its view (#70) holds the token too, set here.
-      // A provider not saved in the demo: its view holds the token too, set here. A saved one's
-      // view is its saved intent's.
-      if (seg[0] === "feed-providers" && seg[2] === "resolved" && !savedIntent(s, "feed-providers", seg[1] ?? "")) {
-        const inner2 = inner(s, method, `/feed-providers/${seg[1]}`, q, body, now);
-        if (inner2.status === 200) return ok(providerView(tokenOf(s)(inner2.body as Rec)));
-      }
+      if (path === "/feed-providers") return ok({ ...(a.body as Rec), items: ((a.body as { items: Rec[] }).items ?? []).map(tokenOf) });
       if (path === "/metrics") {
         const m = a.body as { step_s: number; series: { name: string }[]; boundaries?: unknown[] };
         const requested = (q.get("series") ?? "").split(",").filter(Boolean);
@@ -698,8 +595,6 @@ export function withSystem(inner: Inner): Inner {
       // Core refuses null at a section, but the cross-check's, which resets each of its fields (#71).
       const nulled = Object.entries(patch).filter(([k, v]) => v === null && !WHOLE.has(k) && k !== "crosscheck" && typeof st.fresh[k] === "object" && st.fresh[k] !== null);
       if (nulled.length > 0) return refuse(422, "invalid", `${nulled.map(([k]) => k).join(", ")}: a section can't be reset whole; reset its settings one by one`);
-      // The LAN CA's zones are changed on their own page (demo/network.ts).
-      if ("lanca" in patch) return inner(s, method, rawPath, q, body, now);
       const issues = settingsIssues(patch, st.settings);
       if (issues.length > 0) return refuse(422, "invalid", "the settings were refused", issues);
       applyPatch(st, patch);
@@ -707,60 +602,11 @@ export function withSystem(inner: Inner): Inner {
       return settingsView();
     }
 
-    if (seg[0] === "secrets" && seg.length === 2) {
+    if (method === "PUT" && seg[0] === "secrets" && seg.length === 2) {
       const name = seg[1] ?? "";
-      const at = st.secrets.findIndex((x) => x.name === name);
-      if (method === "PUT") {
-        if (!/^[a-z0-9_-]{1,64}$/.test(name)) return refuse(422, "invalid", "a secret's name is 1 to 64 of a-z, 0-9, - and _");
-        if (typeof (body as { value?: unknown } | undefined)?.value !== "string" || (body as { value: string }).value === "") return refuse(422, "invalid", "a secret's value must not be empty");
-        if (at >= 0) {
-          st.secrets[at] = { name, has_value: true };
-        } else {
-          st.secrets.push({ name, has_value: true });
-        }
-        rotateControllersForSecret(s, name, now);
-        return done;
-      }
-      if (method === "DELETE") {
-        if (at < 0) return refuse(404, "not_found", "no such secret");
-        if (Object.values(s.unifi.controllers).some((c) => c.api_key_secret === name)) return refuse(409, "conflict", "A controller uses this secret.");
-        const providers = inner(s, "GET", "/feed-providers", new URLSearchParams(), undefined, now).body as { items?: Rec[] } | undefined;
-        const user = (providers?.items ?? []).map(tokenOf(s)).find((p) => refs([p.config, p.trigger]).has(name));
-        if (user) return refuse(409, "conflict", `feed provider ${String(user.id)} refers to the secret ${name}`);
-        const connection = [...PROXIES, ...SQS_QUEUES].find((c) => refs(c).has(name));
-        if (connection) return refuse(409, "conflict", `${connection.name} refers to the secret ${name}`);
-        st.secrets.splice(at, 1);
-        return done;
-      }
-    }
-
-    if (method === "PUT" && path === "/account/preferences") {
-      const b = body as Record<string, unknown> | undefined;
-      if (!b || typeof b !== "object" || Array.isArray(b)) return refuse(400, "bad_request", "invalid account preferences");
-      const keys = Object.keys(b);
-      if (keys.length === 0 || keys.some((k) => k !== "theme" && k !== "compact_rows")) {
-        return refuse(422, "invalid", "name theme or compact_rows, and nothing else");
-      }
-      if ("theme" in b && b.theme !== null && b.theme !== "light" && b.theme !== "dark") {
-        return refuse(422, "invalid", "theme must be light, dark or null");
-      }
-      if ("compact_rows" in b && typeof b.compact_rows !== "boolean") {
-        return refuse(422, "invalid", "compact_rows must be true or false");
-      }
-      if ("theme" in b) st.account.theme = b.theme as "light" | "dark" | null;
-      if ("compact_rows" in b) st.account.compact_rows = b.compact_rows as boolean;
-      return ok({ user: "admin", provider: "local", ...st.account });
-    }
-
-    if (method === "POST" && path === "/account/password") {
-      const b = body as { current?: string; new?: string } | undefined;
-      // Any current password is taken, except the word "wrong", to show core's refusal.
-      if (b?.current === "wrong") return refuse(403, "forbidden", "the current password is wrong");
-      if (typeof b?.new !== "string" || b.new.length === 0) return refuse(422, "invalid", "the password must not be empty");
-      if (passwordByteLength(b.new) > MAX_PASSWORD_BYTES) return refuse(422, "invalid", "the password is too long (at most 1024 bytes)");
-      if (hasControlCharacter(b.new)) return refuse(422, "invalid", "the password cannot contain control characters");
-      st.account.initial_password = false;
-      st.account.password_changed_at = iso(now);
+      if (!/^[a-z0-9_-]{1,64}$/.test(name)) return refuse(422, "invalid", "a secret's name is 1 to 64 of a-z, 0-9, - and _");
+      if (typeof (body as { value?: unknown } | undefined)?.value !== "string" || (body as { value: string }).value === "") return refuse(422, "invalid", "a secret's value must not be empty");
+      rotateControllersForSecret(s, name, now);
       return done;
     }
 
@@ -775,20 +621,20 @@ export function withSystem(inner: Inner): Inner {
  * nothing. Wraps the whole demo, so every part's settings count.
  */
 /**
- * Profiles and edges (#71): core's view of a saved one carries the revision of what it was read
- * from, and a save sent with an older one (`base_revision`) is refused (`409 intent_changed`),
+ * Core's view of a saved profile or edge carries the revision of what it was read from, and a
+ * profile's save sent with an older one (`base_revision`) is refused (`409 intent_changed`),
  * nothing changed, as core refuses it. A draft's view has none.
  */
 export function withRevisions(inner: Inner): Inner {
   const revisionOf = (view: { stored?: unknown; effective?: unknown }) => hex(`intent:${JSON.stringify([view.stored, view.effective])}`, 32);
   return (s, method, rawPath, q, body, now) => {
     const path = rawPath.replace(/\/$/, "") || "/";
-    const one = /^\/(profiles|edges)\/([^/]+)$/.exec(path);
+    const one = /^\/profiles\/[^/]+$/.test(path);
     const base = q.get("base_revision");
     if (method === "PUT" && one && base !== null) {
       const cur = inner(s, "GET", `${path}/resolved`, new URLSearchParams(), undefined, now);
       const has = cur.status === 200 ? revisionOf(cur.body as { stored?: unknown; effective?: unknown }) : null;
-      if (has !== null && has !== base) return refuse(409, "intent_changed", `this ${one[1] === "edges" ? "edge" : "profile"} changed since its settings were read: read it again and save on what it holds now`);
+      if (has !== null && has !== base) return refuse(409, "intent_changed", "this profile changed since its settings were read: read it again and save on what it holds now");
     }
     const a = inner(s, method, rawPath, q, body, now);
     if (method === "GET" && a.status === 200 && /^\/(profiles|edges)\/[^/]+\/resolved$/.test(path)) return ok({ ...(a.body as object), revision: revisionOf(a.body as { stored?: unknown; effective?: unknown }) });

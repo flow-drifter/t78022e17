@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { handle } from "../demo/api";
 import { iso, seed } from "../demo/seed";
 import schema from "../src/api/openapi.json";
-import type { FeedStatus, FeedStatusPage } from "../src/api/schema";
+import type { FeedStatus } from "../src/api/schema";
 import { checkSchema } from "../src/test/contract";
 import core from "../src/test/fixtures/core.json";
 import wave from "../src/test/fixtures/w5.json";
@@ -21,13 +21,8 @@ describe("manual feed status", () => {
     state.feeds.push({ id: "new-list", name: "New list", format: "adblock" });
     const now = state.startedAt;
     function read(at: number) {
-      const get = (path: string) => handle(state, "GET", path, new URLSearchParams(), undefined, at).body;
-      const row = (get("/feed-status") as FeedStatusPage).items.find((f) => f.feed === id);
-      const detail = get(`/feeds/${id}/status`) as FeedStatus;
-      expect(row).toEqual(detail);
-      for (const status of [row, detail]) {
-        expect(checkSchema(schema.components.schemas.FeedStatus, status)).toEqual([]);
-      }
+      const detail = handle(state, "GET", `/feeds/${id}/status`, new URLSearchParams(), undefined, at).body as FeedStatus;
+      expect(checkSchema(schema.components.schemas.FeedStatus, detail)).toEqual([]);
       expect(detail).toMatchObject({
         feed: id, manual: true, busy: false, failures: 0, checks_24h: 0, failures_24h: 0, changes_7d: 0,
         delay: { median_s: null, p90_s: null, sample: { exact: 0, interval_only: 0 }, window_s: 604800 },

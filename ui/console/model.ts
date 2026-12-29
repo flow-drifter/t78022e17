@@ -933,7 +933,7 @@ export function session(dataSet: DataSet = "basic") {
   const { ids, community } = createDemoIdsFixtures();
   const state = prepareSeedState(sample, ids, community);
   if (dataSet === "full") fillState(state);
-  // The standalone build omits the Node certificate service in demo/network.ts.
+  // The simulator has no gateways that wait for approval.
   let pendingEdges = [
     {
       key: "SHA256:Zk3vQ0p7m1Xc9sLwT2bYh8RjN4uEa6dGf5oKiPqUxWy",
@@ -1985,7 +1985,7 @@ export function session(dataSet: DataSet = "basic") {
     },
     createBundle(def: DemoBundle["def"] & { id: string }) {
       checkName("bundles", required(def.name, "bundle name"));
-      const b = { def, head: hex(def.id), builtAt: Date.now(), named: {}, active: {}, built: {}, runs: {} };
+      const b = { def, head: hex(def.id), builtAt: Date.now(), built: {}, runs: {} };
       state.bundles.push(b);
       refreshChecks();
       startBuild(state, b, Date.now());
@@ -2123,8 +2123,7 @@ export function session(dataSet: DataSet = "basic") {
     },
     saveEdge(id: string, draft: EdgeDef, applyDevice?: () => void) {
       if (draft.name !== undefined) checkName("unifi", draft.name, id);
-      // The certificate service isn't in the offline build. Use the same
-      // draft resolver as the demo API and retain just the overrides.
+      // Resolve the draft as the simulator does, and retain just the overrides.
       const edge = required(state.edges.find((e) => e.def.id === id), "edge");
       const view = api("/edge-drafts/resolve", "POST", draft) as ResolvedView;
       // Validate and resolve the whole edge before committing either half of a gateway edit.
