@@ -548,7 +548,10 @@ try {
   assert.match(await stamp.innerText(), /\d{2}:\d{2}:\d{2}$/);
   const timestamp = await at(".evidence-record small").innerText();
   await evidence.getByRole("button", { name: "Next page" }).click();
-  assert.notEqual(await at(".evidence-record small").innerText(), timestamp);
+  const copyTime = await at(".evidence-record small").innerText();
+  assert.notEqual(copyTime, timestamp);
+  const copyLink = page.url();
+  assert.ok(copyLink.startsWith(alertLink + "/"));
   const pending = page.waitForEvent("download");
   await click("Export evidence");
   const saved = JSON.parse(await readFile(await (await pending).path(), "utf8"));
@@ -567,12 +570,13 @@ try {
   assert.equal(await domainCell.getAttribute("title"), flagged);
   assert.equal(await domainCell.locator(".name").getAttribute("title"), flagged);
   await page.goBack();
-  await page.waitForURL(alertLink);
+  await page.waitForURL(copyLink);
+  assert.equal(await at(".evidence-record small").innerText(), copyTime);
   await events.first().getByRole("link").click();
   await page.waitForURL(/#queries\//);
   assert.equal(await at(".inspector .identity time").first().getAttribute("datetime"), eventTime);
   await page.goBack();
-  await page.waitForURL(alertLink);
+  await page.waitForURL(copyLink);
   await row("Kids console got an answer");
   await click("Check lists");
   assert.match(await evidence.innerText(), /Allowed/);

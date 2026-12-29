@@ -217,7 +217,8 @@ function alertHistory(s: DemoState) {
     const rows: HistoryRow[] = raises.map((at, i) => ({
       at: iso(at),
       change: "raised",
-      detail: copied.length > 0 && a.kind !== "category_answered" && records[i]
+      // Each occurrence names its own query, also where a feed's change raised them all at once.
+      detail: records[i]
         ? { ...(a.details as Rec), record: records[i].id }
         : a.details,
     }));
@@ -499,6 +500,17 @@ function stillHolds(s: DemoState, a: Alert): boolean {
   return false;
 }
 
+/** An alert's history. One added after the start, as in the Full data, begins with what its own fields say. */
+function historyOf(inv: Investigate, a: Alert): HistoryRow[] {
+  const known = inv.history.get(a.id);
+  if (known) return known;
+  const rows: HistoryRow[] = [{ at: a.first_seen, change: "raised", detail: a.details }];
+  if (a.count > 1) rows.push({ at: a.last_seen, change: "raised", detail: a.details });
+  if (a.state === "resolved") rows.push({ at: a.last_seen, change: "resolved", detail: null });
+  inv.history.set(a.id, rows);
+  return rows;
+}
+
 const padId = (id: unknown) => String(Number(id) || 0).padStart(16, "0");
 
 function alertRule(a: Alert): { domain: string; device: string | null } | null {
@@ -533,6 +545,8 @@ function matchesAlertBackfill(a: Alert, r: LogRecord, slackMs = 0): boolean {
   // A later feed verdict can refer to answers that predate the alert.
   const answeredAt = (a.details as Rec | null)?.answered_at;
   const since = Date.parse(a.kind === "category_answered" && typeof answeredAt === "string" ? answeredAt : a.first_seen) - slackMs;
+  // What came after a resolved alert is no evidence of it.
+  if (a.state === "resolved" && Date.parse(r.ts) > Date.parse(a.last_seen) + slackMs) return false;
   return Number.isNaN(since) || Date.parse(r.ts) >= since;
 }
 
@@ -888,13 +902,14 @@ export function withInvestigate(inner: Inner): Inner {
     if (seg[0] === "alerts" && seg.length > 1) {
       const a = s.alerts.find((x) => String(x.id) === seg[1]);
       if (!a) return refuse(404, "not_found", "no such alert");
-      if (method === "GET" && seg.length === 2) return ok({ alert: a, device_id: deviceIdOf(s, (a.details as Rec | null)?.device), device_context: s.unifi.alerts.get(a.id), history: inv.history.get(a.id) ?? [], history_dropped: 0 });
+      if (method === "GET" && seg.length === 2) return ok({ alert: a, device_id: deviceIdOf(s, (a.details as Rec | null)?.device), device_context: s.unifi.alerts.get(a.id), history: historyOf(inv, a), history_dropped: 0 });
       if (method === "GET" && seg[2] === "evidence" && seg.length === 3) return ok(evidence(inv, s, a, q));
       if (method === "POST" && seg[2] === "resolve") {
         if (a.state === "open") {
+          const history = historyOf(inv, a);
           a.state = "resolved";
           a.resolved_by_hand = true;
-          inv.history.get(a.id)?.push({ at: iso(now), change: "resolved", detail: { by: "hand" } });
+          history.push({ at: iso(now), change: "resolved", detail: { by: "hand" } });
           if (stillHolds(s, a)) inv.reraise.set(a.id, now + RERAISE_MS);
         }
         return ok(a);
@@ -902,10 +917,11 @@ export function withInvestigate(inner: Inner): Inner {
       if (method === "POST" && seg[2] === "reopen") {
         if (a.state === "resolved") {
           if (!a.resolved_by_hand) return refuse(409, "conflict", `alert ${a.id} can't be reopened: its cause cleared. It is raised again if the cause returns`);
+          const history = historyOf(inv, a);
           a.state = "open";
           a.resolved_by_hand = false;
           inv.reraise.delete(a.id);
-          inv.history.get(a.id)?.push({ at: iso(now), change: "reopened_by_hand", detail: null });
+          history.push({ at: iso(now), change: "reopened_by_hand", detail: null });
         }
         return ok(a);
       }

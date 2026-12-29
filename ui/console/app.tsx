@@ -65,6 +65,10 @@ type Route = {
   listPage?: number;
   from?: string;
   field?: string;
+  /** The copy of an alert's recorded evidence. */
+  copy?: string;
+  /** How far back the logs go. */
+  logs?: string;
   tab?: string;
   overrides?: boolean;
   create?: boolean;
@@ -116,6 +120,8 @@ function readRoute(): Route {
     id: routeId,
     tab: diagEdgeId ? undefined : modes.get(third ?? ""),
     field,
+    copy: page === "alerts" && third === "evidence" && fourth ? decodeSegment(fourth) : undefined,
+    logs: page === "diagnostics" ? params.get("range") ?? undefined : undefined,
     overrides: params.has("overrides"),
     listPage,
     search,
@@ -129,13 +135,15 @@ function routePathSegments(route: Route, mode?: string) {
   if (route.page === "diagnostics" && route.id?.startsWith(DIAG_EDGE_PREFIX)) {
     return [route.page, "edges", encodeURIComponent(route.id.slice(DIAG_EDGE_PREFIX.length))];
   }
-  return [route.page, route.id, mode, route.field];
+  const copy = route.tab === "Recorded evidence" && route.copy ? encodeURIComponent(route.copy) : undefined;
+  return [route.page, route.id, mode, route.field ?? copy];
 }
 function pathOf(route: Route, period: TimeSpan, zoom?: TimeSpan) {
   const { filters, page, search, listPage, tab, overrides, create } = route;
   const params = new URLSearchParams();
   if (overrides) params.set("overrides", "1");
   if (search) params.set("q", search);
+  if (route.logs) params.set("range", route.logs);
   for (const [kind, selected] of Object.entries(filters ?? {})) {
     for (const value of selected) params.append(kind, value);
   }
@@ -643,7 +651,7 @@ function WorkspacePageContent({
     case "admin":
       return <Administration key={reset} ctx={ctx} />;
     case "diagnostics":
-      return <Diagnostics key={[reset, id, search].join("-")} ctx={ctx} source={id} search={search} />;
+      return <Diagnostics key={[reset, id, search, route.logs].join("-")} ctx={ctx} source={id} search={search} since={route.logs} />;
     case "ids":
       return <IdsIntegration id={id} {...ctx} />;
     case "health":
@@ -925,8 +933,9 @@ function App() {
     return link(pathOf(next, period, zoom), () => navigate(next, replace));
   }
   function destination([destPage, destId, destSearch = "", destTab, destField, destFilters]: Parameters<Go>): Route {
-    const filters = destFilters?.profile ? { profile: [destFilters.profile] } : undefined;
-    return { page: destPage, id: destId, tab: destTab, field: destField, ...(destPage === "queries" ? queryScope(destSearch, filters) : { search: destSearch, filters }) };
+    const { profile, device, window: logs } = destFilters ?? {};
+    const filters = profile || device ? { ...(profile && { profile: [profile] }), ...(device && { device: [device] }) } : undefined;
+    return { page: destPage, id: destId, tab: destTab, field: destField, logs, ...(destPage === "queries" ? queryScope(destSearch, filters) : { search: destSearch, filters }) };
   }
   function openDestination(next: Route) {
     const byName = next.page === "queries" && !next.id && !!next.filters?.exact?.length;
@@ -973,6 +982,7 @@ function App() {
     return {
       ...route,
       field: undefined,
+      copy: undefined,
       create: false,
       from: undefined,
       id: nextId,
@@ -1114,6 +1124,8 @@ function App() {
     },
     healthSource: [healthSource, setHealthSource],
     createDependency: setDependency,
+    copy: route.copy,
+    selectCopy: (record) => navigate({ ...route, copy: record }, true),
     data,
     go,
     range,
@@ -1205,11 +1217,11 @@ function App() {
               data={data}
               range={range}
               go={go}
-              searchLink={(destPage, destSearch) =>
-                link(pathOf({ page: destPage, search: destSearch }, period, zoom), () =>
-                  openDestination({ page: destPage, search: destSearch }),
-                )
-              }
+              searchLink={(destPage, destSearch) => {
+                // The search covers alerts of every status, and so does its list.
+                const next: Route = { page: destPage, search: destSearch, filters: destPage === "alerts" ? { quick: ["All"] } : undefined };
+                return link(pathOf(next, period, zoom), () => openDestination(next));
+              }}
               close={() => setFinder(false)}
             />
           )}

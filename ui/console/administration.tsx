@@ -42,6 +42,7 @@ function Access({ ctx }: Readonly<{ ctx: Context }>) {
   const values = { ...saved, ...draft };
   const files = values.tls === "file";
   const zones = ctx.demo.ca.zones;
+  const defaultHost = coreHosts([], zones)[0];
   function host(raw: string) {
     const name = raw.trim().toLowerCase().replace(/\.$/, "");
     if (name.length > 253 || !name.split(".").every(isDnsLabel) || !zones.some((z) => name.endsWith("." + z)))
@@ -93,9 +94,10 @@ function Access({ ctx }: Readonly<{ ctx: Context }>) {
         {input("key", "Private key file", "Enter only the path. Never paste the private key.", "/etc/picket/key.pem")}
         <p>The demo cannot check files on Core. Check both paths before restarting.</p>
       </>}
-      {input("names", accessFields[1], "Separate names with commas. Use names under a permitted LAN CA zone. The first is used for the console and gateways.", new URL(ctx.data.adminUrl).hostname)}
+      {input("names", accessFields[1], "Separate names with commas. Use names under a permitted LAN CA zone. The first is used for the console and gateways.", defaultHost)}
       {values.names !== saved.names && <Note severity="warning" title="Check access before saving">
-        Core will only accept requests for the configured names. Make sure the new address resolves and is covered by the certificate.
+        {values.names.trim() ? "Core will only accept requests for the configured names." : <>The console goes back to <strong>{defaultHost}</strong>.</>}{" "}
+        Make sure the new address resolves and is covered by the certificate.
       </Note>}
       {input("dns", accessFields[2], "All gateways share this name under a permitted LAN CA zone. Leave blank to turn off DoH and DoT.", "Off")}
       {saved.dns && !values.dns.trim() && <Note severity="warning" title="Encrypted DNS will turn off">
@@ -318,12 +320,12 @@ const gapReasons = {
   unreadable: "The gateway could not read a diagnostic file.",
 };
 
-export function Diagnostics({ ctx, source = "core", search }: Readonly<{ ctx: Context; source?: string; search: string }>) {
+export function Diagnostics({ ctx, source = "core", search, since }: Readonly<{ ctx: Context; source?: string; search: string; since?: string }>) {
   const { demo, data, go } = ctx;
   const sourceRef = useMemo(() => parseDiagSourceId(source), [source]);
   const sourceValue = diagSourceRouteId(sourceRef);
   const edge = sourceRef.kind === "edge" ? data.edges.find((e) => e.id === sourceRef.id) : undefined;
-  const [range, setRange] = useState<DiagWindow>("24h");
+  const [range, setRange] = useState<DiagWindow>(WINDOWS.find((w) => w === since) ?? "24h");
   const [term, setTerm] = useState(search);
   const [selected, setSelected] = useState<Selections>({});
   const { severity: levels = [], component: components = [] } = selected;

@@ -1141,14 +1141,16 @@ function CollectionEmptyState({
   zoomed,
   onClear,
   elsewhere,
+  elsewhereLabel,
   onShowAll,
 }: Readonly<{
   page: List;
   hasRows: boolean;
   zoomed: boolean;
   onClear: () => void;
-  /** What the search finds outside the chosen quick filter. */
+  /** What the search finds outside the chosen quick filter or device. */
   elsewhere: number;
+  elsewhereLabel: string;
   onShowAll: () => void;
 }>) {
   return (
@@ -1164,7 +1166,7 @@ function CollectionEmptyState({
       {elsewhere > 0 && (
         <p>
           <button className="text-link" onClick={onShowAll}>
-            Show {fmt(elsewhere)} {elsewhere === 1 ? "match" : "matches"} under All
+            Show {fmt(elsewhere)} {elsewhere === 1 ? "match" : "matches"} {elsewhereLabel}
           </button>
         </p>
       )}
@@ -1311,6 +1313,14 @@ export function Collection({
       ),
     [matches, segments, sort],
   );
+  // Another device can have asked for the name.
+  const otherDevices = useMemo(
+    () =>
+      page === "queries" && !filtered.length && selected.device?.length
+        ? rows.filter((r) => rowMatchesScope(r, term, servedId, gateway, providerId, exactName)).length
+        : 0,
+    [page, filtered, selected.device, rows, term, servedId, gateway, providerId, exactName],
+  );
   const ids = useMemo(() => filtered.map((r) => r.id), [filtered]);
   const current = ids.indexOf(id || "");
   const [width, setWidth] = useState(940);
@@ -1441,9 +1451,10 @@ export function Collection({
               page={page}
               hasRows={rows.length > 0}
               zoomed={zoomed}
-              elsewhere={page === "queries" ? 0 : matches.length}
+              elsewhere={page === "queries" ? otherDevices : matches.length}
+              elsewhereLabel={page === "queries" ? "from all devices" : "under All"}
               onShowAll={() => {
-                updateScope(search, { ...selected, quick: ["All"] });
+                updateScope(search, page === "queries" ? { ...selected, device: undefined } : { ...selected, quick: ["All"] });
                 reset();
               }}
               onClear={() => {

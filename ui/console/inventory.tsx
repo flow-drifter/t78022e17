@@ -65,6 +65,9 @@ import {
 export interface DetailProps {
   openTrial: (profile: string) => void;
   createDependency: (request: Dependency) => void;
+  /** The evidence copy of an alert that the address names, and how to name another. */
+  copy?: string;
+  selectCopy?: (record: string) => void;
   copyFrom?: Data[Duplicable][number];
   duplicate: (from: string) => LinkProps;
   healthSource: [string, (value: string) => void];
@@ -810,9 +813,10 @@ export function DeviceDetails({ d, ctx }: Readonly<{ d: Station; ctx: DetailProp
               </Note>
             )}
             {request && (
-              <Note title={request.refusal ? <>Temporary allow refused · {relativeTime(requestAlert?.last_seen)}</> : "Temporary allow pending"} severity={request.refusal ? "warning" : undefined}
+              <Note title={request.refusal ? "Temporary allow refused" : "Temporary allow pending"} severity={request.refusal ? "warning" : undefined}
                 action={<AlertLink alert={requestAlert} go={go} />}>
-                {data.display(request.name)} · {(request.refusal && refusalText(request.refusal, online(d))) ?? "Waiting for the gateway. If the device is away, the gateway will check the request again when it returns, unless it expires first."}
+                {data.display(request.name)} · {requestAlert && <>{relativeTime(requestAlert.last_seen)} · </>}
+                {(request.refusal && refusalText(request.refusal, online(d))) ?? "Waiting for the gateway. If the device is away, the gateway will check the request again when it returns, unless it expires first."}
               </Note>
             )}
             <DeviceAllowsSection d={d} allows={allows} ctx={ctx} />

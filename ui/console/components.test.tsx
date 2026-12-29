@@ -1756,7 +1756,7 @@ describe("demo Diagnostics source identity, All kept range, offline gateway link
 
     // 2. Offline gateway links back to the gateway page as well as Core logs.
     render(<Diagnostics ctx={{ demo: customDemo, data, changed: () => {}, go }} source="edge:e-down" search="" />);
-    expect(screen.getByRole("link", { name: "Open gateway" })).toHaveAttribute("href", "#unifi/e-down");
+    expect(screen.getByRole("link", { name: "Open gateway" })).toHaveAttribute("href", "#unifi/gw-down");
     expect(screen.getByRole("link", { name: "Search Core logs" })).toHaveAttribute("href", "#diagnostics/core/e-down");
   });
 });

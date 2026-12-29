@@ -6,7 +6,10 @@ export function RangeTimeField({
   resolved,
   onTextChange,
   onOffsetChange,
+  problem,
 }: Readonly<{
+  /** Why this time can't be used. */
+  problem?: string;
   label: string;
   draft: EndpointDraft;
   resolved: ResolvedEndpoint;
@@ -43,6 +46,7 @@ export function RangeTimeField({
           </fieldset>
         </div>
       )}
+      {problem && <small className="amber">{problem}</small>}
       {skipped && <small className="amber">This local time is skipped by a clock change.</small>}
     </div>
   );

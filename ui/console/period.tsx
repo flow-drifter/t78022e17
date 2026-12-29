@@ -9,6 +9,7 @@ import {
   createEndpointDraft,
   editEndpointOffset,
   editEndpointText,
+  queryTime,
   parsePresetHours,
   resolveEndpointDraft,
 } from "./time-span";
@@ -57,7 +58,8 @@ export function writeQueryWindow(params: URLSearchParams, period: TimeSpan, zoom
 type Props = { range: TimeSpan; apply: (range: TimeSpan) => void };
 
 function CustomRange({ range, apply }: Readonly<Props>) {
-  const [start, setStart] = useState(() => createEndpointDraft(range.from));
+  // The window moves on while the form is open. Start a minute inside it.
+  const [start, setStart] = useState(() => createEndpointDraft(Math.max(range.from, preset(72, Date.now()).from + shortestRange)));
   const [end, setEnd] = useState(() => createEndpointDraft(range.to));
   const resolvedStart = resolveEndpointDraft(start);
   const resolvedEnd = resolveEndpointDraft(end);
@@ -83,6 +85,7 @@ function CustomRange({ range, apply }: Readonly<Props>) {
         label="From"
         draft={start}
         resolved={resolvedStart}
+        problem={from < bounds.from ? "The earliest start is " + queryTime(bounds.from) + "." : undefined}
         onTextChange={(value) => setStart((prev) => editEndpointText(prev, value))}
         onOffsetChange={(offsetMin) => setStart((prev) => editEndpointOffset(prev, offsetMin))}
       />
@@ -90,6 +93,7 @@ function CustomRange({ range, apply }: Readonly<Props>) {
         label="To"
         draft={end}
         resolved={resolvedEnd}
+        problem={to > bounds.to ? "The latest end is now." : undefined}
         onTextChange={(value) => setEnd((prev) => editEndpointText(prev, value))}
         onOffsetChange={(offsetMin) => setEnd((prev) => editEndpointOffset(prev, offsetMin))}
       />

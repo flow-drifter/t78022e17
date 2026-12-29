@@ -51,7 +51,16 @@ export function StatusRow({
   children: ReactNode;
 }>) {
   return (
-    <details name="diagnostics" open={defaultOpen}>
+    <details
+      name="diagnostics"
+      open={defaultOpen}
+      onToggle={(e) => {
+        // Another section closes at the same time, which can pull this heading out of sight.
+        if (!e.currentTarget.open) return;
+        e.currentTarget.scrollIntoView({ block: "nearest" });
+        e.currentTarget.querySelector("summary")?.scrollIntoView({ block: "nearest" });
+      }}
+    >
       <summary>
         <Icon size={17} />
         <strong>{title}</strong>

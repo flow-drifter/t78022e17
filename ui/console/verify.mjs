@@ -259,8 +259,15 @@ try {
   await nav("alerts");
   await button("Filter");
   await byLabel("Search alerts").fill("new configuration into service");
+  // The search keeps the status and offers what it finds under the others.
+  assert.equal(await at(".grid tbody tr").count(), 0);
+  assert.match(await at(".toolbar .segments [aria-pressed=true]").innerText(), /Open/);
+  await page.keyboard.press("Escape");
+  await button("Show 1 match under All");
   assert.equal(await at(".grid tbody tr").count(), 1);
   assert.match(await at(".toolbar .segments [aria-pressed=true]").innerText(), /All/);
+  await at(".toolbar .segments button").filter({ hasText: /^Open/ }).click();
+  await button("Filter");
   await button("Clear all");
   assert.match(await at(".toolbar .segments [aria-pressed=true]").innerText(), /Open/);
   await page.keyboard.press("Escape");
@@ -439,7 +446,7 @@ try {
   await at("tbody tr").filter({ hasText: "Test VM" }).getByText("Temporary allow refused").waitFor();
   await nav("unifi");
   await attention.click();
-  await at("tbody tr").filter({ hasText: "Office" }).getByText("Not installed").waitFor();
+  await at("tbody tr").filter({ hasText: "Office" }).getByText("Guard not installed").waitFor();
   await at("tbody tr").filter({ hasText: "Home gateway" }).getByText("Firewall delay").waitFor();
   await nav("clients");
   await row("Lab sensor");
@@ -777,7 +784,8 @@ try {
   assert.equal(await allowedDecision.getAttribute("aria-pressed"), "true");
   assert.deepEqual(new Set(await at(".queries tbody .state").allTextContents()), new Set(["Allowed", "Blocked"]));
   assert.ok((await chart.getAttribute("aria-label")).includes(combined + " queries"));
-  assert.match(await chart.getAttribute("aria-label"), /0 refused · 0 failed/);
+  // The decisions left out aren’t counted.
+  assert.doesNotMatch(await chart.getAttribute("aria-label"), /refused|failed/);
   assert.ok((await at(".list-foot").innerText()).includes(combined + " queries"));
   await allowedDecision.click();
   await blockedDecision.click();

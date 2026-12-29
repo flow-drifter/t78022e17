@@ -27,7 +27,10 @@ try {
   ]) {
     await show(list + "?q=" + term + "&" + filter);
     assert.equal(await at('.navlink[href="#' + list + '"]').getAttribute("aria-current"), "page");
-    await at(".segments button").filter({ hasText: new RegExp("^" + quick) }).click();
+    const filterButton = at(".segments button").filter({ hasText: new RegExp("^" + quick) });
+    // Open is chosen from the start, but only a click puts a choice in the address.
+    if ((await filterButton.getAttribute("aria-pressed")) === "true") await at(".segments button").first().click();
+    await filterButton.click();
     const row = at(".grid tbody tr").first();
     const link = row.locator("a").first();
     const href = await link.getAttribute("href");

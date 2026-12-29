@@ -1895,6 +1895,14 @@ strong + .facts {
   color: var(--ink);
   white-space: nowrap;
 }
+.timeline-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  padding: 0 8px 10px;
+}
 .waterfall .section {
   padding: 13px;
 }

@@ -602,11 +602,20 @@ export function buildState({ build, behind }: Bundle) {
   return { label: "Built", tone: "green" };
 }
 
-function BundleBuildSummary({ b }: Readonly<{ b: Bundle }>) {
+/** The entries of a kind that a bundle's sources give it. */
+function given(b: Bundle, feeds: readonly Feed[], type: "ip" | "browser") {
+  return (b.feeds ?? []).reduce((sum, m) => {
+    if (m.rule_types && !m.rule_types.includes(type)) return sum;
+    return sum + (feeds.find((f) => f.id === m.feed)?.status.totals[type] ?? 0);
+  }, 0);
+}
+
+function BundleBuildSummary({ b, feeds }: Readonly<{ b: Bundle; feeds: readonly Feed[] }>) {
   if (edgeBuild(b)) {
+    const ip = given(b, feeds, "ip");
     return (
       <>
-        {!!b.feeds?.length && b.keys === 0 && (
+        {!!b.feeds?.length && b.keys + ip + given(b, feeds, "browser") === 0 && (
           <Note severity="warning">No source feed gives this bundle any rules. Check their rule types under Settings → Advanced.</Note>
         )}
         <div className="figures">
@@ -621,6 +630,7 @@ function BundleBuildSummary({ b }: Readonly<{ b: Bundle }>) {
         </div>
         <FactList
           rows={[
+            ...(ip ? [{ label: "IPs and ranges", value: fmt(ip) }] : []),
             { label: "Disk-backed pages", value: memory(b.disk) },
             { label: "Memory cap", value: b.hot_max_mib ? `${b.hot_max_mib} MiB` : "None" },
           ]}
@@ -711,7 +721,7 @@ export function BundleDetails({ b, ctx }: Readonly<{ b: Bundle; ctx: DetailProps
               </Identity>
               {b.build.error && <Note severity="warning">{escapeControl(b.build.error)}</Note>}
               <Section title="Latest build" action={b.trial_profile ? <small>{purpose(b.purpose)}</small> : undefined}>
-                <BundleBuildSummary b={b} />
+                <BundleBuildSummary b={b} feeds={data.feeds} />
                 {b.rulesUrl && (
                   <a className="text-link" {...go.link("ids", b.id)}>
                     Suricata downloads <ArrowUpRight size={14} />
@@ -779,7 +789,8 @@ function dnssecOutcomeTone(outcome: string) {
 function Record({ l, ctx }: Readonly<{ l: Log; ctx: DetailProps }>) {
   const { data, go } = ctx;
   const device = data.stationFor(l);
-  const alert = data.alerts.find((a) => a.state === "open" && (a.details as { record?: string } | null)?.record === l.id);
+  const alert = data.alerts.find((a) => a.state === "open" &&
+    [a.details, ...a.history.map((entry) => entry.detail)].some((detail) => (detail as { record?: string } | null)?.record === l.id));
   const check = data.latestCheck(l);
   const proof = check?.proof || check?.ede_text;
   const dnssecAlert =
@@ -869,7 +880,15 @@ function Record({ l, ctx }: Readonly<{ l: Log; ctx: DetailProps }>) {
       setTab={ctx.setTab}
       items={[
         { label: "Overview", content: overview },
-        { label: "Timeline", content: <QueryTimeline log={l} lookups={data.lookups} /> },
+        { label: "Timeline", content: (
+          <>
+            <div className="timeline-head">
+              {device ? <DeviceLabel device={device} /> : <UnknownDevice address={l.source_addr} />}
+              <small>{timestamp(l.ts)} · {l.qtype}</small>
+            </div>
+            <QueryTimeline log={l} lookups={data.lookups} />
+          </>
+        ) },
       ]}
     />
   );

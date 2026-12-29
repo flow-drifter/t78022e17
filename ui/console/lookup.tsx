@@ -343,7 +343,8 @@ function LookupActions({ item, ctx }: Readonly<{ item: Entry; ctx: DetailProps }
               className="action secondary"
               onClick={() => {
                 demo.testLookup(item);
-                changed("Simulated self-test completed");
+                const passed = demo.lookupStatus.get(item.id)?.last?.passed;
+                changed(passed ? "Self-test passed · Demo" : "Self-test failed · Expected clean, got blocked", !passed);
               }}
             >
               <FlaskConical />

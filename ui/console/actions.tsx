@@ -72,8 +72,8 @@ import { FieldError } from "./setting-focus";
 // Use the same inspector and footer as nested resource creation. The parent
 // stays mounted so cancelling returns to the original row, tab and draft.
 export function PanelAction({
-  label, hint, title, submit, children, apply, compact, submitDisabled, icon, onOpen, onOpenChange,
-}: ActionProps & { compact?: boolean; submitDisabled?: boolean; onOpen?: () => void }) {
+  label, hint, title, submit, children, apply, compact, submitDisabled, icon, onOpen, onOpenChange, footerNote,
+}: ActionProps & { compact?: boolean; submitDisabled?: boolean; onOpen?: () => void; footerNote?: ReactNode }) {
   const [open, setOpen] = useState(false);
   function setDialogOpen(next: boolean) {
     if (next) onOpen?.();
@@ -94,7 +94,7 @@ export function PanelAction({
             <Dialog.Close className="icon" aria-label="Close details"><X /></Dialog.Close>
           </div>
           <div className="tab-body">
-            <InlineEdit dirty unsaved={false} submit={submit} submitDisabled={submitDisabled}
+            <InlineEdit dirty unsaved={false} footerNote={footerNote} submit={submit} submitDisabled={submitDisabled}
               cancel={() => setDialogOpen(false)} apply={() => { void apply(); setDialogOpen(false); }}>
               <div className="section">{children}</div>
             </InlineEdit>

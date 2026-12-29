@@ -1302,7 +1302,8 @@ export function session(dataSet: DataSet = "basic") {
     for (const server of servers) {
       if ((counts.get(server.name) ?? 0) > 1) {
         const group = catalog.groups.find((g) => g.id === server.owner);
-        if (group) server.name = group.name + " · " + server.name;
+        // The server comes first: a long group name would push it out of a table.
+        if (group) server.name += " · " + group.name;
       }
     }
     return servers;

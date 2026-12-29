@@ -553,7 +553,8 @@ try {
   await check("ADS.example.NET.", /Blocked.*HaGeZi Light in Common blocks/s);
   await check("https://example.net", /Invalid name/);
   await check("192.0.2.1", /Invalid name/);
-  await check("cdn.tracker.example.com", /Allowed.*exception/s);
+  // An exception in Manual block lifts nothing of another feed.
+  await check("cdn.tracker.example.com", /Blocked.*HaGeZi Light in Common blocks/s);
   await check("chat.example.social", /Allowed.*only monitors/s);
   await check("videos.example.tv", /Allowed.*No blocking rule/s);
   await row("Kids");
@@ -1056,7 +1057,7 @@ try {
   await blocked.locator("a").first().click();
   await btn("Allow temporarily");
   await choose("Duration", "72 hours");
-  await at(".action-panel").getByRole("button", { name: "Allow temporarily" }).click();
+  await at(".action-panel").getByRole("button", { name: "Allow for 72 hours" }).click();
   assert.match(await panel.innerText(), /Temporarily allowed/);
   assert.match(await blocked.innerText(), /Blocked/);
   await nav("Client Devices");
@@ -1316,7 +1317,7 @@ try {
   await btn("Cancel");
   assert.equal(currentId(), mixedId);
   await nav("Upstreams");
-  await row("Mixed DNS · Cloudflare DoT 1.0.0.1");
+  await row(/^Cloudflare DoT .+ · Mixed DNS$/);
   await followLink("Edit Mixed DNS group");
   assert.equal(currentId(), mixedId);
   await row("Cloudflare");
@@ -1693,7 +1694,7 @@ try {
   await close();
   await nav("UniFi Devices");
   await at(".grid tbody a")
-    .filter({ hasText: /^Office$/ })
+    .filter({ hasText: /^Office(Guard|$)/ })
     .click();
   await edit();
   await fill("Console URL", "http://office.example");
