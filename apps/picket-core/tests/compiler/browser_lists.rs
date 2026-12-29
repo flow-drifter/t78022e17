@@ -559,6 +559,42 @@ async fn a_subdomain_exception_at_the_name_keeps_its_rules() {
     assert!(!pruned.contains("||plain.example/x.gif"), "{pruned}");
 }
 
+/// A name below that may resolve, by an exception, an allow bundle or a rule for some queries only, lets a page
+/// load from it: the blocked name's browser rules stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_below_that_may_resolve_keeps_the_rules() {
+    let c = core().await;
+    browser_feed(&c, "bf").await;
+    browser_feed(&c, "af").await;
+    let bundle = json!({"id": "bl", "name": "bl", "feeds": [{"feed": "bf"}]});
+    put_entity(&c, "bundles", "bl", bundle).await;
+    let bundle = json!({"id": "al", "name": "al", "purpose": "allow", "feeds": [{"feed": "af"}]});
+    put_entity(&c, "bundles", "al", bundle).await;
+    let (_, mut p) = get(&c, "/profiles/default").await;
+    p["allow"] = json!(["al"]);
+    p["block"] = json!(["bl"]);
+    put_entity(&c, "profiles", "default", p).await;
+    for (block, allow, stays) in [
+        ("||else.example^", "||else.example^", false),
+        ("@@||ok.tracker.example^", "||else.example^", true),
+        ("||else.example^", "||ok.tracker.example^", true),
+        ("||else.example^", "||ok.tracker.example^$dnstype=A", true),
+    ] {
+        let rules = "||tracker.example^\n||tracker.example/x.gif\n||plain.example^\n||plain.example/x.gif\n";
+        save(&c, "bf", &format!("{rules}{block}\n")).await;
+        save(&c, "af", &format!("{allow}\n")).await;
+        build(&c, "bl").await;
+        build(&c, "al").await;
+        picket_core::lists::build_profile_lists(&c.state, "default")
+            .await
+            .unwrap();
+        let list = served(&c, "/lists/profiles/default.txt").await;
+        let has = |rule: &str| list.lines().any(|l| l == rule);
+        assert_eq!(has("||tracker.example/x.gif"), stays, "{block} {allow}: {list}");
+        assert!(!has("||plain.example/x.gif"), "{block} {allow}: {list}");
+    }
+}
+
 /// An exception written as a wildcard keeps a profile's list whole. A `$badfilter` rule on an exception for a
 /// name does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

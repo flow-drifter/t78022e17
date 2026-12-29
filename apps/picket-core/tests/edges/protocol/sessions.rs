@@ -1039,6 +1039,53 @@ async fn a_changed_guard_is_stored_before_the_interval_ends() {
     assert_eq!(stored_at, [1000, 1000, 3000, 3000, 5000]);
 }
 
+/// The versions an edge ran before are kept beside those it runs now, so that their lists stay a while. A
+/// heartbeat that names the same ones again changes nothing. What the Guard found is kept too, until it is over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_heartbeat_keeps_the_versions_before_and_the_guards_findings() {
+    let c = common::start_core(plain()).await;
+    let hub = &c.state.edges.hub;
+    hub.set_heartbeat_interval(std::time::Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let [first, second] = [b"first", b"other"].map(|x| {
+        let id = picket_api::ids::object_id(x);
+        picket_api::ids::short_id(&id).to_string()
+    });
+    let mut seen = vec![];
+    for (up_ms, config, repaired, failures) in [
+        (1000, &first, json!([]), json!([])),
+        (2000, &second, json!(["nat"]), json!([])),
+        (3000, &second, json!(["nat"]), json!(["forward"])),
+        (4000, &second, json!([]), json!([])),
+    ] {
+        let mut hb = heartbeat("b1", "2026-11-13T10:00:00Z".parse().unwrap(), up_ms, 0);
+        hb["versions"] = json!({"config": config, "bundles": {}});
+        hb["guard"] = json!({"state": "ok", "repaired_issues": repaired, "failures": failures});
+        send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+        let sql = "SELECT json_extract(heartbeat_json, '$.up_ms') FROM edge_status WHERE edge_id = ?1";
+        let stored = || async { q1::<Option<u64>>(&c, sql, vec![a.id.clone()]).await == Some(Some(up_ms)) };
+        assert!(eventually(stored).await);
+        let sql =
+            "SELECT json_extract(previous_versions_json, '$.config') FROM edge_status WHERE edge_id = ?1";
+        let before: Option<Option<String>> = q1(&c, sql, vec![a.id.clone()]).await;
+        let all = picket_core::edges::statuses(&c.state).await.unwrap();
+        let guard = all.into_iter().find(|s| s.edge == a.id).unwrap().guard.unwrap();
+        seen.push((before.flatten(), guard.repaired_issues, guard.failures));
+    }
+    let list = |l: &[&str]| l.iter().map(ToString::to_string).collect::<Vec<_>>();
+    let first = Some(first);
+    assert_eq!(
+        seen,
+        [
+            (None, list(&[]), list(&[])),
+            (first.clone(), list(&["nat"]), list(&[])),
+            (first.clone(), list(&["nat"]), list(&["forward"])),
+            (first, list(&[]), list(&[])),
+        ]
+    );
+}
+
 /// The edge keeps a repair of its redirect until core has taken it: core says so for each verified one that
 /// a hello brings, and for no other.
 #[tokio::test(flavor = "multi_thread")]

@@ -557,6 +557,38 @@ CREATE TABLE settings (json TEXT NOT NULL) STRICT;
         }
     }
 
+    /// A step can give a table's rows new values though its form stays.
+    #[test]
+    fn a_table_that_keeps_its_form_gets_the_steps_values() {
+        const SQL: &str = "CREATE TABLE t (n INTEGER, v TEXT) STRICT; CREATE INDEX t_by_v ON t(v);
+            CREATE TABLE one (n INTEGER) STRICT;";
+        const STEP: Step = Step {
+            version: 1,
+            sql: SQL,
+            tables: &[
+                Table {
+                    name: "t",
+                    set: &[("v", "upper(v)")],
+                    dropped: &[],
+                },
+                Table {
+                    name: "one",
+                    set: &[("n", "n + 1")],
+                    dropped: &[],
+                },
+            ],
+            dropped: &[],
+            data: nothing,
+        };
+        let mut c = Connection::open_in_memory().unwrap();
+        super::super::schema::create(&mut c, &schema(1, SQL, &[])).unwrap();
+        c.execute_batch("INSERT INTO t VALUES (1, 'a'); INSERT INTO one(rowid, n) VALUES (70, 5)")
+            .unwrap();
+        apply(&mut c, &schema(2, SQL, &[STEP])).unwrap();
+        assert_eq!(rows(&c, "SELECT n, v FROM t"), ["Integer(1) Text(\"A\")"]);
+        assert_eq!(rows(&c, "SELECT rowid, n FROM one"), ["Integer(70) Integer(6)"]);
+    }
+
     /// `data` may look for a row by the id it had, whatever holds that id in the new form.
     #[test]
     fn a_key_that_stops_being_the_row_id_leaves_it_alone() {
