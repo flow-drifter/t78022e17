@@ -73,7 +73,7 @@ export interface DemoBundle {
   def: BundleDef;
   head: string;
   builtAt: number;
-  /** The DNS entries the last build read, by feed: the bundle's figures until it is built again. */
+  /** The entries the last build read, by feed: the bundle's figures until it is built again. */
   built: Record<string, number>;
   /** The run of each feed the last build read (`feedRuns`). */
   runs: Record<string, number>;
@@ -404,9 +404,12 @@ export const BUILD_MS = 3_000;
 export const PUBLISH_MS = 5_000;
 export const APPLY_MS = 9_000;
 
-/** What a build of the bundle reads now. */
-function bundleEntries(s: DemoState, b: DemoBundle): Record<string, number> {
-  return Object.fromEntries((b.def.feeds ?? []).map((m) => [m.feed ?? "", feedEntries(s, s.feeds.find((f) => f.id === m.feed) ?? {})]));
+/** What a build of the bundle reads now: the entries of the kinds each of its sources gives it. Browser rules stay on core. */
+export function bundleEntries(s: DemoState, b: DemoBundle): Record<string, number> {
+  return Object.fromEntries((b.def.feeds ?? []).map((m) => {
+    const { dns = 0, ip = 0 } = feedTotals(s, s.feeds.find((f) => f.id === m.feed) ?? {});
+    return [m.feed ?? "", (includesDns(m) ? dns : 0) + (m.rule_types == null || m.rule_types.includes("ip") ? ip : 0)];
+  }));
 }
 
 /** A configuration change: core names a new configuration for every edge. */

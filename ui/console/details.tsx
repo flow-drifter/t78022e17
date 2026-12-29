@@ -12,7 +12,7 @@ import { CatalogDetails } from "./manage";
 import { enforceTrial, stopTrial } from "../src/features/profiles/model";
 import { hasDraft } from "./drafts";
 import { acceptsFeed } from "./feed-files";
-import { Action, PanelAction, ActionHint, Manage, HeldActions, QuickActions } from "./actions";
+import { Action, PanelAction, ActionHint, Manage, HeldActions, heldFacts, QuickActions } from "./actions";
 import { AlertInspector } from "./alerts";
 import { StandaloneGateway } from "./edges";
 import { useRef, useState, useLayoutEffect } from "react";
@@ -21,6 +21,7 @@ import { checkName as askCheck, type DemoCheck } from "./check-name";
 import { ArrowUpRight, FlaskConical, ListFilter, Earth, RefreshCw, Search } from "lucide-react";
 import { QueryActions, QueryTimeline } from "./query";
 import {
+  countLabel,
   fmt,
   feedCount,
   history,
@@ -286,6 +287,8 @@ export function ProfileDetails({ p, ctx }: Readonly<{ p: Profile; ctx: DetailPro
   const { data, go, range, tab, setTab } = ctx;
   const clients = data.clients.filter((d) => policy(d)?.profile === p.id);
   const networks = data.networks.filter((n) => mainBinding(n)?.profile === p.id);
+  const additional = data.networks.filter((n) => !networks.includes(n) && n.bindings.some((b) => b.profile === p.id));
+  const named = data.clients.filter((d) => policy(d)?.profile !== p.id && d.effective[0]?.named.profiles.includes(p.id));
   const logs = recent(
     data.queries.filter((l) => l.profile === p.id),
     range,
@@ -320,11 +323,27 @@ export function ProfileDetails({ p, ctx }: Readonly<{ p: Profile; ctx: DetailPro
               </RelatedList>
               {!networks.length && <p>No network uses this default.</p>}
             </Section>
-            <Section title="Client Devices">
+            <Section title="Client Devices using it by default">
               <StationList list={clients} go={go} />
             </Section>
-            <Section title="UniFi Devices">
+            <Section title="UniFi Devices using it by default">
               <StationList list={data.managed.filter((d) => policy(d)?.profile === p.id)} go={go} />
+            </Section>
+            <Section title="Named access">
+              <p>
+                {named.length ? countLabel(named.length, "client") + " can also request this profile by name over DoH or DoT." : "No client can request this profile by name only."}
+              </p>
+              {named.length > 0 && (
+                <a className="text-link" {...go.link("clients", undefined, "", undefined, undefined, { profile: p.id })}>
+                  Clients with this profile <ArrowUpRight size={14} />
+                </a>
+              )}
+              {additional.length > 0 && <p>Networks that offer it as an additional profile:</p>}
+              <RelatedList noun="networks">
+                {additional.map((n) => (
+                  <LinkRow key={n.id} id={n.id} page="networks" go={go} icon={<icons.networks />} label={n.name} />
+                ))}
+              </RelatedList>
             </Section>
           </>,
         },
@@ -460,6 +479,7 @@ export function FeedDetails({ f, ctx }: Readonly<{ f: Feed; ctx: DetailProps }>)
                       ? "This update exceeds the change limit. The previous version is still in use."
                       : escapeControl(pending.reason ?? "")}
                   </p>
+                  <FactList rows={heldFacts(f)} />
                 </Note>
               )}
               {(canTrial || pending) && <QuickActions>
@@ -586,6 +606,9 @@ function BundleBuildSummary({ b }: Readonly<{ b: Bundle }>) {
   if (edgeBuild(b)) {
     return (
       <>
+        {!!b.feeds?.length && b.keys === 0 && (
+          <Note severity="warning">No source feed gives this bundle any rules. Check their rule types under Settings → Advanced.</Note>
+        )}
         <div className="figures">
           <div>
             <small>Compiled records</small>

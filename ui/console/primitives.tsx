@@ -1398,8 +1398,11 @@ export function InlineEdit({
   error: externalError,
   errorTitle,
   footerNote,
+  place,
   children,
 }: Readonly<{
+  /** Where the user is. An error said before they went elsewhere may be settled by the time they return. */
+  place?: string;
   /** Which form the buttons belong to, on a page with several. */
   title?: string;
   submit?: string;
@@ -1419,6 +1422,11 @@ export function InlineEdit({
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const clearError = useCallback(() => setError(""), []);
+  const [errorPlace, setErrorPlace] = useState(place);
+  if (place !== errorPlace) {
+    setErrorPlace(place);
+    setError("");
+  }
   const id = useId();
   const dock = useContext(SaveDock);
 

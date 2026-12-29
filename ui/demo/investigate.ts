@@ -768,6 +768,13 @@ function evidence(inv: Investigate, s: DemoState, a: Alert, q: URLSearchParams) 
   };
 }
 
+/** Whether a rule covers a name: an Adblock `||name^` and a signature also cover the names below it, a bare name only if its feed says so. */
+function covers(s: DemoState, rule: Rule, name: string) {
+  const f = s.feeds.find((x) => x.id === rule.feed);
+  const exact = /^[^|@]/.test(rule.text) && (f?.format === "adblock" || f?.format === "plain" || f?.format === "hosts");
+  return exact && f.format_options?.domains_as !== "subdomains" ? stripDotLower(name) === stripDotLower(rule.name) : under(name, rule.name);
+}
+
 /** What a block bundle answers when the rule decides. */
 function blockOutcome(r: Rule): unknown {
   if (r.does === "allow") return "exception";
@@ -790,7 +797,7 @@ function matchRole(r: Rule, winner: Rule | undefined) {
 function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchParams) {
   const name = (q.get("name") ?? "").toLowerCase().replace(/\.$/, "");
   const feeds = new Set((b.def.feeds ?? []).filter(includesDns).map((f) => f.feed ?? ""));
-  const hits = inv.rules.filter((r) => feeds.has(r.feed) && under(name, r.name));
+  const hits = inv.rules.filter((r) => feeds.has(r.feed) && covers(s, r, name));
   const action = b.def.purpose ?? "block";
   let outcome: unknown = "none";
   let winner: Rule | undefined;
@@ -801,8 +808,10 @@ function explain(s: DemoState, inv: Investigate, b: DemoBundle, q: URLSearchPara
     winner = hits.find((r) => r.does !== "allow");
     if (winner) outcome = "in_scope";
   } else {
-    // In a block bundle an exception wins over a block or a replaced answer of the same bundle.
-    winner = hits.find((r) => r.does === "allow") ?? hits.find((r) => r.does === "rewrite") ?? hits.find((r) => r.does === "block");
+    // An exception lifts the blocks and replaced answers of its own feed alone (docs/decisions/0310-feed-local-exceptions.md).
+    const lifted = new Set(hits.filter((r) => r.does === "allow").map((r) => r.feed));
+    const standing = hits.filter((r) => !lifted.has(r.feed));
+    winner = standing.find((r) => r.does === "rewrite") ?? standing.find((r) => r.does === "block") ?? hits.find((r) => r.does === "allow");
     if (winner) outcome = blockOutcome(winner);
   }
   const runs = feedRuns(s, b);

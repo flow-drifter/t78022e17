@@ -47,6 +47,8 @@ import {
   type Bundle,
 } from "./model";
 import {
+  FactList,
+  type FactRow,
   FeedIcon,
   FeedCategory,
   feedSource,
@@ -428,7 +430,9 @@ function ExportRules({ feed, ctx }: Readonly<{ feed: Feed; ctx: DetailProps }>) 
   const available = ctx.data.rules.filter((r) => r.feed === feed.id).map((r) => r.text);
   const total = feed.idsRules ?? feedCount(feed);
   const partial = !!feed.provider && available.length < total;
-  if (!available.length && !feed.source?.trim()) return <p>No source rules are available for this feed in the demo.</p>;
+  if (!available.length && !feed.source?.trim()) {
+    return <p>{total ? "The demo only counts this feed’s records. There are no rules to export." : "This feed has no rules to export."}</p>;
+  }
   return (
     <>
       <p>
@@ -679,6 +683,7 @@ export function FeedSettings({ feed, ctx, cancelNew }: Readonly<{ feed?: Feed; c
   const hasNewUnsaved = !!(handling.dirty || name || provider || file || pendingImport || !enabled || category !== "mixed" || format !== "adblock");
   return (
     <InlineEdit
+      place={ctx.tab}
       unsaved={feed ? undefined : hasNewUnsaved}
       dirty={settingsDirty || pendingImport}
       apply={save}
@@ -1938,6 +1943,19 @@ export function Manage({ record, ctx }: Readonly<{ record: RecordProps; ctx: Det
   );
 }
 
+/** What a held update would change, in the figures of its alert. */
+export function heldFacts(feed: Feed): FactRow[] {
+  return (feed.status.pending_update?.changes ?? []).flatMap(({ rule_type, previous, added, removed }) => {
+    const rules = rule_type.toUpperCase() + " rules";
+    return [
+      { key: rule_type, label: rules + " now", value: fmt(previous) },
+      { key: rule_type + "+", label: "Added", value: <span className="green">+{fmt(added)}</span> },
+      { key: rule_type + "-", label: "Removed", value: <span className="red">−{fmt(removed)}</span> },
+      { key: rule_type + "=", label: rules + " after", value: fmt(previous + added - removed) },
+    ];
+  });
+}
+
 export function HeldActions({ feed, ctx }: Readonly<{ feed: Feed; ctx: DetailProps }>) {
   const { demo, changed } = ctx;
   return (
@@ -1953,6 +1971,7 @@ export function HeldActions({ feed, ctx }: Readonly<{ feed: Feed; ctx: DetailPro
           changed("Update accepted · Alert resolved");
         }}
       >
+        <FactList rows={heldFacts(feed)} />
         <p>The proposed records replace the active list. Picket rebuilds affected bundles and resolves the hold.</p>
       </Action>
       <Action
