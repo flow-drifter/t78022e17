@@ -1,47 +1,13 @@
-// Exercise dense inventories without adding data or test hooks to the normal demo.
+// The Full demo data: long inventories, related records and narrow pages.
 import assert from "node:assert/strict";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium, firefox } from "playwright-core";
 import { build } from "vite";
 
-const result = await build({
-  configFile: "console/vite.config.ts",
-  logLevel: "error",
-  build: { write: false },
-  plugins: [{
-    name: "large-inventory",
-    enforce: "pre",
-    resolveId(id, importer) {
-      if (id === "../demo/seed" && importer?.endsWith("/console/model.ts")) return "\0large-inventory";
-    },
-    load(id) {
-      if (id !== "\0large-inventory") return;
-      const source = JSON.stringify(resolve("demo/seed.ts"));
-      return `
-        export * from ${source};
-        import { seed as initial } from ${source};
-        export function seed(...args) {
-          const state = initial(...args);
-          const profile = state.profiles.find(p => p.id === "default");
-          const feed = state.feeds.find(f => f.id === "manual-block");
-          for (let n = 1; n <= 60; n++) {
-            const id = "office-" + String(n).padStart(3, "0");
-            state.profiles.push({ ...structuredClone(profile), id, name: "Office DNS profile " + id, dns_name: id });
-          }
-          const tv = state.unifi.stations.find((d) => d.name === "Living room TV");
-          if (tv) tv.allowed = [...(tv.allowed ?? []), ...Array.from({ length: 12 }, (_, i) => "office-" + String(i + 1).padStart(3, "0"))];
-          for (let n = 1; n <= 250; n++) {
-            const id = "list-" + String(n).padStart(3, "0");
-            state.feeds.push({ ...structuredClone(feed), id, name: "Supplementary manual feed " + id });
-          }
-          return state;
-        }`;
-    },
-  }],
-});
+const result = await build({ configFile: "console/vite.config.ts", logLevel: "error", build: { write: false } });
 const html = [result].flat()[0].output.find((f) => f.fileName === "Picket.html").source;
 const dir = await mkdtemp(join(tmpdir(), "picket-volume-"));
 try {
@@ -55,6 +21,22 @@ try {
       const errors = [];
       page.on("pageerror", (error) => errors.push(error.message));
       page.setDefaultTimeout(5000);
+      // Basic is the default. Full stays chosen after a reload and a reset.
+      const choose = async (label) => {
+        await page.getByRole("button", { name: "Account menu" }).click();
+        await page.getByRole(label === "Reset demo data" ? "menuitem" : "menuitemradio", { name: label }).click();
+      };
+      const profiles = page.locator(".list-foot").getByText(/of 63 profiles/);
+      await page.goto(file.href + "#profiles");
+      await page.locator("tbody tr").first().waitFor();
+      assert.equal(await profiles.count(), 0);
+      await choose("Full demo data");
+      await profiles.waitFor();
+      await page.reload();
+      await profiles.waitFor();
+      await choose("Reset demo data");
+      await page.getByText("Demo data restored").waitFor();
+      await profiles.waitFor();
       for (const route of ["profiles", "feeds", "unifi", "lookups"]) {
         await page.goto(file.href + "#" + route);
         const heading = page.locator(".page-heading");
@@ -88,8 +70,7 @@ try {
         const panel = page.locator(".section").filter({ has: page.getByRole("heading", { name: title, exact: true }) });
         await panel.getByText(/Showing 1–8 of/).waitFor();
         const next = panel.getByRole("button", { name: "Next page" });
-        for (let n = 1; n < 8; n++) await next.click();
-        assert.ok(await next.isDisabled());
+        while (await next.isEnabled()) await next.click();
         const last = panel.getByRole("link", { name: /office-060/ });
         await last.click();
         await page.waitForURL(/#profiles\/office-060/);
@@ -152,6 +133,30 @@ try {
       assert.ok(firstNonProfile === -1 || matchLabels.slice(firstNonProfile).every((label) => label !== "Profiles"));
       await page.getByRole("link", { name: /Show matches in Profiles/ }).click();
       await page.locator(".list-foot").getByText(/of 60 profiles/).waitFor();
+      // Every long inventory reaches its last record, and no page of it is wider than the window.
+      const fits = async (what) => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, what + " at " + width);
+      for (const [route, least] of [["clients", 300], ["unifi", 70], ["networks", 60], ["alerts", 220], ["bundles", 80]]) {
+        await page.goto(file.href + "#" + route);
+        const workspace = page.locator(".workspace");
+        const foot = workspace.locator(".list-foot").first();
+        await foot.getByText(/Showing 1–50 of/).waitFor();
+        const total = Number(/of ([\d,]+)/.exec(await foot.innerText())[1].replace(",", ""));
+        assert.ok(total >= least, route + " lists " + total);
+        const next = workspace.getByRole("button", { name: "Next page" }).first();
+        for (let shown = 50; ; shown += 50) {
+          await fits(route);
+          if (shown >= total) break;
+          await next.click();
+          await foot.getByText(`Showing ${shown + 1}–${Math.min(shown + 50, total)} of`).waitFor();
+        }
+        assert.ok(await next.isDisabled());
+        await workspace.locator("tbody tr").last().locator("a").first().click();
+        await page.locator(".inspector").waitFor();
+        await fits(route + " details");
+      }
+      await page.goto(file.href + "#bundles/block-common/settings");
+      await page.locator('.multi-choice[data-label="Source feeds"]').waitFor();
+      await fits("a bundle of 120 feeds");
       assert.deepEqual(errors, []);
       await page.close();
     }

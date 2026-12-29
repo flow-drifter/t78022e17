@@ -2,16 +2,18 @@ import { groupSettings, dnsGroups } from "./dns-groups";
 import type { FeedModes } from "./feed-policy";
 import { escapeControl } from "../src/lib/text";
 import { required } from "../demo/required";
-import { SQS_QUEUES } from "../demo/connections";
+import { QUAD9_ID, SQS_QUEUES } from "../demo/connections";
 import { defaultSafety, sampleOverlaps, usesReference, type SafetySettings, type Overlap } from "./safety";
 import { acceptsFeed, appendSource, ruleValue, sourceRows, writeSource, parseList, type ImportedRule } from "./feed-files";
 import { groupServers, layerFor } from "./layers";
 import { isProfileId } from "../src/lib/ids";
+import { fillCatalog, fillState, truncateTimings } from "../demo/full";
 import { lookupsOf as sampleLookups } from "../demo/trace";
+import type { DataSet } from "./data-set";
 import schema from "../src/api/openapi.json";
 import fixtures from "virtual:review-data";
 import { uniFi, mac, gatewayOf, ids as networkIds } from "../demo/unifi";
-import { creation, demoId, entry, initialCatalog, ruleId, specs, trustStore, type Area, type Entry } from "./catalog";
+import { creation, demoId, entry, initialCatalog, specs, trustStore, type Area, type Entry } from "./catalog";
 import { names, parseDiagSourceId, queryTime, severityRank, windowTime, type DiagSourceRef } from "./routes";
 export {
   age,
@@ -84,9 +86,9 @@ const clock = Math.floor(Date.now() / 1000) * 1000;
 const now = sample && Number.isSafeInteger(sample) && sample <= clock && sample >= clock - 72 * 3600000 ? sample : clock;
 export const sampleTime = now;
 export const MAX_ALLOW_HOURS = 72;
-export type Log = LogRecord & { returnedRecords?: string[]; async_waterfall?: AsyncWaterfall; trials?: ReturnType<typeof wouldBlocks> };
+export type Log = LogRecord & { returnedRecords?: string[]; async_waterfall?: AsyncWaterfall; traceTruncated?: boolean; trials?: ReturnType<typeof wouldBlocks> };
 // Keep the shared demo's Quad9 references aligned with the standalone fixture across reloads.
-export const lookupId = (id: string) => (id === "q9" ? "3dd91e3a-52e5-4275-a015-4f73b0e7813d" : id);
+export const lookupId = (id: string) => (id === "q9" ? QUAD9_ID : id);
 export const lookupsOf = (log: Log) => sampleLookups(log).map((l) => ({ ...l, provider: lookupId(l.provider) }));
 export type Station = (ClientView | DeviceView) & { id: string; mac: string; name: string };
 type ProfileSettings = ProfileDef & { dns_name?: string };
@@ -924,12 +926,13 @@ function rejectedUpdate(inUse: NonNullable<FeedStatus["latest_run"]>, downloaded
 
 // This read/write boundary is entirely in memory. The simulated controller already knows how
 // to calculate access, validate changes and preview the devices a network edit will affect.
-export function session() {
+export function session(dataSet: DataSet = "basic") {
   // Suricata source rules and the entries copied from them have different units.
   // The shared simulator only seeds adblock feeds, so include a small review example.
   const sample = structuredClone(fixtures);
   const { ids, community } = createDemoIdsFixtures();
   const state = prepareSeedState(sample, ids, community);
+  if (dataSet === "full") fillState(state);
   // The standalone build omits the Node certificate service in demo/network.ts.
   let pendingEdges = [
     {
@@ -956,6 +959,7 @@ export function session() {
   const seen = seedSampleRules(state, investigation, ids, community);
   seedGuardAlerts(state, investigation);
   const { queries, replay, retryAt } = buildSeededQueries(state, replies);
+  if (dataSet === "full") truncateTimings(queries);
   const flushed = new Map<string, Set<string>>();
   let sequence = 0;
   // Match the JSON request boundary. A reset removes the key from stored intent.
@@ -1043,6 +1047,11 @@ export function session() {
     fixtures["/lookup-providers/q9"] as LookupProviderDef,
   );
   normalizeSeededCatalog(state, catalog);
+  if (dataSet === "full") {
+    fillCatalog(catalog);
+    // The group forwards queries itself, so the independent checks are paused and an alert says so.
+    api("/settings", "PUT", { crosscheck: { enabled: true, group: "cloudflare" } });
+  }
   function connect(
     edge: string,
     config: {
@@ -1077,15 +1086,10 @@ export function session() {
   for (const row of captured) {
     row.totals.dns = Math.max(row.totals.dns, investigation.rules.filter((r) => r.feed === row.feed).length);
   }
-  // Give each preset rule a stable identity for this offline session, including after a reset.
-  const presetIds = new Map<string, string>();
+  // Give each preset rule the same identity in every session.
   function layer(page: Area, values: Entry["values"], id: string) {
     const layer = layerFor(page, values, (...args) => api(...args) as ResolvedView);
-    for (const rule of layer.rules) {
-      const key = [id, values.preset, rule.id].join("/");
-      rule.id = presetIds.get(key) ?? ruleId();
-      presetIds.set(key, rule.id);
-    }
+    for (const rule of layer.rules) rule.id = hex([id, values.preset, rule.id].join("/"), 32);
     return layer;
   }
   const resolved = (area: Area) =>

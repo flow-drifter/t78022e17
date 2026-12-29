@@ -114,16 +114,16 @@ vi.mock("../demo/api", async (original) => {
 });
 
 /** The state behind a console's session: the one its requests go to. */
-function stateOf(): DemoState {
+function stateOf(dataSet: "basic" | "full"): DemoState {
   vi.mocked(handle).mockClear();
-  session().read();
+  session(dataSet).read();
   const [first] = vi.mocked(handle).mock.calls;
   if (!first) throw new Error("The session made no request");
   vi.mocked(handle).mockClear();
   return first[0];
 }
 
-describe.each([["simulator", () => seed(structuredClone(fixtures), now)], ["console", stateOf]] as const)("the answers of the %s", (_, make) => {
+describe.each([["simulator", () => seed(structuredClone(fixtures), now)], ["console", () => stateOf("basic")], ["console with Full data", () => stateOf("full")]] as const)("the answers of the %s", (_, make) => {
   // The console's fixtures, and those of the simulated routes that no console page reads.
   const unread = Object.fromEntries(["/config-changes", "/safety-findings", "/lookup-providers/q9/status"].map((path) => [path, ({ ...wave5, ...core } as Rec)[path]]));
   const state = make();

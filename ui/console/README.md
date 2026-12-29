@@ -17,7 +17,7 @@ npm ci
 npm run build:console
 ```
 
-Open `../target/console/Picket.html` in a browser. The HTML includes the script, stylesheet, font and the local demo simulator and sample data. You can copy just the HTML to another machine. Refresh to discard edits, or choose **Reset demo data** under **Account**.
+Open `../target/console/Picket.html` in a browser. The HTML includes the script, stylesheet, font and the local demo simulator and sample data. You can copy just the HTML to another machine. Refresh to discard edits, or choose **Reset demo data** under **Account**. **Full demo data** next to it loads hundreds of records, every alert kind and rare states; the choice is kept after a reload. Without browser storage a reload returns to the basic data.
 
 Middle-click, Ctrl/Cmd-click or use the browser’s link menu to open a record in a new tab. The link preserves the list search and filters. Each tab starts with independent sample data, so edits made in one tab stay there.
 

@@ -16,9 +16,9 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
 } from "react";
 import { createRoot } from "react-dom/client";
-import { Menu } from "@base-ui/react/menu";
 import { Dialog } from "@base-ui/react/dialog";
-import { ArrowLeft, Plus, X, RotateCcw, Search } from "lucide-react";
+import { ArrowLeft, Plus, X, Search } from "lucide-react";
+import { DemoDataMenu, saveDataSet, savedDataSet } from "./data-set";
 import { catalogPages, type Area, isArea, newKind } from "./catalog";
 import { CatalogEditor } from "./manage";
 import { LanCA, Backup } from "./recovery";
@@ -783,7 +783,8 @@ function App() {
   const [mobileNav, setMobileNav] = useState(false);
   const [searchRun, setSearchRun] = useState(0);
   const [signedOut, setSignedOut] = useState(false);
-  const [demo, setDemo] = useState(session);
+  const [dataSet, setDataSet] = useState(savedDataSet);
+  const [demo, setDemo] = useState(() => session(dataSet));
   const [data, setData] = useState(() => demo.read());
   useEffect(() => {
     // A check pending in this snapshot may have finished before the effect runs.
@@ -1133,23 +1134,22 @@ function App() {
         </>
       }
       accountMenuExtras={
-        <Menu.Item
-          className="option"
-          onClick={() =>
+        <DemoDataMenu
+          value={dataSet}
+          load={(chosen, message) =>
             guard(() => {
               setFollow(false);
-              const next = session();
+              saveDataSet(chosen);
+              setDataSet(chosen);
+              const next = session(chosen);
               setDemo(next);
               setData(next.read());
               setReset((v) => v + 1);
               setTab("Overview");
-              setToast("Demo data restored");
+              setToast(message);
             })
           }
-        >
-          <RotateCcw size={16} />
-          Reset demo data
-        </Menu.Item>
+        />
       }
       inspector={
         selected && (
