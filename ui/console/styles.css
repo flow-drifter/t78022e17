@@ -1212,8 +1212,7 @@ input::placeholder {
   color: var(--ink);
   font-variant-numeric: normal;
 }
-.name > span:last-child,
-.linkrow > span:not(.feed-emblem) {
+.name > span:last-child {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2892,9 +2891,6 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 .activity-cards .linkrow {
   min-height: 39px;
   font-variant-numeric: tabular-nums;
-}
-.activity-cards .linkrow > span {
-  white-space: normal;
 }
 .activity-cards .linkrow + .linkrow {
   border-top: 1px solid var(--soft);
