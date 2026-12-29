@@ -1410,6 +1410,41 @@ async fn upgrade_confirms_the_release_only_after_startup() {
     stop.cancel();
 }
 
+/// What a release can't read of the settings and objects that the one before it stored would quietly become a
+/// default, so it doesn't take over. Core itself still starts with such a value: one bad row stops nothing.
+#[test]
+fn a_release_that_cant_read_a_stored_value_doesnt_take_over() {
+    let (d, _, _, _) = init_dir();
+    let dir = d.path();
+    let store = |sql: &str| {
+        let db = rusqlite::Connection::open(dir.join("core.db")).unwrap();
+        db.execute_batch(sql).unwrap();
+    };
+    store("INSERT INTO settings(key, value_json) VALUES ('of.another_release', '1')");
+    let (child, _) = spawn_run(dir);
+    kill(child);
+
+    store(
+        "INSERT INTO edges(id, name, key_sha256, settings_json, created_at)
+         VALUES ('e1', 'Home', 'k', '[', '2026-01-01T00:00:00.000000Z');
+         INSERT INTO bundles(id, name, purpose, max_shard_keys)
+         VALUES ('b1', 'b1', 'block', 50000), ('b2', 'b2', 'block', 50000);
+         INSERT INTO bundle_feeds(bundle_id, feed_id, tier) VALUES ('b2', 'f', 'lukewarm')",
+    );
+    set_confirmed_release(dir, "999.0.0");
+    for code in [1, 78] {
+        let out = run_bin(&["run", "--data-dir", dir.to_str().unwrap()]);
+        assert_eq!(out.status.code(), Some(code), "{}", stderr(&out));
+        let why = "would use defaults for: of.another_release of Core's settings, \
+                   edge settings of edge e1, tier of bundle b2";
+        assert!(stderr(&out).contains(why), "{}", stderr(&out));
+    }
+    assert_eq!(
+        instance::require_marker(dir).unwrap().confirmed_release,
+        "999.0.0"
+    );
+}
+
 #[test]
 fn upgrade_failure_restores_the_stopped_instance_and_requires_an_explicit_retry() {
     use picket_core::recovery;

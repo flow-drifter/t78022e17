@@ -361,6 +361,8 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
         settings: settings::load(conn)?,
         ..Model::default()
     };
+    // Before an object's row is read, which what was noted so far would be put down to.
+    unreadable::of("Core's", "settings");
 
     if want(EntityKind::Edge) {
         let mut st =
@@ -608,6 +610,7 @@ fn load_parts(conn: &Connection, only: Option<EntityKind>) -> Result<Model> {
                     None
                 }
             };
+            unreadable::of("bundle", &b);
             feeds.entry(b).or_default().push(BundleFeed {
                 feed: f,
                 rule_types,
