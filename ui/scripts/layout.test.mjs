@@ -4576,11 +4576,22 @@ test("collapsed feed settings open from the card edges or keyboard", async (t) =
     };
     await installLiveCoreStub(page, { startSignedIn: true, fixtures });
     await page.goto(liveURL + "/feeds/hagezi-pro/settings");
-    for (const title of ["Rule handling", "Update thresholds"]) {
+    const groups = ["Rule handling", "Update thresholds"].map((title) => {
       const card = page.locator("details").filter({ has: page.locator("summary", { hasText: title }) });
-      const summary = card.locator("summary");
+      return { title, card, summary: card.locator("summary") };
+    });
+    // Before the taps: Chromium drops a Space that is held while the tap before it still ends.
+    for (const { title, card, summary } of groups) {
       await summary.waitFor();
       assert.ok(await card.evaluate((el) => !el.open), `${width}: ${title} starts collapsed`);
+      await summary.press("Space");
+      assert.ok(await card.evaluate((el) => el.open), `${width}: ${title} opens by keyboard`);
+      await card.getByRole("group").first().click({ position: { x: 2, y: 2 } });
+      assert.ok(await card.evaluate((el) => el.open), `${width}: ${title} stays open when clicking inside a field`);
+      await summary.press("Enter");
+      assert.ok(await card.evaluate((el) => !el.open), `${width}: ${title} closes by keyboard`);
+    }
+    for (const { title, card, summary } of groups) {
       const box = await card.boundingBox();
       for (const position of [{ x: 6, y: 6 }, { x: box.width - 6, y: box.height - 6 }]) {
         if (touch) await card.tap({ position });
@@ -4589,11 +4600,6 @@ test("collapsed feed settings open from the card edges or keyboard", async (t) =
         await summary.press("Enter");
         assert.ok(await card.evaluate((el) => !el.open), `${width}: ${title} closes by keyboard`);
       }
-      await summary.press("Space");
-      assert.ok(await card.evaluate((el) => el.open), `${width}: ${title} opens by keyboard`);
-      await card.getByRole("group").first().click({ position: { x: 2, y: 2 } });
-      assert.ok(await card.evaluate((el) => el.open), `${width}: ${title} stays open when clicking inside a field`);
-      await summary.press("Enter");
     }
   }
 });
