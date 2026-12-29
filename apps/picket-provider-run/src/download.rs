@@ -154,10 +154,16 @@ impl Provider {
             .chain(&self.patterns)
             .map(|(f, _)| f.clone())
             .collect();
-        let result = self
+        let mut result = self
             .module
             .check(&ctx, &self.prepared.config, state, &feeds, &select)
             .await;
+        for (file, r) in result.iter_mut().flat_map(|c| &mut c.files) {
+            let had = || feeds.iter().any(|f| f.file == *file && f.last.is_some());
+            if matches!(r, Ok(CheckOutcome::Unchanged { .. })) && !had() {
+                *r = Err(CheckError::nothing_downloaded());
+            }
+        }
         Checked {
             result,
             cooldown: ctx.take_cooldown(),

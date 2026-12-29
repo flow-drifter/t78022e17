@@ -1522,6 +1522,7 @@ impl picket_download::DownloadModule for FindsMore {
             listing: Some(Listing {
                 files: listed.iter().map(|f| (*f).to_owned()).collect(),
                 whole: true,
+                adds: false,
             }),
         })
     }

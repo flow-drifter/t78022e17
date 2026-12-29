@@ -979,6 +979,7 @@ impl Module {
                     .map(|e| e.path)
                     .collect(),
                 whole: true,
+                adds: false,
             });
             return Ok(Resolved {
                 found,
@@ -1012,6 +1013,7 @@ impl Module {
             list.then(|| Listing {
                 files: blobs.into_keys().collect(),
                 whole: false,
+                adds: false,
             })
         } else {
             ctx.listing_incomplete(format!(

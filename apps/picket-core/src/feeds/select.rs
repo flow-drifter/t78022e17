@@ -567,6 +567,10 @@ pub(super) fn record_listing(
     if listing.is_none() && !replaced {
         return Ok(None);
     }
+    let listing = match listing {
+        Some(l) => Some(l.after(stored_listing(tx, provider)?)),
+        None => None,
+    };
     let stored = listing
         .as_ref()
         .filter(|_| retain)
@@ -581,6 +585,7 @@ pub(super) fn record_listing(
         fixed_file.map(|file| Listing {
             files: vec![file.to_owned()],
             whole: true,
+            adds: false,
         })
     });
     let Some(listing) = listing else { return Ok(None) };
@@ -1370,6 +1375,7 @@ mod tests {
         let list = |files: &[&str], whole| Listing {
             files: files.iter().map(|f| (*f).to_owned()).collect(),
             whole,
+            adds: false,
         };
         let modules = state.config.modules.clone();
         let now = state.clock.now();
@@ -1459,6 +1465,7 @@ mod tests {
                 "adblock/ultimate.txt".into(),
             ],
             whole: true,
+            adds: false,
         };
         let s = selected(&p, gh.as_ref(), Some(&l)).unwrap();
         let files: Vec<&str> = s.iter().map(|x| x.file.as_str()).collect();
@@ -1476,6 +1483,7 @@ mod tests {
         let blank = Listing {
             files: vec![" ".into(), "".into(), "a.txt".into()],
             whole: true,
+            adds: false,
         };
         let s = selected(&all, gh.as_ref(), Some(&blank)).unwrap();
         assert_eq!(s.iter().map(|x| x.file.as_str()).collect::<Vec<_>>(), ["a.txt"]);
@@ -1625,6 +1633,7 @@ mod tests {
             .map(String::from)
             .to_vec(),
             whole: true,
+            adds: false,
         };
         let pre = |prefix, files, feeds| Entry::Prefix { prefix, files, feeds };
         let v = FilesView::new(&model, &p, Some(listing()));

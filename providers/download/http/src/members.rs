@@ -87,6 +87,7 @@ pub(super) async fn check(
         listing: extracted.multi.then_some(Listing {
             files: extracted.names,
             whole: true,
+            adds: false,
         }),
     })
 }
