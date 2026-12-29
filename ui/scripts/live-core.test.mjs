@@ -2437,23 +2437,8 @@ async function exercisePendingGatewayKeys(page, adminUrl, edgePort, dismissId, a
 
   const approveCard = page.locator(".live-card", { hasText: approveId.fingerprint });
   await approveCard.getByLabel(`Name for ${approveId.fingerprint}`).fill("Live Approved Gateway");
-  let approval = "no approve request was sent (a lost click?)";
-  page.on("request", (r) => {
-    if (r.method() === "POST" && pathnameOf(r.url()).endsWith("/approve")) approval = "Core has not answered the approve request";
-  });
-  const answered = page.waitForResponse(
-    (r) => r.request().method() === "POST" && pathnameOf(r.url()).endsWith("/approve"),
-  );
-  answered.catch(() => {}); // read below, unless the click fails first
-  try {
-    await approveCard.getByRole("button", { name: "Approve gateway" }).click();
-    const answer = await answered;
-    approval = `Core answered the approve request with ${answer.status()}`;
-    await page.getByText("Gateway approved").waitFor();
-  } catch (cause) {
-    const card = await approveCard.innerText({ timeout: 1000 }).catch(() => "gone");
-    throw new Error(`The approval was not shown: ${approval}; page ${page.url()}; card: ${card}`, { cause });
-  }
+  await approveCard.getByRole("button", { name: "Approve gateway" }).click();
+  await page.getByText("Gateway approved").waitFor();
   await page.getByText("Connect to Core").waitFor();
   const approvedEdgeId = new URL(page.url()).pathname.split("/")[2];
   assert.ok(approvedEdgeId && approvedEdgeId !== "__new__", "Approve should navigate to created gateway ID");
@@ -2600,27 +2585,34 @@ async function exerciseLiveEdgeSessionAndFlush(page, adminUrl, edgePort, approve
   return edgeSession;
 }
 
-/** Presses `button`, which saves the settings of gateway `edgeId`, and waits for the message. A failure says what became of the save. */
-async function saveGatewaySettings(page, edgeId, button) {
-  let save = "no save was sent (a lost click?)";
-  const isSave = (r) => r.method() === "PUT" && pathnameOf(r.url()) === `/api/ui/v1/edges/${edgeId}`;
-  const sent = (r) => {
-    if (isSave(r)) save = "Core has not answered the save";
+/** Runs `steps` on `page`. A failure says what the page showed, and which requests it sent last, newest first. */
+async function reportingPage(page, steps) {
+  const requests = new Map();
+  const start = performance.now();
+  const at = () => `${Math.round(performance.now() - start)} ms`;
+  const note = (request, result) => {
+    const entry = requests.get(request);
+    if (entry) entry.result = `${result} at ${at()}`;
   };
-  const answered = (r) => {
-    if (isSave(r.request())) save = `Core answered the save with ${r.status()}`;
-  };
-  page.on("request", sent);
-  page.on("response", answered);
+  page.on("request", (r) => {
+    const { pathname } = new URL(r.url());
+    if (pathname.startsWith("/api/")) requests.set(r, { sent: `${at()} ${r.method()} ${pathname}`, result: "no answer" });
+  });
+  // The page has the answer only once its body has arrived.
+  page.on("response", (r) => note(r.request(), `${r.status()} without its whole body`));
+  page.on("requestfinished", (r) => {
+    const entry = requests.get(r);
+    if (entry) note(r, entry.result.split(" ", 1)[0]);
+  });
+  page.on("requestfailed", (r) => note(r, r.failure()?.errorText));
   try {
-    await button.click();
-    await page.getByText("Gateway settings saved").waitFor();
+    await steps();
   } catch (cause) {
-    const alerts = await page.getByRole("alert").allInnerTexts().catch(() => ["unreadable"]);
-    throw new Error(`The save was not shown: ${save}; page ${page.url()}; alerts: ${JSON.stringify(alerts)}`, { cause });
-  } finally {
-    page.off("request", sent);
-    page.off("response", answered);
+    const text = await page.locator("body").innerText({ timeout: 1000 }).catch(() => "unreadable");
+    const sent = [...requests.values()].slice(-60).reverse().map((r) => `${r.sent}: ${r.result}`);
+    // The issue that CI opens keeps only the beginning.
+    const report = [cause.message, `Failed at ${at()} on ${page.url()}`, `Page: ${text.replace(/\s*\n\s*/g, " | ")}`, "Requests:", ...sent];
+    throw new Error(report.join("\n"), { cause });
   }
 }
 
@@ -2629,7 +2621,8 @@ async function exerciseGatewaySettingsAndKeyRotation(page, adminUrl, approvedEdg
   const ackInput = page.getByRole("textbox", { name: "Firewall acknowledgement wait (ms)", exact: true });
   await ackInput.waitFor();
   await ackInput.fill("250");
-  await saveGatewaySettings(page, approvedEdgeId, page.getByRole("button", { name: "Apply Changes" }));
+  await page.getByRole("button", { name: "Apply Changes" }).click();
+  await page.getByText("Gateway settings saved").waitFor();
   await page.reload();
   assert.equal(await page.getByRole("textbox", { name: "Firewall acknowledgement wait (ms)", exact: true }).inputValue(), "250");
 
@@ -2659,7 +2652,8 @@ async function exerciseGatewaySettingsAndKeyRotation(page, adminUrl, approvedEdg
   assert.equal(afterKeyCancel.effective.key, approveId.fingerprint, "Cancelling key replacement must not change key");
 
   await page.getByRole("button", { name: "Apply Changes" }).click();
-  await saveGatewaySettings(page, approvedEdgeId, page.getByRole("dialog").getByRole("button", { name: "Replace key" }));
+  await page.getByRole("dialog").getByRole("button", { name: "Replace key" }).click();
+  await page.getByText("Gateway settings saved").waitFor();
   await page.reload();
   assert.equal(await page.getByRole("textbox", { name: "Key fingerprint", exact: true }).inputValue(), rotatedId.fingerprint);
 
@@ -2830,11 +2824,13 @@ test("live gateway lifecycle: pending keys, manual registration, first report, a
   const manualId = await generateEdgeIdentity(idDir, "manual-gw");
   const rotatedId = await generateEdgeIdentity(idDir, "rotated-gw");
 
-  const approvedEdgeId = await exercisePendingGatewayKeys(page, core.adminUrl, edgePort, dismissId, approveId);
-  await exerciseManualGatewayRegistration(page, core.adminUrl, manualId, approvedEdgeId);
-  edgeSession = await exerciseLiveEdgeSessionAndFlush(page, core.adminUrl, edgePort, approvedEdgeId, approveId);
-  await exerciseGatewaySettingsAndKeyRotation(page, core.adminUrl, approvedEdgeId, approveId, rotatedId);
-  await exerciseControllerAndSafeDelete(page, core.adminUrl, edgePort, approvedEdgeId, rotatedId);
+  await reportingPage(page, async () => {
+    const approvedEdgeId = await exercisePendingGatewayKeys(page, core.adminUrl, edgePort, dismissId, approveId);
+    await exerciseManualGatewayRegistration(page, core.adminUrl, manualId, approvedEdgeId);
+    edgeSession = await exerciseLiveEdgeSessionAndFlush(page, core.adminUrl, edgePort, approvedEdgeId, approveId);
+    await exerciseGatewaySettingsAndKeyRotation(page, core.adminUrl, approvedEdgeId, approveId, rotatedId);
+    await exerciseControllerAndSafeDelete(page, core.adminUrl, edgePort, approvedEdgeId, rotatedId);
+  });
 });
 
 async function changePasswordInAdmin(page, adminUrl, currentPassword, nextPassword) {
