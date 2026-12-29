@@ -246,7 +246,7 @@ export function alertExamples(now: number): Record<string, AlertExample> {
       target: manifest, claimed_target: null, reason: "The previous files are gone.", tries: 3, boot: "b-demo",
     }),
     // The minimum versions are those of packaging/firmware.json.
-    edge_firmware_unsupported: on(office, "warning", `Edge ${office.name}: UniFi OS ${firmware} is not supported`, { firmware, problem: "below the minimum 6.0.19 for UCGF" }),
+    edge_firmware_unsupported: on(office, "warning", `Edge ${office.name}: UniFi OS ${firmware} is not supported`, { firmware, problem: "below the minimum 6.1.13 for UCGF" }),
     edge_crash_loop: on(office, "critical", `Edge ${office.name} keeps restarting`, { starts: 6, boots_in_10_min: 6 }),
     edge_panic: on(office, "warning", `Edge ${office.name}: a task panicked`, { event: { task: "log_spool", message: "index out of bounds" } }),
     edge_page_file_refetched: { ...on(office, "warning", `Edge ${office.name} could not read or verify a page file for ${bundle.name}`, { event: { bundle: bundle.id, missing: true }, provider: null }, bundle.id), bundle: bundle.id },

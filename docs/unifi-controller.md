@@ -19,7 +19,7 @@ of that object, including other applications.
 
 ## Supported versions
 
-UniFi OS 6.0.19 and UniFi Network 11.1.65, or later (`packaging/firmware.json`). Picket works with older ones as
+UniFi OS 6.1.13 and UniFi Network 11.1.65, or later (`packaging/firmware.json`). Picket works with older ones as
 far as it can and warns: Core raises `edge_firmware_unsupported` or `unifi_version_unsupported`, and
 `picket-edge-update install` prints a warning about UniFi OS.
 
