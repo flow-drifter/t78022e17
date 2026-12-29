@@ -265,9 +265,7 @@ function LiveBackgroundJobsRow({
                   severity={alert.severity === "critical" ? "critical" : "warning"}
                   title={escapeControl(alert.title ?? alert.name ?? alert.kind)}
                   action={<LiveAlertLink id={alert.id} title={alert.title ?? alert.name} go={go} />}
-                >
-                  <p>Sustained background queue issue reported by Core.</p>
-                </Note>
+                />
               ))}
               {queueSummary.attentionRows
                 .filter((row) => row.interventionReasons.length > 0)

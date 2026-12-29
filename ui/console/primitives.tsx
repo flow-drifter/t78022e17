@@ -891,7 +891,7 @@ export function Note({
   title,
   action,
 }: Readonly<{
-  children: ReactNode;
+  children?: ReactNode;
   severity?: "warning" | "critical";
   title?: ReactNode;
   action?: ReactNode;

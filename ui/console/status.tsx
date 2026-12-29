@@ -151,9 +151,7 @@ function BackgroundJobsStatusRow({
                 severity={alert.severity === "critical" ? "critical" : "warning"}
                 title={alert.title ?? alert.name ?? alert.kind}
                 action={full && go ? <AlertLink alert={full} go={go} /> : undefined}
-              >
-                <p>Sustained background queue issue reported by Core.</p>
-              </Note>
+              />
             );
           })}
           {queueSummary.attentionRows
