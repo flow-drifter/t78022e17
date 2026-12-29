@@ -1967,7 +1967,7 @@ dependencies = [
 
 [[package]]
 name = "picket-api"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -1990,7 +1990,7 @@ dependencies = [
 
 [[package]]
 name = "picket-bundle"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aho-corasick",
  "blake3",
@@ -2009,7 +2009,7 @@ dependencies = [
 
 [[package]]
 name = "picket-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2100,7 +2100,7 @@ dependencies = [
 
 [[package]]
 name = "picket-download"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2126,7 +2126,7 @@ dependencies = [
 
 [[package]]
 name = "picket-download-alphamountain"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2143,7 +2143,7 @@ dependencies = [
 
 [[package]]
 name = "picket-download-emerging-threats"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2159,7 +2159,7 @@ dependencies = [
 
 [[package]]
 name = "picket-download-github"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2181,7 +2181,7 @@ dependencies = [
 
 [[package]]
 name = "picket-download-http"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2201,7 +2201,7 @@ dependencies = [
 
 [[package]]
 name = "picket-download-misp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2218,7 +2218,7 @@ dependencies = [
 
 [[package]]
 name = "picket-helper-api"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "schemars",
  "serde",
@@ -2227,7 +2227,7 @@ dependencies = [
 
 [[package]]
 name = "picket-lookup"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2247,7 +2247,7 @@ dependencies = [
 
 [[package]]
 name = "picket-lookup-dns"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2263,7 +2263,7 @@ dependencies = [
 
 [[package]]
 name = "picket-lookup-http-json"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2279,7 +2279,7 @@ dependencies = [
 
 [[package]]
 name = "picket-provider-sdk"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2308,7 +2308,7 @@ dependencies = [
 
 [[package]]
 name = "picket-proxy"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2332,7 +2332,7 @@ dependencies = [
 
 [[package]]
 name = "picket-release"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "blake3",
  "minisign-verify",
@@ -2342,7 +2342,7 @@ dependencies = [
 
 [[package]]
 name = "picket-rules"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aho-corasick",
  "icu_properties",
@@ -2360,7 +2360,7 @@ dependencies = [
 
 [[package]]
 name = "picket-schedule"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "picket-provider-sdk",
  "schemars",
@@ -2369,7 +2369,7 @@ dependencies = [
 
 [[package]]
 name = "picket-wire"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.23.1",
  "hickory-proto",
