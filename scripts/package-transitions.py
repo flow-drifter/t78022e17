@@ -25,12 +25,14 @@ systemd and the packages; this file talks to core and to the edge's DNS listener
   wait-online EDGE yes|no SECONDS
   wait-running EDGE VERSION SECONDS
                              until the edge is online and its hello reports release VERSION
-  wait-applied EDGE SECONDS  until the edge runs everything core names for it (rollout applied)
+  wait-applied EDGE SECONDS [NAME]
+                             until the edge runs everything core names for it (rollout applied), a block list
+                             with NAME included
   versions EDGE CORE RUNNING RELATION NEXT
                              what the edge's page shows of releases (`-` for "not reported")
   update EDGE                asks for the offered release (POST edges/{id}/update); prints its id
   update-refused EDGE        the same must be refused as a downgrade (409 would_downgrade)
-  block NAME                 adds NAME to the manual block feed, and waits until its bundle blocks it
+  block NAME                 adds NAME to the manual block feed. The list is built after that: wait-applied
   remember FILE              writes down what E3 compares after an upgrade: who core is, the edges and the
                              policy above
   unchanged FILE             core still says the same
@@ -531,7 +533,7 @@ def matches(bundle: str, head: str, name: str, outcome: str) -> bool:
     return isinstance(out, dict) and out.get("outcome") == outcome
 
 
-def wait_applied(edge: str, seconds: int) -> None:
+def wait_applied(edge: str, seconds: int, also_blocked: str = "") -> None:
     """Wait for both the allow rule and the block rules it overrides."""
 
     def probe():
@@ -545,6 +547,7 @@ def wait_applied(edge: str, seconds: int) -> None:
               and allow.get("state") == "applied"
               and matches("block-common", block.get("published", ""), BLOCKED_NAME, "block")
               and matches("block-common", block.get("published", ""), ALLOWED_NAME, "block")
+              and (not also_blocked or matches("block-common", block.get("published", ""), also_blocked, "block"))
               and matches("allow-common", allow.get("published", ""), ALLOWED_NAME, "allow"))
         if not ok:
             summary = {"online": s.get("online"), "assignment": assignment, "state": r.get("state"),
@@ -583,12 +586,6 @@ def update_refused(edge: str) -> None:
 
 def block(name: str) -> None:
     api("POST", "/feeds/manual-block/file/lines", {"lines": [f"||{name}^"]})
-
-    def probe():
-        _, out = api("GET", f"/bundles/block-common/explain?name={name}", ok=(200, 410))
-        return isinstance(out, dict) and out.get("outcome") == "block"
-
-    until(180, f"the bundle blocks {name}", probe)
 
 
 def facts() -> dict:
@@ -638,7 +635,7 @@ def main(argv: list[str]) -> None:
         "edge-port": edge_port,
         "wait-online": lambda: wait_online(args[0], args[1], int(args[2])),
         "wait-running": lambda: wait_running(args[0], args[1], int(args[2])),
-        "wait-applied": lambda: wait_applied(args[0], int(args[1])),
+        "wait-applied": lambda: wait_applied(args[0], int(args[1]), *args[2:]),
         "versions": lambda: versions(*args[:5]),
         "update": lambda: update(args[0]),
         "update-refused": lambda: update_refused(args[0]),
