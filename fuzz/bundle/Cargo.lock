@@ -590,7 +590,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "picket-api"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64",
  "blake3",
@@ -606,7 +606,7 @@ dependencies = [
 
 [[package]]
 name = "picket-bundle"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aho-corasick",
  "blake3",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "picket-helper-api"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "schemars",
  "serde",
@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "picket-provider-sdk"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "jiff",
  "schemars",
@@ -655,7 +655,7 @@ dependencies = [
 
 [[package]]
 name = "picket-rules"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "aho-corasick",
  "icu_properties",
@@ -673,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "picket-wire"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64",
  "hickory-proto",
