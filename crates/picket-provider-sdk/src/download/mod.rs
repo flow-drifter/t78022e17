@@ -139,6 +139,27 @@ pub enum CheckOutcome {
     },
 }
 
+impl CheckOutcome {
+    /// A file downloaded whole. The host compares it with the one it has, so a module needn't: one
+    /// with the same content is recorded as unchanged. `version` defaults to the content's hash.
+    pub fn downloaded(
+        file: StagedFile,
+        version: Option<String>,
+        updated_at: Timestamp,
+        state: Value,
+    ) -> Self {
+        Self::Changed {
+            updated_at,
+            version: version.unwrap_or_else(|| file.blake3().to_owned()),
+            state,
+            change_times: vec![],
+            bytes: file.size(),
+            file,
+            method: "full",
+        }
+    }
+}
+
 /// The largest value of the `feeds.max_download_mib` setting.
 pub const MAX_DOWNLOAD_MIB: u32 = 4096;
 

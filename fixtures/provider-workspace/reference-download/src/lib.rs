@@ -54,11 +54,11 @@ impl DownloadModule for Example {
                 Err(CheckError::Missing)
             } else {
                 let resp = ctx.http.send(Req::get(url.clone())).await?;
-                let version = etag_of(&resp).unwrap_or_default();
+                let version = etag_of(&resp);
                 if resp.status != 200 {
                     Err(bad_status(&resp))
-                } else if !version.is_empty() && f.last.as_ref().is_some_and(|l| l.version == version) {
-                    // Only a matching ETag says the file is unchanged; without one it is staged again.
+                } else if version.is_some() && version == f.last.as_ref().map(|l| l.version.clone()) {
+                    // A matching ETag saves reading the body. Without one the file is staged again.
                     Ok(CheckOutcome::Unchanged {
                         state: None,
                         observed: vec![],
@@ -67,15 +67,7 @@ impl DownloadModule for Example {
                     })
                 } else {
                     let file = ctx.stage(resp).await?;
-                    Ok(CheckOutcome::Changed {
-                        updated_at: ctx.now,
-                        version,
-                        state: Value::Null,
-                        change_times: vec![],
-                        bytes: file.size(),
-                        file,
-                        method: "full",
-                    })
+                    Ok(CheckOutcome::downloaded(file, version, ctx.now, Value::Null))
                 }
             };
             files.push((f.file.clone(), out));
@@ -94,8 +86,7 @@ impl DownloadModule for Example {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use picket_provider_sdk::download::LastRun;
-    use picket_provider_sdk::testkit::{Reply, Staging, TestServer};
+    use picket_provider_sdk::testkit::{Reply, Staging, TestServer, checked};
 
     #[tokio::test]
     async fn validates_and_stages_a_file() {
@@ -115,26 +106,17 @@ mod tests {
         })
         .await;
         let staging = Staging::new();
-        let ctx = Ctx::new(srv.client(), "example", staging.path(), 1024, Default::default());
-        let feeds = [FileCheck {
+        let ctx = staging.ctx(&srv);
+        let mut feeds = [FileCheck {
             file: "domains.txt".into(),
             last: None,
         }];
-        let result = Example.check(&ctx, &cfg, None, &feeds, &[]).await.unwrap();
-        let CheckOutcome::Changed { file, version, .. } = result.files[0].1.as_ref().unwrap() else {
-            panic!("expected staged content")
-        };
-        assert_eq!(std::fs::read(file.path()).unwrap(), b"example.test\n");
+        let mut result = Example.check(&ctx, &cfg, None, &feeds, &[]).await.unwrap();
+        let (last, text) = checked(result.files.remove(0).1);
+        assert_eq!(text, "example.test\n");
         assert_eq!(srv.seen()[0].path, "/domains.txt");
 
-        let feeds = [FileCheck {
-            file: "domains.txt".into(),
-            last: Some(LastRun {
-                updated_at: ctx.now,
-                version: version.clone(),
-                state: Value::Null,
-            }),
-        }];
+        feeds[0].last = Some(last);
         let result = Example.check(&ctx, &cfg, None, &feeds, &[]).await.unwrap();
         assert!(matches!(result.files[0].1, Ok(CheckOutcome::Unchanged { .. })));
     }

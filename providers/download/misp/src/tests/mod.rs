@@ -4,7 +4,7 @@ use jiff::Timestamp;
 use serde_json::json;
 
 use super::*;
-use picket_provider_sdk::testkit::{Reply, Seen, Staging, TestServer};
+use picket_provider_sdk::testkit::{Reply, Seen, Staging, TestServer, checked};
 
 mod whole;
 
@@ -49,26 +49,6 @@ async fn check(
     }];
     let pc = Module.check(ctx, cfg, None, &feeds, &[]).await.unwrap();
     (pc.files.into_iter().next().unwrap().1, pc.listing)
-}
-
-fn last_of(out: CheckOutcome) -> (LastRun, String) {
-    match out {
-        CheckOutcome::Changed {
-            updated_at,
-            version,
-            state,
-            file,
-            ..
-        } => (
-            LastRun {
-                updated_at,
-                version,
-                state,
-            },
-            std::fs::read_to_string(file.path()).unwrap(),
-        ),
-        o => panic!("{o:?}"),
-    }
 }
 
 #[tokio::test]
@@ -140,7 +120,7 @@ async fn converts_an_event_keeping_each_attributes_date() {
     assert_eq!(updated_at, event_time, "the event's timestamp");
     assert_eq!(change_times, &vec![ChangeTime::Exact(event_time)]);
     assert_eq!(method, "full");
-    let (last, text) = last_of(out);
+    let (last, text) = checked(Ok(out));
     assert_eq!(text, EVENT_2_LIST);
     assert_eq!(last.state["uuid"], UUID_2);
     assert_eq!(last.state["timestamp"], 1797674400);
@@ -174,7 +154,7 @@ async fn converts_an_event_keeping_each_attributes_date() {
     ip_dst["types"] = json!(["ip-dst"]);
     ip_dst["to_ids_only"] = json!(false);
     let (out, _) = check(&ctx(&srv, &d), &ip_dst, "Scanning infrastructure", Some(&last)).await;
-    let (_, text) = last_of(out.unwrap());
+    let (_, text) = checked(out);
     let values: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
     assert_eq!(
         values,
@@ -224,7 +204,7 @@ async fn an_event_read_in_the_second_it_changed_is_read_again() {
     .await;
     let d = Staging::new();
     let (out, _) = check(&ctx(&srv, &d), &cfg(), "Scanning infrastructure", None).await;
-    let (last, _) = last_of(out.unwrap());
+    let (last, _) = checked(out);
     assert_eq!(last.state["timestamp"], Value::Null);
     srv.clear();
     let (out, _) = check(&ctx(&srv, &d), &cfg(), "Scanning infrastructure", Some(&last)).await;
