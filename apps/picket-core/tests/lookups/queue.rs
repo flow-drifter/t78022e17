@@ -829,6 +829,63 @@ async fn scope_follows_a_bundle_edit_that_leaves_the_runs_alone() {
     );
 }
 
+/// Core doesn't know which client or query type a name's lookup is for. Where a rule or an exception of a scope
+/// bundle depends on that for the name, it makes no call. Other names are looked up as ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_that_a_scope_holds_for_some_queries_only_isnt_looked_up() {
+    let (module, log) = recording();
+    let profile = |provider: Value| json!({"id": "kids", "name": "Kids", "lookup_providers": [provider]});
+    let s = Setup::new(
+        http_json(json!({"scope": {"exclude_bundles": []}})),
+        profile(json!({"provider": "q9", "timing": "after_answer"})),
+        module,
+    )
+    .await;
+    common::bundles::manual_feed(&s.c, "cf", json!({})).await;
+    common::bundles::save(
+        &s.c,
+        "cf",
+        "||plain.example^\n||typed.example^$dnstype=AAAA\n||kid.example^$client=192.0.2.7\n\
+         ||lifted.example^\n@@||lifted.example^$client=192.0.2.7\n\
+         ||sure.example^\n||sure.example^$dnstype=AAAA\n||pat*.example^$dnstype=AAAA\n",
+    )
+    .await;
+    let bundle = json!({"id": "cb", "name": "cb", "purpose": "lookup_scope", "feeds": [{"feed": "cf"}]});
+    common::bundles::put_entity(&s.c, "bundles", "cb", bundle).await;
+    let mut wanted = 0;
+    for (list, called) in [
+        ("exclude_bundles", &["other.example"][..]),
+        ("include_bundles", &["plain.example", "sure.example"]),
+    ] {
+        let att = json!({"provider": "q9", "timing": "after_answer", list: ["cb"]});
+        common::bundles::put_entity(&s.c, "profiles", "kids", profile(att)).await;
+        wait_for("the runtime to see the attachment", 10, || async {
+            let model = s.c.state.lookups.model();
+            let att = &model.profiles["kids"].edge.lookup_providers[0];
+            let lists = (att.exclude_bundles.len(), att.include_bundles.len());
+            lists == if list == "exclude_bundles" { (1, 0) } else { (0, 1) }
+        })
+        .await;
+        let names = ["plain", "typed", "kid", "lifted", "sure", "pat1", "other"];
+        // Each list with names of its own, so that no verdict of the first round counts.
+        let prefix = &list[..2];
+        let queries = names.map(|n| s.query(&format!("{prefix}.{n}.example")));
+        s.post(queries.to_vec()).await;
+        wait_for("the queue to settle", 20, || async {
+            q::<i64>(&s.c, "SELECT count(*) FROM lookup_queue").await == 0
+        })
+        .await;
+        let mut got: Vec<String> = log.lock().unwrap()[wanted..]
+            .iter()
+            .map(|(_, n)| n.clone())
+            .collect();
+        got.sort();
+        let want: Vec<String> = called.iter().map(|n| format!("{prefix}.{n}")).collect();
+        assert_eq!(got, want, "{list}");
+        wanted += want.len();
+    }
+}
+
 /// A scope bundle with more pattern rules than core reads can't decide a name: the check gives
 /// the caller's no-call answer, rather than reading an empty bundle that excludes nothing, or an
 /// error, which left the queue row due and retried on every pass.

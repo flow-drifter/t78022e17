@@ -17,8 +17,11 @@
 //! bundle when it would be blocked by a block bundle, allowed by an allow bundle, or in scope of
 //! a scope bundle.
 //!
-//! Scope, as on the edge: the provider's and the attachment's `exclude_bundles` first (exclude
-//! wins), then their `include_bundles` (each list, when set, must hold the name).
+//! Scope, in the order the edge takes it: the provider's and the attachment's `exclude_bundles` first
+//! (exclude wins), then their `include_bundles` (each list, when set, must hold the name). Core holds back
+//! more than the edge: it doesn't know the client here, nor which of the name's queries it is, so where that
+//! decides whether a bundle holds the name (`$dnstype`, `$client` and `$ctag` on a rule or an exception that
+//! matches it), it makes no call.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -161,7 +164,8 @@ pub fn in_forward_zone(model: &Model, profile: &ProfileDef, name: &str) -> bool 
 /// pattern rules than a build takes, a lookup scope that a limit leaves rules out of, a block bundle before its first version, or one whose
 /// published version can no longer be read (a rebuild of a feed's store ended its runs, or another
 /// compiler version built it) until its next build, can't be decided and answers `undecided`. So does a
-/// name for which the order of several `$dnsrewrite` rules decides, which isn't read here. Each
+/// name for which the order of several `$dnsrewrite` rules decides, which isn't read here, and one that the
+/// bundle holds for some query types or clients only, or may, with a `$dnsrewrite` among its rules. Each
 /// caller passes the answer that makes no call (a name may be in an exclude or allow bundle, and may
 /// be outside an include bundle).
 pub fn in_bundle(
@@ -288,26 +292,19 @@ pub fn in_bundle(
     let Some(patterns) = &*cached else {
         return Ok(undecided);
     };
-    let ctx = QueryCtx {
-        qtype: 1,
-        client_ip: None,
-        client_names: &[],
-        client_tags: &[],
-    };
     // No key rule at any suffix of the name: the patterns alone decide (the cached matcher).
-    let (r, ordered) = if keyed.is_empty() {
+    let held = if keyed.is_empty() {
         let Some(m) = &patterns.matcher else {
             return Ok(false);
         };
-        let r = m.match_dotted(name, &ctx);
+        let held = holds(m, name);
         let regexes = m.regex_cache_stats().0;
         if patterns.regex_bytes.fetch_max(regexes, Ordering::Relaxed) < regexes
             && let Ok(mut q) = cache().lock()
         {
             trim(&mut q, &key, CACHED_BYTES);
         }
-        let ordered = order_decides(m, &r, name);
-        (r, ordered)
+        held
     } else {
         let mut left_out = patterns.past.left_out(spec.purpose, &keyed);
         let mut cut = patterns
@@ -328,17 +325,39 @@ pub fn in_bundle(
             .with_rules_left_out(left_out)
             .with_cuts(cut)
             .with_public_suffix_list(crate::psl::rules_list());
-        let r = m.match_dotted(name, &ctx);
-        let ordered = order_decides(&m, &r, name);
-        (r, ordered)
+        holds(&m, name)
     };
-    if ordered {
-        return Ok(undecided);
+    Ok(held.unwrap_or(undecided))
+}
+
+/// Whether `m` holds `name`. `None` when the order of its rewrites or the query decides ([`in_bundle`]).
+fn holds(m: &BundleMatcher, name: &str) -> Option<bool> {
+    let held = |r: &picket_rules::MatchResult| {
+        let holds = matches!(
+            r.outcome,
+            Outcome::Block
+                | Outcome::Rewrite(_)
+                | Outcome::HostMapping(_)
+                | Outcome::Allow
+                | Outcome::InScope
+        );
+        (!order_decides(m, r, name)).then_some(holds)
+    };
+    let a = QueryCtx {
+        qtype: 1,
+        ..QueryCtx::default()
+    };
+    match m.match_bounds(name, &a) {
+        Ok(r) => held(&r),
+        Err(bounds) => {
+            let mut matches = bounds.iter().flat_map(|r| &r.matches);
+            if matches.any(|x| m.rules().get(x.rule).is_some_and(|r| r.spec.dnsrewrite.is_some())) {
+                return None;
+            }
+            let [most, least] = &*bounds;
+            held(most).filter(|h| held(least) == Some(*h))
+        }
     }
-    Ok(matches!(
-        r.outcome,
-        Outcome::Block | Outcome::Rewrite(_) | Outcome::HostMapping(_) | Outcome::Allow | Outcome::InScope
-    ))
 }
 
 /// True when only the bundle's order of its `$dnsrewrite` rules says whether `r`, `m`'s answer for `name`,

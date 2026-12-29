@@ -757,6 +757,9 @@ enum Mode {
     Query,
     /// For some query of any type from any client (bundles.md §3, [`BundleMatcher::match_key_any`]).
     AnyQuery,
+    /// For the queries that the bundle holds the name for most readily (`most`), or least
+    /// ([`BundleMatcher::match_bounds`]).
+    Bound { most: bool },
 }
 
 impl BundleMatcher {
@@ -1113,6 +1116,35 @@ impl BundleMatcher {
         self.match_labels(&labels, &QueryCtx::default(), Mode::AnyQuery)
     }
 
+    /// [`BundleMatcher::match_dotted`] where no rule that matches the name has a `$dnstype`, `$client` or
+    /// `$ctag`, nor has a `$badfilter` for one: `ctx` is as good as any query then. Else (`Err`) what the name gives
+    /// at most and at least, whatever the query: with each such condition met on the rules that hold a name and
+    /// not on the exceptions that let it go, and the other way round. If the two differ, the query decides.
+    /// With a rewrite among their matches they say nothing: one of the name to itself holds no name, and one
+    /// can hide another.
+    pub fn match_bounds(&self, name: &str, ctx: &QueryCtx<'_>) -> Result<MatchResult, Box<[MatchResult; 2]>> {
+        let owned = crate::name::OwnedName::from_dotted(name);
+        let labels = owned.as_labels();
+        let text = picket_api::names::adguard_text(labels.iter().copied());
+        let mut cands = Vec::new();
+        if labels.is_empty() {
+            return Ok(self.match_name(&labels, ctx));
+        }
+        self.keyed_cands(&labels, &text, &mut cands);
+        self.pattern_cands(&text, &mut cands);
+        let conditional = cands.iter().any(|c| {
+            let rich = self.rich.get(c.rule).and_then(Option::as_ref);
+            !self.left_out.contains(&c.rule)
+                && (rich.is_some_and(RichRule::depends_on_query)
+                    || self.badfilters_of(c.rule).any(|(_, s)| s.dnstype.is_some()))
+        });
+        if !conditional {
+            return Ok(self.decide(&labels, &text, cands, ctx, Mode::Query));
+        }
+        let bound = |most, cands| self.decide(&labels, &text, cands, ctx, Mode::Bound { most });
+        Err(Box::new([bound(true, cands.clone()), bound(false, cands)]))
+    }
+
     /// Matches an address (an answer IP or HTTPS/SVCB hint, rules.md §6): IP rules by range, plus
     /// every rule that matches its Go text as AdGuard matches it.
     pub fn match_ip(&self, ip: IpAddr, ctx: &QueryCtx<'_>) -> MatchResult {
@@ -1381,20 +1413,32 @@ impl BundleMatcher {
         sem: NameSemantics,
         mode: Mode,
     ) -> Option<usize> {
-        let by = match self.effects.get(rule) {
-            Some(BadfilterEffect::Removed { by } | BadfilterEffect::Suppressed { by, .. }) => by,
-            _ => return None,
-        };
-        by.iter().copied().find(|&b| {
-            let Some(Some(s)) = self.suppressors.get(b) else {
-                return false;
-            };
-            match mode {
-                Mode::Query => s.suppresses(labels, text, ctx, sem),
-                // Some query of another type keeps the rule: only a context-free one removes it.
-                Mode::AnyQuery => s.dnstype.is_none() && s.suppresses(labels, text, ctx, sem),
+        let found = self.badfilters_of(rule).find(|(_, s)| match mode {
+            Mode::Query => s.suppresses(labels, text, ctx, sem),
+            // Some query of another type keeps the rule: only a context-free one removes it.
+            Mode::AnyQuery => s.dnstype.is_none() && s.suppresses(labels, text, ctx, sem),
+            Mode::Bound { most } => {
+                (s.dnstype.is_none() || self.holds_a_name(rule) != most)
+                    && s.suppresses_some_type(labels, text, sem)
             }
-        })
+        });
+        found.map(|(b, _)| b)
+    }
+
+    /// The `$badfilter` rules that remove `rule`, for every query or for some.
+    fn badfilters_of(&self, rule: usize) -> impl Iterator<Item = (usize, &Suppressor)> {
+        let by: &[usize] = match self.effects.get(rule) {
+            Some(BadfilterEffect::Removed { by } | BadfilterEffect::Suppressed { by, .. }) => by,
+            _ => &[],
+        };
+        by.iter()
+            .filter_map(|&b| Some((b, self.suppressors.get(b)?.as_ref()?)))
+    }
+
+    /// Whether the bundle holds the names that `rule` matches, and not lets them go: any rule of an allow
+    /// bundle, else one that isn't an exception.
+    fn holds_a_name(&self, rule: usize) -> bool {
+        self.purpose == BundlePurpose::Allow || !self.rules.get(rule).is_some_and(Rule::is_exception)
     }
 
     fn decide(
@@ -1424,6 +1468,10 @@ impl BundleMatcher {
                             && r.is_exception()
                             && self.purpose != BundlePurpose::Allow;
                         !cancels_only_some && rich.conditions_match_any_query(labels, text, sem)
+                    }
+                    Mode::Bound { most } => {
+                        (!rich.depends_on_query() || self.holds_a_name(c.rule) == most)
+                            && rich.conditions_match_any_query(labels, text, sem)
                     }
                 };
                 if !ok {
@@ -2330,6 +2378,79 @@ mod tests {
             (Outcome::None, Some(2)),
             "the $badfilter that applies to this query"
         );
+    }
+
+    /// The most and the least a bundle gives a name differ just where some query's type or client decides.
+    #[test]
+    fn bounds_differ_where_the_query_decides() {
+        let block = m(&[
+            "||plain.example^",
+            "||typed.example^$dnstype=AAAA",
+            "||kid.example^$client=kid",
+            "||tag.example^$ctag=device_tv",
+            // Held whatever the query.
+            "||sure.example^",
+            "||sure.example^$dnstype=AAAA",
+            // Let go for some queries, for all, and for none, as the rule is important.
+            "||some.example^",
+            "@@||some.example^$client=kid",
+            "||none.example^",
+            "@@||none.example^",
+            "@@||none.example^$dnstype=AAAA",
+            "||strong.example^$important",
+            "@@||strong.example^$client=kid",
+            // A `$badfilter` for some types, of a rule and of an exception.
+            "||bf.example^",
+            "||bf.example^$badfilter,dnstype=AAAA",
+            "||bfx.example^",
+            "@@||bfx.example^",
+            "@@||bfx.example^$badfilter,dnstype=AAAA",
+            // `$denyallow` depends on the name alone.
+            "||da.example^$denyallow=ok.da.example",
+            "/^re[0-9]+\\.example$/$dnstype=AAAA",
+        ]);
+        let bounds = |mm: &BundleMatcher, n: &str| {
+            let same = mm.match_dotted(n, &A);
+            match mm.match_bounds(n, &A) {
+                Ok(r) => {
+                    assert_eq!(r, same, "{n}");
+                    None
+                }
+                Err(b) => Some(b.map(|r| matches!(r.outcome, Outcome::Block | Outcome::Allow))),
+            }
+        };
+        for (name, want) in [
+            ("plain.example", None),
+            ("other.example", None),
+            ("typed.example", Some([true, false])),
+            ("www.typed.example", Some([true, false])),
+            ("kid.example", Some([true, false])),
+            ("tag.example", Some([true, false])),
+            ("sure.example", Some([true, true])),
+            ("some.example", Some([true, false])),
+            ("none.example", Some([false, false])),
+            ("strong.example", Some([true, true])),
+            ("bf.example", Some([true, false])),
+            ("bfx.example", Some([true, false])),
+            ("da.example", None),
+            ("ok.da.example", None),
+            ("re1.example", Some([true, false])),
+            ("rex.example", None),
+            ("", None),
+        ] {
+            assert_eq!(bounds(&block, name), want, "{name}");
+        }
+        // In an allow bundle an exception holds a name as any rule does.
+        let allow = BundleMatcher::new(
+            BundlePurpose::Allow,
+            rules(&[
+                "@@||a.example^$client=kid",
+                "@@||b.example^",
+                "@@||b.example^$client=kid",
+            ]),
+        );
+        assert_eq!(bounds(&allow, "a.example"), Some([true, false]));
+        assert_eq!(bounds(&allow, "b.example"), Some([true, true]));
     }
 
     #[test]
