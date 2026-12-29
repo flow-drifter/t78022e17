@@ -41,8 +41,11 @@ conditional-request helpers (`etag_of`, `last_modified_of`, `bad_status`, `check
 `download::dates` the HTTP-date, `Retry-After` and date-line readers, and `download::glob` the
 language of a provider's `files` patterns.
 
-Return `Listing { whole: true, .. }` only after verifying a complete listing. Use
-`CheckOutcome::Unchanged` to avoid ingestion and `CheckError::Missing` for a removed file.
+Return `Listing { whole: true, .. }` only after verifying a complete listing. For a file with
+nothing new, return `CheckOutcome::unchanged(bytes, method)`: what finding out cost, and how it was
+done (`full` for a whole download). Write out
+`CheckOutcome::Unchanged` only when the file's state moved on or change times were seen. A removed
+file is `CheckError::Missing`.
 Write changed contents to a staged file and hand the finished `StagedFile` back in the result;
 dropping one removes it, and the host adopts a file only when it accepts the outcome. For a file
 downloaded whole, return `CheckOutcome::downloaded`: the host compares it with the one it has, so a
@@ -133,7 +136,7 @@ override `DownloadModule::receives_sqs_messages(&self) -> bool` to return `true`
 - **Full-check fallback.** `ctx.sqs_messages()` returns `None` on initial checks, backstop checks,
   manual "Check now", config edits, non-SQS runs, or if the pending message buffer truncated. In
   those cases, perform a full check. On an incremental check, every file in `feeds` still needs an
-  entry in `ProviderCheck::files`: return `CheckOutcome::Unchanged` for untouched files.
+  entry in `ProviderCheck::files`: return `CheckOutcome::unchanged(0, …)` for untouched files.
 - **Durability and privacy.** Hosts persist matched payloads in SQLite before deleting them from
   SQS and consume them only when the check completes cleanly. Messages arriving during a check are
   kept for the next check. Producers must not place secrets in SQS payloads, and modules must not

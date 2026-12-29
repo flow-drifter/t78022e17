@@ -48,12 +48,7 @@ impl State {
                         if self.missing.contains(&f.file) {
                             Err(CheckError::Missing)
                         } else {
-                            Ok(CheckOutcome::Unchanged {
-                                state: None,
-                                observed: vec![],
-                                bytes: 0,
-                                method: "conditional",
-                            })
+                            Ok(CheckOutcome::unchanged(0, "conditional"))
                         },
                     )
                 })

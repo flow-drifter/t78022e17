@@ -175,15 +175,7 @@ impl DownloadModule for SqsPayloadTestModule {
                     }),
                 ));
             } else {
-                files.push((
-                    fc.file.clone(),
-                    Ok(CheckOutcome::Unchanged {
-                        state: None,
-                        observed: vec![],
-                        bytes: 0,
-                        method: "conditional",
-                    }),
-                ));
+                files.push((fc.file.clone(), Ok(CheckOutcome::unchanged(0, "conditional"))));
             }
         }
         Ok(ProviderCheck {

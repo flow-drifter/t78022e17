@@ -59,12 +59,7 @@ impl DownloadModule for Example {
                     Err(bad_status(&resp))
                 } else if version.is_some() && version == f.last.as_ref().map(|l| l.version.clone()) {
                     // A matching ETag saves reading the body. Without one the file is staged again.
-                    Ok(CheckOutcome::Unchanged {
-                        state: None,
-                        observed: vec![],
-                        bytes: 0,
-                        method: "full",
-                    })
+                    Ok(CheckOutcome::unchanged(0, "full"))
                 } else {
                     let file = ctx.stage(resp).await?;
                     Ok(CheckOutcome::downloaded(file, version, ctx.now, Value::Null))

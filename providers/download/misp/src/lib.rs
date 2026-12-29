@@ -250,12 +250,7 @@ impl Module {
             && p.timestamp == Some(ev.timestamp)
             && p.filter == filter
         {
-            return Ok(CheckOutcome::Unchanged {
-                state: None,
-                observed: vec![],
-                bytes: 0,
-                method: "conditional",
-            });
+            return Ok(CheckOutcome::unchanged(0, "conditional"));
         }
         // `ev.uuid` passed `is_uuid`: nothing in it can leave the path.
         let url = base.join(&format!("events/view/{}", ev.uuid)).map_err(failed)?;
