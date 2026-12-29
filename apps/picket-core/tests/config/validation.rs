@@ -3035,3 +3035,50 @@ fn a_secret_that_moves_along_is_a_warning() {
         );
     }
 }
+
+/// What is deleted is gone from the database too: a start would bring it back otherwise.
+#[test]
+fn a_deleted_object_stays_deleted() {
+    let mut c = Cfg::new();
+    let up = json!({"id": "up", "name": "up", "protocol": "udp", "ip": "127.0.0.1", "port": 53, "operator": "local"});
+    let relay = json!({"id": "relay", "name": "relay", "protocol": "socks5", "address": "127.0.0.1:1080"});
+    let objects = [
+        (EntityKind::Upstream, "up", up),
+        (
+            EntityKind::UpstreamGroup,
+            "inside",
+            json!({"id": "inside", "name": "inside", "upstreams": ["up"]}),
+        ),
+        (
+            EntityKind::ForwardZone,
+            "home",
+            json!({"id": "home", "zone": "home.example", "group": "inside"}),
+        ),
+        (
+            EntityKind::Profile,
+            "kids",
+            json!({"id": "kids", "name": "Kids", "forward_zones": []}),
+        ),
+        (EntityKind::Proxy, "relay", relay),
+        (EntityKind::Bundle, "b", json!({"id": "b", "name": "b"})),
+    ];
+    let has = |c: &Cfg| {
+        let m = c.model();
+        [
+            m.upstreams.contains_key("up"),
+            m.upstream_groups.contains_key("inside"),
+            m.forward_zones.contains_key("home"),
+            m.profiles.contains_key("kids"),
+            m.proxies.contains_key("relay"),
+            m.bundles.contains_key("b"),
+        ]
+    };
+    for (kind, _, v) in &objects {
+        c.ok(*kind, v.clone());
+    }
+    assert_eq!(has(&c), [true; 6]);
+    for (n, (kind, id, _)) in objects.iter().enumerate().rev() {
+        c.apply(*kind, Op::Delete((*id).into())).unwrap();
+        assert_eq!(has(&c), std::array::from_fn(|i| i < n), "{kind:?}");
+    }
+}

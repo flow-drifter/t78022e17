@@ -5657,6 +5657,75 @@ async fn doh_ips(
     parse(&r.into_body().collect().await.unwrap().to_bytes()).ips()
 }
 
+/// A connection that waits for an answer isn't idle, however long that takes. Once it has its answer, or its
+/// query ended without one, it is, and closes: it would hold one of the listener's places for ever otherwise.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_connection_is_idle_from_its_last_answer_on() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let up = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = up.local_addr().unwrap().port();
+    let cfg = doh_config(json!({"up1": {"protocol": "udp", "ip": "127.0.0.1", "port": port}}));
+    let (env, c) = start_tls(cfg, "lan-doh", |t| {
+        t.dns.listener_limits.idle_timeout = Duration::from_secs(2);
+        t.dns.attempt_timeout = Duration::from_secs(300);
+        t.dns.resolve_budget = Duration::from_secs(300);
+    })
+    .await;
+    let shares = Arc::clone(&env.edge().dns.listeners.shares);
+    let me = loopback_source();
+    let at = env.addr("lan-doh");
+    let framed = |q: &[u8]| [&u16::try_from(q.len()).unwrap().to_be_bytes(), q].concat();
+    let mut tcp = tokio::net::TcpStream::connect(env.dns()).await.unwrap();
+    let mut doh = doh_conn(at, &c).await;
+    // A message that is a reply itself gets none.
+    let mut none = Q::new("none.example", 1).bytes();
+    none[2] |= 0x80;
+    tcp.write_all(&framed(&none)).await.unwrap();
+    tcp.write_all(&framed(&Q::new("tcp.example", 1).bytes()))
+        .await
+        .unwrap();
+    let over_doh = async { doh_ips(&mut doh, "doh.example").await };
+    let over_tcp = async {
+        let mut answers = vec![];
+        tcp.read_to_end(&mut answers).await.unwrap();
+        answers
+    };
+    let upstream = async {
+        let mut asked = std::collections::BTreeMap::new();
+        let mut buf = [0u8; 2048];
+        while asked.len() < 2 {
+            let (n, peer) = tokio::time::timeout(T, up.recv_from(&mut buf))
+                .await
+                .expect("both queries reach the upstream")
+                .unwrap();
+            asked.insert(parse(&buf[..n]).qname, (buf[..n].to_vec(), peer));
+        }
+        // Opened later, and idle from the start: once they are closed, the time has passed for the others too.
+        let _idle = (
+            doh_conn(at, &c).await,
+            tokio::net::TcpStream::connect(env.dns()).await,
+        );
+        assert!(wait_until(T, || shares.connections(&me) == 4).await);
+        assert!(wait_until(T, || shares.connections(&me) <= 2).await);
+        assert_eq!(shares.connections(&me), 2, "those that wait stay");
+        for (name, (q, peer)) in asked {
+            let ans = Ans::records(vec![a(&name, "192.0.2.7", 300)]);
+            up.send_to(&answer(&q, &ans), peer).await.unwrap();
+        }
+    };
+    let all = async { tokio::join!(over_doh, over_tcp, upstream) };
+    let (ips, answers, ()) = tokio::time::timeout(T * 3, all)
+        .await
+        .expect("the connections close");
+    let given = ["192.0.2.7".parse::<std::net::IpAddr>().unwrap()];
+    assert_eq!(ips, given);
+    let len = usize::from(u16::from_be_bytes([answers[0], answers[1]]));
+    assert_eq!(answers.len(), len + 2, "one answer");
+    assert_eq!(parse(&answers[2..]).ips(), given);
+    assert!(wait_until(T, || shares.connections(&me) == 0).await, "DoH too");
+    env.shutdown().await;
+}
+
 /// A DoH listener holds at most `max_connections`, counted from `accept`: one in its TLS handshake
 /// takes a place, one too many is closed at once, and a closed one gives its place back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
