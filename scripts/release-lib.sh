@@ -566,3 +566,30 @@ check_guard_elf() { # dir
 	glibc_max=2.31 extra_needed="libpthread.so.0 libdl.so.2" \
 		check_elf_binaries "$guard_elf_dir" aarch64 picket-unifi-guard
 }
+
+verify_edge_signature() { # tarball, version, arch, pubkey
+	command -v minisign >/dev/null || { say "minisign not installed"; return 1; }
+	sig_file=$1
+	sig_comment="picket-edge $2 $3"
+	sig_key=$4
+	sig_pub=$(mktemp)
+	sig_out=$(mktemp)
+	printf 'untrusted comment: picket release key\n%s\n' "$sig_key" > "$sig_pub"
+	if minisign -V -p "$sig_pub" -m "$sig_file" -x "$sig_file.minisig" > "$sig_out" 2>&1 &&
+		grep -Fqx "Trusted comment: $sig_comment" "$sig_out"; then
+		rm -f "$sig_pub" "$sig_out"
+		return 0
+	fi
+	cat "$sig_out" >&2
+	rm -f "$sig_pub" "$sig_out"
+	return 1
+}
+
+# One rustup at a time on this machine: two at once leave a component half installed.
+add_rust_target() { # target
+	rust_target=$1
+	(
+		flock 9
+		rustup target add "$rust_target"
+	) 9> "${RUSTUP_HOME:-$HOME/.rustup}/picket-targets.lock"
+}
