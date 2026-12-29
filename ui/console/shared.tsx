@@ -402,8 +402,8 @@ export function Outcome({ l }: Readonly<{ l: Log }>) {
 
 type ActivityProps = { range: TimeSpan } & (
   | { logs: Log[]; size?: "mini" | "panel" }
-  | { logs: Log[]; size: "large"; figures: ReactNode }
-  | { logs: Log[]; size: "timeline"; onZoom: (span: TimeSpan) => void }
+  | { logs: Log[]; size: "large"; figures: ReactNode; decisions: string[] }
+  | { logs: Log[]; size: "timeline"; onZoom: (span: TimeSpan) => void; decisions: string[]; filtered: boolean }
   | { logs: { ts: string; decision: string }[]; size: "lookup"; meanMs: number | null }
 );
 
@@ -424,20 +424,21 @@ function activitySummary(
   range: TimeSpan,
   logCount: number,
   lookup: boolean,
+  shown: readonly string[],
 ) {
-  const blocked = points.reduce((sum, p) => sum + p.blocked, 0);
-  const refused = points.reduce((sum, p) => sum + p.refused, 0);
-  const rewritten = points.reduce((sum, p) => sum + p.rewritten, 0);
-  const failed = points.reduce((sum, p) => sum + p.failed, 0);
   const time = tickTime(range);
   const period = range.hours ? rangeLabel(range) : time(range.from) + " – " + time(range.to);
-  const counts = lookup
-    ? `${fmt(blocked)} block verdicts · ${fmt(failed)} failed`
-    : `${fmt(blocked)} blocked · ${fmt(refused)} refused · ${fmt(failed)} failed · ${fmt(rewritten)} rewritten`;
-  return `${period} · ${activityCountLabel(logCount, lookup)} · ${counts}`;
+  const counts = (
+    lookup
+      ? ([["Block verdicts", "blocked"], ["Failed", "failed"]] as const)
+      : ([["Blocked", "blocked"], ["Refused", "refused"], ["Failed", "failed"], ["Rewritten", "rewritten"]] as const)
+  )
+    .filter(([label]) => !shown.length || shown.includes(label))
+    .map(([label, key]) => `${fmt(points.reduce((sum, p) => sum + p[key], 0))} ${label.toLowerCase()}`);
+  return [period, activityCountLabel(logCount, lookup), ...counts].join(" · ");
 }
 
-function buildActivityParts(p: ReturnType<typeof buckets>[number], lookup: boolean): ChartPart[] {
+function buildActivityParts(p: ReturnType<typeof buckets>[number], lookup: boolean, shown: readonly string[]): ChartPart[] {
   const parts: ChartPart[] = [
     lookup
       ? ["blue-fill", p.total - p.blocked - p.refused - p.failed - p.rewritten, "Other verdicts"]
@@ -447,7 +448,8 @@ function buildActivityParts(p: ReturnType<typeof buckets>[number], lookup: boole
   if (!lookup) parts.push(["gold", p.refused, "Refused"]);
   parts.push(["violet", p.failed, "Failed"]);
   if (!lookup) parts.push(["blue-fill", p.rewritten, "Rewritten"]);
-  return parts;
+  // A category left out was not counted, which is not the same as none.
+  return shown.length ? parts.filter(([, , label]) => shown.includes(label)) : parts;
 }
 
 function ActivityHeader({
@@ -497,6 +499,10 @@ export function Activity(props: ActivityProps) {
   const logs = selected.length ? source.filter((row) => selected.includes(activityOutcome(row.decision, lookup))) : source;
   const mini = size === "mini";
   const timeline = size === "timeline";
+  const shown = size === "large" || timeline ? props.decisions : selected;
+  let empty: string | undefined;
+  if (lookup) empty = shown.length ? "No lookups match this selection" : "No lookups recorded";
+  else if (shown.length || (timeline && props.filtered)) empty = "No matching queries";
   const points = buckets(logs, range, size === "large" || timeline ? 48 : 24);
   const max = Math.max(1, ...points.map((p) => p.total));
   const time = tickTime(range);
@@ -505,9 +511,10 @@ export function Activity(props: ActivityProps) {
     <ChartBars
       mini={mini}
       unit={lookup ? "Lookups" : "Queries"}
-      summary={activitySummary(points, range, logs.length, lookup)}
+      summary={activitySummary(points, range, logs.length, lookup, shown)}
       zoom={zoom}
-      points={points.map((p) => ({ ...p, parts: buildActivityParts(p, lookup) }))}
+      empty={empty}
+      points={points.map((p) => ({ ...p, parts: buildActivityParts(p, lookup, shown) }))}
     />
   );
   if (mini) return bars;

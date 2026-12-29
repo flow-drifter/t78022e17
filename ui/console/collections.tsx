@@ -663,10 +663,10 @@ function alertsTable(data: Data): Table {
   return {
     headers: [
       ["Alert", 254],
-      ["Status", 86, 1],
+      ["Status", 88, 1],
       ["Type", 106, 2],
       ["Area", 78, 4],
-      ["Severity", 94, 1],
+      ["Severity", 108, 1],
       ["Last seen", 88, 4, true],
     ],
     filters: ["Open", "Resolved"],
@@ -1382,7 +1382,7 @@ export function Collection({
       />
       <div className="grid-scroll" ref={frame} onScroll={(e) => { if (following && e.currentTarget.scrollTop > 0) pause(); }}>
         {page === "queries" && (filtered.length > 0 || zoomed) && (
-          <Activity logs={filtered.flatMap((r) => r.log ?? [])} range={range} size="timeline" onZoom={onZoom} />
+          <Activity logs={filtered.flatMap((r) => r.log ?? [])} range={range} size="timeline" onZoom={onZoom} decisions={segments} filtered={rows.length > 0} />
         )}
         <DataTable
           className={page + (page === "queries" && !visible.some((c) => c.i === 6) && !hide.includes(6) ? " inline-dates" : "")}

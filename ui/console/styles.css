@@ -770,7 +770,6 @@ kbd svg {
 .segments button span {
   margin-left: 6px;
   font-size: 11px;
-  opacity: 0.75;
   font-weight: 510;
 }
 .segments button:hover {
@@ -1059,6 +1058,10 @@ input::placeholder {
 .compact .grid.queries .query-name small {
   padding-bottom: 3px;
 }
+.compact .log-lines td:last-child {
+  padding-block: 3px;
+  line-height: 1.35;
+}
 .compact .grid.alerts .name > span:last-child {
   margin-block: 3px;
   line-height: 16px;
@@ -1189,6 +1192,10 @@ input::placeholder {
 }
 .grid a {
   display: block;
+}
+/* Cells cut off what reaches past their edges. */
+.grid :is(a, button):focus-visible {
+  outline-offset: -2px;
 }
 /* Extend the name link to the whole row while keeping inline controls usable. */
 .grid tbody tr[aria-selected] {
@@ -2227,6 +2234,10 @@ a.primary:hover,
   width: max(1px, 100% - 2px);
   --bar-direction: to top;
 }
+/* A gap in the stripes is 1px, so it never hides a whole category. */
+.bar-stack > span {
+  min-height: 2px;
+}
 .bar-stack,
 .composition,
 .timing-track b {
@@ -2234,6 +2245,9 @@ a.primary:hover,
 }
 .volume {
   container-type: inline-size;
+  /* The tooltip reaches over the table below. */
+  position: relative;
+  z-index: 2;
   padding-top: 7px;
   display: grid;
   grid-template-columns: auto minmax(0, 1fr);
@@ -2431,7 +2445,10 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   background: var(--wash);
 }
 .bars .missing {
-  background: repeating-linear-gradient(120deg, transparent 0 3px, var(--edge) 3px 5px);
+  background: repeating-linear-gradient(120deg, transparent 0 4px, var(--sub) 4px 5px);
+}
+.bars .bucket:not(.missing) + .missing {
+  box-shadow: inset 1px 0 var(--sub);
 }
 .chart-expired {
   container-type: inline-size;
@@ -2534,12 +2551,31 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   margin-top: 6px;
   color: var(--sub);
 }
-@container (max-width: 680px) {
+/* Five labels mark the quarters of the plot: each sits in the middle of its time, the outer two at the ends. */
+.ticks:has(> :nth-child(5)) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) repeat(3, minmax(0, 2fr)) minmax(0, 1fr);
+}
+.ticks > :is(:nth-child(2), :nth-child(3), :nth-child(4)):not(:last-child) {
+  display: flex;
+  justify-content: center;
+}
+.ticks > :nth-child(2):not(:last-child) { grid-column: 2; }
+.ticks > :nth-child(3):not(:last-child) { grid-column: 3; }
+.ticks > :nth-child(4):not(:last-child) { grid-column: 4; }
+.ticks > :nth-child(5) {
+  grid-column: 5;
+  justify-self: end;
+}
+.ticks > span {
+  white-space: nowrap;
+}
+@container (max-width: 720px) {
   .ticks.zoomed span:nth-child(even) {
     display: none;
   }
 }
-@container (max-width: 425px) {
+@container (max-width: 480px) {
   .ticks span:nth-child(even):not(:last-child),
   .ticks.zoomed span:nth-child(3) {
     display: none;
@@ -2569,8 +2605,10 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 }
 .chart-tip[data-side="left"] { --offset: -124px; }
 .chart-tip[data-side="right"] { --offset: 124px; }
+/* It hangs down from the plot, as the page's scroller would cut off what is above. */
 .volume .chart-tip {
-  bottom: 0;
+  bottom: auto;
+  top: 0;
 }
 .chart-tip strong { color: var(--ink); font-weight: 600; }
 .chart-tip > div, .chart-values span {
@@ -2803,7 +2841,9 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
 .matches > :is(a, button):focus-visible,
 .find-input:has(input:focus) + .matches > :nth-child(1 of a, button) {
   background: var(--wash);
-  outline: 0;
+}
+.matches > :is(a, button):focus-visible {
+  outline-offset: -2px;
 }
 .matches .setting-context {
   padding: 9px 10px;
@@ -3164,9 +3204,6 @@ h3:has(.chart-total) {display:flex;flex-wrap:wrap;column-gap:10px;align-items:ce
   }
   .dashboard .wide {
     grid-column: 1;
-  }
-  .attention-list {
-    grid-row: 3;
   }
 }
 @container workspace (max-width:780px) {
@@ -5294,6 +5331,8 @@ input[type="number"]::-webkit-outer-spin-button {
   :is(.log-lines, .dnssec-results) thead {position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
   :is(.log-lines, .dnssec-results) thead th {position:static;border:0;padding:0;height:auto}
   .grid:is(.log-lines, .dnssec-results) tbody tr td {height:auto;border:none;padding:0}
+  .compact .grid.log-lines tbody tr {padding-block:4px}
+  .compact .grid.log-lines td:last-child {margin-top:0}
   .log-lines tbody tr {display:grid;grid-template-columns:1fr auto;padding:8px var(--pad);border-bottom:1px solid var(--line)}
   .log-lines td:last-child {grid-column:1/-1;margin-top:4px}
   .dnssec-results tbody tr {
@@ -5315,7 +5354,6 @@ input[type="number"]::-webkit-outer-spin-button {
 .resource-key button {display:flex;flex:auto;align-items:center;justify-content:center;gap:4px;min-height:34px;color:var(--text)}
 .resource-key .chart-key {width:8px;height:8px}
 .resource-key button[aria-pressed="true"] {color:var(--ink)}
-.resource-bars .bar-stack span {min-height:1px}
 .resource-bars .chart-tip .chart-values {grid-template-columns:1fr}
 .access-fields .inline-edit {margin-top:14px}
 .access-fields .note + .field {margin-top:12px}
