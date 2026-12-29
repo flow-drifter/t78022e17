@@ -2590,6 +2590,17 @@ async function reportingPage(page, steps) {
   const requests = new Map();
   const start = performance.now();
   const at = () => `${Math.round(performance.now() - start)} ms`;
+  // A message is gone after a few seconds: kept here for as long as the document lives.
+  await page.addInitScript(() => {
+    const shown = [];
+    globalThis.messagesShown = shown;
+    let last = "";
+    new MutationObserver(() => {
+      const text = document.querySelector("output.toast")?.textContent ?? "";
+      if (text !== last) shown.push(`${Math.round(performance.now())} ms ${text || "(none)"}`);
+      last = text;
+    }).observe(document, { subtree: true, childList: true, characterData: true });
+  });
   const note = (request, result) => {
     const entry = requests.get(request);
     if (entry) entry.result = `${result} at ${at()}`;
@@ -2609,9 +2620,21 @@ async function reportingPage(page, steps) {
     await steps();
   } catch (cause) {
     const text = await page.locator("body").innerText({ timeout: 1000 }).catch(() => "unreadable");
+    const messages = await Promise.race([
+      page.evaluate(() => `${globalThis.messagesShown?.join(", ")}; now ${Math.round(performance.now())} ms`).catch(() => "unreadable"),
+      // flaky-ok: ends the lookup when the page no longer answers; no step of the test waits for it
+      new Promise((resolve) => setTimeout(resolve, 1000, "no answer from the page")),
+    ]);
     const sent = [...requests.values()].slice(-60).reverse().map((r) => `${r.sent}: ${r.result}`);
     // The issue that CI opens keeps only the beginning.
-    const report = [cause.message, `Failed at ${at()} on ${page.url()}`, `Page: ${text.replace(/\s*\n\s*/g, " | ")}`, "Requests:", ...sent];
+    const report = [
+      cause.message,
+      `Failed at ${at()} on ${page.url()}`,
+      `Messages since the page was loaded: ${messages}`,
+      `Page: ${text.replace(/\s*\n\s*/g, " | ")}`,
+      "Requests:",
+      ...sent,
+    ];
     throw new Error(report.join("\n"), { cause });
   }
 }
@@ -6070,6 +6093,14 @@ test("provider files reject stale source writes across concurrent sessions and r
   await pageA.getByRole("checkbox", { name: "Select common.txt" }).waitFor();
   await pageA.getByRole("checkbox", { name: "Select common.txt" }).click();
 
+  // A live event makes page A read the provider again. It must not see the new source before its stale request.
+  const providerReads = /\/api\/ui\/v1\/feed-providers[/?]/;
+  let release;
+  const refused = new Promise((resolve) => (release = resolve));
+  await pageA.route(providerReads, async (route) => {
+    if (route.request().method() === "GET") await refused;
+    await route.continue();
+  });
   const storedRace = (await apiB("GET", "/feed-providers/src-race/resolved")).stored;
   await apiB("PUT", "/feed-providers/src-race", {
     ...storedRace,
@@ -6090,11 +6121,13 @@ test("provider files reject stale source writes across concurrent sessions and r
   const staleResp = await staleRespPromise;
   assert.equal(staleResp.status(), 409);
   assert.equal((await staleResp.json()).error.code, "source_changed");
+  release();
 
   await pageA.getByText("Provider source changed", { exact: true }).waitFor();
   await pageA.getByRole("checkbox", { name: "Select only-s2.txt" }).waitFor();
   assert.equal(await pageA.getByRole("group", { name: "Selected files" }).count(), 0);
 
+  await pageA.unroute(providerReads);
   const persistedAfterConflict = await apiB("GET", "/feed-providers/src-race");
   assert.deepEqual(persistedAfterConflict.exclude, []);
   assert.deepEqual(persistedAfterConflict.files, []);
