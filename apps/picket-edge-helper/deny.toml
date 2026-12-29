@@ -24,6 +24,7 @@ wildcards = "allow"
 allow = [
     { crate = "picket-edge-helper", reason = "the helper itself" },
     { crate = "picket-helper-api", reason = "shared helper socket protocol and diagnostics relay types" },
+    { crate = "picket-version", reason = "package-ci: the versions a build can have (no dependencies)" },
     { crate = "anyhow", reason = "CLI and startup error context" },
     { crate = "thiserror", reason = "typed backend and protocol errors" },
     { crate = "thiserror-impl", reason = "thiserror derive macro (compile time only)" },

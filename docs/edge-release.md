@@ -14,7 +14,7 @@ The manifest contains the following fields.
 | Field | Meaning |
 |---|---|
 | `format` | Integer `1` |
-| `version` | Three decimal components that fit in unsigned 64-bit integers, separated by dots, at most 64 bytes in total |
+| `version` | A version as `crates/picket-version` reads it, such as `1.0.2` or `1.0.2-build.3`, of at most 64 bytes |
 | `arch` | `x86_64` or `aarch64` |
 | `binaries` | Exactly four entries in order, for `picket-edge`, `picket-edge-helper`, `picket-edge-update`, then `suricata` ([packaging/suricata](../packaging/suricata/README.md)) |
 

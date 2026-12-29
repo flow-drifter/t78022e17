@@ -60,6 +60,7 @@ picket-bundle.workspace = true
 picket-lookup.workspace = true
 # the `dynamic` scheduler's learner and backtests (feed-scheduling.md §4–§6)
 picket-schedule.workspace = true
+picket-version.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 clap = { workspace = true, features = ["env"] }
@@ -158,6 +159,7 @@ picket-api = { workspace = true, features = ["testkit"] }
 
 [build-dependencies]
 # build.rs validates packaging/firmware.json before compiling it in
+picket-version.workspace = true
 serde_json.workspace = true
 
 # cargo-deb: the binary, both units (enabled; the service is started), the postinst that creates

@@ -13,6 +13,7 @@ workspace = true
 # module contract.
 picket-provider-sdk = { path = "../picket-provider-sdk", default-features = false }
 picket-helper-api = { workspace = true, features = ["schemars"] }
+picket-version.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, features = ["raw_value"] }
 jiff.workspace = true

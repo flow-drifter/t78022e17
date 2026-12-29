@@ -270,7 +270,7 @@ fn a_full_result_history_stays_readable() {
     let w = installed();
     for i in 0..20 {
         let id = format!("{i:02}{}", "\"".repeat(254));
-        w.pending(&format!("1.{}.{i:02}", "1".repeat(59)), Some(&id), false);
+        w.pending(&format!("1.5.0-{}.{}", "x".repeat(54), 100 + i), Some(&id), false);
         failed(&w, stage::VERIFY);
     }
     let kept = w.results();
@@ -309,6 +309,36 @@ fn superseded_unless_rollback() {
     assert_eq!(r.outcome, Outcome::Ok, "{r:?}");
     assert_eq!(w.current().as_deref(), Some("1.5.0"));
     assert_eq!(w.version_dirs(), ["1.5.0", "1.6.0"]);
+}
+
+#[test]
+fn builds_of_one_release_update_in_order() {
+    let w = World::new();
+    w.install("1.0.2-build.3", false).unwrap();
+    assert_eq!(w.current().as_deref(), Some("1.0.2-build.3"));
+    w.release("1.0.2-build.2", None);
+    w.pending("1.0.2-build.2", Some("older"), false);
+    failed(&w, stage::SUPERSEDED);
+    for (version, kept) in [
+        ("1.0.2-build.4", ["1.0.2-build.3", "1.0.2-build.4"]),
+        ("1.0.2-build.10", ["1.0.2-build.10", "1.0.2-build.4"]),
+        ("1.0.2", ["1.0.2", "1.0.2-build.10"]),
+        ("1.0.3", ["1.0.2", "1.0.3"]),
+    ] {
+        w.release(version, None);
+        w.pending(version, None, false);
+        assert_eq!(result(w.update()).outcome, Outcome::Ok, "{version}");
+        assert_eq!(w.current().as_deref(), Some(version));
+        assert_eq!(w.version_dirs(), kept);
+    }
+    w.release("1.0.3-rc.1", None);
+    w.pending("1.0.3-rc.1", Some("no consent"), false);
+    failed(&w, stage::SUPERSEDED);
+    w.pending("1.0.3-rc.1", Some("consent"), true);
+    assert_eq!(result(w.update()).outcome, Outcome::Ok);
+    assert_eq!(w.current().as_deref(), Some("1.0.3-rc.1"));
+    assert!(w.install("1.0.3-beta", false).is_err());
+    assert!(w.install("1.0.3-rc.1+build.3", false).is_err());
 }
 
 #[test]
@@ -607,6 +637,10 @@ fn invalid_pending_is_handled_once() {
         (
             "a path in the version",
             Box::new(|w: &World| w.pending("../1.2.3", Some("x"), false)),
+        ),
+        (
+            "a path after the release",
+            Box::new(|w: &World| w.pending("1.5.0-a/../../b", Some("x"), false)),
         ),
         (
             "a short version",

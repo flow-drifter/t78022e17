@@ -1,0 +1,15 @@
+[package]
+name = "picket-version"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# The privileged updater, the firewall helper and picket-core's build script use it: no dependencies.
+[dependencies]
+
+[dev-dependencies]
+serde_json.workspace = true

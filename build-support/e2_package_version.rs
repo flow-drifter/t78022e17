@@ -12,7 +12,8 @@ fn read_stamp(is_valid: fn(&str) -> bool) -> Option<String> {
     let reader = object::read::ReadCache::new(executable);
     let image = object::File::parse(&reader).ok()?;
     let section = image.section_by_name(".picket_version")?;
-    if section.size() > 32 {
+    // picket_version::MAX_LEN
+    if section.size() > 64 {
         return None;
     }
     let version = std::str::from_utf8(section.data().ok()?).ok()?;

@@ -23,18 +23,6 @@ pub const MAX_MANIFEST: u64 = 16 << 10;
 pub const MAX_SIGNATURE: u64 = 64 << 10;
 const FORMAT: u32 = 1;
 
-/// Three unsigned decimal components separated by dots.
-pub fn is_release_version(v: &str) -> bool {
-    let mut parts = 0;
-    for p in v.split('.') {
-        parts += 1;
-        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-    }
-    parts == 3
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
@@ -108,11 +96,7 @@ fn invalid(reason: &str) -> io::Error {
 }
 
 fn check_target(version: &str, arch: &str) -> io::Result<()> {
-    if version.len() > 64
-        || !is_release_version(version)
-        || version.split('.').any(|p| p.parse::<u64>().is_err())
-        || !matches!(arch, "x86_64" | "aarch64")
-    {
+    if !picket_version::is_release_version(version) || !matches!(arch, "x86_64" | "aarch64") {
         return Err(invalid("invalid edge release version or architecture"));
     }
     Ok(())

@@ -34,6 +34,7 @@ allow = [
     { crate = "zmij", reason = "serde_json (float formatting)" },
     { crate = "minisign-verify", reason = "minisign verification (no dependencies of its own)" },
     { crate = "picket-release", reason = "shared signed release manifest and bounded file verification" },
+    { crate = "picket-version", reason = "the versions a build can have and their order (no dependencies)" },
     { crate = "blake3", reason = "release manifest and executable digests, matching core blob ids" },
     { crate = "arrayvec", reason = "blake3 fixed-capacity buffers" },
     { crate = "constant_time_eq", reason = "blake3 hash comparison" },

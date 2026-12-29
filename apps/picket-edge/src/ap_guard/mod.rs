@@ -1623,6 +1623,7 @@ async fn fetch_verified_guard_binary(
     offer: &GuardReleaseOffer,
 ) -> Result<Vec<u8>> {
     if offer.arch != "aarch64"
+        || !picket_api::update::is_release_version(&offer.version)
         || !picket_api::ids::is_object_id(&offer.manifest_blake3)
         || !picket_api::ids::is_object_id(&offer.binary_blake3)
     {
@@ -3824,6 +3825,13 @@ mod tests {
         }
         // Nor does an offer choose the folder, or a processor no access point has.
         for (what, offer) in [
+            (
+                "a path in the version",
+                GuardReleaseOffer {
+                    version: "1.2.3-a/b".into(),
+                    ..offer.clone()
+                },
+            ),
             (
                 "another processor",
                 GuardReleaseOffer {

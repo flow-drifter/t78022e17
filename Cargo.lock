@@ -2036,6 +2036,7 @@ dependencies = [
  "jiff",
  "picket-helper-api",
  "picket-provider-sdk",
+ "picket-version",
  "rand 0.10.5",
  "rustls-pki-types",
  "schemars",
@@ -2127,6 +2128,7 @@ dependencies = [
  "picket-rules",
  "picket-schedule",
  "picket-unifi",
+ "picket-version",
  "picket-wire",
  "rand 0.10.5",
  "rcgen",
@@ -2375,6 +2377,7 @@ dependencies = [
  "object",
  "picket-api",
  "picket-release",
+ "picket-version",
  "rustix",
  "serde",
  "serde_json",
@@ -2386,6 +2389,7 @@ name = "picket-helper-api"
 version = "1.0.2"
 dependencies = [
  "object",
+ "picket-version",
  "schemars",
  "serde",
  "serde_json",
@@ -2549,6 +2553,7 @@ dependencies = [
  "blake3",
  "minisign",
  "minisign-verify",
+ "picket-version",
  "serde",
  "serde_json",
 ]
@@ -2614,6 +2619,7 @@ dependencies = [
  "ipnet",
  "object",
  "picket-unifi",
+ "picket-version",
  "rcgen",
  "rustix",
  "rustls",
@@ -2622,6 +2628,13 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "picket-version"
+version = "1.0.2"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]

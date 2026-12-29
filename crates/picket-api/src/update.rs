@@ -81,34 +81,4 @@ pub struct UnitsOutput {
 
 pub const UNITS_FORMAT: u32 = 1;
 
-pub use picket_helper_api::is_release_version;
-
-/// Compares two release versions numerically; `None` if either is malformed.
-pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
-    if !is_release_version(a) || !is_release_version(b) {
-        return None;
-    }
-    let pa: Vec<u64> = a.split('.').filter_map(|p| p.parse().ok()).collect();
-    let pb: Vec<u64> = b.split('.').filter_map(|p| p.parse().ok()).collect();
-    if pa.len() != 3 || pb.len() != 3 {
-        return None;
-    }
-    Some(pa.cmp(&pb))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn versions() {
-        assert!(is_release_version("1.4.0"));
-        assert!(!is_release_version("1.4"));
-        assert!(!is_release_version("1.4.0-rc1"));
-        assert!(!is_release_version("../1.2.3"));
-        assert_eq!(
-            compare_versions("1.10.0", "1.9.9"),
-            Some(std::cmp::Ordering::Greater)
-        );
-    }
-}
+pub use picket_version::{compare_versions, is_release_version};

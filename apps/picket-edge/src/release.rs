@@ -642,6 +642,10 @@ mod tests {
             "1.4.0"
         ));
         assert!(!auto_due_for(&offer("1.5", false), true, None, "1.4.0"));
+        let build = offer("1.0.2-build.4", false);
+        assert!(auto_due_for(&build, true, None, "1.0.2-build.3"));
+        assert!(!auto_due_for(&build, true, None, "1.0.2-build.10"));
+        assert!(!auto_due_for(&build, true, None, "1.0.2"));
         let mut off = offer("1.5.0", false);
         off.auto_update = false;
         assert!(!auto_due_for(&off, true, None, "1.4.0"));

@@ -1,27 +1,7 @@
-// Compile-time validation for `packaging/firmware.json`, included by `apps/picket-core/build.rs`
-// and unit-tested against `picket-edge-update`'s `api::compare_versions` and
-// `picket-api::update::compare_versions`.
+// Compile-time validation for `packaging/firmware.json`, included by `apps/picket-core/build.rs` and by
+// tests. UniFi's versions are three plain numbers.
 //
 // Paths are spelled out in full: the including file has its own `use` lines.
-
-/// Parses a three-component numeric version (`X.Y.Z`) into bounded `u64` integers, matching
-/// `picket-edge-update`'s `api::compare_versions` rules (exactly three non-empty ASCII-digit
-/// components that each parse as `u64`, with no sign, prefix or whitespace).
-fn parse_firmware_min_version(v: &str) -> std::option::Option<[u64; 3]> {
-    let mut parts = v.split('.');
-    let mut out = [0u64; 3];
-    for slot in &mut out {
-        let part = parts.next()?;
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return std::option::Option::None;
-        }
-        *slot = part.parse().ok()?;
-    }
-    if parts.next().is_some() {
-        return std::option::Option::None;
-    }
-    std::option::Option::Some(out)
-}
 
 /// `firmware.json`'s shape: a non-empty array of objects with exactly a non-empty `target`
 /// string and a `min` version of three dot-separated `u64` integers, each target once.
@@ -49,7 +29,7 @@ fn validate_firmware(content: &str) -> std::result::Result<(), std::string::Stri
             .get("min")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| format!("entry {i} has no \"min\" string"))?;
-        if parse_firmware_min_version(min).is_none() {
+        if picket_version::three_numbers(min).is_none() {
             return std::result::Result::Err(format!(
                 "entry {i}: \"min\" {min:?} must be three dot-separated u64 integers like 6.0.17"
             ));

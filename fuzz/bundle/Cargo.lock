@@ -597,6 +597,7 @@ dependencies = [
  "jiff",
  "picket-helper-api",
  "picket-provider-sdk",
+ "picket-version",
  "rand",
  "schemars",
  "serde",
@@ -670,6 +671,10 @@ dependencies = [
  "serde_json",
  "thiserror",
 ]
+
+[[package]]
+name = "picket-version"
+version = "1.0.2"
 
 [[package]]
 name = "picket-wire"
