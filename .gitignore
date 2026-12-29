@@ -2,7 +2,6 @@
 /fixtures/provider-workspace/target/
 /target-*
 /dev/
-/packaging/release.pub
 /packaging/image.pub
 **/node_modules
 /ui/dist/

@@ -1,0 +1,53 @@
+name: raise the floor
+# Ends the support for updates from releases below the given one: opens the pull request that raises
+# `upgrade_floor` and removes their recorded data. Start it only when every installation runs that release or a
+# later one: the next release refuses the data, the backups and the gateways of older ones.
+on:
+  workflow_dispatch:
+    inputs:
+      floor:
+        description: The oldest release that can still be updated directly, such as 1.0.1
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: raise-floor
+  cancel-in-progress: false
+jobs:
+  floor:
+    name: Raise the floor to ${{ inputs.floor }}
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Open the pull request
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FLOOR: ${{ inputs.floor }}
+        run: |
+          needless=$(scripts/releases.py floor "$FLOOR")
+          {
+            echo "Releases below $FLOOR are no longer supported: the next release refuses their data, backups and gateways. Merge this only when every installation runs $FLOOR or later."
+            echo
+            if [ -n "$needless" ]; then
+              echo "Code that only they needed, for a pull request of its own:"
+              echo '```'
+              echo "$needless"
+              echo '```'
+            else
+              echo "No code is marked as needed only by them."
+            fi
+            echo
+            echo "The workflow opened it, so its checks wait for approval: use **Approve workflows to run**, or close and reopen it."
+          } > "$RUNNER_TEMP/body"
+          scripts/open-release-pr.sh "release/floor-$FLOOR" "Raise the upgrade floor to $FLOOR" < "$RUNNER_TEMP/body"

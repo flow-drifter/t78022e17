@@ -5,9 +5,9 @@ journal and rollback steps. [Edge updates](../edge-release.md) remain local to c
 
 ## Which releases can update
 
-Each release follows the previous release in one ordered sequence. The release job appends
-the new workspace version to `releases` in [the release config](../../packaging/upgrade.json).
-An external system sets `upgrade_floor` to a release the whole fleet has reached successfully.
+Each release follows the previous release in one ordered sequence. `releases` in
+[the release config](../../packaging/upgrade.json) lists them, and ends with the one that `main` becomes.
+`upgrade_floor` is set to a release the whole fleet has reached successfully.
 An operator can hold that value while investigating an incident or an offline site. The
 72-hour rollout target has no effect on admission. Changing the floor requires a new build.
 
@@ -104,6 +104,36 @@ archived release that wrote it. Start that instance and confirm recovery. If it 
 the current floor, first use an archived release whose floor admits it and which reaches
 the current floor. Then upgrade to the target. Keep old packages available for this purpose.
 
+## Making a release
+
+`main` always has the version that is released next, and `releases` ends with it. Start
+**Actions → release** (`gh workflow run release.yml`). It takes nothing but, if wanted, the version that
+comes after this one. It refuses a commit whose `ci` hasn't passed and a version that has a tag. Then it
+
+1. runs `packages.yml`, whose stage E3 updates every supported earlier release to this commit with that
+   release's own packages;
+2. builds both edges and core with profiles, signs them with the key in the environment `release`, which
+   only `main` can use, and checks the whole set with `archive_release`;
+3. records what the release leaves behind (`fixtures/releases/README.md`);
+4. makes the tag `vX.Y.Z`, only when all of this has passed;
+5. opens the pull request that gives `main` the next version, with the recorded data. Until it is merged,
+   the checks of every other pull request fail. Its own checks need **Approve workflows to run**, or the
+   pull request closed and opened again.
+
+Nothing is offered for download. The signed packages of x86-64 stay in the Actions cache for step 1 of the
+next runs, and are built again from the tag if they are lost. An installation is built from the tag:
+`scripts/local-release.sh vX.Y.Z` builds everything on one machine and signs it with that machine's own
+key. Such a build trusts only this key, so an edge takes updates of that machine's builds alone.
+
+`archive_release` verifies every signature, runs `picket-core release-info` of the packaged core to compare
+its version and floor with the release list, checks the bundled programs and the standalone installers
+against the same signed manifests, and compares the list with the earlier releases in the store. It puts
+the version into the store by a rename and never replaces one.
+
+**Actions → raise the floor** ends the support for older releases. Start it once every installation runs
+the new floor or a later release. It opens a pull request too, which removes their recorded data and lists
+the code marked `until-floor:` that nothing needs any more. The next release has the new floor.
+
 ## Cutting v1
 
 Development builds are disposable. At the cutover set both the first list entry and the
@@ -112,32 +142,6 @@ sections of AGENTS.md, the README and decision 0008 at that point. Do not import
 pre-release data. For the first production schema change, preserve the exact schema of a
 fresh database, opaque IDs and sequences, then verify backup and restore after upgrading
 (`fixtures/releases/README.md`).
-
-Run the following from the release commit after signing, before publishing. Use a
-persistent release store with protected, backed-up version directories. Supply the
-trusted public key independently. Sign the final core package with the minisign trusted
-comment `picket-core <version>` and put the detached signature beside it with a
-`.minisig` suffix. Both standalone installers and both manifests in the package must
-be signed as specified in the [release format](../edge-release.md).
-
-```sh
-cargo run --locked -p picket-edge --example archive_release -- \
-  --deb "$deb" --edge "$installers" --public-key "$release_pub" --store "$release_store"
-```
-
-A failed archive step blocks publication. It verifies the signatures, version and
-preceding release history. Use a runner that can execute the packaged core. After
-verifying the package signature, the job runs `picket-core release-info` without an
-instance and compares its version and compiled floor with the release config.
-For each architecture it checks both the bundled executables
-and the standalone installer contents against the same signed manifest. It publishes
-the version directory by rename and refuses to replace one. It needs `dpkg-deb`, `tar`
-and `sha256sum`. The store contains the exact packages and signatures, public key,
-`SHA256SUMS`, release config, per-architecture offers and signed manifests, both
-platforms' default unit output, readiness and handoff examples, and the updater's
-format-2 snapshot. The stored `package-transitions.py` provides the enrolment and
-policy setup, local upstream and known allowed and blocked DNS answers for rebuilding
-test instances without retaining live keys or passwords.
 
 Use a fresh production store at v1. Package CI uses disposable signing keys and synthetic
 versions. Its artifacts expire and cannot serve as this baseline. Starting with the next
