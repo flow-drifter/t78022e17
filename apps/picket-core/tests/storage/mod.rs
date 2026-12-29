@@ -2,6 +2,7 @@
 //! on core's publishers.
 
 mod datadir;
+mod earlier_releases;
 mod instance_recovery;
 mod retention;
 mod store_crash;
