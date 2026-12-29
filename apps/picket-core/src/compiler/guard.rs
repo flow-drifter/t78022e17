@@ -2396,11 +2396,12 @@ fn apply_public_suffix(
     };
     // A rule replacing another for the same suffix in this build (`||co.uk^` becoming
     // `||co.uk^$important`) inherits its acknowledgement: the suffix never left, so it isn't new.
+    // A list of the suffixes shown, not an `EXISTS` for each row: SQLite takes the primary key for that
+    // while `ANALYZE` has no statistics of the table, and may read all rows of the feed for each row.
     tx.execute(
-        "UPDATE bundle_psl_hits SET alerted = 1 WHERE bundle_id = ?1 AND alerted = 0 AND EXISTS (
-           SELECT 1 FROM bundle_psl_hits o WHERE o.bundle_id = bundle_psl_hits.bundle_id
-             AND o.feed_id = bundle_psl_hits.feed_id AND o.icann = bundle_psl_hits.icann
-             AND o.suffix = bundle_psl_hits.suffix AND o.alerted = 1)",
+        "UPDATE bundle_psl_hits SET alerted = 1 WHERE bundle_id = ?1 AND alerted = 0
+           AND (feed_id, icann, suffix) IN (
+             SELECT feed_id, icann, suffix FROM bundle_psl_hits WHERE bundle_id = ?1 AND alerted = 1)",
         [bundle],
     )?;
     let mut kept: BTreeMap<String, [usize; 2]> = BTreeMap::new();
