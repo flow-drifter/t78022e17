@@ -27,7 +27,7 @@ describe("a value that still loads is shown as loading", () => {
     ["/bundles", "/bundle-status", bundle.name],
   ])("not as a dash: %s", async (page, path, name) => {
     const answer = renderHolding(page, path);
-    const row = (await screen.findByRole("link", { name: new RegExp(`^${name}`) })).closest("tr")!;
+    const row = (await screen.findByRole("link", { name: (text) => text.startsWith(name) })).closest("tr")!;
     expect(within(row).getAllByText(/^Loading (feed|bundle) status…$/).length).toBeGreaterThan(1);
     expect(cells(row)).not.toContain("—");
     answer(reply(500, { error: { code: "internal", message: "broken" } }));

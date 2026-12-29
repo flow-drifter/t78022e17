@@ -1521,7 +1521,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
 
     renderLive("/lookup-providers/prov-a");
     // Each row has what this provider said, and how the query ended.
-    const row = (name: string) => screen.getByRole("link", { name: new RegExp(name.replace(".", "\\.")) });
+    const row = (name: string) => screen.getByRole("link", { name: (text) => text.includes(name) });
     const dualLink = await screen.findByRole("link", { name: /dual\.example/i });
     expect(dualLink).toHaveAttribute("href", "/queries/q-dual");
     expect(dualLink).toHaveTextContent(/Clean · cached · 0 msBlocked$/);

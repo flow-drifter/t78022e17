@@ -116,8 +116,7 @@ function fillNetworks(s: DemoState) {
       profiles: n % 20 ? [] : ["office-" + pad((n % PROFILES) + 1)],
       last_seen: active ? client.last_seen : (client.last_seen ?? 0) - n * 600,
     };
-  }));
-  stations.push(...many(70, (n, id) => {
+  }), ...many(70, (n, id) => {
     const model = n > 40 ? "Access point" : "Switch";
     return {
       ...infrastructure, id: uuid(4, n), mac: macOf(2, n), name: `${model} ${id}${long(n)}`, model, connected: n % 9 !== 0,
