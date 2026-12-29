@@ -632,8 +632,12 @@ async fn an_edges_reason_names_its_resources_and_a_rename_is_no_new_failure() {
         // The live status follows the heartbeat's transaction.
         let shown = || async {
             let v = picket_core::edges::status::view(&c.state, &a.id).await.unwrap();
-            let act = serde_json::to_value(&v).unwrap()["activation"].clone();
-            act["failure"]["reason"] == text && act["not_loaded"][0]["reason"] == text
+            let v = serde_json::to_value(&v).unwrap();
+            let act = &v["activation"];
+            // The page prints a condition's detail, so the IDs are in the alert's only.
+            act["failure"]["reason"] == text
+                && act["not_loaded"][0]["reason"] == text
+                && v["conditions"][0]["detail"] == json!({"reason": text, "config": "x"})
         };
         assert!(eventually(shown).await, "{text}");
         let history = c.state.alerts.get(al.id).await.unwrap().1;
@@ -663,6 +667,44 @@ async fn an_edges_reason_names_its_resources_and_a_rename_is_no_new_failure() {
     let al = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
     assert_eq!(al.details["reason"], said("Ads & trackers"));
     assert_eq!(al.details["resources"], resources);
+}
+
+/// Names that can't be read are no reason to refuse a report: the IDs stand in for them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_report_is_taken_while_the_names_in_it_cant_be_read() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
+    let c = common::start_core_at(plain(), &time).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    // Every read of an upstream's name fails from now on.
+    c.state
+        .db
+        .write(|conn| {
+            Ok::<_, anyhow::Error>(conn.execute_batch("ALTER TABLE upstreams RENAME TO upstreams_gone")?)
+        })
+        .await
+        .unwrap();
+    let since = ts(time.now() - jiff::SignedDuration::from_mins(10));
+    let config = picket_api::ids::object_id(b"config c1");
+    offered(
+        &c,
+        &a.id,
+        "block-common",
+        &picket_api::ids::object_id(b"head"),
+        &config,
+    )
+    .await;
+    let mut hb = heartbeat("b1", time.now(), 1000, 0);
+    let reason = json!(["upstream ", {"kind": "upstream", "id": "up-1"}, " is this gateway"]);
+    hb["have"] = json!({"activation": {"state": "blocked", "since": since,
+        "failure": {"component": "config", "head": config, "stage": "build", "reason": reason,
+                    "attempts": 1, "since": since, "at": since}}});
+    send(&mut ws, json!({"type": "heartbeat", "data": hb})).await;
+    let key = format!("edge_activation_failed:{}:config:{config}", a.id);
+    assert!(eventually(|| alert_open(&c, &key)).await);
+    let al = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert_eq!(al.details["reason"], "upstream up-1 is this gateway");
 }
 
 /// Records a manifest core published for `edge` (an activation's object), older than any the

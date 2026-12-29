@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
+use picket_api::reason::Reason;
 use picket_api::unifi::{
     self as wire, Assignment, Capabilities, ClientInfo, ControllerError, ControllerWrite, DeviceInfo,
     GroupKind, Network, Source, WriteOp,
@@ -364,7 +365,7 @@ pub struct AssignmentWaiting {
     /// The profiles the edge's configuration lacks.
     pub profiles: Vec<String>,
     /// Why core holds the new configuration back.
-    pub reason: String,
+    pub reason: Reason,
     /// Until when core sends the edge its previous assignment. `None` once it sends the current
     /// one: under that one the edge refuses the DNS of clients these profiles apply to.
     pub previous_until: Option<String>,
@@ -441,7 +442,7 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
         .await?;
     let now = s.clock.now();
     let mut reads = reads;
-    let edges = inputs
+    let mut edges: Vec<EdgeStatus> = inputs
         .controllers
         .values()
         .filter_map(|c| {
@@ -504,6 +505,9 @@ async fn status(State(s): State<SharedState>) -> ApiResult<Json<StatusView>> {
             })
         })
         .collect();
+    for w in edges.iter_mut().filter_map(|e| e.waiting.as_mut()) {
+        w.reason = crate::edges::publish::named(&s.db, std::mem::take(&mut w.reason)).await;
+    }
     Ok(Json(StatusView { edges }))
 }
 

@@ -59,14 +59,14 @@ describe("edge facts and release wording", () => {
     expect(conds).toHaveLength(4);
     // How severe a condition is comes from Core.
     expect(conds.map((c) => c.critical)).toEqual([false, false, false, true]);
-    expect(conditionWords(conds[0]!).title).toContain("cf");
+    expect(conditionWords(conds[0]!, (_, id) => id).title).toContain("cf");
     const [ahead] = conditionsOf([{ kind: "unifi_assignment", key: "clock_ahead", since: "2026-12-19T00:00:00Z" }]);
-    expect(conditionWords(ahead!).title).toBe("Gateway refuses UniFi-assigned DNS: the gateway's clock is ahead");
-    expect(conditionWords(conds[0]!).effect).toContain("The edge says: timeout");
+    expect(conditionWords(ahead!, (_, id) => id).title).toBe("Gateway refuses UniFi-assigned DNS: the gateway's clock is ahead");
+    expect(conditionWords(conds[0]!, (_, id) => id).effect).toContain("The edge says: timeout");
     expect(conds[1]!.detail).toContain("Its secrets key was lost.");
     expect(conds[1]!.detail).toContain("The edge made a new key.");
     expect(conds[2]!.detail).toContain("Its secrets key cannot be read.");
-    expect(conditionWords(conds[1]!).effect).toContain("Its secrets key was lost.");
+    expect(conditionWords(conds[1]!, (_, id) => id).effect).toContain("Its secrets key was lost.");
     expect(conditionsOf("invalid")).toEqual([]);
 
     expect(diagLogWords(undefined)).toBeNull();
@@ -119,12 +119,12 @@ describe("edge facts and release wording", () => {
     expect(pendingRequest(status, "flush_cache")?.request_id).toBe("r1");
     expect(pendingRequest(status, "update")).toBeUndefined();
 
-    expect(eventWords("condition", { kind: "upstream_down", key: "cf", change: "cleared" }).title).toBe("Condition cleared");
-    expect(eventWords("activated", { bundle: "block-common", head: "0123456789abcdef9999" }).text).toContain("bundle block-common");
-    expect(eventWords("activation_failed", { head: "0123456789abcdef", stage: "apply", reason: "disk full" }).text).toContain("disk full");
-    expect(eventWords("update_ok", { version: "1.3.0" }).text).toBe("Now running 1.3.0.");
-    expect(eventWords("update_failed", { version: "1.3.0", stage: "verify", reason: "bad sig" }).text).toContain("bad sig");
-    expect(eventWords("update_failed", { version: "1.3.0", stage: "interrupted" }).text).toContain("interrupted twice");
+    expect(eventWords("condition", { kind: "upstream_down", key: "cf", change: "cleared" }, (_, id) => id).title).toBe("Condition cleared");
+    expect(eventWords("activated", { bundle: "block-common", head: "0123456789abcdef9999" }, (_, id) => id).text).toContain("bundle block-common");
+    expect(eventWords("activation_failed", { head: "0123456789abcdef", stage: "apply", reason: "disk full" }, (_, id) => id).text).toContain("disk full");
+    expect(eventWords("update_ok", { version: "1.3.0" }, (_, id) => id).text).toBe("Now running 1.3.0.");
+    expect(eventWords("update_failed", { version: "1.3.0", stage: "verify", reason: "bad sig" }, (_, id) => id).text).toContain("bad sig");
+    expect(eventWords("update_failed", { version: "1.3.0", stage: "interrupted" }, (_, id) => id).text).toContain("interrupted twice");
 
     const profiles: ProfileDef[] = [
       { id: "p1", lookup_providers: [{ provider: "q9", timing: "before_answer" }, { provider: "bg", timing: "after_answer" }] },

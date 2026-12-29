@@ -23,8 +23,10 @@ use schemars::JsonSchema;
 use serde::Serialize;
 
 use picket_api::logs::BundleVersion;
+use picket_api::reason::Reason as Said;
 use picket_api::session::{ActivationFailure, ActivationState, ActivationStatus};
 
+use crate::alerts::names;
 use crate::edges::hub::EdgeLive;
 use crate::error::{CoreError, CoreResult};
 use crate::state::SharedState;
@@ -192,21 +194,85 @@ fn failure_reason(f: &ActivationFailure, blocked: bool) -> Reason {
     }
 }
 
-/// What the failure is about, for an item waiting behind it.
-fn failure_name(f: &ActivationFailure) -> String {
+/// What the failure that `live` reports is about, for the items waiting behind it ([`derive()`]).
+pub fn failed_part(live: &EdgeLive) -> Option<Said> {
+    let f = live.have.activation.as_ref()?.failure.as_ref()?;
+    Some(failure_name(f))
+}
+
+fn failure_name(f: &ActivationFailure) -> Said {
     match (&f.id, f.component.as_str()) {
-        (Some(id), "bundle") => format!("bundle {id}"),
-        (Some(id), "verdict_set") => format!("verdict set {id}"),
-        (_, "firewall") => "the firewall".to_owned(),
-        (_, "assignment") => "the UniFi assignment".to_owned(),
-        _ => "the config".to_owned(),
+        (Some(id), "bundle") => Said::from("bundle ").bundle(id),
+        (Some(id), "verdict_set") => Said::from("the verdicts of lookup provider ").lookup_provider(id),
+        (_, "firewall") => "the firewall".into(),
+        (_, "assignment") => "the UniFi assignment".into(),
+        _ => "the config".into(),
+    }
+}
+
+/// What `live` reports for `n`: the version, whether it is the one core names, and whether it is a mix.
+fn reported(n: &Named, live: &EdgeLive) -> (Option<String>, bool, bool) {
+    let versions = live.versions.as_ref();
+    let short = picket_api::ids::short_id(&n.id);
+    match n.kind.as_str() {
+        "config" => {
+            let v = versions.map(|v| v.config.clone()).filter(|c| !c.is_empty());
+            // What the edge reports now, never that it ran this config once.
+            let runs = v.as_deref().is_some_and(|c| c == short || c == n.id);
+            (v, runs, false)
+        }
+        // The envelope whose values the edge uses (`have.secrets`, active first).
+        "secrets" => {
+            let v = live.have.secrets.first().cloned();
+            let runs = v.as_deref() == Some(n.id.as_str());
+            (v, runs, false)
+        }
+        "bundle" => match versions.and_then(|v| v.bundles.get(&n.target)) {
+            Some(BundleVersion::Plain(h)) => (Some(h.clone()), h == short || *h == n.id, false),
+            Some(BundleVersion::Parts(_)) => (None, false, true),
+            None => (None, false, false),
+        },
+        _ => {
+            let v = live
+                .have
+                .verdict_sets
+                .get(&n.target)
+                .and_then(|l| l.first())
+                .cloned();
+            let runs = v.as_deref() == Some(n.id.as_str());
+            (v, runs, false)
+        }
+    }
+}
+
+/// Why the envelope `n` isn't in use.
+fn secrets_waiting(n: &Named, live: &EdgeLive) -> (ItemState, Option<Reason>, Option<String>) {
+    // Secrets are applied apart from the object (#154): only the edge's own word
+    // about them counts, never another part's failure.
+    let unusable = live
+        .conditions
+        .iter()
+        .find(|c| c.kind == picket_api::session::condition_kind::SECRETS_UNAVAILABLE);
+    match unusable {
+        Some(c) => (
+            ItemState::Pending,
+            Some(Reason::Retrying),
+            c.detail
+                .as_ref()
+                .and_then(|d| d["reason"].as_str())
+                .map(str::to_owned),
+        ),
+        None if live.have.in_progress.secrets.as_deref() == Some(n.id.as_str()) => {
+            (ItemState::Pending, Some(Reason::Activating), None)
+        }
+        None => (ItemState::Pending, Some(Reason::Unknown), None),
     }
 }
 
 /// The rollout of an edge whose `edge_named` rows are `named` and live state `live`. `online`:
 /// core heard from it within the offline threshold on this run
-/// ([`crate::edges::interfaces::current`]).
-pub fn derive(named: &[Named], live: &EdgeLive, online: bool) -> Rollout {
+/// ([`crate::edges::interfaces::current`]). `failed`: [`failed_part`] with the names in it.
+pub fn derive(named: &[Named], live: &EdgeLive, online: bool, failed: Option<&str>) -> Rollout {
     let versions = live.versions.as_ref();
     let act = live.have.activation.as_ref();
     // The edge says the newest object it knows runs (or says nothing about it).
@@ -221,36 +287,7 @@ pub fn derive(named: &[Named], live: &EdgeLive, online: bool) -> Rollout {
         .iter()
         .filter(|n| matches!(n.kind.as_str(), "config" | "bundle" | "verdict_set" | "secrets"))
         .map(|n| {
-            let short = picket_api::ids::short_id(&n.id);
-            let (applied, runs, mixed) = match n.kind.as_str() {
-                "config" => {
-                    let v = versions.map(|v| v.config.clone()).filter(|c| !c.is_empty());
-                    // What the edge reports now, never that it ran this config once.
-                    let runs = v.as_deref().is_some_and(|c| c == short || c == n.id);
-                    (v, runs, false)
-                }
-                // The envelope whose values the edge uses (`have.secrets`, active first).
-                "secrets" => {
-                    let v = live.have.secrets.first().cloned();
-                    let runs = v.as_deref() == Some(n.id.as_str());
-                    (v, runs, false)
-                }
-                "bundle" => match versions.and_then(|v| v.bundles.get(&n.target)) {
-                    Some(BundleVersion::Plain(h)) => (Some(h.clone()), h == short || *h == n.id, false),
-                    Some(BundleVersion::Parts(_)) => (None, false, true),
-                    None => (None, false, false),
-                },
-                _ => {
-                    let v = live
-                        .have
-                        .verdict_sets
-                        .get(&n.target)
-                        .and_then(|l| l.first())
-                        .cloned();
-                    let runs = v.as_deref() == Some(n.id.as_str());
-                    (v, runs, false)
-                }
-            };
+            let (applied, runs, mixed) = reported(n, live);
             // A part the running object names that isn't loaded: a bundle's cold part, a set.
             let not_loaded = versions.is_some_and(|v| match n.kind.as_str() {
                 "bundle" => v.not_loaded.cold.contains(&n.target),
@@ -280,26 +317,7 @@ pub fn derive(named: &[Named], live: &EdgeLive, online: bool) -> Rollout {
             } else if !online {
                 (ItemState::Unconfirmed, Some(Reason::Offline), None)
             } else if n.kind == "secrets" {
-                // Secrets are applied apart from the object (#154): only the edge's own word
-                // about them counts, never another part's failure.
-                let unusable = live
-                    .conditions
-                    .iter()
-                    .find(|c| c.kind == picket_api::session::condition_kind::SECRETS_UNAVAILABLE);
-                match unusable {
-                    Some(c) => (
-                        ItemState::Pending,
-                        Some(Reason::Retrying),
-                        c.detail
-                            .as_ref()
-                            .and_then(|d| d["reason"].as_str())
-                            .map(str::to_owned),
-                    ),
-                    None if live.have.in_progress.secrets.as_deref() == Some(n.id.as_str()) => {
-                        (ItemState::Pending, Some(Reason::Activating), None)
-                    }
-                    None => (ItemState::Pending, Some(Reason::Unknown), None),
-                }
+                secrets_waiting(n, live)
             } else {
                 match (act, failure) {
                     (None, _) => (ItemState::Pending, Some(Reason::Unknown), None),
@@ -323,7 +341,7 @@ pub fn derive(named: &[Named], live: &EdgeLive, online: bool) -> Rollout {
                     (Some(_), Some((f, _))) => (
                         ItemState::Pending,
                         Some(Reason::BehindFailure),
-                        Some(format!("{}: {}", failure_name(f), f.reason)),
+                        Some(format!("{}: {}", failed.unwrap_or("another part"), f.reason)),
                     ),
                     // The edge says its object runs, yet not this version: its object isn't
                     // core's newest (it hasn't fetched it yet).
@@ -371,9 +389,21 @@ pub fn derive(named: &[Named], live: &EdgeLive, online: bool) -> Rollout {
 /// The fleet view: every edge's rollout, from live state and one read of `edge_named`.
 pub async fn fleet(state: &SharedState) -> CoreResult<FleetRollout> {
     let model = state.config.model().await?;
-    let rows = state
+    let lives: Vec<(String, EdgeLive)> = model
+        .edges
+        .keys()
+        .map(|id| (id.clone(), state.edges.hub.live(id)))
+        .collect();
+    let (rows, mut lives) = state
         .db
         .read(|c| {
+            let lives: std::collections::BTreeMap<_, _> = lives
+                .into_iter()
+                .map(|(id, live)| {
+                    let failed = failed_part(&live).map(|f| names::reason(Some(c), &f));
+                    (id, (live, failed))
+                })
+                .collect();
             let mut st = c.prepare(
                 "SELECT edge_id, kind, target, id, named_at, active_at FROM edge_named ORDER BY edge_id",
             )?;
@@ -391,7 +421,7 @@ pub async fn fleet(state: &SharedState) -> CoreResult<FleetRollout> {
                     ))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok::<_, CoreError>(rows)
+            Ok::<_, CoreError>((rows, lives))
         })
         .await?;
     let mut by_edge: std::collections::BTreeMap<String, Vec<Named>> = Default::default();
@@ -403,7 +433,7 @@ pub async fn fleet(state: &SharedState) -> CoreResult<FleetRollout> {
         .edges
         .iter()
         .map(|(id, def)| {
-            let live = state.edges.hub.live(id);
+            let (live, failed) = lives.remove(id).unwrap_or_default();
             let online = crate::edges::interfaces::current(&live);
             EdgeRollout {
                 edge: id.clone(),
@@ -411,7 +441,12 @@ pub async fn fleet(state: &SharedState) -> CoreResult<FleetRollout> {
                 online,
                 last_seen: live.last_seen.map(|t| crate::util::ts(&t)),
                 activation: live.have.activation.as_ref().map(|a| shown(a, now)),
-                rollout: derive(by_edge.get(id).map_or(&[][..], Vec::as_slice), &live, online),
+                rollout: derive(
+                    by_edge.get(id).map_or(&[][..], Vec::as_slice),
+                    &live,
+                    online,
+                    failed.as_deref(),
+                ),
             }
         })
         .collect();
@@ -428,6 +463,12 @@ mod tests {
     const A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const C: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+    /// With IDs, as for resources without a name.
+    fn derive(rows: &[Named], live: &EdgeLive, online: bool) -> Rollout {
+        let failed = failed_part(live).map(|f| f.to_string());
+        super::derive(rows, live, online, failed.as_deref())
+    }
 
     fn named(kind: &str, target: &str, id: &str, active: bool) -> Named {
         Named {

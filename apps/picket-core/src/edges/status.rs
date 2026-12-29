@@ -158,6 +158,10 @@ fn early_block(c: &Condition) -> bool {
 /// `c` as the edge reported it, with its [`condition_severity`].
 fn condition_view(c: &Condition) -> Option<Value> {
     let mut view = serde_json::to_value(c).ok()?;
+    // Only the alert's details have the IDs beside the names ([`name_reasons`]).
+    if let Some(detail) = view.get_mut("detail").and_then(Value::as_object_mut) {
+        detail.remove("resources");
+    }
     view["severity"] = json!(condition_severity(c));
     Some(view)
 }
@@ -3792,17 +3796,19 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
     let live = state.edges.hub.live_with_hello_for(edge, &def.key);
     let now = state.clock.now();
     let current = crate::edges::interfaces::current(&live);
-    let (published, decision) = state
+    let (published, mut decision) = state
         .edges
         .publisher
         .served_for(edge, &def.key)
         .unwrap_or_default();
     let (e1, applied) = (edge.to_string(), live.applied.clone());
+    let failed = crate::edges::rollout::failed_part(&live);
+    let held = decision.held.as_ref().map(|h| h.message.clone());
     let offered = state.edges.releases.offer().map(|o| o.version);
     let names_seen = live.heartbeat.as_ref().and_then(|h| h.sensor.clone());
     let reader = live.heartbeat.as_ref().and_then(|h| h.name_reader.clone());
     let reads_names = def.settings.name_reader;
-    let (named, requests, events, sensor, name_reader) = state
+    let (named, requests, events, sensor, name_reader, failed, held) = state
         .db
         .read(move |c| {
             let mut st = c.prepare(
@@ -3860,7 +3866,9 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
                 .then(|| super::sensor::reader_view(c, &e1, reader, names_seen.clone()))
                 .transpose()?;
             let sensor = super::sensor::view(c, &e1, names_seen)?;
-            Ok::<_, CoreError>((named, requests, events, sensor, name_reader))
+            let failed = failed.map(|f| names::reason(Some(c), &f));
+            let held = held.map(|m| names::held(Some(c), &m));
+            Ok::<_, CoreError>((named, requests, events, sensor, name_reader, failed, held))
         })
         .await?;
     let rows: Vec<crate::edges::rollout::Named> = named
@@ -3876,7 +3884,10 @@ pub async fn view(state: &SharedState, edge: &str) -> CoreResult<EdgeStatusView>
             },
         )
         .collect();
-    let rollout = crate::edges::rollout::derive(&rows, &live, current);
+    let rollout = crate::edges::rollout::derive(&rows, &live, current, failed.as_deref());
+    if let (Some(h), Some(message)) = (&mut decision.held, held) {
+        h.message = message.into();
+    }
     let named = named
         .into_iter()
         .map(|(kind, target, id, named_at, active_at)| {
@@ -4000,6 +4011,23 @@ mod tests {
 
     /// #1410: `since` goes onto core's clock as how long the edge says a condition has held,
     /// whichever way the edge's clock is off; one the last report carried keeps its `since`.
+    #[test]
+    fn a_shown_condition_has_a_detail_only_if_the_edge_gave_one() {
+        let shown = |detail: Option<Value>| {
+            condition_view(&Condition {
+                kind: condition_kind::START_FALLBACK.into(),
+                key: None,
+                since: Timestamp::UNIX_EPOCH,
+                detail,
+            })
+            .unwrap()
+        };
+        assert_eq!(shown(None).get("detail"), None);
+        let named = json!({"reason": "in Ads", "resources": [{"kind": "bundle", "id": "b1"}]});
+        assert_eq!(shown(Some(named))["detail"], json!({"reason": "in Ads"}));
+        assert_eq!(shown(Some(json!("text")))["detail"], "text");
+    }
+
     #[test]
     fn conditions_are_dated_on_cores_clock_by_how_long_they_have_held() {
         let t = |s: &str| -> Timestamp { s.parse().unwrap() };

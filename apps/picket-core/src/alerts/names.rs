@@ -124,9 +124,23 @@ fn name(c: &Connection, table: &str, id: &str) -> Option<rusqlite::Result<Option
 /// Longest text of an edge's reason with the names in it.
 const MAX_REASON: usize = 512;
 
+/// Longest text of core's own reason to hold a configuration, with the names in it. Its last sentence says what goes
+/// on meanwhile: this has room for the longest text with [`crate::edges::publish::MAX_NAMED`] names of 128
+/// characters of 4 bytes.
+const MAX_HELD: usize = 4096;
+
 /// `r`, which an edge gave, with the names of its resources: their IDs where core has no name, or
 /// can't read it (`c` is `None`).
 pub(crate) fn reason(c: Option<&Connection>, r: &Reason) -> String {
+    reason_to(c, r, MAX_REASON)
+}
+
+/// As [`reason`], for core's own reason to hold a configuration.
+pub(crate) fn held(c: Option<&Connection>, r: &Reason) -> String {
+    reason_to(c, r, MAX_HELD)
+}
+
+fn reason_to(c: Option<&Connection>, r: &Reason, max: usize) -> String {
     let named = |r: &Resource| {
         let table = match r.kind {
             ResourceKind::Bundle => "bundles",
@@ -136,7 +150,7 @@ pub(crate) fn reason(c: Option<&Connection>, r: &Reason) -> String {
         };
         name(c?, table, &r.id)?.ok().flatten()
     };
-    let r = r.capped(MAX_REASON, crate::util::sanitize_for_message);
+    let r = r.capped(max, crate::util::sanitize_for_message);
     let text: String = r
         .parts()
         .iter()
@@ -145,7 +159,7 @@ pub(crate) fn reason(c: Option<&Connection>, r: &Reason) -> String {
             Part::Resource(x) => named(x).unwrap_or_else(|| x.id.clone()),
         })
         .collect();
-    crate::util::sanitize_for_message(&text, MAX_REASON)
+    crate::util::sanitize_for_message(&text, max)
 }
 
 /// Notes the resources that `r` names in an alert's `details`, where their IDs can be found.

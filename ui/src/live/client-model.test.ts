@@ -53,10 +53,11 @@ describe("what the page says of a gateway's inventory", () => {
       buildClientInspectorNotices(
         { ready: true, state: "active", site: { freshness: "fresh" }, ...over } as unknown as UnifiEdgeStatus,
         online,
+        [],
       ).map((n) => n.key);
     expect(keys({})).toEqual([]);
     expect(keys({}, false)).toEqual(["edge-offline"]);
-    expect(buildClientInspectorNotices(undefined, true)).toEqual([]);
+    expect(buildClientInspectorNotices(undefined, true, [])).toEqual([]);
     for (const freshness of ["stale", "expired", "missing"]) {
       // The old reading is why writes are paused.
       expect(keys({ ready: false, site: { freshness } })).toEqual([`snapshot-${freshness}`]);

@@ -1701,7 +1701,7 @@ function ClientInspectorOverview({
   const client = row.client;
   const facts = buildClientFacts(row, uplinkPending ? { ...connection, uplinkLabel: null } : connection, range);
   if (!row.seen && countsPending) facts.push(...loadingFacts([`Queries (${rangeLabel(range)})`, "Last query"]));
-  const statusNotices = buildClientInspectorNotices(edgeUnifi, edgeOnline);
+  const statusNotices = buildClientInspectorNotices(edgeUnifi, edgeOnline, profiles);
   const aliasedSubtitle =
     client.name && client.hostname && client.name !== client.hostname ? escapeControl(client.hostname) : null;
 

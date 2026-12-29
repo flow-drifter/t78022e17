@@ -221,8 +221,20 @@ const UNIFI_NAT_KEYS: Record<string, string> = {
   dns_firewall_unknown_field: "unknown setting in a firewall policy",
 };
 
-function conditionKeyLabel(kind: string, key: string | null): string | null {
+/** The name of a resource that a text about a gateway is about, or its ID. */
+export type NameOf = (kind: "bundles" | "lookup-providers" | "proxies" | "upstream-groups", id: string) => string;
+
+/** The conditions whose key is a resource's ID. */
+const KEY_OF: ReadonlyMap<string, Parameters<NameOf>[0]> = new Map([
+  ["cold_unchecked", "bundles"],
+  ["proxy_unreachable", "proxies"],
+  ["upstream_down", "upstream-groups"],
+]);
+
+function conditionKeyLabel(kind: string, key: string | null, nameOf: NameOf): string | null {
   if (!key) return null;
+  const resource = KEY_OF.get(kind);
+  if (resource) return nameOf(resource, key);
   if (kind === "unifi_assignment" && Object.hasOwn(UNIFI_ASSIGNMENT_KEYS, key)) {
     return UNIFI_ASSIGNMENT_KEYS[key] ?? key;
   }
@@ -233,9 +245,9 @@ function conditionKeyLabel(kind: string, key: string | null): string | null {
 }
 
 /** A condition as a title and its effect: what it is, on what, and what it means for devices. */
-export function conditionWords(c: Condition): { title: string; effect: string } {
+export function conditionWords(c: Condition, nameOf: NameOf): { title: string; effect: string } {
   const t = term(EDGE_CONDITION, c.kind);
-  const keyText = conditionKeyLabel(c.kind, c.key);
+  const keyText = conditionKeyLabel(c.kind, c.key, nameOf);
   const title = keyText ? `${t.label}: ${keyText}` : t.label;
   const effect = [t.help, c.detail ? `The edge says: ${c.detail}` : null].filter(Boolean).join(" ");
   return { title, effect: effect || "The edge reports this condition without saying more." };
@@ -369,65 +381,85 @@ function formatTriesSuffix(raw: unknown): string {
 }
 
 /** What a version event is about: the configuration, a bundle, or a lookup provider's verdicts. */
-function versionSubject(d: Record<string, unknown>): string {
-  if (typeof d.bundle === "string") return `bundle ${d.bundle}`;
-  if (typeof d.verdict_set === "string") return `the lookup verdicts of ${d.verdict_set}`;
+function versionSubject(d: Record<string, unknown>, nameOf: NameOf): string {
+  if (typeof d.bundle === "string") return `bundle ${nameOf("bundles", d.bundle)}`;
+  if (typeof d.verdict_set === "string") return `the lookup verdicts of ${nameOf("lookup-providers", d.verdict_set)}`;
   return "the configuration";
 }
 
+/** An event's fields with the name of the list or provider it is about. */
+function withNames(d: Record<string, unknown>, nameOf: NameOf): Record<string, unknown> {
+  const named = { ...d };
+  for (const [field, kind] of [["bundle", "bundles"], ["provider", "lookup-providers"], ["verdict_set", "lookup-providers"]] as const) {
+    const id = d[field];
+    if (typeof id === "string") named[field] = nameOf(kind, id);
+  }
+  return named;
+}
+
+function conditionEvent(d: Record<string, unknown>, nameOf: NameOf): { title: string; text: string } {
+  const c = term(EDGE_CONDITION, text(d.kind) ?? "");
+  const key = conditionKeyLabel(text(d.kind) ?? "", text(d.key), nameOf);
+  const on = key ? ` (${key})` : "";
+  const said = detailText(d.detail);
+  const saidText = said ? `. The edge said: ${said}` : "";
+  return { title: d.change === "cleared" ? "Condition cleared" : "Condition opened", text: `${c.label}${on}${saidText}` };
+}
+
+function failedText(d: Record<string, unknown>, nameOf: NameOf): string {
+  const step = d.stage ? `, at the step "${detailText(d.stage)}"` : "";
+  return `Could not apply ${versionSubject(d, nameOf)}, version ${short(d.head)}${step}: ${detailText(d.reason) ?? "the edge gave no reason"}. Its rollout status shows what it serves now.`;
+}
+
+function revertedText(d: Record<string, unknown>, nameOf: NameOf): string {
+  const target = short(d.target ?? d.head ?? d.config);
+  const subject = target ? `version ${target}` : versionSubject(d, nameOf);
+  const reason = detailText(d.reason);
+  const reasonSuffix = reason ? `: ${reason}` : "";
+  return `Reverted ${subject}${reasonSuffix}.`;
+}
+
+function recoveryText(d: Record<string, unknown>): string {
+  const target = short(d.target ?? d.claimed_target);
+  const targetSuffix = target ? ` (target ${target})` : "";
+  const reason = detailText(d.reason) ?? "rollback did not complete";
+  const tries = formatTriesSuffix(d.tries);
+  return `Could not restore previous rules${targetSuffix}${tries}: ${reason}.`;
+}
+
+function updateFailedText(d: Record<string, unknown>): string {
+  const what = d.version ? `Version ${detailText(d.version)}` : "The update";
+  if (d.stage === "interrupted") {
+    return `${what} was interrupted twice and is now blocked. The edge keeps its previous software.`;
+  }
+  const step = d.stage ? ` at the step "${detailText(d.stage)}"` : "";
+  const reason = d.reason ? `: ${detailText(d.reason)}` : "";
+  return `${what} failed${step}${reason}. The edge keeps its previous software.`;
+}
+
 /** One entry of an edge's history as a sentence. `rest` is what the sentence did not use. */
-export function eventWords(kind: string, detail: unknown): { title: string; text: string | null } {
+export function eventWords(kind: string, detail: unknown, nameOf: NameOf): { title: string; text: string | null } {
   const d = detail !== null && typeof detail === "object" && !Array.isArray(detail) ? (detail as Record<string, unknown>) : {};
   const title = term(EDGE_EVENT, kind).label;
   switch (kind) {
-    case "condition": {
-      const c = term(EDGE_CONDITION, text(d.kind) ?? "");
-      const on = text(d.key) ? ` (${d.key as string})` : "";
-      const said = detailText(d.detail);
-      const saidText = said ? `. The edge said: ${said}` : "";
-      return { title: d.change === "cleared" ? "Condition cleared" : "Condition opened", text: `${c.label}${on}${saidText}` };
-    }
+    case "condition":
+      return conditionEvent(d, nameOf);
     case "activated": {
       const part = d.part && d.part !== "head" ? ` (part ${detailText(d.part)})` : "";
-      return { title, text: `Started using ${versionSubject(d)}${part}, version ${short(d.head ?? d.config ?? d.bundle)}.` };
+      return { title, text: `Started using ${versionSubject(d, nameOf)}${part}, version ${short(d.head ?? d.config ?? d.bundle)}.` };
     }
-    case "activation_failed": {
-      const step = d.stage ? `, at the step "${detailText(d.stage)}"` : "";
-      return { title, text: `Could not apply ${versionSubject(d)}, version ${short(d.head)}${step}: ${detailText(d.reason) ?? "the edge gave no reason"}. Its rollout status shows what it serves now.` };
-    }
-    case "activation_reverted": {
-      const target = short(d.target ?? d.head ?? d.config);
-      const subject = target ? `version ${target}` : versionSubject(d);
-      const reason = detailText(d.reason);
-      const reasonSuffix = reason ? `: ${reason}` : "";
-      return {
-        title,
-        text: `Reverted ${subject}${reasonSuffix}.`,
-      };
-    }
-    case "recovery_unavailable": {
-      const target = short(d.target ?? d.claimed_target);
-      const targetSuffix = target ? ` (target ${target})` : "";
-      const reason = detailText(d.reason) ?? "rollback did not complete";
-      const tries = formatTriesSuffix(d.tries);
-      return {
-        title,
-        text: `Could not restore previous rules${targetSuffix}${tries}: ${reason}.`,
-      };
-    }
+    case "activation_failed":
+      return { title, text: failedText(d, nameOf) };
+    case "activation_reverted":
+      return { title, text: revertedText(d, nameOf) };
+    case "recovery_unavailable":
+      return { title, text: recoveryText(d) };
     case "update_ok":
       return { title, text: d.version ? `Now running ${detailText(d.version)}.` : null };
-    case "update_failed": {
-      const what = d.version ? `Version ${detailText(d.version)}` : "The update";
-      if (d.stage === "interrupted") {
-        return { title, text: `${what} was interrupted twice and is now blocked. The edge keeps its previous software.` };
-      }
-      const step = d.stage ? ` at the step "${detailText(d.stage)}"` : "";
-      const reason = d.reason ? `: ${detailText(d.reason)}` : "";
-      return { title, text: `${what} failed${step}${reason}. The edge keeps its previous software.` };
-    }
+    case "update_failed":
+      return { title, text: updateFailedText(d) };
     default:
-      return { title, text: detailText(detail) };
+      return { title, text: detailText(detail === d ? withNames(d, nameOf) : detail) };
   }
 }
 

@@ -204,7 +204,13 @@ async fn rollout_shows_what_core_names_against_what_each_edge_runs() {
         (Some("pending"), Some("behind_failure")),
         "{i}"
     );
-    assert_eq!(i["detail"], format!("bundle {b1}: no route to core"));
+    assert_eq!(i["detail"], "bundle Common allows: no route to core");
+    // Its name as it is now, without another report.
+    common::bundles::rename(&c, "bundles", &b1, "Ads & trackers").await;
+    let named = "bundle Ads & trackers: no route to core";
+    let waiting = item(&status(&c, &a.id).await["rollout"], "bundle", &b2);
+    assert_eq!(waiting["detail"], named);
+    assert_eq!(item(&fleet(&c, "edge-a").await, "bundle", &b2)["detail"], named);
     assert_eq!(item(&v["rollout"], "config", "")["state"], "applied");
     assert_eq!(v["activation"]["failure"]["attempts"], 3);
 
