@@ -21,7 +21,9 @@ The type-check script uses the TypeScript 7 compiler installed as `typescript-na
 | `npm run test:browser:slow` | builds, then runs the opt-in slow browser tests (several minutes; not in CI): the edge's real TTL and `retry_after_s` (Firefox also with native DNS, on Linux as root), blocked loads after the background went idle, Chromium's dropped connections, and the block page test with 300 loads |
 | `npm run package` | builds, then writes `dist/picket-browser-extension-<ver>-brave.zip` and `-firefox.xpi` with `.sha256` files |
 
-`PICKET_VERSION` sets the version (else `package.json`'s). Builds and packages are reproducible: unminified code with fixed names, archives with sorted entries and one timestamp (`SOURCE_DATE_EPOCH`, else 2026-01-01).
+`PICKET_VERSION` sets the version (else `package.json`'s). Browsers know only numbers: the manifest's `version` is its `X.Y.Z`, so all builds of one release (`1.0.2-build.3`, `1.0.2-build.4`) have the same one, and Firefox shows nothing else. `PICKET_MANIFEST_VERSION` gives the manifest another, of one to four numbers up to 65535, such as `1.0.2.3`. A browser takes `1.0.2.3` as newer than `1.0.2`.
+
+Builds and packages are reproducible: unminified code with fixed names, archives with sorted entries and one timestamp (`SOURCE_DATE_EPOCH`, else 2026-01-01).
 
 ## Layout
 

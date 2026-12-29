@@ -61,4 +61,18 @@ describe('manifests', () => {
     expect((manifest('brave', '1.2.3-rc.1') as Manifest).version_name).toBe('1.2.3-rc.1');
     expect(() => manifestVersion('v1')).toThrow();
   });
+
+  it('take the version that the builder gives', () => {
+    for (const given of ['0', '1.0', '1.0.2.3', '65535.0.10.65535']) {
+      expect(manifestVersion('1.0.2-build.3', given)).toBe(given);
+    }
+    for (const given of ['1.0.2.3.4', '1.0.2.', '1..2', '1.0.02', '1.0.2.65536', '1.0.2-3', ' 1.0.2', '1.0.2\n', 'v1', '1.0.-2']) {
+      expect(() => manifestVersion('1.0.2-build.3', given), given).toThrow();
+    }
+    const [brave, firefox] = (['brave', 'firefox'] as const).map((t) => manifest(t, '1.0.2-build.3', '1.0.2.3') as Manifest);
+    expect(brave).toMatchObject({ version: '1.0.2.3', version_name: '1.0.2-build.3' });
+    expect(firefox?.version).toBe('1.0.2.3');
+    expect(firefox?.version_name).toBeUndefined();
+    expect(manifest('brave', '1.0.2', '')).toEqual(manifest('brave', '1.0.2'));
+  });
 });

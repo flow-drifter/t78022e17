@@ -24,10 +24,19 @@ const ICONS = { 16: 'icons/icon-16.png', 32: 'icons/icon-32.png', 48: 'icons/ico
 
 /**
  * The manifest version: one to four dot-separated integers from the release version
- * (`0.3.0-rc.1` → `0.3.0`, with the full text as Chromium's `version_name`).
+ * (`0.3.0-rc.1` → `0.3.0`, with the full text as Chromium's `version_name`), or the one that the
+ * builder gives. Nothing derives a fourth number from `-rc.1`: browsers put `0.3.0.1` above `0.3.0`.
  * @param {string} version
+ * @param {string} [given]
  */
-export function manifestVersion(version) {
+export function manifestVersion(version, given) {
+  if (given) {
+    const parts = given.split('.');
+    if (parts.length > 4 || !parts.every((p) => /^(0|[1-9]\d{0,4})$/.test(p) && Number(p) <= 65535)) {
+      throw new Error(`not a manifest version of one to four numbers up to 65535: ${given}`);
+    }
+    return given;
+  }
   const m = /^(\d{1,9})(\.\d{1,9}){0,3}/.exec(version);
   if (m === null) {
     throw new Error(`not a release version: ${version}`);
@@ -38,13 +47,14 @@ export function manifestVersion(version) {
 /**
  * @param {'brave' | 'firefox'} target
  * @param {string} version
+ * @param {string} [given] see {@link manifestVersion}
  */
-export function manifest(target, version) {
+export function manifest(target, version, given) {
   const base = {
     manifest_version: 3,
     name: 'Picket',
     short_name: 'Picket',
-    version: manifestVersion(version),
+    version: manifestVersion(version, given),
     description: 'Shows why Picket blocked a page and lifts the block on this device for a chosen time.',
     icons: ICONS,
     action: { default_title: 'Picket', default_popup: 'popup.html', default_icon: ICONS },
