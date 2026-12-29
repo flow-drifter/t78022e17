@@ -159,6 +159,18 @@ pub enum CheckOutcome {
 }
 
 impl CheckOutcome {
+    /// A file with nothing new: no state to keep and no change times seen. `bytes` is what finding out
+    /// cost, and `method` how it was done: the host counts a [full download](is_full_download) by it. A
+    /// file whose state moved on is a [`Self::Unchanged`] that holds the new one.
+    pub fn unchanged(bytes: u64, method: &'static str) -> Self {
+        Self::Unchanged {
+            state: None,
+            observed: vec![],
+            bytes,
+            method,
+        }
+    }
+
     /// A file downloaded whole. The host compares it with the one it has, so a module needn't: one
     /// with the same content is recorded as unchanged. `version` defaults to the content's hash.
     pub fn downloaded(

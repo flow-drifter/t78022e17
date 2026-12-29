@@ -439,12 +439,7 @@ impl Module {
                 let mut resp = ctx.send(r).await?;
                 if resp.status == http::StatusCode::NOT_MODIFIED {
                     if st.target_hash.as_ref() == Some(&target_hash(&resp)) {
-                        return Ok(Transfer::File(CheckOutcome::Unchanged {
-                            state: None,
-                            observed: vec![],
-                            bytes: HEAD_COST,
-                            method: "conditional",
-                        }));
+                        return Ok(Transfer::File(CheckOutcome::unchanged(HEAD_COST, "conditional")));
                     }
                     // The redirect leads elsewhere now, and the validators say nothing about that body.
                     resp.discard();
@@ -476,12 +471,10 @@ impl Module {
                                     == Some(hex::encode(sha2::Sha256::digest(&head)).as_str())
                                 && dates::find_date_line(&head, re) == st.date_line;
                             if same {
-                                return Ok(Transfer::File(CheckOutcome::Unchanged {
-                                    state: None,
-                                    observed: vec![],
-                                    bytes: head.len() as u64 + HEAD_COST,
-                                    method: "range",
-                                }));
+                                return Ok(Transfer::File(CheckOutcome::unchanged(
+                                    head.len() as u64 + HEAD_COST,
+                                    "range",
+                                )));
                             }
                         }
                         http::StatusCode::OK => {

@@ -118,12 +118,7 @@ impl Module {
         }
         let resp = ctx.send(req).await?;
         if resp.status == http::StatusCode::NOT_MODIFIED && last.is_some() && same_min {
-            return Ok(CheckOutcome::Unchanged {
-                state: None,
-                observed: vec![],
-                bytes: HEAD_COST,
-                method: "conditional",
-            });
+            return Ok(CheckOutcome::unchanged(HEAD_COST, "conditional"));
         }
         if resp.status != http::StatusCode::OK {
             return Err(bad_status(&resp));

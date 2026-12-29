@@ -13,17 +13,11 @@ impl ProviderCheck {
     /// nothing then counts as unchanged.
     pub fn of_changed(feeds: &[FileCheck], offered: Vec<String>) -> (Self, Vec<&FileCheck>) {
         let (download, quiet): (Vec<_>, Vec<_>) = feeds.iter().partition(|f| offered.contains(&f.file));
-        let unchanged = || CheckOutcome::Unchanged {
-            state: None,
-            observed: vec![],
-            bytes: 0,
-            method: "conditional",
-        };
         let check = Self {
             state: Value::Null,
             files: quiet
                 .into_iter()
-                .map(|f| (f.file.clone(), Ok(unchanged())))
+                .map(|f| (f.file.clone(), Ok(CheckOutcome::unchanged(0, "conditional"))))
                 .collect(),
             listing: Some(Listing {
                 files: offered,

@@ -1241,12 +1241,7 @@ impl DownloadModule for Module {
                 .as_ref()
                 .and_then(|l| serde_json::from_value(l.state.clone()).ok());
             if fs.as_ref().is_some_and(|s| s.head == head) {
-                results[i] = Some(Ok(CheckOutcome::Unchanged {
-                    state: None,
-                    observed: vec![],
-                    bytes: 1024,
-                    method: "ls-refs",
-                }));
+                results[i] = Some(Ok(CheckOutcome::unchanged(1024, "ls-refs")));
             } else if new_state.missing.files.contains(&f.file) {
                 results[i] = Some(Err(CheckError::Missing));
             } else {

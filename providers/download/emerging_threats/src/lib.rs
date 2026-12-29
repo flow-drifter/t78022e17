@@ -134,12 +134,7 @@ impl State {
                     } else {
                         let charge = remaining_bytes;
                         remaining_bytes = 0;
-                        Ok(CheckOutcome::Unchanged {
-                            state: None,
-                            observed: vec![],
-                            bytes: charge,
-                            method,
-                        })
+                        Ok(CheckOutcome::unchanged(charge, method))
                     };
                     (f.file.clone(), out)
                 })

@@ -1084,12 +1084,7 @@ pub fn build_outcomes(
         let bytes = share + u64::from(remainder > 0);
         remainder = remainder.saturating_sub(1);
         let out = if last.and_then(content_hash) == Some(&version) {
-            Ok(CheckOutcome::Unchanged {
-                state: None,
-                observed: vec![],
-                bytes,
-                method: "full",
-            })
+            Ok(CheckOutcome::unchanged(bytes, "full"))
         } else {
             let change_times = last_modified
                 .map(ChangeTime::Exact)
