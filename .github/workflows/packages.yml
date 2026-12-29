@@ -6,8 +6,8 @@ name: packages
 # picket-edge-accounts, boot ordering, serving, edge DNS filtering and host diagnostic checks (C), and
 # the edge release installed (D) and updated with a test signing key (E1) on both x86_64 and arm64
 # (ubuntu-24.04-arm, which also runs C reboot on Debian 13 arm64 and C container on both
-# architectures). Each architecture's edge is built once, on its own runner, with its copy as the next
-# patch version. That job signs both with a key it makes and deletes; the core packages of both
+# architectures). Each architecture's edge is built once, on its own runner, with its copy as a
+# pre-release of the next patch version. That job signs both with a key it makes and deletes; the core packages of both
 # architectures are built after them, trust both keys and hold both edges. On a separate runner an enrolled
 # edge filters DNS while core is updated with the edge offline, through the operator's edge update, and
 # while core is rolled back (E2). On one runner for each supported earlier release, that release's own packages
@@ -33,6 +33,7 @@ on:
       - apps/picket-unifi-guard/egress.ap.example.json
       - 'apps/picket-unifi-guard/systemd/**'
       - 'crates/picket-release/**'
+      - 'crates/picket-version/**'
       - scripts/apt-install.sh
       - scripts/npm-ci.sh
       - scripts/ci-versions.env
@@ -164,7 +165,7 @@ jobs:
           path: target/suricata/out
           key: suricata-${{ runner.arch }}-${{ hashFiles('packaging/suricata/sources.txt', 'packaging/suricata/gateway.patch', 'scripts/build-suricata.sh', 'scripts/ci-versions.env', 'rust-toolchain.toml') }}
 
-      - name: A. Build and sign the edge, with its copy as the next patch version
+      - name: A. Build and sign the edge, with its copy as a pre-release of the next patch version
         run: scripts/check-packages.sh assemble-edge
 
       # Test builds, like `packages`: they trust only the run's keys.
@@ -255,7 +256,7 @@ jobs:
             scripts/download-packages.sh "packages-edge-$arch" "$RUNNER_TEMP/edges/$arch"
           done
 
-      - name: A. Assemble from one commit, with the next patch version
+      - name: A. Assemble from one commit, with a pre-release of the next patch version
         env:
           PICKET_PACKAGES_EDGES: ${{ runner.temp }}/edges
         run: scripts/check-packages.sh assemble

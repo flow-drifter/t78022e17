@@ -6,16 +6,15 @@ version=$1
 deb=$2
 releases=$3
 shift 3 # the public keys
-case "$version" in
-	*[!0-9.]*|*..*|*.*.*.*) echo "invalid release version" >&2; exit 1 ;;
-	[0-9]*.[0-9]*.[0-9]*) ;;
-	*) echo "expected a three-part release version" >&2; exit 1 ;;
-esac
+# shellcheck source=scripts/release-lib.sh
+. "$(dirname "$0")/release-lib.sh"
 test "$(dpkg-deb -f "$deb" Package)" = picket-core
-case "$(dpkg-deb -f "$deb" Version)" in
-	"$version"|"$version"-*) ;;
-	*) echo "core and edge versions differ" >&2; exit 1 ;;
-esac
+# Without the package's revision. `picket-release verify` below refuses a malformed version.
+deb_version=$(dpkg-deb -f "$deb" Version)
+if [ -z "$version" ] || [ "${deb_version%-*}" != "$(debian_version "$version")" ]; then
+	echo "core and edge versions differ: the package has $deb_version" >&2
+	exit 1
+fi
 
 work=$(mktemp -d "$(dirname "$deb")/.bundle-XXXXXXXX")
 trap 'rm -rf "$work"' EXIT

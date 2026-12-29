@@ -17,6 +17,7 @@
 #   PICKET_RELEASE_PUB, PICKET_RELEASE_PUB_FILE  the public keys that the programs trust, one of which signs
 #   PICKET_RELEASE_TRAIN=1    optimises the edge and Core with profiles made on the spot, about half an hour more
 #                             each. Only for this machine's architecture, and with its system library
+#   PICKET_MANIFEST_VERSION   the browser extension's `version` in its manifest (browser-extension/README.md)
 #   PICKET_CONSUMER_MANIFEST  another workspace that builds picket-core and picket-edge
 #
 # Without training, zig links against the glibc of the gateway and of Debian 13, whatever this machine has.
@@ -156,7 +157,7 @@ core() {
 	glibc_max=2.41 check "ELF, glibc and libraries of Core" check_elf_binaries "$tdir" "$arch" picket-core
 	set --
 	[ "$train" = 1 ] || set -- --target "$arch-unknown-linux-gnu"
-	check "Core's package" cargo deb -p picket-core --no-build --locked "$@" -o "$out/deb/"
+	check "Core's package" core_deb "$v" "$out/deb/" "$@"
 	end_build
 }
 
