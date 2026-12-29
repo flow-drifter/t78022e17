@@ -6,7 +6,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use clap::Parser;
 use minisign::{PublicKey, SignatureBox};
 use picket_api::VERSION;
@@ -141,26 +141,29 @@ fn policy(store: &Path, out: &Path, config: &[u8]) -> Result<String> {
         next.upgrade_floor == VERSION || next.releases.contains(&next.upgrade_floor),
         "unknown floor"
     );
-    // The config alone cannot tell us if its author dropped the most recent
-    // release and pointed at an older, otherwise valid history.
-    let mut archived = std::collections::BTreeSet::new();
+    // The store can lack releases that were never built here. Those it has must be in the
+    // list, and the list must go on from the newest one's: the config alone can't tell us
+    // if its author dropped a release.
+    let mut archived = Vec::new();
     for entry in fs::read_dir(store)? {
         let entry = entry?;
         if let Some(name) = entry.file_name().to_str()
             && picket_api::update::is_release_version(name)
             && entry.file_type()?.is_dir()
         {
-            archived.insert(name.to_owned());
+            archived.push(name.to_owned());
         }
     }
-    ensure!(
-        archived.len() == next.releases.len() && next.releases.iter().all(|v| archived.contains(v)),
-        "release history differs from the archive"
-    );
-    if let Some(previous) = next.releases.last() {
+    if let Some(unknown) = archived.iter().find(|v| !next.releases.contains(v)) {
+        bail!("the archive has {unknown}, which isn't in the release list");
+    }
+    if let Some(previous) = next.releases.iter().rev().find(|v| archived.contains(v)) {
         let path = store.join(previous).join("upgrade.json");
         let last: Policy = serde_json::from_slice(&fs::read(&path).context("missing previous release")?)?;
-        ensure!(next.releases == last.releases, "release history changed");
+        ensure!(
+            next.releases.starts_with(&last.releases),
+            "release history changed"
+        );
         ensure!(
             picket_api::update::compare_versions(VERSION, previous) == Some(std::cmp::Ordering::Greater),
             "release did not advance"
@@ -275,15 +278,22 @@ mod tests {
         let previous = store.path().join("0.0.1");
         let check = |config: &[u8]| policy(store.path(), out.path(), config);
         let next = config(VERSION, &["0.0.1", VERSION]);
-        assert!(check(&next).is_err());
+        check(&next)?; // it was never built here
         fs::create_dir(&previous)?;
+        assert!(check(&next).is_err(), "it has no release list");
         fs::write(previous.join("upgrade.json"), config("0.0.1", &["0.0.1"]))?;
         check(&next)?;
-        assert!(check(&config(VERSION, &[VERSION])).is_err());
-        fs::create_dir(store.path().join("0.0.0"))?;
+        check(&config("0.0.1", &["0.0.1", "0.0.2", VERSION]))?;
+        assert!(check(&config(VERSION, &[VERSION])).is_err(), "0.0.1 is gone");
+        let other = config("0.0.1", &["0.0.0", "0.0.1", VERSION]);
+        assert!(check(&other).is_err(), "another history");
         let both = ["0.0.0", "0.0.1"];
         fs::write(previous.join("upgrade.json"), config("0.0.1", &both))?;
-        assert!(check(&config("0.0.0", &["0.0.0", "0.0.1", VERSION])).is_err());
+        check(&other)?;
+        assert!(
+            check(&config("0.0.0", &["0.0.0", "0.0.1", VERSION])).is_err(),
+            "a lower floor"
+        );
         Ok(())
     }
 
