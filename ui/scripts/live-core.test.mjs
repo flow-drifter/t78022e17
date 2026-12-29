@@ -2549,7 +2549,8 @@ async function exerciseLiveEdgeSessionAndFlush(page, adminUrl, edgePort, approve
     { desc: "recovered applied activation state" },
   );
   await page.reload();
-  await page.locator("summary", { hasText: "Software" }).click();
+  // The row that says "Loading Software…" is replaced by a closed one: a click on it is lost.
+  await page.locator("summary", { hasText: "Software", hasNotText: "Loading" }).click();
   await page.getByText("Applied", { exact: true }).first().waitFor();
   assert.equal(await page.getByText("memory budget exceeded").count(), 0, "Recovered activation must clear failure note");
 
@@ -2600,13 +2601,36 @@ async function exerciseLiveEdgeSessionAndFlush(page, adminUrl, edgePort, approve
   return edgeSession;
 }
 
+/** Presses `button`, which saves the settings of gateway `edgeId`, and waits for the message. A failure says what became of the save. */
+async function saveGatewaySettings(page, edgeId, button) {
+  let save = "no save was sent (a lost click?)";
+  const isSave = (r) => r.method() === "PUT" && pathnameOf(r.url()) === `/api/ui/v1/edges/${edgeId}`;
+  const sent = (r) => {
+    if (isSave(r)) save = "Core has not answered the save";
+  };
+  const answered = (r) => {
+    if (isSave(r.request())) save = `Core answered the save with ${r.status()}`;
+  };
+  page.on("request", sent);
+  page.on("response", answered);
+  try {
+    await button.click();
+    await page.getByText("Gateway settings saved").waitFor();
+  } catch (cause) {
+    const alerts = await page.getByRole("alert").allInnerTexts().catch(() => ["unreadable"]);
+    throw new Error(`The save was not shown: ${save}; page ${page.url()}; alerts: ${JSON.stringify(alerts)}`, { cause });
+  } finally {
+    page.off("request", sent);
+    page.off("response", answered);
+  }
+}
+
 async function exerciseGatewaySettingsAndKeyRotation(page, adminUrl, approvedEdgeId, approveId, rotatedId) {
   await page.goto(`${adminUrl}/unifi/${approvedEdgeId}/settings`);
   const ackInput = page.getByRole("textbox", { name: "Firewall acknowledgement wait (ms)", exact: true });
   await ackInput.waitFor();
   await ackInput.fill("250");
-  await page.getByRole("button", { name: "Apply Changes" }).click();
-  await page.getByText("Gateway settings saved").waitFor();
+  await saveGatewaySettings(page, approvedEdgeId, page.getByRole("button", { name: "Apply Changes" }));
   await page.reload();
   assert.equal(await page.getByRole("textbox", { name: "Firewall acknowledgement wait (ms)", exact: true }).inputValue(), "250");
 
@@ -2636,8 +2660,7 @@ async function exerciseGatewaySettingsAndKeyRotation(page, adminUrl, approvedEdg
   assert.equal(afterKeyCancel.effective.key, approveId.fingerprint, "Cancelling key replacement must not change key");
 
   await page.getByRole("button", { name: "Apply Changes" }).click();
-  await page.getByRole("dialog").getByRole("button", { name: "Replace key" }).click();
-  await page.getByText("Gateway settings saved").waitFor();
+  await saveGatewaySettings(page, approvedEdgeId, page.getByRole("dialog").getByRole("button", { name: "Replace key" }));
   await page.reload();
   assert.equal(await page.getByRole("textbox", { name: "Key fingerprint", exact: true }).inputValue(), rotatedId.fingerprint);
 
