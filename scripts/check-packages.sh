@@ -1986,20 +1986,6 @@ core_rollback() {
 # --- Shared release & readiness helpers -----------------------------------------------------------
 
 # Verifies <tarball>.minisig against <pubkey> and checks the trusted comment names <version> <arch>.
-verify_edge_signature() { # tarball, version, arch, pubkey
-	command -v minisign >/dev/null || { say "minisign not installed"; return 1; }
-	sig_pub=$(mktemp)
-	sig_out=$(mktemp)
-	printf 'untrusted comment: picket release key\n%s\n' "$4" > "$sig_pub"
-	if minisign -V -p "$sig_pub" -m "$1" -x "$1.minisig" > "$sig_out" 2>&1 &&
-		grep -Fqx "Trusted comment: picket-edge $2 $3" "$sig_out"; then
-		rm -f "$sig_pub" "$sig_out"
-		return 0
-	fi
-	cat "$sig_out" >&2
-	rm -f "$sig_pub" "$sig_out"
-	return 1
-}
 
 # Waits until <state.json> reports ready_version == <version>.
 wait_edge_ready() { # state_json_path, version, seconds

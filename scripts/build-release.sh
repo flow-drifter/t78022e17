@@ -23,6 +23,8 @@
 # It needs zig, cargo-zigbuild, cargo-auditable, cargo-deb and Node (scripts/install-ci-tool.sh), and flex,
 # bison, make, pkg-config, bzip2, xz and dpkg-deb.
 set -eu
+# Core's service reads the edges in its package.
+umask 022
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 say() { printf '%s\n' "$*" >&2; }
@@ -59,27 +61,42 @@ train=${PICKET_RELEASE_TRAIN:-}
 consumer=${PICKET_CONSUMER_MANIFEST:-}
 # Without a key in them, an edge would take no update.
 export PICKET_REQUIRE_RELEASE_KEYS=1
+# As the build reads them (build-support/release_keys.rs), sorted, one word for each.
+keys=$({
+	printf '%s\n' "${PICKET_RELEASE_PUB:-}"
+	[ -z "${PICKET_RELEASE_PUB_FILE:-}" ] || cat "$PICKET_RELEASE_PUB_FILE"
+} | grep -v '^untrusted comment:' | tr ',\t ' '\n' | grep . | LC_ALL=C sort -u | tr '\n' ' ')
+keys=${keys% }
 
 start_build() {
 	[ -z "$(git status --porcelain)" ] || die "uncommitted changes: a release is built from a commit"
+	[ -n "$keys" ] || die "no public key: set PICKET_RELEASE_PUB or PICKET_RELEASE_PUB_FILE"
+	# What was finished before isn't any more.
+	rm -f "$out/SHA256SUMS"
 	if [ "$train" = 1 ]; then
 		[ "$arch" = "$host_arch" ] || die "training needs a machine of the architecture: build this edge on $arch"
 		[ -z "$consumer" ] || die "training is for this workspace's programs: unset PICKET_CONSUMER_MANIFEST"
 		tdir=$CARGO_TARGET_DIR/release
 	else
-		rustup target add "$arch-unknown-linux-gnu" >&2 || return 1
+		add_rust_target "$arch-unknown-linux-gnu" >&2 || return 1
 		tdir=$CARGO_TARGET_DIR/$arch-unknown-linux-gnu/release
 		if [ "$arch" != "$host_arch" ]; then
 			strip_tool=$arch-linux-gnu-strip
 			objcopy_tool=$arch-linux-gnu-objcopy
 		fi
 	fi
-	built=$out/build-$1.tsv
+	# Written once everything is there: a build that stopped halfway leaves older parts and nothing to say so.
+	record=$out/build-$1.tsv
+	rm -f "$record"
+}
+
+end_build() {
 	{
 		printf 'commit\t%s\nversion\t%s\n' "$(git rev-parse HEAD)" "$v"
 		printf 'trained\t%s\n' "$([ "$train" = 1 ] && echo yes || echo no)"
 		printf 'rustc\t%s\n' "$(rustc -V)"
-	} > "$built"
+		printf 'keys\t%s\n' "$keys"
+	} > "$record"
 }
 
 # zig leaves out the build ID by default, which ties a program to its debug symbols.
@@ -91,7 +108,7 @@ zig_build() {
 edge() {
 	start_build "edge-$arch"
 	for d in edge edge-dbgsym unifi-guard unifi-guard-dbgsym; do mkdir -p "$out/$d"; done
-	rm -rf "$out/edge/picket-edge-$v-$arch" "$out/edge/picket-edge-$v-$arch".tar.gz*
+	rm -rf "$out"/edge/picket-edge-*-"$arch" "$out"/edge/picket-edge-*-"$arch".tar.gz*
 	# One cargo call for each program: together, each would get the features of the others' libraries.
 	if [ "$train" = 1 ]; then
 		check "Core, to train the edge beside it" cargo_release_build -p picket-core
@@ -114,16 +131,17 @@ edge() {
 	check "the installer has the build's code, stripped" edge_symbols_match "$v"
 	check "the edge's manifest" create_release_manifest "$v" "$out/edge/picket-edge-$v-$arch"
 	if [ "$arch" = aarch64 ]; then
-		rm -rf "$out/edge/picket-unifi-guard-$v-aarch64"
+		rm -rf "$out"/edge/picket-unifi-guard-* "$out"/unifi-guard/*
 		package_unifi_guard "$v"
 		check "the guard's manifest" prepare_guard_release "$v" "$out/edge"
 	fi
+	end_build
 }
 
 core() {
 	start_build core
 	mkdir -p "$out/deb" "$out/extension"
-	rm -f "$out/deb/"*
+	rm -f "$out/deb/"* "$out/extension/"*
 	check "the console" sh -c 'cd ui && ../scripts/npm-ci.sh && npm run build'
 	check "the browser extension" sh -c "cd browser-extension && ../scripts/npm-ci.sh && PICKET_VERSION='$v' npm run package"
 	cp browser-extension/dist/*.zip browser-extension/dist/*.xpi browser-extension/dist/*.sha256 "$out/extension/"
@@ -139,18 +157,31 @@ core() {
 	set --
 	[ "$train" = 1 ] || set -- --target "$arch-unknown-linux-gnu"
 	check "Core's package" cargo deb -p picket-core --no-build --locked "$@" -o "$out/deb/"
+	end_build
 }
 
 deb() {
 	set -- "$out"/deb/picket-core_*.deb
-	[ $# -eq 1 ] && [ -f "$1" ] || die "expected one picket-core .deb in $out/deb"
-	printf '%s' "$1"
+	only_deb=$1
+	[ $# -eq 1 ] && [ -f "$only_deb" ] || die "expected one picket-core .deb in $out/deb"
+	printf '%s' "$only_deb"
+}
+
+# Before anything is signed, and again before the package is put together.
+parts_belong_together() {
+	for part in edge-x86_64 edge-aarch64 core; do
+		[ -f "$out/build-$part.tsv" ] || die "$part wasn't built in $out"
+		grep -qx "commit	$(git rev-parse HEAD)" "$out/build-$part.tsv" || die "$part was built from another commit"
+		grep -qxF "keys	$keys" "$out/build-$part.tsv" || die "$part trusts other keys than these: $keys"
+	done
 }
 
 # One line for each file to sign: the trusted comment, a tab, the file.
 files() {
+	parts_belong_together
 	if [ -f "$out/SHA256SUMS" ]; then
-		printf 'picket-core %s\t%s\n' "$v" "$(deb)"
+		package=$(deb) || exit 1
+		printf 'picket-core %s\t%s\n' "$v" "$package"
 		return
 	fi
 	for a in x86_64 aarch64; do
@@ -164,18 +195,26 @@ files() {
 	printf 'picket-unifi-guard-manifest %s aarch64\t%s\n' "$v" "$n"
 }
 
-finish() {
-	for part in edge-x86_64 edge-aarch64 core; do
-		[ -f "$out/build-$part.tsv" ] || die "$part wasn't built in $out"
-		grep -qx "commit	$(git rev-parse HEAD)" "$out/build-$part.tsv" || die "$part was built from another commit"
+signed_by_any() { # installer, architecture
+	installer=$1
+	installer_arch=$2
+	for key in $keys; do
+		! verify_edge_signature "$installer" "$v" "$installer_arch" "$key" 2>/dev/null || return 0
 	done
-	package=$(deb)
-	if [ -n "${PICKET_RELEASE_PUB_FILE:-}" ]; then
-		PICKET_RELEASE_PUB="${PICKET_RELEASE_PUB:-} $(grep -v '^untrusted comment:' "$PICKET_RELEASE_PUB_FILE")"
-	fi
+	return 1
+}
+
+finish() {
+	work_sums=$out/.SHA256SUMS
+	parts_belong_together
+	package=$(deb) || exit 1
+	for a in x86_64 aarch64; do
+		check "the signature of the $a installer" signed_by_any "$out/edge/picket-edge-$v-$a.tar.gz" "$a"
+	done
 	# shellcheck disable=SC2086 # one word for each key
-	check "the signed edges and guard in Core's package" scripts/bundle-edge-releases.sh "$v" "$package" "$out/edge" $PICKET_RELEASE_PUB
-	(cd "$out" && find deb edge/*.tar.gz edge/*.minisig extension unifi-guard -type f | LC_ALL=C sort | xargs sha256sum) > "$out/SHA256SUMS"
+	check "the signed edges and guard in Core's package" scripts/bundle-edge-releases.sh "$v" "$package" "$out/edge" $keys
+	(cd "$out" && find deb edge extension unifi-guard -type f ! -path 'edge/*/*' | LC_ALL=C sort | xargs sha256sum) > "$work_sums"
+	mv "$work_sums" "$out/SHA256SUMS"
 	say "release $v is in $out: sign $(basename "$package")"
 }
 

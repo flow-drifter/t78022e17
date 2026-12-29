@@ -108,8 +108,8 @@ RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$root/rust-toolchain.tom
 linker=CARGO_TARGET_$(echo "$triplet" | tr 'a-z-' 'A-Z_')_LINKER
 export RUSTFLAGS="--remap-path-prefix=$work/=" # no path of this machine in the program
 # For its tools, which are built but not used.
-# One at a time: two rustups at once leave a component half installed.
-exec 9>"$cache/rustup.lock"
+# One at a time on this machine, as in release-lib.sh: two rustups at once leave a component half installed.
+exec 9>"${RUSTUP_HOME:-$HOME/.rustup}/picket-targets.lock"
 flock 9
 rustup target add --toolchain "$RUSTUP_TOOLCHAIN" "$triplet"
 exec 9>&-

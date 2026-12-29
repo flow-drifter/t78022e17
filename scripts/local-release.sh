@@ -26,13 +26,18 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 store=${PICKET_RELEASES:-$HOME/picket-releases}
 export PATH="$HOME/.cargo/bin:$PATH"
 
+case "$(uname -m)" in
+x86_64) other=aarch64-linux-gnu package=binutils-aarch64-linux-gnu ;;
+aarch64) other=x86_64-linux-gnu package=binutils-x86-64-linux-gnu ;;
+*) die "needs an x86-64 or arm64 machine" ;;
+esac
 missing=""
 for c in git curl rustup minisign flex bison make pkg-config bzip2 xz dpkg-deb patch python3 objcopy \
-	aarch64-linux-gnu-strip aarch64-linux-gnu-objdump; do
+	flock "$other-strip" "$other-objcopy" "$other-objdump"; do
 	command -v "$c" >/dev/null || missing="$missing $c"
 done
 [ -z "$missing" ] || die "missing:$missing. On Debian and Ubuntu: apt-get install git curl rustup minisign flex bison \
-make pkg-config bzip2 xz-utils dpkg-dev patch python3 binutils binutils-aarch64-linux-gnu"
+make pkg-config bzip2 xz-utils dpkg-dev patch python3 util-linux binutils $package"
 
 git -C "$root" fetch --quiet --tags origin
 tag=${1:-$(git -C "$root" tag --list 'v*' --sort=-v:refname | head -n 1)}
@@ -67,7 +72,12 @@ rustup show active-toolchain >/dev/null 2>&1 || rustup toolchain install --no-se
 for tool in zig node cargo-zigbuild cargo-auditable cargo-deb; do scripts/install-ci-tool.sh "$tool"; done
 while read -r dir; do PATH=$dir:$PATH; done < "$GITHUB_PATH"
 
-PICKET_RELEASE_PUB="$(tail -n 1 "$store/key/release.pub") $(tail -n 1 packaging/release.pub 2>/dev/null || true)"
+PICKET_RELEASE_PUB=$(tail -n 1 "$store/key/release.pub")
+if [ -f packaging/release.pub ]; then
+	PICKET_RELEASE_PUB="$PICKET_RELEASE_PUB $(tail -n 1 packaging/release.pub)"
+else
+	echo "$tag has no key of GitHub's builds: a gateway with this build takes updates of local builds only" >&2
+fi
 export PICKET_RELEASE_PUB
 unset PICKET_RELEASE_PUB_FILE
 out=$work/out
