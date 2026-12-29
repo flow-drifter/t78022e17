@@ -1975,6 +1975,7 @@ dependencies = [
  "jiff",
  "picket-helper-api",
  "picket-provider-sdk",
+ "picket-version",
  "rand 0.10.5",
  "rustls-pki-types",
  "schemars",
@@ -2055,6 +2056,7 @@ dependencies = [
  "picket-release",
  "picket-rules",
  "picket-schedule",
+ "picket-version",
  "picket-wire",
  "rand 0.10.5",
  "rcgen",
@@ -2335,6 +2337,7 @@ version = "1.0.2"
 dependencies = [
  "blake3",
  "minisign-verify",
+ "picket-version",
  "serde",
  "serde_json",
 ]
@@ -2365,6 +2368,10 @@ dependencies = [
  "schemars",
  "serde",
 ]
+
+[[package]]
+name = "picket-version"
+version = "1.0.2"
 
 [[package]]
 name = "picket-wire"

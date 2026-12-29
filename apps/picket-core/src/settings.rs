@@ -1756,7 +1756,7 @@ mod tests {
         }
 
         #[test]
-        fn validates_three_component_bounded_versions_matching_updater() {
+        fn validates_three_component_bounded_versions() {
             let entry = |min: &str| serde_json::json!([{"target": "UCGF", "min": min}]).to_string();
             let max = u64::MAX.to_string();
             let over = (u128::from(u64::MAX) + 1).to_string();
@@ -1769,7 +1769,6 @@ mod tests {
             ];
             for v in &valid {
                 assert!(validate_firmware(&entry(v)).is_ok(), "{v:?}");
-                assert!(picket_api::update::compare_versions(v, v).is_some(), "{v:?}");
             }
             let invalid = [
                 "".to_string(),
@@ -1792,7 +1791,6 @@ mod tests {
             ];
             for v in &invalid {
                 assert!(validate_firmware(&entry(v)).is_err(), "{v:?}");
-                assert!(picket_api::update::compare_versions(v, v).is_none(), "{v:?}");
             }
         }
 

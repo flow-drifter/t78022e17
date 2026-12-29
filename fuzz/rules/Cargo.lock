@@ -556,6 +556,7 @@ dependencies = [
  "jiff",
  "picket-helper-api",
  "picket-provider-sdk",
+ "picket-version",
  "rand",
  "schemars",
  "serde",
@@ -607,6 +608,10 @@ dependencies = [
  "libfuzzer-sys",
  "picket-rules",
 ]
+
+[[package]]
+name = "picket-version"
+version = "1.0.2"
 
 [[package]]
 name = "picket-wire"

@@ -1,7 +1,7 @@
 # Standalone two-layer egress guard for UniFi OS gateways running Picket.
-# Its only internal dependency is picket-unifi, the UniFi API client, which has none itself, so
-# UniFi hardening stays decoupled from Picket's core/edge/updater binaries while sharing the
-# workspace lockfile and CI.
+# Its only internal dependency is picket-unifi, the UniFi API client, which has none itself (and
+# picket-version in package CI), so UniFi hardening stays decoupled from Picket's core/edge/updater
+# binaries while sharing the workspace lockfile and CI.
 [package]
 name = "picket-unifi-guard"
 version.workspace = true
@@ -27,6 +27,7 @@ tokio = { workspace = true, features = ["net"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 object = { workspace = true, optional = true }
+picket-version = { workspace = true, optional = true }
 
 [dev-dependencies]
 picket-unifi = { workspace = true, features = ["testkit"] }
@@ -35,7 +36,7 @@ tempfile.workspace = true
 
 [features]
 # Package CI only: report the version stamped into the binary (scripts/check-packages.sh).
-package-ci = ["dep:object"]
+package-ci = ["dep:object", "dep:picket-version"]
 
 [package.metadata.cargo-machete]
 # `object` is compiled only under Linux with `--features package-ci`.

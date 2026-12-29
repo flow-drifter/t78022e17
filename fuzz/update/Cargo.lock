@@ -280,6 +280,7 @@ name = "picket-edge-update"
 version = "1.0.2"
 dependencies = [
  "picket-release",
+ "picket-version",
  "rustix",
  "serde",
  "serde_json",
@@ -302,9 +303,14 @@ version = "1.0.2"
 dependencies = [
  "blake3",
  "minisign-verify",
+ "picket-version",
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "picket-version"
+version = "1.0.2"
 
 [[package]]
 name = "proc-macro2"

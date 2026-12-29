@@ -24,6 +24,7 @@ path = "src/main.rs"
 # The types in src/api.rs mirror its updater messages. Tests check serialization parity.
 [dependencies]
 picket-release.workspace = true
+picket-version.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 rustix.workspace = true

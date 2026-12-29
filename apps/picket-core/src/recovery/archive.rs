@@ -782,11 +782,6 @@ pub(super) fn valid_timestamp(s: &str) -> bool {
     s.len() == 27 && crate::util::parse_ts(s).is_some_and(|t| crate::util::ts(&t) == s)
 }
 
-/// True when `s` matches Core's `X.Y.Z` numeric release version format.
-pub(super) fn valid_core_version(s: &str) -> bool {
-    s.len() <= 64 && picket_api::update::compare_versions(s, "0.0.0").is_some()
-}
-
 /// True when `s` matches Core's canonical `SHA256:<unpadded base64>` identity fingerprint.
 pub(super) fn valid_identity_fingerprint(s: &str) -> bool {
     picket_api::ids::parse_fingerprint(s)
@@ -1348,7 +1343,7 @@ fn check_manifest(body: &[u8], limits: &Limits) -> Result<Manifest, Refusal> {
             core.version
         )));
     }
-    if !valid_core_version(&m.core_version) {
+    if !picket_version::is_release_version(&m.core_version) {
         return Err(invalid("the backup's manifest has an invalid core_version"));
     }
     if !valid_instance_id(&m.instance_id) {

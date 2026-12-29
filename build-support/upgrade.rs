@@ -6,7 +6,7 @@ fn upgrade_floor(content: &str, target: &str) -> Result<String, String> {
     let mut previous = None;
     for release in releases {
         let name = release.as_str().ok_or("expected a release version")?;
-        let version = parse_firmware_min_version(name).ok_or_else(|| format!("bad release {name}"))?;
+        let version = picket_version::three_numbers(name).ok_or_else(|| format!("bad release {name}"))?;
         let [a, b, c] = version;
         if name != format!("{a}.{b}.{c}") || previous.is_some_and(|v| v >= version) {
             return Err(format!("expected canonical, strictly increasing versions at {name}"));

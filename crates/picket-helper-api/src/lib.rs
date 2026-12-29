@@ -45,18 +45,6 @@ pub const TUNNEL_NETS: usize = 64;
 /// The release version of every Picket binary built from this workspace.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// True when `v` matches `^[0-9]+\.[0-9]+\.[0-9]+$`.
-pub fn is_release_version(v: &str) -> bool {
-    let mut parts = 0usize;
-    for p in v.split('.') {
-        parts += 1;
-        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-    }
-    parts == 3
-}
-
 #[cfg(all(target_os = "linux", feature = "package-ci"))]
 #[path = "../../../build-support/e2_package_version.rs"]
 mod e2_package_version;
@@ -64,7 +52,7 @@ mod e2_package_version;
 /// The version reported by an installed binary.
 pub fn release_version() -> &'static str {
     #[cfg(all(target_os = "linux", feature = "package-ci"))]
-    if let Some(version) = e2_package_version::stamped_version(is_release_version) {
+    if let Some(version) = e2_package_version::stamped_version(picket_version::is_release_version) {
         return version;
     }
     VERSION
@@ -132,13 +120,5 @@ mod tests {
         assert_eq!(format_rfc3339_secs(leap), "2000-02-29T00:00:00Z");
         let end_2099 = UNIX_EPOCH + Duration::from_secs(4_102_444_799);
         assert_eq!(format_rfc3339_secs(end_2099), "2099-12-31T23:59:59Z");
-    }
-
-    #[test]
-    fn release_version_syntax() {
-        assert!(is_release_version("1.4.0"));
-        assert!(!is_release_version("1.4"));
-        assert!(!is_release_version("1.4.0-rc1"));
-        assert!(!is_release_version("../1.2.3"));
     }
 }

@@ -95,23 +95,7 @@ pub struct UnitsOutput {
 /// The only `units` format this updater knows (edge-unifi.md §2).
 pub const UNITS_FORMAT: u32 = 1;
 
-pub use picket_release::is_release_version;
-
-/// Compares two release versions numerically; `None` if either is malformed (or a part
-/// overflows `u64`).
-pub fn compare_versions(a: &str, b: &str) -> Option<std::cmp::Ordering> {
-    fn parse(v: &str) -> Option<[u64; 3]> {
-        if !is_release_version(v) {
-            return None;
-        }
-        let mut out = [0u64; 3];
-        for (slot, p) in out.iter_mut().zip(v.split('.')) {
-            *slot = p.parse().ok()?;
-        }
-        Some(out)
-    }
-    Some(parse(a)?.cmp(&parse(b)?))
-}
+pub use picket_version::{compare_versions, is_release_version};
 
 /// Formats a wall-clock time as RFC 3339 UTC with microseconds and a `Z` suffix, as
 /// `picket_api::time::format_micros` does (api.md §5). Times before 1970 clamp to the epoch.
@@ -151,29 +135,6 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn versions() {
-        assert!(is_release_version("1.4.0"));
-        assert!(is_release_version("10.0.123"));
-        assert!(!is_release_version("1.4"));
-        assert!(!is_release_version("1.4.0.1"));
-        assert!(!is_release_version("1.4.0-rc1"));
-        assert!(!is_release_version("../1.2.3"));
-        assert!(!is_release_version("1..3"));
-        assert!(!is_release_version(""));
-        assert!(!is_release_version("1.2.3\n"));
-        assert_eq!(
-            compare_versions("1.10.0", "1.9.9"),
-            Some(std::cmp::Ordering::Greater)
-        );
-        assert_eq!(
-            compare_versions("1.2.3", "1.2.3"),
-            Some(std::cmp::Ordering::Equal)
-        );
-        assert_eq!(compare_versions("1.2", "1.2.3"), None);
-        assert_eq!(compare_versions("99999999999999999999.0.0", "1.0.0"), None);
-    }
-
-    #[test]
     fn rfc3339() {
         assert_eq!(format_rfc3339_micros(UNIX_EPOCH), "1970-01-01T00:00:00.000000Z");
         let t = UNIX_EPOCH + Duration::new(1_763_034_121, 123_456_789);
@@ -203,35 +164,6 @@ mod tests {
             assert_eq!(DIAG_SOCKET, picket_api::diag_relay::DEFAULT_SOCKET);
             assert_eq!(MAX_DIAG_DATAGRAM, picket_api::diag_relay::MAX_DATAGRAM);
             assert_eq!(DIAG_LOOSE_BITS, picket_api::diag_relay::LOOSE_BITS);
-        }
-
-        /// The release-name checks agree with picket-api's, which picket-edge uses on the same
-        /// files and signatures.
-        #[test]
-        fn release_names_match_picket_api() {
-            for v in [
-                "1.4.0",
-                "10.0.123",
-                "1.4",
-                "1.4.0.1",
-                "1.4.0-rc1",
-                "../1.2.3",
-                "1..3",
-                "",
-                "1.2.3\n",
-                "99999999999999999999.0.0",
-                " 1.2.3",
-                "1.2.3 ",
-            ] {
-                assert_eq!(is_release_version(v), api::is_release_version(v), "{v:?}");
-                for w in ["1.2.3", "1.10.0", "1.9.9", "1.2"] {
-                    assert_eq!(
-                        compare_versions(v, w),
-                        api::compare_versions(v, w),
-                        "{v:?} vs {w:?}"
-                    );
-                }
-            }
         }
 
         /// The hand-written formatter writes what picket-api's does, leap days and the far
@@ -385,17 +317,6 @@ mod tests {
             ] {
                 assert_eq!(a, b);
                 assert_eq!(retryable(Some(a)), api::retryable(Some(b)));
-            }
-            for v in ["1.4.0", "1.4", "../1.2.3", "1.2.3.4", "01.2.3", ""] {
-                assert_eq!(is_release_version(v), api::is_release_version(v), "{v}");
-            }
-            for (a, b) in [
-                ("1.10.0", "1.9.9"),
-                ("1.0.0", "1.0.0"),
-                ("0.9.1", "1.0.0"),
-                ("x", "1.0.0"),
-            ] {
-                assert_eq!(compare_versions(a, b), api::compare_versions(a, b));
             }
         }
     }

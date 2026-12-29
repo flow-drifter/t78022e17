@@ -35,16 +35,16 @@ fn signed(keys: &KeyPair, bytes: &[u8]) -> io::Result<Manifest> {
 fn exact_bytes_determine_the_offer_across_signing_keys() {
     let keys = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
     let other = KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
-    for arch in [ARCH, "x86_64"] {
-        let doc = generate(VERSION, arch, payload).unwrap();
-        assert_eq!(generate(VERSION, arch, payload).unwrap(), doc);
-        let comment = format!("picket-edge-manifest {VERSION} {arch}");
+    for (version, arch) in [(VERSION, ARCH), (VERSION, "x86_64"), ("1.2.3-build.4", ARCH)] {
+        let doc = generate(version, arch, payload).unwrap();
+        assert_eq!(generate(version, arch, payload).unwrap(), doc);
+        let comment = format!("picket-edge-manifest {version} {arch}");
         let sig = sign(&keys, &doc, &comment);
         let manifest = Manifest::verify(
             doc.as_slice(),
             sig.as_bytes(),
             &[other.pk.to_base64(), keys.pk.to_base64()],
-            VERSION,
+            version,
             arch,
         )
         .unwrap();
@@ -341,7 +341,13 @@ fn metadata_reads_stop_at_the_limit_and_packaging_refuses_invalid_inputs() {
         assert!(bounded(&mut input, limit).is_err());
         assert_eq!(input.limit(), limit - 1);
     }
-    assert!(generate("1.2", ARCH, payload).is_err());
+    for bad in ["1.2", "1.2.3-", "1.2.3-a/b", "1.2.3+build.3"] {
+        assert!(generate(bad, ARCH, payload).is_err(), "{bad}");
+        assert!(
+            generate_guard(bad, ARCH, || payload(GUARD_BINARY)).is_err(),
+            "{bad}"
+        );
+    }
     assert!(generate(VERSION, "arm64", payload).is_err());
     assert!(generate(VERSION, ARCH, |_| Ok(io::empty())).is_err());
 }
@@ -383,7 +389,9 @@ fn guard_manifest_generate_verify_and_reject_tampering() {
         )
         .is_err()
     );
-    assert!(GuardManifest::verify(doc.as_slice(), sig.as_bytes(), &trusted, "9.9.9", ARCH).is_err());
+    for other in ["9.9.9", "1.2.3-build.4"] {
+        assert!(GuardManifest::verify(doc.as_slice(), sig.as_bytes(), &trusted, other, ARCH).is_err());
+    }
     assert!(GuardManifest::verify(doc.as_slice(), sig.as_bytes(), &trusted, VERSION, "x86_64").is_err());
     let wrong_comment = sign(&keys, &doc, &format!("picket-edge-manifest {VERSION} {ARCH}"));
     assert!(

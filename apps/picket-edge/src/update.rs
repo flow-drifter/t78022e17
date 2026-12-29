@@ -460,6 +460,21 @@ mod tests {
             AppliedNothing(ID.into()),
             "asked for against another release"
         );
+        // Builds of one release have an order too.
+        for (offered, running, installs) in [
+            ("1.0.2-build.4", "1.0.2-build.3", true),
+            ("1.0.2", "1.0.2-build.10", true),
+            ("1.0.2-build.2", "1.0.2-build.3", false),
+            ("1.0.2-build.3", "1.0.2", false),
+            ("1.0.2-", "1.0.1", false),
+        ] {
+            let decision = decide_install(Some(&offer(offered, Some(ID))), None, true, None, running);
+            assert_eq!(
+                matches!(decision, HandOff(_)),
+                installs,
+                "{offered} over {running}"
+            );
+        }
         assert_eq!(
             decide_install(
                 Some(&offer("1.1.0", Some(ID))),

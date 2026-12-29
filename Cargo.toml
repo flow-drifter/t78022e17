@@ -20,6 +20,7 @@ members = [
     "crates/picket-release",
     "crates/picket-schedule",
     "crates/picket-unifi",
+    "crates/picket-version",
     "apps/picket-edge",
     "apps/picket-edge-helper",
     "apps/picket-edge-update",
@@ -97,6 +98,7 @@ picket-helper-api = { path = "crates/picket-helper-api" }
 picket-release = { path = "crates/picket-release" }
 picket-schedule = { path = "crates/picket-schedule" }
 picket-unifi = { path = "crates/picket-unifi" }
+picket-version = { path = "crates/picket-version" }
 # picket-provider-run runs modules on core's services
 picket-core = { path = "apps/picket-core" }
 
