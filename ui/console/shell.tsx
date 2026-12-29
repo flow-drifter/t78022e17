@@ -202,9 +202,11 @@ function ThemeMenu({
   );
 }
 
-/** A page opened from the menu gets the focus. Otherwise it goes back to the menu's button. */
+/** A page opened from the menu gets the focus. Focus still in the menu goes back to its button. */
 function afterAccountMenu() {
   const chosen = document.activeElement;
+  // The click that closed the menu may have put the focus in a field, where it stays.
+  if (chosen && chosen !== document.body && !chosen.closest(".account-menu")) return false;
   if (!(chosen instanceof HTMLAnchorElement)) return true;
   // Leaving a draft asks first, in a dialog of its own.
   if (!document.querySelector("[role=alertdialog]")) document.querySelector<HTMLElement>(".workspace")?.focus();

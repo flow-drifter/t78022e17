@@ -186,6 +186,31 @@ try {
   assert.ok(covered.left + Math.min(covered.width / 2, 48) <= panelEdge, `${await t.focused()} is in sight`);
   await t.close();
 
+  // A field clicked while the account menu is open keeps the focus. Escape returns it to the menu's button, a link moves it to the page.
+  for (const full of [false, true]) {
+    t = await open("admin", { full });
+    const menu = t.at(".account-menu");
+    const openMenu = async () => {
+      await t.page.getByLabel("Account menu").click();
+      await t.at(".account-menu:focus-within").waitFor();
+    };
+    await openMenu();
+    await t.page.getByLabel("Core hostnames", { exact: true }).click();
+    await menu.waitFor({ state: "detached" });
+    assert.equal(await t.focused(), "Core hostnames");
+    await openMenu();
+    await t.page.keyboard.press("Escape");
+    await menu.waitFor({ state: "detached" });
+    assert.equal(await t.focused(), "Account menu");
+    for (const choose of [(link) => link.click(), (link) => link.press("Enter")]) {
+      await openMenu();
+      await choose(menu.getByRole("menuitem", { name: "Administration" }));
+      await menu.waitFor({ state: "detached" });
+      assert.ok(await t.at(".workspace").evaluate((el) => el === document.activeElement));
+    }
+    await t.close();
+  }
+
   // Another data set drops a selection it doesn't have. Back closes the menu that covers the page.
   t = await open("clients?q=Workstation+299", { full: true });
   await t.row();
