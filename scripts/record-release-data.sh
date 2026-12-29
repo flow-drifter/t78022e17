@@ -4,7 +4,8 @@
 #
 #   scripts/record-release-data.sh [OUT [--quick]]   default: fixtures/releases/<version>
 #
-# It builds with cargo's `ci` profile, and needs uv and unprivileged user namespaces.
+# It builds with cargo's `ci` profile, and needs uv and unprivileged user namespaces. A pull request that changes
+# this script or tools/schemathesis runs it with --quick (ci.yml, `recording`).
 set -eu
 cd "$(dirname "$0")/.."
 version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
