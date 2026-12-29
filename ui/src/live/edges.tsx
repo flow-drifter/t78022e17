@@ -94,7 +94,7 @@ import { deepEqual, isPlainObject } from "@/lib/merge";
 import { NEW_GATEWAY_NOTE, NO_CONTROLLER_NOTE } from "@/lib/terms";
 import { escapeControl } from "@/lib/text";
 import { DeviceArt, deviceKind } from "../../console/art";
-import { StateRow } from "../../console/status-parts";
+import { StateRow, StateRows } from "../../console/status-parts";
 import { CopyValue } from "../../console/copy";
 import { hasDraft } from "../../console/drafts";
 import { useShellOverlay } from "../../console/overlay-context";
@@ -3861,38 +3861,40 @@ function EdgeInspectorOverviewTab({
           onRetry={() => void devicesQuery.refetch()}
         />
       )}
-      {statusQuery.isPending && !status && (
-        <Section title="Status">
-          <FactList rows={[{ label: "Gateway ID", value: <CopyValue label="Copy gateway ID" value={edgeId} /> }]} />
-          {["Software", "Configuration", "Picket Guard", "DNS endpoints", "UniFi controller"].map((title) => (
-            <StateRow key={title} title={title} state={<Loading layout="text">Loading {title}…</Loading>} open={false}>
-              {null}
-            </StateRow>
-          ))}
-        </Section>
-      )}
-      {status && (
-        <EdgeOverviewBody
-          edgeId={edgeId}
-          displayName={displayName}
-          online={online}
-          edgeOnline={edgeOnline}
-          hasReported={hasReported}
-          status={status}
-          unifiStatus={unifiStatus}
-          controller={controller}
-          controllersQuery={controllersQuery}
-          unifiStatusQuery={unifiStatusQuery}
-          devicesPending={
-            !gatewayDevice && (edgesQuery.isPending || (devicesQuery.isPending && Boolean(edge?.gateway_id)))
-          }
-          gatewayDevice={gatewayDevice}
-          gatewayWrites={gatewayWrites}
-          allEdgeWrites={allEdgeWrites}
-          profiles={profiles}
-          go={go}
-        />
-      )}
+      <StateRows key={edgeId}>
+        {statusQuery.isPending && !status && (
+          <Section title="Status">
+            <FactList rows={[{ label: "Gateway ID", value: <CopyValue label="Copy gateway ID" value={edgeId} /> }]} />
+            {["Software", "Configuration", "Picket Guard", "DNS endpoints", "UniFi controller"].map((title) => (
+              <StateRow key={title} title={title} state={<Loading layout="text">Loading {title}…</Loading>} open={false}>
+                {null}
+              </StateRow>
+            ))}
+          </Section>
+        )}
+        {status && (
+          <EdgeOverviewBody
+            edgeId={edgeId}
+            displayName={displayName}
+            online={online}
+            edgeOnline={edgeOnline}
+            hasReported={hasReported}
+            status={status}
+            unifiStatus={unifiStatus}
+            controller={controller}
+            controllersQuery={controllersQuery}
+            unifiStatusQuery={unifiStatusQuery}
+            devicesPending={
+              !gatewayDevice && (edgesQuery.isPending || (devicesQuery.isPending && Boolean(edge?.gateway_id)))
+            }
+            gatewayDevice={gatewayDevice}
+            gatewayWrites={gatewayWrites}
+            allEdgeWrites={allEdgeWrites}
+            profiles={profiles}
+            go={go}
+          />
+        )}
+      </StateRows>
     </>
   );
 }

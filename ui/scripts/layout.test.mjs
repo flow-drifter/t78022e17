@@ -2379,7 +2379,15 @@ test("long names are whole in link rows and on phones, and desktop rows keep one
     const page = await browser.newPage({ isMobile: phone, hasTouch: phone, viewport: { width, height: 844 } });
     t.after(() => page.close());
     page.setDefaultTimeout(10_000);
-    await installLiveCoreStub(page, { startSignedIn: true, fixtures: { feeds, bundles } });
+    const upstreamGroups = names.map((name, i) => ({ ...base.upstreamGroups[0], id: `group-${i}`, name }));
+    const forwardZones = names.map((_, i) => ({ ...base.forwardZones[0], id: `zone-${i}`, zone: `z${i}.home.arpa`, group: `group-${i}` }));
+    await installLiveCoreStub(page, { startSignedIn: true, fixtures: { feeds, bundles, upstreamGroups, forwardZones } });
+
+    await page.goto(liveURL + "/forward-zones");
+    const groups = page.locator("main.workspace tbody td:nth-child(2)");
+    await groups.filter({ hasText: names[0] }).waitFor();
+    assert.deepEqual(await groups.evaluateAll((els) => els.map((el) => el.title).sort()), [...names].sort());
+    if (phone) assert.deepEqual(await cut(groups), []);
 
     await page.goto(liveURL + "/feeds");
     const listed = page.locator("main.workspace a.row-link > span");
@@ -2403,9 +2411,13 @@ test("long names are whole in link rows and on phones, and desktop rows keep one
   const demo = await browser.newPage({ isMobile: true, hasTouch: true, viewport: { width: 320, height: 844 } });
   t.after(() => demo.close());
   await demo.addInitScript(() => localStorage.setItem("picket.demo.data-set", "full"));
-  for (const [list, name] of [["networks", ".name > span:last-child"], ["profiles", ".profile"]]) {
+  for (const [list, name] of [
+    ["networks", "td:first-child .name > span:last-child"],
+    ["profiles", "td:first-child .profile"],
+    ["zones", "td:nth-child(2) > .record-name"],
+  ]) {
     await demo.goto(demoURL + "#" + list);
-    const listed = demo.locator("main.workspace tbody td:first-child " + name);
+    const listed = demo.locator("main.workspace tbody " + name);
     await listed.filter({ hasText: "long descriptive name" }).first().waitFor();
     assert.deepEqual(await cut(listed), [], list);
     assert.deepEqual(await layoutBoundsViolations(demo), [], list);

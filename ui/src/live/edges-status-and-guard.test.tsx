@@ -5,6 +5,7 @@ import { makeQueryClient } from "@/lib/query-client";
 import { mockApi, reply, type Route } from "@/test/mock-api";
 import { openSocket, socket } from "@/test/sockets";
 import { LiveApp } from "./app";
+import { deferred } from "./clients-test-fixtures";
 
 const T0 = "2026-12-20T01:00:00Z";
 const T1 = "2026-12-20T01:05:00Z";
@@ -157,6 +158,34 @@ function makeGatewayRoutes(opts: GatewayHarnessOpts): Route[] {
 }
 
 describe("gateway updates, rollout exceptions, critical conditions, flush tracking, Activity links, Guard consolidation, equipment access, and 90s freshness", () => {
+  it("keeps the status rows open that a person opened while they were loading", async () => {
+    const status = deferred();
+    const route = {
+      method: "GET", path: "/edges/e1/status",
+      body: () => status.promise.then(() => makeEdgeStatus({ dns_endpoints: [{ id: "lan", proto: "dns", bind: "192.0.2.1:53", bound }] })),
+    };
+    let bound = true;
+    mockApi([route, ...makeGatewayRoutes({ status: () => makeEdgeStatus() })]);
+    const { qc } = renderLive("/unifi/e1");
+    const summary = (title: string) => screen.getByText(title, { selector: "summary > span" });
+    await screen.findByText("Loading Software…");
+    fireEvent.click(summary("Software"));
+    fireEvent.click(summary("DNS endpoints"));
+
+    await act(async () => status.resolve());
+    await screen.findByText("1 of 1 bound");
+    expect(summary("Software").closest("details")).toHaveAttribute("open");
+    expect(summary("DNS endpoints").closest("details")).toHaveAttribute("open");
+
+    // A row that was closed again still opens by itself when something goes wrong.
+    fireEvent.click(summary("DNS endpoints"));
+    expect(summary("DNS endpoints").closest("details")).not.toHaveAttribute("open");
+    bound = false;
+    await act(async () => qc.invalidateQueries());
+    await screen.findByText("0 of 1 bound");
+    expect(summary("DNS endpoints").closest("details")).toHaveAttribute("open");
+  });
+
   it("says why a release is blocked after two interruptions and how to install it anyway", async () => {
     const status = makeEdgeStatus({
       release_state: { core_version: "1.2.1", offered: "1.2.1", running: "1.2.0", relation: "edge_older", next: "blocked" },

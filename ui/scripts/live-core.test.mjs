@@ -2549,8 +2549,7 @@ async function exerciseLiveEdgeSessionAndFlush(page, adminUrl, edgePort, approve
     { desc: "recovered applied activation state" },
   );
   await page.reload();
-  // The row that says "Loading Software…" is replaced by a closed one: a click on it is lost.
-  await page.locator("summary", { hasText: "Software", hasNotText: "Loading" }).click();
+  await page.locator("summary", { hasText: "Software" }).click();
   await page.getByText("Applied", { exact: true }).first().waitFor();
   assert.equal(await page.getByText("memory budget exceeded").count(), 0, "Recovered activation must clear failure note");
 
