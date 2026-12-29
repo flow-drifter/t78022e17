@@ -44,7 +44,9 @@ class ReleasesTests(unittest.TestCase):
         for v in versions:
             self.git("push", "-q", "origin", f"HEAD:refs/tags/v{v}")
 
-    def policy(self, floor: str, releases: list[str]) -> None:
+    def policy(self, floor: str, releases: list[str], version: str | None = None) -> None:
+        manifest = f'[workspace.package]\nversion = "{version or releases[-1]}"\n'
+        (self.root / "Cargo.toml").write_text(manifest, encoding="utf-8")
         doc = {"upgrade_floor": floor, "releases": releases}
         (self.root / "packaging/upgrade.json").write_text(json.dumps(doc), encoding="utf-8")
 
@@ -73,6 +75,10 @@ class ReleasesTests(unittest.TestCase):
         code, _, err = self.run_it("check")
         self.assertEqual(code, 1)
         self.assertIn("released already", err)
+        self.policy("1.0.0", ["1.0.0", "1.0.1", "1.1.0", "1.1.1"], version="1.1.1-rc.1")
+        code, _, err = self.run_it("check")
+        self.assertEqual(code, 1)
+        self.assertIn("the version is 1.1.1-rc.1", err)
 
     def test_the_next_version(self) -> None:
         self.assertEqual(self.run_it("next")[1], "1.1.2")

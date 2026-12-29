@@ -4,7 +4,8 @@
   scripts/releases.py earlier          the releases an upgrade can start from, as a JSON list: from the floor
                                        up to the one before main's version
   scripts/releases.py check            the version that a release of this commit has, if it can be released:
-                                       no tag has it, and the earlier ones listed are those with a tag
+                                       main has it, no tag has it, and the earlier ones listed are those with
+                                       a tag
   scripts/releases.py next [X.Y.Z]     the version after it: the one given, or the next patch
   scripts/releases.py floor X.Y.Z      raises the floor to a released version, and removes the recorded data
                                        of the releases below. Prints the code that nothing needs any more
@@ -19,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -56,6 +58,9 @@ def earlier(root: Path) -> list[str]:
 def check(root: Path) -> str:
     _, releases = policy(root)
     version, tags = releases[-1], released(root)
+    main = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+    if main != version:
+        raise ValueError(f"the version is {main}, not the last one listed, {version} (scripts/set-release-version.py)")
     if version in tags:
         raise ValueError(f"v{version} is released already. Merge the pull request that sets the next version first")
     if missing := [v for v in releases[:-1] if v not in tags]:
