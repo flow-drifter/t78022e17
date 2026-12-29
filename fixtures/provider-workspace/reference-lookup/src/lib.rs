@@ -8,6 +8,7 @@ use serde_json::Value;
 
 /// A provider answering `GET <url><name>` with `{"verdict": "block" | "clean" | "unknown"}`,
 /// authenticated by an `x-api-key` header.
+#[derive(Default)]
 pub struct Example;
 
 #[derive(serde::Deserialize, schemars::JsonSchema)]
@@ -58,16 +59,6 @@ fn parsed_like<T: std::str::FromStr>(_like: &T, s: &str) -> Option<T> {
     s.parse().ok()
 }
 
-/// Checks a stored config, its secrets replaced by placeholders: what the host runs on save.
-pub fn validate(cfg: &Value) -> Result<(), String> {
-    let c: Config = serde_json::from_value(cfg.clone()).map_err(|e| e.to_string())?;
-    check_url(&c.url)?;
-    if c.key.is_empty() {
-        return Err("key is required".into());
-    }
-    Ok(())
-}
-
 #[async_trait::async_trait]
 impl LookupModule for Example {
     fn id(&self) -> &'static str {
@@ -75,6 +66,14 @@ impl LookupModule for Example {
     }
     fn config_schema(&self) -> schemars::Schema {
         picket_provider_sdk::schema_of::<Config>()
+    }
+    fn validate(&self, cfg: &Value) -> Result<(), String> {
+        let c: Config = serde_json::from_value(cfg.clone()).map_err(|e| e.to_string())?;
+        check_url(&c.url)?;
+        if c.key.is_empty() {
+            return Err("key is required".into());
+        }
+        Ok(())
     }
     async fn lookup(&self, ctx: &LookupCtx, cfg: &Value, name: &str) -> Result<Answer, LookupError> {
         let failed = |e: String| LookupError::Failed(anyhow::anyhow!(e));
@@ -139,8 +138,8 @@ mod tests {
     #[tokio::test]
     async fn validates_and_looks_up() {
         let cfg = serde_json::json!({"url": "https://api.example/v1/", "key": "${secret:fixture}"});
-        validate(&with_placeholders(&cfg).unwrap()).unwrap();
-        assert!(validate(&serde_json::json!({})).is_err());
+        Example.validate(&with_placeholders(&cfg).unwrap()).unwrap();
+        assert!(Example.validate(&serde_json::json!({})).is_err());
         assert!(with_placeholders(&serde_json::json!({"key":"${secret:}"})).is_err());
         let http = MockHttp::new(|r| {
             let verdict = if r.url.path().ends_with("blocked.example") {
@@ -186,7 +185,10 @@ mod tests {
             "https://api.example\\@evil.test/",
         ] {
             let cfg = serde_json::json!({"url": url, "key": "${secret:fixture}"});
-            assert!(validate(&with_placeholders(&cfg).unwrap()).is_err(), "{url}");
+            assert!(
+                Example.validate(&with_placeholders(&cfg).unwrap()).is_err(),
+                "{url}"
+            );
         }
         let http = MockHttp::new(|_| Ok(MockHttp::response(200, &[], br#"{"verdict":"clean"}"#)));
         let ctx = LookupCtx::new(

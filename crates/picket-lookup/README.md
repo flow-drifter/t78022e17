@@ -1,12 +1,12 @@
 # Writing a lookup provider
 
-Implement `LookupModule` and register a stable ID, an inexpensive factory and a
-configuration validator using `Registry::register`. The ID has 1 to 64 characters from
-`a-z`, `0-9` and `_`. Core checks secret-reference syntax
-and substitutes placeholders before calling the validator. Validate the shape and allowed
-values without making network calls or building a client. The factory builds on first
-use and shares its instance while clients hold it. Schema and preset discovery can also
-request an instance.
+Implement `LookupModule` and `Default`, and add the module with
+`Registry::register_module::<MyLookup>()`. Its `id()` has 1 to 64 characters from `a-z`, `0-9`
+and `_`. Core checks secret-reference syntax and puts placeholders in place of secrets before it
+calls `validate`. Check the shape and allowed values there, without network calls. `default()` has
+to be cheap: it also runs once to register the module and once for each check. The instance that
+answers lookups is built on first use and shared while clients hold it. Schema and preset
+discovery can request it too.
 
 Use the caller's `LookupCtx` for connections, clock, deadline and cancellation. The
 host owns cache, concurrency, circuit breaking and verdict publication. Link the same

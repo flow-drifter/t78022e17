@@ -8,8 +8,8 @@ pub use picket_lookup_http_json as http_json;
 pub fn builtin() -> picket_lookup::Registry {
     let mut r = picket_lookup::Registry::empty();
     for registered in [
-        r.register_typed::<dns::Module, dns::Config>(dns::ID),
-        r.register_typed::<http_json::Module, http_json::Config>(http_json::ID),
+        r.register_module::<dns::Module>(),
+        r.register_module::<http_json::Module>(),
     ] {
         if let Err(e) = registered {
             panic!("a built-in lookup module: {e}")
