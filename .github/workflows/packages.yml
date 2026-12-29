@@ -76,7 +76,8 @@ defaults:
   run:
     shell: bash
 concurrency:
-  group: packages-${{ github.event_name == 'pull_request' && github.ref || github.sha }}-${{ github.event.schedule }}
+  # By the name of the workflow that called this one, so that a release waits for no other run.
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}-${{ github.event.schedule }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: never

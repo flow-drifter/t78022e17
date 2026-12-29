@@ -75,7 +75,8 @@ elevated access only where needed (unselected jobs skip before allocating a runn
   `floor`, which open pull requests, and `contents: write` alone for `release.yml` `tag`, which has no checkout.
   They start by hand, and only on `main`. `release.yml` `clean-up` has `actions: write` alone, to delete the
   parts that its jobs hand each other. The one secret, the signing key of the release builds, is in the
-  environment `release`, which only `main` can use: no pull request's code can read it.
+  environment `release`, which only `main` can use: no pull request's code can read it. `release.yml` runs
+  `ci.yml` and `packages.yml` as parts of itself, with what their own jobs ask for and without any secret.
 - `contents: write` and `pull-requests: write`: also `renovate.yml` `update`, which opens pull
   requests for pinned versions (see [Renovate](#renovate)). It parses `scripts/renovate-image.env`
   as data (validating the image reference and digest without sourcing it as shell) and runs

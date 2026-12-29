@@ -30,11 +30,19 @@ on:
           - container
           - stress
           - schemathesis
+  # By release.yml, for the commit it releases: `all` is what a push to main runs.
+  workflow_call:
+    inputs:
+      jobs:
+        description: One of the choices above
+        type: string
+        required: true
 permissions:
   contents: read
 concurrency:
-  # On main, finish the running build and keep only the newest pending push.
-  group: ci-${{ github.event_name }}-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.sha }}-${{ inputs.jobs || github.event.schedule }}
+  # On main, finish the running build and keep only the newest pending push. A release's run is in a group of its
+  # own, by the name of the workflow that called this one.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ (github.event_name == 'push' || github.event_name == 'pull_request') && github.ref || github.sha }}-${{ inputs.jobs || github.event.schedule }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 env:
   CARGO_TERM_COLOR: never

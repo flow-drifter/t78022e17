@@ -108,9 +108,10 @@ the current floor. Then upgrade to the target. Keep old packages available for t
 
 `main` always has the version that is released next, and `releases` ends with it. Start
 **Actions → release** (`gh workflow run release.yml`). It takes nothing but, if wanted, the version that
-comes after this one. It refuses a commit whose `ci` hasn't passed and a version that has a tag. Then it
+comes after this one. It refuses a version that has a tag. Then it
 
-1. runs `packages.yml`, whose stage E3 updates every supported earlier release to this commit with that
+1. runs all of `ci.yml` for its own commit, unless that has passed for it on `main` already, and
+   `packages.yml` with stage E3, which updates every supported earlier release to this commit with that
    release's own packages;
 2. builds both edges and core with profiles, signs them with the key in the environment `release`, which
    only `main` can use, and checks the whole set with `archive_release`;
@@ -119,10 +120,11 @@ comes after this one. It refuses a commit whose `ci` hasn't passed and a version
 5. opens the pull request that gives `main` the next version, with the recorded data. Its checks need
    **Approve workflows to run**, or the pull request closed and opened again.
 
-A release is a point in time and keeps no other change from `main`: the run keeps to its commit, and
-changes can be merged before the pull request of step 5. Its tests run with the new release's data, so
-a change that broke updates from that release turns it red, or `main`'s own `ci` if the change came
-after those tests. The next release is refused until the pull request is merged and `ci` has passed.
+A release is a point in time and keeps no other change from `main`. The run tests its commit itself and
+waits for none of `main`'s runs. Changes can be merged before the pull request of step 5, whose tests run
+with the new release's data: a change that broke updates from the release turns it red, or `main`'s own
+`ci` if the change came after those tests. The next release is refused until the pull request is merged,
+and its checks find what is still broken.
 
 Nothing is offered for download. The signed packages of x86-64 stay in the Actions cache for step 1 of the
 next runs, and are built again from the tag if they are lost. An installation is built from the tag:

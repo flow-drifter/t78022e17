@@ -1,9 +1,10 @@
 name: release
 # Releases the commit at main's head: it already has the version that is released next. The run tests the
-# commit, updates from every supported earlier release included, builds and signs the whole release, and then
-# makes the tag vX.Y.Z. Afterwards it opens the pull request that gives main the next version, with the data
-# that this release leaves behind (fixtures/releases). Other changes can go to main all the while: the run
-# keeps to its commit. docs/decisions/0250-production-upgrades.md has the whole way.
+# commit itself, updates from every supported earlier release included: with packages, and with ci unless that
+# has passed for this very commit on main. It builds and signs the whole release, and then makes the tag vX.Y.Z.
+# Afterwards it opens the pull request that gives main the next version, with the data that this release leaves
+# behind (fixtures/releases). Other changes can go to main all the while: the run keeps to its commit, and waits
+# for none of main's runs. docs/decisions/0250-production-upgrades.md has the whole way.
 #
 # Nothing is offered for download. The signed packages stay in the cache for the upgrade tests, and an
 # installation builds the tag itself (scripts/local-release.sh).
@@ -41,28 +42,54 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
       next: ${{ steps.version.outputs.next }}
+      # `true` only if main's own ci passed for this commit.
+      ci_passed: ${{ steps.ci.outputs.passed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
-      - name: The version, and whether main's checks passed for this commit
+      - name: The version
         id: version
         env:
-          GH_TOKEN: ${{ github.token }}
           NEXT: ${{ inputs.next }}
         run: |
           [ "$GITHUB_REF" = refs/heads/main ] || { echo "::error::a release is made from main"; exit 1; }
           version=$(scripts/releases.py check)
           next=$(scripts/releases.py next "$NEXT")
-          ci=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --event push \
-            --json conclusion,status --jq 'first | if .status == "completed" then .conclusion else .status end // "missing"')
-          if [ "$ci" != success ]; then
-            echo "::error::ci for $GITHUB_SHA on main: ${ci:-missing}. Start this again once it has passed"
-            exit 1
-          fi
           printf 'version=%s\nnext=%s\n' "$version" "$next" >> "$GITHUB_OUTPUT"
           echo "Releases **$version** from $GITHUB_SHA. Afterwards main becomes $next." >> "$GITHUB_STEP_SUMMARY"
+
+      # Only a push run counts: one by hand may have had some of the jobs. In any other case, a failed request
+      # included, this run does the checks itself and waits for nobody.
+      - name: Whether main's ci passed for this commit
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main --event push \
+            --commit "$GITHUB_SHA" --limit 1 --json status,conclusion,url \
+            --jq '.[] | "\(if .status == "completed" then .conclusion else .status end) \(.url)"') || run="unknown"
+          if [ "${run%% *}" = success ]; then
+            echo passed=true >> "$GITHUB_OUTPUT"
+            echo "\`ci\` has passed for this commit already, so it isn't repeated: ${run#* }" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo passed=false >> "$GITHUB_OUTPUT"
+            echo "This run includes \`ci\`. Main's own for this commit: ${run:-none}" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+  ci:
+    name: Checks
+    needs: check
+    if: needs.check.outputs.ci_passed != 'true'
+    uses: $/.github/workflows/ci.yml
+    with:
+      jobs: all
+    # What its jobs ask for: some cancel a pull request's run, and one reports a failed test as an issue.
+    permissions:
+      contents: read
+      actions: write
+      issues: write
 
   packages:
     name: Package tests
@@ -260,11 +287,13 @@ jobs:
 
   tag:
     name: Release ${{ needs.check.outputs.version }}
-    needs: [check, packages, sign, data]
-    # Spelled out: a job that packages.yml skips may count as skipped here, and would skip this one.
+    needs: [check, ci, packages, sign, data]
+    # Spelled out: a job that ci.yml or packages.yml skips may count as skipped here, and would skip this one.
+    # ci itself may be skipped for one reason only.
     if: >-
-      !cancelled() && needs.check.result == 'success' && needs.packages.result == 'success' &&
-      needs.sign.result == 'success' && needs.data.result == 'success'
+      !cancelled() && needs.check.result == 'success' &&
+      (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && needs.check.outputs.ci_passed == 'true')) &&
+      needs.packages.result == 'success' && needs.sign.result == 'success' && needs.data.result == 'success'
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     permissions:
