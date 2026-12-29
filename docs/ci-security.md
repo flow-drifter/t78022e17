@@ -72,8 +72,8 @@ elevated access only where needed (unselected jobs skip before allocating a runn
   `report` (`issues: write` only), `live-parity.yml` `report` (`issues: write` only), and
   `unused-rust.yml` `report` (`issues: write` only).
 - `contents: write` and `pull-requests: write` for the release: `release.yml` `next` and `raise-floor.yml`
-  `floor`, which open pull requests, and `contents: write` alone for `release.yml` `tag`, which has no checkout.
-  They start by hand, and only on `main`. `release.yml` `clean-up` has `actions: write` alone, to delete the
+  `floor`, which open pull requests, and `contents: write` alone for `release.yml` `hold` and `tag`, which
+  have no checkout. They start by hand, and only on `main`. `release.yml` `clean-up` has `actions: write` alone, to delete the
   parts that its jobs hand each other. The one secret, the signing key of the release builds, is in the
   environment `release`, which only `main` can use: no pull request's code can read it. `release.yml` runs
   `ci.yml` and `packages.yml` as parts of itself, with what their own jobs ask for and without any secret.

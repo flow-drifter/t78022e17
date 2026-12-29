@@ -78,9 +78,28 @@ jobs:
             echo "This run includes \`ci\`. Main's own for this commit: ${run:-none}" >> "$GITHUB_STEP_SUMMARY"
           fi
 
+  # GitHub refuses a workflow's token a tag on a commit whose workflow files are on no branch, and main can get
+  # others while this runs. So a branch keeps the commit until the tag is made. At this moment it is main's
+  # head. If main has moved on already, this fails at once, before anything is built: start the release again.
+  hold:
+    name: Hold the commit
+    needs: check
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Make the branch, or move one that an earlier try left
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: releasing/v${{ needs.check.outputs.version }}
+        run: |
+          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$GITHUB_SHA" --jq .ref ||
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH" -f sha="$GITHUB_SHA" -F force=true --jq .ref
+
   ci:
     name: Checks
-    needs: check
+    needs: [check, hold]
     if: needs.check.outputs.ci_passed != 'true'
     uses: $/.github/workflows/ci.yml
     with:
@@ -93,7 +112,7 @@ jobs:
 
   packages:
     name: Package tests
-    needs: check
+    needs: [check, hold]
     uses: $/.github/workflows/packages.yml
     with:
       quick: true
@@ -105,7 +124,7 @@ jobs:
 
   edge:
     name: Build the edge (${{ matrix.arch }})
-    needs: check
+    needs: [check, hold]
     # Trained on its own architecture.
     strategy:
       matrix:
@@ -152,7 +171,7 @@ jobs:
 
   core:
     name: Build Core
-    needs: check
+    needs: [check, hold]
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     steps:
@@ -256,7 +275,7 @@ jobs:
 
   data:
     name: Record what the release leaves behind
-    needs: check
+    needs: [check, hold]
     runs-on: ubuntu-26.04
     timeout-minutes: 45
     steps:
@@ -287,11 +306,11 @@ jobs:
 
   tag:
     name: Release ${{ needs.check.outputs.version }}
-    needs: [check, ci, packages, sign, data]
+    needs: [check, hold, ci, packages, sign, data]
     # Spelled out: a job that ci.yml or packages.yml skips may count as skipped here, and would skip this one.
     # ci itself may be skipped for one reason only.
     if: >-
-      !cancelled() && needs.check.result == 'success' &&
+      !cancelled() && needs.check.result == 'success' && needs.hold.result == 'success' &&
       (needs.ci.result == 'success' || (needs.ci.result == 'skipped' && needs.check.outputs.ci_passed == 'true')) &&
       needs.packages.result == 'success' && needs.sign.result == 'success' && needs.data.result == 'success'
     runs-on: ubuntu-26.04
@@ -304,16 +323,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ needs.check.outputs.version }}
         run: |
-          # A second try, after the first one made it.
+          # Not again in a second try, after the first one made it.
           made=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs%2Ftags%2Fv$VERSION" --jq .sha 2>/dev/null) || made=""
-          if [ "$made" = "$GITHUB_SHA" ]; then
-            echo "v$VERSION is there already"
-            exit
+          if [ "$made" != "$GITHUB_SHA" ]; then
+            tag=$(gh api "repos/$GITHUB_REPOSITORY/git/tags" -f tag="v$VERSION" -f message="Picket $VERSION" \
+              -f object="$GITHUB_SHA" -f type=commit --jq .sha)
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/v$VERSION" -f sha="$tag" --jq .ref
           fi
-          tag=$(gh api "repos/$GITHUB_REPOSITORY/git/tags" -f tag="v$VERSION" -f message="Picket $VERSION" \
-            -f object="$GITHUB_SHA" -f type=commit --jq .sha)
-          gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/v$VERSION" -f sha="$tag" --jq .ref
           echo "Released **v$VERSION** from $GITHUB_SHA." >> "$GITHUB_STEP_SUMMARY"
+          gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/releasing/v$VERSION" ||
+            echo "::warning::the branch releasing/v$VERSION is still there"
 
   next:
     name: Give main the next version

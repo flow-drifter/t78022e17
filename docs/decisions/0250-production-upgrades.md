@@ -116,7 +116,8 @@ comes after this one. It refuses a version that has a tag. Then it
 2. builds both edges and core with profiles, signs them with the key in the environment `release`, which
    only `main` can use, and checks the whole set with `archive_release`;
 3. records what the release leaves behind (`fixtures/releases/README.md`);
-4. makes the tag `vX.Y.Z`, only when all of this has passed;
+4. makes the tag `vX.Y.Z`, only when all of this has passed. Until then the branch `releasing/vX.Y.Z` keeps
+   the commit: GitHub refuses a workflow the tag if the commit's workflow files are on no branch any more;
 5. opens the pull request that gives `main` the next version, with the recorded data. Its checks need
    **Approve workflows to run**, or the pull request closed and opened again.
 
