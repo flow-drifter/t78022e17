@@ -479,6 +479,7 @@ export function initialCatalog(
     upstreams: [
       entry("quad9-dot", "Quad9 DoT", { preset: "quad9" }),
       entry("quad9-secondary", "Quad9 secondary", { preset: "quad9", addressSlot: "v4b" }),
+      entry("home-dns", "Home DNS server", { operator: "home-dns", transport: "UDP", ip: "192.0.2.53", port: "53" }),
     ],
     groups: [
       ...(fixtures["/upstream-groups"] as { items: UpstreamGroupDef[] }).items.map((g) =>
@@ -486,11 +487,12 @@ export function initialCatalog(
       ),
       entry(SECURITY_GROUP.id, SECURITY_GROUP.name, { preset: SECURITY_GROUP.preset.id, members: [] }),
       entry("quad9", "Quad9", { strategy: "Failover", members: ["quad9-dot", "quad9-secondary"] }),
+      entry("lan", "Home LAN", { strategy: "Failover", members: ["home-dns"] }),
     ],
     lookups: [
       entry(required(lookup.id, "lookup ID"), "Quad9", { module: required(lookup.module, "lookup module"), preset: (lookup.preset as { id: string }).id, group: "quad9" }),
     ],
-    zones: [],
+    zones: [entry("home-lan", "Home LAN", { zone: "localdomain", group: "lan", fallback: "None" })],
     stores: [trustStore(entry("home-ca", "Home CA", { roots: "No", certificates: HOME_CA_PEM }))],
     proxies: [
       entry("aac7e317-24d2-4bbb-9c80-f6a0a660c08f", "Outbound proxy", {
