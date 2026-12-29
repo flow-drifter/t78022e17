@@ -236,6 +236,12 @@ function isDefaultPolicy(p: NetworkPolicy): boolean {
     (p.confirm_before_answer ?? false) === false;
 }
 
+/** Why core takes no policy for a network, except to turn off one it has. */
+function unfit(n: NetworkView): string | null {
+  if (!n.enabled) return "the network is disabled in UniFi";
+  return ["remote-user-vpn", "site-vpn", "vpn-client"].includes(n.purpose ?? "") ? "Picket can't limit the destinations of a VPN network" : null;
+}
+
 function policies(s: DemoState, status: StatusView, now: number): PolicyRow[] {
   return status.edges.flatMap(e => {
     const settings = s.edges.find(x => x.def.id === e.edge)?.def.unifi;
@@ -248,10 +254,12 @@ function policies(s: DemoState, status: StatusView, now: number): PolicyRow[] {
       const suspended = s.unifi.suspended.has(policyKey(e.edge, n.generation, policy.network)) && settings?.networks?.some(p => p.network === n.id);
       const host = n.subnets?.[0]?.split("/")[0]?.trim() || null;
       const ipv4Target = redirect && host && dnsPort !== null ? `${host}:${dnsPort}` : null;
+      const reason = unfit(n);
+      const offOnly = !!reason && !isDefaultPolicy(policy);
       const verified = redirect && e.state === "active" && !suspended && ipv4Target !== null;
       return {
         edge: e.edge, generation: n.generation, network: n.id ?? "", name: n.name, policy, redirect,
-        editable: true, off_only: false, status_at: iso(now - 30000),
+        editable: !reason || offOnly, off_only: offOnly, reason: offOnly ? `${reason}: its policy can only be turned off` : reason, status_at: iso(now - 30000),
         suspended: suspended ? "Confirm this policy on the replacement controller." : null,
         nat: verified ? [{ family: "ipv4", state: "verified", at: Math.floor(now / 1000) }] : [],
         status: suspended || e.state !== "active" ? null : { ...policy, redirect, families: (["ipv4","ipv6"] as const).map(family => ({

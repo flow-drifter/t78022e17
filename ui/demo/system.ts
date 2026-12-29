@@ -69,8 +69,15 @@ const QUEUE_ROWS: Queue[] = [
   })),
 ];
 
-function queues(q: URLSearchParams, now: number, id?: string): Answer {
-  const rows = QUEUE_ROWS.map(queue => ["attribution", "retro_match"].includes(queue.id) ? { ...queue, sampled_at: iso(now) } : queue);
+function queues(s: DemoState, q: URLSearchParams, now: number, id?: string): Answer {
+  const waitingFor = (queue: Queue) => queue.lane === "heavy" ? s.waitingJobs.filter(job => queue.id === "heavy" || job.kind === queue.id) : [];
+  const rows = QUEUE_ROWS.map((queue): Queue => {
+    if (["attribution", "retro_match"].includes(queue.id)) return { ...queue, sampled_at: iso(now) };
+    const waiting = waitingFor(queue);
+    if (!waiting.length) return queue;
+    const oldest = Math.floor(Math.max(...waiting.map(job => job.wait_ms)) / 1000);
+    return { ...queue, ready: waiting.length, oldest_ready_s: oldest, status: queue.in_flight ? queue.status : { state: "ready", waiting_reason: null } };
+  });
   const row = rows.find(queue => queue.id === id);
   if (id !== undefined && !row) return refuse(404, "not_found", "unknown queue");
   const parsed = rangeOf(q, now);
@@ -81,7 +88,7 @@ function queues(q: URLSearchParams, now: number, id?: string): Answer {
   const detail: components["schemas"]["QueueDetail"] = {
     ...row, dropped, retries: 0, next_retry: null,
     wait_ms: running?.wait_ms ?? null, run_ms: null,
-    heavy: row.lane === "heavy" ? { running, waiting: [], waiting_total: 0 } : null,
+    heavy: row.lane === "heavy" ? { running, waiting: waitingFor(row).slice(0, 100), waiting_total: row.ready } : null,
   };
   return ok(detail);
 }
@@ -585,7 +592,7 @@ export function withSystem(inner: Inner): Inner {
       if (path === "/account") {
         return ok({ user: "admin", provider: "local", ...st.account });
       }
-      if (seg[0] === "queues" && seg.length <= 2) return queues(q, now, seg[1]);
+      if (seg[0] === "queues" && seg.length <= 2) return queues(s, q, now, seg[1]);
       if (path === "/secrets") {
         const items = st.secrets.map((secret): SecretView => ({
           ...secret,
@@ -600,7 +607,7 @@ export function withSystem(inner: Inner): Inner {
       if (path === "/config/issues") {
         return ok(page([]));
       }
-      if (path === "/jobs") return ok({ snapshot_epoch: "demo-jobs-epoch", snapshot_seq: 1, light_depth: 2, light_dropped: 0, heavy_depth: 0, heavy_dropped: 0, heavy_completed: 214, heavy_failed: 1, heavy_running: `${RUNNING_JOB.kind}:${RUNNING_JOB.target}` });
+      if (path === "/jobs") return ok({ snapshot_epoch: "demo-jobs-epoch", snapshot_seq: 1, light_depth: 2, light_dropped: 0, heavy_depth: s.waitingJobs.length, heavy_dropped: 0, heavy_completed: 214, heavy_failed: 1, heavy_running: `${RUNNING_JOB.kind}:${RUNNING_JOB.target}` });
       if (path === "/dnssec/queue") return ok({ items: [], depth: 6, crosscheck_depth: 0, crosscheck_items: [] });
       // No recovery ever ran here (decision record 0240); a backup is refused.
       if (path === "/instance/recovery") {

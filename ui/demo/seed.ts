@@ -1,4 +1,4 @@
-import type { FeedStatusPage, RunRow, TypeCounts } from "../src/api/schema";
+import type { FeedStatusPage, QueueJob, RunRow, TypeCounts } from "../src/api/schema";
 import { required } from "./required";
 // Seeded demo data (DESIGN §10): a small household-and-office install with enough going on to
 // review the UI without a core: three edges (one offline), profiles, devices, a day of
@@ -118,6 +118,8 @@ export interface DemoState {
   /** Unfiltered generated query traffic used for live Follow replay before query_log admission. */
   traffic: LogRecord[];
   alerts: Alert[];
+  /** The heavy jobs that wait for the running one, in the order they would run. */
+  waitingJobs: QueueJob[];
   /** The configuration each edge is served: its id, when core named it and when the edge applied it. */
   config: Record<string, { id: string; namedAt: number; activeAt: number | null }>;
   configSeq: number;
@@ -774,7 +776,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
   // The offline edge missed the last change: core names it, the edge has not applied it.
   config["e-cabin"] = { id: hex("config:1"), namedAt: now - 2 * HOUR, activeAt: null };
 
-  const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, ended: {}, manualRuns: new Map(), providerRuns: new Map(), providerTotals: new Map(), devices, logs, traffic, alerts, config, configSeq: 1, extension: placeholderBuilds };
+  const state: DemoState = { startedAt: now, fixtures, unifi, edges, profiles, bundles, feeds, ended: {}, manualRuns: new Map(), providerRuns: new Map(), providerTotals: new Map(), devices, logs, traffic, alerts, waitingJobs: [], config, configSeq: 1, extension: placeholderBuilds };
   attachLogWatcher(state);
   const { rules } = initInvestigate(state, now);
   const held = required(alerts.find((a) => a.kind === "feed_held"), "held update's alert");

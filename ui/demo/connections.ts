@@ -26,6 +26,8 @@ export const PROXIES: Schemas["ProxyDef"][] = [
   { id: "home-socks", name: "Home SOCKS", protocol: "socks5", address: "192.0.2.9:1080", authentication: null, reachable_from: { core: true, edges: [] } },
 ];
 
+/** The console's ID of the lookup provider Quad9, "q9" here. */
+export const QUAD9_ID = "3dd91e3a-52e5-4275-a015-4f73b0e7813d";
 export const SQS_QUEUES: Schemas["SqsQueueDef"][] = [
   {
     id: "lists",

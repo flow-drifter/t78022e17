@@ -13,6 +13,8 @@ const FORBIDDEN_DEMO_MARKERS = [
   "demo-notice",
   "Demo only · Changes do not affect Core",
   "Reset demo data",
+  "Full demo data",
+  "Supplementary manual feed",
   "Log back in as Admin",
   "Family tablet",
   "garage-gateway",

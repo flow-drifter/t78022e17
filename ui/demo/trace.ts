@@ -51,7 +51,7 @@ function filterOutcome(r: LogRecord) {
 }
 
 /** The record's request waterfall, as the edge draws it. */
-export function traceOf(r: LogRecord): Schemas["RequestTrace"] {
+export function traceOf(r: LogRecord & { traceTruncated?: boolean }): Schemas["RequestTrace"] {
   const us = r.us as { filter: number; total: number };
   const steps =
     r.decision === "refused"
@@ -63,5 +63,5 @@ export function traceOf(r: LogRecord): Schemas["RequestTrace"] {
     if (!beside) at += s.duration_us;
     return { id, start_us, ...s };
   });
-  return { spans, truncated: false, delivery: { start_us: us.total, end_us: us.total + 40, outcome: r.proto === "doh" ? "http_handoff" : "sent" } };
+  return { spans, truncated: r.traceTruncated ?? false, delivery: { start_us: us.total, end_us: us.total + 40, outcome: r.proto === "doh" ? "http_handoff" : "sent" } };
 }
