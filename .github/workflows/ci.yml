@@ -247,6 +247,8 @@ jobs:
               # layout.test.mjs imports the extension URL helpers and reads Core's CSP.
               - browser-extension/src/shared/settings.ts
               - apps/picket-core/src/web/protect.rs
+              # The demo's alerts name the minimum versions.
+              - packaging/firmware.json
               - .node-version
               - '!**/*.{md,rst,adoc}'
             # Browser verification of the freshly built UI embedded in picket-core (#1085).

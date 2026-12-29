@@ -4081,16 +4081,17 @@ mod tests {
             Some(("UCGF".into(), vec![6, 1, 0]))
         );
         assert!(parse_firmware("garbage").is_none());
+        // An example: the real floor is in packaging/firmware.json.
         let mins = vec![crate::settings::FirmwareMin {
             target: "UCGF".into(),
-            min: "6.0.17".into(),
+            min: "100.2.10".into(),
         }];
-        assert!(firmware_problem(Some("UCGF.ipq9574.v6.0.17.x"), &mins).is_none());
+        assert!(firmware_problem(Some("UCGF.ipq9574.v100.2.10.x"), &mins).is_none());
         assert!(
-            firmware_problem(Some("UCGF.ipq9574.v7.0.0.x"), &mins).is_none(),
+            firmware_problem(Some("UCGF.ipq9574.v100.3.0.x"), &mins).is_none(),
             "never for a newer version"
         );
-        assert!(firmware_problem(Some("UCGF.ipq9574.v6.0.16.x"), &mins).is_some());
+        assert!(firmware_problem(Some("UCGF.ipq9574.v100.2.9.x"), &mins).is_some());
         assert!(
             firmware_problem(Some("UDMP.al324.v4.0.0.x"), &mins).is_some(),
             "no minimum for the target"

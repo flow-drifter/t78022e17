@@ -1,4 +1,5 @@
 // An example of each alert kind the Basic demo shows none open of, as Core writes it.
+import minimums from "../../packaging/firmware.json" with { type: "json" };
 import { QUAD9_ID, SQS_QUEUES } from "./connections";
 import { required } from "./required";
 import { hex, iso, RELEASE } from "./seed";
@@ -18,6 +19,9 @@ export interface AlertExample {
   feed_provider?: string;
   bundle?: string;
 }
+
+const minimum = (target: string) => required(minimums.find((m) => m.target === target), target).min;
+const minNetwork = minimum("UniFi Network");
 
 const MIN = 60_000;
 const HOUR = 60 * MIN;
@@ -245,8 +249,7 @@ export function alertExamples(now: number): Record<string, AlertExample> {
     recovery_unavailable: on(office, "warning", `Edge ${office.name}: a failed activation can't be undone (manifest ${manifest.slice(0, 16)})`, {
       target: manifest, claimed_target: null, reason: "The previous files are gone.", tries: 3, boot: "b-demo",
     }),
-    // The minimum versions are those of packaging/firmware.json.
-    edge_firmware_unsupported: on(office, "warning", `Edge ${office.name}: UniFi OS ${firmware} is not supported`, { firmware, problem: "below the minimum 6.1.13 for UCGF" }),
+    edge_firmware_unsupported: on(office, "warning", `Edge ${office.name}: UniFi OS ${firmware} is not supported`, { firmware, problem: `below the minimum ${minimum("UCGF")} for UCGF` }),
     edge_crash_loop: on(office, "critical", `Edge ${office.name} keeps restarting`, { starts: 6, boots_in_10_min: 6 }),
     edge_panic: on(office, "warning", `Edge ${office.name}: a task panicked`, { event: { task: "log_spool", message: "index out of bounds" } }),
     edge_page_file_refetched: { ...on(office, "warning", `Edge ${office.name} could not read or verify a page file for ${bundle.name}`, { event: { bundle: bundle.id, missing: true }, provider: null }, bundle.id), bundle: bundle.id },
@@ -280,8 +283,8 @@ export function alertExamples(now: number): Record<string, AlertExample> {
       without_profile: { [ids.cabinLan]: "Cabin LAN" }, without_additional: {}, without_access: {},
       steps: "In Networks, check that these are the networks you expect. If UniFi still lists them, confirm their profile and destination access there. If it lists them as new networks, set the profile and destination access of the new ones, and for the old entries remove the assignments and turn the destination access off.",
     }),
-    unifi_version_unsupported: on(cabin, "warning", `Edge ${cabin.name}: UniFi Network 10.0.0 is older than Picket supports (11.1.65 or later)`, {
-      version: "10.0.0", min: "11.1.65",
+    unifi_version_unsupported: on(cabin, "warning", `Edge ${cabin.name}: UniFi Network 10.0.0 is older than Picket supports (${minNetwork} or later)`, {
+      version: "10.0.0", min: minNetwork,
       steps: 'Update the Network application in UniFi\'s Control Plane. A factory reset of the gateway brings back the older version it came with. Behind picket-unifi-guard UniFi offers no update: see "Supported versions" in docs/unifi-controller.md.',
     }),
     unifi_profile_object: on(home, "warning", `Edge ${home.name}: UniFi client group "Picket:Default:old-office" matches no profile`, { kind: "client_group", id: oldGroup, name: "Picket:Default:old-office", reason: "untracked" }, oldGroup),
