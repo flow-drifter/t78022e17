@@ -974,7 +974,8 @@ enum Got {
 struct Lookups {
     results: Vec<LookupRes>,
     /// The include bundles that couldn't tell whether the name is in the scope of a lookup with
-    /// `fail_mode: closed`. That lookup wasn't made, so the name is unchecked, whatever its type.
+    /// `fail_mode: closed`. That lookup wasn't made, so the name is unchecked. Only for the query types that
+    /// the provider is asked about.
     unchecked: Vec<Arc<str>>,
 }
 
@@ -2064,6 +2065,11 @@ impl<'a> Ctx<'a> {
         let qtype_text = picket_wire::types::TypeText(q.qtype).to_string();
         let mut unread = filter::Unread::default();
         let mut unchecked: Vec<Arc<str>> = vec![];
+        // Never about another type, also when the verdict set can't be read: a name in it is answered then.
+        let asks = |s: &picket_api::edge_config::LookupSettings| {
+            let own = |t: &String| t.eq_ignore_ascii_case(&qtype_text);
+            call && q.qtype != rtype::ANY && s.scope.qtypes.iter().any(own)
+        };
         // Every scope is judged first: a cold read for one must not use up another lookup's time.
         let mut asked = vec![];
         for att in &self.profile.sync {
@@ -2090,7 +2096,9 @@ impl<'a> Ctx<'a> {
                         .await;
                     asked.push((att, client, name.unwrap_or_else(|| name_text.clone())));
                 }
-                Scope::Unknown(by) if settings.fail_mode == FailMode::Closed => unchecked.extend(by),
+                Scope::Unknown(by) if settings.fail_mode == FailMode::Closed && asks(settings) => {
+                    unchecked.extend(by);
+                }
                 Scope::Out | Scope::Excluded(_) | Scope::Unknown(_) => {}
             }
         }
@@ -2098,14 +2106,7 @@ impl<'a> Ctx<'a> {
         let mut futs = vec![];
         for (att, client, name) in asked {
             let settings = client.settings();
-            let types = &settings.scope.qtypes;
-            let in_scope = types.iter().any(|t| t.eq_ignore_ascii_case(&qtype_text));
-            // Never about another type, also when the verdict set can't be read: a name in it is answered then.
-            let calls = if call && in_scope && q.qtype != rtype::ANY {
-                Call::OnMiss
-            } else {
-                Call::Never
-            };
+            let calls = if asks(settings) { Call::OnMiss } else { Call::Never };
             // The provider can't be asked about such a name (the root, an odd label), nor does its
             // verdict set hold one. So only for its own types is there a failure to judge.
             if calls == Call::Never && picket_lookup::check_name(&name).is_none() {

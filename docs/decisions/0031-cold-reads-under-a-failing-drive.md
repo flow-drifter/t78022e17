@@ -58,8 +58,9 @@ also where `destination` isn't `enforce`.
   provider, which could else see one that the scope keeps back. That is every name while the bundle can't
   be loaded or core hasn't built it yet, and those that need a page that can't be read. For `exclude_bundles` the lookup counts as out
   of scope. For `include_bundles`, unless another bundle of the list holds the name, a lookup with
-  `fail_mode: closed` makes the name unchecked, whatever its type; with `fail_mode: open` the name is
-  answered without the lookup (#2475, #2478). The bundle is reported as `cold_unchecked` in every case.
+  `fail_mode: closed` makes the name unchecked for the query types in its scope; for other types, and with
+  `fail_mode: open`, the name is answered without the lookup (#2475, #2478). It was unchecked whatever its
+  type before #2891, but a type that is never looked up isn't refused for want of a lookup. The bundle is reported as `cold_unchecked` in every case.
   Core refuses scopes with cold-capable bundles, so a cold part is met only while the edge still runs a
   version from before the bundle was made hot.
 - *A scope with a bundle that core hasn't built yet* (#2496) isn't sent to an edge that runs a

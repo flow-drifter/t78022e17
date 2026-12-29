@@ -398,21 +398,23 @@ pub async fn explain(edge: Arc<Edge>, args: Value) -> Result<Value, AdminError> 
             Scope::Unknown(by) => by,
             _ => &[],
         };
-        if !allowed && s.fail_mode == FailMode::Closed {
+        let qt = picket_wire::types::TypeText(qtype).to_string();
+        let calls_for_type = qtype != picket_wire::types::rtype::ANY
+            && s.scope.qtypes.iter().any(|t| t.eq_ignore_ascii_case(&qt));
+        if !allowed && s.fail_mode == FailMode::Closed && calls_for_type {
             for b in cant_tell {
                 if !unchecked.iter().any(|u| *u == **b) {
                     unchecked.push(b.to_string());
                 }
             }
         }
-        let qt = picket_wire::types::TypeText(qtype).to_string();
         looks.push(json!({
             "provider": &*att.provider,
             "in_scope": !allowed && scope == Scope::In,
             "excluded_by": excluded,
             // Include bundles that can't tell: the provider isn't asked.
             "unchecked": cant_tell.iter().map(|b| &**b).collect::<Vec<_>>(),
-            "calls_for_type": s.scope.qtypes.iter().any(|t| t.eq_ignore_ascii_case(&qt)),
+            "calls_for_type": calls_for_type,
             "fail_mode": s.fail_mode,
         }));
     }
