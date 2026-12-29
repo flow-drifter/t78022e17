@@ -108,7 +108,11 @@ RUSTUP_TOOLCHAIN=$(sed -n 's/^channel = "\(.*\)"/\1/p' "$root/rust-toolchain.tom
 linker=CARGO_TARGET_$(echo "$triplet" | tr 'a-z-' 'A-Z_')_LINKER
 export RUSTFLAGS="--remap-path-prefix=$work/=" # no path of this machine in the program
 # For its tools, which are built but not used.
+# One at a time: two rustups at once leave a component half installed.
+exec 9>"$cache/rustup.lock"
+flock 9
 rustup target add --toolchain "$RUSTUP_TOOLCHAIN" "$triplet"
+exec 9>&-
 export RUSTUP_TOOLCHAIN "$linker=rust-lld"
 # configure can't run a test program, and would replace malloc() and realloc(). Rust's library
 # needs an unwinder, libnetfilter_log needs libmnl.
