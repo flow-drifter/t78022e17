@@ -95,6 +95,7 @@ jobs:
       browser_extension: ${{ steps.select.outputs.browser_extension }}
       container: ${{ steps.select.outputs.container }}
       schemathesis: ${{ steps.select.outputs.schemathesis }}
+      recording: ${{ steps.select.outputs.recording }}
       deps: ${{ steps.select.outputs.deps }}
       playwright_image: ${{ steps.versions.outputs.playwright_image }}
     steps:
@@ -282,6 +283,10 @@ jobs:
               - scripts/check-container.sh
               - scripts/check-image.sh
               - '!**/*.{md,rst,adoc}'
+            recording:
+              - 'tools/schemathesis/**'
+              - scripts/record-release-data.sh
+              - '!**/*.{md,rst,adoc}'
             deps:
               - '**/Cargo.toml'
               - '**/Cargo.lock'
@@ -332,6 +337,7 @@ jobs:
           BROWSER_EXTENSION: ${{ steps.filter.outputs.browser_extension }}
           CONTAINER: ${{ steps.filter.outputs.container }}
           DEPS: ${{ steps.filter.outputs.deps }}
+          RECORDING: ${{ steps.filter.outputs.recording }}
         run: |
           # Pushes to main and weekly runs select every group.
           case "$EVENT" in
@@ -382,6 +388,10 @@ jobs:
           # Weekly or by hand only: it takes over 10 minutes.
           if [ "$EVENT" = schedule ] || [ "$mode" = schemathesis ]; then value=true; else value=false; fi
           echo "schemathesis=$value" | tee -a "$GITHUB_OUTPUT"
+          # Only for a change to it: a release makes the whole recording itself.
+          case " $WORKFLOW_GROUPS " in *" recording "*) RECORDING=true ;; esac
+          if [ "$mode" = paths ] && [ "$RECORDING" = true ]; then value=true; else value=false; fi
+          echo "recording=$value" | tee -a "$GITHUB_OUTPUT"
 
       - name: Rust jobs by the crates a change reaches
         id: rust
@@ -1789,6 +1799,7 @@ jobs:
       - ui-live-core
       - browser-extension
       - container
+      - recording
       - dependency-review
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-slim  # jq over the jobs' results
@@ -1907,6 +1918,44 @@ jobs:
           path: target/nextest/ci/junit.xml
           if-no-files-found: ignore
           retention-days: 14
+
+  # What release.yml records of a release, without the wait for Core's ANALYZE. A setting that Core refuses would
+  # otherwise show only in the release.
+  recording:
+    name: Record a release's data (quick)
+    needs: changes
+    if: needs.changes.outputs.recording == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions: *cancel-run-permissions
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain
+        run: |
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          command -v rustup >/dev/null || { echo "GitHub-hosted Ubuntu must provide rustup" >&2; exit 1; }
+          rustup show active-toolchain || rustup toolchain install --no-self-update
+
+      - name: Restore Rust test dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: rust
+          save-if: false
+
+      - name: Install uv (pinned prebuilt)
+        run: scripts/install-ci-tool.sh uv
+
+      # Its sandbox is a user namespace, which Ubuntu refuses to unprivileged users by default.
+      - name: Record
+        run: |
+          sudo sysctl -q -w kernel.apparmor_restrict_unprivileged_userns=0
+          scripts/record-release-data.sh "$RUNNER_TEMP/data" --quick
+
+      - *cancel-run
 
   # Generated requests against a real Core (tools/schemathesis). Weekly or by hand, and not in the
   # `ci` gate, so pull requests and pushes to main never wait for it.
