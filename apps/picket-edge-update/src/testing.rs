@@ -20,6 +20,12 @@ use crate::system::{CmdOutput, RunError, System};
 use crate::units::{self, UPDATE_SERVICE};
 use crate::update::{self, Env, RunEnd};
 
+/// The oldest UniFi OS this release supports on the fake gateway.
+pub fn min_unifi_os() -> String {
+    let mut mins = crate::hostinfo::firmware_minimums().into_iter();
+    mins.find(|m| m.target == "UCGF").unwrap().min
+}
+
 /// The payload of a simulated crash (a power cut at a checkpoint).
 #[derive(Debug)]
 pub struct Crash(pub String);
@@ -864,7 +870,7 @@ impl World {
         write_mode(tmp.path().join("etc/group"), "root:x:0:\n", 0o644);
         write_mode(
             tmp.path().join("usr/lib/version"),
-            "UCGF.ipq9574.v6.1.13.1a2b3c4.250430.1720\n",
+            format!("UCGF.ipq9574.v{}.1a2b3c4.250430.1720\n", min_unifi_os()),
             0o644,
         );
         let sys = FakeSystem::new(tmp.path(), &layout);

@@ -541,27 +541,21 @@ garbage line
         );
         assert_eq!(parse_usr_lib_version("UCGF.ipq9574"), None);
         assert_eq!(parse_usr_lib_version(""), None);
-        let mins = firmware_minimums();
-        assert_eq!(
-            mins,
-            vec![
-                FirmwareMin {
-                    target: "UCGF".into(),
-                    min: "6.1.13".into()
-                },
-                // Core compares it with what the controller says.
-                FirmwareMin {
-                    target: "UniFi Network".into(),
-                    min: "11.1.65".into()
-                }
-            ]
-        );
-        assert_eq!(firmware_warning(Some("UCGF.ipq9574.v6.1.13.x"), &mins), None);
-        assert_eq!(firmware_warning(Some("UCGF.ipq9574.v6.2.0.x"), &mins), None);
+        let packaged: Vec<_> = firmware_minimums().into_iter().map(|m| m.target).collect();
+        // Core compares UniFi Network with what the controller says.
+        assert_eq!(packaged, ["UCGF", "UniFi Network"]);
+
+        // An example: the real floor is in packaging/firmware.json.
+        let mins = [FirmwareMin {
+            target: "UCGF".into(),
+            min: "100.2.10".into(),
+        }];
+        assert_eq!(firmware_warning(Some("UCGF.ipq9574.v100.2.10.x"), &mins), None);
+        assert_eq!(firmware_warning(Some("UCGF.ipq9574.v100.3.0.x"), &mins), None);
         assert!(
-            firmware_warning(Some("UCGF.ipq9574.v6.1.12.x"), &mins)
+            firmware_warning(Some("UCGF.ipq9574.v100.2.9.x"), &mins)
                 .unwrap()
-                .contains("below the minimum")
+                .contains("below the minimum 100.2.10")
         );
         assert!(
             firmware_warning(Some("UDMPRO.al324.v4.0.0.x"), &mins)
