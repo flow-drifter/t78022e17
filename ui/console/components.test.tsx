@@ -15,7 +15,7 @@ import { BrowserIntegration } from "./browser";
 import { ChartBars, interval as formatInterval, type ChartPoint } from "./charts";
 import { hasDraft, useDiscardPrompt } from "./drafts";
 import { overlayBlocksShortcut } from "./shell";
-import type { DetailProps } from "./inventory";
+import { NetworkDetails, type DetailProps } from "./inventory";
 import { coreHosts, preset, session, type Data, type Go, type Session, type TimeSpan } from "./model";
 import { EdgePerformance } from "./performance";
 import { TimePicker } from "./period";
@@ -291,6 +291,17 @@ describe("BrowserIntegration, Backup, LanCA, and SystemStatus components", () =>
 });
 
 describe("names in the demo", () => {
+  it("titles a network without a VLAN with its name", () => {
+    const demo = session("full");
+    const data = demo.read();
+    const n = data.networks.find((x) => x.name === "Remote workers VPN")!;
+    const setTab = Object.assign(() => {}, { link: () => noopGo.link("networks") });
+    render(<NetworkDetails n={n} ctx={{ demo, data, go: noopGo, tab: "Overview", setTab } as unknown as DetailProps} />);
+    expect(screen.getByText("Remote workers VPN")).toBeInTheDocument();
+    expect(screen.getByText("VLAN", { selector: "dt" }).nextElementSibling).toHaveTextContent(/^—$/);
+    expect(screen.queryByText(/null/)).not.toBeInTheDocument();
+  });
+
   it("gives a profile's full name as its title", () => {
     const data = session().read();
     const profile = data.profiles[0]!;

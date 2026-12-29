@@ -215,6 +215,18 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
           {
             edge: "e1",
             generation: "g1",
+            id: "lan-1",
+            name: "Untagged LAN",
+            purpose: "corporate",
+            enabled: true,
+            vlan: null,
+            subnets: ["192.168.1.1/24"],
+            ipv6_pd: false,
+            bindings: [],
+          },
+          {
+            edge: "e1",
+            generation: "g1",
             id: "disabled-1",
             name: "Guest Disabled",
             purpose: "guest",
@@ -294,6 +306,13 @@ describe("live Networks restrictions, cleanup, verification, global grace refere
         ],
       }),
     );
+
+    // Only the untagged LAN is on the default VLAN.
+    for (const [id, vlan] of [["wan-1", "—"], ["vpn-1", "—"], ["disabled-1", "30"], ["lan-1", "Default"]]) {
+      const overview = renderLive(`/networks/e1%3A${id}`);
+      expect((await screen.findByText("VLAN", { selector: "dt" })).nextElementSibling).toHaveTextContent(new RegExp(`^${vlan}$`));
+      overview.unmount();
+    }
 
     // 1. WAN network cannot be assigned.
     const v1 = renderLive("/networks/e1%3Awan-1/settings");

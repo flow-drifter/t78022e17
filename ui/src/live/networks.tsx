@@ -86,6 +86,7 @@ import {
   formatFirewallSummary,
   isDefaultNetworkPolicy,
   isRoutedNetworkPurpose,
+  networkVlanLabel,
   natStateLabel,
   networkProtectionSummary,
   networkRowNeedsAttention,
@@ -1874,7 +1875,7 @@ function buildNetworkInspectorFacts(params: {
     { label: "Network ID", value: <CopyValue label="Copy network ID" value={networkId} /> },
     ...(network?.purpose ? [{ label: "Purpose", value: escapeControl(network.purpose) }] : []),
     ...(!network && networksPending ? loadingFacts(["Purpose", "VLAN", "Subnets"]) : []),
-    ...(network ? [{ label: "VLAN", value: network.vlan != null ? String(network.vlan) : "Default" }] : []),
+    ...(network ? [{ label: "VLAN", value: networkVlanLabel(network) }] : []),
     ...(network ? [{ label: "Subnets", value: netSubnets.length > 0 ? netSubnets.join(", ") : "—" }] : []),
     // What is assigned is on Settings and in Related. Here is only what keeps it from being in force.
     ...(statusBadge ? [{ label: "Profile assignment", value: <State tone={statusBadge.tone}>{statusBadge.label}</State> }] : []),
