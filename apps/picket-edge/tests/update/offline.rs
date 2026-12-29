@@ -1428,3 +1428,86 @@ async fn a_closed_edge_takes_a_release() {
     refused.shutdown().await;
     assert!(up.seen().iter().all(|q| !q.msg.qname.starts_with("blocked.")));
 }
+
+/// Records what this release leaves on a gateway, for the upgrade tests of later ones
+/// (`fixtures/releases/README.md`): its files after a handoff, and in `complete` the policy they stand for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run by scripts/record-release-data.sh, which gives PICKET_RELEASE_DATA"]
+async fn record_release_data() {
+    let out = std::env::var("PICKET_RELEASE_DATA").unwrap();
+    let up =
+        FakeUpstream::plain(|m, _| Act::Answer(Ans::records(vec![a(&m.qname, "93.184.216.34", 0)]))).await;
+    let d = dirs();
+    offline_handoff(&d, &up).await;
+    let made = tokio::process::Command::new("tar")
+        .args(["--sort=name", "--owner=0", "--group=0", "--numeric-owner", "-C"])
+        .arg(d.config.parent().unwrap())
+        .arg("-czf")
+        .arg(Path::new(&out).join("edge.tar.gz"))
+        .args(["edge.json", "edge"])
+        .status()
+        .await
+        .unwrap();
+    assert!(made.success());
+}
+
+/// The first start of this release on the files of each release it can be updated from, with core out of
+/// reach: it has to filter as before, or the updater goes back to the old one. That takes readers for the
+/// old forms of bundles, configuration and state. With a list gone it must not report ready.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_update_from_every_supported_release_filters_offline() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let policy: Value =
+        serde_json::from_slice(&fs::read(root.join("packaging/upgrade.json")).unwrap()).unwrap();
+    let releases: Vec<String> = serde_json::from_value(policy["releases"].clone()).unwrap();
+    let floor = releases
+        .iter()
+        .position(|v| *v == policy["upgrade_floor"])
+        .unwrap();
+    let earlier = releases.iter().rev().skip(1).rev().skip(floor);
+    for release in earlier {
+        for whole in [true, false] {
+            let d = dirs();
+            let dev = d.config.parent().unwrap();
+            fs::create_dir_all(dev).unwrap();
+            let unpacked = tokio::process::Command::new("tar")
+                .args(["--no-same-owner", "-C"])
+                .arg(dev)
+                .arg("-xzf")
+                .arg(root.join("fixtures/releases").join(release).join("edge.tar.gz"))
+                .status()
+                .await
+                .unwrap();
+            assert!(unpacked.success(), "{release}");
+            let policy: [u8; 40] = fs::read(d.data.join("complete")).unwrap().try_into().unwrap();
+            assert_ne!(policy[..32], [0; 32], "{release}: the recording has a policy");
+            if !whole {
+                fs::remove_dir_all(d.data.join("bundles/b")).unwrap();
+            }
+            trial(&d, policy);
+            let candidate = restart(&d, None).await;
+            if whole {
+                assert!(
+                    wait_until(T, || d.data.join(READY_FILE).exists()).await,
+                    "{release}: this release doesn't take over its policy"
+                );
+                let addr = candidate.edge.dns.listeners.local_addrs("lan")[0];
+                let blocked = udp_q(addr, &Q::new("blocked.example", 1)).await;
+                assert_eq!(blocked.rcode, 3, "{release}");
+                assert!(blocked.ede_codes().contains(&15), "{release}");
+                // The other list allows it, so it is asked upstream. The recorded one isn't there to answer.
+                let allowed = udp_q(addr, &Q::new("allowed.example", 1)).await;
+                assert_eq!(allowed.rcode, 2, "{release}");
+                assert!(!allowed.ede_codes().contains(&15), "{release}");
+            } else {
+                // Whatever it does about the missing list, it has had the time a whole start takes many times.
+                assert!(
+                    !wait_until(Duration::from_secs(3), || d.data.join(READY_FILE).exists()).await,
+                    "{release}: ready without a list"
+                );
+                assert_admin_waiting(&d).await;
+            }
+            candidate.shutdown().await;
+        }
+    }
+}

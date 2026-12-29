@@ -84,6 +84,22 @@ def add_objects(api: Api, ca: str, dns_port: int, https_port: int) -> dict[str, 
         add("bundles", f"bundle{i}", purpose="block",
             feeds=[{"feed": "feed0"}, {"feed": f"feed{i + 1}"}, {"feed": "feedplain"}])
     add("bundles", "bundleallow", purpose="allow", feeds=[{"feed": "feed5"}])
+    # Every stored choice once that isn't a default: the upgrade tests can only miss a renamed one that no data has.
+    add("upstreams", "uptcp", protocol="tcp", ip="192.0.2.54", port=53, operator="y")
+    add("upstreams", "updot", protocol="dot", ip="192.0.2.55", port=853, tls_host="dot.example", operator="z")
+    for strategy, member in (("fastest", "uptcp"), ("failover", "updot")):
+        add("upstream-groups", strategy, upstreams=[member], strategy=strategy)
+    add("forward-zones", "zonedefault", zone="fallback.example", group="group0", fallback="default")
+    add("proxies", "proxyhttp", protocol="http", address="127.0.0.1:3128")
+    add("feeds", "feedhosts", format="hosts", category="mixed")
+    api.call("PUT", "/feeds/feedhosts/file", "0.0.0.0 hosts.example\n")
+    for purpose in ("reference", "lookup_scope"):
+        add("bundles", purpose, purpose=purpose, feeds=[{"feed": "feedplain"}])
+    add("lookup-providers", "lookupclosed", module="http_json", trust_store="ca0", category="privacy", fail_mode="closed",
+        config={"url": f"https://127.0.0.1:{https_port}/risk/{{domain}}",
+                "verdict": {"path": "$.risk", "block_if": ">= 7"}})
+    add("profiles", "choices", upstream_group="failover", block=["bundle0"], colour="pink", private_reverse="upstream",
+        response_checks="all", query_log="blocked_and_problems")
     for i in range(4):
         add("profiles", f"profile{i}", upstream_group="group0", block=["bundle0"], allow=["bundleallow"],
             forward_zones=["zone0"], lookup_providers=[], temporary_allows={"self_service": True})

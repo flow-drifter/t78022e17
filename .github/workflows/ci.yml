@@ -481,6 +481,10 @@ jobs:
       - name: Downloads in the workflows have a time limit
         run: python3 -m unittest scripts/test_ci_downloads.py
 
+      - name: The version isn't released yet
+        if: github.event_name == 'pull_request'
+        run: scripts/check-release-version.sh
+
       - name: Pinned tools and the release's version
         run: python3 -m unittest scripts/test_install_ci_tool.py scripts/test_set_release_version.py
 
