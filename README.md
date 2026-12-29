@@ -314,8 +314,8 @@ No `unsafe` code: `unsafe_code = "forbid"` applies workspace-wide.
 
 ### Release public keys
 
-Release minisign public keys are environment-specific and are not committed to this repository.
-Supply them at build time when building release binaries:
+`packaging/release.pub` is the public key of the builds that `release.yml` signs. A build trusts it only if it is
+told to: programs have no key by default. Supply the keys at build time (`scripts/build-release.sh`):
 
 - `PICKET_RELEASE_PUB`: one or more minisign public keys (base64 key lines, comma/whitespace
   separated, or `.pub` file text); in CI, set from the `RELEASE_PUB` Actions variable.

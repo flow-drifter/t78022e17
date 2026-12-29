@@ -3,6 +3,10 @@ self-hosted-runner:
   labels:
     - ubuntu-26.04
 paths:
+  .github/workflows/release.yml:
+    ignore:
+      # GitHub's syntax since July 2026 for a workflow of the same commit, which zizmor asks for.
+      - 'reusable workflow call "\$/'
   .github/workflows/coverage.yml:
     ignore:
       # A permission actionlint 1.7.12 doesn't know yet.

@@ -1,7 +1,7 @@
 // Compile-time release public keys shared by the build scripts of picket-core, picket-edge and
 // picket-edge-update: each `include!`s this file and calls `emit_release_keys(...)`.
 //
-// Keys are supplied via environment variables instead of being committed to the repository:
+// Keys are supplied via environment variables, `packaging/release.pub` too:
 //   - `PICKET_RELEASE_PUB`: one or more minisign public keys (bare base64 lines, comma/whitespace
 //     separated, or full `.pub` text including `untrusted comment:` lines). Suitable for CI
 //     Actions variables such as `${{ vars.RELEASE_PUB }}`.

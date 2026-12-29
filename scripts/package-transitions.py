@@ -30,6 +30,10 @@ systemd and the packages; this file talks to core and to the edge's DNS listener
                              what the edge's page shows of releases (`-` for "not reported")
   update EDGE                asks for the offered release (POST edges/{id}/update); prints its id
   update-refused EDGE        the same must be refused as a downgrade (409 would_downgrade)
+  block NAME                 adds NAME to the manual block feed, and waits until its bundle blocks it
+  remember FILE              writes down what E3 compares after an upgrade: who core is, the edges and the
+                             policy above
+  unchanged FILE             core still says the same
 
 API calls read core's address from PICKET_E2_BASE (https://127.0.0.1:8443) and the session
 cookie from the curl cookie file PICKET_E2_COOKIES (check-packages.sh signs in). They verify core's
@@ -64,6 +68,9 @@ ALLOWED_ADDRESS = "192.0.2.80"
 LAN_LINK = "picket-lan"
 LAN_NETNS = f"/run/netns/{LAN_LINK}"
 HTTP_TIMEOUT = 20
+# Of core's API.
+EDGES = "/edges"
+PROFILE = "/profiles/default"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 
 RCODES = {0: "NOERROR", 1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 4: "NOTIMP", 5: "REFUSED"}
@@ -410,7 +417,7 @@ def enroll(name: str) -> None:
     items = until(180, "exactly one pending edge key", pending)
     key_path = items[0]["key_path"]  # type: ignore[index]
     api("POST", f"/edges/pending/{key_path}/approve", {"name": name})
-    edges = [e for e in get("/edges").get("items", []) if e.get("name") == name]
+    edges = [e for e in get(EDGES).get("items", []) if e.get("name") == name]
     if len(edges) != 1:
         fail(f"no edge named {name} after the approval")
     print(edges[0]["id"])
@@ -443,9 +450,9 @@ def policy(edge: str, upstream_port: int, controller: str) -> None:
          "port": upstream_port, "operator": "lan"},
     )
     api("POST", "/upstream-groups", {"id": "e2-local", "name": "E2 local resolver", "upstreams": ["e2-local"]})
-    profile = get("/profiles/default")
+    profile = get(PROFILE)
     profile["upstream_group"] = "e2-local"
-    api("PUT", "/profiles/default", profile)
+    api("PUT", PROFILE, profile)
     # Both names match the block bundle. Only the allow bundle can rescue ALLOWED_NAME.
     api("POST", "/feeds/manual-allow/file/lines", {"lines": [f"||{ALLOWED_NAME}^"]})
     api("POST", "/feeds/manual-block/file/lines", {"lines": [f"||{BLOCKED_NAME}^", f"||{ALLOWED_NAME}^"]})
@@ -489,7 +496,7 @@ def wait_recent(edge: str, count: int) -> None:
 
 
 def edge_id(name: str) -> None:
-    edges = [e for e in get("/edges").get("items", []) if e.get("name") == name]
+    edges = [e for e in get(EDGES).get("items", []) if e.get("name") == name]
     if len(edges) != 1:
         fail(f"no edge named {name}")
     print(edges[0]["id"])
@@ -574,6 +581,45 @@ def update_refused(edge: str) -> None:
         fail(f"expected 409 would_downgrade, got {status_code} {out}")
 
 
+def block(name: str) -> None:
+    api("POST", "/feeds/manual-block/file/lines", {"lines": [f"||{name}^"]})
+
+    def probe():
+        _, out = api("GET", f"/bundles/block-common/explain?name={name}", ok=(200, 410))
+        return isinstance(out, dict) and out.get("outcome") == "block"
+
+    until(180, f"the bundle blocks {name}", probe)
+
+
+def facts() -> dict:
+    """Only what no later release may change, so that a new field or default is no difference."""
+    who = get("/identity")
+    pick = lambda of, *names: {n: of[n] for n in names}
+    return {
+        "identity": pick(who, "instance_id", "fingerprint", "lanca_fingerprint"),
+        "edges": [pick(e, "id", "name", "key", "auto_update") for e in get(EDGES)["items"]],
+        "upstream": pick(get("/upstreams/e2-local"), "name", "protocol", "ip", "port", "operator"),
+        "group": get("/upstream-groups/e2-local")["upstreams"],
+        "profile": get(PROFILE)["upstream_group"],
+        "feeds": {f: get(f"/feeds/{f}/file")["content"] for f in ("manual-allow", "manual-block")},
+        "bindings": [pick(b, "edge", "object", "profile") for b in get("/unifi/bindings")],
+    }
+
+
+def unchanged(file: str) -> None:
+    with open(file, encoding="utf-8") as f:
+        was = json.load(f)
+    now = facts()
+    bad = {k: (was[k], now[k]) for k in was if was[k] != now[k]}
+    if bad:
+        fail(f"core changed (before, now): {json.dumps(bad)}")
+
+
+def remember(file: str) -> None:
+    with open(file, "w", encoding="utf-8") as f:
+        json.dump(facts(), f)
+
+
 def main(argv: list[str]) -> None:
     if not argv:
         print(__doc__, file=sys.stderr)
@@ -596,6 +642,9 @@ def main(argv: list[str]) -> None:
         "versions": lambda: versions(*args[:5]),
         "update": lambda: update(args[0]),
         "update-refused": lambda: update_refused(args[0]),
+        "block": lambda: block(args[0]),
+        "remember": lambda: remember(args[0]),
+        "unchanged": lambda: unchanged(args[0]),
     }
     if cmd not in commands:
         print(__doc__, file=sys.stderr)

@@ -10,7 +10,8 @@ name: packages
 # patch version. That job signs both with a key it makes and deletes; the core packages of both
 # architectures are built after them, trust both keys and hold both edges. On a separate runner an enrolled
 # edge filters DNS while core is updated with the edge offline, through the operator's edge update, and
-# while core is rolled back (E2). Every later job checks the artifacts against A's manifest. The provider
+# while core is rolled back (E2). On one runner for each supported earlier release, that release's own packages
+# are updated to these (E3, #681). Every later job checks the artifacts against A's manifest. The provider
 # runner's image is built and tested behind proxies on its own runner (#324). A failure of a scheduled run
 # opens an issue (or comments on the open one), as fuzz.yml does.
 on:
@@ -38,6 +39,9 @@ on:
       - scripts/install-ci-tool.sh
       - scripts/check-packages.sh
       - scripts/release-lib.sh
+      - scripts/build-release.sh
+      - scripts/previous-release.sh
+      - scripts/releases.py
       - scripts/bundle-edge-releases.sh
       - scripts/build-suricata.sh
       - scripts/package-edge-stream.py
@@ -58,6 +62,13 @@ on:
     # Once a week as a release is built, with profiles and real time limits.
     - cron: '37 3 * * 3'
   workflow_dispatch:
+  # By release.yml, for the commit it releases.
+  workflow_call:
+    inputs:
+      quick:
+        description: As the nightly run does it, without profiles and long waits
+        type: boolean
+        default: false
 permissions:
   contents: read
 # bash with pipefail, as in ci.yml and fuzz.yml.
@@ -78,12 +89,13 @@ env:
   # A silent request, tried three times (scripts/npm-ci.sh stops a slow one). The default is 5 minutes.
   npm_config_fetch_timeout: '60000'
   PICKET_PACKAGES_OUT: ${{ github.workspace }}/target/packages
+  # A called workflow has its caller's event, so release.yml says that it wants neither.
   # Runs by hand and the weekly run optimise picket-edge and picket-core with profiles (#476, #2712),
   # which takes each build job about half an hour more; the nightly run and PRs do without.
-  PICKET_PACKAGES_PGO: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '37 3 * * 3') && '1' || '0' }}
+  PICKET_PACKAGES_PGO: ${{ ((github.event_name == 'workflow_dispatch' && !inputs.quick) || github.event.schedule == '37 3 * * 3') && '1' || '0' }}
   # The same runs wait out the updater's real two minutes for a release that never gets ready; the others
   # use 20 seconds.
-  PICKET_PACKAGES_FAST_E1: ${{ (github.event_name == 'workflow_dispatch' || github.event.schedule == '37 3 * * 3') && '0' || '1' }}
+  PICKET_PACKAGES_FAST_E1: ${{ ((github.event_name == 'workflow_dispatch' && !inputs.quick) || github.event.schedule == '37 3 * * 3') && '0' || '1' }}
 jobs:
   edge-release:
     name: A. Edge release (${{ matrix.arch }})
@@ -166,6 +178,8 @@ jobs:
   assemble:
     name: Assemble and check contents
     needs: edge-release
+    outputs:
+      earlier: ${{ steps.earlier.outputs.releases }}
     # Not on drafts or PRs from forks.
     if: >-
       github.event_name != 'pull_request' ||
@@ -181,6 +195,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+
+      - name: Earlier releases that this one has to update
+        id: earlier
+        run: echo "releases=$(scripts/releases.py earlier)" >> "$GITHUB_OUTPUT"
 
       - name: Package script unit tests
         # -B: no __pycache__, which would leave the tree dirty for A.
@@ -543,6 +561,78 @@ jobs:
           retention-days: 30
           if-no-files-found: ignore
 
+  upgrade:
+    name: E3. Update from ${{ matrix.release }}
+    needs: assemble
+    if: needs.assemble.outputs.earlier != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        release: ${{ fromJSON(needs.assemble.outputs.earlier) }}
+    runs-on: ubuntu-24.04
+    # The first run after a release was lost from the cache builds it, about 35 minutes.
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: The earlier release's commit
+        id: tag
+        env:
+          RELEASE: ${{ matrix.release }}
+        run: |
+          commit=$(git ls-remote --exit-code origin "refs/tags/v$RELEASE^{}" | cut -f 1)
+          [ -n "$commit" ] || { echo "::error::there is no annotated tag v$RELEASE"; exit 1; }
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      # release.yml puts its signed build there. Nobody can download a cache. Not in target/, whose cache would
+      # bring back an older one.
+      - name: The earlier release, from the cache
+        id: previous
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/previous-release
+          key: release-build-v1-x86_64-${{ matrix.release }}-${{ steps.tag.outputs.commit }}
+
+      - name: Or built from its tag
+        if: steps.previous.outputs.cache-hit != 'true'
+        env:
+          RELEASE: ${{ matrix.release }}
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          scripts/apt-install.sh flex bison
+          scripts/previous-release.sh "$RELEASE" ~/previous-release
+
+      - name: Keep it for the next run
+        if: steps.previous.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ~/previous-release
+          key: release-build-v1-x86_64-${{ matrix.release }}-${{ steps.tag.outputs.commit }}
+
+      - name: Download the assembled artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: scripts/download-packages.sh
+
+      - name: E3. Failed update, core's and the edge's update, backups, and back again
+        run: PICKET_PACKAGES_PREVIOUS="$HOME/previous-release" scripts/check-packages.sh upgrade-from
+
+      - name: Keep the evidence
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: packages-evidence-upgrade-${{ matrix.release }}
+          path: target/packages/evidence
+          retention-days: 30
+          if-no-files-found: ignore
+
   # #324: the provider runner's image, built from this commit with the built-in modules, and kept
   # as an artifact (`docker save`; nothing is pushed). Its proxy test runs the image on a network
   # whose only way out is a proxy container: `check` through an HTTP CONNECT and a SOCKS5 proxy,
@@ -587,7 +677,7 @@ jobs:
 
   report:
     name: Report a scheduled failure
-    needs: [edge-release, assemble, core, edge, edge-arm64, transitions, provider-run]
+    needs: [edge-release, assemble, core, edge, edge-arm64, transitions, upgrade, provider-run]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-26.04
     timeout-minutes: 5

@@ -23,6 +23,10 @@
 #                                             edge is offline; the operator's edge update (root)
 #   scripts/check-packages.sh core-rollback   E2: core rolled back while the edge runs the newer
 #                                             release (root, after core-offline)
+#   scripts/check-packages.sh upgrade-from    E3: an earlier release from $PICKET_PACKAGES_PREVIOUS, with an
+#                                             enrolled edge, updated to this build: a failed update, core's and
+#                                             the edge's update, backups of both, and back again (root, on a
+#                                             host without core or edge)
 #   scripts/check-packages.sh pending         the stages left to later work, listed as not run
 #
 # Environment:
@@ -46,6 +50,8 @@
 #   PICKET_PACKAGES_FAST_E1      1: use the short readiness wait in package-CI binaries for E1
 #   PICKET_PACKAGES_EDGE_DNS     1: in edge-install, also enroll to a local core and check readiness
 #                                plus known allowed and blocked DNS answers
+#   PICKET_PACKAGES_PREVIOUS     upgrade-from: a folder with picket-core-<version>.deb and
+#                                picket-edge-<version>-<arch>.tar.gz of the earlier release
 #   PICKET_PACKAGES_REQUIRE_SIGNATURE  1: in edge-install, require a signed edge tarball and its key
 #   PICKET_PACKAGES_DISPOSABLE   1: allow the root stages outside GitHub Actions. They install
 #                                packages, create system accounts and units, and leave them behind:
@@ -1983,6 +1989,147 @@ core_rollback() {
 	check "the local resolver was never asked the blocked name" never_forwarded_blocked
 }
 
+# --- E3: an earlier release, updated to this one --------------------------------------------------
+
+# As core's own user, like the commands an administrator runs.
+picket_core() { as_root runuser -u picket-core -- /usr/bin/picket-core "$@" --data-dir /var/lib/picket-core; }
+
+save_backup() { # file
+	backup=$1
+	core_curl -fsS --max-time 120 -b "$work/cookies" -o "$backup" "$CORE_BASE/api/ui/v1/instance/backup" &&
+		[ -s "$backup" ] && as_root install -o picket-core -m 0600 "$backup" "/var/tmp/$(basename "$backup")"
+}
+
+restore_backup() { # file
+	backup=$1
+	as_root systemctl stop picket-core.service
+	picket_core recover --archive "/var/tmp/$(basename "$backup")" && as_root systemctl start picket-core.service &&
+		wait_core 120 && sign_in "$CORE_BASE" /var/lib/picket-core/initial-password
+}
+
+# Core gave the start up, went back to the old data and stays down (exit 78).
+refused_and_rolled_back() { # release that ran before
+	before=$1
+	wait_unit picket-core.service ActiveState failed &&
+		[ "$(systemctl show -P ExecMainStatus picket-core.service)" = 78 ] &&
+		as_root grep -q "\"confirmed_release\": \"$before\"" /var/lib/picket-core/.picket-core-instance
+}
+
+upgrade_from() {
+	require_disposable
+	check_manifest
+	previous=${PICKET_PACKAGES_PREVIOUS:?the folder with the earlier release}
+	v=$(build_version)
+	set -- "$previous"/picket-core-*.deb
+	old_deb=$1
+	[ $# -eq 1 ] && [ -f "$old_deb" ] || die "expected one picket-core .deb in $previous"
+	old=$(dpkg-deb -f "$old_deb" Version)
+	old=${old%%-*}
+	old_edge="$previous/picket-edge-$old-$arch.tar.gz"
+	[ -f "$old_edge" ] || die "no $old_edge"
+	[ "$old" != "$v" ] || die "the earlier release is $v too"
+	summary_note="From $old to $v."
+	work=$(mktemp -d)
+	evidence_units="picket-core.service $EDGE_UNITS picket-e2-upstream.service picket-e2-controller.service"
+	evidence_paths="/var/lib/picket-core /usr/share/picket-core /data/picket"
+	edge_port=""
+	trap 'collect_evidence; clear_offline_restart; [ -z "$edge_port" ] || restore_core "$edge_port"; rm -rf "$work"' EXIT
+	check "no core installed yet" sh -c "! dpkg -s picket-core >/dev/null 2>&1"
+	check "UIDs/GIDs 880 and 881 free, no edge installed" edge_preflight
+	check "a local resolver for e2.picket.example.org on 127.0.0.1:$E2_UPSTREAM_PORT" e2_upstream
+	check "a LAN with one client, and a UniFi controller that lists it" e2_lan
+
+	# 1. The earlier release, as it was built then, with an edge that filters.
+	check "install core $old" apt_deb install "$old_deb"
+	check "core $old answers" wait_core 90
+	check "sign in" sign_in "$CORE_BASE" /var/lib/picket-core/initial-password
+	edge_port=$(e2 edge-port) || die "core's edge port"
+	core_key=$(as_root /usr/bin/picket-core identity --data-dir /var/lib/picket-core) || die "core's identity"
+	helper_modules
+	as_root install -d -m 0755 /data /data/udapi-config /data/udapi-config/ubios-udapi-server /data/picket-e3
+	as_root tar --no-same-owner -xzf "$old_edge" -C /data/picket-e3
+	check "install edge $old" as_root "/data/picket-e3/picket-edge-$old-$arch/picket-edge-update" install
+	# This run's edges are signed with keys that only it has. An edge takes updates of the keys its own file
+	# names, too.
+	python3 - "$edge_port" "$core_key" "$(sed -n 's/^release_key_[a-z0-9_]*\t\(RW.*\)/\1/p' "$out/BUILD-INFO.tsv" | sort -u)" > "$work/edge.json" <<-'EOF'
+		import json, sys
+		port, key, keys = sys.argv[1:]
+		print(json.dumps({"core_url": f"https://127.0.0.1:{port}", "core_key": key, "release_keys": keys.split()}))
+	EOF
+	as_root install -o root -g picket -m 0640 "$work/edge.json" /data/picket/etc/edge.json
+	as_root systemctl restart picket-edge.service
+	e2 enroll "$E2_EDGE" > "$work/edge-id" || die "the edge's key never showed up as pending"
+	edge=$(cat "$work/edge-id")
+	check "policy: local resolver group, blocked name, automatic updates off" e2 policy "$edge" "$E2_UPSTREAM_PORT" "$E2_CONTROLLER"
+	check "the edge runs core's config and bundles" e2 wait-applied "$edge" 300
+	e2_answers "core $old, edge $old"
+	check "write down what core $old says" e2 remember "$work/facts.json"
+	check "a backup of $old" save_backup "$work/backup-$old.tar.zst"
+
+	# 2. The update fails: core goes back to its data by itself, and the old package runs on it.
+	as_root systemctl stop picket-core.service
+	as_root systemd-run --unit=picket-e3-port --collect "$(command -v python3)" -I -m http.server 8443 --directory /var/empty > /dev/null 2>&1 ||
+		die "couldn't take core's port"
+	check "core's port is taken" wait_active 30 picket-e3-port.service
+	check "core updated to $v while its port is taken" apt_deb install "$(deb_file)"
+	check "core $v gives up and restores the data of $old" refused_and_rolled_back "$old"
+	e2_answers "core down after the failed update"
+	as_root systemctl stop picket-e3-port.service
+	check "core $old again" apt_deb install --allow-downgrades "$old_deb"
+	check "core $old answers" wait_core 120
+	check "sign in to core $old" sign_in "$CORE_BASE" /var/lib/picket-core/initial-password
+	check "nothing is lost" e2 unchanged "$work/facts.json"
+
+	# 3. The update works. The edge goes on with its own release.
+	check "core updated to $v" apt_deb install "$(deb_file)"
+	check "it waits for the administrator after the failure" refused_and_rolled_back "$old"
+	check "allow another try" picket_core retry-upgrade
+	as_root systemctl reset-failed picket-core.service
+	as_root systemctl start picket-core.service
+	check "core $v answers" wait_core 180
+	check "core $v registered both packaged architectures" registered_releases "$v"
+	check "sign in to core $v" sign_in "$CORE_BASE" /var/lib/picket-core/initial-password
+	check "settings, feeds, edges and identity are as before" e2 unchanged "$work/facts.json"
+	check "the edge is back, still on $old" e2 wait-running "$edge" "$old" 180
+	check "core $v offers the edge its update" e2 versions "$edge" "$v" "$old" edge_older update
+	check "core $v builds a changed list" e2 block "later.e2.picket.example.org"
+	e2_answers "core $v, edge $old"
+
+	# 4. The edge's update, by its own old updater, with core gone before it restarts.
+	check "cut access to core on the helper restart" offline_restart_rule "$edge_port"
+	req=$(e2 update "$edge") || die "the operator's update request"
+	check "the edge's update to $v: success" expect_result "$req" 400 ok ""
+	check "the edge is still cut off from core at success" cut_rule -C "$edge_port"
+	e2_answers "at the update's success with core unreachable"
+	check "remove the restart rule" clear_offline_restart
+	restore_core "$edge_port"
+	check "bin/current -> $v, services active" current_and_active "$v" picket-edge-helper.service picket-edge.service
+	check "the edge reports $v" e2 wait-running "$edge" "$v" 180
+	check "the edge runs core $v's config" e2 wait-applied "$edge" 300
+	check "the edge has the changed list" as_root python3 -I "$root/scripts/package-transitions.py" expect "$E2_LISTEN" later.e2.picket.example.org blocked
+	e2_answers "core $v, edge $v"
+
+	# 5. Backups: one that core makes after the upgrade, and the old release's.
+	check "write down what core $v says" e2 remember "$work/facts-new.json"
+	check "a backup of $v" save_backup "$work/backup-$v.tar.zst"
+	check "restore the backup of $old" restore_backup "$work/backup-$old.tar.zst"
+	check "core says what it said when the backup was taken" e2 unchanged "$work/facts.json"
+	check "restore the backup of $v" restore_backup "$work/backup-$v.tar.zst"
+	check "core says what it said then" e2 unchanged "$work/facts-new.json"
+	check "the edge runs its config" e2 wait-applied "$edge" 300
+
+	# 6. Back to the earlier release for good: its package and its backup. The edge stays.
+	as_root systemctl stop picket-core.service
+	check "core $old installed over $v" apt_deb install --allow-downgrades "$old_deb"
+	as_root systemctl stop picket-core.service
+	as_root systemctl reset-failed picket-core.service || true
+	check "core $old restores its own backup" restore_backup "$work/backup-$old.tar.zst"
+	check "core says what it said at the start" e2 unchanged "$work/facts.json"
+	check "the edge is back, still on $v" e2 wait-running "$edge" "$v" 180
+	e2_answers "core $old, edge $v"
+	check "the local resolver was never asked the blocked name" never_forwarded_blocked
+}
+
 # --- Shared release & readiness helpers -----------------------------------------------------------
 
 # Verifies <tarball>.minisig against <pubkey> and checks the trusted comment names <version> <arch>.
@@ -2916,6 +3063,7 @@ edge-update) edge_update ;;
 edge-uninstall) edge_uninstall ;;
 core-offline) core_offline ;;
 core-rollback) core_rollback ;;
+upgrade-from) upgrade_from ;;
 pending) pending ;;
 *)
 	sed -n '2,/^set -eu$/{/^set -eu$/!p}' "$0" >&2

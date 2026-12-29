@@ -9,9 +9,9 @@
 #   PICKET_RELEASES       default: ~/picket-releases, which only its owner can read
 #   PICKET_RELEASE_TRAIN  1: Core and this architecture's edge with profiles (scripts/build-release.sh)
 #
-# The first run makes a signing key, $PICKET_RELEASES/key: back it up. The programs trust it and the key of
-# GitHub's builds, so a gateway takes updates of either. Without the key, a gateway takes no further local build
-# until its new public line is in `release_keys` of /data/picket/etc/edge.json.
+# The first run makes a signing key, $PICKET_RELEASES/key: back it up. The programs trust only this key, not the
+# one of GitHub's builds. Without it, a gateway takes no further build until the public line of a new key is in
+# `release_keys` of /data/picket/etc/edge.json.
 #
 # It builds the tag's own source in a folder of its own, downloads the pinned tools that are missing
 # (scripts/install-ci-tool.sh), and needs what that can't install: git, curl, rustup, minisign and the
@@ -73,21 +73,9 @@ for tool in zig node cargo-zigbuild cargo-auditable cargo-deb; do scripts/instal
 while read -r dir; do PATH=$dir:$PATH; done < "$GITHUB_PATH"
 
 PICKET_RELEASE_PUB=$(tail -n 1 "$store/key/release.pub")
-if [ -f packaging/release.pub ]; then
-	PICKET_RELEASE_PUB="$PICKET_RELEASE_PUB $(tail -n 1 packaging/release.pub)"
-else
-	echo "$tag has no key of GitHub's builds: a gateway with this build takes updates of local builds only" >&2
-fi
 export PICKET_RELEASE_PUB
 unset PICKET_RELEASE_PUB_FILE
 out=$work/out
-tab=$(printf '\t')
-sign() {
-	scripts/build-release.sh files "$out" > "$work/files"
-	while IFS=$tab read -r comment file; do
-		minisign -S -s "$store/key/release.key" -m "$file" -x "$file.minisig" -t "$comment" >/dev/null
-	done < "$work/files"
-}
 rm -f "$out/SHA256SUMS"
 for arch in x86_64 aarch64; do
 	train=""
@@ -95,9 +83,9 @@ for arch in x86_64 aarch64; do
 	PICKET_RELEASE_TRAIN=$train scripts/build-release.sh edge "$arch" "$out"
 done
 scripts/build-release.sh core "$out"
-sign
+scripts/sign-release.sh "$out" "$store/key/release.key"
 scripts/build-release.sh finish "$out"
-sign
+scripts/sign-release.sh "$out" "$store/key/release.key"
 # Checks every signature and that all parts belong together, and moves the set into the store as a whole.
 cargo run --quiet --locked -p picket-edge --example archive_release -- --deb "$out"/deb/picket-core_*.deb \
 	--edge "$out/edge" --public-key "$store/key/release.pub" --store "$store"
