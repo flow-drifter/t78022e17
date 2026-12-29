@@ -7,6 +7,8 @@ import {
   summarizeReleaseGuidance,
 } from "./rollout";
 
+const byId = (_kind: string, id: string) => id;
+
 const T0 = "2026-12-20T01:00:00Z";
 const T1 = "2026-12-20T01:05:00Z";
 
@@ -219,7 +221,7 @@ describe("gateway release guidance (#1225)", () => {
 
 describe("gateway held configuration, rollout exceptions, partial activation, and rollback (#1226)", () => {
   it("summarizes a healthy gateway vs held config, unloaded parts despite applied status, and missing dependencies", () => {
-    const healthy = summarizeEdgeRollout(makeEdgeStatus(), true, []);
+    const healthy = summarizeEdgeRollout(makeEdgeStatus(), true, [], byId);
     expect(healthy.isHealthy).toBe(true);
     expect(healthy.exceptions).toHaveLength(0);
     expect(healthy.activeBundles).toEqual([
@@ -252,6 +254,7 @@ describe("gateway held configuration, rollout exceptions, partial activation, an
       }),
       true,
       [],
+      byId,
     );
     expect(heldAndMissing.isHealthy).toBe(false);
     expect(heldAndMissing.configHeld?.reasonLabel).toBe("Memory budget exceeded");
@@ -347,6 +350,7 @@ describe("gateway held configuration, rollout exceptions, partial activation, an
       }),
       true,
       alerts,
+      byId,
     );
     expect(reverting.revertingDetail).toEqual({ subject: "bundle ads", reason: "corrupt shard" });
     expect(reverting.activeBundles[0]?.mixed).toBe(true);
@@ -372,6 +376,7 @@ describe("gateway held configuration, rollout exceptions, partial activation, an
       }),
       true,
       [],
+      byId,
     );
     expect(afterRecovery.recoveryUnavailable).toBeNull();
     expect(afterRecovery.isHealthy).toBe(true);

@@ -407,11 +407,11 @@ function freshnessNotice(edgeUnifi: UnifiEdgeStatus): ClientStatusNotice | null 
   return null;
 }
 
-function assignmentNotice(edgeUnifi: UnifiEdgeStatus): ClientStatusNotice | null {
+function assignmentNotice(edgeUnifi: UnifiEdgeStatus, profiles: readonly ProfileDef[]): ClientStatusNotice | null {
   if (edgeUnifi.state === "pending") {
     const waiting = edgeUnifi.waiting;
     const waitDetail = waiting
-      ? ` Configuration is held back (${escapeControl(waiting.reason)}) for profiles: ${waiting.profiles.map(escapeControl).join(", ")}.`
+      ? ` Configuration is held back (${escapeControl(waiting.reason)}) for profiles: ${waiting.profiles.map((id) => profileLabel(profiles, id)).join(", ")}.`
       : "";
     return {
       key: "assignment-pending",
@@ -446,6 +446,7 @@ function assignmentNotice(edgeUnifi: UnifiEdgeStatus): ClientStatusNotice | null
 export function buildClientInspectorNotices(
   edgeUnifi: UnifiEdgeStatus | undefined,
   edgeOnline: boolean | undefined,
+  profiles: readonly ProfileDef[],
 ): ClientStatusNotice[] {
   const notices: ClientStatusNotice[] = [];
   if (edgeOnline === false) {
@@ -464,7 +465,7 @@ export function buildClientInspectorNotices(
   const snap = freshnessNotice(edgeUnifi);
   if (snap) notices.push(snap);
 
-  const assign = assignmentNotice(edgeUnifi);
+  const assign = assignmentNotice(edgeUnifi, profiles);
   if (assign) notices.push(assign);
 
   if (!edgeUnifi.ready && !snap) {

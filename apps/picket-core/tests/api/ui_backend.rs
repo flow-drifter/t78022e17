@@ -2655,6 +2655,9 @@ async fn a_grant_during_a_hold_is_judged_by_the_config_the_edge_runs() {
     let held = decision.held.unwrap();
     assert_eq!(held.reason, HeldReason::UnbuiltBundle);
     assert!(held.message.contains("unbuilt,"), "{}", held.message);
+    // It gets another name meanwhile.
+    common::bundles::rename(c, "bundles", "unbuilt", "Names to look up").await;
+    let why = held.message.to_string().replace("unbuilt,", "Names to look up,");
     // A new edge gets its first config all the same.
     let new = FakeEdge::registered(c, "new").await;
     let (_new_ws, _) = new.session(common::edge::hello("new")).await;
@@ -2674,7 +2677,7 @@ async fn a_grant_during_a_hold_is_judged_by_the_config_the_edge_runs() {
         json!(sent.manifest.requests.granted_allows[0].id),
         v["grant"]["id"]
     );
-    for (name, why) in [
+    for (name, limit) in [
         ("long.example", "at most 600 seconds"),
         ("off.example", "doesn't permit"),
     ] {
@@ -2682,7 +2685,7 @@ async fn a_grant_during_a_hold_is_judged_by_the_config_the_edge_runs() {
         assert_eq!(st, StatusCode::CONFLICT, "{name}: {v}");
         assert_eq!(v["error"]["code"], "config_held", "{name}: {v}");
         let message = v["error"]["message"].as_str().unwrap();
-        assert!(message.contains(why) && message.contains(&held.message), "{v}");
+        assert!(message.contains(limit) && message.contains(&why), "{v}");
     }
     let (_, d) = get(c, &format!("/logs/{}", enc(&record("long.example")))).await;
     assert_eq!(d["temporary_allow"]["max_duration_s"], 600, "{d}");

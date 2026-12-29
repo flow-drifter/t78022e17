@@ -8,6 +8,7 @@ import {
   diagLogWords,
   eventWords,
   pendingRequest,
+  type NameOf,
 } from "@/features/edges/facts";
 import {
   collectUnlinkedEdgeAlerts,
@@ -29,6 +30,7 @@ import { Action, FactList, HeaderLink, LinkRow, Note, QuickActions, Section, Sta
 import { fmt, type Go } from "../../console/routes";
 import { useListPage } from "../../console/table";
 import { relativeTime, timestamp } from "../../console/time";
+import { useEdgeTextNames } from "./entity-name";
 import { useLiveSession } from "./provider";
 import { mapWriteError } from "./write-feedback";
 
@@ -237,10 +239,13 @@ function RolloutExceptionList({ items }: Readonly<{ items: readonly RolloutExcep
   );
 }
 
-function EdgeActivationFailureNote({ failure, go }: Readonly<{ failure: ActivationFailure; go: Go }>) {
+function EdgeActivationFailureNote({ failure, nameOf, go }: Readonly<{ failure: ActivationFailure; nameOf: NameOf; go: Go }>) {
+  const kind = { bundle: "bundles", verdict_set: "lookup-providers" } as const;
+  const named = failure.component === "bundle" || failure.component === "verdict_set" ? kind[failure.component] : undefined;
+  const resource = failure.id && escapeControl(named ? nameOf(named, failure.id) : failure.id);
   const rows: FactRow[] = [];
   if (failure.component) rows.push({ label: "Component", value: escapeControl(failure.component) });
-  if (failure.id) rows.push({ label: "Resource", value: escapeControl(failure.id) });
+  if (resource) rows.push({ label: "Resource", value: resource });
   if (failure.stage) rows.push({ label: "Stage", value: escapeControl(failure.stage) });
   if (failure.part) rows.push({ label: "Part", value: escapeControl(failure.part) });
   if (failure.head) rows.push({ label: "Version", value: escapeControl(failure.head.slice(0, 16)) });
@@ -251,22 +256,22 @@ function EdgeActivationFailureNote({ failure, go }: Readonly<{ failure: Activati
     <Section title="Activation failure">
       {failure.reason && <p>{escapeControl(failure.reason)}</p>}
       <FactList rows={rows} />
-      {failure.component === "bundle" && failure.id && (
+      {named === "bundles" && failure.id && (
         <LinkRow
           go={go}
           page="bundles"
           id={failure.id}
-          label={escapeControl(failure.id)}
+          label={resource}
           meta="Bundle"
           icon={<Layers size={16} />}
         />
       )}
-      {failure.component === "verdict_set" && failure.id && (
+      {named === "lookup-providers" && failure.id && (
         <LinkRow
           go={go}
           page="lookups"
           id={failure.id}
-          label={escapeControl(failure.id)}
+          label={resource}
           meta="Lookup provider"
           icon={<Radar size={16} />}
         />
@@ -432,8 +437,9 @@ export function EdgeSoftwareAndConfigurationRows({
   openAlerts: readonly Alert[] | undefined;
   go: Go;
 }>) {
+  const nameOf = useEdgeTextNames();
   const guidance = summarizeReleaseGuidance(status, edgeId);
-  const rollout = summarizeEdgeRollout(status, hasReported, openAlerts);
+  const rollout = summarizeEdgeRollout(status, hasReported, openAlerts, nameOf);
   const statusRows = buildStatusRows(guidance, rollout);
   const { summaryText: rolloutSummaryText, badgeTone: rolloutBadgeTone, badgeLabel: rolloutBadgeLabel } =
     rolloutHeaderSummary(rollout, hasReported, online);
@@ -442,7 +448,7 @@ export function EdgeSoftwareAndConfigurationRows({
 
   return (
     <>
-      {status.activation?.failure && <EdgeActivationFailureNote failure={status.activation.failure} go={go} />}
+      {status.activation?.failure && <EdgeActivationFailureNote failure={status.activation.failure} nameOf={nameOf} go={go} />}
       <ReleaseNotes guidance={guidance} online={online} />
       <StateRow title="Software" state={formatRunningRelease(guidance, hasReported)} open={false}>
         <FactList rows={statusRows} />
@@ -462,7 +468,8 @@ export function EdgeSoftwareAndConfigurationRows({
                 <h4>Active bundle versions on gateway</h4>
                 <FactList
                   rows={rollout.activeBundles.map((b) => ({
-                    label: escapeControl(b.bundle),
+                    key: b.bundle,
+                    label: escapeControl(nameOf("bundles", b.bundle)),
                     value: <code>{ActiveBundleRowValue(b)}</code>,
                   }))}
                 />
@@ -473,6 +480,7 @@ export function EdgeSoftwareAndConfigurationRows({
                 <h4>Published vs active items</h4>
                 <FactList
                   rows={rollout.allItems.map((item) => ({
+                    key: `${item.kind}:${item.target}`,
                     label: escapeControl(item.label),
                     value: (
                       <>
@@ -595,6 +603,7 @@ export function EdgeConditionsAndAlertsSection({
   openAlerts: readonly Alert[] | undefined;
   go: Go;
 }>) {
+  const nameOf = useEdgeTextNames();
   const conditions = conditionsOf(status.conditions);
   const unlinkedAlerts = collectUnlinkedEdgeAlerts(edgeId, conditions, openAlerts);
   if (conditions.length === 0 && unlinkedAlerts.length === 0) return null;
@@ -604,7 +613,7 @@ export function EdgeConditionsAndAlertsSection({
       {conditions.length > 0 && (
         <Section title="Open conditions">
           {conditions.map((c) => {
-            const words = conditionWords(c);
+            const words = conditionWords(c, nameOf);
             const isCritical = c.critical;
             const matchedAlert = findMatchingConditionAlert(edgeId, c, openAlerts);
             return (
@@ -696,6 +705,7 @@ function RecentGatewayEvents({
 }: Readonly<{
   events: NonNullable<EdgeStatusView["events"]>;
 }>) {
+  const nameOf = useEdgeTextNames();
   const { items, pager } = useListPage(events, "events", EVENTS_PAGE_SIZE);
   if (events.length === 0) return null;
   return (
@@ -703,7 +713,7 @@ function RecentGatewayEvents({
       <summary>Recent gateway events ({fmt(events.length)})</summary>
       <div className="status-queues">
         {items.map((ev, idx) => {
-          const words = eventWords(ev.kind, ev.detail);
+          const words = eventWords(ev.kind, ev.detail, nameOf);
           return (
             <div className="status-queue-row" key={`${ev.at}:${ev.kind}:${idx}`}>
               <div>

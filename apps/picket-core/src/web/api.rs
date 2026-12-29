@@ -825,6 +825,10 @@ async fn edge_config(
     // The served bytes themselves, so the view is what the edge gets: the config holds no secret
     // value (render masks a credential written in clear), and the manifest names the envelope.
     let parsed = |b: &[u8]| serde_json::from_slice::<Value>(b).unwrap_or(Value::Null);
+    let mut held = preview.decision.held;
+    if let Some(h) = &mut held {
+        h.message = crate::edges::publish::named(&s.db, std::mem::take(&mut h.message)).await;
+    }
     let mut out = ConfigPreview {
         id: None,
         published_at: None,
@@ -834,7 +838,7 @@ async fn edge_config(
         retained: None,
         missing_heads: Vec::new(),
         missing_secrets: Vec::new(),
-        held: preview.decision.held,
+        held,
         kept_bundles: preview.decision.kept,
     };
     match preview.response {

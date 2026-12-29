@@ -48,6 +48,17 @@ pub async fn put_entity(c: &Core, kind: &str, id: &str, body: Value) {
     assert!(st.is_success(), "{kind}/{id}: {st} {}", r.text().await.unwrap());
 }
 
+/// Gives `id` in `table` another name, as a save of it does.
+pub async fn rename(c: &Core, table: &'static str, id: &str, name: &str) {
+    let args = [id.to_owned(), name.to_owned()];
+    let sql = format!("UPDATE {table} SET name = ?2 WHERE id = ?1");
+    let write = c
+        .state
+        .db
+        .write(move |conn| Ok::<_, anyhow::Error>(conn.execute(&sql, args)?));
+    assert_eq!(write.await.unwrap(), 1, "{table} {id}");
+}
+
 /// "Check a name" for a profile.
 pub async fn check_name(c: &Core, profile: &str, body: Value) -> (StatusCode, Value) {
     let r = ui(c, Method::POST, &format!("/profiles/{profile}/check-name"));

@@ -1197,7 +1197,11 @@ async fn an_assignment_waits_for_a_held_configs_missing_profile() {
     let status = edge_status(&c, &edge).await;
     let held = publisher.served(&edge.id).1.held.unwrap();
     assert_eq!(status["waiting"]["profiles"], json!(["late"]), "{status}");
-    assert_eq!(status["waiting"]["reason"], held.message);
+    assert_eq!(status["waiting"]["reason"], held.message.to_string());
+    common::bundles::rename(&c, "bundles", "large", "All of it").await;
+    let status = edge_status(&c, &edge).await;
+    let reason = status["waiting"]["reason"].as_str().unwrap();
+    assert!(reason.starts_with("Bundle All of it doesn't fit"), "{reason}");
     let before_lease: picket_api::unifi::AssignmentLease = serde_json::from_value(before.clone()).unwrap();
     let handover = picket_core::unifi::handover_at(&before_lease, 86400);
     let until = Timestamp::from_second(handover).unwrap();

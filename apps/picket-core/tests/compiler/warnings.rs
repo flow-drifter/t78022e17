@@ -247,7 +247,8 @@ async fn a_lowered_budget_keeps_the_current_config() {
     let view = served_view(&c, &e.id).await;
     assert_eq!(view["id"], before.config_id.as_str());
     assert_eq!(view["held"]["reason"], "over_budget", "{view}");
-    assert!(view["held"]["message"].as_str().unwrap().contains("block-common"));
+    let why = view["held"]["message"].as_str().unwrap();
+    assert!(why.starts_with("Bundle Common blocks doesn't fit"), "{why}");
     assert_eq!(view["kept_bundles"][0]["bundle"], "block-common");
     assert_eq!(view["kept_bundles"][0]["kept"], h.as_str());
     assert_eq!(

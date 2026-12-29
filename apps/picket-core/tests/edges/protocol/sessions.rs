@@ -272,6 +272,17 @@ async fn key_replacement_with_sync_provider_separates_retained_policy_in_preview
     );
     assert_eq!(held_preview["retained"], retained_expected);
     assert_eq!(held_preview["held"]["reason"], "missing_module");
+    let provider = "UPDATE lookup_providers SET name = 'Name of ' || id";
+    c.state
+        .db
+        .write(move |conn| Ok::<_, anyhow::Error>(conn.execute(provider, [])?))
+        .await
+        .unwrap();
+    let why = |held: &Value| held["message"].as_str().unwrap().to_owned();
+    let said = why(&preview().await["held"]);
+    assert!(said.contains("synchronous provider Name of "), "{said}");
+    let view = status::view(&c.state, &old.id).await.unwrap();
+    assert_eq!(why(&serde_json::to_value(&view).unwrap()["config_held"]), said);
     assert_eq!(
         publisher.current(&old.id).unwrap().config_id,
         retained_expected["id"],

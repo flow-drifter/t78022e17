@@ -1,6 +1,6 @@
 import type { Alert, EdgeStatusView } from "@/api/types";
 import { FW_SERVFAIL, REQUEST_RETIRED, ROLLOUT_REASON, SECRET_DELIVERY, label, term } from "@/lib/terms";
-import { releaseNextWords, releaseOf, type Condition, type Release } from "./facts";
+import { releaseNextWords, releaseOf, type Condition, type NameOf, type Release } from "./facts";
 import { GUARD_CHECK_NAME } from "./guard";
 
 type EdgeRequest = EdgeStatusView["requests"][number];
@@ -288,14 +288,15 @@ function addNotLoadedEntriesFromVersions(
   versions: unknown,
   seen: Set<string>,
   out: NotLoadedEntry[],
+  nameOf: NameOf,
 ): void {
   const notLoaded = asRecord(asRecord(versions)?.not_loaded);
   if (!notLoaded) return;
-  const groups: ReadonlyArray<readonly [string, string, unknown]> = [
-    ["bundle", "Bundle", notLoaded.cold],
-    ["verdict_set", "Lookup verdicts", notLoaded.verdict_sets],
+  const groups: ReadonlyArray<readonly [string, unknown]> = [
+    ["bundle", notLoaded.cold],
+    ["verdict_set", notLoaded.verdict_sets],
   ];
-  for (const [component, prefix, raw] of groups) {
+  for (const [component, raw] of groups) {
     if (!Array.isArray(raw)) continue;
     for (const entry of raw) {
       if (typeof entry !== "string" || !entry) continue;
@@ -306,14 +307,14 @@ function addNotLoadedEntriesFromVersions(
         component,
         id: entry,
         reason: "not_loaded",
-        label: `${prefix} ${entry}: SSD part not loaded`,
+        label: `${partName(component, entry, " ", nameOf)}: SSD part not loaded`,
       });
     }
   }
 }
 
 /** Collects parts the running configuration names that are not loaded, even when activation reports `applied`. */
-export function collectNotLoadedParts(status: EdgeStatusLike): NotLoadedEntry[] {
+export function collectNotLoadedParts(status: EdgeStatusLike, nameOf: NameOf): NotLoadedEntry[] {
   const out: NotLoadedEntry[] = [];
   const seen = new Set<string>();
   for (const part of status.activation?.not_loaded ?? []) {
@@ -324,31 +325,35 @@ export function collectNotLoadedParts(status: EdgeStatusLike): NotLoadedEntry[] 
     const key = `${component}:${id}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    const prefix = component === "verdict_set" ? "Lookup verdicts" : "Bundle";
     out.push({
       component,
       id,
       reason,
-      label: `${prefix} ${id}: ${notLoadedReasonText(reason)}`,
+      label: `${partName(component, id, " ", nameOf)}: ${notLoadedReasonText(reason)}`,
     });
   }
-  addNotLoadedEntriesFromVersions(status.versions, seen, out);
+  addNotLoadedEntriesFromVersions(status.versions, seen, out, nameOf);
   return out;
 }
 
-function formatRolloutTargetLabel(item: RolloutItem): string {
-  if (item.kind === "config") return "Configuration";
-  if (item.kind === "secrets") return "Secrets envelope";
-  if (item.kind === "verdict_set") return `Lookup verdicts · ${item.target}`;
-  return `Bundle · ${item.target}`;
+function partName(component: string, id: string, between: string, nameOf: NameOf): string {
+  return component === "verdict_set"
+    ? `Lookup verdicts${between}${nameOf("lookup-providers", id)}`
+    : `Bundle${between}${nameOf("bundles", id)}`;
 }
 
-function mapRolloutItem(item: RolloutItem): RolloutExceptionItem {
+function formatRolloutTargetLabel(item: RolloutItem, nameOf: NameOf): string {
+  if (item.kind === "config") return "Configuration";
+  if (item.kind === "secrets") return "Secrets envelope";
+  return partName(item.kind, item.target, " · ", nameOf);
+}
+
+function mapRolloutItem(item: RolloutItem, nameOf: NameOf): RolloutExceptionItem {
   const reasonTerm = item.reason ? term(ROLLOUT_REASON, item.reason) : null;
   return {
     kind: item.kind,
     target: item.target,
-    label: formatRolloutTargetLabel(item),
+    label: formatRolloutTargetLabel(item, nameOf),
     state: item.state,
     published: shortId(item.published),
     applied: item.applied ? shortId(item.applied) : null,
@@ -363,7 +368,7 @@ function mapRolloutItem(item: RolloutItem): RolloutExceptionItem {
 
 export type EdgeStatusLike = Partial<EdgeStatusView> & Pick<EdgeStatusView, "edge" | "online">;
 
-function collectDependencyGaps(status: EdgeStatusLike): DependencyGap[] {
+function collectDependencyGaps(status: EdgeStatusLike, nameOf: NameOf): DependencyGap[] {
   const gaps: DependencyGap[] = [];
   const missingHeads = status.missing_heads ?? [];
   const missingVerdictSets = status.missing_verdict_sets ?? [];
@@ -373,7 +378,7 @@ function collectDependencyGaps(status: EdgeStatusLike): DependencyGap[] {
     gaps.push({
       kind: "missing_heads",
       label: "Missing bundle builds",
-      items: missingHeads,
+      items: missingHeads.map((id) => nameOf("bundles", id)),
       detail: "These referenced bundles have no published build yet; the gateway runs without them. A lookup whose scope names one isn't made for names it can't judge.",
     });
   }
@@ -381,7 +386,7 @@ function collectDependencyGaps(status: EdgeStatusLike): DependencyGap[] {
     gaps.push({
       kind: "missing_verdict_sets",
       label: "Missing lookup verdict sets",
-      items: missingVerdictSets,
+      items: missingVerdictSets.map((id) => nameOf("lookup-providers", id)),
       detail: "These synchronous lookup providers have no published verdict set yet.",
     });
   }
@@ -442,10 +447,10 @@ export function findRecoveryUnavailable(
   );
 }
 
-function resolveRevertingSubject(activation: EdgeStatusView["activation"] | undefined): string {
+function resolveRevertingSubject(activation: EdgeStatusView["activation"] | undefined, nameOf: NameOf): string {
   const failure = activation?.failure;
-  if (failure?.component === "bundle" && failure.id) return `bundle ${failure.id}`;
-  if (failure?.component === "verdict_set" && failure.id) return `lookup verdicts for ${failure.id}`;
+  if (failure?.component === "bundle" && failure.id) return `bundle ${nameOf("bundles", failure.id)}`;
+  if (failure?.component === "verdict_set" && failure.id) return `lookup verdicts for ${nameOf("lookup-providers", failure.id)}`;
   if (failure?.component === "firewall") return "firewall configuration";
   if (activation?.target) return `configuration ${shortId(activation.target)}`;
   return "the partially applied configuration";
@@ -454,12 +459,13 @@ function resolveRevertingSubject(activation: EdgeStatusView["activation"] | unde
 function describeReverting(
   status: EdgeStatusLike,
   exceptions: readonly RolloutExceptionItem[],
+  nameOf: NameOf,
 ): { subject: string; reason: string | null } | null {
   const isReverting =
     status.activation?.state === "reverting" || exceptions.some((item) => item.reason === "reverting");
   if (!isReverting) return null;
   return {
-    subject: resolveRevertingSubject(status.activation),
+    subject: resolveRevertingSubject(status.activation, nameOf),
     reason: status.activation?.failure?.reason ?? exceptions.find((item) => item.detail)?.detail ?? null,
   };
 }
@@ -516,19 +522,20 @@ export function summarizeEdgeRollout(
   status: EdgeStatusLike,
   hasReported: boolean,
   openAlerts: readonly Alert[] | undefined,
+  nameOf: NameOf,
 ): EdgeRolloutSummary {
-  const allItems = collectRawRolloutItems(status.rollout).map(mapRolloutItem);
+  const allItems = collectRawRolloutItems(status.rollout).map((item) => mapRolloutItem(item, nameOf));
   const exceptions = allItems.filter((item) => item.state !== "applied" || item.mixed);
   const servedConfig = status.config ? shortId(status.config) : null;
   const activeConfig = resolveActiveConfigId(status);
   const configMismatch = Boolean(servedConfig && activeConfig && servedConfig !== activeConfig);
   const configHeld = formatConfigHeld(status.config_held);
   const activationState = status.activation?.state ?? null;
-  const notLoaded = collectNotLoadedParts(status);
+  const notLoaded = collectNotLoadedParts(status, nameOf);
   const activeBundles = extractActiveBundles(status.versions);
-  const dependencyGaps = collectDependencyGaps(status);
+  const dependencyGaps = collectDependencyGaps(status, nameOf);
   const recoveryUnavailable = findRecoveryUnavailable(status, openAlerts);
-  const revertingDetail = describeReverting(status, exceptions);
+  const revertingDetail = describeReverting(status, exceptions, nameOf);
   const hasProblems = rolloutHasProblems({
     configHeld,
     configMismatch,

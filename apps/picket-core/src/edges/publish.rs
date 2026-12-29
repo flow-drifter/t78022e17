@@ -54,6 +54,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use picket_api::EdgeConfig;
 use picket_api::edge_config::{InstallNow, Manifest, ReleaseOffer, RevokedAllows, SecretsRef};
+use picket_api::reason::Reason;
 use picket_api::session::Have;
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use schemars::JsonSchema;
@@ -298,8 +299,11 @@ struct Candidate {
 pub struct Held {
     pub reason: HeldReason,
     /// The reason in words.
-    pub message: String,
+    pub message: Reason,
 }
+
+/// Most lists that a held message names.
+pub(crate) const MAX_NAMED: usize = 5;
 
 const MIB: u64 = 1 << 20;
 
@@ -398,6 +402,17 @@ pub struct Decision {
     pub(crate) update: Option<UpdateOnly>,
 }
 
+/// A held message with the names of its resources as they are now, or their IDs where they can't be read.
+pub(crate) async fn named(db: &crate::db::Db, message: Reason) -> Reason {
+    let r = message.clone();
+    let read = db.read(move |c| Ok::<_, CoreError>(names::held(Some(c), &r)));
+    let text = read.await.unwrap_or_else(|e| {
+        tracing::warn!("reading the names for a held configuration: {e}");
+        names::held(None, &message)
+    });
+    text.into()
+}
+
 impl Held {
     /// Why an edge keeps its policy when the new one failed to render with `e`. Returns none
     /// for an error that stops the render instead.
@@ -405,9 +420,11 @@ impl Held {
         match e {
             RenderError::MissingModule { module, provider, .. } => Some(Held {
                 reason: HeldReason::MissingModule,
-                message: format!(
-                    "The edge doesn't report lookup module {module}, which synchronous provider {provider} needs, so core holds the new configuration back"
-                ),
+                message: Reason::from(format!(
+                    "The edge doesn't report lookup module {module}, which synchronous provider "
+                ))
+                .lookup_provider(provider)
+                .text(" needs, so core holds the new configuration back"),
             }),
             // Validation leaves room for what is added at publish time; past it the edge would
             // refuse the whole object (#172).
@@ -415,13 +432,15 @@ impl Held {
                 reason: HeldReason::TooLarge,
                 message: format!(
                     "The new configuration is larger than an edge accepts ({reason}), so core holds it back"
-                ),
+                )
+                .into(),
             }),
             RenderError::CannotSeal { reason, .. } => Some(Held {
                 reason: HeldReason::CannotSeal,
                 message: format!(
                     "Core can't encrypt the new configuration's secrets for this edge ({reason}), so it holds it back"
-                ),
+                )
+                .into(),
             }),
             RenderError::UnknownEdge(_) | RenderError::Serialize(_) => None,
         }
@@ -459,26 +478,26 @@ impl Decision {
         } else {
             "The first configuration is waiting."
         };
-        let message = match (r.verdict_directory_hold, r.hold.as_ref()) {
+        let message: Option<Reason> = match (r.verdict_directory_hold, r.hold.as_ref()) {
             (Some(bytes), _) => Some(format!(
                 "The verdict sets this edge's lookup providers need take {} MiB of memory, more than its whole bundle budget of {} MiB. {} In the gateway's Settings, under Memory, raise Bundles (MiB) to at least {}.{still}",
                 bytes.div_ceil(MIB),
                 r.budget / MIB,
                 serving,
                 bytes.div_ceil(MIB)
-            )),
+            ).into()),
             (None, Some(Hold::VerdictSets)) => Some(format!(
                 "The overlays of the verdict sets this edge's lookup providers need take {} of {} available bytes, more than its whole overlay budget. {serving} Core rebuilds the sets without overlays; if this stays, raise Changes since build (MiB) in the gateway's Settings, under Memory.{still}",
                 r.sets_overlay, r.overlay_budget
-            )),
-            (None, Some(Hold::Bundle(b))) if has_current => Some(format!(
-                "Bundle {b} doesn't fit the edge's memory budgets. Core keeps serving the current configuration while other changes to it wait. The bundles need {} of {} available bytes and the overlays need {} of {}.{still}",
+            ).into()),
+            (None, Some(Hold::Bundle(b))) if has_current => Some(Reason::from("Bundle ").bundle(b).text(format!(
+                " doesn't fit the edge's memory budgets. Core keeps serving the current configuration while other changes to it wait. The bundles need {} of {} available bytes and the overlays need {} of {}.{still}",
                 r.total, r.budget, r.overlay, r.overlay_budget
-            )),
-            (None, Some(Hold::Bundle(b))) => Some(format!(
-                "Bundle {b} doesn't fit the edge's memory budgets. The first configuration is waiting. The bundles need {} of {} available bytes and the overlays need {} of {}.",
+            ))),
+            (None, Some(Hold::Bundle(b))) => Some(Reason::from("Bundle ").bundle(b).text(format!(
+                " doesn't fit the edge's memory budgets. The first configuration is waiting. The bundles need {} of {} available bytes and the overlays need {} of {}.",
                 r.total, r.budget, r.overlay, r.overlay_budget
-            )),
+            ))),
             _ => None,
         };
         let held = message.map(|message| Held {
@@ -2511,11 +2530,23 @@ fn unbuilt_held(
         .collect();
     (!missing.is_empty()).then(|| Held {
         reason: HeldReason::UnbuiltBundle,
-        message: format!(
-            "The scope of a lookup before answering names {}, which has no published build yet. Core keeps serving the current configuration, and other changes wait. Secrets and requests still go out.",
-            missing.join(", ")
-        ),
+        message: unbuilt_message(&missing),
     })
+}
+
+fn unbuilt_message(missing: &[String]) -> Reason {
+    let named = missing
+        .iter()
+        .take(MAX_NAMED)
+        .map(|b| Reason::default().bundle(b));
+    let more = match missing.len().saturating_sub(MAX_NAMED) {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    Reason::from("The scope of a lookup before answering names ")
+        .then(&Reason::join(named, ", "))
+        .text(more)
+        .text(", which has no published build yet. Core keeps serving the current configuration, and other changes wait. Secrets and requests still go out.")
 }
 
 fn unsupported_held(why: &str) -> Held {
@@ -2523,7 +2554,8 @@ fn unsupported_held(why: &str) -> Held {
         reason: HeldReason::UnsupportedRelease,
         message: format!(
             "Edge {why}. Reinstall a supported release on the device. Core is holding new policy and updates."
-        ),
+        )
+        .into(),
     }
 }
 
@@ -2695,6 +2727,58 @@ mod tests {
                     .contains("raise Changes since build (MiB) in the gateway's Settings, under Memory."),
                 "{}",
                 held.message
+            );
+        }
+    }
+
+    #[test]
+    fn a_held_message_keeps_its_last_sentence_with_the_longest_names() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE bundles (id TEXT, name TEXT); CREATE TABLE lookup_providers (id TEXT, name TEXT)",
+        )
+        .unwrap();
+        // As long as a name can be (`config::validate::MAX_NAME` characters).
+        let name = "\u{1f6ab}".repeat(crate::config::validate::MAX_NAME);
+        let ids: Vec<String> = (0..9).map(|i| format!("list-{i}")).collect();
+        for id in &ids {
+            for table in ["bundles", "lookup_providers"] {
+                let sql = format!("INSERT INTO {table} VALUES (?1, ?2)");
+                c.execute(&sql, [id, &name]).unwrap();
+            }
+        }
+        let max = crate::compiler::budget::Resolved {
+            hold: Some(Hold::Bundle(ids[0].clone())),
+            total: u64::MAX,
+            budget: u64::MAX,
+            overlay: u64::MAX,
+            overlay_budget: u64::MAX,
+            ..Default::default()
+        };
+        let module = RenderError::MissingModule {
+            edge: "e".into(),
+            module: "m".repeat(64),
+            provider: ids[0].clone(),
+        };
+        for (message, names, end) in [
+            (
+                Decision::of_budget("key", true, &max).held.unwrap().message,
+                1,
+                "still go out.",
+            ),
+            (
+                Held::of_render(&module).unwrap().message,
+                1,
+                "holds the new configuration back",
+            ),
+            (unbuilt_message(&ids), MAX_NAMED, "and 4 more, which has"),
+            (unbuilt_message(&ids), MAX_NAMED, "still go out."),
+        ] {
+            let text = names::held(Some(&c), &message);
+            assert_eq!(text.matches(&name).count(), names, "{text}");
+            assert!(
+                text.ends_with(end) || (!end.ends_with('.') && text.contains(end)),
+                "{text}"
             );
         }
     }

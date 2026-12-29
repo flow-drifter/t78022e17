@@ -170,6 +170,87 @@ describe("gateway updates, rollout exceptions, critical conditions, flush tracki
     expect(screen.getByText(/was interrupted twice/)).toHaveTextContent("Version 1.2.1 was interrupted twice");
   });
 
+  it("names every list, provider, proxy and upstream group on the page, and links to their IDs (#2906)", async () => {
+    const id = (n: number) => `7b0c3a52-6f0e-4d0b-9a55-1f2e3d4c5b0${n}`;
+    const [list, provider, proxy, group, other] = [1, 2, 3, 4, 5].map(id) as [string, string, string, string, string];
+    const item = (kind: string, target: string) =>
+      makeRolloutItem({ kind, target, published: "head-new-000000002", applied: null, state: "failed", pending_since: T0, reason: "over_budget", detail: "too large" });
+    const since = { since: T0, severity: "warning" };
+    let component: "bundle" | "verdict_set" = "bundle";
+    let state: "blocked" | "reverting" = "blocked";
+    const status = () =>
+      makeEdgeStatus({
+        activation: {
+          target: "cfg-new-000000000002",
+          state,
+          since: T0,
+          steps: { done: 0, total: 2 },
+          failure: { component, id: component === "bundle" ? list : provider, head: null, part: "head", stage: "budget", reason: "too large", attempts: 1, since: T0, at: T1, retry_at: null },
+          not_loaded: [
+            { component: "bundle", id: list, reason: "pending" },
+            { component: "verdict_set", id: provider, reason: "pending" },
+          ],
+        },
+        versions: { config: "cfg-old-000000000001", bundles: { [list]: "head-old-0000001" }, not_loaded: { cold: [other], verdict_sets: [] } },
+        rollout: { state: "failed", config: makeRolloutItem(), bundles: [item("bundle", list)], verdict_sets: [item("verdict_set", provider)], secrets: null },
+        missing_heads: [other],
+        missing_verdict_sets: [provider],
+        conditions: [
+          { kind: "cold_unchecked", key: list, ...since },
+          { kind: "proxy_unreachable", key: proxy, ...since },
+          { kind: "upstream_down", key: group, ...since },
+        ],
+        events: [
+          { at: T1, kind: "activation_failed", detail: { bundle: list, head: "head-new-000000002", stage: "budget", reason: "too large" } },
+          { at: T1, kind: "activated", detail: { verdict_set: provider, head: "head-new-000000002" } },
+          { at: T0, kind: "page_file_refetched", detail: { bundle: list, missing: true } },
+          { at: T0, kind: "page_file_refetched", detail: { provider, still_bad: true } },
+          { at: T0, kind: "condition", detail: { kind: "upstream_down", key: group, change: "appeared" } },
+        ],
+      });
+    const named = (path: string, items: object[]): Route => ({ method: "GET", path, body: { items, next_cursor: null } });
+    const extraRoutes = [
+      named("/bundles", [{ id: list, name: "Ads & trackers", feeds: [] }, { id: other, name: "Malware", feeds: [] }]),
+      named("/lookup-providers", [{ id: provider, name: "Threat check", module: "http_json", config: {} }]),
+      named("/proxies", [{ id: proxy, name: "Exit proxy", protocol: "socks5", address: "192.0.2.9:1080" }]),
+      named("/upstream-groups", [{ id: group, name: "Encrypted DNS", upstreams: [] }]),
+    ];
+    mockApi(makeGatewayRoutes({ status, extraRoutes }));
+    const { qc } = renderLive("/unifi/e1");
+    const page = await screen.findByRole("complementary", { name: "Details" });
+    const read = () => page.textContent;
+    for (const text of [
+      "Bundle · Ads & trackers",
+      "Lookup verdicts · Threat check",
+      "Bundle Ads & trackers: Not loaded yet",
+      "Lookup verdicts Threat check: Not loaded yet",
+      "Bundle Malware: SSD part not loaded",
+      "Missing bundle builds: Malware",
+      "Missing lookup verdict sets: Threat check",
+      ": Exit proxy",
+      ": Encrypted DNS",
+      "Could not apply bundle Ads & trackers",
+      "Started using the lookup verdicts of Threat check",
+      "(Encrypted DNS)",
+      "bundle: Ads & trackers",
+      "provider: Threat check",
+    ])
+      await waitFor(() => expect(read()).toContain(text));
+    expect(within(page).getByRole("link", { name: /Ads & trackers/ })).toHaveAttribute("href", expect.stringContaining(list));
+
+    component = "verdict_set";
+    state = "reverting";
+    await qc.invalidateQueries({ queryKey: ["edges"] });
+    await waitFor(() => expect(read()).toContain("Reverting lookup verdicts for Threat check back"));
+    expect(within(page).getByRole("link", { name: /Threat check/ })).toHaveAttribute("href", expect.stringContaining(provider));
+    expect(read()).not.toContain(id(0).slice(0, -1));
+    expect(read()).not.toContain("Loading");
+
+    // Without a name, such as after it was deleted.
+    qc.setQueryData(["config", "bundles"], []);
+    await waitFor(() => expect(read()).toContain(`Bundle · ${list}`));
+  });
+
   it("says whether the reader of connection names works, so that silence isn't taken for nothing found", async () => {
     const names = { received: 1200, blocked: 3, uncertain: { client: 4, recent_change: 5 }, settling_s: 0 };
     const reader = { reason: null, names: 1200, dropped: 7, packets: 9000, lost: 0 };

@@ -44,8 +44,9 @@ use serde_json::json;
 
 use picket_api::edge_config::{GRANT_MADE, GrantedAllow, MAX_GRANTED_ALLOWS};
 use picket_api::edge_limits::{BYPASS_MAX_DURATION_S, BYPASS_MIN_DURATION_S};
+use picket_api::reason::Reason;
 
-use crate::alerts::{Alerts, Changes, RaiseSpec, Severity};
+use crate::alerts::{Alerts, Changes, RaiseSpec, Severity, names};
 use crate::error::{CoreError, CoreResult};
 use crate::state::AppState;
 
@@ -767,7 +768,7 @@ impl<'a> PolicyOf<'a> {
 /// The policy of an edge whose newest config core holds back.
 pub struct HeldPolicy {
     /// Why core holds it.
-    why: String,
+    why: Reason,
     /// What the edge is served instead; `None` when it gets no policy, and so no grants.
     running: Option<std::sync::Arc<super::publish::Published>>,
 }
@@ -783,12 +784,12 @@ impl HeldPolicy {
         })
     }
 
-    fn refusal(&self, what: &str) -> CoreError {
+    fn refusal(&self, c: &rusqlite::Connection, what: &str) -> CoreError {
         CoreError::ConflictCode(
             "config_held",
             format!(
                 "core holds back a newer configuration for this edge, and {what}. {}",
-                self.why
+                names::held(Some(c), &self.why)
             ),
         )
     }
@@ -804,7 +805,7 @@ impl HeldPolicy {
         profile: &str,
     ) -> CoreResult<EvaluatedPolicy> {
         let Some(p) = &self.running else {
-            return Err(self.refusal("the edge gets no temporary allows meanwhile"));
+            return Err(self.refusal(c, "the edge gets no temporary allows meanwhile"));
         };
         let sent = match p.manifest.assignment.as_ref().filter(|l| l.id != issued.lease.id) {
             Some(l) => crate::unifi::store::assignment_body(c, &p.edge, &l.id)?
@@ -814,7 +815,7 @@ impl HeldPolicy {
         let assignment = sent.as_ref().unwrap_or(&issued.assignment);
         let policy = PolicyOf::Running(&p.config);
         evaluate_governing(model, policy, inputs, &p.edge, assignment, device, profile)
-            .map_err(|_| self.refusal("the one it runs doesn't permit this temporary allow"))
+            .map_err(|_| self.refusal(c, "the one it runs doesn't permit this temporary allow"))
     }
 }
 
@@ -1036,10 +1037,13 @@ fn authorize_grant_create(
     if let (Some(h), Some(r)) = (held, running)
         && duration_s > r.max_duration_s
     {
-        return Err(h.refusal(&format!(
-            "the one it runs permits temporary allows of at most {} seconds",
-            r.max_duration_s
-        )));
+        return Err(h.refusal(
+            c,
+            &format!(
+                "the one it runs permits temporary allows of at most {} seconds",
+                r.max_duration_s
+            ),
+        ));
     }
     Ok(())
 }
