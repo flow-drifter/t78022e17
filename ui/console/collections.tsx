@@ -778,6 +778,12 @@ function rowMatchesScope(
   return true;
 }
 
+function rowMatchesGroups(r: Row, groups: readonly FilterGroup[], selected: ListFilters) {
+  return groups.every(({ kind }) => r.values?.[kind]?.some((v) => selected[kind]?.includes(v)));
+}
+
+const rowMatchesSegments = (r: Row, segments: readonly string[]) => !segments.length || r.tags.some((tag) => segments.includes(tag));
+
 function computePageStart(current: number, listPage: number | undefined, manualPage: number | undefined, total: number) {
   const lastStart = Math.floor(Math.max(0, total - 1) / limit) * limit;
   if (manualPage !== undefined) return Math.min((manualPage - 1) * limit, lastStart);
@@ -1301,26 +1307,29 @@ export function Collection({
       rows.filter(
         (r) =>
           rowMatchesScope(r, term, servedId, gateway, providerId, exactName) &&
-          activeGroups.every(({ kind }) => r.values?.[kind]?.some((v) => selected[kind]?.includes(v))),
+          rowMatchesGroups(r, activeGroups, selected),
       ),
     [rows, term, servedId, gateway, providerId, exactName, activeGroups, selected],
   );
   const filtered = useMemo(
     () =>
       sortCollectionRows(
-        matches.filter((r) => !segments.length || r.tags.some((tag) => segments.includes(tag))),
+        matches.filter((r) => rowMatchesSegments(r, segments)),
         sort,
       ),
     [matches, segments, sort],
   );
-  // Another device can have asked for the name.
-  const otherDevices = useMemo(
-    () =>
-      page === "queries" && !filtered.length && selected.device?.length
-        ? rows.filter((r) => rowMatchesScope(r, term, servedId, gateway, providerId, exactName)).length
-        : 0,
-    [page, filtered, selected.device, rows, term, servedId, gateway, providerId, exactName],
-  );
+  // Another device can have asked for the name. Every other filter stays, as it does when the device is cleared.
+  const otherDevices = useMemo(() => {
+    if (page !== "queries" || filtered.length || !selected.device?.length) return 0;
+    const others = activeGroups.filter(({ kind }) => kind !== "device");
+    return rows.filter(
+      (r) =>
+        rowMatchesScope(r, term, servedId, gateway, providerId, exactName) &&
+        rowMatchesGroups(r, others, selected) &&
+        rowMatchesSegments(r, segments),
+    ).length;
+  }, [page, filtered, selected, activeGroups, segments, rows, term, servedId, gateway, providerId, exactName]);
   const ids = useMemo(() => filtered.map((r) => r.id), [filtered]);
   const current = ids.indexOf(id || "");
   const [width, setWidth] = useState(940);

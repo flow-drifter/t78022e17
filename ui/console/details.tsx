@@ -12,6 +12,7 @@ import { CatalogDetails } from "./manage";
 import { enforceTrial, stopTrial } from "../src/features/profiles/model";
 import { hasDraft } from "./drafts";
 import { acceptsFeed } from "./feed-files";
+import { encryptedDns } from "../src/features/network/edge-dns";
 import { Action, PanelAction, ActionHint, Manage, HeldActions, heldFacts, QuickActions } from "./actions";
 import { AlertInspector } from "./alerts";
 import { StandaloneGateway } from "./edges";
@@ -283,12 +284,21 @@ function TrialSummary({ p, ctx, logs }: Readonly<{ p: Profile; ctx: DetailProps;
   );
 }
 
+/** Who may ask for a profile by name besides those that have it by default. */
+function namedAccessText(clients: number, encrypted: boolean) {
+  if (!clients) return "No client has permission to request this profile by name only.";
+  const count = countLabel(clients, "client");
+  if (encrypted) return count + " can also request this profile by name over DoH or DoT.";
+  return `${count} ${clients === 1 ? "has" : "have"} permission to request this profile by name.`;
+}
+
 export function ProfileDetails({ p, ctx }: Readonly<{ p: Profile; ctx: DetailProps }>) {
   const { data, go, range, tab, setTab } = ctx;
   const clients = data.clients.filter((d) => policy(d)?.profile === p.id);
   const networks = data.networks.filter((n) => mainBinding(n)?.profile === p.id);
   const additional = data.networks.filter((n) => !networks.includes(n) && n.bindings.some((b) => b.profile === p.id));
   const named = data.clients.filter((d) => policy(d)?.profile !== p.id && d.effective[0]?.named.profiles.includes(p.id));
+  const encrypted = !!encryptedDns(data.settings.settings);
   const logs = recent(
     data.queries.filter((l) => l.profile === p.id),
     range,
@@ -330,15 +340,21 @@ export function ProfileDetails({ p, ctx }: Readonly<{ p: Profile; ctx: DetailPro
               <StationList list={data.managed.filter((d) => policy(d)?.profile === p.id)} go={go} />
             </Section>
             <Section title="Named access">
-              <p>
-                {named.length ? countLabel(named.length, "client") + " can also request this profile by name over DoH or DoT." : "No client can request this profile by name only."}
-              </p>
+              {!encrypted && (
+                <Note severity="warning" title="Encrypted DNS is off">
+                  No client can request a profile by name until{" "}
+                  <a className="text-link" {...go.link("admin", undefined, "", undefined, "encrypted-dns-hostname")}>
+                    an encrypted DNS hostname is set
+                  </a>. The permissions below stay configured.
+                </Note>
+              )}
+              <p>{namedAccessText(named.length, encrypted)}</p>
               {named.length > 0 && (
                 <a className="text-link" {...go.link("clients", undefined, "", undefined, undefined, { profile: p.id })}>
                   Clients with this profile <ArrowUpRight size={14} />
                 </a>
               )}
-              {additional.length > 0 && <p>Networks that offer it as an additional profile:</p>}
+              {additional.length > 0 && <p>Networks with it as an additional profile:</p>}
               <RelatedList noun="networks">
                 {additional.map((n) => (
                   <LinkRow key={n.id} id={n.id} page="networks" go={go} icon={<icons.networks />} label={n.name} />

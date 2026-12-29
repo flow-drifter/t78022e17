@@ -231,8 +231,49 @@ try {
   t = await open("alerts?q=Workstation+001+reached+ads", { full: true });
   await t.row();
   await t.page.getByRole("link", { name: "Search queries" }).click();
-  await t.page.getByRole("button", { name: /matches from all devices/ }).click();
-  await t.at(".grid tbody tr").nth(1).waitFor();
+  await t.page.getByRole("button", { name: /matches from all devices/ }).waitFor();
+  const alone = t.page.url();
+  // The number offered is what the list then holds, whatever else is filtered.
+  const offered = async (extra) => {
+    await t.page.goto(alone + extra);
+    await t.page.reload();
+    await t.at(".empty h3").waitFor();
+    const show = t.page.getByRole("button", { name: /from all devices/ });
+    if (!(await show.count())) return 0;
+    const count = Number(/\d+/.exec(await show.innerText())[0]);
+    await show.click();
+    await t.at(".grid tbody tr").first().waitFor();
+    assert.match(await t.at(".list-foot").innerText(), new RegExp(`\\b${count} (matching )?quer`));
+    assert.equal(await t.at(".grid tbody tr").count(), count);
+    return count;
+  };
+  const all = await offered("");
+  const kids = await offered("&profile=kids");
+  const blocked = await offered("&decision=Blocked");
+  assert.ok(kids > 0 && kids < all, `${kids} of ${all}`);
+  assert.ok(blocked > 0 && blocked <= all, `${blocked} of ${all}`);
+  assert.equal(await offered("&decision=Failed"), 0);
+  await t.close();
+
+  // Named access tells what is configured from what works while encrypted DNS is off.
+  t = await open("profiles/guests");
+  const access = t.at('.inspector .section:has(h3:text-is("Named access"))');
+  await t.tab("Assignments");
+  assert.match(await access.innerText(), /can also request this profile by name over DoH or DoT/);
+  const permitted = /\d+ clients?/.exec(await access.innerText())[0];
+  await t.page.getByLabel("Account menu").click();
+  await t.at('.account-menu a[href="#admin"]').click();
+  await t.page.getByLabel("Encrypted DNS hostname", { exact: true }).fill("");
+  await t.page.getByRole("button", { name: "Apply Changes" }).click();
+  await t.page.getByText("Changes saved").waitFor();
+  await t.at('.navlink[href="#profiles"]').click();
+  await t.at(".workspace tbody a").filter({ hasText: "Guests" }).click();
+  await t.tab("Assignments");
+  const off = await access.innerText();
+  assert.match(off, /Encrypted DNS is off[\s\S]*No client can request a profile by name/);
+  assert.ok(off.includes(permitted + " have permission"), off);
+  assert.doesNotMatch(off, /can also request/);
+  await access.getByRole("link", { name: "Clients with this profile" }).waitFor();
   await t.close();
 
   // Networks answer to the gateway name they show, and one offline still shows its settings.
