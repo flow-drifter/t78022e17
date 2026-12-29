@@ -7113,6 +7113,7 @@ async fn a_drive_that_hangs_while_a_list_loads_holds_up_no_change() {
         place: picket_edge::place::Limits {
             down_after: Duration::ZERO,
             back_after: Duration::from_secs(600),
+            reserve: 0,
             ..Default::default()
         },
         check_limit: limit,
@@ -7177,6 +7178,7 @@ async fn what_ends_late_on_the_drive_is_made_good_before_it_is_used() {
         place: picket_edge::place::Limits {
             down_after: Duration::ZERO,
             back_after: Duration::ZERO,
+            reserve: 0,
             ..Default::default()
         },
         ssd_check: Some(Arc::new(move || r)),
