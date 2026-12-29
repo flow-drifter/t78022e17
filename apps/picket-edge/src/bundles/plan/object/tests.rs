@@ -956,7 +956,10 @@ fn a_plan_over_the_budget_is_refused() {
     let Outcome::Refused(r) = &p.outcome else {
         panic!("{:?}", p.outcome)
     };
-    assert_eq!(r.step.as_deref(), Some("bundle new head"));
+    assert_eq!(
+        r.step.as_ref().map(ToString::to_string).as_deref(),
+        Some("bundle new head")
+    );
     assert!(r.peak > r.budget);
     assert!(p.batches.is_empty());
     // Readers holding 15 MiB of what would be freed: retried, not refused.
@@ -1132,7 +1135,7 @@ fn refusals_and_waits_name_what_passes_the_budget() {
         panic!("{:?}", p.outcome)
     };
     assert_eq!(*at, set);
-    assert!(reason.starts_with("the staged step"), "{reason}");
+    assert!(reason.to_string().starts_with("the staged step"), "{reason}");
 }
 
 /// The #229 review scenario on the object's plan: a removed provider Q's directory, which the
@@ -1199,7 +1202,7 @@ fn a_removed_providers_directory_is_never_waited_for_before_the_swap() {
     w.waitable = 8 * MIB;
     let p = adding(&mut w, 25);
     assert!(
-        matches!(&p.outcome, Outcome::Refused(r) if r.step.as_deref() == Some("bundle new head")),
+        matches!(&p.outcome, Outcome::Refused(r) if r.step.as_ref().map(ToString::to_string).as_deref() == Some("bundle new head")),
         "{:?}",
         p.outcome
     );
@@ -1419,7 +1422,11 @@ fn a_step_over_the_budget_besides_the_staged_one_drops_a_layer_listed_or_is_refu
         panic!("{:?} {:?}", p.outcome, p.modes)
     };
     assert!(
-        r.step.as_deref().is_some_and(|s| s.starts_with("bundle big")),
+        r.step
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref()
+            .is_some_and(|s| s.starts_with("bundle big")),
         "{r:?}"
     );
     assert!(p.batches.is_empty());
@@ -1530,7 +1537,11 @@ fn an_earlier_step_and_the_staged_one_over_the_budget_split_the_staged_group() {
         panic!("{:?} {:?}", p.outcome, p.modes)
     };
     assert!(
-        r.step.as_deref().is_some_and(|s| s.starts_with("bundle big")),
+        r.step
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref()
+            .is_some_and(|s| s.starts_with("bundle big")),
         "{r:?}"
     );
     assert!(p.batches.is_empty());
@@ -1652,7 +1663,11 @@ fn a_split_detaches_a_replaced_directory_its_staged_step_needs_detached() {
         panic!("{:?} {:?}", p.outcome, p.modes)
     };
     assert!(
-        r.step.as_deref().is_some_and(|s| s.starts_with("bundle st1")),
+        r.step
+            .as_ref()
+            .map(ToString::to_string)
+            .as_deref()
+            .is_some_and(|s| s.starts_with("bundle st1")),
         "{r:?}"
     );
     assert!(p.detach.is_empty() && p.batches.is_empty());

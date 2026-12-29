@@ -559,6 +559,112 @@ async fn activation_failures_resolve_on_completion_or_plain_versions_only() {
     assert!(!alert_open(&c, &ckey).await);
 }
 
+/// Gives bundle `id` the name `name` in core's database; `None` deletes the bundle.
+async fn name_bundle(c: &common::Core, id: &str, name: Option<&str>) {
+    let (id, name) = (id.to_owned(), name.map(str::to_owned));
+    let write = c.state.db.write(move |conn| {
+        conn.execute("DELETE FROM bundles WHERE id = ?1", [&id])?;
+        if let Some(name) = name {
+            conn.execute(
+                "INSERT INTO bundles(id, name, purpose, max_shard_keys) VALUES (?1, ?2, 'block', 1000)",
+                [&id, &name],
+            )?;
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+    write.await.unwrap();
+}
+
+/// The edge knows only IDs, so core writes the names into its reasons as they come in. Another name,
+/// or none any more, isn't another failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edges_reason_names_its_resources_and_a_rename_is_no_new_failure() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_796_500_000).unwrap());
+    let c = common::start_core_at(plain(), &time).await;
+    c.state.edges.hub.set_heartbeat_interval(Duration::ZERO);
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let (mut ws, _) = a.session(hello("b1")).await;
+    let bundle = "7b0c3a52-6f0e-4d0b-9a55-1f2e3d4c5b6a";
+    let reason = json!(["the running config keeps using ", {"kind": "bundle", "id": bundle}, " (9 MiB)"]);
+    let said = |name: &str| format!("the running config keeps using {name} (9 MiB)");
+    let since = ts(time.now() - jiff::SignedDuration::from_mins(10));
+    let head = picket_api::ids::object_id(b"head");
+    let config = picket_api::ids::object_id(b"config c1");
+    offered(&c, &a.id, bundle, &head, &config).await;
+    let report = |n: u64| {
+        let mut hb = heartbeat("b1", time.now(), 1000 * n, 0);
+        hb["have"] = json!({"activation": {"state": "blocked", "since": since,
+            "failure": {"component": "config", "head": config, "stage": "budget", "reason": reason,
+                        "attempts": n, "since": since, "at": since},
+            "not_loaded": [{"component": "bundle", "id": bundle, "reason": reason}]}});
+        hb["conditions"] = json!([{"kind": "start_fallback", "since": since,
+                                   "detail": {"reason": reason, "config": "x"}}]);
+        json!({"type": "heartbeat", "data": hb})
+    };
+    let failed = format!("edge_activation_failed:{}:config:{config}", a.id);
+    let start = format!("edge_start_fallback:{}", a.id);
+    let resources = json!([{"kind": "bundle", "id": bundle}]);
+    let mut first = None;
+    for (n, name) in [(1, Some("Ads & trackers")), (2, Some("Advertising")), (3, None)] {
+        name_bundle(&c, bundle, name).await;
+        send(&mut ws, report(n)).await;
+        let text = said(name.unwrap_or(bundle));
+        for key in [&failed, &start] {
+            assert!(
+                eventually(|| async {
+                    let al = c.state.alerts.get_by_key(key).await.unwrap();
+                    al.is_some_and(|al| al.details.to_string().contains(&text))
+                })
+                .await,
+                "{key}: {text}"
+            );
+        }
+        let al = c.state.alerts.get_by_key(&failed).await.unwrap().unwrap();
+        assert_eq!(
+            (&al.details["reason"], &al.details["resources"]),
+            (&json!(text), &resources)
+        );
+        let begun = c.state.alerts.get_by_key(&start).await.unwrap().unwrap();
+        assert!(begun.title.contains(&text), "{}", begun.title);
+        assert_eq!(begun.details["detail"]["resources"], resources);
+        let ids = (al.id, al.count, begun.id, begun.count);
+        assert_eq!(*first.get_or_insert(ids), ids, "the same alerts, raised once");
+        // The live status follows the heartbeat's transaction.
+        let shown = || async {
+            let v = picket_core::edges::status::view(&c.state, &a.id).await.unwrap();
+            let act = serde_json::to_value(&v).unwrap()["activation"].clone();
+            act["failure"]["reason"] == text && act["not_loaded"][0]["reason"] == text
+        };
+        assert!(eventually(shown).await, "{text}");
+        let history = c.state.alerts.get(al.id).await.unwrap().1;
+        assert_eq!(history.len(), 1, "raised once");
+    }
+
+    // The events in the log have the name of the time, for good.
+    name_bundle(&c, bundle, Some("Ads & trackers")).await;
+    let t = ts(time.now());
+    let r = a
+        .post_logs(&[
+            json!({"t": "event", "ts": t, "boot": "b1", "seq": 1, "kind": "activation_failed", "config": "x",
+                   "stage": "budget", "reason": reason}),
+            json!({"t": "event", "ts": t, "boot": "b1", "seq": 2, "kind": "recovery_unavailable", "tries": 3,
+                   "reason": reason}),
+        ])
+        .await;
+    assert_eq!(r.status(), 200);
+    name_bundle(&c, bundle, None).await;
+    for seq in [1, 2] {
+        let sql =
+            "SELECT json_extract(detail_json, '$.reason') FROM edge_events WHERE seq = CAST(?1 AS INTEGER)";
+        let kept: Option<String> = q1(&c, sql, vec![seq.to_string()]).await;
+        assert_eq!(kept, Some(said("Ads & trackers")), "{seq}");
+    }
+    let key = format!("recovery_unavailable:{}", a.id);
+    let al = c.state.alerts.get_by_key(&key).await.unwrap().unwrap();
+    assert_eq!(al.details["reason"], said("Ads & trackers"));
+    assert_eq!(al.details["resources"], resources);
+}
+
 /// Records a manifest core published for `edge` (an activation's object), older than any the
 /// publisher writes.
 async fn published_manifest(c: &common::Core, edge: &str, id: &str) {

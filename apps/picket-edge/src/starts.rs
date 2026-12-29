@@ -18,6 +18,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use picket_api::reason::Reason;
 use picket_api::session::condition_kind::START_FALLBACK;
 use picket_api::time::Timestamp;
 
@@ -144,13 +145,13 @@ async fn write(edge: &Edge, f: impl FnOnce(&mut State) + Send + 'static) {
 /// The stored config can't run, so the edge has none (`for_good`: trying it again won't help). Said
 /// at once then; else only after a while, as what it waits for usually comes. From then on an end
 /// of this run doesn't count as the start's: it isn't what the edge does any more.
-pub async fn cannot_run(edge: &Edge, reason: &str, for_good: bool) {
+pub async fn cannot_run(edge: &Edge, reason: &Reason, for_good: bool) {
     let state = edge.state.get();
     // Without a stored config there is nothing to run yet, as on a first install.
     let Some(config) = state.configs.first() else {
         return;
     };
-    let reason = crate::diag::cap(reason);
+    let reason = crate::diag::cap_reason(reason);
     let waits = !for_good && edge.started.elapsed() < edge.bundles.start_grace();
     if !waits && state.start.is_some() {
         write(edge, |s| s.start = None).await;

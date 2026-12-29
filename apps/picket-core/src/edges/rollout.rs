@@ -261,12 +261,12 @@ pub fn derive(named: &[Named], live: &EdgeLive, online: bool) -> Rollout {
                 a.not_loaded
                     .iter()
                     .find(|p| p.component == n.kind && p.id == n.target)
-                    .map(|p| p.reason.as_str())
+                    .map(|p| p.reason.to_string())
             });
             let (state, reason, detail) = if runs && !not_loaded {
                 (ItemState::Applied, None, None)
             } else if not_loaded && (runs || object_runs) {
-                match why_not_loaded {
+                match why_not_loaded.as_deref() {
                     Some("storage_unavailable") => {
                         (ItemState::Pending, Some(Reason::StorageUnavailable), None)
                     }
@@ -309,7 +309,7 @@ pub fn derive(named: &[Named], live: &EdgeLive, online: bool) -> Rollout {
                         a.failure
                             .as_ref()
                             .filter(|f| failure_is_for(f, n))
-                            .map(|f| f.reason.clone()),
+                            .map(|f| f.reason.to_string()),
                     ),
                     (Some(_), Some((f, blocked))) if failure_is_for(f, n) => (
                         if blocked {
@@ -318,7 +318,7 @@ pub fn derive(named: &[Named], live: &EdgeLive, online: bool) -> Rollout {
                             ItemState::Pending
                         },
                         Some(failure_reason(f, blocked)),
-                        Some(f.reason.clone()),
+                        Some(f.reason.to_string()),
                     ),
                     (Some(_), Some((f, _))) => (
                         ItemState::Pending,

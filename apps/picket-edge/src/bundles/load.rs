@@ -727,7 +727,7 @@ impl Loader<'_> {
             store::Local::Path(p) => {
                 turn.counts(&a, a.used());
                 let (f, len) = crate::fsutil::open_nofollow_bounded(&p, max)
-                    .map_err(|e| PatternsError::Read(e.to_string()))?;
+                    .map_err(|e| PatternsError::Read(crate::fsutil::cause(&e)))?;
                 let len = usize::try_from(len).map_err(|_| PatternsError::Limits)?;
                 let input = std::io::BufReader::with_capacity(READ_BUFFER, ssd_jobs::reading(f));
                 PatternsPart::load_streamed(head, &id, input, len, budget, rich, &a)
@@ -739,7 +739,7 @@ impl Loader<'_> {
         };
         // A drive that stops answering is a copy that can't be read: another one may be.
         let r = on_disk(self.edge, &at, build).await;
-        Ok(r.unwrap_or_else(|e| Err(PatternsError::Read(e.reason).into())))
+        Ok(r.unwrap_or_else(|e| Err(PatternsError::Read(e.reason.to_string()).into())))
     }
 
     /// True when `seq` starts a part of `r`'s chain (the base, or one of its deltas).
@@ -1357,13 +1357,12 @@ pub async fn admit_whole(
     )
     .await
     .map_err(|e| StepError {
-        reason: format!(
-            "{} (head {} needs {} MiB, {} MiB more while it loads)",
-            e.reason,
+        reason: e.reason.text(format!(
+            " (head {} needs {} MiB, {} MiB more while it loads)",
             picket_api::ids::short_id(&head.id),
             ram.div_ceil(1 << 20),
             scratch.saturating_add(margin).div_ceil(1 << 20)
-        ),
+        )),
         ..e
     })?;
     let budget = (cfg.memory.bundle_budget_mib as usize).saturating_mul(1 << 20);

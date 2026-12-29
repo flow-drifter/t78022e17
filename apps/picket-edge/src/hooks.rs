@@ -13,6 +13,7 @@ use arc_swap::ArcSwap;
 use async_trait::async_trait;
 
 use picket_api::edge_config::{EdgeConfig, GrantedAllow, InstallNow, ReleaseOffer, RevokedAllows};
+use picket_api::reason::Reason;
 use picket_api::session::FwStats;
 
 use crate::desired::Desired;
@@ -90,14 +91,14 @@ pub enum Activation {
     Retry {
         at: Box<Component>,
         stage: String,
-        reason: String,
+        reason: Reason,
     },
     /// The object can't be run (it can't be built): the active one keeps running and this object
     /// isn't retried until core sends another or, when it `lost` a file, has that file again.
     Failed {
         at: Box<Component>,
         stage: String,
-        reason: String,
+        reason: Reason,
         /// The key of a file the object needs and core answers 404 for.
         lost: Option<String>,
     },

@@ -110,7 +110,7 @@ pub fn status(edge: &Edge) -> Value {
         SsdState::Passing => json!({"state": "passing"}),
         SsdState::Failing(f) => json!({"state": "failing", "reason": f.as_str()}),
     };
-    json!({
+    let mut status = json!({
         "edge_version": picket_api::release_version(),
         "boot": edge.boot,
         "up_ms": edge.up_ms(),
@@ -215,5 +215,8 @@ pub fn status(edge: &Edge) -> Value {
         "update": state.update,
         "starts": state.starts,
         "commands": edge.admin.names(),
-    })
+    });
+    // For a person at the gateway: core writes the names, the edge has only the IDs.
+    picket_api::reason::write_reasons(&mut status, &ToString::to_string);
+    status
 }

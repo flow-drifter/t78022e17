@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use picket_api::edge_api::keys;
+use picket_api::reason::Reason;
 
 use crate::core_client::{ClientError, ObjectReply};
 use crate::edge::Edge;
@@ -79,7 +80,7 @@ impl Caps {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StepError {
     pub stage: &'static str,
-    pub reason: String,
+    pub reason: Reason,
     /// The object can't run as it stands (it doesn't fit the budget, or core sent something
     /// invalid, or lost a file): not attempted again until core sends another object or, for a
     /// lost file, has it again.
@@ -89,18 +90,18 @@ pub struct StepError {
 }
 
 impl StepError {
-    pub fn retry(stage: &'static str, reason: impl Into<String>) -> Self {
+    pub fn retry(stage: &'static str, reason: impl Into<Reason>) -> Self {
         Self {
             stage,
-            reason: crate::diag::cap(reason.into()),
+            reason: crate::diag::cap_reason(&reason.into()),
             permanent: false,
             lost: None,
         }
     }
-    pub fn permanent(stage: &'static str, reason: impl Into<String>) -> Self {
+    pub fn permanent(stage: &'static str, reason: impl Into<Reason>) -> Self {
         Self {
             stage,
-            reason: crate::diag::cap(reason.into()),
+            reason: crate::diag::cap_reason(&reason.into()),
             permanent: true,
             lost: None,
         }
@@ -109,7 +110,7 @@ impl StepError {
     pub fn lost(stage: &'static str, key: &str) -> Self {
         Self {
             lost: Some(key.to_owned()),
-            ..Self::permanent(stage, format!("{key}: core doesn't have it (404)"))
+            ..Self::permanent(stage, file(key).text(": core doesn't have it (404)"))
         }
     }
 }
@@ -130,9 +131,14 @@ impl Unreadable {
             return;
         }
         self.retry |= !matches!(e.kind(), io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput);
-        let e = crate::diag::cap(e);
-        tracing::warn!("a local copy can't be read and is left as it is: {e}");
-        self.why.push(e);
+        tracing::warn!(
+            "a local copy can't be read and is left as it is: {}",
+            crate::diag::cap(e)
+        );
+        let cause = crate::diag::cap(fsutil::cause(e));
+        if !self.why.contains(&cause) {
+            self.why.push(cause);
+        }
     }
 
     /// `e`, which came of trying core instead, with why the local copies didn't do. Retried even
@@ -146,17 +152,34 @@ impl Unreadable {
             .filter(|w| !e.reason.contains(w))
             .collect();
         if !new.is_empty() {
-            e.reason = crate::diag::cap(format_args!(
-                "{}; can't read the local copy: {}",
-                e.reason,
-                new.join("; ")
-            ));
+            let new = format!("; can't read the local copy: {}", new.join("; "));
+            e.reason = crate::diag::cap_reason(&e.reason.text(new));
         }
         if self.retry {
             e.permanent = false;
             e.lost = None;
         }
         e
+    }
+}
+
+impl StepError {
+    /// What [`Display`](std::fmt::Display) writes, with its resources.
+    pub fn said(&self) -> Reason {
+        Reason::from(format!("{}: ", self.stage)).then(&self.reason)
+    }
+}
+
+/// The file `key` as a reason names it: by its list or provider, not by its path.
+fn file(key: &str) -> Reason {
+    let short = |id: &str| picket_api::ids::short_id(id.trim_end_matches(".json")).to_owned();
+    match key.split('/').collect::<Vec<_>>()[..] {
+        ["bundles", b, "heads", id] => Reason::from(format!("version {} of bundle ", short(id))).bundle(b),
+        ["verdict-sets", p, "heads", id] => {
+            Reason::from(format!("verdicts {} of lookup provider ", short(id))).lookup_provider(p)
+        }
+        ["blobs", id] => Reason::from(format!("file {}", short(id))),
+        _ => key.into(),
     }
 }
 
@@ -309,15 +332,21 @@ async fn write_file(edge: &Edge, path: &Path, bytes: Arc<Vec<u8>>) -> io::Result
     edge.storage.on_disk(&[path], (), write).await?
 }
 
+/// The error `e` at `path`, where the file `key` belongs: the path goes to the edge's log only.
+fn at_path(stage: &'static str, key: &str, path: &Path, e: &io::Error) -> StepError {
+    tracing::warn!("{}: {}", path.display(), crate::diag::cap(e));
+    StepError::retry(stage, file(key).text(format!(": {}", fsutil::cause(e))))
+}
+
 fn client_error(stage: &'static str, key: &str, e: ClientError) -> StepError {
     match e {
         // Core sent something that fails verification or a limit: core is untrusted (README §2).
-        ClientError::Invalid(m) => StepError::retry("verify", format!("{key}: {m}")),
+        ClientError::Invalid(m) => StepError::retry("verify", file(key).text(format!(": {m}"))),
         ClientError::Refused(why) => StepError::retry(REFUSED, why),
         // A blob a head names that core no longer has is lost, not late: an attempt would end the
         // same way until core names another head or has the file again.
         ClientError::NotFound if key.starts_with("blobs/") => StepError::lost(stage, key),
-        other => StepError::retry(stage, format!("{key}: {other}")),
+        other => StepError::retry(stage, file(key).text(format!(": {other}"))),
     }
 }
 
@@ -395,9 +424,13 @@ pub fn read_verified(local: Local, id: &str, max: u64) -> Result<Vec<u8>, String
     match local {
         Local::Bytes(b) => Ok(b),
         Local::Path(p) => {
-            let b = fsutil::read_nofollow_bounded(&p, max).map_err(|e| format!("{}: {e}", p.display()))?;
+            let b = fsutil::read_nofollow_bounded(&p, max).map_err(|e| {
+                tracing::warn!("reading {}: {e}", p.display());
+                format!("its file: {}", fsutil::cause(&e))
+            })?;
             if picket_api::ids::object_id(&b) != id {
-                return Err(format!("{} fails its BLAKE3 check", p.display()));
+                tracing::warn!("{} fails its BLAKE3 check", p.display());
+                return Err("its file fails its BLAKE3 check".into());
             }
             Ok(b)
         }
@@ -463,7 +496,7 @@ async fn fetch_from_core(
     let Some(core) = edge.core.load_full() else {
         return Err(StepError::retry(
             "fetch",
-            format!("{key}: no usable local copy, and no core to fetch it from"),
+            file(key).text(": no usable local copy, and no core to fetch it from"),
         ));
     };
     // Where files are kept: streamed to disk as it arrives (verified), then read back once.
@@ -504,12 +537,12 @@ async fn fetch_verified(
     let bytes = match core.get_object(key, None, max).await {
         Ok(ObjectReply::Body { bytes, .. }) => bytes,
         Ok(ObjectReply::NotModified) => {
-            return Err(StepError::retry("fetch", format!("{key}: unexpected 304")));
+            return Err(StepError::retry("fetch", file(key).text(": unexpected 304")));
         }
         Err(e) => return Err(client_error("fetch", key, e)),
     };
     if picket_api::ids::object_id(&bytes) != id {
-        return Err(StepError::retry("verify", format!("{key}: blake3 mismatch")));
+        return Err(StepError::retry("verify", file(key).text(": blake3 mismatch")));
     }
     Ok(bytes)
 }
@@ -548,10 +581,10 @@ async fn download_to(
         .parent()
         .ok_or_else(|| StepError::retry("store", "a file with no directory"))?;
     if let Err(e) = create_dir(edge, dir).await {
-        return Err(StepError::retry("store", format!("{}: {e}", dir.display())));
+        return Err(at_path("store", key, dir, &e));
     }
     match download(edge, core, path, id, key, max, install).await {
-        Err(ClientError::Io(m)) => Err(StepError::retry("store", format!("{key}: {m}"))),
+        Err(ClientError::Io(m)) => Err(StepError::retry("store", file(key).text(format!(": {m}")))),
         r => r.map_err(|e| client_error("fetch", key, e)),
     }
 }
@@ -607,9 +640,10 @@ async fn download(
         Ok(Err(e)) => return Err(e),
         Err(r) => r,
     };
-    on_disk
-        .flatten()
-        .map_err(|e| ClientError::Io(crate::diag::cap(e)))
+    on_disk.flatten().map_err(|e| {
+        tracing::warn!("storing a file: {}", crate::diag::cap(&e));
+        ClientError::Io(crate::diag::cap(fsutil::cause(&e)))
+    })
 }
 
 fn admit_size(edge: &Edge, path: &Path, bytes: u64) -> Result<(), ClientError> {
@@ -730,15 +764,13 @@ pub(super) async fn copy_or_download(
                 Ok(true) => return Ok(()),
                 Ok(false) => {
                     remove(edge, dest, install).await;
-                    return Err(StepError::retry(
-                        "store",
-                        format!("{}: the copy doesn't verify", dest.display()),
-                    ));
+                    let why = file(key).text(": the copy doesn't verify");
+                    return Err(StepError::retry("store", why));
                 }
-                Err(e) => return Err(StepError::retry("store", format!("reading back the copy: {e}"))),
+                Err(e) => return Err(at_path("store", key, dest, &e)),
             },
             Err(e) => {
-                return Err(StepError::retry("store", format!("{}: {e}", dest.display())));
+                return Err(at_path("store", key, dest, &e));
             }
         }
     }
@@ -760,7 +792,7 @@ async fn download_copy(
     let Some(core) = edge.core.load_full() else {
         return Err(StepError::retry(
             "fetch",
-            format!("{key}: no usable local copy, and no core to fetch it from"),
+            file(key).text(": no usable local copy, and no core to fetch it from"),
         ));
     };
     if is_head {
@@ -768,7 +800,7 @@ async fn download_copy(
         admit(edge, dest, u64::try_from(bytes.len()).unwrap_or(u64::MAX))?;
         return write_file(edge, dest, Arc::new(Vec::from(bytes)))
             .await
-            .map_err(|e| StepError::retry("store", format!("{}: {e}", dest.display())));
+            .map_err(|e| at_path("store", key, dest, &e));
     }
     download_to(edge, &core, dest, id, key, max, install).await
 }
@@ -911,7 +943,7 @@ async fn fetch_page_file(
     let Some(core) = edge.core.load_full() else {
         return Err(StepError::retry(
             "fetch",
-            format!("{key}: no usable local copy, and no core to fetch it from"),
+            file(key).text(": no usable local copy, and no core to fetch it from"),
         ));
     };
     let dir = path
@@ -919,7 +951,7 @@ async fn fetch_page_file(
         .ok_or_else(|| StepError::retry("fetch", "page file has no directory"))?;
     if let Err(e) = create_dir(edge, dir).await {
         edge.storage.recheck();
-        return Err(StepError::retry("fetch", format!("{}: {}", dir.display(), e)));
+        return Err(at_path("fetch", key, dir, &e));
     }
     let max = size.unwrap_or(MAX_PAGE_FILE).min(MAX_PAGE_FILE);
     download_page_file(edge, &core, dir, id, key, max, install).await
@@ -936,12 +968,12 @@ pub(super) async fn refetch_page_file_locked(
     let Some(core) = edge.core.load_full() else {
         return Err(StepError::retry(
             "fetch",
-            format!("{key}: no core to fetch it from"),
+            file(&key).text(": no core to fetch it from"),
         ));
     };
     let dir = path
         .parent()
-        .ok_or_else(|| StepError::retry("fetch", format!("{key}: no parent directory")))?;
+        .ok_or_else(|| StepError::retry("fetch", file(&key).text(": no parent directory")))?;
     let max = size.unwrap_or(MAX_PAGE_FILE).min(MAX_PAGE_FILE);
     download_page_file(edge, &core, dir, id, &key, max, install).await
 }
@@ -958,7 +990,7 @@ async fn download_page_file(
     match download(edge, core, &dir.join(id), id, key, max, Some(install)).await {
         Err(ClientError::Io(m)) => {
             edge.storage.recheck();
-            Err(StepError::retry("fetch", format!("{key}: {m}")))
+            Err(StepError::retry("fetch", file(key).text(format!(": {m}"))))
         }
         r => r.map_err(|e| client_error("fetch", key, e)),
     }
@@ -1025,6 +1057,38 @@ pub fn blob_key(id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reason_names_a_file_by_its_list_and_keeps_the_cause() {
+        let id = "7f".repeat(32);
+        let said = |key: &str, e| client_error("fetch", key, e).reason;
+        let head = said(&keys::bundle_head("ads", &id), ClientError::NotFound);
+        let cause = ClientError::NotFound.to_string();
+        assert_eq!(
+            head.to_string(),
+            format!("version 7f7f7f7f7f7f7f7f of bundle ads: {cause}")
+        );
+        assert_eq!(
+            head,
+            Reason::from("version 7f7f7f7f7f7f7f7f of bundle ")
+                .bundle("ads")
+                .text(format!(": {cause}"))
+        );
+        let set = said(
+            &keys::verdict_set_head("vp", &id),
+            ClientError::Invalid("blake3 mismatch".into()),
+        );
+        assert_eq!(
+            set.to_string(),
+            "verdicts 7f7f7f7f7f7f7f7f of lookup provider vp: blake3 mismatch"
+        );
+        assert_eq!(set.resources().count(), 1);
+        let blob = said(&keys::blob(&id), ClientError::NotFound);
+        assert_eq!(
+            blob.to_string(),
+            "file 7f7f7f7f7f7f7f7f: core doesn't have it (404)"
+        );
+    }
 
     /// A copy holds all of the file, also when that takes several synced steps, and one that fails leaves
     /// nothing.

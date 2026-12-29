@@ -180,7 +180,7 @@ fn over_headroom(first: &ObjectStep, b: &Batch, budget: u64) -> Option<RevertHea
         return None;
     }
     Some(RevertHeadroom {
-        step: first.name(),
+        step: first.name().to_string(),
         forward: b.peak,
         revert: alone.unwrap_or(0),
         headroom: budget.saturating_sub(b.start),
@@ -261,14 +261,13 @@ pub fn replan(
                 step: Some(st.name()),
                 peak: p,
                 budget: plan.budget,
-                reason: format!(
-                    "{} would peak at {} MiB with {} MiB of replaced parts held past wait_freed, \
+                reason: st.name().text(format!(
+                    " would peak at {} MiB with {} MiB of replaced parts held past wait_freed, \
                      over the budget of {} MiB",
-                    st.name(),
                     p.div_ceil(MIB),
                     lingering.div_ceil(MIB),
                     plan.budget >> 20
-                ),
+                )),
                 // Mid-attempt: the attempt fails as the config's, and reverts.
                 at: At::Config,
             }));
@@ -495,7 +494,10 @@ mod tests {
         assert_eq!(again[0].start, 40 * MIB);
         // With 75 MiB held, step 4 no longer fits: the attempt fails there and reverts.
         let e = replan(&plan, 4, 85 * MIB, 75 * MIB).unwrap_err();
-        assert_eq!(e.step.as_deref(), Some("bundle b shards/0"));
+        assert_eq!(
+            e.step.map(|s| s.to_string()).as_deref(),
+            Some("bundle b shards/0")
+        );
         assert_eq!(e.peak, 105 * MIB);
         assert!(e.reason.contains("wait_freed"), "{}", e.reason);
         // Held parts narrow the batches still to come.

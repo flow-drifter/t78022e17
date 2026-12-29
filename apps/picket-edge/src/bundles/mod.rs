@@ -98,6 +98,7 @@ use picket_api::edge_config::EdgeConfig;
 
 use crate::desired::Desired;
 use picket_api::logs::{Versions, event_kind};
+use picket_api::reason::Reason;
 use picket_api::session::{NotLoadedPart, condition_kind};
 use picket_bundle::alloc::Allowance;
 use picket_bundle::head::{Head, IpShardRef, PATTERNS, RICH, ShardRef};
@@ -376,7 +377,7 @@ pub struct BundleManager {
     serving: ArcSwap<BTreeMap<String, Vec<String>>>,
     /// The follower's last failure for each part it couldn't load, by (`bundle` or
     /// `verdict_set`, id): the reason `have.activation.not_loaded` gives.
-    follow_failed: Mutex<BTreeMap<(&'static str, String), String>>,
+    follow_failed: Mutex<BTreeMap<(&'static str, String), Reason>>,
     /// `have.activation.not_loaded`, republished with `versions`.
     not_loaded: ArcSwap<Vec<NotLoadedPart>>,
     /// Replaced parts still held past their `wait_freed` deadline: counted as resident until the
@@ -465,12 +466,12 @@ struct AttemptCtx {
 }
 
 /// Emits the `activation_failed` event of attempt `ctx` as a whole, not of one of its steps.
-fn attempt_failed(edge: &Edge, t: &ActivationTarget, ctx: &AttemptCtx, stage: &str, reason: &str) {
+fn attempt_failed(edge: &Edge, t: &ActivationTarget, ctx: &AttemptCtx, stage: &str, reason: &Reason) {
     edge.logs.event_with_seq(event_kind::ACTIVATION_FAILED, |seq| {
         let mut f = fields(&[
             ("config", short(&t.config_version).into()),
             ("stage", stage.into()),
-            ("reason", crate::diag::cap(reason).into()),
+            ("reason", crate::diag::cap_reason(reason).into()),
             ("attempt_id", ctx.id.clone().into()),
             ("target_object", ctx.target_object.clone().into()),
             ("seq_start", ctx.seq_start.into()),
@@ -757,7 +758,7 @@ struct RevertPending {
 
 /// Why a revert stopped.
 struct RevertError {
-    reason: String,
+    reason: Reason,
     /// It can't go better by retrying: a budget refusal past the pin wait, or a file core no
     /// longer has.
     permanent: bool,
@@ -942,33 +943,52 @@ impl HaveProvider for BundleHave {
 /// The `budget` failure of a step whose activation peak passes `bundle_budget_mib` with only
 /// what the running config names left to unload (#70): `peak` bytes, `held` the bundles kept for
 /// the running config (name, bytes). Says what would make it fit.
-fn peak_over_budget(cfg: &EdgeConfig, peak: usize, held: &[(Arc<str>, usize)]) -> StepError {
-    let mut names: Vec<&str> = held.iter().map(|(k, _)| &**k).collect();
-    names.sort_unstable();
-    let bytes: usize = held.iter().map(|(_, m)| *m).sum();
-    let mut reason = format!(
+fn peak_over_budget(
+    cfg: &EdgeConfig,
+    peak: usize,
+    held: impl IntoIterator<Item = (Reason, usize)>,
+) -> StepError {
+    let (mut names, sizes): (Vec<Reason>, Vec<usize>) = held.into_iter().unzip();
+    names.sort_by_cached_key(Reason::to_string);
+    let bytes: usize = sizes.iter().sum();
+    let reason = Reason::from(format!(
         "bundles and verdict directories would peak at {} MiB during this activation, over \
          bundle_budget_mib {}",
         peak.div_ceil(MIB),
         cfg.memory.bundle_budget_mib
-    );
-    if names.is_empty() {
-        reason.push_str(&format!(
+    ));
+    let reason = if names.is_empty() {
+        reason.text(format!(
             "; in the gateway's Settings in core's console, under Memory, raise Bundles (MiB) to at least {}",
             peak.div_ceil(MIB)
-        ));
+        ))
     } else {
-        reason.push_str(&format!(
-            ": the running config keeps using {} ({} MiB) until this config is live, so they stay \
-             in memory; in the gateway's Settings in core's console, under Memory, raise Bundles (MiB) \
-             to at least {}, or make the change in two configs (the first without {})",
-            names.join(", "),
-            bytes.div_ceil(MIB),
-            peak.div_ceil(MIB),
-            names.join(", ")
-        ));
-    }
+        let names = Reason::join(names, ", ");
+        reason
+            .text(": the running config keeps using ")
+            .then(&names)
+            .text(format!(
+                " ({} MiB) until this config is live, so they stay in memory; in the gateway's \
+                 Settings in core's console, under Memory, raise Bundles (MiB) to at least {}, or make \
+                 the change in two configs (the first without them)",
+                bytes.div_ceil(MIB),
+                peak.div_ceil(MIB),
+            ))
+    };
     StepError::permanent("budget", reason)
+}
+
+/// What `run` undoes: the bundles it changed.
+fn undone_bundles<'a>(run: impl IntoIterator<Item = &'a journal::Entry>) -> Reason {
+    let bundles: BTreeSet<&str> = run
+        .into_iter()
+        .flat_map(|e| e.bundles.iter().map(|(b, _)| &**b))
+        .collect();
+    if bundles.is_empty() {
+        return "undoing the change of the DNS settings".into();
+    }
+    let bundles = Reason::join(bundles.into_iter().map(|b| Reason::default().bundle(b)), ", ");
+    Reason::from("undoing the change of bundle ").then(&bundles)
 }
 
 /// The names of what `run` undoes, the last first.
@@ -1360,7 +1380,7 @@ impl BundleManager {
         *self.failed_at.lock().unwrap_or_else(PoisonError::into_inner) = c;
     }
 
-    fn follow_result(&self, kind: &'static str, id: &str, failure: Option<String>) {
+    fn follow_result(&self, kind: &'static str, id: &str, failure: Option<Reason>) {
         let mut g = self.follow_failed.lock().unwrap_or_else(PoisonError::into_inner);
         match failure {
             Some(f) => {
@@ -1385,9 +1405,9 @@ impl BundleManager {
                 failed
                     .get(&(kind, id.clone()))
                     .cloned()
-                    .unwrap_or_else(|| "pending".to_owned())
+                    .unwrap_or_else(|| "pending".into())
             } else {
-                "storage_unavailable".to_owned()
+                "storage_unavailable".into()
             },
         };
         let list: Vec<NotLoadedPart> = v
@@ -1446,7 +1466,7 @@ impl BundleManager {
                 .not_loaded
                 .load()
                 .iter()
-                .any(|p| p.reason != "storage_unavailable")
+                .any(|p| p.reason != "storage_unavailable".into())
     }
 
     /// A revert that stopped is pending (#153 §3.7): the edge serves a leftover of the failed
@@ -2170,7 +2190,9 @@ impl BundleManager {
         bundle: &str,
         step: &plan::Step,
     ) -> Result<Allowance, StepError> {
-        let what = format!("bundle {bundle} {}", step.kind.part());
+        let what = Reason::from("bundle ")
+            .bundle(bundle)
+            .text(format!(" {}", step.kind.part()));
         self.allowance_for(edge, cfg, &what, (step.builds, step.scratch, step.margin))
     }
 
@@ -2180,7 +2202,7 @@ impl BundleManager {
         &self,
         edge: &Edge,
         cfg: &Desired,
-        what: &str,
+        what: &Reason,
         (builds, scratch, margin): (u64, u64, u64),
     ) -> Result<Allowance, StepError> {
         let budget = (cfg.memory.bundle_budget_mib as usize).saturating_mul(MIB);
@@ -2193,13 +2215,13 @@ impl BundleManager {
         if peak > u64::try_from(budget).unwrap_or(u64::MAX) {
             return Err(StepError::retry(
                 "budget",
-                format!(
-                    "{what}: this step would peak at {} MiB, over bundle_budget_mib {} ({} MiB in \
+                what.clone().text(format!(
+                    ": this step would peak at {} MiB, over bundle_budget_mib {} ({} MiB in \
                      use now)",
                     peak.div_ceil(MIB as u64),
                     cfg.memory.bundle_budget_mib,
                     resident.div_ceil(MIB)
-                ),
+                )),
             ));
         }
         Ok(Allowance::new(
@@ -2874,6 +2896,7 @@ impl BundleManager {
                     ),
                 ));
             }
+            let held = held.iter().map(|(k, m)| (Reason::default().bundle(k), *m));
             return Err(peak_over_budget(cfg, left, held));
         }
         Ok((peak, evict))
@@ -2960,14 +2983,18 @@ impl BundleManager {
         &self,
         cfg: &Desired,
         start: &Before,
-        (b, h, why): (&str, &str, &str),
+        (b, h, why): (&str, &str, &Reason),
         fallen: &mut BTreeMap<String, unstaged::Fallback>,
     ) -> Arc<Desired> {
         let rec = start.record.get(b);
         let serves = match fallen.get_mut(b) {
             // The record's head failed too.
             Some(f) => {
-                f.reason = crate::diag::cap(format!("{}; the record's head {}: {why}", f.reason, short(h)));
+                let also = f
+                    .reason
+                    .clone()
+                    .text(format!("; the record's head {}: ", short(h)));
+                f.reason = crate::diag::cap_reason(&also.then(why));
                 f.serves = None;
                 None
             }
@@ -2978,7 +3005,7 @@ impl BundleManager {
                     unstaged::Fallback {
                         head: h.to_owned(),
                         serves: serves.clone(),
-                        reason: crate::diag::cap(why),
+                        reason: crate::diag::cap_reason(why),
                     },
                 );
                 serves
@@ -3034,7 +3061,7 @@ impl BundleManager {
     /// (bundle, head, why) when it failed at a head of `cfg` at any stage but `budget` (a head
     /// that loads but doesn't fit isn't one that loads from neither the store nor core). Taken
     /// from [`Self::failed_at`]: the start goes on.
-    fn unloadable(&self, cfg: &Desired, a: &Activation) -> Option<(String, String, String)> {
+    fn unloadable(&self, cfg: &Desired, a: &Activation) -> Option<(String, String, Reason)> {
         let (Activation::Retry { stage, reason, .. } | Activation::Failed { stage, reason, .. }) = a else {
             return None;
         };
@@ -3321,7 +3348,7 @@ impl BundleManager {
                 return Activation::Failed {
                     at: Box::new(Component::config()),
                     stage: "build".into(),
-                    reason,
+                    reason: reason.into(),
                     lost: None,
                 };
             }
@@ -3329,7 +3356,7 @@ impl BundleManager {
                 return Activation::Failed {
                     at: Box::new(Component::config()),
                     stage: "build".into(),
-                    reason: crate::diag::cap(e),
+                    reason: crate::diag::cap(e).into(),
                     lost: None,
                 };
             }
@@ -3551,7 +3578,7 @@ impl BundleManager {
                 // lookups can ask the provider until the follower has the set.
                 Err(e) if t.from_disk && e.stage == "fetch" && !e.permanent => {
                     tracing::warn!("verdict set {p} head {}: {e}; starting without it", short(h));
-                    self.follow_result("verdict_set", p, Some(e.to_string()));
+                    self.follow_result("verdict_set", p, Some(e.said()));
                 }
                 Err(e) => {
                     tracing::warn!("verdict set {p} head {}: {e}", short(h));
@@ -3590,7 +3617,7 @@ impl BundleManager {
             let a = Activation::Retry {
                 at: Box::new(Component::config()),
                 stage: "firewall".into(),
-                reason,
+                reason: reason.into(),
             };
             return self.reverted(edge, t, &before, cold_ok, a).await;
         }
@@ -4283,11 +4310,8 @@ impl BundleManager {
                 Some(Activation::Retry {
                     at: Box::new(Component::config()),
                     stage: "revert".into(),
-                    reason: format!(
-                        "the revert of object {} comes first: {}",
-                        short(&target),
-                        e.reason
-                    ),
+                    reason: Reason::from(format!("the revert of object {} comes first: ", short(&target)))
+                        .then(&e.reason),
                 })
             }
         }
@@ -4450,14 +4474,15 @@ impl BundleManager {
                     continue;
                 }
                 journal::Cut::Refuse { peak } => {
-                    let names = self.lock_journal().entries.last().map(|e| e.names.join(" + "));
+                    let last: Vec<_> = self.lock_journal().entries.last().cloned().into_iter().collect();
+                    let why = format!(
+                        " would peak at {} MiB, over bundle_budget_mib {}",
+                        peak.div_ceil(1 << 20),
+                        cfg.memory.bundle_budget_mib
+                    );
+                    tracing::info!("undoing {}{why}", undone(&last));
                     return Err(RevertError {
-                        reason: format!(
-                            "undoing {} would peak at {} MiB, over bundle_budget_mib {}",
-                            names.unwrap_or_default(),
-                            peak.div_ceil(1 << 20),
-                            cfg.memory.bundle_budget_mib
-                        ),
+                        reason: crate::diag::cap_reason(&undone_bundles(&last).text(why)),
                         permanent: true,
                     });
                 }
@@ -4497,8 +4522,9 @@ impl BundleManager {
                     split_last(&mut self.lock_journal(), &e.to_string());
                 }
                 Err(e) => {
+                    tracing::info!("undoing {}: {e}", undone(&run));
                     return Err(RevertError {
-                        reason: format!("undoing {}: {e}", undone(&run)),
+                        reason: crate::diag::cap_reason(&undone_bundles(&run).text(": ").then(&e.said())),
                         permanent: e.permanent || e.stage == "budget",
                     });
                 }
@@ -4654,6 +4680,7 @@ impl BundleManager {
             return Ok(Bundle::clone(&x));
         }
         let lerr = |e: picket_bundle::reader::LoadError| StepError::retry("load", e.to_string());
+        let of = |what: &str| Reason::from("bundle ").bundle(bundle).text(format!(": {what}"));
         let mut src = journal::Source {
             edge,
             mgr: self,
@@ -4725,19 +4752,13 @@ impl BundleManager {
                     b
                 } else {
                     if v.layer.iter().any(|h| !b.layer().iter().any(|o| o.head == *h)) {
-                        return Err(StepError::retry(
-                            "revert",
-                            format!("bundle {bundle}: a layer part it had is gone"),
-                        ));
+                        return Err(StepError::retry("revert", of("a layer part it had is gone")));
                     }
                     b.keeping_layer(&v.layer)
                 }
             }
             None => {
-                return Err(StepError::retry(
-                    "revert",
-                    format!("bundle {bundle}: nothing to rebuild from"),
-                ));
+                return Err(StepError::retry("revert", of("nothing to rebuild from")));
             }
         };
         b = match &v.previous {
@@ -4750,7 +4771,7 @@ impl BundleManager {
                     None => {
                         return Err(StepError::retry(
                             "revert",
-                            format!("bundle {bundle}: the version its union retained is gone"),
+                            of("the version its union retained is gone"),
                         ));
                     }
                 };
@@ -4760,11 +4781,11 @@ impl BundleManager {
         if b.versions() != v.versions {
             return Err(StepError::retry(
                 "revert",
-                format!(
-                    "bundle {bundle}: rebuilt as {:?}, where it was {:?}",
+                of(&format!(
+                    "rebuilt as {:?}, where it was {:?}",
                     b.versions(),
                     v.versions
-                ),
+                )),
             ));
         }
         Ok(b)
@@ -5028,23 +5049,26 @@ impl BundleManager {
         };
         let active = edge.active();
         let runs = |k: &str| active.config.as_ref().is_some_and(|c| c.bundles.contains_key(k));
-        let mut held: Vec<(Arc<str>, usize)> = active
+        let mut held: Vec<(Reason, usize)> = active
             .bundles
             .bundles
             .iter()
             .filter(|(k, _)| runs(k) && !cfg.bundles.contains_key(&***k))
-            .map(|(k, b)| (Arc::clone(k), b.memory_usage()))
+            .map(|(k, b)| (Reason::default().bundle(k), b.memory_usage()))
             .collect();
         held.extend(
             self.sets
                 .load()
                 .iter()
                 .filter(|(p, _)| !cfg.verdict_sets.contains_key(*p))
-                .map(|(p, s)| (Arc::<str>::from(format!("verdict set {p}")), s.set.index_bytes())),
+                .map(|(p, s)| {
+                    let name = Reason::from("the verdicts of ").lookup_provider(p);
+                    (name, s.set.index_bytes())
+                }),
         );
-        let e = peak_over_budget(cfg, usize::try_from(r.peak).unwrap_or(usize::MAX), &held);
+        let e = peak_over_budget(cfg, usize::try_from(r.peak).unwrap_or(usize::MAX), held);
         StepError {
-            reason: format!("{step}: {}", e.reason),
+            reason: crate::diag::cap_reason(&step.clone().text(": ").then(&e.reason)),
             ..e
         }
     }
@@ -5212,7 +5236,7 @@ impl BundleManager {
                 Some((i, e)) => {
                     #[cfg(feature = "testkit")]
                     self.note(|x| {
-                        let step = plan.steps.get(*i).map_or_else(String::new, |st| st.name());
+                        let step = plan.steps.get(*i).map_or_else(Reason::default, |st| st.name());
                         x.divergences.push(format!(
                             "re-planned batch {} as single steps from {step}: it didn't fit beside \
                              the batch's earlier steps ({}), which go out without it",
@@ -5657,7 +5681,12 @@ impl BundleManager {
             .await
             .map_err(Unlayered::Failed)?;
         let allowance = self
-            .allowance_for(edge, cfg, &format!("bundle {bundle} overrides"), layer.cost())
+            .allowance_for(
+                edge,
+                cfg,
+                &Reason::from("bundle ").bundle(bundle).text(" overrides"),
+                layer.cost(),
+            )
             .map_err(Unlayered::Failed)?;
         let parts = Loader {
             edge,
@@ -6969,7 +6998,7 @@ impl BundleManager {
             let head = match self.head_info(edge, k, &head_id).await {
                 Ok(h) => h,
                 Err(e) => {
-                    self.follow_result("bundle", k, Some(e.to_string()));
+                    self.follow_result("bundle", k, Some(e.said()));
                     continue;
                 }
             };
@@ -6986,7 +7015,7 @@ impl BundleManager {
                 Some(Ok(a)) => a,
                 Some(Err(e)) => {
                     tracing::info!("bundle {k}: cold part not loaded yet: {e}");
-                    self.follow_result("bundle", k, Some(e.to_string()));
+                    self.follow_result("bundle", k, Some(e.said()));
                     continue;
                 }
                 None => continue,
@@ -7005,7 +7034,7 @@ impl BundleManager {
                     drop(b);
                     if let Err(e) = self.fit(edge, &cfg, k, &nb, true).await {
                         tracing::warn!("bundle {k}: cold part not loaded: {e}");
-                        self.follow_result("bundle", k, Some(e.to_string()));
+                        self.follow_result("bundle", k, Some(e.said()));
                         continue;
                     }
                     self.follow_result("bundle", k, None);
@@ -7026,7 +7055,7 @@ impl BundleManager {
                 }
                 Err(e) => {
                     tracing::info!("bundle {k}: cold part not loaded yet: {e}");
-                    self.follow_result("bundle", k, Some(e.to_string()));
+                    self.follow_result("bundle", k, Some(e.said()));
                 }
             }
         }
@@ -7044,7 +7073,7 @@ impl BundleManager {
                     Ok(None) => self.follow_result("verdict_set", p, None),
                     Err(e) => {
                         tracing::info!("verdict set {p}: not loaded yet: {e}");
-                        self.follow_result("verdict_set", p, Some(e.to_string()));
+                        self.follow_result("verdict_set", p, Some(e.said()));
                     }
                 }
             }
@@ -7152,7 +7181,7 @@ impl BundleManager {
             _ if on_ssd => None,
             // On the way back: the copy is still whole.
             Err(_) if to_ssd => Some(("in_use", String::new())),
-            Err(e) if e.stage == store::REFUSED => Some(("incomplete", e.reason)),
+            Err(e) if e.stage == store::REFUSED => Some(("incomplete", e.reason.to_string())),
             Err(e) => Some(("incomplete", e.stage.to_owned())),
             // An edge without an SSD runs like this.
             Ok(()) => edge.storage.ssd.is_some().then(|| ("in_use", String::new())),
@@ -7359,7 +7388,12 @@ impl BundleManager {
                 .ok()
                 .and_then(|b| picket_bundle::head::Manifest::from_bytes(&b).ok());
             let m = m.ok_or_else(|| {
-                StepError::retry("verify", format!("{k}: shard manifest {}", short(&s.base)))
+                StepError::retry(
+                    "verify",
+                    Reason::from("bundle ")
+                        .bundle(k)
+                        .text(format!(": shard manifest {}", short(&s.base))),
+                )
             })?;
             for (name, f) in &m.files {
                 let pages = name == picket_bundle::head::COLD_PAGES;

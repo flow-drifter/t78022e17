@@ -320,8 +320,9 @@ Done:
       which §3.5 makes safe; every other state the revert publishes is one the attempt published,
       or O.
     - `Refuse`: a single step still short: the revert stops (15:12) before fetching anything, as a
-      forward step whose planned peak no longer fits does: "undoing <names> would peak at <n> MiB,
-      over bundle_budget_mib <m>", permanent, so `recovery_unavailable`.
+      forward step whose planned peak no longer fits does: "undoing the change of bundle <lists>
+      would peak at <n> MiB, over bundle_budget_mib <m>" (the edge logs the steps' names), permanent,
+      so `recovery_unavailable`.
   - When an undo fails anyway: a publication undoing several gives way to the last alone (until
     one goes through); a budget refusal of one entry within what stuck queries pin waits one more
     deadline and tries it again; a budget refusal of an entry with steps splits it; anything else

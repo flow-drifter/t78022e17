@@ -139,6 +139,12 @@ pub fn cut(s: &mut String, max: usize) {
     }
 }
 
+fn cut_to(s: &str, max: usize) -> String {
+    let mut s = s.to_owned();
+    cut(&mut s, max);
+    s
+}
+
 fn cut_opt(s: &mut Option<String>, max: usize) {
     if let Some(v) = s {
         cut(v, max);
@@ -285,7 +291,7 @@ fn sanitize_activation(a: &mut ActivationStatus) {
         if !stage.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') || stage.len() > 32 {
             *stage = "unknown".into();
         }
-        cut(reason, MAX_REASON);
+        *reason = reason.capped(MAX_REASON, cut_to);
     }
     not_loaded.retain(|p| matches!(p.component.as_str(), "bundle" | "verdict_set") && is_label(&p.id));
     not_loaded.truncate(MAX_NOT_LOADED);
@@ -295,7 +301,7 @@ fn sanitize_activation(a: &mut ActivationStatus) {
         reason,
     } in not_loaded
     {
-        cut(reason, MAX_REASON);
+        *reason = reason.capped(MAX_REASON, cut_to);
     }
 }
 
@@ -1253,14 +1259,14 @@ mod tests {
                     head: Some("nope".into()),
                     part: Some("a part".into()),
                     stage: "Bad Stage".into(),
-                    reason: "r".repeat(4000),
+                    reason: "r".repeat(4000).into(),
                     ..Default::default()
                 }),
                 not_loaded: (0..200)
                     .map(|i| NotLoadedPart {
                         component: if i == 0 { "other".into() } else { "bundle".into() },
                         id: format!("b{i}"),
-                        reason: "p".repeat(4000),
+                        reason: "p".repeat(4000).into(),
                     })
                     .collect(),
                 ..Default::default()
@@ -1274,10 +1280,10 @@ mod tests {
         assert_eq!((f.component.as_str(), f.id.as_deref()), ("config", None));
         assert_eq!((f.head.as_deref(), f.part.as_deref()), (None, None));
         assert_eq!(f.stage, "unknown");
-        assert_eq!(f.reason.len(), MAX_REASON);
+        assert_eq!(f.reason.to_string().len(), MAX_REASON);
         assert_eq!(a.not_loaded.len(), MAX_NOT_LOADED);
         assert_eq!(a.not_loaded[0].id, "b1");
-        assert_eq!(a.not_loaded[0].reason.len(), MAX_REASON);
+        assert_eq!(a.not_loaded[0].reason.to_string().len(), MAX_REASON);
 
         // What is well-formed stays as sent.
         let good = ActivationStatus {

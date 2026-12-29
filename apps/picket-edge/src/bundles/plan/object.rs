@@ -56,6 +56,7 @@ use super::taint::{self, BundleFacts, StageReason, Tainted};
 use super::{Current, Layer, NoLayer, StepKind, layer_with, plan_with, to_u64, whole_cost};
 use crate::desired::Desired;
 use crate::hooks::ActivationTarget;
+use picket_api::reason::Reason;
 
 const MIB: u64 = 1 << 20;
 
@@ -299,10 +300,10 @@ impl ObjectStep {
     }
 
     /// The step's name as events and errors name it.
-    pub fn name(&self) -> String {
+    pub fn name(&self) -> Reason {
         match (&self.bundle, &self.kind) {
-            (Some(b), Some(k)) => format!("bundle {b} {}", k.part()),
-            (Some(b), None) => format!("bundle {b}"),
+            (Some(b), Some(k)) => Reason::from("bundle ").bundle(b).text(format!(" {}", k.part())),
+            (Some(b), None) => Reason::from("bundle ").bundle(b),
             _ => match self.phase {
                 Phase::Begin => "phase 1".into(),
                 Phase::Transitional => "the transitional runtime".into(),
@@ -368,10 +369,10 @@ impl At {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refusal {
     /// The step that doesn't fit (`None`: the steady state).
-    pub step: Option<String>,
+    pub step: Option<Reason>,
     pub peak: u64,
     pub budget: u64,
-    pub reason: String,
+    pub reason: Reason,
     pub at: At,
 }
 
@@ -384,7 +385,7 @@ pub enum Outcome {
     Degraded(Degraded),
     /// Retried: what readers or stuck queries hold is all that is in the way, or a head can't be
     /// read now.
-    Wait { reason: String, at: At },
+    Wait { reason: Reason, at: At },
     /// Refused at stage `budget` before anything is fetched.
     Refused(Refusal),
 }
@@ -1571,7 +1572,12 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
     }
     if let Some(first) = unread.first() {
         plan.outcome = Outcome::Wait {
-            reason: format!("the heads of {} can't be read now", unread.join(", ")),
+            reason: Reason::from("the heads of ")
+                .then(&Reason::join(
+                    unread.iter().map(|b| Reason::default().bundle(b)),
+                    ", ",
+                ))
+                .text(" can't be read now"),
             at: At::Bundle {
                 bundle: (*first).to_owned(),
                 head: cfg.bundles.get(*first).cloned().unwrap_or_default(),
@@ -1670,7 +1676,8 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
                  bundle_budget_mib {}",
                 steady.div_ceil(MIB),
                 cfg.memory.bundle_budget_mib
-            ),
+            )
+            .into(),
             at: steady_at(&ctx, &plan.modes, budget, Share::Memory),
         });
         plan.steps = steps;
@@ -1685,7 +1692,8 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
                 "overlays would take {} MiB once this config is live, over overlay_budget_mib {}",
                 overlays.div_ceil(MIB),
                 cfg.memory.overlay_budget_mib
-            ),
+            )
+            .into(),
             at: steady_at(&ctx, &plan.modes, overlay_budget, Share::Overlays),
         });
         plan.steps = steps;
@@ -1719,7 +1727,7 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
         // detaching or degrading (#153 §5.3, record 0150's order).
         if let Some(waitable) = waitable_if_unpinned(&ctx, &plan.modes, Shape::Normal, start, &steps, budget)
         {
-            let name = steps.get(i).map_or_else(|| "a step".to_owned(), ObjectStep::name);
+            let name = steps.get(i).map_or_else(|| "a step".into(), ObjectStep::name);
             let at = step_at(&ctx, &plan.modes, steps.get(i), before, budget);
             plan.outcome = waiting(&name, peak, cfg.memory.bundle_budget_mib, waitable, at);
             plan.steps = steps;
@@ -1775,7 +1783,7 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
         if plan.detach.is_empty()
             && let Some((i, peak, before)) = first_over(start, &steps, budget)
         {
-            let name = steps.get(i).map_or_else(|| "a step".to_owned(), ObjectStep::name);
+            let name = steps.get(i).map_or_else(|| "a step".into(), ObjectStep::name);
             let at = step_at(&ctx, &plan.modes, steps.get(i), before, budget);
             // Retried when the attempt fits once readers let go, however it is planned then.
             let waitable = fits_once_released(s).then(|| {
@@ -1808,13 +1816,13 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
 }
 
 /// The refusal of step `name`, which would peak at `peak` with `before` resident.
-fn over_budget(name: String, peak: u64, before: u64, budget: u64, budget_mib: u32, at: At) -> Outcome {
+fn over_budget(name: Reason, peak: u64, before: u64, budget: u64, budget_mib: u32, at: At) -> Outcome {
     Outcome::Refused(Refusal {
-        reason: format!(
-            "{name} would peak at {} MiB with {} MiB resident, over bundle_budget_mib {budget_mib}",
+        reason: name.clone().text(format!(
+            " would peak at {} MiB with {} MiB resident, over bundle_budget_mib {budget_mib}",
             peak.div_ceil(MIB),
             before.div_ceil(MIB),
-        ),
+        )),
         step: Some(name),
         peak,
         budget,
@@ -1869,14 +1877,14 @@ fn fits_once_released(s: &Start<'_>) -> bool {
     )
 }
 
-fn waiting(step: &str, peak: u64, budget_mib: u32, waitable: u64, at: At) -> Outcome {
+fn waiting(step: &Reason, peak: u64, budget_mib: u32, waitable: u64, at: At) -> Outcome {
     Outcome::Wait {
-        reason: format!(
-            "{step} would peak at {} MiB, over bundle_budget_mib {budget_mib}, until readers \
+        reason: step.clone().text(format!(
+            " would peak at {} MiB, over bundle_budget_mib {budget_mib}, until readers \
              release {} MiB of replaced verdict directories and parts",
             peak.div_ceil(MIB),
             waitable.div_ceil(MIB)
-        ),
+        )),
         at,
     }
 }

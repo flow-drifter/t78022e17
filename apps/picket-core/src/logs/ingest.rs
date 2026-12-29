@@ -66,6 +66,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use jiff::Timestamp;
 use picket_api::logs::{AckPoint, AllowAction, ConditionChange, EventRecord, LookupRecord, event_kind};
+use picket_api::reason::Reason;
 use rusqlite::{OptionalExtension, Transaction, params};
 use serde_json::json;
 use tokio::sync::{Semaphore, watch};
@@ -1474,7 +1475,8 @@ fn store_one(
                 .then(|| decode::event_str(e, "result_id").map(str::to_string))
                 .flatten()
                 .filter(|s| !s.is_empty() && s.len() <= 64);
-            let detail = serde_json::to_string(&e.fields).unwrap_or_else(|_| "{}".into());
+            let mut detail = serde_json::Value::Object(e.fields.clone());
+            names::reasons_in(Some(tx), &mut detail);
             let n = tx.execute(
                 "INSERT OR IGNORE INTO edge_events(edge_id, boot, seq, at, kind, result_id, detail_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1485,7 +1487,7 @@ fn store_one(
                     crate::util::ts(&e.h.ts),
                     e.kind,
                     result_id,
-                    detail
+                    detail.to_string()
                 ],
             )?;
             if n == 0 {
@@ -1625,7 +1627,8 @@ fn store_one(
             Ok(Stored::New)
         }
         Record::Condition(c) => {
-            let detail = json!({"kind": c.kind, "key": c.key, "change": c.change, "time": crate::util::ts(&c.time), "detail": c.detail});
+            let mut detail = json!({"kind": c.kind, "key": c.key, "change": c.change, "time": crate::util::ts(&c.time), "detail": c.detail});
+            names::reasons_in(Some(tx), &mut detail);
             let n = tx.execute(
                 "INSERT OR IGNORE INTO edge_events(edge_id, boot, seq, at, kind, detail_json) VALUES (?1, ?2, ?3, ?4, 'condition', ?5)",
                 params![edge, c.h.boot, c.h.seq, crate::util::ts(&c.time), detail.to_string()],
@@ -2083,18 +2086,19 @@ fn recovery_unavailable_spec(
     let reason = e
         .fields
         .get("reason")
-        .and_then(serde_json::Value::as_str)
-        .map(|r| crate::util::sanitize_for_message(r, 512));
+        .and_then(|r| serde_json::from_value::<Reason>(r.clone()).ok());
     let tries = e.fields.get("tries").and_then(serde_json::Value::as_u64);
-    Ok(RaiseSpec::new(
+    let mut spec = RaiseSpec::new(
         "recovery_unavailable",
         Severity::Warning,
         recovery_key(edge),
         format!("Edge {edge_name}: a failed activation can't be undone ({named})"),
-        json!({"edge": edge, "target": target, "claimed_target": claimed, "reason": reason, "tries": tries,
-               "boot": e.h.boot}),
+        json!({"edge": edge, "target": target, "claimed_target": claimed, "reason": reason.as_ref().map(|r| names::reason(Some(tx), r)),
+               "tries": tries, "boot": e.h.boot}),
     )
-    .edge(edge))
+    .edge(edge);
+    names::note_resources(&mut spec.details, reason.as_ref());
+    Ok(spec)
 }
 
 /// True when a hello from a later boot of `edge` replaced `boot`, given `at`, the time of a

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::edge_limits::Shape;
 use crate::histogram::Histogram;
 use crate::logs::Versions;
+use crate::reason::Reason;
 use crate::time::Timestamp;
 
 /// Largest session message core reads, in bytes.
@@ -387,7 +388,7 @@ pub struct ActivationFailure {
     /// waits before the next (`retrying`) or, after three, refuses them until core sends others
     /// (`blocked`).
     pub stage: String,
-    pub reason: String,
+    pub reason: Reason,
     /// Attempts that failed on this component at this head, over every config object since
     /// `since` (an object's id changes with each flush request or release offer).
     pub attempts: u32,
@@ -415,7 +416,7 @@ pub struct NotLoadedPart {
     pub id: String,
     /// `storage_unavailable` (no usable SSD), `pending` (not loaded yet), or the last failure
     /// loading it (`<stage>: <reason>`).
-    pub reason: String,
+    pub reason: Reason,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
