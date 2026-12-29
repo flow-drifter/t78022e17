@@ -812,6 +812,11 @@ impl Suppressor {
             && denyallow_permits(&self.denyallow, &self.denyallow_entities, labels, text, sem)
     }
 
+    /// [`Suppressor::suppresses`] for a query of some type.
+    pub fn suppresses_some_type(&self, labels: &[&[u8]], text: &str, sem: NameSemantics) -> bool {
+        denyallow_permits(&self.denyallow, &self.denyallow_entities, labels, text, sem)
+    }
+
     /// True when it has no condition: the target is removed outright.
     pub fn is_unconditional(&self) -> bool {
         self.dnstype.is_none() && self.denyallow.is_empty() && self.denyallow_entities.is_empty()

@@ -247,7 +247,8 @@ async fn in_scope(c: &Core, bundle: &'static str, names: Vec<String>) -> Vec<Opt
         .unwrap()
 }
 
-/// A lookup provider's scope against the edge's answers for `qs`: names asked without a client.
+/// A lookup provider's scope against the edge's answers for `qs`: what it says of a name holds for each of the
+/// name's queries.
 async fn scope_agrees(
     c: &Core,
     bundle: &'static str,
@@ -256,27 +257,33 @@ async fn scope_agrees(
     edge: &[String],
 ) {
     // Which of two rewrites counts depends on every rule before them. The scope check reads one name's
-    // rules and doesn't take the order the build stored, so it may be undecided there, and only there.
-    let rewrites = |i: usize| {
+    // rules and doesn't take the order the build stored, so it may be undecided there. So it may where a rule
+    // depends on the query, and nowhere else.
+    let may_differ = |i: usize| {
         let of = i * GROUPS / qs.len();
-        let lines = text.iter().flat_map(|groups| &groups[of]);
-        lines.filter(|l| l.contains("dnsrewrite")).count()
+        let lines = || text.iter().flat_map(|groups| &groups[of]);
+        let conditions = ["dnstype", "client", "ctag"];
+        lines().filter(|l| l.contains("dnsrewrite")).count() > 1
+            || lines().any(|l| conditions.iter().any(|c| l.contains(c)))
     };
-    let mut names = Vec::new();
-    let mut in_edge = Vec::new();
+    // A name's queries follow each other.
+    let mut names: Vec<(String, Vec<bool>, bool)> = Vec::new();
     for (i, (q, answer)) in qs.iter().zip(edge).enumerate() {
-        let plain = q.qtype == 1 && q.client_ip.is_none() && q.ip.is_none();
-        if plain {
-            names.extend(q.name.clone());
-            in_edge.push((answer == "in-scope", rewrites(i) > 1));
+        let Some(name) = q.name.as_ref().filter(|_| q.ip.is_none()) else {
+            continue;
+        };
+        if names.last().is_none_or(|(n, ..)| n != name) {
+            names.push((name.clone(), Vec::new(), may_differ(i)));
         }
+        names.last_mut().unwrap().1.push(answer == "in-scope");
     }
-    let scope = in_scope(c, bundle, names.clone()).await;
-    for ((n, scope), (edge, may_differ)) in names.iter().zip(scope).zip(in_edge) {
-        assert!(
-            scope == Some(edge) || scope.is_none() && may_differ,
-            "scope: {n}: {scope:?}, edge {edge}: {text:#?}"
-        );
+    let scope = in_scope(c, bundle, names.iter().map(|(n, ..)| n.clone()).collect()).await;
+    let undecided = scope.iter().filter(|s| s.is_none()).count();
+    assert!(undecided * 2 < scope.len(), "{undecided} of {}", scope.len());
+    for ((n, edge, may_differ), scope) in names.iter().zip(scope) {
+        assert_eq!(edge.len(), 4, "{n}");
+        let right = scope.map_or(*may_differ, |s| edge.iter().all(|e| *e == s));
+        assert!(right, "scope: {n}: {scope:?}, edge {edge:?}: {text:#?}");
     }
 }
 
