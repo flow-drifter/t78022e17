@@ -137,7 +137,7 @@ pub fn after_check(
 ) -> rusqlite::Result<()> {
     let key = format!("feed_stale:{}", i.feed);
     if let Some((model, t_change, pattern)) = &i.change {
-        let (count, span_days) = changes_before(tx, &i.feed, *t_change)?;
+        let (count, span_days) = changes_before(tx, &i.feed, *t_change, schedule::to_secs(i.now))?;
         let r = Reference::new(model.clone(), *t_change, count, span_days, pattern.clone());
         super::store::set_stale_ref(tx, &i.feed, Some(&r.to_json()))?;
         alerts.resolve_in(tx, &key, Some(&json!({"by": "the feed changed"})), ch)?;
@@ -149,7 +149,7 @@ pub fn after_check(
     let t = schedule::to_secs(i.now);
     if r.count_from(t, schedule::to_secs(i.wrong_after)) {
         // Its changes were counted up to that date.
-        let (count, span_days) = changes_before(tx, &i.feed, t)?;
+        let (count, span_days) = changes_before(tx, &i.feed, t, t)?;
         r = Reference::new(r.model, t, count, span_days, r.pattern);
         super::store::set_stale_ref(tx, &i.feed, Some(&r.to_json()))?;
     }
@@ -195,9 +195,10 @@ pub fn reference(c: &rusqlite::Connection, feed: &str) -> rusqlite::Result<Optio
 
 /// Changes of the feed's current epoch in the 60 days up to `t` (Unix seconds), warm-start
 /// changes included, and how many of those days the epoch observed: from its warm start's span
-/// or its first successful check, whichever is earlier.
-fn changes_before(c: &rusqlite::Connection, feed: &str, t: f64) -> rusqlite::Result<(usize, f64)> {
-    let hi = crate::util::ts(&schedule::from_unix(t + 1.0));
+/// or its first successful check, whichever is earlier. The change of the check at `seen` counts too: when its
+/// time isn't known, `t` is a guess from before that check, and its row has the check's time only.
+fn changes_before(c: &rusqlite::Connection, feed: &str, t: f64, seen: f64) -> rusqlite::Result<(usize, f64)> {
+    let hi = crate::util::ts(&schedule::from_unix(t.max(seen) + 1.0));
     let lo = crate::util::ts(&schedule::from_unix(t - 60.0 * DAY));
     let (epoch, warm_span): (Option<String>, Option<String>) = c
         .query_row(

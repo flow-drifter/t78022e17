@@ -99,6 +99,30 @@ async fn a_change_freezes_how_often_the_feed_changed() {
     assert!(per_day < count && per_day > count / 2, "{seen:?}");
 }
 
+/// A feed that goes quiet is missed from its fifth change on, the last one included. Its source gives no times,
+/// so a change is known only by the check that saw it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_feed_that_changed_five_times_is_missed() {
+    let signed_in = json!({"web": {"tls": "off", "session_idle": "12h", "session_lifetime": "7d"}});
+    for (changes, counted) in [(4, None), (5, Some(json!(5)))] {
+        let (srv, body) = list_server().await;
+        let time = picket_core::clock::ManualTime::starting_at("2026-11-21T10:00:00Z".parse().unwrap());
+        let c = core_with_time(Some(&srv), Some(signed_in.clone()), Some(time.clone())).await;
+        *body.lock().unwrap() = names("a", 50);
+        create_feed(&c, feed_def("f", "exact")).await;
+        first_run(&c, "f").await;
+        for n in 1..=changes + 8 {
+            time.advance(std::time::Duration::from_secs(11 * 3600));
+            *body.lock().unwrap() = names("a", 50 + n.min(changes));
+            check_now(&c, "f").await;
+        }
+        let sql = "SELECT count(*) FROM feed_changes WHERE feed_id = ?1 AND t_change IS NULL";
+        assert_eq!(q_i64(&c, sql, "f").await, changes as i64);
+        let alert = c.state.alerts.get_by_key("feed_stale:f").await.unwrap();
+        assert_eq!(alert.map(|a| a.details["changes_in_60d"].clone()), counted);
+    }
+}
+
 /// The `! Expires:` of a file that isn't applied holds no check back; once it is accepted, it does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_that_is_not_applied_sets_no_expires_floor() {
