@@ -439,6 +439,9 @@ impl LookupModule for Module {
     fn config_schema(&self) -> schemars::Schema {
         schemars::schema_for!(RawConfig)
     }
+    fn validate(&self, cfg: &serde_json::Value) -> Result<(), String> {
+        Config::deserialize(cfg).map(|_| ()).map_err(|e| e.to_string())
+    }
 
     async fn lookup(&self, ctx: &LookupCtx, cfg: &Value, name: &str) -> Result<Answer, LookupError> {
         let cfg = ctx

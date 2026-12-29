@@ -31,11 +31,7 @@ fn modules() -> Catalogues {
         .register(Arc::new(reference_download::Example))
         .unwrap();
     Arc::make_mut(&mut modules.lookups)
-        .register(
-            "example_lookup",
-            Arc::new(|| Arc::new(reference_lookup::Example)),
-            Arc::new(reference_lookup::validate),
-        )
+        .register_module::<reference_lookup::Example>()
         .unwrap();
     modules
 }

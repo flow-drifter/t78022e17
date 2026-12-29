@@ -13,6 +13,9 @@ impl LookupModule for Bulk {
     fn config_schema(&self) -> schemars::Schema {
         schemars::schema_for!(BatchSettings)
     }
+    fn validate(&self, _cfg: &serde_json::Value) -> Result<(), String> {
+        Ok(())
+    }
     fn batch_settings(&self, cfg: &Value) -> Option<BatchSettings> {
         serde_json::from_value(cfg.clone()).ok()
     }

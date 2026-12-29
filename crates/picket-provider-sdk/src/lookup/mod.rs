@@ -48,6 +48,10 @@ pub struct BatchSettings {
 pub trait LookupModule: Send + Sync {
     fn id(&self) -> &'static str;
     fn config_schema(&self) -> schemars::Schema;
+    /// Checks a `config` before it is saved, and again as core starts. Its secrets are replaced by
+    /// placeholders, so their values can't be checked here. The administrator sees the error. The
+    /// registry calls it on an instance made for the check.
+    fn validate(&self, cfg: &serde_json::Value) -> Result<(), String>;
     /// One lookup. The caller enforces the deadline, caching, single-flight, rate limits, pauses
     /// and breaker.
     async fn lookup(
