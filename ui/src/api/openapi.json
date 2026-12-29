@@ -27439,7 +27439,7 @@
   "info": {
     "description": "The UI API of picket-core. Every operation but signing in and out needs a session: `POST session` checks the administrator's password and sets the session cookie, which the browser then sends. Mutating requests need `X-Picket-UI: 1` and, when the browser sends an Origin, the page's own. Bodies are JSON (`application/json`), except a feed's file, sent as it is (`text/plain` or `application/octet-stream`); another media type is 415. Every response carries `Cache-Control: no-store`: what the API answers belongs to a session, and no cache between the browser and core may keep it.",
     "title": "Picket core UI API",
-    "version": "1.0.2"
+    "version": "1.0.3"
   },
   "openapi": "3.1.0",
   "paths": {

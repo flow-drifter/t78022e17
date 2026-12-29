@@ -700,7 +700,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "picket-api"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "base64",
  "blake3",
@@ -717,7 +717,7 @@ dependencies = [
 
 [[package]]
 name = "picket-helper-api"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "schemars",
  "serde",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "picket-lookup-dns"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -756,7 +756,7 @@ dependencies = [
 
 [[package]]
 name = "picket-lookup-http-json"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "picket-provider-sdk"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -801,11 +801,11 @@ dependencies = [
 
 [[package]]
 name = "picket-version"
-version = "1.0.2"
+version = "1.0.3"
 
 [[package]]
 name = "picket-wire"
-version = "1.0.2"
+version = "1.0.3"
 dependencies = [
  "base64",
  "hickory-proto",
