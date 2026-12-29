@@ -897,9 +897,8 @@ function networkProfileHelp(value: string) {
   return "Clients that inherit this profile use it for DNS, DoH and DoT. They can also request it by name.";
 }
 
-function destinationLabel(destination: DemoPolicy["destination"]) {
-  const value = destination ?? "off";
-  return value.charAt(0).toUpperCase() + value.slice(1);
+function destinationLabel(destination: DemoPolicy["destination"] = "off") {
+  return destination.charAt(0).toUpperCase() + destination.slice(1);
 }
 
 function destinationHelp(destination?: DemoPolicy["destination"]) {

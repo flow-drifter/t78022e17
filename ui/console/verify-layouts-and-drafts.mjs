@@ -243,7 +243,7 @@ try {
     const count = Number(/\d+/.exec(await show.innerText())[0]);
     await show.click();
     await t.at(".grid tbody tr").first().waitFor();
-    assert.match(await t.at(".list-foot").innerText(), new RegExp(`\\b${count} (matching )?quer`));
+    assert.match(await t.at(".list-foot").innerText(), new RegExp(String.raw`\b${count} (matching )?quer`));
     assert.equal(await t.at(".grid tbody tr").count(), count);
     return count;
   };
@@ -260,7 +260,7 @@ try {
   const access = t.at('.inspector .section:has(h3:text-is("Named access"))');
   await t.tab("Assignments");
   assert.match(await access.innerText(), /can also request this profile by name over DoH or DoT/);
-  const permitted = /\d+ clients?/.exec(await access.innerText())[0];
+  const permitted = /^\d+ clients?/m.exec(await access.innerText())[0];
   await t.page.getByLabel("Account menu").click();
   await t.at('.account-menu a[href="#admin"]').click();
   await t.page.getByLabel("Encrypted DNS hostname", { exact: true }).fill("");

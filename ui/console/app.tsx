@@ -98,6 +98,11 @@ function readRouteFilters(params: URLSearchParams) {
   return filters;
 }
 
+function readListPage(params: URLSearchParams) {
+  const page = Number(params.get("page"));
+  return Number.isInteger(page) && page > 1 ? page : undefined;
+}
+
 function readRoute(): Route {
   const [path = "", query] = window.location.hash.slice(1).split("?");
   const [first = "", second, third, fourth] = path.split("/");
@@ -113,8 +118,6 @@ function readRoute(): Route {
   const params = new URLSearchParams(query);
   const search = params.get("q") || "";
   const filters = readRouteFilters(params);
-  const pageParam = Number(params.get("page"));
-  const listPage = Number.isInteger(pageParam) && pageParam > 1 ? pageParam : undefined;
   return {
     page: Object.hasOwn(pages, page) ? (page as Page) : "clients",
     id: routeId,
@@ -123,7 +126,7 @@ function readRoute(): Route {
     copy: page === "alerts" && third === "evidence" && fourth ? decodeSegment(fourth) : undefined,
     logs: page === "diagnostics" ? params.get("range") ?? undefined : undefined,
     overrides: params.has("overrides"),
-    listPage,
+    listPage: readListPage(params),
     search,
     filters,
     from: create && third === "duplicate" ? second : undefined,

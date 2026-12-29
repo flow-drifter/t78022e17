@@ -498,6 +498,12 @@ function ActivityHeader({
   );
 }
 
+function emptyActivity(props: ActivityProps, shown: readonly string[]) {
+  if (props.size === "lookup") return shown.length ? "No lookups match this selection" : "No lookups recorded";
+  if (shown.length || (props.size === "timeline" && props.filtered)) return "No matching queries";
+  return undefined;
+}
+
 export function Activity(props: ActivityProps) {
   const { logs: source, range, size } = props;
   const [selected, setSelected] = useState<string[]>([]);
@@ -506,9 +512,6 @@ export function Activity(props: ActivityProps) {
   const mini = size === "mini";
   const timeline = size === "timeline";
   const shown = size === "large" || timeline ? props.decisions : selected;
-  let empty: string | undefined;
-  if (lookup) empty = shown.length ? "No lookups match this selection" : "No lookups recorded";
-  else if (shown.length || (timeline && props.filtered)) empty = "No matching queries";
   const points = buckets(logs, range, size === "large" || timeline ? 48 : 24);
   const max = Math.max(1, ...points.map((p) => p.total));
   const time = tickTime(range);
@@ -519,7 +522,7 @@ export function Activity(props: ActivityProps) {
       unit={lookup ? "Lookups" : "Queries"}
       summary={activitySummary(points, range, logs.length, lookup, shown)}
       zoom={zoom}
-      empty={empty}
+      empty={emptyActivity(props, shown)}
       points={points.map((p) => ({ ...p, parts: buildActivityParts(p, lookup, shown) }))}
     />
   );

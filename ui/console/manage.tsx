@@ -1217,18 +1217,19 @@ export function CatalogEditor({
     if (field.key === "pattern" || field.key === "omit") {
       return <PatternRows key={field.key} field={field} rows={draft[field.key] ?? []} saved={item && (initial[field.key] ?? [])} change={change} />;
     }
-    if (field.key === "schedule" || field.key === "trigger") {
-      const feed = field.key === "trigger";
+    if (field.key === "schedule") {
+      return <Schedule key={field.key} label={field.label} value={value} edited={edited} onChange={change} />;
+    }
+    if (field.key === "trigger") {
       return (
         <Schedule
           key={field.key}
           label={field.label}
-          value={feed ? String(draft.cron ?? "") : value}
-          trigger={feed ? value : undefined}
-          edited={edited || (feed && !!item && different("cron"))}
+          value={String(draft.cron ?? "")}
+          trigger={value}
+          edited={edited || (!!item && different("cron"))}
           onChange={(cron, trigger) => {
-            if (!feed) change(cron);
-            else if (trigger === "Cron") setOwn({ ...own, trigger, cron });
+            if (trigger === "Cron") setOwn({ ...own, trigger, cron });
             else change(trigger);
           }}
         />

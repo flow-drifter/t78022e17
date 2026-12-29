@@ -562,7 +562,7 @@ export function FeedRecords({ feed, ctx, children }: Readonly<{ feed: Feed; ctx:
         dirty={!!draft}
         cancel={cancel}
         apply={apply}
-        footerNote={removals > 0 && <small className="footer-note" role="status">{countLabel(removals, "removal")} pending</small>}
+        footerNote={removals > 0 && <output className="footer-note"><small>{countLabel(removals, "removal")} pending</small></output>}
       >
         <DataTable
           label="Feed records"

@@ -1915,9 +1915,9 @@ function deleteBlockedReason(record: RecordProps, ctx: DetailProps): ReactNode {
       </>
     );
   }
-  const kind = page === "profiles" ? "network" : "bundle";
+  const [kind, tab] = page === "profiles" ? ["network", "Assignments"] : ["bundle", "Overview"];
   if (dependencies.length > 3) {
-    return `Remove this ${creation[page]} from its ${fmt(dependencies.length)} ${kind}s before deleting it. ${page === "profiles" ? "Assignments" : "Overview"} lists them.`;
+    return `Remove this ${creation[page]} from its ${fmt(dependencies.length)} ${kind}s before deleting it. ${tab} lists them.`;
   }
   return `Remove this ${creation[page]} from the ${kind}${dependencies.length === 1 ? "" : "s"} ${dependencies.map((v) => v.name).join(", ")} before deleting it.`;
 }

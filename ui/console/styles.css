@@ -1412,6 +1412,7 @@ small .profile {
   border-color: color-mix(in srgb, var(--blue) 50%, transparent);
 }
 .title-edit {
+  flex-wrap: wrap;
   width: 100%;
   padding: 2px 22px;
   background: var(--canvas);
@@ -1442,9 +1443,6 @@ small .profile {
   overflow-wrap: anywhere;
   color: var(--coral);
   font-size: 12px;
-}
-.title-edit {
-  flex-wrap: wrap;
 }
 .panel-head .query-title {
   white-space: normal;
