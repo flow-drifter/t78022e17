@@ -207,7 +207,10 @@ jobs:
     needs: [check, edge, core]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    environment: release
+    # For the key, which only main can use. Nothing is deployed, so GitHub shouldn't list a deployment.
+    environment:
+      name: release
+      deployment: false
     permissions:
       contents: read
       actions: read
