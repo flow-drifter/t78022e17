@@ -1,12 +1,11 @@
 // The demo's stand-in for what the Lists pages read and write beyond bundles: six
 // feed providers covering all bundled download modules (GitHub, HTTP, Emerging Threats Open,
-// alphaMountain, and MISP) with their status, checks and file listing, new feeds waiting for a review,
-// files that got no feed, a held update with its history, and the writes the review makes
-// (a feed turned off or deleted, a provider save that deletes several feeds), answered the way
-// core answers them.
-import { feedIntentView, feedView, providerIntentView, providerView } from "../src/test/feed-core";
+// alphaMountain, and MISP) with their checks and file listing, new feeds waiting for a review,
+// a held update with its history, and the changes to a feed (saved, turned off or deleted),
+// answered the way core answers them.
+import { feedIntentView, feedView, providerIntentView } from "../src/test/feed-core";
 import type { Alert, FeedDef, FeedProviderDef } from "../src/api/types";
-import { allQueueStatuses, connections, queueStatus } from "./connections";
+import { queueStatus } from "./connections";
 import { initInvestigate, type Rule } from "./investigate";
 import type { FeedStatus, MatchKindCounts, RunRow, TypeCounts } from "../src/api/schema";
 import { baseProviderTotals, capturedStatus, feedTotals, HELD_CHANGE, HELD_ENTRIES, HELD_REASON, LISTED, latestProviderAccepted, nextProviderRunId, hex, iso, pageByKey, startBuild, type DemoRequest, type DemoState } from "./seed";
@@ -26,25 +25,11 @@ interface Lists {
   providers: FeedProviderDef[];
   /** Every file each provider's source holds. */
   listing: Record<string, string[]>;
-  /** When "Check now" was last asked, per provider: the check runs for a few seconds. */
-  checkAt: Record<string, number>;
   /**
-   * What a save stored (#70), by `feeds/<id>` and `feed-providers/<id>`: a value set here equal to
-   * what is inherited stays set here, beside the definition it runs with.
+   * What a save stored, by feed: a value set here equal to what is inherited stays set here,
+   * beside the definition it runs with.
    */
   intents: Record<string, Record<string, unknown>>;
-}
-
-/** A provider's own `files` and `exclude`, changed by an action, in the intent a save stored for it too (its overrides unchanged). */
-function keepSelection(l: Lists, p: FeedProviderDef) {
-  const key = `feed-providers/${p.id ?? ""}`;
-  const intent = l.intents[key];
-  if (intent) l.intents[key] = { ...intent, files: p.files ?? [], exclude: p.exclude ?? [] };
-}
-
-/** The intent a save stored for `kind`/`id` in the demo, if any (#70). */
-export function savedIntent(s: DemoState, kind: "feeds" | "feed-providers", id: string): Record<string, unknown> | undefined {
-  return listsOf(s).intents[`${kind}/${id}`];
 }
 
 const state = new WeakMap<DemoState, Lists>();
@@ -178,7 +163,6 @@ function listsOf(s: DemoState): Lists {
       "emerging-threats": ET_OPEN_LISTING,
       "misp-events": MISP_LISTING,
     },
-    checkAt: {},
     intents: {},
   };
   state.set(s, l);
@@ -290,43 +274,6 @@ function dropFeeds(s: DemoState, ids: Set<string | undefined>, now: number): boo
 /** The provider's source generation: the demo's never change. */
 const SOURCE_VERSION = "1";
 
-function providerStatus(s: DemoState, l: Lists, p: FeedProviderDef, now: number) {
-  const template = (s.fixtures["/feed-providers/hagezi/status"] ?? {}) as Record<string, unknown>;
-  const checking = now - (l.checkAt[p.id ?? ""] ?? 0) < 6_000;
-  const listingFiles = l.listing[p.id ?? ""];
-  const archive = (p.config as { archive?: string } | undefined)?.archive ?? "auto";
-  const lists =
-    p.module === "github" ||
-    p.module === "emerging_threats" ||
-    p.module === "misp" ||
-    (p.module === "http" && (archive === "tar" || (archive !== "none" && (listingFiles?.length ?? 0) > 0)));
-  return {
-    ...template,
-    provider: p.id,
-    source_version: SOURCE_VERSION,
-    name: p.name,
-    module: p.module,
-    enabled: p.enabled !== false,
-    trigger: p.trigger?.kind ?? "dynamic",
-    feeds: s.feeds.filter((f) => f.provider === p.id).map((f) => f.id),
-    checking,
-    checks_24h: lists ? 41 : 4,
-    failures_24h: lists ? 2 : 0,
-    failing_since: null,
-    last_check: iso(checking ? now : now - 22 * MIN),
-    last_ok: iso(now - 22 * MIN),
-    next_check: iso(now + 13 * MIN),
-    k: lists ? 2 : null,
-    lists_files: lists,
-    listing: lists && listingFiles ? { files: listingFiles.length, whole: true } : null,
-    listing_incomplete: false,
-    pending_review: pending(s).filter((f) => f.provider === p.id).length,
-    skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 },
-    paused_until: null,
-    sqs: p.trigger?.kind === "sqs" ? { queue: p.trigger.queue, last_nudge_at: iso(s.startedAt - 47 * MIN), last_nudge_message: "8c1f2a64-0b7e-4d53-9c1a-5e0f7b2d6a91", queue_status: queueStatus(s, p.trigger.queue, l.providers, now) } : null,
-  };
-}
-
 /** The provider's checks: about one every 35 minutes for three days, two of them failed. */
 function checks(now: number) {
   return Array.from({ length: 120 }, (_, i) => {
@@ -433,66 +380,6 @@ export function feedStatus(s: DemoState, f: FeedDef, now: number) {
   };
 }
 
-/**
- * Whether each safety check ran (`BundleDetail.safety_checks`, API-NEEDS A-42): a block bundle
- * is checked against warn-common for its feeds that name it, and against each allow bundle a
- * profile uses beside it, each at the block bundle's newest build. `id`: a block bundle gives
- * its pairs, a reference or allow bundle the pairs it is in.
- */
-export function safetyChecks(s: DemoState, id: string) {
-  const own = s.bundles.find((b) => b.def.id === id);
-  if (!own) return [];
-  const warnOn = (feed: string) => {
-    const f = s.feeds.find((x) => x.id === feed);
-    return f?.category === "security" ? ["warn-common"] : [];
-  };
-  // A reference its open alert says is too large was not compared.
-  const alert = s.alerts.find((a) => a.kind === "safety_check_incomplete" && a.state === "open" && a.bundle === "warn-common");
-  const { reason, over, limit } = (alert?.details ?? {}) as Record<string, unknown>;
-  const skipped = alert ? { state: "skipped", reason, over, limit, names: null } : {};
-  const pairs = s.bundles
-    .filter((b) => (b.def.purpose ?? "block") === "block")
-    .flatMap((b) => {
-      const block = b.def.id ?? "";
-      const feeds = (b.def.feeds ?? []).map((f) => f.feed ?? "");
-      const checked = { state: "checked", checked_at: iso(b.builtAt), limit: null, pending: null, reason: null, over: null };
-      const warn = feeds.filter((f) => warnOn(f).includes("warn-common"));
-      const allow = [...new Set(s.profiles.filter((p) => (p.block ?? []).includes(block)).flatMap((p) => p.allow ?? []))].sort(compareCodeUnits);
-      return [
-        ...(warn.length ? [{ ...checked, bundle: block, reference: "warn-common", kind: "warn", feeds: warn, names: 31, ...skipped }] : []),
-        ...allow.map((a) => ({ ...checked, bundle: block, reference: a, kind: "allow", feeds, names: 12 })),
-      ];
-    });
-  return pairs.filter((p) => ((own.def.purpose ?? "block") === "block" ? p.bundle === id : p.reference === id));
-}
-
-/**
- * The safety findings of the demo: three entries of HaGeZi feeds in Common blocks that are also on
- * the reference list (they still block), and one an allow bundle overrides.
- */
-function findings(s: DemoState, now: number) {
-  const row = (id: number, kind: "warn" | "allow", value: string, feed: string, by_bundle: string, by_feed: string, agoH: number) => ({
-    id,
-    kind,
-    value,
-    raw: `||${value}^`,
-    feed,
-    bundle: "block-common",
-    by_bundle,
-    by_feed,
-    status: "open",
-    first_seen: iso(now - agoH * HOUR),
-    last_seen: iso(now - 5 * HOUR),
-  });
-  const inCommon = (feed: string) => s.bundles.some((b) => b.def.id === "block-common" && (b.def.feeds ?? []).some((f) => f.feed === feed));
-  return [
-    row(41, "warn", "connectivitycheck.gstatic.com", "hagezi-tif", "warn-common", "manual-warn", 5),
-    row(42, "warn", "time.apple.com", "hagezi-light", "warn-common", "manual-warn", 29),
-    row(43, "warn", "ocsp.digicert.com", "hagezi-light", "warn-common", "manual-warn", 53),
-    row(44, "allow", "cdn.example.net", "hagezi-light", "allow-common", "manual-allow", 77),
-  ].filter((r) => inCommon(r.feed));
-}
-
 /** The settings Core exposes for the saved format and modes (config/applies.rs). */
 function applicableTo(f: FeedDef): FeedStatus["applicable"] {
   const format = f.format ?? "adblock";
@@ -573,64 +460,18 @@ function manualFeed(s: DemoState, f: FeedDef, now: number) {
   return { status, runs };
 }
 
-function listsGetSafety(s: DemoState, req: DemoRequest): Answer | null {
-  const { path, seg, q, now } = req;
-  if (path === "/safety-findings") {
-    // Global category safety checks: security feeds default to warn-common.
-    const mine = s.feeds.filter((f) => f.category === "security").map((f) => f.id ?? "");
-    const open = findings(s, now).filter((r) => r.kind === "warn").length;
-    return ok((s.fixtures["/safety-findings"] as { bundle: string }[]).map((w) => (w.bundle === "warn-common" ? { ...w, checked_feeds: mine, open_findings: open } : w)));
-  }
-  if (seg[0] === "bundles" && seg[2] === "safety-findings" && s.bundles.some((b) => b.def.id === seg[1])) {
-    const rows = findings(s, now).filter((r) => r.bundle === seg[1] || r.by_bundle === seg[1]);
-    const kind = q.get("kind");
-    const counts = { warn: rows.filter((r) => r.kind === "warn").length, allow: rows.filter((r) => r.kind === "allow").length, complete: true };
-    return ok({ alerts: [], counts, findings: page(kind ? rows.filter((r) => r.kind === kind) : rows) });
-  }
-  return null;
-}
-
 function listsGetSingleProvider(s: DemoState, l: Lists, req: DemoRequest): Answer | null {
   const { seg, q, now } = req;
   const provider = l.providers.find((p) => p.id === seg[1]);
   if (!provider) return notFound("feed provider");
-  if (seg.length === 2) return ok(provider);
-  // Live defaults (#70): core's view, as the mock core resolves it (src/test/feed-core.ts).
-  if (seg[2] === "resolved") {
-    const intent = l.intents[`feed-providers/${provider.id}`];
-    return ok(intent ? providerIntentView(intent) : providerView(provider as Record<string, unknown>));
-  }
-  if (seg[2] === "status") return ok(providerStatus(s, l, provider, now));
   if (seg[2] === "checks") return ok(page(checksOf(provider.id, now)));
   if (seg[2] === "listing") return ok(listing(s, l, provider, q));
-  if (seg[2] === "discoveries") {
-    const provFeeds = s.feeds.filter((f) => f.provider === provider.id);
-    const waiting = pending(s).filter((f) => f.provider === provider.id);
-    return ok({
-      pending: waiting.map((f) => ({
-        feed: f.id ?? "",
-        file: f.file ?? null,
-        name: f.name ?? f.id ?? "",
-        discovered_at: iso(now - 9 * HOUR),
-        reopened: false,
-        alert: s.alerts.find((a) => a.kind === "feed_added" && a.feed === f.id && a.state === "open")?.id ?? null,
-      })),
-      skipped: { provider_cap: 0, install_limit: 0, pending: 0, cap: 50, limit: 100 },
-      reviewed: Math.max(0, provFeeds.length - waiting.length),
-    });
-  }
   return null;
 }
 
 function listsGetProvider(s: DemoState, l: Lists, req: DemoRequest): Answer | null {
-  const { path, seg, now } = req;
+  const { path, seg } = req;
   if (path === "/feed-providers") return ok(page(l.providers));
-  if (path === "/feed-provider-status") return ok(page(l.providers.map((p) => providerStatus(s, l, p, now))));
-  if (path === "/feed-providers-review") {
-    const added = s.alerts.filter((a) => a.kind === "feed_added" && a.state === "open");
-    return ok(added.toSorted((a, b) => a.first_seen.localeCompare(b.first_seen) || a.id - b.id).flatMap((a) =>
-      s.feeds.filter((f) => f.id === a.feed).map((f) => ({ feed: f.id, name: f.name, alert: a.id, provider: f.provider ?? null, file: f.file ?? null, since: a.first_seen }))));
-  }
   if (seg[0] === "feed-providers" && seg.length >= 2) return listsGetSingleProvider(s, l, req);
   return null;
 }
@@ -638,20 +479,14 @@ function listsGetProvider(s: DemoState, l: Lists, req: DemoRequest): Answer | nu
 function listsGetFeedResolved(s: DemoState, l: Lists, id: string | undefined): Answer {
   const f = s.feeds.find((x) => x.id === id);
   if (!f) return notFound("feed");
-  const intent = l.intents[`feeds/${f.id}`];
+  const intent = l.intents[f.id ?? ""];
   return ok(intent ? feedIntentView(intent) : feedView(f as Record<string, unknown>));
 }
 
-function listsGetFeedChecks(s: DemoState, l: Lists, req: DemoRequest): Answer | null {
-  const { seg, q, now } = req;
+function listsGetFeedChecks(s: DemoState, { seg, q, now }: DemoRequest): Answer {
   const checked = s.feeds.find((f) => f.id === seg[1]);
   if (!checked) return notFound("feed");
-  if (!checked.provider) {
-    if (seg[2] === "checks") return ok(page([]));
-    return ok({ kind: "manual", pattern: null, period_s: null, k: null, k_chosen_at: null, next_check: null, changes_7d: 0, checks_24h: 0 });
-  }
-  if (seg[2] === "checks") return ok(pageByKey(feedChecks(checked.provider, now), q, (c) => String(c.id).padStart(6, "0")));
-  return ok({ kind: l.providers.find((p) => p.id === checked.provider)?.trigger?.kind ?? "dynamic", pattern: "daily, most often around 04:00 UTC; about 5 changes a week", period_s: 86_400, k: 2, k_chosen_at: iso(now - 40 * HOUR), next_check: iso(now + 13 * MIN), changes_7d: 5, checks_24h: feedStatus(s, checked, now).status.checks_24h });
+  return ok(checked.provider ? pageByKey(feedChecks(checked.provider, now), q, (c) => String(c.id).padStart(6, "0")) : page([]));
 }
 
 function listsGetFeedRuns(s: DemoState, req: DemoRequest): Answer | null {
@@ -660,34 +495,21 @@ function listsGetFeedRuns(s: DemoState, req: DemoRequest): Answer | null {
   if (!f) return null;
   const view = f.provider ? feedStatus(s, f, now) : manualFeed(s, f, now);
   if (seg[2] === "status") return ok(view.status);
-  if (seg.length === 3) return ok(page<unknown>(view.runs));
-  const run = view.runs.find((r) => String(r.id) === seg[3]);
-  return run ? ok({ run, policy_drops: [] }) : notFound("update");
+  return ok(page<unknown>(view.runs));
 }
 
 function listsGetFeed(s: DemoState, l: Lists, req: DemoRequest): Answer | null {
-  const { path, seg, now } = req;
-  if (path === "/feed-status") {
-    return ok(page(s.feeds.map((f) => (f.provider ? feedStatus(s, f, now).status : manualFeed(s, f, now).status))));
-  }
-  if (seg[0] !== "feeds") return null;
+  const { seg } = req;
+  if (seg[0] !== "feeds" || seg.length !== 3) return null;
   if (seg[2] === "resolved") return listsGetFeedResolved(s, l, seg[1]);
-  if (seg.length === 3 && (seg[2] === "checks" || seg[2] === "schedule")) return listsGetFeedChecks(s, l, req);
-  if (seg.length >= 3 && (seg[2] === "status" || seg[2] === "runs")) return listsGetFeedRuns(s, req);
-  return null;
+  if (seg[2] === "checks") return listsGetFeedChecks(s, req);
+  return seg[2] === "status" || seg[2] === "runs" ? listsGetFeedRuns(s, req) : null;
 }
 
 function listsGet(s: DemoState, l: Lists, req: DemoRequest): Answer | null {
   const { seg, now } = req;
-  const safety = listsGetSafety(s, req);
-  if (safety) return safety;
   const provider = listsGetProvider(s, l, req);
   if (provider) return provider;
-  const connection = connections(seg);
-  if (connection) return connection;
-  if (seg[0] === "sqs-queue-status" && seg.length === 1) {
-    return ok({ items: allQueueStatuses(s, l.providers, now), next_cursor: null });
-  }
   if (seg[0] === "sqs-queues" && seg[2] === "status" && seg.length === 3) {
     const status = queueStatus(s, seg[1] ?? "", l.providers, now);
     return status ? ok(status) : notFound("SQS queue");
@@ -699,7 +521,7 @@ function listsPutFeed(s: DemoState, l: Lists, i: number, f: FeedDef, req: DemoRe
   // The body is the feed's intent (#70): what it runs with is resolved as core resolves it;
   // its provider and file are core's to keep.
   const intent = { ...(req.body as Record<string, unknown>), id: f.id, provider: f.provider ?? null, file: f.file ?? null, system: f.system ?? false };
-  l.intents[`feeds/${f.id}`] = intent;
+  l.intents[f.id ?? ""] = intent;
   s.feeds[i] = feedIntentView(intent).effective as FeedDef;
   resolveReviewed(s);
   req.publish();
@@ -713,11 +535,10 @@ function listsDeleteFeed(s: DemoState, l: Lists, i: number, f: FeedDef, req: Dem
   s.providerRuns.delete(f.id ?? "");
   s.providerTotals.delete(f.id ?? "");
   // A feed created again with its id starts from its defaults, not from what this one set.
-  Reflect.deleteProperty(l.intents, `feeds/${f.id}`);
+  Reflect.deleteProperty(l.intents, f.id ?? "");
   const built = dropFeeds(s, new Set([f.id]), req.now);
   const p = l.providers.find((x) => x.id === f.provider);
   if (p && f.file) p.exclude = excludeFile(p.exclude, f.file);
-  if (p) keepSelection(l, p);
   resolveReviewed(s);
   if (!built) req.publish();
   return ok({ id: f.id, entity: null, warnings: [] });
@@ -755,43 +576,6 @@ function listsResolveHeldUpdate(s: DemoState, req: DemoRequest): Answer {
   return ok(feedStatus(s, f, now).runs.find((r) => r.id === 12));
 }
 
-function listsPutProvider(s: DemoState, l: Lists, provider: FeedProviderDef, req: DemoRequest): Answer {
-  // The body is the provider's intent: pattern edits are prospective and keep existing feeds.
-  const intent = { ...(req.body as Record<string, unknown>), id: provider.id, system: provider.system ?? false };
-  const next = providerIntentView(intent).effective as FeedProviderDef;
-  l.providers = l.providers.map((p) => (p.id === provider.id ? next : p));
-  l.intents[`feed-providers/${provider.id ?? ""}`] = intent;
-  resolveReviewed(s);
-  req.publish();
-  return ok({ id: provider.id, entity: next, warnings: [] });
-}
-
-function listsAddProviderFile(s: DemoState, l: Lists, provider: FeedProviderDef, req: DemoRequest): Answer {
-  const file = (req.body as { file: string }).file;
-  const baseName = file.slice(file.lastIndexOf("/") + 1).replace(/\.[a-z]+$/, "");
-  const id = `${provider.id}-${baseName}`.toLowerCase().replace(/[^a-z0-9-]+/g, "-");
-  const template = s.feeds.find((f) => f.provider === provider.id) ?? s.feeds[0];
-  s.feeds.push({ ...template, id, name: file, file, provider: provider.id, enabled: true, system: false } as FeedDef);
-  provider.files = [...(provider.files ?? []), { match: file, feed: (req.body as { feed: Record<string, unknown> }).feed }];
-  provider.exclude = (provider.exclude ?? []).filter((x) => x !== file);
-  keepSelection(l, provider);
-  req.publish();
-  return ok({ id: provider.id, entity: provider, warnings: [], feeds_added: [id] });
-}
-
-function listsWriteProvider(s: DemoState, l: Lists, req: DemoRequest): Answer | null {
-  const { method, seg, now } = req;
-  const provider = l.providers.find((p) => p.id === seg[1]);
-  if (!provider) return null;
-  if (method === "PUT" && seg.length === 2) return listsPutProvider(s, l, provider, req);
-  if (method === "POST" && seg[2] === "check") {
-    l.checkAt[provider.id ?? ""] = now;
-    return { status: 202, body: { result: "started" } };
-  }
-  if (method === "POST" && seg[2] === "files") return listsAddProviderFile(s, l, provider, req);
-  return null;
-}
-
 function listsWrite(s: DemoState, l: Lists, req: DemoRequest): Answer | null {
   const { method, seg } = req;
   if (seg[0] === "feeds" && seg.length === 2 && (method === "PUT" || method === "DELETE")) {
@@ -801,19 +585,15 @@ function listsWrite(s: DemoState, l: Lists, req: DemoRequest): Answer | null {
   if (method === "POST" && seg[0] === "feeds" && seg[2] === "runs" && (seg[4] === "accept" || seg[4] === "discard")) {
     return listsResolveHeldUpdate(s, req);
   }
-  if (seg[0] === "feed-providers" && seg.length >= 2) {
-    return listsWriteProvider(s, l, req);
-  }
   return null;
 }
 
 export function lists(s: DemoState, req: DemoRequest): Answer | null {
-  const { method, path, seg, body } = req;
+  const { method, seg, body } = req;
   const l = listsOf(s);
   // A bundle save may have taken a new feed in: its alert is resolved by then.
   resolveReviewed(s);
-  // A draft's view (#70): what a new provider of the module, or a feed of the format, inherits.
-  if (method === "POST" && path === "/feed-drafts/resolve") return ok(feedIntentView((body ?? {}) as Record<string, unknown>));
+  // A draft's view (#70): what a new provider of the module inherits.
   if (method === "POST" && seg[0] === "download-modules" && seg[2] === "resolve") return ok(providerIntentView({ ...((body ?? {}) as Record<string, unknown>), module: seg[1] }));
   if (method === "GET") return listsGet(s, l, req);
   return listsWrite(s, l, req);

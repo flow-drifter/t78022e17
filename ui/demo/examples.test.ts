@@ -1,5 +1,5 @@
 // The demo has something to show on each page: a device's activity, a query's timings and lookups,
-// an edge's history, and charts whose lines say what they are.
+// and charts whose lines say what they are.
 import { describe, expect, it } from "vitest";
 import type { components } from "../src/api/schema";
 import core from "../src/test/fixtures/core.json";
@@ -56,13 +56,6 @@ describe("the demo's example data", () => {
     }
   });
 
-  it("says how long each version took to become active, or has been pending", () => {
-    const { get } = demo();
-    const config = (edge: string) => get<Schemas["EdgeStatusView"]>(`/edges/${edge}/status`).named.find((n) => n.kind === "config");
-    expect(config("e-home")).toMatchObject({ state: "active", lag_s: 9, completed_lag_s: 9, pending_age_s: null });
-    expect(config("e-cabin")).toMatchObject({ state: "pending", lag_s: 7200, completed_lag_s: null, pending_age_s: 7200 });
-  });
-
   it("gives each record its own id, as Core forms it", () => {
     const { state } = demo();
     for (const r of state.logs) expect(Buffer.from(r.id, "base64url").toString()).toBe([r.ts.slice(0, 13), r.edge, r.boot, r.seq].join("\t"));
@@ -88,14 +81,6 @@ describe("the demo's example data", () => {
       lookups += asked;
     }
     expect(lookups).toBeGreaterThan(0);
-  });
-
-  it("says what each edge was asked to do and how its last update went", () => {
-    const { get } = demo();
-    const status = (edge: string) => get<Schemas["EdgeStatusView"]>(`/edges/${edge}/status`);
-    const states = (edge: string) => status(edge).requests.map((r) => r.state);
-    expect([states("e-home"), states("e-office"), states("e-cabin")]).toEqual([["applied", "applied"], ["retired"], ["pending"]]);
-    expect([status("e-home").update?.version, status("e-office").update?.version]).toEqual(["0.1.0", "0.1.1"]);
   });
 
   it("labels the lines of charts that are split by a label", () => {

@@ -1,10 +1,11 @@
-// The demo's profiles and edges with live defaults (#71): what a save sets is kept as core keeps
+// The demo's profiles, edges and settings with live defaults: what a save sets is kept as core keeps
 // it, a refused save changes nothing, a read answers what each runs with, and the settings a
 // save changes reach what depends on them.
 import { describe, expect, it } from "vitest";
 import core from "../src/test/fixtures/core.json";
 import wave5 from "../src/test/fixtures/w5.json";
 import { handle } from "./api";
+import { intents } from "./intents";
 import { seed } from "./seed";
 
 type Rec = Record<string, unknown>;
@@ -27,11 +28,10 @@ describe("the demo's profiles and edges (#71)", () => {
     // A partial leaf is kept whole; an empty object sets nothing.
     expect(view.stored.ttl).toEqual({ min: 0, max: 60 });
     expect(view.stored).not.toHaveProperty("temporary_allows");
-    // A read answers what it runs with, `system` included, and the view says the same.
-    const read = request("GET", `/profiles/${id}`).body as Rec;
-    expect(read).toHaveProperty("system");
-    expect(read.temporary_allows).toMatchObject({ self_service: false, max_duration: "1d" });
-    expect(view.effective).toEqual(read);
+    // The view says what it runs with, `system` included.
+    expect(view.effective).toEqual(state.profiles[0]);
+    expect(view.effective).toHaveProperty("system");
+    expect(view.effective.temporary_allows).toMatchObject({ self_service: false, max_duration: "1d" });
     // Refused (a bundle both on trial and blocking): nothing changes, the view included.
     const refused = request("PUT", `/profiles/${id}`, { id, name: p.name, block: ["x"], trial_bundles: ["x"], query_log: "blocked_and_problems" });
     expect(refused.status).toBe(422);
@@ -42,23 +42,23 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(request("PUT", `/profiles/${id}`, { id, name: p.name, dns_name: other.dns_name ?? other.id }).status).toBe(422);
     const renamed = request("PUT", `/profiles/${id}`, { id, name: p.name, dns_name: "custom-dns" });
     expect(renamed.status).toBe(200);
-    expect((request("GET", `/profiles/${id}`).body as Rec).dns_name).toBe("custom-dns");
-    expect((request("GET", `/profiles/${id}/resolved`).body as View).stored.dns_name).toBe("custom-dns");
+    expect(request("GET", `/profiles/${id}/resolved`).body).toMatchObject({ stored: { dns_name: "custom-dns" }, effective: { dns_name: "custom-dns" } });
   });
 
-  it("merge an edge's nested settings, keep its log retention core's after a settings save, and refuse a section reset but the cross-check's", () => {
+  it("merge an edge draft's nested settings, keep an edge's log retention core's after a settings save, and refuse a section reset but the cross-check's", () => {
     const { state, request } = demo();
-    const e = state.edges[0]!.def;
-    const id = e.id ?? "";
-    const put = request("PUT", `/edges/${id}`, { name: e.name, key: e.key, cache: { size_mib: 8 } });
-    expect(put.status).toBe(200);
-    const view = request("GET", `/edges/${id}/resolved`).body as View;
+    const id = state.edges[0]!.def.id ?? "";
+    const view = request("POST", "/edge-drafts/resolve", { cache: { size_mib: 8 } }).body as View;
     expect(view.provenance["cache.size_mib"]?.source).toBe("override");
     // Its other cache settings stay, from the defaults.
     expect(view.effective.cache).toMatchObject({ size_mib: 8, stale_ttl_s: 30, stale_max_s: 86_400, prefetch_min_hits: 3 });
     expect(request("PUT", "/settings", { retention: { short_term: "2d" } }).status).toBe(200);
-    expect(((request("GET", `/edges/${id}`).body as Rec).logging as Rec).retention_h).toBe(48);
-    expect(((request("GET", `/edges/${id}/resolved`).body as View).effective.logging as Rec).retention_h).toBe(48);
+    const retention = () => ((request("GET", `/edges/${id}/resolved`).body as View).effective.logging as Rec).retention_h;
+    expect(retention()).toBe(48);
+    // The console keeps a saved edge's intent, and its view is the intent's.
+    intents(state, "edges").set(id, { id, cache: { size_mib: 8 } });
+    expect(retention()).toBe(48);
+    expect((request("GET", `/edges/${id}/resolved`).body as View).provenance["cache.size_mib"]?.source).toBe("override");
     expect(request("PUT", "/settings", { web: null }).status).toBe(422);
     expect(request("PUT", "/settings", { crosscheck: { max_per_minute: 30 } }).status).toBe(200);
     const cc = request("GET", "/settings").body as { settings: { crosscheck: Rec } };
@@ -67,72 +67,30 @@ describe("the demo's profiles and edges (#71)", () => {
     expect(request("PUT", "/settings", { crosscheck: null }).status).toBe(200);
   });
 
-  it("give an edge draft and an edge's save the installation's log retention, and answer a save without runtime status", () => {
-    const { state, request } = demo();
-    const e = state.edges[0]!.def;
-    const id = e.id ?? "";
-    expect(request("PUT", "/settings", { retention: { short_term: "2d" } }).status).toBe(200);
-    const draft = request("POST", "/edge-drafts/resolve", { logging: { retention_h: 5 } }).body as View;
-    expect((draft.effective.logging as Rec).retention_h).toBe(48);
-    const put = request("PUT", `/edges/${id}`, { name: e.name, key: e.key, limits: { client_qps: 50 } });
-    expect(put.status).toBe(200);
-    const entity = (put.body as { entity: Rec }).entity;
-    expect((entity.logging as Rec).retention_h).toBe(48);
-    expect(entity).not.toHaveProperty("status");
-    // A read of it still says how it is.
-    expect(request("GET", `/edges/${id}`).body as Rec).toHaveProperty("status");
-  });
-
-  it("follow core's durations for the log retention, approve an edge with the default budget", () => {
-    const { state, request } = demo();
-    for (const [retention, hours] of [["1w", 168], ["1d12h", 36]] as const) {
+  it("give an edge draft the installation's log retention, whatever it sets, by core's durations", () => {
+    const { request } = demo();
+    for (const [retention, hours] of [["2d", 48], ["1w", 168], ["1d12h", 36]] as const) {
       expect(request("PUT", "/settings", { retention: { short_term: retention } }).status).toBe(200);
-      expect(((request("POST", "/edge-drafts/resolve", {}).body as View).effective.logging as Rec).retention_h).toBe(hours);
-      const e = state.edges[0]!.def;
-      expect(((request("GET", `/edges/${e.id ?? ""}`).body as Rec).logging as Rec).retention_h).toBe(hours);
+      const draft = request("POST", "/edge-drafts/resolve", { logging: { retention_h: 5 } }).body as View;
+      expect((draft.effective.logging as Rec).retention_h).toBe(hours);
     }
-    const pending = (request("GET", "/edges/pending").body as { items: { key_path?: string }[] }).items[0];
-    expect(pending?.key_path).toBeTruthy();
-    {
-      const approved = request("POST", `/edges/pending/${pending?.key_path ?? ""}/approve`, { name: "new" });
-      expect(approved.status).toBe(201);
-      const id = (approved.body as { id: string }).id;
-      const read = request("GET", `/edges/${id}`).body as Rec;
-      expect(read.overlay_budget_mib).toBe(16);
-      expect((read.firewall as Rec).ack_wait_ms).toBe(20);
-      expect(read.unifi).toEqual({});
-      const view = request("GET", `/edges/${id}/resolved`).body as View;
-      expect(view.provenance.overlay_budget_mib?.source).toBe("default");
-    }
-    const e = state.edges[0]!.def;
-    const put = request("PUT", `/edges/${e.id ?? ""}`, { name: e.name, key: e.key });
-    const entity = (put.body as { entity: Rec }).entity;
-    expect(entity).not.toHaveProperty("status");
   });
 
   it("refuse a save composed from a read another save has since changed, as core does", () => {
     const { state } = demo();
-    const e = state.edges[0]!.def;
-    const id = e.id ?? "";
-    const at = (rev: string) => new URLSearchParams({ base_revision: rev });
-    const read = () => (handle(state, "GET", `/edges/${id}/resolved`, new URLSearchParams(), undefined).body as View & { revision: string }).revision;
-    // Two tabs read the edge; the first saves an override on its read.
-    const [first, second] = [read(), read()];
-    expect(first).toBe(second);
-    expect(handle(state, "PUT", `/edges/${id}`, at(first), { name: e.name, key: e.key, cache: { size_mib: 8 } }).status).toBe(200);
-    // The second, on the older read, would drop it: refused, nothing changed.
-    const stale = handle(state, "PUT", `/edges/${id}`, at(second), { name: e.name, key: e.key, limits: { client_qps: 50 } });
-    expect(stale.status).toBe(409);
-    expect((stale.body as { error: { code: string } }).error.code).toBe("intent_changed");
-    expect(((handle(state, "GET", `/edges/${id}/resolved`, new URLSearchParams(), undefined).body as View).stored.cache as Rec).size_mib).toBe(8);
-    // Read again, it goes through.
-    expect(handle(state, "PUT", `/edges/${id}`, at(read()), { name: e.name, key: e.key, cache: { size_mib: 8 }, limits: { client_qps: 50 } }).status).toBe(200);
     const p = state.profiles[0]!;
-    const pid = p.id ?? "";
-    const pread = () => (handle(state, "GET", `/profiles/${pid}/resolved`, new URLSearchParams(), undefined).body as { revision: string }).revision;
-    const old = pread();
-    expect(handle(state, "PUT", `/profiles/${pid}`, at(old), { id: pid, name: p.name, block: p.block ?? [], allow: p.allow ?? [], trial_bundles: p.trial_bundles ?? [], query_log: "blocked_and_problems" }).status).toBe(200);
-    expect(handle(state, "PUT", `/profiles/${pid}`, at(old), { id: pid, name: p.name, block: p.block ?? [], allow: p.allow ?? [], trial_bundles: p.trial_bundles ?? [] }).status).toBe(409);
+    const id = p.id ?? "";
+    const read = () => handle(state, "GET", `/profiles/${id}/resolved`, new URLSearchParams(), undefined).body as View & { revision: string };
+    const put = (base: string, query_log: string) => handle(state, "PUT", `/profiles/${id}`, new URLSearchParams({ base_revision: base }), { id, name: p.name, block: p.block ?? [], query_log });
+    // Two tabs read the profile; the first saves on its read.
+    const first = read().revision;
+    expect(put(first, "blocked_and_problems").status).toBe(200);
+    // The second, on the older read, would drop it: refused, nothing changed.
+    const stale = put(first, "all");
+    expect(stale).toMatchObject({ status: 409, body: { error: { code: "intent_changed" } } });
+    expect(read().stored.query_log).toBe("blocked_and_problems");
+    // Read again, it goes through.
+    expect(put(read().revision, "all").status).toBe(200);
   });
 
   it("track the stored settings by the keys core declares", () => {

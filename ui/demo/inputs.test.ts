@@ -21,8 +21,6 @@ function demo() {
 describe("a chart window", () => {
   const { request } = demo();
   const endpoints = [
-    "/trial-results?profile=kids&bundle=block-common",
-    "/metrics?series=trial_would_block",
     "/metrics?series=decisions",
     "/metrics?series=core_rss",
     "/queues",
@@ -103,43 +101,21 @@ describe("a provider's glob", () => {
 
   it("keeps a deleted feed out of the next provider listing", () => {
     const { request } = demo();
-    const provider = "/feed-providers/hagezi";
     const file = "adblock/ultimate.txt";
     expect(request("DELETE", "/feeds/hagezi-ultimate").status).toBe(200);
-    expect(request<{ exclude: string[] }>("GET", provider).body.exclude).toContain(file);
-    expect(request("POST", provider + "/check").status).toBe(202);
-    const listing = request<{ items: unknown[] }>("GET", provider + "/listing?q=" + file, undefined, 7000);
+    const listing = request<{ items: unknown[] }>("GET", "/feed-providers/hagezi/listing?q=" + file);
     expect(listing.body.items).toEqual([
       { file, selected: false, excluded: true, excluded_by: [file], feed: null, detect_candidates: [], previews: [] },
     ]);
   });
 
-  it("selects a top-level file with `**` and takes a folder out with it", () => {
-    const { request } = demo();
-    type Provider = { files: { match: string; feed: unknown }[]; exclude: string[] };
-    const provider = request<Provider>("GET", "/feed-providers/hagezi").body;
-    const saved = request("PUT", "/feed-providers/hagezi", { ...provider, files: [...provider.files, { match: "**/*.md", feed: { format: "adblock" } }], exclude: [...provider.exclude, "docs/**"] });
-    expect(saved.status).toBe(200);
-    type Listing = { items: { file: string; selected: boolean }[] };
-    const selected = (q: string) => Object.fromEntries(request<Listing>("GET", `/feed-providers/hagezi/listing${q}`).body.items.map((i) => [i.file, i.selected]));
-    expect(selected("")).toMatchObject({ "README.md": true, LICENSE: false });
-    expect(selected("?prefix=docs/sources/")).toEqual({ "docs/sources/overview.md": false });
-    expect(selected("?prefix=adblock/")).toMatchObject({ "adblock/legacy-2023.txt": false, "adblock/native.apple.txt": true });
-  });
-
   it("seeds every bundled download provider module including Emerging Threats Open", () => {
     const { request } = demo();
-    const modules = request<{ id: string }[]>("GET", "/download-modules").body.map((m) => m.id).sort();
-    const providers = request<{ items: { id: string; module: string }[] }>("GET", "/feed-providers").body.items;
+    const modules = core["/download-modules"].map((m) => m.id).sort();
+    const providers = request<{ items: { id: string; module: string; config: Record<string, unknown> }[] }>("GET", "/feed-providers").body.items;
     expect([...new Set(providers.map((p) => p.module))].sort()).toEqual(modules);
 
-    const resolved = request<{ effective: { config: { suricata_version: string } }; preset_problem?: string }>(
-      "GET",
-      "/feed-providers/emerging-threats/resolved",
-    );
-    expect(resolved.status).toBe(200);
-    expect(resolved.body.preset_problem).toBeUndefined();
-    expect(resolved.body.effective.config.suricata_version).toBe("8.0.7");
+    expect(providers.find((p) => p.id === "emerging-threats")?.config.suricata_version).toBe("8.0.7");
 
     type Listing = { items: { file: string; selected: boolean }[] };
     const etFiles = Object.fromEntries(
@@ -155,13 +131,13 @@ describe("a provider's glob", () => {
 
 describe("a batch of rules appended to a manual list", () => {
   type Explain = { feed_runs: Record<string, number>; matches: { rule: string; line: number }[] };
-  type Status = { building: boolean; head: string; feed_runs: Record<string, number> };
+  type Status = { bundle: string; building: boolean; head: string; feed_runs: Record<string, number> };
 
   it("changes nothing when any line is refused, and is one run with its duplicates skipped", () => {
     const { request } = demo();
     const append = (lines: string[]) => request<{ version: string; changed: boolean }>("POST", "/feeds/manual-block/file/lines", { lines });
     const explain = (name: string) => request<Explain>("GET", `/bundles/block-common/explain?name=${name}`).body;
-    const status = () => request<Status>("GET", "/bundles/block-common/status").body;
+    const status = () => request<Status[]>("GET", "/bundle-status").body.find((b) => b.bundle === "block-common")!;
     const runs = () => explain("x.example").feed_runs["manual-block"];
     const before = { status: status(), runs: runs(), first: append([]).body.version };
 

@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vitest";
 import core from "../src/test/fixtures/core.json";
 import wave5 from "../src/test/fixtures/w5.json";
-import type { Alert, LogRecord } from "../src/api/types";
+import type { LogRecord } from "../src/api/types";
 import { handle } from "./api";
 import { deleteAlertEvidence, demoEvidenceBookkeeping, ingestDemoLogs } from "./investigate";
 import { TABLET, KIDS, compareKeyDesc, iso, logCursorKey, pageByKey, seed, type DemoState } from "./seed";
@@ -19,8 +19,7 @@ function makeDemo(now = Date.now()) {
 
 describe("demo keyset pagination stability", () => {
   it("orders equal log timestamps by edge, boot, then numeric sequence across pages", () => {
-    const { state, get, logs } = makeDemo();
-    get("/alerts");
+    const { state, logs } = makeDemo();
     const template = state.logs[0];
     const row = (edge: string, boot: string, seq: number): LogRecord => ({
       ...template,
@@ -79,46 +78,18 @@ describe("demo keyset pagination stability", () => {
     expect(p3.items.some((r) => combined.includes(r.id))).toBe(false);
   });
 
-  it("keeps GET /alerts, GET /temp-allows, and GET /dnssec/results keyset cursors stable across shifts and numeric IDs", () => {
-    const { state, get } = makeDemo();
-
-    // 1. Alerts: prepending a newer alert does not duplicate page-1 rows on page 2.
-    const a1 = get("/alerts", { limit: "3" }).body as { items: Alert[]; next_cursor: string | null };
-    expect(a1.items).toHaveLength(3);
-    expect(a1.next_cursor).toBeTruthy();
-    const newestAlertMs = Math.max(...state.alerts.map((a) => Date.parse(a.last_seen)));
-    state.alerts.push({
-      ...state.alerts[0],
-      id: 9999,
-      dedupe_key: "shifted:9999",
-      last_seen: iso(newestAlertMs + 10_000),
-      first_seen: iso(newestAlertMs + 10_000),
-    });
-    const a2 = get("/alerts", { limit: "3", cursor: a1.next_cursor! }).body as { items: Alert[]; next_cursor: string | null };
-    expect(a2.items).toHaveLength(3);
-    expect(a2.items.some((a) => a1.items.some((p) => p.id === a.id))).toBe(false);
-    expect(a2.items.some((a) => a.id === 9999)).toBe(false);
-
-    // 2. Temporary allows: pages strictly without overlap.
-    const t1 = get("/temp-allows", { limit: "2" }).body as { items: { edge: string; allow_id: string }[]; next_cursor: string | null };
-    expect(t1.items).toHaveLength(2);
-    expect(t1.next_cursor).toBeTruthy();
-    const t2 = get("/temp-allows", { limit: "2", cursor: t1.next_cursor! }).body as { items: { edge: string; allow_id: string }[]; next_cursor: string | null };
-    expect(t2.items).toHaveLength(2);
-    const tKeys = [...t1.items, ...t2.items].map((a) => `${a.edge}/${a.allow_id}`);
-    expect(new Set(tKeys).size).toBe(tKeys.length);
-
-    // 3. DNSSEC results: numeric descending ID order (12, 11, 10, 9, 8, ...), never lexicographic ("9" > "12").
-    const d1 = get("/dnssec/results", { limit: "3" }).body as { items: { id: number }[]; next_cursor: string | null };
-    const d2 = get("/dnssec/results", { limit: "3", cursor: d1.next_cursor! }).body as { items: { id: number }[]; next_cursor: string | null };
+  it("pages GET /dnssec/results by numeric descending ID, never lexicographic (\"9\" > \"12\")", () => {
+    const { get } = makeDemo();
+    type Page = { items: { id: number }[]; next_cursor: string | null };
+    const d1 = get("/dnssec/results", { limit: "3" }).body as Page;
+    const d2 = get("/dnssec/results", { limit: "3", cursor: d1.next_cursor! }).body as Page;
     expect(d1.items.map((r) => r.id)).toEqual([12, 11, 10]);
     expect(d2.items.map((r) => r.id)).toEqual([9, 8, 7]);
   });
 
   it("keeps the answers captured in alert evidence when the source record changes", () => {
     const { state, get } = makeDemo();
-    const alerts = (get("/alerts").body as { items: Alert[] }).items;
-    const blocked = alerts.find((a) => a.kind === "category_blocked")!;
+    const blocked = state.alerts.find((a) => a.kind === "category_blocked")!;
     const path = `/alerts/${blocked.id}/evidence`;
     const first = (get(path).body as { items: LogRecord[] }).items[0];
     const source = { ...first, id: "mutable-source", answers: ["192.0.2.1"] };
@@ -130,9 +101,8 @@ describe("demo keyset pagination stability", () => {
 
   it("paginates GET /alerts/{id}/evidence by monotonic storage id across late older copies, deletions, retention, and separate alerts", () => {
     const { state, get } = makeDemo();
-    const alerts = (get("/alerts", { limit: "50" }).body as { items: Alert[] }).items;
-    const blocked = alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-hub.example")!;
-    const answered = alerts.find((a) => a.kind === "category_answered" && (a.details as { domain?: unknown } | undefined)?.domain === "badcdn.example")!;
+    const blocked = state.alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-hub.example")!;
+    const answered = state.alerts.find((a) => a.kind === "category_answered" && (a.details as { domain?: unknown } | undefined)?.domain === "badcdn.example")!;
     expect(blocked).toBeDefined();
     expect(answered).toBeDefined();
 
@@ -220,9 +190,8 @@ describe("demo keyset pagination stability", () => {
     const fixedNow = Date.parse("2026-11-10T10:30:00Z");
     const runOrderScenario = (interleaveGet: boolean) => {
       const { state, get } = makeDemo(fixedNow);
-      const alerts = (get("/alerts", { limit: "50" }).body as { items: Alert[] }).items;
-      const blocked = alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-hub.example")!;
-      const answered = alerts.find((a) => a.kind === "category_answered" && (a.details as { domain?: unknown } | undefined)?.domain === "badcdn.example")!;
+      const blocked = state.alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-hub.example")!;
+      const answered = state.alerts.find((a) => a.kind === "category_answered" && (a.details as { domain?: unknown } | undefined)?.domain === "badcdn.example")!;
       type EvPage = { items: LogRecord[]; next_cursor: string | null; total: number };
       const ev = (alertId: number, params: Record<string, string> = {}) =>
         get(`/alerts/${alertId}/evidence`, params).body as EvPage;
@@ -277,8 +246,7 @@ describe("demo keyset pagination stability", () => {
     const preSecond: LogRecord = { ...seedTpl, id: "pre-second-older-ts", device: "02:00:00:00:00:1b", qname: "c2.malware-hub.example", ts: iso(fixedNow - 120_000), seq: 99_002 };
     early.state.logs.push(preFirst);
     early.state.logs.push(preSecond);
-    const earlyAlerts = (early.get("/alerts", { limit: "50" }).body as { items: Alert[] }).items;
-    const earlyBlocked = earlyAlerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-hub.example")!;
+    const earlyBlocked = early.state.alerts.find((a) => a.kind === "category_blocked" && (a.details as { domain?: unknown } | undefined)?.domain === "malware-hub.example")!;
     const earlyEv = early.get(`/alerts/${earlyBlocked.id}/evidence`, { limit: "3" }).body as { items: LogRecord[] };
     expect(earlyEv.items.slice(0, 2).map((r) => r.id)).toEqual(["pre-second-older-ts", "pre-first-newer-ts"]);
   });
@@ -302,7 +270,7 @@ describe("demo keyset pagination stability", () => {
     s1.logs.push(preGetCopy);
     // Expire ALL source logs before any GET has ever been issued!
     s1.logs = [];
-    expect(() => get1("/alerts")).not.toThrow();
+    expect(() => get1("/dnssec/results")).not.toThrow();
     expect(s1.logs).toEqual([]);
     const preGetEv = get1(`/alerts/${blocked1.id}/evidence`, { limit: "20" }).body as { items: LogRecord[]; total: number };
     expect(preGetEv.items[0]?.id).toBe("pre-get-inserted-then-expired");
@@ -311,7 +279,7 @@ describe("demo keyset pagination stability", () => {
     // 2. Expiring ALL logs immediately after seed() before first GET never throws on template.edge.
     const { state: sEmpty, get: getEmpty } = makeDemo(fixedNow);
     sEmpty.logs = [];
-    expect(getEmpty("/alerts").status).toBe(200);
+    expect(getEmpty("/dnssec/results").status).toBe(200);
     expect(sEmpty.logs).toEqual([]);
 
     // 3. Synthetic uninitialized base DemoState with empty logs and no investigation alerts passed directly to handle()
@@ -322,7 +290,7 @@ describe("demo keyset pagination stability", () => {
       logs: [],
       alerts: [],
     };
-    expect(handle(rawState, "GET", "/alerts", new URLSearchParams(), undefined, fixedNow).status).toBe(200);
+    expect(handle(rawState, "GET", "/dnssec/results", new URLSearchParams(), undefined, fixedNow).status).toBe(200);
     const rawKidsMatches = rawState.alerts.filter(
       (a) => a.kind === "category_answered" && (a.details as { device?: unknown } | undefined)?.device === KIDS,
     );
@@ -491,7 +459,7 @@ describe("demo keyset pagination stability", () => {
     }));
     state.logs.push(...unrelated);
     state.logs = [];
-    expect(get("/alerts").status).toBe(200);
+    expect(get("/dnssec/results").status).toBe(200);
     expect(state.logs).toEqual([]);
     const stats = demoEvidenceBookkeeping(state);
     expect(stats.maxRowsPerAlert).toBeLessThanOrEqual(1_000);

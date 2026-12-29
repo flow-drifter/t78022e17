@@ -34,7 +34,6 @@ export type TrialOutcome = S["TrialOutcome"];
 export type Chart = S["Chart"];
 export type ChartLine = S["Line"];
 export type CheckNow = S["CheckNow"];
-export type ConfigChange = S["ConfigChange"];
 export type ControllerBody = S["ControllerBody"];
 export type ControllerView = S["ControllerView"];
 export type Coverage = S["Coverage"];

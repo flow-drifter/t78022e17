@@ -1,11 +1,13 @@
 // What the pages read that the demo works out from its own state: the delivery of a configuration
-// save, what needs attention, the diagnostic lines and the SQS queues.
+// save, alerts, the diagnostic lines, SQS queues, feed updates and bundle builds.
 import { describe, expect, it } from "vitest";
 import type { components } from "../src/api/schema";
+import type { FeedProviderDef } from "../src/api/types";
 import core from "../src/test/fixtures/core.json";
 import kinds from "../src/test/fixtures/alert-kinds.json";
 import wave5 from "../src/test/fixtures/w5.json";
 import { handle } from "./api";
+import { queueStatus } from "./connections";
 import { BUILD_MS, PUBLISH_MS, recordProviderImport, seed, startBuild } from "./seed";
 
 type Schemas = components["schemas"];
@@ -20,69 +22,38 @@ function demo() {
   return { state, request };
 }
 
-describe("a configuration save's delivery", () => {
-  it("names in its effects the configuration the online edges then report, and leaves the offline edge pending", () => {
-    const { state, request } = demo();
-    const status = (edge: string, after: number) => request<Schemas["EdgeStatusView"]>("GET", `/edges/${edge}/status`, undefined, after).body;
-    const before = status("e-home", 0);
-    const saved = request<Schemas["Outcome"]>("PUT", "/profiles/kids", { ...state.profiles[1], query_log: "blocked_and_problems" });
-    const effects = saved.body.effects!;
-    expect(effects).toMatchObject({ edges: ["e-home", "e-office", "e-cabin"], blocked: {}, none: false });
-    expect(effects.revision).toBeGreaterThan(before.config_revision!);
-    for (const edge of ["e-home", "e-office"]) expect(status(edge, 0).rollout.config).toMatchObject({ published: effects.edge_configs[edge], state: "pending" });
-    for (const edge of ["e-home", "e-office"]) {
-      expect(status(edge, 10_000)).toMatchObject({ config_revision: effects.revision, rollout: { config: { applied: effects.edge_configs[edge], state: "applied" } } });
-    }
-    expect(status("e-cabin", 60_000).rollout.config).toMatchObject({ published: effects.edge_configs["e-cabin"], state: "pending", reason: "offline" });
-  });
+type Request = ReturnType<typeof demo>["request"];
+const bundleStatus = (request: Request, id: string, after = 0) => request<Schemas["BundleStatus"][]>("GET", "/bundle-status", undefined, after).body.find((b) => b.bundle === id)!;
+const runIds = (request: Request, feed: string) => request<{ items: Schemas["RunRow"][] }>("GET", `/feeds/${feed}/runs`).body.items.map((r) => r.id);
 
-  it("gives a profile save effects, and says when a save changes no edge", () => {
+describe("a configuration save's delivery", () => {
+  it("names in its effects the configuration of every edge", () => {
     const { state, request } = demo();
-    const writes: [string, unknown][] = [
-      ["/profiles/kids", { ...state.profiles[1], query_log: "blocked_and_problems" }],
-    ];
-    for (const [path, body] of writes) {
-      const { status, body: answer } = request<{ effects?: Schemas["Effects"] }>("PUT", path, body);
-      expect(status, path).toBe(200);
-      expect(answer.effects, path).toMatchObject({ none: false, revision: state.configSeq });
-    }
-    const store = request<object>("GET", "/trust-stores/home-ca").body;
-    expect(request<Schemas["Outcome"]>("PUT", "/trust-stores/home-ca", store).body.effects).toMatchObject({ none: true, edges: [] });
+    const before = state.configSeq;
+    const { status, body } = request<Schemas["Outcome"]>("PUT", "/profiles/kids", { ...state.profiles[1], query_log: "blocked_and_problems" });
+    expect(status).toBe(200);
+    expect(state.configSeq).toBeGreaterThan(before);
+    expect(body.effects).toEqual({ builds: [], edges: ["e-home", "e-office", "e-cabin"], edge_configs: state.config, blocked: {}, none: false, revision: state.configSeq });
   });
 });
 
-describe("what needs attention", () => {
+describe("an alert", () => {
   it("reopens an alert resolved by hand, and resolves a held update's alert with the decision", () => {
-    const { request } = demo();
-    const held = () => request<{ items: Schemas["Alert"][] }>("GET", "/alerts?limit=500").body.items.find((a) => a.kind === "feed_held")!;
-    const id = held().id;
+    const { state, request } = demo();
+    const { id } = state.alerts.find((a) => a.kind === "feed_held")!;
+    const held = () => request<Schemas["AlertDetail"]>("GET", `/alerts/${id}`).body.alert;
     expect(request<Schemas["Alert"]>("POST", `/alerts/${id}/resolve`).body).toMatchObject({ state: "resolved", resolved_by_hand: true });
     expect(request<Schemas["Alert"]>("POST", `/alerts/${id}/reopen`).body).toMatchObject({ state: "open", resolved_by_hand: false });
     expect(request("POST", "/feeds/hagezi-pro/runs/12/accept").status).toBe(200);
     expect(held()).toMatchObject({ state: "resolved", resolved_by_hand: false });
     expect(request("POST", `/alerts/${id}/reopen`).status).toBe(409);
   });
+});
 
-  it("counts the open alerts the Alerts page lists, and what waits on the other pages", () => {
-    const { request } = demo();
-    const open = () => request<{ items: Schemas["Alert"][] }>("GET", "/alerts?state=open&limit=500").body.items;
-    const read = () => request<Schemas["Attention"]>("GET", "/attention").body;
-    const first = read();
-    expect(first.counts.total).toBe(open().length);
-    expect(Object.values(first.counts.by_area).reduce((a, b) => a + b)).toBe(open().length);
-    expect(first.alerts.find((g) => g.key === "feed_added:provider:hagezi")).toMatchObject({ severity: "info", count: 4 });
-    expect(first.waiting).toMatchObject({ edges_pending: 1, secrets_empty: 1, config_errors: 0 });
-    request("POST", `/alerts/${open()[0].id}/resolve`);
-    expect(read().counts.total).toBe(first.counts.total - 1);
-  });
-
-  it("watches an approved edge that has not connected until its alert is due", () => {
-    const { request } = demo();
-    const pending = request<{ items: { key_path: string }[] }>("GET", "/edges/pending").body.items[0];
-    const { id } = request<{ id: string }>("POST", `/edges/pending/${pending.key_path}/approve`, { name: "Garage" }).body;
-    const watched = (after: number) => request<Schemas["Attention"]>("GET", "/attention", undefined, after).body.watched;
-    expect(watched(60_000)).toMatchObject([{ alert_kind: "edge_offline", edge: id, alert_after_s: 300 }]);
-    expect(watched(301_000)).toEqual([]);
+describe("a feed's runs", () => {
+  it("hold at least one for every feed", () => {
+    const { state, request } = demo();
+    expect(state.feeds.filter((f) => !runIds(request, f.id ?? "").length).map((f) => f.id)).toEqual([]);
   });
 });
 
@@ -91,8 +62,6 @@ describe("the diagnostic lines", () => {
 
   it("come from core and each connected edge, newest first, by page and filter", () => {
     const { request } = demo();
-    const sources = request<Schemas["DiagSource"][]>("GET", "/diagnostics/sources").body;
-    expect(sources.map((x) => [x.id, x.available])).toEqual([["core", true], ["e-home", true], ["e-office", true], ["e-cabin", false]]);
     const first = request<Schemas["DiagPage"]>("GET", "/diagnostics/core?limit=50").body;
     expect(lines(first.items)).toEqual(lines(first.items).sort().reverse());
     const second = request<Schemas["DiagPage"]>("GET", `/diagnostics/core?limit=50&cursor=${encodeURIComponent(first.next_cursor!)}`).body;
@@ -110,25 +79,23 @@ describe("the diagnostic lines", () => {
 });
 
 describe("the SQS queues", () => {
-  it("are read while a provider that is on subscribes, and hold their secrets in use", () => {
-    const { request } = demo();
-    const status = (id: string, after = 0) => request<Schemas["QueueStatus"]>("GET", `/sqs-queues/${id}/status`, undefined, after).body;
-    expect(status("lists")).toMatchObject({ subscribers: ["partner-threats"], polled: true });
+  it("are read while a provider that is on subscribes", () => {
+    const { state, request } = demo();
+    const status = (id: string) => request<Schemas["QueueStatus"]>("GET", `/sqs-queues/${id}/status`).body;
+    expect(status("lists")).toMatchObject({ subscribers: ["partner-threats"], polled: true, received: 214 });
     expect(status("staging")).toMatchObject({ subscribers: [], polled: false, received: 0 });
-    const provider = request<object>("GET", "/feed-providers/partner-threats").body;
-    expect(request("PUT", "/feed-providers/partner-threats", { ...provider, enabled: false }).status).toBe(200);
-    expect(status("lists")).toMatchObject({ subscribers: ["partner-threats"], polled: false, received: 214 });
-    expect(status("lists", 3_600_000).last_receive_at).toBe(status("lists").last_receive_at);
-    expect(request("DELETE", "/secrets/sqs_lists_secret_key").status).toBe(409);
+    const off = request<{ items: FeedProviderDef[] }>("GET", "/feed-providers").body.items.map((p) => ({ ...p, enabled: false }));
+    const paused = (after: number) => queueStatus(state, "lists", off, state.startedAt + after);
+    expect(paused(0)).toMatchObject({ subscribers: ["partner-threats"], polled: false, received: 214 });
+    expect(paused(3_600_000)).toEqual(paused(0));
   });
 });
 
 describe("a feed's updates", () => {
-  it("are held in the list of feeds as on the feed's page", () => {
-    const { request } = demo();
-    const held = request<{ items: Schemas["FeedStatus"][] }>("GET", "/feed-status").body.items.filter((f) => f.pending_update);
-    expect(held.map((f) => f.feed)).toEqual(["hagezi-pro"]);
-    expect(request<Schemas["FeedStatus"]>("GET", "/feeds/hagezi-pro/status").body.pending_update).toEqual(held[0].pending_update);
+  it("are held for one feed", () => {
+    const { state, request } = demo();
+    const held = state.feeds.filter((f) => request<Schemas["FeedStatus"]>("GET", `/feeds/${f.id}/status`).body.pending_update);
+    expect(held.map((f) => f.id)).toEqual(["hagezi-pro"]);
   });
 
   it("come from the checks its provider made, with as many failures", () => {
@@ -148,10 +115,10 @@ describe("a feed's updates", () => {
       ["block-kids", ["kids-video", "kids-social"]],
       ["block-social-trial", ["kids-social"]],
     ] as const) {
-      const built = request<Schemas["BundleDetail"]>("GET", `/bundles/${id}/status`).body.feed_runs;
+      const built = bundleStatus(request, id).feed_runs;
       expect(built).toEqual(Object.fromEntries(feeds.map((feed) => [feed, 1])));
       expect(request("GET", `/bundles/${id}/explain?name=chat.example.social`).body).toMatchObject({ feed_runs: built });
-      for (const feed of feeds) expect(request("GET", `/feeds/${feed}/runs/1`).status).toBe(200);
+      for (const feed of feeds) expect(runIds(request, feed)).toEqual([1]);
     }
   });
 
@@ -169,35 +136,23 @@ describe("a feed's updates", () => {
     expect(run).toMatchObject({ id: 8, feed_id: "manual-block", added: { dns: 1 }, total: { dns: 3 } });
     expect(updated.last_change).not.toEqual(before.last_change);
     expect(updated.last_change).toEqual(run?.confirmed_at);
-    const statuses = request<Schemas["FeedStatusPage"]>("GET", "/feed-status").body.items;
-    expect(statuses.find((f) => f.feed === "manual-block")).toEqual(updated);
-    expect(request("GET", "/feeds/manual-block/runs/8").body).toMatchObject({ run });
-    expect(request<{ items: Schemas["RunRow"][] }>("GET", "/feeds/manual-block/runs").body.items.map((r) => r.id)).toEqual([8, 7, 2]);
+    expect(runIds(request, "manual-block")).toEqual([8, 7, 2]);
     expect(request("GET", "/bundles/block-common/explain?name=new.example").body).toMatchObject({ feed_runs: { "manual-block": 8 } });
-    expect(request("GET", "/bundles/block-common/status", undefined, 4000).body).toMatchObject({ feed_runs: { "manual-block": 8 } });
+    expect(bundleStatus(request, "block-common", 4000)).toMatchObject({ feed_runs: { "manual-block": 8 } });
     expect(status("canaries")).toEqual(canaries);
-    expect(request("GET", "/feeds/canaries/runs/7").status).toBe(404);
-  });
-
-  it("open for every feed that lists them", () => {
-    const { state, request } = demo();
-    for (const f of state.feeds) {
-      const runs = request<{ items: { id: number }[] }>("GET", `/feeds/${f.id}/runs`).body.items;
-      expect(runs.length, f.id).toBeGreaterThan(0);
-      for (const run of runs) expect(request("GET", `/feeds/${f.id}/runs/${run.id}`), f.id).toMatchObject({ status: 200, body: { run: { id: run.id } } });
-    }
+    expect(runIds(request, "canaries")).toEqual([1]);
   });
 });
 
 /** Deleting a feed removes it from its bundle on the next build. */
-const deletes: [string, (request: ReturnType<typeof demo>["request"]) => { status: number; body: Schemas["Outcome"] }][] = [
+const deletes: [string, (request: Request) => { status: number; body: Schemas["Outcome"] }][] = [
   ["the feed", (request) => request("DELETE", "/feeds/hagezi-tif")],
 ];
 
 describe("a bundle's figures", () => {
-  const read = (request: ReturnType<typeof demo>["request"], after: number) => {
-    const status = request<Schemas["BundleDetail"]>("GET", "/bundles/block-common/status", undefined, after).body;
-    return { keys: status.shards.reduce((n, x) => n + x.keys, 0), feeds: Object.keys(status.feed_runs).sort(), building: status.building };
+  const read = (request: Request, after: number) => {
+    const status = bundleStatus(request, "block-common", after);
+    return { keys: status.compiled_totals.dns_keys, feeds: Object.keys(status.feed_runs).sort(), building: status.building };
   };
 
   it("take in an accepted update once the bundle is built again, as the feed's own count does at once", () => {
@@ -230,7 +185,7 @@ describe("a bundle's figures", () => {
 
   it("stay those of the last finished build while a later change starts another", () => {
     const { request } = demo();
-    const status = (after: number) => request<Schemas["BundleDetail"]>("GET", "/bundles/block-common/status", undefined, after).body;
+    const status = (after: number) => bundleStatus(request, "block-common", after);
     const before = read(request, 0).keys;
     const run = status(0).feed_runs["manual-block"];
     const append = (name: string, after: number) => request("POST", "/feeds/manual-block/file/lines", { lines: [`||${name}^`] }, after);
@@ -255,25 +210,24 @@ describe("a bundle's figures", () => {
     const status = request<Schemas["FeedStatus"]>("GET", "/feeds/hagezi-light/status", undefined, 1_000).body;
     expect(status.totals).toEqual({ dns: 184_001, ip: 0, browser: 0 });
     expect(status.latest_run?.id).toBe(12);
-    expect(request("GET", "/feeds/hagezi-light/runs/12", undefined, 1_000)).toMatchObject({
-      status: 200,
-      body: { run: { id: 12, kind: "import", status: "accepted", total: { dns: 184_001, ip: 0, browser: 0 } } },
-    });
+    const runs = request<{ items: Schemas["RunRow"][] }>("GET", "/feeds/hagezi-light/runs", undefined, 1_000).body.items;
+    expect(runs[0]).toMatchObject({ id: 12, kind: "import", status: "accepted", total: { dns: 184_001, ip: 0, browser: 0 } });
     expect(read(request, 1_000)).toEqual({ ...before, building: true });
     expect(read(request, 1_000 + BUILD_MS)).toEqual({ ...before, keys: before.keys + 1 });
-    expect(request<Schemas["BundleDetail"]>("GET", "/bundles/block-common/status", undefined, 1_000 + BUILD_MS).body.feed_runs["hagezi-light"]).toBe(12);
+    expect(bundleStatus(request, "block-common", 1_000 + BUILD_MS).feed_runs["hagezi-light"]).toBe(12);
 
     // Rebuilding the bundle again keeps the updated provider count and revision instead of reverting to SEEDED_ENTRIES.
     startBuild(state, common, state.startedAt + 10_000);
     expect(read(request, 10_000 + BUILD_MS)).toEqual({ ...before, keys: before.keys + 1 });
-    expect(request<Schemas["BundleDetail"]>("GET", "/bundles/block-common/status", undefined, 10_000 + BUILD_MS).body.feed_runs["hagezi-light"]).toBe(12);
+    expect(bundleStatus(request, "block-common", 10_000 + BUILD_MS).feed_runs["hagezi-light"]).toBe(12);
   });
 
   it("don't count an accepted update for a feed created again with a deleted one's id", () => {
-    const { request } = demo();
+    const { state, request } = demo();
+    const feed = state.feeds.find((f) => f.id === "hagezi-pro")!;
     request("POST", "/feeds/hagezi-pro/runs/12/accept");
     request("DELETE", "/feeds/hagezi-pro");
-    expect(request("POST", "/feed-providers/hagezi/files", { file: "adblock/pro.txt", feed: {} }).body).toMatchObject({ feeds_added: ["hagezi-pro"] });
+    state.feeds.push(feed);
     expect(request("GET", "/feeds/hagezi-pro/status").body).toMatchObject({ totals: { dns: 184_000 } });
   });
 });
@@ -292,7 +246,7 @@ describe("the demo's builds", () => {
       const building = d.state.bundles.filter((b) => b.next);
       expect(building.length, by).toBeGreaterThan(0);
       for (const b of building) {
-        const status = (after: number) => d.request<Schemas["BundleDetail"]>("GET", `/bundles/${b.def.id}/status`, undefined, after).body;
+        const status = (after: number) => bundleStatus(d.request, b.def.id!, after);
         const head = b.next!.head;
         expect(status(BUILD_MS - 1).head, by).not.toBe(head);
         expect(status(BUILD_MS), by).toMatchObject({ head, building: false, stats: { shards: expect.any(Number) } });
@@ -310,19 +264,23 @@ describe("the demo's builds", () => {
     request("POST", "/feeds/hagezi-pro/runs/12/accept", undefined, 2_000);
     const replacement = bundle.next!.head;
     expect(replacement).not.toBe(superseded);
-    const head = (after: number) => request<Schemas["BundleDetail"]>("GET", "/bundles/block-common/status", undefined, after).body.head;
+    const head = (after: number) => bundleStatus(request, "block-common", after).head;
     expect(head(BUILD_MS)).toBe(original);
     expect(head(2_000 + BUILD_MS)).toBe(replacement);
   });
 
   it("read each feed's latest accepted run, so Explain names a newer one until the bundle is built again", () => {
-    const { request } = demo();
-    const inUse = (after: number) => new Map(request<{ items: Schemas["FeedStatus"][] }>("GET", "/feed-status", undefined, after).body.items.map((f) => [f.feed, f.pending_update?.in_use?.run ?? f.latest_run?.id]));
+    const { state, request } = demo();
+    const inUse = (after: number) =>
+      new Map(state.feeds.map((f) => {
+        const { pending_update, latest_run } = request<Schemas["FeedStatus"]>("GET", `/feeds/${f.id}/status`, undefined, after).body;
+        return [f.id, pending_update?.in_use?.run ?? latest_run?.id];
+      }));
     const runs = inUse(0);
     const read = request<Schemas["BundleStatus"][]>("GET", "/bundle-status").body.flatMap((st) => Object.entries(st.feed_runs).map(([feed, run]) => [`${st.bundle}: ${feed}`, run, runs.get(feed)]));
     expect(read.length).toBeGreaterThan(10);
     for (const [what, run, latest] of read) expect(run, String(what)).toBe(latest);
-    const built = (after: number) => request<Schemas["BundleDetail"]>("GET", "/bundles/block-common/status", undefined, after).body.feed_runs;
+    const built = (after: number) => bundleStatus(request, "block-common", after).feed_runs;
     const explained = (after: number) => request<Schemas["Explanation"]>("GET", "/bundles/block-common/explain?name=example.com", undefined, after).body.feed_runs;
     expect(built(0)).toEqual({ "manual-block": 7, canaries: 1, "hagezi-light": 11, "hagezi-tif": 11, "hagezi-pro": 11, "partner-threats": 11 });
     expect(explained(0)).toEqual(built(0));
@@ -335,17 +293,16 @@ describe("the demo's builds", () => {
 
   it("are named in a deletion's effects, and its edges get the new configuration only once those builds are published", () => {
     for (const [by, remove] of deletes) {
-      const { request } = demo();
-      const status = (after: number) => request<Schemas["EdgeStatusView"]>("GET", "/edges/e-home/status", undefined, after).body;
-      const before = status(0);
+      const { state, request } = demo();
+      const before = { config: { ...state.config }, revision: state.configSeq };
       const saved = remove(request);
       expect(saved.status, by).toBe(200);
-      expect(saved.body.effects, by).toEqual({ builds: ["block-common"], edges: ["e-home", "e-office", "e-cabin"], edge_configs: {}, blocked: {}, none: false, revision: before.config_revision! + 1 });
-      expect(status(PUBLISH_MS - 1), by).toMatchObject({ config: before.config, config_revision: before.config_revision });
-      const published = status(PUBLISH_MS);
-      expect(published.config, by).not.toBe(before.config);
-      expect(published.config_revision, by).toBe(saved.body.effects!.revision);
-      expect(status(60_000).rollout.config, by).toMatchObject({ published: published.config, applied: published.config, state: "applied" });
+      expect(saved.body.effects, by).toEqual({ builds: ["block-common"], edges: ["e-home", "e-office", "e-cabin"], edge_configs: {}, blocked: {}, none: false, revision: before.revision + 1 });
+      bundleStatus(request, "block-common", PUBLISH_MS - 1);
+      expect({ config: state.config, revision: state.configSeq }, by).toEqual(before);
+      bundleStatus(request, "block-common", PUBLISH_MS);
+      expect(state.configSeq, by).toBe(saved.body.effects!.revision);
+      for (const [edge, config] of Object.entries(state.config)) expect(config, by).not.toBe(before.config[edge]);
     }
   });
 });

@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
+import type { StatusView } from "../src/api/schema";
 import core from "../src/test/fixtures/core.json";
 import wave5 from "../src/test/fixtures/w5.json";
 import alertKinds from "../src/test/fixtures/alert-kinds.json";
 import { handle } from "./api";
-import { DEMO_SECRETS } from "./system";
 import { seed } from "./seed";
 
 function demo() {
@@ -11,83 +11,31 @@ function demo() {
   return (method: string, path: string, body?: unknown) => handle(state, method, path, new URLSearchParams(), body);
 }
 
-function summary(name: string, hasValue: boolean) {
-  return { name, has_value: hasValue, reference: `\${secret:${name}}`, source: "local", writable: true, edges: [] };
-}
-
 describe("the demo Secrets endpoint", () => {
-  it("lists metadata for seeded, created and replaced secrets and removes deleted ones", () => {
+  it("refuses a bad name or value, and starts the controllers that use a stored secret over", () => {
     const request = demo();
-    // Enough secrets for the picker's many-secrets case, one without a value.
-    const seeded = DEMO_SECRETS.map((name) => summary(name, name !== "quad9_key"));
-    expect(seeded.length).toBeGreaterThanOrEqual(50);
-    expect(request("GET", "/secrets").body).toMatchObject({ items: seeded });
-    request("PUT", "/secrets/example_key", { value: "first" });
-    request("PUT", "/secrets/example_key", { value: "replacement" });
-    expect(request("GET", "/secrets").body).toMatchObject({ items: [...seeded, summary("example_key", true)] });
-    expect(request("DELETE", "/secrets/github_token").status).toBe(409);
-    request("DELETE", "/secrets/example_key");
-    expect(request("GET", "/secrets").body).toMatchObject({ items: seeded });
-  });
-
-  it("shows no recovery and refuses a backup it can't make", () => {
-    const request = demo();
-    expect(request("GET", "/instance/recovery")).toMatchObject({ status: 200, body: { current: null, recent: [] } });
-    expect(request("GET", "/instance/backup").status).toBe(403);
-  });
-
-  it("persists account theme and Compact rows preferences and enforces password policy without a 12-character minimum", () => {
-    const request = demo();
-    expect(request("GET", "/account")).toMatchObject({ status: 200, body: { user: "admin", provider: "local", theme: null, initial_password: false } });
-    expect(request("PUT", "/account/preferences", { theme: "dark" })).toMatchObject({ status: 200, body: { theme: "dark" } });
-    expect(request("GET", "/account")).toMatchObject({ status: 200, body: { theme: "dark" } });
-    expect(request("PUT", "/account/preferences", { theme: null })).toMatchObject({ status: 200, body: { theme: null } });
-    expect(request("PUT", "/account/preferences", {}).status).toBe(422);
-    expect(request("PUT", "/account/preferences", { theme: "sepia" }).status).toBe(422);
-    expect(request("GET", "/account")).toMatchObject({ body: { compact_rows: false } });
-    expect(request("PUT", "/account/preferences", { compact_rows: true })).toMatchObject({ status: 200, body: { theme: null, compact_rows: true } });
-    expect(request("PUT", "/account/preferences", { theme: "dark" })).toMatchObject({ status: 200, body: { theme: "dark", compact_rows: true } });
-    expect(request("PUT", "/account/preferences", { compact_rows: null }).status).toBe(422);
-    expect(request("PUT", "/account/preferences", { compact_rows: true, extra: 1 }).status).toBe(422);
-
-    expect(request("POST", "/account/password", { current: "wrong", new: "a" }).status).toBe(403);
-    expect(request("POST", "/account/password", { current: "old", new: "" }).status).toBe(422);
-    expect(request("POST", "/account/password", { current: "old", new: "bad\tpass" }).status).toBe(422);
-    expect(request("POST", "/account/password", { current: "old", new: "é".repeat(513) }).status).toBe(422);
-    expect(request("POST", "/account/password", { current: "old", new: "a" }).status).toBe(204);
-    expect(request("POST", "/account/password", { current: "old", new: "é".repeat(512) }).status).toBe(204);
+    const generations = () => (request("GET", "/unifi/status").body as StatusView).edges.map((e) => e.controller.generation);
+    const before = generations();
+    expect(request("PUT", "/secrets/Bad.Name", { value: "x" }).status).toBe(422);
+    expect(request("PUT", "/secrets/unifi_key", { value: "" }).status).toBe(422);
+    expect(request("PUT", "/secrets/example_key", { value: "first" }).status).toBe(204);
+    expect(generations()).toEqual(before);
+    expect(request("PUT", "/secrets/unifi_key", { value: "replacement" }).status).toBe(204);
+    for (const [i, generation] of generations().entries()) expect(generation).not.toBe(before[i]);
   });
 });
 
 describe("the demo Queues endpoints", () => {
-  it("lists queues and returns the same window and counts when opening a queue", () => {
+  it("lists queues for a window or a historical range", () => {
     const state = seed({ ...wave5, ...core });
     const get = (path: string, window?: string) => handle(state, "GET", path, new URLSearchParams(window ? { window } : {}), undefined, state.startedAt);
     for (const [window, seconds] of [["1h", 3600], ["6h", 21600], ["24h", 86400], ["72h", 259200]] as const) {
       const list = get("/queues", window);
       expect(list.status).toBe(200);
       expect(list.body).toEqual(expect.arrayContaining([expect.objectContaining({ id: "lookup" }), expect.objectContaining({ id: "heavy" })]));
-      for (const row of list.body as { id: string }[]) {
-        const detail = get(`/queues/${row.id}`, window);
-        expect(detail.status).toBe(200);
-        expect(detail.body).toMatchObject({ ...row, dropped: { window_s: seconds } });
-      }
+      for (const row of list.body as { dropped: { window_s: number } }[]) expect(row.dropped.window_s).toBe(seconds);
     }
-    const jobs = get("/jobs", "24h").body as { light_depth: number; heavy_depth: number; heavy_running: string };
-    const { heavy } = get("/queues/heavy", "24h").body as { heavy: { running: { kind: string; target: string }; waiting_total: number } };
-    const lightRow = get("/queues/light", "24h").body as { ready: number; delayed: number; in_flight: number };
-    const heavyRow = get("/queues/heavy", "24h").body as { ready: number; delayed: number; in_flight: number };
-    expect(jobs.heavy_running).toBe(`${heavy.running.kind}:${heavy.running.target}`);
-    expect(jobs.light_depth).toBe(lightRow.ready + lightRow.delayed + lightRow.in_flight);
-    expect(jobs.heavy_depth).toBe(heavyRow.ready + heavyRow.delayed);
-    expect(heavy.waiting_total).toBe(jobs.heavy_depth);
-    expect(get(`/queues/${heavy.running.kind}`, "24h").body).toMatchObject({ heavy });
     expect(get("/queues").body).toEqual(get("/queues", "24h").body);
-    expect(get("/queues/lookup").body).toMatchObject({ heavy: null, retries: 0, wait_ms: null, dropped: { window_s: 86400 } });
-    expect(get("/queues/bundle_build").body).toMatchObject({ status: { state: "idle" }, heavy: { running: null, waiting: [] } });
-    expect(get("/queues/heavy", "2h").status).toBe(400);
-    expect(get("/queues/unregistered", "2h").status).toBe(404);
-    expect(get("/queues/unregistered", "24h").status).toBe(404);
     expect(get("/queues", "2h").status).toBe(400);
 
     // Explicit historical [from, to) ranges work on queues and metrics, and reject conflicting params.

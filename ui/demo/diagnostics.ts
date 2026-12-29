@@ -3,7 +3,7 @@
 // that failed, the port that can't open); others repeat, so a narrow window has lines too. An
 // offline edge's lines can't be read, as with core.
 import type { components } from "../src/api/schema";
-import { HELD_CHANGE, iso, lastSeenOf, pageByKey, RELEASE, RUNNING, type DemoState } from "./seed";
+import { HELD_CHANGE, iso, pageByKey, RELEASE, RUNNING, type DemoState } from "./seed";
 
 type Schemas = components["schemas"];
 type Severity = Schemas["DiagSeverity"];
@@ -66,12 +66,6 @@ const OWN: Record<string, Written[]> = {
   ],
 };
 
-/** Where an edge's lines go, as its last heartbeat says: null for an edge core never heard from. */
-export function diagLog(id: string, lastSeen: unknown): Schemas["DiagLog"] | null {
-  if (!lastSeen) return null;
-  return id === "e-office" ? { destination: "journal", reason: "not_configured", lost: 0 } : { destination: "ssd", reason: null, lost: 0 };
-}
-
 function linesOf(written: Written[], startedAt: number, now: number) {
   return written.flatMap((w, n) => {
     const times: number[] = [];
@@ -103,16 +97,6 @@ function linesPage(written: Written[], s: DemoState, q: URLSearchParams, now: nu
 
 /** `GET diagnostics/…`, or null for a path the demo doesn't answer (an export). */
 export function diagnostics(s: DemoState, seg: string[], q: URLSearchParams, now: number): Answer | null {
-  if (seg[1] === "sources" && seg.length === 2) {
-    const sources: Schemas["DiagSource"][] = [
-      { kind: "core", id: "core", name: "picket-core", available: true, online: true, last_seen: null, diag_log: null },
-      ...s.edges.map((e): Schemas["DiagSource"] => {
-        const id = e.def.id ?? "";
-        return { kind: "edge", id, name: e.def.name ?? "", available: e.online, online: e.online, last_seen: lastSeenOf(e, now), diag_log: diagLog(id, lastSeenOf(e, now)) };
-      }),
-    ];
-    return { status: 200, body: sources };
-  }
   if (seg[1] === "core" && seg.length === 2) return linesPage(CORE, s, q, now);
   if (seg[1] === "edges" && seg.length === 3) {
     const e = s.edges.find((x) => x.def.id === seg[2]);

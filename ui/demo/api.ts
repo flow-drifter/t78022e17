@@ -1,4 +1,3 @@
-import { required } from "./required";
 // The demo's stand-in for core's UI API (DESIGN §10): answers `/api/ui/v1/*` from the seeded
 // state, applies the changes the validated journeys make (profiles, a bundle's
 // feeds) and lets them travel to the edges over a few seconds, the way a real save is
@@ -8,14 +7,11 @@ import type { components } from "../src/api/schema";
 import { diagnostics } from "./diagnostics";
 import { withInvestigate } from "./investigate";
 import { edgeMetrics } from "./edge-metrics";
-import { withNetwork } from "./network";
-import { lists, safetyChecks } from "./lists";
+import { lists } from "./lists";
 import { protect } from "./protect";
-import { withSession } from "./session";
 import { demoRetentionH, withRevisions, withSettingsVersion, withSystem } from "./system";
-import { APPLY_MS, PUBLISH_MS, feedRuns, hex, iso, lastSeenOf, publishConfig, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
-import { rolloutFromNamed, rolloutItem } from "../src/test/rollout";
-import { gatewayOf, uniFi } from "./unifi";
+import { feedRuns, iso, lastSeenOf, publishConfig, settleBuild, startBuild, type DemoBundle, type DemoState } from "./seed";
+import { uniFi } from "./unifi";
 import { presetLayerOf, resolveLayers } from "../src/test/layers";
 import { intents } from "./intents";
 import { rangeOf, type ResolvedRange } from "./window";
@@ -95,36 +91,15 @@ function lookupDraft(fixtures: Record<string, unknown>, module: string, body: un
   };
 }
 const notFound = (what: string): Answer => ({ status: 404, body: { error: { code: "not_found", message: `no such ${what}` } } });
-const page = <T>(items: T[]) => ({ items, next_cursor: null });
-
-/** The ids the captured fixtures know, to answer a detail read of a seeded object with a real shape. */
-const FIXTURE_ID: Record<string, string> = { edges: "e-cacc845b", bundles: "block-common", feeds: "manual-block", "feed-providers": "hagezi", profiles: "default" };
-
-/** Moves builds and rollouts forward to `now`. */
+/** Moves builds forward to `now`. */
 function settle(s: DemoState, now: number) {
   for (const b of s.bundles) settleBuild(s, b, now);
-  for (const e of s.edges) {
-    const c = s.config[e.def.id ?? ""];
-    if (c?.activeAt === null && e.online && now >= c.namedAt + APPLY_MS - PUBLISH_MS) c.activeAt = c.namedAt + APPLY_MS - PUBLISH_MS;
-  }
 }
 
-/** A bundle's entries as its build stored them: shards in memory, none on disk. */
-function bundleShards(b: DemoBundle) {
+function bundleStatus(s: DemoState, b: DemoBundle, now: number) {
   const keys = Object.values(b.built).reduce((n, x) => n + x, 0);
-  const count = Math.ceil(keys / 200_000);
-  return Array.from({ length: count }, (_, shard) => {
-    const mine = Math.floor(keys / count) + (shard < keys % count ? 1 : 0);
-    return { part: "hot", shard, keys: mine, base: hex(`shard:${b.def.id}:${shard}`), created_at: iso(b.builtAt - 3 * 86_400_000), deltas: 2, overlay_entries: Math.min(mine, 310), mem_bytes: mine * 11, disk_bytes: 0 };
-  });
-}
-
-function bundleStatus(s: DemoState, b: DemoBundle, now: number, detail: boolean) {
-  const shards = bundleShards(b);
-  const keys = shards.reduce((n, x) => n + x.keys, 0);
-  const bytes = shards.reduce((n, x) => n + x.mem_bytes, 0);
+  const bytes = keys * 11;
   const captured = (s.fixtures["/bundle-status"] as { bundle: string; stats: object }[]).find((x) => x.bundle === "block-common");
-  const online = Object.fromEntries(s.edges.map((e) => [e.def.id ?? "", e.online]));
   const currentRuns = feedRuns(s, b);
   const behind_feeds = Object.entries(currentRuns)
     .filter(([feed, run]) => !Object.hasOwn(b.runs, feed) || b.runs[feed]! < run)
@@ -144,50 +119,9 @@ function bundleStatus(s: DemoState, b: DemoBundle, now: number, detail: boolean)
     open_alerts: s.alerts.filter((a) => a.state === "open" && a.bundle === b.def.id).length,
     previous: "version",
     compiled_totals: { dns_keys: keys, hot_keys: keys, cold_keys: 0, wildcard_patterns: 0, regex_patterns: 0, rich_rules: 0, ip_runs: 0, browser_rules: 0, suricata_signatures: 0 },
-    stats: { ...captured?.stats, entries_read: keys, hot_keys: keys, hot_bytes: bytes, edge_mem_bytes: bytes, shards: shards.length },
+    stats: { ...captured?.stats, entries_read: keys, hot_keys: keys, hot_bytes: bytes, edge_mem_bytes: bytes, shards: Math.ceil(keys / 200_000) },
     status: "ok",
-    ...(detail ? { edges: bundleEdges(b, online), ip_shards: [], shards, dry_run: null, safety_checks: safetyChecks(s, b.def.id ?? "") } : {}),
   };
-}
-
-/** A bundle's rollout item per edge that uses it (`BundleDetail.edges`, API-NEEDS A-3). */
-function bundleEdges(b: DemoBundle, online: Record<string, boolean>) {
-  return Object.fromEntries(
-    Object.entries(b.named).map(([edge, head]) => [
-      edge,
-      rolloutItem({ kind: "bundle", target: b.def.id ?? "", id: head, named_at: iso(b.builtAt), active_at: b.active[edge] === head ? iso(b.builtAt + APPLY_MS) : null }, online[edge] ?? true),
-    ]),
-  );
-}
-
-/** `settings.alerts.delays`' default for `edge_offline`, in seconds. */
-const ALERT_AFTER_S = 300;
-/** What an edge without a guard, a problem or a secret reports. */
-const EMPTY_REPORT = { external_health: [], ap_guard: {}, dns_endpoints: [], missing_heads: [], missing_verdict_sets: [], missing_secrets: [], unavailable_secrets: [], secrets_waiting_for_key: false, have: {} };
-
-function edgeStatus(s: DemoState, id: string, template: Record<string, unknown>, now: number) {
-  const e = s.edges.find((x) => x.def.id === id);
-  if (!e) return null;
-  const c = s.config[id];
-  if (!c) return null;
-  const version = (kind: string, target: string, head: string, namedAt: number, activeAt: number | null) => {
-    const lag = ((activeAt ?? now) - namedAt) / 1000;
-    return {
-      kind, target, id: head, named_at: iso(namedAt), active_at: activeAt === null ? null : iso(activeAt), lag_s: lag,
-      completed_lag_s: activeAt === null ? null : lag, pending_age_s: activeAt === null ? lag : null, state: activeAt === null ? "pending" : "active",
-    };
-  };
-  const named = [
-    ...s.bundles.map((b) =>
-      version("bundle", b.def.id ?? "", required(b.named[id], "named bundle"), b.builtAt, b.active[id] === b.named[id] ? b.builtAt + APPLY_MS : null)),
-    version("config", "", c.id, c.namedAt, c.activeAt),
-  ];
-  return { ...EMPTY_REPORT, ...template, alert_after_s: ALERT_AFTER_S, edge: id, name: e.def.name, online: e.online, last_seen: lastSeenOf(e), config: c.id, config_revision: s.configSeq, config_published_at: iso(c.namedAt), named, rollout: rolloutFromNamed(named, e.online) };
-}
-
-function edgeView(e: DemoState["edges"][number], s: DemoState) {
-  // The log retention is core's, as the renderer sends it from the settings (#71).
-  return { ...e.def, logging: { ...e.def.logging, retention_h: demoRetentionH(s) }, status: { conditions: [], edge: e.def.id, last_seen: lastSeenOf(e), online: e.online, alert_after_s: ALERT_AFTER_S, dns_endpoints: [] }, gateway_id: gatewayOf(s, e.def.id) };
 }
 
 function offlineCutoffOf(edgeEntry: DemoState["edges"][number] | undefined): number | null {
@@ -246,30 +180,15 @@ function metrics(s: DemoState, q: URLSearchParams, range: ResolvedRange) {
   return edge && edge !== "all" ? edgeMetrics(body) : body;
 }
 
-function fixture(s: DemoState, path: string, q: URLSearchParams): Answer | null {
-  const fx = s.fixtures;
-  const withQuery = q.toString() ? `${path}?${q.toString()}` : path;
-  if (withQuery in fx) return ok(fx[withQuery]);
-  if (path in fx) return ok(fx[path]);
-  // A detail read of a seeded object: the captured object of the same kind, for its shape.
-  const m = /^\/([a-z-]+)\/([^/]+)(\/.*)?$/.exec(path);
-  if (m?.[1] && FIXTURE_ID[m[1]]) {
-    const alt = `/${m[1]}/${FIXTURE_ID[m[1]]}${m[3] ?? ""}`;
-    if (alt in fx) return ok(fx[alt]);
-  }
-  return null;
-}
-
 /**
- * The demo's answer to a UI API request: its sign-in (demo/session.ts) in front of the
- * Investigate area's (demo/investigate.ts), the Network area's (demo/network.ts) and the System
- * area's (demo/system.ts) around everything else. Each answers what is its own and passes on the rest.
+ * The demo's answer to a UI API request: the Investigate area's (demo/investigate.ts) and the
+ * System area's (demo/system.ts) around everything else. Each answers what is its own and passes on the rest.
  */
 export function handle(s: DemoState, method: string, rawPath: string, q: URLSearchParams, body: unknown, now = Date.now()): Answer {
   // What earlier changes set off by now comes first, so the effects below are this request's own.
   settle(s, now);
   const before = { config: { ...s.config }, builds: new Map(s.bundles.map((b) => [b, b.next])) };
-  const a = withSession(withInvestigate(withRevisions(withSettingsVersion(withNetwork(withSystem(rest), publishConfig)))))(s, method, rawPath, q, body, now);
+  const a = withInvestigate(withRevisions(withSettingsVersion(withSystem(rest))))(s, method, rawPath, q, body, now);
   return method === "GET" ? a : withEffects(s, rawPath, before, a);
 }
 
@@ -280,15 +199,15 @@ export function handle(s: DemoState, method: string, rawPath: string, q: URLSear
  * reaches the edges with its build, not with a configuration.
  */
 function withEffects(s: DemoState, path: string, before: { config: DemoState["config"]; builds: Map<DemoBundle, DemoBundle["next"]> }, a: Answer): Answer {
-  const changed = Object.entries(s.config).filter(([edge, c]) => c.id !== before.config[edge]?.id);
+  const changed = Object.entries(s.config).filter(([edge, id]) => id !== before.config[edge]);
   const outcome = Array.isArray((a.body as { warnings?: unknown } | undefined)?.warnings) && !path.startsWith("/bundles");
   if (a.status >= 300 || !(outcome || (path === "/settings" && changed.length > 0))) return a;
   const builds = s.bundles.filter((b) => b.next && b.next !== before.builds.get(b));
-  const edges = s.edges.map((e) => e.def.id ?? "").filter((edge) => changed.some(([x]) => x === edge) || builds.some((b) => Object.hasOwn(b.named, edge)));
+  const edges = s.edges.map((e) => e.def.id ?? "").filter((edge) => builds.length > 0 || changed.some(([x]) => x === edge));
   const effects: components["schemas"]["Effects"] = {
     builds: builds.map((b) => b.def.id ?? ""),
     edges,
-    edge_configs: Object.fromEntries(changed.map(([edge, c]) => [edge, c.id])),
+    edge_configs: Object.fromEntries(changed),
     blocked: {},
     none: builds.length === 0 && edges.length === 0,
     // A change that waits for its builds is in the configuration named once they are published.
@@ -304,27 +223,16 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
 
   if (seg[0] === "unifi") return uniFi(s, method, seg, q, body, now);
 
-  const req = { method, path, seg, q, body, now, publish: () => publishConfig(s, now) };
-  // Profiles, trials and the change journal (demo/protect.ts).
+  const req = { method, path, seg, q, body, now, publish: () => publishConfig(s) };
+  // Profiles and trials (demo/protect.ts).
   const protection = protect(s, req);
   if (protection) return protection;
-  // Feed providers, their review and the feeds they add (demo/lists.ts).
+  // Feed providers and feeds (demo/lists.ts).
   const listed = lists(s, req);
   if (listed) return listed;
 
   if (method === "GET") {
     if (path === "/identity") return ok({ ...(s.fixtures["/identity"] as object), services: { downloads: "", root: "", downloads_http: null, metrics: null }, version: "0.1.0-demo", started_at: iso(s.startedAt - 9 * 86_400_000) });
-    if (path === "/browser-extension") return ok({ items: s.extension().map((b) => b.view) });
-    if (path === "/edges") return ok(page(s.edges.map((e) => edgeView(e, s))));
-    if (path === "/edges/pending") return ok(page([]));
-    if (seg[0] === "edges" && seg.length === 2) {
-      const e = s.edges.find((x) => x.def.id === seg[1]);
-      return e ? ok(edgeView(e, s)) : notFound("edge");
-    }
-    if (seg[0] === "edges" && seg[2] === "status") {
-      const st = edgeStatus(s, seg[1] ?? "", s.fixtures["/edges/e-cacc845b/status"] as Record<string, unknown>, now);
-      return st ? ok(st) : notFound("edge");
-    }
     // Profiles and edges with live defaults (#71): what each sets here, what it inherits.
     if (seg[0] === "profiles" && seg[2] === "resolved") {
       const p = s.profiles.find((x) => x.id === seg[1]);
@@ -338,43 +246,18 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       const e = s.edges.find((x) => x.def.id === seg[1]);
       if (!e) return notFound("edge");
       const intent = intents(s, "edges").get(seg[1] ?? "");
-      const runs = edgeView(e, s) as Record<string, unknown>;
-      const { status: _status, gateway_id: _gateway, ...def } = runs;
-      return ok(intent ? { ...edgeIntentView(intent, demoRetentionH(s)), effective: def } : edgeResolvedView(runs));
-    }
-    if (path === "/profiles") return ok(page(s.profiles));
-    if (seg[0] === "profiles" && seg.length === 2) {
-      const p = s.profiles.find((x) => x.id === seg[1]);
-      return p ? ok(p) : notFound("profile");
-    }
-    // The endpoints that take a chart window or [from, to) range refuse ones core does not know.
-    const parsedRange = () => rangeOf(q, now);
-    if (path === "/feeds") return ok(page(s.feeds));
-    if (seg[0] === "feeds" && seg.length === 2) {
-      const f = s.feeds.find((x) => x.id === seg[1]);
-      return f ? ok(f) : notFound("feed");
+      const { status: _status, gateway_id, ...runs } = e.def;
+      // The log retention is core's, as the renderer sends it from the settings.
+      const def = { ...runs, logging: { ...runs.logging, retention_h: demoRetentionH(s) } };
+      return ok(intent ? { ...edgeIntentView(intent, demoRetentionH(s)), effective: def } : edgeResolvedView({ ...def, gateway_id }));
     }
     if (seg[0] === "diagnostics") return diagnostics(s, seg, q, now) ?? notFound("UI API endpoint");
-    if (path === "/bundles") return ok(page(s.bundles.map((b) => b.def)));
-    if (path === "/bundle-status") return ok(s.bundles.map((b) => bundleStatus(s, b, now, false)));
-    if (seg[0] === "bundles" && seg.length >= 2) {
-      const b = s.bundles.find((x) => x.def.id === seg[1]);
-      if (!b) return notFound("bundle");
-      if (seg.length === 2) return ok(b.def);
-      if (seg[2] === "status") return ok(bundleStatus(s, b, now, true));
-      if (seg[2] === "safety-findings") return ok({ alerts: [], counts: { warn: 0, allow: 0, complete: true }, findings: page([]) });
-    }
-    if (path === "/alerts") {
-      const state = q.get("state");
-      const area = q.get("area");
-      return ok(page(s.alerts.filter((a) => (!state || a.state === state) && (!area || a.area === area))));
-    }
+    if (path === "/bundle-status") return ok(s.bundles.map((b) => bundleStatus(s, b, now)));
     if (path === "/metrics") {
-      const r = parsedRange();
+      const r = rangeOf(q, now);
       return r.ok ? ok(metrics(s, q, r.range)) : r.answer;
     }
-    if (path === "/temp-allows") return ok(page([]));
-    return fixture(s, path, q) ?? notFound("UI API endpoint");
+    return notFound("UI API endpoint");
   }
 
   // The changes the validated journeys make. Anything else is refused, so the demo never pretends.

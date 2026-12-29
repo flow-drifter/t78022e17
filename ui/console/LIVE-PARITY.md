@@ -89,7 +89,7 @@ assertions separately from these feature mappings.
 | 101, 132, 133 | See #1389 above. `queries-alerts-scope.test.tsx` checks retained, clipped and expired replay windows, gateway, device and name or domain on the relevant links. |
 | 102, 119 | Only the Administration field was retired (item 119). Core validates `downloads.public_url` via the settings API and advertises it in identity (decision 0280). At `2beab71f` the advice in `download-url.ts` omitted the proxy Host requirement. An unrecognized Host gets HTTP 403. See #1401 and PR #1402 for the guidance and browser and IDS tests (item 102). |
 | 107, 114, 118, 131 | `settings-and-resources.test.tsx` checks live metrics port conflicts when enabled and disabled. Disabled port zero is covered by `demo/system.test.ts` and `console/core-edge-alignment.test.tsx`. `administration.test.tsx` checks listener validation and derives the 13 restart fields from OpenAPI. `lib/ip-and-duration.test.ts` covers address forms. |
-| 103, 115, 121, 123–127, 129 | `demo/unifi.test.ts` covers removal of disconnect, controller replacement, assignments, listener ports, network preview, undo and offline redirects. Multi-gateway preview was explicitly dropped in favor of one network on one gateway. |
+| 103, 115, 121, 123–127, 129 | `demo/unifi.test.ts` covers controller replacement, assignments, listener ports, network preview and offline redirects. Core's API has no disconnect. `unifi-writes.test.tsx` covers undo. Multi-gateway preview was explicitly dropped in favor of one network on one gateway. |
 
 #935 manual file versions, timestamps, rejection details and refreshed totals
 are covered across the live feed suites and embedded save/reload journey.

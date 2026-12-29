@@ -4,7 +4,7 @@ import { required } from "./required";
 import type {
   BindingChanges, BindingView, ClientView, ControllerBody, ControllerView,
   DeviceContext, DeviceView, EdgeStatus, EffectiveView, NetworkPolicy, NetworkPolicyBody,
-  NetworkView, PolicyRow, ProfileMember, ProfileObject, StatusView, WriteBody, WriteOp, WriteView,
+  NetworkView, PolicyRow, StatusView, WriteBody, WriteOp, WriteView,
 } from "../src/api/schema";
 import type { SeenDevice } from "../src/api/types";
 import type { Answer } from "./api";
@@ -120,7 +120,7 @@ export function seedUniFi(devices: SeenDevice[], now: number) {
     // Office's controller was removed: core still knows its gateway.
     gateways: { [home]: stationId(1), [cabin]: stationId(50), [office]: stationId(60) } as Record<string, string>,
     controllers, networks, bindings, stations, revision: 42,
-    suspended: new Set<string>(), writes: [] as WriteView[], contexts: new Map<string, DeviceContext>(), alerts: new Map<number, DeviceContext>(),
+    suspended: new Set<string>(), contexts: new Map<string, DeviceContext>(), alerts: new Map<number, DeviceContext>(),
   };
 }
 
@@ -355,47 +355,6 @@ function editBindings(u: Inventory, change: BindingChanges, now: number) {
   return hasOrphanAdditional ? null : next;
 }
 
-function sameProfileSet(a: readonly string[], b: readonly string[]): boolean {
-  const sa = [...new Set(a)].sort((x, y) => x.localeCompare(y));
-  const sb = [...new Set(b)].sort((x, y) => x.localeCompare(y));
-  return sa.length === sb.length && sa.every((v, i) => v === sb[i]);
-}
-
-function renameStillInEffect(u: Inventory, edge: string, mac: string, name: string | undefined, device: boolean): boolean {
-  const d = u.stations.find(s => s.edge === edge && s.mac === mac && isDevice(s) === device);
-  if (!d) return false;
-  const fallback = isDevice(d) ? d.model || "" : d.hostname || mac;
-  return d.name === (name || fallback);
-}
-
-function writeStillInEffect(u: Inventory, w: WriteView): boolean {
-  const op = w.op;
-  if ("rename_client" in op) {
-    return renameStillInEffect(u, w.edge, op.rename_client.mac, op.rename_client.name, false);
-  }
-  if ("rename_device" in op) {
-    return renameStillInEffect(u, w.edge, op.rename_device.mac, op.rename_device.name, true);
-  }
-  if ("set_profiles" in op) {
-    const d = u.stations.find(s => s.edge === w.edge && s.mac === op.set_profiles.mac);
-    if (!d) return false;
-    const expectedProfiles = op.set_profiles.profile ? [op.set_profiles.profile] : [];
-    const expectedAllowed = (op.set_profiles.allowed ?? []).filter(p => p !== op.set_profiles.profile);
-    return sameProfileSet(d.profiles, expectedProfiles) && sameProfileSet(d.allowed, expectedAllowed);
-  }
-  return true;
-}
-
-function withActivation(u: Inventory, w: WriteView, status: StatusView): WriteView {
-  const inEffect = writeStillInEffect(u, w);
-  return {
-    ...w,
-    activation: status.edges
-      .filter(e => e.edge === w.edge)
-      .map(e => ({ edge: e.edge, active: e.state === "active" && inEffect })),
-  };
-}
-
 function applyWriteOp(u: Inventory, edge: string, op: WriteBody["op"]): { ok: WriteOp } | { err: Answer } {
   if ("rename_client" in op) {
     const client = u.stations.find(d => d.edge === edge && d.mac === op.rename_client.mac);
@@ -428,16 +387,14 @@ function write(u: Inventory, { op, generation, edge }: WriteBody, status: Status
   if ("err" in applied) return applied.err;
   const id = "change-" + u.revision;
   u.revision++;
-  const receipt: WriteView = withActivation(
-    u,
-    { id, generation, edge, op: applied.ok, state: "verified", requested_at: iso(now), verified_at: iso(now), activation: [] },
-    status,
-  );
-  u.writes.unshift(receipt);
+  const receipt: WriteView = {
+    id, generation, edge, op: applied.ok, state: "verified", requested_at: iso(now), verified_at: iso(now),
+    activation: status.edges.filter(e => e.edge === edge).map(e => ({ edge, active: e.state === "active" })),
+  };
   return ok(receipt, 202);
 }
 
-function readInventory(s: DemoState, resource: string, id: string | undefined, q: URLSearchParams, status: StatusView, now: number): Answer {
+function readInventory(s: DemoState, resource: string, q: URLSearchParams, status: StatusView, now: number): Answer {
   const u = s.unifi;
   const edge = q.get("edge");
   const selected = status.edges.filter(e => !edge || e.edge === edge);
@@ -445,47 +402,22 @@ function readInventory(s: DemoState, resource: string, id: string | undefined, q
   const inScope = (row: { edge: string }) => selected.some(e => e.edge === row.edge);
   const bound = (object?: string) => bindings.filter(b => b.object === object);
   switch (resource) {
-    case "controllers": {
-      if (!id) return ok(Object.values(u.controllers));
-      const c = u.controllers[id];
-      return c ? ok(c) : { status: 404, body: { error: { code: "not_found", message: "The edge has no controller." } } };
-    }
     case "status": return ok(status);
-    case "writes": return ok(u.writes.filter(w => !edge || w.edge === edge).slice(0, 200).map(w => withActivation(u, w, status)));
-    case "bindings": return ok(bindings);
-    case "profile-usage": return ok(s.profiles.map(p => {
-      const rows = bindings.filter(b => b.profile === p.id);
-      const id = p.id ?? "";
-      const members = u.stations.filter(inScope).flatMap((d): ProfileMember[] => {
-        const member = { edge: d.edge, kind: isDevice(d) ? "device_tag" as const : "client_group" as const, id: d.id, mac: d.mac, name: d.name };
-        return [...d.profiles.includes(id) ? [{ ...member, role: "profile" as const }] : [], ...d.allowed.includes(id) ? [{ ...member, role: "allow" as const }] : []];
-      });
-      const objects = selected.flatMap(e => (["client_group", "device_tag"] as const).flatMap(kind =>
-        (["profile", "allow"] as const).map((role): ProfileObject => ({ edge: e.edge, kind, role, state: "ready" }))));
-      return { profile: p.id, name: p.name, bindings: rows, objects, members, edges: [...new Set([...rows, ...members].map(b => b.edge))] };
-    }));
     case "network-policies": return ok(policies(s, status, now).filter(row => !edge || row.edge === edge));
     case "networks": return ok(u.networks.filter(inScope).map(n => ({ ...n, bindings: bound(n.id).filter(b => b.edge === n.edge) })));
     case "clients":
     case "devices": return ok(u.stations.filter(inScope).filter(d => isDevice(d) === (resource === "devices")).map(d => ({
       ...d, effective: [access(d, bindings.filter(b => b.edge === d.edge), assignment(u), d.edge)],
     })));
-    case "known-devices": return ok(listed(s).map(d => ({ id: d.id, edge: d.edge, mac: d.mac, name: d.name, unifi_device: isDevice(d) })));
-    default: return refuse("Unavailable in this demo.");
+    default: return { status: 404, body: { error: { code: "not_found", message: "no such UI API endpoint" } } };
   }
 }
 
-/** The clients and devices of the edges that have a controller. */
-const listed = (s: DemoState) => s.unifi.stations.filter(d => s.unifi.controllers[d.edge]);
-
 /** The controllers' ID of the client or device with this MAC; null when none lists it. */
-export const deviceIdOf = (s: DemoState, mac: unknown): string | null => listed(s).find(d => d.mac === mac)?.id ?? null;
+export const deviceIdOf = (s: DemoState, mac: unknown): string | null => s.unifi.stations.find(d => d.mac === mac && s.unifi.controllers[d.edge])?.id ?? null;
 
 /** The controller's ID of an edge's gateway, kept when its controller is removed; null until one was connected. */
 export const gatewayOf = (s: DemoState, edge: string | undefined): string | null => s.unifi.gateways[edge ?? ""] ?? null;
-
-/** The MAC of the client or device with this ID; null when no controller lists it. */
-export const deviceMacOf = (s: DemoState, id: string | null): string | null => listed(s).find(d => d.id === id)?.mac ?? null;
 
 /** The same console, key and trust: what it said can still be believed. */
 function sameController(previous: ControllerView | undefined, c: ControllerBody): previous is ControllerView {
@@ -493,14 +425,13 @@ function sameController(previous: ControllerView | undefined, c: ControllerBody)
     (previous.pin_sha256 ?? null) === (c.pin_sha256 ?? null) && (previous.trust_store ?? null) === (c.trust_store ?? null);
 }
 
-/** Another controller on `edge`: its objects, bindings, policies and writes start over. */
+/** Another controller on `edge`: its objects, bindings and policies start over. */
 function replaceController(s: DemoState, edge: string, generation: string) {
   const u = s.unifi;
   for (const item of [...u.networks, ...u.stations]) if (item.edge === edge) item.generation = generation;
   u.bindings = u.bindings.map(b => b.edge === edge ? { ...b, state: "controller_changed" } : b);
   const def = s.edges.find(e => e.def.id === edge)?.def;
   for (const p of def?.unifi?.networks ?? []) u.suspended.add(policyKey(edge, generation, p.network));
-  u.writes = u.writes.filter(w => w.edge !== edge);
 }
 
 export function rotateControllersForSecret(s: DemoState, secretName: string, now: number) {
@@ -516,9 +447,6 @@ export function rotateControllersForSecret(s: DemoState, secretName: string, now
 function configureController(s: DemoState, method: string, edge: string, body: unknown, now: number, revision: string | null): Answer {
   const u = s.unifi;
   if (!s.edges.some(e => e.def.id === edge)) return refuse("No such edge.");
-  if (method === "DELETE") {
-    return { status: 405, body: { error: { code: "method_not_allowed", message: "Controller disconnection is not supported; replace the controller settings instead." } } };
-  }
   if (method !== "PUT") return refuse("Invalid controller change.");
   const c = body as ControllerBody;
   const previous = u.controllers[edge];
@@ -588,7 +516,7 @@ function saveBindings(u: Inventory, change: BindingChanges, now: number): Answer
 export function uniFi(s: DemoState, method: string, seg: string[], q: URLSearchParams, body: unknown, now: number): Answer {
   const u = s.unifi, [, resource = "", id] = seg;
   const status = delivery(s, now);
-  if (method === "GET") return readInventory(s, resource, id, q, status, now);
+  if (method === "GET") return readInventory(s, resource, q, status, now);
   if (resource === "controllers" && id) return configureController(s, method, id, body, now, q.get("revision"));
   if (resource === "writes") return write(u, body as WriteBody, status, now);
   if (resource === "network-policies" && method === "PUT") return savePolicy(s, body as NetworkPolicyBody, status, now);
