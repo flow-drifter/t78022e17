@@ -6158,6 +6158,68 @@ mod nat_rules {
             "ipAddressFilter": {"type": "IP_ADDRESSES", "matchOpposite": false, "items": items}})
     }
 
+    /// All addresses but `ranges`.
+    fn all_but(ranges: &[&str]) -> Value {
+        let mut f = address_filter(ranges);
+        f["ipAddressFilter"]["matchOpposite"] = true.into();
+        f
+    }
+
+    /// A site with addresses that no policy can name may have some of those a block leaves out.
+    #[tokio::test]
+    async fn a_block_of_all_addresses_but_some_counts_only_for_known_networks() {
+        for (remote, above) in [
+            (json!(["10.50.0.0/16"]), true),
+            (json!(["10.50.0.0/16", "0.0.0.0/0"]), false),
+        ] {
+            let f = with_vpns().await;
+            f.with(|s| {
+                s.sites[0].networks[3]["remote_vpn_subnets"] = remote.clone();
+                s.sites[0].firewall_policies = vec![block_all("zone-vpn", all_but(&["198.51.100.0/24"]))];
+            });
+            let c = client(&f.config());
+            let out = reconcile(&c, "default", &[], &redirected(&[IPSEC]), &AlwaysGate).await;
+            assert_eq!(out.error, None, "{remote}");
+            let is_above = above_the_block(&f, "PicketEdge:DNS-Allow4:Vpn", "zone-vpn");
+            assert_eq!(is_above, above, "{remote}");
+        }
+    }
+
+    /// A narrower block of all addresses but some, of the DNS port alone, keeps its place above Picket's policy,
+    /// and is named for the network it blocks.
+    #[tokio::test]
+    async fn a_block_of_the_port_for_all_addresses_but_some_is_reported() {
+        for (left_out, blocked) in [
+            ("10.50.0.0/16", true),
+            ("198.51.100.0/24", false),
+            ("198.51.100.7/32", false),
+        ] {
+            let f = with_vpns().await;
+            let mut block = block_all("zone-vpn", all_but(&[left_out]));
+            block["name"] = "Only the branch".into();
+            block["destination"]["trafficFilter"] = json!({"type": "PORT", "portFilter": {"type": "PORTS",
+                "matchOpposite": false, "items": [{"type": "PORT_NUMBER", "value": 5335}]}});
+            f.with(|s| s.sites[0].firewall_policies = vec![block]);
+            let c = client(&f.config());
+            let redirects = redirected(&[WG]);
+            let out = reconcile(&c, "default", &[], &redirects, &AlwaysGate).await;
+            assert_eq!(out.error, None, "{left_out}");
+            assert!(
+                !above_the_block(&f, "PicketEdge:DNS-Allow4:Vpn", "zone-vpn"),
+                "{left_out}"
+            );
+            let found = out.redirects_blocked.unwrap();
+            assert_eq!(found.len(), usize::from(blocked), "{left_out}: {found:?}");
+            if blocked {
+                assert_eq!(found[0].networks, ["Road"]);
+                assert!(found[0].why.contains("Only the branch"), "{found:?}");
+            }
+            let writes = f.writes_seen().len();
+            reconcile(&c, "default", &out.tracked, &redirects, &AlwaysGate).await;
+            assert_eq!(f.writes_seen().len(), writes, "{left_out}");
+        }
+    }
+
     /// UniFi takes no VPN in a policy's list of networks, so the policy for a VPN's DNS names its addresses. It
     /// goes above every block of the whole VPN, whatever that one names it by.
     #[tokio::test]
@@ -6203,6 +6265,23 @@ mod nat_rules {
                 address_filter(&["198.51.100.7/32"]),
                 false,
             ),
+            // All addresses but some: above it only if none of the VPN's is among those.
+            (vec![WG], &["198.51.100.0/24"], all_but(&["10.50.0.0/16"]), true),
+            (
+                vec![WG],
+                &["198.51.100.0/24"],
+                all_but(&["198.51.100.0/24"]),
+                false,
+            ),
+            (
+                vec![WG],
+                &["198.51.100.0/24"],
+                all_but(&["198.51.100.7/32"]),
+                false,
+            ),
+            (vec![WG], &["198.51.100.0/24"], all_but(&["198.51.0.0/16"]), false),
+            (vec![IPSEC], &branch, all_but(&["198.51.100.0/24"]), true),
+            (vec![IPSEC], &branch, all_but(&["10.50.7.0/24"]), false),
         ] {
             let case = format!("{networks:?} {block}");
             let by_name = block["type"] != "IP_ADDRESS";
