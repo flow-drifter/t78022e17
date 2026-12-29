@@ -253,7 +253,7 @@ function policies(s: DemoState, status: StatusView, now: number): PolicyRow[] {
         edge: e.edge, generation: n.generation, network: n.id ?? "", name: n.name, policy, redirect,
         editable: true, off_only: false, status_at: iso(now - 30000),
         suspended: suspended ? "Confirm this policy on the replacement controller." : null,
-        nat: verified ? [{ family: "ipv4", state: "verified", at: now / 1000 }] : [],
+        nat: verified ? [{ family: "ipv4", state: "verified", at: Math.floor(now / 1000) }] : [],
         status: suspended || e.state !== "active" ? null : { ...policy, redirect, families: (["ipv4","ipv6"] as const).map(family => ({
           family, destination: policy.destination === "off" ? "off" : "active",
           dns: redirect && family === "ipv6" ? "reject" : dns,

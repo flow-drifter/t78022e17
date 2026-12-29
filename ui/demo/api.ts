@@ -133,6 +133,7 @@ function bundleStatus(s: DemoState, b: DemoBundle, now: number, detail: boolean)
   return {
     purpose: b.def.purpose,
     browser_list: null,
+    attempt: 1,
     building: !!b.next && now < b.next.builtAt,
     built_at: iso(b.builtAt),
     bundle: b.def.id,
@@ -140,7 +141,9 @@ function bundleStatus(s: DemoState, b: DemoBundle, now: number, detail: boolean)
     feed_runs: b.runs,
     behind_feeds,
     head: b.head,
-    open_alerts: 0,
+    open_alerts: s.alerts.filter((a) => a.state === "open" && a.bundle === b.def.id).length,
+    previous: "version",
+    compiled_totals: { dns_keys: keys, hot_keys: keys, cold_keys: 0, wildcard_patterns: 0, regex_patterns: 0, rich_rules: 0, ip_runs: 0, browser_rules: 0, suricata_signatures: 0 },
     stats: { ...captured?.stats, entries_read: keys, hot_keys: keys, hot_bytes: bytes, edge_mem_bytes: bytes, shards: shards.length },
     status: "ok",
     ...(detail ? { edges: bundleEdges(b, online), ip_shards: [], shards, dry_run: null, safety_checks: safetyChecks(s, b.def.id ?? "") } : {}),
@@ -157,28 +160,34 @@ function bundleEdges(b: DemoBundle, online: Record<string, boolean>) {
   );
 }
 
-function edgeStatus(s: DemoState, id: string, template: Record<string, unknown>) {
+/** `settings.alerts.delays`' default for `edge_offline`, in seconds. */
+const ALERT_AFTER_S = 300;
+/** What an edge without a guard, a problem or a secret reports. */
+const EMPTY_REPORT = { external_health: [], ap_guard: {}, dns_endpoints: [], missing_heads: [], missing_verdict_sets: [], missing_secrets: [], unavailable_secrets: [], secrets_waiting_for_key: false, have: {} };
+
+function edgeStatus(s: DemoState, id: string, template: Record<string, unknown>, now: number) {
   const e = s.edges.find((x) => x.def.id === id);
   if (!e) return null;
   const c = s.config[id];
   if (!c) return null;
+  const version = (kind: string, target: string, head: string, namedAt: number, activeAt: number | null) => {
+    const lag = ((activeAt ?? now) - namedAt) / 1000;
+    return {
+      kind, target, id: head, named_at: iso(namedAt), active_at: activeAt === null ? null : iso(activeAt), lag_s: lag,
+      completed_lag_s: activeAt === null ? null : lag, pending_age_s: activeAt === null ? lag : null, state: activeAt === null ? "pending" : "active",
+    };
+  };
   const named = [
-    ...s.bundles.map((b) => ({
-      kind: "bundle",
-      target: b.def.id ?? "",
-      id: required(b.named[id], "named bundle"),
-      named_at: iso(b.builtAt),
-      active_at: b.active[id] === b.named[id] ? iso(b.builtAt + APPLY_MS) : null,
-      lag_s: 9,
-    })),
-    { kind: "config", target: "", id: c.id, named_at: iso(c.namedAt), active_at: c.activeAt === null ? null : iso(c.activeAt), lag_s: 4 },
+    ...s.bundles.map((b) =>
+      version("bundle", b.def.id ?? "", required(b.named[id], "named bundle"), b.builtAt, b.active[id] === b.named[id] ? b.builtAt + APPLY_MS : null)),
+    version("config", "", c.id, c.namedAt, c.activeAt),
   ];
-  return { ...template, edge: id, name: e.def.name, online: e.online, last_seen: lastSeenOf(e), config: c.id, config_revision: s.configSeq, config_published_at: iso(c.namedAt), named, rollout: rolloutFromNamed(named, e.online) };
+  return { ...EMPTY_REPORT, ...template, alert_after_s: ALERT_AFTER_S, edge: id, name: e.def.name, online: e.online, last_seen: lastSeenOf(e), config: c.id, config_revision: s.configSeq, config_published_at: iso(c.namedAt), named, rollout: rolloutFromNamed(named, e.online) };
 }
 
 function edgeView(e: DemoState["edges"][number], s: DemoState) {
   // The log retention is core's, as the renderer sends it from the settings (#71).
-  return { ...e.def, logging: { ...e.def.logging, retention_h: demoRetentionH(s) }, status: { conditions: [], edge: e.def.id, last_seen: lastSeenOf(e), online: e.online }, gateway_id: gatewayOf(s, e.def.id) };
+  return { ...e.def, logging: { ...e.def.logging, retention_h: demoRetentionH(s) }, status: { conditions: [], edge: e.def.id, last_seen: lastSeenOf(e), online: e.online, alert_after_s: ALERT_AFTER_S, dns_endpoints: [] }, gateway_id: gatewayOf(s, e.def.id) };
 }
 
 function offlineCutoffOf(edgeEntry: DemoState["edges"][number] | undefined): number | null {
@@ -304,7 +313,7 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
   if (listed) return listed;
 
   if (method === "GET") {
-    if (path === "/identity") return ok({ ...(s.fixtures["/identity"] as object), services: { downloads: "", root: "", downloads_http: null, metrics: null }, version: "0.1.0-demo" });
+    if (path === "/identity") return ok({ ...(s.fixtures["/identity"] as object), services: { downloads: "", root: "", downloads_http: null, metrics: null }, version: "0.1.0-demo", started_at: iso(s.startedAt - 9 * 86_400_000) });
     if (path === "/browser-extension") return ok({ items: s.extension().map((b) => b.view) });
     if (path === "/edges") return ok(page(s.edges.map((e) => edgeView(e, s))));
     if (path === "/edges/pending") return ok(page([]));
@@ -313,7 +322,7 @@ function rest(s: DemoState, method: string, rawPath: string, q: URLSearchParams,
       return e ? ok(edgeView(e, s)) : notFound("edge");
     }
     if (seg[0] === "edges" && seg[2] === "status") {
-      const st = edgeStatus(s, seg[1] ?? "", s.fixtures["/edges/e-cacc845b/status"] as Record<string, unknown>);
+      const st = edgeStatus(s, seg[1] ?? "", s.fixtures["/edges/e-cacc845b/status"] as Record<string, unknown>, now);
       return st ? ok(st) : notFound("edge");
     }
     // Profiles and edges with live defaults (#71): what each sets here, what it inherits.

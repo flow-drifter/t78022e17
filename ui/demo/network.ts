@@ -373,6 +373,7 @@ function lancaView(s: DemoState, n: Network, now: number, name: string | undefin
     download: "/lanca/ca.crt",
     pem: n.root.pem,
     fingerprint: n.root.fingerprint,
+    web_tls: "managed",
     zones: n.root.zones,
     listeners: edgeCerts(s, n, now, name),
   };

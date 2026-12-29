@@ -3777,16 +3777,8 @@
         },
         "temporary_allows": {
           "ips": false,
-          "max_active": 50,
           "max_duration": "1d",
-          "self_service": false,
-          "rate_per_hour": 20
-        },
-        "firewall": {
-          "add_entries": true,
-          "grace_s": 120,
-          "granularity": "per_device",
-          "on_full": "reply_anyway"
+          "self_service": false
         },
         "forward_zones": [],
         "id": "default",
@@ -3827,16 +3819,8 @@
     },
     "temporary_allows": {
       "ips": false,
-      "max_active": 50,
       "max_duration": "1d",
-      "self_service": false,
-      "rate_per_hour": 20
-    },
-    "firewall": {
-      "add_entries": true,
-      "grace_s": 120,
-      "granularity": "per_device",
-      "on_full": "reply_anyway"
+      "self_service": false
     },
     "forward_zones": [],
     "id": "default",

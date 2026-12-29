@@ -9,7 +9,7 @@ import { feedDefaults } from "../src/test/feed-core";
 import { placeholderBuilds, type DemoBuild } from "./extension";
 import { lookupsOf, STEPS_US } from "./trace";
 import { homePolicies, mac, ordinaryAccess, seedUniFi } from "./unifi";
-import { initInvestigate } from "./investigate";
+import { initInvestigate, recordId } from "./investigate";
 import { feedStatus } from "./lists";
 
 /** Deterministic descending comparison for keyset pagination in the demo adapter. */
@@ -462,7 +462,7 @@ export function startBuild(s: DemoState, b: DemoBundle, now: number, config = fa
 
 function feed(template: FeedDef, id: string, name: string, provider: string | null, category: "security" | "privacy" | "mixed"): FeedDef {
   const file = provider ? `adblock/${id.replace(provider + "-", "")}.txt` : null;
-  return { ...template, id, name, provider, category, update_gates: provider ? { ...providerGates } : template.update_gates, system: false, safety_check_against: null, rule_policy: provider ? { redirects: null, client_rules: null, browser_changes: null } : template.rule_policy, file } as FeedDef;
+  return { ...template, id, name, provider, category, update_gates: provider ? { ...providerGates } : template.update_gates, system: false, rule_policy: provider ? { redirects: null, client_rules: null, browser_changes: null } : template.rule_policy, file } as FeedDef;
 }
 
 type Rand = () => number;
@@ -503,9 +503,8 @@ function logQuery(rand: Rand, dev: SeenDevice, i: number, ts: number, prof: stri
   }[decision]();
   const filter = decision === "refused" ? 0 : 4 + Math.floor(rand() * 20);
   const waited = upstream && !upstream.cached ? upstream.ms * 1000 : 0;
-  const id = Buffer.from(`${iso(ts)}\t${edgeId}\tb-demo\t${i}`).toString("base64url");
   return {
-    id,
+    id: recordId(ts, edgeId, i),
     ts: iso(ts),
     edge: edgeId,
     boot: "b-demo",
@@ -653,7 +652,7 @@ export function seed(fixtures: Fixtures, now = Date.now()): DemoState {
 
   const feeds = [
     ...items<FeedDef>("/feeds"),
-    { ...feed(feedT, "hagezi-light", "HaGeZi Light", "hagezi", "privacy"), safety_check_against: ["warn-common"] } as FeedDef,
+    feed(feedT, "hagezi-light", "HaGeZi Light", "hagezi", "privacy"),
     feed(feedT, "hagezi-tif", "HaGeZi Threat Intelligence", "hagezi", "security"),
     feed(feedT, "hagezi-pro", "HaGeZi Pro", "hagezi", "privacy"),
     // Three files the provider's pattern began to match: new feeds, on and in no bundle yet.

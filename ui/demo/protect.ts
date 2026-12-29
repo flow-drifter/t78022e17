@@ -110,18 +110,26 @@ function trialResults(s: DemoState, q: URLSearchParams, span: number, now: numbe
       const k = key(r);
       if (k) counts.set(k, (counts.get(k) ?? 0) + 1);
     }
-    return [...counts.entries()].sort((a, b) => b[1] - a[1]).slice(0, 100);
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]);
   };
+  const names = tally((r) => r.qname);
+  const devices = tally((r) => r.device ?? r.source_addr);
   return {
     total: records.length,
-    names: tally((r) => r.qname).map(([name, count]) => {
+    complete: true,
+    partial: [],
+    names_total: names.length,
+    devices_total: devices.length,
+    unattributed: 0,
+    coverage: { query_log: s.profiles.find((p) => p.id === q.get("profile"))?.query_log ?? null, records_pending: 0, state: "complete" },
+    names: names.slice(0, 100).map(([name, count]) => {
       const rule = ruleOf(s, bundle, name);
       return { name, count, stage: "query", matches: rule ? [{ feed: rule.feed, rule: rule.rule, role: "would_block" }] : [] };
     }),
-    devices: tally((r) => r.device ?? r.source_addr).map(([key, count]) => ({ key, id: deviceIdOf(s, key), count })),
+    devices: devices.slice(0, 100).map(([key, count]) => ({ key, id: deviceIdOf(s, key), count })),
     limits: [
       "Query log is All queries: every query is logged, so every query a trial takes is checked.",
-      "Results arrive after ingest.",
+      "Results arrive after ingest and expire under ordinary query-log retention; queries checked before the bundle went on trial aren't checked again, so results cover only the time it has been on trial.",
       "The ladder isn't replayed with the bundle added: a name response checks would still let through counts too, and before-answer lookups are approximated from the logged verdicts.",
     ],
   };

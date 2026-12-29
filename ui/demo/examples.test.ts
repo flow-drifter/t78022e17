@@ -41,6 +41,40 @@ describe("the demo's example data", () => {
     expect(["Lab sensor", "Family laptop", "New access point"].map(refused)).toEqual(["network_unassigned", "group_conflict", "pending_adoption"]);
   });
 
+  it("groups traffic alerts by the registrable domain and keeps the name asked for", () => {
+    const { state } = demo();
+    const traffic = state.alerts.filter((a) => a.kind === "category_blocked" || a.kind === "category_answered");
+    expect(traffic.length).toBeGreaterThan(3);
+    for (const a of traffic) {
+      const { device, domain, name, unrecorded_answers } = a.details as { device?: string; domain: string; name: string; unrecorded_answers?: number };
+      expect(domain.split("."), a.title).toHaveLength(2);
+      expect(name.endsWith("." + domain), a.title).toBe(true);
+      // Core has no device to group unrecorded answers by, and names what was asked for.
+      const shown = unrecorded_answers ? name : domain;
+      expect(a.dedupe_key.endsWith(unrecorded_answers ? ":unrecorded:" + shown : `:e-home/mac:${device}:${shown}`), a.title).toBe(true);
+      expect(a.title).toContain(" " + shown);
+    }
+  });
+
+  it("says how long each version took to become active, or has been pending", () => {
+    const { get } = demo();
+    const config = (edge: string) => get<Schemas["EdgeStatusView"]>(`/edges/${edge}/status`).named.find((n) => n.kind === "config");
+    expect(config("e-home")).toMatchObject({ state: "active", lag_s: 9, completed_lag_s: 9, pending_age_s: null });
+    expect(config("e-cabin")).toMatchObject({ state: "pending", lag_s: 7200, completed_lag_s: null, pending_age_s: 7200 });
+  });
+
+  it("gives each record its own id, as Core forms it", () => {
+    const { state } = demo();
+    for (const r of state.logs) expect(Buffer.from(r.id, "base64url").toString()).toBe([r.ts.slice(0, 13), r.edge, r.boot, r.seq].join("\t"));
+    expect(new Set(state.logs.map((r) => r.id)).size).toBe(state.logs.length);
+  });
+
+  it("gives a held update's alert the update that the feed's status shows", () => {
+    const { state, get } = demo();
+    const held = state.alerts.find((a) => a.kind === "feed_held")!;
+    expect((held.details as { pending_update: unknown }).pending_update).toEqual(get<Schemas["FeedStatus"]>(`/feeds/${held.feed}/status`).pending_update);
+  });
+
   it("times every query's steps within its own time, the Kids profile's lookups among them", () => {
     const { state } = demo();
     let lookups = 0;

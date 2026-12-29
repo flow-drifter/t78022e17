@@ -110,7 +110,7 @@ describe("a provider's glob", () => {
     expect(request("POST", provider + "/check").status).toBe(202);
     const listing = request<{ items: unknown[] }>("GET", provider + "/listing?q=" + file, undefined, 7000);
     expect(listing.body.items).toEqual([
-      { file, selected: false, excluded: true, excluded_by: [file], feed: null },
+      { file, selected: false, excluded: true, excluded_by: [file], feed: null, detect_candidates: [], previews: [] },
     ]);
   });
 
