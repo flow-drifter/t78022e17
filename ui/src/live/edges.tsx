@@ -1804,6 +1804,7 @@ function EdgeSettingsForm({
   const baseKey = typeof storedKey === "string" ? storedKey : "";
 
   const saveMutation = useEdgeMutation(
+    edgeId,
     ({
       editedName,
       editedKey,
@@ -1863,6 +1864,12 @@ function EdgeSettingsForm({
           revision: forceOverwrite ? (currentRevision ?? undefined) : (baseRevision ?? undefined),
         };
       }),
+    () => {
+      setConflict(null);
+      setConflictLatestKey(null);
+      setKeyConfirm(null);
+      onSaved();
+    },
   );
 
   function resetDraft() {
@@ -1977,11 +1984,6 @@ function EdgeSettingsForm({
         mark,
       });
       setDraft(null);
-      setConflict(null);
-      setConflictLatestKey(null);
-      setSaveError("");
-      setKeyConfirm(null);
-      onSaved();
     } catch (e) {
       // A save begun before the session ended asks nothing after it: a confirmation would reopen over sign-in.
       handleSaveError(session.stillSignedIn(mark) ? e : new SessionEndedBeforeSave(), forceOverwrite);
@@ -2120,6 +2122,7 @@ function EdgeSettingsForm({
       )}
       <InlineEdit
         dirty={dirty}
+        unsaved={dirty && !saving}
         saving={busy}
         error={saveError}
         cancel={resetDraft}
