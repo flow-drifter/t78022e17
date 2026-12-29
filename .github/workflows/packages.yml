@@ -131,36 +131,7 @@ jobs:
         run: scripts/install-ci-tool.sh cargo-auditable
 
       - name: Install zig (pinned, SHA-256 checked, for Suricata and the glibc 2.31 picket-unifi-guard)
-        env:
-          ARCH: ${{ matrix.arch }}
-        run: |
-          . scripts/ci-versions.env
-          sum=$ZIG_SHA256
-          [ "$ARCH" = x86_64 ] || sum=$ZIG_AARCH64_SHA256
-          dir="$HOME/.local/zig-$ZIG_VERSION"
-          if [ ! -x "$dir/zig" ]; then
-            tarball="zig-$ARCH-linux-$ZIG_VERSION.tar.xz"
-            tmp="$(mktemp -d)"
-            for url in \
-              "https://pkg.alexrp.com/zig/$tarball" \
-              "https://pkg.hexops.org/zig/$tarball" \
-              "https://zig.linus.dev/zig/$tarball" \
-              "https://ziglang.org/download/$ZIG_VERSION/$tarball"; do
-              if curl --proto '=https' --proto-redir '=https' -sSfL --connect-timeout 20 --max-time 180 --speed-limit 50000 --speed-time 30 --retry 2 --retry-max-time 20 -o "$tmp/$tarball" "$url" \
-                && echo "$sum  $tmp/$tarball" | sha256sum -c --quiet -; then
-                break
-              fi
-              rm -f "$tmp/$tarball"
-            done
-            if [ ! -f "$tmp/$tarball" ]; then
-              echo "no source gave a zig $ZIG_VERSION tarball for $ARCH with the pinned checksum" >&2
-              exit 1
-            fi
-            mkdir -p "$dir"
-            tar -xJf "$tmp/$tarball" -C "$dir" --strip-components=1
-            rm -rf "$tmp"
-          fi
-          echo "$dir" >> "$GITHUB_PATH"
+        run: scripts/install-ci-tool.sh zig
 
       - name: Install cargo-zigbuild (pinned prebuilt, for the guard)
         if: matrix.arch == 'aarch64'
@@ -241,13 +212,7 @@ jobs:
           key: packages-core-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-versions.env', 'scripts/install-ci-tool.sh') }}
 
       - name: cargo-deb
-        run: |
-          . scripts/ci-versions.env
-          dir="$HOME/.local/cargo-deb-$CARGO_DEB_VERSION"
-          if [ ! -x "$dir/bin/cargo-deb" ]; then
-            cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked --root "$dir"
-          fi
-          echo "$dir/bin" >> "$GITHUB_PATH"
+        run: scripts/install-ci-tool.sh cargo-deb
 
       - name: Install cargo-auditable (pinned prebuilt)
         run: scripts/install-ci-tool.sh cargo-auditable
@@ -482,13 +447,7 @@ jobs:
           key: packages-core-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/ci-versions.env', 'scripts/install-ci-tool.sh') }}
 
       - name: cargo-deb
-        run: |
-          . scripts/ci-versions.env
-          dir="$HOME/.local/cargo-deb-$CARGO_DEB_VERSION"
-          if [ ! -x "$dir/bin/cargo-deb" ]; then
-            cargo install cargo-deb --version "$CARGO_DEB_VERSION" --locked --root "$dir"
-          fi
-          echo "$dir/bin" >> "$GITHUB_PATH"
+        run: scripts/install-ci-tool.sh cargo-deb
 
       - name: Install cargo-auditable (pinned prebuilt)
         run: scripts/install-ci-tool.sh cargo-auditable
