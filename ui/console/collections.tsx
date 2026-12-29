@@ -1454,7 +1454,10 @@ export function Collection({
               elsewhere={page === "queries" ? otherDevices : matches.length}
               elsewhereLabel={page === "queries" ? "from all devices" : "under All"}
               onShowAll={() => {
-                updateScope(search, page === "queries" ? { ...selected, device: undefined } : { ...selected, quick: ["All"] });
+                const next = { ...selected };
+                if (page === "queries") delete next.device;
+                else next.quick = ["All"];
+                updateScope(search, next);
                 reset();
               }}
               onClear={() => {
