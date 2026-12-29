@@ -36,7 +36,8 @@ asks for a pause, and `ctx.send_with` takes a server's own rate-limit rules), th
 (`ctx.stage`, `ctx.stage_file`, `ctx.stage_sync`: streamed, hashed and bounded by the size
 cap), the check's time, its cancellation token, the provider's cooldowns (`ctx.cooldown`,
 `ctx.note_cooldown`) and `ctx.waiting` for joining another check's request without holding a
-scheduler slot. Read small answers with `Resp::bytes_limited`; `download::http` has the
+scheduler slot. Read small answers with `ctx.bytes_limited(resp, max)`: like `ctx.stage`, it ends
+as soon as the check is cancelled, which `Resp::bytes_limited` doesn't. `download::http` has the
 conditional-request helpers (`etag_of`, `last_modified_of`, `bad_status`, `check_url`),
 `download::dates` the HTTP-date, `Retry-After` and date-line readers, and `download::glob` the
 language of a provider's `files` patterns.
@@ -160,7 +161,8 @@ lookups.register_module::<MyLookup>()?;
 
 The `testkit` feature has a scripted HTTPS server with request capture
 (`testkit::TestServer`) and a download client that reaches it under real host names and follows
-redirects as the host's client does (`TestServer::client`), a temporary staging directory
+redirects as the host's client does (`TestServer::client`), a way to cancel a check in the middle of a
+body that the server never finishes (`testkit::cancel_while_reading`), a temporary staging directory
 (`testkit::Staging`, with a check's context on it: `Staging::ctx`), what the host keeps of a changed
 file (`testkit::checked`), a manual clock (`testkit::ManualClock`), and lookup HTTP and DNS server
 clients answering from a closure (`testkit::MockHttp`, `testkit::MockDns`), and the providers'

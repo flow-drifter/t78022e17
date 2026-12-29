@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use jiff::Timestamp;
 use sha2::Digest;
 use tokio::io::AsyncWriteExt;
@@ -244,6 +245,16 @@ impl Ctx {
             return Err(CheckError::RateLimited { until });
         }
         Ok(resp)
+    }
+
+    /// Reads the whole (decoded) body of `resp`, at most `max` bytes ([`Resp::bytes_limited`]).
+    /// [`HttpError::Cancelled`] as soon as the check is cancelled, however long the server takes.
+    pub async fn bytes_limited(&self, resp: Resp, max: usize) -> Result<Bytes, HttpError> {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => Err(HttpError::Cancelled),
+            body = resp.bytes_limited(max) => body,
+        }
     }
 
     /// A module's listing walk couldn't finish (`why` says how far it got): the check gives no
@@ -731,6 +742,41 @@ mod tests {
         clock.advance(minutes(1));
         assert_eq!(ask().await, until + minutes(10));
         assert_eq!(srv.seen().len(), 2, "it is over on the host's clock");
+    }
+
+    /// A cancelled check doesn't wait for the rest of a body. Otherwise its limit and the client's
+    /// errors stay as they are.
+    #[cfg(feature = "testkit")]
+    #[tokio::test]
+    async fn a_body_read_ends_when_the_check_is_cancelled() {
+        use crate::testkit::{Reply, ReplyBody, Staging, TestServer, cancel_while_reading};
+
+        let srv = TestServer::start(&["lists.example"], |s| {
+            let mut reply = Reply::ok("0123456789");
+            if s.path == "/stalled" {
+                reply.body = ReplyBody::Gated {
+                    chunk: Bytes::new(),
+                    release: CancellationToken::new(),
+                };
+            }
+            reply
+        })
+        .await;
+        let staging = Staging::new();
+        let mut ctx = staging.ctx(&srv);
+        let get = |path: &str| Req::get(format!("https://lists.example/{path}").parse().unwrap());
+
+        let resp = ctx.send(get("whole")).await.unwrap();
+        assert_eq!(&ctx.bytes_limited(resp, 10).await.unwrap()[..], b"0123456789");
+        let resp = ctx.send(get("whole")).await.unwrap();
+        let over = ctx.bytes_limited(resp, 9).await;
+        assert!(matches!(over, Err(HttpError::TooLarge(9))), "{over:?}");
+
+        cancel_while_reading(&mut ctx, |resp| resp.url.path() == "/stalled");
+        let resp = ctx.send(get("stalled")).await.unwrap();
+        assert!(!ctx.cancel.is_cancelled(), "nothing reads the body yet");
+        let stalled = ctx.bytes_limited(resp, 10).await;
+        assert!(matches!(stalled, Err(HttpError::Cancelled)), "{stalled:?}");
     }
 
     #[tokio::test]

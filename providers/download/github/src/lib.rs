@@ -654,10 +654,8 @@ fn ls_refs_request(
     Ok(req)
 }
 
-/// The answer to an `ls-refs` request being sent, within its deadline.
-async fn ls_refs_answer(
-    sent: impl Future<Output = Result<Resp, CheckError>>,
-) -> Result<bytes::Bytes, CheckError> {
+/// The answer to an `ls-refs` request being sent, its body not read yet. The deadline is the head's.
+async fn ls_refs_answer(sent: impl Future<Output = Result<Resp, CheckError>>) -> Result<Resp, CheckError> {
     let resp = tokio::time::timeout(LS_REFS_DEADLINE, sent)
         .await
         .map_err(|_| failed("git ls-refs timed out"))??;
@@ -667,7 +665,7 @@ async fn ls_refs_answer(
             resp.status.as_u16()
         )));
     }
-    Ok(resp.bytes_limited(MAX_LS_REFS).await?)
+    Ok(resp)
 }
 
 /// The name of a repository's default branch (one `ls-refs` with `symrefs`): adding a feed by
@@ -687,6 +685,8 @@ pub async fn default_branch(
             None => Ok(resp),
         }
     })
+    .await?
+    .bytes_limited(MAX_LS_REFS)
     .await?;
     pktline::find_symref_branch(&answer, "HEAD")
         .map_err(|e| failed(format!("git ls-refs: {e}")))?
@@ -698,6 +698,7 @@ impl Module {
     async fn head(&self, ctx: &Ctx, c: &Config, token: Option<&str>) -> Result<String, CheckError> {
         let req = ls_refs_request(&c.owner, &c.repo, c.branch.as_deref(), token)?;
         let answer = ls_refs_answer(ctx.send_with(req, rate_limit_until)).await?;
+        let answer = ctx.bytes_limited(answer, MAX_LS_REFS).await?;
         let refname = match &c.branch {
             Some(b) => format!("refs/heads/{b}"),
             None => "HEAD".to_string(),
@@ -733,7 +734,7 @@ impl Module {
                 resp.status.as_u16()
             )));
         }
-        Ok(Some(resp.bytes_limited(max).await?))
+        Ok(Some(ctx.bytes_limited(resp, max).await?))
     }
 
     fn api_url(c: &Config, tail: &[&str], query: &[(&str, &str)]) -> Result<Url, CheckError> {

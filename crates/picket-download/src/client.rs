@@ -11,7 +11,7 @@
 //!
 //! **Deadlines** on every exchange (README §2 Bounded): connecting, waiting for the response
 //! head, the gap between two body chunks, and the whole body. Bodies are bounded by the caller:
-//! [`Resp::bytes_limited`] for small API answers, [`Ctx::stage`] for downloads (the decoded
+//! [`Ctx::bytes_limited`] for small API answers, [`Ctx::stage`] for downloads (the decoded
 //! size cap, `feeds.max_download_mib`).
 //!
 //! Errors never carry a URL (`reqwest::Error::without_url`): a URL may hold a resolved secret.
@@ -19,6 +19,7 @@
 //! Through an mTLS relay (#327) requests go through [`RelayClient`] rather than reqwest, with the
 //! same redirects, deadlines, limits and route guard.
 //!
+//! [`Ctx::bytes_limited`]: super::Ctx::bytes_limited
 //! [`Ctx::stage`]: super::Ctx::stage
 
 use std::net::SocketAddr;

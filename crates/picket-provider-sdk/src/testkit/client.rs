@@ -9,8 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::StreamExt;
+use tokio_util::sync::CancellationToken;
 
 use super::TestServer;
+use crate::download::Ctx;
 use crate::download::http::{HttpClient, HttpError, Req, Resp, redirect, refuse_user_info};
 
 /// A client for one [`TestServer`].
@@ -57,6 +59,41 @@ impl TestClient {
             max_redirects: 5,
             idle,
         }
+    }
+}
+
+/// Cancels `ctx`'s check once it waits for more of a body that `stalled` picks: a server that never
+/// sends the rest ([`ReplyBody::Gated`](super::ReplyBody::Gated)) shows that the check ends there.
+pub fn cancel_while_reading(ctx: &mut Ctx, stalled: impl Fn(&Resp) -> bool + Send + Sync + 'static) {
+    ctx.http = Arc::new(CancelWhileReading {
+        client: ctx.http.clone(),
+        cancel: ctx.cancel.clone(),
+        stalled,
+    });
+}
+
+struct CancelWhileReading<F> {
+    client: Arc<dyn HttpClient>,
+    cancel: CancellationToken,
+    stalled: F,
+}
+
+#[async_trait::async_trait]
+impl<F: Fn(&Resp) -> bool + Send + Sync> HttpClient for CancelWhileReading<F> {
+    async fn send(&self, req: Req) -> Result<Resp, HttpError> {
+        let mut resp = self.client.send(req).await?;
+        if (self.stalled)(&resp) {
+            let cancel = self.cancel.clone();
+            let mut body = resp.body;
+            resp.body = Box::pin(futures_util::stream::poll_fn(move |cx| {
+                let next = body.poll_next_unpin(cx);
+                if next.is_pending() {
+                    cancel.cancel();
+                }
+                next
+            }));
+        }
+        Ok(resp)
     }
 }
 

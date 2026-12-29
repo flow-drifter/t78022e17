@@ -6,8 +6,9 @@
 //! never across a redirect, a request's body never sent to another origin (a redirect that would
 //! do so fails the request), deadlines on every exchange, and the provider's proxy applied
 //! without the module seeing it. Bodies are decoded as they stream and bounded by the reader:
-//! [`Resp::bytes_limited`] for small API answers, [`Ctx::stage`] for downloads.
+//! [`Ctx::bytes_limited`] for small API answers, [`Ctx::stage`] for downloads.
 //!
+//! [`Ctx::bytes_limited`]: super::Ctx::bytes_limited
 //! [`Ctx::http`]: super::Ctx::http
 //! [`Ctx::stage`]: super::Ctx::stage
 
@@ -150,8 +151,8 @@ fn make_header(name: &str, value: &str, credential: bool) -> Result<Header, Http
 /// deadline (five minutes) from the first read; the testkit's client has the idle timeout only.
 pub type Body = Pin<Box<dyn Stream<Item = Result<Bytes, HttpError>> + Send>>;
 
-/// A response whose head has arrived; the body is read with [`Resp::bytes_limited`] or
-/// [`Ctx::stage`](super::Ctx::stage).
+/// A response whose head has arrived; the body is read with
+/// [`Ctx::bytes_limited`](super::Ctx::bytes_limited) or [`Ctx::stage`](super::Ctx::stage).
 pub struct Resp {
     pub status: StatusCode,
     pub headers: HeaderMap,
@@ -188,7 +189,8 @@ impl Resp {
         self.media_type().as_deref() == Some("text/html")
     }
 
-    /// Reads the whole (decoded) body, at most `max` bytes.
+    /// Reads the whole (decoded) body, at most `max` bytes. It doesn't notice a cancelled check: a
+    /// check reads with [`Ctx::bytes_limited`](super::Ctx::bytes_limited).
     pub async fn bytes_limited(mut self, max: usize) -> Result<Bytes, HttpError> {
         let mut out = BytesMut::new();
         while let Some(chunk) = self.body.next().await {
