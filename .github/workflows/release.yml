@@ -2,8 +2,8 @@ name: release
 # Releases the commit at main's head: it already has the version that is released next. The run tests the
 # commit, updates from every supported earlier release included, builds and signs the whole release, and then
 # makes the tag vX.Y.Z. Afterwards it opens the pull request that gives main the next version, with the data
-# that this release leaves behind (fixtures/releases). Until that is merged, the checks of every other pull
-# request fail (scripts/check-release-version.sh). docs/decisions/0250-production-upgrades.md has the whole way.
+# that this release leaves behind (fixtures/releases). Other changes can go to main all the while: the run
+# keeps to its commit. docs/decisions/0250-production-upgrades.md has the whole way.
 #
 # Nothing is offered for download. The signed packages stay in the cache for the upgrade tests, and an
 # installation builds the tag itself (scripts/local-release.sh).
@@ -317,7 +317,7 @@ jobs:
           scripts/open-release-pr.sh "release/next-$NEXT" "Start version $NEXT" <<EOF
           v$VERSION is released. This gives \`main\` the next version, $NEXT, and adds the data that v$VERSION leaves behind, which the upgrade tests start from (\`fixtures/releases/README.md\`).
 
-          **Merge this before anything else.** Until then the checks of every other pull request fail, because \`main\` could not notice a change that breaks updates from v$VERSION.
+          Other changes can be merged before this one. If its tests fail, one of them broke updates from v$VERSION: fix that change, not the data. The next release needs this merged.
 
           The workflow opened it, so its checks wait for approval: use **Approve workflows to run**, or close and reopen it.
           EOF

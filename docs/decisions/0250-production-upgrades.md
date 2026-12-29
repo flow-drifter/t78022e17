@@ -116,9 +116,13 @@ comes after this one. It refuses a commit whose `ci` hasn't passed and a version
    only `main` can use, and checks the whole set with `archive_release`;
 3. records what the release leaves behind (`fixtures/releases/README.md`);
 4. makes the tag `vX.Y.Z`, only when all of this has passed;
-5. opens the pull request that gives `main` the next version, with the recorded data. Until it is merged,
-   the checks of every other pull request fail. Its own checks need **Approve workflows to run**, or the
-   pull request closed and opened again.
+5. opens the pull request that gives `main` the next version, with the recorded data. Its checks need
+   **Approve workflows to run**, or the pull request closed and opened again.
+
+A release is a point in time and keeps no other change from `main`: the run keeps to its commit, and
+changes can be merged before the pull request of step 5. Its tests run with the new release's data, so
+a change that broke updates from that release turns it red, or `main`'s own `ci` if the change came
+after those tests. The next release is refused until the pull request is merged and `ci` has passed.
 
 Nothing is offered for download. The signed packages of x86-64 stay in the Actions cache for step 1 of the
 next runs, and are built again from the tag if they are lost. An installation is built from the tag:
