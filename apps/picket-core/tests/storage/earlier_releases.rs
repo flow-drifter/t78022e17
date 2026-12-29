@@ -15,12 +15,14 @@ use crate::common::{self, Core};
 /// `answers.json` up to its first differing part, and why. An entry goes with the release's folder.
 const EXPECTED: &[(&str, &str, &str)] = &[];
 
-/// What follows from the test's own start: another release, on other ports and without TLS ([`plain_http`]).
+/// What follows from the test's own start: another release, without a signing key, on other ports and without
+/// TLS ([`plain_http`]).
 const OF_THE_TEST: &[&str] = &[
     "/identity.plain_http:",
     "/identity.services.",
     "/identity.version:",
     "/settings.lanca.web_tls:",
+    "/settings.release_keys:",
     "/settings.settings.web.tls:",
     "/settings.stored:",
     "/settings.version:",
