@@ -1787,6 +1787,7 @@ describe("live Core telemetry: Overview, System status, Gateway Activity/Perform
     expect((await screen.findAllByText(/Invalid credentials/i)).length).toBeGreaterThanOrEqual(1);
     expect(await screen.findByText("Lookup provider rejected credentials")).toBeInTheDocument();
     expect(await screen.findByText("Independent DNS checks paused")).toBeInTheDocument();
+    expect(screen.queryByText(/queue issue/i)).not.toBeInTheDocument();
 
     const initialReads = queueReads;
     // Fixed historical range refreshes live queue state after 30 s without shifting [from, to).

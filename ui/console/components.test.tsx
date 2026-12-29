@@ -281,6 +281,13 @@ describe("BrowserIntegration, Backup, LanCA, and SystemStatus components", () =>
     expect(screen.getByText("Background jobs")).toBeInTheDocument();
     expect(screen.getByText("Storage")).toBeInTheDocument();
   });
+
+  it("shows only the title of an alert under Background jobs", () => {
+    const demo = session("full");
+    render(<SystemStatus demo={demo} data={demo.read()} range={preset(24)} onRangeChange={() => {}} />);
+    expect(screen.getAllByText("Lookup provider Quad9 credentials failed").length).toBeGreaterThan(0);
+    expect(screen.queryByText(/queue issue/i)).not.toBeInTheDocument();
+  });
 });
 
 describe("names in the demo", () => {
