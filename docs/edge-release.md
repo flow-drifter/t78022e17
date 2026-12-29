@@ -47,8 +47,8 @@ and advertises them via `guard_release` in the edge's config manifest.
 
 ## Packaging and verification
 
-`scripts/check-packages.sh` runs `picket-release create VERSION ARCH DIR`, signs the
-result with minisign, then runs `picket-release verify VERSION ARCH DIR PUBLIC_KEY...`.
+`scripts/build-release.sh` and `scripts/check-packages.sh` run `picket-release create VERSION ARCH DIR`. The
+latter signs the result with minisign, then runs `picket-release verify VERSION ARCH DIR PUBLIC_KEY...`.
 A public key is the base64 key line; one of them must have signed. Package CI creates a temporary key for
 each architecture's edge in each run.
 The private key stays with the signing program. Unsigned builds leave the manifest ready
@@ -61,6 +61,10 @@ It rejects unknown fields, duplicate fields and any change to the four names or 
 order. Only fixed names from the verifier are passed to the caller to open.
 
 ## Core packages
+
+`scripts/build-release.sh` builds a whole release in steps, and says what to sign between them. It
+never sees the secret key. `scripts/local-release.sh vX.Y.Z` runs these steps for a release tag on one
+machine, with a signing key that it makes and keeps there. The step `finish` does the following.
 
 Before checksumming the core package, run the following from the repository root.
 The signing key's public line must be trusted by core and both edge builds. Give every key when the two

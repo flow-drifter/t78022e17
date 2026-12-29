@@ -37,6 +37,7 @@ on:
       - scripts/ci-versions.env
       - scripts/install-ci-tool.sh
       - scripts/check-packages.sh
+      - scripts/release-lib.sh
       - scripts/bundle-edge-releases.sh
       - scripts/build-suricata.sh
       - scripts/package-edge-stream.py
