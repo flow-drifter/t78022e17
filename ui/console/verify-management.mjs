@@ -62,7 +62,7 @@ try {
     await btn(label);
     if (await at(".inline-footer [role=alert]").count()) throw new Error(await at(".inline-footer [role=alert]").innerText());
     await at(".inline-footer").waitFor({ state: "hidden" });
-    if ((label.startsWith("Create ") && label !== "Create profile") || label === "Add edge" || label === "Approve edge") {
+    if ((label.startsWith("Create ") && label !== "Create profile") || label === "Register gateway" || label === "Approve gateway") {
       assert.match(currentId(), uuid, label);
       assert.ok(!(await panel.innerText()).includes(currentId()), label);
     }
@@ -1270,7 +1270,7 @@ try {
       const extras = "Servers outside the preset";
       assert.match(await scopeField(extras).innerText(), /None/);
       await multi(extras, "Quad9 DoT");
-      assert.ok(await panel.getByRole("button", { name: "Duplicate group" }).isDisabled());
+      assert.ok(await panel.getByRole("button", { name: "Duplicate upstream group" }).isDisabled());
       assert.match(await panel.innerText(), /These servers can also receive queries/);
       await btn("Cancel");
       assert.match(await scopeField(extras).innerText(), /None/);
@@ -1292,13 +1292,13 @@ try {
   await field("Optimistic caching").click();
   await btn("Reset Optimistic caching to default");
   assert.equal(await at(".inline-footer").count(), 0);
-  await followLink("Duplicate group");
+  await followLink("Duplicate upstream group");
   assert.equal(await field("Name").inputValue(), "Cloudflare copy");
   assert.equal(await field("Preset").innerText(), "Cloudflare");
   assert.match(await panel.innerText(), /5 of 5 included/);
   await btn("Cancel");
   assert.equal(currentId(), "cloudflare");
-  await followLink("Duplicate group");
+  await followLink("Duplicate upstream group");
   await fill("Name", "Mixed DNS");
   await expandSettings("Advanced");
   await multi("Servers outside the preset", "Quad9 DoT");
@@ -1308,7 +1308,7 @@ try {
   const mixedId = currentId();
   assert.match(await panel.innerText(), /No linked records/);
   await edit();
-  await followLink("Duplicate group");
+  await followLink("Duplicate upstream group");
   assert.match(await panel.innerText(), /4 of 5 included/);
   assert.equal(await field("Strategy").innerText(), "Failover");
   await expandSettings("Advanced");
@@ -1608,31 +1608,31 @@ try {
   console.log("Edited and deleted all twelve user-created resources");
   await page.goto(new URL("../../target/console/Picket.html#unifi", import.meta.url).href);
   for (const fromRequest of [true, false]) {
-    await followLink("New edge");
+    await followLink("New gateway");
     if (fromRequest) await choose("Registration", "garage-gateway");
     else {
       await fill("Name", "Test gateway");
       await fill("Key fingerprint", "bad key");
-      await btn("Add edge");
+      await btn("Register gateway");
       await at(".inline-footer [role=alert]").waitFor();
       await fill("Key fingerprint", "SHA256:" + "A".repeat(43));
-      await btn("Add edge");
+      await btn("Register gateway");
       assert.match(await at(".inline-footer [role=alert]").innerText(), /already registered/);
       await fill("Key fingerprint", "SHA256:" + "B".repeat(42) + "A");
     }
     const setup = await panel.locator(".subscription code").allInnerTexts();
-    await save(fromRequest ? "Approve edge" : "Add edge");
+    await save(fromRequest ? "Approve gateway" : "Register gateway");
     assert.match(await panel.innerText(), /Waiting for the first report/);
     assert.equal(setup.length, 2);
     assert.deepEqual(await panel.locator(".subscription code").allInnerTexts(), setup);
     await page.getByRole("tab", { name: "Settings" }).click();
-    await fill("Edge name", "Spare gateway");
+    await fill("Gateway name", "Spare gateway");
     await save();
     await close();
     await row("Spare gateway");
     await page.getByRole("tab", { name: "Settings" }).click();
-    await btn("Delete edge");
-    await page.getByRole("dialog").getByRole("button", { name: "Delete edge" }).click();
+    await btn("Delete gateway");
+    await page.getByRole("dialog").getByRole("button", { name: "Delete gateway" }).click();
     assert.equal(await at(".grid").getByText("Spare gateway").count(), 0);
   }
   await nav("Trust stores");
@@ -1775,11 +1775,11 @@ try {
   console.log("UniFi setup, certificate validation, rotation, confirmation and secret replacement passed");
   await nav("UniFi Devices");
   await page.reload();
-  await followLink("New edge");
+  await followLink("New gateway");
   await choose("Registration", "garage-gateway");
   await btn("Dismiss request");
   await btn("Dismiss");
-  await followLink("New edge");
+  await followLink("New gateway");
   assert.equal(await field("Registration").count(), 0);
   await close();
   {

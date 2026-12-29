@@ -46,7 +46,7 @@ export function BrowserIntegration({ data }: Readonly<{ data: Data }>) {
     <div className="browser-integration">
       <section>
         <h2>
-          <Puzzle /> Picket extension
+          <Puzzle size={16} /> Picket extension
         </h2>
         <p>Shows why a page was blocked and lets you request temporary access. Browser lists work without it.</p>
         {location.protocol === "http:" && extensions.some((build) => build.href) && (
@@ -104,7 +104,7 @@ export function BrowserIntegration({ data }: Readonly<{ data: Data }>) {
       </section>
       <section>
         <h2>
-          <ListFilter /> Browser lists
+          <ListFilter size={16} /> Browser lists
         </h2>
         <BrowserLists data={data} />
       </section>

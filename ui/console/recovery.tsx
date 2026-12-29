@@ -82,7 +82,7 @@ export function LanCA({ ctx }: Readonly<{ ctx: Pick<DetailProps, "demo" | "data"
     <div className="browser-integration admin-page">
       <section>
         <h2>
-          <FingerprintPattern />
+          <FingerprintPattern size={16} />
           Root certificate
         </h2>
         <p>
@@ -133,7 +133,7 @@ export function LanCA({ ctx }: Readonly<{ ctx: Pick<DetailProps, "demo" | "data"
       </section>
       <section>
         <h2>
-          <Router />
+          <Router size={16} />
           Gateway certificates
         </h2>
         <p>{edge_dns?.name ? "DoH and DoT · " + edge_dns.name : "Encrypted DNS is off."}</p>
@@ -148,7 +148,7 @@ export function LanCA({ ctx }: Readonly<{ ctx: Pick<DetailProps, "demo" | "data"
       </section>
       <section>
         <h2>
-          <Globe />
+          <Globe size={16} />
           Permitted zones
         </h2>
         <p>Changing the zones replaces the root certificate.</p>
@@ -219,12 +219,12 @@ export function Backup({ data }: Readonly<{ data: Data }>) {
     <div className="browser-integration admin-page">
       <section>
         <h2>
-          <ArchiveArrowUp />
+          <ArchiveArrowUp size={16} />
           Instance backup
         </h2>
         <p>
           This offline demo exports an inert JSON summary sample only. A real Core <code>.tar.zst</code> backup is
-          unencrypted and carries <code>secrets.key</code>, Core's identity key, and the LAN CA private key; encrypt it
+          unencrypted and carries <code>secrets.key</code>, Core’s identity key, and the LAN CA private key; encrypt it
           at rest (for example with <code>age</code>).
         </p>
         <button
@@ -249,12 +249,12 @@ export function Backup({ data }: Readonly<{ data: Data }>) {
         </button>
         <output className="status-text">
           {requested ? "Sample download requested. Check your browser downloads. " : ""}The demo exports a JSON summary.
-          Recovery requires a core archive.
+          Recovery requires a Core archive.
         </output>
       </section>
       <section>
         <h2>
-          <Terminal />
+          <Terminal size={16} />
           Offline recovery
         </h2>
         <p>
@@ -281,7 +281,7 @@ export function Backup({ data }: Readonly<{ data: Data }>) {
         </p>
         <pre>{command}</pre>
         <p>
-          <code>recover</code> warns if this host doesn't have a listener address or TLS file that the backup names:
+          <code>recover</code> warns if this host doesn’t have a listener address or TLS file that the backup names:
           then run <code>{resetListenersCommand(container)}</code> before starting Core. If the archive is refused, leave Core stopped,
           check the error output, and fix the archive or release mismatch before retrying — or start the existing
           instance explicitly if you decide not to restore.

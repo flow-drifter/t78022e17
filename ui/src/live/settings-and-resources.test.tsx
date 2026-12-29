@@ -353,8 +353,8 @@ describe("live #996 administration, settings, LAN CA, backup, and resources", ()
     expect(httpFallbackLink.getAttribute("href")).toBe("http://192.0.2.10:8080/lanca/ca.crt");
     await waitFor(() => expect(pemBtn).toBeEnabled());
     await waitFor(() => expect(crtBtn).toBeEnabled());
-    expect(screen.getByText("DOH: Current root")).toBeInTheDocument();
-    expect(screen.getByText("DOT: Previous root")).toBeInTheDocument();
+    expect(screen.getByText("DoH: Current root")).toBeInTheDocument();
+    expect(screen.getByText("DoT: Previous root")).toBeInTheDocument();
 
     fireEvent.click(pemBtn);
     fireEvent.click(crtBtn);

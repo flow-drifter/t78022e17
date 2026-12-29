@@ -202,7 +202,7 @@ try {
   await click("Allow permanently…");
   const scope = await p.getByRole("dialog").last().innerText();
   assert.match(scope, /Allow bundle.*Common allows.*Used by.*Default.*Kids/s);
-  assert.match(scope, /Lifts this feed's own blocks in.*Kids: video and social.*Used by.*Kids/s);
+  assert.match(scope, /Lifts this feed’s own blocks in.*Kids: video and social.*Used by.*Kids/s);
   assert.doesNotMatch(scope, /Not covered/);
   await click("Cancel");
   console.log("Permanent allow needs an allow bundle passed");

@@ -108,7 +108,7 @@ describe("wording rules", () => {
 
   it("query log says in a line that checks go on", () => {
     expect(T.QUERY_LOG.blocked_and_problems!.label).toBe("Blocked and problem queries");
-    expect(T.QUERY_LOG.blocked_and_problems!.help).toMatch(/Lookups and rule updates still check .* on core\.$/);
+    expect(T.QUERY_LOG.blocked_and_problems!.help).toMatch(/Lookups and rule updates still check .* on Core\.$/);
   });
 
   it("what is read beside a control each time is short", () => {

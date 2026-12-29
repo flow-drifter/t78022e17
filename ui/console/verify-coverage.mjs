@@ -20,7 +20,7 @@ try {
   await field("Search logs").fill("nonexistent-message");
   await p.getByText("No matches in the available entries.").waitFor();
   await field("Log range").click();
-  await choose("Last 1h");
+  await choose("Last hour");
   await p.getByText("No matching log entries.").waitFor();
   assert.equal(await p.locator(".log-gap").count(), 0);
   await open("alerts");

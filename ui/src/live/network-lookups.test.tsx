@@ -940,7 +940,7 @@ describe("live Core #999 upstreams, proxies, DNSSEC settings & #1000 lookup prov
     expect(screen.getByText("Showing 1 of 2 upstreams")).toBeInTheDocument();
 
     // Clicking a non-link cell selects the row while preserving ?q=quad.
-    fireEvent.click(screen.getByText("DOT · 9.9.9.9:853"));
+    fireEvent.click(screen.getByText("DoT · 9.9.9.9:853"));
     expect(await screen.findByText("Endpoint health")).toBeInTheDocument();
     expect(window.location.pathname + window.location.search).toBe("/upstreams/u-q9?q=quad");
   });

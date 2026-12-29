@@ -63,7 +63,7 @@ try {
   assert.match(setup[1], /^SHA256:/);
   await field("Name").fill("New office");
   await field("Key fingerprint").fill("SHA256:" + "B".repeat(42) + "A");
-  await click("Add edge");
+  await click("Register gateway");
   await page.getByText("Waiting for the first report from this edge.").waitFor();
   assert.deepEqual(await connection.allInnerTexts(), setup);
   await tab("Performance");

@@ -1386,7 +1386,7 @@ describe("live diagnostics retention expiry, gaps on empty searches, and unavail
     expect(await screen.findByText("Source unavailable")).toBeInTheDocument();
     expect(screen.getByLabelText("Log source")).toBeInTheDocument();
     expect(screen.getByLabelText("Log range")).toBeInTheDocument();
-    expect(screen.getByLabelText("Selected diagnostic scope")).toHaveTextContent(/Cabin gateway.*Unavailable.*Last 24h/i);
+    expect(screen.getByLabelText("Selected diagnostic scope")).toHaveTextContent(/Cabin gateway.*Unavailable.*Last 24 hours/i);
     expect(api.calls.some((c) => c.path === "/diagnostics/edges/e-offline")).toBe(false);
   });
 

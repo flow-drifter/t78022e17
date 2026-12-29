@@ -17,5 +17,7 @@ export const WINDOW_SECONDS: Record<BoundedDiagWindow, number> = {
 export const MAX_DIAG_QUERY_CHARS = 256;
 
 export function diagWindowLabel(win: DiagWindow): string {
-  return win === "all" ? "All kept" : `Last ${win}`;
+  if (win === "all") return "All kept";
+  if (win === "15m") return "Last 15 minutes";
+  return win === "1h" ? "Last hour" : `Last ${win.slice(0, -1)} hours`;
 }

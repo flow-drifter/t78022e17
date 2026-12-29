@@ -2732,7 +2732,7 @@ function AlertInspectorBody({
         }
         title={displayTitle}
       >
-        <State tone={open ? "amber" : "green"}>{alertStateLabel(open, a.resolved_by_hand)}</State> · {a.severity} ·{" "}
+        <State tone={open ? "amber" : "green"}>{alertStateLabel(open, a.resolved_by_hand)}</State> · {capitalise(a.severity)} ·{" "}
         {relativeTime(a.last_seen)}
       </Identity>
 

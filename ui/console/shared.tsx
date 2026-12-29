@@ -1,3 +1,4 @@
+import { formatNames } from "./feed-files";
 import { ChartTotal, DecisionFilters } from "./chart-filters";
 import { decisionColours } from "./decisions";
 import { ChartBars, type ChartPart } from "./charts";
@@ -358,7 +359,7 @@ export function FeedIdentity({ feed, total, go }: Readonly<{ feed: Feed; total: 
           {feedSource(feed)} <ArrowUpRight aria-hidden />
         </a>
       ) : "Manual"}
-      <span>· {feed.format} · {categoryName(feed.category)}</span>
+      <span>· {formatNames[feed.format]} · {categoryName(feed.category)}</span>
     </Identity>
   );
 }

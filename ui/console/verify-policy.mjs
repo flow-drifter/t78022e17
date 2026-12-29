@@ -52,7 +52,7 @@ try {
   const gap = p.locator(".workspace tbody tr").filter({ hasText: "DNS protection interrupted" });
   assert.match(await gap.innerText(), /Security/);
   await gap.locator("td:first-child > a").click();
-  assert.match(await panel.innerText(), /warning.*75 seconds.*Protection lost.*Protection restored/s);
+  assert.match(await panel.innerText(), /Warning.*75 seconds.*Protection lost.*Protection restored/s);
   assert.match(await panel.innerText(), /Traffic during this interval is unknown/);
   await panel.getByRole("tab", { name: "History" }).click();
   assert.match(await panel.innerText(), /Repair verified/);

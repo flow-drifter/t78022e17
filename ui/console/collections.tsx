@@ -6,7 +6,7 @@ import { DecisionFilters } from "./chart-filters";
 import { capitalise, FilterPanel, DataTable, limit, toggle, type FilterKind, type FilterGroup, type Selections } from "./table";
 import { supportsPresets, presetLabel } from "./layers";
 import { decisionColours } from "./decisions";
-import { newKind, catalogPages, isArea, specs, fieldName, fieldValue } from "./catalog";
+import { newKind, catalogPages, isArea, specs, fieldName, fieldValue, protocolName } from "./catalog";
 import { icons } from "./icons";
 import { saveFile } from "./recovery";
 import { useMemo, useState, useRef, useEffect, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
@@ -120,6 +120,13 @@ const nameCell = (title: string, icon: ReactNode, label: ReactNode = title) =>
     </span>,
   );
 
+/** An IPv6 address needs more room than the other values, a port number less. */
+function columnWidth(column: string, index: number) {
+  if (column === "ip") return 160;
+  if (column === "port") return 90;
+  return index === 2 ? 156 : 132;
+}
+
 function catalogTable(data: Data, page: keyof typeof catalogPages): Table {
   const spec = specs[page],
     Icon = icons[page];
@@ -133,9 +140,9 @@ function catalogTable(data: Data, page: keyof typeof catalogPages): Table {
   const filters = page === "providers" ? ["Enabled", "Disabled"] : [];
   return {
     headers: [
-      ["Name", 195],
+      ["Name", 235],
       ...(withPreset ? [["Preset", 150, 2] as Column] : []),
-      ...spec.columns.map((col, i): Column => [fieldName(page, col), i === 2 ? 156 : 132, i + 1]),
+      ...spec.columns.map((col, i): Column => [fieldName(page, col), columnWidth(col, i), i + 1]),
     ],
     filters,
     groups,
@@ -644,7 +651,7 @@ function queriesTable(data: Data, logs: Log[], byProfile: FilterGroup): Table {
           ),
           cell(l.profile ?? "", <ProfileLabel id={l.profile} data={data} />),
           cell(l.qtype),
-          cell(l.proto.toUpperCase()),
+          cell(protocolName(l.proto)),
           timeCell(l.ts, stamp),
         ],
       };
@@ -729,7 +736,7 @@ const itemNames: Record<List, string> = {
   bundles: "bundles",
   alerts: "alerts",
 };
-const singular = (page: List) => (page === "queries" ? "query" : itemNames[page].slice(0, -1));
+const singular = (page: List) => itemNames[page].replace(/ies$/, "y").replace(/s$/, "");
 export type ListFilters = Selections & {
   decision?: string[];
   quick?: string[];
@@ -1130,7 +1137,7 @@ function CollectionEmptyState({
       {!hasRows && page === "queries" && (
         <p>{zoomed ? "Reset zoom or choose a wider time range." : "Choose a wider time range."}</p>
       )}
-      {!hasRows && newKind(page) && <p>Use New to add your first record.</p>}
+      {!hasRows && newKind(page) && <p>Add your first {newKind(page)}.</p>}
       {hasRows && (
         <button className="text-link" onClick={onClear}>
           Clear filters

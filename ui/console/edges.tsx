@@ -6,6 +6,7 @@ import { escapeControl } from "../src/lib/text";
 import { derFingerprint, pemProblem, rootCertificate } from "../src/lib/pem";
 import { relativeTime, timestamp } from "./time";
 import { KEY_RE } from "../src/features/edges/facts";
+import { protocolName } from "./catalog";
 import { icons } from "./icons";
 import { useState, type ReactNode } from "react";
 import {
@@ -53,7 +54,7 @@ type Setting = [key: string, label: string, help: string, min?: number, max?: nu
 const sections: Record<string, { icon: typeof ServerCog; description: string; settings: Setting[] }> = {
   General: {
     icon: ServerCog,
-    description: "Only Picket releases offered by core are eligible for automatic installation.",
+    description: "Only Picket releases offered by Core are eligible for automatic installation.",
     settings: [["auto_update", "Install Picket edge updates automatically", "The gateway installs eligible Picket releases from Core. This setting does not update UniFi firmware."]],
   },
   "Limits per device": {
@@ -82,7 +83,7 @@ const sections: Record<string, { icon: typeof ServerCog; description: string; se
   },
   "Query log delivery": {
     icon: ScrollText,
-    description: "Choose how this edge batches records and buffers them when core is unavailable.",
+    description: "Choose how this edge batches records and buffers them when Core is unavailable.",
     settings: [
       ["logging.batch_max", "Records per batch", "The most query records the gateway sends to Core in one request.", 1, 1000],
       ["logging.spool_after_s", "Write to disk after (seconds)", "If Core stops accepting records for this long, the gateway writes pending records to disk.", 1, 3600],
@@ -305,6 +306,7 @@ function ControllerConnectionFields({
             onChange={(e) => setCtl((cur) => ({ ...cur, url: e.target.value }))}
           />
         </label>
+        <span>API key secret</span>
         <Choice
           label="API key secret"
           create={{ page: "secrets", open: ctx.createDependency }}
@@ -319,11 +321,11 @@ function ControllerConnectionFields({
           ]}
         />
         {secretDisabled ? (
-          <button type="button" className="text-link" disabled>
+          <button type="button" className="text-link secret-link" disabled>
             {secretLabel} <ArrowUpRight />
           </button>
         ) : (
-          <a className="text-link" {...secretLink}>
+          <a className="text-link secret-link" {...secretLink}>
             {secretLabel} <ArrowUpRight />
           </a>
         )}
@@ -369,6 +371,7 @@ function ControllerConnectionFields({
             )}
           </div>
           <div className="field">
+            <span>Refresh interval</span>
             <SettingInput
               aria-label="Refresh interval (seconds)"
               type="number"
@@ -378,9 +381,10 @@ function ControllerConnectionFields({
               value={ctl.refreshS}
               onChange={(e) => setCtl((cur) => ({ ...cur, refreshS: e.target.value }))}
             />
-            <small>Refresh interval (60–3600 s, default 300 s)</small>
+            <small>60–3600 s, default 300 s</small>
           </div>
           <div className="field">
+            <span>Assignment lease max age</span>
             <SettingInput
               aria-label="Assignment max age (seconds)"
               type="number"
@@ -390,7 +394,7 @@ function ControllerConnectionFields({
               value={ctl.maxAgeS}
               onChange={(e) => setCtl((cur) => ({ ...cur, maxAgeS: e.target.value }))}
             />
-            <small>Assignment lease max age (900–604800 s, default 86400 s, at least 2× refresh)</small>
+            <small>900–604800 s, default 86400 s, at least twice the refresh interval</small>
           </div>
         </>
       )}
@@ -427,11 +431,11 @@ export function NewEdge({ ctx, cancel }: Readonly<{ ctx: DetailProps; cancel: ()
   const fingerprint = key.trim().replace(/=$/, "");
   const request = pending.find((p) => p.key === fingerprint);
   function add() {
-    if (!name.trim()) throw new Error("Enter the edge name.");
+    if (!name.trim()) throw new Error("Enter the gateway name.");
     if (!KEY_RE.test(key.trim()))
       throw new Error("Enter SHA256: followed by the 43-character fingerprint printed by picket-edge key.");
     const id = demo.addEdge(name.trim(), fingerprint);
-    changed("Edge registered");
+    changed("Gateway registered");
     go("unifi", id);
   }
   return (
@@ -439,7 +443,7 @@ export function NewEdge({ ctx, cancel }: Readonly<{ ctx: DetailProps; cancel: ()
       <InlineEdit
         dirty
         unsaved={request ? name !== (request.claimed_name) : !!(name || key)}
-        submit={request ? "Approve edge" : "Add edge"}
+        submit={request ? "Approve gateway" : "Register gateway"}
         cancel={cancel}
         apply={add}
       >
@@ -477,7 +481,7 @@ export function NewEdge({ ctx, cancel }: Readonly<{ ctx: DetailProps; cancel: ()
             <NameField label="Key fingerprint" name={key} set={setKey} />
           )}
           <p>
-            Check the fingerprint against <code>/data/picket/bin/current/picket-edge key</code> on the gateway. A new edge
+            Check the fingerprint against <code>/data/picket/bin/current/picket-edge key</code> on the gateway. A new gateway
             inherits Picket defaults.
           </p>
         </Section>
@@ -581,7 +585,7 @@ export function EdgeSettings({
   function save() {
     const next = structuredClone(draft);
     next.name = name.trim();
-    if (!next.name) throw new Error("Enter the edge name.");
+    if (!next.name) throw new Error("Enter the gateway name.");
     applyNumericEdgeSettings(draft, next);
     const controllerPayload = connectionChanged ? parseControllerPayload(ctl, Boolean(existingCtl)) : undefined;
     if (clear) next.unifi = { ...next.unifi, networks: [] };
@@ -646,7 +650,7 @@ export function EdgeSettings({
   const nameChanged = name !== stored.name;
   const dirty = clear || Boolean(newKey.trim()) || nameChanged || fields.some(([key]) => isEdited(key));
   const secretDisabled = connectionChanged || dirty || !!device?.dirty;
-  const nameField = <NameField label="Edge name" saved={stored.name ?? ""} name={name} set={setName} />;
+  const nameField = <NameField label="Gateway name" saved={stored.name ?? ""} name={name} set={setName} />;
   const controllerFields = (
     <ControllerConnectionFields
       id={id}
@@ -677,7 +681,7 @@ export function EdgeSettings({
         apply={save}
       >
         {(!overridesOnly || device?.dirty) && children}
-        <OverrideFilter title="Picket edge" count={count} pending={overrides.length > 0 || nameChanged || connectionChanged} ctx={ctx} />
+        <OverrideFilter title="Gateway settings" count={count} pending={overrides.length > 0 || nameChanged || connectionChanged} ctx={ctx} />
         {overridesOnly &&
           overrides.map(({ title, settings }) => (
             <Section key={title} title={title} icon={sections[title]?.icon}>
@@ -696,7 +700,7 @@ export function EdgeSettings({
           <details key={title} hidden={overridesOnly} className="section edge-group" open={!device && title === "General"}>
             <summary>
               <Icon size={16} />
-              {title}
+              <span className="group-heading">{title}</span>
               <ChevronDown size={15} />
             </summary>
             <p>{description}</p>
@@ -721,7 +725,7 @@ export function EdgeSettings({
               )}
               {title === "Query log delivery" && (
                 <div className="meta-row">
-                  <span>Retention set by core</span>
+                  <span>Retention set by Core</span>
                   {edge.logging?.retention_h} hours
                 </div>
               )}
@@ -765,18 +769,18 @@ function EdgeActions({ edge, ctx }: Readonly<Props>) {
   return (
     <div className="delete-row">
       <Action
-        label="Delete edge"
+        label="Delete gateway"
         deletesRecord
         danger
         title={"Delete " + edge.name + "?"}
-        submit="Delete edge"
+        submit="Delete gateway"
         apply={() => {
           ctx.demo.removeEdge(edge.id);
           ctx.go("unifi");
-          ctx.changed("Edge removed");
+          ctx.changed("Gateway removed");
         }}
       >
-        <p>Core will forget the edge and its controller inventory. Recorded queries stay in the log.</p>
+        <p>Core will forget the gateway and its controller inventory. Recorded queries stay in the log.</p>
         <FactList
           rows={[
             { label: "Active DNS redirects", value: redirected.length ? redirected.map((p) => p.name || p.network).join(", ") : "None" },
@@ -789,7 +793,7 @@ function EdgeActions({ edge, ctx }: Readonly<Props>) {
         />
         {redirected.length > 0 && (
           <p>
-            Remove or unmanage redirects on {redirected.map((p) => p.name || p.network).join(", ")} before removing the edge. A running edge refuses DNS once its assignment lease expires.
+            Remove or unmanage redirects on {redirected.map((p) => p.name || p.network).join(", ")} before removing the gateway. A running gateway refuses DNS once its assignment lease expires.
           </p>
         )}
       </Action>
@@ -857,15 +861,17 @@ function EdgeConnectivity({ edge, ctx }: Readonly<Props>) {
       <Section title="Picket edge" action={<State tone="green">Online</State>}>
         <FactList
           rows={[
-            ...(edge.gateway && edge.gateway.name !== edge.name ? [{ label: "Edge name", value: edge.name }] : []),
+            ...(edge.gateway && edge.gateway.name !== edge.name ? [{ label: "Gateway name", value: edge.name }] : []),
             { label: "Version", value: edge.edgeVersion },
             { label: "Last seen", value: relativeTime(edge.lastSeen / 1000) },
             ...(edge.dnsEndpoints.length > 0
               ? [{
                   label: "DNS endpoints",
-                  value: edge.dnsEndpoints
-                    .map((ep) => `${ep.proto.toUpperCase()} ${ep.addresses[0] ?? ep.bind}${ep.bound ? "" : " (not bound)"}`)
-                    .join(" · "),
+                  value: edge.dnsEndpoints.map((ep) => (
+                    <span key={ep.id} className="endpoint-line">
+                      {protocolName(ep.proto)} {ep.addresses[0] ?? ep.bind}{ep.bound ? "" : " (not bound)"}
+                    </span>
+                  )),
                 }]
               : []),
           ]}

@@ -214,7 +214,7 @@ export function DeleteResource({
 }
 
 export function Duplicate({ page, dirty, link }: Readonly<{ page: Duplicable; dirty: boolean; link: LinkProps }>) {
-  const kind = page === "groups" ? "group" : creation[page];
+  const kind = creation[page];
   return (
     <div className="delete-row">
       {dirty ? (
@@ -1607,7 +1607,7 @@ function MembershipIdentityCard({
           />
         </div>
       )}
-      {bundle && !cancelNew && edgeBundle && <p>Changes affect {usedByText} using this bundle.</p>}
+      {bundle && !cancelNew && edgeBundle && usedByCount > 0 && <p>Changes affect {usedByText} using this bundle.</p>}
     </NameCard>
   );
 }
@@ -1889,8 +1889,8 @@ function deleteBlockedReason(record: RecordProps, ctx: DetailProps): ReactNode {
       </>
     );
   }
-  const kind = page === "profiles" ? "networks " : "bundles ";
-  return "Remove from " + kind + dependencies.map((v) => v.name).join(", ") + " before deleting.";
+  const kind = page === "profiles" ? "network" : "bundle";
+  return `Remove this ${creation[page]} from the ${kind}${dependencies.length === 1 ? "" : "s"} ${dependencies.map((v) => v.name).join(", ")} before deleting it.`;
 }
 
 function deleteExtraNote(record: RecordProps) {

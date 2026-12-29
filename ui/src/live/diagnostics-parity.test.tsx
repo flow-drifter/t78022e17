@@ -544,8 +544,8 @@ describe("live Diagnostics parity (#1175–#1179, #1181)", () => {
     expect(freshReq.from).not.toBe(oldFrom);
     expect(scroller.scrollTop).toBe(0);
 
-    // Switch to "Last 72h" -> sends 72h lower bound.
-    await chooseOption("Log range", "Last 72h");
+    // Switch to "Last 72 hours" -> sends 72h lower bound.
+    await chooseOption("Log range", "Last 72 hours");
     await waitFor(() =>
       expect(
         edgeRequests.some(

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type RefObject } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Download } from "lucide-react";
+import { Clock3, Download } from "lucide-react";
 import { ApiError, errorMessage } from "@/api/errors";
 import { client, download, isDownloadCancelled, unwrap } from "@/api/http";
 import { qk } from "@/api/queries/keys";
@@ -269,56 +269,63 @@ function DiagnosticsToolbar({
   }
 
   return (
-    <div className="log-tools">
-      <Choice
-        label="Log source"
-        value={sourceValue}
-        options={sourceOptionsFor(sources, sourceRef)}
-        onChange={onSourceChange}
-      />
-      {sourceRef.kind === "edge" && (
+    <>
+      <div className="page-heading">
+        <h1>Diagnostics</h1>
+        <Toggle label="Follow" value={follow} onChange={onFollowChange} />
         <Choice
-          label="Gateway process"
-          value={processName}
-          options={PROCESSES.map((p) => ({ value: p, label: capitalise(p) }))}
-          onChange={(next) => onProcessChange(next as EdgeProcess)}
+          small
+          icon={Clock3}
+          label="Log range"
+          value={windowKey}
+          options={WINDOWS.map((w) => ({ value: w, label: diagWindowLabel(w) }))}
+          onChange={(next) => onWindowChange(next as DiagWindow)}
         />
-      )}
-      <Choice
-        label="Log range"
-        value={windowKey}
-        options={WINDOWS.map((w) => ({ value: w, label: diagWindowLabel(w) }))}
-        onChange={(next) => onWindowChange(next as DiagWindow)}
-      />
-      <Choice
-        label="Minimum severity"
-        value={severity}
-        options={[
-          { value: "all", label: "All severities" },
-          ...SEVERITIES.map((s) => ({ value: s, label: SEVERITY_LABELS[s] })),
-        ]}
-        onChange={(next) => onSeverityChange(next as Severity | "all")}
-      />
-      <Toggle label="Follow" value={follow} onChange={onFollowChange} />
-      <ListSearch
-        label="Search logs"
-        value={term}
-        placeholder={searchPlaceholder}
-        aria-invalid={queryTooLong || undefined}
-        onChange={(e) => onTermChange(e.target.value)}
-        onKeyDown={handleSearchKeyDown}
-      />
-      <button
-        type="button"
-        className="tool"
-        title="Download logs"
-        aria-label="Download logs"
-        disabled={downloadDisabled}
-        onClick={onExport}
-      >
-        <Download size={16} />
-      </button>
-    </div>
+      </div>
+      <div className="log-tools">
+        <Choice
+          label="Log source"
+          value={sourceValue}
+          options={sourceOptionsFor(sources, sourceRef)}
+          onChange={onSourceChange}
+        />
+        {sourceRef.kind === "edge" && (
+          <Choice
+            label="Gateway process"
+            value={processName}
+            options={PROCESSES.map((p) => ({ value: p, label: capitalise(p) }))}
+            onChange={(next) => onProcessChange(next as EdgeProcess)}
+          />
+        )}
+        <Choice
+          label="Minimum severity"
+          value={severity}
+          options={[
+            { value: "all", label: "All severities" },
+            ...SEVERITIES.map((s) => ({ value: s, label: SEVERITY_LABELS[s] })),
+          ]}
+          onChange={(next) => onSeverityChange(next as Severity | "all")}
+        />
+        <ListSearch
+          label="Search logs"
+          value={term}
+          placeholder={searchPlaceholder}
+          aria-invalid={queryTooLong || undefined}
+          onChange={(e) => onTermChange(e.target.value)}
+          onKeyDown={handleSearchKeyDown}
+        />
+        <button
+          type="button"
+          className="tool"
+          title="Download logs"
+          aria-label="Download logs"
+          disabled={downloadDisabled}
+          onClick={onExport}
+        >
+          <Download size={16} />
+        </button>
+      </div>
+    </>
   );
 }
 
@@ -347,10 +354,10 @@ function sourceBadge(
 
 function renderScopeInterval(windowKey: DiagWindow, from: string | undefined) {
   if (windowKey === "all") return "All kept";
-  if (!from) return `Last ${windowKey}`;
+  if (!from) return diagWindowLabel(windowKey);
   return (
     <>
-      Last {windowKey} (from {timestamp(from)})
+      {diagWindowLabel(windowKey)} (from {timestamp(from)})
     </>
   );
 }

@@ -108,9 +108,9 @@ function indexInventorySettings(data: Data, add: AddSetting) {
     }
   }
   for (const e of data.edges) {
-    for (const label of ["Edge name", "UniFi controller", ...edgeLabels]) {
-      add("unifi", { id: e.gatewayId, name: e.name }, label);
-    }
+    const gateway = { id: e.gatewayId, name: e.name };
+    add("unifi", gateway, "Gateway name", "Edge name");
+    for (const label of ["UniFi controller", ...edgeLabels]) add("unifi", gateway, label);
   }
   for (const n of data.networks) indexNetworkSettings(data, n, add);
 }

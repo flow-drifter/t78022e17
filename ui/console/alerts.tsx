@@ -6,7 +6,7 @@ import { CheckResults } from "./checks";
 import { useState } from "react";
 import { CloudDownload, Network, Download, ArrowUpRight, Check, ShieldBan, RotateCcw, Layers, Shield, Globe, Files, Search } from "lucide-react";
 import { ActionHint, Action, PanelAction, HeldActions, QuickActions, UnavailableAction } from "./actions";
-import { Pagination, useListPage } from "./table";
+import { capitalise, Pagination, useListPage } from "./table";
 import { saveFile } from "./recovery";
 import { CheckLists, CurrentLists, manualDnsFeedIssue, RuleReachDetails } from "./query";
 import { assignmentAtQuery, matchesUpdate, fmt, type Data } from "./model";
@@ -800,7 +800,7 @@ function AlertRelatedSection({
         <FeedLink key={f.id} feed={f} {...related} />
       ))}
       {recorded && query && <LinkRow {...related} page="queries" id={recorded.id} label={data.display(query)} icon={<Globe />} />}
-      {a.edge && !edge && <p>Edge removed</p>}
+      {a.edge && !edge && <p>Gateway removed</p>}
       {a.feed && !feed && <p>Feed removed</p>}
       {a.bundle && !bundle && <p>Bundle removed</p>}
     </Section>
@@ -945,7 +945,7 @@ function AlertOverview({ alert: a, ctx }: Readonly<AlertProps>) {
         title={a.name}
       >
         <State tone={open ? "amber" : "green"}>{alertStateLabel(open, a.resolved_by_hand)}</State>{" "}
-        · {a.severity} · {relativeTime(a.last_seen)}
+        · {capitalise(a.severity)} · {relativeTime(a.last_seen)}
       </Identity>
       <AlertSpecificSections a={a} d={d} ctx={ctx} edge={edge} />
       <AlertStepsSection steps={d.steps} />
