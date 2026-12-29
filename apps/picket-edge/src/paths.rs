@@ -79,9 +79,6 @@ impl DataLayout {
     pub fn bundles_dir(&self) -> PathBuf {
         self.root.join("bundles")
     }
-    pub fn verdicts_dir(&self) -> PathBuf {
-        self.root.join("verdicts")
-    }
     pub fn tls_dir(&self) -> PathBuf {
         self.root.join("tls")
     }
