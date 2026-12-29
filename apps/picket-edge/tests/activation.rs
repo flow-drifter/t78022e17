@@ -136,6 +136,12 @@ async fn refused(r: &Running, name: &str) -> bool {
     rcode == 2 && ede == [14]
 }
 
+/// [`refused`] for a query of another type.
+async fn refused_type(r: &Running, name: &str, qtype: u16) -> bool {
+    let m = udp_q(dns_addr(r).await, &Q::new(name, qtype)).await;
+    m.rcode == 2 && m.ede_codes() == [14]
+}
+
 async fn answered(r: &Running, name: &str) -> bool {
     reply_to(r, name).await.0 == 0
 }
@@ -7605,10 +7611,11 @@ async fn explained(r: &Running, name: &str) -> Value {
 }
 
 /// An edge whose only provider looks up the names of an include bundle, which a restart can't load.
-/// It returns the provider, which was asked about one name before the restart.
+/// It returns the provider, which was asked about one name before the restart if any of `types` is chosen.
 async fn lost_include(
     fail_mode: &str,
     include: Value,
+    types: Value,
 ) -> (
     Dirs,
     MockCore,
@@ -7625,7 +7632,9 @@ async fn lost_include(
     let mut c = lookup_config(&up, json!({}));
     c["bundles"] = json!({"s": publish(&core, &s.head, &s.blobs),
         "other": publish(&core, &other.head, &other.blobs)});
+    let asked = u64::from(types != json!([]));
     c["lookup_providers"]["vp"]["scope"]["include_bundles"] = include;
+    c["lookup_providers"]["vp"]["scope"]["qtypes"] = types;
     c["lookup_providers"]["vp"]["fail_mode"] = fail_mode.into();
     let cfg = core.set_config(&c);
     let (module, reg) = scripted();
@@ -7637,7 +7646,7 @@ async fn lost_include(
     let r = start(&d, tuned()).await;
     wait_live(&r, &cfg).await;
     assert!(answered(&r, "a.in.example").await && answered(&r, "out.example").await);
-    assert_eq!(module.calls(), 1);
+    assert_eq!(module.calls(), asked);
     r.shutdown().await;
 
     std::fs::remove_dir_all(d.data.join("bundles/s")).unwrap();
@@ -7648,14 +7657,15 @@ async fn lost_include(
 }
 
 /// #2478: while an include bundle can't be loaded, nothing tells which names the provider may see. It is
-/// asked about none, and with `fail_mode: closed` they are refused, unless another bundle of the list
-/// has the name.
+/// asked about none, and with `fail_mode: closed` they are refused for the query types it is asked about, unless
+/// another bundle of the list has the name.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_include_list_refuses_what_a_closed_lookup_would_have_judged() {
-    let (_d, core, _up, r, module) = lost_include("closed", json!(["s", "other"])).await;
+    let (_d, core, _up, r, module) =
+        lost_include("closed", json!(["s", "other"]), json!(["A", "AAAA", "ANY"])).await;
     assert!(refused(&r, "b.in.example").await && refused(&r, "out.example").await);
-    let m = udp_q(dns_addr(&r).await, &Q::new("b.in.example", 16)).await;
-    assert_eq!(m.rcode, 2, "whatever its type");
+    assert!(refused_type(&r, "b.in.example", 28).await, "AAAA");
+    assert!(!refused_type(&r, "b.in.example", 16).await && !refused_type(&r, "b.in.example", 255).await);
     assert_eq!(module.calls(), 1);
     assert!(answered(&r, "held.example").await);
     assert_eq!(module.calls(), 2);
@@ -7670,13 +7680,33 @@ async fn a_lost_include_list_refuses_what_a_closed_lookup_would_have_judged() {
     let e = explained(&r, "held.example").await;
     assert_eq!((&e["decision"], &e["unchecked"]), (&json!("resolve"), &json!([])));
     assert_eq!(e["lookups"][0]["in_scope"], true, "{e}");
+    // ANY can be chosen, but is never looked up.
+    let any = json!({"name": "b.in.example", "type": "ANY"});
+    let e = picket_edge::dns::explain::explain(Arc::clone(&r.edge), any)
+        .await
+        .unwrap();
+    assert_eq!((&e["decision"], &e["unchecked"]), (&json!("resolve"), &json!([])));
+    r.shutdown().await;
+}
+
+/// A provider with no query types chosen looks nothing up, so nothing is refused for want of its include list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_include_list_refuses_nothing_for_a_provider_without_query_types() {
+    let (_d, _core, _up, r, module) = lost_include("closed", json!(["s"]), json!([])).await;
+    for qtype in [1, 28, 16] {
+        assert!(!refused_type(&r, "b.in.example", qtype).await, "{qtype}");
+    }
+    assert!(answered(&r, "b.in.example").await);
+    let e = explained(&r, "b.in.example").await;
+    assert_eq!((&e["decision"], &e["unchecked"]), (&json!("resolve"), &json!([])));
+    assert_eq!(module.calls(), 0);
     r.shutdown().await;
 }
 
 /// #2478: with `fail_mode: open` the names are answered, and the edge reports the bundle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lost_include_list_is_reported_by_an_open_lookup() {
-    let (_d, core, _up, r, module) = lost_include("open", json!(["s"])).await;
+    let (_d, core, _up, r, module) = lost_include("open", json!(["s"]), json!(["A", "AAAA"])).await;
     assert_eq!(cold_reason(&r, "s").as_deref(), Some("storage_unavailable"));
     assert!(answered(&r, "b.in.example").await);
     assert_eq!(module.calls(), 1);
