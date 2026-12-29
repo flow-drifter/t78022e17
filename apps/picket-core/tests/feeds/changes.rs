@@ -9,7 +9,7 @@ use crate::common;
 use common::Core;
 use common::feeds::{check_provider, config_seen, open_entry_keys, ui, wait_until};
 use picket_download::{
-    CheckError, CheckOutcome, Ctx, DownloadModule, FileCheck, Normalized, ProviderCheck, Req,
+    CheckError, CheckOutcome, Ctx, DownloadModule, FileCheck, Listing, Normalized, ProviderCheck, Req,
 };
 use picket_provider_sdk::download::archive::{Format, Limits, extract_staged};
 use picket_provider_sdk::testkit::{Reply, TestServer, tar};
@@ -17,7 +17,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 
 /// `/list` names the files the source offers; `/files/<name>` is one of them. With `archive` in its config,
-/// `/all.tar` holds them all.
+/// `/all.tar` holds them all. With `counts`, `/since/<n>` says what changed since the `n`th check.
 struct Folder;
 
 #[async_trait::async_trait]
@@ -64,6 +64,35 @@ impl DownloadModule for Folder {
                 (name, Ok(result))
             }));
             return Ok(check);
+        }
+        if cfg["counts"] == true {
+            let mut files = vec![];
+            for f in feeds {
+                let before = f.last.as_ref().and_then(|l| l.state.as_u64());
+                let n = before.unwrap_or(0);
+                let resp = ctx.send(get(format!("since/{n}"))).await?;
+                let result = if before.is_none() {
+                    let file = ctx.stage(resp).await?;
+                    CheckOutcome::downloaded(file, None, ctx.now, json!(1))
+                } else {
+                    CheckOutcome::Unchanged {
+                        state: Some(json!(n + 1)),
+                        observed: vec![],
+                        bytes: 0,
+                        method: "conditional",
+                    }
+                };
+                files.push((f.file.clone(), Ok(result)));
+            }
+            return Ok(ProviderCheck {
+                state: Value::Null,
+                files,
+                listing: Some(Listing {
+                    files: vec!["a.txt".into()],
+                    whole: true,
+                    adds: false,
+                }),
+            });
         }
         let list = ctx.send(get("list".into())).await?;
         if list.status != StatusCode::OK {
@@ -123,6 +152,9 @@ impl Source {
                 .map(|(f, text)| (f.as_bytes(), 0, text.as_bytes()))
                 .collect();
             return Reply::ok(tar(&members));
+        }
+        if path.starts_with("/since/") {
+            return Reply::ok("one.example\n");
         }
         let name = path.strip_prefix("/files/").and_then(|f| self.files.get(f));
         name.map_or_else(|| Reply::status(404), |name| Reply::ok(format!("{name}\n")))
@@ -392,4 +424,20 @@ async fn a_source_that_offers_nothing_yet_is_not_down() {
     let (ok, error) = last_check(c, "a.txt").await;
     assert!(!ok && error.unwrap().starts_with("nothing downloaded yet"));
     assert!(provider_ok(c).await);
+}
+
+/// A module's state of a file moves on with every check, also when the file didn't change: the next one asks
+/// for what came after it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unchanged_files_new_state_is_kept() {
+    let source = Arc::new(Mutex::new(Source::default()));
+    let feed = json!({"format": "plain", "format_options": {"domains_as": "exact"}});
+    let files = json!([{"match": "a.txt", "feed": feed}]);
+    let (srv, c) = start_with(&source, json!({"counts": true}), files).await;
+    gives(&c, "a.txt", "one.example").await;
+    for _ in 0..3 {
+        check(&c).await;
+    }
+    let asked: Vec<String> = srv.seen().into_iter().map(|s| s.path).collect();
+    assert_eq!(asked, ["/since/0", "/since/1", "/since/2", "/since/3"]);
 }
