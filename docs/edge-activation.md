@@ -9,7 +9,8 @@ the edge runs the batches from `plan_object` in order:
 
 1. Phase 1 protects the running policy. Changed allow bundles can answer from their previous
    version as well as their replacement. A block bundle's layer can supply exceptions from
-   participating heads while its parts change.
+   participating heads while its parts change, and what its previous version blocks stays blocked
+   until step 3 ([0370](decisions/0370-the-version-a-block-list-keeps.md)).
 2. The edge builds the planned steps beside the serving versions, processes allow bundles
    before block and include-role bundles, and publishes each batch together. It waits for
    readers to release the replaced parts. If readers hold them past the deadline, it plans
@@ -20,6 +21,8 @@ the edge runs the batches from `plan_object` in order:
 
 ## When staging or undo lacks room
 
+First to go is the previous version that block bundles keep (`kept_headroom` below). The rest goes on as planned.
+
 A degraded transition may split the staged group, detach verdict directories, or serve a
 transitional allow list. An intermediate answer can differ from both complete policies.
 Read the reason on the edge's `activation_unstaged` event:
@@ -28,6 +31,7 @@ Read the reason on the edge's `activation_unstaged` event:
 |---|---|
 | `headroom` | The complete staged step would not fit. The event identifies the affected changes. |
 | `revert_headroom` | A single step fits going forward but its estimated undo does not. |
+| `kept_headroom` | The previous version of these block lists doesn't fit beside the steps. A name that both versions block can be answered for a moment. |
 | `after_degraded` | The attempt starts from parts left by an earlier transition. |
 | `start_from_disk` | The edge started with other bundle heads than its stored config names, or without one of them. |
 
