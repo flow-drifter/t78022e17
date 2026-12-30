@@ -61,7 +61,8 @@ that would make an empty one. If the disk is full, the copy of the new guard mak
 
 **A guard that somebody switched off stays off**, also while the judge runs. The judge takes a unit that is neither
 enabled nor active for that: no `install` disables it. The proven guard's files come back, as the new one wasn't
-shown to be good.
+shown to be good. The result is `interrupted`, so the edge offers that version again once the guard is on, or `failed`
+if something was wrong with it already.
 
 **An attempt ends before it changes anything** if the old guard's check or watcher can't be stopped, as both
 versions would then work on the same rules. Going back doesn't wait for that.

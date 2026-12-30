@@ -74,6 +74,7 @@ const REPAIR: Duration = Duration::from_secs(10);
 
 const NO_LAN: &str = "no LAN network has an address";
 const CUT_OFF: &str = "the update was cut off before it was shown to be good";
+const SWITCHED_OFF: &str = "Somebody switched the guard off";
 
 /// What the judge needs of the gateway.
 pub trait Host {
@@ -137,7 +138,7 @@ pub enum State {
     /// It works, and waits for the next restart of the gateway.
     Trial,
     Ok,
-    /// Its installation was cut off once, as by a power cut. It may be tried again.
+    /// It was cut off once, as by a power cut, or somebody switched the guard off. It may be tried again.
     Interrupted,
     /// The guard from before is back. This version isn't to be tried again by itself.
     Failed,
@@ -781,8 +782,16 @@ fn switched_off(host: &dyn Host, paths: &Paths) -> bool {
 
 /// Ends the trial of a guard that somebody switched off. Switched on again it is the one from before.
 fn stay_off(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
-    println!("Somebody switched the guard off. It stays so, and the one from before the update is back.");
+    println!("{SWITCHED_OFF}. It stays so, and the one from before the update is back.");
+    // The judge may have started them again since.
+    warn("the guard's units may still run", stop_units(host, paths));
     put_proven_files_back(host, paths, &mut trial);
+    // Without this the edge would take the guard from before for one that somebody chose.
+    let (state, reason) = match &trial.reason {
+        Some(why) => (State::Failed, format!("{why}. {SWITCHED_OFF}")),
+        None => (State::Interrupted, SWITCHED_OFF.to_string()),
+    };
+    paths.report(&trial.version, state, Some(reason))?;
     end(host, paths)
 }
 
@@ -909,11 +918,16 @@ fn remove_files(paths: &Paths) {
 /// bring that one again.
 pub fn installed_by_hand(config: &Path, version: &str) -> Result<()> {
     let paths = Paths::new(config, Path::new(""))?;
-    let judges = |trial: Trial| matches!(trial.phase, Phase::Switching | Phase::GoingBack);
-    if paths.trial()?.is_some_and(judges) {
+    let judges = |trial: &Trial| matches!(trial.phase, Phase::Switching | Phase::GoingBack);
+    let trial = paths.trial()?;
+    if trial.as_ref().is_some_and(judges) {
         return Ok(());
     }
+    let installed = sha256(&paths.installed());
+    let on_trial = trial.is_some_and(|trial| installed.is_ok_and(|now| !trial.is_overtaken(&now)));
     let outcome = match paths.outcome()? {
+        // It is the same guard, which can still go back.
+        Some(last) if on_trial && last.version == version => return Ok(()),
         Some(last) if compare_versions(version, &last.version) == Some(Ordering::Less) => Outcome {
             // It would be tried again, but somebody chose another one.
             state: if last.state == State::Interrupted {

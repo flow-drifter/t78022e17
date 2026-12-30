@@ -798,7 +798,64 @@ fn a_guard_that_somebody_switches_off_while_the_judge_runs_stays_off() {
         assert!(!there(&sim.paths.dir.join(DIR)));
         // The one that is known to work, for when somebody switches it on again.
         assert_eq!(sim.installed().version, "1.0.3", "{call} {boots}");
+        assert!(
+            sim.active.borrow().iter().all(|unit| unit == FILES_UNIT),
+            "{call} {boots}"
+        );
     }
+}
+
+/// With `trial` or `ok` the edge would take the guard from before for one that somebody chose, and never offer the new
+/// one again.
+#[test]
+fn a_trial_that_ends_as_the_guard_is_off_says_so() {
+    let result = |sim: &Sim| {
+        let last = sim.paths.outcome().unwrap().unwrap();
+        (last.version, last.state, last.reason.unwrap())
+    };
+    // Lifted between the update and the restart.
+    let sim = Sim::new(&old());
+    sim.update(&new()).unwrap();
+    sim.switch_off();
+    sim.reboot();
+    assert_eq!(sim.installed().version, "1.0.3");
+    assert_eq!(
+        result(&sim),
+        ("1.0.4".into(), State::Interrupted, SWITCHED_OFF.into())
+    );
+    // Not while it is off, and as usual once it is on again.
+    sim.update(&new()).unwrap_err();
+    sim.enable(GUARD_UNIT);
+    sim.start_units(false);
+    sim.update(&new()).unwrap();
+    sim.reboot();
+    sim.assert_runs("1.0.4");
+    assert_eq!(sim.state(), Some(State::Ok));
+
+    // While the judge goes back because of a fault.
+    let sim = Sim::new(&old());
+    sim.update(&Guard {
+        unordered: true,
+        ..new()
+    })
+    .unwrap();
+    *sim.meanwhile.borrow_mut() = Some((format!("stop {WATCH_UNIT}"), Box::new(Sim::switch_off)));
+    sim.reboot();
+    let (version, state, reason) = result(&sim);
+    assert_eq!((&*version, state), ("1.0.4", State::Failed));
+    assert!(reason.contains("the networks don't wait for it"), "{reason}");
+    assert!(reason.ends_with(SWITCHED_OFF), "{reason}");
+
+    // During a further update, by hand, of a guard on trial.
+    let sim = Sim::new(&old());
+    sim.update(&new()).unwrap();
+    *sim.meanwhile.borrow_mut() = Some((format!("stop {WATCH_UNIT}"), Box::new(Sim::switch_off)));
+    sim.update(&self::version("1.0.5")).unwrap();
+    assert_eq!(
+        result(&sim),
+        ("1.0.5".into(), State::Interrupted, SWITCHED_OFF.into())
+    );
+    wait(&sim, &sim.paths).unwrap_err();
 }
 
 /// As on a full disk. The old guard's check and watcher go on.
@@ -1091,6 +1148,8 @@ fn the_watcher_from_before_starts_after_one_that_crashed() {
 #[test]
 fn an_older_guard_installed_by_hand_keeps_the_result_of_the_newer_one() {
     let by_hand = |sim: &Sim, version: &str| {
+        let binary = sim.binary(&self::version(version));
+        sim.install(&binary, true).unwrap();
         installed_by_hand(&sim.paths.config, version).unwrap();
         let last = sim.paths.outcome().unwrap().unwrap();
         (last.version, last.state)
@@ -1108,9 +1167,10 @@ fn an_older_guard_installed_by_hand_keeps_the_result_of_the_newer_one() {
     assert_eq!(by_hand(&sim, "1.0.5"), ("1.0.5".into(), State::Ok));
     assert_eq!(by_hand(&sim, "1.0.4"), ("1.0.5".into(), State::Ok));
 
-    // During a trial: the newest one that was there counts.
+    // During a trial: the newest one that was there counts. The one on trial can still go back.
     let sim = Sim::new(&old());
     sim.update(&new()).unwrap();
+    assert_eq!(by_hand(&sim, "1.0.4"), ("1.0.4".into(), State::Trial));
     assert_eq!(by_hand(&sim, "1.0.3"), ("1.0.4".into(), State::Trial));
     assert_eq!(by_hand(&sim, "1.0.5"), ("1.0.5".into(), State::Ok));
     assert_eq!(by_hand(&sim, "1.0.4"), ("1.0.5".into(), State::Ok));
