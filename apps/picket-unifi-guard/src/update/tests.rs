@@ -594,6 +594,32 @@ fn a_boot_that_hangs_is_the_last_one_with_the_new_guard() {
     assert_eq!(sim.state(), Some(State::Failed));
 }
 
+/// The version is good, but nobody saw that. Somebody can still try it again.
+#[test]
+fn two_restarts_in_a_row_end_the_trial_of_a_good_guard() {
+    let sim = (0..)
+        .map(|steps| {
+            let sim = Sim::new(&old());
+            sim.update(&new()).unwrap();
+            assert!(sim.cut(steps, || sim.reboot()));
+            sim
+        })
+        // The new guard runs, and the judge hasn't decided.
+        .find(|sim| sim.active.borrow().contains(GUARD_UNIT))
+        .unwrap();
+    sim.assert_installed("1.0.4");
+    sim.reboot();
+    sim.assert_runs("1.0.3");
+    let outcome = sim.paths.outcome().unwrap().unwrap();
+    assert_eq!(outcome.state, State::Failed);
+    assert!(outcome.reason.unwrap().contains("restarted twice"));
+
+    sim.update(&new()).unwrap();
+    sim.reboot();
+    sim.assert_runs("1.0.4");
+    assert_eq!(sim.state(), Some(State::Ok));
+}
+
 #[test]
 fn if_neither_guard_starts_the_last_rules_stay() {
     let sim = Sim::new(&old());

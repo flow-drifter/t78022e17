@@ -82,7 +82,10 @@ fn older(
     };
     if failed {
         let why = cap_text(last.reason.as_deref().unwrap_or("no reason given"), 400);
-        return Some(Older::Failed(format!("the update to {own} failed: {why}")));
+        return Some(Older::Failed(format!(
+            "the update to {own} failed and isn't tried again by itself; to try it, run `picket-unifi-guard update` \
+             of {own} on the gateway. What was wrong: {why}"
+        )));
     }
     if last.version == own && matches!(&*last.state, "ok" | "trial") {
         return Some(Older::Waits(
@@ -325,7 +328,11 @@ mod tests {
         };
         assert_eq!(
             next(r#"{"version": "1.0.4", "state": "failed", "reason": "no LAN"}"#),
-            Some(Older::Failed("the update to 1.0.4 failed: no LAN".into()))
+            Some(Older::Failed(
+                "the update to 1.0.4 failed and isn't tried again by itself; to try it, run `picket-unifi-guard \
+                 update` of 1.0.4 on the gateway. What was wrong: no LAN"
+                    .into()
+            ))
         );
         for text in [
             r#"{"version": "1.0.3", "state": "failed"}"#,
