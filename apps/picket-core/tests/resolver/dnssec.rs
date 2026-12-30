@@ -3207,6 +3207,7 @@ struct Recorded(&'static str);
 const UNSIGNED: &str = include_str!("dnssec_unsigned_replies.txt");
 const PARENT_SOA: &str = include_str!("dnssec_parent_soa_replies.txt");
 const ALIAS_APEX: &str = include_str!("dnssec_alias_apex_replies.txt");
+const ALIAS_DS: &str = include_str!("dnssec_alias_ds_replies.txt");
 
 /// When a file's replies were recorded, from its first line.
 fn recorded_at(file: &str) -> Timestamp {
@@ -3671,6 +3672,273 @@ async fn real_unsigned_domains_with_an_alias_at_their_name_are_insecure() {
             assert_eq!(r[n].0, "insecure", "{qname} {qtype}: {}", r[n].1);
         }
     }
+}
+
+/// What a check at the fixed time `at` needs, with an empty chain cache.
+fn shared_at(
+    at: Timestamp,
+    resolver: Arc<dyn picket_core::dnssec::validator::ChainResolver>,
+    anchors: hickory_proto::dnssec::TrustAnchors,
+) -> picket_core::dnssec::validator::Shared {
+    use picket_core::clock::{Clock, ManualTime};
+    use picket_core::dnssec::validator::{Limiter, Limits, Shared};
+    Shared {
+        resolver,
+        cache: Arc::default(),
+        limiter: Arc::new(Limiter::new(6000)),
+        anchors: Arc::new(anchors),
+        clock: Arc::new(Clock::with_time(Some(ManualTime::starting_at(at)))),
+        limits: Limits::default(),
+    }
+}
+
+/// Issue #2961: real replies for an unsigned name that shows its own NS records and is an alias as well. Its DS
+/// query is answered with the alias and the signed denial for the alias's target. Checked under the real root keys,
+/// each type once with an empty chain cache and once from it. The chain is recorded as it came.
+#[tokio::test]
+async fn a_real_unsigned_zone_whose_ds_is_an_alias_is_insecure() {
+    use picket_core::dnssec::validator::{Outcome, validate_logged};
+    let at = recorded_at(ALIAS_DS);
+    let as_of = u64::try_from(at.as_second()).unwrap();
+    let qname = "www.tappi.org.";
+    for qtype in ["A", "AAAA", "HTTPS", "CNAME", "DS"] {
+        let shared = shared_at(at, Arc::new(Recorded(ALIAS_DS)), Default::default());
+        let wire = recorded(ALIAS_DS, qname, qtype).unwrap();
+        let query = Message::from_vec(&wire).unwrap().queries.remove(0);
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let v = validate_logged(&shared, query.clone(), &wire, as_of).await;
+            assert_eq!(
+                (v.outcome, &v.failed),
+                (Some(Outcome::Insecure), &None),
+                "{qtype}: {v:?}"
+            );
+            let ds = v.chain.iter().find(|c| c.qname == qname && c.qtype == "DS");
+            assert_eq!(
+                ds.map(|c| &c.wire),
+                recorded(ALIAS_DS, qname, "DS").as_ref(),
+                "{qtype}"
+            );
+            requests.push(v.requests);
+        }
+        assert!(requests[1] < requests[0], "{qtype}: {requests:?}");
+    }
+}
+
+/// The verdict on `wire` in `w`, whose signatures all hold at the fixed time of the check, where the name asked
+/// for shows NS records of its own and its DS query gets `ds`.
+async fn checked_with_ds(
+    w: &Arc<World>,
+    wire: &[u8],
+    ds: Message,
+) -> picket_core::dnssec::validator::Verdict {
+    use hickory_proto::rr::rdata::NS;
+    let query = Message::from_vec(wire).unwrap().queries.remove(0);
+    let cut = query.name().clone();
+    let chain: Rewrite = Arc::new(move |n, t, m| {
+        if *n == cut && t == RecordType::DS {
+            m.clone_from(&ds);
+        } else if *n == cut && t == RecordType::NS {
+            m.metadata.response_code = ResponseCode::NoError;
+            m.answers = vec![Record::from_rdata(
+                n.clone(),
+                300,
+                RData::NS(NS(name("ns.test."))),
+            )];
+            m.authorities.clear();
+        }
+    });
+    let at: Timestamp = ALIASED_AT.parse().unwrap();
+    let as_of = u64::try_from(at.as_second()).unwrap();
+    let resolver = Arc::new(Changed(ZoneResolver(w.clone()), chain));
+    let shared = shared_at(at, resolver, w.anchors());
+    picket_core::dnssec::validator::validate_logged(&shared, query, wire, as_of).await
+}
+
+const ALIASED_AT: &str = "2026-12-30T00:00:00Z";
+
+/// The world, signed around [`ALIASED_AT`], with two more unsigned zones: `kid.unsigned.test.`, below an unsigned
+/// one, and `loose.other.test.`, below a signed one. And with `island.test.`, signed but without a DS in `test.`,
+/// where `alias` and `*.wild` are aliases, and `*.far` one into the signed `other.test.`.
+fn aliased_world() -> Arc<World> {
+    let mut w = Arc::into_inner(World::standard()).unwrap();
+    let t = u32::try_from(ALIASED_AT.parse::<Timestamp>().unwrap().as_second()).unwrap();
+    for apex in ["kid.unsigned.test.", "loose.other.test."] {
+        w.zones.push(Zone {
+            apex: name(apex),
+            key: None,
+            published: None,
+            ds_key: None,
+            window: (0, 0),
+            data_window: None,
+            records: vec![],
+        });
+    }
+    let alias = |n: &str, to: &str| Record::from_rdata(name(n), 300, RData::CNAME(CNAME(name(to))));
+    w.zones.push(Zone {
+        apex: name("island.test."),
+        key: Some(Key::generate()),
+        published: None,
+        ds_key: None,
+        window: (0, 0),
+        data_window: None,
+        records: vec![
+            alias("alias.island.test.", "gone.island.test."),
+            alias("*.wild.island.test.", "gone.island.test."),
+            alias("*.far.island.test.", "www.other.test."),
+        ],
+    });
+    w.without_ds.insert(name("island.test."));
+    for z in &mut w.zones {
+        z.window = (t - 86_400, t + 86_400);
+        z.data_window = None;
+    }
+    Arc::new(w)
+}
+
+/// An answer for `qname` with an address that no zone has, unsigned.
+fn made_up(w: &World, qname: &str) -> Message {
+    let mut m = w.answer_message(&name(qname), RecordType::A);
+    m.metadata.response_code = ResponseCode::NoError;
+    let address = RData::A(A(Ipv4Addr::new(203, 0, 113, 99)));
+    m.answers = vec![Record::from_rdata(name(qname), 300, address)];
+    m.authorities.clear();
+    m
+}
+
+/// Issue #2961: a DS query answered with an unsigned alias says nothing about the zone, whatever comes with it for
+/// the alias's target. An unsigned zone is Insecure by its parent's proof, and a name in a signed zone, which anyone
+/// can make look so, stays Bogus.
+#[tokio::test]
+async fn an_alias_for_a_ds_leaves_the_verdict_to_the_parent() {
+    use picket_core::dnssec::validator::Outcome;
+    let w = aliased_world();
+    let mut wrong = Vec::new();
+    for (what, target) in [
+        ("a name in a signed zone", "www.other.test."),
+        ("no name in a signed zone", "gone.other.test."),
+        ("a wildcard's alias in a signed zone", "x.wild.test."),
+        ("a signed zone", "other.test."),
+        ("an unsigned delegation", "loose.other.test."),
+        ("a name in an unsigned zone", "www.unsigned.test."),
+        ("no name in an unsigned zone", "gone.loose.other.test."),
+    ] {
+        for (qname, want) in [
+            ("kid.unsigned.test.", Outcome::Insecure),
+            // A signed zone, and a name in one that is made out to be a zone.
+            ("other.test.", Outcome::Bogus),
+            ("mail.test.", Outcome::Bogus),
+        ] {
+            let alias = |t: RecordType| {
+                let mut m = w.answer_message(&name(target), t);
+                m.queries = vec![Query::query(name(qname), t)];
+                let to = RData::CNAME(CNAME(name(target)));
+                m.answers.insert(0, Record::from_rdata(name(qname), 300, to));
+                m
+            };
+            for (answer, m) in [
+                ("an address", made_up(&w, qname)),
+                ("the alias", alias(RecordType::A)),
+            ] {
+                let v = checked_with_ds(&w, &m.to_vec().unwrap(), alias(RecordType::DS)).await;
+                if (v.outcome, &v.failed) != (Some(want), &None) {
+                    let got = (v.outcome, v.failed, v.proof);
+                    wrong.push(format!("{qname} with {answer}, aliased to {what}: {got:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Issue #2961: the proof beside an alias for a DS counts where it is about the name as well. Here one opt-out range
+/// holds the name and the alias's target, two unsigned delegations of `test.`. So it does where the answer is judged
+/// once more for another reason: the target is signed, and the reply to its DNSKEY query has none.
+#[tokio::test]
+async fn a_proof_beside_an_alias_for_a_ds_counts_for_the_name_it_covers() {
+    use picket_core::dnssec::validator::Outcome;
+    let mut w = Arc::into_inner(aliased_world()).unwrap();
+    let island = |z: &&mut Zone| z.apex == name("island.test.");
+    let island = w.zones.iter_mut().find(island).unwrap();
+    island.published = Some(vec![]);
+    let address = RData::A(A(Ipv4Addr::new(192, 0, 2, 80)));
+    island
+        .records
+        .push(Record::from_rdata(name("island.test."), 300, address));
+    let w = Arc::new(w);
+    let to = RData::CNAME(CNAME(name("island.test.")));
+    let alias = Record::from_rdata(name("unsigned.test."), 300, to);
+    let mut keyless = w.answer_message(&name("island.test."), RecordType::A);
+    assert!(
+        keyless
+            .answers
+            .iter()
+            .any(|r| r.record_type() == RecordType::RRSIG)
+    );
+    keyless.queries = vec![Query::query(name("unsigned.test."), RecordType::A)];
+    keyless.answers.insert(0, alias.clone());
+    for (what, answer) in [
+        ("an address", made_up(&w, "unsigned.test.")),
+        ("a target without its keys", keyless),
+    ] {
+        for (covered, want) in [
+            ("unsigned.test.", Outcome::Insecure),
+            ("island.test.", Outcome::Bogus),
+        ] {
+            let mut ds = w.answer_message(&name("unsigned.test."), RecordType::DS);
+            ds.answers = vec![alias.clone()];
+            ds.authorities = w.nsec3_at(&name("test."), &name(covered), None);
+            let v = checked_with_ds(&w, &answer.to_vec().unwrap(), ds).await;
+            assert_eq!(
+                (v.outcome, &v.failed),
+                (Some(want), &None),
+                "{what}, {covered}: {v:?}"
+            );
+        }
+    }
+}
+
+/// Issue #2961: when the parent can't be asked, an alias for a DS leaves the check open, as the name may be unsigned.
+#[tokio::test]
+async fn an_alias_for_a_ds_with_an_unreachable_parent_is_no_verdict() {
+    let w = aliased_world();
+    w.servfail.lock().unwrap().insert("unsigned.test.".into());
+    let qname = name("kid.unsigned.test.");
+    let mut ds = w.answer_message(&name("www.other.test."), RecordType::DS);
+    let to = RData::CNAME(CNAME(name("www.other.test.")));
+    ds.answers = vec![Record::from_rdata(qname, 300, to)];
+    let wire = made_up(&w, "kid.unsigned.test.").to_vec().unwrap();
+    let v = checked_with_ds(&w, &wire, ds).await;
+    assert!(v.failed.is_some(), "{v:?}");
+}
+
+/// Issue #2961: an alias for a DS leaves the verdict to the parent also where it is a signed record of the zone
+/// above, from a wildcard or not. `island.test.`
+/// is signed, but its parent has no DS for it.
+#[tokio::test]
+async fn a_signed_alias_for_a_ds_leaves_the_verdict_to_the_parent() {
+    use picket_core::dnssec::validator::Outcome;
+    let w = aliased_world();
+    let mut wrong = Vec::new();
+    for (qname, want) in [
+        ("alias-www.test.", Outcome::Bogus),
+        ("alias-nx.test.", Outcome::Bogus),
+        ("alias-other.test.", Outcome::Bogus),
+        ("alias-unsigned.test.", Outcome::Bogus),
+        ("x.wild.test.", Outcome::Bogus),
+        ("alias.island.test.", Outcome::Insecure),
+        ("x.wild.island.test.", Outcome::Insecure),
+        ("x.far.island.test.", Outcome::Insecure),
+    ] {
+        let ds = w.answer_message(&name(qname), RecordType::DS);
+        let signed = |r: &Record| r.name == name(qname) && r.record_type() == RecordType::RRSIG;
+        assert!(ds.answers.iter().any(signed), "{qname}: {ds:?}");
+        let v = checked_with_ds(&w, &made_up(&w, qname).to_vec().unwrap(), ds).await;
+        if (v.outcome, &v.failed) != (Some(want), &None) {
+            wrong.push(format!("{qname}: {:?}", (v.outcome, v.failed, v.proof)));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Issue #2597: `x.incapdns.net` is no zone, but the SOA of a denial there has that owner, signed by
