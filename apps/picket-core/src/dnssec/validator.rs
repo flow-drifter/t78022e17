@@ -801,6 +801,11 @@ struct Trace {
     /// Insecure: below a parent that signs but is itself insecure (issue #2630). Without the DS it asks
     /// whether the parent is insecure, as for one without a signature ([`without_unsigned_ds`]).
     unproved_ds: Vec<String>,
+    /// Whether a DS query was answered with an alias ([`ds_is_alias`]).
+    aliased_ds: bool,
+    /// Whether such a reply loses what is beside the alias ([`only_alias`]). That may be a proof about the name too,
+    /// so it is left out only while an answer that is still Bogus after `judge_again`'s other looks is judged again.
+    only_alias: bool,
     /// The DS denials by NSEC3 of a zone further up than the name's parent.
     denied_above: Vec<Part>,
 }
@@ -1058,6 +1063,26 @@ fn without_unsigned_ds(m: &mut Message, q: &Query, unproved: bool) {
     }
 }
 
+/// Whether `r` says that the name asked for in `q` is an alias.
+fn is_alias(r: &Record, q: &Query) -> bool {
+    r.record_type() == RecordType::CNAME && r.name == *q.name()
+}
+
+/// Whether `m`, a chain answer to `q`, answers a DS query with an alias.
+fn ds_is_alias(m: &Message, q: &Query) -> bool {
+    q.query_type() == RecordType::DS && m.answers.iter().any(|r| is_alias(r, q))
+}
+
+/// Leaves only the alias itself in `m`, an answer that [`ds_is_alias`] (issue #2961). The rest is about its target.
+/// hickory 0.26.4 takes the target's proofs for a denial of this DS and calls the name Bogus before it asks whether
+/// the parent is insecure. A signature goes too: from a wildcard it needs a proof, and hickory doesn't verify an
+/// alias here. This only removes data, so the name is Insecure by the proof of a zone above it alone, and below a
+/// signed parent it stays Bogus.
+fn only_alias(m: &mut Message, q: &Query) {
+    m.answers.retain(|r| is_alias(r, q));
+    m.authorities.clear();
+}
+
 /// Leaves the DNSKEY records of other zones than the one asked for out of a chain answer to `q`.
 fn only_keys_asked_for(m: &mut Message, q: &Query) {
     m.answers.retain(|r| {
@@ -1273,6 +1298,14 @@ impl Adapter {
                 .lock()
                 .is_ok_and(|t| t.unproved_ds.contains(&zone_text(&q.name().to_string())));
             without_unsigned_ds(&mut m, q, unproved);
+            if ds_is_alias(&m, q)
+                && let Ok(mut t) = self.trace.lock()
+            {
+                t.aliased_ds = true;
+                if t.only_alias {
+                    only_alias(&mut m, q);
+                }
+            }
             only_keys_asked_for(&mut m, q);
             resp = DnsResponse::from_message(m).map_err(|e| self.fail(format!("a malformed answer: {e}")))?;
         }
@@ -3122,8 +3155,9 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                 (first, errors)
             };
             // A Bogus result is judged once more without the signatures that didn't verify
-            // ([`unverified_removed`]) and without the DS records that weren't proved ([`Trace::unproved_ds`]),
-            // and only an Insecure one takes its place. `kinds`: the first look's proof errors.
+            // ([`unverified_removed`]) and without the DS records that weren't proved ([`Trace::unproved_ds`]), then
+            // without what came beside an alias for a DS ([`Trace::only_alias`]), and only an Insecure one takes its
+            // place. `kinds`: the first look's proof errors.
             let judge_again = async |first: Result<DnsResponse, NetError>,
                                      q: &Query,
                                      m: Option<&Message>,
@@ -3136,28 +3170,45 @@ pub async fn validate(shared: &Shared, subject: Subject<'_>, as_of: u64) -> Verd
                         t.unproved_ds = zones.to_vec();
                     }
                 };
+                let set_only_alias = |on: bool| {
+                    if let Ok(mut t) = trace.lock() {
+                        t.only_alias = on;
+                    }
+                };
                 let named = |kinds: &[String]| -> Vec<String> {
                     let unproved = kinds.iter().filter(|k| k.contains(DS_SHOULD_EXIST));
                     unproved.filter_map(|k| zone_in_kind(k)).collect()
                 };
                 let (mut judged, mut zones) = (first, named(kinds));
-                // Once more while that finds another such zone, as hickory names one only where it gets to it.
-                for _ in 0..MAX_UNPROVED_LEVELS {
-                    leave_out(&zones);
-                    // hickory found no DS or no key for a zone, so the answer may be an insecure one. A DS question's
-                    // may be, too: hickory judges a DS without a signature before it looks for the zone.
-                    let keyless = trace.lock().is_ok_and(|t| t.dnskeys.values().any(Vec::is_empty));
-                    let doubt = keyless || !zones.is_empty() || q.query_type() == RecordType::DS;
-                    let insecure = |o, _: &Result<DnsResponse, NetError>| o == Outcome::Insecure;
-                    let (again, kinds) = rejudge(judged, q, wire.clone(), None, doubt, &insecure).await;
-                    judged = again;
-                    let more: Vec<String> =
-                        named(&kinds).into_iter().filter(|z| !zones.contains(z)).collect();
-                    if more.is_empty() || outcome_of(&judged).0 != Some(Outcome::Bogus) {
-                        break;
+                for only_alias in [false, true] {
+                    if only_alias {
+                        let aliased = trace.lock().is_ok_and(|t| t.aliased_ds);
+                        if !aliased || outcome_of(&judged).0 != Some(Outcome::Bogus) {
+                            break;
+                        }
+                        set_only_alias(true);
                     }
-                    zones.extend(more);
+                    // Once more while that finds another such zone, as hickory names one only where it gets to it.
+                    for _ in 0..MAX_UNPROVED_LEVELS {
+                        leave_out(&zones);
+                        // hickory found no DS or no key for a zone, or an alias in place of the DS, so the answer may
+                        // be an insecure one. A DS question's may be, too: hickory judges a DS without a signature
+                        // before it looks for the zone.
+                        let keyless = trace.lock().is_ok_and(|t| t.dnskeys.values().any(Vec::is_empty));
+                        let doubt =
+                            only_alias || keyless || !zones.is_empty() || q.query_type() == RecordType::DS;
+                        let insecure = |o, _: &Result<DnsResponse, NetError>| o == Outcome::Insecure;
+                        let (again, kinds) = rejudge(judged, q, wire.clone(), None, doubt, &insecure).await;
+                        judged = again;
+                        let more: Vec<String> =
+                            named(&kinds).into_iter().filter(|z| !zones.contains(z)).collect();
+                        if more.is_empty() || outcome_of(&judged).0 != Some(Outcome::Bogus) {
+                            break;
+                        }
+                        zones.extend(more);
+                    }
                 }
+                set_only_alias(false);
                 leave_out(&[]);
                 judged
             };
@@ -4606,6 +4657,32 @@ mod tests {
             let text = picket_wire::types::TypeText(n).to_string();
             let want = (!UNVERIFIABLE.contains(&n)).then_some(n);
             assert_eq!(parse_qtype(&text).map(u16::from), want, "{text}");
+        }
+    }
+
+    #[test]
+    fn an_alias_for_a_ds_loses_what_is_beside_it() {
+        let kept = |qtype, owner: &str| {
+            let records = vec![
+                cname(owner, "b.test."),
+                sig(owner, RecordType::CNAME, "test.", 1),
+                cname("b.test.", "c.test."),
+                sig("b.test.", RecordType::CNAME, "test.", 1),
+            ];
+            let (q, mut m) = msg("a.test.", qtype, ResponseCode::NoError, records);
+            m.authorities = vec![soa("test."), nsec("c.test.", "d.test.")];
+            if ds_is_alias(&m, &q) {
+                only_alias(&mut m, &q);
+            }
+            let answers = m.answers.iter().map(|r| (r.name.to_string(), r.record_type()));
+            (answers.collect::<Vec<_>>(), m.authorities.len())
+        };
+        let alias = vec![("A.test.".to_string(), RecordType::CNAME)];
+        assert_eq!(kept(RecordType::DS, "A.test."), (alias, 0));
+        // An alias elsewhere takes no proof away, nor does one in the reply to another question.
+        for (qtype, owner) in [(RecordType::DS, "x.test."), (RecordType::DNSKEY, "a.test.")] {
+            let (answers, authorities) = kept(qtype, owner);
+            assert_eq!((answers.len(), authorities), (4, 2), "{qtype} {owner}");
         }
     }
 
