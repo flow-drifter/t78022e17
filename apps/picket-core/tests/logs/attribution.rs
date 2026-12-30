@@ -2593,6 +2593,61 @@ async fn a_kept_versions_block_is_replayed_from_it() {
     }
 }
 
+/// The version that a block list keeps can have keys on a drive that the edge couldn't read. A name that only
+/// this version blocks was then let through by mistake, and the cold check says so. An edge that asks the
+/// version before for exceptions only (`previous` without `previous_blocks`) missed nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cold_check_covers_the_kept_version() {
+    use common::bundles::load;
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    manual_feed(&s.c, "f-kc", json!({"category": "security"})).await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-kc",
+        json!({"id": "b-kc", "name": "b-kc", "feeds": [{"feed": "f-kc", "tier": "cold"}]}),
+    )
+    .await;
+    let mut heads = Vec::new();
+    for rules in ["||old.example^\n", "||new.example^\n"] {
+        save(&s.c, "f-kc", rules).await;
+        let id = build(&s.c, "b-kc").await.expect("a cold head");
+        heads.push(load(&s.c, &id).0);
+    }
+    put_entity(
+        &s.c,
+        "profiles",
+        "pkc",
+        json!({"id": "pkc", "name": "pkc", "block": ["b-kc"]}),
+    )
+    .await;
+    let config = publish(&s, "pkc").await;
+    let kept = json!(heads[1].keeping(std::sync::Arc::new(heads[0].clone())).versions());
+    assert_eq!(kept["previous_blocks"], true, "{kept}");
+    let mut not_asked = kept.clone();
+    not_asked.as_object_mut().unwrap().remove("previous_blocks");
+    let now = time.now() - jiff::SignedDuration::from_secs(30);
+    let mut records = Vec::new();
+    for (seq, name, versions) in [
+        (1, "old.example", &kept),
+        (2, "old.example", &not_asked),
+        (3, "new.example", &kept),
+        (4, "other.example", &kept),
+    ] {
+        let versions = json!({"config": short(&config), "bundles": {"b-kc": versions}});
+        let mut r = rec(&s, seq, now, name, "allow", Value::Null, ("pkc", &versions));
+        r["cold_unchecked"] = json!(["b-kc"]);
+        records.push(r);
+    }
+    s.post(records).await;
+    s.drain().await;
+    for (seq, want) in [(1, "missed"), (2, "ok"), (3, "missed"), (4, "ok")] {
+        let got: String = s.part(now, &format!("SELECT cold_check FROM events WHERE seq = {seq}"));
+        assert_eq!(got, want, "record {seq}");
+    }
+}
+
 /// The transitional runtime (#153 §3.9, §6.8): in a degraded transition each profile allows by
 /// the running config's list followed by the target's new bundles, and the record says so under
 /// `versions.transitional`. The published config's profile allows with nothing; the record's

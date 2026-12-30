@@ -16946,7 +16946,20 @@ impl Headroom {
         observe: Option<Arc<dyn picket_edge::bundles::PublicationObserver>>,
         retry: Duration,
     ) -> Self {
-        let (o, t) = headroom_pair();
+        Self::start_with(headroom_pair(), extra_mib, knob, observe, retry).await
+    }
+
+    /// [`Self::start`] with `(o, t)`.
+    async fn start_with(
+        (o, t): (
+            picket_bundle::compile::BuiltBundle,
+            picket_bundle::compile::BuiltBundle,
+        ),
+        extra_mib: u64,
+        knob: &Arc<std::sync::atomic::AtomicU32>,
+        observe: Option<Arc<dyn picket_edge::bundles::PublicationObserver>>,
+        retry: Duration,
+    ) -> Self {
         let roomy = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
         let knob = Arc::clone(knob);
         let case = PlanCase::start(&[("s", &o)], &roomy, move |tu| {
@@ -17035,11 +17048,12 @@ fn batches_undone(forward: &[Vec<String>]) -> Vec<String> {
 }
 
 /// Sets the revert's budget at each publication of the attempt (not the revert's) to what is
-/// resident then plus `extra` bytes, in whole MiB: room to undo a step, not a batch of them.
+/// resident then plus `extra` bytes, in whole MiB: room to undo a step, not a batch of them, or less than
+/// what is resident.
 #[derive(Debug)]
 struct RoomFor {
     knob: Arc<std::sync::atomic::AtomicU32>,
-    extra: u64,
+    extra: i64,
 }
 
 impl picket_edge::bundles::PublicationObserver for RoomFor {
@@ -17049,7 +17063,7 @@ impl picket_edge::bundles::PublicationObserver for RoomFor {
             .is_some_and(|a| a.state == ActivationState::Reverting);
         if !reverting {
             let resident = edge.bundles.accounted(edge).0 as u64;
-            let mib = (resident + self.extra).div_ceil(1 << 20);
+            let mib = resident.saturating_add_signed(self.extra).div_ceil(1 << 20);
             self.knob
                 .store(u32::try_from(mib).unwrap(), std::sync::atomic::Ordering::SeqCst);
         }
@@ -17107,6 +17121,47 @@ async fn a_revert_short_of_a_batchs_room_undoes_its_steps_over_several_publicati
         undone.len() > forward.len(),
         "a batch's steps undone over several publications: {x:#?}"
     );
+    h.assert_o(&t_id, &format!("the revert's last publication: {x:#?}"));
+    h.case.r.shutdown().await;
+}
+
+/// Two of five names of `s` change, so what is left of the version it keeps takes more and more room. When there is
+/// no room to undo a step beside it, it goes, and the undo completes instead of getting stuck.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undo_without_room_beside_the_kept_version_goes_on_without_it() {
+    use picket_rules::matcher::BundlePurpose::Block;
+    let of = |seed| {
+        let mut lines = spread("s", 5, 120_000);
+        lines.extend(spread("s", seed, 80_000));
+        built("s", Block, &lines, 20_000)
+    };
+    let knob = Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let room = Arc::new(RoomFor {
+        knob: Arc::clone(&knob),
+        extra: -(1 << 20),
+    });
+    let retry = Duration::from_secs(30);
+    let h = Headroom::start_with((of(6), of(7)), 3, &knob, Some(room), retry).await;
+    let (t_id, _) = h.offer();
+    assert!(
+        wait_until(T, || !events(&h.case.core, "activation_reverted").is_empty()).await,
+        "the failed attempt reverts: {:#?}",
+        h.case.r.edge.bundles.executed()
+    );
+    let x = h.case.r.edge.bundles.executed();
+    let (forward, _) = forward_and_undone(&x);
+    assert!(forward.len() >= 2, "batches went out before the failure: {x:#?}");
+    // It goes right before the first step that is undone.
+    let unkept = |b: &Vec<String>| b.iter().any(|s| s.starts_with("unkeep"));
+    assert_eq!(
+        x.ran.iter().position(unkept),
+        Some(forward.len() - 1),
+        "kept until the undo: {x:#?}"
+    );
+    let ev = events_soon(&h.case.core, "activation_unstaged").await;
+    assert!(ev.iter().any(|e| e["reason"] == "kept_headroom"), "{ev:#?}");
+    let s = h.case.r.edge.active().bundles.get("s").cloned().unwrap();
+    assert!(!s.keeps());
     h.assert_o(&t_id, &format!("the revert's last publication: {x:#?}"));
     h.case.r.shutdown().await;
 }
