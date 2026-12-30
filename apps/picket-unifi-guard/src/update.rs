@@ -630,14 +630,16 @@ fn switch(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
     trial.phase = Phase::Switching;
     paths.save(&trial)?;
     let stopped = stop_units(host, paths);
-    if switched_off(host, paths) {
+    if stopped.is_err() {
+        for unit in [CHECK_TIMER, WATCH_UNIT] {
+            warn("cannot start a unit", systemctl(host, &["start", unit]));
+        }
+    }
+    if !paths.enabled() {
         return stay_off(host, paths, trial);
     }
     if let Err(err) = stopped {
         // Nothing is changed yet, and it says nothing about the new guard.
-        for unit in [CHECK_TIMER, WATCH_UNIT] {
-            warn("cannot start a unit", systemctl(host, &["start", unit]));
-        }
         paths.report(&trial.version, State::Interrupted, Some(format!("{err:#}")))?;
         if sha256(&paths.proven()).is_ok_and(|proven| proven == trial.replaces) {
             return end(host, paths);
@@ -657,6 +659,9 @@ fn switch(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
     match started.and_then(|()| wait_until_good(host, paths, &mut trial)) {
         Ok(()) => {
             systemctl(host, &["start", CHECK_TIMER])?;
+            if !paths.enabled() {
+                return stay_off(host, paths, trial);
+            }
             trial.phase = Phase::Restart;
             trial.reason = None;
             paths.save(&trial)?;
@@ -667,10 +672,7 @@ fn switch(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
             Ok(())
         }
         Err(err) => {
-            // Without the guard there are faults too.
-            if !switched_off(host, paths) {
-                trial.reason = Some(format!("{err:#}"));
-            }
+            trial.reason = Some(format!("{err:#}"));
             go_back(host, paths, trial)
         }
     }
@@ -683,6 +685,7 @@ fn prove(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
         // Only then is it clear how often systemd had to start it.
         .and_then(|()| started_in_time(host));
     match good {
+        Ok(()) if !paths.enabled() => stay_off(host, paths, trial),
         Ok(()) => {
             warn(
                 "the edge won't know",
@@ -691,10 +694,7 @@ fn prove(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
             end(host, paths)
         }
         Err(err) => {
-            // Without the guard there are faults too.
-            if !switched_off(host, paths) {
-                trial.reason = Some(format!("after a restart: {err:#}"));
-            }
+            trial.reason = Some(format!("after a restart: {err:#}"));
             go_back(host, paths, trial)
         }
     }
@@ -766,9 +766,32 @@ fn install_proven(host: &dyn Host, paths: &Paths, more: &[&str], limit: Duration
 
 /// Installs the guard in `binary` and loads its rules. The chains stay loaded meanwhile: `apply` replaces them.
 fn load_guard(host: &dyn Host, paths: &Paths, binary: &Path) -> Result<()> {
-    install(host, paths, binary, &[], STEP).context("it can't be installed")?;
-    systemctl(host, &["restart", GUARD_UNIT]).context("it can't load its rules")?;
-    Ok(())
+    let mut installed = install(host, paths, binary, &[], STEP);
+    let runs_disabled = || !paths.enabled() && systemctl(host, &["is-active", GUARD_UNIT]).is_ok();
+    if runs_disabled() {
+        // Whoever switches the guard off stops it a moment later. A bad one goes on, and mustn't pass for that.
+        host.pause(REPAIR);
+        if runs_disabled() {
+            // The new unit may be one that can't be enabled.
+            make_room(paths);
+            warn(
+                "cannot restore what the guard from before reads",
+                restore_readable(host, paths),
+            );
+            install_proven(host, paths, &[], STEP)?;
+            installed = installed.and_then(|()| bail!("it disables its own unit"));
+        }
+    }
+    installed.context("it can't be installed")?;
+    restart_guard(host, paths).context("it can't load its rules")
+}
+
+/// Not if somebody has switched it off meanwhile: its rules would stay.
+fn restart_guard(host: &dyn Host, paths: &Paths) -> Result<()> {
+    if !paths.enabled() {
+        bail!("its unit is disabled");
+    }
+    systemctl(host, &["restart", GUARD_UNIT]).map(drop)
 }
 
 /// What fails here may have failed before the update too. [`faults`] tells.
@@ -780,29 +803,26 @@ fn start_rest(host: &dyn Host) {
     }
 }
 
-/// Whether somebody switched the guard off while the judge runs. That stays. No `install` disables its unit, one that
-/// failed half-way leaves it active, and a guard that only failed to start is still enabled.
-fn switched_off(host: &dyn Host, paths: &Paths) -> bool {
-    !paths.enabled() && systemctl(host, &["is-active", GUARD_UNIT]).is_err()
-}
-
-/// Ends the trial of a guard that somebody switched off. Switched on again it is the one from before.
+/// Ends the trial of a guard that somebody switched off. Switched on again it is the one from before. What the judge saw
+/// may come from that, so it doesn't count: if the new guard is bad, its next trial shows it.
 fn stay_off(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
     println!("{SWITCHED_OFF}. It stays so, and the one from before the update is back.");
     // The judge may have started them again since.
     warn("the guard's units may still run", stop_units(host, paths));
+    warn(
+        "cannot stop the guard's unit",
+        systemctl(host, &["stop", GUARD_UNIT]),
+    );
     put_proven_files_back(host, paths, &mut trial);
     // Without this the edge would take the guard from before for one that somebody chose.
-    let (state, reason) = match &trial.reason {
-        Some(why) => (State::Failed, format!("{why}. {SWITCHED_OFF}")),
-        None => (State::Interrupted, SWITCHED_OFF.to_string()),
-    };
-    paths.report(&trial.version, state, Some(reason))?;
+    let seen = trial.reason.map(|why| format!(". The judge saw before: {why}"));
+    let reason = format!("{SWITCHED_OFF}{}", seen.unwrap_or_default());
+    paths.report(&trial.version, State::Interrupted, Some(reason))?;
     end(host, paths)
 }
 
 fn go_back(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
-    if switched_off(host, paths) {
+    if !paths.enabled() {
         return stay_off(host, paths, trial);
     }
     println!(
@@ -820,21 +840,23 @@ fn go_back(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
     );
     let again = trial.reason.is_none()
         && paths.outcome().is_ok_and(|last| {
-            last.is_none_or(|last| last.version != trial.version || last.state != State::Interrupted)
+            last.is_none_or(|last| last.version != trial.version || last.reason.as_deref() != Some(CUT_OFF))
         });
     let state = if again { State::Interrupted } else { State::Failed };
     let reason = trial.reason.clone().unwrap_or_else(|| CUT_OFF.to_string());
     warn("the guard's units may still run", stop_units(host, paths));
-    if switched_off(host, paths) {
+    if !paths.enabled() {
         return stay_off(host, paths, trial);
     }
-    let back = install_proven(host, paths, &[], STEP)
-        .and_then(|()| systemctl(host, &["restart", GUARD_UNIT]).map(drop));
+    let back = install_proven(host, paths, &[], STEP).and_then(|()| restart_guard(host, paths));
     start_rest(host);
     warn(
         "cannot start the check timer",
         systemctl(host, &["start", CHECK_TIMER]),
     );
+    if !paths.enabled() {
+        return stay_off(host, paths, trial);
+    }
     if let Err(err) = back {
         // The rules loaded last stay, and systemd starts the judge again.
         let reason = format!("{reason}. The guard from before doesn't start either: {err:#}");
@@ -989,8 +1011,7 @@ fn wait_until_good(host: &dyn Host, paths: &Paths, trial: &mut Trial) -> Result<
         if late {
             bail!("{}", join(&new));
         }
-        let seen_twice = !new.is_empty() && new == last;
-        if seen_twice && trial.reason.as_ref() != Some(&join(&new)) && !switched_off(host, paths) {
+        if !new.is_empty() && new == last && trial.reason.as_ref() != Some(&join(&new)) {
             println!("Not good yet: {}", join(&new));
             // For the next boot, if somebody ends this one because of it. Seen only once it may come from that
             // end itself, which stops the guard's check too.

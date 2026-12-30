@@ -2,6 +2,7 @@
 //! the power can fail before any step.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use picket_unifi::ledger::{ManagedOwner, StateLedger};
@@ -14,6 +15,8 @@ use super::*;
 struct Guard {
     version: String,
     install_fails: bool,
+    /// Its `install` leaves its unit disabled, and the unit can't be enabled.
+    disables_itself: bool,
     /// Its rules don't load, at once or only at a boot.
     apply_fails: bool,
     apply_fails_at_boot: bool,
@@ -74,6 +77,16 @@ struct Sim {
     no_room: Cell<bool>,
     /// What happens right before this call of `systemctl`.
     meanwhile: RefCell<Option<(String, Meanwhile)>>,
+    /// What happens after so many calls more, and then before each further one.
+    later: RefCell<(u32, VecDeque<Meanwhile>)>,
+    /// Whether the trial had ended when somebody switched the guard off.
+    ended_first: Cell<bool>,
+    /// An `install` enables the units. Somebody who switches the guard off within that second has to do it again.
+    undone: Cell<bool>,
+    /// Whether the rules may be there: nobody removed them, or that was in the middle of loading them.
+    may_have_rules: Cell<bool>,
+    /// Whether it was on right before this call.
+    was_enabled: Cell<bool>,
     /// The power fails before this many steps more.
     cut_in: Cell<Option<u32>>,
     calls: RefCell<Vec<String>>,
@@ -107,6 +120,11 @@ impl Sim {
             full: Cell::new(false),
             no_room: Cell::new(false),
             meanwhile: RefCell::default(),
+            later: RefCell::default(),
+            ended_first: Cell::new(false),
+            undone: Cell::new(false),
+            may_have_rules: Cell::new(true),
+            was_enabled: Cell::new(false),
             cut_in: Cell::new(None),
             calls: RefCell::default(),
         };
@@ -129,6 +147,16 @@ impl Sim {
                 std::panic::resume_unwind(Box::new(PowerCut));
             }
             self.cut_in.set(Some(left - 1));
+        }
+    }
+
+    fn go_on_later(&self) {
+        let mut later = self.later.borrow_mut();
+        let next = if later.0 == 0 { later.1.pop_front() } else { None };
+        later.0 = later.0.saturating_sub(1);
+        drop(later);
+        if let Some(happens) = next {
+            happens(self);
         }
     }
 
@@ -170,14 +198,19 @@ impl Sim {
             drop(fs::remove_file(self.wants(GUARD_UNIT)));
             bail!("it stopped half-way");
         }
-        let full = (self.full.get() && there(&self.paths.candidate())) || self.no_room.get();
-        if full && binary == self.paths.proven() {
+        // Then there is no room for the units either.
+        let full = self.full.get() && there(&self.paths.candidate()) && binary != self.paths.candidate();
+        if full || (self.no_room.get() && binary == self.paths.proven()) {
             // `install` leaves that.
             fs::write(self.paths.installed().with_extension("tmp"), "a part").unwrap();
             bail!("no space left");
         }
         copy(binary, &self.paths.installed(), 0o755)?;
         self.step();
+        let ledger = state_path_for(&self.paths.config);
+        if there(&ledger) {
+            load_ledger_unlocked(&ledger)?;
+        }
         let starts = format!(
             "ExecStart={} --config {} apply",
             self.paths.installed().display(),
@@ -190,11 +223,18 @@ impl Sim {
             fs::write(&self.paths.config, config)?;
         }
         if guard.breaks_ledger {
-            fs::write(state_path_for(&self.paths.config), "a later format")?;
+            fs::write(ledger, "a later format")?;
         }
-        if enable {
+        if guard.disables_itself {
+            drop(fs::remove_file(self.wants(GUARD_UNIT)));
+        } else if enable {
+            if self.was_enabled.get() && !self.wants(GUARD_UNIT).is_symlink() {
+                self.undone.set(true);
+            }
             self.enable(GUARD_UNIT);
         }
+        // It takes a second, in which something can happen too.
+        self.go_on_later();
         Ok(())
     }
 
@@ -207,6 +247,7 @@ impl Sim {
             rules.traffic = Some("nobody isn't blocked".to_string());
         }
         *self.rules.borrow_mut() = Some(rules);
+        self.may_have_rules.set(true);
         Ok(())
     }
 
@@ -221,9 +262,28 @@ impl Sim {
 
     /// As the README says.
     fn switch_off(&self) {
+        self.remove_rules();
+        self.disable();
+        self.stop();
+    }
+
+    fn remove_rules(&self) {
         *self.rules.borrow_mut() = None;
+        self.may_have_rules.set(false);
+    }
+
+    /// The first half of `disable --now`.
+    fn disable(&self) {
+        self.ended_first.set(!there(&self.paths.update("trial.json")));
+        self.undone.set(false);
         for unit in [CHECK_TIMER, WATCH_UNIT, GUARD_UNIT] {
             drop(fs::remove_file(self.wants(unit)));
+        }
+    }
+
+    /// The second half.
+    fn stop(&self) {
+        for unit in [CHECK_TIMER, WATCH_UNIT, GUARD_UNIT] {
             self.active.borrow_mut().remove(unit);
         }
     }
@@ -350,6 +410,8 @@ impl Sim {
 impl Host for Sim {
     fn run(&self, program: &Path, args: &[&str], limit: Duration) -> Result<String> {
         self.step();
+        self.was_enabled.set(self.wants(GUARD_UNIT).is_symlink());
+        self.go_on_later();
         if program == Path::new("systemctl") {
             let call = args.join(" ");
             let now = self.meanwhile.borrow_mut().take_if(|(before, _)| *before == call);
@@ -370,6 +432,7 @@ impl Host for Sim {
                     let networks = ["", UNIFI_NETWORK_UNIT][usize::from(!self.installed().unordered)];
                     return Ok(format!("sysinit.target {networks} shutdown.target\n"));
                 }
+                ["enable", GUARD_UNIT] if self.installed().disables_itself => {}
                 ["enable", unit] => self.enable(unit),
                 ["disable", unit] => drop(fs::remove_file(self.wants(unit))),
                 ["start", UPDATE_UNIT] => self.judge_started.set(true),
@@ -389,6 +452,7 @@ impl Host for Sim {
                     }
                     if unit == GUARD_UNIT {
                         self.apply(&self.installed(), false)?;
+                        self.may_have_rules.set(self.was_enabled.get());
                     }
                     if unit == WATCH_UNIT {
                         self.start_watcher()?;
@@ -453,6 +517,10 @@ impl Host for Sim {
     }
 
     fn pause(&self, time: Duration) {
+        // Long enough for somebody to finish.
+        while self.later.borrow().0 == 0 && !self.later.borrow().1.is_empty() {
+            self.go_on_later();
+        }
         self.step();
         // Longer than asked, as on a busy gateway, so that a wait for a bad guard takes few steps.
         self.uptime.set(self.uptime.get() + time * 5);
@@ -522,6 +590,10 @@ fn a_bad_guard_is_replaced_at_once() {
             ..new()
         },
         Guard {
+            disables_itself: true,
+            ..new()
+        },
+        Guard {
             apply_fails: true,
             ..new()
         },
@@ -552,11 +624,8 @@ fn a_bad_guard_is_replaced_at_once() {
         let start = sim.uptime();
         sim.update(&guard).unwrap();
         sim.assert_runs("1.0.3");
-        // Wrong rules don't stay for the time that a unit gets.
-        assert_eq!(
-            sim.uptime() == start,
-            guard.traffic.is_some() || guard.install_fails || guard.apply_fails
-        );
+        // Wrong rules don't stay for the time that a unit gets. At most there is one short pause, which `pause` stretches.
+        assert_eq!(sim.uptime() - start <= REPAIR * 5, !guard.check_fails);
         let outcome = sim.paths.outcome().unwrap().unwrap();
         assert_eq!(
             (outcome.version.as_str(), outcome.state),
@@ -567,6 +636,48 @@ fn a_bad_guard_is_replaced_at_once() {
         load_ledger_unlocked(&state_path_for(&sim.paths.config)).unwrap();
         sim.reboot();
         sim.assert_runs("1.0.3");
+    }
+}
+
+/// The guard from before is installed before the judge goes back, and needs the same help then. Otherwise its unit stays
+/// disabled, as if somebody had switched it off.
+#[test]
+fn a_guard_that_disables_itself_and_breaks_more_is_replaced() {
+    let config = include_str!("../../egress.example.json");
+    let bad = Guard {
+        disables_itself: true,
+        ..new()
+    };
+    let breaks_ledger = Guard {
+        breaks_ledger: true,
+        ..bad.clone()
+    };
+    let writes_config = Guard {
+        writes_config: Some(config.replace("880", "881")),
+        ..bad.clone()
+    };
+    for old in ["1.0.3", "1.0.2"] {
+        for (guard, full, no_room) in [
+            (&breaks_ledger, false, false),
+            (&writes_config, false, false),
+            (&bad, true, false),
+            (&bad, true, true),
+        ] {
+            let sim = Sim::new(&Guard {
+                refuses: Some("881".to_string()),
+                ..version(old)
+            });
+            sim.full.set(full);
+            sim.no_room.set(no_room);
+            sim.update(guard).unwrap();
+            sim.assert_runs(old);
+            assert!(sim.wants(GUARD_UNIT).is_symlink());
+            assert_eq!(sim.state(), Some(State::Failed));
+            assert_eq!(fs::read_to_string(&sim.paths.config).unwrap(), config);
+            sim.reboot();
+            sim.assert_runs(old);
+            assert_eq!(sim.state(), Some(State::Failed));
+        }
     }
 }
 
@@ -766,62 +877,98 @@ fn what_somebody_changes_meanwhile_stays() {
     assert_eq!(sim.installed().version, "1.0.5");
 }
 
+/// Before each call of the judge in turn: all at once, in the README's order without its first step, and with only
+/// `disable --now`, which takes a moment.
 #[test]
 fn a_guard_that_somebody_switches_off_while_the_judge_runs_stays_off() {
-    let check = format!("start {CHECK_UNIT}");
-    let reset = format!("reset-failed {WATCH_UNIT}");
-    let stop = format!("stop {WATCH_UNIT}");
-    // While the judge looks what was wrong before, while it stops the old units, once the new guard is installed, after
-    // the restart, and on the way back.
-    for (call, boots) in [
-        (&check, false),
-        (&stop, false),
-        (&reset, false),
-        (&check, true),
-        (&stop, true),
-    ] {
-        let sim = Sim::new(&old());
-        let lift = || *sim.meanwhile.borrow_mut() = Some((call.clone(), Box::new(Sim::switch_off)));
-        if boots {
-            sim.update(&Guard {
-                unordered: call == &stop,
-                ..new()
-            })
-            .unwrap();
-            lift();
-            sim.reboot();
-        } else {
-            lift();
-            sim.update(&new()).unwrap();
+    let bad = [
+        Guard {
+            check_fails: true,
+            ..new()
+        },
+        Guard {
+            apply_fails: true,
+            ..new()
+        },
+        Guard {
+            unordered: true,
+            ..new()
+        },
+    ];
+    let mut cases = 0;
+    for guard in [new()].iter().chain(&bad) {
+        let at_once: &[fn(&Sim)] = &[Sim::switch_off];
+        let readme: &[fn(&Sim)] = &[
+            |sim| {
+                for unit in [CHECK_TIMER, WATCH_UNIT] {
+                    sim.active.borrow_mut().remove(unit);
+                }
+            },
+            Sim::remove_rules,
+            |sim| {
+                sim.disable();
+                sim.stop();
+            },
+        ];
+        let slowly: &[fn(&Sim)] = &[Sim::disable, |_| {}, |_| {}, Sim::stop];
+        for (way, boots) in [at_once, readme, slowly]
+            .into_iter()
+            .flat_map(|way| [(way, false), (way, true)])
+        {
+            cases += (0..)
+                .take_while(|&calls| switch_off_after(guard, calls, way, boots))
+                .count();
         }
-        assert!(sim.meanwhile.borrow().is_none());
-        assert!(!sim.wants(GUARD_UNIT).is_symlink(), "{call} {boots}");
-        assert!(sim.rules.borrow().is_none(), "{call} {boots}");
-        assert!(!there(&sim.paths.dir.join(DIR)));
-        // The one that is known to work, for when somebody switches it on again.
-        assert_eq!(sim.installed().version, "1.0.3", "{call} {boots}");
-        assert!(
-            sim.active.borrow().iter().all(|unit| unit == FILES_UNIT),
-            "{call} {boots}"
-        );
-        // What the judge sees because of that is no fault of the new guard.
-        let fault = boots && call == &stop;
-        let state = if fault { State::Failed } else { State::Interrupted };
-        assert_eq!(sim.state(), Some(state), "{call} {boots}");
     }
+    assert!(cases > 200, "{cases}");
+}
 
-    // Its rules may stay loaded. Then the judge looks for some minutes.
+/// `false` if the judge doesn't make so many calls.
+fn switch_off_after(guard: &Guard, calls: u32, way: &[fn(&Sim)], boots: bool) -> bool {
+    let what = format!(
+        "{} {calls} {} {boots}",
+        serde_json::to_string(guard).unwrap(),
+        way.len()
+    );
     let sim = Sim::new(&old());
-    sim.update(&new()).unwrap();
-    let disable = |sim: &Sim| {
-        let rules = sim.rules.borrow().clone();
-        sim.switch_off();
-        *sim.rules.borrow_mut() = rules;
-    };
-    *sim.meanwhile.borrow_mut() = Some((check, Box::new(disable)));
-    sim.reboot();
-    assert_eq!(sim.installed().version, "1.0.3");
-    assert_eq!(sim.state(), Some(State::Interrupted));
+    if boots {
+        sim.update(guard).unwrap();
+    } else {
+        prepare(&sim, &sim.paths, &sim.binary(guard)).unwrap();
+    }
+    let steps = way.iter().map(|step| Box::new(*step) as Meanwhile).collect();
+    *sim.later.borrow_mut() = (calls, steps);
+    if boots {
+        sim.reboot();
+    } else {
+        sim.run_judge();
+    }
+    let left = std::mem::take(&mut sim.later.borrow_mut().1);
+    if left.len() == way.len() {
+        return false;
+    }
+    for step in left {
+        step(&sim);
+    }
+    if sim.undone.get() {
+        return true;
+    }
+    assert!(!sim.wants(GUARD_UNIT).is_symlink(), "{what}");
+    let runs = |unit: &String| unit != FILES_UNIT;
+    assert!(!sim.active.borrow().iter().any(runs), "{what}");
+    let rules = sim.rules.borrow().is_some();
+    assert!(!rules || sim.may_have_rules.get(), "{what}");
+    if there(&sim.paths.dir.join(DIR)) {
+        // It has left the rest to the next boot.
+        sim.reboot();
+    }
+    if !sim.ended_first.get() {
+        assert_eq!(sim.installed().version, "1.0.3", "{what}");
+        assert_eq!(sim.state(), Some(State::Interrupted), "{what}");
+    }
+    // So no version is offered again and again without somebody who switches the guard on.
+    sim.update(&new()).unwrap_err();
+    true
 }
 
 /// With `trial` or `ok` the edge would take the guard from before for one that somebody chose, and never offer the new
@@ -851,7 +998,7 @@ fn a_trial_that_ends_as_the_guard_is_off_says_so() {
     sim.assert_runs("1.0.4");
     assert_eq!(sim.state(), Some(State::Ok));
 
-    // While the judge goes back because of a fault.
+    // While the judge goes back because of a fault. That may come from switching it off too.
     let sim = Sim::new(&old());
     sim.update(&Guard {
         unordered: true,
@@ -861,9 +1008,16 @@ fn a_trial_that_ends_as_the_guard_is_off_says_so() {
     *sim.meanwhile.borrow_mut() = Some((format!("stop {WATCH_UNIT}"), Box::new(Sim::switch_off)));
     sim.reboot();
     let (version, state, reason) = result(&sim);
-    assert_eq!((&*version, state), ("1.0.4", State::Failed));
+    assert_eq!((&*version, state), ("1.0.4", State::Interrupted));
+    assert!(reason.starts_with(SWITCHED_OFF), "{reason}");
     assert!(reason.contains("the networks don't wait for it"), "{reason}");
-    assert!(reason.ends_with(SWITCHED_OFF), "{reason}");
+
+    // Rules that somebody removed don't come back.
+    let sim = Sim::new(&old());
+    *sim.meanwhile.borrow_mut() = Some((format!("reset-failed {WATCH_UNIT}"), Box::new(Sim::switch_off)));
+    sim.update(&new()).unwrap();
+    assert!(sim.rules.borrow().is_none());
+    assert_eq!(result(&sim).1, State::Interrupted);
 
     // During a further update, by hand, of a guard on trial.
     let sim = Sim::new(&old());
@@ -1341,6 +1495,13 @@ fn an_update_is_cut_off_twice_at_most() {
         })
         .unwrap();
     let sim = Sim::new(&old());
+    // Switching the guard off is no time of these.
+    sim.update(&new()).unwrap();
+    sim.switch_off();
+    sim.reboot();
+    assert_eq!(sim.state(), Some(State::Interrupted));
+    sim.enable(GUARD_UNIT);
+    sim.start_units(false);
     for state in [State::Interrupted, State::Failed] {
         assert!(sim.cut(steps, || sim.update(&new()).unwrap()));
         sim.reboot();

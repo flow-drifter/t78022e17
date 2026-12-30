@@ -455,7 +455,7 @@ ten minutes; the update goes on if you end the command.
 - **If `egress.json` or `unifi-state.json` is gone** when the guard from before comes back, its copy is back too. An
   update never makes a new `egress.json`.
 - **If you switch the guard off** during an update ([how](#pickets-local-dns-recovery)), it stays off, and the guard
-  from before is installed.
+  from before is installed. Once it is on again, Picket offers the update again.
 - `install` by hand ends a trial that waits for the restart, and a later update goes back to that guard. While `picket-unifi-guard-update.service` runs,
   wait for it first.
 
