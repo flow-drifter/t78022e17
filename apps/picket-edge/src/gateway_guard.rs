@@ -27,6 +27,8 @@ use crate::fsutil::{self, WriteOpts};
 
 /// How the guard's last update went, in its own words (`State` in its `update.rs`).
 const RESULT: &str = "/data/picket-unifi-guard/guard-update.json";
+/// Its `uninstall` removes this, but that of 1.0.2 leaves the result.
+const UNIT: &str = "/etc/systemd/system/picket-unifi-guard.service";
 const REQUEST: &str = "guard.json";
 /// The key of the condition, which core shows as an alert.
 const CHECK_NAME: &str = "picket-unifi-guard-update";
@@ -118,7 +120,7 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
         tokio::time::sleep(EVERY).await;
         let guard = edge.guard.load_full();
         let guard = guard.as_ref().and_then(|g| g.version.as_deref());
-        let last = tokio::task::spawn_blocking(|| last_update(Path::new(RESULT))).await?;
+        let last = tokio::task::spawn_blocking(|| last_update(Path::new(RESULT), Path::new(UNIT))).await?;
         let desired = edge.ap_guard.desired();
         let older = older(
             guard,
@@ -182,8 +184,11 @@ fn report(edge: &Edge, failure: Option<String>) {
         .sync_kinds(Source::GatewayGuard, &[EXTERNAL_HEALTH_FAILED], &findings);
 }
 
-/// `None` if it can't be read. Without a file there was no update.
-fn last_update(path: &Path) -> Option<LastUpdate> {
+/// `None` if it can't be read. Without a file there was no update, and without the guard's `unit` it doesn't matter.
+fn last_update(path: &Path, unit: &Path) -> Option<LastUpdate> {
+    if matches!(std::fs::symlink_metadata(unit).missing_as_none(), Ok(None)) {
+        return Some(LastUpdate::default());
+    }
     let read = fsutil::read_bounded(path, 64 << 10)
         .missing_as_none()
         .map_err(anyhow::Error::from)
@@ -327,7 +332,7 @@ mod tests {
                 "aarch64",
                 true,
                 Some(&ours),
-                last_update(&path).as_ref(),
+                last_update(&path, &path).as_ref(),
             )
         };
         assert_eq!(
@@ -353,8 +358,16 @@ mod tests {
         ] {
             assert!(matches!(next(text), Some(Older::Waits(_))), "{text}");
         }
+        // Only with a guard that is still installed, also if it doesn't report.
+        std::fs::write(&path, r#"{"version": "1.0.4", "state": "failed"}"#).unwrap();
+        let alert = |unit: &Path| {
+            let last = last_update(&path, unit);
+            older(None, "1.0.4", "aarch64", true, Some(&ours), last.as_ref())
+        };
+        assert!(matches!(alert(dir.path()), Some(Older::Failed(_))));
+        assert_eq!(alert(&dir.path().join("uninstalled")), None);
         std::fs::remove_file(&path).unwrap();
-        assert!(last_update(&path).unwrap().version.is_empty());
+        assert!(last_update(&path, dir.path()).unwrap().version.is_empty());
         // It didn't get back, or to a guard that doesn't even report. A newer one is somebody's choice.
         let failed = LastUpdate {
             version: "1.0.4".into(),
