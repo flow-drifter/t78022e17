@@ -529,6 +529,8 @@ struct Working {
     no_layer: Option<String>,
     /// What its steps in the batch under way replaced: waited for at the batch's publication.
     held: Vec<Held>,
+    /// The step under way can give way to a batch of its own ([`Stepped::Short`]).
+    gives_way: bool,
 }
 
 /// Dynamic collector adding a live lingering part's allocations by pointer address to `seen`.
@@ -1115,6 +1117,12 @@ fn held_versions(old: &Arc<Bundle>, kept: Option<&Arc<Bundle>>) -> Vec<Held> {
         .filter(|v| !kept.is_some_and(|k| Arc::ptr_eq(v, k)))
         .map(|v| Held::of(Arc::downgrade(v)))
         .collect()
+}
+
+/// The version that `b` retains holds hot shard `s`. One it keeps lets go of a shard it cut down.
+fn retains(b: &Bundle, s: &Weak<HotShard>) -> bool {
+    let mut held = b.previous().into_iter().flat_map(|p| p.hot_shards());
+    held.any(|x| std::ptr::eq(Arc::as_ptr(x), s.as_ptr()))
 }
 
 /// `b`'s retained version (a union's), when its cold part reads page files `b`'s doesn't: the
@@ -3447,6 +3455,13 @@ impl BundleManager {
         let mut heads: HashMap<String, Arc<HeadInfo>>;
         let last_batch = loop {
             let object = match self.plan_object(edge, t, &cfg, cold_ok, &vheads).await {
+                // Never for the versions a stopped undo left bundles keeping: planned again without.
+                Ok((p, _))
+                    if matches!(p.outcome, plan::object::Outcome::Refused(_))
+                        && self.drop_kept(edge, &mut HashMap::new()).await =>
+                {
+                    continue;
+                }
                 Ok((p, h)) => {
                     heads = h;
                     p
@@ -4473,6 +4488,7 @@ impl BundleManager {
                     );
                     continue;
                 }
+                journal::Cut::Refuse { .. } if self.drop_kept(edge, &mut HashMap::new()).await => continue,
                 journal::Cut::Refuse { peak } => {
                     let last: Vec<_> = self.lock_journal().entries.last().cloned().into_iter().collect();
                     let why = format!(
@@ -4521,6 +4537,7 @@ impl BundleManager {
                 Err(e) if e.stage == "budget" && run.last().is_some_and(|l| l.steps.len() > 1) => {
                     split_last(&mut self.lock_journal(), &e.to_string());
                 }
+                Err(e) if e.stage == "budget" && self.drop_kept(edge, &mut HashMap::new()).await => {}
                 Err(e) => {
                     tracing::info!("undoing {}: {e}", undone(&run));
                     return Err(RevertError {
@@ -4677,7 +4694,13 @@ impl BundleManager {
     ) -> Result<Bundle, StepError> {
         use journal::{ColdWas, PreviousWas};
         if let Some(x) = v.whole.upgrade() {
-            return Ok(Bundle::clone(&x));
+            // A version kept then that was dropped since stays away.
+            let dropped = x.keeps() && now.is_some_and(|n| !n.keeps());
+            return Ok(if dropped {
+                x.without_previous()
+            } else {
+                Bundle::clone(&x)
+            });
         }
         let lerr = |e: picket_bundle::reader::LoadError| StepError::retry("load", e.to_string());
         let of = |what: &str| Reason::from("bundle ").bundle(bundle).text(format!(": {what}"));
@@ -5136,22 +5159,20 @@ impl BundleManager {
         // What each bundle's head step runs with, once phase 1 decided it: the layer it attached,
         // kept, or why it attached none.
         let mut given: HashMap<String, plan::Layer> = HashMap::new();
+        let mut plan = plan.clone();
         let mut batches = plan.batches.clone();
         let mut bi = 0usize;
-        self.unstaged(edge, t, plan);
+        self.unstaged(edge, t, &plan);
         let mut revert_unstaged = false;
         while let Some(batch) = batches.get(bi).cloned() {
-            // A step taken although undoing it doesn't fit (§3.5), reported once per attempt.
-            if !revert_unstaged && let Some(rh) = &batch.revert_headroom {
-                revert_unstaged = true;
-                tracing::warn!(
-                    "object {}: {} is taken although undoing it doesn't fit the free headroom: \
-                     should the attempt fail, its revert can't run that far",
-                    short(&t.object_id),
-                    rh.step
-                );
-                self.unstaged_event(edge, unstaged::revert_headroom(&t.object_id, rh, &batches));
+            if self
+                .recut_beside_kept(edge, &mut runs, &mut plan, &mut batches, bi)
+                .await
+            {
+                continue;
             }
+            // A step taken although undoing it doesn't fit (§3.5), reported once per attempt.
+            revert_unstaged = revert_unstaged || self.no_undo(edge, t, &plan, &batches, &batch);
             let mut ran: Vec<String> = Vec::new();
             let mut later: Vec<Pending> = Vec::new();
             let mut first = true;
@@ -5159,7 +5180,11 @@ impl BundleManager {
             let mut short: Option<(usize, StepError)> = None;
             for i in batch.steps.clone() {
                 let Some(st) = plan.steps.get(i) else { continue };
-                let planned = executed::step_name(plan, st);
+                if let Some(e) = self.short_beside_kept(edge, &plan, st, i == batch.steps.start) {
+                    short = Some((i, e));
+                    break;
+                }
+                let planned = executed::step_name(&plan, st);
                 let noted = self.departures.load(Relaxed);
                 let mark = self.step_mark();
                 let name = match st.phase {
@@ -5167,8 +5192,8 @@ impl BundleManager {
                     // batch's publication.
                     Phase::Begin => {
                         let unions = executed::unions(st);
-                        self.enter_union(edge, plan, &unions);
-                        let layered = self.attach_layers(edge, cfg, plan, st, &mut given).await?;
+                        self.enter_union(edge, &plan, &unions);
+                        let layered = self.attach_layers(edge, cfg, &plan, st, &mut given).await?;
                         executed::begin_name(&unions, &layered)
                     }
                     Phase::Transitional => {
@@ -5178,9 +5203,9 @@ impl BundleManager {
                     // Phase 3's build: the running verdict sets the plan detaches go first
                     // (§3.9), then the staged group builds beside the versions serving.
                     Phase::Staged => {
-                        let detached = self.detach_planned(edge, cfg, plan).await;
+                        let detached = self.detach_planned(edge, cfg, &plan).await;
                         let mut built = Vec::new();
-                        for b in executed::staged(plan) {
+                        for b in executed::staged(&plan) {
                             let Some(h) = cfg.bundles.get(&b) else { continue };
                             self.run_bundle(edge, cfg, &b, h, cold_ok).await?;
                             built.push(b);
@@ -5196,7 +5221,7 @@ impl BundleManager {
                         let short_ok = i > batch.steps.start;
                         let step = (st.phase, bundle, kind, first, short_ok);
                         match self
-                            .run_object_step(edge, cfg, cold_ok, plan, &given, &mut runs, step)
+                            .run_object_step(edge, cfg, cold_ok, &plan, &given, &mut runs, step)
                             .await?
                         {
                             Stepped::Ran(name, ev) => {
@@ -5273,11 +5298,13 @@ impl BundleManager {
                 if held > 0 {
                     // From the step after this batch, and from what is resident now: every part
                     // still held past its deadline, this batch's and earlier ones', counted.
-                    let start = u64::try_from(self.resident(edge)).unwrap_or(u64::MAX);
                     let lingering = u64::try_from(self.lingering_bytes(edge)).unwrap_or(u64::MAX);
                     // Its cut starts at a step that was short, which then goes first.
                     short = None;
-                    match plan::batch::replan(plan, end, start, lingering) {
+                    let rest = self
+                        .replan_or_unkeep(edge, &mut runs, &mut plan, end, lingering)
+                        .await;
+                    match rest {
                         Ok(rest) => {
                             #[cfg(feature = "testkit")]
                             self.note(|x| {
@@ -5288,7 +5315,7 @@ impl BundleManager {
                                     held.div_ceil(MIB)
                                 ));
                                 x.planned.truncate(bi + 1);
-                                x.planned.extend(executed::names(plan, &rest));
+                                x.planned.extend(executed::names(&plan, &rest));
                             });
                             batches.truncate(bi + 1);
                             batches.extend(rest);
@@ -5310,7 +5337,7 @@ impl BundleManager {
                 #[cfg(feature = "testkit")]
                 self.note(|x| {
                     let at = (bi + 1).min(x.planned.len());
-                    x.planned.splice(at..at, executed::names(plan, &singles));
+                    x.planned.splice(at..at, executed::names(&plan, &singles));
                 });
                 let at = (bi + 1).min(batches.len());
                 batches.splice(at..at, singles);
@@ -5360,19 +5387,21 @@ impl BundleManager {
             self.unstaged_event(edge, unstaged::after_degraded(&t.object_id, of.as_deref()));
         }
         if !plan.unkept.is_empty() {
-            self.unkept(edge, &t.object_id, &plan.unkept);
+            self.unkept(edge, &plan.unkept);
         }
     }
 
     /// Reports `bundles` changing over without the version they ran ([`unstaged::kept_headroom`]).
-    fn unkept(&self, edge: &Edge, target: &str, bundles: &[String]) {
+    fn unkept(&self, edge: &Edge, bundles: &[String]) {
         tracing::warn!(
-            "object {}: no room to keep the version that {} ran until the config swap: a name both \
-             versions block can be answered meanwhile",
-            short(target),
+            "no room to keep the version that {} ran until the config swap: a name both versions block \
+             can be answered meanwhile",
             bundles.join(", ")
         );
-        self.unstaged_event(edge, unstaged::kept_headroom(target, bundles));
+        let attempt = self.attempt.lock().unwrap_or_else(PoisonError::into_inner);
+        let target = attempt.as_ref().map(|a| a.target_object.clone());
+        drop(attempt);
+        self.unstaged_event(edge, unstaged::kept_headroom(target.as_deref(), bundles));
     }
 
     /// The degraded transition's transitional runtime (#153 §3.9): the running config's, each
@@ -5541,6 +5570,7 @@ impl BundleManager {
         // What the step changes of the working version, saved so a step that gives way runs
         // again as its own batch from where it started (a step publishes nothing until it fits).
         let saved = (short_ok && todo.len() == 1).then(|| Working::clone(w));
+        w.gives_way = saved.is_some();
         for step in &todo {
             match self
                 .run_step(edge, cfg, cold_ok, w, step, first && names.is_empty())
@@ -5893,6 +5923,7 @@ impl BundleManager {
             did_layer: None,
             no_layer: None,
             held: Vec::new(),
+            gives_way: false,
         };
         Ok(Prepared::Steps(Box::new(w), steps))
     }
@@ -6145,14 +6176,19 @@ impl BundleManager {
                     drop(held);
                     let cur_dir = b.hot_dir().entries().to_vec();
                     b = b.with_hot(&cur_dir, vec![s]).map_err(retry(&part))?;
+                    b = self
+                        .shrink_kept(edge, b, vec![*n], &l.allowance, w.gives_way, &mut waits)
+                        .await
+                        .map_err(|e| (e, Some(part.clone())))?;
                     self.fit_step(edge, cfg, bundle, &b, beside)
                         .await
                         .map_err(|e| (e, Some(part.clone())))?;
                     self.out(bundle, &b, publish);
                     activated(&part, None);
-                    if let Some(x) = old {
-                        Self::after_swap(&mut waits, waiting, x);
-                    }
+                    waits.extend(
+                        old.filter(|x| publish == Publish::Batch && !retains(&b, x))
+                            .map(Held::of),
+                    );
                 }
                 // A hot split or merge group: its new shards swap at once under the group's
                 // intermediate directory; the shards it replaces stay resident until the queries
@@ -6171,6 +6207,17 @@ impl BundleManager {
                         new.push(l.hot(r, None, &rich).await.map_err(|e| (e, Some(one)))?);
                     }
                     let next = b.with_hot(dir, new).map_err(retry(&part))?;
+                    let next = self
+                        .shrink_kept(
+                            edge,
+                            next,
+                            replaces.clone(),
+                            &l.allowance,
+                            w.gives_way,
+                            &mut waits,
+                        )
+                        .await
+                        .map_err(|e| (e, Some(part.clone())))?;
                     // Its layer in the peak, not the steady state (#153 §3.2).
                     if beside {
                         self.fit_staged(edge, cfg, bundle, &next).await
@@ -6191,8 +6238,8 @@ impl BundleManager {
                     for n in add {
                         activated(&format!("shards/{n}"), None);
                     }
-                    if waiting == Publish::Batch {
-                        waits.extend(old.into_iter().map(Held::of));
+                    if publish == Publish::Batch {
+                        waits.extend(old.into_iter().filter(|x| !retains(&b, x)).map(Held::of));
                     }
                 }
                 plan::StepKind::Ip(sid) => {
@@ -6291,6 +6338,213 @@ impl BundleManager {
         w.b = Some(b);
         w.cold_changed = cold_changed;
         Ok(later)
+    }
+
+    /// `b` with the version it keeps cut down to what the hot shards that replaced `replaced` don't block
+    /// ([`Bundle::shrink_kept`]). When the keys left take more than `allowance`, the step gives way to a
+    /// batch of its own, if it can (`gives_way`). Else `b` goes on without that version, which `waits` then
+    /// has as something the step replaced.
+    async fn shrink_kept(
+        &self,
+        edge: &Edge,
+        b: Bundle,
+        replaced: Vec<u32>,
+        allowance: &Allowance,
+        gives_way: bool,
+        waits: &mut Vec<Held>,
+    ) -> Result<Bundle, StepError> {
+        let Some(kept) = b.previous().filter(|_| b.keeps()).map(Arc::downgrade) else {
+            return Ok(b);
+        };
+        let (next, within) = (b.clone(), allowance.clone());
+        match load::blocking(move || next.shrink_kept(&replaced, &within)).await? {
+            Ok(b) => {
+                // A query can hold what it was cut down from, with what earlier steps left.
+                if b.previous().map(Arc::as_ptr) != Some(kept.as_ptr()) {
+                    waits.push(Held::of(kept));
+                }
+                Ok(b)
+            }
+            Err(picket_bundle::reader::LoadError::Allowance(e)) if gives_way => {
+                Err(StepError::retry("budget", e.to_string()))
+            }
+            Err(picket_bundle::reader::LoadError::Allowance(_)) => {
+                self.unkept(edge, &[b.name().to_owned()]);
+                waits.push(Held::of(kept));
+                Ok(b.without_previous())
+            }
+            Err(e) => Err(StepError::retry("load", e.to_string())),
+        }
+    }
+
+    /// [`Self::drop_kept`], the rest of `plan` then counting on what its steps free. False when nothing
+    /// changes by it.
+    async fn unkeep(
+        &self,
+        edge: &Edge,
+        runs: &mut HashMap<String, Run>,
+        plan: &mut plan::object::ObjectPlan,
+    ) -> bool {
+        let dropped = self.drop_kept(edge, runs).await;
+        let bare = std::mem::take(&mut plan.bare);
+        if bare.is_empty() {
+            return dropped;
+        }
+        plan.steps = bare;
+        true
+    }
+
+    /// Whether `batch` takes a step although undoing it doesn't fit, which this reports. An undo without room
+    /// lets go of the kept versions first.
+    fn no_undo(
+        &self,
+        edge: &Edge,
+        t: &ActivationTarget,
+        plan: &plan::object::ObjectPlan,
+        batches: &[plan::batch::Batch],
+        batch: &plan::batch::Batch,
+    ) -> bool {
+        let Some(rh) = &batch.revert_headroom else {
+            return false;
+        };
+        let kept = self.kept(edge, Bundle::previous_bytes);
+        if rh.revert.saturating_sub(kept) <= plan.budget {
+            return false;
+        }
+        tracing::warn!(
+            "object {}: {} is taken although undoing it doesn't fit the free headroom: should the \
+             attempt fail, its revert can't run that far",
+            short(&t.object_id),
+            rh.step
+        );
+        self.unstaged_event(edge, unstaged::revert_headroom(&t.object_id, rh, batches));
+        true
+    }
+
+    /// Whether batch `bi` was cut again. What the kept versions hold of the hot shards swapped so far isn't in
+    /// the plan. A batch without room beside it is cut again; the kept versions go when a step alone has
+    /// none.
+    async fn recut_beside_kept(
+        &self,
+        edge: &Edge,
+        runs: &mut HashMap<String, Run>,
+        plan: &mut plan::object::ObjectPlan,
+        batches: &mut Vec<plan::batch::Batch>,
+        bi: usize,
+    ) -> bool {
+        let Some(batch) = batches.get(bi) else {
+            return false;
+        };
+        let left = self.kept_left(edge);
+        let resident = u64::try_from(self.resident(edge)).unwrap_or(u64::MAX);
+        if left == 0 || batch.peak_from(plan, resident) <= plan.budget {
+            return false;
+        }
+        let from = batch.steps.start;
+        if let Ok(rest) = self.replan_or_unkeep(edge, runs, plan, from, left).await {
+            #[cfg(feature = "testkit")]
+            self.note(|x| {
+                x.divergences.push(format!(
+                    "re-planned from batch {}: {} KiB of the versions kept beside it",
+                    bi + 1,
+                    left.div_ceil(1 << 10)
+                ));
+                x.planned.truncate(bi);
+                x.planned.extend(executed::names(plan, &rest));
+            });
+            batches.truncate(bi);
+            batches.extend(rest);
+        }
+        true
+    }
+
+    /// The batches of `plan` from step `from` on, from what is resident now, `lingering` bytes of it held
+    /// ([`plan::batch::replan`]). Without the kept versions where a step has no room beside them.
+    async fn replan_or_unkeep(
+        &self,
+        edge: &Edge,
+        runs: &mut HashMap<String, Run>,
+        plan: &mut plan::object::ObjectPlan,
+        from: usize,
+        lingering: u64,
+    ) -> Result<Vec<plan::batch::Batch>, Box<plan::object::Refusal>> {
+        let resident = || u64::try_from(self.resident(edge)).unwrap_or(u64::MAX);
+        let rest = plan::batch::replan(plan, from, resident(), lingering);
+        if rest.is_err() && self.unkeep(edge, runs, plan).await {
+            return plan::batch::replan(plan, from, resident(), lingering);
+        }
+        rest
+    }
+
+    /// Why the staged step `st` has no room after its batch's earlier steps, when what these left of the
+    /// kept versions takes it. `first`: there are none.
+    fn short_beside_kept(
+        &self,
+        edge: &Edge,
+        plan: &plan::object::ObjectPlan,
+        st: &plan::object::ObjectStep,
+        first: bool,
+    ) -> Option<StepError> {
+        if first || st.phase != plan::object::Phase::Staged || self.kept_left(edge) == 0 {
+            return None;
+        }
+        let needs = st.builds.saturating_add(st.scratch).saturating_add(st.margin);
+        let resident = u64::try_from(self.resident(edge)).unwrap_or(u64::MAX);
+        let why = st.name().text(": no room beside the versions kept");
+        (resident.saturating_add(needs) > plan.budget).then(|| StepError::retry("budget", why))
+    }
+
+    /// The bytes that the kept versions hold of hot shards the ones after them replaced.
+    fn kept_left(&self, edge: &Edge) -> u64 {
+        self.kept(edge, Bundle::kept_hot_bytes)
+    }
+
+    /// The sum of `bytes` of each bundle that keeps a version, as the batch under way built it, else as
+    /// it serves.
+    fn kept(&self, edge: &Edge, bytes: impl Fn(&Bundle) -> usize) -> u64 {
+        let active = edge.active();
+        let bundles = active.bundles.bundles.iter();
+        let kept = bundles
+            .map(|(k, b)| self.pending_of(k).unwrap_or_else(|| Arc::clone(b)))
+            .filter(|b| b.keeps())
+            .map(|b| bytes(&b));
+        u64::try_from(kept.fold(0usize, usize::saturating_add)).unwrap_or(u64::MAX)
+    }
+
+    /// Drops the versions that bundles keep ([`Bundle::keeping`]), as the changeover or its undo has
+    /// no room for them, and waits for the queries on them. `runs`: the bundles whose steps go on from
+    /// there. False when there are none.
+    async fn drop_kept(&self, edge: &Edge, runs: &mut HashMap<String, Run>) -> bool {
+        let kept: Vec<(String, Weak<Bundle>)> = edge
+            .active()
+            .bundles
+            .bundles
+            .iter()
+            .filter(|(_, b)| b.keeps())
+            .filter_map(|(k, b)| Some((k.to_string(), Arc::downgrade(b.previous()?))))
+            .collect();
+        if kept.is_empty() {
+            return false;
+        }
+        for run in runs.values_mut() {
+            if let Run::Steps { w, .. } = run {
+                w.b =
+                    w.b.take()
+                        .map(|b| if b.keeps() { b.without_previous() } else { b });
+            }
+        }
+        let bundles: Vec<String> = kept.iter().map(|(k, _)| k.clone()).collect();
+        self.unkept(edge, &bundles);
+        self.diverge(format!("dropped the versions kept of {}", bundles.join(", ")));
+        self.count_publication(|| vec![format!("unkeep {}", bundles.join(","))]);
+        self.swap(edge, |ab| {
+            for b in ab.bundles.values_mut().filter(|b| b.keeps()) {
+                *b = Arc::new(b.without_previous());
+            }
+        });
+        let held = kept.into_iter().map(|(_, w)| Held::of(w)).collect();
+        self.wait_all_freed(edge, held, "the versions kept").await;
+        true
     }
 
     /// The cold part this head's cold phase started from (the union's older half): the one

@@ -415,6 +415,9 @@ pub struct ObjectPlan {
     pub overlay_budget: u64,
     /// Running verdict sets detached first so the staged step fits: (provider, head, bytes).
     pub detach: Vec<(String, String, u64)>,
+    /// [`ObjectPlan::steps`] as they are once the block and scope bundles no longer keep the version they
+    /// ran: what a step replaces is then freed with it. Empty when none keeps one.
+    pub bare: Vec<ObjectStep>,
     /// The block and scope bundles that don't keep the version they ran, as it doesn't fit beside
     /// the steps: a name that both versions block can pass between two publications.
     pub unkept: Vec<String>,
@@ -679,12 +682,19 @@ struct Item<'a> {
 impl Item<'_> {
     /// The bundle keeps the version it ran while its parts swap over several publications, so a name
     /// that version blocks stays blocked until phase 3, whichever part covers it by then. Not when
-    /// its answers change: a rewrite of either version could then stand against a block of the other.
+    /// its answers change: a rewrite of either version could then stand against a block of the other. Nor
+    /// when its cold part isn't loaded: the records say so of the current version alone.
     fn keeps(&self, mode: &Mode) -> bool {
         matches!(mode, Mode::FastPath | Mode::Layer(_) | Mode::Unprotected(..))
             && self.cur.is_some_and(|b| {
+                if b.cold_not_loaded() {
+                    return false;
+                }
                 let (heads, missing) = participating(b, Some((self.head, &self.head_id)));
-                missing.is_none() && heads.iter().all(|m| *m.answers_digest == *self.head.answers_digest)
+                missing.is_none()
+                    && heads
+                        .iter()
+                        .all(|m| *m.answers_digest == *self.head.answers_digest)
             })
     }
 }
@@ -1199,7 +1209,7 @@ impl<'a> SequenceAcc<'a> {
             Mode::FastPath | Mode::Layer(_) | Mode::Unprotected(..) => {
                 self.push_direct_item(ctx, it, mode, new_rich, at_once);
             }
-            Mode::Union => self.push_union_item(ctx, it, new_rich, at_once),
+            Mode::Union => self.push_union_item(ctx, it, mode, new_rich, at_once),
             Mode::Added => {
                 for st in ctx.bundle_steps(it) {
                     self.adds.push(object_step(
@@ -1239,7 +1249,7 @@ impl<'a> SequenceAcc<'a> {
             });
         }
         if ctx.keep && !at_once && it.keeps(mode) {
-            return self.push_union_item(ctx, it, new_rich, at_once);
+            return self.push_union_item(ctx, it, mode, new_rich, at_once);
         }
         for mut st in ctx.bundle_steps(it) {
             self.live.adjust_step(&it.id, it.cur, new_rich, &mut st);
@@ -1254,7 +1264,14 @@ impl<'a> SequenceAcc<'a> {
         }
     }
 
-    fn push_union_item(&mut self, ctx: &Ctx<'a>, it: &'a Item<'a>, new_rich: bool, at_once: bool) {
+    fn push_union_item(
+        &mut self,
+        ctx: &Ctx<'a>,
+        it: &'a Item<'a>,
+        mode: &Mode,
+        new_rich: bool,
+        at_once: bool,
+    ) {
         if !at_once {
             self.begin.attaches.push(Attachment::Union(Arc::clone(&it.id)));
         }
@@ -1263,8 +1280,14 @@ impl<'a> SequenceAcc<'a> {
         } else {
             Phase::Tier2
         };
+        // A kept version is cut down as a hot shard goes live ([`Bundle::shrink_kept`]). What is left of it
+        // shows only then: the executor drops it when a later step has no room beside it.
+        let shrinks = |st: &super::Step| {
+            !matches!(mode, Mode::Union | Mode::Layer(_))
+                && matches!(st.kind, StepKind::Hot(_) | StepKind::HotGroup { .. })
+        };
         for mut st in ctx.bundle_steps(it) {
-            if at_once {
+            if at_once || shrinks(&st) {
                 self.live.adjust_step(&it.id, it.cur, new_rich, &mut st);
             } else {
                 self.deferred_phase3.push(DeferredPhase3 {
@@ -1275,7 +1298,8 @@ impl<'a> SequenceAcc<'a> {
                     is_union: true,
                 });
             }
-            let o = object_step(phase, it, &st, ctx.s.heads, ctx.s.cold_ok, !at_once);
+            let retains = !at_once && !shrinks(&st);
+            let o = object_step(phase, it, &st, ctx.s.heads, ctx.s.cold_ok, retains);
             if phase == Phase::Tier1 {
                 self.tier1.push(o);
             } else {
@@ -1575,6 +1599,7 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
         overlays: 0,
         overlay_budget,
         detach: Vec::new(),
+        bare: Vec::new(),
         unkept: Vec::new(),
         staged_sets: !set_changes(s).is_empty(),
         all_at_once: false,
@@ -1842,32 +1867,49 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
     } else if s.leftover {
         plan.outcome = after_degraded();
     }
-    // The versions that block and scope bundles keep, only where the steps fit with them: every
-    // other protection comes first.
-    ctx.keep = true;
-    let mut kept = sequence(&ctx, &plan.modes, shape);
+    let cut = |steps: &[ObjectStep], detach: &[(String, String, u64)]| {
+        if s.step_by_step {
+            batch::single(start, steps, 0, budget, detach)
+        } else {
+            batch::batches(start, steps, budget, reserve, detach)
+        }
+    };
+    plan.batches = cut(&steps, &plan.detach);
+    plan.steps = steps;
+    if plan.batches.len() > 1 {
+        ctx.keep = true;
+        if keep_versions(&ctx, &mut plan, shape) {
+            plan.batches = cut(&plan.steps, &plan.detach);
+        }
+    }
+    plan
+}
+
+/// Has the block and scope bundles of `ctx` keep the version they run, if the steps of `plan` fit with that:
+/// every other protection comes first. True when `plan` has the steps with it, which `ctx` gives.
+fn keep_versions(ctx: &Ctx<'_>, plan: &mut ObjectPlan, shape: Shape) -> bool {
+    let mut kept = sequence(ctx, &plan.modes, shape);
     let detached = plan.detach.iter().fold(0u64, |n, d| n.saturating_add(d.2));
     let last = kept.len().saturating_sub(1);
     if let Some(st) = kept.get_mut(last) {
         st.frees = st.frees.saturating_sub(detached);
     }
-    if first_over_detached(start, &kept, budget, last, detached).is_none() {
-        steps = kept;
-    } else {
+    if first_over_detached(plan.start, &kept, plan.budget, last, detached).is_some() {
+        let keeps = |it: &&Item<'_>| plan.modes.get(&*it.id).is_some_and(|m| it.keeps(m));
         plan.unkept = ctx
             .items
             .iter()
-            .filter(|it| plan.modes.get(&*it.id).is_some_and(|m| it.keeps(m)))
+            .filter(keeps)
             .map(|it| it.id.to_string())
             .collect();
+        return false;
     }
-    plan.batches = if s.step_by_step {
-        batch::single(start, &steps, 0, budget, &plan.detach)
-    } else {
-        batch::batches(start, &steps, budget, reserve, &plan.detach)
-    };
-    plan.steps = steps;
-    plan
+    let begins = |steps: &[ObjectStep]| steps.first().is_some_and(|st| st.phase == Phase::Begin);
+    if begins(&kept) && !begins(&plan.steps) {
+        plan.steps.insert(0, ObjectStep::new(Phase::Begin, None, None));
+    }
+    plan.bare = std::mem::replace(&mut plan.steps, kept);
+    true
 }
 
 /// The refusal of step `name`, which would peak at `peak` with `before` resident.

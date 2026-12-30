@@ -124,8 +124,11 @@ pub fn start_from_disk(target: &str, fallen: &BTreeMap<String, Fallback>) -> Map
 
 /// The `kept_headroom` event: `bundles` change over without the version they ran beside them, as it
 /// doesn't fit. A name that both versions block can be answered between two publications.
-pub fn kept_headroom(target: &str, bundles: &[String]) -> Map<String, Value> {
-    let mut f = fields(&[("target", target.into()), ("reason", "kept_headroom".into())]);
+pub fn kept_headroom(target: Option<&str>, bundles: &[String]) -> Map<String, Value> {
+    let mut f = fields(&[
+        ("target", target.map_or(Value::Null, Value::from)),
+        ("reason", "kept_headroom".into()),
+    ]);
     f.insert("bundles".into(), bundles.into());
     f
 }

@@ -6143,21 +6143,22 @@ async fn queries_held_across_back_to_back_swaps() {
     });
     let mut reg = picket_lookup::Registry::empty();
     reg.insert(module);
-    // v1: several hot shards; v2 adds keys to at least two of them (two hot swaps).
-    let v1: Vec<String> = (0..8).map(|i| format!("||k{i}.example^")).collect();
+    // v1: several hot shards; v2 adds keys to at least two of them, rebuilt (two hot swaps).
+    let v1: Vec<String> = (0..20).map(|i| format!("||k{i}.example^")).collect();
     let v1: Vec<&str> = v1.iter().map(String::as_str).collect();
-    let b1 = build_sharded("b", &v1, None, 2);
+    let b1 = build_sharded("b", &v1, None, 16);
     assert!(b1.head.shards.len() >= 2, "several hot shards");
     let id1 = publish(&core, &b1.head, &b1.blobs);
     let mut v2: Vec<String> = v1.iter().map(ToString::to_string).collect();
-    v2.extend((0..20).map(|i| format!("||n{i}.example^")));
+    v2.extend((0..8).map(|i| format!("||n{i}.example^")));
     let v2: Vec<&str> = v2.iter().map(String::as_str).collect();
-    let (h2, s2, _, _) = incremental(&b1.head, &b1.blobs, &b1.hot_keys, &b1.cold_keys, &v2, None, 1);
-    let changed: Vec<u32> = h2
-        .shards
-        .iter()
-        .filter(|s| !s.deltas.is_empty())
-        .map(|s| s.shard)
+    let b2 = build_sharded("b", &v2, None, 16);
+    assert_eq!(b2.head.shard_dir, b1.head.shard_dir, "each shard swaps alone");
+    let (h2, s2) = (b2.head, b2.blobs);
+    let bases = b1.head.shards.iter().zip(&h2.shards);
+    let changed: Vec<u32> = bases
+        .filter(|(o, n)| o.base != n.base)
+        .map(|(_, n)| n.shard)
         .collect();
     assert!(changed.len() >= 2, "two hot swaps: {changed:?}");
     let id2 = publish(&core, &h2, &s2);
@@ -8737,6 +8738,175 @@ async fn block_transitions_match_the_reference_at_every_publication() {
     );
 }
 
+/// A name that both versions block stays blocked at every publication, also when the rule that blocks it moves
+/// to another shard: a block of a name gives way to one of a name below it, or the other way round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_holds_while_its_rule_moves_to_another_shard() {
+    use picket_rules::matcher::{BundleMatcher, BundlePurpose, Outcome};
+    use publications::query::Query;
+    use publications::{Observer, transition::Queries, until_config};
+
+    let wide = ["||m.example^", "||t.example^"];
+    let narrow = ["||shop.m.example^", "||a.t.example^"];
+    // One name's rule narrows while the other's widens: no order of the shards is right for both.
+    let (one, other) = ([wide[0], narrow[1]], [narrow[0], wide[1]]);
+    let queries = Arc::new(Queries::new(
+        ["shop.m.example", "www.shop.m.example", "a.t.example"].map(Query::name),
+    ));
+    let reference = |l: &[&str]| queries.reference(&BundleMatcher::new(BundlePurpose::Block, parse_rules(l)));
+    for (way, old, new) in [
+        ("narrower", wide, narrow),
+        ("wider", narrow, wide),
+        ("both at once", one, other),
+    ] {
+        let (old_ref, new_ref) = (reference(&old), reference(&new));
+        assert!(old_ref.iter().chain(&new_ref).all(|o| *o == Outcome::Block));
+        // One key in each shard.
+        let base = build_sharded("moves", &old, None, 1);
+        let next = build_sharded("moves", &new, None, 1);
+        let up = FakeUpstream::plain(ok_upstream()).await;
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let first = core.set_config(&layer_config(
+            &up,
+            "moves",
+            &publish(&core, &base.head, &base.blobs),
+        ));
+        let (send, mut recv) = tokio::sync::mpsc::unbounded_channel();
+        let mut t = tuning(&d, true);
+        t.bundles.observe = Some(Arc::new(Observer {
+            bundle: "moves".into(),
+            queries: Arc::clone(&queries),
+            send,
+        }));
+        let r = start(&d, t).await;
+        let empty = vec![Outcome::None; old_ref.len()];
+        until_config(
+            &mut recv,
+            &queries,
+            &first,
+            &[&empty, &old_ref],
+            &old_ref,
+            "initial",
+        )
+        .await;
+        let second = core.set_config(&layer_config(
+            &up,
+            "moves",
+            &publish(&core, &next.head, &next.blobs),
+        ));
+        core.changed(&second);
+        until_config(&mut recv, &queries, &second, &[&old_ref, &new_ref], &new_ref, way).await;
+        r.shutdown().await;
+    }
+}
+
+/// Notes at each publication whether some bundle blocks `name`, and whether one keeps the version it ran.
+#[derive(Debug)]
+struct Blocked {
+    name: Vec<&'static [u8]>,
+    seen: std::sync::Mutex<Vec<(bool, bool)>>,
+}
+
+impl Blocked {
+    fn new(name: &'static str) -> Arc<Self> {
+        Arc::new(Blocked {
+            name: name.split('.').map(str::as_bytes).collect(),
+            seen: std::sync::Mutex::default(),
+        })
+    }
+
+    fn take(&self) -> Vec<(bool, bool)> {
+        std::mem::take(&mut *self.seen.lock().unwrap())
+    }
+}
+
+impl picket_edge::bundles::PublicationObserver for Blocked {
+    fn published(&self, _: &picket_edge::edge::Edge, state: &picket_edge::edge::ActiveState) {
+        let ctx = picket_rules::QueryCtx {
+            qtype: 1,
+            client_ip: None,
+            client_names: &[],
+            client_tags: &[],
+        };
+        let bundles = || state.bundles.bundles.values();
+        let blocks = bundles()
+            .any(|b| b.lookup_labels(&self.name, &ctx).outcome == picket_rules::matcher::Outcome::Block);
+        self.seen
+            .lock()
+            .unwrap()
+            .push((blocks, bundles().any(|b| b.keeps())));
+    }
+}
+
+/// The rule that blocks a name moves from one bundle to the other, each a publication of its own: the first
+/// keeps it until the config swap. Then the same with a second bundle that fails to load: the undo keeps it
+/// too. In one publication, no version is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_holds_while_its_rule_moves_to_another_bundle() {
+    let up = FakeUpstream::plain(ok_upstream()).await;
+    let has = |b: &str, moved: bool| {
+        let mut lines = vec!["||anchor.example^"];
+        lines.extend(moved.then_some("||moved.example^"));
+        build_bundle(b, &lines, None)
+    };
+    let two = |a: &str, b: &str| {
+        let mut c = config(&up, json!({"a": a, "b": b}));
+        c["profiles"]["default"]["block"] = json!(["a", "b"]);
+        c
+    };
+    for (what, steps, fails) in [
+        ("step by step", true, false),
+        ("undone", true, true),
+        ("at once", false, false),
+    ] {
+        let core = MockCore::start().await;
+        let d = dirs();
+        write_edge_json(&d.config, Some(&core), json!({}));
+        let put = |b: &picket_bundle::compile::BuiltBundle| publish(&core, &b.head, &b.blobs);
+        let seen = Blocked::new("moved.example");
+        let mut t = tuning(&d, true);
+        t.bundles.step_by_step = steps;
+        // A failed attempt isn't tried again while the test looks.
+        t.convergence.retry_min = Duration::from_secs(600);
+        t.convergence.retry_max = Duration::from_secs(600);
+        t.bundles.observe = Some(Arc::clone(&seen) as Arc<dyn picket_edge::bundles::PublicationObserver>);
+        let first = core.set_config(&two(&put(&has("a", true)), &put(&has("b", false))));
+        let r = start(&d, t).await;
+        wait_live(&r, &first).await;
+        assert!(wait_until(T, || r.edge.convergence.load().in_progress.is_none()).await);
+        seen.take();
+
+        let (a, b) = (has("a", false), has("b", true));
+        let next = two(&put(&a), &put(&b));
+        if fails {
+            let shard = format!("blobs/{}", b.head.shards[0].base);
+            core.with(|s| s.unavailable.insert(shard));
+        }
+        let second = core.set_config(&next);
+        core.changed(&second);
+        if fails {
+            assert!(
+                wait_until(T, || !events(&core, "activation_reverted").is_empty()).await,
+                "{what}: {:#?}",
+                r.edge.bundles.executed()
+            );
+        } else {
+            wait_live(&r, &second).await;
+        }
+        let seen = seen.take();
+        assert!(seen.iter().all(|(blocks, _)| *blocks), "{what}: {seen:?}");
+        assert_eq!(seen.iter().any(|(_, keeps)| *keeps), steps, "{what}: {seen:?}");
+        assert!(
+            !seen.last().unwrap().1,
+            "{what}: the config swap drops it: {seen:?}"
+        );
+        assert_eq!(seen.len() > 2, steps, "{what}: {seen:?}");
+        r.shutdown().await;
+    }
+}
+
 #[derive(Default, Debug)]
 struct TransitionCoverage {
     hot_removed: bool,
@@ -9446,7 +9616,8 @@ async fn a_bundle_holding_answers_attaches_no_layer() {
 /// #153 step 5 review, 4: a bundle a lookup provider's scope excludes takes no layer. Its old
 /// `||n^$important` with `@@||n^` and its new `||n^` both keep `n` in the bundle, so out of the
 /// provider's scope. A layer holding the old exception would take `n` out of the exclusion once
-/// the new part swaps in, until the config swap: the run without the exclusion shows it does.
+/// the new part swaps in, until the config swap, but for the version the bundle keeps: the run without
+/// the exclusion has both.
 /// The object's plan alone keeps it off (step 6): the exclusion beside the block role stages
 /// the bundle (`TwoRoles`), and a staged bundle takes no layer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -9461,8 +9632,8 @@ async fn an_excluded_bundle_attaches_no_layer_and_keeps_its_names_excluded() {
     let control = layer_transition(&c, "not excluded").await;
     assert!(control.layer > 0, "not excluded: a layer attached: {control:?}");
     assert!(
-        control.left_scope.iter().any(|q| q.starts_with("n.demo ")),
-        "not excluded: the layer lifts the exclusion meanwhile: {control:?}"
+        control.left_scope.is_empty(),
+        "not excluded: the version kept holds the block: {control:?}"
     );
     let excluded = LayerCase { exclude: true, ..c };
     for (case, way) in [(&excluded, "forward"), (&excluded.reversed(), "reverse")] {
@@ -11526,7 +11697,7 @@ async fn a_cold_leftover_held_past_its_deadline_counts_until_freed() {
     let serving = l.r.edge.active();
     let now = || serving.bundles.bundles.values().map(|b| &**b);
     let live = Bundle::memory_of(now());
-    let with_held = Bundle::memory_of(now().chain([&*held.bundles.bundles["b"]]));
+    let with_held = Bundle::memory_of(now().chain(held.bundles.bundles.values().map(|b| &**b)));
     assert!(with_held > live, "the query holds parts nothing else does");
     assert_eq!(
         l.r.edge.bundles.accounted(&l.r.edge),
@@ -11590,8 +11761,8 @@ async fn a_cold_leftover_a_revert_waited_for_is_not_waited_for_again() {
     l.r.shutdown().await;
 }
 
-/// A query holding the version a cold step replaces outlasts the settle's wait for the cold part it
-/// reads: it is taken to be stuck, and the config swap doesn't wait for it a second time.
+/// A query holding the version a cold step replaces outlasts the wait for the cold part it reads, which
+/// the bundle keeps until the config swap: it is taken to be stuck after one deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cold_part_the_settle_waited_for_is_not_waited_for_again() {
     let up = FakeUpstream::plain(ok_upstream()).await;
@@ -11622,14 +11793,10 @@ async fn a_cold_part_the_settle_waited_for_is_not_waited_for_again() {
     let offered = std::time::Instant::now();
     core.changed(&c2);
     wait_live(&r, &c2).await;
-    assert!(offered.elapsed() >= STUCK_WAIT, "the settle waited its deadline");
     assert!(
-        wait_until(STUCK_WAIT / 2, || old.iter().all(|f| r
-            .edge
-            .bundles
-            .pages
-            .get(f)
-            .is_none()))
+        wait_until((STUCK_WAIT * 2).saturating_sub(offered.elapsed()), || old
+            .iter()
+            .all(|f| r.edge.bundles.pages.get(f).is_none()))
         .await,
         "the garbage goes without another deadline"
     );
@@ -11785,7 +11952,7 @@ async fn assert_counted_until_freed(r: &Running, held: Arc<picket_edge::edge::Ac
     let serving = r.edge.active();
     let now = || serving.bundles.bundles.values().map(|b| &**b);
     let live = Bundle::memory_of(now());
-    let with_held = Bundle::memory_of(now().chain([&*held.bundles.bundles["b"]]));
+    let with_held = Bundle::memory_of(now().chain(held.bundles.bundles.values().map(|b| &**b)));
     assert!(with_held > live, "the query holds parts nothing else does");
     assert_eq!(
         r.edge.bundles.accounted(&r.edge),
@@ -11994,8 +12161,8 @@ impl StrippedCold {
         c
     }
 
-    /// Runs the first swap: `b` moves to its second head under a layer (its exceptions change), or
-    /// with `union` in union mode, its cold part unchanged. With the last version of `b` before
+    /// Runs the first swap: `b` moves to its second head under a layer (its exceptions change),
+    /// keeping its first, or with `union` in union mode, its cold part unchanged. With the last version of `b` before
     /// the swap, held.
     async fn start(wait_freed: Duration, union: bool) -> (Self, Arc<picket_edge::edge::ActiveState>) {
         let up = FakeUpstream::plain(ok_upstream()).await;
@@ -12015,7 +12182,7 @@ impl StrippedCold {
                     "||hot.example^",
                     "||parent.example^",
                     "@@||shop.parent.example^",
-                    "||cold1.example^",
+                    "||cold2.example^",
                 ]),
                 b(&["||hot.example^", "||parent.example^", "||cold2.example^"]),
             )
@@ -12052,21 +12219,12 @@ impl StrippedCold {
             assert!(!Arc::ptr_eq(was, now), "the swap published a copy");
             assert_eq!(
                 (was.layer().is_empty(), was.previous().is_some()),
-                (union, union),
+                (union, true),
                 "what the swap took off"
             );
             assert!(now.layer().is_empty() && now.previous().is_none());
             assert_eq!((cold_pages(was), cold_pages(now)), (pages.clone(), pages.clone()));
         }
-        let old: std::collections::BTreeSet<String> = page_files(&b1.head, &b1.blobs)
-            .into_iter()
-            .filter(|f| !pages.contains(f))
-            .collect();
-        assert_eq!(old.is_empty(), union);
-        assert!(
-            wait_until(T, || !any_registered(&r, &old)).await,
-            "the first swap's garbage went"
-        );
         assert!(cold2_readable(&held), "read after the first swap");
         let x = StrippedCold {
             up,
@@ -12158,23 +12316,20 @@ async fn a_unions_last_cold_version_stays_readable_when_the_next_swap_drops_it()
 }
 
 /// The control for [`a_cold_version_a_swap_took_the_layer_off_stays_readable_when_the_next_stages_it`]:
-/// swapped part by part, the copy's cold part is the one the version before reads, so the settle's
-/// wait for that part covers the query too.
+/// swapped part by part, the bundle keeps the copy, whose cold part the version before reads, until the
+/// config swap, and the garbage then waits for the query.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_cold_part_a_stripped_copy_shares_is_waited_for_by_its_settle() {
+async fn a_cold_part_a_stripped_copy_shares_stays_readable_when_the_next_swaps_its_parts() {
     let (x, held) = StrippedCold::start(Duration::from_secs(600), false).await;
     let id = x.publish_next();
     let c = x.offer(Some(&id), false);
-    let edge = &x.r.edge;
-    let settled = || cold_pages(&edge.active().bundles.bundles["b"]).is_disjoint(&x.pages);
-    assert!(wait_until(T, settled).await, "{:#?}", edge.bundles.executed());
-    assert!(
-        !wait_until(Duration::from_millis(500), || !cold2_readable(&held)).await,
-        "the held version's cold reads go on"
-    );
-    assert_ne!(edge.active().object_id.as_deref(), Some(c.as_str()), "it waits");
-    assert_readable_until_freed(&x.r, held, &x.pages).await;
     wait_live(&x.r, &c).await;
+    let ran = x.r.edge.bundles.executed();
+    assert!(
+        ran.ran.iter().flatten().any(|s| s == "tier2 b cold settle"),
+        "{ran:#?}"
+    );
+    assert_readable_until_freed(&x.r, held, &x.pages).await;
     x.r.shutdown().await;
 }
 
@@ -12978,7 +13133,8 @@ async fn reverted_attempt_emits_boundary_fields_and_clears_attempt_id() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn after_degraded_rollback_to_leftover_keeps_attempt_open_until_o_restored() {
     let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
-    let o = excepted("b", 1, 4_000, 6, 700);
+    // One set of exceptions: were it to change, `b` would keep O's shards whole, and no undo needs a file.
+    let o = excepted("b", 1, 4_000, 3, 700);
     let t1 = excepted("b", 2, 4_000, 3, 700);
     let t2 = excepted("b", 3, 4_000, 3, 700);
     let case = PlanCase::start(&[("b", &o)], &cfg, |tu| {
@@ -14850,7 +15006,7 @@ async fn a_layered_head_step_executes_what_the_preflight_approved() {
     );
     assert_eq!(
         x.ran.first().map(Vec::as_slice),
-        Some(["begin layers=b".to_owned()].as_slice()),
+        Some(["begin unions=b layers=b".to_owned()].as_slice()),
         "phase 1 attaches the layer, in a publication of its own: {x:#?}"
     );
     assert!(
@@ -14951,18 +15107,7 @@ async fn a_staged_bundle_executes_what_the_preflight_approved() {
 async fn a_degraded_split_executes_what_the_preflight_approved() {
     const MIB: u64 = 1 << 20;
     // Big enough that the budget's MiB matter: the staged group holds two versions at once.
-    let so = built(
-        "s",
-        picket_rules::matcher::BundlePurpose::Block,
-        &spread("s", 5, 200_000),
-        20_000,
-    );
-    let st = built(
-        "s",
-        picket_rules::matcher::BundlePurpose::Block,
-        &spread("s", 6, 200_000),
-        20_000,
-    );
+    let (so, st) = headroom_pair();
     let roomy = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &["s"], 256);
     let case = PlanCase::start(&[("s", &so)], &roomy, |_| {}).await;
     let resident = case.r.edge.bundles.accounted(&case.r.edge).0 as u64;
@@ -15198,12 +15343,18 @@ async fn a_degraded_transition_allows_by_both_allow_lists_until_the_swap() {
         );
         assert_ran_as_approved(&x, way);
         let attempts = 1 + events(&case.core, "activation_reverted").len();
+        // (The old version of `s` doesn't fit beside the new one either, which has its own event.)
+        let headroom = || {
+            let mut ev = events(&case.core, "activation_unstaged");
+            ev.retain(|e| e["reason"] != "kept_headroom");
+            ev
+        };
         assert!(
-            wait_until(T, || events(&case.core, "activation_unstaged").len() >= attempts).await,
+            wait_until(T, || headroom().len() >= attempts).await,
             "{way}: {:#?}",
-            events(&case.core, "activation_unstaged")
+            headroom()
         );
-        let ev = events(&case.core, "activation_unstaged");
+        let ev = headroom();
         assert_eq!(ev.len(), attempts, "{way}: one per attempt: {ev:#?}");
         for e in &ev {
             assert_eq!(e["reason"], "headroom", "{way}: {e}");
@@ -15774,7 +15925,11 @@ async fn a_failed_attempt_reverts_what_it_published() {
         x.approved[..k],
         "the batches approved, up to the failure: {x:#?}"
     );
-    assert_eq!(x.ran[0], ["begin layers=b"], "phase 1 attached the layer: {x:#?}");
+    assert_eq!(
+        x.ran[0],
+        ["begin unions=b layers=b"],
+        "phase 1 attached the layer: {x:#?}"
+    );
     // The journal undone: each publication of the attempt, the last first, the state before it
     // republished, phase 1's layer taken back last.
     let undone: Vec<Vec<String>> = x.ran[..k]
@@ -15789,7 +15944,7 @@ async fn a_failed_attempt_reverts_what_it_published() {
     );
     assert_eq!(
         x.ran.last().map(Vec::as_slice),
-        Some(["revert begin layers=b".to_owned()].as_slice()),
+        Some(["revert begin unions=b layers=b".to_owned()].as_slice()),
         "{x:#?}"
     );
     assert!(x.divergences.is_empty(), "{x:#?}");
@@ -15921,7 +16076,7 @@ async fn a_failure_after_phase_1_takes_its_layer_back_to_o_exactly() {
     let x = case.r.edge.bundles.executed();
     assert_eq!(
         x.approved.first().map(Vec::as_slice),
-        Some(["begin layers=b".to_owned()].as_slice()),
+        Some(["begin unions=b layers=b".to_owned()].as_slice()),
         "{x:#?}"
     );
     assert!(x.ran.is_empty(), "phase 1 published nothing: {x:#?}");
@@ -15949,8 +16104,8 @@ async fn a_failure_after_phase_1_takes_its_layer_back_to_o_exactly() {
     assert_eq!(
         x.ran,
         vec![
-            vec!["begin layers=b".to_owned()],
-            vec!["revert begin layers=b".to_owned()]
+            vec!["begin unions=b layers=b".to_owned()],
+            vec!["revert begin unions=b layers=b".to_owned()]
         ],
         "phase 1, then its undo: {x:#?}"
     );
@@ -15995,11 +16150,10 @@ async fn a_layer_file_core_no_longer_has_leaves_the_bundle_unlayered_and_says_wh
     let x = case.r.edge.bundles.executed();
     assert_eq!(x.object, c, "the record is the live object's: {x:#?}");
     assert_eq!(x.planned, x.approved, "nothing re-planned: {x:#?}");
-    // Phase 1, its own batch, attached nothing, so published nothing: the record holds the
-    // publications that went out, the rest (#261 item 20).
-    assert_eq!(x.approved[0], ["begin layers=b"], "{x:#?}");
-    assert_eq!(x.ran.len() + 1, x.approved.len(), "{x:#?}");
-    for (ran, approved) in x.ran.iter().zip(&x.approved[1..]) {
+    assert_eq!(x.approved[0], ["begin unions=b layers=b"], "{x:#?}");
+    assert_eq!(x.ran[0], ["begin unions=b"], "only the version kept: {x:#?}");
+    assert_eq!(x.ran.len(), x.approved.len(), "{x:#?}");
+    for (ran, approved) in x.ran[1..].iter().zip(&x.approved[1..]) {
         let unlayered: Vec<String> = approved
             .iter()
             .map(|s| match s.as_str() {
@@ -16009,12 +16163,6 @@ async fn a_layer_file_core_no_longer_has_leaves_the_bundle_unlayered_and_says_wh
             .collect();
         assert_eq!(*ran, unlayered, "the approved steps, unlayered: {x:#?}");
     }
-    assert!(
-        x.divergences
-            .iter()
-            .any(|d| d.starts_with("batch 1 published nothing: begin")),
-        "{x:#?}"
-    );
     let why = |start: &str| {
         x.divergences
             .iter()
@@ -16028,7 +16176,7 @@ async fn a_layer_file_core_no_longer_has_leaves_the_bundle_unlayered_and_says_wh
         why("bundle b head: ran without its layer: "),
         "the head step says why: {x:#?}"
     );
-    assert_eq!(x.divergences.len(), 3, "nothing else departs: {x:#?}");
+    assert_eq!(x.divergences.len(), 2, "nothing else departs: {x:#?}");
     let t_short = picket_api::ids::short_id(&t_id);
     assert!(
         wait_until(T, || {
@@ -16158,7 +16306,8 @@ async fn unrecoverable_revert(then: Then) {
         c["limits"] = json!({"client_qps": 1_000_000, "client_inflight": 10_000});
         c
     };
-    let o = excepted("b", 1, 4_000, 6, 700);
+    // One set of exceptions: were it to change, `b` would keep O's shards whole, and no undo needs a file.
+    let o = excepted("b", 1, 4_000, 3, 700);
     let t = excepted("b", 2, 4_000, 3, 700);
     let (watch, observer) = LeftoverAnswers::observer();
     let case = PlanCase::start(&[("b", &o)], &cfg, |t| {
@@ -16168,7 +16317,7 @@ async fn unrecoverable_revert(then: Then) {
         t.convergence.retry_max = Duration::from_millis(100);
     })
     .await;
-    watch.complete("O", &case.r.edge, 6).await;
+    watch.complete("O", &case.r.edge, 3).await;
     let o_id = case.r.edge.bundles.record().heads["b"].active.clone();
     let t_plan = {
         let active_o = case.r.edge.active().bundles.get("b").unwrap().clone();
@@ -16528,8 +16677,8 @@ async fn unrecoverable_revert(then: Then) {
     case.r.shutdown().await;
 }
 
-/// The answers [`unrecoverable_revert`] holds its publications to (#121): `O` allows `x0` to
-/// `x5.b.demo`, T and T2 only `x0` to `x2`; all three block `b.demo` and leave the `u` names
+/// The answers [`unrecoverable_revert`] holds its publications to (#121): O, T and T2 allow `x0` to
+/// `x2.b.demo`; all three block `b.demo` and `x3` to `x5` below it, and leave the `u` names
 /// alone. One block bundle, no split, union or transitional allow list: every query is held.
 #[derive(Debug)]
 struct LeftoverAnswers {
@@ -16580,8 +16729,8 @@ impl LeftoverAnswers {
     /// Each publication from the `from`th on is held to O, T and T2 (#153 §3.11), and at least
     /// one served shards of all three heads at once.
     fn held_to_o_t_t2(&self, from: usize) {
-        // T2 holds T's exceptions: its own shards, the same answers.
-        let (o, t, t2) = (self.reference(6), self.reference(3), self.reference(3));
+        // Shards of their own, the same answers.
+        let (o, t, t2) = (self.reference(3), self.reference(3), self.reference(3));
         let revisions: [&[objects::Seen]; 3] = [&o, &t, &t2];
         let upstream = objects::Seen::Answer(vec!["93.184.216.34".parse().unwrap()]);
         let held = vec![true; self.queries.len()];
@@ -16619,7 +16768,7 @@ async fn a_step_whose_undo_cant_fit_is_taken_and_reported_once() {
     for s in &mut o.head.shards {
         s.scratch = 64 * MIB;
     }
-    let t = excepted("b", 2, 4_000, 3, 700);
+    let t = excepted("b", 2, 4_000, 6, 700);
     let roomy = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
     let case = PlanCase::start(&[("b", &o)], &roomy, step_by_step).await;
     let tight = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 32);
@@ -16664,10 +16813,117 @@ fn headroom_pair() -> (
     picket_bundle::compile::BuiltBundle,
 ) {
     use picket_rules::matcher::BundlePurpose::Block;
+    // Few names, in every shard: the version that `s` keeps meanwhile takes little room.
+    let mut changed = spread("s", 5, 199_000);
+    changed.extend(spread("s", 6, 1_000));
     (
         built("s", Block, &spread("s", 5, 200_000), 20_000),
-        built("s", Block, &spread("s", 6, 200_000), 20_000),
+        built("s", Block, &changed, 20_000),
     )
+}
+
+/// Three of ten names of `s` change, so what is left of the version it keeps grows with each shard. Where that
+/// takes too much room beside the next one, it goes, for good, and the changeover completes. With room for
+/// it, it stays until the config swap. Reported once each time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_version_that_takes_too_much_room_goes_and_the_changeover_completes() {
+    use picket_rules::matcher::BundlePurpose::Block;
+    let of = |seed| {
+        let mut lines = spread("s", 5, 140_000);
+        lines.extend(spread("s", seed, 60_000));
+        built("s", Block, &lines, 20_000)
+    };
+    let (so, st) = (of(6), of(7));
+    let seen = Blocked::new("none.example");
+    let observer = Arc::clone(&seen);
+    let cfg = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], 256);
+    let case = PlanCase::start(&[("s", &so)], &cfg, move |t| t.bundles.observe = Some(observer)).await;
+    let mib = |b: usize| (b as u64).div_ceil(1 << 20);
+    let resident = mib(case.r.edge.bundles.accounted(&case.r.edge).0);
+    let (mut dropped, mut stayed) = (0, 0);
+    // Room for one shard at a time, for most of both versions, and for both.
+    for (i, extra) in [1, resident - 1, resident + 1].into_iter().enumerate() {
+        let tight =
+            move |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &[], resident + extra);
+        let (now, next) = if i % 2 == 0 { (&so, &st) } else { (&st, &so) };
+        // The budget first: a change of both would go live in one step with the config.
+        case.activate(&[("s", now)], &tight).await;
+        seen.take();
+        let before = events(&case.core, "activation_unstaged").len();
+        let x = case.activate(&[("s", next)], &tight).await;
+        let keeps: Vec<bool> = seen.take().into_iter().map(|(_, keeps)| keeps).collect();
+        if !keeps.contains(&true) {
+            assert_eq!(x.outcome, "at once", "+{extra} MiB: {keeps:?} {x:#?}");
+            continue;
+        }
+        let kept = keeps.iter().skip_while(|k| !**k).take_while(|k| **k).count();
+        assert_eq!(
+            keeps.iter().filter(|k| **k).count(),
+            kept,
+            "+{extra} MiB: once gone it doesn't come back: {keeps:?} {x:#?}"
+        );
+        assert_eq!(keeps.last(), Some(&false), "+{extra} MiB: {keeps:?}");
+        let gone = keeps.len() > keeps.iter().position(|k| *k).unwrap() + kept + 1;
+        let ev = || events(&case.core, "activation_unstaged").split_off(before);
+        if gone {
+            dropped += 1;
+            assert!(wait_until(T, || !ev().is_empty()).await, "+{extra} MiB: {x:#?}");
+            let ev = ev();
+            assert_eq!(ev.len(), 1, "+{extra} MiB: {ev:#?}");
+            assert_eq!(ev[0]["reason"], "kept_headroom");
+            assert_eq!(ev[0]["bundles"], json!(["s"]));
+        } else {
+            stayed += 1;
+        }
+    }
+    assert_eq!((dropped, stayed), (1, 1));
+    case.r.shutdown().await;
+}
+
+/// Much is left of the version that a shrinking list keeps, and its last shards go live in one batch with the config
+/// and a bundle that no profile reads. That never makes the last step fail: it goes out on its own, if need
+/// be without the version kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_version_never_fails_the_step_with_the_config() {
+    use picket_rules::matcher::BundlePurpose::Block;
+    let all = spread("s", 5, 45_000);
+    let (so, st) = (
+        built("s", Block, &all, 10_000),
+        built("s", Block, &all[..20_000], 10_000),
+    );
+    let of = |b: &str, seed, same, other| {
+        let mut lines = spread(b, 5, same);
+        lines.extend(spread(b, seed, other));
+        built(b, Block, &lines, 1 << 20)
+    };
+    // Its one shard is too large for one publication with the rest.
+    let (ao, at) = (of("a", 6, 196_000, 500), of("a", 7, 196_000, 500));
+    let yo = of("y", 6, 0, 10_000);
+    let roomy = |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &["y"], 256);
+    let old = [("a", &ao), ("s", &so), ("y", &yo)];
+    let case = PlanCase::start(&old, &roomy, |_| {}).await;
+    let budget = (case.r.edge.bundles.accounted(&case.r.edge).0 as u64).div_ceil(1 << 20) + 4;
+    let tight = move |up: &FakeUpstream, ids: &[(&str, String)]| plan_config(up, ids, &["y"], budget);
+    let mut departed = Vec::new();
+    // The last step has room once the steps before it are out; then only without the version kept.
+    for n in [194_000, 210_000] {
+        case.activate(&old, &roomy).await;
+        case.activate(&old, &tight).await;
+        let x = case
+            .activate(&[("a", &at), ("s", &st), ("y", &of("y", 7, 0, n))], &tight)
+            .await;
+        assert!(
+            events(&case.core, "activation_failed").is_empty(),
+            "{n} names: {x:#?}"
+        );
+        departed.push(x.divergences.join("; "));
+    }
+    assert!(
+        departed[0].contains("no room beside the versions kept"),
+        "{departed:#?}"
+    );
+    assert!(departed[1].contains("dropped the versions kept"), "{departed:#?}");
+    case.r.shutdown().await;
 }
 
 /// An edge running O of [`headroom_pair`], about to be offered T.
@@ -17439,11 +17695,12 @@ async fn a_revert_short_by_what_a_stuck_query_pins_waits_for_it() {
     let q = StuckQuery::start().await;
     // `big`'s own deadline is past, the one more isn't.
     tokio::time::sleep_until((q.first + STUCK_WAIT + STUCK_WAIT / 4).into()).await;
+    let x = q.case.r.edge.bundles.executed();
+    let undone = |s: &&String| s.starts_with("revert ") && !s.starts_with("revert add big");
     assert_eq!(
-        q.reader.reverts.lock().unwrap().len(),
-        1,
-        "the undo after `big`'s waits for the query: {:#?}",
-        q.case.r.edge.bundles.executed()
+        x.ran.iter().flatten().find(undone),
+        None,
+        "the undo after `big`'s waits for the query: {x:#?}"
     );
     assert!(events(&q.case.core, "activation_reverted").is_empty());
     q.reader.state.lock().unwrap().take();

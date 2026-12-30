@@ -576,9 +576,15 @@ fn a_layer_attaches_at_phase_1() {
     };
     assert_eq!(begin.builds, l.ram());
     assert_eq!(begin.retains, l.ram());
-    assert!(matches!(&begin.attaches[..], [Attachment::Layer { bundle, .. }] if &**bundle == "ads"));
+    // Both bundles keep the version they run too, which holds only what they run already.
+    assert!(
+        matches!(&begin.attaches[..], [Attachment::Layer { bundle, .. }, Attachment::Union(a), Attachment::Union(b)]
+            if &**bundle == "ads" && &**a == "ads" && &**b == "big"),
+        "{:?}",
+        begin.attaches
+    );
     let staged = p.steps.last().unwrap();
-    assert!(staged.drops.contains(&begin.attaches[0]));
+    assert!(begin.attaches.iter().all(|a| staged.drops.contains(a)));
     assert_eq!(p.batches[0].steps.start, 0);
 }
 
@@ -893,7 +899,8 @@ fn the_transitional_runtime_follows_the_targets_new_bundles() {
     assert_eq!(
         phases(&p),
         vec![
-            // No layer to attach, no union to enter: no phase 1 step.
+            // No layer to attach: the bundles only keep the versions they run.
+            (Phase::Begin, None),
             (Phase::Add, Some("ok".into())),
             (Phase::Transitional, None),
             (Phase::Tier2, Some("ads".into())),
@@ -1335,7 +1342,7 @@ fn the_degraded_split_drops_only_split_bundles_layers() {
     }
     // Resident memory a byte over what the sequence with both layers peaks at: one layer has
     // to go.
-    w.outside = p.budget - peak_of(w.resident(), &p.steps) + 1;
+    w.outside = p.budget - peak_of(w.resident(), bare(&p)) + 1;
     let p = w.plan(&t);
     let Outcome::Degraded(d) = &p.outcome else {
         panic!("{:?}", p.outcome)
@@ -1352,7 +1359,7 @@ fn the_degraded_split_drops_only_split_bundles_layers() {
     );
     assert_eq!(d.split, vec!["aa".to_owned(), "aa2".to_owned()]);
     assert!(d.dropped.iter().any(|x| x.starts_with("aa:")), "{d:?}");
-    assert!(peak_of(w.resident(), &p.steps) <= p.budget);
+    assert!(peak_of(w.resident(), bare(&p)) <= p.budget);
 }
 
 /// #261 item 3: a step over the budget that isn't the staged step splits no staged bundle, as
@@ -1394,7 +1401,7 @@ fn a_step_over_the_budget_besides_the_staged_one_drops_a_layer_listed_or_is_refu
     assert!(matches!(p.modes["ads"], Mode::Layer(Layer::Attach(_))));
     assert!(matches!(p.modes["st"], Mode::Staged(_)), "{:?}", p.modes["st"]);
     // A byte short beside the layer: big's step doesn't fit, and does without it.
-    w.outside = p.budget - peak_of(w.resident(), &p.steps) + 1;
+    w.outside = p.budget - peak_of(w.resident(), bare(&p)) + 1;
     let p = w.plan(&tg);
     let Outcome::Degraded(d) = &p.outcome else {
         panic!("{:?} {:?}", p.outcome, p.modes)
@@ -1414,9 +1421,9 @@ fn a_step_over_the_budget_besides_the_staged_one_drops_a_layer_listed_or_is_refu
         "not split: {:?}",
         p.modes["st"]
     );
-    assert!(peak_of(w.resident(), &p.steps) <= p.budget);
+    assert!(peak_of(w.resident(), bare(&p)) <= p.budget);
     // A byte short without the layer too: refused.
-    w.outside += p.budget - peak_of(w.resident(), &p.steps) + 1;
+    w.outside += p.budget - peak_of(w.resident(), bare(&p)) + 1;
     let p = w.plan(&tg);
     let Outcome::Refused(r) = &p.outcome else {
         panic!("{:?} {:?}", p.outcome, p.modes)
@@ -1430,6 +1437,11 @@ fn a_step_over_the_budget_besides_the_staged_one_drops_a_layer_listed_or_is_refu
         "{r:?}"
     );
     assert!(p.batches.is_empty());
+}
+
+/// The steps as they are when no bundle keeps the version it ran: what decides on layers and splits.
+fn bare(p: &ObjectPlan) -> &[ObjectStep] {
+    if p.bare.is_empty() { &p.steps } else { &p.bare }
 }
 
 /// The highest peak of `bundle`'s steps in `steps` from `start`, as [`first_over`] counts it.
@@ -1497,7 +1509,7 @@ fn an_earlier_step_and_the_staged_one_over_the_budget_split_the_staged_group() {
     assert!(matches!(p.modes["st1"], Mode::Staged(_)), "{:?}", p.modes["st1"]);
     // A byte short beside the layer: `big`'s step doesn't fit, and does without it; the staged
     // step doesn't fit either way.
-    w.outside = p.budget - bundle_peak(p.start, &p.steps, "big") + 1;
+    w.outside = p.budget - bundle_peak(p.start, bare(&p), "big") + 1;
     let p = w.plan(&tg);
     let Outcome::Degraded(d) = &p.outcome else {
         panic!("{:?} {:?}", p.outcome, p.modes)
@@ -1524,13 +1536,13 @@ fn an_earlier_step_and_the_staged_one_over_the_budget_split_the_staged_group() {
     assert_eq!(p.modes["st2"], Mode::FastPath);
     assert!(p.detach.is_empty());
     assert!(p.steps.last().unwrap().built.is_empty(), "{:?}", p.steps.last());
-    assert!(peak_of(w.resident(), &p.steps) <= p.budget);
+    assert!(peak_of(w.resident(), bare(&p)) <= p.budget);
     assert!(p.batches.iter().all(|b| b.peak <= p.budget), "{:?}", p.batches);
     let f = crate::bundles::unstaged::headroom("t", &p).unwrap();
     assert_eq!(f["bundles"], serde_json::json!(["st1", "st2", "ads"]));
     assert_eq!(f["peak_bytes"].as_u64(), Some(d.peak));
     // A byte short without the layer too: refused at `big`'s step, the staged group not split.
-    let over = p.budget - bundle_peak(p.start, &p.steps, "big") + 1;
+    let over = p.budget - bundle_peak(p.start, bare(&p), "big") + 1;
     w.outside += over;
     let p = w.plan(&tg);
     let Outcome::Refused(r) = &p.outcome else {

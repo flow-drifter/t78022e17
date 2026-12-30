@@ -191,6 +191,7 @@ mod tests {
             overlays: 0,
             overlay_budget: 0,
             detach: Vec::new(),
+            bare: Vec::new(),
             unkept: Vec::new(),
             staged_sets: false,
             all_at_once,

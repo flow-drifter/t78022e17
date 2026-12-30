@@ -51,6 +51,7 @@ use picket_rules::rewrite::{DnsRewrite, RewriteAnswer, cancel_rewrites, merge_re
 use picket_wire::QName;
 use smallvec::SmallVec;
 
+use crate::alloc::Allowance;
 use crate::hash::KeyHash;
 use crate::head::{Head, OverridesRef, PATTERNS, RICH};
 use crate::ips::IpShardId;
@@ -941,6 +942,46 @@ impl Bundle {
         b
     }
 
+    /// This version with the hot shards `replaced` of the version it keeps cut down to what its own parts
+    /// don't block now: a key that blocks whatever the query goes if this version has it with the same
+    /// or a wider block, and nothing else. A key with an exception, a condition or an answer always
+    /// stays: the kept version decides by its own. All stay whole under a layer: an exception of the new
+    /// version then stands against a block both versions have. Built within `allowance`.
+    pub fn shrink_kept(&self, replaced: &[u32], allowance: &Allowance) -> Result<Bundle, LoadError> {
+        let Some(kept) = self
+            .previous
+            .as_ref()
+            .filter(|_| self.keeps && self.layer.is_empty())
+        else {
+            return Ok(self.clone());
+        };
+        let only_blocks = |v: Value| v.flags().without(Flags::ALL_BLOCK).is_empty();
+        let covered = |key: &[u8], h: KeyHash, old: Value| {
+            only_blocks(old)
+                && self
+                    .hot_shard(h)
+                    .and_then(|s| s.get(key, h))
+                    .is_some_and(|new| only_blocks(new) && old.flags().without(new.flags()).is_empty())
+        };
+        let mut shards = Vec::with_capacity(replaced.len());
+        for s in kept.hot.iter().filter(|s| replaced.contains(&s.number)) {
+            shards.push(Arc::new(s.uncovered(covered, allowance)?));
+        }
+        Ok(self.keeping(Arc::new(kept.with_hot(kept.hot_dir.entries(), shards)?)))
+    }
+
+    /// The bytes that the hot shards of the version it keeps hold beside this one's: their size is known
+    /// only once a step has cut them down.
+    pub fn kept_hot_bytes(&self) -> usize {
+        let Some(kept) = self.kept() else { return 0 };
+        let mine: HashMap<_, _> = self.hot.iter().flat_map(|s| s.resident_allocations()).collect();
+        let theirs: HashMap<_, _> = kept.hot.iter().flat_map(|s| s.resident_allocations()).collect();
+        theirs
+            .iter()
+            .filter(|(id, _)| !mine.contains_key(*id))
+            .fold(0, |n, (_, b)| n.saturating_add(*b))
+    }
+
     /// The retained version still blocks what it blocked ([`Bundle::keeping`]).
     pub fn keeps(&self) -> bool {
         self.keeps
@@ -1327,8 +1368,11 @@ impl Bundle {
         if matches!(k.outcome, Outcome::Block | Outcome::InScope) {
             return k;
         }
-        // The cold stage asks both cold parts, and an exception here stands against this one's.
-        if d.cold == ColdCheck::NotApplicable && d.outcome != Outcome::Exception && k.cold == ColdCheck::Needed
+        // The cold stage asks both cold parts. An exception never has one to ask: only block bundles have
+        // cold parts, and those hold no exceptions.
+        if d.cold == ColdCheck::NotApplicable
+            && d.outcome != Outcome::Exception
+            && k.cold == ColdCheck::Needed
         {
             d.cold = ColdCheck::Needed;
         }
@@ -1383,19 +1427,21 @@ impl Bundle {
     }
 
     fn cold_view(&self, v: &NameView<'_>, reader: &dyn PageReader) -> ColdResult {
-        let mut own = self.own_cold(v, reader);
+        let mut shadowed = false;
+        let mut own = self.own_cold(v, reader, &mut shadowed);
         let Some((kept, Cold::Loaded(cold))) = self.kept().map(|k| (k, &k.cold)) else {
             return own;
         };
-        // Until the settle, this version's cold part holds the retained one's as its previous half.
+        // Until the settle, this version's cold part holds the retained one's as its previous half, and
+        // asked it for each key it doesn't have itself.
         let mine = match &self.cold {
             Cold::Loaded(c) => Some(c),
             _ => None,
         };
         let asked =
-            std::iter::successors(mine, |c| c.previous.as_ref()).any(|c| Arc::ptr_eq(c, cold));
+            !shadowed && std::iter::successors(mine, |c| c.previous.as_ref()).any(|c| Arc::ptr_eq(c, cold));
         if own.matched.is_none() && !asked {
-            let k = kept.own_cold(v, reader);
+            let k = kept.own_cold(v, reader, &mut shadowed);
             own.failed = k.matched.is_none() && (own.failed || k.failed);
             own.matched = k.matched;
             own.refetch.extend(k.refetch);
@@ -1403,7 +1449,9 @@ impl Bundle {
         own
     }
 
-    fn own_cold(&self, v: &NameView<'_>, reader: &dyn PageReader) -> ColdResult {
+    /// `shadowed` is set when it has a key of `v` that doesn't block it: the part it replaces may have
+    /// that key with a wider block.
+    fn own_cold(&self, v: &NameView<'_>, reader: &dyn PageReader, shadowed: &mut bool) -> ColdResult {
         let Cold::Loaded(part) = &self.cold else {
             return ColdResult {
                 matched: None,
@@ -1444,6 +1492,7 @@ impl Bundle {
                         refetch,
                     };
                 }
+                *shadowed = true;
             }
         }
         ColdResult {
