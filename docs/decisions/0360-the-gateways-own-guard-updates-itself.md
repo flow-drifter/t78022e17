@@ -38,7 +38,11 @@ before, the proven guard's files are back before the networks of the next one st
 
 **A guard whose rules are wrong is taken back within seconds.** Whether the gateway's traffic gets out, or
 Picket's doesn't, is what the judge tries first, and it doesn't wait for that to get better. Units, networks and
-the check have five minutes.
+the check have five minutes. After the first look a fault of the traffic counts if it is still there ten seconds
+later, as UniFi replaces its tables now and then and the guard's watcher repairs that.
+
+**A guard that has fallen back to its basic rules isn't updated.** An installation would end them, and with them
+what lets the networks come up at the next boot.
 
 **What counts as bad** is what was not wrong before the update: the guard's units, a LAN network without an
 address, the guard's own check, a probe as another user that gets out (in monitor mode: that doesn't), a
@@ -49,14 +53,15 @@ A missing Internet connection is no fault, and so a TCP connection of Picket's t
 
 **Going back is the proven guard's own `install`**, which writes its units and its entries in the ledger. If it
 can't read `egress.json` or the ledger any more, but can read their copies from before the update, those come
-back.
+back, with the mode as it is set now.
 
 **Nothing restarts the gateway.** The trial waits for the next restart, whenever that is. Only if no LAN network
 has an address after going back, and one had before the update, does the judge restart UniFi's network service, which
 may have given up.
 
 **A failed version isn't tried again** by itself, only the next one, or this one by hand. An installation that a
-power cut interrupted is tried once more. A guard that is newer than the edge stays, so a downgrade of Picket
+power cut interrupted is tried once more. A guard that somebody replaced by an older one
+by hand stays, with an alert. One that is newer than the edge stays, so a downgrade of Picket
 doesn't take the guard along, and `updates_enabled: false` stops this update too. The first installation
 and the switch to `enforce` stay manual.
 

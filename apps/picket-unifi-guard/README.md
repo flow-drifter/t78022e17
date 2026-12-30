@@ -446,6 +446,10 @@ ten minutes; the update goes on if you end the command.
   `journalctl -u picket-unifi-guard-update`. Core shows an alert if the guard stays older than the edge.
 - **A version that failed** isn't tried again by itself. Run its `update` by hand for that, or wait for the
   next release.
+- **While the guard has its basic rules only** it isn't updated. Go back to the full guard first, as above.
+- **If you go back to an older version** with its `install`, it stays, and Core shows an alert.
+- **If the guard from before can't read a later `egress.json`** when it comes back, the last one it could read is
+  back too, with the current `mode`. Yours is kept as `egress.json.newer`.
 - **What was already wrong before** isn't held against the new guard. If `check` failed before, a new cause for
   that isn't noticed.
 - `install` by hand ends a trial that waits for the restart. While `picket-unifi-guard-update.service` runs,

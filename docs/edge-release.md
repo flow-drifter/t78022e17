@@ -204,7 +204,7 @@ An edge that runs and has passed its trial keeps the gateway's own `picket-unifi
    runs `update --no-wait` of that copy, and deletes the copy and the request, whatever comes of it.
 3. The guard does the rest and writes the result to `/data/picket-unifi-guard/guard-update.json`: `version`, `state`
    (`trial`, `ok`, `interrupted` or `failed`) and `reason`. The edge doesn't ask again for a version that
-   `failed`. If the guard stays older for an hour, or its update failed, the condition
+   `failed`, or that somebody has replaced by an older one since. If the guard stays older for an hour, or its update failed, the condition
    `external_health_failed` with the key `picket-unifi-guard-update` says why.
 
 ## Changing the format

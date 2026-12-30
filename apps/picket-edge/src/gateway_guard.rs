@@ -43,7 +43,7 @@ const GRACE: Duration = Duration::from_secs(60 * 60);
 #[serde(default)]
 struct LastUpdate {
     version: String,
-    /// `failed` ends the tries for `version`. Any other value, also one of a later guard, doesn't.
+    /// `failed`, `ok` and `trial` end the tries for `version`. Any other value, also one of a later guard, doesn't.
     state: String,
     reason: Option<String>,
 }
@@ -83,6 +83,12 @@ fn older(
     if failed {
         let why = cap_text(last.reason.as_deref().unwrap_or("no reason given"), 400);
         return Some(Older::Failed(format!("the update to {own} failed: {why}")));
+    }
+    if last.version == own && matches!(&*last.state, "ok" | "trial") {
+        return Some(Older::Waits(
+            "that version was installed and somebody put an older one back; run `picket-unifi-guard update` of the \
+             new one by hand to change that",
+        ));
     }
     if !updates_enabled {
         return Some(Older::Waits("updates_enabled is false in edge.json"));
@@ -328,7 +334,14 @@ mod tests {
         ] {
             assert_eq!(next(text), Some(Older::Offered(ours.clone())), "{text}");
         }
-        assert!(matches!(next("{"), Some(Older::Waits(_))));
+        // Somebody chose the older one, or it can't be told whether this version failed.
+        for text in [
+            r#"{"version": "1.0.4", "state": "ok"}"#,
+            r#"{"version": "1.0.4", "state": "trial"}"#,
+            "{",
+        ] {
+            assert!(matches!(next(text), Some(Older::Waits(_))), "{text}");
+        }
         std::fs::remove_file(&path).unwrap();
         assert!(last_update(&path).unwrap().version.is_empty());
         // It went back to a guard that doesn't even report.

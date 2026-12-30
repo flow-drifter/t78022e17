@@ -23,6 +23,7 @@ struct Guard {
     unordered: bool,
     leaks_after_boot: bool,
     check_fails: bool,
+    files_fail: bool,
     traffic: Option<String>,
     no_lan_after_boot: bool,
     /// It can't read a configuration with this text.
@@ -110,8 +111,13 @@ impl Sim {
         }
     }
 
+    /// A damaged one doesn't start.
     fn installed(&self) -> Guard {
-        serde_json::from_slice(&fs::read(self.paths.installed()).unwrap()).unwrap()
+        let bytes = fs::read(self.paths.installed()).unwrap_or_default();
+        serde_json::from_slice(&bytes).unwrap_or(Guard {
+            apply_fails: true,
+            ..Guard::default()
+        })
     }
 
     fn unit(&self) -> PathBuf {
@@ -179,6 +185,9 @@ impl Sim {
             self.active.borrow_mut().insert(GUARD_UNIT.to_string());
         }
         for unit in [FILES_UNIT, WATCH_UNIT, CHECK_TIMER] {
+            if unit == FILES_UNIT && self.installed().files_fail {
+                continue;
+            }
             self.active.borrow_mut().insert(unit.to_string());
         }
     }
@@ -266,7 +275,8 @@ impl Sim {
             "the rules"
         );
         for unit in [GUARD_UNIT, FILES_UNIT, WATCH_UNIT, CHECK_TIMER] {
-            assert!(self.active.borrow().contains(unit), "{unit}");
+            let fails = unit == FILES_UNIT && self.installed().files_fail;
+            assert_eq!(self.active.borrow().contains(unit), !fails, "{unit}");
         }
     }
 
@@ -305,6 +315,9 @@ impl Host for Sim {
                 ["stop", unit] => drop(self.active.borrow_mut().remove(unit)),
                 ["start" | "restart", unit] => {
                     self.active.borrow_mut().remove(unit);
+                    if unit == FILES_UNIT && self.installed().files_fail {
+                        bail!("somebody edited a file");
+                    }
                     if unit == GUARD_UNIT {
                         self.apply(&self.installed(), false)?;
                     }
@@ -482,17 +495,37 @@ fn a_guard_that_cannot_read_the_configuration_changes_nothing() {
 
 #[test]
 fn what_was_wrong_before_is_not_held_against_the_new_guard() {
-    let sim = Sim::new(&Guard {
+    let faulty = |guard: Guard| Guard {
         check_fails: true,
-        ..old()
-    });
-    sim.update(&Guard {
-        check_fails: true,
-        ..new()
-    })
-    .unwrap();
+        files_fail: true,
+        ..guard
+    };
+    let sim = Sim::new(&faulty(old()));
+    sim.update(&faulty(new())).unwrap();
     sim.reboot();
     sim.assert_runs("1.0.4");
+
+    // Nor does it keep the update from going back and ending.
+    let sim = Sim::new(&faulty(old()));
+    sim.update(&Guard {
+        apply_fails: true,
+        ..faulty(new())
+    })
+    .unwrap();
+    sim.assert_runs("1.0.3");
+}
+
+/// An installation would end the basic rules, and the next boot might be without networks again.
+#[test]
+fn a_guard_with_basic_rules_is_not_updated() {
+    let sim = Sim::new(&old());
+    fs::write(
+        sim.paths.dir.join("boots.json"),
+        r#"{"boot_id": "1", "lan_found": true, "without_lan": 4, "basic": true}"#,
+    )
+    .unwrap();
+    sim.update(&new()).unwrap_err();
+    sim.assert_runs("1.0.3");
 }
 
 #[test]
@@ -639,9 +672,9 @@ fn the_installed_guard_judges_unless_it_cannot() {
     assert_eq!(proven(&sim, &sim.paths.installed()), None);
     // Now the installed one is itself on trial.
     sim.update(&new()).unwrap();
-    assert_eq!(proven(&sim, &from), Some(sim.paths.proven()));
+    assert_eq!(proven(&sim, &from), Some(sim.paths.judge()));
     // A guard that doesn't answer isn't one that can't judge.
-    fs::write(sim.paths.proven(), "cut off").unwrap();
+    fs::write(sim.paths.judge(), "cut off").unwrap();
     sim.paths.proven_guard(&sim, &from).unwrap_err();
 
     let sim = Sim::new(&version("1.0.2"));
@@ -686,6 +719,38 @@ fn a_change_of_the_configuration_during_a_trial_stays() {
     sim.reboot();
     sim.assert_runs("1.0.3");
     assert_eq!(fs::read_to_string(&sim.paths.config).unwrap(), changed);
+
+    // Also a mode that somebody set together with something that the guard from before can't read.
+    let sim = Sim::new(&Guard {
+        refuses: Some("881".to_string()),
+        ..old()
+    });
+    sim.update(&Guard {
+        apply_fails_at_boot: true,
+        ..new()
+    })
+    .unwrap();
+    let changed = changed.replace("\"enforce\"", "\"monitor\"");
+    fs::write(&sim.paths.config, &changed).unwrap();
+    sim.reboot();
+    sim.assert_runs("1.0.3");
+    let back = load_config(&sim.paths.config).unwrap();
+    assert_eq!(back.mode, crate::config::Mode::Monitor);
+    assert!(!fs::read_to_string(&sim.paths.config).unwrap().contains("881"));
+}
+
+#[test]
+fn a_damaged_guard_is_not_one_that_somebody_installed() {
+    for damage in [
+        |guard: &Path| fs::write(guard, "cut off").unwrap(),
+        |guard: &Path| fs::remove_file(guard).unwrap(),
+    ] {
+        let sim = Sim::new(&old());
+        sim.update(&new()).unwrap();
+        damage(&sim.paths.installed());
+        sim.reboot();
+        sim.assert_runs("1.0.3");
+    }
 }
 
 /// Without a result the edge would ask for the failed version again and again.
