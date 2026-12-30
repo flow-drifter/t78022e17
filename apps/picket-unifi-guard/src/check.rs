@@ -2465,6 +2465,31 @@ mod tests {
         }
     }
 
+    /// Otherwise a guard on trial would be bad for blocking what the configuration doesn't allow.
+    #[test]
+    fn picket_must_only_reach_what_it_is_allowed_to() {
+        let cfg = |v4: &str, v6: &str| {
+            let text = format!(r#"{{"picket": {{"allow_v4": ["{v4}"], "allow_v6": ["{v6}"]}}}}"#);
+            crate::config::parse_config_str(&text).unwrap()
+        };
+        let reaches = |cfg: &GuardConfig, host: &str| {
+            let host = host.parse().unwrap();
+            picket_may_reach(cfg, &ProbeTarget { host, port: 443 })
+        };
+        let all = cfg("0.0.0.0/0", "::/0");
+        assert!(reaches(&all, "192.0.2.1") && reaches(&all, "2001:db8::1"));
+        let some = cfg("192.0.2.0/24", "2001:db8:1::/48");
+        assert!(reaches(&some, "192.0.2.1") && reaches(&some, "2001:db8:1::1"));
+        assert!(!reaches(&some, "198.51.100.1") && !reaches(&some, "2001:db8:2::1"));
+        // Rules for one protocol don't let every probe through.
+        assert!(!reaches(&cfg("tcp:192.0.2.1:443", "::/0"), "192.0.2.1"));
+        for (port, allowed) in [(443, true), (53, false)] {
+            let mut cfg = cfg("192.0.2.0/24", "::/0");
+            cfg.picket.allow_v4[0].dport = Some(port);
+            assert_eq!(reaches(&cfg, "192.0.2.1"), allowed, "{port}");
+        }
+    }
+
     #[test]
     fn evaluates_enforce_and_monitor_verdicts_strictly() {
         let target = ProbeTarget {
