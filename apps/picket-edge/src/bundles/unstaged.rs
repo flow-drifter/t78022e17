@@ -2,7 +2,8 @@
 //! an attempt going ahead without the protection of the normal path, once per attempt and reason.
 //! `run_plan` sends `headroom` (a degraded transition splitting the staged group) and
 //! `after_degraded` (an attempt from a leftover) as the attempt starts, and `revert_headroom`
-//! with the first batch taking a step whose undo doesn't fit. A verdict set detached before the
+//! with the first batch taking a step whose undo doesn't fit. `kept_headroom` says which bundles don't
+//! keep the version they ran. A verdict set detached before the
 //! staged step has its own `headroom` event, one per set (`detach_set`). A start from disk that
 //! serves other than the newest stored config's heads sends `start_from_disk` as it goes live.
 
@@ -117,6 +118,14 @@ pub fn start_from_disk(target: &str, fallen: &BTreeMap<String, Fallback>) -> Map
         })
         .collect();
     let mut f = fields(&[("target", target.into()), ("reason", "start_from_disk".into())]);
+    f.insert("bundles".into(), bundles.into());
+    f
+}
+
+/// The `kept_headroom` event: `bundles` change over without the version they ran beside them, as it
+/// doesn't fit. A name that both versions block can be answered between two publications.
+pub fn kept_headroom(target: &str, bundles: &[String]) -> Map<String, Value> {
+    let mut f = fields(&[("target", target.into()), ("reason", "kept_headroom".into())]);
     f.insert("bundles".into(), bundles.into());
     f
 }

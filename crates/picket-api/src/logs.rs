@@ -1121,6 +1121,10 @@ pub mod event_kind {
     ///   headroom_bytes, steps}`. `step` is taken although undoing it doesn't fit
     ///   (`revert_peak_bytes`, null when it can't be costed), so a revert reaching it may stop
     ///   there; `steps` lists every such step of the attempt.
+    /// - `kept_headroom`: `{target, reason, bundles}`. `bundles` change over, or go back, without the
+    ///   version they ran beside them, as it doesn't fit: a name that both versions block can be answered
+    ///   meanwhile. Once for the bundles that lose it together; `target` is null in an undo that no attempt
+    ///   is open for.
     pub const ACTIVATION_UNSTAGED: &str = "activation_unstaged";
     /// A failed activation can't go back to the state it started from (#153 §3.7): a permanent
     /// failure of its revert, or the third. The edge keeps serving a step state of the attempt
@@ -1231,6 +1235,10 @@ pub struct BundleParts {
     /// transition, an exclusion from a lookup scope too).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous: Option<Box<BundleVersion>>,
+    /// `previous` is a block or scope bundle's, and what it blocks is still blocked, after this version.
+    /// Edges up to 1.0.2 don't send it: they ask such a version only for exclusions.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub previous_blocks: bool,
 }
 
 #[derive(schemars::JsonSchema, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

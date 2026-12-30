@@ -143,7 +143,7 @@ impl Reason {
                     .and_then(|o| o.patterns().get(index))
                     .map(|p| p.source().to_string()),
                 _ => bundle
-                    .patterns
+                    .patterns_from(&self.head)
                     .patterns
                     .get(index)
                     .map(|p| p.source().to_string()),
@@ -444,6 +444,8 @@ pub struct Bundle {
     /// The version retained in union mode (#153 §3.5, §3.9; [`Bundle::with_previous`]): a
     /// complete version this bundle ran, kept until the config swap.
     previous: Option<Arc<Bundle>>,
+    /// What `previous` blocks is still blocked ([`Bundle::keeping`]).
+    keeps: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -757,6 +759,7 @@ impl Bundle {
             patterns: parts.patterns,
             head_rich: None,
             previous: None,
+            keeps: false,
         };
         b.refresh_fast_path();
         Ok(b)
@@ -915,8 +918,8 @@ impl Bundle {
     /// retained until the config swap, so a query its role takes from either version (an allow
     /// bundle's allow; in the degraded fallback, an exclude-role bundle's scope) still finds what
     /// `previous` held while the parts swap. The edge's ladder asks `previous` when this version
-    /// doesn't match; the matcher itself doesn't. Counted like the layer: the parts of `previous`
-    /// this version no longer shares are in the peak, not the steady state
+    /// doesn't match; the matcher itself doesn't, but for [`Bundle::keeping`]. Counted like the layer:
+    /// the parts of `previous` this version no longer shares are in the peak, not the steady state
     /// ([`Bundle::previous_bytes`]).
     pub fn with_previous(&self, previous: Arc<Bundle>) -> Bundle {
         let previous = match &previous.previous {
@@ -925,7 +928,22 @@ impl Bundle {
         };
         let mut b = self.clone();
         b.previous = Some(previous);
+        b.keeps = false;
         b
+    }
+
+    /// This block or scope bundle keeping `previous`, the version it ran, while its parts swap: a name
+    /// `previous` blocks stays blocked, whichever part covers it by then. The matcher asks it when this
+    /// version doesn't block (`Bundle::or_kept`).
+    pub fn keeping(&self, previous: Arc<Bundle>) -> Bundle {
+        let mut b = self.with_previous(previous);
+        b.keeps = true;
+        b
+    }
+
+    /// The retained version still blocks what it blocked ([`Bundle::keeping`]).
+    pub fn keeps(&self) -> bool {
+        self.keeps
     }
 
     /// The version retained in union mode, if any ([`Bundle::with_previous`]).
@@ -937,6 +955,7 @@ impl Bundle {
     pub fn without_previous(&self) -> Bundle {
         let mut b = self.clone();
         b.previous = None;
+        b.keeps = false;
         b
     }
 
@@ -988,6 +1007,15 @@ impl Bundle {
 
     pub fn patterns(&self) -> &PatternsPart {
         &self.patterns
+    }
+
+    /// The patterns part a match of head `head` came from: this version's, or the retained one's.
+    fn patterns_from(&self, head: &str) -> &PatternsPart {
+        self.previous
+            .as_ref()
+            .map(|p| &p.patterns)
+            .filter(|p| *p.head == *head && *self.patterns.head != *head)
+            .unwrap_or(&self.patterns)
     }
 
     /// A new head's first step (edge.md §13): the head id and purpose move to `head`; parts keep
@@ -1171,6 +1199,7 @@ impl Bundle {
         // Union mode: the retained version, as its own entry (#153 §6.8).
         plain &= self.previous.is_none();
         parts.previous = self.previous.as_ref().map(|p| Box::new(p.versions()));
+        parts.previous_blocks = self.keeps;
         parts
             .segments
             .insert(PATTERNS.to_string(), short(&self.patterns.head));
@@ -1276,7 +1305,41 @@ impl Bundle {
         }
     }
 
+    /// The version it keeps ([`Bundle::keeping`]).
+    fn kept(&self) -> Option<&Bundle> {
+        self.previous.as_deref().filter(|_| self.keeps)
+    }
+
+    /// `d`, or the block of the retained version (`kept` looks it up): a name both versions block
+    /// stays blocked while the rule that covers it moves from one part to another. The retained
+    /// version decides whole, by its own exceptions, so it adds no block it didn't give itself. It adds
+    /// nothing else: an edge keeps a version only while both have the same answers.
+    fn or_kept(&self, mut d: Decision, kept: impl FnOnce(&Bundle) -> Decision) -> Decision {
+        if !matches!(
+            d.outcome,
+            Outcome::None | Outcome::Exception | Outcome::HostMapping(_)
+        ) {
+            return d;
+        }
+        let Some(k) = self.kept().map(kept) else {
+            return d;
+        };
+        if matches!(k.outcome, Outcome::Block | Outcome::InScope) {
+            return k;
+        }
+        // The cold stage asks both cold parts, and an exception here stands against this one's.
+        if d.cold == ColdCheck::NotApplicable && d.outcome != Outcome::Exception && k.cold == ColdCheck::Needed
+        {
+            d.cold = ColdCheck::Needed;
+        }
+        d
+    }
+
     fn lookup_view(&self, v: &NameView<'_>, ctx: &QueryCtx<'_>) -> Decision {
+        self.or_kept(self.own_view(v, ctx), |k| k.own_view(v, ctx))
+    }
+
+    fn own_view(&self, v: &NameView<'_>, ctx: &QueryCtx<'_>) -> Decision {
         let Some(text) = TextBuf::new(v.labels()) else {
             return Decision::none();
         };
@@ -1320,6 +1383,27 @@ impl Bundle {
     }
 
     fn cold_view(&self, v: &NameView<'_>, reader: &dyn PageReader) -> ColdResult {
+        let mut own = self.own_cold(v, reader);
+        let Some((kept, Cold::Loaded(cold))) = self.kept().map(|k| (k, &k.cold)) else {
+            return own;
+        };
+        // Until the settle, this version's cold part holds the retained one's as its previous half.
+        let mine = match &self.cold {
+            Cold::Loaded(c) => Some(c),
+            _ => None,
+        };
+        let asked =
+            std::iter::successors(mine, |c| c.previous.as_ref()).any(|c| Arc::ptr_eq(c, cold));
+        if own.matched.is_none() && !asked {
+            let k = kept.own_cold(v, reader);
+            own.failed = k.matched.is_none() && (own.failed || k.failed);
+            own.matched = k.matched;
+            own.refetch.extend(k.refetch);
+        }
+        own
+    }
+
+    fn own_cold(&self, v: &NameView<'_>, reader: &dyn PageReader) -> ColdResult {
         let Cold::Loaded(part) = &self.cold else {
             return ColdResult {
                 matched: None,
@@ -1778,6 +1862,10 @@ impl Bundle {
     /// [`ColdCheck::Needed`]).
     pub fn lookup_ip(&self, ip: IpAddr, ctx: &QueryCtx<'_>) -> Decision {
         let ip = picket_rules::ip::canonical_ip(ip);
+        self.or_kept(self.own_ip(ip, ctx), |k| k.own_ip(ip, ctx))
+    }
+
+    fn own_ip(&self, ip: IpAddr, ctx: &QueryCtx<'_>) -> Decision {
         let hit = self.ip_value(ip);
         // Fast path: a set hit blocks at once (bundles.md §6), or allows in an allow bundle.
         if let Some(h) = &hit
