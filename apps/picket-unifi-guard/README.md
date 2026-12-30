@@ -452,7 +452,9 @@ ten minutes; the update goes on if you end the command.
   back too, with the current `mode`. Yours is kept as `egress.json.newer`.
 - **What was already wrong before** isn't held against the new guard. If `check` failed before, a new cause for
   that isn't noticed.
-- `install` by hand ends a trial that waits for the restart. While `picket-unifi-guard-update.service` runs,
+- **If `egress.json` is gone** when the guard from before comes back, its copy is back too. An update never makes
+  a new one.
+- `install` by hand ends a trial that waits for the restart, and a later update goes back to that guard. While `picket-unifi-guard-update.service` runs,
   wait for it first.
 
 The files of an open trial are in `guard-update/` next to `egress.json`. Don't delete them: they are the way back.

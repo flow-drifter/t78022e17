@@ -1128,6 +1128,9 @@ fn run(cli: Cli) -> Result<bool> {
                 effective_allow_untested,
             )?;
             reset_boots_after_install(&cli.config);
+            if let Err(err) = update::forget_result(&cli.config) {
+                eprintln!("WARNING: cannot forget how the last update ended: {err:#}");
+            }
             Ok(true)
         }
         Commands::Update { from, no_wait } => cmd_update(&cli.config, from, no_wait),

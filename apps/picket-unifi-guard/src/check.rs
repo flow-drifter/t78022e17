@@ -1077,7 +1077,7 @@ pub fn write_startup_failure_status(
     if path.is_none() && public_path.is_none() {
         return;
     }
-    let failures = explain_cut_off(&[message.to_string()], || picket_is_cut_off(blackhole_ipv4));
+    let failures = explain_cut_off(&[message.to_string()], || picket_is_cut_off(blackhole_ipv4, None));
     let edge = detect_picket_edge_status();
     // Only startup failures come here, and their summary is the failure itself on either role.
     let input = HealthStatusInput {
@@ -1321,7 +1321,8 @@ fn persist_status_best_effort(
     probes: Option<LastProbes>,
 ) -> bool {
     let failures = &explain_cut_off(failures, || {
-        cfg.role == Role::Gateway && picket_is_cut_off(cfg.backstop.blackhole_ipv4)
+        let uid = resolve_uids(cfg).ok().map(|uids| uids.picket_uid);
+        cfg.role == Role::Gateway && picket_is_cut_off(cfg.backstop.blackhole_ipv4, uid)
     });
     let status_path = cfg.check.status_file.as_deref().map(Path::new);
     let public_path = cfg
@@ -2164,7 +2165,7 @@ pub fn traffic_faults(cfg: &GuardConfig) -> Result<(BTreeSet<String>, bool)> {
             faults.insert(format!("{name} to {}:{} {fault}", target.host, target.port));
         }
     }
-    if picket_is_cut_off(cfg.backstop.blackhole_ipv4) {
+    if picket_is_cut_off(cfg.backstop.blackhole_ipv4, Some(uids.picket_uid)) {
         faults.insert("the SNAT rules in UniFi catch Picket's traffic too".to_string());
     }
     Ok((faults, conclusive))

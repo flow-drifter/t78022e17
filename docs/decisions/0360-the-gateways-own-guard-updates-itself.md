@@ -21,7 +21,8 @@ can improve it.
 
 **A version never judges itself.** The *proven* guard, the one installed before, prepares the update and
 judges it, as a copy in a unit of its own (`picket-unifi-guard-update.service`). A guard becomes the proven
-one with its first good boot. Until then a further update keeps the way back to the proven one.
+one with its first good boot. Until then a further update keeps the way back to the proven one. A guard
+that somebody installed by hand meanwhile ends the trial and is the way back for the next one.
 
 **The rules are never taken out.** `apply` replaces the chains of a table in one step, so between two
 guards the kernel always has the rules of one of them. Nothing here runs `remove` or `uninstall`. If neither
@@ -32,7 +33,8 @@ both the current `egress.json` and the copy.
 
 **One boot is part of the trial**, because some faults show only there. In that boot the judge starts before
 the guard and before UniFi's networks. It loads the proven guard's rules first, so the traffic is blocked
-even if the new guard crashes or hangs. It then lets the new guard start and looks at the result some
+even if the new guard crashes or hangs. `apply` has two minutes for that, as in the guard's own unit, and gets
+further tries for a minute; the networks wait for it, but not for ever. It then lets the new guard start and looks at the result some
 minutes later. If that boot isn't shown to be good, because of a fault or because the gateway restarts again
 before, the proven guard's files are back before the networks of the next one start.
 
@@ -53,7 +55,11 @@ A missing Internet connection is no fault, and so a TCP connection of Picket's t
 
 **Going back is the proven guard's own `install`**, which writes its units and its entries in the ledger. If it
 can't read `egress.json` or the ledger any more, but can read their copies from before the update, those come
-back, with the mode as it is set now.
+back, with the mode as it is set now. The copy also comes back if `egress.json` is gone, before any `install`,
+as that would make a new one that enforces.
+
+**An attempt ends before it changes anything** if the old guard's check or watcher can't be stopped, as both
+versions would then work on the same rules. Going back doesn't wait for that.
 
 **Nothing restarts the gateway.** The trial waits for the next restart, whenever that is. Only if no LAN network
 has an address after going back, and one had before the update, does the judge restart UniFi's network service, which

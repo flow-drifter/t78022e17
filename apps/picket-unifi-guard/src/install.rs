@@ -361,7 +361,7 @@ pub fn render_unit_update(install_dir: &Path, config_path: &Path, judge: &Path) 
          ExecStart={bin} --config {cfg} judge-update\n\
          Restart=on-failure\n\
          RestartSec=60\n\
-         TimeoutStartSec=4min\n\
+         TimeoutStartSec=8min\n\
          TimeoutStopSec=10s\n\
          Environment=MALLOC_ARENA_MAX=2\n\
          MemoryHigh=96M\n\

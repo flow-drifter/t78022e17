@@ -56,6 +56,11 @@ const UNIFI_NETWORK_UNIT: &str = "udapi-server.service";
 
 /// How long the gateway's networks wait at most for a step of the judge at boot.
 const BOOT_STEP: Duration = Duration::from_secs(30);
+/// For a guard to load its rules, also at boot: as long as its own unit gives it. Each call to iptables may wait
+/// for the lock, and a guard that is stopped between the two families leaves one of them open.
+const APPLY: Duration = Duration::from_secs(120);
+/// How long after the first try to load the rules a further one may begin. The networks wait for that.
+const TRY_AGAIN: Duration = Duration::from_secs(60);
 const STEP: Duration = Duration::from_secs(150);
 /// A little longer than systemd gives a check.
 const CHECK_LIMIT: Duration = Duration::from_secs(11 * 60);
@@ -104,6 +109,8 @@ struct Trial {
     version: String,
     /// SHA-256 of the new guard.
     sha256: String,
+    /// And of the one installed when this was prepared.
+    replaces: String,
     phase: Phase,
     /// The boot of the installation, then that of the trial.
     boot_id: String,
@@ -111,6 +118,17 @@ struct Trial {
     before: Option<BTreeSet<String>>,
     /// What is wrong with the new guard. Without it, a trial that ends was only cut off.
     reason: Option<String>,
+}
+
+impl Trial {
+    /// Whether somebody installed another guard than the one this trial left. `installed` is its SHA-256.
+    fn is_overtaken(&self, installed: &str) -> bool {
+        match self.phase {
+            Phase::Prepared => installed != self.replaces,
+            Phase::Restart | Phase::Booted => installed != self.sha256,
+            Phase::Switching | Phase::GoingBack => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,12 +336,6 @@ pub fn prepare(host: &dyn Host, paths: &Paths, from: &Path) -> Result<bool> {
             config.display()
         );
     }
-    // Of two at once, one would copy what the other's judge has just installed.
-    let one_at_a_time = fs::File::open(&paths.dir)?;
-    one_at_a_time.try_lock().context("another update is starting")?;
-    if systemctl(host, &["is-active", UPDATE_UNIT]).is_ok() {
-        bail!("an update is still being judged; try again once {UPDATE_UNIT} has ended");
-    }
     let new = version(host, from)?;
     let old = version(host, &installed)?;
     if old == new {
@@ -339,7 +351,20 @@ pub fn prepare(host: &dyn Host, paths: &Paths, from: &Path) -> Result<bool> {
         bail!("the guard {new} can't use this configuration, so nothing was changed: {err:#}");
     }
 
-    let open = paths.trial()?;
+    // Of two at once, one would copy what the other's judge has just installed. Only now, as `apply` locks the
+    // directory too.
+    let one_at_a_time = fs::File::open(&paths.dir)?;
+    one_at_a_time.try_lock().context("another update is starting")?;
+    if systemctl(host, &["is-active", UPDATE_UNIT]).is_ok() {
+        bail!("an update is still being judged; try again once {UPDATE_UNIT} has ended");
+    }
+    let replaces = sha256(&installed)?;
+    let mut open = paths.trial()?;
+    if open.as_ref().is_some_and(|trial| trial.is_overtaken(&replaces)) {
+        // That one is the way back now.
+        end(host, paths)?;
+        open = None;
+    }
     let before = match &open {
         // The guard installed now is itself on trial, so the way back stays the one before it.
         Some(trial) if matches!(trial.phase, Phase::Prepared | Phase::Restart | Phase::Booted) => {
@@ -367,6 +392,7 @@ pub fn prepare(host: &dyn Host, paths: &Paths, from: &Path) -> Result<bool> {
     paths.save(&Trial {
         version: new.clone(),
         sha256: sha256(&paths.candidate())?,
+        replaces,
         phase: Phase::Prepared,
         boot_id: host.boot_id()?,
         before,
@@ -420,6 +446,7 @@ pub fn judge(host: &dyn Host, paths: &Paths) -> Result<()> {
         Err(err) => Trial {
             version: "unknown".to_string(),
             sha256: String::new(),
+            replaces: String::new(),
             phase: Phase::GoingBack,
             boot_id: String::new(),
             before: None,
@@ -437,8 +464,7 @@ pub fn judge(host: &dyn Host, paths: &Paths) -> Result<()> {
     }
     // Or installed another one, and not only the file is damaged.
     let installed = sha256(&paths.installed());
-    if matches!(trial.phase, Phase::Restart | Phase::Booted)
-        && installed.as_ref().is_ok_and(|now| *now != trial.sha256)
+    if installed.as_ref().is_ok_and(|now| trial.is_overtaken(now))
         && version(host, &paths.installed()).is_ok()
     {
         host.ready();
@@ -499,17 +525,22 @@ pub fn judge(host: &dyn Host, paths: &Paths) -> Result<()> {
 fn load_proven_rules(host: &dyn Host, paths: &Paths) {
     let load = |config: PathBuf| -> Result<()> {
         let args = ["--config", &config.to_string_lossy(), "apply"];
-        host.run(&paths.proven(), &args, BOOT_STEP)?;
+        host.run(&paths.proven(), &args, APPLY)?;
         if config == paths.config {
             // Somebody may have changed it since the update.
-            copy(&config, &paths.update("egress.json"), 0o640)?;
+            let copied = copy(&config, &paths.update("egress.json"), 0o640);
+            warn("cannot copy the configuration", copied);
         }
         Ok(())
     };
-    warn(
-        "cannot load the rules of the guard from before the update",
-        readable_config(host, paths).and_then(load),
-    );
+    let start = host.uptime();
+    while let Err(err) = readable_config(host, paths).and_then(load) {
+        eprintln!("WARNING: cannot load the rules of the guard from before the update: {err:#}");
+        if host.uptime().saturating_sub(start) >= TRY_AGAIN {
+            break;
+        }
+        host.pause(Duration::from_secs(5));
+    }
 }
 
 /// The configuration for the proven guard. An earlier guard refuses fields it doesn't know. Then it is the last
@@ -546,11 +577,13 @@ fn readable_config(host: &dyn Host, paths: &Paths) -> Result<PathBuf> {
 fn put_proven_files_back(host: &dyn Host, paths: &Paths, trial: &mut Trial) {
     trial.phase = Phase::GoingBack;
     warn("cannot save the state of the update", paths.save(trial));
-    let dir = paths.dir.to_string_lossy();
-    let install = ["install", "--dir", &dir, "--no-enable"];
-    let back = guard(host, paths, &paths.proven(), &install, BOOT_STEP).or_else(|err| {
+    warn(
+        "cannot restore what the guard from before reads",
+        restore_readable(host, paths),
+    );
+    let back = install(host, paths, &paths.proven(), &["--no-enable"], BOOT_STEP).or_else(|err| {
         eprintln!("WARNING: putting only the binary back: {err:#}");
-        copy(&paths.proven(), &paths.installed(), 0o755).map(|()| String::new())
+        copy(&paths.proven(), &paths.installed(), 0o755)
     });
     warn("cannot put the guard from before the update back", back);
     warn(
@@ -571,6 +604,21 @@ fn switch(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
             println!("Wrong before the update already: {}", join(&before));
         }
         trial.before = Some(before);
+    }
+    if let Err(err) = stop_units(host, paths) {
+        // Nothing is changed yet, and it says nothing about the new guard.
+        for unit in [CHECK_TIMER, WATCH_UNIT] {
+            warn("cannot start a unit", systemctl(host, &["start", unit]));
+        }
+        paths.report(&trial.version, State::Interrupted, Some(format!("{err:#}")))?;
+        if sha256(&paths.proven()).is_ok_and(|proven| proven == trial.replaces) {
+            return end(host, paths);
+        }
+        // The installed one is still on trial itself.
+        trial.version = version(host, &paths.installed())?;
+        trial.sha256.clone_from(&trial.replaces);
+        trial.phase = Phase::Restart;
+        return paths.save(&trial);
     }
     trial.phase = Phase::Switching;
     paths.save(&trial)?;
@@ -642,20 +690,33 @@ fn started_in_time(host: &dyn Host) -> Result<()> {
     Ok(())
 }
 
+/// Stops the timer, the check and the watcher of one version, before the other works on the same rules. The lock
+/// makes sure that neither is in the middle of its requests to UniFi.
+fn stop_units(host: &dyn Host, paths: &Paths) -> Result<()> {
+    let lock = acquire_controller_lock(&state_path_for(&paths.config));
+    let mut stopped = Ok(());
+    for unit in [CHECK_TIMER, CHECK_UNIT, WATCH_UNIT] {
+        stopped = systemctl(host, &["stop", unit]).map(drop).and(stopped);
+    }
+    stopped.and(lock.map(drop))
+}
+
+/// `install` of the guard in `binary`. Without an `egress.json` it would make one, in enforce mode.
+fn install(host: &dyn Host, paths: &Paths, binary: &Path, more: &[&str], limit: Duration) -> Result<()> {
+    if !paths.config.try_exists()? {
+        bail!("there is no {}", paths.config.display());
+    }
+    let dir = paths.dir.to_string_lossy();
+    let args: Vec<&str> = ["install", "--dir", &dir]
+        .into_iter()
+        .chain(more.iter().copied())
+        .collect();
+    guard(host, paths, binary, &args, limit).map(drop)
+}
+
 /// Installs the guard in `binary` and loads its rules. The chains stay loaded meanwhile: `apply` replaces them.
 fn load_guard(host: &dyn Host, paths: &Paths, binary: &Path) -> Result<()> {
-    // A check or the watcher of the other version must not work on the same rules. The lock makes sure that
-    // neither is in the middle of its requests to UniFi.
-    let lock = acquire_controller_lock(&state_path_for(&paths.config));
-    for unit in [CHECK_TIMER, CHECK_UNIT, WATCH_UNIT] {
-        warn(
-            "cannot stop a unit of the guard",
-            systemctl(host, &["stop", unit]),
-        );
-    }
-    drop(lock.inspect_err(|err| eprintln!("WARNING: {err:#}")));
-    let install = ["install", "--dir", &paths.dir.to_string_lossy()];
-    guard(host, paths, binary, &install, STEP).context("it can't be installed")?;
+    install(host, paths, binary, &[], STEP).context("it can't be installed")?;
     systemctl(host, &["restart", GUARD_UNIT]).context("it can't load its rules")?;
     Ok(())
 }
@@ -686,6 +747,7 @@ fn go_back(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
         });
     let state = if again { State::Interrupted } else { State::Failed };
     let reason = trial.reason.unwrap_or_else(|| CUT_OFF.to_string());
+    warn("the guard's units may still run", stop_units(host, paths));
     let back = load_guard(host, paths, &paths.proven());
     start_rest(host);
     warn(
@@ -729,7 +791,9 @@ fn restore_readable(host: &dyn Host, paths: &Paths) -> Result<()> {
             "WARNING: the guard from before can't read {}; its copy is back",
             live.display()
         );
-        copy(live, &live.with_extension("json.newer"), mode)?;
+        if live.try_exists()? {
+            copy(live, &live.with_extension("json.newer"), mode)?;
+        }
         copy(saved, live, mode)
     };
     let config = readable_config(host, paths)?;
@@ -749,7 +813,7 @@ fn restore_readable(host: &dyn Host, paths: &Paths) -> Result<()> {
 fn end(host: &dyn Host, paths: &Paths) -> Result<()> {
     let trial = paths.update("trial.json");
     if let Err(err) = fs::remove_file(&trial)
-        && err.kind() != std::io::ErrorKind::NotFound
+        && err.kind() != ErrorKind::NotFound
     {
         return Err(err).with_context(|| format!("cannot remove {}", trial.display()));
     }
@@ -765,6 +829,18 @@ fn end(host: &dyn Host, paths: &Paths) -> Result<()> {
 fn remove_files(paths: &Paths) {
     drop(fs::remove_file(paths.systemd.join(UPDATE_UNIT)));
     drop(fs::remove_dir_all(paths.dir.join(DIR)));
+}
+
+/// For an `install` by hand: how an earlier update ended says nothing about this guard.
+pub fn forget_result(config: &Path) -> Result<()> {
+    let paths = Paths::new(config, Path::new(""))?;
+    if paths.trial()?.is_none()
+        && let Err(err) = fs::remove_file(paths.dir.join(RESULT))
+        && err.kind() != ErrorKind::NotFound
+    {
+        return Err(err.into());
+    }
+    Ok(())
 }
 
 /// For `uninstall`: stops the judge, which would put a guard back, and forgets the trial.

@@ -59,6 +59,10 @@ struct Sim {
     /// The judge runs, and the networks wait for it.
     booting: Cell<bool>,
     judge_started: Cell<bool>,
+    /// So many times the rules don't load.
+    busy: Cell<u32>,
+    /// `systemctl stop` fails.
+    stuck: Cell<bool>,
     /// The power fails before this many steps more.
     cut_in: Cell<Option<u32>>,
     calls: RefCell<Vec<String>>,
@@ -86,6 +90,8 @@ impl Sim {
             internet: Cell::new(true),
             booting: Cell::new(false),
             judge_started: Cell::new(false),
+            busy: Cell::new(0),
+            stuck: Cell::new(false),
             cut_in: Cell::new(None),
             calls: RefCell::default(),
         };
@@ -286,7 +292,7 @@ impl Sim {
 }
 
 impl Host for Sim {
-    fn run(&self, program: &Path, args: &[&str], _limit: Duration) -> Result<String> {
+    fn run(&self, program: &Path, args: &[&str], limit: Duration) -> Result<String> {
         self.step();
         if program == Path::new("systemctl") {
             self.calls.borrow_mut().push(args.join(" "));
@@ -312,6 +318,7 @@ impl Host for Sim {
                     }
                 }
                 ["restart", UNIFI_NETWORK_UNIT] => self.lan.set(!self.installed().no_lan_after_boot),
+                ["stop", _] if self.stuck.get() => bail!("timed out"),
                 ["stop", unit] => drop(self.active.borrow_mut().remove(unit)),
                 ["start" | "restart", unit] => {
                     self.active.borrow_mut().remove(unit);
@@ -345,13 +352,26 @@ impl Host for Sim {
         };
         match args {
             ["--version"] => return Ok(format!("picket-unifi-guard {}\n", guard.version)),
-            ["apply", "--dry-run"] => readable()?,
+            ["apply", "--dry-run"] => {
+                // The real one waits for this lock, and gives up in the end.
+                let dir = fs::File::open(&self.paths.dir).unwrap();
+                dir.try_lock()
+                    .expect("a lock on the directory of the configuration");
+                readable()?;
+            }
             ["apply"] => {
                 readable()?;
+                // As its unit gives it.
+                assert!(limit >= Duration::from_secs(120));
+                if self.busy.get() > 0 {
+                    self.busy.set(self.busy.get() - 1);
+                    bail!("another program holds the lock");
+                }
                 self.apply(&guard, self.booting.get())?;
             }
             ["install", "--dir", _, rest @ ..] => {
-                readable()?;
+                // The real one makes a default configuration.
+                readable().expect("`install` without a configuration that it can read");
                 self.install(program, rest.is_empty())?;
             }
             _ => panic!("{args:?}"),
@@ -718,18 +738,147 @@ fn a_guard_with_its_configuration_elsewhere_is_not_updated() {
     assert!(!there(&sim.paths.dir.join(DIR)));
 }
 
-/// `prepare` was cut off after it had saved the trial, and somebody has replaced the guard since.
+/// The judge didn't start. The guard installed now is on trial itself, and not the way back.
 #[test]
 fn an_update_that_was_only_prepared_keeps_the_way_back() {
     let sim = Sim::new(&old());
-    prepare(&sim, &sim.paths, &sim.binary(&new())).unwrap();
-    sim.install(&sim.binary(&version("1.0.5")), true).unwrap();
+    sim.update(&new()).unwrap();
+    prepare(&sim, &sim.paths, &sim.binary(&version("1.0.5"))).unwrap();
     sim.update(&Guard {
         check_fails: true,
         ..version("1.0.6")
     })
     .unwrap();
     sim.assert_runs("1.0.3");
+}
+
+#[test]
+fn a_guard_that_somebody_installed_during_a_trial_is_the_way_back() {
+    let bad = Guard {
+        check_fails: true,
+        ..version("1.0.6")
+    };
+    for judged in [true, false] {
+        let sim = Sim::new(&old());
+        if judged {
+            sim.update(&new()).unwrap();
+        } else {
+            prepare(&sim, &sim.paths, &sim.binary(&new())).unwrap();
+        }
+        sim.install(&sim.binary(&version("1.0.5")), true).unwrap();
+        sim.start_units(false);
+        sim.update(&bad).unwrap();
+        sim.assert_runs("1.0.5");
+    }
+    // Nor does a restart undo it.
+    let sim = Sim::new(&old());
+    prepare(&sim, &sim.paths, &sim.binary(&new())).unwrap();
+    sim.install(&sim.binary(&version("1.0.5")), true).unwrap();
+    sim.reboot();
+    sim.assert_runs("1.0.5");
+}
+
+/// `install` would make a new one that enforces.
+#[test]
+fn a_configuration_that_is_gone_comes_back_with_the_guard() {
+    let monitor = include_str!("../../egress.example.json").replace("\"enforce\"", "\"monitor\"");
+    for boots in [1, 2] {
+        let sim = Sim::new(&old());
+        fs::write(&sim.paths.config, &monitor).unwrap();
+        sim.update(&Guard {
+            apply_fails_at_boot: true,
+            ..new()
+        })
+        .unwrap();
+        fs::remove_file(&sim.paths.config).unwrap();
+        if boots == 2 {
+            // The second one puts the files back before the guard starts.
+            assert!(sim.cut(8, || sim.reboot()));
+        }
+        sim.reboot();
+        sim.assert_runs("1.0.3");
+        assert_eq!(fs::read_to_string(&sim.paths.config).unwrap(), monitor);
+    }
+
+    // While the new guard is installed, too.
+    let sim = Sim::new(&old());
+    prepare(&sim, &sim.paths, &sim.binary(&new())).unwrap();
+    fs::remove_file(&sim.paths.config).unwrap();
+    sim.run_judge();
+    sim.assert_runs("1.0.3");
+    assert!(there(&sim.paths.config));
+}
+
+#[test]
+fn the_rules_from_before_get_a_second_try_at_boot() {
+    let sim = Sim::new(&old());
+    sim.update(&Guard {
+        apply_fails_at_boot: true,
+        ..new()
+    })
+    .unwrap();
+    sim.busy.set(2);
+    // `go_on_booting` asserts that the rules are there before the networks.
+    sim.reboot();
+    sim.assert_runs("1.0.3");
+
+    // It ends if that never works: a gateway without networks is no better.
+    let sim = Sim::new(&old());
+    sim.update(&new()).unwrap();
+    sim.busy.set(u32::MAX);
+    sim.reboot();
+    sim.assert_installed("1.0.4");
+}
+
+#[test]
+fn nothing_changes_while_the_old_units_still_run() {
+    let sim = Sim::new(&old());
+    sim.stuck.set(true);
+    sim.update(&new()).unwrap();
+    sim.assert_runs("1.0.3");
+    assert!(!sim.called(&format!("restart {GUARD_UNIT}")));
+    assert_eq!(sim.state(), Some(State::Interrupted));
+
+    // A guard that is on trial stays so.
+    let sim = Sim::new(&old());
+    sim.update(&Guard {
+        apply_fails_at_boot: true,
+        ..new()
+    })
+    .unwrap();
+    sim.stuck.set(true);
+    sim.update(&version("1.0.5")).unwrap();
+    sim.assert_installed("1.0.4");
+    sim.stuck.set(false);
+    sim.reboot();
+    sim.assert_runs("1.0.3");
+
+    // The way back doesn't wait for them.
+    let sim = Sim::new(&old());
+    sim.update(&Guard {
+        apply_fails_at_boot: true,
+        ..new()
+    })
+    .unwrap();
+    sim.stuck.set(true);
+    sim.reboot();
+    sim.assert_runs("1.0.3");
+}
+
+#[test]
+fn an_install_by_hand_forgets_how_the_last_update_ended() {
+    let sim = Sim::new(&old());
+    sim.update(&Guard {
+        check_fails: true,
+        ..new()
+    })
+    .unwrap();
+    forget_result(&sim.paths.config).unwrap();
+    assert_eq!(sim.state(), None);
+    // The judge installs guards too.
+    sim.update(&new()).unwrap();
+    forget_result(&sim.paths.config).unwrap();
+    assert_eq!(sim.state(), Some(State::Trial));
 }
 
 #[test]
@@ -854,14 +1003,17 @@ fn a_power_cut_at_any_step_leaves_one_whole_guard() {
 /// get a third time.
 #[test]
 fn an_update_is_cut_off_twice_at_most() {
+    // The first moment at which the new guard is installed.
+    let steps = (0..)
+        .find(|&steps| {
+            let sim = Sim::new(&old());
+            assert!(sim.cut(steps, || sim.update(&new()).unwrap()));
+            sim.installed().version == "1.0.4"
+        })
+        .unwrap();
     let sim = Sim::new(&old());
     for state in [State::Interrupted, State::Failed] {
-        // While the new guard starts.
-        let mut steps = 0;
-        while sim.cut(steps, || sim.update(&new()).unwrap()) && sim.installed().version == "1.0.3" {
-            sim.reboot();
-            steps += 1;
-        }
+        assert!(sim.cut(steps, || sim.update(&new()).unwrap()));
         sim.reboot();
         sim.assert_runs("1.0.3");
         assert_eq!(sim.state(), Some(state));

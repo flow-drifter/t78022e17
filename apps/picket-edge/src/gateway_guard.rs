@@ -69,24 +69,28 @@ fn older(
     offer: Option<&GuardReleaseOffer>,
     last: Option<&LastUpdate>,
 ) -> Option<Older> {
-    let failed = last.is_some_and(|last| last.version == own && last.state == "failed");
-    let Some(guard) = guard else {
-        return failed.then_some(Older::Waits("its update failed, and it doesn't report since"));
-    };
-    if compare_versions(guard, own) != Some(Ordering::Less) {
+    let order = guard.and_then(|guard| compare_versions(guard, own));
+    if order == Some(Ordering::Greater) {
         return None;
     }
-    let Some(last) = last else {
-        // It may be that this version failed.
-        return Some(Older::Waits("its guard-update.json can't be read"));
-    };
-    if failed {
+    // First, as the guard may not have gone back, and then has this version, or doesn't even report.
+    if let Some(last) = last
+        && last.version == own
+        && last.state == "failed"
+    {
         let why = cap_text(last.reason.as_deref().unwrap_or("no reason given"), 400);
         return Some(Older::Failed(format!(
             "the update to {own} failed and isn't tried again by itself; to try it, run `picket-unifi-guard update` \
              of {own} on the gateway. What was wrong: {why}"
         )));
     }
+    if order != Some(Ordering::Less) {
+        return None;
+    }
+    let Some(last) = last else {
+        // It may be that this version failed.
+        return Some(Older::Waits("its guard-update.json can't be read"));
+    };
     if last.version == own && matches!(&*last.state, "ok" | "trial") {
         return Some(Older::Waits(
             "that version was installed and somebody put an older one back; run `picket-unifi-guard update` of the \
@@ -154,11 +158,11 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
                     .to_owned()
             }),
         };
-        let guard = guard.unwrap_or("an unknown version");
+        let guard = guard.unwrap_or("of an unknown version");
         report(
             &edge,
             Some(format!(
-                "picket-unifi-guard on this gateway stays on {guard}, older than {own}: {why}"
+                "picket-unifi-guard on this gateway is {guard}, and the edge {own}: {why}"
             )),
         );
     }
@@ -351,15 +355,15 @@ mod tests {
         }
         std::fs::remove_file(&path).unwrap();
         assert!(last_update(&path).unwrap().version.is_empty());
-        // It went back to a guard that doesn't even report.
+        // It didn't get back, or to a guard that doesn't even report. A newer one is somebody's choice.
         let failed = LastUpdate {
             version: "1.0.4".into(),
             state: "failed".into(),
             reason: None,
         };
-        assert!(matches!(
-            older(None, "1.0.4", "aarch64", true, Some(&ours), Some(&failed)),
-            Some(Older::Waits(_))
-        ));
+        let find = |guard| older(guard, "1.0.4", "aarch64", true, Some(&ours), Some(&failed));
+        assert!(matches!(find(None), Some(Older::Failed(_))));
+        assert!(matches!(find(Some("1.0.4")), Some(Older::Failed(_))));
+        assert_eq!(find(Some("1.0.5")), None);
     }
 }

@@ -713,19 +713,24 @@ pub fn nat_exemption_active(cfg: &GuardConfig, uids: &ResolvedUids) -> bool {
 }
 
 /// Whether the backstop's SNAT rules are loaded without the exception for Picket, so that Picket on
-/// this gateway reaches nothing over IPv4 through a WAN. False if it can't tell.
-pub fn picket_is_cut_off(blackhole_ipv4: Ipv4Addr) -> bool {
+/// this gateway reaches nothing over IPv4 through a WAN. False if it can't tell. Without `picket_uid` an
+/// exception for any user counts.
+pub fn picket_is_cut_off(blackhole_ipv4: Ipv4Addr, picket_uid: Option<u32>) -> bool {
     dump_live_table(Family::V4, "nat", Some("POSTROUTING"))
-        .is_ok_and(|dump| snat_without_exemption(&dump, blackhole_ipv4))
+        .is_ok_and(|dump| snat_without_exemption(&dump, blackhole_ipv4, picket_uid))
 }
 
-fn snat_without_exemption(nat_dump: &TableDump, blackhole_ipv4: Ipv4Addr) -> bool {
+fn snat_without_exemption(nat_dump: &TableDump, blackhole_ipv4: Ipv4Addr, picket_uid: Option<u32>) -> bool {
     let jump = format!("-A POSTROUTING -j {NAT_CHAIN}");
+    let picket_uid = picket_uid.map(|uid| uid.to_string());
+    let exempts = |rule: &String| {
+        let tokens = rule_tokens(rule);
+        let after = |option: &str| tokens.windows(2).find(|w| w[0] == option).map(|w| w[1].clone());
+        after("--uid-owner").is_some_and(|uid| picket_uid.as_ref().is_none_or(|picket| *picket == uid))
+            && after("-j").is_some_and(|target| target == "MASQUERADE")
+    };
     let exempt = nat_dump.chain_rules("POSTROUTING").contains(&jump)
-        && nat_dump
-            .chain_rules(NAT_CHAIN)
-            .iter()
-            .any(|rule| rule.contains("--uid-owner") && rule.ends_with("-j MASQUERADE"));
+        && nat_dump.chain_rules(NAT_CHAIN).iter().any(exempts);
     !exempt && table_has_active_backstop_snat(nat_dump, blackhole_ipv4)
 }
 
@@ -3175,8 +3180,19 @@ COMMIT
                  {exempt_jump}-A POSTROUTING -j UBIOS_POSTROUTING_USER_HOOK\n{backstop}COMMIT\n"
             );
             let dump = parse_table_save(&save, "nat", Some("POSTROUTING")).unwrap();
-            assert_eq!(snat_without_exemption(&dump, blackhole), expected, "{save}");
-            assert!(!snat_without_exemption(&dump, Ipv4Addr::new(192, 0, 2, 2)));
+            for uid in [None, Some(990)] {
+                assert_eq!(snat_without_exemption(&dump, blackhole, uid), expected, "{save}");
+            }
+            // The rule is there, but for another user.
+            assert_eq!(
+                snat_without_exemption(&dump, blackhole, Some(99)),
+                !backstop.is_empty()
+            );
+            assert!(!snat_without_exemption(
+                &dump,
+                Ipv4Addr::new(192, 0, 2, 2),
+                Some(99)
+            ));
         }
     }
 }
