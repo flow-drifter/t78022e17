@@ -1,6 +1,6 @@
 //! Updates the guard of a gateway, and goes back by itself if the new version is bad.
 //!
-//! `update` copies the installed guard, the *proven* one, and the new one to `update/` and starts
+//! `update` copies the installed guard, the *proven* one, and the new one to `guard-update/` and starts
 //! [`UPDATE_UNIT`]. That runs a copy of the proven guard as the *judge*, so a version never judges
 //! itself. The judge installs the new guard and compares what is wrong then with what was wrong
 //! before ([`wait_until_good`]). Some faults show only at a boot (#2357), so the trial stays open until the
@@ -14,18 +14,23 @@
 //! What another version of the guard, or the edge, relies on (`docs/edge-release.md` says how it may change):
 //! - the commands `--version`, `apply`, `apply --dry-run`, `install`, `install --no-enable` and
 //!   `update --from <file> [--no-wait]`, and that they fail with an exit code;
-//! - the names of the units, of `update/` and of [`RESULT`], with its fields.
+//! - the names of the units, of `guard-update/` and of [`RESULT`], with its fields;
+//! - that the guard's unit is ordered before [`UNIFI_NETWORK_UNIT`].
 //!
-//! `update/trial.json` is the judge's alone.
+//! `guard-update/trial.json` is the judge's alone.
 
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use picket_unifi::ledger::sha256_hex;
+use picket_version::compare_versions;
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::boots;
@@ -36,14 +41,14 @@ use crate::csp::{atomic_write_0644, atomic_write_bytes_0644, atomic_write_bytes_
 use crate::install::{
     BIN_NAME, CHECK_TIMER, CHECK_UNIT, FILES_UNIT, GUARD_UNIT, WATCH_UNIT, render_unit_update,
 };
-use crate::state::{STATE_FILENAME, load_ledger, state_path_for};
+use crate::state::{STATE_FILENAME, acquire_state_file_lock, load_ledger_unlocked, state_path_for};
 
 /// Written for a trial only, and removed with it.
 pub const UPDATE_UNIT: &str = "picket-unifi-guard-update.service";
 /// Next to `egress.json`, like [`RESULT`].
-const DIR: &str = "update";
+const DIR: &str = "guard-update";
 /// How the last update ended, or that it waits for a restart. Read by the edge.
-pub const RESULT: &str = "update.json";
+pub const RESULT: &str = "guard-update.json";
 /// UniFi's network service. It gives up after a few failed starts.
 const UNIFI_NETWORK_UNIT: &str = "udapi-server.service";
 
@@ -174,56 +179,76 @@ impl Paths {
     }
 
     fn trial(&self) -> Result<Option<Trial>> {
-        let path = self.update("trial.json");
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map(Some)
-                .with_context(|| format!("cannot read {}", path.display())),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err).with_context(|| format!("cannot read {}", path.display())),
-        }
+        read_json(&self.update("trial.json"))
     }
 
     fn save(&self, trial: &Trial) -> Result<()> {
         atomic_write_bytes_0644(&self.update("trial.json"), &serde_json::to_vec(trial)?)
     }
 
-    pub fn outcome(&self) -> Option<Outcome> {
-        serde_json::from_slice(&fs::read(self.dir.join(RESULT)).ok()?).ok()
+    pub fn outcome(&self) -> Result<Option<Outcome>> {
+        read_json(&self.dir.join(RESULT))
     }
 
-    fn report(&self, version: &str, state: State, reason: Option<String>) {
+    fn report(&self, version: &str, state: State, reason: Option<String>) -> Result<()> {
         let outcome = Outcome {
             version: version.to_string(),
             state,
             reason,
         };
         println!("Update to {outcome}");
-        let written = serde_json::to_vec(&outcome)
-            .map_err(anyhow::Error::from)
-            .and_then(|bytes| atomic_write_bytes_0644(&self.dir.join(RESULT), &bytes));
-        warn("cannot save the result", written);
+        atomic_write_bytes_0644(&self.dir.join(RESULT), &serde_json::to_vec(&outcome)?)
+            .context("cannot save the result")
     }
 
     /// The guard that prepares an update instead of `this` program: the installed one, or the one it
-    /// would go back to while it is itself on trial. `None` if that can't.
-    pub fn proven_guard(&self, host: &dyn Host, this: &Path) -> Option<PathBuf> {
-        let on_trial = self.trial().is_ok_and(|trial| trial.is_some()) && fs::metadata(self.proven()).is_ok();
-        let proven = if on_trial { self.proven() } else { self.installed() };
-        let other = fs::canonicalize(&proven).ok()? != fs::canonicalize(this).ok()?;
-        (other && host.run(&proven, &["update", "--help"], BOOT_STEP).is_ok()).then_some(proven)
+    /// would go back to while it is itself on trial. `None` if that is this program, or can't.
+    pub fn proven_guard(&self, host: &dyn Host, this: &Path) -> Result<Option<PathBuf>> {
+        let proven = match self.trial()? {
+            Some(_) => self.proven(),
+            None => self.installed(),
+        };
+        let real = |path: &Path| {
+            fs::canonicalize(path).with_context(|| format!("no guard is installed as {}", path.display()))
+        };
+        Ok((real(&proven)? != real(this)? && can_judge(&version(host, &proven)?)).then_some(proven))
     }
 
     /// Whether the guard starts at boot. Somebody who lifts it disables its unit.
     fn enabled(&self) -> bool {
-        let Ok(entries) = fs::read_dir(&self.systemd) else {
+        let Ok(mut entries) = fs::read_dir(&self.systemd) else {
             return true;
         };
-        entries.flatten().any(|entry| {
+        entries.any(|entry| {
+            // Only what is surely gone was taken away by somebody.
+            let Ok(entry) = entry else { return true };
             entry.path().extension() == Some(OsStr::new("wants"))
-                && fs::symlink_metadata(entry.path().join(GUARD_UNIT)).is_ok()
+                && !matches!(fs::symlink_metadata(entry.path().join(GUARD_UNIT)),
+                    Err(err) if err.kind() == ErrorKind::NotFound)
         })
     }
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .with_context(|| format!("cannot read {}", path.display())),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("cannot read {}", path.display())),
+    }
+}
+
+fn version(host: &dyn Host, binary: &Path) -> Result<String> {
+    let out = host.run(binary, &["--version"], BOOT_STEP)?;
+    let version = out.split_whitespace().last();
+    Ok(version.context("it prints no version")?.to_string())
+}
+
+/// Whether a guard of this version has `update`.
+// until-floor: 1.0.3
+fn can_judge(version: &str) -> bool {
+    compare_versions(version, "1.0.3") != Some(Ordering::Less)
 }
 
 fn warn(what: &str, result: Result<impl Sized>) {
@@ -265,16 +290,31 @@ pub fn prepare(host: &dyn Host, paths: &Paths, from: &Path) -> Result<bool> {
     if !paths.enabled() || systemctl(host, &["is-active", GUARD_UNIT]).is_err() {
         bail!("the guard isn't installed here or is switched off; `install` sets it up");
     }
+    let unit = paths.systemd.join(GUARD_UNIT);
+    let text = fs::read_to_string(&unit).with_context(|| format!("cannot read {}", unit.display()))?;
+    let (installed, config) = (paths.installed(), &paths.config);
+    let starts = format!(
+        "ExecStart={} --config {} apply",
+        installed.display(),
+        config.display()
+    );
+    if !text.lines().any(|line| line == starts) {
+        bail!(
+            "{} doesn't start {} with {}; only a guard next to its configuration can be updated",
+            unit.display(),
+            installed.display(),
+            config.display()
+        );
+    }
+    // Of two at once, one would copy what the other's judge has just installed.
+    let one_at_a_time = fs::File::open(&paths.dir)?;
+    one_at_a_time.try_lock().context("another update is starting")?;
     if systemctl(host, &["is-active", UPDATE_UNIT]).is_ok() {
         bail!("an update is still being judged; try again once {UPDATE_UNIT} has ended");
     }
-    let version = |binary: &Path| -> Result<String> {
-        let out = host.run(binary, &["--version"], BOOT_STEP)?;
-        let version = out.split_whitespace().last().context("it prints no version")?;
-        Ok(version.to_string())
-    };
-    let new = version(from).with_context(|| format!("cannot use {}", from.display()))?;
-    if version(&paths.installed()).is_ok_and(|installed| installed == new) {
+    let new = version(host, from)?;
+    let old = version(host, &installed)?;
+    if old == new {
         println!("The guard {new} is installed already.");
         return Ok(false);
     }
@@ -283,33 +323,25 @@ pub fn prepare(host: &dyn Host, paths: &Paths, from: &Path) -> Result<bool> {
             &new,
             State::Failed,
             Some(format!("it can't use egress.json: {err:#}")),
-        );
+        )?;
         bail!("the guard {new} can't use this configuration, so nothing was changed: {err:#}");
     }
 
     let open = paths.trial()?;
     let before = match &open {
         // The guard installed now is itself on trial, so the way back stays the one before it.
-        Some(trial) if matches!(trial.phase, Phase::Restart | Phase::Booted) => trial.before.clone(),
-        Some(trial) if trial.phase != Phase::Prepared => {
-            bail!("the last update hasn't ended; start {UPDATE_UNIT} to finish it")
+        Some(trial) if matches!(trial.phase, Phase::Prepared | Phase::Restart | Phase::Booted) => {
+            trial.before.clone()
         }
-        _ => {
+        Some(_) => bail!("the last update hasn't ended; start {UPDATE_UNIT} to finish it"),
+        None => {
             let dir = paths.dir.join(DIR);
             fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
             // The probes run it as another user.
             fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o755))?;
-            copy(&paths.installed(), &paths.proven(), 0o755)?;
-            // until-floor: 1.0.3: a guard of 1.0.2 can't judge, so the new one does.
-            let can_judge = host
-                .run(&paths.proven(), &["update", "--help"], BOOT_STEP)
-                .is_ok();
-            let judge = if can_judge {
-                paths.proven()
-            } else {
-                from.to_path_buf()
-            };
-            copy(&judge, &paths.judge(), 0o755)?;
+            copy(&installed, &paths.proven(), 0o755)?;
+            let judge = if can_judge(&old) { &installed } else { from };
+            copy(judge, &paths.judge(), 0o755)?;
             // What the proven guard can read for sure.
             copy(&paths.config, &paths.update("egress.json"), 0o640)?;
             let state = state_path_for(&paths.config);
@@ -343,7 +375,7 @@ pub fn wait(host: &dyn Host, paths: &Paths) -> Result<bool> {
     while systemctl(host, &["is-active", UPDATE_UNIT]).is_ok() {
         host.pause(Duration::from_secs(2));
     }
-    let outcome = paths.outcome().context("the update left no result")?;
+    let outcome = paths.outcome()?.context("the update left no result")?;
     match outcome.state {
         State::Ok => println!("The guard {} is installed.", outcome.version),
         State::Trial => println!(
@@ -379,10 +411,11 @@ pub fn judge(host: &dyn Host, paths: &Paths) -> Result<()> {
             reason: Some(format!("{err:#}")),
         },
     };
-    let is_installed = |sha256_of: &str| sha256(&paths.installed()).is_ok_and(|now| now == sha256_of);
+    let installed = sha256(&paths.installed());
     // Somebody lifted the guard or installed another one meanwhile. That stays.
     let settled = matches!(trial.phase, Phase::Restart | Phase::Booted);
-    if !paths.enabled() || (settled && !is_installed(&trial.sha256)) {
+    let other = installed.as_ref().is_ok_and(|now| *now != trial.sha256);
+    if !paths.enabled() || (settled && other) {
         host.ready();
         return end(host, paths);
     }
@@ -391,7 +424,7 @@ pub fn judge(host: &dyn Host, paths: &Paths) -> Result<()> {
     if rebooted {
         load_proven_rules(host, paths);
     }
-    let same_as_before = sha256(&paths.proven()).is_ok_and(|proven| is_installed(&proven));
+    let same_as_before = sha256(&paths.proven()).is_ok_and(|proven| installed.is_ok_and(|now| now == proven));
     match trial.phase {
         Phase::Prepared if !rebooted => {
             host.ready();
@@ -438,22 +471,28 @@ pub fn judge(host: &dyn Host, paths: &Paths) -> Result<()> {
     } else {
         host.ready();
     }
-    go_back(host, paths, trial, false)
+    go_back(host, paths, trial)
 }
 
 /// Loads the rules of the guard that is known to work, before the one on trial starts. If that crashes,
 /// hangs or can't read its configuration, the gateway's own traffic is blocked all the same.
 fn load_proven_rules(host: &dyn Host, paths: &Paths) {
     let saved = paths.update("egress.json");
-    let loaded = guard(host, paths, &paths.proven(), &["apply"], BOOT_STEP).or_else(|err| {
-        eprintln!("WARNING: trying the configuration from before the update: {err:#}");
-        let args = ["--config", &saved.to_string_lossy(), "apply"];
-        host.run(&paths.proven(), &args, BOOT_STEP)
-    });
-    warn(
-        "cannot load the rules of the guard from before the update",
-        loaded,
-    );
+    match guard(host, paths, &paths.proven(), &["apply"], BOOT_STEP) {
+        // Somebody may have changed it since the update.
+        Ok(_) => warn(
+            "cannot copy the configuration",
+            copy(&paths.config, &saved, 0o640),
+        ),
+        Err(err) => {
+            eprintln!("WARNING: trying the configuration from before the update: {err:#}");
+            let args = ["--config", &saved.to_string_lossy(), "apply"];
+            warn(
+                "cannot load the rules of the guard from before the update",
+                host.run(&paths.proven(), &args, BOOT_STEP),
+            );
+        }
+    }
 }
 
 /// At boot, before the guard starts: its binary and units from before the update.
@@ -488,44 +527,74 @@ fn switch(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
     }
     trial.phase = Phase::Switching;
     paths.save(&trial)?;
-    match start_guard(host, paths, &paths.candidate()).and_then(|()| wait_until_good(host, paths, &mut trial))
-    {
+    let before = trial.before.clone().unwrap_or_default();
+    let started = load_guard(host, paths, &paths.candidate())
+        .and_then(|()| new_traffic_faults(host, paths, &before))
+        .and_then(|_| start_rest(host));
+    match started.and_then(|()| wait_until_good(host, paths, &mut trial)) {
         Ok(()) => {
             systemctl(host, &["start", CHECK_TIMER])?;
             trial.phase = Phase::Restart;
             trial.reason = None;
             paths.save(&trial)?;
-            paths.report(&trial.version, State::Trial, None);
+            warn(
+                "the edge won't know",
+                paths.report(&trial.version, State::Trial, None),
+            );
             Ok(())
         }
         Err(err) => {
             trial.reason = Some(format!("{err:#}"));
-            go_back(host, paths, trial, false)
+            go_back(host, paths, trial)
         }
     }
 }
 
 /// Judges the boot with the new guard.
 fn prove(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
-    wait_until_booted(host);
-    // Only then is it clear how often systemd had to start it.
-    match wait_until_good(host, paths, &mut trial).and_then(|()| started_at_once(host)) {
+    let good = watch_boot(host, paths, &trial)
+        .and_then(|()| wait_until_good(host, paths, &mut trial))
+        // Only then is it clear how often systemd had to start it.
+        .and_then(|()| started_in_time(host));
+    match good {
         Ok(()) => {
-            paths.report(&trial.version, State::Ok, None);
+            warn(
+                "the edge won't know",
+                paths.report(&trial.version, State::Ok, None),
+            );
             end(host, paths)
         }
         Err(err) => {
-            let reason = format!("{err:#}");
-            let lan_lost = reason.contains(NO_LAN);
-            trial.reason = Some(format!("after a restart: {reason}"));
-            go_back(host, paths, trial, lan_lost)
+            trial.reason = Some(format!("after a restart: {err:#}"));
+            go_back(host, paths, trial)
         }
     }
 }
 
-/// systemd starts a guard that failed again after some seconds, when the networks are up already. At this
-/// boot the judge had loaded rules. At the next one there would be none meanwhile.
-fn started_at_once(host: &dyn Host) -> Result<()> {
+/// Tests the traffic until the gateway has booted. UniFi writes its own rules meanwhile, and the guard puts
+/// its own back. So only what is wrong twice in a row counts.
+fn watch_boot(host: &dyn Host, paths: &Paths, trial: &Trial) -> Result<()> {
+    let known = trial.before.clone().unwrap_or_default();
+    let mut last = BTreeSet::new();
+    while host.uptime() < BOOTED {
+        let now = &traffic(host, paths).0 - &known;
+        let twice = &now & &last;
+        if !twice.is_empty() {
+            bail!("{}", join(&twice));
+        }
+        last = now;
+        host.pause(RETRY.min(BOOTED.saturating_sub(host.uptime())));
+    }
+    Ok(())
+}
+
+/// At this boot the judge had loaded rules. At the next one there would be none until the guard's unit has
+/// run, so the networks have to wait for that, and systemd starts a guard that failed only some seconds later.
+fn started_in_time(host: &dyn Host) -> Result<()> {
+    let before = systemctl(host, &["show", "--property=Before", "--value", GUARD_UNIT])?;
+    if !before.split_whitespace().any(|unit| unit == UNIFI_NETWORK_UNIT) {
+        bail!("the networks don't wait for it");
+    }
     let restarts = systemctl(host, &["show", "--property=NRestarts", "--value", GUARD_UNIT])?;
     if restarts.trim() != "0" {
         bail!("it didn't start at the first try");
@@ -533,8 +602,8 @@ fn started_at_once(host: &dyn Host) -> Result<()> {
     Ok(())
 }
 
-/// Installs the guard in `binary` and starts it. The chains stay loaded meanwhile: `apply` replaces them.
-fn start_guard(host: &dyn Host, paths: &Paths, binary: &Path) -> Result<()> {
+/// Installs the guard in `binary` and loads its rules. The chains stay loaded meanwhile: `apply` replaces them.
+fn load_guard(host: &dyn Host, paths: &Paths, binary: &Path) -> Result<()> {
     // A check or the watcher of the other version must not work on the same rules.
     for unit in [CHECK_TIMER, CHECK_UNIT, WATCH_UNIT] {
         warn(
@@ -545,12 +614,16 @@ fn start_guard(host: &dyn Host, paths: &Paths, binary: &Path) -> Result<()> {
     let install = ["install", "--dir", &paths.dir.to_string_lossy()];
     guard(host, paths, binary, &install, STEP).context("it can't be installed")?;
     systemctl(host, &["restart", GUARD_UNIT]).context("it can't load its rules")?;
+    Ok(())
+}
+
+fn start_rest(host: &dyn Host) -> Result<()> {
     systemctl(host, &["restart", FILES_UNIT]).context("it can't write its files")?;
     systemctl(host, &["start", WATCH_UNIT]).context("its watcher doesn't start")?;
     Ok(())
 }
 
-fn go_back(host: &dyn Host, paths: &Paths, mut trial: Trial, lan_lost: bool) -> Result<()> {
+fn go_back(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
     println!(
         "Going back to the guard from before: {}",
         trial.reason.as_deref().unwrap_or(CUT_OFF)
@@ -564,12 +637,12 @@ fn go_back(host: &dyn Host, paths: &Paths, mut trial: Trial, lan_lost: bool) -> 
         restore_readable(host, paths),
     );
     let again = trial.reason.is_none()
-        && paths
-            .outcome()
-            .is_none_or(|last| last.version != trial.version || last.state != State::Interrupted);
+        && paths.outcome().is_ok_and(|last| {
+            last.is_none_or(|last| last.version != trial.version || last.state != State::Interrupted)
+        });
     let state = if again { State::Interrupted } else { State::Failed };
     let reason = trial.reason.unwrap_or_else(|| CUT_OFF.to_string());
-    let back = start_guard(host, paths, &paths.proven());
+    let back = load_guard(host, paths, &paths.proven()).and_then(|()| start_rest(host));
     warn(
         "cannot start the check timer",
         systemctl(host, &["start", CHECK_TIMER]),
@@ -577,10 +650,15 @@ fn go_back(host: &dyn Host, paths: &Paths, mut trial: Trial, lan_lost: bool) -> 
     if let Err(err) = back {
         // The rules loaded last stay, and systemd starts the judge again.
         let reason = format!("{reason}. The guard from before doesn't start either: {err:#}");
-        paths.report(&trial.version, State::Failed, Some(reason));
+        warn(
+            "the edge won't know",
+            paths.report(&trial.version, State::Failed, Some(reason)),
+        );
         return Err(err);
     }
-    if lan_lost {
+    let had_lan = trial.before.is_some_and(|before| !before.contains(NO_LAN));
+    let has_lan = load_config(&paths.config).and_then(|cfg| host.lan_has_address(&cfg));
+    if had_lan && matches!(has_lan, Ok(false)) {
         // It may have given up at its start because of the new guard. Without a LAN network the gateway
         // serves nobody whom this could interrupt.
         warn(
@@ -592,12 +670,15 @@ fn go_back(host: &dyn Host, paths: &Paths, mut trial: Trial, lan_lost: bool) -> 
             systemctl(host, &["restart", UNIFI_NETWORK_UNIT]),
         );
     }
-    paths.report(&trial.version, state, Some(reason));
+    // If that fails the trial stays open, and systemd starts the judge again. Otherwise the edge would ask for
+    // the same version for ever.
+    paths.report(&trial.version, state, Some(reason))?;
     end(host, paths)
 }
 
 /// The new guard changes `egress.json` only when somebody asks it to, and an earlier guard refuses fields it
-/// doesn't know. The newer files are kept next to the ones put back.
+/// doesn't know. A copy comes back only if it can be read and the file itself can't. The newer files are kept
+/// next to the ones put back.
 fn restore_readable(host: &dyn Host, paths: &Paths) -> Result<()> {
     let put_back = |name: &str, live: &Path, mode: u32| -> Result<()> {
         eprintln!(
@@ -607,11 +688,17 @@ fn restore_readable(host: &dyn Host, paths: &Paths) -> Result<()> {
         copy(live, &live.with_extension("json.newer"), mode)?;
         copy(&paths.update(name), live, mode)
     };
-    if guard(host, paths, &paths.proven(), &["apply", "--dry-run"], BOOT_STEP).is_err() {
+    let reads = |config: &Path| {
+        let args = ["--config", &config.to_string_lossy(), "apply", "--dry-run"];
+        host.run(&paths.proven(), &args, BOOT_STEP).is_ok()
+    };
+    if !reads(&paths.config) && reads(&paths.update("egress.json")) {
         put_back("egress.json", &paths.config, 0o640)?;
     }
     let state = state_path_for(&paths.config);
-    if load_ledger(&state).is_err() {
+    let saved = paths.update(STATE_FILENAME);
+    let _lock = acquire_state_file_lock(&state)?;
+    if load_ledger_unlocked(&state).is_err() && saved.try_exists()? && load_ledger_unlocked(&saved).is_ok() {
         put_back(STATE_FILENAME, &state, 0o600)?;
     }
     Ok(())
@@ -665,15 +752,8 @@ fn wait_until_good(host: &dyn Host, paths: &Paths, trial: &mut Trial) -> Result<
     loop {
         // That comes from the rules, so no wait makes it better, and meanwhile the gateway's traffic gets
         // out, or nobody has DNS.
-        let (traffic, conclusive) = traffic(host, paths);
-        let new: BTreeSet<String> = traffic.difference(&before).cloned().collect();
-        if !new.is_empty() {
-            bail!("{}", join(&new));
-        }
-        let new: BTreeSet<String> = faults(host, paths, &before)
-            .difference(&before)
-            .cloned()
-            .collect();
+        let conclusive = new_traffic_faults(host, paths, &before)?;
+        let new = &faults(host, paths, &before) - &before;
         let late = host.uptime().saturating_sub(start) >= SETTLE;
         // Without a route to the Internet the probes have no result. That is no fault, but worth a wait.
         if new.is_empty() && (conclusive || late) {
@@ -690,6 +770,16 @@ fn wait_until_good(host: &dyn Host, paths: &Paths, trial: &mut Trial) -> Result<
         }
         host.pause(RETRY);
     }
+}
+
+/// Fails if something is wrong with the traffic that isn't `known`. Says whether the probes had a result.
+fn new_traffic_faults(host: &dyn Host, paths: &Paths, known: &BTreeSet<String>) -> Result<bool> {
+    let (faults, conclusive) = traffic(host, paths);
+    let new = &faults - known;
+    if !new.is_empty() {
+        bail!("{}", join(&new));
+    }
+    Ok(conclusive)
 }
 
 /// What is wrong with the traffic, and whether the probes had a result.
@@ -712,8 +802,11 @@ fn faults(host: &dyn Host, paths: &Paths, known: &BTreeSet<String>) -> BTreeSet<
         }
     }
     match load_config(&paths.config) {
-        Ok(cfg) if host.lan_has_address(&cfg).unwrap_or(false) => {}
-        Ok(_) => drop(faults.insert(NO_LAN.to_string())),
+        Ok(cfg) => match host.lan_has_address(&cfg) {
+            Ok(true) => {}
+            Ok(false) => drop(faults.insert(NO_LAN.to_string())),
+            Err(err) => eprintln!("WARNING: cannot tell whether the LAN networks are up: {err:#}"),
+        },
         Err(err) => drop(faults.insert(format!("{err:#}"))),
     }
     if faults.is_subset(known)

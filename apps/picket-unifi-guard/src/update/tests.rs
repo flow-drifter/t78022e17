@@ -13,14 +13,15 @@ use super::*;
 #[serde(default)]
 struct Guard {
     version: String,
-    /// It has no `update`, as 1.0.2.
-    cannot_judge: bool,
     install_fails: bool,
     /// Its rules don't load, at once or only at a boot.
     apply_fails: bool,
     apply_fails_at_boot: bool,
     /// It fails at a boot too, but not when systemd starts it again.
     starts_late: bool,
+    /// Its unit doesn't make the networks wait.
+    unordered: bool,
+    leaks_after_boot: bool,
     check_fails: bool,
     traffic: Option<String>,
     no_lan_after_boot: bool,
@@ -142,7 +143,12 @@ impl Sim {
         }
         copy(binary, &self.paths.installed(), 0o755)?;
         self.step();
-        fs::write(self.unit(), &guard.version)?;
+        let starts = format!(
+            "ExecStart={} --config {} apply",
+            self.paths.installed().display(),
+            self.paths.config.display()
+        );
+        fs::write(self.unit(), format!("# {}\n{starts}\n", guard.version))?;
         self.step();
         if let Some(config) = &guard.writes_config {
             fs::write(&self.paths.config, config)?;
@@ -160,7 +166,11 @@ impl Sim {
         if guard.apply_fails || (at_boot && guard.apply_fails_at_boot) {
             bail!("it crashed");
         }
-        *self.rules.borrow_mut() = Some(guard.clone());
+        let mut rules = guard.clone();
+        if at_boot && guard.leaks_after_boot {
+            rules.traffic = Some("nobody isn't blocked".to_string());
+        }
+        *self.rules.borrow_mut() = Some(rules);
         Ok(())
     }
 
@@ -233,7 +243,7 @@ impl Sim {
     }
 
     fn state(&self) -> Option<State> {
-        self.paths.outcome().map(|outcome| outcome.state)
+        self.paths.outcome().unwrap().map(|outcome| outcome.state)
     }
 
     /// One version is installed, runs and loaded the rules, and no update is open.
@@ -248,7 +258,8 @@ impl Sim {
     #[track_caller]
     fn assert_installed(&self, version: &str) {
         assert_eq!(self.installed().version, version, "the binary");
-        assert_eq!(fs::read_to_string(self.unit()).unwrap(), version, "the units");
+        let unit = fs::read_to_string(self.unit()).unwrap();
+        assert_eq!(unit.lines().next(), Some(&*format!("# {version}")), "the units");
         assert_eq!(
             self.rules.borrow().as_ref().unwrap().version,
             version,
@@ -276,6 +287,10 @@ impl Host for Sim {
                 ["daemon-reload"] | ["reset-failed", _] => {}
                 ["show", "--property=NRestarts", "--value", GUARD_UNIT] => {
                     return Ok(format!("{}\n", u8::from(self.installed().starts_late)));
+                }
+                ["show", "--property=Before", "--value", GUARD_UNIT] => {
+                    let networks = ["", UNIFI_NETWORK_UNIT][usize::from(!self.installed().unordered)];
+                    return Ok(format!("sysinit.target {networks} shutdown.target\n"));
                 }
                 ["enable", unit] => self.enable(unit),
                 ["disable", unit] => drop(fs::remove_file(self.wants(unit))),
@@ -317,8 +332,6 @@ impl Host for Sim {
         };
         match args {
             ["--version"] => return Ok(format!("picket-unifi-guard {}\n", guard.version)),
-            ["update", "--help"] if guard.cannot_judge => bail!("unrecognized subcommand"),
-            ["update", "--help"] => {}
             ["apply", "--dry-run"] => readable()?,
             ["apply"] => {
                 readable()?;
@@ -374,20 +387,14 @@ fn new() -> Guard {
 
 #[test]
 fn a_good_guard_stays_after_one_good_boot() {
-    for old in [
-        old(),
-        // The first update to a release with `update`.
-        Guard {
-            cannot_judge: true,
-            ..version("1.0.2")
-        },
-    ] {
-        let sim = Sim::new(&old);
+    // The guard of 1.0.2 has no `update`, so there the new one judges.
+    for (old, judge) in [("1.0.3", "1.0.3"), ("1.0.2", "1.0.4")] {
+        let sim = Sim::new(&version(old));
         sim.update(&new()).unwrap();
         sim.assert_installed("1.0.4");
         assert_eq!(sim.state(), Some(State::Trial));
-        let judge: Guard = serde_json::from_slice(&fs::read(sim.paths.judge()).unwrap()).unwrap();
-        assert_eq!(judge.version, if old.cannot_judge { "1.0.4" } else { "1.0.3" });
+        let copied: Guard = serde_json::from_slice(&fs::read(sim.paths.judge()).unwrap()).unwrap();
+        assert_eq!(copied.version, judge);
 
         sim.reboot();
         sim.assert_runs("1.0.4");
@@ -448,14 +455,14 @@ fn a_bad_guard_is_replaced_at_once() {
             sim.uptime() == start,
             guard.traffic.is_some() || guard.install_fails || guard.apply_fails
         );
-        let outcome = sim.paths.outcome().unwrap();
+        let outcome = sim.paths.outcome().unwrap().unwrap();
         assert_eq!(
             (outcome.version.as_str(), outcome.state),
             ("1.0.4", State::Failed)
         );
         let config = fs::read_to_string(&sim.paths.config).unwrap();
         assert_eq!(config, include_str!("../../egress.example.json"));
-        load_ledger(&state_path_for(&sim.paths.config)).unwrap();
+        load_ledger_unlocked(&state_path_for(&sim.paths.config)).unwrap();
         sim.reboot();
         sim.assert_runs("1.0.3");
     }
@@ -507,6 +514,20 @@ fn a_guard_that_fails_only_at_a_boot_is_replaced() {
         ),
         (
             Guard {
+                unordered: true,
+                ..new()
+            },
+            false,
+        ),
+        (
+            Guard {
+                leaks_after_boot: true,
+                ..new()
+            },
+            false,
+        ),
+        (
+            Guard {
                 no_lan_after_boot: true,
                 ..new()
             },
@@ -522,6 +543,8 @@ fn a_guard_that_fails_only_at_a_boot_is_replaced() {
         assert_eq!(sim.state(), Some(State::Failed));
         assert!(sim.lan.get());
         assert_eq!(sim.called("restart udapi-server.service"), lan_lost);
+        // It doesn't wait for the end of the boot to close a leak.
+        assert_eq!(sim.uptime() < BOOTED, guard.leaks_after_boot);
     }
 }
 
@@ -603,25 +626,85 @@ fn uninstall_forgets_the_update() {
     .unwrap();
     assert_eq!(calls, [format!("disable --now {UPDATE_UNIT}")]);
     assert!(!there(&sim.paths.dir.join(DIR)));
-    assert!(sim.paths.outcome().is_none());
+    assert!(sim.paths.outcome().unwrap().is_none());
     assert!(!there(&sim.paths.systemd.join(UPDATE_UNIT)));
 }
 
 #[test]
 fn the_installed_guard_judges_unless_it_cannot() {
+    let proven = |sim: &Sim, this: &Path| sim.paths.proven_guard(sim, this).unwrap();
     let sim = Sim::new(&old());
     let from = sim.binary(&new());
-    assert_eq!(sim.paths.proven_guard(&sim, &from), Some(sim.paths.installed()));
-    assert_eq!(sim.paths.proven_guard(&sim, &sim.paths.installed()), None);
+    assert_eq!(proven(&sim, &from), Some(sim.paths.installed()));
+    assert_eq!(proven(&sim, &sim.paths.installed()), None);
     // Now the installed one is itself on trial.
     sim.update(&new()).unwrap();
-    assert_eq!(sim.paths.proven_guard(&sim, &from), Some(sim.paths.proven()));
+    assert_eq!(proven(&sim, &from), Some(sim.paths.proven()));
+    // A guard that doesn't answer isn't one that can't judge.
+    fs::write(sim.paths.proven(), "cut off").unwrap();
+    sim.paths.proven_guard(&sim, &from).unwrap_err();
 
-    let sim = Sim::new(&Guard {
-        cannot_judge: true,
-        ..version("1.0.2")
-    });
-    assert_eq!(sim.paths.proven_guard(&sim, &sim.binary(&new())), None);
+    let sim = Sim::new(&version("1.0.2"));
+    assert_eq!(proven(&sim, &sim.binary(&new())), None);
+}
+
+/// Its units would go on with the other configuration, or not at all.
+#[test]
+fn a_guard_with_its_configuration_elsewhere_is_not_updated() {
+    let sim = Sim::new(&old());
+    let unit = fs::read_to_string(sim.unit()).unwrap();
+    fs::write(sim.unit(), unit.replace("/egress.json", "/other/egress.json")).unwrap();
+    sim.update(&new()).unwrap_err();
+    assert_eq!(sim.installed().version, "1.0.3");
+    assert!(!there(&sim.paths.dir.join(DIR)));
+}
+
+/// `prepare` was cut off after it had saved the trial, and somebody has replaced the guard since.
+#[test]
+fn an_update_that_was_only_prepared_keeps_the_way_back() {
+    let sim = Sim::new(&old());
+    prepare(&sim, &sim.paths, &sim.binary(&new())).unwrap();
+    sim.install(&sim.binary(&version("1.0.5")), true).unwrap();
+    sim.update(&Guard {
+        check_fails: true,
+        ..version("1.0.6")
+    })
+    .unwrap();
+    sim.assert_runs("1.0.3");
+}
+
+#[test]
+fn a_change_of_the_configuration_during_a_trial_stays() {
+    let sim = Sim::new(&old());
+    sim.update(&Guard {
+        apply_fails_at_boot: true,
+        ..new()
+    })
+    .unwrap();
+    let changed = include_str!("../../egress.example.json").replace("880", "881");
+    fs::write(&sim.paths.config, &changed).unwrap();
+    sim.reboot();
+    sim.assert_runs("1.0.3");
+    assert_eq!(fs::read_to_string(&sim.paths.config).unwrap(), changed);
+}
+
+/// Without a result the edge would ask for the failed version again and again.
+#[test]
+fn a_failure_that_cannot_be_reported_keeps_the_trial_open() {
+    let sim = Sim::new(&old());
+    let result = sim.paths.dir.join(RESULT);
+    fs::create_dir(&result).unwrap();
+    let bad = Guard {
+        check_fails: true,
+        ..new()
+    };
+    sim.update(&bad).unwrap();
+    sim.assert_installed("1.0.3");
+    sim.update(&bad).unwrap_err();
+    fs::remove_dir(&result).unwrap();
+    sim.run_judge();
+    sim.assert_runs("1.0.3");
+    assert_eq!(sim.state(), Some(State::Failed));
 }
 
 /// The power fails before every step in turn, once and then again before every step of the boot after it.

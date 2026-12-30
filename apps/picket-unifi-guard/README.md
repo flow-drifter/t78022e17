@@ -422,7 +422,8 @@ about two minutes.
 
 When Picket updates, the edge has the guard on its gateway updated to the same release, unless
 `updates_enabled` is `false` in `edge.json`. `egress.json` and the mode stay as they are. A guard that isn't
-installed stays so, and a newer one stays too. To update by hand, copy the new binary to the gateway and run
+installed stays so, and a newer one stays too. So does one whose units use an `egress.json` that isn't next to
+the binary: update that with `install`. To update by hand, copy the new binary to the gateway and run
 it. This works without the edge:
 
 ```sh
@@ -441,7 +442,7 @@ ten minutes; the update goes on if you end the command.
   is restarted again within about ten minutes, the guard from before is back.
 - **The gateway's own traffic stays blocked throughout.** The rules are only ever replaced, never removed. If
   the new guard's rules are themselves wrong, the ones from before are back within seconds.
-- **To see how it went:** `picket-unifi-guard status`, `update.json` next to `egress.json`, or
+- **To see how it went:** `picket-unifi-guard status`, `guard-update.json` next to `egress.json`, or
   `journalctl -u picket-unifi-guard-update`. Core shows an alert if the guard stays older than the edge.
 - **A version that failed** isn't tried again by itself. Run its `update` by hand for that, or wait for the
   next release.
@@ -450,7 +451,7 @@ ten minutes; the update goes on if you end the command.
 - `install` by hand ends a trial that waits for the restart. While `picket-unifi-guard-update.service` runs,
   wait for it first.
 
-The files of an open trial are in `update/` next to `egress.json`. Don't delete them: they are the way back.
+The files of an open trial are in `guard-update/` next to `egress.json`. Don't delete them: they are the way back.
 [Decision 0360](../../docs/decisions/0360-the-gateways-own-guard-updates-itself.md) has the reasons.
 
 ## Building

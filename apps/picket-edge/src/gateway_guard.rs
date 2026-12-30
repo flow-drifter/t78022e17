@@ -26,7 +26,7 @@ use crate::external_health::cap_text;
 use crate::fsutil::{self, WriteOpts};
 
 /// How the guard's last update went, in its own words (`State` in its `update.rs`).
-const RESULT: &str = "/data/picket-unifi-guard/update.json";
+const RESULT: &str = "/data/picket-unifi-guard/guard-update.json";
 const REQUEST: &str = "guard.json";
 /// The key of the condition, which core shows as an alert.
 const CHECK_NAME: &str = "picket-unifi-guard-update";
@@ -59,19 +59,28 @@ enum Older {
     Failed(String),
 }
 
-/// `None` if the guard isn't older than `own`, the edge's version, or doesn't tell.
+/// `None` if the guard isn't older than `own`, the edge's version, or doesn't tell. `last` is `None` if
+/// that can't be read.
 fn older(
     guard: Option<&str>,
     own: &str,
     arch: &str,
     updates_enabled: bool,
     offer: Option<&GuardReleaseOffer>,
-    last: &LastUpdate,
+    last: Option<&LastUpdate>,
 ) -> Option<Older> {
-    if compare_versions(guard?, own) != Some(Ordering::Less) {
+    let failed = last.is_some_and(|last| last.version == own && last.state == "failed");
+    let Some(guard) = guard else {
+        return failed.then_some(Older::Waits("its update failed, and it doesn't report since"));
+    };
+    if compare_versions(guard, own) != Some(Ordering::Less) {
         return None;
     }
-    if last.version == own && last.state == "failed" {
+    let Some(last) = last else {
+        // It may be that this version failed.
+        return Some(Older::Waits("its guard-update.json can't be read"));
+    };
+    if failed {
         let why = cap_text(last.reason.as_deref().unwrap_or("no reason given"), 400);
         return Some(Older::Failed(format!("the update to {own} failed: {why}")));
     }
@@ -104,7 +113,7 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
             crate::sysinfo::arch(),
             edge.local.updates_enabled,
             desired.guard_release.as_ref(),
-            &last,
+            last.as_ref(),
         );
         let Some(older) = older else {
             (since, last_error, retry) = (None, None, RETRY);
@@ -136,7 +145,7 @@ pub async fn run(edge: Arc<Edge>) -> Result<()> {
                     .to_owned()
             }),
         };
-        let guard = guard.unwrap_or("unknown");
+        let guard = guard.unwrap_or("an unknown version");
         report(
             &edge,
             Some(format!(
@@ -160,17 +169,16 @@ fn report(edge: &Edge, failure: Option<String>) {
         .sync_kinds(Source::GatewayGuard, &[EXTERNAL_HEALTH_FAILED], &findings);
 }
 
-/// A result that can't be read says nothing, and the guard refuses a further update while one is open.
-fn last_update(path: &Path) -> LastUpdate {
+/// `None` if it can't be read. Without a file there was no update.
+fn last_update(path: &Path) -> Option<LastUpdate> {
     let read = fsutil::read_bounded(path, 64 << 10)
         .missing_as_none()
         .map_err(anyhow::Error::from)
-        .and_then(|bytes| Ok(bytes.map(|b| serde_json::from_slice(&b)).transpose()?));
-    read.unwrap_or_else(|e| {
-        tracing::warn!("{}: {e:#}", path.display());
-        None
-    })
-    .unwrap_or_default()
+        .and_then(|bytes| {
+            Ok(bytes.map_or_else(|| Ok(LastUpdate::default()), |b| serde_json::from_slice(&b))?)
+        });
+    read.inspect_err(|e| tracing::warn!("{}: {e:#}", path.display()))
+        .ok()
 }
 
 /// Downloads the guard and asks the updater to hand it over. The updater deletes the request.
@@ -225,7 +233,7 @@ mod tests {
             offer: Option<&GuardReleaseOffer>,
             last: &LastUpdate,
         ) -> Option<Older> {
-            older(guard, "1.0.4", "aarch64", enabled, offer, last)
+            older(guard, "1.0.4", "aarch64", enabled, offer, Some(last))
         }
 
         assert_eq!(
@@ -297,7 +305,7 @@ mod tests {
     fn a_failed_update_is_not_tried_again() {
         let ours = offer("1.0.4", "aarch64");
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("update.json");
+        let path = dir.path().join("guard-update.json");
         let next = |text: &str| {
             std::fs::write(&path, text).unwrap();
             older(
@@ -306,7 +314,7 @@ mod tests {
                 "aarch64",
                 true,
                 Some(&ours),
-                &last_update(&path),
+                last_update(&path).as_ref(),
             )
         };
         assert_eq!(
@@ -317,11 +325,21 @@ mod tests {
             r#"{"version": "1.0.3", "state": "failed"}"#,
             r#"{"version": "1.0.4", "state": "interrupted"}"#,
             r#"{"version": "1.0.4", "state": "of a later guard", "more": 1}"#,
-            "{",
         ] {
             assert_eq!(next(text), Some(Older::Offered(ours.clone())), "{text}");
         }
+        assert!(matches!(next("{"), Some(Older::Waits(_))));
         std::fs::remove_file(&path).unwrap();
-        assert!(last_update(&path).version.is_empty());
+        assert!(last_update(&path).unwrap().version.is_empty());
+        // It went back to a guard that doesn't even report.
+        let failed = LastUpdate {
+            version: "1.0.4".into(),
+            state: "failed".into(),
+            reason: None,
+        };
+        assert!(matches!(
+            older(None, "1.0.4", "aarch64", true, Some(&ours), Some(&failed)),
+            Some(Older::Waits(_))
+        ));
     }
 }

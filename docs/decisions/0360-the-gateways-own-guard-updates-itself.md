@@ -25,7 +25,10 @@ one with its first good boot. Until then a further update keeps the way back to 
 
 **The rules are never taken out.** `apply` replaces the chains of a table in one step, so between two
 guards the kernel always has the rules of one of them. Nothing here runs `remove` or `uninstall`. If neither
-guard starts, the rules loaded last stay, and Core shows an alert.
+guard starts, the rules loaded last stay, and Core shows an alert. At a boot there are none yet: if neither
+guard can load its rules then, the gateway comes up without them, as it does without an update when the
+installed guard can't. That takes a proven guard that worked at every boot before and now fails with
+both the current `egress.json` and the copy.
 
 **One boot is part of the trial**, because some faults show only there. In that boot the judge starts before
 the guard and before UniFi's networks. It loads the proven guard's rules first, so the traffic is blocked
@@ -40,14 +43,16 @@ the check have five minutes.
 **What counts as bad** is what was not wrong before the update: the guard's units, a LAN network without an
 address, the guard's own check, a probe as another user that gets out (in monitor mode: that doesn't), a
 probe as Picket that doesn't, and SNAT rules in UniFi without the exemption for Picket. After the boot it also
-counts if the guard didn't start at the first try: without a judge the networks would come up before its rules.
-A missing Internet connection is no fault.
+counts if the guard didn't start at the first try, or if its unit doesn't make UniFi's networks wait: without a
+judge they would come up before its rules.
+A missing Internet connection is no fault, and so a TCP connection of Picket's that only times out is none.
 
 **Going back is the proven guard's own `install`**, which writes its units and its entries in the ledger. If it
-can't read `egress.json` or the ledger any more, their copies from before the update come back.
+can't read `egress.json` or the ledger any more, but can read their copies from before the update, those come
+back.
 
 **Nothing restarts the gateway.** The trial waits for the next restart, whenever that is. Only if no LAN network
-has an address after going back from a bad boot does the judge restart UniFi's network service, which
+has an address after going back, and one had before the update, does the judge restart UniFi's network service, which
 may have given up.
 
 **A failed version isn't tried again** by itself, only the next one, or this one by hand. An installation that a

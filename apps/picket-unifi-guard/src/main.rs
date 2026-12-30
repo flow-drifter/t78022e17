@@ -209,7 +209,7 @@ enum Commands {
         /// The new guard, if it isn't this program.
         #[arg(long)]
         from: Option<PathBuf>,
-        /// Don't wait for the result, which is in update.json.
+        /// Don't wait for the result, which is in guard-update.json.
         #[arg(long)]
         no_wait: bool,
     },
@@ -664,11 +664,10 @@ fn write_status(
         (Role::Gateway, None) => {}
     }
     print_managed_files_status(cfg, state_path, out)?;
-    if let Some(last) = Paths::new(state_path, Path::new(DEFAULT_SYSTEMD_DIR))
-        .ok()
-        .and_then(|paths| paths.outcome())
-    {
-        writeln!(out, "\nlast update: {last}")?;
+    match Paths::new(state_path, Path::new(DEFAULT_SYSTEMD_DIR)).and_then(|paths| paths.outcome()) {
+        Ok(Some(last)) => writeln!(out, "\nlast update: {last}")?,
+        Ok(None) => {}
+        Err(err) => writeln!(out, "\nlast update: {err:#}")?,
     }
     if let Some(status_path) = &cfg.check.status_file
         && let Ok(text) = std::fs::read_to_string(status_path)
@@ -1035,7 +1034,7 @@ fn cmd_update(config_path: &Path, from: Option<PathBuf>, no_wait: bool) -> Resul
     let this = std::env::current_exe().context("cannot determine current executable path")?;
     let from = from.map_or_else(|| Ok(this.clone()), std::fs::canonicalize)?;
     let paths = Paths::new(config_path, Path::new(DEFAULT_SYSTEMD_DIR))?;
-    if let Some(proven) = paths.proven_guard(&Gateway, &this) {
+    if let Some(proven) = paths.proven_guard(&Gateway, &this)? {
         let mut cmd = std::process::Command::new(proven);
         cmd.arg("--config").arg(config_path);
         cmd.arg("update").arg("--from").arg(&from);

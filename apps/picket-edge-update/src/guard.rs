@@ -2,7 +2,7 @@
 //!
 //! The edge asks for it with `releases/guard.json`, once it runs and has the signed guard of its own
 //! release. This only checks that and starts the guard's `update`. The trial, the decision after a restart
-//! and the way back are the guard's own: it tells how it went in its `update.json`, which the edge reads.
+//! and the way back are the guard's own: it tells how it went in its `guard-update.json`, which the edge reads.
 
 use std::path::Path;
 

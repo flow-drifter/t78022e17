@@ -361,7 +361,7 @@ pub fn render_unit_update(install_dir: &Path, config_path: &Path, judge: &Path) 
          ExecStart={bin} --config {cfg} judge-update\n\
          Restart=on-failure\n\
          RestartSec=60\n\
-         TimeoutStartSec=3min\n\
+         TimeoutStartSec=4min\n\
          TimeoutStopSec=10s\n\
          Environment=MALLOC_ARENA_MAX=2\n\
          MemoryHigh=96M\n\
@@ -1206,9 +1206,11 @@ pub fn run_uninstall(
         None
     };
 
-    // First, or it would put a guard back.
-    crate::update::forget(state_path, systemd_dir, &mut run_systemctl_status)
-        .context("cannot stop the update of the guard; nothing was uninstalled")?;
+    if role == Role::Gateway {
+        // First, or it would put a guard back.
+        crate::update::forget(state_path, systemd_dir, &mut run_systemctl_status)
+            .context("cannot stop the update of the guard; nothing was uninstalled")?;
+    }
     let (mut errors, kept) = uninstall_units(systemd_dir, state_path, role, &mut run_systemctl_status);
 
     if let Some(status_path) = status_file {

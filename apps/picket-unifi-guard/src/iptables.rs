@@ -721,8 +721,11 @@ pub fn picket_is_cut_off(blackhole_ipv4: Ipv4Addr) -> bool {
 
 fn snat_without_exemption(nat_dump: &TableDump, blackhole_ipv4: Ipv4Addr) -> bool {
     let jump = format!("-A POSTROUTING -j {NAT_CHAIN}");
-    let exempt =
-        nat_dump.declared_chains.contains(NAT_CHAIN) && nat_dump.chain_rules("POSTROUTING").contains(&jump);
+    let exempt = nat_dump.chain_rules("POSTROUTING").contains(&jump)
+        && nat_dump
+            .chain_rules(NAT_CHAIN)
+            .iter()
+            .any(|rule| rule.contains("--uid-owner") && rule.ends_with("-j MASQUERADE"));
     !exempt && table_has_active_backstop_snat(nat_dump, blackhole_ipv4)
 }
 
@@ -3157,12 +3160,15 @@ COMMIT
     fn picket_is_cut_off_only_by_the_backstop_without_the_exemption() {
         let snat = "-A UBIOS_POSTROUTING_USER_HOOK -o eth4 -j SNAT --to-source 192.0.2.1\n";
         let jump = "-A POSTROUTING -j PICKET-EGRESS-NAT\n";
+        let empty = ":PICKET-EGRESS-NAT - [0:0]\n";
+        let rule = "-A PICKET-EGRESS-NAT -o eth4 -m owner --uid-owner 990 -j MASQUERADE\n";
         let blackhole = Ipv4Addr::new(192, 0, 2, 1);
         for (exempt_chain, exempt_jump, backstop, expected) in [
-            ("", "", snat, true),
-            (":PICKET-EGRESS-NAT - [0:0]\n", "", snat, true),
-            (":PICKET-EGRESS-NAT - [0:0]\n", jump, snat, false),
-            ("", "", "", false),
+            ("", String::new(), snat, true),
+            (empty, rule.to_string(), snat, true),
+            (empty, jump.to_string(), snat, true),
+            (empty, format!("{jump}{rule}"), snat, false),
+            ("", String::new(), "", false),
         ] {
             let save = format!(
                 "*nat\n:POSTROUTING ACCEPT [0:0]\n:UBIOS_POSTROUTING_USER_HOOK - [0:0]\n{exempt_chain}\

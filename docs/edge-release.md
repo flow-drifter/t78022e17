@@ -202,7 +202,7 @@ An edge that runs and has passed its trial keeps the gateway's own `picket-unifi
 2. `picket-edge-update.path` starts the updater. It checks that updates are enabled, that the version is its
    own, the signature and the digests, and that the installed guard is older. It copies the guard into `bin/`,
    runs `update --no-wait` of that copy, and deletes the copy and the request, whatever comes of it.
-3. The guard does the rest and writes the result to `/data/picket-unifi-guard/update.json`: `version`, `state`
+3. The guard does the rest and writes the result to `/data/picket-unifi-guard/guard-update.json`: `version`, `state`
    (`trial`, `ok`, `interrupted` or `failed`) and `reason`. The edge doesn't ask again for a version that
    `failed`. If the guard stays older for an hour, or its update failed, the condition
    `external_health_failed` with the key `picket-unifi-guard-update` says why.
@@ -219,7 +219,8 @@ at or above the floor:
 
 - the commands `--version`, `apply`, `apply --dry-run`, `install --dir <dir>`, the same with `--no-enable`, and
   `update --from <file> --no-wait`, with an exit code that tells whether they worked;
-- the names of the guard's units, of `update/` and of `update.json` with its fields;
+- the names of the guard's units, of `guard-update/` and of `guard-update.json` with its fields;
+- the guard's unit is ordered before UniFi's `udapi-server.service`;
 - the names of the chains. A guard that renames one must take the old one out itself, after its own is loaded.
 
-`update/trial.json` belongs to the judge alone and may change.
+`guard-update/trial.json` belongs to the judge alone and may change.
