@@ -5720,6 +5720,40 @@ async fn a_missing_networks_redirect_goes_with_its_profile() {
     }
 }
 
+/// A read that is older than its maximum age when it arrives is no proof that a network is missing, however many of
+/// them come. The hour begins with the first one that is still fresh.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_old_read_deletes_no_network() {
+    let time = picket_core::clock::ManualTime::starting_at(Timestamp::from_second(1_800_000_000).unwrap());
+    let (c, e1, _e2) = setup_at(json!({"refresh_s": 60, "max_age_s": 900}), &time).await;
+    let (generation, url) = (generation(&c, &e1).await, "https://192.168.1.1");
+    let next = async |after_s: u64, age_s: i64, listed: bool| {
+        time.advance(Duration::from_secs(after_s));
+        let id = format!("at-{}", time.now().as_second());
+        let at = Timestamp::from_second(time.now().as_second() - age_s).unwrap();
+        let mut r = read(&id, at, true, "Emma");
+        (r["generation"], r["url"]) = (json!(generation), json!(url));
+        if !listed {
+            let networks = r["site"]["networks"].as_array_mut().unwrap();
+            networks.retain(|n| n["id"] != "lan");
+        }
+        let (st, v) = post_read(&c, &e1, &r).await;
+        assert_eq!((st, &v["stored"]), (StatusCode::OK, &json!(true)), "{v}");
+        let bound = c.state.db.read(|t| {
+            let n = t.query_row("SELECT count(*) FROM unifi_bindings", [], |r| r.get::<_, i64>(0))?;
+            Ok::<_, picket_core::CoreError>(n)
+        });
+        bound.await.unwrap()
+    };
+    next(60, 0, true).await;
+    bind(&c, &e1, json!({"object": "lan", "profile": "home"})).await;
+    for _ in 0..3 {
+        assert_eq!(next(3700, 1000, false).await, 1);
+    }
+    assert_eq!(next(60, 0, false).await, 1);
+    assert_eq!(next(3600, 0, false).await, 0);
+}
+
 /// The hour is Core's own: a read dated by a clock that is ahead or was set back changes nothing in it. A restart
 /// of Core starts it anew, and keeps the settings.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

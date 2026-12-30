@@ -393,6 +393,33 @@ mod tests {
         CacheValue::from_logged_wire(&w, std::time::SystemTime::now(), received).unwrap()
     }
 
+    /// Two keys can have the same hash, so the comparison alone keeps an answer from another question.
+    #[test]
+    fn a_key_equals_only_the_same_question() {
+        let (name, other) = (b"\x01a\x04test\x00", b"\x01b\x04test\x00");
+        let key = KeyRef {
+            name,
+            qtype: 1,
+            qclass: 1,
+            do_up: false,
+            cd: false,
+            group: "g",
+            generation: 0,
+        };
+        assert!(key.equivalent(&key.to_owned()));
+        for differs in [
+            KeyRef { name: other, ..key },
+            KeyRef { qtype: 28, ..key },
+            KeyRef { qclass: 3, ..key },
+            KeyRef { do_up: true, ..key },
+            KeyRef { cd: true, ..key },
+            KeyRef { group: "h", ..key },
+            KeyRef { generation: 1, ..key },
+        ] {
+            assert!(!key.equivalent(&differs.to_owned()), "{differs:?}");
+        }
+    }
+
     /// Issue #174: an entry from work that started before a flush, inserted while the flush ran,
     /// is a miss and is removed when read, so it stops counting toward the cache's size; a
     /// current entry under the same key is kept.

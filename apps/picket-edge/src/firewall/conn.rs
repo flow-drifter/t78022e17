@@ -130,3 +130,51 @@ impl Conn {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The helper may still answer a request that timed out. The next request must not take that for its own answer.
+    #[tokio::test]
+    async fn an_answer_to_an_earlier_request_is_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("helper.sock");
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let helper = tokio::spawn(async move {
+            let (s, _) = listener.accept().await.unwrap();
+            let mut io = Framed::new(s, LengthDelimitedCodec::new());
+            let mut ids = Vec::new();
+            while ids.len() < 2 {
+                let b = io.next().await.unwrap().unwrap();
+                ids.push(serde_json::from_slice::<Frame>(&b).unwrap().id);
+            }
+            // The late answer, an event, and the answer.
+            for (id, data) in [(ids[0], "first"), (None, "event"), (ids[1], "second")] {
+                let frame = Frame {
+                    kind: kind::STATUS.into(),
+                    id,
+                    data: data.into(),
+                };
+                io.send(Bytes::from(serde_json::to_vec(&frame).unwrap()))
+                    .await
+                    .unwrap();
+            }
+            io
+        });
+        let mut conn = Conn::connect(&path, Duration::from_secs(10)).await.unwrap();
+        let mut events = Vec::new();
+        let first = conn
+            .request::<_, String>(kind::STATUS, &(), Duration::from_millis(1), &mut |_| {})
+            .await;
+        assert!(matches!(first, Err(ConnError::Io(_))), "{first:?}");
+        let second = conn
+            .request::<_, String>(kind::STATUS, &(), Duration::from_secs(10), &mut |f| {
+                events.push(f.data);
+            })
+            .await;
+        assert_eq!(second.as_deref(), Ok("second"));
+        assert_eq!(events, ["event"]);
+        drop(helper.await.unwrap());
+    }
+}
