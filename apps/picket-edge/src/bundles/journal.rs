@@ -117,6 +117,10 @@ pub enum PreviousWas {
     None,
     /// The one the version after it retains.
     Same,
+    /// The version a block or scope bundle keeps ([`Bundle::keeping`]). It stays as it is while the
+    /// attempt is undone: each part taken back holds its own rules again. Once dropped for lack of
+    /// room it doesn't come back, and the `versions` entry is then `without`.
+    Kept { without: BundleVersion },
     /// Another one; `self_retained`: the version retained itself (phase 1's union of the version
     /// it ran), so it can be rebuilt as the bundle itself when nothing holds it any more.
     Other {
@@ -514,6 +518,9 @@ pub fn diff(s: Option<&Arc<Bundle>>, n: Option<&Arc<Bundle>>) -> Option<BundleWa
     });
     let previous = match (s.previous(), n.and_then(Bundle::previous)) {
         (None, _) => PreviousWas::None,
+        (Some(_), _) if s.keeps() => PreviousWas::Kept {
+            without: s.without_previous().versions(),
+        },
         (Some(a), Some(b)) if Arc::ptr_eq(a, b) => PreviousWas::Same,
         (Some(a), _) => PreviousWas::Other {
             part: Arc::downgrade(a),

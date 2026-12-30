@@ -4763,7 +4763,7 @@ impl BundleManager {
         };
         b = match &v.previous {
             PreviousWas::None => b.without_previous(),
-            PreviousWas::Same => b,
+            PreviousWas::Same | PreviousWas::Kept { .. } => b,
             PreviousWas::Other { part, self_retained } => {
                 let p = match part.upgrade() {
                     Some(p) => p,
@@ -4778,14 +4778,14 @@ impl BundleManager {
                 b.without_previous().with_previous(p)
             }
         };
-        if b.versions() != v.versions {
+        let was = match &v.previous {
+            PreviousWas::Kept { without } if !b.keeps() => without,
+            _ => &v.versions,
+        };
+        if b.versions() != *was {
             return Err(StepError::retry(
                 "revert",
-                of(&format!(
-                    "rebuilt as {:?}, where it was {:?}",
-                    b.versions(),
-                    v.versions
-                )),
+                of(&format!("rebuilt as {:?}, where it was {was:?}", b.versions())),
             ));
         }
         Ok(b)
@@ -5167,12 +5167,9 @@ impl BundleManager {
                     // batch's publication.
                     Phase::Begin => {
                         let unions = executed::unions(st);
-                        let keys: Vec<(&String, &String)> =
-                            cfg.bundles.iter().filter(|(b, _)| unions.contains(b)).collect();
-                        self.enter_union(edge, &keys, Publish::Batch);
-                        let entered: Vec<String> = keys.iter().map(|(b, _)| (*b).clone()).collect();
+                        self.enter_union(edge, plan, &unions);
                         let layered = self.attach_layers(edge, cfg, plan, st, &mut given).await?;
-                        executed::begin_name(&entered, &layered)
+                        executed::begin_name(&unions, &layered)
                     }
                     Phase::Transitional => {
                         self.transitional(edge, cfg).await;
@@ -5362,6 +5359,20 @@ impl BundleManager {
             );
             self.unstaged_event(edge, unstaged::after_degraded(&t.object_id, of.as_deref()));
         }
+        if !plan.unkept.is_empty() {
+            self.unkept(edge, &t.object_id, &plan.unkept);
+        }
+    }
+
+    /// Reports `bundles` changing over without the version they ran ([`unstaged::kept_headroom`]).
+    fn unkept(&self, edge: &Edge, target: &str, bundles: &[String]) {
+        tracing::warn!(
+            "object {}: no room to keep the version that {} ran until the config swap: a name both \
+             versions block can be answered meanwhile",
+            short(target),
+            bundles.join(", ")
+        );
+        self.unstaged_event(edge, unstaged::kept_headroom(target, bundles));
     }
 
     /// The degraded transition's transitional runtime (#153 §3.9): the running config's, each
@@ -5576,38 +5587,26 @@ impl BundleManager {
         Ok(Stepped::Ran(names.join(" + "), vec![p]))
     }
 
-    /// Phase 1 (#153 §3.5): each allow bundle of `keys` that runs enters union mode in one
-    /// publication, the version it runs retained until phase 3 ([`Bundle::with_previous`]). One
-    /// already in union mode (an attempt that stopped part-way) keeps the version it retains.
-    fn enter_union(&self, edge: &Edge, keys: &[(&String, &String)], publish: Publish) {
+    /// Phase 1 (#153 §3.5): each of `bundles` that runs retains the version it runs until phase 3, from
+    /// the first batch's publication on: in union mode ([`Bundle::with_previous`]), or a block or scope
+    /// bundle for what that version blocks ([`Bundle::keeping`]). One that retains a version already (an
+    /// attempt that stopped part-way) stays with it.
+    fn enter_union(&self, edge: &Edge, plan: &plan::object::ObjectPlan, bundles: &[String]) {
         let ab = edge.active().bundles.clone();
-        if !keys
-            .iter()
-            .any(|(k, _)| ab.get(k.as_str()).is_some_and(|b| b.previous().is_none()))
-        {
-            return;
+        for k in bundles {
+            let Some(b) = ab.get(k.as_str()).filter(|b| b.previous().is_none()) else {
+                continue;
+            };
+            let ran = Arc::clone(b);
+            // With the first batch's publication.
+            self.pend(
+                k,
+                &match plan.modes.get(k) {
+                    Some(Mode::Union) => b.with_previous(ran),
+                    _ => b.keeping(ran),
+                },
+            );
         }
-        // With the first batch's publication.
-        if publish == Publish::Batch {
-            for (k, _) in keys {
-                if let Some(b) = ab.get(k.as_str())
-                    && b.previous().is_none()
-                {
-                    self.pend(k, &b.with_previous(Arc::clone(b)));
-                }
-            }
-            return;
-        }
-        drop(ab);
-        self.swap(edge, |ab| {
-            for (k, _) in keys {
-                if let Some(b) = ab.bundles.get_mut(k.as_str())
-                    && b.previous().is_none()
-                {
-                    *b = Arc::new(b.with_previous(Arc::clone(b)));
-                }
-            }
-        });
     }
 
     /// Phase 1's layers (#153 §3.2, §3.5): each bundle `st` gives a layer attaches it with the

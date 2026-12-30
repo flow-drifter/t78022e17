@@ -23,6 +23,10 @@
 //!   directories, and what the swap frees (layers, retained versions, replaced parts, dropped
 //!   bundles and directories).
 //!
+//! **The version kept** ([`Item::keeps`]): over several publications, a block or scope bundle keeps the
+//! version it ran until phase 3, as a bundle in union mode does, so that a name both versions block
+//! stays blocked. The first protection to go when memory is short ([`ObjectPlan::unkept`]).
+//!
 //! **Batches** ([`super::batch`]): runs of consecutive steps sized by the free headroom with a
 //! margin (the verify tolerance of their parts plus [`super::batch::BATCH_RESERVE_PERCENT`] of
 //! the budget), each with the peak of undoing it from O's hints. When everything fits at once the
@@ -411,6 +415,9 @@ pub struct ObjectPlan {
     pub overlay_budget: u64,
     /// Running verdict sets detached first so the staged step fits: (provider, head, bytes).
     pub detach: Vec<(String, String, u64)>,
+    /// The block and scope bundles that don't keep the version they ran, as it doesn't fit beside
+    /// the steps: a name that both versions block can pass between two publications.
+    pub unkept: Vec<String>,
     /// True when phase 3 installs or replaces at least one verdict-set directory (including an
     /// empty 0-byte directory). Dropped-only verdict sets do not set this.
     pub staged_sets: bool,
@@ -669,10 +676,26 @@ struct Item<'a> {
     layer: Layer,
 }
 
+impl Item<'_> {
+    /// The bundle keeps the version it ran while its parts swap over several publications, so a name
+    /// that version blocks stays blocked until phase 3, whichever part covers it by then. Not when
+    /// its answers change: a rewrite of either version could then stand against a block of the other.
+    fn keeps(&self, mode: &Mode) -> bool {
+        matches!(mode, Mode::FastPath | Mode::Layer(_) | Mode::Unprotected(..))
+            && self.cur.is_some_and(|b| {
+                let (heads, missing) = participating(b, Some((self.head, &self.head_id)));
+                missing.is_none() && heads.iter().all(|m| *m.answers_digest == *self.head.answers_digest)
+            })
+    }
+}
+
 /// The planner's working state.
 struct Ctx<'a> {
     s: &'a Start<'a>,
     items: Vec<Item<'a>>,
+    /// The block and scope bundles that swap part by part keep the version they ran until phase 3
+    /// ([`Item::keeps`]).
+    keep: bool,
 }
 
 impl<'a> Ctx<'a> {
@@ -1215,6 +1238,9 @@ impl<'a> SequenceAcc<'a> {
                 heads: files.iter().map(|(h, _)| Arc::clone(h)).collect(),
             });
         }
+        if ctx.keep && !at_once && it.keeps(mode) {
+            return self.push_union_item(ctx, it, new_rich, at_once);
+        }
         for mut st in ctx.bundle_steps(it) {
             self.live.adjust_step(&it.id, it.cur, new_rich, &mut st);
             self.tier2.push(object_step(
@@ -1549,6 +1575,7 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
         overlays: 0,
         overlay_budget,
         detach: Vec::new(),
+        unkept: Vec::new(),
         staged_sets: !set_changes(s).is_empty(),
         all_at_once: false,
         step_by_step: s.step_by_step,
@@ -1636,7 +1663,11 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
         )
         .collect();
     plan.tainted = taint::closure(s.old.map(|o| &*o.policy), &cfg.policy, &facts, &sets);
-    let ctx = Ctx { s, items };
+    let mut ctx = Ctx {
+        s,
+        items,
+        keep: false,
+    };
     plan.modes = modes(&ctx, &plan.tainted);
 
     // The target's overlays, held to overlay_budget_mib as a steady state (§5.2).
@@ -1755,6 +1786,11 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
         split_staged = true;
         degraded = Some(d);
     }
+    let shape = if degraded.is_some() {
+        Shape::Degraded
+    } else {
+        Shape::Normal
+    };
     if let Some(mut d) = degraded {
         let (mut modes, mut seq) = degrade(&ctx, &plan.modes, start, budget, &mut d, split_staged);
         // Dropping layers for an earlier step can leave the staged step the first over the
@@ -1805,6 +1841,25 @@ pub fn plan_object(s: &Start<'_>) -> ObjectPlan {
         plan.outcome = Outcome::Degraded(d);
     } else if s.leftover {
         plan.outcome = after_degraded();
+    }
+    // The versions that block and scope bundles keep, only where the steps fit with them: every
+    // other protection comes first.
+    ctx.keep = true;
+    let mut kept = sequence(&ctx, &plan.modes, shape);
+    let detached = plan.detach.iter().fold(0u64, |n, d| n.saturating_add(d.2));
+    let last = kept.len().saturating_sub(1);
+    if let Some(st) = kept.get_mut(last) {
+        st.frees = st.frees.saturating_sub(detached);
+    }
+    if first_over_detached(start, &kept, budget, last, detached).is_none() {
+        steps = kept;
+    } else {
+        plan.unkept = ctx
+            .items
+            .iter()
+            .filter(|it| plan.modes.get(&*it.id).is_some_and(|m| it.keeps(m)))
+            .map(|it| it.id.to_string())
+            .collect();
     }
     plan.batches = if s.step_by_step {
         batch::single(start, &steps, 0, budget, &plan.detach)

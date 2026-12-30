@@ -31,7 +31,7 @@ pub struct Counts {
     /// `recovery_unavailable` events.
     pub recovery_unavailable: u64,
     /// `activation_unstaged` events by reason: `headroom`, `revert_headroom`, `after_degraded`,
-    /// `start_from_disk`.
+    /// `start_from_disk`, `kept_headroom`.
     pub unstaged: BTreeMap<String, u64>,
 }
 
@@ -85,7 +85,13 @@ impl Counts {
     /// An `activation_unstaged` event with `reason`.
     pub fn unstaged(&mut self, reason: &str) {
         // The reasons are the edge's own few; anything else is counted under one key.
-        let known = ["headroom", "revert_headroom", "after_degraded", "start_from_disk"];
+        let known = [
+            "headroom",
+            "revert_headroom",
+            "after_degraded",
+            "start_from_disk",
+            "kept_headroom",
+        ];
         let key = if known.contains(&reason) { reason } else { "other" };
         bump(self.unstaged.entry(key.to_owned()).or_default());
     }
@@ -185,6 +191,7 @@ mod tests {
             overlays: 0,
             overlay_budget: 0,
             detach: Vec::new(),
+            unkept: Vec::new(),
             staged_sets: false,
             all_at_once,
             step_by_step: false,
@@ -263,7 +270,13 @@ mod tests {
         }
         assert_eq!(c.taints.len(), taints.len(), "{c:?}");
 
-        let reasons = ["headroom", "revert_headroom", "after_degraded", "start_from_disk"];
+        let reasons = [
+            "headroom",
+            "revert_headroom",
+            "after_degraded",
+            "start_from_disk",
+            "kept_headroom",
+        ];
         for r in reasons {
             c.unstaged(r);
         }

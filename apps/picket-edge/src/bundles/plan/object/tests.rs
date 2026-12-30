@@ -1726,6 +1726,7 @@ fn a_whole_step_of_a_running_bundle_is_costed_whole() {
     let ctx = Ctx {
         s: &s,
         items: vec![item],
+        keep: false,
     };
     let per_part: u64 = ctx.bundle_steps(&ctx.items[0]).iter().map(|s| s.builds).sum();
     let modes = BTreeMap::from([("ads".to_owned(), Mode::WholeStep(vec![StageReason::Action]))]);
@@ -1798,6 +1799,7 @@ fn split_mode_of(w: &World, t: &ActivationTarget, bundle: &str) -> Mode {
     let ctx = Ctx {
         s: &s,
         items: Vec::new(),
+        keep: false,
     };
     split_mode(&ctx, &item, &[StageReason::NotLoaded])
 }
@@ -2139,6 +2141,7 @@ fn planned_frees_never_subtract_shared_entity_trie_still_held_by_another_bundle(
     let ctx = Ctx {
         s: &s,
         items: vec![item_a],
+        keep: false,
     };
     let mut modes = BTreeMap::new();
     modes.insert("a".into(), Mode::WholeStep(vec![StageReason::HashSeed]));
