@@ -59,6 +59,23 @@ pub struct Batch {
     pub revert_headroom: Option<RevertHeadroom>,
 }
 
+impl Batch {
+    /// Its peak from `resident` bytes in place of those planned, once the directories that `plan` detaches
+    /// for its staged step are gone.
+    pub fn peak_from(&self, plan: &ObjectPlan, resident: u64) -> u64 {
+        let first = plan.steps.get(self.steps.start);
+        let staged = first.is_some_and(|st| st.phase == Phase::Staged);
+        let freed = plan
+            .detach
+            .iter()
+            .filter(|_| staged)
+            .fold(0u64, |n, d| n.saturating_add(d.2));
+        resident
+            .saturating_sub(freed)
+            .saturating_add(self.peak.saturating_sub(self.start))
+    }
+}
+
 /// A run of steps' sums.
 #[derive(Clone, Copy, Default)]
 struct Sums {
@@ -472,6 +489,7 @@ mod tests {
             overlays: 0,
             overlay_budget: 0,
             detach: Vec::new(),
+            bare: Vec::new(),
             unkept: Vec::new(),
             staged_sets: false,
             all_at_once: false,

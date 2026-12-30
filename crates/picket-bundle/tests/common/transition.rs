@@ -35,6 +35,37 @@ fn pool_name(i: usize) -> String {
     }
 }
 
+/// Adds rules of names above and below one another, and a pattern or an address: the rule that covers one moves to
+/// another part while both revisions block it.
+fn moving_rules(
+    rng: &mut Rng,
+    rules: &mut Vec<String>,
+    cold: &mut BTreeSet<String>,
+    names: &mut BTreeSet<String>,
+) {
+    for i in 0..8 {
+        let top = format!("m{i}.move.test");
+        let (sub, deep) = (format!("a.{top}"), format!("b.a.{top}"));
+        let rule = match rng.below(8) {
+            0 => String::new(),
+            1 | 2 => format!("||{top}^"),
+            3 | 4 => format!("||{sub}^"),
+            5 => format!("|{sub}^"),
+            6 => format!("||{deep}^"),
+            _ => format!("/^(b\\.)?a\\.m{i}\\.move\\.test$/"),
+        };
+        if let Some(name) = rule.trim_matches('|').strip_suffix('^')
+            && rng.below(3) == 0
+        {
+            cold.insert(reverse_dotted(name));
+        }
+        rules.push(rule);
+        names.extend([top, sub, deep]);
+    }
+    rules.push(rng.pick(&["||198.51.100.1^", "/^198\\.51\\.100\\./"]).to_string());
+    rules.retain(|r| !r.is_empty());
+}
+
 pub struct Transition {
     pub old: Revision,
     pub new: Revision,
@@ -106,6 +137,7 @@ impl Transition {
                     }
                 }
             }
+            moving_rules(&mut rng, &mut rules, &mut cold, &mut names);
             if exceptions {
                 // Exceptions over the pool's names, their subdomains and the fixed names: a
                 // block and the exception overriding it often land in different parts.
@@ -175,7 +207,14 @@ impl Transition {
             ]);
         }
         queries.extend(
-            ["192.0.2.1", "192.0.2.2", "2001:db8::1", "2001:db8::2"].map(|ip| Query::ip(ip.parse().unwrap())),
+            [
+                "192.0.2.1",
+                "192.0.2.2",
+                "198.51.100.1",
+                "2001:db8::1",
+                "2001:db8::2",
+            ]
+            .map(|ip| Query::ip(ip.parse().unwrap())),
         );
         Self {
             old,

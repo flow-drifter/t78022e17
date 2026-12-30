@@ -121,6 +121,18 @@ struct Symbol {
 }
 
 impl Symbol {
+    /// One for every byte in `present`.
+    fn single(present: &[bool; 256]) -> Vec<Symbol> {
+        (0..=u8::MAX)
+            .zip(present)
+            .filter(|(_, present)| **present)
+            .map(|(b, _)| Symbol {
+                len: 1,
+                word: u64::from(b),
+            })
+            .collect()
+    }
+
     fn len(self) -> usize {
         usize::from(self.len)
     }
@@ -182,14 +194,7 @@ impl Coder {
     /// bytes. Ties go by the symbols themselves, so equal input gives equal symbols.
     fn train(texts: &[&[u8]], present: &[bool; 256]) -> Coder {
         const ROUNDS: usize = 6;
-        let single: Vec<Symbol> = (0..=u8::MAX)
-            .zip(present)
-            .filter(|(_, present)| **present)
-            .map(|(b, _)| Symbol {
-                len: 1,
-                word: u64::from(b),
-            })
-            .collect();
+        let single = Symbol::single(present);
         let mut coder = Coder::new(single.clone());
         for _ in 0..ROUNDS {
             // How often each code occurs, and each code after another.
@@ -259,6 +264,8 @@ pub struct DomainTableWriter {
     /// The rests, one after the other.
     text: Vec<u8>,
     values: Vec<u64>,
+    /// The values that name rich rules, which can all differ.
+    rich: usize,
     last: Vec<u8>,
 }
 
@@ -293,6 +300,7 @@ impl DomainTableWriter {
         self.rows.push((len(shared)?, len(rest.len())?));
         self.text.extend_from_slice(rest);
         self.values.push(value.0);
+        self.rich = self.rich.saturating_add(usize::from(value.rich_idx().is_some()));
         self.last.clear();
         self.last.extend_from_slice(key);
         Ok(())
@@ -303,14 +311,44 @@ impl DomainTableWriter {
         self.rows.len() as u64
     }
 
-    /// Symbols for the rests, from a sample of them.
-    fn coder(&self) -> Coder {
+    /// The most it holds at once while it takes one more key of `key` bytes, and then in
+    /// [`DomainTableWriter::finish_plain`]: the file beside the rows, the coder's tables, and what counting
+    /// and listing each different value takes.
+    pub(crate) fn build_bytes(&self, key: usize) -> u64 {
+        const TABLES: usize = 32 << 10;
+        const RICH: usize = 64;
+        // A list that is full moves to one twice as long.
+        let grown = |len: usize, capacity: usize, add: usize| {
+            if len.saturating_add(add) > capacity {
+                capacity.saturating_mul(3).max(len.saturating_add(add))
+            } else {
+                capacity
+            }
+        };
+        const ROW: usize = size_of::<(u8, u8)>() + size_of::<Header>();
+        let rows = grown(self.rows.len(), self.rows.capacity(), 1).saturating_mul(ROW);
+        let values = grown(self.values.len(), self.values.capacity(), 1).saturating_mul(size_of::<u64>());
+        let text = grown(self.text.len(), self.text.capacity(), key).saturating_mul(2);
+        let rich = self.rich.saturating_add(1).saturating_mul(RICH);
+        [TABLES, rows, values, text, rich]
+            .into_iter()
+            .fold(0, usize::saturating_add) as u64
+    }
+
+    /// The bytes in the rests.
+    fn present(&self) -> [bool; 256] {
         let mut present = [false; 256];
         for b in &self.text {
             if let Some(p) = present.get_mut(usize::from(*b)) {
                 *p = true;
             }
         }
+        present
+    }
+
+    /// Symbols for the rests, from a sample of them.
+    fn coder(&self) -> Coder {
+        let present = self.present();
         // Not a divisor of the block size: the first rows of blocks are whole names, unlike the others.
         let every = if self.rows.len() > 16 * 1024 { 17 } else { 1 };
         let mut sample = Vec::new();
@@ -353,11 +391,22 @@ impl DomainTableWriter {
     }
 
     /// The file.
-    pub fn finish(mut self) -> Result<Vec<u8>, DomainsError> {
+    pub fn finish(self) -> Result<Vec<u8>, DomainsError> {
+        let coder = self.coder();
+        self.write(coder)
+    }
+
+    /// The file for a table that is only read in memory: larger, as every byte is a symbol of its own, and
+    /// written without the memory that finding better ones takes.
+    pub(crate) fn finish_plain(self) -> Result<Vec<u8>, DomainsError> {
+        let coder = Coder::new(Symbol::single(&self.present()));
+        self.write(coder)
+    }
+
+    fn write(mut self, coder: Coder) -> Result<Vec<u8>, DomainsError> {
         let mut counts = HashMap::new();
         self.values.iter().for_each(|v| count(&mut counts, *v));
         let values = most_frequent(counts);
-        let coder = self.coder();
         let headers = self
             .encode(&coder, &values.iter().copied().zip(0..IN_SIDE_LIST).collect())
             .ok_or(DomainsError::Structure("a byte without a symbol"))?;
@@ -813,7 +862,17 @@ impl DomainTable {
     /// Every key and value, in order (tests and diagnostics).
     pub fn entries(&self) -> Vec<(Vec<u8>, Value)> {
         let mut out = Vec::with_capacity(self.rows);
-        let mut name = Vec::new();
+        let all: Result<(), ()> = self.visit(|key, value| {
+            out.push((key.to_vec(), value));
+            Ok(())
+        });
+        debug_assert!(all.is_ok());
+        out
+    }
+
+    /// Calls `f` with every key and value, in order, until it fails.
+    pub(crate) fn visit<E>(&self, mut f: impl FnMut(&[u8], Value) -> Result<(), E>) -> Result<(), E> {
+        let mut name = Vec::with_capacity(MAX_KEY_LEN);
         let mut rows = self.rows_from(0).unwrap_or_default();
         for i in 0..self.rows {
             let Some((header, codes)) = self.row(&mut rows) else {
@@ -821,9 +880,11 @@ impl DomainTable {
             };
             name.truncate(usize::from(header.shared));
             name.extend(codes.iter().flat_map(|c| self.symbol(*c).bytes()));
-            out.extend(self.value(i, header.value).map(|v| (name.clone(), v)));
+            if let Some(value) = self.value(i, header.value) {
+                f(&name, value)?;
+            }
         }
-        out
+        Ok(())
     }
 }
 

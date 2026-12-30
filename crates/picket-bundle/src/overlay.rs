@@ -332,6 +332,11 @@ impl<V: OverlayValue + Clone> HashOverlay<V> {
         Some(V::unpack(&self.slots.get(i)?.s))
     }
 
+    /// The seed of its keys' hashes.
+    pub(crate) fn hash_seed(&self) -> u64 {
+        self.hash_seed
+    }
+
     /// Entries held.
     pub fn len(&self) -> usize {
         self.len

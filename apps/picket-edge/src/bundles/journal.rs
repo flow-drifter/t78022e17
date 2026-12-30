@@ -120,7 +120,9 @@ pub enum PreviousWas {
     /// The version a block or scope bundle keeps ([`Bundle::keeping`]). It stays as it is while the
     /// attempt is undone: each part taken back holds its own rules again. Once dropped for lack of
     /// room it doesn't come back, and the `versions` entry is then `without`.
-    Kept { without: BundleVersion },
+    Kept {
+        without: BundleVersion,
+    },
     /// Another one; `self_retained`: the version retained itself (phase 1's union of the version
     /// it ran), so it can be rebuilt as the bundle itself when nothing holds it any more.
     Other {

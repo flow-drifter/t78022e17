@@ -34,7 +34,7 @@ use crate::alloc::{Allowance, AllowanceError};
 use crate::bytes::ByteReader;
 use crate::checksum::SetChecksum;
 use crate::delta::{DeltaError, DeltaInput, DeltaSource, KeyDelta, read_key_input, read_range_input};
-use crate::domains::{DomainTable, DomainsError};
+use crate::domains::{DomainTable, DomainTableWriter, DomainsError};
 use crate::filter::{FilterError, KeyFilter};
 use crate::hash::KeyHash;
 use crate::head::{
@@ -386,6 +386,65 @@ impl HotShard {
         Ok(HotShard {
             head,
             rich,
+            ..self.clone()
+        })
+    }
+
+    /// The shard with only the keys that `covered` doesn't take, in a table of its own, built within
+    /// `allowance`.
+    pub(crate) fn uncovered(
+        &self,
+        covered: impl Fn(&[u8], KeyHash, Value) -> bool,
+        allowance: &Allowance,
+    ) -> Result<HotShard, LoadError> {
+        let entries = self.overlay.len();
+        let _changes = allowance.hold(
+            entries.saturating_mul(size_of::<(&[u8], Entry<&u64>)>()) as u64,
+            "the changed keys",
+        )?;
+        let mut changed: Vec<(&[u8], Entry<&u64>)> = Vec::with_capacity(entries);
+        changed.extend(self.overlay.iter());
+        changed.sort_unstable_by_key(|(k, _)| *k);
+        let mut changed = changed.into_iter().peekable();
+        let seed = self.overlay.hash_seed();
+        let mut out = DomainTableWriter::new();
+        let mut held = allowance.hold(out.build_bytes(0), "the keys kept")?;
+        let mut add = |key: &[u8], value: Value| -> Result<(), LoadError> {
+            if !covered(key, KeyHash::of(seed, key), value) {
+                let needs = out.build_bytes(key.len());
+                if needs > held.bytes() {
+                    held.grow(needs, "the keys kept")?;
+                }
+                out.insert(key, value)?;
+            }
+            Ok(())
+        };
+        self.names.visit(|key, value| {
+            while let Some((k, e)) = changed.next_if(|(k, _)| *k <= key) {
+                if let Entry::Upsert(v) = e {
+                    add(k, Value(*v))?;
+                }
+                // The change stands for the key of the base.
+                if k == key {
+                    return Ok(());
+                }
+            }
+            add(key, value)
+        })?;
+        for (k, e) in changed {
+            if let Entry::Upsert(v) = e {
+                add(k, Value(*v))?;
+            }
+        }
+        let keys = out.count();
+        let names = DomainTable::from_bytes(out.finish_plain()?, keys)?;
+        drop(held);
+        allowance.charge(names.memory_usage() as u64, "the keys kept")?;
+        Ok(HotShard {
+            filter: None,
+            max_rich: names.max_rich_idx(),
+            names: Arc::new(names),
+            overlay: Arc::new(HashOverlay::new(seed)),
             ..self.clone()
         })
     }

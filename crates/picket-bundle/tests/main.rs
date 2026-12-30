@@ -22,6 +22,7 @@ mod directory_sizes;
 mod golden;
 mod hints;
 mod incremental;
+mod kept;
 mod overrides;
 mod parity;
 mod sharding;

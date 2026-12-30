@@ -96,7 +96,9 @@ fn over_allowance(e: &LoadError) -> bool {
     )
 }
 
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, StepError> {
+pub(super) async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, StepError> {
     // semgrep-ok: builds from what is in memory
     tokio::task::spawn_blocking(f)
         .await

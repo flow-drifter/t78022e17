@@ -647,6 +647,18 @@ pub struct Held {
 }
 
 impl Held {
+    /// Bytes held.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Holds `bytes` in all, more than now.
+    pub fn grow(&mut self, bytes: u64, what: &str) -> Result<(), AllowanceError> {
+        self.allowance.charge(bytes.saturating_sub(self.bytes), what)?;
+        self.bytes = bytes;
+        Ok(())
+    }
+
     /// Keeps the charge past the guard (the bytes became part of what was built).
     pub fn keep(mut self) {
         self.bytes = 0;
