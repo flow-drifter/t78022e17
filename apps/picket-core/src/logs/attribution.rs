@@ -1134,6 +1134,15 @@ mod tests {
         }
     }
 
+    /// Otherwise a block logged with a parent's key would pass for one by the name's own.
+    #[test]
+    fn labels_are_the_same_only_at_the_same_length() {
+        let (name, upper) = (key_labels("example.ads.x"), key_labels("Example.ADS.x"));
+        assert!(same_labels(&name, &upper));
+        assert!(!same_labels(&name, &name[..2]) && !same_labels(&name[..2], &name));
+        assert!(!same_labels(&name, &key_labels("example.ads.y")));
+    }
+
     /// A rule keeps one match per value, the strongest; the name `1.2.3.4` and the address are two
     /// values.
     #[test]

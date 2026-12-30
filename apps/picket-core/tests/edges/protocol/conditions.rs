@@ -951,6 +951,31 @@ async fn crash_loops_from_hello() {
     assert!(eventually(|| alert_open(&c, &crash)).await);
 }
 
+/// Three starts in ten minutes are a restart or two for an update. Only new boots count, not a session
+/// that comes back, and boots from before those ten minutes don't.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_few_starts_are_no_crash_loop() {
+    let time = picket_core::clock::ManualTime::new();
+    let c = common::start_core_at(plain(), &time).await;
+    let a = FakeEdge::registered(&c, "edge-a").await;
+    let crash = format!("edge_crash_loop:{}", a.id);
+    // The hello is stored, and the alert with it, before its `welcome`.
+    let raised = async |boot: &str, starts: u64| {
+        let mut h = hello(boot);
+        h["starts"] = json!(starts);
+        let (_ws, _) = a.session(h).await;
+        alert_open(&c, &crash).await
+    };
+    for boot in ["b1", "b2", "b3", "b3"] {
+        assert!(!raised(boot, 3).await, "{boot}");
+    }
+    time.advance(Duration::from_secs(601));
+    for boot in ["b4", "b5", "b6", "b6"] {
+        assert!(!raised(boot, 1).await, "{boot}");
+    }
+    assert!(raised("b7", 1).await);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn alert_effects_follow_their_reports_in_commit_order() {
     // core.md §9 (A6): an older success held up after its commit, then a newer failure from a
