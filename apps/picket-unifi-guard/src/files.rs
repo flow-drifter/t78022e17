@@ -2328,6 +2328,16 @@ pub fn scan_untracked_host_files(
         found.remove(&path);
     }
 
+    // The judge of an update writes its unit and removes it.
+    if let Some(systemd_dir) = &abs_systemd {
+        found.remove(
+            systemd_dir
+                .join(crate::update::UPDATE_UNIT)
+                .to_string_lossy()
+                .as_ref(),
+        );
+    }
+
     let tracked_paths: BTreeSet<&str> = ledger.host_files.iter().map(|f| f.path.as_str()).collect();
 
     // Check console-badge.js explicitly without scanning the guard data directory (which holds the

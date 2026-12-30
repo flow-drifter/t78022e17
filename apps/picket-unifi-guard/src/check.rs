@@ -17,7 +17,7 @@ use crate::boots;
 use crate::command::{SystemCommand, deadline, ensure_time_for_unifi, system_command};
 use crate::config::{
     DEFAULT_INSTALL_DIR, DEFAULT_PUBLIC_STATUS_FILE, DEFAULT_STATUS_FILE, GuardConfig, HealthReportConfig,
-    Mode, ProbeTarget, ResolvedUids, Role, iface_pattern_matches, load_config, lookup_system_user,
+    Mode, ProbeTarget, Proto, ResolvedUids, Role, iface_pattern_matches, load_config, lookup_system_user,
     resolve_uids, validate_picket_ui_url,
 };
 use crate::csp::atomic_write_bytes_0644;
@@ -559,7 +559,7 @@ fn read_last_report(status_path: &Path) -> Option<HealthStatusReport> {
 }
 
 /// Seconds since the boot, which no correction of the clock changes.
-fn since_boot() -> u64 {
+pub fn since_boot() -> u64 {
     u64::try_from(rustix::time::clock_gettime(rustix::time::ClockId::Boottime).tv_sec).unwrap_or(0)
 }
 
@@ -1077,7 +1077,7 @@ pub fn write_startup_failure_status(
     if path.is_none() && public_path.is_none() {
         return;
     }
-    let failures = explain_cut_off(&[message.to_string()], || picket_is_cut_off(blackhole_ipv4));
+    let failures = explain_cut_off(&[message.to_string()], || picket_is_cut_off(blackhole_ipv4, None));
     let edge = detect_picket_edge_status();
     // Only startup failures come here, and their summary is the failure itself on either role.
     let input = HealthStatusInput {
@@ -1321,7 +1321,8 @@ fn persist_status_best_effort(
     probes: Option<LastProbes>,
 ) -> bool {
     let failures = &explain_cut_off(failures, || {
-        cfg.role == Role::Gateway && picket_is_cut_off(cfg.backstop.blackhole_ipv4)
+        let uid = resolve_uids(cfg).ok().map(|uids| uids.picket_uid);
+        cfg.role == Role::Gateway && picket_is_cut_off(cfg.backstop.blackhole_ipv4, uid)
     });
     let status_path = cfg.check.status_file.as_deref().map(Path::new);
     let public_path = cfg
@@ -2125,8 +2126,67 @@ fn collect_route_failures(cfg: &GuardConfig) -> (Vec<String>, bool) {
     (route_failures, v6.any())
 }
 
+/// What is wrong with the gateway's traffic, whichever rules are loaded, in words that name no detail
+/// that changes. And whether every probe had a result, which takes a route to the Internet.
+///
+/// Unlike [`run_check`] it also tries as Picket, whose traffic must pass, and it finds a guard that
+/// blocks in monitor mode.
+pub fn traffic_faults(cfg: &GuardConfig) -> Result<(BTreeSet<String>, bool)> {
+    let uids = resolve_uids(cfg)?;
+    let user = |name: &str| lookup_system_user(name)?.with_context(|| format!("no user {name:?}"));
+    let picket = lookup_system_user(&cfg.picket.user)?.unwrap_or((uids.picket_uid, uids.picket_uid));
+    let v6 = read_default_routes(true)?.any();
+    let mut faults = BTreeSet::new();
+    let mut conclusive = true;
+    for (name, (uid, gid), may_pass) in [
+        (
+            &cfg.check.probe_user,
+            user(&cfg.check.probe_user)?,
+            cfg.mode == Mode::Monitor,
+        ),
+        (&cfg.picket.user, picket, true),
+    ] {
+        let (targets, outcomes) = run_probe_suite(cfg, name, uid, gid, v6);
+        for (target, outcome) in targets.iter().zip(outcomes) {
+            // Picket may be allowed to reach only some addresses.
+            if name == &cfg.picket.user && !picket_may_reach(cfg, target) {
+                continue;
+            }
+            let fault = match outcome {
+                ProbeOutcome::BlockedLocal(_) if may_pass => "is blocked",
+                ProbeOutcome::Leaked(_) if !may_pass => "isn't blocked",
+                ProbeOutcome::BlockedLocal(_) | ProbeOutcome::Leaked(_) => continue,
+                // An error is this program's own.
+                ProbeOutcome::Inconclusive(_) | ProbeOutcome::Error(_) => {
+                    conclusive = false;
+                    continue;
+                }
+            };
+            faults.insert(format!("{name} to {}:{} {fault}", target.host, target.port));
+        }
+    }
+    if picket_is_cut_off(cfg.backstop.blackhole_ipv4, Some(uids.picket_uid)) {
+        faults.insert("the SNAT rules in UniFi catch Picket's traffic too".to_string());
+    }
+    Ok((faults, conclusive))
+}
+
+fn picket_may_reach(cfg: &GuardConfig, target: &ProbeTarget) -> bool {
+    let allow = if target.host.is_ipv6() {
+        &cfg.picket.allow_v6
+    } else {
+        &cfg.picket.allow_v4
+    };
+    allow.iter().any(|rule| {
+        rule.dst.contains(&target.host)
+            && rule.proto == Proto::All
+            && rule.dport.is_none_or(|port| port == target.port)
+    })
+}
+
 fn run_probe_suite(
     cfg: &GuardConfig,
+    probe_user: &str,
     probe_uid: u32,
     probe_gid: u32,
     has_v6_default: bool,
@@ -2144,13 +2204,14 @@ fn run_probe_suite(
         let outcome = spawn_probe_as_uid(probe_uid, probe_gid, target, cfg.check.probe_timeout_secs);
         let label = match &outcome {
             ProbeOutcome::BlockedLocal(detail) => format!("BLOCKED locally ({detail})"),
+            ProbeOutcome::Leaked(detail) if probe_user == cfg.picket.user => format!("passes ({detail})"),
             ProbeOutcome::Leaked(detail) => format!("LEAKED ({detail})"),
             ProbeOutcome::Inconclusive(detail) => format!("INCONCLUSIVE ({detail})"),
             ProbeOutcome::Error(err) => format!("ERROR ({err})"),
         };
         println!(
-            "probe uid={probe_uid} ({}) -> {}:{}: {label}",
-            cfg.check.probe_user, target.host, target.port
+            "probe uid={probe_uid} ({probe_user}) -> {}:{}: {label}",
+            target.host, target.port
         );
         outcomes.push(outcome);
     }
@@ -2272,7 +2333,8 @@ pub fn run_check(
     }
 
     let (route_failures, has_v6_default) = collect_route_failures(cfg);
-    let (targets, outcomes) = run_probe_suite(cfg, probe_uid, probe_gid, has_v6_default);
+    let (targets, outcomes) =
+        run_probe_suite(cfg, &cfg.check.probe_user, probe_uid, probe_gid, has_v6_default);
     let watch_outcome = check_watch_service(cfg);
 
     if rule_failures.is_empty() {

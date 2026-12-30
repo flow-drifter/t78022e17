@@ -31,9 +31,10 @@ to a change. `docs/decisions/0250-production-upgrades.md` has the whole way.
   gateway installs the new release: what they exchange (the signed manifest, the set of files, the
   `units` output, the handoff over its socket, `.update-ready.json`) changes only as
   `docs/edge-release.md` says under "Changing the format". The browser extension, which people
-  update by hand, calls the edge's temporary-allow API. The guard on an access point reports to an
-  edge that brings it up to date only afterwards. Treat what they exchange like the messages of an
-  edge.
+  update by hand, calls the edge's temporary-allow API. The guard on an access point or on the gateway
+  reports to an edge that brings it up to date only afterwards, and the one on the gateway installs and
+  judges its successor (`docs/edge-release.md`, same section). Treat what they exchange like the messages
+  of an edge.
 - **The tests start from what each supported release left behind** (`fixtures/releases/README.md`):
   `earlier_releases.rs` for Core, `tests/update/offline.rs` for the edge. When one fails, fix the
   change, not the data. `packages.yml` updates the real packages every night (stage E3).

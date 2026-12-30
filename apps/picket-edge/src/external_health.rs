@@ -209,7 +209,7 @@ fn sanitize_name(raw: &str) -> String {
     }
 }
 
-fn cap_text(raw: &str, max_bytes: usize) -> String {
+pub(crate) fn cap_text(raw: &str, max_bytes: usize) -> String {
     let mut out = String::new();
     for ch in raw.chars().map(|c| if c.is_control() { ' ' } else { c }) {
         if out.len() + ch.len_utf8() > max_bytes {

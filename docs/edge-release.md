@@ -190,9 +190,37 @@ offline trials.
 See [decision 0030](decisions/0030-release-mismatch-and-staging-failures.md)
 for failure handling and request retirement.
 
+## The guard on the gateway itself
+
+An edge that runs and has passed its trial keeps the gateway's own `picket-unifi-guard` at its release
+([decision 0360](decisions/0360-the-gateways-own-guard-updates-itself.md)):
+
+1. If the installed guard reports an older version and Core offers the guard of the edge's own release, the edge
+   downloads it as for an access point, to `ap-guards/bin/<manifest digest>/`. It then writes
+   `releases/guard.json`, in the form of `pending.json` with `version`, `blake3`, `manifest` and `minisig`.
+   It asks for the first time about ten minutes after its start, then less and less often.
+2. `picket-edge-update.path` starts the updater. It checks that updates are enabled, that the version is its
+   own, the signature and the digests, and that the installed guard is older. It copies the guard into `bin/`,
+   runs `update --no-wait` of that copy, and deletes the copy and the request, whatever comes of it.
+3. The guard does the rest and writes the result to `/data/picket-unifi-guard/guard-update.json`: `version`, `state`
+   (`trial`, `ok`, `interrupted` or `failed`) and `reason`. The edge doesn't ask again for a version that
+   `failed`, or that somebody has replaced by an older one since. If the guard stays older for an hour, or its update failed, the condition
+   `external_health_failed` with the key `picket-unifi-guard-update` says why.
+
 ## Changing the format
 
 The installed updater must understand the target's manifest. To change the format or
 add a required file, first ship a reader that understands the change while still publishing
 the existing format. Switch the writer once every updater at or above the configured
 floor can install the new set. `packages.yml` tests direct upgrades from those releases (stage E3).
+
+The guard that is already on a gateway judges the new one, and runs it. These stay as they are, for every guard
+at or above the floor:
+
+- the commands `--version`, `apply`, `apply --dry-run`, `install --dir <dir>`, the same with `--no-enable`, and
+  `update --from <file> --no-wait`, with an exit code that tells whether they worked;
+- the names of the guard's units, of `guard-update/` and of `guard-update.json` with its fields;
+- the guard's unit is ordered before UniFi's `udapi-server.service`;
+- the names of the chains. A guard that renames one must take the old one out itself, after its own is loaded.
+
+`guard-update/trial.json` belongs to the judge alone and may change.

@@ -43,6 +43,7 @@ pub mod firewall;
 pub mod firmware;
 pub mod fsutil;
 pub mod gateway;
+pub mod gateway_guard;
 pub mod hooks;
 pub mod identity;
 pub mod local_config;

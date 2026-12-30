@@ -48,7 +48,7 @@ pub struct UninstallOptions {
 
 /// The unit of a gateway's own `picket-unifi-guard`, which exempts the `picket` account by name.
 /// Its `uninstall` removes the unit but keeps its directory, so that says nothing.
-const GUARD_UNIT: &str = "/etc/systemd/system/picket-unifi-guard.service";
+pub(crate) const GUARD_UNIT: &str = "/etc/systemd/system/picket-unifi-guard.service";
 /// The data directory's name while it is being deleted: a rename is all or nothing, so a run cut
 /// short never leaves half the state for the next one to read.
 const DELETING: &str = ".uninstalled";

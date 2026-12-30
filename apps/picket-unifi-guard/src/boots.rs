@@ -112,7 +112,7 @@ fn update(config_path: &Path, change: impl FnOnce(&mut Boots)) -> Result<()> {
     atomic_write_bytes_0644(&path(config_path), &serde_json::to_vec(&boots)?)
 }
 
-fn boot_id() -> Result<String> {
+pub fn boot_id() -> Result<String> {
     let id = fs::read_to_string("/proc/sys/kernel/random/boot_id").context("cannot read the boot ID")?;
     Ok(id.trim().to_string())
 }
@@ -161,7 +161,7 @@ pub fn remove(config_path: &Path) -> Result<()> {
     }
 }
 
-fn lan_has_address(lan_interfaces: &[String]) -> Result<bool> {
+pub fn lan_has_address(lan_interfaces: &[String]) -> Result<bool> {
     let out = run_ip(&["-4", "-o", "addr", "show", "scope", "global"])?;
     Ok(has_address(&out, lan_interfaces))
 }

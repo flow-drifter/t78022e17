@@ -15,6 +15,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 picket-unifi.workspace = true
+picket-version.workspace = true
 clap.workspace = true
 ipnet.workspace = true
 rustix = { workspace = true, features = ["process", "time"] }
@@ -27,7 +28,6 @@ tokio = { workspace = true, features = ["net"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 object = { workspace = true, optional = true }
-picket-version = { workspace = true, optional = true }
 
 [dev-dependencies]
 picket-unifi = { workspace = true, features = ["testkit"] }
@@ -36,7 +36,7 @@ tempfile.workspace = true
 
 [features]
 # Package CI only: report the version stamped into the binary (scripts/check-packages.sh).
-package-ci = ["dep:object", "dep:picket-version"]
+package-ci = ["dep:object"]
 
 [package.metadata.cargo-machete]
 # `object` is compiled only under Linux with `--features package-ci`.
