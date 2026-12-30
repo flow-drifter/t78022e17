@@ -1451,6 +1451,23 @@ async fn record_release_data() {
     assert!(made.success());
 }
 
+/// Moves the times of the recorded UniFi assignment, which counts for a day, as if it had been read an hour
+/// ago: the edge refuses its clients once it has ended.
+fn as_if_recorded_now(state: &Path) {
+    let mut s: Value = serde_json::from_slice(&fs::read(state).unwrap()).unwrap();
+    let now = picket_api::time::Timestamp::now().as_second();
+    let since = now - 3600 - s["unifi_assignment"]["observed_at"].as_i64().unwrap();
+    for (of, time) in [
+        ("unifi_assignment", "observed_at"),
+        ("unifi_assignment", "expires_at"),
+        ("unifi_clock_floor", "at"),
+    ] {
+        let t = &mut s[of][time];
+        *t = json!(t.as_i64().unwrap() + since);
+    }
+    fs::write(state, s.to_string()).unwrap();
+}
+
 /// The first start of this release on the files of each release it can be updated from, with core out of
 /// reach: it has to filter as before, or the updater goes back to the old one. That takes readers for the
 /// old forms of bundles, configuration and state. With a list gone it must not report ready.
@@ -1479,6 +1496,7 @@ async fn an_update_from_every_supported_release_filters_offline() {
                 .await
                 .unwrap();
             assert!(unpacked.success(), "{release}");
+            as_if_recorded_now(&d.data.join("state.json"));
             let policy: [u8; 40] = fs::read(d.data.join("complete")).unwrap().try_into().unwrap();
             assert_ne!(policy[..32], [0; 32], "{release}: the recording has a policy");
             if !whole {
