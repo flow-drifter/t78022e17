@@ -724,6 +724,8 @@ fn load_guard(host: &dyn Host, paths: &Paths, binary: &Path) -> Result<()> {
 /// What fails here may have failed before the update too. [`faults`] tells.
 fn start_rest(host: &dyn Host) {
     for unit in [FILES_UNIT, WATCH_UNIT] {
+        // A watcher that crashed some times isn't started any more, not even that of the other version.
+        warn("cannot reset a unit", systemctl(host, &["reset-failed", unit]));
         warn("cannot start a unit", systemctl(host, &["restart", unit]));
     }
 }

@@ -24,6 +24,7 @@ struct Guard {
     leaks_after_boot: bool,
     check_fails: bool,
     files_fail: bool,
+    watcher_crashes: bool,
     traffic: Option<String>,
     no_lan_after_boot: bool,
     /// It can't read a configuration with this text.
@@ -61,6 +62,8 @@ struct Sim {
     judge_started: Cell<bool>,
     /// So many times the rules don't load.
     busy: Cell<u32>,
+    /// How often the watcher was started. systemd refuses the sixth time.
+    watcher_starts: Cell<u32>,
     /// `systemctl stop` fails.
     stuck: Cell<bool>,
     /// The power fails before this many steps more.
@@ -91,6 +94,7 @@ impl Sim {
             booting: Cell::new(false),
             judge_started: Cell::new(false),
             busy: Cell::new(0),
+            watcher_starts: Cell::new(0),
             stuck: Cell::new(false),
             cut_in: Cell::new(None),
             calls: RefCell::default(),
@@ -300,6 +304,7 @@ impl Host for Sim {
             match *args {
                 ["is-active", unit] if active(unit) => {}
                 ["is-active", _] => bail!("inactive"),
+                ["reset-failed", WATCH_UNIT] => self.watcher_starts.set(0),
                 ["daemon-reload"] | ["reset-failed", _] => {}
                 ["show", "--property=NRestarts", "--value", GUARD_UNIT] => {
                     return Ok(format!("{}\n", u8::from(self.installed().starts_late)));
@@ -327,6 +332,16 @@ impl Host for Sim {
                     }
                     if unit == GUARD_UNIT {
                         self.apply(&self.installed(), false)?;
+                    }
+                    if unit == WATCH_UNIT {
+                        if self.watcher_starts.get() >= 5 {
+                            bail!("start request repeated too quickly");
+                        }
+                        self.watcher_starts.set(self.watcher_starts.get() + 1);
+                        if self.installed().watcher_crashes {
+                            self.watcher_starts.set(5);
+                            bail!("it crashed");
+                        }
                     }
                     self.active.borrow_mut().insert(unit.to_string());
                 }
@@ -862,6 +877,17 @@ fn nothing_changes_while_the_old_units_still_run() {
     .unwrap();
     sim.stuck.set(true);
     sim.reboot();
+    sim.assert_runs("1.0.3");
+}
+
+#[test]
+fn the_watcher_from_before_starts_after_one_that_crashed() {
+    let sim = Sim::new(&old());
+    sim.update(&Guard {
+        watcher_crashes: true,
+        ..new()
+    })
+    .unwrap();
     sim.assert_runs("1.0.3");
 }
 
