@@ -397,6 +397,49 @@ fn a_key_on_the_ssd_that_blocks_less_hides_no_kept_rule() {
     }
 }
 
+/// Once the new part on the SSD has replaced the old one, or the list has none there any more, the kept version still
+/// asks its own. A key that is only in the new part blocks too, and a part that can't be read is no miss.
+#[test]
+fn a_kept_version_asks_its_own_part_on_the_ssd() {
+    let of = |lines: &[&str]| {
+        let all: Vec<String> = lines.iter().chain(&FILL).map(ToString::to_string).collect();
+        let c = compile_rules(
+            &parse_rules(&all),
+            &CompileOptions::new(BundlePurpose::Block, Some(psl())),
+        );
+        let part = |key: &str, _: picket_rules::Flags| match key {
+            "test.x" | "test.n" => picket_rules::compile::Part::Cold,
+            _ => picket_rules::compile::Part::Hot,
+        };
+        let mut options = BuildOptions::new("kept", BundlePurpose::Block);
+        options.part_of = Some(&part);
+        let built = build(&c, &options).unwrap();
+        load(&built.head, &built.blobs)
+    };
+    let (o, mut pages) = of(&["||x.test^"]);
+    let (n, more) = of(&["||n.test^", "||a.x.test^"]);
+    pages.files.extend(more.files);
+    assert!(matches!((o.cold(), n.cold()), (Cold::Loaded(_), Cold::Loaded(_))));
+    let start = o.keeping(Arc::new(o.clone()));
+    for (cold, blocks_new) in [(n.cold().clone(), true), (Cold::None, false)] {
+        // The key in memory that covers `a.x.test` isn't there yet.
+        let b = start.with_cold(cold);
+        for (name, blocked) in [
+            ("a.x.test", true),
+            ("x.test", true),
+            ("n.test", blocks_new),
+            ("y.test", false),
+        ] {
+            let want = if blocked { Outcome::Block } else { Outcome::None };
+            let got = bundle_decision(&b, &pages, &Query::name(name)).outcome;
+            assert_eq!(got, want, "{name}, {blocks_new}");
+        }
+        let labels: [&[u8]; 3] = [b"a", b"x", b"test"];
+        assert!(b.lookup_cold_labels(&labels, &MemPages::default()).failed);
+        assert!(!b.lookup_cold_labels(&labels, &pages).failed);
+    }
+}
+
 /// The version kept only blocks: a rewrite both versions give is answered by the version that serves,
 /// and one that only the kept version has isn't answered.
 #[test]
