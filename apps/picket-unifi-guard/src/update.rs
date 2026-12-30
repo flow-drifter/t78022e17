@@ -460,7 +460,14 @@ pub fn judge(host: &dyn Host, paths: &Paths) -> Result<()> {
     // Somebody lifted the guard. That stays.
     if !paths.enabled() {
         host.ready();
-        return end(host, paths);
+        let installed = paths.installed();
+        let another =
+            sha256(&installed).is_ok_and(|now| trial.is_overtaken(&now)) && version(host, &installed).is_ok();
+        return if another {
+            end(host, paths)
+        } else {
+            stay_off(host, paths, trial)
+        };
     }
     let rebooted = trial.boot_id != boot_id;
     if rebooted {
@@ -579,7 +586,8 @@ fn readable_config(host: &dyn Host, paths: &Paths) -> Result<PathBuf> {
     bail!("it can read neither egress.json nor the copy from before the update")
 }
 
-/// At boot, before the guard starts: its binary and units from before the update.
+/// The binary and the units from before the update, without starting anything: at boot before the guard starts, or for
+/// one that is switched off.
 fn put_proven_files_back(host: &dyn Host, paths: &Paths, trial: &mut Trial) {
     trial.phase = Phase::GoingBack;
     make_room(paths);
@@ -588,11 +596,10 @@ fn put_proven_files_back(host: &dyn Host, paths: &Paths, trial: &mut Trial) {
         "cannot restore what the guard from before reads",
         restore_readable(host, paths),
     );
-    let back = install(host, paths, &paths.proven(), &["--no-enable"], BOOT_STEP).or_else(|err| {
-        eprintln!("WARNING: putting only the binary back: {err:#}");
-        copy(&paths.proven(), &paths.installed(), 0o755)
-    });
-    warn("cannot put the guard from before the update back", back);
+    warn(
+        "cannot put the guard from before the update back",
+        install_proven(host, paths, &["--no-enable"], BOOT_STEP),
+    );
     warn(
         "cannot reload the units",
         host.run(Path::new("systemctl"), &["daemon-reload"], BOOT_STEP),
@@ -618,13 +625,14 @@ fn switch(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
         }
         trial.before = Some(before);
     }
-    if switched_off(host, paths) {
-        return end(host, paths);
-    }
     // Before anything stops: if this can't be saved, the old units go on.
     trial.phase = Phase::Switching;
     paths.save(&trial)?;
-    if let Err(err) = stop_units(host, paths) {
+    let stopped = stop_units(host, paths);
+    if switched_off(host, paths) {
+        return stay_off(host, paths, trial);
+    }
+    if let Err(err) = stopped {
         // Nothing is changed yet, and it says nothing about the new guard.
         for unit in [CHECK_TIMER, WATCH_UNIT] {
             warn("cannot start a unit", systemctl(host, &["start", unit]));
@@ -639,6 +647,8 @@ fn switch(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
         trial.phase = Phase::Restart;
         return paths.save(&trial);
     }
+    // The new guard would make one.
+    warn("cannot restore the ledger", restore_ledger(paths, false));
     let before = trial.before.clone().unwrap_or_default();
     let started = load_guard(host, paths, &paths.candidate())
         .and_then(|()| new_traffic_faults(host, paths, &before))
@@ -731,6 +741,22 @@ fn install(host: &dyn Host, paths: &Paths, binary: &Path, more: &[&str], limit: 
     guard(host, paths, binary, &args, limit).map(drop)
 }
 
+/// `install` of the guard from before. It copies itself, and if that fails, as on a full disk, a link will do.
+fn install_proven(host: &dyn Host, paths: &Paths, more: &[&str], limit: Duration) -> Result<()> {
+    install(host, paths, &paths.proven(), more, limit).or_else(|err| {
+        eprintln!("WARNING: trying it without a copy: {err:#}");
+        let installed = paths.installed();
+        // Where `install` leaves what it could copy, which may take the last space.
+        let link = installed.with_extension("tmp");
+        drop(fs::remove_file(&link));
+        fs::hard_link(paths.proven(), &link)?;
+        fs::rename(&link, &installed)?;
+        // Still there if both were the same file already.
+        drop(fs::remove_file(&link));
+        install(host, paths, &installed, more, limit)
+    })
+}
+
 /// Installs the guard in `binary` and loads its rules. The chains stay loaded meanwhile: `apply` replaces them.
 fn load_guard(host: &dyn Host, paths: &Paths, binary: &Path) -> Result<()> {
     install(host, paths, binary, &[], STEP).context("it can't be installed")?;
@@ -753,10 +779,16 @@ fn switched_off(host: &dyn Host, paths: &Paths) -> bool {
     !paths.enabled() && systemctl(host, &["is-active", GUARD_UNIT]).is_err()
 }
 
+/// Ends the trial of a guard that somebody switched off. Switched on again it is the one from before.
+fn stay_off(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
+    println!("Somebody switched the guard off. It stays so, and the one from before the update is back.");
+    put_proven_files_back(host, paths, &mut trial);
+    end(host, paths)
+}
+
 fn go_back(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
     if switched_off(host, paths) {
-        println!("Somebody switched the guard off. It stays so, and the update ends.");
-        return end(host, paths);
+        return stay_off(host, paths, trial);
     }
     println!(
         "Going back to the guard from before: {}",
@@ -776,9 +808,13 @@ fn go_back(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
             last.is_none_or(|last| last.version != trial.version || last.state != State::Interrupted)
         });
     let state = if again { State::Interrupted } else { State::Failed };
-    let reason = trial.reason.unwrap_or_else(|| CUT_OFF.to_string());
+    let reason = trial.reason.clone().unwrap_or_else(|| CUT_OFF.to_string());
     warn("the guard's units may still run", stop_units(host, paths));
-    let back = load_guard(host, paths, &paths.proven());
+    if switched_off(host, paths) {
+        return stay_off(host, paths, trial);
+    }
+    let back = install_proven(host, paths, &[], STEP)
+        .and_then(|()| systemctl(host, &["restart", GUARD_UNIT]).map(drop));
     start_rest(host);
     warn(
         "cannot start the check timer",
@@ -869,18 +905,29 @@ fn remove_files(paths: &Paths) {
     drop(fs::remove_dir_all(paths.dir.join(DIR)));
 }
 
-/// For an `install` by hand of this `version`. What is known of a newer one stays, or the edge would bring that one
-/// again.
+/// For an `install` of this `version`, unless it is the judge's. What is known of a newer one stays, or the edge would
+/// bring that one again.
 pub fn installed_by_hand(config: &Path, version: &str) -> Result<()> {
     let paths = Paths::new(config, Path::new(""))?;
-    let newer = |last: Outcome| compare_versions(version, &last.version) == Some(Ordering::Less);
-    if paths.trial()?.is_some() || paths.outcome()?.is_some_and(newer) {
+    let judges = |trial: Trial| matches!(trial.phase, Phase::Switching | Phase::GoingBack);
+    if paths.trial()?.is_some_and(judges) {
         return Ok(());
     }
-    let outcome = Outcome {
-        version: version.to_string(),
-        state: State::Ok,
-        reason: None,
+    let outcome = match paths.outcome()? {
+        Some(last) if compare_versions(version, &last.version) == Some(Ordering::Less) => Outcome {
+            // It would be tried again, but somebody chose another one.
+            state: if last.state == State::Interrupted {
+                State::Failed
+            } else {
+                last.state
+            },
+            ..last
+        },
+        _ => Outcome {
+            version: version.to_string(),
+            state: State::Ok,
+            reason: None,
+        },
     };
     atomic_write_bytes_0644(&paths.dir.join(RESULT), &serde_json::to_vec(&outcome)?)
 }

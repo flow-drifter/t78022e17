@@ -60,7 +60,8 @@ as that would make a new one that enforces. So does the ledger's, at a trial's b
 that would make an empty one. If the disk is full, the copy of the new guard makes room for the way back.
 
 **A guard that somebody switched off stays off**, also while the judge runs. The judge takes a unit that is neither
-enabled nor active for that: no `install` disables it.
+enabled nor active for that: no `install` disables it. The proven guard's files come back, as the new one wasn't
+shown to be good.
 
 **An attempt ends before it changes anything** if the old guard's check or watcher can't be stopped, as both
 versions would then work on the same rules. Going back doesn't wait for that.

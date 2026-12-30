@@ -70,6 +70,8 @@ struct Sim {
     stuck: Cell<bool>,
     /// The copy of the new guard takes the last space.
     full: Cell<bool>,
+    /// Without that copy, there still isn't enough for the old guard, which is larger.
+    no_room: Cell<bool>,
     /// What happens right before this call of `systemctl`.
     meanwhile: RefCell<Option<(String, Meanwhile)>>,
     /// The power fails before this many steps more.
@@ -103,6 +105,7 @@ impl Sim {
             watcher_starts: Cell::new(0),
             stuck: Cell::new(false),
             full: Cell::new(false),
+            no_room: Cell::new(false),
             meanwhile: RefCell::default(),
             cut_in: Cell::new(None),
             calls: RefCell::default(),
@@ -167,7 +170,10 @@ impl Sim {
             drop(fs::remove_file(self.wants(GUARD_UNIT)));
             bail!("it stopped half-way");
         }
-        if self.full.get() && there(&self.paths.candidate()) && binary != self.paths.candidate() {
+        let full = (self.full.get() && there(&self.paths.candidate())) || self.no_room.get();
+        if full && binary == self.paths.proven() {
+            // `install` leaves that.
+            fs::write(self.paths.installed().with_extension("tmp"), "a part").unwrap();
             bail!("no space left");
         }
         copy(binary, &self.paths.installed(), 0o755)?;
@@ -746,20 +752,40 @@ fn what_somebody_changes_meanwhile_stays() {
     sim.reboot();
     assert!(sim.rules.borrow().is_none(), "somebody lifted the guard");
     assert!(!there(&sim.paths.dir.join(DIR)));
+    assert_eq!(sim.installed().version, "1.0.3");
     // Nor does an update set it up again.
     sim.update(&new()).unwrap_err();
+
+    let sim = Sim::new(&old());
+    sim.update(&new()).unwrap();
+    sim.install(&sim.binary(&version("1.0.5")), true).unwrap();
+    sim.switch_off();
+    sim.reboot();
+    assert_eq!(sim.installed().version, "1.0.5");
 }
 
 #[test]
 fn a_guard_that_somebody_switches_off_while_the_judge_runs_stays_off() {
     let check = format!("start {CHECK_UNIT}");
     let reset = format!("reset-failed {WATCH_UNIT}");
-    // While the judge looks what was wrong before, once the new guard is installed, and after the restart.
-    for (call, boots) in [(&check, false), (&reset, false), (&check, true)] {
+    let stop = format!("stop {WATCH_UNIT}");
+    // While the judge looks what was wrong before, while it stops the old units, once the new guard is installed, after
+    // the restart, and on the way back.
+    for (call, boots) in [
+        (&check, false),
+        (&stop, false),
+        (&reset, false),
+        (&check, true),
+        (&stop, true),
+    ] {
         let sim = Sim::new(&old());
         let lift = || *sim.meanwhile.borrow_mut() = Some((call.clone(), Box::new(Sim::switch_off)));
         if boots {
-            sim.update(&new()).unwrap();
+            sim.update(&Guard {
+                unordered: call == &stop,
+                ..new()
+            })
+            .unwrap();
             lift();
             sim.reboot();
         } else {
@@ -770,6 +796,8 @@ fn a_guard_that_somebody_switches_off_while_the_judge_runs_stays_off() {
         assert!(!sim.wants(GUARD_UNIT).is_symlink(), "{call} {boots}");
         assert!(sim.rules.borrow().is_none(), "{call} {boots}");
         assert!(!there(&sim.paths.dir.join(DIR)));
+        // The one that is known to work, for when somebody switches it on again.
+        assert_eq!(sim.installed().version, "1.0.3", "{call} {boots}");
     }
 }
 
@@ -805,11 +833,15 @@ fn a_full_disk_does_not_keep_the_bad_guard() {
             ..new()
         },
     ] {
-        let sim = Sim::new(&old());
-        sim.full.set(true);
-        sim.update(&bad).unwrap();
-        sim.reboot();
-        sim.assert_runs("1.0.3");
+        for larger in [false, true] {
+            let sim = Sim::new(&old());
+            sim.full.set(true);
+            sim.no_room.set(larger);
+            sim.update(&bad).unwrap();
+            sim.reboot();
+            sim.assert_runs("1.0.3");
+            assert!(!larger || !there(&sim.paths.installed().with_extension("tmp")));
+        }
     }
 }
 
@@ -852,6 +884,20 @@ fn a_ledger_that_is_gone_comes_back_with_the_guard() {
         sim.assert_runs("1.0.3");
         assert_eq!(fs::read_to_string(&path).unwrap(), ledger, "{at_boot}");
     }
+
+    // A further guard would make a new one.
+    let sim = Sim::new(&old());
+    let path = state_path_for(&sim.paths.config);
+    fs::write(&path, &ledger).unwrap();
+    sim.update(&new()).unwrap();
+    fs::remove_file(&path).unwrap();
+    sim.update(&Guard {
+        check_fails: true,
+        ..version("1.0.5")
+    })
+    .unwrap();
+    sim.assert_runs("1.0.3");
+    assert_eq!(fs::read_to_string(&path).unwrap(), ledger);
 }
 
 #[test]
@@ -1062,10 +1108,24 @@ fn an_older_guard_installed_by_hand_keeps_the_result_of_the_newer_one() {
     assert_eq!(by_hand(&sim, "1.0.5"), ("1.0.5".into(), State::Ok));
     assert_eq!(by_hand(&sim, "1.0.4"), ("1.0.5".into(), State::Ok));
 
-    // The judge installs guards too.
+    // During a trial: the newest one that was there counts.
     let sim = Sim::new(&old());
     sim.update(&new()).unwrap();
-    assert_eq!(by_hand(&sim, "1.0.4"), ("1.0.4".into(), State::Trial));
+    assert_eq!(by_hand(&sim, "1.0.3"), ("1.0.4".into(), State::Trial));
+    assert_eq!(by_hand(&sim, "1.0.5"), ("1.0.5".into(), State::Ok));
+    assert_eq!(by_hand(&sim, "1.0.4"), ("1.0.5".into(), State::Ok));
+    // One that was only cut off would be tried again.
+    let interrupted = |sim: &Sim| sim.paths.report("1.0.6", State::Interrupted, None).unwrap();
+    interrupted(&sim);
+    assert_eq!(by_hand(&sim, "1.0.4"), ("1.0.6".into(), State::Failed));
+    // The judge installs guards too.
+    interrupted(&sim);
+    let mut trial = sim.paths.trial().unwrap().unwrap();
+    for phase in [Phase::Switching, Phase::GoingBack] {
+        trial.phase = phase;
+        sim.paths.save(&trial).unwrap();
+        assert_eq!(by_hand(&sim, "1.0.4"), ("1.0.6".into(), State::Interrupted));
+    }
     // Without a result, as after a first installation.
     let sim = Sim::new(&new());
     assert_eq!(by_hand(&sim, "1.0.4"), ("1.0.4".into(), State::Ok));
