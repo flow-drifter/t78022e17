@@ -1491,6 +1491,11 @@ export type BundleParts = {
      */
     previous?: BundleVersion | null;
     /**
+     * `previous` is a block or scope bundle's, and what it blocks is still blocked, after this version.
+     * Edges up to 1.0.2 don't send it: they ask such a version only for exclusions.
+     */
+    previous_blocks?: boolean;
+    /**
      * Segment name (`patterns.bin`, `rich.json`) → head.
      */
     segments?: {

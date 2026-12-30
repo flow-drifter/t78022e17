@@ -716,13 +716,19 @@ pub fn check(
                 break;
             }
         };
-        for bundle in reached {
-            if !unchecked.contains(&bundle) {
-                continue;
-            }
-            let Some(v) = versions.bundles.get(bundle) else {
-                continue;
-            };
+        // Each bundle's cold part, then that of a version it keeps for its blocks.
+        let parts = reached
+            .iter()
+            .filter(|b| unchecked.contains(b))
+            .filter_map(|b| Some((b, versions.bundles.get(b)?)))
+            .flat_map(|(b, v)| {
+                let kept = match v {
+                    BundleVersion::Parts(p) if p.previous_blocks => p.previous.as_deref(),
+                    _ => None,
+                };
+                std::iter::once((b, v)).chain(kept.map(|k| (b, k)))
+            });
+        for (bundle, v) in parts {
             let probe = probe(
                 env,
                 data_dir,
