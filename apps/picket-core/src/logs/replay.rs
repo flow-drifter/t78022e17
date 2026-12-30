@@ -1746,7 +1746,8 @@ pub struct BundleAt {
     /// cap is read at the head, so its candidates are `partial`.
     pub truncated: bool,
     /// In union mode (#153 §3.5, §6.8; `BundleParts.previous`): the version the bundle ran before,
-    /// retained until the config swap. The edge asks it when this version doesn't allow.
+    /// retained until the config swap. The edge asks it when this version doesn't allow, or doesn't
+    /// block where `BundleParts.previous_blocks` says so.
     pub previous: Option<Box<BundleAt>>,
     /// This is a bundle's retained version (its [`BundleAt::previous`]), so its candidates are
     /// cached apart from the bundle's own ([`CandKey::retained`]).
@@ -1838,6 +1839,15 @@ impl BundleAt {
                     retained,
                 })
             }
+        }
+    }
+
+    /// The bundle's entry in the record's `versions`: for a retained version, the one nested in it.
+    pub fn entry_in<'v>(&self, versions: &'v Versions) -> Option<&'v BundleVersion> {
+        let entry = versions.bundles.get(&self.bundle)?;
+        match entry {
+            BundleVersion::Parts(p) if self.retained => p.previous.as_deref(),
+            _ => Some(entry),
         }
     }
 

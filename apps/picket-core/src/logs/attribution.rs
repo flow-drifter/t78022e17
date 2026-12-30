@@ -342,7 +342,8 @@ pub(super) fn decides(res: &MatchResult, step: u8) -> bool {
 /// one the record's versions say a degraded transition's transitional runtime served
 /// (`versions.transitional`, #153 §3.9, §6.8), else the config's; an allow bundle in union mode
 /// is followed by its retained version (`BundleParts.previous`, asked when the bundle doesn't
-/// allow), as the edge's ladder does. A block bundle's retained version isn't asked.
+/// allow), as the edge's ladder does. So is a block bundle whose retained version still blocks
+/// (`BundleParts.previous_blocks`).
 pub fn ladder(
     env: &Env<'_>,
     cfg: &PublishedConfig,
@@ -367,9 +368,8 @@ pub fn ladder(
             let mut at = BundleAt::resolve(env.caches, env.c, b, v)?;
             let previous = at.previous.take();
             out.push((step, at));
-            if step == 2
-                && let Some(prev) = previous
-            {
+            let asked = step == 2 || matches!(v, BundleVersion::Parts(p) if p.previous_blocks);
+            if asked && let Some(prev) = previous {
                 out.push((step, *prev));
             }
         }
@@ -564,6 +564,40 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
                 .map(|(bi, _)| (bi, vi, 3));
         }
     }
+    let null_ip = cfg
+        .profiles
+        .get(&profile)
+        .is_some_and(|p| p.block_response.kind == BlockResponseType::NullIp);
+    let checks = Checks {
+        env,
+        cold,
+        versions: &versions,
+        r,
+        reason: &reason,
+        bundles: &bundles,
+        values: &values,
+        results: &results,
+        deciding,
+        qtype,
+        null_ip,
+    };
+    // While a block bundle keeps the version it ran, both can block the value: the edge asks what the kept
+    // one has in memory before it reads the drive for the other. The one that the record agrees with decided.
+    let kept = decisive
+        .map(|(bi, vi, step)| (bi.saturating_add(1), vi, step))
+        .filter(|(bi, _, step)| *step != 2 && bundles.get(*bi).is_some_and(|(_, at)| at.retained));
+    // A block of the kept one always stands above a host mapping of the other.
+    let outcome =
+        |at: Option<(usize, usize, u8)>| at.and_then(|(bi, vi, _)| Some(&results.get(&(bi, vi))?.1.outcome));
+    let over_mapping = matches!(
+        (outcome(decisive), outcome(kept)),
+        (Some(Outcome::HostMapping(_)), Some(Outcome::Block))
+    );
+    if kept.is_some()
+        && (over_mapping || (checks.run(decisive)? != Verdict::Ok && checks.run(kept)? == Verdict::Ok))
+    {
+        decisive = kept;
+    }
     let mut matches = Vec::new();
     for ((bi, vi), full) in &results_full {
         let (_, at) = &bundles[*bi];
@@ -603,23 +637,6 @@ pub fn attribute(env: &Env<'_>, cold: &cold::Access<'_>, r: &Rec) -> anyhow::Res
     } else if let Some(why) = unverified {
         Verdict::Unverified(why)
     } else {
-        let null_ip = cfg
-            .profiles
-            .get(&profile)
-            .is_some_and(|p| p.block_response.kind == BlockResponseType::NullIp);
-        let checks = Checks {
-            env,
-            cold,
-            versions: &versions,
-            r,
-            reason: &reason,
-            bundles: &bundles,
-            values: &values,
-            results: &results,
-            deciding,
-            qtype,
-            null_ip,
-        };
         checks.run(decisive)?
     };
     fx.attribution.comparisons = overblock::compare(&overblock::Replayed {
@@ -826,7 +843,7 @@ impl View<'_> {
         if hottest == Tier::Hot && !from_cold {
             return Ok(KeyTier::Hot);
         }
-        let Some(record) = self.versions.bundles.get(&self.at.bundle) else {
+        let Some(record) = self.at.entry_in(self.versions) else {
             return Ok(UNAVAILABLE);
         };
         let labels = cold::value_labels(v);

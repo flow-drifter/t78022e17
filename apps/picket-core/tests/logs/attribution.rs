@@ -2427,6 +2427,104 @@ async fn a_union_modes_allow_is_replayed_from_the_retained_version() {
     assert_eq!(m["self_check"].as_str(), Some("mismatch"), "{m}");
 }
 
+/// While a block bundle's parts swap over several publications, the version it ran before still blocks, and
+/// the record says so (`previous_blocks`). `b-kv`'s first head blocks `old.example`, its second only
+/// `new.example`: the edge's block between the two is replayed with the kept head and passes the
+/// self-check. Without the flag, which edges up to 1.0.2 never send, the kept head isn't asked. A name both
+/// heads block passes whichever of them the edge asked, and a block of the kept head is credited above a
+/// mapping both have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kept_versions_block_is_replayed_from_it() {
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    manual_feed(&s.c, "f-kv", json!({"category": "security"})).await;
+    save(
+        &s.c,
+        "f-kv",
+        "||old.example^\n||a.both.example^\n||map.example^\n",
+    )
+    .await;
+    // A mapping in both versions, beside a block that goes.
+    manual_feed(&s.c, "f-kh", json!({"category": "security"})).await;
+    save(&s.c, "f-kh", "192.0.2.1 map.example\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-kv",
+        json!({"id": "b-kv", "name": "b-kv", "feeds": [{"feed": "f-kv"}, {"feed": "f-kh"}]}),
+    )
+    .await;
+    let first = build(&s.c, "b-kv").await.expect("first head");
+    save(&s.c, "f-kv", "||new.example^\n||both.example^\n").await;
+    let second = build(&s.c, "b-kv").await.expect("second head");
+    put_entity(
+        &s.c,
+        "profiles",
+        "pkv",
+        json!({"id": "pkv", "name": "pkv", "block": ["b-kv"]}),
+    )
+    .await;
+    let config = publish(&s, "pkv").await;
+    let (_, _, h2) = common::bundles::load(&s.c, &second);
+    let shards: serde_json::Map<String, Value> = h2
+        .shard_dir
+        .iter()
+        .map(|e| (e.shard.to_string(), json!(short(&second))))
+        .collect();
+    let versions = |blocks: bool| {
+        let mut b = json!({"head": short(&second), "shards": shards, "ip_shards": {}, "segments": {},
+            "previous": short(&first)});
+        if blocks {
+            b["previous_blocks"] = json!(true);
+        }
+        json!({"config": short(&config), "bundles": {"b-kv": b}})
+    };
+    let reason = |head: &str, name: &str| {
+        let (outcome, mut reason) = edge_decides(&s.c, head, name, None, 16).expect("the head decides");
+        assert_eq!(outcome, picket_rules::matcher::Outcome::Block);
+        reason["step"] = json!(3);
+        reason["bundle"] = json!("b-kv");
+        reason["stage"] = json!("query");
+        reason
+    };
+    let (kept, old_edge) = (versions(true), versions(false));
+    let now = time.now() - jiff::SignedDuration::from_secs(30);
+    let lines = [
+        ("old.example", &first, &kept),
+        ("old.example", &first, &old_edge),
+        ("a.both.example", &first, &kept),
+        ("a.both.example", &second, &kept),
+        ("map.example", &first, &kept),
+    ];
+    // Every query for a TXT record: a mapping answers it with a block too.
+    let records = (1..).zip(lines).map(|(seq, (name, head, versions))| {
+        let mut r = rec(&s, seq, now, name, "block", reason(head, name), ("pkv", versions));
+        r["qtype"] = json!("TXT");
+        r
+    });
+    let records: Vec<_> = records.collect();
+    s.post(records).await;
+    s.drain().await;
+    for (seq, want, rule) in [
+        (1, "ok", Some("||old.example^")),
+        (2, "mismatch", None),
+        (3, "ok", Some("||a.both.example^")),
+        (4, "ok", Some("||both.example^")),
+        (5, "ok", Some("||map.example^")),
+    ] {
+        let (status, m) = attribution(&s, now, seq);
+        assert_eq!(status, "complete", "record {seq}: {m}");
+        assert_eq!(m["self_check"], want, "record {seq}: {m}");
+        let matches = m["matches"].as_array().unwrap();
+        let decided = matches.iter().find(|x| x["role"] == "decisive");
+        assert_eq!(
+            decided.map(|x| x["text"].as_str().unwrap()),
+            rule,
+            "record {seq}: {m}"
+        );
+    }
+}
+
 /// The transitional runtime (#153 §3.9, §6.8): in a degraded transition each profile allows by
 /// the running config's list followed by the target's new bundles, and the record says so under
 /// `versions.transitional`. The published config's profile allows with nothing; the record's
