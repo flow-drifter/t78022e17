@@ -41,7 +41,7 @@ fn readiness_deadline() -> Duration {
 }
 const READY_POLL: Duration = Duration::from_millis(500);
 // The signed document and signature are JSON strings, including escape expansion.
-const PENDING_MAX: u64 = 512 * 1024;
+pub(crate) const PENDING_MAX: u64 = 512 * 1024;
 pub const READY_FILE: &str = ".update-ready.json";
 const REQUEST_ID_MAX: usize = 256;
 /// As long as a signed release may name.
@@ -154,6 +154,20 @@ struct Interrupted {
     runs: Vec<String>,
 }
 
+/// The settings of a run: its `--data-dir` wins over `edge.json`'s.
+pub(crate) fn load_env_settings(env: &Env) -> Result<Settings> {
+    let mut settings = load_settings(env.root, &LAYOUT, env.sys, Purpose::Update, None)?;
+    if let Some(d) = &env.data_dir {
+        match check_dir_setting("data_dir", d).and_then(|()| check_data_dir(&LAYOUT, d)) {
+            Ok(()) => settings.data_dir = d.clone(),
+            Err(e) => settings
+                .notes
+                .push(format!("--data-dir: {e}; using {}", settings.data_dir)),
+        }
+    }
+    Ok(settings)
+}
+
 /// Runs one update.
 pub fn run(env: &Env) -> Result<RunEnd> {
     let layout = LAYOUT;
@@ -166,15 +180,7 @@ pub fn run(env: &Env) -> Result<RunEnd> {
     // Only the lock owner can end a request. A contender must never
     // overwrite the success that lets the serving trial resume normal work.
     let _lock = lock::acquire(&bin, env.sys, LOCK_WAIT).context("can't take the lock")?;
-    let mut settings = load_settings(env.root, &layout, env.sys, Purpose::Update, None)?;
-    if let Some(d) = &env.data_dir {
-        match check_dir_setting("data_dir", d).and_then(|()| check_data_dir(&layout, d)) {
-            Ok(()) => settings.data_dir = d.clone(),
-            Err(e) => settings
-                .notes
-                .push(format!("--data-dir: {e}; using {}", settings.data_dir)),
-        }
-    }
+    let settings = load_env_settings(env)?;
     for note in &settings.notes {
         log(note);
     }

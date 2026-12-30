@@ -22,7 +22,7 @@ use crate::platform::{LAYOUT, Purpose, load_settings};
 use crate::system::System;
 use crate::uninstall::{UninstallOptions, uninstall};
 use crate::update::{self, Env, RunEnd};
-use crate::{log, printable, units};
+use crate::{guard, log, printable, units};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -210,7 +210,14 @@ pub fn run<S: AsRef<str>>(
             match update::run(&env) {
                 // Every outcome the edge should see is in update-result.json; exiting 0 keeps
                 // the path unit and the service out of systemd's failure handling.
-                Ok(RunEnd::Nothing | RunEnd::Duplicate | RunEnd::Result(_)) => 0,
+                Ok(RunEnd::Duplicate | RunEnd::Result(_)) => 0,
+                Ok(RunEnd::Nothing) => match guard::run(&env) {
+                    Ok(()) => 0,
+                    Err(e) => {
+                        log(&format!("{}: {e}", guard::REQUEST));
+                        1
+                    }
+                },
                 // Let systemd retry from pending.json or the rollback snapshot.
                 Ok(RunEnd::Unrecorded(_) | RunEnd::RestorePending(_)) => 1,
                 Err(e) => {

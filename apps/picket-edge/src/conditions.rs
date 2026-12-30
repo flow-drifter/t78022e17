@@ -39,6 +39,8 @@ pub enum Source {
     /// The AP guard report receiver's own bind and setup, kept apart from [`Source::ApGuard`] so
     /// each clears without the other: the receiver can recover while core sends no target list.
     ApGuardReceiver,
+    /// The update of the guard installed on this gateway itself ([`crate::gateway_guard`]).
+    GatewayGuard,
 }
 
 /// Each synced condition's reporters, with their details.

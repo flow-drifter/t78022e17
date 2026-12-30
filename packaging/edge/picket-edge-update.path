@@ -1,10 +1,12 @@
-# Signed release metadata in pending.json starts the updater before payload transfer.
+# Signed release metadata in pending.json starts the updater before payload transfer. guard.json asks it to
+# update the picket-unifi-guard installed on this gateway.
 [Unit]
 Description=Picket edge update trigger
 RequiresMountsFor=/data/picket {{DATA_DIR}}
 
 [Path]
 PathExists={{DATA_DIR}}/releases/pending.json
+PathExists={{DATA_DIR}}/releases/guard.json
 Unit=picket-edge-update.service
 
 [Install]

@@ -15,6 +15,7 @@ mod iptables;
 mod new_ids;
 mod state;
 mod unifi;
+mod update;
 mod version;
 mod watch;
 
@@ -56,6 +57,7 @@ use crate::unifi::{
     HttpUnifiClient, ProvisionOptions, cleanup_untracked_unifi_resources, provision_unifi, read_api_key,
     refresh_untracked_snat_targets, unprovision_unifi,
 };
+use crate::update::{Gateway, Paths};
 use crate::watch::{DEFAULT_DEBOUNCE_SECS, run_watch};
 
 #[derive(Debug, Parser)]
@@ -202,6 +204,18 @@ enum Commands {
         #[arg(long)]
         force: bool,
     },
+    /// Update the installed guard of a gateway to this one, and go back by itself if this one is bad.
+    Update {
+        /// The new guard, if it isn't this program.
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// Don't wait for the result, which is in update.json.
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// Judges an update; run by picket-unifi-guard-update.service only.
+    #[command(hide = true)]
+    JudgeUpdate,
     /// Internal helper invoked with dropped privileges by `check`.
     #[command(hide = true)]
     ProbeConnect {
@@ -650,6 +664,12 @@ fn write_status(
         (Role::Gateway, None) => {}
     }
     print_managed_files_status(cfg, state_path, out)?;
+    if let Some(last) = Paths::new(state_path, Path::new(DEFAULT_SYSTEMD_DIR))
+        .ok()
+        .and_then(|paths| paths.outcome())
+    {
+        writeln!(out, "\nlast update: {last}")?;
+    }
     if let Some(status_path) = &cfg.check.status_file
         && let Ok(text) = std::fs::read_to_string(status_path)
     {
@@ -1010,6 +1030,27 @@ fn cmd_uninstall(config_path: &Path, systemd_dir: &Path, force: bool) -> Result<
     Ok(true)
 }
 
+/// The installed guard prepares its own update, and later judges it, if its version can.
+fn cmd_update(config_path: &Path, from: Option<PathBuf>, no_wait: bool) -> Result<bool> {
+    let this = std::env::current_exe().context("cannot determine current executable path")?;
+    let from = from.map_or_else(|| Ok(this.clone()), std::fs::canonicalize)?;
+    let paths = Paths::new(config_path, Path::new(DEFAULT_SYSTEMD_DIR))?;
+    if let Some(proven) = paths.proven_guard(&Gateway, &this) {
+        let mut cmd = std::process::Command::new(proven);
+        cmd.arg("--config").arg(config_path);
+        cmd.arg("update").arg("--from").arg(&from);
+        cmd.args(no_wait.then_some("--no-wait"));
+        return Ok(cmd
+            .status()
+            .context("cannot start the installed guard")?
+            .success());
+    }
+    if !update::prepare(&Gateway, &paths, &from)? || no_wait {
+        return Ok(true);
+    }
+    update::wait(&Gateway, &paths)
+}
+
 /// Starts to count boots anew for the version just installed, with the full guard.
 fn reset_boots_after_install(config_path: &Path) {
     let _firewall = fail_fast::lock(&state_path_for(config_path));
@@ -1088,6 +1129,14 @@ fn run(cli: Cli) -> Result<bool> {
                 effective_allow_untested,
             )?;
             reset_boots_after_install(&cli.config);
+            Ok(true)
+        }
+        Commands::Update { from, no_wait } => cmd_update(&cli.config, from, no_wait),
+        Commands::JudgeUpdate => {
+            update::judge(
+                &Gateway,
+                &Paths::new(&cli.config, Path::new(DEFAULT_SYSTEMD_DIR))?,
+            )?;
             Ok(true)
         }
         Commands::Uninstall { systemd_dir, force } => cmd_uninstall(&cli.config, &systemd_dir, force),

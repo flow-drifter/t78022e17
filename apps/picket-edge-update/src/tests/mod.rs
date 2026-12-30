@@ -2,6 +2,7 @@
 //! "Self-update" and "Install").
 
 mod cli;
+mod guard;
 mod install;
 mod uninstall;
 mod update;

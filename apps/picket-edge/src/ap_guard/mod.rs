@@ -1617,7 +1617,7 @@ async fn deploy_ap_over_ssh(
 /// and ALWAYS verifies the minisign signature against current `edge.local.release_keys`,
 /// `offer.version`, `offer.arch`, `offer.manifest_blake3`, `offer.binary_blake3`, and `offer.size`,
 /// returning the verified binary bytes directly without a TOCTOU reopen.
-async fn fetch_verified_guard_binary(
+pub(crate) async fn fetch_verified_guard_binary(
     edge: &Edge,
     base_dir: &Path,
     offer: &GuardReleaseOffer,
@@ -2538,7 +2538,7 @@ async fn reconcile_once(ctx: &mut ReconcileCtx<'_>, desired: &ApGuardDesired, el
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     pub(super) fn sample_target(device_id: Option<&str>) -> ApGuardTarget {
@@ -3531,7 +3531,7 @@ mod tests {
         );
     }
 
-    pub(super) struct Harness {
+    pub(crate) struct Harness {
         _dir: tempfile::TempDir,
         running: crate::service::Running,
         base_dir: PathBuf,
@@ -3553,7 +3553,7 @@ mod tests {
         }
 
         /// [`Self::start`], trusting `release_key` for releases when given.
-        async fn start_trusting(release_key: Option<String>) -> Self {
+        pub(crate) async fn start_trusting(release_key: Option<String>) -> Self {
             let mut config = serde_json::json!({"ap_guard": {"enabled": false}});
             if let Some(key) = release_key {
                 config["release_keys"] = serde_json::json!([key]);
@@ -3602,7 +3602,7 @@ mod tests {
             Arc::clone(&self.running.edge)
         }
 
-        pub(super) fn edge(&self) -> &Edge {
+        pub(crate) fn edge(&self) -> &Edge {
             &self.running.edge
         }
 

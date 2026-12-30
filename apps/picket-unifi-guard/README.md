@@ -418,6 +418,41 @@ The count is in `boots.json` next to `egress.json`. `apply` writes it to the dis
 limit of its own: if the disk hangs, UniFi's services wait until systemd gives up on the guard's unit, after
 about two minutes.
 
+## Updates
+
+When Picket updates, the edge has the guard on its gateway updated to the same release, unless
+`updates_enabled` is `false` in `edge.json`. `egress.json` and the mode stay as they are. A guard that isn't
+installed stays so, and a newer one stays too. To update by hand, copy the new binary to the gateway and run
+it. This works without the edge:
+
+```sh
+./picket-unifi-guard update
+```
+
+Use this instead of `install`, which replaces the guard at once and has no way back. It takes up to about
+ten minutes; the update goes on if you end the command.
+
+- **The guard installed before judges the new one**, in `picket-unifi-guard-update.service`. It goes back
+  within about ten minutes if something is wrong that wasn't before: a unit of the guard, `check`, the LAN's
+  addresses, traffic that gets out, or Picket's own traffic that is blocked. To find that out it also
+  connects to `check.probe_targets` as Picket's user.
+- **The next restart of the gateway is part of the trial.** The guard never restarts it. In that boot the rules
+  of the guard from before are loaded first, then the new guard starts. If it doesn't work, or if the gateway
+  is restarted again within about ten minutes, the guard from before is back.
+- **The gateway's own traffic stays blocked throughout.** The rules are only ever replaced, never removed. If
+  the new guard's rules are themselves wrong, the ones from before are back within seconds.
+- **To see how it went:** `picket-unifi-guard status`, `update.json` next to `egress.json`, or
+  `journalctl -u picket-unifi-guard-update`. Core shows an alert if the guard stays older than the edge.
+- **A version that failed** isn't tried again by itself. Run its `update` by hand for that, or wait for the
+  next release.
+- **What was already wrong before** isn't held against the new guard. If `check` failed before, a new cause for
+  that isn't noticed.
+- `install` by hand ends a trial that waits for the restart. While `picket-unifi-guard-update.service` runs,
+  wait for it first.
+
+The files of an open trial are in `update/` next to `egress.json`. Don't delete them: they are the way back.
+[Decision 0360](../../docs/decisions/0360-the-gateways-own-guard-updates-itself.md) has the reasons.
+
 ## Building
 
 Host tests and lint:
@@ -454,8 +489,9 @@ This installs `/data/picket-unifi-guard/picket-unifi-guard`, creates
 `unifi-core.service.d/picket-unifi-guard-files.conf` drop-in into `/etc/systemd/system/`, enables
 `picket-unifi-guard.service`, `picket-unifi-guard-files.service`, `picket-unifi-guard-check.timer`,
 and `picket-unifi-guard-watch.service`, and runs `systemctl try-restart picket-unifi-guard-watch.service`.
+To move an installed guard to another version, use [`update`](#updates) instead.
 On a fresh install before provisioning, `try-restart` leaves `watch` stopped; when re-running
-`install` to upgrade an already-active gateway, it refreshes `watch` onto the new binary immediately
+`install` on an already-active gateway, it refreshes `watch` onto the new binary immediately
 (which performs a startup reconcile against the controller). The oneshot guard and files services,
 check timer, and `unifi-core.service` are not restarted automatically during `install`.
 

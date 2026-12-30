@@ -35,11 +35,11 @@ use crate::state::{
 
 const EXAMPLE_CONFIG: &str = include_str!("../egress.example.json");
 const AP_EXAMPLE_CONFIG: &str = include_str!("../egress.ap.example.json");
-const BIN_NAME: &str = "picket-unifi-guard";
-const GUARD_UNIT: &str = "picket-unifi-guard.service";
-const FILES_UNIT: &str = "picket-unifi-guard-files.service";
-const CHECK_UNIT: &str = "picket-unifi-guard-check.service";
-const CHECK_TIMER: &str = "picket-unifi-guard-check.timer";
+pub const BIN_NAME: &str = "picket-unifi-guard";
+pub const GUARD_UNIT: &str = "picket-unifi-guard.service";
+pub const FILES_UNIT: &str = "picket-unifi-guard-files.service";
+pub const CHECK_UNIT: &str = "picket-unifi-guard-check.service";
+pub const CHECK_TIMER: &str = "picket-unifi-guard-check.timer";
 pub const WATCH_UNIT: &str = "picket-unifi-guard-watch.service";
 const UNIFI_CORE_DROPIN_DIR: &str = "unifi-core.service.d";
 const UNIFI_CORE_FILES_DROPIN: &str = "picket-unifi-guard-files.conf";
@@ -337,6 +337,40 @@ pub fn render_unit_watch_service(install_dir: &Path, config_path: &Path) -> Resu
          \n\
          [Install]\n\
          WantedBy=multi-user.target\n"
+    ))
+}
+
+/// The judge of an update ([`crate::update`]). Like the guard's own unit it starts before UniFi's network,
+/// and before the guard, which waits for it only up to `TimeoutStartSec=`. It runs on for some minutes.
+pub fn render_unit_update(install_dir: &Path, config_path: &Path, judge: &Path) -> Result<String> {
+    let bin = validate_systemd_path(judge, "judge path")?;
+    let cfg = validate_systemd_path(config_path, "config path")?;
+    let mounts = mounts_for(install_dir, config_path)?;
+    Ok(format!(
+        "[Unit]\n\
+         Description=Update of the UniFi gateway egress guard, with a way back\n\
+         DefaultDependencies=no\n\
+         After=local-fs.target\n\
+         RequiresMountsFor={mounts}\n\
+         Before={GUARD_UNIT} sysinit.target network-init.service udapi-server.service shutdown.target\n\
+         Conflicts=shutdown.target\n\
+         StartLimitIntervalSec=0\n\
+         \n\
+         [Service]\n\
+         Type=notify\n\
+         ExecStart={bin} --config {cfg} judge-update\n\
+         Restart=on-failure\n\
+         RestartSec=60\n\
+         TimeoutStartSec=3min\n\
+         TimeoutStopSec=10s\n\
+         Environment=MALLOC_ARENA_MAX=2\n\
+         MemoryHigh=96M\n\
+         MemoryMax=128M\n\
+         MemorySwapMax=0\n\
+         TasksMax=64\n\
+         \n\
+         [Install]\n\
+         WantedBy=sysinit.target\n"
     ))
 }
 
@@ -1172,6 +1206,9 @@ pub fn run_uninstall(
         None
     };
 
+    // First, or it would put a guard back.
+    crate::update::forget(state_path, systemd_dir, &mut run_systemctl_status)
+        .context("cannot stop the update of the guard; nothing was uninstalled")?;
     let (mut errors, kept) = uninstall_units(systemd_dir, state_path, role, &mut run_systemctl_status);
 
     if let Some(status_path) = status_file {

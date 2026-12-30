@@ -170,17 +170,22 @@ const ALIVE_INTERVAL: Duration = Duration::from_secs(300);
 /// systemd restarts a watcher that hangs and stops calling this. The unit stays active meanwhile, so
 /// a check can't tell.
 fn tell_systemd_alive() {
+    notify_systemd("WATCHDOG=1");
+}
+
+/// Tells systemd about this service's state, if it is one that systemd listens to.
+pub fn notify_systemd(state: &str) {
     if let Some(socket) = env::var_os("NOTIFY_SOCKET")
-        && let Err(err) = signal_alive(&socket)
+        && let Err(err) = notify(&socket, state)
     {
-        eprintln!("WARNING: watch cannot reach systemd's watchdog: {err}");
+        eprintln!("WARNING: cannot tell systemd {state}: {err}");
     }
 }
 
-fn signal_alive(socket: &OsStr) -> std::io::Result<()> {
+fn notify(socket: &OsStr, state: &str) -> std::io::Result<()> {
     let from = UnixDatagram::unbound()?;
     from.set_nonblocking(true)?;
-    from.send_to(b"WATCHDOG=1", socket).map(drop)
+    from.send_to(state.as_bytes(), socket).map(drop)
 }
 
 /// Runs the event loop for one `ip -4 monitor address` event stream until `StreamEnded` or channel
@@ -532,9 +537,9 @@ mod tests {
     fn systemd_gets_the_sign_of_life() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("notify");
-        assert!(signal_alive(path.as_os_str()).is_err());
+        assert!(notify(path.as_os_str(), "WATCHDOG=1").is_err());
         let systemd = UnixDatagram::bind(&path).unwrap();
-        signal_alive(path.as_os_str()).unwrap();
+        notify(path.as_os_str(), "WATCHDOG=1").unwrap();
         let mut buf = [0; 32];
         let len = systemd.recv(&mut buf).unwrap();
         assert_eq!(&buf[..len], b"WATCHDOG=1");

@@ -19,6 +19,9 @@
 //!   request written during the run (another inode) stays for the next run.
 //!   Anything that isn't a regular file, isn't JSON or names an invalid version ends with
 //!   `stage: "pending"`.
+//! - `releases/guard.json` ([`guard`]) has the form of `pending.json` and asks to update this gateway's
+//!   own `picket-unifi-guard` to the edge's release. The guard itself lies where the edge downloaded it,
+//!   in `ap-guards/bin/<manifest digest>/`. The updater deletes the request whatever comes of it.
 //! - `.update-ready.json` holds the candidate's `ready_version` and the updater's
 //!   random `result_id`. The updater also checks the edge service is active.
 //!
@@ -63,6 +66,7 @@ pub mod api;
 pub mod cli;
 pub mod error;
 pub mod fsx;
+pub mod guard;
 pub mod hostinfo;
 pub mod install;
 pub mod lock;

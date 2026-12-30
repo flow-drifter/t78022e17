@@ -93,6 +93,8 @@ pub struct State {
     pub mount_id_overrides: BTreeMap<u64, u32>,
     /// When true, `mountinfo()` fails with an I/O error.
     pub fail_mountinfo: bool,
+    /// What the installed guard says its version is.
+    pub guard_version: String,
     /// What the release's programs print.
     pub run_stdout: String,
     pub run_stderr: String,
@@ -150,6 +152,7 @@ impl FakeSystem {
                 job_cost: Duration::ZERO,
                 mount_id_overrides: BTreeMap::new(),
                 fail_mountinfo: false,
+                guard_version: "0.9.0".into(),
                 run_stdout: String::new(),
                 run_stderr: String::new(),
             }),
@@ -654,6 +657,9 @@ impl System for FakeSystem {
         }
         if self.take_failure(&line) {
             return out(1, "", "injected failure");
+        }
+        if args == ["--version"] {
+            return out(0, &format!("{name} {}\n", self.st.borrow().guard_version), "");
         }
         if let ("userdel", [account]) = (&*name, args) {
             for db in ["/etc/passwd", "/etc/group"] {

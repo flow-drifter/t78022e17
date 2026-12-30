@@ -656,6 +656,7 @@ async fn finish_start(prepared: PreparedStart) -> Result<Running> {
                                 crate::ap_guard::run(Arc::clone(&e2), ap_cfg.clone())
                             });
                         }
+                        spawn_gateway_guard(&edge);
                         Ok(())
                     }
                 });
@@ -811,6 +812,17 @@ fn spawn_external_health_and_ap_guard(edge: &Arc<Edge>, tuning: &Tuning, is_tria
             crate::ap_guard::run(Arc::clone(&e), cfg.clone())
         });
     }
+    if !is_trial {
+        spawn_gateway_guard(edge);
+    }
+}
+
+/// Only an edge that has passed its own trial updates the gateway's guard.
+fn spawn_gateway_guard(edge: &Arc<Edge>) {
+    let e = Arc::clone(edge);
+    edge.supervisor.spawn("gateway-guard", Kind::Background, move || {
+        crate::gateway_guard::run(Arc::clone(&e))
+    });
 }
 
 /// Only a bound admin task may confirm a verified trial that had no working

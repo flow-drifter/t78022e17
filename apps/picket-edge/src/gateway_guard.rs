@@ -1,0 +1,327 @@
+//! Asks for an update of the `picket-unifi-guard` installed on this gateway itself.
+//!
+//! The guard is to have the edge's own release. Once this edge runs and has passed its trial, it downloads
+//! the signed guard that core offers for access points too, and writes `releases/guard.json`. The updater
+//! checks it as root and hands it to the installed guard, which tries it out and goes back by itself if it
+//! is bad (`docs/decisions/0360-the-gateways-own-guard-updates-itself.md`). A guard that isn't installed stays
+//! so, and a newer one stays too.
+
+use std::cmp::Ordering;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use picket_api::edge_config::GuardReleaseOffer;
+use picket_api::files::MissingFile;
+use picket_api::session::condition_kind::EXTERNAL_HEALTH_FAILED;
+use picket_api::update::{Pending, compare_versions};
+use serde::Deserialize;
+use tokio::time::Instant;
+
+use crate::ap_guard::{DIR_NAME, fetch_verified_guard_binary};
+use crate::conditions::Source;
+use crate::edge::Edge;
+use crate::external_health::cap_text;
+use crate::fsutil::{self, WriteOpts};
+
+/// How the guard's last update went, in its own words (`State` in its `update.rs`).
+const RESULT: &str = "/data/picket-unifi-guard/update.json";
+const REQUEST: &str = "guard.json";
+/// The key of the condition, which core shows as an alert.
+const CHECK_NAME: &str = "picket-unifi-guard-update";
+const EVERY: Duration = Duration::from_secs(60);
+/// After the edge's start, for the gateway to come up and for a guard on trial to be judged.
+const FIRST: Duration = Duration::from_secs(10 * 60);
+/// The guard needs some minutes for an update. Doubles with each further try.
+const RETRY: Duration = Duration::from_secs(30 * 60);
+const MAX_RETRY: Duration = Duration::from_secs(24 * 60 * 60);
+/// How long the guard may be older before that is reported, unless its update failed.
+const GRACE: Duration = Duration::from_secs(60 * 60);
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct LastUpdate {
+    version: String,
+    /// `failed` ends the tries for `version`. Any other value, also one of a later guard, doesn't.
+    state: String,
+    reason: Option<String>,
+}
+
+/// Why the guard is older than the edge.
+#[derive(Debug, PartialEq)]
+enum Older {
+    /// It can be updated to this.
+    Offered(GuardReleaseOffer),
+    /// This edge can do nothing now.
+    Waits(&'static str),
+    /// It has been tried, and the guard went back.
+    Failed(String),
+}
+
+/// `None` if the guard isn't older than `own`, the edge's version, or doesn't tell.
+fn older(
+    guard: Option<&str>,
+    own: &str,
+    arch: &str,
+    updates_enabled: bool,
+    offer: Option<&GuardReleaseOffer>,
+    last: &LastUpdate,
+) -> Option<Older> {
+    if compare_versions(guard?, own) != Some(Ordering::Less) {
+        return None;
+    }
+    if last.version == own && last.state == "failed" {
+        let why = cap_text(last.reason.as_deref().unwrap_or("no reason given"), 400);
+        return Some(Older::Failed(format!("the update to {own} failed: {why}")));
+    }
+    if !updates_enabled {
+        return Some(Older::Waits("updates_enabled is false in edge.json"));
+    }
+    match offer {
+        Some(offer) if offer.version == own && offer.arch == arch => Some(Older::Offered(offer.clone())),
+        _ => Some(Older::Waits(
+            "core offers no guard of the edge's release for this gateway",
+        )),
+    }
+}
+
+pub async fn run(edge: Arc<Edge>) -> Result<()> {
+    let own = picket_api::release_version();
+    let mut next_try = Instant::now() + FIRST;
+    let mut retry = RETRY;
+    let mut since = None;
+    let mut last_error = None;
+    loop {
+        tokio::time::sleep(EVERY).await;
+        let guard = edge.guard.load_full();
+        let guard = guard.as_ref().and_then(|g| g.version.as_deref());
+        let last = tokio::task::spawn_blocking(|| last_update(Path::new(RESULT))).await?;
+        let desired = edge.ap_guard.desired();
+        let older = older(
+            guard,
+            own,
+            crate::sysinfo::arch(),
+            edge.local.updates_enabled,
+            desired.guard_release.as_ref(),
+            &last,
+        );
+        let Some(older) = older else {
+            (since, last_error, retry) = (None, None, RETRY);
+            report(&edge, None);
+            continue;
+        };
+        let since = *since.get_or_insert_with(Instant::now);
+        if let Older::Offered(offer) = &older
+            && Instant::now() >= next_try
+        {
+            next_try = Instant::now() + retry;
+            retry = (retry * 2).min(MAX_RETRY);
+            tracing::info!("asking for the update of this gateway's picket-unifi-guard to {own}");
+            last_error = request(&edge, offer)
+                .await
+                .err()
+                .map(|e| crate::diag::cap_chain(&e));
+            if let Some(e) = &last_error {
+                tracing::warn!("cannot ask for the update of picket-unifi-guard: {e}");
+            }
+        }
+        let why = match older {
+            Older::Failed(why) => why,
+            _ if since.elapsed() < GRACE => continue,
+            Older::Waits(why) => why.to_owned(),
+            Older::Offered(_) => last_error.clone().unwrap_or_else(|| {
+                "its update hasn't taken effect; see `journalctl -u picket-edge-update -u \
+                 picket-unifi-guard-update` on the gateway"
+                    .to_owned()
+            }),
+        };
+        let guard = guard.unwrap_or("unknown");
+        report(
+            &edge,
+            Some(format!(
+                "picket-unifi-guard on this gateway stays on {guard}, older than {own}: {why}"
+            )),
+        );
+    }
+}
+
+fn report(edge: &Edge, failure: Option<String>) {
+    let finding = failure.map(|why| {
+        let detail = serde_json::json!({"status": "failed", "summary": why, "failures": [why]});
+        (
+            EXTERNAL_HEALTH_FAILED.to_owned(),
+            Some(CHECK_NAME.to_owned()),
+            Some(detail),
+        )
+    });
+    let findings: Vec<_> = finding.into_iter().collect();
+    edge.conditions
+        .sync_kinds(Source::GatewayGuard, &[EXTERNAL_HEALTH_FAILED], &findings);
+}
+
+/// A result that can't be read says nothing, and the guard refuses a further update while one is open.
+fn last_update(path: &Path) -> LastUpdate {
+    let read = fsutil::read_bounded(path, 64 << 10)
+        .missing_as_none()
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| Ok(bytes.map(|b| serde_json::from_slice(&b)).transpose()?));
+    read.unwrap_or_else(|e| {
+        tracing::warn!("{}: {e:#}", path.display());
+        None
+    })
+    .unwrap_or_default()
+}
+
+/// Downloads the guard and asks the updater to hand it over. The updater deletes the request.
+async fn request(edge: &Edge, offer: &GuardReleaseOffer) -> Result<()> {
+    let base = edge.layout.root.join(DIR_NAME);
+    fetch_verified_guard_binary(edge, &base, offer).await?;
+    let files = base.join("bin").join(&offer.manifest_blake3);
+    let releases = edge.layout.releases_dir();
+    let (version, blake3) = (offer.version.clone(), offer.manifest_blake3.clone());
+    tokio::task::spawn_blocking(move || {
+        let text = |name: &str, max| -> Result<String> {
+            Ok(String::from_utf8(fsutil::read_bounded(&files.join(name), max)?)?)
+        };
+        let request = Pending {
+            version,
+            blake3,
+            manifest: text("manifest.json", picket_release::MAX_MANIFEST)?,
+            minisig: text("manifest.json.minisig", picket_release::MAX_SIGNATURE)?,
+            ..Pending::default()
+        };
+        fsutil::create_dir_all_mode(&releases, 0o750)?;
+        fsutil::atomic_write(
+            &releases.join(REQUEST),
+            &serde_json::to_vec(&request)?,
+            WriteOpts::mode(0o640),
+        )
+        .context("writing the request")
+    })
+    .await?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ap_guard::tests::Harness;
+
+    fn offer(version: &str, arch: &str) -> GuardReleaseOffer {
+        GuardReleaseOffer {
+            version: version.into(),
+            arch: arch.into(),
+            ..GuardReleaseOffer::default()
+        }
+    }
+
+    #[test]
+    fn only_an_older_guard_is_updated_and_only_to_the_edges_release() {
+        let ours = offer("1.0.4", "aarch64");
+        let none = LastUpdate::default();
+        fn find(
+            guard: Option<&str>,
+            enabled: bool,
+            offer: Option<&GuardReleaseOffer>,
+            last: &LastUpdate,
+        ) -> Option<Older> {
+            older(guard, "1.0.4", "aarch64", enabled, offer, last)
+        }
+
+        assert_eq!(
+            find(Some("1.0.3"), true, Some(&ours), &none),
+            Some(Older::Offered(ours.clone()))
+        );
+        // Not installed or silent, up to date, and installed by hand or left by a newer edge.
+        for guard in [None, Some("1.0.4"), Some("1.0.5")] {
+            assert_eq!(find(guard, true, Some(&ours), &none), None, "{guard:?}");
+        }
+        // Core is newer than this edge, has no guard, or has none for this machine.
+        for offer in [
+            Some(offer("1.0.5", "aarch64")),
+            None,
+            Some(offer("1.0.4", "x86_64")),
+        ] {
+            assert!(matches!(
+                find(Some("1.0.3"), true, offer.as_ref(), &none),
+                Some(Older::Waits(_))
+            ));
+        }
+        assert!(matches!(
+            find(Some("1.0.3"), false, Some(&ours), &none),
+            Some(Older::Waits(_))
+        ));
+    }
+
+    /// The request is what the updater needs to check the guard without the edge.
+    #[tokio::test]
+    async fn the_request_holds_the_signed_manifest() {
+        let keys = minisign::KeyPair::generate_unencrypted_keypair(minisign::KeyAlgorithm::Ed25519).unwrap();
+        let h = Harness::start_trusting(Some(keys.pk.to_base64())).await;
+        let binary = b"a guard".as_slice();
+        let manifest = picket_release::generate_guard("1.0.4", "aarch64", || Ok(binary)).unwrap();
+        let comment = "picket-unifi-guard-manifest 1.0.4 aarch64";
+        let signature = minisign::sign(Some(&keys.pk), &keys.sk, &manifest[..], Some(comment), None)
+            .unwrap()
+            .into_string();
+        let hash = |b: &[u8]| blake3::hash(b).to_hex().to_string();
+        let offer = GuardReleaseOffer {
+            manifest_blake3: hash(&manifest),
+            binary_blake3: hash(binary),
+            size: binary.len() as u64,
+            ..offer("1.0.4", "aarch64")
+        };
+        // Downloaded already, so that this needs no core.
+        let layout = &h.edge().layout;
+        let dir = layout
+            .root
+            .join(DIR_NAME)
+            .join("bin")
+            .join(&offer.manifest_blake3);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), &manifest).unwrap();
+        std::fs::write(dir.join("manifest.json.minisig"), &signature).unwrap();
+        std::fs::write(dir.join(picket_release::GUARD_BINARY), binary).unwrap();
+
+        request(h.edge(), &offer).await.unwrap();
+        let written = std::fs::read(layout.releases_dir().join(REQUEST)).unwrap();
+        let written: Pending = serde_json::from_slice(&written).unwrap();
+        assert_eq!(
+            (written.version.as_str(), &written.blake3, &written.minisig),
+            ("1.0.4", &offer.manifest_blake3, &signature)
+        );
+        assert_eq!(written.manifest.as_bytes(), manifest);
+    }
+
+    #[test]
+    fn a_failed_update_is_not_tried_again() {
+        let ours = offer("1.0.4", "aarch64");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update.json");
+        let next = |text: &str| {
+            std::fs::write(&path, text).unwrap();
+            older(
+                Some("1.0.3"),
+                "1.0.4",
+                "aarch64",
+                true,
+                Some(&ours),
+                &last_update(&path),
+            )
+        };
+        assert_eq!(
+            next(r#"{"version": "1.0.4", "state": "failed", "reason": "no LAN"}"#),
+            Some(Older::Failed("the update to 1.0.4 failed: no LAN".into()))
+        );
+        for text in [
+            r#"{"version": "1.0.3", "state": "failed"}"#,
+            r#"{"version": "1.0.4", "state": "interrupted"}"#,
+            r#"{"version": "1.0.4", "state": "of a later guard", "more": 1}"#,
+            "{",
+        ] {
+            assert_eq!(next(text), Some(Older::Offered(ours.clone())), "{text}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(last_update(&path).version.is_empty());
+    }
+}
