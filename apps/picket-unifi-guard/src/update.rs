@@ -667,7 +667,10 @@ fn switch(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
             Ok(())
         }
         Err(err) => {
-            trial.reason = Some(format!("{err:#}"));
+            // Without the guard there are faults too.
+            if !switched_off(host, paths) {
+                trial.reason = Some(format!("{err:#}"));
+            }
             go_back(host, paths, trial)
         }
     }
@@ -688,7 +691,10 @@ fn prove(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
             end(host, paths)
         }
         Err(err) => {
-            trial.reason = Some(format!("after a restart: {err:#}"));
+            // Without the guard there are faults too.
+            if !switched_off(host, paths) {
+                trial.reason = Some(format!("after a restart: {err:#}"));
+            }
             go_back(host, paths, trial)
         }
     }
@@ -983,7 +989,8 @@ fn wait_until_good(host: &dyn Host, paths: &Paths, trial: &mut Trial) -> Result<
         if late {
             bail!("{}", join(&new));
         }
-        if !new.is_empty() && new == last && trial.reason.as_ref() != Some(&join(&new)) {
+        let seen_twice = !new.is_empty() && new == last;
+        if seen_twice && trial.reason.as_ref() != Some(&join(&new)) && !switched_off(host, paths) {
             println!("Not good yet: {}", join(&new));
             // For the next boot, if somebody ends this one because of it. Seen only once it may come from that
             // end itself, which stops the guard's check too.

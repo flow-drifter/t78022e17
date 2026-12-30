@@ -802,7 +802,24 @@ fn a_guard_that_somebody_switches_off_while_the_judge_runs_stays_off() {
             sim.active.borrow().iter().all(|unit| unit == FILES_UNIT),
             "{call} {boots}"
         );
+        // What the judge sees because of that is no fault of the new guard.
+        let fault = boots && call == &stop;
+        let state = if fault { State::Failed } else { State::Interrupted };
+        assert_eq!(sim.state(), Some(state), "{call} {boots}");
     }
+
+    // Its rules may stay loaded. Then the judge looks for some minutes.
+    let sim = Sim::new(&old());
+    sim.update(&new()).unwrap();
+    let disable = |sim: &Sim| {
+        let rules = sim.rules.borrow().clone();
+        sim.switch_off();
+        *sim.rules.borrow_mut() = rules;
+    };
+    *sim.meanwhile.borrow_mut() = Some((check, Box::new(disable)));
+    sim.reboot();
+    assert_eq!(sim.installed().version, "1.0.3");
+    assert_eq!(sim.state(), Some(State::Interrupted));
 }
 
 /// With `trial` or `ok` the edge would take the guard from before for one that somebody chose, and never offer the new
