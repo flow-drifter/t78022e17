@@ -790,6 +790,7 @@ fn join(faults: &BTreeSet<String>) -> String {
 fn wait_until_good(host: &dyn Host, paths: &Paths, trial: &mut Trial) -> Result<()> {
     let start = host.uptime();
     let before = trial.before.clone().unwrap_or_default();
+    let mut last = BTreeSet::new();
     loop {
         // That comes from the rules, so no wait makes it better, and meanwhile the gateway's traffic gets
         // out, or nobody has DNS.
@@ -803,12 +804,14 @@ fn wait_until_good(host: &dyn Host, paths: &Paths, trial: &mut Trial) -> Result<
         if late {
             bail!("{}", join(&new));
         }
-        if !new.is_empty() && trial.reason.as_ref() != Some(&join(&new)) {
+        if !new.is_empty() && new == last && trial.reason.as_ref() != Some(&join(&new)) {
             println!("Not good yet: {}", join(&new));
-            // For the next boot, if somebody ends this one because of it.
+            // For the next boot, if somebody ends this one because of it. Seen only once it may come from that
+            // end itself, which stops the guard's check too.
             trial.reason = Some(join(&new));
             warn("cannot save the state of the update", paths.save(trial));
         }
+        last = new;
         host.pause(RETRY);
     }
 }
