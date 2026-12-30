@@ -761,13 +761,14 @@ fn decisive_key(cands: &Candidates, res: &MatchResult) -> Option<KeyAt> {
     })
 }
 
-/// The version at which a rule of `key` matched and wasn't cancelled: the hot shard's when one did
-/// there, since the edge asks its hot part first.
+/// The version at which a block of `key` matched and wasn't cancelled: the hot shard's when one did
+/// there, since the edge asks its hot part first. An exception there, of the version before, blocked nothing.
 fn matched_version(at: &BundleAt, cands: &Candidates, res: &MatchResult, key: &str) -> usize {
     let hot = at.key_heads(key).map(|(h, _)| h.head_id.as_str());
     res.matches
         .iter()
         .filter(|m| !matches!(m.role, Role::Overridden(_)))
+        .filter(|m| m.level.is_some_and(|l| !l.is_allow()))
         .filter(|m| cands.rows.get(m.rule).and_then(folded_key).as_deref() == Some(key))
         .filter_map(|m| cands.versions.get(m.rule).copied())
         .min_by_key(|n| cands.heads.get(*n).map(String::as_str) != hot)

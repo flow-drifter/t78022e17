@@ -2427,6 +2427,74 @@ async fn a_union_modes_allow_is_replayed_from_the_retained_version() {
     assert_eq!(m["self_check"].as_str(), Some("mismatch"), "{m}");
 }
 
+/// While a list moves, its version in memory can still have an exception at the name that the new version on the
+/// SSD blocks. The exception is no reason to expect the block in memory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_exception_of_the_version_before_does_not_make_a_cold_block_hot() {
+    use common::bundles::load;
+    let time = picket_core::clock::ManualTime::new();
+    let s = Setup::new_at(None, &time).await;
+    manual_feed(&s.c, "f-ex", json!({"category": "security"})).await;
+    save(&s.c, "f-ex", "||moved.example^\n@@||sub.moved.example^\n").await;
+    put_entity(
+        &s.c,
+        "bundles",
+        "b-ex",
+        json!({"id": "b-ex", "name": "b-ex", "feeds": [{"feed": "f-ex", "tier": "cold"}]}),
+    )
+    .await;
+    let first = build(&s.c, "b-ex").await.expect("first head");
+    put_entity(
+        &s.c,
+        "profiles",
+        "pe",
+        json!({"id": "pe", "name": "pe", "block": ["b-ex"]}),
+    )
+    .await;
+    save(&s.c, "f-ex", "|sub.moved.example^\n").await;
+    let second = build(&s.c, "b-ex").await.expect("second head");
+    let config = publish(&s, "pe").await;
+    let (_, _, h1) = load(&s.c, &first);
+    let (_, _, h2) = load(&s.c, &second);
+    let (s1, s2) = (short(&first), short(&second));
+    let hot: serde_json::Map<_, _> = h1
+        .shard_dir
+        .iter()
+        .map(|e| (e.shard.to_string(), json!(s1)))
+        .collect();
+    let cold: serde_json::Map<_, _> = h1
+        .cold_shard_dir
+        .iter()
+        .chain(&h2.cold_shard_dir)
+        .map(|e| (e.shard.to_string(), json!([s1, s2])))
+        .collect();
+    assert!(!hot.is_empty() && !cold.is_empty());
+    let versions = json!({"config": short(&config), "bundles": {"b-ex": {
+        "head": s2, "shards": hot, "cold_shards": cold, "ip_shards": {}, "segments": {}}}});
+    let now = time.now() - jiff::SignedDuration::from_secs(30);
+    let reason = json!({"step": 3, "bundle": "b-ex", "key": "sub.moved.example", "kind": "exact",
+        "stage": "query", "cold": true});
+    s.post(vec![rec(
+        &s,
+        1,
+        now,
+        "sub.moved.example",
+        "block",
+        reason,
+        ("pe", &versions),
+    )])
+    .await;
+    s.drain().await;
+    let (status, m) = attribution(&s, now, 1);
+    assert_eq!(status, "complete", "{m}");
+    assert_eq!(m["decisive"], json!([3, "b-ex"]), "{m}");
+    assert_eq!(
+        (&m["self_check"], &m["self_check_reason"]),
+        (&json!("ok"), &Value::Null),
+        "{m}"
+    );
+}
+
 /// While a block bundle's parts swap over several publications, the version it ran before still blocks, and
 /// the record says so (`previous_blocks`). `b-kv`'s first head blocks `old.example`, its second only
 /// `new.example`: the edge's block between the two is replayed with the kept head and passes the
