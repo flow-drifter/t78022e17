@@ -290,6 +290,19 @@ impl Sim {
         }
     }
 
+    /// systemd refuses a unit that was started too often.
+    fn start_watcher(&self) -> Result<()> {
+        if self.watcher_starts.get() >= 5 {
+            bail!("start request repeated too quickly");
+        }
+        self.watcher_starts.set(self.watcher_starts.get() + 1);
+        if self.installed().watcher_crashes {
+            self.watcher_starts.set(5);
+            bail!("it crashed");
+        }
+        Ok(())
+    }
+
     fn called(&self, call: &str) -> bool {
         self.calls.borrow().iter().any(|c| c == call)
     }
@@ -334,14 +347,7 @@ impl Host for Sim {
                         self.apply(&self.installed(), false)?;
                     }
                     if unit == WATCH_UNIT {
-                        if self.watcher_starts.get() >= 5 {
-                            bail!("start request repeated too quickly");
-                        }
-                        self.watcher_starts.set(self.watcher_starts.get() + 1);
-                        if self.installed().watcher_crashes {
-                            self.watcher_starts.set(5);
-                            bail!("it crashed");
-                        }
+                        self.start_watcher()?;
                     }
                     self.active.borrow_mut().insert(unit.to_string());
                 }
