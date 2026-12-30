@@ -424,7 +424,7 @@ When Picket updates, the edge has the guard on its gateway updated to the same r
 `updates_enabled` is `false` in `edge.json`. `egress.json` and the mode stay as they are. A guard that isn't
 installed stays so, and a newer one stays too. So does one whose units use an `egress.json` that isn't next to
 the binary: update that with `install`. To update by hand, copy the new binary to the gateway and run
-it. This works without the edge:
+it. An older version than the installed one is refused. This works without the edge:
 
 ```sh
 ./picket-unifi-guard update
@@ -452,8 +452,10 @@ ten minutes; the update goes on if you end the command.
   back too, with the current `mode`. Yours is kept as `egress.json.newer`.
 - **What was already wrong before** isn't held against the new guard. If `check` failed before, a new cause for
   that isn't noticed.
-- **If `egress.json` is gone** when the guard from before comes back, its copy is back too. An update never makes
-  a new one.
+- **If `egress.json` or `unifi-state.json` is gone** when the guard from before comes back, its copy is back too. An
+  update never makes a new `egress.json`.
+- **If you switch the guard off** during an update, it stays off
+  ([how](#pickets-local-dns-recovery)).
 - `install` by hand ends a trial that waits for the restart, and a later update goes back to that guard. While `picket-unifi-guard-update.service` runs,
   wait for it first.
 
@@ -598,6 +600,8 @@ its units once `remove` succeeds, or a reboot puts the guard back at boot; disab
 UniFi still holds the SNAT rules would drop Picket's exemption at the next boot.
 
 ```sh
+# Only there during an update: it would put the rules back. Otherwise this says "not loaded".
+systemctl stop picket-unifi-guard-update.service
 systemctl stop picket-unifi-guard-check.timer picket-unifi-guard-check.service picket-unifi-guard-watch.service
 /data/picket-unifi-guard/picket-unifi-guard unprovision-unifi
 /data/picket-unifi-guard/picket-unifi-guard remove &&
@@ -611,6 +615,9 @@ steps 3 and 4 of Installing on a UniFi OS Gateway; step 3 also starts the timer 
 systemctl enable picket-unifi-guard.service picket-unifi-guard-check.timer picket-unifi-guard-watch.service
 ```
 
+If you stopped an update, the next restart of the gateway finishes it, or ends it if the guard is still switched
+off then.
+
 ## Rollback / Removal
 
 Use `uninstall` (not plain `remove`) to disable the periodic timer and files service, remove the
@@ -623,6 +630,7 @@ the check timer first so it cannot re-provision Layer 2 SNAT between `unprovisio
 `uninstall`:
 
 ```sh
+systemctl stop picket-unifi-guard-update.service  # only there during an update
 systemctl stop picket-unifi-guard-check.timer picket-unifi-guard-check.service picket-unifi-guard-watch.service
 /data/picket-unifi-guard/picket-unifi-guard unprovision-unifi --restore-ntp
 /data/picket-unifi-guard/picket-unifi-guard uninstall

@@ -342,6 +342,10 @@ pub fn prepare(host: &dyn Host, paths: &Paths, from: &Path) -> Result<bool> {
         println!("The guard {new} is installed already.");
         return Ok(false);
     }
+    if compare_versions(&new, &old) == Some(Ordering::Less) {
+        // The result would name the older one, and the edge would offer the newer one again.
+        bail!("the installed guard is {old}; to go back to {new}, run that one's `install`");
+    }
     if let Err(err) = guard(host, paths, from, &["apply", "--dry-run"], BOOT_STEP) {
         paths.report(
             &new,
@@ -461,6 +465,8 @@ pub fn judge(host: &dyn Host, paths: &Paths) -> Result<()> {
     let rebooted = trial.boot_id != boot_id;
     if rebooted {
         load_proven_rules(host, paths);
+        // Now, as a guard that starts without one makes a new one.
+        warn("cannot restore the ledger", restore_ledger(paths, false));
     }
     // Or installed another one, and not only the file is damaged.
     let installed = sha256(&paths.installed());
@@ -576,6 +582,7 @@ fn readable_config(host: &dyn Host, paths: &Paths) -> Result<PathBuf> {
 /// At boot, before the guard starts: its binary and units from before the update.
 fn put_proven_files_back(host: &dyn Host, paths: &Paths, trial: &mut Trial) {
     trial.phase = Phase::GoingBack;
+    make_room(paths);
     warn("cannot save the state of the update", paths.save(trial));
     warn(
         "cannot restore what the guard from before reads",
@@ -592,6 +599,12 @@ fn put_proven_files_back(host: &dyn Host, paths: &Paths, trial: &mut Trial) {
     );
 }
 
+/// On a full disk the guard from before can't be copied back. The copy of the new one, which isn't needed any
+/// more, takes about as much.
+fn make_room(paths: &Paths) {
+    drop(fs::remove_file(paths.candidate()));
+}
+
 fn wait_until_booted(host: &dyn Host) {
     host.pause(BOOTED.saturating_sub(host.uptime()));
 }
@@ -605,6 +618,12 @@ fn switch(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
         }
         trial.before = Some(before);
     }
+    if switched_off(host, paths) {
+        return end(host, paths);
+    }
+    // Before anything stops: if this can't be saved, the old units go on.
+    trial.phase = Phase::Switching;
+    paths.save(&trial)?;
     if let Err(err) = stop_units(host, paths) {
         // Nothing is changed yet, and it says nothing about the new guard.
         for unit in [CHECK_TIMER, WATCH_UNIT] {
@@ -620,8 +639,6 @@ fn switch(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
         trial.phase = Phase::Restart;
         return paths.save(&trial);
     }
-    trial.phase = Phase::Switching;
-    paths.save(&trial)?;
     let before = trial.before.clone().unwrap_or_default();
     let started = load_guard(host, paths, &paths.candidate())
         .and_then(|()| new_traffic_faults(host, paths, &before))
@@ -730,12 +747,23 @@ fn start_rest(host: &dyn Host) {
     }
 }
 
+/// Whether somebody switched the guard off while the judge runs. That stays. No `install` disables its unit, one that
+/// failed half-way leaves it active, and a guard that only failed to start is still enabled.
+fn switched_off(host: &dyn Host, paths: &Paths) -> bool {
+    !paths.enabled() && systemctl(host, &["is-active", GUARD_UNIT]).is_err()
+}
+
 fn go_back(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
+    if switched_off(host, paths) {
+        println!("Somebody switched the guard off. It stays so, and the update ends.");
+        return end(host, paths);
+    }
     println!(
         "Going back to the guard from before: {}",
         trial.reason.as_deref().unwrap_or(CUT_OFF)
     );
     trial.phase = Phase::GoingBack;
+    make_room(paths);
     warn("cannot save the state of the update", paths.save(&trial));
     // At once, in case the new ones let traffic out. The rest takes some seconds.
     load_proven_rules(host, paths);
@@ -786,29 +814,37 @@ fn go_back(host: &dyn Host, paths: &Paths, mut trial: Trial) -> Result<()> {
 }
 
 /// The new guard changes `egress.json` only when somebody asks it to. A copy comes back only if it can be read
-/// and the file itself can't. The newer files are kept next to the ones put back.
+/// and the file itself can't.
 fn restore_readable(host: &dyn Host, paths: &Paths) -> Result<()> {
-    let put_back = |saved: &Path, live: &Path, mode: u32| -> Result<()> {
-        eprintln!(
-            "WARNING: the guard from before can't read {}; its copy is back",
-            live.display()
-        );
-        if live.try_exists()? {
-            copy(live, &live.with_extension("json.newer"), mode)?;
-        }
-        copy(saved, live, mode)
-    };
     let config = readable_config(host, paths)?;
     if config != paths.config {
         put_back(&config, &paths.config, 0o640)?;
     }
-    let state = state_path_for(&paths.config);
-    let saved = paths.update(STATE_FILENAME);
+    restore_ledger(paths, true)
+}
+
+/// Puts the ledger's copy back if the ledger is gone, or is `damaged_too` and can't be read. An installed guard has
+/// always one: its units are in it.
+fn restore_ledger(paths: &Paths, damaged_too: bool) -> Result<()> {
+    let (state, saved) = (state_path_for(&paths.config), paths.update(STATE_FILENAME));
     let _lock = acquire_state_file_lock(&state)?;
-    if load_ledger_unlocked(&state).is_err() && saved.try_exists()? && load_ledger_unlocked(&saved).is_ok() {
+    let lost = !state.try_exists()? || (damaged_too && load_ledger_unlocked(&state).is_err());
+    if lost && saved.try_exists()? && load_ledger_unlocked(&saved).is_ok() {
         put_back(&saved, &state, 0o600)?;
     }
     Ok(())
+}
+
+/// The newer file is kept next to the one put back.
+fn put_back(saved: &Path, live: &Path, mode: u32) -> Result<()> {
+    eprintln!(
+        "WARNING: the guard from before can't read {}; its copy is back",
+        live.display()
+    );
+    if live.try_exists()? {
+        copy(live, &live.with_extension("json.newer"), mode)?;
+    }
+    copy(saved, live, mode)
 }
 
 /// Ends the trial. Without `trial.json` it is over, whatever is left of the rest.
@@ -833,16 +869,20 @@ fn remove_files(paths: &Paths) {
     drop(fs::remove_dir_all(paths.dir.join(DIR)));
 }
 
-/// For an `install` by hand: how an earlier update ended says nothing about this guard.
-pub fn forget_result(config: &Path) -> Result<()> {
+/// For an `install` by hand of this `version`. What is known of a newer one stays, or the edge would bring that one
+/// again.
+pub fn installed_by_hand(config: &Path, version: &str) -> Result<()> {
     let paths = Paths::new(config, Path::new(""))?;
-    if paths.trial()?.is_none()
-        && let Err(err) = fs::remove_file(paths.dir.join(RESULT))
-        && err.kind() != ErrorKind::NotFound
-    {
-        return Err(err.into());
+    let newer = |last: Outcome| compare_versions(version, &last.version) == Some(Ordering::Less);
+    if paths.trial()?.is_some() || paths.outcome()?.is_some_and(newer) {
+        return Ok(());
     }
-    Ok(())
+    let outcome = Outcome {
+        version: version.to_string(),
+        state: State::Ok,
+        reason: None,
+    };
+    atomic_write_bytes_0644(&paths.dir.join(RESULT), &serde_json::to_vec(&outcome)?)
 }
 
 /// For `uninstall`: stops the judge, which would put a guard back, and forgets the trial.

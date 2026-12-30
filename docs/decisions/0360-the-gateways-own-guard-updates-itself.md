@@ -56,7 +56,11 @@ A missing Internet connection is no fault, and so a TCP connection of Picket's t
 **Going back is the proven guard's own `install`**, which writes its units and its entries in the ledger. If it
 can't read `egress.json` or the ledger any more, but can read their copies from before the update, those come
 back, with the mode as it is set now. The copy also comes back if `egress.json` is gone, before any `install`,
-as that would make a new one that enforces.
+as that would make a new one that enforces. So does the ledger's, at a trial's boot before the guard starts, as
+that would make an empty one. If the disk is full, the copy of the new guard makes room for the way back.
+
+**A guard that somebody switched off stays off**, also while the judge runs. The judge takes a unit that is neither
+enabled nor active for that: no `install` disables it.
 
 **An attempt ends before it changes anything** if the old guard's check or watcher can't be stopped, as both
 versions would then work on the same rules. Going back doesn't wait for that.
@@ -67,7 +71,8 @@ may have given up.
 
 **A failed version isn't tried again** by itself, only the next one, or this one by hand. An installation that a
 power cut interrupted is tried once more. A guard that somebody replaced by an older one
-by hand stays, with an alert. One that is newer than the edge stays, so a downgrade of Picket
+by hand stays, with an alert: `install` never overwrites the result of a newer version, and `update` refuses an
+older one. One that is newer than the edge stays, so a downgrade of Picket
 doesn't take the guard along, and `updates_enabled: false` stops this update too. The first installation
 and the switch to `enforce` stay manual.
 

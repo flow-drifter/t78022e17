@@ -1128,8 +1128,10 @@ fn run(cli: Cli) -> Result<bool> {
                 effective_allow_untested,
             )?;
             reset_boots_after_install(&cli.config);
-            if let Err(err) = update::forget_result(&cli.config) {
-                eprintln!("WARNING: cannot forget how the last update ended: {err:#}");
+            if effective_role == Role::Gateway
+                && let Err(err) = update::installed_by_hand(&cli.config, version::release_version())
+            {
+                eprintln!("WARNING: cannot save which version was installed: {err:#}");
             }
             Ok(true)
         }

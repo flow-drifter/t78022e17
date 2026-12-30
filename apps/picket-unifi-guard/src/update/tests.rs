@@ -47,6 +47,8 @@ fn there(path: &Path) -> bool {
     path.try_exists().unwrap()
 }
 
+type Meanwhile = Box<dyn FnOnce(&Sim)>;
+
 struct Sim {
     root: tempfile::TempDir,
     paths: Paths,
@@ -66,6 +68,10 @@ struct Sim {
     watcher_starts: Cell<u32>,
     /// `systemctl stop` fails.
     stuck: Cell<bool>,
+    /// The copy of the new guard takes the last space.
+    full: Cell<bool>,
+    /// What happens right before this call of `systemctl`.
+    meanwhile: RefCell<Option<(String, Meanwhile)>>,
     /// The power fails before this many steps more.
     cut_in: Cell<Option<u32>>,
     calls: RefCell<Vec<String>>,
@@ -96,6 +102,8 @@ impl Sim {
             busy: Cell::new(0),
             watcher_starts: Cell::new(0),
             stuck: Cell::new(false),
+            full: Cell::new(false),
+            meanwhile: RefCell::default(),
             cut_in: Cell::new(None),
             calls: RefCell::default(),
         };
@@ -155,6 +163,11 @@ impl Sim {
     fn install(&self, binary: &Path, enable: bool) -> Result<()> {
         let guard: Guard = serde_json::from_slice(&fs::read(binary)?)?;
         if guard.install_fails {
+            // At its worst.
+            drop(fs::remove_file(self.wants(GUARD_UNIT)));
+            bail!("it stopped half-way");
+        }
+        if self.full.get() && there(&self.paths.candidate()) && binary != self.paths.candidate() {
             bail!("no space left");
         }
         copy(binary, &self.paths.installed(), 0o755)?;
@@ -165,6 +178,7 @@ impl Sim {
             self.paths.config.display()
         );
         fs::write(self.unit(), format!("# {}\n{starts}\n", guard.version))?;
+        self.record_files();
         self.step();
         if let Some(config) = &guard.writes_config {
             fs::write(&self.paths.config, config)?;
@@ -190,7 +204,26 @@ impl Sim {
         Ok(())
     }
 
+    /// Without a ledger, a guard makes one with its own files only.
+    fn record_files(&self) {
+        let path = state_path_for(&self.paths.config);
+        if !there(&path) {
+            let ledger = StateLedger::new(ManagedOwner::Guard);
+            fs::write(path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+        }
+    }
+
+    /// As the README says.
+    fn switch_off(&self) {
+        *self.rules.borrow_mut() = None;
+        for unit in [CHECK_TIMER, WATCH_UNIT, GUARD_UNIT] {
+            drop(fs::remove_file(self.wants(unit)));
+            self.active.borrow_mut().remove(unit);
+        }
+    }
+
     fn start_units(&self, at_boot: bool) {
+        self.record_files();
         if self.apply(&self.installed(), at_boot).is_ok() {
             self.active.borrow_mut().insert(GUARD_UNIT.to_string());
         }
@@ -312,7 +345,12 @@ impl Host for Sim {
     fn run(&self, program: &Path, args: &[&str], limit: Duration) -> Result<String> {
         self.step();
         if program == Path::new("systemctl") {
-            self.calls.borrow_mut().push(args.join(" "));
+            let call = args.join(" ");
+            let now = self.meanwhile.borrow_mut().take_if(|(before, _)| *before == call);
+            if let Some((_, happens)) = now {
+                happens(self);
+            }
+            self.calls.borrow_mut().push(call);
             let active = |unit: &str| self.active.borrow().contains(unit);
             match *args {
                 ["is-active", unit] if active(unit) => {}
@@ -421,7 +459,9 @@ impl Host for Sim {
     fn traffic_faults(&self, _cfg: &GuardConfig) -> Result<(BTreeSet<String>, bool)> {
         self.step();
         let rules = self.rules.borrow();
-        let faults = rules.as_ref().unwrap().traffic.clone();
+        let faults = rules
+            .as_ref()
+            .map_or(Some("no rules".to_string()), |guard| guard.traffic.clone());
         Ok((faults.into_iter().collect(), self.internet.get()))
     }
 
@@ -711,6 +751,110 @@ fn what_somebody_changes_meanwhile_stays() {
 }
 
 #[test]
+fn a_guard_that_somebody_switches_off_while_the_judge_runs_stays_off() {
+    let check = format!("start {CHECK_UNIT}");
+    let reset = format!("reset-failed {WATCH_UNIT}");
+    // While the judge looks what was wrong before, once the new guard is installed, and after the restart.
+    for (call, boots) in [(&check, false), (&reset, false), (&check, true)] {
+        let sim = Sim::new(&old());
+        let lift = || *sim.meanwhile.borrow_mut() = Some((call.clone(), Box::new(Sim::switch_off)));
+        if boots {
+            sim.update(&new()).unwrap();
+            lift();
+            sim.reboot();
+        } else {
+            lift();
+            sim.update(&new()).unwrap();
+        }
+        assert!(sim.meanwhile.borrow().is_none());
+        assert!(!sim.wants(GUARD_UNIT).is_symlink(), "{call} {boots}");
+        assert!(sim.rules.borrow().is_none(), "{call} {boots}");
+        assert!(!there(&sim.paths.dir.join(DIR)));
+    }
+}
+
+/// As on a full disk. The old guard's check and watcher go on.
+#[test]
+fn nothing_stops_before_the_state_is_saved() {
+    let sim = Sim::new(&old());
+    prepare(&sim, &sim.paths, &sim.binary(&new())).unwrap();
+    let no_file = |sim: &Sim| {
+        let trial = sim.paths.update("trial.json");
+        fs::remove_file(&trial).unwrap();
+        fs::create_dir(&trial).unwrap();
+    };
+    *sim.meanwhile.borrow_mut() = Some((format!("start {CHECK_UNIT}"), Box::new(no_file)));
+    judge(&sim, &sim.paths).unwrap_err();
+    assert!(!sim.called(&format!("stop {CHECK_TIMER}")));
+    sim.assert_installed("1.0.3");
+}
+
+#[test]
+fn a_full_disk_does_not_keep_the_bad_guard() {
+    for bad in [
+        Guard {
+            check_fails: true,
+            ..new()
+        },
+        Guard {
+            leaks_after_boot: true,
+            ..new()
+        },
+        Guard {
+            starts_late: true,
+            ..new()
+        },
+    ] {
+        let sim = Sim::new(&old());
+        sim.full.set(true);
+        sim.update(&bad).unwrap();
+        sim.reboot();
+        sim.assert_runs("1.0.3");
+    }
+}
+
+#[test]
+fn an_older_guard_is_not_an_update() {
+    let sim = Sim::new(&new());
+    let refused = sim.update(&old()).unwrap_err().to_string();
+    assert!(refused.contains("`install`"), "{refused}");
+    sim.assert_runs("1.0.4");
+    assert_eq!(sim.state(), None);
+}
+
+/// The rules in UniFi and their targets are only in there.
+#[test]
+fn a_ledger_that_is_gone_comes_back_with_the_guard() {
+    let mut ledger = StateLedger::new(ManagedOwner::Guard);
+    ledger.backstop_snat_targets.insert([192, 0, 2, 1].into());
+    let ledger = serde_json::to_string(&ledger).unwrap();
+    for at_boot in [true, false] {
+        let sim = Sim::new(&old());
+        let path = state_path_for(&sim.paths.config);
+        fs::write(&path, &ledger).unwrap();
+        let gone = |sim: &Sim| fs::remove_file(state_path_for(&sim.paths.config)).unwrap();
+        if at_boot {
+            sim.update(&Guard {
+                leaks_after_boot: true,
+                ..new()
+            })
+            .unwrap();
+            gone(&sim);
+            sim.reboot();
+        } else {
+            *sim.meanwhile.borrow_mut() = Some((format!("reset-failed {WATCH_UNIT}"), Box::new(gone)));
+            sim.update(&Guard {
+                check_fails: true,
+                ..new()
+            })
+            .unwrap();
+        }
+        sim.assert_runs("1.0.3");
+        assert_eq!(fs::read_to_string(&path).unwrap(), ledger, "{at_boot}");
+    }
+}
+
+#[test]
 fn uninstall_forgets_the_update() {
     let sim = Sim::new(&old());
     sim.update(&new()).unwrap();
@@ -897,20 +1041,34 @@ fn the_watcher_from_before_starts_after_one_that_crashed() {
     sim.assert_runs("1.0.3");
 }
 
+/// The edge would bring a version again if nothing said that it was there, or that it failed.
 #[test]
-fn an_install_by_hand_forgets_how_the_last_update_ended() {
+fn an_older_guard_installed_by_hand_keeps_the_result_of_the_newer_one() {
+    let by_hand = |sim: &Sim, version: &str| {
+        installed_by_hand(&sim.paths.config, version).unwrap();
+        let last = sim.paths.outcome().unwrap().unwrap();
+        (last.version, last.state)
+    };
     let sim = Sim::new(&old());
     sim.update(&Guard {
         check_fails: true,
         ..new()
     })
     .unwrap();
-    forget_result(&sim.paths.config).unwrap();
-    assert_eq!(sim.state(), None);
+    assert_eq!(by_hand(&sim, "1.0.3"), ("1.0.4".into(), State::Failed));
+    // The one that failed, and a newer one.
+    assert_eq!(by_hand(&sim, "1.0.4"), ("1.0.4".into(), State::Ok));
+    assert_eq!(by_hand(&sim, "1.0.3"), ("1.0.4".into(), State::Ok));
+    assert_eq!(by_hand(&sim, "1.0.5"), ("1.0.5".into(), State::Ok));
+    assert_eq!(by_hand(&sim, "1.0.4"), ("1.0.5".into(), State::Ok));
+
     // The judge installs guards too.
+    let sim = Sim::new(&old());
     sim.update(&new()).unwrap();
-    forget_result(&sim.paths.config).unwrap();
-    assert_eq!(sim.state(), Some(State::Trial));
+    assert_eq!(by_hand(&sim, "1.0.4"), ("1.0.4".into(), State::Trial));
+    // Without a result, as after a first installation.
+    let sim = Sim::new(&new());
+    assert_eq!(by_hand(&sim, "1.0.4"), ("1.0.4".into(), State::Ok));
 }
 
 #[test]
