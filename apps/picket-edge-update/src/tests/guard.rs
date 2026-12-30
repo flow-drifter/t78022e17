@@ -92,6 +92,13 @@ fn a_signed_guard_of_this_release_is_handed_over() {
 }
 
 #[test]
+fn an_edge_that_never_asked_for_anything_is_no_fault() {
+    let asked = Asked::new();
+    std::fs::remove_dir_all(asked.path().parent().unwrap()).unwrap();
+    assert!(!asked.service());
+}
+
+#[test]
 fn a_guard_that_refuses_the_update_ends_the_request() {
     let asked = Asked::new();
     asked.w.sys.fail(HANDED_OVER, 1);

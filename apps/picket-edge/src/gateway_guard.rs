@@ -314,6 +314,75 @@ mod tests {
         assert_eq!(written.manifest.as_bytes(), manifest);
     }
 
+    /// The edge itself runs this. Its first hour is the time an update may take.
+    #[tokio::test]
+    async fn an_older_guard_is_reported_after_an_hour() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, data, run) = (
+            dir.path().join("edge.json"),
+            dir.path().join("data"),
+            dir.path().join("run"),
+        );
+        std::fs::create_dir(&data).unwrap();
+        std::fs::create_dir(&run).unwrap();
+        std::fs::write(&config, r#"{"ap_guard": {"enabled": false}}"#).unwrap();
+        let running = crate::service::start(
+            crate::service::Options {
+                config: Some(config),
+                data_dir: Some(data),
+                runtime_dir: run,
+            },
+            crate::service::Tuning {
+                interfaces: Some(crate::dns::interfaces::Interfaces::simulated(Default::default())),
+                neighbours: Some(crate::neighbours::Neighbours::new()),
+                // It looks for a guard once, at the start.
+                external_health: crate::external_health::ExternalHealthTuning {
+                    dir: dir.path().join("health"),
+                    every: Duration::from_secs(24 * 60 * 60),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            |_| {},
+        )
+        .await
+        .unwrap();
+        tokio::time::pause();
+        let edge = &running.edge;
+        // flaky-ok: the clock is paused, so this is a manual time
+        let minutes = |n: u64| tokio::time::sleep(Duration::from_secs(n * 60));
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while edge.guard.load().is_none() {
+                // flaky-ok: waits for the first look, on the paused clock
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let guard = |version: &str| {
+            edge.guard.store(Some(Arc::new(picket_api::session::GuardStatus {
+                version: Some(version.into()),
+                ..Default::default()
+            })));
+        };
+        let reported = || edge.conditions.is_set(EXTERNAL_HEALTH_FAILED, Some(CHECK_NAME));
+
+        guard("1.0.2");
+        minutes(55).await;
+        assert!(!reported());
+        minutes(10).await;
+        assert!(reported());
+        guard(picket_api::release_version());
+        minutes(2).await;
+        assert!(!reported(), "it is up to date");
+        // The hour starts anew.
+        guard("1.0.2");
+        minutes(55).await;
+        assert!(!reported());
+        minutes(10).await;
+        assert!(reported());
+    }
+
     #[test]
     fn a_failed_update_is_not_tried_again() {
         let ours = offer("1.0.4", "aarch64");

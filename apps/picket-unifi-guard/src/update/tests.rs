@@ -490,7 +490,9 @@ fn a_good_guard_stays_after_one_good_boot() {
     // The guard of 1.0.2 has no `update`, so there the new one judges.
     for (old, judge) in [("1.0.3", "1.0.3"), ("1.0.2", "1.0.4")] {
         let sim = Sim::new(&version(old));
+        let start = sim.uptime();
         sim.update(&new()).unwrap();
+        assert_eq!(sim.uptime(), start, "it waits for nothing");
         sim.assert_installed("1.0.4");
         assert_eq!(sim.state(), Some(State::Trial));
         let copied: Guard = serde_json::from_slice(&fs::read(sim.paths.judge()).unwrap()).unwrap();
@@ -1365,5 +1367,120 @@ fn the_unit_starts_before_the_guard_and_the_networks() {
         "WantedBy=sysinit.target".to_string(),
     ] {
         assert!(unit.lines().any(|l| l == line), "{line}\n{unit}");
+    }
+}
+
+#[test]
+fn a_guard_that_is_only_enabled_or_only_running_is_not_updated() {
+    let sim = Sim::new(&old());
+    sim.active.borrow_mut().remove(GUARD_UNIT);
+    sim.update(&new()).unwrap_err();
+    sim.active.borrow_mut().insert(GUARD_UNIT.to_string());
+    fs::remove_file(sim.wants(GUARD_UNIT)).unwrap();
+    sim.update(&new()).unwrap_err();
+    assert_eq!(sim.installed().version, "1.0.3");
+    assert!(!there(&sim.paths.dir.join(DIR)));
+}
+
+/// As systemd does after the judge was killed.
+#[test]
+fn a_judge_that_starts_again_in_the_same_boot_goes_on() {
+    let sim = Sim::new(&old());
+    sim.update(&new()).unwrap();
+    // The trial needs a boot. That this one is still good doesn't end it.
+    sim.run_judge();
+    assert_eq!(sim.state(), Some(State::Trial));
+    assert_eq!(sim.paths.trial().unwrap().unwrap().phase, Phase::Restart);
+
+    // And in that boot, from the moment on at which the networks start.
+    let mut cuts = 0;
+    for steps in 0.. {
+        let sim = Sim::new(&old());
+        sim.update(&new()).unwrap();
+        if !sim.cut(steps, || sim.reboot()) {
+            break;
+        }
+        let open = sim.paths.trial().unwrap();
+        if !sim.booting.get() && open.is_some_and(|trial| trial.phase == Phase::Booted) {
+            sim.run_judge();
+            sim.assert_runs("1.0.4");
+            assert_eq!(sim.state(), Some(State::Ok), "{steps}");
+            cuts += 1;
+        }
+    }
+    assert!(cuts > 0);
+}
+
+/// The guard installed now is on trial itself, and never went through a boot.
+#[test]
+fn a_restart_before_a_further_update_began_ends_the_open_trial() {
+    let sim = Sim::new(&old());
+    sim.update(&new()).unwrap();
+    prepare(&sim, &sim.paths, &sim.binary(&version("1.0.5"))).unwrap();
+    sim.reboot();
+    sim.assert_runs("1.0.3");
+}
+
+#[test]
+fn a_cut_off_update_of_another_version_does_not_count() {
+    // The first moment at which the new guard is installed.
+    let steps = (0..)
+        .find(|&steps| {
+            let sim = Sim::new(&old());
+            assert!(sim.cut(steps, || sim.update(&new()).unwrap()));
+            sim.installed().version == "1.0.4"
+        })
+        .unwrap();
+    let sim = Sim::new(&old());
+    for guard in [new(), version("1.0.5")] {
+        assert!(sim.cut(steps, || sim.update(&guard).unwrap()));
+        sim.reboot();
+        sim.assert_runs("1.0.3");
+        assert_eq!(sim.state(), Some(State::Interrupted), "{}", guard.version);
+    }
+}
+
+/// The new guard's entries tell what it set up in UniFi.
+#[test]
+fn a_ledger_that_can_be_read_stays_as_it_is() {
+    let sim = Sim::new(&old());
+    sim.update(&Guard {
+        apply_fails_at_boot: true,
+        ..new()
+    })
+    .unwrap();
+    let path = state_path_for(&sim.paths.config);
+    let mut ledger = StateLedger::new(ManagedOwner::Guard);
+    ledger.backstop_snat_targets.insert([192, 0, 2, 1].into());
+    let ledger = serde_json::to_string(&ledger).unwrap();
+    fs::write(&path, &ledger).unwrap();
+    sim.reboot();
+    sim.assert_runs("1.0.3");
+    assert_eq!(fs::read_to_string(&path).unwrap(), ledger);
+}
+
+/// Somebody may restart the gateway because of the fault. A fault seen only once may come from that restart.
+#[test]
+fn a_fault_seen_twice_counts_after_a_power_cut() {
+    let bad = Guard {
+        check_fails: true,
+        ..new()
+    };
+    for steps in 0.. {
+        let sim = Sim::new(&old());
+        sim.calls.borrow_mut().clear();
+        if !sim.cut(steps, || sim.update(&bad).unwrap()) {
+            break;
+        }
+        let check = format!("start {CHECK_UNIT}");
+        // The first one was with the old guard.
+        let checks = sim.calls.borrow().iter().filter(|call| **call == check).count();
+        sim.reboot();
+        sim.assert_installed("1.0.3");
+        assert_eq!(
+            sim.state() == Some(State::Failed),
+            checks > 2,
+            "{steps}: {checks}"
+        );
     }
 }

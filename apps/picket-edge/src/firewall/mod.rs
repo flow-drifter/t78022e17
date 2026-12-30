@@ -6977,6 +6977,25 @@ mod tests {
         f
     }
 
+    /// A firewall set that is nearly full is reported from 80 % on until it is below 75 %, each set by its own.
+    #[tokio::test]
+    async fn a_nearly_full_set_is_reported_until_there_is_room() {
+        let c = client(std::path::Path::new("/nonexistent/helper.sock"));
+        let report = |name: &str, entries: u64| {
+            c.note_fill_for_test(&[picket_api::helper::SetStatus {
+                name: name.into(),
+                entries,
+                max: 1000,
+            }]);
+            ["picket4", "picket6"].map(|s| c.conditions.is_set(condition_kind::FW_SET_FULL, Some(s)))
+        };
+        assert_eq!(report("picket4", 799), [false, false]);
+        assert_eq!(report("picket4", 800), [true, false]);
+        assert_eq!(report("picket4", 750), [true, false]);
+        assert_eq!(report("picket4", 749), [false, false]);
+        assert_eq!(report("picket6", 1000), [false, true]);
+    }
+
     fn client(path: &std::path::Path) -> Arc<FwClient> {
         client_h(path).0
     }

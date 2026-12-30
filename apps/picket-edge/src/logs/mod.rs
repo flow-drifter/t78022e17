@@ -1044,6 +1044,32 @@ pub(crate) mod tests {
             ..Default::default()
         });
         assert_eq!(classify_query(&failed), Class::Security);
+        // Each sign of a lookup that failed counts by itself; one that went well keeps nothing.
+        type Sign = fn(&mut LookupItem);
+        let signs: [(Sign, bool, bool); 7] = [
+            (|l| l.verdict = LookupVerdict::Clean, false, false),
+            (|l| l.verdict = LookupVerdict::Unknown, false, false),
+            (|l| l.verdict = LookupVerdict::Error, true, true),
+            (|l| l.verdict = LookupVerdict::Rejected, true, true),
+            (|l| l.timed_out = true, true, true),
+            (|l| l.rejected = Some(true), true, true),
+            (|l| l.retry = true, false, true),
+        ];
+        for (n, (sign, security, kept)) in signs.into_iter().enumerate() {
+            let mut item = LookupItem {
+                verdict: LookupVerdict::Clean,
+                ..Default::default()
+            };
+            sign(&mut item);
+            let mut query = q(Decision::Allow);
+            query.lookups.push(item);
+            assert_eq!(classify_query(&query) == Class::Security, security, "{n}");
+            assert_eq!(
+                query_admitted(QueryLog::BlockedAndProblems, &query, None),
+                kept,
+                "{n}"
+            );
+        }
         let mut cold = q(Decision::Allow);
         cold.cold_unchecked.push("block-common".into());
         assert_eq!(classify_query(&cold), Class::Security);
