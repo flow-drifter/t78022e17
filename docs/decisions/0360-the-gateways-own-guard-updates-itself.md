@@ -59,10 +59,14 @@ back, with the mode as it is set now. The copy also comes back if `egress.json` 
 as that would make a new one that enforces. So does the ledger's, at a trial's boot before the guard starts, as
 that would make an empty one. If the disk is full, the copy of the new guard makes room for the way back.
 
-**A guard that somebody switched off stays off**, also while the judge runs. The judge takes a unit that is neither
-enabled nor active for that: no `install` disables it. The proven guard's files come back, as the new one wasn't
-shown to be good. The result is `interrupted`, so the edge offers that version again once the guard is on, or `failed`
-if something was wrong with it already.
+**A guard that somebody switched off stays off**, also while the judge runs. The judge takes a unit that isn't enabled
+for that, and looks again before it loads rules by a restart of that unit and after the last unit that it starts. A new
+guard whose own `install` leaves its unit disabled is a bad one: the unit still runs a moment later, while whoever
+switches it off stops it. The proven guard's files come back, as the new one wasn't shown to be good. The result is
+always `interrupted`, so the edge offers that version again once the guard is on. What the judge saw before may come
+from switching off, as a watcher that was stopped first. So it is only named in the reason. If the version is bad, its
+next trial shows that. An `install` enables the units, so whoever switches the guard off during the second that the
+judge's takes has to do it again.
 
 **An attempt ends before it changes anything** if the old guard's check or watcher can't be stopped, as both
 versions would then work on the same rules. Going back doesn't wait for that.
