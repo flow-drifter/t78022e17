@@ -284,9 +284,9 @@ A block carries the exclusions of the version its part was built at, and each pa
 version's `rich.json`. So while an edge swaps parts, the blocks it holds are blocks of the old or
 the new version, and a name both leave open stays open. No activation layer is needed.
 
-A name both versions block through different keys can pass between two swaps, for example when B
-drops its block of a name as A drops the exception for it. That is so for any block that moves
-from one key to another. It needs an update too large for one publication.
+A name both versions block through different keys stays blocked too, for example when B drops its
+block of a name as A drops the exception for it: the edge keeps the old version's blocks until the
+config swap ([0370](0370-the-version-a-block-list-keeps.md)).
 
 Replay follows the parts. In a record made between two versions, a feed's exceptions apply to that
 feed's blocks of the same version, and a key is read at a version only for a part that version could
