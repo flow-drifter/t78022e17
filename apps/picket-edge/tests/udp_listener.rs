@@ -76,7 +76,7 @@ const LISTENER_CEILING: f64 = 0.01;
 /// rounded up, as `alloc.rs` allows it.
 const LISTENER_BLOCK_CEILING: f64 = 33.0;
 /// Batches counted of the block reply: with the queries before them, fewer records than the log
-/// buffer holds (10,000), as a full one drops the record and saves an allocation.
+/// buffer takes of queries (9,500), as a full one drops the record and saves an allocation.
 const BLOCK_ROUNDS: usize = 4;
 
 /// An edge with its `dns` listener bound.
