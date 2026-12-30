@@ -8,7 +8,8 @@
 //! - An answer over 4 KiB is never sent: [`AnswerSlot::Oversized`] makes the producer set
 //!   `truncated` and drop `answer_id`, `received_at` and `age_s` (api.md §5).
 //! - `emit` never blocks: a full buffer (10,000 records) drops the record and counts
-//!   `buffer_full`.
+//!   `buffer_full`. For records that queries cause it is full [`KEPT_PLACES`] earlier, so a flood of
+//!   queries can't push out an event.
 //! - A `check` record (a query the profile's `query_log` keeps no `q` record of that core still checks
 //!   after the answer; decision record 0042) is sent at most once per profile, name, query type
 //!   and window ([`CHECK_WINDOW`]) for what it asks: traffic is what it saves
@@ -40,6 +41,8 @@ use std::sync::PoisonError;
 
 /// Records the memory buffer holds at most (edge.md §11).
 pub const BUFFER_MAX: usize = 10_000;
+/// Places of [`BUFFER_MAX`] that records caused by queries can't take ([`caused_by_query`]).
+pub const KEPT_PLACES: usize = 500;
 /// A `check` record for a profile, name and query type goes out at most once per this window for
 /// what it asks (module docs). Policy choice: re-checks wait hours and async lookups hit core's
 /// verdict cache, so a repeat within minutes adds only a count to an alert.
@@ -148,6 +151,23 @@ pub fn classify(rec: &LogRecord) -> Class {
         | LogRecord::Condition(_)
         | LogRecord::Event(_)
         | LogRecord::Unknown => Class::Security,
+    }
+}
+
+/// Whether clients' queries cause records of this kind, so that a flood of queries is a flood of them.
+/// These leave [`KEPT_PLACES`] free. That includes `transition` records, one per query while an
+/// activation runs, which is when its events must get through; and late `lookup` answers, up to one per
+/// new name and profile: core asks the provider again itself if it has the query's record and the
+/// provider's `retries` are on. (Answers and delivery observations take no place here.)
+fn caused_by_query(rec: &LogRecord) -> bool {
+    match rec {
+        LogRecord::Query(_)
+        | LogRecord::Transition(_)
+        | LogRecord::Check(_)
+        | LogRecord::Lookup(_)
+        | LogRecord::Answer(_)
+        | LogRecord::Delivery(_) => true,
+        LogRecord::Allow(_) | LogRecord::Condition(_) | LogRecord::Event(_) | LogRecord::Unknown => false,
     }
 }
 
@@ -695,10 +715,7 @@ impl LogProducer {
         kind: &str,
         build: impl FnOnce(u64) -> serde_json::Map<String, serde_json::Value>,
     ) -> Option<u64> {
-        let prev = self.inner.buffered.fetch_add(1, Relaxed);
-        if prev >= BUFFER_MAX as u64 {
-            self.inner.buffered.fetch_sub(1, Relaxed);
-            self.inner.dropped.add(DropReason::BufferFull, 1);
+        if !self.take_place(BUFFER_MAX) {
             return None;
         }
         let ts = Timestamp::now();
@@ -713,6 +730,20 @@ impl LogProducer {
             },
         );
         self.send_entry(rec, seq, ts, None, None).then_some(seq)
+    }
+
+    /// Takes a place in the buffer while fewer than `places` are taken; else counts the record as
+    /// dropped.
+    fn take_place(&self, places: usize) -> bool {
+        let taken = self
+            .inner
+            .buffered
+            .try_update(Relaxed, Relaxed, |b| (b < places as u64).then_some(b + 1))
+            .is_ok();
+        if !taken {
+            self.inner.dropped.add(DropReason::BufferFull, 1);
+        }
+        taken
     }
 
     fn push(
@@ -740,10 +771,12 @@ impl LogProducer {
             | LogRecord::Event(_)
             | LogRecord::Check(_) => answer = None,
         }
-        let prev = self.inner.buffered.fetch_add(1, Relaxed);
-        if prev >= BUFFER_MAX as u64 {
-            self.inner.buffered.fetch_sub(1, Relaxed);
-            self.inner.dropped.add(DropReason::BufferFull, 1);
+        let places = if caused_by_query(&rec) {
+            BUFFER_MAX - KEPT_PLACES
+        } else {
+            BUFFER_MAX
+        };
+        if !self.take_place(places) {
             if let Some(tx) = rtx {
                 #[expect(
                     clippy::let_underscore_must_use,
@@ -1318,5 +1351,54 @@ pub(crate) mod tests {
         assert_eq!(dropped.snapshot()["buffer_full"], 2);
         rx.release(1);
         assert!(p.event("x", Default::default()));
+    }
+
+    #[test]
+    fn a_flood_of_queries_leaves_places_for_events() {
+        let dropped = Arc::new(DropCounters::default());
+        let (p, rx) = LogProducer::new("b".into(), Arc::clone(&dropped));
+        let full = || dropped.snapshot()["buffer_full"];
+        let mut queries = 0;
+        while p.emit_query(q(Decision::Block), AnswerSlot::None) {
+            queries += 1;
+        }
+        assert_eq!((queries, full()), (BUFFER_MAX - KEPT_PLACES, 1));
+        assert!(p.event("x", Default::default()));
+        rx.release(1);
+
+        // Nor does another record that queries cause take a kept place.
+        assert!(!p.emit_transition(q(Decision::Allow), AnswerSlot::None));
+        let want = CheckWant {
+            late: true,
+            ..CheckWant::default()
+        };
+        assert!(!p.emit_check("kids", b"\x01x\x00", 1, want, || CheckRecord {
+            h: placeholder_header(),
+            profile: "kids".into(),
+            qname: "x".into(),
+            qtype: "A".into(),
+            late: true,
+            answer: false,
+        }));
+        let lookup = serde_json::json!({"t": "lookup", "ts": "2026-01-01T00:00:00Z", "boot": "b", "seq": 1,
+            "qname": "x", "provider": "p", "verdict": "clean", "gen": "g", "ms": 1});
+        assert!(!p.emit(serde_json::from_value(lookup).unwrap()));
+        assert_eq!(full(), 4);
+
+        // Events fill the kept places, both ways they are emitted; then they are dropped too.
+        for _ in 0..KEPT_PLACES / 2 {
+            assert!(p.event("x", Default::default()));
+            assert!(p.event_with_seq("x", |_| Default::default()).is_some());
+        }
+        assert_eq!(full(), 4);
+        assert!(!p.event("x", Default::default()));
+        assert!(p.event_with_seq("x", |_| Default::default()).is_none());
+        assert_eq!(full(), 6);
+
+        // Queries go again only once more than the kept places are free.
+        rx.release(KEPT_PLACES);
+        assert!(!p.emit_query(q(Decision::Allow), AnswerSlot::None));
+        rx.release(1);
+        assert!(p.emit_query(q(Decision::Allow), AnswerSlot::None));
     }
 }

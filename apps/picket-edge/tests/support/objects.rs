@@ -566,7 +566,7 @@ impl ObjectRevision {
                         "lookup_providers": attached,
                         "before_answer_budget_ms": 5000,
                         // No record of an allowed query outside an attempt: one per query is
-                        // thousands a seed, and a full log buffer drops the events the gate reads.
+                        // thousands a seed, which would fill the log buffer.
                         "query_log": "blocked_and_problems",
                     }),
                 )
