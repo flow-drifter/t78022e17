@@ -17,6 +17,12 @@ same staging and size cap.
 
 ## Your own module
 
+If your module is a [plugin](../../crates/picket-provider-sdk/README.md#a-module-as-a-plugin), there is nothing
+to build here: give `check` and `collect` the program's path as `--module` (with a slash, `./my-plugin`).
+It then runs as Core runs it, in a process of its own.
+
+Otherwise the module is linked into a runner of your own.
+
 Your module crate depends only on `picket-provider-sdk` ([its README](../../crates/picket-provider-sdk/README.md)).
 To run it, add a binary crate that registers it, as a core build does, and calls
 `picket_provider_run::main_with_modules`:
@@ -61,8 +67,8 @@ CI (`packages.yml`) builds the default image and keeps it as a workflow artifact
 
 | Command | What it does |
 |---|---|
-| `check --module <id> --config cfg.json [--stage-dir <dir>]` | One download check. Prints the route, each file's outcome and version, and a changed file's staged path (left in `--stage-dir`, default the temporary directory), size and line count. Fails when a file's check failed. For a module that lists its files and has no default ones (`github`, `gitlab`, `emerging_threats`, `misp`), a config without `files` prints the files the provider lists instead, to choose from. |
-| `collect --module <id> --config cfg.json --db x.sqlite [--files-dir <dir>] [--every 1h]` | Runs download checks and the provider's maintenance tasks as they fall due, recording every line in SQLite and printing each run. With `--every` (`90s`, `30m`, `1h`, `1d`), runs now and then each `--every` (a server's cooldown or rate limit waits longer). With `sqs` in `cfg.json` (cannot be combined with `--every`), polls the queue with Core's SQS poller and runs checks on matching messages (subject to `min_interval`) and on `backstop` when idle. Without either, runs one check and any tasks due once it is done. A server's cooldown holds across restarts: with `--every` or `sqs` the first check waits for its end, without either the run sends no check. With `--files-dir`, the current content of each file is kept there too, under its own name; a file missing from it is downloaded again. Give it a directory of its own, and at every run of a database: a run without it leaves the files there as they were. |
+| `check --module <id or ./plugin> --config cfg.json [--stage-dir <dir>]` | One download check. Prints the route, each file's outcome and version, and a changed file's staged path (left in `--stage-dir`, default the temporary directory), size and line count. Fails when a file's check failed. For a module that lists its files and has no default ones (`github`, `gitlab`, `emerging_threats`, `misp`), a config without `files` prints the files the provider lists instead, to choose from. |
+| `collect --module <id or ./plugin> --config cfg.json --db x.sqlite [--files-dir <dir>] [--every 1h]` | Runs download checks and the provider's maintenance tasks as they fall due, recording every line in SQLite and printing each run. With `--every` (`90s`, `30m`, `1h`, `1d`), runs now and then each `--every` (a server's cooldown or rate limit waits longer). With `sqs` in `cfg.json` (cannot be combined with `--every`), polls the queue with Core's SQS poller and runs checks on matching messages (subject to `min_interval`) and on `backstop` when idle. Without either, runs one check and any tasks due once it is done. A server's cooldown holds across restarts: with `--every` or `sqs` the first check waits for its end, without either the run sends no check. With `--files-dir`, the current content of each file is kept there too, under its own name; a file missing from it is downloaded again. Give it a directory of its own, and at every run of a database: a run without it leaves the files there as they were. |
 | `import --db x.sqlite --file <name> --format <fmt> [--first-seen <date>] <path>` | Loads an existing list into the database. |
 | `export --db x.sqlite --file <name> [--since <date>] [--until <date>] [--seen-since <date>]` | Writes a file Picket's feed import takes, to standard output. |
 | `lookup --module <id> --config cfg.json [--timeout 10s] <name>...` | Looks each name up and prints its verdict, its detail and how long it took. Fails when a lookup failed. |
