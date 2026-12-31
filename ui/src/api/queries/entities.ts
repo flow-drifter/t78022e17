@@ -218,6 +218,8 @@ export function refreshConfig(qc: ReturnType<typeof useQueryClient>, kind?: Enti
     void qc.invalidateQueries({ queryKey: ["sqs-queues"] });
     invalidateProviders(qc);
   }
+  // A plugin names the providers that use it.
+  if (!kind || kind === "feed-providers" || kind === "lookup-providers") void qc.invalidateQueries({ queryKey: qk.plugins });
   // Deleting a feed cascades into affected bundles (removing it) and its provider (excluding its file).
   if (kind === "feeds") {
     // Which lines of a manual feed's file are comments depends on its format; the next open reads it again.
