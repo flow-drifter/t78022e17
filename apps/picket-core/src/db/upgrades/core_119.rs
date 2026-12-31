@@ -229,4 +229,54 @@ mod tests {
         );
         assert_eq!(intent["trigger"], json!({"kind": "dynamic"}));
     }
+
+    /// Both the owner and the repository count. What the history says of the old source has a token only by
+    /// the name of its secret.
+    #[test]
+    fn other_repositories_stay_and_the_history_shows_no_token() {
+        let mut c = Connection::open_in_memory().unwrap();
+        crate::db::schema::create(&mut c, &crate::db::schema::CORE).unwrap();
+        let tx = c.transaction().unwrap();
+        let mirrored = |token: &str| json!({"owner": "hagezi", "repo": "dns-blocklists", "token": token});
+        let providers = [
+            ("fork", json!({"owner": "someone", "repo": "dns-blocklists"})),
+            ("other", json!({"owner": "hagezi", "repo": "something-else"})),
+            ("named", mirrored("${secret:github}")),
+            ("clear", mirrored("ghp_in_clear")),
+        ];
+        for (id, config) in &providers {
+            tx.execute(
+                "INSERT INTO feed_providers(id, name, enabled, system, module, config_json, trigger_json, files_json)
+                 VALUES (?1, ?1, 1, 0, 'github', ?2, '{}', '[]')",
+                params![id, config.to_string()],
+            )
+            .unwrap();
+        }
+        data(&tx).unwrap();
+        for (id, config) in &providers[..2] {
+            let sql = "SELECT module, config_json FROM feed_providers WHERE id = ?1";
+            let (module, now): (String, String) =
+                tx.query_row(sql, [id], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+            assert_eq!((module.as_str(), now), ("github", config.to_string()), "{id}");
+        }
+        let mut st = tx
+            .prepare("SELECT entity_id, diff_json FROM config_changes ORDER BY entity_id")
+            .unwrap();
+        let history: Vec<(String, String)> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let token = |diff: &str| {
+            let diff: Value = serde_json::from_str(diff).unwrap();
+            assert_eq!(diff["changes"]["config"]["before"]["owner"], "hagezi");
+            assert!(!diff.to_string().contains("ghp_in_clear"), "{diff}");
+            diff["changes"]["config"]["before"]["token"].clone()
+        };
+        let shown: Vec<(&str, Value)> = history.iter().map(|(id, d)| (id.as_str(), token(d))).collect();
+        assert_eq!(
+            shown,
+            [("clear", Value::Null), ("named", json!("${secret:github}"))]
+        );
+    }
 }
