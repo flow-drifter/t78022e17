@@ -2,7 +2,7 @@
 
 use rusqlite::{OptionalExtension, Transaction};
 
-use super::switch::{Changed, Moved, Named, Said, named_host, untold};
+use super::switch::{Changed, Moved, Named, Said, Told, named_host, untold};
 use crate::alerts::Changes;
 use crate::config::Actor;
 use crate::error::{CoreError, CoreResult};
@@ -57,14 +57,13 @@ pub async fn look(state: &SharedState, module: &str) -> CoreResult<GoBack> {
 }
 
 /// Has the built-in module take over. The plugin goes; its providers keep their settings and feeds, and
-/// their next check is a full one. `told`: the providers of which somebody knows that their secrets go to
-/// another host.
-pub async fn go_back(state: &SharedState, module: &str, told: &[String], actor: &Actor) -> CoreResult<()> {
+/// their next check is a full one. `told`: whose secrets go to which other host, as somebody knows.
+pub async fn go_back(state: &SharedState, module: &str, told: &Told, actor: &Actor) -> CoreResult<()> {
     let now = state.clock.now();
     let modules = state.config.modules.as_of_now();
     let registry = state.config.modules.downloads.clone();
     let (id, actor, alerts) = (module.to_owned(), actor.clone(), state.alerts.clone());
-    let (gone, noted, told) = (id.clone(), alerts.clone(), told.to_vec());
+    let (gone, noted, told) = (id.clone(), alerts.clone(), told.clone());
     let change = move |tx: &Transaction<'_>| {
         let (version, identity) = row(tx, &id)?.ok_or_else(|| no_plugin(&id))?;
         let before = crate::config::store::load_selected(tx, None, &modules).map_err(CoreError::Other)?;

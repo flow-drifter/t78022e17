@@ -8113,7 +8113,8 @@ export type PluginView = {
      */
     removed: boolean;
     /**
-     * The built-in module runs, because the plugin's file couldn't be read when Core started.
+     * The built-in module runs: the plugin's file couldn't be read when Core started, or it didn't get its place
+     * back since. The alert `built_in_module` says why.
      */
     set_aside: boolean;
     size: number;
@@ -9656,10 +9657,17 @@ export type ReleaseState = {
 export type Removal = {
     password: string;
     /**
-     * The ids of the providers that the person was told of. Another one stops the removal. They wait from then
-     * on; if the module is built in too, they are those whose secrets go to another host.
+     * The ids of the providers that the person was told of: they wait from then on. Another one that uses
+     * the plugin stops the removal. Not needed if the module is built in too.
      */
     providers?: Array<string>;
+    /**
+     * If the module is built in too: the providers whose secrets go to another host then, by id, and that
+     * host, as the person was told. Any other move stops the removal.
+     */
+    secrets_to?: {
+        [key: string]: string;
+    };
 };
 
 /**
@@ -19555,7 +19563,7 @@ export type RemovePluginErrors = {
      */
     403: Error;
     /**
-     * `in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `built_in_refuses`: the built-in module refuses the settings of a provider, and why. `configuration_changed`: the secrets of a provider that `providers` doesn't name would go to another host. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
+     * `in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `built_in_refuses`: the built-in module refuses the settings of a provider, and why. `configuration_changed`: the secrets of a provider would go to another host than `secrets_to` says. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again.
      */
     409: Error;
     /**

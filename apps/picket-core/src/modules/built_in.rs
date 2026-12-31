@@ -20,7 +20,7 @@ use crate::alerts::{Alerts, Changes, RaiseSpec, Severity};
 use crate::config::model::{EntityKind, Model};
 use crate::config::{Actor, change, feed_live, store};
 use crate::plugins::switch::{
-    Changed, Moved, Named, Said, broken, journal, moved, named_host, settings, untold,
+    Changed, Moved, Named, Said, Told, broken, journal, moved, named_host, settings, untold,
 };
 
 const KIND: &str = "built_in_module";
@@ -108,7 +108,7 @@ impl TakeOver {
                 provider.name
             ));
         }
-        let m = untold(&self.moved, &[])?;
+        let m = untold(&self.moved, &Told::new())?;
         Some(format!(
             "{:?} would send its secrets to {} instead of {}",
             m.provider.name,
@@ -159,7 +159,7 @@ impl TakeOver {
 pub fn kept_secrets(conn: &Connection, module: &str) -> Result<HashMap<String, Vec<String>>> {
     let mut st = conn.prepare(
         "SELECT p.id, s.name FROM provider_secrets s JOIN feed_providers p ON p.id = s.provider_id
-         WHERE p.module = ?1",
+         WHERE p.module = ?1 ORDER BY s.name",
     )?;
     let mut names = HashMap::<_, Vec<_>>::new();
     for row in st.query_map([module], |r| Ok((r.get(0)?, r.get(1)?)))? {

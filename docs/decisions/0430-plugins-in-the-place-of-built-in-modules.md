@@ -35,8 +35,8 @@ back, with the row. The file is removed after a confirmed start only (0410). If 
 confirmed start, that release has its own built-in module, and the plugin has to be uploaded again.
 
 **"Go back to the built-in version"** (`plugins::go_back`) is the removal of such a plugin. It has the first condition too. For
-the second one, the console shows the same warning as before an upload. The request names the providers that the person was
-told of. If the secrets of another one would move by then, Core refuses; so it does with an upload.
+the second one, the console shows the same warning as before an upload. The request names the providers and hosts that
+the person was told of. If other secrets would move by then, or to another host, Core refuses; so it does with an upload.
 
 **State.** A provider's state and those of its files go along to a plugin with a higher version than what ran before. To any
 other one they don't, and neither back to the built-in module: it could have been written in a form that only the newer one

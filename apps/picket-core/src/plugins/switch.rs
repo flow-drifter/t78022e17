@@ -10,7 +10,7 @@
 //!    the two. Checks under way end with the program they began with.
 
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use picket_download::process::{Described, PROTOCOL};
@@ -121,6 +121,8 @@ pub fn moved(provider: &Named, from: &str, to: String, config: &Value, kept: Vec
 pub struct Plan {
     /// The configuration's revision that it was made from.
     revision: i64,
+    /// The secrets that the module keeps for its providers, which have no part in the revision.
+    kept_secrets: HashMap<String, Vec<String>>,
     plugin: Arc<Plugin>,
     /// Every provider of the module.
     pub providers: Vec<Named>,
@@ -196,6 +198,7 @@ pub async fn plan(
         .map_err(CoreError::Invalid)?;
     let mut plan = Plan {
         revision,
+        kept_secrets: HashMap::new(),
         plugin: asked.clone(),
         providers: vec![],
         configs: vec![],
@@ -209,6 +212,7 @@ pub async fn plan(
         .db
         .read(move |c| built_in::kept_secrets(c, &id).map_err(CoreError::Other))
         .await?;
+    plan.kept_secrets.clone_from(&kept_secrets);
     let providers: Vec<&FeedProviderDef> = model
         .feed_providers
         .values()
@@ -323,15 +327,22 @@ pub struct Upload {
     pub described: Described,
     pub file_name: String,
     pub size: u64,
-    /// The providers whose secrets go to another host with it, as somebody was told.
-    pub told: Vec<String>,
+    /// The providers whose secrets go to another host with it, and to which, as somebody was told.
+    pub told: Told,
 }
 
-/// The first provider whose secrets would go to another host, and which isn't among those that somebody was
-/// `told` of.
-pub fn untold<'a>(moved: &'a [Moved], told: &[String]) -> Option<&'a Moved> {
+/// Providers by id, and the host that somebody knows their secrets go to.
+pub type Told = BTreeMap<String, String>;
+
+pub fn telling(moved: &[Moved]) -> Told {
+    let sending = moved.iter().filter(|m| !m.secrets.is_empty());
+    sending.map(|m| (m.provider.id.clone(), m.to.clone())).collect()
+}
+
+/// The first provider whose secrets would go to another host than somebody was `told`.
+pub fn untold<'a>(moved: &'a [Moved], told: &Told) -> Option<&'a Moved> {
     let mut sending = moved.iter().filter(|m| !m.secrets.is_empty());
-    sending.find(|m| !told.contains(&m.provider.id))
+    sending.find(|m| told.get(&m.provider.id) != Some(&m.to))
 }
 
 pub fn named_host(host: &str) -> &str {
@@ -391,6 +402,7 @@ async fn commit(
 ) -> CoreResult<bool> {
     let now = state.clock.now();
     let (revision, plugin, changed) = (plan.revision, plan.plugin.clone(), plan.configs.clone());
+    let kept = plan.kept_secrets.clone();
     let (upload, actor, alerts) = (upload.clone(), actor.cloned(), state.alerts.clone());
     let old = state.config.modules.as_of_now();
     let registry = state.config.modules.downloads.clone();
@@ -399,7 +411,10 @@ async fn commit(
         .config
         .change_settings(
             move |tx| {
-                if crate::config::store::revision(tx)? != revision {
+                let module = &upload.described.module.id;
+                if crate::config::store::revision(tx)? != revision
+                    || built_in::kept_secrets(tx, module).map_err(CoreError::Other)? != kept
+                {
                     return Ok(None);
                 }
                 let before = crate::config::store::load_selected(tx, None, &old).map_err(CoreError::Other)?;
@@ -589,7 +604,7 @@ async fn take_back(state: &SharedState) {
             },
             file_name: row.file_name.clone(),
             size: row.size,
-            told: vec![],
+            told: Told::new(),
         };
         // Without the lock on changes, as a plugin can take its time: the commit looks whether the row still
         // names this build.
@@ -660,6 +675,7 @@ async fn follow(state: &SharedState, plugin: &Arc<Plugin>) -> CoreResult<bool> {
     let id = plugin.id().to_owned();
     let kept = state.db.read(move |c| built_in::kept_secrets(c, &id));
     let mut kept = kept.await.map_err(CoreError::Other)?;
+    let kept_before = kept.clone();
     for p in model.feed_providers.values().filter(|p| p.module == plugin.id()) {
         let Ok(next) = feed_live::resolve_provider_definition(&model.modules, p) else {
             continue;
@@ -679,7 +695,7 @@ async fn follow(state: &SharedState, plugin: &Arc<Plugin>) -> CoreResult<bool> {
                     config: said.config,
                     ..next
                 };
-                if untold(move_.as_slice(), &[]).is_some() {
+                if untold(move_.as_slice(), &Told::new()).is_some() {
                     Some(feed_live::MOVED_CREDENTIALS.to_owned())
                 } else {
                     changed.push((Named::of(p), next.config.clone()));
@@ -702,7 +718,8 @@ async fn follow(state: &SharedState, plugin: &Arc<Plugin>) -> CoreResult<bool> {
     }
     let (now, plugin) = (state.clock.now(), plugin.clone());
     let change = move |tx: &Transaction<'_>| {
-        let current = crate::config::store::revision(tx)? == revision;
+        let current = crate::config::store::revision(tx)? == revision
+            && built_in::kept_secrets(tx, plugin.id()).map_err(CoreError::Other)? == kept_before;
         if current {
             let mut after = model.clone();
             store(tx, now, &Actor::system(), &model, &mut after, &plugin, changed)
@@ -719,16 +736,17 @@ async fn follow(state: &SharedState, plugin: &Arc<Plugin>) -> CoreResult<bool> {
 }
 
 /// Removes the program of `module`. If the module is built in too, that one takes over
-/// ([`super::go_back`]). Else its providers wait from now on. `expected` are those that the person was told
-/// of: that they will wait, or that their secrets go to another host. Any other one stops the removal.
+/// ([`super::go_back`]), and `told` says of which moves of secrets the person knows. Else its providers wait
+/// from now on: `expected` are those that the person was told of, and any other one stops the removal.
 pub async fn remove(
     state: &SharedState,
     module: &str,
     expected: &[String],
+    told: &Told,
     actor: &Actor,
 ) -> CoreResult<Vec<Named>> {
     if state.config.modules.downloads.has_built_in(module) {
-        super::go_back::go_back(state, module, expected, actor).await?;
+        super::go_back::go_back(state, module, told, actor).await?;
         return Ok(vec![]);
     }
     let now = state.clock.now();

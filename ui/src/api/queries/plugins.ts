@@ -62,7 +62,7 @@ export const lookPluginGoBack = (module: string) =>
 export function useRemovePlugin(module: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (body: { password: string; providers: string[] }) =>
+    mutationFn: (body: { password: string; providers: string[]; secrets_to: Record<string, string> }) =>
       unwrap(client.DELETE("/api/ui/v1/plugins/{module}", { params: { path: { module } }, body })),
     // Also after a refusal: another provider may use it by now, or it is gone.
     onSettled: () => invalidatePlugins(qc),

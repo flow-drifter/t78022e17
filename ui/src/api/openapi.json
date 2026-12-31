@@ -17331,7 +17331,7 @@
             "type": "boolean"
           },
           "set_aside": {
-            "description": "The built-in module runs, because the plugin's file couldn't be read when Core started.",
+            "description": "The built-in module runs: the plugin's file couldn't be read when Core started, or it didn't get its place\nback since. The alert `built_in_module` says why.",
             "type": "boolean"
           },
           "size": {
@@ -20786,11 +20786,19 @@
           },
           "providers": {
             "default": [],
-            "description": "The ids of the providers that the person was told of. Another one stops the removal. They wait from then\non; if the module is built in too, they are those whose secrets go to another host.",
+            "description": "The ids of the providers that the person was told of: they wait from then on. Another one that uses\nthe plugin stops the removal. Not needed if the module is built in too.",
             "items": {
               "type": "string"
             },
             "type": "array"
+          },
+          "secrets_to": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "default": {},
+            "description": "If the module is built in too: the providers whose secrets go to another host then, by id, and that\nhost, as the person was told. Any other move stops the removal.",
+            "type": "object"
           }
         },
         "required": [
@@ -39036,7 +39044,7 @@
                 }
               }
             },
-            "description": "`in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `built_in_refuses`: the built-in module refuses the settings of a provider, and why. `configuration_changed`: the secrets of a provider that `providers` doesn't name would go to another host. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
+            "description": "`in_use`: a provider that `providers` doesn't name uses it. Nothing changed. `built_in_refuses`: the built-in module refuses the settings of a provider, and why. `configuration_changed`: the secrets of a provider would go to another host than `secrets_to` says. Nothing changed. `dataset_replaced`: the request's `X-Picket-Dataset` isn't the dataset core serves: an instance recovery replaced the data the page read (decision record 0240). Nothing changed; reload and make the change again."
           },
           "429": {
             "content": {
