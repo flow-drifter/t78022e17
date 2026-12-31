@@ -2027,7 +2027,7 @@ dependencies = [
 
 [[package]]
 name = "picket-api"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "aws-lc-rs",
  "base64 0.23.1",
@@ -2053,7 +2053,7 @@ dependencies = [
 
 [[package]]
 name = "picket-bundle"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "aho-corasick",
  "allocation-counter",
@@ -2075,7 +2075,7 @@ dependencies = [
 
 [[package]]
 name = "picket-core"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "allocation-counter",
  "anyhow",
@@ -2159,7 +2159,7 @@ dependencies = [
 
 [[package]]
 name = "picket-download"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2192,7 +2192,7 @@ dependencies = [
 
 [[package]]
 name = "picket-download-alphamountain"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2209,7 +2209,7 @@ dependencies = [
 
 [[package]]
 name = "picket-download-emerging-threats"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2225,7 +2225,7 @@ dependencies = [
 
 [[package]]
 name = "picket-download-github"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2247,7 +2247,7 @@ dependencies = [
 
 [[package]]
 name = "picket-download-http"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2269,7 +2269,7 @@ dependencies = [
 
 [[package]]
 name = "picket-download-misp"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2286,7 +2286,7 @@ dependencies = [
 
 [[package]]
 name = "picket-edge"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "allocation-counter",
  "anyhow",
@@ -2348,7 +2348,7 @@ dependencies = [
 
 [[package]]
 name = "picket-edge-helper"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2373,7 +2373,7 @@ dependencies = [
 
 [[package]]
 name = "picket-edge-update"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "minisign",
  "minisign-verify",
@@ -2389,7 +2389,7 @@ dependencies = [
 
 [[package]]
 name = "picket-helper-api"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "object",
  "picket-version",
@@ -2401,7 +2401,7 @@ dependencies = [
 
 [[package]]
 name = "picket-lookup"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2424,7 +2424,7 @@ dependencies = [
 
 [[package]]
 name = "picket-lookup-dns"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "picket-lookup-http-json"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2457,7 +2457,7 @@ dependencies = [
 
 [[package]]
 name = "picket-provider-run"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2485,7 +2485,7 @@ dependencies = [
 
 [[package]]
 name = "picket-provider-sdk"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2523,7 +2523,7 @@ dependencies = [
 
 [[package]]
 name = "picket-proxy"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -2549,7 +2549,7 @@ dependencies = [
 
 [[package]]
 name = "picket-release"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "blake3",
  "minisign",
@@ -2561,7 +2561,7 @@ dependencies = [
 
 [[package]]
 name = "picket-rules"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "aho-corasick",
  "icu_properties",
@@ -2580,7 +2580,7 @@ dependencies = [
 
 [[package]]
 name = "picket-schedule"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "picket-api",
  "picket-provider-sdk",
@@ -2591,7 +2591,7 @@ dependencies = [
 
 [[package]]
 name = "picket-unifi"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "aws-lc-rs",
  "bytes",
@@ -2613,7 +2613,7 @@ dependencies = [
 
 [[package]]
 name = "picket-unifi-guard"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -2633,14 +2633,14 @@ dependencies = [
 
 [[package]]
 name = "picket-version"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "picket-wire"
-version = "1.0.3"
+version = "1.0.4"
 dependencies = [
  "base64 0.23.1",
  "domain",
