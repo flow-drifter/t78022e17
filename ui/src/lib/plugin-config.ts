@@ -1,7 +1,8 @@
 // The settings form of a plugin's module, from the JSON Schema that the plugin gives of its settings
 // (`download-modules`, `config_schema`). A form can only show what it knows: any other type is edited as JSON.
 import { humanize } from "./format";
-import { deepEqual, isPlainObject as isObject, omitKey, pickKeys } from "./merge";
+import { sameJson } from "../features/lists/inherit";
+import { isPlainObject as isObject, omitKey, pickKeys } from "./merge";
 
 type Json = Record<string, unknown>;
 
@@ -239,6 +240,7 @@ function parseNumber(field: PluginField, text: string): Parsed {
   if (field.integer && !Number.isInteger(value)) return { error: `${field.label}: enter a whole number.` };
   if (field.min !== undefined && value < field.min) return { error: `${field.label}: enter ${field.min} or more.` };
   if (field.max !== undefined && value > field.max) return { error: `${field.label}: enter ${field.max} or less.` };
+  if (field.integer && !Number.isSafeInteger(value)) return { error: `${field.label}: this number is too large.` };
   return { value };
 }
 
@@ -292,7 +294,7 @@ export function editOf(field: PluginField, raw: PluginRaw, inherited?: unknown):
 }
 
 /** Whether `edit` stores just what is there already. */
-export const changesNothing = (edit: PluginEdit, saved: unknown) => !edit.error && deepEqual(edit.value ?? null, saved ?? null);
+export const changesNothing = (edit: PluginEdit, saved: unknown) => !edit.error && sameJson(edit.value ?? null, saved ?? null);
 
 /** `config` with the edits. Everything that wasn't edited stays, also what the schema doesn't know. */
 export function applyPluginEdits(config: Record<string, unknown>, edits: PluginEdits): Record<string, unknown> {
