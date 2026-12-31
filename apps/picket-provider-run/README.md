@@ -102,7 +102,8 @@ reads the outcome from its output or the `runs` table. `PICKET_PROVIDER_RUN_LOG`
 - `proxy`: a proxy as in core's configuration (`id`, `name`, `protocol`, a numeric `address`,
   `tls_server_name`, `authentication`, and `trust_store` for an HTTPS proxy's own certificate).
 - `trust_stores`: trust stores as in core's configuration.
-- `max_download_mib`: the download size cap, as core's `feeds.max_download_mib`.
+- `max_download_mib`: the most MiB of one list, as core's `feeds.max_download_mib`. A source file that a module
+  makes its lists from has the limit the module gives it.
 - `sqs` (optional, used by `collect` only): SQS trigger configuration:
   - `queue_url`: `https://sqs.<region>.amazonaws.com/<12-digit account>/<queue name>` (standard or `.fifo`).
   - `access_key_id`: IAM access key id (`16`–`128` letters and digits) or `${secret:name}`.

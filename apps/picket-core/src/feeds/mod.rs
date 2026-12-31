@@ -106,6 +106,7 @@ use tracing::Instrument;
 
 use jiff::Timestamp;
 use tokio::sync::{Notify, watch};
+use tokio_util::sync::CancellationToken;
 
 use crate::config::model::{FeedDef, FeedProviderDef, Trigger};
 use crate::modules::download::Registry;
@@ -356,6 +357,8 @@ struct ProviderRt {
     /// What makes it due.
     cause: Option<Cause>,
     checking: bool,
+    /// Ends the running check when cancelled ([`check::run`]).
+    running: Option<CancellationToken>,
     /// "Check now" or a nudge while a check runs: another check when it ends.
     queued: Option<Cause>,
     /// No check is dispatched before this ([`Feeds::retry_at`]): a full light lane's retry, a
@@ -652,6 +655,13 @@ impl FeedRt {
 }
 
 impl ProviderRt {
+    /// Ends the running check: its source is no longer the provider's, or the provider is off or gone.
+    fn end_check(&mut self) {
+        if let Some(running) = self.running.take() {
+            running.cancel();
+        }
+    }
+
     /// An edit of the provider's source (`module`, `config`, `files`, `exclude`, enabling it)
     /// makes it due at once. During a check, the edit's check follows it (the running check's
     /// end would otherwise drop the cause) and replaces the retry the check leaves: a voided
@@ -1614,6 +1624,7 @@ impl Feeds {
             .with(|i| {
                 let p = i.providers.get_mut(provider)?;
                 p.checking = false;
+                p.running = None;
                 if std::mem::take(&mut p.edited_during) {
                     p.retry_at = None;
                 }
@@ -2728,6 +2739,7 @@ impl Feeds {
                 let checking = i.providers.get(k).is_some_and(|p| p.checking);
                 if checking {
                     if let Some(p) = i.providers.get_mut(k) {
+                        p.end_check();
                         p.def = None;
                         p.due = None;
                         p.schedule_gen = next_nonzero_u64(&mut i.next_schedule_gen);
@@ -2761,6 +2773,7 @@ impl Feeds {
                     && previous.source != current.source;
                 if recreated {
                     // Deleted and created again between two reloads: a new provider.
+                    p.end_check();
                     p.def = None;
                 }
                 match p.def.replace(def.clone()) {
@@ -2802,6 +2815,7 @@ impl Feeds {
                             || old.proxy != def.proxy
                         {
                             edit = true;
+                            p.end_check();
                             p.last_check = None;
                             if key(&old) != key(def) {
                                 retargeted.push(id.clone());
@@ -2820,6 +2834,7 @@ impl Feeds {
                             edit = true;
                         }
                         if old.enabled && !def.enabled {
+                            p.end_check();
                             providers_disabled.push(id.clone());
                         }
                         if edit {

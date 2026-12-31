@@ -12,7 +12,8 @@
 //!    (errors redacted of every secret value used), and the `files` patterns as `select`. For
 //!    feeds without a warm start in their epoch, the same job reads `history()` first
 //!    (feed-scheduling.md §6), a few per check. The time in which files download doesn't count towards
-//!    its deadline ([`within`]).
+//!    its deadline ([`within`]). An edit of the provider's source, disabling or deleting it ends the
+//!    job, and nothing is recorded ([`join`]).
 //! 3. **The provider:** the check is recorded (`feed_provider_checks`, with its cause); the
 //!    module's provider state and listing are kept. A check that failed as a whole, or in every
 //!    file, starts or continues the provider's failing streak (`feed_provider_down` after its
@@ -68,6 +69,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use jiff::Timestamp;
 use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
 
 use super::ingest::{DownloadInput, Work};
 use super::schedule::{self, learner::Obs};
@@ -181,6 +183,7 @@ async fn within<T>(
 /// What can end the jobs of a check early: its own, and the one that reads new files for their formats.
 #[derive(Clone, Default)]
 struct Bounds {
+    superseded: CancellationToken,
     /// [`LONGEST_CHECK`] after the first job began.
     ends: std::sync::Arc<std::sync::OnceLock<tokio::time::Instant>>,
 }
@@ -191,6 +194,31 @@ impl Bounds {
             .ends
             .get_or_init(|| tokio::time::Instant::now() + LONGEST_CHECK)
     }
+}
+
+/// Stores a cooldown that the server asked for in a check that an edit ended: it outlasts that, also a
+/// restart.
+async fn keep_pause(state: &SharedState, scope: &str) {
+    if let Some(until) = state.feeds.paused_until(scope) {
+        persist_pause(state, scope, until).await;
+    }
+}
+
+/// Waits for the lane `job` of a check. `None`: `superseded` ended it, whether it ran or still waited for its
+/// slots. [`super::Feeds::reload`] cancels that once the provider's source is edited, or the provider disabled
+/// or deleted: what the job finds is of no use any more, and the next check waits for it.
+async fn join(
+    job: &mut tokio::task::JoinHandle<()>,
+    superseded: &CancellationToken,
+) -> Option<Result<(), tokio::task::JoinError>> {
+    tokio::select! {
+        biased;
+        r = &mut *job => return Some(r),
+        () = superseded.cancelled() => job.abort(),
+    }
+    #[expect(clippy::let_underscore_must_use, reason = "how it ended no longer matters")]
+    let _ = job.await;
+    None
 }
 
 /// `ctx` with the slots of the check's lane job.
@@ -589,8 +617,11 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     let (pdef, generations) = state
         .feeds
         .with(|i| {
-            let p = i.providers.get(provider)?;
-            Some((p.def.clone()?, p.generations))
+            let p = i.providers.get_mut(provider)?;
+            let def = p.def.clone()?;
+            // An edit after this one is no longer in `def`.
+            p.running = Some(bounds.superseded.clone());
+            Some((def, p.generations))
         })
         .flatten()
         .ok_or_else(|| anyhow!("no feed provider {provider:?}"))?;
@@ -921,10 +952,16 @@ async fn run_inner(state: &SharedState, provider: &str, cause: Cause, release: &
     };
     release.lane(h);
     let joined = match release.lane.as_mut() {
-        Some(h) => h.await,
-        None => Ok(()),
+        Some(h) => join(h, &bounds.superseded).await,
+        None => Some(Ok(())),
     };
     release.lane_done();
+    let Some(joined) = joined else {
+        tracing::info!(provider = %provider, "the feed provider was edited, disabled or deleted during the check; the check ended");
+        let scope = state.feeds.registry().pause_scope(&pdef.module, &pdef.config);
+        keep_pause(state, &scope).await;
+        return Ok(());
+    };
     let h = async move {
         match joined {
             Ok(()) => out_rx
@@ -2373,13 +2410,19 @@ async fn probe(
     let joined = match check {
         Some(bounds) => {
             // It can still wait for its slots when the check's time is up.
-            let Ok(joined) = tokio::time::timeout_at(bounds.ends(), &mut handle).await else {
+            let ended = join(&mut handle, &bounds.superseded);
+            let Ok(joined) = tokio::time::timeout_at(bounds.ends(), ended).await else {
                 handle.abort();
                 anyhow::bail!("the check timed out before its new files were read");
             };
             joined
         }
-        None => handle.await,
+        None => Some(handle.await),
+    };
+    let Some(joined) = joined else {
+        tracing::info!(provider = %pdef.id, "the feed provider was edited, disabled or deleted while its new files were read; that ended");
+        keep_pause(state, &scope).await;
+        return Ok(Vec::new());
     };
     joined.map_err(|e| anyhow!("probing provider files failed: {e}"))?;
     let (outcome, mut history, cooldown) = out_rx
@@ -2394,13 +2437,13 @@ async fn probe(
         Err(CheckError::RateLimited { until }) => {
             pause_until = Some(pause_until.map_or(until, |c| c.max(until)));
             if let Some(u) = pause_until {
-                persist_probe_pause(state, &scope, u).await;
+                persist_pause(state, &scope, u).await;
             }
             anyhow::bail!("provider is rate-limited until {}", crate::util::ts(&until));
         }
         Err(e) => {
             if let Some(u) = pause_until {
-                persist_probe_pause(state, &scope, u).await;
+                persist_pause(state, &scope, u).await;
             }
             let msg = redact_text(&e.to_string());
             if matches!(e, CheckError::RouteUnavailable(_)) {
@@ -2481,7 +2524,7 @@ async fn store_probes(
     .await
 }
 
-async fn persist_probe_pause(state: &SharedState, scope: &str, until: Timestamp) {
+async fn persist_pause(state: &SharedState, scope: &str, until: Timestamp) {
     state.feeds.set_pause(scope, until);
     let scope = scope.to_string();
     if let Err(e) = state
@@ -2492,7 +2535,7 @@ async fn persist_probe_pause(state: &SharedState, scope: &str, until: Timestamp)
         })
         .await
     {
-        tracing::warn!(error = %e, "persisting probe rate-limit pause failed");
+        tracing::warn!(error = %e, "persisting a rate-limit pause failed");
     }
 }
 
