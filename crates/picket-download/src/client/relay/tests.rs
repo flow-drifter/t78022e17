@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::client::{Http, HttpError, HttpOptions, HttpRoute, Req, RouteGuard};
+use crate::client::{Http, HttpError, HttpOptions, HttpRoute, OnRedirect, Req, RouteGuard};
 use crate::testkit::TestRelay;
 use picket_provider_sdk::testkit::{Reply, TestServer};
 
@@ -67,6 +67,30 @@ async fn a_download_goes_through_the_relay_with_its_redirects_and_route_guard() 
     // Each hop and the connection were admitted by the route guard.
     assert!(admitted.load(Ordering::SeqCst) >= 3);
     assert!(relay.forwarded.load(Ordering::SeqCst) >= 1);
+}
+
+#[tokio::test]
+async fn a_redirect_through_the_relay_is_returned_when_the_request_does_not_follow() {
+    let server = TestServer::start(&["feed.example"], |_| {
+        Reply::status(307).header("location", "/moved")
+    })
+    .await;
+    let relay = TestRelay::start(server.addr).await;
+    let admitted = Arc::new(AtomicUsize::new(0));
+    let http = Http::new(options(&server, &relay, &admitted)).unwrap();
+    let req = Req::post("https://feed.example/list".parse().unwrap(), "query".into());
+    let resp = http.send(req.on_redirect(OnRedirect::Return)).await.unwrap();
+    assert_eq!((resp.status.as_u16(), resp.redirects), (307, 0));
+    assert_eq!(resp.header("location"), Some("/moved"));
+    let seen = server.seen();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(
+        (seen[0].path.as_str(), &seen[0].body[..]),
+        ("/list", &b"query"[..])
+    );
+    // The request and its connection were admitted by the route guard.
+    assert!(admitted.load(Ordering::SeqCst) >= 2);
+    assert_eq!(relay.forwarded.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

@@ -1,12 +1,23 @@
 //! What a download module sends through its check's HTTP client ([`Ctx::http`]) and gets back,
 //! and the helpers modules share for conditional requests.
 //!
-//! The client is the host's: HTTPS only, redirects followed by the client (at most five, each to
-//! an `https://` URL), credential headers ([`Req::credential`]) sent only with the first request,
-//! never across a redirect, a request's body never sent to another origin (a redirect that would
-//! do so fails the request), deadlines on every exchange, and the provider's proxy applied
-//! without the module seeing it. Bodies are decoded as they stream and bounded by the reader:
-//! [`Ctx::bytes_limited`] for small API answers, [`Ctx::stage`] for downloads.
+//! The client is the host's: HTTPS only, redirects followed by the client unless the request says
+//! otherwise (at most five, each to an `https://` URL), credential headers ([`Req::credential`])
+//! sent only with the first request, never across a redirect, a request's body never sent to
+//! another origin (a redirect that would do so fails the request), deadlines on every exchange, and
+//! the provider's proxy applied without the module seeing it. Bodies are decoded as they stream and
+//! bounded by the reader: [`Ctx::bytes_limited`] for small API answers, [`Ctx::stage`] for
+//! downloads.
+//!
+//! With [`OnRedirect::Return`] ([`Req::on_redirect`]) a request is sent once, and a redirect comes
+//! back like any other response, its `Location` neither checked nor followed. The rest stays as
+//! above. The module then does what the client does otherwise:
+//!
+//! - Before it sends another request, it joins `Location` to [`Resp::url`] and checks the result
+//!   with [`check_url`]. The header may be missing or unreadable, or lead away from HTTPS.
+//! - It sends credentials or a body there only if the origin is one they are meant for.
+//! - It limits how many redirects it follows.
+//! - It keeps `Location` out of logs, error texts and stored state: the URL may hold a token.
 //!
 //! [`Ctx::bytes_limited`]: super::Ctx::bytes_limited
 //! [`Ctx::http`]: super::Ctx::http
@@ -51,8 +62,8 @@ pub enum HttpError {
 /// The download HTTP client a check gets ([`super::Ctx::http`]); the host implements it.
 #[async_trait::async_trait]
 pub trait HttpClient: Send + Sync {
-    /// Sends `req`, following redirects as the module docs say, and returns once the final
-    /// response's head arrived.
+    /// Sends `req`, following redirects as the module docs say unless [`Req::on_redirect`] turns
+    /// that off, and returns once the final response's head arrived.
     async fn send(&self, req: Req) -> Result<Resp, HttpError>;
 }
 
@@ -74,6 +85,17 @@ impl std::fmt::Debug for Header {
     }
 }
 
+/// What the client does with a redirect that answers a request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OnRedirect {
+    /// Follows it, within the limits in the module docs.
+    #[default]
+    Follow,
+    /// Returns it as the response, as the server sent it, without another request. The module
+    /// checks its `Location` itself (the module docs).
+    Return,
+}
+
 /// A request. Its `Debug` leaves out the URL's query and user info, header values and the body,
 /// and redacts every resolved secret value from the rest (README §2 Secrets).
 #[derive(Clone)]
@@ -82,6 +104,7 @@ pub struct Req {
     pub url: Url,
     pub headers: Vec<Header>,
     pub body: Option<Bytes>,
+    pub on_redirect: OnRedirect,
 }
 
 impl std::fmt::Debug for Req {
@@ -106,6 +129,7 @@ impl Req {
             url,
             headers: vec![],
             body: None,
+            on_redirect: OnRedirect::default(),
         }
     }
 
@@ -115,7 +139,14 @@ impl Req {
             url,
             headers: vec![],
             body: Some(body),
+            on_redirect: OnRedirect::default(),
         }
+    }
+
+    /// Sets what the client does with a redirect; without it, the client follows.
+    pub fn on_redirect(mut self, on_redirect: OnRedirect) -> Self {
+        self.on_redirect = on_redirect;
+        self
     }
 
     /// Adds a header; values that aren't valid header text are refused.
@@ -364,7 +395,8 @@ pub struct Redirect {
     pub keep_body: bool,
 }
 
-/// The client's redirect policy (the module docs): `None` when `status` isn't a redirect (`304`
+/// The client's redirect policy (the module docs), for a request that follows redirects
+/// ([`OnRedirect::Follow`]): `None` when `status` isn't a redirect (`304`
 /// isn't); else the next hop from `location`, joined to `url`, without user info and only to
 /// `https://`. `redirects` counts those followed so far; past `max_redirects` (or any, with
 /// zero) the request fails. So does one that would send `body` (the current request's) to another

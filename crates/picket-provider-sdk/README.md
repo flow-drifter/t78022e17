@@ -42,6 +42,20 @@ conditional-request helpers (`etag_of`, `last_modified_of`, `bad_status`, `check
 `download::dates` the HTTP-date, `Retry-After` and date-line readers, and `download::glob` the
 language of a provider's `files` patterns.
 
+The client follows redirects within its limits (`download::http` has them). For a request whose
+redirect the module needs to see, such as a login that answers with a token and a `Location`, turn that
+off:
+
+```rust
+let resp = ctx.send(Req::get(url).on_redirect(OnRedirect::Return)).await?;
+```
+
+It is sent once, and a redirect comes back like any other response, with its status, headers and body.
+The client doesn't check its `Location`, so the module must before it sends another request: join it to
+`resp.url`, pass the result to `check_url`, and send credentials or a body only to an origin they are meant
+for. Limit the redirects you follow this way. A `Location` may hold a token: keep it out of logs, error
+texts and state.
+
 Return `Listing { whole: true, .. }` only after verifying a complete listing. For a file with
 nothing new, return `CheckOutcome::unchanged(bytes, method)`: what finding out cost, and how it was
 done (`full` for a whole download). Write out
@@ -166,8 +180,8 @@ lookups.register_module::<MyLookup>()?;
 
 The `testkit` feature has a scripted HTTPS server with request capture
 (`testkit::TestServer`) and a download client that reaches it under real host names and follows
-redirects as the host's client does (`TestServer::client`), a way to cancel a check in the middle of a
-body that the server never finishes (`testkit::cancel_while_reading`), a temporary staging directory
+redirects, or returns them, as the host's client does (`TestServer::client`), a way to cancel a check
+in the middle of a body that the server never finishes (`testkit::cancel_while_reading`), a temporary staging directory
 (`testkit::Staging`, with a check's context on it: `Staging::ctx`), what the host keeps of a changed
 file (`testkit::checked`), a manual clock (`testkit::ManualClock`), and lookup HTTP and DNS server
 clients answering from a closure (`testkit::MockHttp`, `testkit::MockDns`), and the providers'
@@ -211,9 +225,10 @@ or without a proxy, so the testkit has none; proxy behaviour is tested in the ho
   placeholders before deserialising, and `secrets::is_secret_ref` checks a field that must hold
   only a reference. Keep references as they are when normalizing a config.
 - When it runs, the module gets the config with the values filled in. Send a credential header
-  with `Req::credential` (never sent across a redirect; the host also scopes credentials to
-  their origin), not in a URL's user info, which the client refuses. A secret in a body stays on
-  its origin: a redirect that would send the body to another one fails the request.
+  with `Req::credential` (never sent across a redirect the client follows; the host also scopes
+  credentials to their origin), not in a URL's user info, which the client refuses. A secret in a
+  body stays on its origin: a redirect that would send the body to another one fails the request.
+  A module that follows redirects itself has to keep both rules.
 - The host redacts every resolved value from errors and logs, and `Req`'s `Debug` leaves header
   values and the query out. Still: never put a secret value in a provider's or a file's state,
   an error message or a log line, and never quote the field that held one.

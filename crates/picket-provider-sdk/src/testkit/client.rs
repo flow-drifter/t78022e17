@@ -1,9 +1,10 @@
 //! The download HTTP client of [`TestServer::client`]: what a module sees of the host's client,
 //! without its proxies, resolvers and route checks. HTTPS only, gzip decoded,
-//! redirects followed with the host's policy ([`crate::download::http::redirect`]), credential
-//! headers only on the first request, and at most [`TestClient::IDLE_TIMEOUT`] (or the
-//! client's own idle timeout) waiting for the response head and for each body chunk. Unlike the
-//! host's client, it puts no deadline on the whole body.
+//! redirects followed with the host's policy ([`crate::download::http::redirect`]) unless the
+//! request turns that off ([`crate::download::http::OnRedirect`]), credential headers only on the
+//! first request, and at most [`TestClient::IDLE_TIMEOUT`] (or the client's own idle timeout)
+//! waiting for the response head and for each body chunk. Unlike the host's client, it puts no
+//! deadline on the whole body.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -13,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::TestServer;
 use crate::download::Ctx;
-use crate::download::http::{HttpClient, HttpError, Req, Resp, redirect, refuse_user_info};
+use crate::download::http::{HttpClient, HttpError, OnRedirect, Req, Resp, redirect, refuse_user_info};
 
 /// A client for one [`TestServer`].
 #[derive(Clone, Debug)]
@@ -136,15 +137,17 @@ impl HttpClient for TestClient {
                 .headers()
                 .get(http::header::LOCATION)
                 .and_then(|v| v.to_str().ok());
-            if let Some(next) = redirect(
-                &url,
-                &method,
-                body.as_ref(),
-                status,
-                location,
-                redirects,
-                self.max_redirects,
-            )? {
+            if req.on_redirect == OnRedirect::Follow
+                && let Some(next) = redirect(
+                    &url,
+                    &method,
+                    body.as_ref(),
+                    status,
+                    location,
+                    redirects,
+                    self.max_redirects,
+                )?
+            {
                 redirects += 1;
                 url = next.url;
                 method = next.method;
