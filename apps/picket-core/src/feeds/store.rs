@@ -456,6 +456,8 @@ pub struct ProviderState {
     /// Consecutive checks that failed as a whole or in every file.
     pub failures: u32,
     pub check_started_at: Option<Timestamp>,
+    /// Consecutive checks before that one which core didn't survive.
+    pub cut_offs: u32,
     pub schedule_dirty: bool,
     pub nudge_seq: i64,
     pub sqs_overflow_seq: i64,
@@ -504,7 +506,7 @@ pub async fn check_begins(
         let cut_off = s.feeds.cut_off_providers().contains(&provider);
         let cause = provider_list_current(c, &provider, list_gen)?.then_some(cause.as_str());
         c.execute(
-            "UPDATE feed_provider_state SET check_started_at = ?2, failures = failures + ?3,
+            "UPDATE feed_provider_state SET check_started_at = ?2, cut_offs = cut_offs + ?3,
                 due_cause = coalesce(?4, due_cause)
              WHERE provider_id = ?1",
             params![provider, ts(&s.clock.now()), cut_off, cause],
@@ -515,17 +517,18 @@ pub async fn check_begins(
     state.db.write(begin).await
 }
 
-/// The check of `provider` has ended, and all that it found is recorded.
+/// The check of `provider` has ended, and all that it found is recorded. Only this ends a row of checks that core
+/// didn't survive: recording the feeds can be what ends core, too.
 pub async fn check_ended(state: &crate::state::SharedState, provider: String) -> anyhow::Result<()> {
     let s = state.clone();
     let end = move |c: &mut rusqlite::Connection| {
-        // At a stop [`forget_open_checks`] looks after it. And a check that didn't begin leaves the mark of the one
-        // before, which core didn't survive.
+        // At a stop [`forget_open_checks`] looks after it. And a check that didn't begin leaves what is stored of
+        // those before, which core didn't survive.
         if !s.shutdown.is_cancelled() && !s.feeds.cut_off_providers().contains(&provider) {
             c.execute(
-                "UPDATE feed_provider_state SET check_started_at = NULL,
+                "UPDATE feed_provider_state SET check_started_at = NULL, cut_offs = 0,
                     due_cause = nullif(nullif(due_cause, 'trigger'), 'backstop')
-                 WHERE provider_id = ?1",
+                 WHERE provider_id = ?1 AND check_started_at IS NOT NULL",
                 [&provider],
             )?;
         }
@@ -560,7 +563,7 @@ pub fn load_provider_state(c: &Connection, provider: &str) -> rusqlite::Result<P
     Ok(c.query_row(
         "SELECT state_json, listing_json, next_check_at, due_cause, nudged_at, k, last_nudge_at, source_gen,
                 last_check_at, last_ok_at, failing_since, check_started_at, schedule_dirty, last_nudge_message,
-                nudge_seq, sqs_overflow_seq, sqs_failures, sqs_retry_at, creation_gen, coalesce(proxy_gen, 0), failures
+                nudge_seq, sqs_overflow_seq, sqs_failures, sqs_retry_at, creation_gen, coalesce(proxy_gen, 0), failures, cut_offs
          FROM feed_provider_state WHERE provider_id = ?1",
         [provider],
         |r| {
@@ -583,6 +586,7 @@ pub fn load_provider_state(c: &Connection, provider: &str) -> rusqlite::Result<P
                 failing_since: t(r.get(10)?),
                 failures: u32::try_from(r.get::<_, i64>(20)?.max(0)).unwrap_or(u32::MAX),
                 check_started_at: t(r.get(11)?),
+                cut_offs: u32::try_from(r.get::<_, i64>(21)?.max(0)).unwrap_or(u32::MAX),
                 schedule_dirty: r.get::<_, i64>(12)? != 0,
                 nudge_seq: r.get(14)?,
                 sqs_overflow_seq: r.get(15)?,

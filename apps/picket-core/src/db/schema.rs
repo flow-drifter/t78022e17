@@ -279,7 +279,8 @@ pub struct Schema {
 /// (`unifi_sites.current_site_id`), and when it last changed (`renamed_at`).
 /// Version 120: the plugins (`plugins`), what they said of each provider's configuration
 /// (`feed_providers.plugin_identity`, `plugin_answer_json`, and the same in `lookup_providers`), and the state a provider goes on with after
-/// an edit of its files (`feed_provider_state.state_after_edit_json`). HaGeZi's `github` providers become
+/// an edit of its files (`feed_provider_state.state_after_edit_json`), and how many checks in a row core didn't
+/// survive (`cut_offs`). HaGeZi's `github` providers become
 /// `gitlab` ones.
 pub const CORE: Schema = Schema {
     name: "core.db",
@@ -302,7 +303,11 @@ pub const CORE: Schema = Schema {
             Table {
                 name: "feed_provider_state",
                 // The next check says the state. The releases before kept the start of a check that has ended.
-                set: &[("state_after_edit_json", "NULL"), ("check_started_at", "NULL")],
+                set: &[
+                    ("state_after_edit_json", "NULL"),
+                    ("check_started_at", "NULL"),
+                    ("cut_offs", "0"),
+                ],
                 dropped: &[],
             },
         ],
@@ -2093,7 +2098,8 @@ CREATE INDEX alerts_unsettled ON alerts(kind, edge_id) WHERE state = 'open' OR r
 -- that failed as a whole or in every file, and failures: how many; down_since: that streak without the checks whose
 -- feeds have alerts of their own, their files being over the download limit
 -- (feed_provider_down); check_started_at: when the running
--- check began to run its module (feeds::store::ProviderState::cut_off); skipped_json: selected files
+-- check began to run its module (feeds::store::ProviderState::cut_off), and cut_offs: how many checks in a row
+-- before it core didn't survive; skipped_json: selected files
 -- left without a feed past feeds.max_per_provider (feeds.md §1); capacity_skipped_json: how many
 -- selected files were left without a feed because the configuration holds as many feeds as it
 -- may, and a sample of them (`feeds::select::CapacitySkipped`); list_gen: the selection
@@ -2119,6 +2125,7 @@ CREATE TABLE feed_provider_state (
     down_since TEXT,
     failures INTEGER NOT NULL DEFAULT 0,
     check_started_at TEXT,
+    cut_offs INTEGER NOT NULL DEFAULT 0,
     skipped_json TEXT,
     capacity_skipped_json TEXT,
     list_gen INTEGER,

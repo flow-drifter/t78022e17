@@ -3745,9 +3745,8 @@ fn restore_provider(i: &mut Inner, n: usize, id: String, st: &store::ProviderSta
         _ => None,
     };
     // A check that core didn't survive counts as failed: it may be what ended core, for want of memory.
-    let after_cut_off = st
-        .cut_off()
-        .and_then(|at| failure_ask(at, st.failures.saturating_add(1)));
+    let in_a_row = st.failures.saturating_add(st.cut_offs).saturating_add(1);
+    let after_cut_off = st.cut_off().and_then(|at| failure_ask(at, in_a_row));
     p.cut_off = after_cut_off.is_some();
     p.retry_at = st.sqs_retry_at.max(after_cut_off).filter(|r| *r > now);
     let mut due = st.next_check_at.unwrap_or(now).max(now + spread);
