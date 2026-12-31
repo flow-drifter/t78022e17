@@ -25,6 +25,28 @@ const MODULES = [
   { id: "example_list", lists_files: true, formats: ["plain"], plugin: true, waiting: null, config_schema: SCHEMA },
   { id: "office_lists", lists_files: true, formats: ["plain"], plugin: true, waiting: 'the plugin "office_lists" was removed', config_schema: SCHEMA },
 ];
+/** A plugin with a setting for each control that is typed in. */
+const TYPED: Route[] = [
+  {
+    path: "/download-modules",
+    body: [
+      {
+        ...MODULES[1],
+        config_schema: {
+          type: "object",
+          properties: {
+            url: SCHEMA.properties.url,
+            note: { type: "string" },
+            tags: { type: "array", items: { type: "string" }, default: ["a"] },
+            score: { type: "number", default: 1 },
+            parameters: SCHEMA.properties.parameters,
+          },
+          required: ["url"],
+        },
+      },
+    ],
+  },
+];
 const DEFAULTS = { region: "world", max_age: 30, expired: false };
 const EMPTY = { items: [], next_cursor: null };
 
@@ -61,6 +83,10 @@ function setUp(config: Record<string, unknown>, put: () => unknown = () => ({ id
 
 const save = () => fireEvent.click(screen.getByRole("button", { name: "Apply Changes" }));
 const type = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } });
+/** Types at the end of what the control holds then, one key after the other. */
+const press = (label: string, keys: string) => {
+  for (const key of keys) type(label, screen.getByLabelText<HTMLInputElement>(label).value + key);
+};
 const setting = (name: string) => screen.getByRole("group", { name: (found) => found.startsWith(`${name} · `) });
 
 describe("the settings of a plugin's provider", () => {
@@ -128,6 +154,41 @@ describe("the settings of a plugin's provider", () => {
     type("Tags", "");
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("button", { name: "Apply Changes" })).toBeNull());
+  });
+
+  it("keeps what is typed key by key, also while it reads the same as what is saved", async () => {
+    const { sent } = setUp({ url: "https://lists.example/a", note: "one", tags: ["a"], parameters: { limit: "1" } }, undefined, TYPED);
+    renderLive("/feed-providers/threats/settings");
+    await screen.findByLabelText("Tags");
+    press("Tags", "\nc");
+    expect(screen.getByLabelText("Tags")).toHaveValue("a\nc");
+    press("Note", " two");
+    expect(screen.getByLabelText("Note")).toHaveValue("one two");
+    // The browser gives no value for "1.".
+    type("Score", "1.");
+    type("Score", "1.0");
+    press("Score", "5");
+    expect(screen.getByLabelText("Score")).toHaveValue(1.05);
+    press("Parameters 1 name", " b");
+    expect(screen.getByLabelText("Parameters 1 name")).toHaveValue("limit b");
+    save();
+    await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ url: "https://lists.example/a", note: "one two", tags: ["a", "c"], score: 1.05, parameters: { "limit b": "1" } }));
+  });
+
+  it("stores nothing for a text that reads the same as a default, and has nothing to save once it is taken back", async () => {
+    const { sent } = setUp({ url: "https://lists.example/a", note: "one" }, undefined, TYPED);
+    renderLive("/feed-providers/threats/settings");
+    await screen.findByLabelText("Tags");
+    press("Note", " two");
+    type("Note", "one ");
+    expect(screen.getByRole("button", { name: "Apply Changes" })).toBeInTheDocument();
+    type("Note", "one");
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Apply Changes" })).toBeNull());
+    press("Tags", "\n");
+    type("Score", "1.0");
+    type("List URL", "https://lists.example/b");
+    save();
+    await waitFor(() => expect(sent("PUT")[0]?.config).toEqual({ url: "https://lists.example/b", note: "one" }));
   });
 
   it("names a stored secret and never shows the reference", async () => {
@@ -243,6 +304,20 @@ describe("adding a provider with a plugin", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "Create provider" }));
     // A default isn't stored, so that a later version of the plugin can change it.
     await waitFor(() => expect(sent("POST")[0]).toMatchObject({ name: "New threats", module: "example_list", config: { url: "https://lists.example/new" } }));
+  });
+
+  it("keeps what is typed key by key in a new provider, where the defaults stand at first", async () => {
+    const { sent } = setUp({}, undefined, [...TYPED, { path: "/feed-presets", body: [] }, { path: "/feed-providers", method: "POST", body: { id: "new" }, status: 201 }]);
+    renderLive("/new/feed-providers");
+    const panel = await screen.findByRole("dialog", { name: "New feed provider" });
+    await chooseComboboxOption("Module", "example_list · plugin");
+    fireEvent.change(within(panel).getByLabelText("Name"), { target: { value: "New" } });
+    press("List URL", "https://lists.example/new");
+    press("Tags", "\nc");
+    press("Note", " two words");
+    type("Score", "1.0");
+    fireEvent.click(within(panel).getByRole("button", { name: "Create provider" }));
+    await waitFor(() => expect(sent("POST")[0]?.config).toEqual({ url: "https://lists.example/new", tags: ["a", "c"], note: "two words" }));
   });
 
   /** Opens the form with a plugin in the place of the built-in module `id`, whose settings `properties` describe. */

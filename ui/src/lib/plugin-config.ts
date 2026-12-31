@@ -41,6 +41,8 @@ export interface PluginEdit {
   value: unknown;
   /** Why it can't be saved. */
   error?: string;
+  /** Only its text differs from what is saved, as while a list gets a new line. A save leaves the setting as it is. */
+  same?: boolean;
 }
 export type PluginEdits = Readonly<Record<string, PluginEdit>>;
 
@@ -297,6 +299,7 @@ export function applyPluginEdits(config: Record<string, unknown>, edits: PluginE
   const next = { ...config };
   for (const [key, edit] of Object.entries(edits)) {
     if (edit.error) throw new Error(edit.error);
+    if (edit.same) continue;
     if (edit.value === undefined) Reflect.deleteProperty(next, key);
     else next[key] = edit.value;
   }
