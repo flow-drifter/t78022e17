@@ -74,6 +74,16 @@ describe("live New header links", () => {
     expect(window.location.pathname).toBe(createPath);
   });
 
+  it("keeps the period of the list", async () => {
+    mockApi([{ path: "/plugins", body: { items: [], max_size: 1 } }]);
+    renderLive("/plugins?window=1h");
+    const link = await screen.findByRole("link", { name: "Upload plugin" });
+    expect(link).toHaveAttribute("href", "/new/plugins?window=1h");
+    fireEvent.click(link);
+    await waitFor(() => expect(window.location.pathname).toBe("/new/plugins"));
+    expect(window.location.search).toBe("?window=1h");
+  });
+
   it("keeps a draft when New is opened in a new tab, and asks before a plain click discards it", async () => {
     mockApi();
     renderLive("/profiles/default/settings");
